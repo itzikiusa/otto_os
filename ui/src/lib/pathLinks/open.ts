@@ -10,7 +10,7 @@ import { copyWithToast } from '../clipboard';
 import { ctxMenu, type MenuItem } from '../contextmenu.svelte';
 import { isEmbedded, isTauri } from '../desktop';
 import { statPath } from '../folderCheck';
-import { isLoopbackHost } from '../prefetchPlan';
+import { isLoopbackHost } from '../prefetchGate';
 import { openFile } from '../stores/openfile.svelte';
 import { ws } from '../stores/workspace.svelte';
 import { toasts } from '../toast.svelte';

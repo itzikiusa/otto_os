@@ -24,6 +24,15 @@ export class ApiHome {
     // daemon serves as the person's API home (`scratch_api_home`).
     return ws.currentId ?? ws.workspaces[0]?.id ?? (ws.listSettled ? SCRATCH : null);
   }
+  // Scratch can still resolve an archived API home. Wait for the daemon's
+  // explicit setup conflict before asking for another workspace.
+  private setupConflict = $state(false);
+  get needsWorkspace() { return this.setupConflict && this.id() === SCRATCH; }
+  recordLoad(error?: unknown): void {
+    this.setupConflict = this.id() === SCRATCH && typeof error === 'object' && error !== null
+      && 'status' in error && error.status === 409;
+  }
+
   private get workspace() { const id = this.id(); return ws.workspaces.find((w) => w.id === id); }
   get settings() { return this.workspace?.settings?.api_client; }
   /** The person may add and change rows (not a Viewer of the home). */

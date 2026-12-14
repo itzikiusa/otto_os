@@ -8,7 +8,7 @@ import { api } from '../../api/client';
 import type { DbSavedQuery, Id } from '../../api/types';
 import { toasts } from '../../toast.svelte';
 import { toastError } from '../../toastError';
-import { loadErrorText } from '../../loadError';
+import { readIssue, type ReadIssue } from '../../readIssue';
 import type { QueryTab } from './model';
 import { confirmer } from '../../confirm.svelte';
 
@@ -53,7 +53,8 @@ export class DbSavedQueriesStore {
 
   savedQueries: DbSavedQuery[] = $state([]);
   savedQueriesLoading = $state(false);
-  savedQueriesError: string | null = $state(null);
+  savedQueriesIssue = $state.raw<ReadIssue | null>(null);
+  get savedQueriesError(): string | null { return this.savedQueriesIssue?.detail ?? null; }
   private savedQueriesScope: string | null = null;
   private savedQueriesRequest = 0;
 
@@ -63,7 +64,7 @@ export class DbSavedQueriesStore {
     const request = ++this.savedQueriesRequest;
     if (this.savedQueriesScope !== base) {
       this.savedQueries = [];
-      this.savedQueriesError = null;
+      this.savedQueriesIssue = null;
       this.savedQueriesScope = base;
     }
     if (!base) { this.savedQueriesLoading = false; return; }
@@ -72,9 +73,9 @@ export class DbSavedQueriesStore {
     this.savedQueriesLoading = true;
     try {
       const queries = await api.get<DbSavedQuery[]>(`${base}/saved-queries`);
-      if (current()) { this.savedQueries = queries; this.savedQueriesError = null; }
+      if (current()) { this.savedQueries = queries; this.savedQueriesIssue = null; }
     } catch (e) {
-      if (current()) this.savedQueriesError = loadErrorText(e);
+      if (current()) this.savedQueriesIssue = readIssue('saved_queries', e);
     } finally {
       if (current()) this.savedQueriesLoading = false;
     }

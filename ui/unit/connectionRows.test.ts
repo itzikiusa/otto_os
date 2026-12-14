@@ -207,3 +207,28 @@ test('pins are unique, precede connected sections, and leave each original folde
   assert.deepEqual(groupItems(items, [], false, undefined, () => true).map(g => g.label), ['Pinned']);
   assert.deepEqual(groupItems(items, [], false, undefined, () => false).map(g => g.label), [null]);
 });
+
+test('address searches keep IP octets and ports together, including behind a tunnel', () => {
+  const rows = [
+    ['a', '10.0.0.1', 3306], ['b', '10.0.0.11', 33060], ['c', '10.0.0.1', 33060],
+    ['d', 'orders.example.com', 3306], ['e', 'orders.example.com', 33060],
+  ].map(([id, host, port]) => fromConnection(conn({
+    id: String(id), environment: 'prod', params: { host, port, ssh: { host: 'bastion' } },
+  })));
+  const search = (q: string) => rankItems(rows, { q, section: null, kind: 'all' }, []).map(i => i.id);
+  assert.deepEqual(search('prod 10.0.0.1:3306'), ['a']);
+  assert.deepEqual(search('10.0.0.1'), ['a', 'c']);
+  assert.deepEqual(search('ORDERS.example.com:3306'), ['d']);
+  assert.deepEqual(search('10.0.0.11:3306'), []);
+});
+
+test('database names, engine abbreviations and environment can be combined', () => {
+  const find = (params: Connection['params']) => matches(
+    fromConnection(conn({ kind: 'postgres', environment: 'staging', params })),
+    { q: 'pg stg ledger', kind: 'all', section: null }, [],
+  );
+  assert.ok(find({ database: 'ledger' }));
+  assert.ok(find({ db: 'ledger' }));
+  assert.equal(find({ user: 'ledger' }), false);
+  assert.equal(find({ db: ['ledger'] }), false);
+});

@@ -39,6 +39,7 @@ export interface ScheduledTask {
   max_retries: number;
   /** Deliver only when the report meaningfully changes from the last ok run. */
   notify_on_change: boolean;
+  keep_background_jobs?: boolean;
   last_run_at?: string | null;
   last_status?: string | null;
   next_run_at?: string | null;

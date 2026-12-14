@@ -67,6 +67,8 @@ pub trait AutomationCtx: Send + Sync + 'static {
     /// The headless runner (owner-less scheduled tasks).
     fn orchestrator(&self) -> &Arc<otto_orchestrator::Orchestrator>;
     fn scheduled_tasks(&self) -> &ScheduledTasksRepo;
+    /// Check immediately before each new scheduled agent attempt.
+    fn admit_unattended(&self) -> BoxFut<'_, Result<()>>;
     fn security_scan_tick(&self) -> BoxFut<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }

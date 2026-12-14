@@ -7,12 +7,42 @@ The list groups profiles and Kafka clusters by section. Use search or **Filter**
 to narrow the list by kind or section. Compact view is the default. Turn off
 **⋯ → Compact view** for more space between rows on this device.
 
+### Distinguishing saved targets
+
+When two entries share a name, check the extra text next to it. The library
+and database tabs show the host for matching SSH and database names. Kafka
+and CI show the environment or provider. API environments can show the
+workspace, AWS accounts the region and Kubernetes clusters the context.
+When those labels also match, Otto adds part of the saved identifier.
+Renaming the entry keeps its identity.
+
+If your last CI connection or Kafka cluster disappears, choose a replacement
+in the switcher or cluster list. When the active database profile is missing
+after a restart, the other saved tabs stay disconnected until you pick one.
+On a narrow screen, use **Choose connection** to see those tabs.
+
+### Opening a connection
+
 On desktop, click a row to see the target, environment, last check and last
 opening time. Selecting a row does not connect or test it. Double-click, press
 Enter on a row or use **Open** in the details pane to connect. On phones and
 tablets without a details pane, tap to open or use **⋯ → Show details** first.
 A database opens in the workbench. SSH and custom profiles start a terminal,
 and Kafka clusters open the broker view.
+
+Type in **Search connections** and use ↑ or ↓ to highlight a match.
+On phones and tablets, choose **Details** on the highlighted search result
+to inspect it without starting a session. Closing the sheet keeps the match selected.
+Check the target under the search field before pressing Enter to open it.
+Esc clears the text. Returning with Back can restore the highlighted preview
+without changing the workbench target. If you switched workbench tabs, the
+newly active tab takes priority when you return.
+
+Choose **All connections** to return from the workbench. **Open sessions**
+shows the active target as **Current** and marks query drafts with **Draft**.
+Choose a session to resume it. Use its **⋯** menu for actions on that tab,
+or **Manage** for actions across sessions.
+
 Opening an authorized SSH/custom profile drops you into a **live terminal session**
 sitting side-by-side with your agents (same session machinery), driven by the system client binary
 (`ssh`, `mysql`, `redis-cli`, `mongosh`, `clickhouse-client`, …). The very same
@@ -36,7 +66,8 @@ download/upload read and write *your* real local disk.
 
 | Concern | Location |
 |---|---|
-| Unified connection hub (all kinds + Kafka) | `ui/src/modules/database/DatabasePage.svelte` |
+| Saved connections and open sessions | `ui/src/modules/connections/ConnectionsPage.svelte`, `ui/src/modules/connections/OpenSessionsStrip.svelte` |
+| Workbench | `ui/src/modules/database/DatabasePage.svelte` |
 | Create / edit form (all kinds) | `ui/src/modules/connections/ConnectionForm.svelte` |
 | SFTP browser UI | `ui/src/modules/connections/SftpBrowser.svelte` |
 | SFTP client store (per-connection cwd) | `ui/src/lib/stores/sftp.svelte.ts` |
@@ -59,6 +90,16 @@ download/upload read and write *your* real local disk.
 ---
 
 ## 2. Defining a connection
+
+As the owner, choose **New connection**. On the empty page this opens the
+setup dialog directly. In the header menu, choose **Database…**, **SSH host…**
+or **Custom CLI…**. For a database, pick a kind or use **Paste a connection URI**
+and **Continue**. Enter a name and choose the environment. Expand **More options**
+for the section, read-only setting and database SSH tunnel.
+
+Use **Test** to check unsaved database or SSH settings. **Create connection**
+opens a new database in the workbench. SSH and custom profiles stay in the list
+until you open them.
 
 A profile is one `UpsertConnectionReq`:
 
@@ -311,8 +352,7 @@ string, so every word is **shell-quoted** (a database name or user with a space,
 `;` or `$` can't split or inject). ssh never forwards the local environment, so a
 saved password can't reach the remote client without landing in an argv: MySQL
 gets `-p` and **prompts on the terminal**, psql prompts when the server asks, and
-for Redis run `AUTH` in `redis-cli`. (ClickHouse still passes `--password`, as it
-does locally — `warn_argv`.) The **SSH tunnel** section (`params.ssh`) is the
+for Redis run `AUTH` in `redis-cli`. The **SSH tunnel** section (`params.ssh`) is the
 path that signs in automatically: the Database Explorer drives the driver
 through an `ssh -L`/`-D` forward. MongoDB and Custom terminals ignore `jump`, so
 the form only offers *Connect via SSH* for MySQL / PostgreSQL / Redis /
@@ -361,13 +401,13 @@ read/write the **daemon host's real local disk**.
 
 ### UI flow
 
-Click the **SFTP / "Browse files"** action on an SSH connection row. The browser
-opens at the remote home directory (empty path ⇒ remote `pwd`, then list), with:
+On an SSH profile, choose **⋯ → Browse files (SFTP)**. The first visit
+opens the remote home folder.
 
-- A **breadcrumb** of the absolute path; click any segment to jump.
-- A table of entries (Name / Size / Modified / Perms), directories navigable.
-- **Open file** → fetches up to **1 MiB** of UTF-8 text inline (a `truncated`
-  flag warns when the file was larger).
+- Select a folder name or a breadcrumb to navigate. **Go to folder** (⌘L)
+  lets you enter a remote path directly.
+- Choose **View** to preview up to **1 MiB** of text. Otto shows a notice
+  if the file is larger.
 - **Download** → pick a local destination directory (on the daemon host) via the
   folder picker; toasts the saved path + byte count.
 - **Upload** → pick a local file (on the daemon host); lands it in the current
@@ -405,12 +445,14 @@ both pages render one tree).
 - **Create / rename / delete / reorder / reparent** via the section endpoints
   (§7). Deleting a section removes its sub-sections too; their connections fall
   back to **Ungrouped** (never deleted).
-- **Drag a connection onto a section** to file it (`PATCH …/connections/{id}` with
-  `section_id`); **drag a section onto another** to nest it (`…/move`). Reparenting
-  rejects cycles (a section can't become its own descendant).
+- Use **New connection → New section…** to add a section. Open its **⋯** menu
+  for **Add sub-section…**, **Rename…**, **Move into** or **Delete…**.
+  **Move into → Top level** takes a nested section out of its parent.
+- In a profile or cluster's **⋯** menu, choose **Move to section** and a
+  destination. Choose **Ungrouped** to take it out of its current section.
 - Root-managed global connections use the same global section tree.
-- A search box flattens the tree into a flat result list (matched by name /
-  host-user / kind / section name).
+- **Search connections** ranks matching names, hosts, environments, kinds and
+  section paths together. **Filter** narrows the list by kind or section.
 
 ---
 
@@ -558,7 +600,10 @@ when the password box is unchanged; this requires root and does not save edits.
 Right-click a profile and choose **Duplicate without password** to copy its
 configuration and protection flags into a new owner-managed profile. Add a password
 in the editor. Delegated access rules and the original credential are not copied.
-Import preview offers **Create new**, **Update existing**, and **Skip** per row.
+Choose **Import from another tool…** on the empty page or **More actions →
+Import connections…** in the header. Pick an installed tool or **From a file…**
+to select a supported export. Check the Keychain option if the file includes
+passwords. The preview offers **Create new**, **Update existing**, and **Skip** per row.
 Unique same-name/kind matches default to Skip; choose Update and its target explicitly
 to reconcile an existing profile while retaining its password and unimported settings.
 

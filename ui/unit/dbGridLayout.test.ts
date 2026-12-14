@@ -5,7 +5,7 @@ import { loadSource } from './sourceHarness.ts';
 // C-189: a table view's column layout persists per connection + db.table, the
 // most recent LAYOUT_CAP tables only; saved names resolve onto the new result.
 const { tableLayoutKey, readLayout, writeLayout, layoutState, layoutOf, LAYOUT_CAP } = loadSource(
-  new URL('../src/modules/database/grid-layout.ts', import.meta.url), {}, {}, { relative: true },
+  new URL('../src/modules/database/grid-layout.ts', import.meta.url), {}, { TextEncoder, TextDecoder, atob, btoa }, { relative: true },
 );
 
 function memStore(): Storage {

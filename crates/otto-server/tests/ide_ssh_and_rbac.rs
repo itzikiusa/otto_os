@@ -20,6 +20,9 @@ use otto_state::{
 use serde_json::{json, Value};
 use sqlx::Row;
 
+#[path = "ide_ssh_and_rbac/review_policy.rs"]
+mod review_policy;
+
 async fn seed_user(pool: &DbPool, id: &str, is_root: bool) -> User {
     sqlx::query(
         "INSERT INTO users (id, username, password_hash, display_name, is_root, created_at)
@@ -950,7 +953,7 @@ async fn security_routes_scope_settings_and_history_to_the_named_project() {
         &owner_token,
         r#"{"action":"import_sarif","sarif":{"version":"2.1.0","runs":[{"results":[
            {"ruleId":"demo","message":{"text":"Review this code."},"locations":[
-             {"physicalLocation":{"artifactLocation":{"uri":"source.rs"},"region":{"startLine":4}}}
+             {"physicalLocation":{"artifactLocation":{"uri":"my%20source.rs"},"region":{"startLine":4}}}
            ]}
         ]}]}}"#,
     )
@@ -979,7 +982,7 @@ async fn security_routes_scope_settings_and_history_to_the_named_project() {
     assert_eq!(
         exported["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
             ["uri"],
-        "source%2Ers"
+        "my%20source.rs"
     );
     let restore = json!({"action":"set_suppression","fingerprint":fingerprint,"reason":null});
     let (status, _) = call("POST", &manage, &owner_token, &restore.to_string()).await;

@@ -128,7 +128,7 @@
     {/if}
   </div>
 
-  {#if waiting.length}<InputBanner inputs={waiting} title="Waiting for approval" onreview={onreview} />{/if}
+  {#if waiting.length}<InputBanner inputs={waiting} primary={viewport.navDrawer} title="Waiting for approval" onreview={onreview} />{/if}
   {#if error}<div class="part"><LoadState variant="compact" what="the run" {error} {onretry} empty={false} /></div>{/if}
 
   <GhaJobGraph graph={view.graph} jobs={view.jobs} job={job?.id ?? null} {open} {ontoggle} onjob={(j) => { ontab('log'); step = null; onjob(j.id); }} onstep={pickStep} />

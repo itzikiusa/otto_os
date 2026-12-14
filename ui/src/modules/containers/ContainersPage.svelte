@@ -183,13 +183,13 @@
   const badgeLabel = $derived.by(() => {
     const st = ctrl.status;
     if (!st) return '';
-    if (vmAsleep) return `${engineLabel} · Asleep`;
-    return `${engineLabel} · ${st.containers_running} running`;
+    const count = vmAsleep ? 'Asleep' : `${st.containers_running} running`;
+    return viewport.isPhone ? count : `${engineLabel} · ${count}`;
   });
   const badgeTitle = $derived.by(() => {
     const st = ctrl.status;
     if (!st) return '';
-    const parts = [`Context ${st.active_context} (${st.socket_path})`];
+    const parts = [engineLabel, `Context ${st.active_context} (${st.socket_path})`];
     if (st.engine_version) parts.push(`v${st.engine_version}`);
     if (st.vm?.memory_used_bytes != null) {
       const used = formatBytes(st.vm.memory_used_bytes);
@@ -288,7 +288,8 @@
       {#snippet badge()}
         {#if !showPhoneDetail && ctrl.status}
           <Badge
-            tone={vmAsleep ? 'info' : 'ok'}
+            tone={vmAsleep ? 'info' : ctrl.status.containers_running ? 'ok' : 'neutral'}
+            testid="container-count"
             label={badgeLabel}
             dot
             live={!vmAsleep && ctrl.status.containers_running > 0}
@@ -384,7 +385,7 @@
               variant="page"
               icon="box"
               title="No containers yet"
-              body="Run an image or start a Docker Compose project to manage containers, logs, shells, and live stats here."
+              body={`Run an image or start a Docker Compose project in ${engineLabel} to manage containers, logs, shells, and live stats here.`}
               actionLabel="Run container…"
               actionIcon="play"
               onaction={() => openRunModal()}

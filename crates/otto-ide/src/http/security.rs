@@ -196,6 +196,41 @@ pub(super) struct ProjectOverviewQuery {
     pub(super) include_latest_detail: bool,
 }
 
+// Review notes can be project-wide, even when only one saved report is
+// visible. Keep the previous report and baseline comparison keys intact.
+fn retain_visible_rows(scan: &mut ScanDetail, roots: &[PathBuf]) {
+    scan.findings.retain(|item| {
+        roots
+            .iter()
+            .any(|root| root == std::path::Path::new(&item.root))
+    });
+    scan.by_severity = Some(SeverityCounts::from_findings(&scan.findings));
+    scan.finding_count = Some(scan.findings.len() as u32);
+    let notes = &mut scan.annotations;
+    if notes.suppressions.is_empty()
+        && notes.in_progress.is_empty()
+        && notes.false_positives.is_empty()
+        && notes.outcomes.is_empty()
+    {
+        return;
+    }
+    let visible: std::collections::HashSet<_> = scan
+        .findings
+        .iter()
+        .map(|f| f.fingerprint.as_str())
+        .collect();
+    notes.outcomes.retain(|fp, _| visible.contains(fp.as_str()));
+    notes
+        .in_progress
+        .retain(|fp, _| visible.contains(fp.as_str()));
+    notes
+        .suppressions
+        .retain(|fp, _| visible.contains(fp.as_str()) && !notes.in_progress.contains_key(fp));
+    notes
+        .false_positives
+        .retain(|fp| notes.suppressions.contains_key(fp));
+}
+
 pub(super) async fn project(
     State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -225,13 +260,7 @@ pub(super) async fn project(
                 .detail_with_hints(&ctx.pool(), &id, &latest_id, &hints)
                 .await
             {
-                scan.findings.retain(|item| {
-                    roots
-                        .iter()
-                        .any(|root| root == std::path::Path::new(&item.root))
-                });
-                scan.by_severity = Some(SeverityCounts::from_findings(&scan.findings));
-                scan.finding_count = Some(scan.findings.len() as u32);
+                retain_visible_rows(&mut scan, &roots);
                 overview.latest_detail = Some(scan);
             }
         }
@@ -384,14 +413,46 @@ pub(super) async fn detail(
         .security
         .detail_with_hints(&ctx.pool(), &id, &scan_id, &hints)
         .await?;
-    scan.findings.retain(|item| {
-        roots
-            .iter()
-            .any(|root| root == std::path::Path::new(&item.root))
-    });
-    scan.by_severity = Some(SeverityCounts::from_findings(&scan.findings));
-    scan.finding_count = Some(scan.findings.len() as u32);
+    retain_visible_rows(&mut scan, &roots);
     Ok(Json(scan))
+}
+
+#[derive(Deserialize)]
+pub(super) struct HistoryQuery {
+    fingerprint: String,
+    before: Option<i64>,
+}
+
+pub(super) async fn review_history(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path((id, scan_id)): Path<(String, String)>,
+    Query(query): Query<HistoryQuery>,
+) -> ApiResult<Json<otto_security::triage::ReviewHistory>> {
+    let roots = project_roots(&ctx, &user, &id).await?;
+    Ok(Json(
+        otto_security::triage::history(
+            &ctx.pool(),
+            &id,
+            &scan_id,
+            &query.fingerprint,
+            &roots,
+            query.before,
+        )
+        .await?,
+    ))
+}
+
+/// Apply the same project authorization and root scope as report detail.
+pub(super) async fn review_status(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path((id, scan_id)): Path<(String, String)>,
+) -> ApiResult<Json<otto_security::triage::ReviewStatus>> {
+    let roots = project_roots(&ctx, &user, &id).await?;
+    Ok(Json(
+        otto_security::triage::review_status(&ctx.pool(), &id, &scan_id, &roots).await?,
+    ))
 }
 
 pub(super) async fn cancel(
@@ -424,15 +485,60 @@ pub(super) async fn manage(
         ManageScan::SetSchedule { schedule } => {
             json!(otto_security::schedule::save(&pool, &id, &user.id, schedule).await?)
         }
+        ManageScan::DismissFindings {
+            scan_id,
+            fingerprints,
+            reason,
+            false_positive,
+        } => {
+            otto_security::triage::dismiss_by(
+                &pool,
+                &id,
+                &scan_id,
+                &fingerprints,
+                &reason,
+                false_positive,
+                Some(&user.id),
+            )
+            .await?;
+            Value::Null
+        }
+        ManageScan::ReviewFinding {
+            scan_id,
+            fingerprint,
+            decision,
+            previous,
+            expires_at,
+            outcome,
+            expected_event,
+        } => {
+            otto_security::triage::review_by(
+                &pool,
+                &id,
+                &scan_id,
+                &fingerprint,
+                decision,
+                previous,
+                otto_security::triage::ReviewOptions {
+                    actor: Some(&user.id),
+                    expires_at,
+                    outcome,
+                    expected_event,
+                },
+            )
+            .await?;
+            Value::Null
+        }
         ManageScan::SetSuppression {
             fingerprint,
             reason,
         } => {
-            otto_security::preferences::set_suppression(
+            otto_security::preferences::set_suppression_by(
                 &pool,
                 &id,
                 &fingerprint,
                 reason.as_deref(),
+                Some(&user.id),
             )
             .await?;
             Value::Null
@@ -442,8 +548,9 @@ pub(super) async fn manage(
             Value::Null
         }
         ManageScan::ImportSarif { sarif } => {
-            let scan_id = otto_security::sarif::import(&pool, &id, &roots, sarif).await?;
-            json!({"scan_id": scan_id})
+            let (scan_id, counts) =
+                otto_security::sarif::import_with_counts(&pool, &id, &roots, sarif).await?;
+            json!({"scan_id": scan_id, "counts": counts})
         }
     };
     Ok(Json(reply))
@@ -461,7 +568,9 @@ pub(super) async fn export(
         .security
         .detail_with_hints(&ctx.pool(), &id, &scan_id, &hints)
         .await?;
-    Ok(Json(otto_security::sarif::export(&scan, &roots)))
+    Ok(Json(
+        otto_security::sarif::export_saved(&ctx.pool(), &id, &scan, &roots).await?,
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -511,11 +620,7 @@ pub(super) async fn report(
         .security
         .detail_with_hints(&ctx.pool(), &id, &scan_id, &hints)
         .await?;
-    scan.findings.retain(|item| {
-        roots
-            .iter()
-            .any(|root| root == std::path::Path::new(&item.root))
-    });
+    retain_visible_rows(&mut scan, &roots);
     let include_routes = query.include_routes.unwrap_or(false);
     let routes = if include_routes {
         let settings = ctx.ide().security.settings(&ctx.pool(), &id).await?;
@@ -567,6 +672,97 @@ mod tests {
 
     use super::super::security_dast::tests::{send_json, setup_fixture};
     use crate::IdeCtx;
+
+    #[tokio::test]
+    async fn review_status_contains_only_counts_for_saved_project_findings() {
+        let (_tmp, ws, ctx, app, user) = setup_fixture().await;
+        let (_, created) = send_json(
+            &app,
+            &user,
+            Method::POST,
+            "/ide/projects",
+            Some(json!({"name":"Review","primary_root":ws.to_string_lossy()})),
+        )
+        .await;
+        let project = created["project"]["id"].as_str().unwrap();
+        let rows = json!([{
+            "fingerprint":"example", "check":"sast", "engine":"fixture", "severity":"medium",
+            "path":"example", "root":ws, "rule":"demo", "title":"Title", "description":"Details", "fix":""
+        }]);
+        sqlx::query(
+            "INSERT INTO ide_security_scans(id,project_id,status,created_at,count,findings)
+            VALUES ('saved',?,'completed','2026-01-01T00:00:00Z',1,?)",
+        )
+        .bind(project)
+        .bind(rows.to_string())
+        .execute(&ctx.pool())
+        .await
+        .unwrap();
+        let base = format!("/ide/projects/{project}/security");
+        let (status, _) = send_json(
+            &app,
+            &user,
+            Method::POST,
+            &format!("{base}/manage"),
+            Some(json!({
+                "action":"review_finding", "scan_id":"saved", "fingerprint":"example",
+                "decision":{"state":"in_progress","repo_id":"repo","number":123}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = send_json(
+            &app,
+            &user,
+            Method::GET,
+            &format!("{base}/scans/saved/review-status"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"total":1,"open":0,"in_progress":1,"not_relevant":0,"false_positives":0,"truncated":false,"skipped_engines":0})
+        );
+        let history_path = format!("{base}/scans/saved/review-history?fingerprint=example");
+        let (status, events) = send_json(&app, &user, Method::GET, &history_path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let event = &events["events"][0];
+        assert_eq!(event["actor_id"], user.id);
+        assert_eq!(event["decision"]["number"], 123);
+        assert_eq!(event["scope"], "report");
+        assert!(event["previous"].is_null());
+        // A saved row from a removed folder cannot turn into a clean CI pass.
+        sqlx::query("UPDATE ide_security_scans SET findings = json_set(findings, '$[0].root', 'removed') WHERE id='saved'")
+            .execute(&ctx.pool()).await.unwrap();
+        let (status, _) = send_json(&app, &user, Method::GET, &history_path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = send_json(
+            &app,
+            &user,
+            Method::GET,
+            &format!("{base}/scans/saved/review-status"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"total":0,"open":0,"in_progress":0,"not_relevant":0,
+            "false_positives":0,"truncated":false,"skipped_engines":0,"scope_changed":true})
+        );
+        for suffix in ["", "/report?format=json"] {
+            let path = format!("{base}/scans/saved{suffix}");
+            let (status, body) = send_json(&app, &user, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["findings"], json!([]));
+            assert_eq!(body["annotations"]["in_progress"], json!({}));
+            if !suffix.is_empty() {
+                assert_eq!(body["summary"]["review"]["in_progress"], 0);
+            }
+        }
+        ctx.ide().security.shutdown().await;
+    }
 
     #[tokio::test]
     async fn overview_merges_additional_roots_and_start_validates_scope_and_excluded_roots() {

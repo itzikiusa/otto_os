@@ -6,12 +6,11 @@
   import { tick } from 'svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import Icon from '../../lib/components/Icon.svelte';
-  import MethodTag from './MethodTag.svelte';
-  import { apiClient, type ApiDraft } from '../../lib/stores/apiClient.svelte';
+  import MethodTag, { methodWord } from './MethodTag.svelte';
+  import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { apiStream } from '../../lib/stores/apiStream.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { toasts } from '../../lib/toast.svelte';
-  import { copyTextOrThrow } from '../../lib/clipboard';
+  import { copyTabCurl } from './requestActions';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { requestLabels } from '../../lib/stores/apiClient/tabLabels';
   import { scrollBehavior } from '../../lib/motion';
@@ -38,15 +37,6 @@
     onshowrequest,
     ontogglesplit,
   }: Props = $props();
-
-  async function copyTabCurl(t: ApiDraft): Promise<void> {
-    try {
-      await copyTextOrThrow(apiClient.toCurl(t));
-      toasts.success('Copied as cURL');
-    } catch {
-      toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
-    }
-  }
 
   function reqTabMenu(e: MouseEvent | KeyboardEvent, i: number): void {
     const t = apiClient.tabs[i];
@@ -85,7 +75,10 @@
   <div class="req-tablist scroll-thin" bind:this={tablistEl}>
     {#each apiClient.tabs as t, i (t.tabId ?? i)}
       {@const active = viewKind === 'request' && apiClient.activeTab === i}
-      {@const { title: label, method, path, destination } = labels[i]}
+      {@const { title: label, method, path, destination, requestName } = labels[i]}
+      {@const verb = methodWord(method)}
+      {@const visible = [verb, path, destination].filter(Boolean).join(' ')}
+      {@const tabName = [requestName, visible, verb === method.toUpperCase() ? '' : method].filter(Boolean).join(' · ')}
       {@const dirty = apiClient.isDirty(t)}
       {@const st = apiClient.tabStatus(t.tabId)}
       {@const streamSt = apiStream.statusFor(t.tabId)}
@@ -101,14 +94,14 @@
         <button
           use:rowMenu
           class="req-tab-main"
-          aria-label={`${label}${dirty ? ', unsaved changes' : ''}${streamLive ? ', live stream active' : ''}${st === 'ok' ? ', last send succeeded' : st === 'fail' ? ', last send failed' : st === 'sending' ? ', sending' : ''}`}
+          aria-label={`${tabName}${dirty ? ', unsaved changes' : ''}${streamLive ? ', live stream active' : ''}${st === 'ok' ? ', last send succeeded' : st === 'fail' ? ', last send failed' : st === 'sending' ? ', sending' : ''}`}
           aria-current={active ? 'true' : undefined}
           onclick={() => onswitch(i)}
           oncontextmenu={(e) => { e.stopPropagation(); reqTabMenu(e, i); }}
           title={dirty ? `${label} (unsaved changes)` : label}
         >
           <MethodTag {method} />
-          <span class="req-tab-label" dir="ltr">{path}</span>
+          <span class="req-tab-label" dir="auto">{path === '/' && requestName ? requestName : path}</span>
           {#if destination}<small class="req-tab-host" dir="ltr">{destination}</small>{/if}
           {#if streamLive}<span class="req-tab-stream" class:connecting={streamSt === 'connecting'} title={streamSt === 'open' ? 'Live stream connected' : 'Stream connecting…'} aria-hidden="true"></span>{/if}
           {#if dirty}<span class="req-tab-dirty" aria-hidden="true"></span>{/if}

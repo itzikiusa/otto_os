@@ -1,0 +1,41 @@
+{
+  "format": "otto-review-rules",
+  "version": 1,
+  "rules": [
+    {
+      "name": "Low confidence in secret reports",
+      "severity": "all",
+      "checkFilter": "secret",
+      "relevanceFilter": "low_confidence",
+      "reachFilter": "all"
+    },
+    {
+      "name": "Dependencies without call evidence",
+      "severity": "all",
+      "checkFilter": "vulnerability",
+      "relevanceFilter": "all",
+      "reachFilter": "unassessed"
+    },
+    {
+      "name": "Source locations without a trace",
+      "severity": "all",
+      "checkFilter": "sast",
+      "relevanceFilter": "all",
+      "reachFilter": "unassessed"
+    },
+    {
+      "name": "Incomplete traces",
+      "severity": "all",
+      "checkFilter": "all",
+      "relevanceFilter": "all",
+      "reachFilter": "partial"
+    },
+    {
+      "name": "Missing severity",
+      "severity": "unknown",
+      "checkFilter": "all",
+      "relevanceFilter": "all",
+      "reachFilter": "all"
+    }
+  ]
+}

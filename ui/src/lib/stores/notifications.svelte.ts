@@ -222,8 +222,11 @@ class NotificationStore {
    *  pane, so the panel spun forever (S12-305). */
   settled = $state(false);
 
+  project = $state.raw<(() => Notice[]) | null>(null);
+  workCount = $state.raw<(() => number) | null>(null);
+  displayed = $derived(this.project?.() ?? this.notices);
   /** Number of unread notices. */
-  unread: number = $derived(this.notices.filter((n) => !n.read).length);
+  unread: number = $derived(this.displayed.filter((n) => !n.read).length);
 
   /** What rows read from the session list — only tracked for sessions referenced
    *  by current session notices so unrelated session churn leaves rows untouched. */
@@ -245,7 +248,7 @@ class NotificationStore {
   rows: NoticeRow[] = $derived.by(() => {
     void this.sessionLabels;
     const byId = untrack(() => ws.sessionById);
-    return buildRows(this.notices, (id) => (byId ? byId.get(id) : (untrack(() => ws.getSession?.(id)) ?? undefined)));
+    return buildRows(this.displayed, (id) => (byId ? byId.get(id) : (untrack(() => ws.getSession?.(id)) ?? undefined)));
   });
 
   /** Unread ROWS — drives the bell badge, so it matches what the panel lists. */
@@ -254,14 +257,11 @@ class NotificationStore {
   /** Highest severity among unread notices (null when all read) — colours the
    *  badge, so an info-only backlog doesn't shout in red. */
   unreadSeverity: NoticeSeverity | null = $derived(
-    this.notices.reduce<NoticeSeverity | null>(
+    this.displayed.reduce<NoticeSeverity | null>(
       (hi, n) => (n.read ? hi : !hi || SEV_RANK[n.severity] > SEV_RANK[hi] ? n.severity : hi),
       null,
     ),
   );
-
-  /** Whether we've already asked the OS for notification permission this run. */
-  private permissionRequested = false;
 
   /** The first load in flight, for {@link ensureLoaded} to join. */
   private inflight: Promise<void> | null = null;
@@ -431,7 +431,7 @@ class NotificationStore {
     // the bell keeps showing it read while the server says unread. Only an
     // identical re-delivery is ignored.
     const known = this.notices.find((n) => n.id === notice.id);
-    if (known && known.created_at === notice.created_at) return;
+    if (known && (known.created_at === notice.created_at || noticeTimeMs(known) > noticeTimeMs(notice))) return;
     if (this.isChannelSessionNotice(notice)) return;
     this.ingestLog = [...this.ingestLog.slice(-49), { seq: ++this.ingestSeq, notice }];
     this.notices = capNotices([notice, ...this.notices.filter((n) => n.id !== notice.id)]);
@@ -462,18 +462,8 @@ class NotificationStore {
     // one native banner per notice, from the main document only.
     if (!isTauri || isEmbedded) return;
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      // Returns true | false | null (null = "prompt", not yet decided).
-      let granted = await invoke<boolean | null>('plugin:notification|is_permission_granted');
-      if (granted !== true && !this.permissionRequested) {
-        this.permissionRequested = true;
-        const perm = await invoke<string>('plugin:notification|request_permission');
-        granted = perm === 'granted';
-      }
-      if (granted !== true) return;
-      await invoke('plugin:notification|notify', {
-        options: { title: notice.title, body: notice.body },
-      });
+      const { sendNativeNotice } = await import('./nativeNotice');
+      await sendNativeNotice(notice);
     } catch {
       // Plugin unavailable / denied — silently skip; the in-app center still has it.
     }
@@ -544,14 +534,23 @@ class NotificationStore {
   /** Mark a group of notices read (a grouped session row / the seen set) in
    *  ONE request + one `notifications_changed` broadcast (perf §15 N4). */
   async markManyRead(ids: string[]): Promise<void> {
-    const want = new Set(ids.filter((id) => this.notices.some((n) => n.id === id && !n.read)));
+    const epoch = this.identityEpoch;
+    const selected = new Set(ids);
+    const want = new Map(this.notices.filter(n => selected.has(n.id) && !n.read).map(n => [n.id, n.created_at]));
     if (want.size === 0) return;
     this.notices = this.notices.map((n) => (want.has(n.id) ? { ...n, read: true } : n));
     try {
-      await api.post<BulkNoticeResult>('/notifications/read', { ids: [...want] });
+      const result = await api.post<BulkNoticeResult>('/notifications/read', { ids: [...want.keys()] });
+      if (epoch !== this.identityEpoch || !(result?.changed < want.size)) return;
+      // A bulk response can skip a global or inaccessible notice. It only
+      // provides a count, so restore our revisions and reconcile from source.
     } catch {
-      this.notices = this.notices.map((n) => (want.has(n.id) ? { ...n, read: false } : n));
+      if (epoch !== this.identityEpoch) return;
+      this.notices = this.notices.map(n => want.get(n.id) === n.created_at ? { ...n, read: false } : n);
+      return;
     }
+    this.notices = this.notices.map(n => want.get(n.id) === n.created_at ? { ...n, read: false } : n);
+    await this.load();
   }
 
   /** Dismiss a group of notices (a grouped session row) in ONE request. */

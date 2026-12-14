@@ -551,22 +551,23 @@ test('WipPanel.followDraft stores draftTick so unmount can clear it mid-draft', 
 
 test('GitToolbar.pullMenu refuses to open when noRemote is true', () => {
   let shown = 0;
+  const anchor = {};
   const s = componentFunctions(git('GitToolbar.svelte'), ['pullMenu'], {
     noRemote: true,
     inHeader: true,
     busy: '',
     detached: false,
     NO_REMOTE: 'Add a remote first',
-    ctxMenu: { show: () => { shown++; } },
+    ctxMenu: { showAt: (target: unknown) => { assert.equal(target, anchor); shown++; } },
     pullModeItems: () => [],
     doFetch() {},
     doPull() {},
   });
-  s.pullMenu({});
+  s.pullMenu({ currentTarget: anchor });
   assert.equal(shown, 0);
 
   s.noRemote = false;
-  s.pullMenu({});
+  s.pullMenu({ currentTarget: anchor });
   assert.equal(shown, 1);
 });
 

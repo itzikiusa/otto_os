@@ -11,6 +11,7 @@
 mod appkit_guard;
 mod bar;
 mod browser;
+mod browser_file;
 mod clipboard;
 mod host_rooms;
 mod keep_awake;
@@ -209,6 +210,7 @@ fn main() {
             supervisor::daemon_restart,
             supervisor::daemon_install,
             set_badge_count,
+            browser_file::browser_read_local_file,
             browser::browser_open,
             browser::browser_bounds,
             browser::browser_navigate,
@@ -254,6 +256,10 @@ fn main() {
             popout::open_in_otto,
             rooms::open_room_window,
             remote_otto::open_remote_otto,
+            remote_otto::forget_remote_profile,
+            remote_otto::pane::open_remote_pane,
+            remote_otto::pane::update_remote_pane,
+            remote_otto::pane::close_remote_pane,
             host_rooms::open_host_room_window,
             host_rooms::get_host_room_context,
             updater::update_state,
@@ -334,7 +340,7 @@ fn run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
     match event {
         // Cmd+Q (or last-window close) → snapshot the whole window set so
         // the next launch restores it; a lone window close just forgets
-        // that window (handled in on_close_requested).
+        // that window (handled after Destroyed).
         tauri::RunEvent::ExitRequested { code, .. } => {
             lifecycle::durable(&format!(
                 "exit requested ({})",
@@ -360,11 +366,9 @@ fn run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
                 }
                 lifecycle::close_requested(&label, windows::alive_window_count(app, Some(&label)));
                 if windows::is_popout(&label) {
-                    popout::on_close_requested(app, &label);
+                    popout::save_frame(app, &label);
                 }
-                if windows::on_close_requested(app, &label) {
-                    lifecycle::durable(&format!("exit: last app window closed (label={label})"));
-                }
+                windows::on_close_requested(app, &label);
             }
             tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                 if matches!(event, tauri::WindowEvent::Resized(_)) {
@@ -379,9 +383,16 @@ fn run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
                 }
             }
             tauri::WindowEvent::Destroyed => {
-                lifecycle::destroyed(&label, windows::alive_window_count(app, Some(&label)));
+                let remaining = windows::alive_window_count(app, Some(&label));
+                lifecycle::destroyed(&label, remaining);
                 panes::destroyed(app, &label);
                 host_rooms::destroyed(&label);
+                if windows::is_popout(&label) {
+                    popout::on_destroyed(&label);
+                }
+                if windows::on_destroyed(&label, remaining) {
+                    quit::quit_app(app, &format!("last app window closed (label={label})"));
+                }
             }
             tauri::WindowEvent::Focused(false) if label == tray::POPOVER_LABEL => {
                 tray::on_blur(app);

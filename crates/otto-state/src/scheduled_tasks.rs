@@ -44,6 +44,7 @@ pub struct NewScheduledTask {
     pub sandbox: String,
     pub max_retries: i64,
     pub notify_on_change: bool,
+    pub keep_background_jobs: bool,
 }
 
 impl NewScheduledTask {
@@ -67,6 +68,7 @@ impl NewScheduledTask {
             sandbox: "none".into(),
             max_retries: 0,
             notify_on_change: false,
+            keep_background_jobs: false,
         }
     }
 }
@@ -89,6 +91,7 @@ pub struct ScheduledTaskPatch {
     pub sandbox: Option<String>,
     pub max_retries: Option<i64>,
     pub notify_on_change: Option<bool>,
+    pub keep_background_jobs: Option<bool>,
 }
 
 /// Fields for opening a run row (status starts `running`).
@@ -150,6 +153,7 @@ fn row_to_task(r: &sqlx::sqlite::SqliteRow) -> Result<ScheduledTask> {
         sandbox: r.get("sandbox"),
         max_retries: r.get("max_retries"),
         notify_on_change: r.get::<i64, _>("notify_on_change") != 0,
+        keep_background_jobs: r.get::<i64, _>("keep_background_jobs") != 0,
         schedule_generation: r.get("schedule_generation"),
         admission_generation: r.get("admission_generation"),
         last_run_at: r.get("last_run_at"),
@@ -243,9 +247,9 @@ impl ScheduledTasksRepo {
         sqlx::query(
             "INSERT INTO scheduled_tasks (id, workspace_id, name, kind, prompt, skill, provider, \
              model, cwd, schedule_json, destination_json, enabled, timezone, workflow_id, sandbox, \
-             max_retries, notify_on_change, created_by, created_at, updated_at, \
+             max_retries, notify_on_change, keep_background_jobs, created_by, created_at, updated_at, \
              armed_at, next_run_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&t.workspace_id)
@@ -264,6 +268,7 @@ impl ScheduledTasksRepo {
         .bind(&t.sandbox)
         .bind(t.max_retries)
         .bind(t.notify_on_change as i64)
+        .bind(t.keep_background_jobs as i64)
         .bind(&t.created_by)
         .bind(&now)
         .bind(&now)
@@ -292,6 +297,7 @@ impl ScheduledTasksRepo {
             sandbox: t.sandbox,
             max_retries: t.max_retries,
             notify_on_change: t.notify_on_change,
+            keep_background_jobs: t.keep_background_jobs,
             schedule_generation: 0,
             admission_generation: 0,
             last_run_at: None,
@@ -532,6 +538,7 @@ impl ScheduledTasksRepo {
                sandbox = COALESCE(?, sandbox), \
                max_retries = COALESCE(?, max_retries), \
                notify_on_change = COALESCE(?, notify_on_change), \
+               keep_background_jobs = COALESCE(?, keep_background_jobs), \
                updated_at = ? \
              WHERE id = ?",
         )
@@ -552,6 +559,7 @@ impl ScheduledTasksRepo {
         .bind(p.sandbox)
         .bind(p.max_retries)
         .bind(p.notify_on_change.map(|b| b as i64))
+        .bind(p.keep_background_jobs.map(i64::from))
         .bind(&now)
         .bind(id)
         .execute(&mut *tx)

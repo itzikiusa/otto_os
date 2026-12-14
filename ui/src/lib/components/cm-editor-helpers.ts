@@ -525,7 +525,8 @@ export function cancelPendingReveal(view: EditorView | null | undefined): void {
   if (cancel) { pendingRevealCancels.delete(view); cancel(); }
 }
 
-export function revealEditorLine(getView: () => EditorView | null, line: number, col?: number | null): void {
+export function revealEditorLine(getView: () => EditorView | null, line: number, col?: number | null,
+  canFocus?: (editor: HTMLElement) => boolean): void {
   const v = getView();
   if (!v || v.state.doc.lines === 0) return;
   cancelPendingReveal(v);
@@ -555,7 +556,9 @@ export function revealEditorLine(getView: () => EditorView | null, line: number,
     const clampedPos = Math.max(0, Math.min(cur.state.doc.length, pos));
     try {
       cur.dispatch({ selection: { anchor: clampedPos, head: clampedPos }, effects: EditorView.scrollIntoView(clampedPos, { y: 'center' }) });
-      cur.focus();
+      // Opening the palette while a saved tab mounts must still reveal the
+      // cursor, without pulling keyboard focus out of the new dialog.
+      if (!canFocus || canFocus(cur.dom)) cur.focus();
     } catch { /* doc replaced mid-flight */ }
   });
 }

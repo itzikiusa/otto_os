@@ -22,6 +22,19 @@ pub struct PushTarget {
     pub remote_sha: Option<String>,
 }
 
+impl PushTarget {
+    /// First publication has no exact upstream tip. Use only this destination's
+    /// fetched history. Another fork can already have our unpublished work.
+    /// Git adds /* to a literal --remotes pattern. Never accept a user glob.
+    pub(crate) fn first_push_exclusion(&self) -> Option<String> {
+        (self.remote_sha.is_none()
+            && !self.remote.is_empty()
+            && self.remote != "."
+            && !self.remote.contains(['*', '?', '[', '\\']))
+        .then(|| format!("--remotes={}", self.remote))
+    }
+}
+
 fn changed() -> Error {
     Error::Conflict(
         "push target changed — refresh the repository and confirm the new source and destination"
@@ -247,21 +260,24 @@ impl LocalGit {
             return Err(Error::Conflict("push requires exactly one push URL".into()));
         }
         let url = urls[0].to_string();
-        // A resolved URL handed back to `git push` can be rewritten a second
-        // time. Refuse only when an `insteadOf` / `pushInsteadOf` rule actually
-        // matches this remote's resolved or configured URL, ignoring unrelated
-        // rewrite rules in `~/.gitconfig`.
-        let pushurl_key = format!("remote.{remote}.pushurl");
-        let url_key = format!("remote.{remote}.url");
-        let raw_urls: Vec<&str> = cfg
-            .get_all(&pushurl_key)
-            .chain(cfg.get_all(&url_key))
-            .collect();
-        let rewrite_applies = cfg.url_rewrite_prefixes().any(|prefix| {
-            url.starts_with(prefix) || raw_urls.iter().any(|raw| raw.starts_with(prefix))
-        });
-        if rewrite_applies {
-            return Err(Error::Conflict("push cannot pin a URL with Git URL rewriting configured — review and push with your Git client".into()));
+        // Git has already applied the selected remote's rewrite. We pass the
+        // resulting URL (never the alias) to push and bind its hash to review.
+        // A further rewrite there would invalidate that binding.
+        if cfg
+            .url_rewrite_prefixes()
+            .any(|prefix| url.starts_with(prefix))
+        {
+            return Err(Error::Conflict("Git would rewrite the reviewed push destination again. Check the remote URL rules.".into()));
+        }
+        // Never expand an alias containing no credentials to a credential in
+        // the argument list. Ordinary SSH usernames are part of the address.
+        if let Some((scheme, rest)) = url.split_once("://") {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if let Some((user, _)) = authority.rsplit_once('@') {
+                if !scheme.eq_ignore_ascii_case("ssh") || user.contains(':') {
+                    return Err(Error::Conflict("Use a credential helper for this push URL and review the destination again.".into()));
+                }
+            }
         }
         let destination_hash = hex::encode(Sha256::digest(url.as_bytes()));
         // Reverse the fetch mapping to locate this destination's tracking ref.
@@ -356,11 +372,21 @@ impl LocalGit {
         if !ok {
             return Err(push_err(&err, &out, code));
         }
-        // A URL push does not maintain tracking refs. Only advance the
-        // observed remote ref if it still has the value reviewed locally.
+        self.record_reviewed_push(fresh, tracking, publish).await;
+        Ok(())
+    }
+
+    async fn record_reviewed_push(
+        &self,
+        fresh: PushTarget,
+        tracking: Option<String>,
+        publish: bool,
+    ) {
+        // Git may already have advanced the tracking ref for a URL matching
+        // a single remote. Otherwise advance only the value we reviewed.
         if let Some(reference) = tracking.filter(|r| r.starts_with("refs/remotes/")) {
             let old = fresh.remote_sha.as_deref().unwrap_or_default();
-            let advanced = self
+            let _ = self
                 .run_raw_class(
                     &[
                         "update-ref",
@@ -372,11 +398,10 @@ impl LocalGit {
                     &[],
                     SpawnClass::LocalWrite,
                 )
-                .await
-                .is_ok_and(|(ok, ..)| ok);
-            if publish && advanced {
-                // SHA:ref cannot use push -u. Never reconfigure another
-                // checkout or overwrite an upstream set during the push.
+                .await;
+            if publish {
+                // SHA:ref cannot use push -u. Check the resulting tip and the
+                // entire reviewed target regardless of who advanced the ref.
                 let mut landed = fresh;
                 landed.remote_sha = Some(landed.source_sha.clone());
                 if self.push_target().await.is_ok_and(|now| now == landed) {
@@ -395,7 +420,6 @@ impl LocalGit {
                 }
             }
         }
-        Ok(())
     }
 
     /// Prepare exact argv without sending anything. An explicit lease binds the
@@ -471,8 +495,7 @@ impl LocalGit {
         if !ok {
             return Err(push_err(&err, &out, code));
         }
-        // The push went to a URL, so git left the tracking ref on the old sha
-        // (↑1 ↓1 until a fetch). Move it, leased on the sha we pushed over.
+        // If Git left the tracking ref behind, advance it with the same lease.
         let old = expected.remote_sha.as_deref().unwrap_or_default();
         let _ = self
             .run_raw_class(

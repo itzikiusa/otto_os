@@ -72,7 +72,11 @@ impl Default for ScanSettings {
             excludes: Vec::new(),
             parallelism: 1,
             memory_mib: 1024,
-            timeout_secs: 180,
+            // Per scanner invocation. 180 s failed Opengrep on mid-size repos
+            // (a 2.8k-file Java project needed ~520 s, Juice Shop >180 s) on a
+            // busy machine, where scanners run at background priority. The
+            // 900 s cap in `service::validate` still bounds a hung scanner.
+            timeout_secs: 600,
             include_tests: true,
             excluded_roots: Vec::new(),
             root_excludes: BTreeMap::new(),
@@ -187,7 +191,38 @@ impl SeverityCounts {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SarifColumnKind {
+    #[serde(rename = "utf16CodeUnits")]
+    Utf16,
+    #[serde(rename = "unicodeCodePoints")]
+    CodePoints,
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SarifSource {
+    /// Zero-based ordinal within the original file. An opaque run name can
+    /// contain workstation paths and is deliberately not retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_kind: Option<SarifColumnKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_column: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_column: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
+    /// Display metadata supplied by an imported report, never an engine selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sarif_source: Option<Box<SarifSource>>,
     pub fingerprint: String,
     pub engine: String,
     pub check: Check,
@@ -424,9 +459,47 @@ pub struct Schedule {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FindingAnnotations {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub outcomes: std::collections::BTreeMap<String, ReviewOutcome>,
     pub existing: Vec<String>,
     pub baseline: Vec<String>,
     pub suppressions: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub in_progress: std::collections::BTreeMap<String, LinkedPr>,
+    #[serde(default)]
+    pub false_positives: std::collections::BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedPr {
+    pub repo_id: String,
+    pub number: u32,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FindingDecision {
+    NotRelevant {
+        reason: String,
+        #[serde(default)]
+        false_positive: bool,
+    },
+    InProgress {
+        repo_id: String,
+        number: u32,
+    },
+    Reopen,
+}
+
+/// More precise intent for a compatible open or not-relevant decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    Confirmed,
+    Deferred,
+    AcceptedRisk,
+    Duplicate,
+    Open,
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,6 +510,26 @@ pub enum ManageScan {
     },
     SetSchedule {
         schedule: Option<ScheduleInput>,
+    },
+    DismissFindings {
+        scan_id: String,
+        fingerprints: Vec<String>,
+        reason: String,
+        #[serde(default)]
+        false_positive: bool,
+    },
+    ReviewFinding {
+        scan_id: String,
+        fingerprint: String,
+        decision: FindingDecision,
+        #[serde(default)]
+        previous: Option<FindingDecision>,
+        #[serde(default)]
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(default)]
+        outcome: Option<ReviewOutcome>,
+        #[serde(default)]
+        expected_event: Option<i64>,
     },
     SetSuppression {
         fingerprint: String,

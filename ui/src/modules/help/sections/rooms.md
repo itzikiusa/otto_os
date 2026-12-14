@@ -10,7 +10,7 @@ summary: Pair on a live session with chat, voice, shared screens, permissioned d
 
 1. Open a running local agent or shell session and choose **Start room…** from its More menu.
 2. Enter your display name. On desktop, the room opens in a separate native window, so your workspace stays available. **Open room** in the Rooms lobby focuses that window again.
-3. Choose **Invite someone…**, select **View only** or **Can control when granted**, and create an invitation. It is single-use and expires after ten minutes.
+3. Choose **Invite someone…** and set **Maximum access** to **View only** or **May be granted control**. Choose **Create invitation**, then **Copy invitation**. The invitation is single-use and expires after ten minutes.
 4. Your teammate opens **Rooms → Join room**, pastes the invitation and requests entry. Admit them when you are ready.
 
 A room holds the host and up to three guests. It shares one local session, including available terminal history. Ending the room disconnects guests while the underlying session keeps running.

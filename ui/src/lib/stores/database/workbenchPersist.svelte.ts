@@ -519,7 +519,16 @@ export class DbWorkbenchPersistStore {
     // (3 at a time, bg lane) unless the user chose "connect on click only".
     // The old loop awaited `openConnection` per id — serial (N × dial) and it
     // moved the selection to each id in turn, overriding a click mid-restore.
-    const selected = saved?.selected && open.includes(saved.selected) ? saved.selected : open[0];
+    // Losing the active profile must not establish a different connection.
+    // Keep the surviving chips idle until an explicit selection.
+    const selected = saved?.selected ?? open[0];
+    if (!open.includes(selected)) {
+      this.db.openConnIds = open;
+      const idle = new Map(this.db.connStatus);
+      for (const id of open) idle.set(id, { phase: 'idle' });
+      this.db.connStatus = idle;
+      return;
+    }
     this.restoring = true;
     this.restoreTombstones.clear();
     let others: Id[] = [];

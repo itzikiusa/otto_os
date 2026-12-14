@@ -102,6 +102,18 @@ where
     .await
 }
 
+/// Tell the person what to change: the limit applies to each scanner on its
+/// own, and a busy machine runs scanners at background priority.
+fn timeout_message(settings: &ScanSettings) -> String {
+    format!(
+        "The scanner reached the scan time limit ({} s per scanner) before it finished, so this \
+         scan has no complete results. Raise the time limit in Security settings (up to 900 s), \
+         exclude generated, vendored or test folders, or scan fewer roots, then scan again. \
+         Scans take longer while the machine is busy.",
+        settings.timeout_secs
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     program: &Path,
@@ -205,9 +217,7 @@ async fn run_inner(
             _ = cancel.cancelled() => break Err(RunAbort::Error(cancelled())),
             _ = reader_abort.cancelled() => break Err(RunAbort::ReaderError),
             _ = &mut deadline => {
-                break Err(RunAbort::Error(Error::internal_public(
-                    "The scanner reached the scan time limit.",
-                )));
+                break Err(RunAbort::Error(Error::internal_public(timeout_message(settings))));
             }
             status = child.wait() => {
                 match status {

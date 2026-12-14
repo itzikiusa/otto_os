@@ -9,6 +9,8 @@
 // daemon's ring no longer covers it). Live events that land while a replay
 // is in flight are held and folded after it.
 
+import { loadedEdits } from '../../../lib/stores/loadedEdits.svelte';
+import { initialPosition } from '../../../lib/conversationPosition';
 import type { ReadingAnchor } from '../../../lib/readingAnchor';
 import { SvelteMap } from 'svelte/reactivity';
 import { api } from '../../../lib/api/client';
@@ -158,7 +160,15 @@ export class RuntimeViews {
   /** Failed single-item detail hydration error text (`${sessionId}:${itemId}`). */
   itemError = $state<Record<string, string>>({});
 
-  private views = new Map<string, View>();
+  private views = new Map<string, View & { identity: number }>();
+  private identity = 0;
+
+  /** Never carry cached turns across accounts. A departing pane may release
+   * its previous projection after the sign-in event has already fired. */
+  resetParked(): void {
+    this.identity++;
+    for (const id of this.parked.keys()) this.evict(id);
+  }
   /** LRU cache of recently closed views: retains projection + scroll state while
    *  timers/pollers are stopped; evicted by count and MAX_PARKED_PROJECTION_BYTES. */
   private parked = new Map<string, { projection: RuntimeProjection; bytes: number }>();
@@ -197,7 +207,8 @@ export class RuntimeViews {
   }
 
   getSavedScrollState(id: string, scope = ''): SavedScroll | null {
-    return this.panes.get(id)?.get(scope)?.scroll ?? null;
+    const group = this.panes.get(id);
+    return group?.get(scope)?.scroll ?? initialPosition(group, scope, p => p.scroll ?? undefined);
   }
 
   /** Number of parked projections currently held in the LRU cache (tests/diagnostics). */
@@ -278,6 +289,7 @@ export class RuntimeViews {
         if (!this.projections[id]) this.projections[id] = cached.projection;
       }
       this.views.set(id, {
+        identity: this.identity,
         refs: 1,
         held: null,
         dirty: false,
@@ -316,48 +328,23 @@ export class RuntimeViews {
       v.pendingLive.length = 0;
       this.views.delete(id);
       const proj = this.projections[id];
-      if (proj && !runtimeThreads.removed(id) && !this.unavailable[id]) {
-        const prevParked = this.parked.get(id);
-        if (prevParked) {
-          this.parkedBytes = Math.max(0, this.parkedBytes - prevParked.bytes);
-          this.parked.delete(id);
-        }
+      if (proj && v.identity === this.identity && !runtimeThreads.removed(id) && !this.unavailable[id]) {
         const bytes = estimateProjectionBytes(proj);
-        if (bytes > MAX_PARKED_PROJECTION_BYTES) {
-          this.panes.delete(id);
-          delete this.projections[id];
-          evictSharedAgentTasks(id);
-        } else {
-          this.parked.set(id, {
-            projection: proj,
-            bytes,
-          });
+        if (bytes > MAX_PARKED_PROJECTION_BYTES) this.evict(id);
+        else {
+          this.parked.set(id, { projection: proj, bytes });
           this.parkedBytes += bytes;
           while (
             this.parked.size > MAX_CACHED_PROJECTIONS ||
-            (this.parked.size > 1 && this.parkedBytes > MAX_PARKED_PROJECTION_BYTES) ||
+            this.parkedBytes > MAX_PARKED_PROJECTION_BYTES ||
             (this.parked.size > HEAVY_PARKED_CAP && this.parkedBytes > HEAVY_PARKED_THRESHOLD_BYTES)
           ) {
             const oldest = this.parked.keys().next().value;
             if (!oldest || oldest === id) break;
-            const victim = this.parked.get(oldest);
-            if (victim) this.parkedBytes = Math.max(0, this.parkedBytes - victim.bytes);
-            this.parked.delete(oldest);
-            if (!this.views.has(oldest)) {
-              delete this.projections[oldest];
-              evictSharedAgentTasks(oldest);
-              this.panes.delete(oldest);
-            }
+            this.evict(oldest);
           }
         }
-      } else {
-        const prevParked = this.parked.get(id);
-        if (prevParked) this.parkedBytes = Math.max(0, this.parkedBytes - prevParked.bytes);
-        this.parked.delete(id);
-        this.panes.delete(id);
-        delete this.projections[id];
-        evictSharedAgentTasks(id);
-      }
+      } else this.evict(id);
       if (this.loadError[id]) {
         const { [id]: _err, ...errs } = this.loadError;
         this.loadError = errs;
@@ -789,5 +776,9 @@ export class RuntimeViews {
 }
 
 export const runtimeViews = new RuntimeViews();
+if (typeof window !== 'undefined') window.addEventListener('otto:auth-changed', () => runtimeViews.resetParked());
+loadedEdits.events = id => runtimeViews.loadError[id] || runtimeViews.staleError[id] || runtimeViews.unavailable[id]
+  ? undefined : runtimeViews.projections[id];
+loadedEdits.runtime = id => loadedEdits.events?.(id)?.items;
 runtimeViews.setSessionActiveProbe((id) => runtimeThreads.isActiveOrWaiting(id));
 runtimeThreads.onSequence((id, seq) => runtimeViews.noteSessionSequence(id, seq));

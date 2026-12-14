@@ -9,7 +9,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import Modal from '../../lib/components/Modal.svelte';
+  import type { ManifestDialogs } from './history/manifestDialogs.svelte';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -17,6 +17,7 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import { ideDockPrefs } from './debug/ideDockPrefs.svelte';
+  import { ideTreeDirIsDirty } from './git/ideGitTreeOverlay';
   import type { ideGit as IdeGitSingleton } from './git/ideGitController.svelte';
   import type { IdeCompareMode } from './history/ideComparisonLoader';
   import type { FlatSymbolNode } from './history/IdeTreeSecondaryTabs.svelte';
@@ -46,10 +47,12 @@
   import { appLive } from '../../lib/live';
 
   const FolderPickerLazy = lazyComponent(() => import('../../lib/components/FolderPicker.svelte'));
-  const IdeTreeSecondaryTabsLazy = lazyComponent(
-    () => import('./history/IdeTreeSecondaryTabs.svelte'),
-  );
-
+  const treeId = $props.id();
+  const statusNames = { M: 'Modified', A: 'Added', D: 'Deleted', U: 'Untracked', R: 'Renamed', C: 'Conflicted' };
+  const TreeChanges = lazyComponent(() => import('./git/IdeTreeChanges.svelte'));
+  let changesFolder = $state<string | null>(null);
+  $effect(() => { void ide.projectRoots; void ide.activeProjectId; changesFolder = null; });
+  const IdeTreeSecondaryTabsLazy = lazyComponent(() => import('./history/IdeTreeSecondaryTabs.svelte'));
 
   interface CompareModalRequest {
     mode: IdeCompareMode;
@@ -62,12 +65,14 @@
   }
 
   interface Props {
+    manifests: ManifestDialogs;
     onOpenCompare?: (opts: CompareModalRequest) => void;
+    onOpenSecurity?: () => void;
     /** The pane's footer row (a phone: the project switcher). */
     footer?: Snippet;
   }
 
-  let { onOpenCompare, footer }: Props = $props();
+  let { onOpenCompare, onOpenSecurity, footer, manifests }: Props = $props();
 
   const VIRTUAL_MIN = 150;
   // One row height for the virtualiser AND the CSS (`--tree-row-h`): 40 px touch rows on a
@@ -96,7 +101,6 @@
     void ide.target.root;
     selectedDirPath = null;
   });
-  let manifestTreeModal = $state<{ title: string; output: string } | null>(null);
   let liveGit = $state<typeof IdeGitSingleton | null>(null);
   // One Tab stop for the whole tree (roving tabindex): the row last moved to with the arrow
   // keys, else the open file's row, else the first row.
@@ -268,10 +272,7 @@
     void import('./history/ideTreeNodeMenus').then((m) => m.promptCreateTreeEntry(baseDir, op, extHint));
   }
   function openCompareModal(opts: CompareModalRequest): void {
-    if (onOpenCompare) {
-      onOpenCompare(opts);
-      return;
-    }
+    if (onOpenCompare) return onOpenCompare(opts);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('otto:ide-open-compare', { detail: opts }));
     }
@@ -535,10 +536,18 @@
       void ide.toggleDir(node.entry.path);
       return;
     }
-    selectedDirPath = parentDirOfPath(node.entry.path);
+    openTreeFile(node.entry.path);
+  }
+  function openTreeFile(path: string, reveal = false): void {
+    if (reveal) {
+      clearTreeFilter();
+      focusKey = lastAutoReveal = path;
+      void ide.revealInProjectTree(path);
+    }
+    selectedDirPath = parentDirOfPath(path);
     // A phone: the file is pushed over the list — the marked one too (it comes back unchanged).
     ideLayout.pane = 'editor';
-    void ide.openFile(node.entry.path, { preview: false });
+    void ide.openFile(path, { preview: false });
   }
 
   function onNodeKeyDown(e: KeyboardEvent, node: FlatTreeNode, index: number): void {
@@ -573,6 +582,7 @@
   function explorerMenu(): MenuItem[] {
     const local = ide.target.kind === 'local';
     return [
+      ...(onOpenSecurity ? [{ label: 'Security', icon: 'shield', action: onOpenSecurity }] : []),
       ...(local
         ? [
             { label: 'Add folder to project…', icon: 'worktree', action: () => (addFolderPickerOpen = true) },
@@ -598,7 +608,14 @@
   const newFile = $derived(onScratches()
     ? { icon: 'plus' as const, label: 'New scratch file…', onclick: () => void newScratchFile(), testid: 'ide-tree-new-file' }
     : { icon: 'plus' as const, label: 'New file…', onclick: () => triggerNewTreeEntry(selectedDirPath || ide.target.root || '', 'create_file'), testid: 'ide-tree-new-file' });
-  const menuCallbacks = { openCompare: openCompareModal, onOpenFolderPicker: () => (addFolderPickerOpen = true), onManifestOutput: (title: string, output: string) => (manifestTreeModal = { title, output }) };
+  const menuCallbacks = {
+    showChanges: (folder: string) => (changesFolder = folder),
+    isDirty: (path: string) => !!(ideDockPrefs.gitStatusInTree && liveGit && ideTreeDirIsDirty(liveGit.treeGitOverlay, path)),
+    openCompare: openCompareModal,
+    onOpenFolderPicker: () => (addFolderPickerOpen = true),
+    get onManifestOutput() { return manifests.showOutput; },
+    get previewTidy() { return manifests.previewTidy; },
+  };
 </script>
 
 {#snippet filesSearch()}
@@ -646,14 +663,15 @@
               {@const meta = treeWinGitMeta[localIdx]}
               {@const gitLetter = meta?.gitLetter ?? null}
               {@const dirtyDir = meta?.dirtyDir ?? false}
-              <div class="tree-row side-row" class:active={!node.isProjectRoot && ide.activePath === node.entry.path} class:selected={!node.isProjectRoot && ide.activePath === node.entry.path} class:is-root={Boolean(node.isProjectRoot)} role="none" style:--tree-depth={node.depth} data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}>
-                <button type="button" class="tree-item side-row-main" data-side-row dir="ltr" role="treeitem" aria-level={node.depth + 1} aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path} tabindex={rowKey(node) === mountedTabStopKey ? 0 : -1} data-tree-key={rowKey(node)} onfocus={() => (focusKey = rowKey(node))} aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined} data-ignored={node.entry.ignored ? 'true' : undefined} aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined} onclick={(e) => onNodeClick(node, e)} ondblclick={() => node.entry.kind !== 'dir' && void ide.openFile(node.entry.path, { preview: false })} onkeydown={(e) => onNodeKeyDown(e, node, rowIndex)} oncontextmenu={(e) => openNodeMenu(e, node)} use:rowMenu title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}>
+              <!-- WebKit can apply the lazy stylesheet after first paint. Reserve
+                   the virtualizer's row and hit target before a pointer lands. -->
+              <div class="tree-row side-row" style:block-size="{ROW_H}px" class:active={!node.isProjectRoot && ide.activePath === node.entry.path} class:selected={!node.isProjectRoot && ide.activePath === node.entry.path} class:is-root={Boolean(node.isProjectRoot)} role="none" style:--tree-depth={node.depth} data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}>
+                <button type="button" class="tree-item side-row-main" style:min-block-size="0" style:block-size="100%" data-side-row dir="ltr" role="treeitem" aria-describedby={dirtyDir || gitLetter ? treeId + '-' + rowIndex : undefined} aria-level={node.depth + 1} aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path} tabindex={rowKey(node) === mountedTabStopKey ? 0 : -1} data-tree-key={rowKey(node)} onfocus={() => (focusKey = rowKey(node))} aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined} data-ignored={node.entry.ignored ? 'true' : undefined} aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined} onclick={(e) => onNodeClick(node, e)} ondblclick={() => node.entry.kind !== 'dir' && void ide.openFile(node.entry.path, { preview: false })} onkeydown={(e) => onNodeKeyDown(e, node, rowIndex)} oncontextmenu={(e) => openNodeMenu(e, node)} use:rowMenu title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}>
                   {#if node.isProjectRoot}
                     <span class="tree-chevron"><Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} noflip /></span>
                     <span class="tree-kind is-dir is-root-icon"><Icon name={node.isPrimaryRoot && onScratches() ? 'workbench' : 'folder'} size={13} /></span>
                     <span class="tree-name side-row-title is-root-name" data-git={gitLetter ?? undefined}>{node.entry.name}</span>
-                    {#if node.subtitle}<span class="tree-root-path"><bdi dir="ltr">{node.subtitle}</bdi></span>{/if}
-                    {#if dirtyDir}<span class="tree-dirty-dot" title="Contains uncommitted Git changes" aria-hidden="true"></span>{/if}
+                    {#if node.subtitle}<span class="tree-root-path side-row-meta"><bdi dir="ltr">{node.subtitle}</bdi></span>{/if}
                   {:else}
                   {#if node.entry.kind === 'dir'}
                     <span class="tree-chevron"><Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} noflip /></span>
@@ -665,11 +683,14 @@
                   <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'} class:is-ignored={Boolean(node.entry.ignored)}><Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={13} /></span>
                   <span class="tree-name side-row-title" class:is-ignored={Boolean(node.entry.ignored)} data-git={gitLetter ?? undefined}>{node.entry.name}</span>
                   {#if node.entry.ignored}<span class="sr-only" data-testid="ide-tree-ignored-label">, ignored by .gitignore</span>{/if}
-                  {#if dirtyDir}<span class="tree-dirty-dot" title="Contains uncommitted Git changes" aria-hidden="true"></span>{/if}
-                  {#if gitLetter}<span class="tree-git-mark mono" data-git={gitLetter} data-testid="ide-tree-git-status">{gitLetter === 'U' ? '?' : gitLetter}</span>{/if}
+                  {#if gitLetter}<span class="tree-git-mark mono" aria-hidden="true" data-git={gitLetter} data-testid="ide-tree-git-status">{gitLetter === 'U' ? '?' : gitLetter}</span>{/if}
                   {/if}
                 </button>
                 <button type="button" class="icon-btn side-row-more tree-more" tabindex="-1" aria-hidden="true" aria-label="Actions for {node.entry.name}" title="Actions for {node.entry.name} (⇧F10)" onclick={(e) => openNodeMenu(e, node)}><Icon name="more" size={13} /></button>
+                {#if dirtyDir || gitLetter}<span class="sr-only" id={treeId + '-' + rowIndex}>{gitLetter ? statusNames[gitLetter] : 'Contains changes. Press Shift+F10 to show changed files.'}</span>{/if}
+                {#if dirtyDir}
+                  <button type="button" class="icon-btn tree-more" tabindex="-1" aria-label="Show changed files in {node.entry.name}" title="Show changed files in {node.entry.name}" aria-haspopup="dialog" onclick={() => (changesFolder = node.entry.path)}><span class="tree-dirty-dot"></span></button>
+                {/if}
               </div>
               {/if}
             {/each}
@@ -684,14 +705,12 @@
   {/if}
 </ListPane>
 
-{#if addFolderPickerOpen}
-  <LazyMount lazy={FolderPickerLazy} what="folder picker" quiet props={{ title: 'Add folder to project', start: ide.target.kind === 'local' ? ide.target.root : '', onpick: (picked: string) => { addFolderPickerOpen = false; void ide.addProjectFolder(picked); }, onclose: () => (addFolderPickerOpen = false) }} onerror={() => (addFolderPickerOpen = false)} />
+{#if changesFolder}
+  <LazyMount lazy={TreeChanges} what="changed files" quiet props={{ folder: changesFolder, onopen: (path: string) => openTreeFile(path, true), onclose: () => (changesFolder = null) }} onerror={() => (changesFolder = null)} />
 {/if}
 
-{#if manifestTreeModal}
-  <Modal title={manifestTreeModal.title} width={720} onclose={() => (manifestTreeModal = null)}>
-    <pre class="dep-tree-pre mono" dir="ltr" style:max-block-size="{typeof window !== 'undefined' ? Math.max(240, Math.floor(window.innerHeight * 0.6)) : 420}px">{manifestTreeModal.output}</pre>
-  </Modal>
+{#if addFolderPickerOpen}
+  <LazyMount lazy={FolderPickerLazy} what="folder picker" quiet props={{ title: 'Add folder to project', start: ide.target.kind === 'local' ? ide.target.root : '', onpick: (picked: string) => { addFolderPickerOpen = false; void ide.addProjectFolder(picked); }, onclose: () => (addFolderPickerOpen = false) }} onerror={() => (addFolderPickerOpen = false)} />
 {/if}
 
 <style>
@@ -728,8 +747,6 @@
     background-image: repeating-linear-gradient(-90deg, var(--border) 0 1px, transparent 1px 14px);
   }
   .tree-item {
-    min-block-size: 0;
-    block-size: 100%;
     gap: 4px;
     padding-block: 1px;
     padding-inline-start: calc(6px + var(--tree-depth) * 14px);
@@ -774,7 +791,6 @@
   .tree-git-mark { font-size: var(--fs-xs); font-weight: 600; flex-shrink: 0; }
   .tree-err-row { padding-inline-end: 6px; block-size: auto; min-block-size: var(--tree-row-h); }
   .tree-list.is-virtual .tree-err-row { block-size: var(--tree-row-h); overflow: hidden; }
-  .dep-tree-pre { overflow: auto; padding: 10px; background: var(--surface-2); border-radius: var(--radius-s); font-size: var(--fs-xs); white-space: pre; }
   @media (pointer: coarse) {
     .tree-item { font-size: var(--fs-m); gap: 6px; }
     .tree-more { inline-size: var(--hit-min); block-size: var(--hit-min); }

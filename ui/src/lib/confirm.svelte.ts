@@ -12,6 +12,13 @@ export interface ChoiceOption {
   kind?: 'primary' | 'danger' | 'normal';
 }
 
+/** Keep user-supplied text distinct from the action and audience. */
+export interface ConfirmationDetail {
+  label: string;
+  text: string;
+  audience: string;
+}
+
 /** A confirm whose verb destroys, detaches or overrides something paints its
  *  button red; any other verb ("Start", "Fill", "Import", "Stash & pull") is a
  *  normal primary. Callers that pass `danger` explicitly always win — this
@@ -27,6 +34,7 @@ class ConfirmStore {
   open = $state(false);
   title = $state('');
   message = $state('');
+  detail = $state.raw<ConfirmationDetail>();
   confirmLabel = $state('Delete');
   /** The dismiss button's label — override when "Cancel" would sit next to a
    *  confirm that itself cancels something ("Cancel" beside "Cancel run"). */
@@ -58,12 +66,13 @@ class ConfirmStore {
 
   ask(
     message: string,
-    opts?: { title?: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean },
+    opts?: { title?: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean; detail?: ConfirmationDetail },
   ): Promise<boolean> {
     this.supersede();
     this.isPrompt = false;
     this.choices = null;
     this.message = message;
+    this.detail = opts?.detail;
     this.title = opts?.title ?? opts?.confirmLabel ?? 'Delete';
     this.confirmLabel = opts?.confirmLabel ?? 'Delete';
     this.cancelLabel = opts?.cancelLabel ?? 'Cancel';
@@ -163,6 +172,7 @@ class ConfirmStore {
   /** Confirm-mode resolution (true on confirm). */
   resolve(value: boolean): void {
     this.open = false;
+    this.detail = undefined;
     const r = this.resolver;
     this.resolver = null;
     r?.(value);
@@ -200,6 +210,7 @@ class ConfirmStore {
   }
 
   dismiss(): void {
+    this.detail = undefined;
     if (this.choiceResolver) {
       this.open = false;
       const cr = this.choiceResolver;

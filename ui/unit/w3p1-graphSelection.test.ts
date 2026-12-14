@@ -104,6 +104,7 @@ function selection(opts: { mobile?: boolean; loaded?: (sha: string) => boolean }
   const host = {
     // A phone is compact (the Detail pane is a sheet) and pushes the graph (ListDetail).
     repoId: 'r1', status: { changes: [] }, compact: !!opts.mobile, phone: !!opts.mobile,
+    sheetOnOpen: () => !!opts.mobile,
     showGraph: async () => {},
     refs: null, commits, commitsLoading: false, bySha, firstParentChild: new Map(),
     has: (sha: string) => bySha.has(sha),

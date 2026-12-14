@@ -19,6 +19,7 @@ export async function startChatPane(o: {
   model: string;
   effort?: string;
   accountId?: string;
+  supervised?: boolean;
   prompt: string;
   meta?: MetaResp | null;
 }): Promise<boolean> {
@@ -36,6 +37,7 @@ export async function startChatPane(o: {
       titleAuto: !o.title,
       model: o.model || null,
       effort: o.effort,
+      ...(o.supervised ? { accessMode: 'approval-required' as const } : {}),
       accountId: o.accountId,
       prompt: o.prompt,
     });

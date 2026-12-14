@@ -154,6 +154,7 @@ fn make_finding(
         path,
         line: None,
         end_line: None,
+        sarif_source: None,
         rule: rule.to_owned(),
         title: text(&title, 240),
         description: text(&description, 900),

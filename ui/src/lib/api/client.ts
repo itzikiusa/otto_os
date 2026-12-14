@@ -439,7 +439,8 @@ async function requestOnce<T>(
   if (resp.status === 401 && token && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT, { detail: { token } }));
   }
-  if (cond) {
+  if (cond) cond.headers = resp.headers;
+  if (cond && 'ifNoneMatch' in cond) {
     cond.status = resp.status;
     cond.etag = resp.headers.get('ETag');
     if (resp.status === 304) {
@@ -617,6 +618,8 @@ async function withBgSlot<T>(run: (waited: boolean, releaseSlot: () => void) => 
 export interface GetOptions {
   /** Skip in-flight GET coalescing for this call. */
   noDedupe?: boolean;
+  /** Called on a successful GET for each live caller, including shared reads. */
+  onHeaders?: (headers: Headers) => void;
 }
 
 interface InFlightGet {
@@ -624,7 +627,7 @@ interface InFlightGet {
   refs: number;
   joined: number;
   queued: boolean;
-  promise: Promise<{ value: unknown; status?: number; etag?: string | null }>;
+  promise: Promise<{ value: unknown; meta: ConditionalOpts }>;
 }
 
 const inFlightGets = new Map<string, InFlightGet>();
@@ -663,15 +666,17 @@ async function coalescedGet<T>(
   signal: AbortSignal | undefined,
   eff: Lane,
   cond?: ConditionalOpts,
-  noDedupe?: boolean,
+  opts?: GetOptions,
 ): Promise<T> {
   if (signal?.aborted) throw signal.reason ?? abortError();
   const deadline = eff === 'long' ? null : withDeadline(READ_DEADLINE_MS, signal);
   const callerSig = deadline ? deadline.signal : signal;
-
-  if (noDedupe) {
+  if (opts?.noDedupe) {
     try {
-      return await runSingleGet<T>(path, callerSig, eff, cond);
+      const meta: ConditionalOpts = cond ?? {};
+      const result = await runSingleGet<T>(path, callerSig, eff, meta);
+      if (meta.headers) opts.onHeaders?.(meta.headers);
+      return result;
     } catch (e) {
       if (deadline?.timedOut()) throw timeoutError();
       throw e;
@@ -692,19 +697,16 @@ async function coalescedGet<T>(
     waiterIdx = entry.joined;
   } else {
     const ctl = new AbortController();
-    const sharedCond: ConditionalOpts | undefined = cond ? { ifNoneMatch: cond.ifNoneMatch } : undefined;
+    const meta: ConditionalOpts = cond ? { ifNoneMatch: cond.ifNoneMatch } : {};
     const created: InFlightGet = {
-      ctl,
-      refs: 1,
-      joined: 1,
-      queued: eff === 'bg',
+      ctl, refs: 1, joined: 1, queued: eff === 'bg',
       promise: null as unknown as InFlightGet['promise'],
     };
     const clear = (): void => {
       if (inFlightGets.get(key) === created) inFlightGets.delete(key);
     };
-    created.promise = runSingleGet<unknown>(path, ctl.signal, eff, sharedCond, () => { created.queued = false; }).then(
-      (value) => { clear(); return { value, status: sharedCond?.status, etag: sharedCond?.etag }; },
+    created.promise = runSingleGet<unknown>(path, ctl.signal, eff, meta, () => { created.queued = false; }).then(
+      (value) => { clear(); return { value, meta }; },
       (err) => { clear(); throw err; },
     );
     created.promise.catch(noop);
@@ -716,7 +718,7 @@ async function coalescedGet<T>(
   const active = entry;
   let settled = false;
   try {
-    const res = await new Promise<{ value: unknown; status?: number; etag?: string | null }>((resolve, reject) => {
+    const res = await new Promise<Awaited<InFlightGet['promise']>>((resolve, reject) => {
       const onAbort = (): void => {
         if (settled) return;
         settled = true;
@@ -747,10 +749,8 @@ async function coalescedGet<T>(
         },
       );
     });
-    if (cond) {
-      cond.status = res.status;
-      cond.etag = res.etag;
-    }
+    if (cond) Object.assign(cond, res.meta);
+    if (res.meta.headers) opts?.onHeaders?.(res.meta.headers);
     return (waiterIdx === 1 ? res.value : cloneJson(res.value)) as T;
   } finally {
     deadline?.done();
@@ -761,7 +761,7 @@ async function coalescedGet<T>(
 function send<T>(method: string, path: string, body: unknown, signal: AbortSignal | undefined, lane?: Lane, opts?: GetOptions): Promise<T> {
   const eff = resolveLane(path, signal, lane);
   if (method === 'GET' && body === undefined) {
-    return coalescedGet<T>(path, signal, eff, undefined, opts?.noDedupe);
+    return coalescedGet<T>(path, signal, eff, undefined, opts);
   }
   if (eff === 'bg') {
     const slow = isLongPath(path);
@@ -776,13 +776,13 @@ function send<T>(method: string, path: string, body: unknown, signal: AbortSigna
 }
 
 // --- perf K8s: conditional GET (If-None-Match → 304) -------------------------
-interface ConditionalOpts { ifNoneMatch?: string | null; status?: number; etag?: string | null }
+interface ConditionalOpts { headers?: Headers; ifNoneMatch?: string | null; status?: number; etag?: string | null }
 export type Conditional<T> = { notModified: true; etag: string | null } | { notModified: false; etag: string | null; data: T };
 
 function sendConditional<T>(path: string, ifNoneMatch: string | null | undefined, signal: AbortSignal | undefined, lane?: Lane, opts?: GetOptions): Promise<Conditional<T>> {
   const eff = resolveLane(path, signal, lane);
   const cond: ConditionalOpts = { ifNoneMatch };
-  return coalescedGet<T>(path, signal, eff, cond, opts?.noDedupe).then((data) =>
+  return coalescedGet<T>(path, signal, eff, cond, opts).then((data) =>
     cond.status === 304
       ? { notModified: true as const, etag: cond.etag ?? ifNoneMatch ?? null }
       : { notModified: false as const, etag: cond.etag ?? null, data },

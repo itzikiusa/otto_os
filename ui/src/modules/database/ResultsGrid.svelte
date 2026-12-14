@@ -72,6 +72,7 @@
   import { carryOrDrop, carryScope, parkOpenEditors, restorePending } from './pending-carry';
   import { hiddenCols } from './hidden-cols.svelte';
   import { tableLayoutKey } from './grid-layout';
+  import { gridValue } from '../../lib/database/blob-text';
   import { binaryFilterOff } from '../../lib/database/binary-cells';
   import {
     colCellAt,
@@ -496,7 +497,7 @@
   });
   const searchLc = $derived(search.trim().toLowerCase());
   const filtering = $derived(searchLc.length > 0);
-
+  const gridText = (v: unknown, ci: number) => cellStr(gridValue(result, ci, v));
   // Per-row scan text, built ONCE per result rather than per keystroke (the
   // old code re-serialized every cell on every character typed — megabytes of
   // `JSON.stringify` per key on fat Mongo documents). It lives in
@@ -509,7 +510,7 @@
   let cancelPrebuild: (() => void) | null = null;
   function startPrebuild(target: 'search' | number): void {
     cancelPrebuild?.();
-    cancelPrebuild = liveRows.length > SEARCH_DEBOUNCE_ROWS ? prebuild(liveRows, target, cellStr) : null;
+    cancelPrebuild = liveRows.length > SEARCH_DEBOUNCE_ROWS ? prebuild(liveRows, target, gridText) : null;
   }
   function stopPrebuild(): void {
     cancelPrebuild?.();
@@ -621,7 +622,7 @@
   });
   function colFilterMatches(rows: unknown[][], idx: number): boolean {
     for (const [ci, text] of activeColFilters) {
-      const s = colCellAt(rows, ci, idx, cellStr);
+      const s = colCellAt(rows, ci, idx, gridText);
       const isNull = s === null || s === undefined;
       if (!cellMatchesFilter(isNull ? '' : s, isNull, text)) return false;
     }
@@ -664,7 +665,7 @@
     filteringBusy = true;
     return filterRowsChunked(
       rows,
-      (row, idx) => (!hasChips || chipMatches(row)) && (!hasCols || colFilterMatches(rows, idx)) && (!needle || scanRowAt(rows, idx, cellStr).includes(needle)),
+      (row, idx) => (!hasChips || chipMatches(row)) && (!hasCols || colFilterMatches(rows, idx)) && (!needle || scanRowAt(rows, idx, gridText).includes(needle)),
       (view) => { asyncFiltered = { key, rows, view }; filteringBusy = false; },
     );
   });
@@ -690,7 +691,7 @@
         const row = rows[idx];
         if (hasChips && !chipMatches(row)) continue;
         if (hasCols && !colFilterMatches(rows, idx)) continue;
-        if (needle && !scanRowAt(rows, idx, cellStr).includes(needle)) continue;
+        if (needle && !scanRowAt(rows, idx, gridText).includes(needle)) continue;
         out.push(all[idx]);
       }
       return out;
@@ -941,7 +942,7 @@
     if (mini) return;
     const col = result?.columns[ci]?.name;
     if (!col) return;
-    const short = shortLabel(v);
+    const short = shortLabel(gridValue(result, ci, v));
     const binOff = binaryFilterOff(result?.columns[ci], v); // base64 text never matches the bytes
     const items: import('../../lib/contextmenu.svelte').MenuItem[] = hosted
       ? [
@@ -996,16 +997,15 @@
     if (items.length > 0) items.push({ separator: true });
     items.push(
       { label: 'Expand value', icon: 'maximize', action: () => flow.openCell(v, rowIdx, ci) },
-      { label: 'Copy value', icon: 'file', action: () => copyWithToast(v === null || v === undefined ? '' : cellStr(v)) },
+      { label: 'Copy value', icon: 'file', action: () => copyWithToast(v === null || v === undefined ? '' : gridText(v, ci)) },
       { label: flow.rawDocLabel, icon: 'eye', action: () => flow.openRawDoc(rowIdx) },
     );
-    // Explicit NULL / '' — the typed editor can't express the difference (an
-    // empty draft parks as NULL). Both park a pending change, review-gated.
+    if (flow.pendingValue(rowIdx, ci) !== undefined) {
+      items.push({ label: 'Revert cell edit', icon: 'undo', action: () => flow.revertCell(rowIdx, ci) });
+    }
     if (flow.isEditableCell(ci)) {
-      const isDirtyCell = flow.pendingValue(rowIdx, ci) !== undefined;
       items.push(
         { separator: true },
-        ...(isDirtyCell ? [{ label: 'Revert cell edit', icon: 'undo' as const, action: () => flow.revertCell(rowIdx, ci) }] : []),
         { label: 'Set NULL', icon: 'x', disabled: v === null || v === undefined, action: () => flow.parkValue(rowIdx, ci, SET_NULL) },
         { label: 'Set empty string', icon: 'edit', action: () => flow.parkValue(rowIdx, ci, SET_EMPTY) },
         { label: 'Fill selection', icon: 'edit', children: fillMenu((k) => flow.parkCells(planFill(k, gridView?.selCells({ rowIdx, colIdx: ci }) ?? [{ rowIdx, colIdx: ci }], (c) => flow.shownText(c)))) }, // C-283, C-289
@@ -1918,6 +1918,10 @@
         {:else}
           <span><strong>{result.stats.row_count.toLocaleString()}</strong> {pluralNoun(result.stats.row_count, 'row')}</span>
         {/if}
+        {#if mode === 'grid' && hiddenNow.length}
+          <button type="button" class="foot-stats hidden-count" aria-haspopup="menu" title="Choose which columns to show"
+            onclick={(e) => columnsMenu(e.currentTarget, false)}>{hiddenNow.length} hidden {pluralNoun(hiddenNow.length, 'column')}</button>
+        {/if}
         {#if rangeSummary && !mini}<span class="foot-stats mono" data-testid="range-stats">{rangeSummary}</span>
         {:else if colStats}
           <button
@@ -2685,9 +2689,7 @@
     white-space: nowrap;
     min-width: 0;
   }
-  .grid-foot > * {
-    flex-shrink: 0;
-  }
+  .grid-foot > * { flex-shrink: 0; }
   .grid-foot .edit-note,
   .grid-foot .msg {
     flex-shrink: 1;
@@ -2695,13 +2697,8 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .grid-foot strong {
-    color: var(--text);
-    font-variant-numeric: tabular-nums;
-  }
-  .dot {
-    opacity: 0.5;
-  }
+  .grid-foot strong { color: var(--text); font-variant-numeric: tabular-nums; }
+  .dot { opacity: 0.5; }
   .trunc-badge {
     padding: 0 6px;
     height: 16px;
@@ -2724,6 +2721,7 @@
   .rg-seg-meta { color: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; margin-inline-start: var(--sp-1); }
   .foot-stats { border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); padding: 0 var(--sp-2); height: 18px; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; cursor: pointer; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .foot-stats:hover { border-color: var(--accent-line); color: var(--accent-text); }
+  .foot-stats.hidden-count { height: 22px; color: var(--accent-text); outline-offset: -2px; }
   @container (max-width: 560px) {
     .tb-label { display: none; }
     .grid-foot { height: auto; min-height: 24px; flex-wrap: wrap; overflow: visible; }
@@ -2733,6 +2731,8 @@
     .grid-foot .gt-edit-hint { white-space: normal; }
   }
   @media (max-width: 640px) {
+    .grid-foot:has(.hidden-count) { min-height: 44px; }
+    .foot-stats.hidden-count { min-height: 44px; }
     .grid-toolbar { flex-wrap: wrap; row-gap: 6px; height: auto; }
     .gt-search { flex: 1 1 0; min-height: 44px; min-width: 88px; }
     .gt-search-clear { min-height: 44px; min-width: 44px; }

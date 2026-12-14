@@ -21,8 +21,9 @@
   import { toasts } from '../../lib/toast.svelte';
   import { acquireStoryAttachments, observeNearViewport, type AttachmentUrls } from './attachmentUrls.svelte';
   import * as issues from '../../lib/api/issues';
-  import type { ProductStoryVersion } from './types';
-  import type { ProductAttachment } from './types';
+  import type { ProductStoryVersion, ProductAttachment } from './types';
+  import { commentKey, JiraCommentDraft } from './jiraCommentDraft.svelte';
+  import { intended, reportAction } from '../../lib/receipts/send';
   import { confirmOutward } from '../../lib/confirmOutward';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import PublishDialog from './PublishDialog.svelte';
@@ -114,16 +115,12 @@
   let resolveSeq = 0;
   let resolvedBody = $state('');
   let lastResolvedInput = $state('');
-
-
-  // ── Add comment state ─────────────────────────────────────────────────────
-  let newCommentBody = $state('');
+  const draftKey = $derived(commentKey(story));
+  const comment = $derived(JiraCommentDraft.open(draftKey));
   let postingComment = $state(false);
 
-  // ── Publish dialog state ──────────────────────────────────────────────────
   let publishDialogMode = $state<'story' | 'rfc' | null>(null);
 
-  // ── Tags state ────────────────────────────────────────────────────────────
   let tagInput = $state('');
   let tagSaving = $state(false);
 
@@ -183,14 +180,13 @@
     viewingVersion = null;
     versionError = null;
     versionsLoaded = false;
-    ji.reset();
+    // The keyed tab already owns a fresh JiraIssue. Reset would discard its first read.
     editingTitle = false;
     titleDraft = '';
     editingDesc = false;
     descDraft = '';
     ++resolveSeq;
     collapsed = { details: false, links: false, development: true, comments: false, history: true, attachments: false };
-    newCommentBody = '';
     postingComment = false;
     for (const url of createdObjectUrls) URL.revokeObjectURL(url);
     createdObjectUrls = [];
@@ -425,16 +421,15 @@
   }
 
   async function refresh(): Promise<void> {
+    const s = story;
+    if (!s) return;
     refreshing = true;
     try {
       await product.refresh();
+      if (!onStory(s)) return;
       viewingVersion = null;
       toasts.info('Story refreshed');
-      // Re-fetch IssueFull after refresh.
-      if (isJira) {
-        await ji.load();
-        await ji.reloadDev();
-      }
+      if (s.source_kind === 'jira') await ji.refresh(() => !collapsed.development);
     } catch (e) {
       toastError('Couldn’t refresh the story', e);
     } finally {
@@ -455,10 +450,12 @@
   }
 
   async function addComment(): Promise<void> {
-    if (!story || !newCommentBody.trim()) return;
+    if (comment.sending || !story || !comment.text.trim()) return;
     const s = story;
     const key = s.source_key;
-    const body = newCommentBody.trim();
+    const draft = comment;
+    const body = draft.text.trim();
+    const post = intended({ kind: 'jira', story: s.id, account: s.account_id, issue: key });
     const ok = await confirmOutward({
       verb: 'Post comment',
       title: `Post comment to ${key}?`,
@@ -466,15 +463,15 @@
       what: body,
       who: `Everyone with access to ${key} in Jira; watchers are notified.`,
     });
-    if (!ok || !onStory(s)) return;
+    if (!ok || !onStory(s) || draft !== comment || draft.sending || draft.text.trim() !== body) return;
     postingComment = true;
     try {
-      await issues.addComment(s.account_id, s.source_key, body);
-      newCommentBody = '';
+      await draft.submit(() => post(() => issues.addComment(s.account_id, key, body), () => onStory(s) && draft === comment));
+      if (!onStory(s) || comment !== draft) return;
       toasts.success('Comment posted');
       await ji.load();
     } catch (e) {
-      toastError('Couldn’t post comment', e);
+      reportAction(e, 'Couldn’t post comment');
     } finally {
       postingComment = false;
     }
@@ -770,7 +767,7 @@
                   <div class="add-comment-form">
                     <textarea dir="auto"
                       class="textarea comment-textarea"
-                      bind:value={newCommentBody}
+                      bind:value={comment.text}
                       rows={3}
                       aria-label="Comment"
                       placeholder="e.g. Should the limit also cover bonus funds?"
@@ -781,9 +778,9 @@
                       <button
                         class="btn small primary"
                         onclick={addComment}
-                        disabled={postingComment || !newCommentBody.trim()}
+                        disabled={comment.sending || !comment.text.trim()}
                       >
-                        {postingComment ? 'Posting…' : `Post comment to ${story.source_key}…`}
+                        {comment.sending ? 'Posting…' : `Post comment to ${story.source_key}…`}
                       </button>
                     </div>
                   </div>

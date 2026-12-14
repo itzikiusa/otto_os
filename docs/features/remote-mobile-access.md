@@ -37,19 +37,52 @@ without a local account session and never show saved addresses.
 2. On the other Mac, sign in to Otto desktop. Under **Settings → Remote
    computers**, enter the address and choose **Pair and open…**. Paste the
    SHA-256 fingerprint from the destination Mac and choose **Pair and open**.
-3. Otto verifies the certificate on the connection and opens a private
-   window. Sign in to the destination there. The original Otto keeps its
-   session, workspace and drafts. Closing the private window discards its
-   browser data. Pairing leaves macOS certificate trust unchanged.
+3. Otto verifies the certificate before opening a window. Sign in to
+   the destination there. The original Otto keeps its session, workspace
+   and drafts. Pairing leaves macOS certificate trust unchanged.
 4. Next time, click the saved computer to reconnect. Choose **MCP setup**
    beside it for [Claude Code or Codex configuration](./remote-mcp.md).
 
-Otto saves the address and fingerprint together on this device for the
-signed-in account. A certificate mismatch blocks the connection. Check
-the address and fingerprint on the destination Mac before proceeding.
-If you confirm an intentional change, choose **Forget** and pair again.
-Forgetting removes the saved entry. It leaves existing windows, remote
-sessions and separately configured MCP clients active.
+**Private windows are the default.** They open without a remembered profile.
+On a trusted Mac running macOS 14 or later, select
+**Remember sign-in on this Mac** while pairing, or choose **Sign-in…** →
+**Remember and open** for an existing pair. Otto requests a separate WebKit
+profile for that saved computer on this Mac. The destination controls how
+long you stay signed in. You may need to sign in again after restarting,
+signing out or reaching the session expiry time. **Remembered profile…**
+indicates a local preference. It does not confirm that you’re signed in.
+
+- Choose **Remembered profile…** → **Open privately** for a one-off private window.
+- Choose **Remembered profile…** → **Forget profile…** to delete this Mac’s
+  stored website data for that computer and keep it paired.
+- **Forget** removes the entire pairing, including remembered website data.
+  If Otto cannot remove the profile, the saved entry stays available.
+  Close any windows using that profile and try again.
+- Forgetting a pairing leaves separately configured MCP clients and
+  remote work sessions in place. A certificate mismatch blocks reconnection.
+  Verify the address and fingerprint on the destination Mac before forgetting
+  and pairing again after an intentional certificate change.
+
+### Switch computers in Sessions or Threads
+
+In Otto desktop, open **Agents** and choose the computer icon beside the
+workspace filter in **Sessions**. In **Threads**, look next to the project
+filter. If this Mac has no sessions, the computer icon appears in the
+Agents toolbar. The menu lists computers paired to your current Otto
+account. If two computers share a name, check the host and port beside it.
+In longer lists you can search by name or address. Choose **Manage
+computers…** to pair another Mac.
+
+Choose a computer and sign in there if prompted. The header shows the
+computer name and address. Check both before starting work, especially
+when two Macs have workspaces with the same name. Pick a workspace inside
+the remote view and use its new session or thread button. If workspaces on
+one Mac share a name, the picker shows their folders too. The workspace
+search accepts a folder path. The app sidebar still belongs to this Mac.
+
+Choose **Local** to return to your open local draft. Switching modules also
+closes the remote view. To keep both views open, launch a separate window
+from **Settings → Remote computers**.
 
 ### Open in a browser
 

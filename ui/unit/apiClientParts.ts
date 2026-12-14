@@ -2,6 +2,7 @@
 // (arch-6-03). Harnesses that run the store in a `node:vm` context load each
 // part into the SAME sandbox (same `require` map, same rune shims), so the
 // store's forwarded calls run the real part, not a stub.
+import * as readIssue from '../src/lib/readIssue.ts';
 import * as id from '../src/lib/id.ts';
 import { transpileFileCached } from './sourceHarness.ts';
 
@@ -45,6 +46,7 @@ export function apiClientParts() {
     entries: [
       ...names.flatMap((k) => [[`/apiClient/${k}`, exports[k]], [`./${k}`, exports[k]]] as const),
       ['/id', id] as const,
+      ['/readIssue', readIssue] as const,
       ['/live', { appLive }] as const,
     ],
     /** Run every part in `context`'s sandbox; call before running the store. */

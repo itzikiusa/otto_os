@@ -78,6 +78,14 @@ export function createGraphActions(h: GraphActionsHost) {
       .replace(/\s+/g, '-');
   }
 
+  // Right-clicking a ref doesn't check it out. Make the actual base visible
+  // before a checkout that could replace most of the current working tree.
+  function branchPrompt(label: string, from: string): string {
+    const current = h.refKnowledge.currentBranch;
+    const base = current && current !== from ? `Start from “${from}” (currently on “${current}”).` : `Start from “${from}”.`;
+    return `${base} Otto will switch to the new branch.\n\n${label}`;
+  }
+
   async function startFlowBranch(
     flow: 'feature' | 'release' | 'hotfix',
     startPoint: string,
@@ -86,7 +94,7 @@ export function createGraphActions(h: GraphActionsHost) {
     const full = (raw: string): string => `${flow}/${normalizeFlowName(raw)}`;
     // G-192: checked before the request; a refused name re-opens with what was typed.
     await promptUntilDone(
-      `New ${flow} branch name`,
+      branchPrompt(`New ${flow} branch name`, startPoint),
       { title: `Start ${flow}`, confirmLabel: 'Start', placeholder: 'short-name', validate: (v) => refNameProblem(full(v), h.refKnowledge.localNames) },
       (raw) => mutate('/branch', { name: full(raw), start_point: startPoint, checkout: true }, `${label} branch created`, full(raw)),
     );
@@ -140,7 +148,7 @@ export function createGraphActions(h: GraphActionsHost) {
 
   async function createBranchAt(startPoint: string): Promise<void> {
     await promptUntilDone(
-      'New branch name',
+      branchPrompt('New branch name', startPoint),
       { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch', validate: (v) => refNameProblem(v, h.refKnowledge.localNames) },
       (name) => mutate('/branch', { name, start_point: startPoint, checkout: true }, 'Branch created', name),
     );
@@ -186,7 +194,7 @@ export function createGraphActions(h: GraphActionsHost) {
 
   async function createBranchFrom(ref: string): Promise<void> {
     await promptUntilDone(
-      `New branch from ${ref}`,
+      branchPrompt('New branch name', ref),
       { title: 'Create branch', confirmLabel: 'Create', placeholder: 'feature/my-branch', validate: (v) => refNameProblem(v, h.refKnowledge.localNames) },
       (name) => mutate('/branch', { name, start_point: ref, checkout: true }, 'Branch created', name),
     );

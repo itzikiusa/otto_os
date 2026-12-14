@@ -29,8 +29,14 @@ for (const direction of ['ltr', 'rtl']) {
     const browse = coach.getByRole('button', { name: 'Browse…', exact: true });
     await browse.scrollIntoViewIfNeeded();
     await expectFullyInViewport(page, browse);
-    await expect(coach.getByPlaceholder('my-project', { exact: true })).toHaveAccessibleName('Workspace name');
-    await expect(coach.getByPlaceholder('~/code/my-project')).toHaveAccessibleName('Workspace folder');
+    // Example paths can change to fit narrow screens. Check what a user can
+    // locate by its accessible name and make sure neither field is prefilled.
+    for (const name of ['Workspace name', 'Workspace folder']) {
+      const field = coach.getByRole('textbox', { name, exact: true });
+      await expect(field).toBeVisible();
+      await expect(field).toHaveValue('');
+    }
+    await expect(coach.getByRole('button', { name: 'Create workspace' })).toBeDisabled();
     await page.locator('.coach-wrap').evaluate((el) => { el.scrollTop = 0; });
     await page.screenshot({ path: info.outputPath('onboarding.png') });
   });

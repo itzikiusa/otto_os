@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SecurityFirstReport from './SecurityFirstReport.svelte';
+  import { reportOpener, type ReportView } from './reportEditor';
   import { onMount, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { api } from '../../../lib/api/client';
@@ -6,31 +8,47 @@
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
   import { announceShown } from '../../../lib/announce.svelte';
   import { toasts } from '../../../lib/toast.svelte';
-  import Icon from '../../../lib/components/Icon.svelte';
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import LazyMount from '../../../lib/components/LazyMount.svelte';
+  import ReportNavigation from './ReportNavigation.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type {
     ConfirmPassiveAudit, DiscoveredEndpoint, PassiveAuditTarget, ProjectPassiveAudit, ProjectScans, RunDastRequest,
-    ScanSettings, SecurityCheck, SecurityFinding, SecurityManageAction,
-    SecurityScanDetail, SecurityScanSummary, SecuritySchedule, SecuritySeverity,
-    StartSecurityScanRequest,
+    ScanSettings, SecurityCheck, SecurityFinding, SecurityManageAction, SecurityScanDetail,
+    SecurityScanSummary, SecuritySchedule, SecuritySeverity, StartSecurityScanRequest,
   } from '../../../lib/api/types';
   import { confirmer } from '../../../lib/confirm.svelte';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { IdeDiagnostic } from '../store/ideTypes';
-  import { diagnostics, latestFileScan, projectSecurityPath, scanDetailChanged } from './projectSecurityData';
+  import { EditorReportRefresh } from './editorReportRefresh.svelte';
+  import { linkReview } from './reviewLink';
+  import { auth } from '../../../lib/stores/auth.svelte';
+  import { ws } from '../../../lib/stores/workspace.svelte';
+  import { chooseReport, latestFileScan, projectSecurityPath, readScanDetail, scanDetailChanged } from './projectSecurityData';
   import { getSecurityUiState, setSecurityUiState, type SecurityGroupBy, type SecurityRelevanceFilter } from './projectSecurity.svelte';
   import {
-    buildScannedScopeSummary, countActiveSecondaryFilters, engineLabel, filterFindings,
-    groupFindings, summarizeFindings, type SecurityComparisonFilter,
+    buildScannedScopeSummary, countActiveSecondaryFilters, filterFindings,
+    groupFindings, summarizeFindings, type SecurityFilterState, type ReachFilter,
   } from './securityViewModel';
+  import SecurityTrend from './SecurityTrend.svelte';
+  import { SeverityVisibility } from './severityVisibility.svelte';
+  import { lookupCandidates } from './securityLookup';
+  import { bulkReview, countOutside, promptSuppression, pruneSelection } from './bulkReview';
+  import { reviewRows, reviewState, selectableIds, type ReviewFilter } from './securityReportActions';
+  import SecurityImport from './SecurityImport.svelte';
+  import SecurityReviewCounts from './SecurityReviewCounts.svelte';
   import { clearSnippetCache } from './securitySnippet';
-  import { downloadJsonReport, downloadMarkdownReport, downloadSarifReport } from './securityReportExport';
+  import { reportExports } from './securityReportExport';
   import { activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt } from './securityDastPrompts';
+  import SecurityResults from './SecurityResults.svelte';
+  import { focusCollapsedControl, GROUP_PAGE_SIZE, ReportReturn, reportQuickFilters } from './reportReturn';
   import SecurityFindingGroup from './SecurityFindingGroup.svelte';
   import SecurityFindingsToolbar from './SecurityFindingsToolbar.svelte';
+  import SecurityReviewRules from './SecurityReviewRules.svelte';
   import SecurityRoutesPanel from './SecurityRoutesPanel.svelte';
   import SecurityReportBar from './SecurityReportBar.svelte';
   import SecurityScanScopePicker from './SecurityScanScopePicker.svelte';
@@ -45,19 +63,20 @@
     roots?: string[];
     onBack: () => void;
     onOpen: (finding: SecurityFinding) => void;
+    reportView: ReportView;
     onDraft: (finding: SecurityFinding) => void;
     onAudit?: () => void;
     onDiagnostics: (items: IdeDiagnostic[]) => void;
   }
 
-  let { projectId, projectName, roots = [], onBack, onOpen, onDraft, onAudit, onDiagnostics }: Props = $props();
+  let { projectId, projectName, roots = [], onBack, onOpen, reportView, onDraft, onAudit, onDiagnostics }: Props = $props();
   const initialUi = untrack(() => getSecurityUiState(projectId));
-
-  const checkLabels: [SecurityCheck, string][] = [
-    ['vulnerability', 'Dependencies'], ['secret', 'Secrets'], ['misconfiguration', 'Misconfiguration'],
-    ['license', 'Licenses'], ['sast', 'Source analysis'],
-  ];
-
+  const Compare = lazyComponent(() => import('./SecurityCompare.svelte'));
+  const Continuity = lazyComponent(() => import('./ReviewContinuity.svelte'));
+  let comparing = $state('');
+  let continuityOpen = $state(false);
+  const Handoff = lazyComponent(() => import('./SecurityHandoff.svelte'));
+  let followUp = $state.raw<{ projectId: string; finding: SecurityFinding; scan: SecurityScanSummary } | null>(null);
   let overview = $state.raw<ProjectScans | null>(null);
   let detail = $state.raw<SecurityScanDetail | null>(null);
   let selected = $state(initialUi.selected);
@@ -69,7 +88,9 @@
   let showRoutes = $state(false);
   let showFilters = $state(initialUi.showFilters);
   let showSuppressed = $state(initialUi.showSuppressed);
-  let severity = $state(initialUi.severity);
+  let reviewFilter = $state<ReviewFilter>(initialUi.reviewFilter ?? 'all');
+  let metadata = $state.raw(initialUi.metadata);
+  const levels = untrack(() => new SeverityVisibility(projectId, initialUi.severity));
   let checkFilter = $state(initialUi.checkFilter);
   let engineFilter = $state(initialUi.engineFilter);
   let repoFilter = $state(initialUi.repoFilter);
@@ -78,15 +99,15 @@
   let groupBy = $state<SecurityGroupBy>(initialUi.groupBy);
   let search = $state(initialUi.search);
   let debouncedSearch = $state(initialUi.search);
-  let fixAvailableOnly = $state(false);
-  let hasCveOnly = $state(false);
-  let comparisonFilter = $state<SecurityComparisonFilter>('all');
+  const reportReturn: ReportReturn = untrack(() => new ReportReturn(projectId, () => detail?.scan, () => ({ ...quick })));
+  const quickFilters = reportQuickFilters(reportReturn, initialUi.selected);
+  const quick = $state(quickFilters.initial);
   let forceExpanded = $state<boolean | null>(null);
   let forceExpandedSeq = $state(0);
   let selectedFingerprints = new SvelteSet<string>();
   let selectedScanRoots = $state<string[] | null>(initialUi.selectedScanRoots);
   let customScopeOpen = $state(false);
-  let limit = $state(100);
+  let limit = $state(GROUP_PAGE_SIZE);
   let cron = $state('');
   let timezone = $state('UTC');
   let excludes = $state('');
@@ -100,11 +121,12 @@
   let auditUrl = $state('');
   let auditError = $state('');
   let editingUrl = $state(false);
-  let importInput = $state<HTMLInputElement>();
+  let importer = $state<ReturnType<typeof SecurityImport>>();
+  let results = $state<ReturnType<typeof SecurityResults>>();
   let request = 0;
   let alive = true;
   let poller: Poller | undefined;
-  let lastDiagnostics: SecurityScanSummary | undefined;
+  const editorReport = new EditorReportRefresh();
 
   const base = $derived(projectSecurityPath(projectId));
   const projectRoots = $derived(overview?.roots?.length ? overview.roots : roots);
@@ -117,6 +139,8 @@
   const validSelectedRoots = $derived(
     selectedScanRoots ? selectedScanRoots.filter((r) => projectRoots.includes(r)) : null,
   );
+  const invalidScope = $derived(validSelectedRoots?.length === 0);
+  const showScope = $derived(projectRoots.length > 1 || selectedScanRoots !== null);
   const passiveCandidate = $derived(passive?.candidates.find((candidate) => candidate.run_config_id === passiveConfig));
   const auditTarget = $derived(ide.runConfigs.find((config) => config.id === auditConfig) ?? ide.runConfigs[0]);
   const confirmedHere = $derived(confirmationFor(passive, passiveConfig));
@@ -130,17 +154,28 @@
     : grant?.invalid_reason ? `Paused: ${grant.invalid_reason}`
     : passive?.active_schedule.blocked ? `Off · ${passive.active_schedule.blocked}` : 'Off');
 
-  const suppressions = $derived(detail?.annotations.suppressions ?? {});
+  const visibleDetail = $derived(levels.visible(detail));
+  const allReviews = $derived(reviewState(detail));
+  const { inProgress, suppressions, falsePositives, counts } = $derived(allReviews);
+  const reviewMatches = $derived(reviewRows(visibleDetail?.findings ?? [], showSuppressed ? reviewFilter : 'all', allReviews));
   const existing = $derived(new Set(detail?.annotations.existing));
   const baseline = $derived(new Set(detail?.annotations.baseline));
-  const filterState = $derived({ severity, checkFilter, engineFilter, repoFilter, relevanceFilter, reachFilter, search: debouncedSearch, showSuppressed, fixAvailableOnly, hasCveOnly, comparisonFilter });
-  const summary = $derived(summarizeFindings(detail, showSuppressed, relevanceFilter));
+  const filterState = $derived({ metadata, reviewFilter, severity: levels.priority, checkFilter, engineFilter, repoFilter, relevanceFilter, reachFilter, search: debouncedSearch, showSuppressed, ...quick });
+  const summaryRows = $derived(detail === visibleDetail ? reviewMatches : reviewRows(detail?.findings ?? [], showSuppressed ? reviewFilter : 'all', allReviews));
+  const summary = $derived(summarizeFindings(detail, showSuppressed, relevanceFilter, suppressions, summaryRows));
+  const visibleSummary = $derived(detail === visibleDetail ? summary : summarizeFindings(visibleDetail, showSuppressed, relevanceFilter, suppressions, reviewMatches));
   const scannedScope = $derived(buildScannedScopeSummary(detail, projectRoots));
-  const filteredFindings = $derived(filterFindings(detail?.findings ?? [], suppressions, filterState, existing));
-  const groups = $derived(groupFindings(filteredFindings, groupBy));
+  const repoLabels = $derived(scannedScope?.labels);
+  const candidates = $derived(lookupCandidates(reviewMatches, debouncedSearch, reachFilter));
+  const filteredFindings = $derived(filterFindings(candidates.rows, suppressions, { ...filterState, search: candidates.search }, existing));
+  const groups = $derived(groupFindings(filteredFindings, groupBy, repoLabels));
   const visibleGroups = $derived(groups.slice(0, limit));
+  const matchingIds = $derived(selectableIds(groups, suppressions));
+  const displayedIds = $derived(groups.length > limit ? selectableIds(visibleGroups, suppressions) : matchingIds);
+  $effect(() => { if (selectedFingerprints.size) pruneSelection(selectedFingerprints, matchingIds); });
+  const hiddenCount = $derived(countOutside(selectedFingerprints, displayedIds));
   const hasMultiGroups = $derived(groups.some((g) => g.findings.length > 1));
-  const activeSecondaryFilters = $derived(countActiveSecondaryFilters(filterState));
+  const activeSecondaryFilters = $derived(countActiveSecondaryFilters(filterState) + levels.hidden.length);
   const isTruncated = $derived(Boolean(detail?.truncated || detail?.scan.truncated));
   const liveProgress = $derived(
     detail?.scan.status === 'queued' || detail?.scan.status === 'running'
@@ -148,8 +183,8 @@
       : null,
   );
   const completed = $derived((overview?.scans ?? []).filter((scan) => scan.status === 'completed'));
-  const maxTrend = $derived(Math.max(1, ...completed.slice(0, 8).map((scan) => scan.count)));
-  const when = (date: string, timeZone?: string) => new Date(date).toLocaleString(undefined, { timeZone });
+  const hasHistory = $derived(existing.size > 0 || completed.some(s => s.created_at < (detail?.scan.created_at ?? '')));
+  const when = (date: string, timeZone?: string) => Number.isFinite(Date.parse(date)) ? new Date(date).toLocaleString(undefined, { timeZone }) : 'Date unavailable';
 
   $effect(() => {
     const q = search;
@@ -160,16 +195,18 @@
 
   $effect(() => {
     setSecurityUiState(projectId, {
-      selected, showSettings, showFilters, severity, checkFilter, engineFilter,
+      selected, showSettings, showFilters, metadata, reviewFilter, severity: levels.priority, checkFilter, engineFilter,
       repoFilter, relevanceFilter, reachFilter, groupBy, search, showSuppressed, selectedScanRoots,
     });
   });
 
   $effect(() => {
-    void [selected, severity, checkFilter, engineFilter, repoFilter, relevanceFilter, reachFilter, groupBy, debouncedSearch, showSuppressed, fixAvailableOnly, hasCveOnly, comparisonFilter];
-    limit = 100;
+    void [selected, metadata, levels.priority, levels.hidden, checkFilter, engineFilter, repoFilter, relevanceFilter, reachFilter, groupBy, debouncedSearch, showSuppressed, reviewFilter, quick.fixAvailableOnly, quick.hasCveOnly, quick.comparisonFilter];
+    limit = GROUP_PAGE_SIZE;
   });
-
+  // A saved view that asks for reviewed rows stays empty when no rows qualify.
+  // Clearing that filter automatically would silently replace it with all rows.
+  $effect(() => { if (!showSuppressed) reviewFilter = 'all'; });
   $effect(() => { void selected; selectedFingerprints.clear(); forceExpanded = null; });
 
   function resetSettings(saved: ProjectScans) {
@@ -206,8 +243,10 @@
 
   async function refresh(preferred?: string, signal?: AbortSignal): Promise<void> {
     const current = ++request;
+    editorReport.invalidate(!signal);
     if (preferred && preferred !== selected) {
-      selected = preferred;
+      clearSnippetCache(); selected = preferred; quickFilters.change(selected, quick);
+      if (reachFilter === 'needs_review') reachFilter = 'all';
       detail = null;
     }
     if (!detail) error = '';
@@ -216,8 +255,7 @@
       const query = isActivePoll ? '?include_engines=false&include_dast=false' : !overview ? '?include_latest_detail=true' : '';
       const next = await api.get<ProjectScans>(`${base}${query}`, signal);
       if (!alive || current !== request) return;
-      const id = preferred || selected;
-      const choice = next.scans.find((item) => item.id === id) ?? next.scans[0];
+      const choice = chooseReport(next.scans, preferred, selected, { user: auth.me?.id, workspace: ws.currentId, project: projectId });
       const last = latestFileScan(next.scans);
       const wasActive = !!active; const hadProgress = !!active?.progress;
       overview = isActivePoll && overview
@@ -226,19 +264,16 @@
       if (wasActive !== !!active || hadProgress !== !!active?.progress) poller?.reschedule?.();
       if (!settings) resetSettings(overview);
       selected = choice?.id ?? '';
-      if (detail && detail.scan.id !== selected) detail = null;
+      quickFilters.change(selected, quick);
+      if (detail && detail.scan.id !== selected) { clearSnippetCache(); detail = null; }
       const readDetail = !signal || scanDetailChanged(detail?.scan, choice);
-      const readDiagnostics = !signal || scanDetailChanged(lastDiagnostics, last);
+      const readDiagnostics = !signal || scanDetailChanged(editorReport.last, last);
       const emb = next.latest_detail ?? null;
-      const scan = !readDetail ? detail : !choice ? null : emb?.scan.id === choice.id ? emb : await api.get<SecurityScanDetail>(`${base}/scans/${choice.id}`, signal);
-      const diagnosticScan = !readDiagnostics || !last ? null : last.id === scan?.scan.id ? scan : emb?.scan.id === last.id ? emb : await api.bg.get<SecurityScanDetail>(`${base}/scans/${last.id}`, signal);
+      const scan = !readDetail ? detail : !choice ? null : emb?.scan.id === choice.id ? emb : await readScanDetail(base, choice.id, signal);
       if (!alive || current !== request) return;
-      if (readDetail) detail = scan;
-      if (readDiagnostics) {
-        onDiagnostics(diagnosticScan ? diagnostics(diagnosticScan) : []);
-        lastDiagnostics = last;
-      }
-      error = '';
+      if (readDetail) { detail = scan; limit = reportReturn.restore(() => groups) ?? limit; }
+      error = ''; loading = false;
+      if (readDiagnostics) await editorReport.update(base, last, scan?.scan.id === last?.id ? scan : emb, onDiagnostics, { signal });
     } catch (e) {
       if (alive && current === request) error = loadErrorText(e);
     } finally {
@@ -253,6 +288,8 @@
     }, { get ms() { return scanPollMs(); } });
     return () => {
       alive = false;
+      editorReport.invalidate();
+      exportNotice.clear();
       poller?.stop();
       clearSnippetCache();
     };
@@ -417,7 +454,7 @@
       selectedScanRoots = null;
       customScopeOpen = false;
     } else if (value === '__custom__') {
-      if (!validSelectedRoots || validSelectedRoots.length === 0) {
+      if (!validSelectedRoots) {
         selectedScanRoots = activeProjectRoots.length ? [...activeProjectRoots] : [...projectRoots];
       }
       customScopeOpen = true;
@@ -435,9 +472,10 @@
   }
 
   function scanNow() {
+    if (acting || active || invalidScope) return;
     void action(async () => {
       const scoped = validSelectedRoots;
-      const body: StartSecurityScanRequest | undefined = scoped && scoped.length > 0 ? { roots: scoped } : undefined;
+      const body: StartSecurityScanRequest | undefined = scoped ? { roots: scoped } : undefined;
       const result = body
         ? await api.post<{ id: string }>(`${base}/scans`, body)
         : await api.post<{ id: string }>(`${base}/scans`);
@@ -451,7 +489,7 @@
     const id = active.id;
     void action(async () => {
       await api.del(`${base}/scans/${id}`);
-      await refresh(id);
+      if (alive) await refresh();
     });
   }
 
@@ -488,15 +526,15 @@
   }
 
   async function suppress(finding: SecurityFinding) {
-    const old = detail?.annotations.suppressions[finding.fingerprint];
-    const reason = old ? null : await confirmer.promptText('Why should this finding be suppressed?', {
-      title: 'Suppress finding', confirmLabel: 'Suppress',
-      validate: (value) => value.trim() && new TextEncoder().encode(value).length <= 800
-        ? null : 'Enter a reason of 1–800 bytes.',
-    });
-    if (!old && reason === null) return;
+    if (!detail || detail.scan.status !== 'completed') return;
+    const scan_id = detail.scan.id, old = suppressions[finding.fingerprint], pr = inProgress[finding.fingerprint];
+    const review = old ? null : await promptSuppression();
+    if (!alive || selected !== scan_id || (!old && !review)) return;
     await action(async () => {
-      await manage({ action: 'set_suppression', fingerprint: finding.fingerprint, reason });
+      await manage({ action: 'review_finding', scan_id, fingerprint: finding.fingerprint,
+        ...(review ? {} : { previous: pr ? { state: 'in_progress' as const, ...pr }
+          : { state: 'not_relevant' as const, reason: old, false_positive: falsePositives.has(finding.fingerprint) } }),
+        decision: review ? { state: 'not_relevant', ...review } : { state: 'reopen' } });
       await refresh();
     });
   }
@@ -516,77 +554,75 @@
     }
   }
   function selectAllVisibleFindings() {
-    for (let i = 0; i < filteredFindings.length; i += 1) { const fp = filteredFindings[i].fingerprint; if (!suppressions[fp]) selectedFingerprints.add(fp); }
+    for (const id of displayedIds) selectedFingerprints.add(id);
   }
   async function bulkSuppressSelected() {
-    const targets = [...selectedFingerprints].filter((fp) => !suppressions[fp]);
-    if (targets.length === 0) { selectedFingerprints.clear(); return; }
-    const plural = targets.length === 1 ? 'finding' : 'findings';
-    const reason = await confirmer.promptText(`Why should these ${targets.length} ${plural} be suppressed?`, {
-      title: `Suppress ${targets.length} ${plural}`, confirmLabel: 'Suppress',
-      validate: (value) => value.trim() && new TextEncoder().encode(value).length <= 800 ? null : 'Enter a reason of 1–800 bytes.',
-    });
-    if (reason === null) return;
-    await action(async () => {
-      await Promise.all(targets.map((fingerprint) => manage({ action: 'set_suppression', fingerprint, reason })));
-      selectedFingerprints.clear();
-      await refresh();
-      toasts.success(`Suppressed ${targets.length} ${plural}`);
-    });
+    if (acting || !detail) return;
+    const reportId = detail.scan.id;
+    const stillCurrent = () => alive && selected === reportId && detail?.scan.id === reportId && detail.scan.status === 'completed';
+    await bulkReview({ selectedFingerprints, hiddenCount, projectName, reportId, suppressions,
+      matchingIds: () => matchingIds, stillCurrent, action, manage, refresh: async () => { await refresh(); return !error; } });
   }
-  function exportSarif() {
+  async function linkPullRequest(repo_id: string, number: number, reconcile: boolean) {
+    const target = followUp;
+    if (!target) throw new Error('Reopen the report to finish linking.');
+    await linkReview(base, target.scan.id, target.finding.fingerprint, repo_id, number, reconcile,
+      () => alive && followUp === target && projectId === target.projectId && detail?.scan.id === target.scan.id, refresh);
+  }
+
+  const exportNotice = reportExports(toasts);
+  function exportReport(format: Parameters<typeof exportNotice.download>[0]) {
     if (detail?.scan.status !== 'completed') return;
     const id = detail.scan.id;
-    void action(async () => { await downloadSarifReport(base, id); toasts.success('Exported SARIF report'); });
-  }
-  function exportReport(format: 'markdown' | 'json') {
-    if (detail?.scan.status !== 'completed') return;
-    const id = detail.scan.id;
-    void action(async () => {
-      if (format === 'markdown') await downloadMarkdownReport(base, id, true); else await downloadJsonReport(base, id, true);
-      toasts.success(format === 'markdown' ? 'Exported Markdown report' : 'Exported JSON report');
-    });
+    void action(() => exportNotice.download(format, base, id));
   }
   function openDiscoveredEndpoint(endpoint: DiscoveredEndpoint) {
     onOpen({ fingerprint: `route:${endpoint.root}:${endpoint.method}:${endpoint.path}`, engine: endpoint.framework, check: 'sast', severity: 'low', root: endpoint.root, path: endpoint.file, line: endpoint.line ?? 1, rule: `${endpoint.method} ${endpoint.path}`, title: `${endpoint.method} ${endpoint.path}`, description: '', fix: '' });
   }
-  function importSarif(event: Event) {
-    const input = event.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = '';
-    if (!file) return;
-    void action(async () => {
-      if (file.size > 16 * 1024 * 1024) throw new Error('Choose a SARIF file smaller than 16 MiB.');
-      const sarif: unknown = JSON.parse(await file.text());
-      const result = await manage<{ scan_id: string }>({ action: 'import_sarif', sarif });
-      await refresh(result.scan_id);
-    });
-  }
-  function toggleSeverityChip(level: SecuritySeverity) { severity = severity === level ? 'all' : level; }
+  function toggleSeverityChip(level: SecuritySeverity) { levels.priority = levels.priority === level ? 'all' : level; }
   function toggleEngineChip(engine: string) { engineFilter = engineFilter === engine ? 'all' : engine; }
-  function resetAllFilters() {
-    severity = 'all'; checkFilter = 'all'; engineFilter = 'all'; repoFilter = 'all';
-    reachFilter = 'all'; relevanceFilter = 'actionable'; search = ''; debouncedSearch = '';
-    showSuppressed = false; fixAvailableOnly = false; hasCveOnly = false; comparisonFilter = 'all';
+  function resetAllFilters() { levels.showAll(); resetViewFilters(); }
+  function resetViewFilters(rule?: SecurityFilterState) {
+    levels.priority = rule?.severity ?? 'all'; checkFilter = rule?.checkFilter ?? 'all'; engineFilter = 'all'; repoFilter = 'all';
+    reachFilter = rule?.reachFilter ?? 'all'; relevanceFilter = rule?.relevanceFilter ?? 'actionable'; search = ''; debouncedSearch = '';
+    metadata = rule?.metadata; showSuppressed = rule?.showSuppressed ?? false;
+    reviewFilter = rule?.reviewFilter ?? 'all'; quick.fixAvailableOnly = false; quick.hasCveOnly = false; quick.comparisonFilter = 'all';
   }
-  function reviewGaps() {
-    const includeSuppressed = showSuppressed;
-    resetAllFilters();
-    showSuppressed = includeSuppressed;
+  function reviewGaps(filter: ReachFilter = 'needs_review') {
+    const status = { showSuppressed, reviewFilter };
+    resetViewFilters();
+    ({ showSuppressed, reviewFilter } = status);
     relevanceFilter = 'all';
-    reachFilter = 'needs_review';
+    reachFilter = filter;
   }
   function toggleExpandAllGroups() { forceExpanded = !forceExpanded; forceExpandedSeq += 1; }
 
+  // Move secondary controls with the phone chrome. Waiting for a later
+  // header measurement briefly hides the primary action after a resize.
+  $effect.pre(() => focusCollapsedControl(viewport.isPhone));
+  const secondary = $derived([
+    { label: 'API Routes', inMenu: true, disabled: acting, expanded: showRoutes, action: () => { showRoutes = !showRoutes; } },
+    { label: 'Settings', disabled: !settings || acting, expanded: showSettings, action: toggleSettings },
+    ...(onAudit ? [{ label: 'AI Audit', inMenu: true, disabled: acting, action: onAudit }] : []),
+    ...(passiveRunReady ? [{ label: 'Run passive audit', disabled: acting || passiveLoading || !!active, action: runPassive }] : []),
+  ]);
+  function toolbarMenu(): MenuItem[] {
+    return viewport.isPhone ? [...secondary.filter(item => !('inMenu' in item)), { separator: true }, ...securityMore()] : securityMore();
+  }
   function securityMore(): MenuItem[] {
-    const completed = detail?.scan.status === 'completed';
+    const savedAction = (name: string | (() => string), action: () => void): MenuItem => ({ action,
+      get label() { return typeof name === 'string' ? name : name(); },
+      get disabled() { return acting || detail?.scan.status !== 'completed'; } });
     const items: MenuItem[] = [
-      { label: 'Export report (Markdown)', disabled: acting || !completed, action: () => exportReport('markdown') },
-      { label: 'Export report (JSON)', disabled: acting || !completed, action: () => exportReport('json') },
-      { label: 'Export SARIF', disabled: acting || !completed, action: exportSarif },
-      { label: 'Import SARIF', disabled: acting, action: () => importInput?.click() },
+      savedAction('Export report (Markdown)', () => exportReport('markdown')),
+      savedAction('Export report (JSON)', () => exportReport('json')),
+      savedAction('Export review counts (JSON)', () => exportReport('status')),
+      savedAction('Export SARIF', () => exportReport('sarif')),
+      savedAction('Compare with SARIF…', () => { exportNotice.clear(); comparing = detail?.scan.id ?? ''; }),
+      savedAction('Review continuity…', () => { exportNotice.clear(); continuityOpen = true; }),
+      { label: 'Import SARIF', disabled: acting, action: () => importer?.pick() },
       { label: showRoutes ? 'Hide API routes / OpenAPI' : 'Discover API routes / OpenAPI', disabled: acting, action: () => { showRoutes = !showRoutes; } },
-      { label: overview?.baseline && overview.baseline === detail?.scan.id ? 'Clear baseline' : 'Set baseline', disabled: acting || !completed, action: selectBaseline },
+      savedAction(() => overview?.baseline && overview.baseline === detail?.scan.id ? 'Clear baseline' : 'Set baseline', selectBaseline),
     ];
     if (passiveRunReady) {
       items.push({ label: 'Run active scan (Nuclei)…', disabled: acting || passiveLoading || !!active, action: () => void runActiveDast() });
@@ -600,81 +636,75 @@
 </script>
 
 {#snippet findingsSection()}
+  {#if counts.pending || counts.dismissed || reviewFilter !== 'all'}
+    <SecurityReviewCounts {counts} flagged={allReviews.flaggedCount} {showSuppressed} bind:reviewFilter
+      onToggle={() => { const show = !showSuppressed; resetViewFilters(); showSuppressed = show; if (show) relevanceFilter = 'all'; }} />
+  {/if}
+  {#if detail?.scan.status === 'completed'}
+    <SecurityReviewRules {projectId} scanId={detail.scan.id} reports={completed} findings={detail.findings} reviews={allReviews}
+      hidden={levels.hidden} filters={filterState} onApply={resetViewFilters} />
+  {/if}
   <SecurityFindingsToolbar
-    bind:search bind:groupBy bind:showFilters bind:severity bind:checkFilter bind:engineFilter
-    bind:repoFilter bind:reachFilter bind:relevanceFilter bind:showSuppressed bind:fixAvailableOnly bind:hasCveOnly bind:comparisonFilter
-    hasExistingHistory={existing.size > 0} {hasMultiGroups} allExpanded={Boolean(forceExpanded)}
-    selectedCount={selectedFingerprints.size} {acting} {activeSecondaryFilters} {summary}
-    groupCount={groups.length} findingCount={filteredFindings.length}
+    {repoLabels} bind:search bind:metadata bind:groupBy bind:showFilters bind:severity={levels.priority} bind:checkFilter bind:engineFilter
+    bind:repoFilter bind:reachFilter bind:relevanceFilter bind:showSuppressed bind:fixAvailableOnly={quick.fixAvailableOnly} bind:hasCveOnly={quick.hasCveOnly} bind:comparisonFilter={quick.comparisonFilter}
+    hiddenSeverities={levels.hidden} onToggleHidden={(level) => levels.toggle(level, detail, selectedFingerprints)}
+    hasExistingHistory={hasHistory} {hasMultiGroups} allExpanded={Boolean(forceExpanded)}
+    selectedCount={selectedFingerprints.size} {hiddenCount}
+    onSelectMatching={groups.length > limit ? () => {
+      for (const id of matchingIds) selectedFingerprints.add(id);
+    } : undefined} {acting} {activeSecondaryFilters} summary={visibleSummary} hiddenBySeverity={(detail?.findings.length ?? 0) - (visibleDetail?.findings.length ?? 0)}
+    groupCount={groups.length} findings={filteredFindings} {detail} reviews={allReviews}
     onReset={resetAllFilters} onToggleExpandAll={toggleExpandAllGroups}
     onSelectAllVisible={selectAllVisibleFindings} onClearSelection={() => selectedFingerprints.clear()}
-    onBulkSuppress={() => void bulkSuppressSelected()}
+    onBulkSuppress={detail?.scan.status === 'completed' ? () => void bulkSuppressSelected() : undefined}
   />
   {#if groups.length === 0}
-    <EmptyState
-      icon="shield"
-      title={detail?.findings.length ? 'No matching findings' : 'No findings in this scan'}
-      body={detail?.findings.length && (activeSecondaryFilters > 0 || search.trim()) ? 'Try clearing a filter or showing runtime-mitigated findings.' : undefined}
-      actionLabel={detail?.findings.length && (activeSecondaryFilters > 0 || search.trim()) ? 'Reset filters' : undefined}
-      onaction={detail?.findings.length && (activeSecondaryFilters > 0 || search.trim()) ? resetAllFilters : undefined}
+    {@const filtered = !!detail?.findings.length && (activeSecondaryFilters > 0 || !!search.trim())}
+    {@const reviewed = !filtered && !!detail?.findings.length && counts.pending + counts.dismissed === detail.findings.length}
+    <EmptyState icon="shield"
+      title={reviewed ? 'No open findings among loaded results' : detail?.findings.length ? 'No matching findings' : scannedScope?.unavailable.size || isTruncated || detail?.scan.skipped?.length
+        ? 'No visible findings · Coverage incomplete' : 'No findings in this scan'}
+      body={reviewed ? 'Choose “Include reviewed findings” to see items in progress or marked not relevant.' : filtered ? 'Try clearing a filter or showing runtime-mitigated findings.' : undefined}
+      actionLabel={filtered ? 'Reset filters' : undefined} onaction={filtered ? resetAllFilters : undefined}
     />
   {:else}
-    <div class="sec-results">
-      <div class="sec-columns" aria-hidden="true">
-        <span>Priority</span><span>Finding and location</span><span>Evidence</span><span>Resolution</span>
-      </div>
-      <ul class="sec-groups" aria-label="Security findings">
-        {#each visibleGroups as group (group.key)}
+    <SecurityResults bind:this={results} reportId={detail?.scan.id} {visibleGroups} total={groups.length} onMore={() => { limit += GROUP_PAGE_SIZE; }}>
+      {#snippet children(group, registerDraft)}
           <SecurityFindingGroup
-            {group} onlyGroup={groups.length === 1} {suppressions} {existing} {baseline} {acting} {forceExpanded} {forceExpandedSeq}
+            {group} {repoLabels} {reportReturn} onlyGroup={groups.length === 1} {registerDraft} {suppressions} {falsePositives} {existing} {baseline} {acting} {forceExpanded} {forceExpandedSeq}
             selectedSet={selectedFingerprints} onToggleSelect={toggleSelectFingerprints}
-            {onOpen} {onDraft} {traceRoots} onSuppress={(finding) => void suppress(finding)}
+            review={detail?.scan.status === 'completed' ? { base, projectId, scanId: detail.scan.id, outcomes: detail.annotations.outcomes, onchanged: () => refresh() } : undefined}
+            {inProgress} onFollowUp={detail?.scan.status === 'completed' ? (finding) => {
+              if (detail) followUp = { projectId, finding, scan: detail.scan };
+            } : undefined}
+            onOpen={reportOpener(ide, reportView)} {onDraft} {traceRoots} onSuppress={(finding) => void suppress(finding)}
           />
-        {/each}
-      </ul>
-    </div>
-    {#if groups.length > limit}
-      <div class="sec-more-wrap">
-        <button type="button" class="btn small" onclick={() => { limit += 100; }}>
-          Show more findings ({groups.length - limit} more {groups.length - limit === 1 ? 'group' : 'groups'})
-        </button>
-      </div>
-    {/if}
+      {/snippet}
+    </SecurityResults>
   {/if}
 {/snippet}
 
-<PageHeader title="Security" subtitle={projectName} icon="shield" more={securityMore}>
+<PageHeader title="Security" subtitle={projectName} icon={viewport.isPhone ? undefined : 'shield'} more={toolbarMenu}>
   {#snippet leading()}
-    <button type="button" class="btn small ghost back" onclick={onBack} aria-label="Back to IDE" title="Back to IDE">
-      <Icon name="chevronLeft" size={14} /><span>Back to IDE</span>
-    </button>
+    <ReportNavigation {reportReturn} {onBack} jump={visibleGroups.length ? results?.focusFirst : undefined} draftButton={results?.getDraftButton()} />
   {/snippet}
   {#snippet actions()}
-    <button type="button" class="btn small ghost" onclick={() => { showRoutes = !showRoutes; }}
-      disabled={acting} aria-expanded={showRoutes}>API Routes</button>
-    <button type="button" class="btn small ghost" onclick={toggleSettings}
-      disabled={!settings || acting} aria-expanded={showSettings}>Settings</button>
-    {#if onAudit}
-      <button type="button" class="btn small ghost" onclick={onAudit} disabled={acting}>AI Audit</button>
-    {/if}
-    {#if passiveRunReady}
-      <button type="button" class="btn small ghost" onclick={runPassive} disabled={acting || passiveLoading || !!active}>Run passive audit</button>
+    {#if !viewport.isPhone}
+      {#each secondary as item (item.label)}
+        <button type="button" class="btn small ghost" data-report-control onclick={item.action} disabled={item.disabled}
+          aria-expanded={'expanded' in item ? item.expanded : undefined}>{item.label}</button>
+      {/each}
     {/if}
     {#if active}
-      <button type="button" class="btn small" onclick={cancel} disabled={acting}>Cancel scan</button>
+      <button type="button" class="btn small" onclick={cancel} disabled={acting} aria-label="Cancel scan">{viewport.isPhone ? 'Cancel' : 'Cancel scan'}</button>
     {:else if overview?.scans.length}
-      <button
-        type="button"
-        class="btn small primary"
-        onclick={scanNow}
-        disabled={acting || (customScopeOpen && (!validSelectedRoots || validSelectedRoots.length === 0))}
-      >Scan now</button>
+      <button type="button" class="btn small primary" onclick={scanNow} disabled={acting || invalidScope} aria-label="Scan now">{viewport.isPhone ? 'Scan' : 'Scan now'}</button>
     {/if}
   {/snippet}
 </PageHeader>
 
 <PageBody width="full">
-  <input hidden type="file" accept=".sarif,.json,application/sarif+json" bind:this={importInput} onchange={importSarif} />
+  <SecurityImport bind:this={importer} bind:busy={acting} {manage} onsaved={(id) => refresh(id)} />
   <div class="security" data-testid="ide-security-page">
     {#if loading}
       <LoadState what="project security" variant="page" loading empty />
@@ -682,11 +712,13 @@
       <EmptyState variant="page" headingLevel={2} tone="error" title="Couldn’t load security scans"
         body={error} actionLabel="Retry" onaction={() => { loading = true; void refresh(); }} />
     {:else}
+      <LoadState what="editor diagnostics" variant="compact" empty loading={editorReport.retrying} error={editorReport.error}
+        onretry={() => void editorReport.update(base, latestFileScan(overview?.scans ?? []), null, onDiagnostics, { retry: true })} />
       {#if error && detail}<p class="sec-error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
 
       {#if showSettings && settings}
         <SecuritySettingsPanel
-          {base} bind:settings {checkLabels} roots={projectRoots}
+          {base} bind:settings roots={projectRoots}
           bind:excludes bind:cron bind:timezone {schedulePreview}
           {acting} active={!!active} {passive} bind:passiveConfig bind:passiveScheduled
           {passiveError} {passiveLoading} {passiveCandidate} {confirmedHere}
@@ -710,26 +742,24 @@
       {#if overview?.schedule && !showSettings}
         <p class="sec-muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>
       {/if}
-      <SecurityReportBar {overview} multiRoot={projectRoots.length > 1} {selected} {when} active={!!active}
-        nextCount={customScopeOpen || validSelectedRoots?.length ? validSelectedRoots?.length ?? 0 : null}
-        onSelect={(id) => { limit = 100; void refresh(id); }}>
-        {#if projectRoots.length > 1 && !active}
+      <SecurityReportBar {overview} multiRoot={showScope} {selected} {when} active={!!active}
+        nextCount={validSelectedRoots?.length ?? null}
+        onSelect={(id) => { limit = GROUP_PAGE_SIZE; void refresh(id); }}>
+        {#if showScope && !active}
           <SecurityScanScopePicker {projectRoots} {activeProjectRoots} bind:selectedScanRoots bind:customScopeOpen onScopeSelect={handleScopeSelect} onToggleRoot={toggleCustomScanRoot} />
         {/if}
       </SecurityReportBar>
 
       {#if !overview?.scans.length}
-        <EmptyState variant="page" headingLevel={2} icon="shield" title="No security scans yet"
-          body="Run a scan to review findings and build a project history." actionLabel="Scan now" onaction={scanNow} />
+        <SecurityFirstReport {invalidScope} {acting} {showSettings} {scanNow} />
       {:else}
         {#if detail}
-          <SecurityScanStatus
-            {detail} {scannedScope} {summary} {isTruncated} {liveProgress}
-            {severity} {engineFilter} {repoFilter} {relevanceFilter}
+          <SecurityScanStatus {detail} {scannedScope} {summary} {isTruncated} {liveProgress}
+            severity={levels.priority} {engineFilter} {repoFilter} {relevanceFilter} {reachFilter}
             onReviewGaps={reviewGaps} onToggleSeverity={toggleSeverityChip} onToggleEngine={toggleEngineChip}
             onToggleRepo={(path) => { repoFilter = repoFilter === path ? 'all' : path; }}
             onToggleMitigated={() => { relevanceFilter = relevanceFilter === 'runtime_mitigated' ? 'actionable' : 'runtime_mitigated'; }}
-          />
+            onContinuity={() => { exportNotice.clear(); continuityOpen = true; }} />
         {/if}
 
         {#if !detail && error}
@@ -745,52 +775,25 @@
         {:else if detail?.scan.status === 'cancelled'}
           <p use:announceShown={'Scan canceled'}>Scan canceled</p>
         {:else if detail}
-          {#each detail.scan.skipped ?? [] as note, index (index)}
-            <p class={note.failed ? 'sec-error' : 'sec-muted'}>{note.failed ? note.reason : `${engineLabel(note.engine)} skipped: ${note.reason}`}</p>
-          {/each}
           {@render findingsSection()}
         {/if}
 
-        {#if completed.length > 1}
-          <details class="sec-trend"><summary>Finding trend</summary>
-            <ul aria-label="Findings in recent completed scans">
-              {#each completed.slice(0, 8).reverse() as scan (scan.id)}
-                <li><span>{when(scan.created_at)}</span>
-                  <meter value={scan.count} min="0" max={maxTrend} aria-label={`${scan.count} findings`}></meter>
-                  <span>{scan.count}</span></li>
-              {/each}
-            </ul>
-          </details>
-        {/if}
+        <SecurityTrend {completed} scan={detail?.scan} {isTruncated} {when} />
       {/if}
     {/if}
   </div>
 </PageBody>
 
+{#if comparing}
+  <LazyMount lazy={Compare} what="report comparison" quiet onerror={() => comparing = ''} props={{ base, scanId: comparing, onclose: () => comparing = '' }} />
+{:else if continuityOpen && detail?.scan.status === 'completed'}
+  <LazyMount lazy={Continuity} what="review continuity" quiet onerror={() => continuityOpen = false} props={{ base, detail, completed, onchanged: () => refresh(), onclose: () => continuityOpen = false }} />
+{:else if followUp && followUp.projectId === projectId && followUp.scan.id === detail?.scan.id}
+  <LazyMount lazy={Handoff} what="the follow-up draft" quiet onerror={() => followUp = null} props={{ ...followUp, onlink: linkPullRequest, onclose: () => followUp = null }} />
+{/if}
+
 <style>
-  .back:dir(rtl) :global(svg) { transform: scaleX(-1); }
-  @media (max-width: 640px) { .back span { display: none; } }
   .security { container: security / inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); min-inline-size: 0; max-inline-size: var(--list-col); margin-inline: auto; padding-block-end: var(--sp-8); }
   .sec-muted { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
   .sec-error { margin: 0; font-size: var(--fs-s); color: var(--danger); overflow-wrap: anywhere; }
-  .sec-results { container: findings / inline-size; min-inline-size: 0; }
-  .sec-groups { list-style: none; margin: 0; padding: 0; }
-  .sec-columns {
-    display: grid;
-    grid-template-columns: 90px minmax(0, 1fr) minmax(120px, 15%) minmax(112px, 14%) 18px;
-    gap: var(--sp-5);
-    background: var(--surface-2);
-    border-block: 1px solid var(--border);
-    padding: var(--sp-4);
-    padding-inline-start: 40px;
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-    font-weight: 500;
-  }
-  @container findings (max-width: 800px) { .sec-columns { display: none; } }
-  .sec-more-wrap { display: flex; justify-content: center; }
-  .sec-trend { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); padding: var(--sp-5); }
-  .sec-trend ul { list-style: none; margin: var(--sp-4) 0 0; padding: 0; }
-  .sec-trend li { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-4); padding-block: var(--sp-2); font-size: var(--fs-s); }
-  .sec-trend meter { min-inline-size: 50px; flex: 1; }
 </style>

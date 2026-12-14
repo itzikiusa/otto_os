@@ -11,13 +11,14 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { isTauri } from '../../lib/desktop';
   import { openExternal } from '../../lib/external';
+  import { newId } from '../../lib/id';
   import { loadErrorText } from '../../lib/loadError';
-  import { lsGet, lsSet } from '../../lib/storage';
+  import { lsGet, lsRemove, lsSet } from '../../lib/storage';
   import { auth } from '../../lib/stores/auth.svelte';
   import { phoneDevice } from '../../lib/stores/phoneDevice.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { sectionLabel } from './sections';
-  import { parseRemote, remoteFingerprint, remoteLabels, remoteSuggestion, savedComputers, serializeComputers, tailnetMacs, type SavedComputer } from './remoteComputer';
+  import { parseRemote, remoteComputerKey, remoteDisplayName, remoteFingerprint, remoteLabels, remoteSuggestion, savedComputers, serializeComputers, tailnetMacs, type SavedComputer } from '../../lib/remoteComputer';
   import RemoteMcpConfig from './RemoteMcpConfig.svelte';
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
@@ -26,38 +27,52 @@
   // mode show just the address field, never account history or tailnet data.
   let { onclose }: { onclose?: () => void } = $props();
   const current = daemonOrigin();
-  const key = $derived(!onclose && auth.me && !auth.isImpersonating ? `otto.remoteComputers:${current}:${auth.me.id}` : null);
+  const key = $derived(!onclose && auth.me && !auth.isImpersonating ? remoteComputerKey(current, auth.me.id) : null);
   let address = $state('');
   const target = $derived(parseRemote(address, current));
   const suggestion = $derived(remoteSuggestion(address, current));
   let labels = $state<Record<string, string>>({});
   let error = $state('');
+  let errorOrigin = $state('');
+  const addressError = $derived(errorOrigin ? '' : error);
   let field: HTMLInputElement;
   let saved = $state<SavedComputer[]>([]);
   const canPair = $derived(!!key && isTauri && !phoneDevice.isPairedPhone);
   const paired = $derived(saved.some(item => item.origin === target.origin && item.fingerprint));
   let opening = $state('');
+  let removing = $state(false);
+  let forgottenProfile = $state('');
   let peers = $state<string[]>([]);
   let loading = $state(false);
   let loadError = $state('');
   let emptyText = $state('');
+  const changedElsewhere = 'This computer changed in another window. Check the saved entry and try again.';
+  // A different window may have removed the row while the request was pending.
+  // Report that failure without marking an unrelated address draft invalid.
+  const missingRowError = $derived.by(() => {
+    if (!error || !errorOrigin || saved.some(item => item.origin === errorOrigin)) return '';
+    return error === changedElsewhere ? `${errorOrigin} — ${error}` : error;
+  });
+
+  function refreshSaved(owner: string | null) {
+    forgottenProfile = '';
+    const entries = savedComputers(owner && lsGet(owner), current);
+    saved = entries;
+    labels = remoteLabels(owner && lsGet(owner + '.labels'), entries.map(item => item.origin));
+  }
 
   $effect(() => {
     const owner = key;
-    const refresh = () => {
-      const entries = savedComputers(owner && lsGet(owner), current);
-      saved = entries;
-      labels = remoteLabels(owner && lsGet(owner + '.labels'), entries.map(item => item.origin));
-    };
-    refresh();
+    refreshSaved(owner);
     address = '';
     error = '';
+    errorOrigin = '';
     peers = [];
     loading = false;
     loadError = emptyText = '';
     if (!owner) return;
     function changed(e: StorageEvent): void {
-      if (e.key === owner || e.key === owner + '.labels' || e.key === null) refresh();
+      if (e.key === owner || e.key === owner + '.labels' || e.key === null) refreshSaved(owner);
     }
     window.addEventListener('storage', changed);
     return () => window.removeEventListener('storage', changed);
@@ -87,65 +102,148 @@
     }
   }
 
-  function store(owner: string, entries: SavedComputer[]): void {
+  function store(owner: string, entries: SavedComputer[]): boolean {
     const value = serializeComputers(entries);
     lsSet(owner, value);
-    if (lsGet(owner) === value) saved = entries;
-    else toasts.error('Couldn’t update saved computers', 'Allow storage on this device and try again.');
+    if (lsGet(owner) === value) {
+      saved = entries;
+      window.dispatchEvent(new Event('otto:computers-changed'));
+      return true;
+    }
+    toasts.error('Couldn’t update saved computers', 'Allow storage on this device and try again.');
+    return false;
   }
 
   function saveLabels(owner: string, entries: Record<string, string>): void {
     const name = owner + '.labels';
     const value = JSON.stringify(entries);
     lsSet(name, value);
-    if (lsGet(name) === value) labels = entries;
-    else toasts.error('Couldn’t save computer names', 'Allow storage on this device and try again.');
+    if (lsGet(name) === value) {
+      labels = entries;
+      window.dispatchEvent(new Event('otto:computers-changed'));
+    } else toasts.error('Couldn’t save computer names', 'Allow storage on this device and try again.');
   }
 
-  async function rename(origin: string): Promise<void> {
+  async function rename(item: SavedComputer): Promise<void> {
     const owner = key;
-    if (!owner) return;
+    if (!owner || opening) return;
+    const { origin } = item;
+    const initial = labels[origin] ?? '';
     const name = await confirmer.promptText(origin, {
       title: 'Name this computer on this device', confirmLabel: 'Save', allowEmpty: true,
-      initial: labels[origin] ?? '', placeholder: 'Leave blank to use the address',
+      initial, placeholder: 'Leave blank to use the address',
       validate: (s) => s.length > 64 ? 'Use up to 64 characters.' : null,
     });
-    if (name == null || key !== owner || !saved.some(item => item.origin === origin)) return;
+    if (name == null || key !== owner || opening) return;
+    // A storage event can arrive after the dialog closes. Merge into the
+    // latest sibling names and never recreate a removed computer's alias.
+    refreshSaved(owner);
+    const latest = saved.find(entry => entry.origin === origin);
+    if (!latest || latest.fingerprint !== item.fingerprint || latest.profile !== item.profile ||
+        (labels[origin] ?? '') !== initial) {
+      errorOrigin = '';
+      error = changedElsewhere;
+      await tick();
+      field?.focus();
+      return;
+    }
     saveLabels(owner, { ...labels, [origin]: name.trim() });
+  }
+
+  // Reread after every asynchronous step. A different window may have
+  // changed the pairing, forgotten this sign-in or replaced the computer.
+  function currentEntries(owner: string, origin: string, previous?: SavedComputer): SavedComputer[] | null {
+    if (key !== owner) return null;
+    const entries = savedComputers(lsGet(owner), current);
+    const item = entries.find(entry => entry.origin === origin);
+    if (item?.fingerprint !== previous?.fingerprint || item?.profile !== previous?.profile) {
+      error = changedElsewhere;
+      return null;
+    }
+    return entries;
   }
 
   // A pin is a public certificate digest. Never send local credentials, probe
   // saved machines on load, or retry a failed pin through the browser.
-  async function openPaired(owner: string, origin: string, pinned?: string): Promise<void> {
+  async function openPaired(owner: string, origin: string, previous?: SavedComputer, mode: 'saved' | 'private' | 'remember' = 'saved'): Promise<void> {
     if (!canPair || opening) return;
-    const read = () => savedComputers(lsGet(owner), current);
-    const unchanged = (entries: SavedComputer[]) =>
-      (entries.find(item => item.origin === origin)?.fingerprint ?? undefined) === pinned;
-    const fingerprint = pinned ?? remoteFingerprint(await confirmer.promptText(
-      `On the other Mac, copy the SHA-256 fingerprint from Settings → Daemon. Paste it here to verify ${origin} and remember it on this device. Sign in separately in the private window.`,
+    const remember = { label: 'Remember sign-in on this Mac (macOS 14 or later)', checked: mode === 'remember' };
+    const fingerprint = previous?.fingerprint ?? remoteFingerprint(await confirmer.promptText(
+      `On the other Mac, copy the SHA-256 fingerprint from Settings → Daemon. Paste it here to verify ${origin}. Sign in separately. By default, the window is private.`,
       {
         title: 'Verify this computer', confirmLabel: 'Pair and open',
-        placeholder: 'SHA-256 certificate fingerprint',
+        placeholder: 'SHA-256 certificate fingerprint', checkbox: remember,
         validate: value => remoteFingerprint(value) ? null : 'Paste all 64 hexadecimal characters, with or without colons.',
       },
     ));
-    if (!fingerprint || key !== owner || !canPair) return;
+    if (!fingerprint || key !== owner || !canPair || opening) return;
     opening = origin;
+    error = '';
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      if (key !== owner || !canPair || !unchanged(read())) return;
-      await invoke('open_remote_otto', { origin, fingerprint });
-      // The command only succeeds after the pinned TLS handshake and first
-      // page load. Preserve edits made in another window while connecting.
-      const entries = read();
-      if (!pinned && key === owner && unchanged(entries)) {
-        store(owner, [{ origin, fingerprint }, ...entries.filter(item => item.origin !== origin)]);
+      if (!canPair || !currentEntries(owner, origin, previous)) return;
+      const created = remember.checked && !previous?.profile ? newId() : null;
+      if (created) {
+        // Avoid opening an unreachable persistent store when settings are
+        // blocked or already full. No address or sign-in data in this probe.
+        const probe = 'otto.storageCheck.' + created;
+        const space = ' '.repeat(origin.length + 200);
+        lsSet(probe, space);
+        const writable = lsGet(probe) === space;
+        lsRemove(probe);
+        if (!writable) {
+          error = 'Allow storage on this device to remember sign-in, or open privately.';
+          return;
+        }
       }
+      const profile = mode === 'private' ? null : created ?? previous?.profile ?? null;
+      await invoke('open_remote_otto', { origin, fingerprint, profile });
+      if (previous?.fingerprint && !created) return;
+      // Only save after the pinned handshake succeeds. Clean up an unlinked
+      // new profile if the owner changed or the preference could not be saved.
+      const entries = canPair && currentEntries(owner, origin, previous);
+      const next = { origin, fingerprint, profile: profile ?? undefined };
+      const stored = entries && store(owner, previous?.fingerprint
+        ? entries.map(item => item.origin === origin ? next : item)
+        : [next, ...entries.filter(item => item.origin !== origin)]);
+      if (created && !stored) await invoke('forget_remote_profile', { origin, fingerprint, profile: created });
     } catch (e) {
       if (key === owner) error = `${origin} — ${loadErrorText(e)}`;
     } finally {
       opening = '';
     }
+  }
+
+  async function signInOptions(item: SavedComputer, trigger: HTMLButtonElement): Promise<void> {
+    const owner = key;
+    if (!owner || !canPair || opening || !item.fingerprint) return;
+    const { value } = await confirmer.choose(item.profile
+      ? `Otto remembers a separate profile for ${item.origin} on this Mac. If you sign out or your session expires, sign in again on that computer. A private window leaves this profile unchanged.`
+      : `Remember sign-in for ${item.origin} in a separate profile on this Mac? This requires macOS 14 or later. Only enable this on a Mac you trust.`, {
+      title: 'Sign-in options',
+      options: item.profile ? [
+        { label: 'Open privately', value: 'private', kind: 'primary' },
+        { label: 'Forget profile…', value: 'forget', kind: 'danger' },
+      ] : [
+        { label: 'Open privately', value: 'private' },
+        { label: 'Remember and open', value: 'remember', kind: 'primary' },
+      ],
+    });
+    if (!value || key !== owner || !canPair || opening) return;
+    if (value === 'forget') await forget(item, trigger);
+    else if (value === 'private' || value === 'remember') await openPaired(owner, item.origin, item, value);
+  }
+
+  // The address field may contain an unrelated draft when a saved row is used.
+  function savedAction(origin: string, run: () => Promise<void>): void {
+    forgottenProfile = '';
+    error = '';
+    errorOrigin = origin;
+    void run();
+  }
+
+  function revealProblem(node: HTMLElement): void {
+    node.scrollIntoView({ block: 'nearest' });
   }
 
   async function connect(raw: string, pair = false): Promise<void> {
@@ -164,7 +262,7 @@
     const owner = key;
     const entry = saved.find(item => item.origin === origin);
     if (owner && (pair || entry?.fingerprint)) {
-      await openPaired(owner, origin, entry?.fingerprint ?? undefined);
+      await openPaired(owner, origin, entry);
       return;
     }
     const { value, remember } = await confirmer.choose(
@@ -185,31 +283,67 @@
     if (remember && owner && !existing) store(owner, [{ origin, fingerprint: null }, ...entries]);
   }
 
-  async function forget(origin: string): Promise<void> {
+  async function forget(item: SavedComputer, profileTrigger?: HTMLButtonElement): Promise<void> {
     const owner = key;
-    const pinned = saved.find(item => item.origin === origin)?.fingerprint;
-    if (!owner || !(await confirmer.ask(`Remove ${origin}${pinned ? ' and its saved fingerprint' : ''} from this device’s list? Open windows and sessions stay active.`, {
-      title: 'Forget computer?', confirmLabel: 'Forget',
-    })) || owner !== key) return;
-    store(owner, savedComputers(lsGet(owner), current).filter(item => item.origin !== origin));
-    if (!saved.some(item => item.origin === origin)) saveLabels(owner, remoteLabels(JSON.stringify(labels), saved.map(item => item.origin)));
-    await tick();
-    field.focus();
+    const { origin, fingerprint, profile } = item;
+    if (!owner || opening || (profile && !canPair)) return;
+    const name = remoteDisplayName(origin, labels[origin]);
+    const message = profileTrigger
+      ? `Delete the saved sign-in and website data for ${name} on this Mac? The computer stays paired and will open privately.`
+      : profile
+        ? `Remove ${name}, its saved fingerprint, sign-in and website data from this Mac?`
+        : `Remove ${name}${fingerprint ? ' and its saved fingerprint' : ''} from this device’s list? Open windows and sessions stay active.`;
+    if (!await confirmer.ask(message, {
+      title: profileTrigger ? 'Forget profile?' : 'Forget computer?', confirmLabel: profileTrigger ? 'Forget profile' : 'Forget',
+    }) || owner !== key || opening) return;
+    error = '';
+    removing = true;
+    opening = origin;
+    try {
+      if (profile) {
+        const { invoke } = await import('@tauri-apps/api/core');
+        if (!canPair || !currentEntries(owner, origin, item)) return;
+        await invoke('forget_remote_profile', { origin, fingerprint, profile });
+      }
+      const entries = currentEntries(owner, origin, item);
+      if (!entries) return;
+      if (profileTrigger) {
+        if (store(owner, entries.map(entry => entry.origin === origin ? { origin, fingerprint } : entry))) {
+          // The phone toast overlaps the button that regains focus.
+          forgottenProfile = origin;
+        }
+      } else if (store(owner, entries.filter(entry => entry.origin !== origin))) {
+        saveLabels(owner, remoteLabels(lsGet(owner + '.labels'), saved.map(entry => entry.origin)));
+        toasts.success('Computer forgotten', name);
+      }
+    } catch (e) {
+      if (owner === key) error = `${origin} — ${loadErrorText(e)}`;
+    } finally {
+      opening = '';
+      removing = false;
+      await tick();
+      if (key === owner) {
+        if (document.activeElement === document.body) (profileTrigger?.isConnected ? profileTrigger : field)?.focus();
+        if (profileTrigger && document.activeElement === profileTrigger) {
+          profileTrigger.closest('.computer')?.querySelector('[role="status"]')?.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    }
   }
 </script>
 
 {#snippet addressForm()}
-  <form onsubmit={(event) => { event.preventDefault(); void connect(address, canPair); }}>
+  <form onsubmit={(event) => { event.preventDefault(); errorOrigin = ''; void connect(address, canPair); }}>
     <label for="remote-address">Otto address</label>
     <div class="connect">
       <input id="remote-address" class="input" dir="ltr" inputmode="url" autocomplete="off"
         autocapitalize="off" spellcheck="false" placeholder="https://studio.example.com"
-        bind:this={field} bind:value={address} oninput={() => (error = '')}
-        aria-invalid={!!error} aria-describedby={error ? 'remote-error' : 'remote-help'} />
+        bind:this={field} bind:value={address} oninput={() => { if (!errorOrigin) error = ''; }}
+        aria-invalid={!!addressError} aria-describedby={addressError ? 'remote-error' : 'remote-help'} />
       {#if canPair}
         <button class="btn primary" type="submit" disabled={!address.trim() || !!opening}>{paired ? 'Open paired Otto' : 'Pair and open…'}</button>
         {#if !paired}
-          <button class="btn" type="button" disabled={!address.trim() || !!opening} onclick={() => void connect(address)}>Browser…</button>
+          <button class="btn" type="button" disabled={!address.trim() || !!opening} onclick={() => { errorOrigin = ''; void connect(address); }}>Browser…</button>
         {/if}
       {:else}
         <button class="btn primary" type="submit" disabled={!address.trim()}>{onclose ? 'Open in browser' : 'Review address…'}</button>
@@ -223,9 +357,12 @@
       }}>Use <bdi dir="ltr">{suggestion}</bdi></button>
     {/if}
     {#if opening}
-      <p use:announceShown={`Verifying ${opening}…`}>Verifying <bdi dir="ltr">{opening}</bdi>…</p>
-    {:else if error}
-      <p class="problem" id="remote-error" use:announceShown={{ text: error, assertive: true }}>{error}</p>
+      {@const action = removing ? 'Removing' : 'Verifying'}
+      <p use:announceShown={`${action} ${opening}…`}>{action} <bdi dir="ltr">{opening}</bdi>…</p>
+    {:else if addressError}
+      <p class="problem" id="remote-error" use:announceShown={{ text: addressError, assertive: true }}>{addressError}</p>
+    {:else if missingRowError}
+      <p class="problem" id="remote-error" use:announceShown={{ text: missingRowError, assertive: true }} use:revealProblem>{missingRowError}</p>
     {/if}
     <p id="remote-help">
       {#if onclose && target.origin}
@@ -250,7 +387,7 @@
     <SectionIntro>
       This window uses <bdi dir="ltr">{current}</bdi>.
       {#if canPair}
-        Pair another Mac to open it in a private window and set up remote MCP.
+        Pair another Mac to open its Otto and set up remote MCP. Windows open privately unless you choose to keep a profile for that computer.
       {:else}
         Open another computer’s Otto in a separate browser tab.
       {/if}
@@ -281,22 +418,33 @@
     </SettingsGroup>
     {#if saved.length}
       <SettingsGroup title="Saved computers" role="list" aria-label="Saved computers">
-        {#each saved as { origin, fingerprint } (origin)}
-          <div class="computer" role="listitem">
-            <button class="open" disabled={!!opening || (!!fingerprint && !canPair)} onclick={() => void connect(origin)}>
+        {#each saved as item (item.origin)}
+          {@const { origin, fingerprint, profile } = item}
+          {@const failed = !opening && error && origin === errorOrigin}
+          <div class="computer" role="listitem" aria-describedby={failed ? 'remote-error' : undefined}>
+            <button class="open" disabled={!!opening || (!!fingerprint && !canPair)} onclick={() => savedAction(origin, () => connect(origin))}>
               <Icon name="external" size={14} />
               <span>{#if labels[origin]}<strong>{labels[origin]}</strong>{/if}<bdi dir="ltr">{origin}</bdi></span>
-              {#if fingerprint}<span class="chip ok" title="SHA-256 {fingerprint}">Paired</span>{/if}
+              {#if fingerprint}<span class="chip ok pairing-status" title="SHA-256 {fingerprint}">Paired</span>{/if}
             </button>
             {#if canPair && fingerprint}
+              <button class="btn" disabled={!!opening} aria-label="{profile ? 'Remembered profile' : 'Sign-in options'} for {origin}" onclick={event => {
+                const trigger = event.currentTarget;
+                savedAction(origin, () => signInOptions(item, trigger));
+              }}>{profile ? 'Remembered profile…' : 'Sign-in…'}</button>
               <RemoteMcpConfig {origin} {fingerprint} />
             {:else if canPair}
-              <button class="btn" disabled={!!opening} onclick={() => void connect(origin, true)}>Pair…</button>
+              <button class="btn" disabled={!!opening} onclick={() => savedAction(origin, () => connect(origin, true))}>Pair…</button>
             {/if}
-            <button class="btn" aria-label="Rename {origin}" onclick={() => void rename(origin)}>Name</button>
-            <button class="icon-btn" disabled={!!opening} title="Forget {origin}" aria-label="Forget {origin}" onclick={() => void forget(origin)}>
+            <button class="btn" disabled={!!opening} aria-label="Rename {origin}" onclick={() => void rename(item)}>Name</button>
+            <button class="icon-btn" disabled={!!opening || (!!profile && !canPair)} title="Forget {origin}" aria-label="Forget {origin}" onclick={() => savedAction(origin, () => forget(item))}>
               <Icon name="x" size={14} />
             </button>
+            {#if failed}
+              <p class="problem" id="remote-error" use:announceShown={{ text: error, assertive: true }} use:revealProblem>{error}</p>
+            {/if}
+            <!-- Keep the live region mounted so the text change is announced. -->
+            <p role="status">{#if !profile && forgottenProfile === origin}Profile forgotten. {remoteDisplayName(origin, labels[origin])} will open privately.{/if}</p>
           </div>
         {/each}
       </SettingsGroup>
@@ -306,6 +454,12 @@
 {/if}
 
 <style>
+  .settings-section {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
   form {
     display: grid;
     gap: 8px;
@@ -317,7 +471,7 @@
     gap: 8px;
     min-inline-size: 0;
   }
-  .connect {
+  .connect, .computer {
     flex-wrap: wrap;
   }
   .connect input {
@@ -345,11 +499,16 @@
   .problem {
     color: var(--danger);
   }
+  .computer p {
+    flex-basis: 100%;
+    min-inline-size: 0;
+  }
+  .computer p:empty { position: absolute; }
   bdi {
     overflow-wrap: anywhere;
   }
   .open {
-    flex: 1;
+    flex: 1 1 180px;
     padding: 0;
     background: none;
     border: none;
@@ -362,6 +521,11 @@
     min-inline-size: 0;
     overflow-wrap: anywhere;
     white-space: normal;
+  }
+  .open .pairing-status { flex: none; white-space: nowrap; }
+  .computer { container-type: inline-size; }
+  @container (max-width: 580px) {
+    .open { flex-basis: 100%; }
   }
   .open strong { display: block; color: var(--text); }
   .suggestion { block-size: auto; flex-wrap: wrap; }

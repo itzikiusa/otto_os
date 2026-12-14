@@ -54,6 +54,9 @@ struct Issue {
     #[serde(rename = "PrimaryURL")]
     primary_url: String,
     references: Vec<String>,
+    /// The advisory's other ids (GHSA, GO-, RUSTSEC-, …) when `VulnerabilityID` is a CVE.
+    #[serde(rename = "VendorIDs")]
+    vendor_ids: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -196,7 +199,14 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
                 Vec::new(),
             )
         } else {
-            let cve_ids = extract_cve_ids(&[&rule, &issue.title, &issue.description]);
+            let mut cve_ids = extract_cve_ids(&[&rule, &issue.title, &issue.description]);
+            if check == Check::Vulnerability {
+                let rule_id = std::iter::once(rule.as_str());
+                merge_advisory_ids(
+                    &mut cve_ids,
+                    rule_id.chain(issue.vendor_ids.iter().map(String::as_str)),
+                );
+            }
             let cwe_refs: Vec<&str> = issue.cwe_ids.iter().map(String::as_str).collect();
             let cwe_ids = extract_cwe_ids(&cwe_refs);
             let package_name = trimmed_non_empty(&issue.pkg_name, 180);
@@ -225,6 +235,7 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
         path: path.into(),
         line,
         end_line,
+        sarif_source: None,
         title: if title.is_empty() {
             rule.clone()
         } else {
@@ -266,6 +277,47 @@ pub(crate) fn trimmed_non_empty(raw: &str, max: usize) -> Option<String> {
         .collect();
     let trimmed = cleaned.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Upper bound on the advisory ids kept on one dependency finding.
+const MAX_ADVISORY_IDS: usize = 16;
+
+/// Adds every id an advisory is known by. One vulnerability usually has a CVE, a
+/// GHSA and an ecosystem id (GO-, RUSTSEC-, PYSEC-, …); Trivy reports one as
+/// `VulnerabilityID` and the rest as `VendorIDs`. Keeping all of them lets a user,
+/// an SBOM, a ticket or another scanner find the finding by whichever id it uses.
+/// Existing ids (the CVEs) stay first: the UI labels a finding with the first id.
+pub(crate) fn merge_advisory_ids<'a>(
+    ids: &mut Vec<String>,
+    extra: impl IntoIterator<Item = &'a str>,
+) {
+    for raw in extra {
+        if ids.len() >= MAX_ADVISORY_IDS {
+            break;
+        }
+        let Some(id) = advisory_id(raw) else {
+            continue;
+        };
+        if !ids.iter().any(|known| known.eq_ignore_ascii_case(&id)) {
+            ids.push(id);
+        }
+    }
+}
+
+/// An advisory id shaped `PREFIX-REST` (`CVE-2024-1`, `GHSA-xxxx-xxxx-xxxx`,
+/// `GO-2024-2592`, `RUSTSEC-2021-0001`, `NSWG-ECO-1`), with the prefix uppercased.
+/// Free text, URLs and anything longer than an id are rejected.
+fn advisory_id(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (prefix, rest) = raw.split_once('-')?;
+    let valid = (2..=16).contains(&prefix.len())
+        && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+        && (1..=64).contains(&rest.len())
+        && rest.bytes().any(|b| b.is_ascii_alphanumeric())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    valid.then(|| format!("{}-{rest}", prefix.to_ascii_uppercase()))
 }
 
 /// Extracts deduplicated uppercase `CVE-YYYY-NNNN...` identifiers from text slices.
@@ -459,6 +511,49 @@ mod tests {
     }
 
     #[test]
+    fn dependency_findings_keep_every_advisory_alias() {
+        let data = br#"{"Results":[{"Target":"Cargo.lock","Vulnerabilities":[
+          {"VulnerabilityID":"CVE-2026-44471","VendorIDs":["GHSA-f89h-2fjh-2r9q","RUSTSEC-2026-0001","cve-2026-44471"],
+           "PkgName":"gix-fs","InstalledVersion":"0.11.0"},
+          {"VulnerabilityID":"GHSA-hwjf-4667-gqwx","VendorIDs":["GO-2024-2592","not an id","https://x.example/GO-1"],
+           "PkgName":"example.com/mod","InstalledVersion":"1.0.0"},
+          {"VulnerabilityID":"RUSTSEC-2021-0001","PkgName":"crate","InstalledVersion":"0.1.0"}]},
+          {"Target":"infra/Dockerfile","Misconfigurations":[{"ID":"DS-0001","Title":"Root user"}]}
+        ]}"#;
+        let findings = parse_report(data, Path::new("/work/project")).unwrap();
+        // CVE first (the UI's label), then the vendor ids; duplicates fold case-insensitively.
+        assert_eq!(
+            findings[0].cve_ids,
+            vec!["CVE-2026-44471", "GHSA-f89h-2fjh-2r9q", "RUSTSEC-2026-0001"]
+        );
+        // A GHSA-keyed finding keeps its own id and its Go alias; free text and URLs are dropped.
+        assert_eq!(
+            findings[1].cve_ids,
+            vec!["GHSA-hwjf-4667-gqwx", "GO-2024-2592"]
+        );
+        assert_eq!(findings[2].cve_ids, vec!["RUSTSEC-2021-0001"]);
+        // Only dependency findings carry advisory ids; a misconfiguration rule is not one.
+        assert_eq!(findings[3].check, Check::Misconfiguration);
+        assert!(findings[3].cve_ids.is_empty());
+    }
+
+    #[test]
+    fn advisory_ids_are_bounded_and_id_shaped() {
+        let mut ids = vec!["CVE-2024-0001".to_string()];
+        let many: Vec<String> = (0..40).map(|n| format!("GHSA-{n:04}-aaaa-bbbb")).collect();
+        merge_advisory_ids(&mut ids, many.iter().map(String::as_str));
+        assert_eq!(ids.len(), MAX_ADVISORY_IDS);
+        assert_eq!(ids[0], "CVE-2024-0001");
+        let lower = advisory_id(" go-2022-0517 ");
+        assert_eq!(lower.as_deref(), Some("GO-2022-0517"));
+        for bad in [
+            "", "CVE", "-1", "C-1", "CVE-", "CVE 20", "a/b-1", "GHSA-x y",
+        ] {
+            assert_eq!(advisory_id(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn keeps_paths_relative_to_the_project() {
         let data = br#"{"Results":[
           {"Target":"/work/project/src/conf","Secrets":[{"RuleID":"ok"}]},
@@ -481,6 +576,7 @@ mod tests {
             path: "go.mod".into(),
             line: None,
             end_line: None,
+            sarif_source: None,
             rule: fp.into(),
             title: fp.into(),
             description: String::new(),

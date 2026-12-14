@@ -161,8 +161,9 @@ export const gitApi = {
     ),
   push: (repoId: string, body: PushReq = {}): Promise<RepoStatusResp> =>
     api.post<RepoStatusResp>(`${repo(repoId)}/push`, body),
-  /** The source/destination a force-with-lease retry must name (local-only). */
-  pushTarget: (repoId: string): Promise<PushTarget> => api.get<PushTarget>(`${repo(repoId)}/push-target`),
+  /** Local source, destination and lease. The toolbar and composer share a
+   *  preview. An explicit push must read again after a commit completes. */
+  pushTarget: (repoId: string): Promise<PushTarget> => api.get<PushTarget>(`${repo(repoId)}/push-target`, undefined, { noDedupe: true }),
   /** What a push sends and a force push drops (G-194, G-195; local-only). */
   pushOutlook: (repoId: string): Promise<PushOutlook> => api.get<PushOutlook>(`${repo(repoId)}/push-outlook`),
   checkout: (repoId: string, body: CheckoutReq): Promise<RepoStatusResp> =>

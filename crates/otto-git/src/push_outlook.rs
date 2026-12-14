@@ -31,7 +31,7 @@ pub struct CommitBrief {
 pub struct PushOutlook {
     pub target: PushTarget,
     /// Commits the push sends (newest first); with no tracking ref yet, the
-    /// commits no remote branch has.
+    /// commits absent from this remote’s fetched branches.
     pub outgoing: Vec<CommitBrief>,
     pub outgoing_total: usize,
     /// Commits only on the remote branch: a force push removes them from it.
@@ -68,10 +68,13 @@ impl LocalGit {
                 let (out, gone) = ([out.as_str()], [gone.as_str()]);
                 tokio::try_join!(self.briefs(&out), self.briefs(&gone))?
             }
-            None => (
-                self.briefs(&[&src, "--not", "--remotes"]).await?,
-                (Vec::new(), 0),
-            ),
+            None => {
+                let outgoing = match target.first_push_exclusion() {
+                    Some(pattern) => self.briefs(&[&src, "--not", &pattern]).await?,
+                    None => self.briefs(&[&src]).await?,
+                };
+                (outgoing, (Vec::new(), 0))
+            }
         };
         Ok(PushOutlook {
             target,

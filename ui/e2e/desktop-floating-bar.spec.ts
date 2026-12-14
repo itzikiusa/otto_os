@@ -86,7 +86,9 @@ test('⌘K focuses the bar and a command runs with Enter', async ({ page }) => {
   await expect(rawInput(page)).not.toBeFocused();
 });
 
-test('free text defaults to Ask Otto and the answer lands in the thread', async ({ page }) => {
+for (const typing of [false, true]) test(typing
+  ? 'typing a follow-up before the terminal loads keeps focus in Ask Otto'
+  : 'free text defaults to Ask Otto and the answer lands in the thread', async ({ page }) => {
   // Keep destination readiness separate from the URL change, as on a cold
   // navigation. Reload after installing the route so idle prefetch cannot win.
   let release!: () => void;
@@ -119,10 +121,18 @@ test('free text defaults to Ask Otto and the answer lands in the thread', async 
     await expect.poll(() => page.evaluate(() => window.location.hash), { timeout: 20_000 }).toMatch(/^#\/agents\/.+/);
     await expect(input(page)).toBeFocused(); // URL changed; the destination is still held.
     const openedId = await page.evaluate(() => window.location.hash.split('/').at(-1));
+    if (typing) await input(page).fill('follow-up');
     release();
+    const terminal = page.locator(`[data-session="${openedId}"] .xterm-helper-textarea`).first();
+    if (typing) {
+      await expect(terminal).toBeAttached();
+      await expect(input(page)).toBeFocused();
+      await expect(input(page)).toHaveValue('follow-up');
+      return;
+    }
     // Session mount intentionally gives its terminal focus and docks the bar.
     // A focus check immediately after the URL change can still see the old page.
-    await expect(page.locator(`[data-session="${openedId}"] .xterm-helper-textarea`).first()).toBeFocused();
+    await expect(terminal).toBeFocused();
     await page.keyboard.press('Meta+k');
     await expect(input(page)).toBeFocused();
     const done = bar(page).locator('.turn').last();
@@ -189,7 +199,7 @@ test('a focused terminal keeps its keys; the bar docks into the status bar', asy
   });
 
   // The docked chip sits inside the status bar, over no content.
-  const chip = bar(page).getByRole('button', { name: 'Open the Otto bar' });
+  const chip = bar(page).getByRole('button', { name: 'Ask Otto', exact: true });
   const chipBox = await chip.boundingBox();
   const status = await page.locator('.statusbar').boundingBox();
   expect(chipBox && status).toBeTruthy();

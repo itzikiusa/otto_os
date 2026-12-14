@@ -17,6 +17,10 @@ mod intelligence;
 mod notebooks;
 #[path = "http/projects_deps.rs"]
 mod projects_deps;
+#[path = "http/review_policy.rs"]
+mod review_policy;
+#[path = "http/review_tasks.rs"]
+pub mod review_tasks;
 #[path = "http/runtime_debug.rs"]
 mod runtime_debug;
 #[path = "http/security.rs"]
@@ -71,7 +75,7 @@ use self::notebooks::{
 };
 use self::projects_deps::{
     add_project_folders_bulk, build_tools_model, delete_project, deps_action, deps_inspect,
-    list_projects, scan_repos, upsert_project,
+    list_projects, module_languages, scan_repos, upsert_project,
 };
 use self::runtime_debug::{
     create_python_venv, debug_command, debug_disassemble, debug_evaluate, debug_port,
@@ -201,10 +205,30 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                     "/ide/projects/{id}/security",
                     get(security::project).put(security::configure),
                 )
+                .route(
+                    "/ide/projects/{id}/security/review-policy",
+                    get(review_policy::get).post(review_policy::change),
+                )
                 .route("/ide/projects/{id}/security/scans", post(security::start))
                 .route(
                     "/ide/projects/{id}/security/scans/{scan_id}",
                     get(security::detail).delete(security::cancel),
+                )
+                .route(
+                    "/ide/projects/{id}/security/scans/{scan_id}/review-task",
+                    get(review_tasks::read).put(review_tasks::update),
+                )
+                .route(
+                    "/ide/security/review-tasks/{task_id}",
+                    get(review_tasks::target),
+                )
+                .route(
+                    "/ide/projects/{id}/security/scans/{scan_id}/review-history",
+                    get(security::review_history),
+                )
+                .route(
+                    "/ide/projects/{id}/security/scans/{scan_id}/review-status",
+                    get(security::review_status),
                 )
                 .route(
                     "/ide/projects/{id}/security/manage",
@@ -275,6 +299,7 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                     post(security_edge::audit),
                 )
                 .route("/ide/projects/scan-repos", post(scan_repos))
+                .route("/ide/projects/modules/languages", post(module_languages))
                 .route(
                     "/ide/projects/folders",
                     post(add_project_folder).delete(remove_project_folder),

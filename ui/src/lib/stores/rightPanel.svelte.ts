@@ -6,7 +6,8 @@
 //   • which tabs exist here — shell tabs (including Workspace Info outside
 //     sessions) + page-contributed tabs, plus the user's open tabs strip;
 //   • the shell keeps one saved panel width across all tabs (ui.svelte.ts).
-import type { Component } from 'svelte';
+import { untrack, type Component } from 'svelte';
+import type { SelectionSource } from '../selectionInspector';
 import { SvelteMap } from 'svelte/reactivity';
 import type { IconName } from '../components/Icon.svelte';
 import {
@@ -34,13 +35,20 @@ import { ws } from './workspace.svelte';
 export const LS_PICKS = 'otto_right_folder';
 export const LS_OPEN_TABS = 'otto_right_open_tabs';
 
+// A task starts in the person's existing workspace folders. Explicit folder
+// changes after that stay with that task, just like its open tabs.
+function savedPicks() {
+  const picks = lsGet(ui.layoutKey(LS_PICKS));
+  return parseFolderPicks(picks ?? (ui.taskLayout ? lsGet(LS_PICKS) : null));
+}
+
 export interface PageTab {
   id: PageTabId;
   label: string;
   icon: IconName;
   // Pages hand in their own panel component (each takes its own props).
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  component: Component<any>;
+  component: Component<any> | 'page:selection';
   props?: Record<string, unknown>;
   /** The person explicitly showed (true) or hid (false) THIS tab from the
    *  rail or the panel's collapse — the page's own preference to remember. */
@@ -59,9 +67,12 @@ class RightPanelStore {
   /** Tabs the mounted page contributes (rendered above the shell tabs). */
   pageTabs: PageTab[] = $state.raw([]);
   /** Folder picked per workspace for the panel outside sessions. */
-  picks: Record<string, string> = $state(parseFolderPicks(lsGet(LS_PICKS)));
+  picks: Record<string, string> = $derived(savedPicks());
   /** Tabs currently open in the inspector drawer header strip (persisted per device). */
-  openTabIds: string[] = $state(parseOpenTabs(lsGet(LS_OPEN_TABS)));
+  openTabIds: string[] = $derived.by(() => {
+    const saved = lsGet(ui.layoutKey(LS_OPEN_TABS));
+    return saved === null && ui.taskLayout ? [...ui.taskLayout.tabs] : parseOpenTabs(saved);
+  });
 
   /** The folder of each chat pane on the Agents canvas, published by the pane. */
   readonly paneFolders = new SvelteMap<string, string>();
@@ -109,11 +120,15 @@ class RightPanelStore {
 
   readonly shellTabs: RightTabDef[] = $derived(this.allShellTabs);
 
-  /** Tab picker order: the page's own tabs first, then the shell's. */
-  readonly tabs: RailTab[] = $derived([
-    ...this.pageTabs.map((t) => ({ id: t.id, label: t.label, icon: t.icon, page: true })),
-    ...this.shellTabs.map((t) => ({ id: t.id, label: t.label, icon: t.icon, page: false })),
-  ]);
+  /** Keep the existing first tab when Selection becomes available. */
+  readonly tabs: RailTab[] = $derived.by(() => {
+    const pages = this.pageTabs.map(({ id, label, icon }) => ({ id, label, icon, page: true }));
+    return [
+      ...pages.filter(t => t.id !== 'page:selection'),
+      ...this.shellTabs.map((t) => ({ id: t.id, label: t.label, icon: t.icon, page: false })),
+      ...pages.filter(t => t.id === 'page:selection'),
+    ];
+  });
   /** What the open panel shows (the chosen tab, or the first one available here). */
   readonly shown = $derived(shownRightTab(ui.rightTabNow, this.tabs.map((t) => t.id)));
   /** Open tabs currently shown in the inspector's header tab bar. */
@@ -124,7 +139,7 @@ class RightPanelStore {
     const next = addOpenTab(this.openTabIds, id);
     if (next === this.openTabIds) return;
     this.openTabIds = next;
-    lsSet(LS_OPEN_TABS, JSON.stringify(next));
+    lsSet(ui.layoutKey(LS_OPEN_TABS), JSON.stringify(next));
   }
 
   closeOpenTab(closingId: string): string | null {
@@ -135,7 +150,7 @@ class RightPanelStore {
       this.shown,
     );
     this.openTabIds = res.openIds;
-    lsSet(LS_OPEN_TABS, JSON.stringify(res.openIds));
+    lsSet(ui.layoutKey(LS_OPEN_TABS), JSON.stringify(res.openIds));
     return res.nextActive;
   }
 
@@ -143,7 +158,7 @@ class RightPanelStore {
     const next = keepOnlyOpenTab(this.openTabIds, keepId);
     if (next === this.openTabIds) return;
     this.openTabIds = next;
-    lsSet(LS_OPEN_TABS, JSON.stringify(next));
+    lsSet(ui.layoutKey(LS_OPEN_TABS), JSON.stringify(next));
   }
 
   /** Contribute a tab while the page is mounted; returns the unregister. */
@@ -152,6 +167,18 @@ class RightPanelStore {
     return () => {
       this.pageTabs = this.pageTabs.filter((t) => t !== tab);
     };
+  }
+
+  /** A kept-alive page must yield the inspector when the route changes.
+   * Pass the getter through untouched. Only the visible inspector reads it. */
+  inspect(scope: string, read: () => SelectionSource): void {
+    $effect(() => {
+      if (this.module !== scope) return;
+      return untrack(() => this.register({
+        id: 'page:selection', component: 'page:selection', label: 'Selection', icon: 'info',
+        props: { read, scope },
+      }));
+    });
   }
 
   /** Can `id` be shown here? (⌘K "Open <tab> panel" asks before opening.) */
@@ -163,20 +190,20 @@ class RightPanelStore {
   pickFolder(path: string | null): void {
     const id = ws.currentId;
     if (!id) return;
-    this.picks = withFolderPick(parseFolderPicks(lsGet(LS_PICKS)), id, path);
-    lsSet(LS_PICKS, JSON.stringify(this.picks));
+    this.picks = withFolderPick(savedPicks(), id, path);
+    lsSet(ui.layoutKey(LS_PICKS), JSON.stringify(this.picks));
   }
 
   /** Another window changed the picks (storage event). */
   reloadPicks(): void {
-    this.picks = parseFolderPicks(lsGet(LS_PICKS));
+    this.picks = savedPicks();
   }
 
   /** Forget picks of workspaces that no longer exist (`ids`: the live list). */
   prunePicks(ids: readonly string[]): void {
-    const stored = parseFolderPicks(lsGet(LS_PICKS));
+    const stored = savedPicks();
     const next = prunePicks(stored, ids);
-    if (next !== stored) lsSet(LS_PICKS, JSON.stringify(next));
+    if (next !== stored) lsSet(ui.layoutKey(LS_PICKS), JSON.stringify(next));
     this.picks = next;
   }
 }

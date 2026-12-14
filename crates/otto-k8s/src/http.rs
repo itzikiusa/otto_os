@@ -136,6 +136,10 @@ pub fn api_router(ctx: Arc<dyn K8sCtx>) -> Router {
                 .patch(update_cluster)
                 .delete(delete_cluster),
         )
+        .route(
+            "/k8s/clusters/{id}/refresh-kubeconfig",
+            post(refresh_kubeconfig),
+        )
         .route("/k8s/clusters/{id}/test", post(test_cluster))
         .route("/k8s/clusters/{id}/capabilities", get(capabilities))
         .route("/k8s/clusters/{id}/namespaces", get(namespaces))
@@ -309,6 +313,27 @@ async fn delete_cluster(
     crate::access::check(&ctx.pool(), &user, &id, "configure", None).await?;
     Clusters::new(&ctx).delete(&id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshKubeconfig {
+    expected_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn refresh_kubeconfig(
+    State(ctx): State<Arc<dyn K8sCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<RefreshKubeconfig>,
+) -> ApiResult<Json<otto_state::K8sCluster>> {
+    crate::access::require_setup_authority(&user)?;
+    crate::access::check(&ctx.pool(), &user, &id, "configure", None).await?;
+    let updated = Clusters::new(&ctx)
+        .refresh_eks(&id, &user, req.expected_updated_at)
+        .await?;
+    audit(&ctx, &user, "k8s.refresh_kubeconfig", &id, json!({})).await;
+    Ok(Json(updated))
 }
 
 async fn test_cluster(

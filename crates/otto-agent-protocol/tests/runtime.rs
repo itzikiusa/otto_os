@@ -42,6 +42,9 @@ struct TestHost {
     refuse: bool,
     linked_cap: std::sync::atomic::AtomicUsize,
     fake_acp: bool,
+    /// Only the manual reload cases give the fake Codex process a catalog.
+    codex_reload: Option<&'static str>,
+    mcp_servers: Vec<otto_core::agent_runtime::McpServerStatus>,
     /// Refuse only this provider's spawns (a council seat that cannot start).
     refuse_provider: Mutex<Option<RuntimeProvider>>,
     prepared: Mutex<Vec<LaunchSpec>>,
@@ -88,6 +91,10 @@ impl RuntimeHost for TestHost {
         }
         // Prove the runtime spawns the PREPARED spec (the safety pipeline's).
         spec.env.push(("OTTO_PREPARED".into(), "1".into()));
+        if let Some(mode) = self.codex_reload {
+            spec.env
+                .push(("OTTO_FAKE_CODEX_RELOAD".into(), mode.into()));
+        }
         // Exercise the production ACP adapters (including their launch flags)
         // over an isolated stdio agent, never an installed CLI.
         if self.fake_acp {
@@ -107,6 +114,9 @@ impl RuntimeHost for TestHost {
         self.prepared.lock().unwrap().push(spec.clone());
         Ok(Vec::new())
     }
+    fn mcp_status(&self, _s: &RuntimeSession) -> Vec<otto_core::agent_runtime::McpServerStatus> {
+        self.mcp_servers.clone()
+    }
     fn publish(&self, _s: &RuntimeSession, event: Arc<RuntimeEvent>) {
         self.events.lock().unwrap().push(event);
         self.notify.notify_waiters();
@@ -122,6 +132,8 @@ impl TestHost {
                 otto_agent_protocol::runtime::MAX_LINKED_OPEN,
             ),
             fake_acp: false,
+            codex_reload: None,
+            mcp_servers: Vec::new(),
             refuse_provider: Mutex::default(),
             prepared: Mutex::default(),
             events: Mutex::default(),
@@ -1029,6 +1041,9 @@ async fn agy_runs_on_acp_with_its_modes_model_and_context_bundle() {
 }
 
 // ---- Codex app-server (fake) ------------------------------------------
+
+#[path = "runtime/codex_reload.rs"]
+mod codex_reload;
 
 #[tokio::test]
 async fn codex_streams_deltas_runs_an_approved_command_and_ends_the_turn() {

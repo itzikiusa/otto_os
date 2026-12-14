@@ -1,6 +1,7 @@
 // Write-action helpers & confirmation guards for the Jenkins console (items 9, 12, 13):
 // Every mutating action captures its target controller and job BEFORE opening
 // the confirmation dialog and validates that target at dispatch.
+import { intended } from '../../../lib/receipts/send';
 import { confirmProd, isProdEnv } from '../../../lib/confirmProd';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
@@ -22,6 +23,7 @@ export async function runStartBuild(
   values: Record<string, string>,
   stillTarget: () => boolean,
 ): Promise<{ queue_id?: number } | null> {
+  const post = intended({ kind: 'build', controller: targetCtrl.id, job: full });
   const secret = new Set(params.filter((p) => p.kind === 'password').map((p) => p.name));
   const what = Object.entries(values)
     .map(([k, v]) => `${k} = ${secret.has(k) ? '••• (set)' : v}`)
@@ -34,7 +36,7 @@ export async function runStartBuild(
     typed: isProdEnv(targetCtrl.environment) ? jobLabel(full) : undefined,
   });
   if (!ok || !stillTarget()) return null;
-  return jenkinsApi.startBuild(targetCtrl.id, full, values, full);
+  return post(() => jenkinsApi.startBuild(targetCtrl.id, full, values, full), stillTarget);
 }
 
 export async function runAbort(opts: {

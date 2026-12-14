@@ -82,7 +82,7 @@ async function runReviewModal(page: Page, mustContain: string[]): Promise<void> 
   await expect(modal).toBeHidden({ timeout: 20_000 });
 }
 
-test('JSON cell + JSON-view document editing round-trips through review', async ({ page }) => {
+test('JSON cell + JSON-view document editing round-trips through review', async ({ page }, info) => {
   test.setTimeout(180_000);
   expect(mongoConnId, 'docker Mongo must seed (127.0.0.1:17017 up?)').not.toBeNull();
 
@@ -166,7 +166,7 @@ test('JSON cell + JSON-view document editing round-trips through review', async 
   await expect(page.locator('.alt-json').first()).toContainText('other-document', { timeout: 20_000 });
   await expect(page.locator('.edit-note')).toContainText('direct fields');
   await expect(page.locator('[aria-label="Edit document"]')).toHaveCount(0);
-  await page.screenshot({path: 'e2e/.artifacts/r04-mongo-computed-identity-light.png'});
+  await page.screenshot({ path: info.outputPath('r04-mongo-computed-identity-light.png') });
 
   // Cleanup the scratch collection.
   await runStatement(page, `db.${COLL}.deleteMany({})`);
@@ -302,7 +302,7 @@ test('Vertical: record menu → Insert document… reviews an insertOne', async 
   await confirmDestructiveRun(page); // deleteMany({}) asks first
 });
 
-test('oversized nested Mongo values are explicitly read-only and safe projection restores editing', async ({ page }) => {
+test('oversized nested Mongo values are explicitly read-only and safe projection restores editing', async ({ page }, info) => {
   test.setTimeout(120_000);
   expect(mongoConnId).not.toBeNull();
   await page.addInitScript(() => {
@@ -325,12 +325,13 @@ test('oversized nested Mongo values are explicitly read-only and safe projection
     await expect(page.locator('.edit-note')).toContainText('shortened for display');
     await page.locator('.view-seg .vs', {hasText:'Grid'}).click();
     await page.locator('.cell.json').first().click();
-    const viewer = page.getByRole('dialog', {name:'Cell value'});
+    const viewer = page.getByRole('dialog').filter({has:page.locator('.cell-viewer')});
+    await expect(viewer).toHaveAccessibleName(/Row #1/);
     await expect(viewer).toBeVisible();
     await expect(viewer.getByRole('button', {name:'Edit', exact:true})).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expect(viewer).toBeHidden();
-    await page.screenshot({path:'e2e/.artifacts/r04-mongo-truncated-dark.png'});
+    await page.screenshot({ path: info.outputPath('r04-mongo-truncated-dark.png') });
     await page.locator('.view-seg .vs', {hasText:'JSON'}).click();
     await expect(page.locator('[aria-label="Edit document"]')).toHaveCount(0);
     // A complete, short projected field is still safe to edit.

@@ -25,16 +25,17 @@
     connections: JenkinsController[];
     /** Open straight on the Add form. */
     startAdding?: boolean;
+    editId?: string;
     onchange: () => void;
     onclose: () => void;
   }
-  let { connections: controllers, startAdding = false, onchange, onclose }: Props = $props();
+  let { connections: controllers, startAdding = false, editId, onchange, onclose }: Props = $props();
 
   const ENVS: Environment[] = ['dev', 'staging', 'prod'];
   const canAdmin = $derived(auth.can('ci', 'admin'));
 
   // null = the list; 'new' = add form; a controller = edit form.
-  let editing = $state<JenkinsController | 'new' | null>(untrack(() => (startAdding ? 'new' : null)));
+  let editing = $state<JenkinsController | 'new' | null>(null);
   let name = $state('');
   let url = $state('');
   let username = $state('');
@@ -60,7 +61,12 @@
     versionPattern = c === 'new' ? '' : (c.version_pattern ?? '');
     prodPattern = c === 'new' ? 'prod' : (c.prod_pattern ?? 'prod');
   }
-  if (untrack(() => startAdding)) openForm('new');
+  untrack(() => {
+    if (!canAdmin) return;
+    const target = controllers.find(c => c.id === editId);
+    if (target) openForm(target);
+    else if (startAdding) openForm('new');
+  });
 
   /** A loopback / LAN host needs the private-address opt-in: suggest it. */
   const looksPrivate = $derived(

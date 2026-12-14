@@ -1,7 +1,8 @@
 // Shared status vocabulary (lib/status.ts): sessions, runs, environments.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { envTone, isResumable, restartSummaryText, runStatus, sentenceCase, sessionState, storyStage, suspendedNote } from '../src/lib/status.ts';
+import { envTone, isResumable, restartSummaryText, runStatus, sentenceCase, sessionState, storyStage } from '../src/lib/status.ts';
+import { suspendedNote } from '../src/lib/suspendedNote.ts';
 
 test('storyStage: product stages map to one label/tone; done is success, not accent', () => {
   assert.deepEqual([storyStage('draft').label, storyStage('draft').tone], ['Draft', 'neutral']);

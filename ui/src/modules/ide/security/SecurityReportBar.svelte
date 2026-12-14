@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from '../../../lib/components/Icon.svelte';
+  import { plural } from '../../../lib/plural';
   import type { Snippet } from 'svelte';
   import type { ProjectScans, SecurityScanSummary } from '../../../lib/api/types';
 
@@ -16,12 +17,28 @@
 
   const current = $derived(overview?.scans.find(scan => scan.id === selected));
   const date = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: '2-digit', hour: 'numeric', minute: '2-digit' });
+  let optionsOpen = $state(false);
+  let lastEmpty: boolean | null = null;
+  $effect(() => {
+    const empty = !overview?.scans.length;
+    if (empty !== lastEmpty) {
+      lastEmpty = empty;
+      optionsOpen = empty;
+    }
+  });
+
+  function reportDate(value: string, compact = false) {
+    const ms = Date.parse(value);
+    if (!Number.isFinite(ms)) return 'Date unavailable';
+    return compact ? date.format(ms) : when(value);
+  }
 
   function reportLabel(scan: SecurityScanSummary) {
     const mode = scan.engines.some(run => run.name === 'nuclei') ? 'active'
       : scan.engines.some(run => run.name === 'owasp-zap') ? 'OWASP ZAP' : '';
     const count = scan.status === 'completed' ? `${scan.count} ${scan.count === 1 ? 'finding' : 'findings'}` : scan.status;
-    return [when(scan.created_at), scan.trigger === 'scheduled' && 'scheduled', mode, count].filter(Boolean).join(' · ');
+    const trigger = scan.trigger === 'manual' ? '' : scan.trigger === 'scheduled' ? 'scheduled' : 'Trigger unavailable';
+    return [reportDate(scan.created_at), trigger, mode, count].filter(Boolean).join(' · ');
   }
 
   const installedEngines = $derived.by(() => {
@@ -35,7 +52,7 @@
   {#if overview?.scans.length}
     <label>
       <span class="report-label">Report</span>
-      {#if current}<span class="compact">{date.format(new Date(current.created_at))} <Icon name="chevronDown" size={12} /></span>{/if}
+      {#if current}<span class="compact">{reportDate(current.created_at, true)} <Icon name="chevronDown" size={12} /></span>{/if}
       <select aria-label="Report" title={current ? reportLabel(current) : 'Report'} value={selected} onchange={(event) => onSelect(event.currentTarget.value)}>
         {#each overview.scans as scan (scan.id)}
           <option value={scan.id}>{reportLabel(scan)}</option>
@@ -44,9 +61,9 @@
     </label>
   {/if}
   {#if installedEngines.length || (!active && multiRoot)}
-    <details open={!overview?.scans.length}>
+    <details bind:open={optionsOpen}>
       <summary>
-        {active ? 'Scanners' : 'Scan options'}{!active && nextCount != null ? ` · ${nextCount} selected` : ''}
+        {active ? 'Scanners' : 'Scan options'}{!active && nextCount != null ? ` · ${plural(nextCount, 'repo')} selected` : ''}
       </summary>
       <div class="options">
         {@render children()}
@@ -54,7 +71,7 @@
           <strong>Installed scanners</strong>
           <div class="engines">
             {#each installedEngines as eng (eng.name)}
-              <span>{eng.name} {eng.version} · updated {when(eng.updated_at)}</span>
+              <span>{eng.name} {eng.version?.trim() || 'Version unavailable'} · {Number.isFinite(Date.parse(eng.updated_at)) ? `updated ${when(eng.updated_at)}` : 'Update time unavailable'}</span>
             {/each}
           </div>
         {/if}

@@ -10,6 +10,7 @@ use otto_core::{Error, Result};
 use regex::Regex;
 
 use crate::local_history::LocalHistoryStore;
+use crate::target::ExecOutput;
 use crate::types::{IdeDepsActionReq, IdeDepsActionResp};
 
 use super::{
@@ -75,6 +76,32 @@ pub async fn run_deps_action_scoped(
         "update_direct" => "update_direct_latest",
         other => other,
     };
+    // A preview describes files on disk. Never snapshot them or return their
+    // contents to replace a possibly unsaved editor buffer.
+    if action == "tidy_preview" {
+        if fname != "go.mod" {
+            return Err(Error::Invalid(format!(
+                "unsupported dependency action '{action}' for '{fname}'"
+            )));
+        }
+        let (ok, output) = match run_dep_command(
+            "go",
+            &["mod", "tidy", "-diff"],
+            &dir,
+            env_map,
+            actor_is_root,
+        )
+        .await
+        {
+            Ok(out) => tidy_preview_result(out),
+            Err(message) => (false, message),
+        };
+        return Ok(IdeDepsActionResp {
+            ok,
+            output,
+            updated_content: None,
+        });
+    }
     let is_readonly_action = matches!(
         action,
         "why" | "maven_tree" | "sync" | "maven_sync" | "gradle_sync" | "vuln_scan"
@@ -495,6 +522,47 @@ fn validate_dep_spec<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
     Ok(trimmed)
 }
 
+/// Go exits 1 for changes and for errors. Only the named unified diff on
+/// stdout indicates changes. Diagnostics (including downloads) use stderr.
+fn tidy_preview_result(out: ExecOutput) -> (bool, String) {
+    let ok = !out.stdout_truncated
+        && (out.success() || (out.exit_code == 1 && is_go_tidy_diff(&out.stdout)));
+    let message = if out.stdout_truncated {
+        "Go tidy preview was truncated."
+    } else if out.success() {
+        "No changes to go.mod or go.sum."
+    } else {
+        ""
+    };
+    let mut output = [message, &out.stdout, &out.stderr]
+        .into_iter()
+        .map(|text| text.trim_end_matches(['\r', '\n']))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !ok && output.trim().is_empty() {
+        output = format!("Go tidy preview failed (exit {}).", out.exit_code);
+    }
+    (ok, output)
+}
+
+fn is_go_tidy_diff(stdout: &str) -> bool {
+    let mut lines = stdout.lines();
+    let headers = match lines.next() {
+        Some("diff current/go.mod tidy/go.mod") => ("--- current/go.mod", "+++ tidy/go.mod"),
+        Some("diff current/go.sum tidy/go.sum") => ("--- current/go.sum", "+++ tidy/go.sum"),
+        _ => return false,
+    };
+    lines.next() == Some(headers.0)
+        && lines.next() == Some(headers.1)
+        && lines.next().is_some_and(|hunk| {
+            Regex::new(r"^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@$")
+                .expect("valid unified diff hunk pattern")
+                .is_match(hunk)
+        })
+        && lines.any(|line| line.starts_with(['+', '-']))
+}
+
 async fn exec_cmd(
     bin: &str,
     args: &[&str],
@@ -502,6 +570,21 @@ async fn exec_cmd(
     env_map: &BTreeMap<String, String>,
     actor_is_root: bool,
 ) -> Result<(bool, String)> {
+    let out = match run_dep_command(bin, args, dir, env_map, actor_is_root).await {
+        Ok(out) => out,
+        Err(message) => return Ok((false, message)),
+    };
+    let combined = format!("{}{}", out.stdout, out.stderr);
+    Ok((out.exit_code == 0, combined.trim().to_string()))
+}
+
+async fn run_dep_command(
+    bin: &str,
+    args: &[&str],
+    dir: &Path,
+    env_map: &BTreeMap<String, String>,
+    actor_is_root: bool,
+) -> std::result::Result<ExecOutput, String> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .current_dir(dir)
@@ -540,7 +623,7 @@ async fn exec_cmd(
     // A missing or slow tool is the command failing, like a non-zero exit.
     // Cap stdout/stderr and reap the entire process group on timeout.
     const MAX_DEP_ACTION_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
-    let out = match crate::target::ssh_exec::run_command_bounded_with_caps(
+    crate::target::ssh_exec::run_command_bounded_with_caps(
         cmd,
         None,
         Duration::from_secs(30),
@@ -548,18 +631,14 @@ async fn exec_cmd(
         MAX_DEP_ACTION_OUTPUT_BYTES,
     )
     .await
-    {
-        Ok(out) => out,
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("timed out") {
-                return Ok((false, format!("'{bin}' timed out after 30s")));
-            }
-            return Ok((false, format!("failed to run '{bin}': {msg}")));
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("timed out") {
+            format!("'{bin}' timed out after 30s")
+        } else {
+            format!("failed to run '{bin}': {msg}")
         }
-    };
-    let combined = format!("{}{}", out.stdout, out.stderr);
-    Ok((out.exit_code == 0, combined.trim().to_string()))
+    })
 }
 
 pub fn bump_go_mod_in_place(content: &str, module: &str, new_ver: &str) -> Option<String> {

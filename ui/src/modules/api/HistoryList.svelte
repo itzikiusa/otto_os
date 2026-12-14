@@ -267,6 +267,7 @@
   filterRow={filters}
   loading={apiClient.history.length === 0 && !apiClient.historyLoaded && !apiClient.historyLoadError}
   error={apiClient.history.length === 0 ? apiClient.historyLoadError : null}
+  issue={apiClient.historyIssue}
   onretry={() => apiClient.retryHistory()}
 >
   <div class="hist-wrap">
@@ -286,6 +287,17 @@
           <button class="icon-btn sb-dismiss" onclick={dismissBanner} aria-label="Dismiss storage notice" title="Dismiss"><Icon name="x" size={12} /></button>
         </div>
       </div>
+    {/if}
+
+    {#if apiClient.history.length > 0 && apiClient.historyLoadError}
+      <LoadState
+        what="history"
+        variant="compact"
+        error={apiClient.historyLoadError}
+        issue={apiClient.historyIssue}
+        empty={false}
+        onretry={() => apiClient.retryHistory()}
+      />
     {/if}
 
     {#if apiClient.historyLoadingId}<div class="state"><span class="spinner" style="--spinner-size: 11px" aria-hidden="true"></span> Loading request…</div>{/if}

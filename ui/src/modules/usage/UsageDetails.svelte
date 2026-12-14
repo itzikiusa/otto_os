@@ -20,6 +20,8 @@
   let { admin, floating = false }: { admin: boolean; floating?: boolean } = $props();
 
   // Opened rarely: each loads on first use.
+  const UnattendedEditor = lazyComponent(() => import('./UnattendedEditor.svelte'));
+  let unattendedOpen = $state(false);
   const BudgetsEditor = lazyComponent(() => import('./BudgetsEditor.svelte'));
   const StorageSettings = lazyComponent(() => import('./StorageSettings.svelte'));
   const SystemLoad = lazyComponent(() => import('./SystemLoad.svelte'));
@@ -88,6 +90,7 @@
       <p class="dc-note">No spend caps yet.</p>
       {#if admin}<button class="dc-row" onclick={() => (usageUi.budgetsOpen = true)}><Icon name="plus" size={13} /><span class="dc-label">Edit budgets</span></button>{/if}
     {/if}
+    <button class="dc-row" onclick={() => (unattendedOpen = true)}><Icon name="clock" size={13} /><span class="dc-label">Unattended work</span></button>
   </div>
   {/if}
 
@@ -110,6 +113,7 @@
   {/if}
 </DetailsCard>
 
+{#if unattendedOpen && admin}<LazyMount lazy={UnattendedEditor} what="unattended work" quiet onerror={() => (unattendedOpen = false)} props={{ onclose: () => (unattendedOpen = false) }} />{/if}
 {#if usageUi.budgetsOpen && admin}<LazyMount lazy={BudgetsEditor} what="the budgets editor" quiet onerror={() => (usageUi.budgetsOpen = false)} props={{ onclose: () => (usageUi.budgetsOpen = false) }} />{/if}
 {#if usageUi.configOpen && admin && status}<LazyMount lazy={StorageSettings} what="storage settings" quiet onerror={() => (usageUi.configOpen = false)} props={{ status, onclose: () => (usageUi.configOpen = false) }} />{/if}
 

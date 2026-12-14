@@ -21,6 +21,7 @@ export interface GraphSelectionHost {
    *  tablet): History doesn't land on it, and a ref picked in the Branches
    *  list only shows its commit on the graph (a tap on the row opens it). */
   readonly compact: boolean;
+  sheetOnOpen: () => boolean;
   /** A phone (or one on its side): the list pushes, a dirty tree still lands on its WIP sheet. */
   readonly phone: boolean;
   /** Phone: push the graph on screen before a jump from the Branches list. */
@@ -67,17 +68,18 @@ export function createGraphSelection(h: GraphSelectionHost) {
   // the graph; selecting it opens the staging/commit panel in the detail pane
   // (this replaced the separate "Changes" view).
   let wipSelected = $state(false);
-  /** Selected from the Branches list on a compact screen: marked, not opened. */
+  /** A compact branch jump or restored row stays marked without opening a sheet. */
   let quiet = $state(false);
   /** The detail pane is open for EITHER a commit or the WIP row. */
-  const detailOpen = $derived((selectedSha !== null && !quiet) || wipSelected);
+  const detailOpen = $derived((selectedSha !== null || wipSelected) && !quiet);
 
   function selectWip(): void {
-    if (wipSelected) clearSelection();
+    if (wipSelected && !quiet) clearSelection();
     else openWip();
   }
-  function openWip(): void {
+  function openWip(markOnly = false): void {
     revealSeq++;
+    quiet = markOnly;
     wipSelected = true;
     selectedSha = null;
     selectedCommit = null;
@@ -95,7 +97,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
     const r = git.wipRequest;
     if (!r || r.repoId !== h.repoId) return;
     untrack(() => {
-      if (!wipSelected) openWip();
+      if (!wipSelected || quiet) openWip();
     });
   });
 
@@ -122,6 +124,18 @@ export function createGraphSelection(h: GraphSelectionHost) {
     else selectHead();
   }
 
+  // The cached selection may come from a much wider window. Wait for the
+  // detail pane to choose inline vs sheet before restoring, as on first
+  // landing. Never cover the tablet graph or replace a newer user action.
+  function restore(commit?: CommitInfo): void {
+    untrack(() => void tick().then(() => {
+      if (wipSelected || selectedSha || revealSeq) return;
+      const markOnly = !h.phone && h.sheetOnOpen();
+      if (commit) selectCommit(commit, { quiet: markOnly });
+      else if (dirty) openWip(markOnly);
+    }));
+  }
+
   // Restore selection from GraphSnapshot when remounting a cached repo, else land on work.
   let landed = false;
   $effect(() => {
@@ -130,14 +144,14 @@ export function createGraphSelection(h: GraphSelectionHost) {
     if (init) {
       if (init.wipSelected && dirty) {
         landed = true;
-        untrack(() => openWip());
+        restore();
         return;
       }
       if (init.selectedSha) {
         if (h.commitsLoading && !h.bySha.has(init.selectedSha)) return;
         landed = true;
         const c = h.bySha.get(init.selectedSha);
-        if (c) untrack(() => selectCommit(c));
+        if (c) restore(c);
         return;
       }
       if (init.selectedSha === null && init.wipSelected === false) {
@@ -151,8 +165,9 @@ export function createGraphSelection(h: GraphSelectionHost) {
     // sheet. A clean phone and compact tablets start on the graph.
     untrack(() => void tick().then(() => {
       if (wipSelected || selectedSha || revealSeq) return;
-      if (dirty && (h.phone || !h.compact)) openWip();
-      else if (!h.phone && !h.compact) selectHead();
+      const sheet = h.sheetOnOpen();
+      if (dirty && (h.phone || !sheet)) openWip();
+      else if (!h.phone && !sheet) selectHead();
     }));
   });
 

@@ -79,6 +79,20 @@ has passed, wait for a new reading before relying on the percentage.
 
 **Investigate performance as root**
 
+For a slow interaction, open **Usage → Diagnostics → Recent performance**.
+Choose **Start recording**, repeat the action in the same window, then return
+and pause recording. **Frame stalls only** shows frame delays over 50 ms.
+Queued time is the wait before input handling. CPU and memory measurements
+cover the daemon and may come from a different instant.
+
+The window keeps the latest 200 events in memory. **Clear history** stops
+recording and removes those events. They also disappear 15 minutes after
+starting, on reload or when switching accounts. Pausing keeps the original
+deadline. This option works without enabling the collector below. When
+collection is already on, the preview also includes navigation, slow
+requests and request queue delays. Clearing the preview leaves the
+collector's separate data unchanged.
+
 1. Expand **System load** in Usage details or **System and Otto daemon CPU
    and memory** in **Diagnostics**. Check the latest sample’s host time,
    machine CPU and memory, the daemon’s own CPU and RAM, and active sessions.

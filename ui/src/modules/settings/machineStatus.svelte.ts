@@ -28,7 +28,7 @@ class MachineStatusStore {
   private watchers = 0;
   /** Back in front after the slow unfocused pace: read now if past the cadence. */
   private onFocus = (): void => {
-    if (Date.now() - this.readAt >= MACHINE_POLL_MS) this.poller?.now({ background: true });
+    if (Date.now() - this.readAt >= MACHINE_POLL_MS) this.poller?.now({ background: true, ifIdle: true });
   };
 
   /** Keep the status fresh while the caller is mounted. Use as

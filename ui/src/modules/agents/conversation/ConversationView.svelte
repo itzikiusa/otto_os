@@ -168,7 +168,7 @@
   let colEl = $state<HTMLDivElement | null>(null);
   const reading = conversationWindow({
     get conv() { return conv; },
-    get scope() { return [workspaceId, surface]; },
+    get scope() { return { workspaceId, surface }; },
     get listEl() { return listEl; },
     get colEl() { return colEl; },
   });
@@ -674,7 +674,7 @@
   <!-- The wheel/touch/key listeners only record that the reader scrolled (so
        the first-mount settle stops re-pinning); they never act on the input. -->
   <div class="conv-list" bind:this={listEl} use:bindScrollTouch role="region" aria-label="Conversation with {agentName}">
-    <div class="conv-col" class:chat-history={hasLater} bind:this={colEl}>
+    <div class="conv-col" bind:this={colEl}>
     {#if conv.error && !t && !displayItems.length}
       <LoadState what="the conversation" error={conv.error} empty onretry={() => void conv.load()} />
     {:else if conv.loading && !t && !displayItems.length}

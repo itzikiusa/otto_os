@@ -35,6 +35,11 @@ export async function askIdentity(repoId: string, cfg?: CommitConfig | null): Pr
   return id ? api.put<CommitConfig>(`/repos/${repoId}/commit-config`, id) : null;
 }
 
+/** A declined prompt leaves the staged files and draft ready for another attempt. */
+export class CommitCanceled extends Error {
+  constructor() { super('Commit canceled'); }
+}
+
 export async function postCommit(repoId: string, body: object): Promise<{ sha: string }> {
   const { api } = await import('./api/client');
   const post = (b: object) => api.post<{ sha: string }>(`/repos/${repoId}/commit`, b);
@@ -42,15 +47,17 @@ export async function postCommit(repoId: string, body: object): Promise<{ sha: s
     return await post(body);
   } catch (e) {
     if (isIdentityMissing(e)) {
-      if (!(await askIdentity(repoId))) throw e;
+      if (!(await askIdentity(repoId))) throw new CommitCanceled();
       return postCommit(repoId, body);
     }
     if (!isCommitSecretRefusal(e)) throw e;
     const { confirmer } = await import('./confirm.svelte');
-    const anyway = await confirmer.ask(errText(e), {
-      title: 'Possible secret in the staged changes', confirmLabel: 'Commit anyway', danger: true,
+    const large = errText(e).includes('commit refused: staged patch exceeds 128 MiB');
+    const message = large ? 'The staged patch is larger than 128 MiB. Otto couldn’t finish checking its contents. Review the staged files before committing.' : errText(e);
+    const anyway = await confirmer.ask(message, {
+      title: large ? 'Large commit · check incomplete' : 'Possible secret in the staged changes', confirmLabel: 'Commit anyway', danger: true,
     });
-    if (!anyway) throw e;
+    if (!anyway) throw new CommitCanceled();
     return post({ ...body, allow_secrets: true });
   }
 }

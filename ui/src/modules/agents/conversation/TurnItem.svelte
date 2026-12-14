@@ -401,6 +401,9 @@
 </article>
 
 <style>
+  /* The conversation already bounds mounted turns. Measure those rows
+     immediately. Estimated heights above a reader can shift their anchor
+     before a pane switch and trigger resize loops during restoration. */
   .turn {
     display: flex;
     flex-direction: column;
@@ -408,14 +411,6 @@
     padding: 10px 0;
     min-width: 0;
     scroll-margin-block: 16px;
-  }
-  /* While paging, the overlap is measured before moving the scroll position.
-     WebKit swaps estimated heights during that move, triggering a resize
-     loop. Keep the bounded history window measurable and defer the live tail. */
-  :global(:not(.chat-history)) > .turn:not(.current):not(.live) {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 180px;
-    contain: layout style;
   }
   .turn.nested {
     padding: 4px 6px;

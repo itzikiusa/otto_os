@@ -12,12 +12,34 @@ webview driven by the person, so it loads whatever they navigate to, including
 localhost and private-network pages — the daemon never fetches it and the
 guard does not apply to it.
 
+## Open a local file
+
+On the Mac, paste an absolute path or a local `file://` address into the
+address bar. Spaces and escaped characters are supported. In a web browser,
+use the address bar’s **More browser tools → Open local file…**. The picker
+is also available on desktop. Opening a file does not put its contents into
+a daemon tab, a web request, a bookmark or an agent message.
+
+- HTML and Markdown open in an isolated preview. Choose **Source** to see
+  the original text and **Preview** to return. HTML scripts are off by default.
+  Choose **Run scripts…** for a trusted document with inline JavaScript.
+  Choose **Disable scripts** to turn them off again. Reloading resets this choice.
+  The preview cannot load sibling files or external scripts, so a multi-file
+  site can look different. Use a web server for a complete site.
+- For valid JSON, **Source** shows the original and **Format** restores the
+  indented view without changing long integers, repeated keys or escapes.
+  Invalid JSON remains readable as text. Other UTF-8 files open as text.
+- **Back to browser** restores the web view. **Reload file** rereads a
+  desktop path. If you used the picker, choose **Open file…** and select the
+  file again after editing it on disk. A missing file can be retried.
+  Directories, binary data and files larger than 16 MiB are refused without
+  showing partial content.
+
 ## What's in it
 
-- **Reader tabs** — open a URL, get back extracted markdown + title. A tab is
-  `mode:"reader"` (fetched/rendered) or `mode:"live"` (a real embedded page the
-  daemon never fetches — a native Tauri child webview in the desktop app; off
-  Tauri the pane falls back to reader, since there's nothing to host it in).
+- **Reader tabs** show the page title and extracted Markdown. Switch to
+  **Live** to interact with a site through this Mac's web view or Otto's
+  streamed Chromium. The web app uses the streamed engine for live tabs.
   Navigating a reader tab fetches the page once (the reader UI loads it and
   hands its title to the tab; an agent's `browser_navigate` lets the daemon
   fetch and adopt it). A failed navigation leaves the tab as it was. Closing
@@ -32,11 +54,8 @@ guard does not apply to it.
   into a few sentences for a developer notebook.
 - **Send to session** — write an annotation's `[Browser mark] …` context block
   straight into a live agent session's input.
-- **Embedded agent** — an agent session docked under the page (its real
-  terminal, the same one Agents uses — you type to it directly) plus an
-  **ask bar** that sends one turn carrying the page you're on, the marks on
-  it, and your question, so "what does the element I marked do?" needs no
-  further explanation. See "Embedded agent & the ask bar" below.
+- The **Agent** pane includes the session terminal and an **ask bar** that
+  sends a question with page context. See "Embedded agent & the ask bar" below.
 - **Agent-mode v1/v2 setting** — the right panel's Browser tab in an agent
   session hosts this module (v2) by default; the original per-session browser
   (v1) stays available under Settings → Browser. See "Two browsers, one
@@ -47,11 +66,9 @@ guard does not apply to it.
   `browser_summarize` / `browser_marks` / `browser_login`, so an agent session
   can drive the same fetch pipeline, read the user's marks, and (opt-in) sign
   in to a stored credential without going through the UI.
-- **Site Credentials** — open the key button in the Browser toolbar to
-  save a domain/username/password Otto can autofill on
-  request; the password lives in the macOS Keychain, never in the database or a
-  log line, and an agent only gets to use one you've explicitly opted in
-  (`allow_agent_use`).
+- Open **Site credentials** from the key button on the Mac or **More browser
+  actions → Site credentials…** on the web. Otto stores the password in the
+  macOS Keychain. Agent use requires separate permission (`allow_agent_use`).
 
 Page summaries stay attributed drafts and show when they were produced, which
 fetch engine supplied the page, and whether JavaScript content was unavailable.
@@ -82,18 +99,19 @@ workspace-role axis. The flat by-id routes (`/browser/tabs/{id}`,
 
 ## Walkthrough
 
-1. Open the Browser tab in a workspace, paste a URL — a reader tab opens showing
-   the extracted markdown.
-2. Select text/an element on the rendered page and add a comment to drop an
-   annotation; it stays attached to that URL across tab closes/reopens.
-3. **Summarize** the current page for a quick notebook-style blurb, or **Save to
-   Vault** to write the page (+ its marks) as a note.
-4. **Send** an annotation into any live session in the same workspace — the target
-   session receives a fenced `[Browser mark] …` block in its input, submitted like
-   a normal message.
-5. Save a **Site Credential** (domain/username/password) and flip it to "allow
-   agent use" if you want an unattended agent session to be able to sign in to
-   that site with it. See "Site Credentials & agent login" below.
+1. Open **Browser** and choose **New tab** (+). Enter a web address and press
+   Enter. New tabs use **Reader** by default. **Customize view** changes the
+   starting mode.
+2. In Reader, choose **Mark passage**, select a passage and choose **Save mark**
+   after adding a note. Choose **Show marks** to see the saved notes for this URL.
+   On a narrow screen these controls are under **More browser tools**.
+3. Open **More browser tools** beside the address bar. Choose **Summarize this
+   page** for a short summary or **Save to vault** for a note with the marks.
+4. In **Marks**, choose **Send to session** and pick a live agent session.
+   Review the excerpt and destination before confirming **Send mark**.
+   This starts a turn in that session.
+5. In **Site credentials**, review the separate **Allow agent sessions to
+   autofill this credential** permission for each saved entry. See "Site Credentials & agent login" below.
 
 ## API surface
 
@@ -134,7 +152,7 @@ more):
 | `browser_query` | `url, selector` | `{result}` — the route's `{matches:[{selector,outer_html,text}]}` as fenced untrusted text |
 | `browser_summarize` | `url` | `{summary,engine,degraded}` |
 | `browser_marks` | `url?` | `{count,marks}` — `marks` is the fenced text of `[{id,url,selector,text,excerpt,comment,created_at}]`: the user's marks in this workspace (one page with `url`), oldest first; `excerpt` capped at 1 000 chars per mark. "The element I marked" lives here |
-| `browser_login` | `domain` | `{logged_in,engine,note}` — checks that a stored credential the user marked "allow agent use" signs in; the password never enters the tool call, its result, or the audit log. **The signed-in session is not kept**: the sign-in runs in a throwaway browser context that is disposed right after, so `browser_page` / `browser_query` still see the logged-out page (the `note` says so) |
+| `browser_login` | `domain` | `{logged_in,engine,note}` — checks that a stored credential with the explicit agent autofill permission signs in; the password never enters the tool call, its result, or the audit log. **The signed-in session is not kept**: the sign-in runs in a throwaway browser context that is disposed right after, so `browser_page` / `browser_query` still see the logged-out page (the `note` says so) |
 
 Page-derived text in `browser_page` (`markdown`, `title`), `browser_query` (the
 whole result, as `{result}`) and `browser_marks` (`{count, marks}`) comes back
@@ -177,28 +195,28 @@ fallback-only daemon answers every `browser_login` call with a `502`.
 
 ## Embedded agent & the ask bar
 
-The Browser page docks an agent session under the page — the same pattern as
-Canvas's Assistant, the DB Assistant, and the inline PR-review / workflow
-terminals: the agent's real terminal (`Terminal.svelte`, `readOnly=false`, so
-you type to it directly, resume it, and so on) rather than a chat facsimile.
-The dock (`ui/src/modules/browser/AgentDock.svelte`) starts detached:
+Choose **Show agent** beside the address bar or under **More browser tools**
+on a narrow screen. If **Marks** is open, choose the **Agent** tab beside it.
+You can type directly in the session terminal.
 **New agent** creates an ordinary agent session (`title:"Browser agent"`,
 `meta.origin:"browser"`, `meta.browser:true` so the CLI also gets the browser
 MCP server, cwd = the workspace root) *without* navigating away — it shows up
 in Agents like any other session — and **Attach…** binds an existing agent
 session instead. The binding is remembered per workspace
 (`localStorage` `otto_browser_agent_<wid>`) and dropped automatically once
-the session is archived or gone. Collapse it with the chevron; drag its top
-edge to resize (persisted).
+the session is archived or gone. Choose **Switch** to attach another session.
+**Detach session** leaves the current one running in Agents.
 
 The **ask bar** (`AskBar.svelte`) under the terminal is how the agent learns
 what you're looking at. ⏎ submits `POST /workspaces/{wid}/browser/ask` with
 the active tab's URL, the marks on that page (the chip toggles them; on by
-default, newest 20), and your question — plus, for a LIVE tab in the desktop
-app's webview, the page's visible text (`page_text`, read with `browser_eval`;
-capped at 30 000 chars and fenced as untrusted under `[Browser page text]`,
-since the agent can't fetch a logged-in page itself; the streamed daemon
-renderer sends none yet); the daemon writes one turn into the session:
+default, newest 20), and your question. For a Live tab, Otto can include
+up to 30,000 characters of visible page text. The Mac app supplies this text
+from its web view. For streamed Chromium, Otto can read the matching live page
+on the host. Clearing the marks checkbox only excludes marks. Review the page
+for private information before sending your question.
+
+Here is an example of a turn without live page text.
 
 ```text
 [Browser context] The user is viewing <url> — "<title>" in Otto's Browser and is asking you about it. 2 element(s) marked on this page follow (newest last) — "the element I marked" refers to these. Use browser_page / browser_query on the URL to read the page.
@@ -211,9 +229,8 @@ Question from user:
 <your question>
 ```
 
-Marking an element (reader click-to-annotate or the live-tab picker) focuses
-the ask bar with an "ask about the element you just marked" hint, so mark →
-question is one keystroke. Marks made *after* an ask, or a follow-up
+When the attached agent's ask bar is visible, saving a mark focuses it
+so you can ask about the selected element. Marks made *after* an ask, or a follow-up
 question typed straight into the terminal, are covered by the agent's own
 `browser_marks` tool. Typing into the terminal itself sends nothing extra —
 the ask bar is the only path that attaches page context.
@@ -230,12 +247,9 @@ default is `v2` for anyone who never chose; an explicitly stored `v1` keeps
 working. The panel itself no longer carries a toggle. `v2` mounts this module inside the panel
 (`BrowserPanelV2.svelte` → `BrowserView embedded`) with its tabs, marks and
 the ask bar aimed at the *active* agent session — no second dock, since the
-session is the pane beside it. The switch exists only in agent mode; the
-Browser page itself is always this module. The two hosts share the `browser`
-store but are never mounted together (the panel only exists on the Agents
-module), so they never contend for a live tab's native webview. (The older
-`v1` right-panel tab strip is a separate host with its own tab ids — see
-*Live tabs* — so it may be open at the same time as the Browser page.)
+session is the pane beside it. You can also open the Browser module in the
+Side panel on other pages. The Browser page itself hides the Browser tab in
+the Side panel. The classic version is available beside an agent session.
 
 ## Prompt-injection defense
 
@@ -255,10 +269,9 @@ second, fabricated instruction line once inside the fence.
   full Chromium — some JS-heavy or unusual pages will `degraded:true` (or
   outright fail) even with a working sidecar. Treat reader mode as
   best-effort JS rendering, not a guarantee.
-- **Live tabs are desktop-app only.** Reader mode (fetch → markdown) works
-  everywhere Otto's UI runs; a real embedded page (the Live toggle, the
-  element-picker overlay) needs a native Tauri child webview and simply stays
-  in reader mode outside the desktop app (plain browser, PWA, remote share).
+- **Live tabs** use the Mac app's native web view or Otto's streamed Chromium.
+  If the host has no supported live engine, use Reader or open the page in
+  your own browser.
 - Fetches are size-capped (`otto_browser::PAGE_BYTE_CAP`, streamed so a huge
   response is aborted mid-flight rather than buffered) and time-capped
   (`PAGE_TIMEOUT_SECS` — wall-clock for the whole fetch, so a server trickling
@@ -296,36 +309,23 @@ second, fabricated instruction line once inside the fence.
   attempts don't litter the Browser with blank tabs.
 - No cookies/sessions/auth are carried into a fetch — every request is anonymous,
   so pages behind a login return their logged-out view (or fail).
-- `mode:"live"` tabs are never fetched by the daemon at all — the daemon keeps
-  only their URL/title row; the page itself is a native child webview of the
-  desktop app (see *Live tabs* below), outside the SSRF guard.
 
 ## Live tabs (desktop app)
 
-Inside the Otto desktop app, flipping a tab to **Live** (the Reader/Live toggle
-next to the URL bar) hosts a real Tauri child webview over the pane instead of
-a fetched/rendered page — `window.__TAURI_INTERNALS__` gates this
-(`ui/src/lib/nativeBrowser.ts`); off Tauri (a plain browser / PWA / remote
-share) the same toggle simply keeps showing reader mode, since there's no
-native webview to host. The daemon never fetches a live tab at all — see
-"Capabilities & limits" above. The Tauri commands (`apps/desktop/src-tauri/src/
-browser.rs`: `browser_open/bounds/navigate/eval/reload/show/hide/close/…`) are
-shared with the right-panel Browser tab's own always-native tab strip
-(`ui/src/modules/panels/BrowserPanel.svelte`) — both host webviews under the
-same `otto-browser-<id>` label scheme, keyed by their own (non-overlapping) tab
-ids, so the two can be open at once without one's cleanup tearing down the
-other's tabs.
+In the Mac app, switch a tab to **Live** and choose **More browser tools →
+Live engine**. **This Mac’s web view** opens a native child webview in the
+page area. **Otto’s Chromium** uses the streamed engine described below.
+The native view and the classic session browser share the webview commands
+in `apps/desktop/src-tauri/src/browser.rs`. Each manages its own tab IDs.
 
 A live tab's webview keeps its page while the Browser view is hidden or
 mounted again (switching the right panel's tabs, leaving and re-entering the
 Browser page): which URL each webview shows is kept per window
 (`ui/src/modules/browser/liveWebviews.ts`), and `browser_open` never
 re-navigates a webview to the URL it already shows — scroll, form input and
-app state survive. **Back / Forward / Reload / Stop** sit before the address
-bar for a live tab on either engine (native: `history.back()` /
-`history.forward()` / `browser_reload` / `window.stop()` in the page; a native
-webview reports no history, so Back and Forward stay enabled and do nothing at
-either end).
+app state survive. Both engines offer **Back**, **Forward** and **Reload page**.
+The native view also offers **Stop loading**. In the native view, Back and
+Forward stay enabled even at the ends of the tab's history.
 
 **Own data store and "Clear browsing data".** On macOS 14 and later every
 live-tab webview (every tab, every workspace, every window) uses the in-app
@@ -411,8 +411,12 @@ paste input back. Code: `crates/otto-browser/src/live/` (engine) and
 `crates/otto-server/src/routes/browser_live.rs` (REST + WS). Contract: api.md
 "Browser — remote live view", ws.md §1b.
 
-**Enabling it.** Nothing is bundled or downloaded at boot. The first time,
-the Browser page offers "Enable remote live view", which calls
+To mark a passage on the full Browser page in streamed Live mode, choose
+**Pick an element to mark** and click the element. Check the selection in
+the inspector's **Element** tab and choose **Mark element** to save it.
+
+**Enabling it.** When a download is needed and available, the Browser page
+offers **Enable live browsing**. Choosing **Download Chrome** starts
 `POST /browser/live/install` (Browser Admin): a one-time download of a pinned
 Chrome for Testing build into `<data>/browser/chromium/<version>/`, size- and
 sha256-verified before it is unpacked. Two builds, chosen with
@@ -490,6 +494,7 @@ sha256 and run the install):
   Credentials panel first.
 - **`browser_login` returns 429** — the per-domain rate limit (3/min) tripped;
   retry after the `Retry-After` window.
-- **Live tab / element picker does nothing** — both require the desktop app's
-  native Tauri webview; outside Tauri the Live toggle silently stays in
-  reader mode (see "Capabilities & limits").
+- **Live is unavailable.** Choose **Switch to Reader** while the host is
+  being set up. If the globe says **Open in a new browser tab**, that host
+  doesn't support Live. On the Mac, check **Settings → Browser → Live tabs
+  on this device** to see which engine is selected.

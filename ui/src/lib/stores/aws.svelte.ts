@@ -1,3 +1,4 @@
+import { connectionLabels } from '../connectionLabels';
 // AWS console store: CLI install status, accounts (+ per-account permission
 // probes), the active "Sign in" PTY sheet, and per-account/service list caches
 // so switching services in the rail is instant. Like the scheduled-tasks store
@@ -96,6 +97,7 @@ class AwsStore {
   installBusy = $state(false);
 
   accounts: AwsAccount[] = $state([]);
+  readonly accountLabels = $derived(connectionLabels(this.accounts, a => a.region || a.environment));
   accountsLoading = $state(false);
   accountsLoaded = $state(false);
   accountsError = $state('');

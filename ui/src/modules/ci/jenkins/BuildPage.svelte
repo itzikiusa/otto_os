@@ -28,17 +28,23 @@
   import BuildLog from './BuildLog.svelte';
   import FailureStageLog from './FailureStageLog.svelte';
   import { buildStem, logApi } from './log/logApi';
-  import { logViewKey } from './log/logViewState.svelte';
+  import type { BuildReference } from './buildRevision';
+  import { getLogView, logViewKey } from './log/logViewState.svelte';
   import InputBanner from './input/InputBanner.svelte';
   import InputCard from './input/InputCard.svelte';
   import { answeredText, type BuildInputs } from './input/buildInputs.svelte';
   import { buildStatus, checkoutGroups, durationText, stageLocations, stageStatus } from './jenkinsModel';
+  import { registry } from '../../../lib/commands.svelte';
+  import { router } from '../../../lib/router.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
 
   interface Props {
     controller: string;
+    controllerName?: string;
+    controllerWorkspace?: string;
+    oninspect?: () => void;
     /** The header shown is the daemon's saved copy; Jenkins' answer is on its way. */
     refreshing?: boolean;
     job: string;
@@ -77,7 +83,7 @@
     onretryextras?: () => void;
   }
   let {
-    controller,
+    controller, controllerName, controllerWorkspace, oninspect,
     job,
     builds,
     recent = [],
@@ -126,6 +132,48 @@
     if (matches[1]?.depth === matches[0]?.depth) return;
     return matches[0];
   }
+  const Revision = lazyComponent(() => import('./BuildRevision.svelte'));
+  let revision = $state.raw<BuildReference | null>(null);
+  let log = $state.raw<ReturnType<typeof BuildLog> | undefined>();
+  function closeRevision() {
+    if (revision?.anchor) log?.restorePosition(revision.anchor);
+    revision = null;
+  }
+  let inspectButton = $state<HTMLButtonElement | null>(null);
+  const canInspect = $derived(!!d.revision && !d.building && (d.result === 'FAILURE' || d.result === 'UNSTABLE') && auth.can('git', 'view'));
+  $effect(() => {
+    const button = inspectButton;
+    if (!button || !canInspect || revision || router.module !== 'ci') return;
+    const owner = controller, path = job, build = d.number, commit = d.revision;
+    // A delayed palette action must never follow a changed job or a newer build.
+    let current = true;
+    const remove = registry.register('jenkins-build-change', [{
+      id: 'ci.jenkins-view-change', title: `View change for build #${build}`, group: 'CI/CD',
+      keywords: 'jenkins failed unstable commit diff revision',
+      run: () => {
+        if (!current || !canInspect || revision || router.module !== 'ci' || router.pendingTarget ||
+          controller !== owner || job !== path || d.number !== build || d.revision !== commit ||
+          !button.isConnected || !button.getClientRects().length) return;
+        inspectRevision();
+      },
+    }]);
+    return () => { current = false; remove(); };
+  });
+  function inspectRevision() {
+    // Keep this detail visible if the window narrows while the sheet is open.
+    oninspect?.();
+    const position = tab === 'log' ? getLogView(logViewKey(controller, job, d.number)).anchor : null;
+    revision = {
+      controller, controllerName: controllerName ?? controller, workspace: controllerWorkspace,
+      job, number: d.number, revision: d.revision ?? '', branch: d.branch,
+      failed: [...locations.values()].filter(x => x.stage.status === 'failed').map(x => x.path),
+      stage: selection, anchor: position ?? undefined, origin,
+    };
+  }
+  $effect(() => {
+    if (revision && (revision.controller !== controller || revision.number !== d.number ||
+      revision.job !== job || revision.revision !== (d.revision ?? ''))) revision = null;
+  });
   const InputDialog = lazyComponent(() => import('./input/InputDialog.svelte'));
   const extras = buildTabs.map((t) => ({ ...t, lazy: lazyComponent(t.load) }));
   // Ended "deploy…" stages, parallel branches too: the Environments tab reads git again when one ends.
@@ -262,6 +310,10 @@
   <InputDialog.component controller={inputs.ctrl()} {job} number={d.number} inputId={inputs.open} facts={approvalFacts} canAnswer={auth.can('ci', 'edit')} onclose={() => inputs && (inputs.open = null)} onanswered={() => inputs?.answered()} />
 {/if}
 
+{#if revision && Revision.component}
+  <Revision.component reference={revision} onclose={closeRevision} />
+{/if}
+
 <div class="build" data-testid="jk-build" data-number={d.number} data-result={st.key}>
   <div class="head">
     <StatusBadge status={st} testid="jk-build-status" />
@@ -288,13 +340,19 @@
       <button type="button" class="btn small ghost" aria-haspopup="menu" onclick={showParams} data-testid="jk-build-params">{shownParams.length} parameters<Icon name="chevronDown" size={12} /></button>
     {/if}
     {/if}
+    {#if canInspect}
+      <button bind:this={inspectButton} type="button" class="btn small ghost" onclick={inspectRevision} title="Inspect the exact revision for build #{d.number}">View change</button>
+      {#if revision && !Revision.component}
+        <LoadState what="the change" loading={!Revision.error} error={Revision.error} empty variant="compact" onretry={() => Revision.retry()} />
+      {/if}
+    {/if}
     {#if ondiagnose && !d.building && (d.result === 'FAILURE' || d.result === 'UNSTABLE')}
       <button type="button" class="btn small diag" onclick={ondiagnose} data-testid="jk-diagnose-btn"><Icon name="assistant" size={12} />Diagnose with an agent…</button>
     {/if}
   </div>
 
   {#if inputs?.pending.length}
-    <InputBanner inputs={inputs.pending} onreview={(id) => inputs?.review(id)} />
+    <InputBanner inputs={inputs.pending} primary={viewport.isPhone || !auth.can('ci', 'edit')} onreview={(id) => inputs?.review(id)} />
   {:else if inputs?.done.length}
     <ul class="answered" data-testid="jk-input-answered">
       {#each inputs.done as a, i (i)}
@@ -333,7 +391,7 @@
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">
     {#if tab === 'log'}
       {#key `${controller}|${job}|${d.number}`}
-        <BuildLog source={{ key: logViewKey(controller, job, d.number), api: logApi(controller, job, d.number), stem: buildStem(job, d.number), open: { label: 'Open in Jenkins', url: `${buildUrl}console` } }} {stage} inputCard={inputs ? inputCard : undefined} {phoneAction} paused={!!inputs?.pending.length} />
+        <BuildLog bind:this={log} source={{ key: logViewKey(controller, job, d.number), api: logApi(controller, job, d.number), stem: buildStem(job, d.number), open: { label: 'Open in Jenkins', url: `${buildUrl}console` } }} {stage} inputCard={inputs ? inputCard : undefined} {phoneAction} paused={!!inputs?.pending.length} />
       {/key}
     {:else if tab === 'tests'}
       <div class="scroll" use:keepScroll={'tests'} data-testid="jk-tests">

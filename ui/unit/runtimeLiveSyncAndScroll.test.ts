@@ -157,7 +157,7 @@ function makeRuntimeHarness(extraGlobals: Record<string, unknown> = {}) {
   );
 
   return {
-    views: new mod.RuntimeViews() as {
+    views: mod.runtimeViews as {
       projections: Record<
         string,
         {
@@ -1570,4 +1570,28 @@ test('jump keeps the other layout’s anchor and releases its older turns once b
   assert.equal(h.views.projections.layouts.oldestTurnOrdinal, 37);
   assert.equal(h.views.projections.layouts.turns.length, 24);
   close();
+});
+
+test('identity change drops parked turns and prevents a late pane release from restoring them', async () => {
+  const h = makeRuntimeHarness();
+  const ready = async (id: string) => {
+    const close = h.views.open(id);
+    await flush();
+    h.gets.at(-1)!.gate.resolve({ kind: 'events', events: [msgEvent(id, 1, 'm1', 'Previous message')], last_sequence: 1 });
+    await flush();
+    return close;
+  };
+  (await ready('closed'))();
+  const release = await ready('closing');
+  assert.equal(h.views.parkedCount, 1);
+  h.emitWindow('otto:auth-changed');
+  assert.equal(h.views.projections.closed, undefined);
+  release();
+  assert.equal(h.views.parkedCount, 0);
+  assert.equal(h.views.projections.closing, undefined);
+  const next = h.views.open('closed');
+  assert.equal(h.views.projections.closed, undefined, 'no previous turns during the fresh replay');
+  await flush();
+  assert.equal(h.gets.length, 3);
+  next();
 });

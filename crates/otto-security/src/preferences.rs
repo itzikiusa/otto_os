@@ -40,11 +40,33 @@ pub async fn set_suppression(
     fingerprint: &str,
     reason: Option<&str>,
 ) -> Result<()> {
+    set_suppression_by(pool, project, fingerprint, reason, None).await
+}
+
+pub async fn set_suppression_by(
+    pool: &DbPool,
+    project: &str,
+    fingerprint: &str,
+    reason: Option<&str>,
+    actor: Option<&str>,
+) -> Result<()> {
     if fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::Invalid("Invalid finding fingerprint.".into()));
     }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let prior: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM ide_security_suppressions WHERE project_id=? AND fingerprint=?",
+    )
+    .bind(project)
+    .bind(fingerprint)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    let reason = reason.map(str::trim);
+    if prior.as_deref() == reason {
+        return tx.commit().await.map_err(db_error);
+    }
     if let Some(reason) = reason {
-        let reason = reason.trim();
         if reason.is_empty() || reason.len() > 800 {
             return Err(Error::Invalid(
                 "Enter a suppression reason of 1–800 bytes.".into(),
@@ -53,17 +75,37 @@ pub async fn set_suppression(
         sqlx::query(
             "INSERT INTO ide_security_suppressions (project_id, fingerprint, reason) VALUES (?, ?, ?)
              ON CONFLICT(project_id, fingerprint) DO UPDATE SET reason = excluded.reason",
-        ).bind(project).bind(fingerprint).bind(reason).execute(pool).await.map_err(db_error)?;
+        ).bind(project).bind(fingerprint).bind(reason).execute(&mut *tx).await.map_err(db_error)?;
     } else {
         sqlx::query(
             "DELETE FROM ide_security_suppressions WHERE project_id = ? AND fingerprint = ?",
         )
         .bind(project)
         .bind(fingerprint)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
     }
+    let dismissed = |reason: String| crate::FindingDecision::NotRelevant {
+        reason,
+        false_positive: false,
+    };
+    let decision = reason
+        .map(|r| dismissed(r.into()))
+        .unwrap_or(crate::FindingDecision::Reopen);
+    crate::triage::history::Change {
+        actor,
+        project,
+        scan: None,
+        key: &format!("legacy:{fingerprint}"),
+        previous: prior.map(dismissed).as_ref(),
+        decision: &decision,
+        expires: None,
+        outcome: None,
+    }
+    .record(&mut tx)
+    .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(())
 }
 
@@ -97,11 +139,14 @@ pub(crate) async fn annotations(
     .fetch_all(pool)
     .await
     .map_err(db_error)?;
-    Ok(FindingAnnotations {
+    let mut annotations = FindingAnnotations {
         existing: fingerprints(previous)?,
         baseline: fingerprints(baseline)?,
         suppressions: suppressions.into_iter().collect::<BTreeMap<_, _>>(),
-    })
+        ..Default::default()
+    };
+    crate::triage::apply(pool, project, &scan.id, &mut annotations).await?;
+    Ok(annotations)
 }
 
 #[derive(serde::Deserialize)]

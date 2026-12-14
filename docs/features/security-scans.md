@@ -9,7 +9,10 @@ Select a named local project in the IDE and open **Security** from the toolbar.
 Select **Scan now**, or open **Settings** to choose checks, excludes and resource
 limits. Use **Scan options** to choose repositories for the next scan and
 inspect installed scanners. The repository list inside the report shows the
-folders included in that saved scan.
+folders included in that saved scan. If an included folder later becomes
+unavailable, **Repository scope changed** warns that the remaining counts
+are incomplete. The folder shows **unavailable** in place of a zero. The
+CI export also marks this case incomplete.
 
 Enter a five-field cron and an IANA timezone to schedule scans. Select
 **Preview next runs** to see the next five occurrences. Clear the cron field
@@ -25,29 +28,335 @@ on phones and options for fixes, repositories, relevance and evidence.
 Expand a row to inspect locations, code and suggested fixes. When a group
 has different fixes, Otto lists them next to the relevant locations.
 
-Open
-a finding's file, suppress it with a reason, or restore it from **Show
-suppressed**. Select **Set baseline** to keep a completed scan as a reference.
-Each finding shows whether it existed in the preceding scan and whether it
-appears in the baseline. The latest unsuppressed file findings also appear in
-Problems and the editor gutter. **Ask an agent to fix** opens a draft for
-review in the IDE agent composer.
+## Review saved findings
+
+The report selector counts saved occurrences. A group collects occurrences
+under the selected grouping, such as a rule or a package. Expand the group
+to see the individual locations. The toolbar shows how many groups and
+occurrences match the current filters. Neither number counts confirmed
+incidents. Expand **Showing … groups** to compare saved, loaded and matching
+counts across all pages. A removed folder can leave fewer loaded rows than
+saved rows. Only loaded rows contribute to review totals. Open and reviewed
+add up to the total for each view. Reviewed includes both **In progress** and
+**Not relevant**. False positives are a subset of **Not relevant**.
+
+For example, 19 groups with one occurrence each and one group with eight
+occurrences make 20 groups and 27 findings. Expanding the larger group shows
+distinct recorded locations and fixes, then the evidence, fix and review
+state for each occurrence. Selecting the group selects only its open rows.
+
+**Unrated** means the report supplied no recognized severity. A reported fixed
+version or a dependency match can still be present.
+
+- **Low confidence** means the match needs review. Severity describes the
+  potential impact if the issue is confirmed. Otto labels the standard
+  gosec review reminder **Guidance** and excludes that reminder from
+  **Fix available**. A specific fix or a reported upgrade still qualifies.
+- Use `id:CWE-79` or `id:CVE-2099-10000` for an exact identifier in saved
+  rule, CVE or CWE fields. Ordinary text search also checks descriptions and
+  paths. Both run locally without a model request.
+- **Filters → Hide severities** remembers the excluded levels for this project
+  on this device. Hiding a level removes those occurrences from bulk selection.
+  The summary and exports retain the full report. Remove a filter chip or
+  reset filters to see the hidden rows again.
+- A test file, test helper or fixture label describes the path. Confirm the
+  context before dismissing a finding. For a Git history match, check the
+  commit shown beside the location. **View current code** reads today's
+  checkout. A renamed or removed file can be missing there even though the
+  report records the old location.
+- Suppress one or several findings with a reason. Check **Mark as a false
+  positive** only when the report is wrong. Accepting the risk or deciding
+  the issue is irrelevant also removes it from the open queue. Only an
+  explicit false-positive decision contributes to that count.
+- Reviewed findings stay out of the default results and editor diagnostics.
+  Choose **Include reviewed findings** and use **Review status** to see
+  **In progress**, **Not relevant** or the **False positives** subset.
+  Use **Restore finding** to reopen an occurrence. A conflict leaves the
+  whole batch unchanged. If a bulk update conflicts or its response is lost,
+  Otto requests the latest report and keeps only still-open selections.
+  Check the refreshed list before retrying. Otto never replays the write.
+- Open **Review history** on an occurrence to see the recorded decisions,
+  who made them, when, why and where they apply. **Load older changes**
+  retrieves another 40 at a time. Earlier decisions may lack a recorded
+  author or timeline. A linked PR records the reviewer's decision. Otto
+  does not infer that the PR is still open or has merged.
+- In **Review history**, choose **Record decision…**. **Confirmed** keeps the
+  item open. **Accepted risk** and **Duplicate** take it out of the open
+  queue. Explain the decision and identify the original item for a duplicate.
+  Only explicitly flagging an incorrect report counts it as a false positive.
+  [Decision and export mapping](../testing/review-decision-lifecycle.md)
+- To revisit an open item later, choose **Set review date…**, give a reason
+  and pick a future day. Otto treats it as **Not relevant** until midnight
+  on that date in the time zone where you set it. The first project review
+  read or change after the deadline reopens it and records the expiry.
+  **Restore finding** also works before that date.
+- The Markdown and JSON reports count **In progress** separately. Actionable
+  rows must be both open and applicable. False positives are already included
+  in the suppressed count. SARIF retains the review label without treating a
+  linked PR as a suppression. Importing a label never changes your decisions.
+- On new local source reports, a unique unchanged reported span can keep its
+  decision when other lines move. Changes to the span or reported evidence
+  can bring it back. Missing or ambiguous spans stay specific to that report.
+  Dependency decisions include the reported version when available. New
+  decisions on imported and older reports without occurrence keys stay
+  specific to that report. Existing project suppressions retain their
+  original scope until restored. Matching cannot establish that two
+  different pieces of code behave the same.
+- **Follow up…** prepares an editable draft. Add a Jenkins build reference,
+  create a Jira issue, or choose a matching Git repository in this workspace
+  to prepare a pull request from an existing branch. Check the destination
+  and draft before sharing it. The draft omits source, paths, scanner messages
+  and build logs. A PR created here marks the occurrence **In progress**.
+  Otto records the PR reference without polling for a merge or close.
+- Choose a Jira project and issue type to check the fields required for
+  creation. This check sends the project and type without the draft.
+  If the issue needs fields Otto cannot fill, choose another type or
+  use **Copy draft** and create it in Jira. If the preview is unavailable,
+  Otto checks the fields again during submission. Confirm the account,
+  destination and draft before creating the issue.
+- To return to a Jira issue, open **Follow up…** on the same finding in
+  the same saved report. Choose **Jira issue** and the same account.
+  Otto remembers the link for your user on this Otto server. Other reports,
+  accounts and servers have separate records. Editing the draft leaves the
+  issue unchanged. **Check issue status** asks Jira for the current status
+  without changing your review. A missing or inaccessible ticket keeps its
+  saved link.
+- If Otto loses the reply after you confirm creation, **Recheck Jira receipt**
+  reads the local record. Check the project in Jira before trying again.
+  If the issue exists, enter its key and choose **Link existing issue…**.
+  Otto checks it with Jira and saves the link locally. If you found no issue,
+  recheck the receipt after five minutes. **Review retry…** asks for a fresh
+  confirmation because the first attempt may have succeeded.
+- **Set baseline** keeps a completed report for comparison. Each finding shows
+  whether it existed in the preceding scan or baseline. **Ask an agent to fix**
+  opens a draft in the IDE agent composer.
 
 Use **Import SARIF** and **Export SARIF** to exchange SARIF 2.1.0 results.
 Imports use project-relative file locations. The [IDE security API](../contracts/api.md#ide-project-security-scans)
 describes the settings and scan routes.
 
+## Check the age of a saved report
+
+Expand the report’s repository list and look under **Saved versions**.
+The source identifies a manual run, a scheduled run or an import. Each
+recorded scanner has its own version, update time and last check. **Scan
+options** shows the versions installed today. Changing reports keeps those
+two histories separate.
+
+A scanner update time cannot establish which rule package or advisory
+revision a producer used. The current saved record lacks those identifiers
+and refresh times, so the panel marks them unavailable. Missing dates and
+an offline refresh give no assurance that the data is current. See the
+[report freshness requirements](../testing/saved-report-freshness.md).
+
+## Read coverage for a saved report
+
+Expand the repository list on a completed report. **Reported findings**
+counts visible rows. A zero here does not establish that a producer ran
+on every language. When the report records its repository paths, choose
+**Open coverage JSON** to read a separate producer-supplied record of
+requested checks. The file stays in this view. Closing the section, changing
+reports or choosing **Clear** removes it. This view cannot certify that an
+external producer listed every requested check.
+
+A version 1 file for a single-repository report could contain the following.
+
+```json
+{
+  "version": 1,
+  "report": "example-report-id",
+  "rows": [
+    { "repository": "/work/app", "language": "Go", "family": "sca", "producer": "Example", "version": "1.0", "status": "complete", "findings": 0 },
+    { "repository": "/work/app", "language": "Java", "family": "sca", "producer": "Example", "version": null, "status": "unavailable", "findings": null }
+  ]
+}
+```
+
+The report ID and repository paths must match the saved report. Include
+each requested repository, language, family and producer combination once.
+Families are `sca`, `sast`, `dast`, `secrets`, `configuration`, `history`
+and `edge`. A `complete` or `partial` result needs a producer version and
+a nonnegative count. For `unavailable`, `skipped` and `failed`, use null
+for the count and provide the version if known. Files can be up to 16 MiB.
+
+**Incomplete in this file** filters the checks listed in the coverage file.
+Zero incomplete checks can still accompany a partial report if the file
+omits a language or manifest. **Export coverage JSON** saves the
+full list of recognized fields, including repository paths. Check those
+paths before sharing the file. This action leaves the original report
+and its review decisions unchanged.
+
+## Compare saved reports
+
+Open the report you want to keep, then choose **⋯ → Compare with SARIF…**.
+Select a local SARIF 2.1.0 file up to 16 MiB. Otto fetches the entire saved
+report, including reviewed rows. A local worker compares the documents without
+uploading the selected file or changing the review queue.
+
+- **Saved only** and **File only** list references present on one side.
+- **Same line** groups unresolved overlaps and explains whether the producer,
+  rule or position differs. Check the original reports before deciding that
+  two labels describe the same problem.
+- **Matched** pairs precise references and shows the priority, suppression
+  and repeated occurrence count on each side.
+
+Check the revision warning first. A missing revision, partial export or
+unsupported root limits the comparison. Current Otto exports lack repository
+provenance. A match describes the recorded locations and cannot establish
+equivalent coverage. Use the [offline comparison](../testing/compare-review-reports.md)
+when you have verified repository and revision identifiers for each side.
+
+Open **Explain difference** under **Saved only** or **File only**. Enter
+a reason, an explanation and a reference to supporting evidence. You can
+assign a follow-up owner. Keep the reason unresolved for a hypothesis.
+**Documented** records the reviewer's explanation. It leaves the original
+finding and your review decisions unchanged.
+
+Use **Export notes** before closing and check the download finished.
+The JSON contains project paths, rule identifiers, positions, report
+fingerprints and your entries. Keep it private. **Load notes** accepts
+up to 16 MiB and requires both original reports to match byte for byte.
+If your browser cannot verify the two files, comparison stays read-only.
+
+Imports display the producer, version and column when provided. Search by
+producer or an exact location such as `labels.ts:6:47`. The import summary
+accounts for duplicates and separates passes, inapplicable checks, purely
+informational records and absent baseline items from current findings.
+Unsupported locations and incomplete runs leave a persistent coverage warning.
+A counts-only CI check reports these as incomplete even when zero rows remain.
+Try the [small lint example](../../examples/security-review/lint/README.md)
+to see how two warnings at different columns of the same line are preserved.
+
+**How an import is accounted for.** Every received result is saved, merged
+as a duplicate location, excluded as a non-finding (pass, not applicable,
+informational or absent from the baseline) or counted as an unsupported
+location. If the numbers don't add up, the summary names the rows not
+accounted for. An import with unsupported locations, an incomplete run or
+unaccounted rows is saved as incomplete, and a CI status check reports it as
+incomplete even when no findings are open. Importing a file again — including
+Otto's own export — creates a new report and keeps the earlier one and its
+decisions. Rows keep the original producer and version; Otto's export does
+not yet carry repository or revision identity, so comparisons show the
+revision as unverified.
+
+**Size limits.** One import holds at most 10,000 findings and 16 MiB of
+JSON. A report with one finding more, or a larger file, is refused as a whole
+with an explicit message and nothing is saved; earlier reports are unchanged.
+Duplicate locations count toward the 10,000 before they are merged;
+non-findings do not.
+
+Expand a row to read the report’s meaning, its limits and a suggested
+next decision. Confidence is separate from severity. Only an explicit
+low-confidence label supplies confidence here. A group may contain a mix
+of open, dismissed and linked occurrences. The report has no owner field.
+
+Choose a saved file location to open its reported line and, where supplied,
+column. Otto checks the original project root and uses an existing editor
+buffer, including unsaved edits, when available. For a missing file,
+unavailable position or access error, the report stays visible with a retry
+action. A renamed file is never guessed from another repository. Historical
+locations refer to an earlier revision. Opening the current checkout does
+not reconstruct that revision.
+
+When you open a file, a trace location, a fix draft or an existing linked PR,
+reopen Security to return to the previous occurrence. Otto keeps one return
+position in memory. It leaves the current view alone if the report changed or
+the occurrence is no longer visible.
+
+## Save and share report views
+
+A **saved view** filters an existing report for one project on
+this device. It changes only which rows you see. A **CI policy** is a
+separate version 1 file managed by the build team. It evaluates exported totals and
+can change the build status. **Detection rules** belong to the producer
+and depend on the producer and version recorded with the report. The
+saved view editor cannot create those rules.
+
+On a completed report, expand **Saved views** and choose
+**New view**. Combine severity, category, relevance and evidence. For
+example, choose **Dependencies** and **Missing call or flow evidence** to
+collect package matches that need context. Choose **More conditions**
+to filter by producer, repository name, path context, exact package,
+exact rule or advisory identifier, or review state.
+
+- To review test paths for one producer, select that producer and choose
+  **All test paths**. Labels use path conventions. They make no judgment
+  about whether a finding matters.
+- Producer uses the original tool name for an imported report. A missing
+  tool name stays missing. Repository name matches the last folder name
+  across roots. Use **Filters → Repository** for an individual root.
+- Names and identifiers match exactly, including case. A missing field
+  cannot satisfy a condition. Reports currently have no owner field.
+- The default view counts open occurrences. **In progress** selects
+  rows linked to a PR. **Not relevant** includes explicit false positives.
+  **False positives** selects just those explicitly marked as such.
+
+The preview counts occurrences across every page. Rows outside the
+conditions, rows missing a required field, hidden severities and rows
+with a different review status are counted separately. Each occurrence
+is counted once. **Save view** keeps the current display, **Show** applies
+the view and **Clear view** returns to defaults while preserving hidden
+severities. **Duplicate** opens an independent draft. **Reset** on the
+main toolbar also clears severity exclusions.
+
+Choose **Versions…** → **Save current version** to keep a copy of this
+project’s saved views on this device. Each version contains the view
+names and filter conditions. Preview counts come from the report you
+have open, so they can change when you select a different report.
+
+**Restore version…** asks before replacing the saved views. Otto saves
+any newer, unversioned views first. If local storage is full or another
+window changed the collection, it stops the restore. The active filters,
+report and review decisions stay as they were. Use **Show** to apply a
+restored view. Deleting a view leaves copies in any versions you kept.
+**Delete version…** removes the selected copy. Versions stay local to
+the project and device. They do not enforce team policy.
+
+**Export views** writes a local JSON file. Basic filters retain version 1.
+Additional conditions use version 2. Review names, repository names,
+packages and IDs before sharing. Full repository paths, search text,
+report rows and review decisions stay out of the export. On another
+project or device, choose **Import views…**, check the preview and choose
+**Add new views**. Existing names are preserved. Rename conflicts before
+importing if you want both versions. Invalid files leave your saved views intact.
+
+Import [these five example views](../../examples/security-review/otto-review-rules.json)
+to try the workflow. They separate low-confidence secret reports, missing
+dependency or source evidence, incomplete traces and unrated results. These
+views can overlap. A match makes no judgment about whether a report is correct.
+Saved views filter existing results. For the current authoring limits by language,
+see the [product decision register](../testing/report-policy-ownership.md#product-decision-register).
+
+## Use counts in CI
+
+In **Saved views → Compare CI policies**, people with MCP viewing access can
+expand **Compare these counts with MCP**. The preview shows the current report’s
+aggregate across all pages, including items hidden by display filters.
+It makes no MCP call. Choose **Show report IDs** for the two arguments to
+use in your client. The [MCP guide](mcp-control-plane.md#saved-review-counts)
+explains access and how to compare this aggregate with the CI input.
+
+Choose **⋯ → Export review counts (JSON)** on a completed report for a
+small, unfiltered aggregate. The [Jenkins guide](../testing/security-review-ci.md)
+covers thresholds, previous-report comparisons and incomplete reports. See
+the [review workflow comparison](../testing/security-review-comparison.md)
+for what the counts can tell you about quality and the
+[benchmarks](../testing/security-report-scale.md) for measured performance.
+
 ## Review reachability
 
 Choose **Review gaps** on a completed scan to see dependency and source findings
 with missing, dependency-only or partial evidence. The count covers individual
-occurrences across all relevance levels and respects **Show suppressed**.
-This clears other filters. It does not start another scan or change priority.
+occurrences across all relevance levels and respects **Show suppressed and in progress**.
+The shortcut clears the other temporary filters and keeps your severity exclusions.
+Selecting Secrets or another category without reachability clears the reachability filter.
+The Needs review shortcut resets when the report is reopened.
 Open **Filters → Reachability** to narrow results. A group marked **Mixed evidence**
 has different results across locations. Expand the group and check each occurrence.
 
-- **Dependency only** means the scanner identified a dependency. Check the deployed version,
-  runtime provider and wrappers. An import alone cannot settle which implementation runs.
+- **Dependency only** means the scanner identified a dependency. For Go,
+  a `go.mod` entry identifies a module, which can contain several packages.
+  The module version alone cannot establish which packages the application uses.
 - **Symbol called** shows the path from the caller to the affected Go symbol.
 - **No call in build** keeps the issue in the actionable list and lowers its
   priority by one level, for example Critical to High. This requires a successful
@@ -58,8 +367,12 @@ has different results across locations. Expand the group and check each occurren
   This can include intermediate helpers in an HTTP, query or logging path.
   Otto shows the steps supplied by Opengrep or a SARIF thread. It cannot fill
   in missing wrappers or infer runtime execution. A partial trace is labelled.
-- **Not assessed** means no usable evidence was available. Check for skipped
-  scanners and rerun older scans to obtain current evidence.
+- **Source location** with **No flow trace** means the report identifies a
+  file and line but lacks a trace. **Package and version** with **No call
+  evidence** identifies the dependency without establishing a call path.
+  A failed Go package load leaves Go coverage incomplete. Expand **Show
+  diagnostic** to read the recorded reason. Other engines may still have
+  supplied results.
 
 ### Following a trace into another repository
 
@@ -410,3 +723,20 @@ CARGO_INCREMENTAL=0 cargo test -j 2 -p otto-security --lib live_incremental_engi
   only the dependency or artifact location.
 
 [Trivy filesystem reference](https://trivy.dev/docs/latest/guide/references/configuration/cli/trivy_filesystem/)
+
+## Assign a review and return to it
+
+Open an occurrence in a saved report and choose **Review task…**, then
+**Assign reviewer** or **Edit assignment**. Enter the exact username of an
+active Otto user who has **Agents Edit** and can already open this saved report.
+
+You can set a deadline, snooze the reminder or leave a short handoff note.
+Project reviewers can see the assignment and note. Leave out private data.
+Choose **Save assignment** and check the recipient before confirming a
+handoff. An assignment leaves the review decision unchanged.
+
+Open a due reminder from the bell to return to its report. Another project
+can stay active in the IDE. If someone changes the assignment, reload the
+current details before editing. An old reminder can expire after a change.
+The [decision table](../testing/review-decision-lifecycle.md) describes how
+review outcomes affect the queue and exports.

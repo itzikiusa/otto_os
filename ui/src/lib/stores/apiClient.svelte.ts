@@ -28,6 +28,7 @@ import { announce } from '../announce.svelte';
 import { HistoryRefresh, HistoryDetail } from './apiHistory';
 import { toasts } from '../toast.svelte';
 import { loadErrorText } from '../loadError';
+import { readIssue, type ReadIssue } from '../readIssue';
 import { ApiAutomations } from './apiClient/automations.svelte';
 import { ApiTabs } from './apiClient/tabs.svelte';
 import { ApiDrafts } from './apiClient/drafts.svelte';
@@ -64,9 +65,8 @@ export class ApiClientStore {
   /** The workspace's history list has loaded at least once (so an empty list
    *  means "nothing sent yet", not "still loading"). */
   historyLoaded = $state(false);
-  /** The list failed to load with nothing on screen — shown inline with Retry
-   *  (over live rows a failed refresh is a toast instead). */
-  historyLoadError: string | null = $state(null);
+  historyIssue = $state.raw<ReadIssue | null>(null);
+  get historyLoadError(): string | null { return this.historyIssue?.detail ?? null; }
   historyAgentOnly = $state(false);
   /** Workspace `ssh`-kind connections, loaded lazily when Settings opens (perf A13). */
   sshConnections: Connection[] = $state.raw([]);
@@ -144,7 +144,7 @@ export class ApiClientStore {
     this.historyDetail.cancel();
     this.history = [];
     this.historyLoaded = false;
-    this.historyLoadError = null;
+    this.historyIssue = null;
     this.sshConnections = [];
     this.sshLoadedFor = null;
     this.autos.resetRuns();
@@ -167,9 +167,11 @@ export class ApiClientStore {
   /** Why the collections + requests lists couldn't load (the sidebar tree's
    *  inline error with Retry); null when fine. Scoped per list so a failed
    *  environments refresh can never paint "Couldn’t load" over the tree. */
-  requestsLoadError: string | null = $state(null);
+  requestsIssue = $state.raw<ReadIssue | null>(null);
+  get requestsLoadError(): string | null { return this.requestsIssue?.detail ?? null; }
   /** Same, for the environments list (EnvironmentsView). */
-  envLoadError: string | null = $state(null);
+  envIssue = $state.raw<ReadIssue | null>(null);
+  get envLoadError(): string | null { return this.envIssue?.detail ?? null; }
   /** Either list failed — gates onboarding (a failed load is not "empty"). */
   loadError: string | null = $derived(this.requestsLoadError ?? this.envLoadError);
   /** Active environment (is_active), or null. */
@@ -241,8 +243,9 @@ export class ApiClientStore {
     run = (async () => {
       this.loadedAt = null;
       this.loading = true;
-      this.requestsLoadError = null;
-      this.envLoadError = null;
+      this.home.recordLoad();
+      this.requestsIssue = null;
+      this.envIssue = null;
       try {
         const [collections, requests, environments] = await Promise.all([
           api.get<ApiCollection[]>(`${base}/collections`),
@@ -266,8 +269,8 @@ export class ApiClientStore {
         this.drafts.hydrateOpenTabs(current);
       } catch (e) {
         if (current()) {
-          this.requestsLoadError = loadErrorText(e);
-          this.envLoadError = loadErrorText(e);
+          this.home.recordLoad(e);
+          this.requestsIssue = this.envIssue = readIssue('api_lists', e);
         }
       } finally {
         if (this.essentialsInflight?.promise === run) this.essentialsInflight = null;
@@ -312,15 +315,11 @@ export class ApiClientStore {
     }
   }
 
-  /** A single-list refresh (after an action) failed. With nothing on screen it
-   *  becomes THAT list's inline error (Retry = loadAll) — an empty sidebar must
-   *  never read as "No saved requests yet"; over live rows the rows stay and
-   *  the failed refresh is reported as the action result it followed. The
-   *  list's next successful load clears its error. */
+  /** A failed post-action refresh keeps live rows. Empty lists get Retry. */
   private refreshFailed(what: string, list: 'requests' | 'environments', empty: boolean, e: unknown): void {
     if (!empty) toasts.error(`Couldn’t refresh ${what}`, loadErrorText(e));
-    else if (list === 'environments') this.envLoadError = loadErrorText(e);
-    else this.requestsLoadError = loadErrorText(e);
+    else if (list === 'environments') this.envIssue = readIssue('environments', e);
+    else this.requestsIssue = readIssue('requests', e);
   }
 
   async loadCollections(): Promise<void> {
@@ -328,7 +327,7 @@ export class ApiClientStore {
     if (!base) return;
     try {
       const rows = await api.get<ApiCollection[]>(`${base}/collections`);
-      if (current()) { this.collections = rows; this.requestsLoadError = null; }
+      if (current()) { this.collections = rows; this.requestsIssue = null; }
     } catch (e) { if (current()) this.refreshFailed('collections', 'requests', this.collections.length === 0 && this.requests.length === 0, e); }
   }
   async loadRequests(): Promise<void> {
@@ -336,7 +335,7 @@ export class ApiClientStore {
     if (!base) return;
     try {
       const wid = this.wsId(), rows = await api.get<ApiOverviewRequest[]>(`${base}/requests/summaries`);
-      if (current()) { if (wid) this.requests = summaryItems(rows, wid); this.requestsLoadError = null; }
+      if (current()) { if (wid) this.requests = summaryItems(rows, wid); this.requestsIssue = null; }
     } catch (e) { if (current()) this.refreshFailed('requests', 'requests', this.collections.length === 0 && this.requests.length === 0, e); }
   }
   async loadEnvironments(): Promise<void> {
@@ -344,16 +343,16 @@ export class ApiClientStore {
     if (!base) return;
     try {
       const rows = await api.get<ApiEnvironment[]>(`${base}/environments`);
-      if (current()) { this.environments = rows; this.envLoadError = null; }
+      if (current()) { this.environments = rows; this.envIssue = null; }
     } catch (e) { if (current()) this.refreshFailed('environments', 'environments', this.environments.length === 0, e); }
   }
 
   private historyRefresh = new HistoryRefresh<ApiHistorySummary>({
     workspace: () => this.wsId(),
     fetch: (wid, signal) => api.get<ApiHistorySummary[]>(`/workspaces/${wid}/api-client/history/summaries`, signal),
-    publish: (rows) => { this.history = rows; this.historyLoaded = true; this.historyLoadError = null; },
+    publish: (rows) => { this.history = rows; this.historyLoaded = true; this.historyIssue = null; },
     error: (error) => {
-      if (this.history.length === 0) this.historyLoadError = loadErrorText(error);
+      if (this.history.length === 0) this.historyIssue = readIssue('history', error);
       else toasts.error('Couldn’t refresh history', loadErrorText(error));
     },
   });
@@ -370,15 +369,15 @@ export class ApiClientStore {
   private async hydrateHistory(wid: Id, base: string, current: () => boolean): Promise<void> {
     try {
       const rows = await api.get<ApiHistorySummary[]>(`${base}/history/summaries`);
-      if (current() && this.wsId() === wid) { this.history = rows; this.historyLoaded = true; this.historyLoadError = null; }
+      if (current() && this.wsId() === wid) { this.history = rows; this.historyLoaded = true; this.historyIssue = null; }
     } catch (e) {
       if (!current() || this.wsId() !== wid) return;
-      if (this.history.length === 0) this.historyLoadError = loadErrorText(e);
+      if (this.history.length === 0) this.historyIssue = readIssue('history', e);
       else toasts.error('Couldn’t refresh history', loadErrorText(e));
     }
   }
   async loadHistory(): Promise<void> { await this.historyRefresh.request(); }
-  retryHistory(): void { this.historyLoadError = null; void this.loadHistory(); }
+  retryHistory(): void { this.historyIssue = null; void this.loadHistory(); }
 
   /** Server-side history search — the sidebar list only holds the newest 100
    *  summaries. `q` matches method/URL (case-insensitive, literal); `status`

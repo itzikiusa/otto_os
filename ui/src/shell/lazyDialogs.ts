@@ -6,5 +6,6 @@ import { lazyComponent } from '../lib/lazy-component.svelte';
 
 /** Navigator ▸ workspace menu ▸ "Removed workspaces…". */
 export const RemovedWorkspacesChunk = lazyComponent(() => import('./RemovedWorkspaces.svelte'));
-/** The status-bar / More-sheet machine chip's details dialog. */
+/** Machine status is only used by the desktop bar or the open phone drawer. */
+export const MachineChipChunk = lazyComponent(() => import('./MachineChip.svelte'));
 export const MachineDetailsChunk = lazyComponent(() => import('./MachineDetails.svelte'));

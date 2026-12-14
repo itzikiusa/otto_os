@@ -10,7 +10,38 @@ import * as scriptRuntime from '../src/lib/api/scripts.ts';
 import * as graphqlVars from '../src/lib/api/graphqlVars.ts';
 import * as secretShapes from '../src/lib/api/apiSecretShapes.ts';
 
-function setup(overrides: Record<string, unknown> = {}, runScript?: (...args: any[]) => Promise<any>) {
+// The suite runs concurrently. Give this store its own virtual clock rather
+// than timing wall-clock stalls from unrelated tests or mocking global timers.
+function progressClock() {
+  let now = 1000, next = 0;
+  const pending = new Map<number, { at: number; fire: () => void }>();
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  return {
+    globals: {
+      performance: { now: () => now },
+      setTimeout(fire: () => void, delay: number) {
+        pending.set(++next, { at: now + delay, fire });
+        return next;
+      },
+      clearTimeout(id: number) { pending.delete(id); },
+    },
+    settle,
+    async advance(ms: number) {
+      const end = now + ms;
+      while (pending.size) {
+        const [id, timer] = [...pending].sort((a, b) => a[1].at - b[1].at)[0];
+        if (timer.at > end) break;
+        pending.delete(id);
+        now = timer.at;
+        timer.fire();
+        await settle();
+      }
+      now = end;
+    },
+  };
+}
+
+function setup(overrides: Record<string, unknown> = {}, runScript?: (...args: any[]) => Promise<any>, clock?: ReturnType<typeof progressClock>) {
   // The store names its home workspace, not the active one, so a switch
   // leaves it alone; these race tests move the HOME (a removed home falls
   // back to the active workspace), which is what `ws.currentId = …` does here.
@@ -23,7 +54,7 @@ function setup(overrides: Record<string, unknown> = {}, runScript?: (...args: an
   const parts = apiClientParts();
   const context = {exports: {} as Record<string, any>,
     $state: Object.assign((v: unknown) => v, {snapshot: (v: unknown) => v, raw: (v: unknown) => v}), $derived: (v: unknown) => v,
-    crypto: {randomUUID}, URL, URLSearchParams, AbortController, DOMException, setTimeout, clearTimeout, performance, encodeURIComponent,
+    crypto: {randomUUID}, URL, URLSearchParams, AbortController, DOMException, setTimeout, clearTimeout, performance, encodeURIComponent, ...clock?.globals,
     localStorage: {getItem() {return null;},setItem() {}},
     require: strictRequire([
       ...parts.entries,
@@ -333,6 +364,7 @@ test('a restored tab whose saved row is not loaded yet is never repurposed', () 
 test('a final run_progress during an in-flight delta GET is latched, not dropped', async () => {
   const step = (name: string) => ({request_id:'r',name,status:200,duration_ms:1,ok:true,assertions:[],error:null});
   const run = {id:'run1',workspace_id:'A',automation_id:'auto',environment_id:null,created_by:'u',created_at:'',finished_at:null,stop_on_failure:false,dataset_rows:1,error:null,snapshot:null,result_rows:[],result_ids:[]};
+  const clock = progressClock();
   let calls = 0;
   let v: any;
   ({v} = setup({
@@ -347,18 +379,20 @@ test('a final run_progress during an in-flight delta GET is latched, not dropped
       }
       return {...run,status:'passed',report:{automation_id:'auto',steps:[step('two')],passed:true}};
     },
-  }));
-  const t0 = Date.now();
-  setTimeout(() => v.noteRunProgress('run1', 'running'), 5);
-  const report = await v.runAutomation('auto');
-  const took = Date.now() - t0;
+  }, undefined, clock));
+  const result = v.runAutomation('auto');
+  await clock.settle();
+  v.noteRunProgress('run1', 'running');
+  await clock.settle();
+  // Neither the 250 ms minimum gap nor the 2 s fallback has elapsed.
   assert.equal(calls, 2);
+  const report = await result;
   assert.equal(JSON.stringify(report.steps.map((s: any) => s.name)), '["one","two"]');
-  assert.ok(took < 1500, `finished in ${took} ms (the 2 s fallback would be the dropped-event path)`);
 });
 
 test('run_progress wakes are coalesced to one delta GET per 250 ms', async () => {
   const run = {id:'run1',workspace_id:'A',automation_id:'auto',environment_id:null,created_by:'u',created_at:'',finished_at:null,stop_on_failure:false,dataset_rows:1,error:null,snapshot:null,result_rows:[],result_ids:[]};
+  const clock = progressClock();
   let calls = 0;
   let finished = false;
   const {v} = setup({
@@ -368,14 +402,28 @@ test('run_progress wakes are coalesced to one delta GET per 250 ms', async () =>
       calls++;
       return {...run,status:finished ? 'passed' : 'running',report:{automation_id:'auto',steps:[],passed:finished}};
     },
-  });
-  const t0 = Date.now();
-  const timer = setInterval(() => v.noteRunProgress('run1', 'running'), 2);
-  setTimeout(() => { finished = true; clearInterval(timer); v.noteRunProgress('run1', 'passed'); }, 800);
-  await v.runAutomation('auto');
-  const took = Date.now() - t0;
-  assert.ok(calls <= Math.ceil(took / 250) + 2, `${calls} GETs in ${took} ms`);
-  assert.ok(took < 1500, `finished in ${took} ms`);
+  }, undefined, clock);
+  const result = v.runAutomation('auto');
+  await clock.settle();
+  // A burst of wakes in every window must never trigger an early delta.
+  for (let window = 1; window <= 3; window++) {
+    v.noteRunProgress('run1', 'running');
+    await clock.settle();
+    for (let i = 0; i < 100; i++) v.noteRunProgress('run1', 'running');
+    await clock.settle();
+    await clock.advance(249);
+    assert.equal(calls, window);
+    await clock.advance(1);
+    assert.equal(calls, window + 1);
+  }
+  v.noteRunProgress('run1', 'running');
+  await clock.settle();
+  await clock.advance(50);
+  finished = true;
+  v.noteRunProgress('run1', 'passed');
+  await clock.settle();
+  assert.equal(calls, 5, 'a terminal wake cuts the last gap short');
+  assert.equal((await result).passed, true);
 });
 
 // ── perf2 N4: api_client_changed keeps the reuse window honest ──────────────

@@ -9,8 +9,6 @@ import { api, baseUrl, getToken, WS_BEARER_SUBPROTOCOL } from '../api/client';
 import type { IdeDiagnostic, LspCapabilities } from '../api/types';
 import { auth } from '../stores/auth.svelte';
 import { fileUriToPath, pathToFileUri } from '../fileUri';
-import { ws } from '../stores/workspace.svelte';
-import { toasts } from '../toast.svelte';
 import { extOf, langExtOf } from './cm-editor-helpers';
 import type * as CmIdeDepsMod from './cm-ide-deps';
 import type * as CmIdeMod from './cm-ide-extensions';
@@ -335,20 +333,14 @@ export async function attachCodeEditorLsp(opts: CodeEditorLspOpts): Promise<void
 }
 
 export async function sendSelectionToAgentSession(
-  filePath: string, language: string | undefined, startLine: number, endLine: number, text: string,
+  filePath: string, language: string | undefined, startLine: number, endLine: number, text: string, current: () => boolean,
 ): Promise<void> {
-  const sessionId = ws.activeSessionId;
-  if (!sessionId || ws.activeSession?.kind !== 'agent') {
-    toasts.error('No agent session', 'Open an agent session first.');
-    return;
-  }
   const snippet = `Re: ${filePath}:${startLine}-${endLine}\n\n\`\`\`${langExtOf(filePath, language)}\n${text}\n\`\`\`\n\n`;
-  try {
-    await api.post(`/sessions/${sessionId}/input`, { text: snippet, submit: false });
-    toasts.success('Sent to agent', `${filePath} lines ${startLine}-${endLine}`);
-  } catch {
-    toasts.error('Couldn’t send to the session', 'The text couldn’t be injected into the agent session.');
-  }
+  const { openHandoff } = await import('../openHandoff');
+  openHandoff({
+    title: `${filePath || 'Editor'} · ${startLine === endLine ? `Line ${startLine}` : `Lines ${startLine}–${endLine}`}`, text: snippet, current,
+    scope: 'Includes the selected text and its location. Excludes the rest of the editor and other files.',
+  });
 }
 
 let cachedDepsMod: typeof CmIdeDepsMod | null = null;

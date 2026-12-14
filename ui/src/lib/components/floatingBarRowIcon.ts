@@ -37,6 +37,7 @@ export function rowIcon(row: BarRow<Command, SearchHit>): IconName {
   if (g === 'Navigate') return 'chevronRight';
   if (g === 'Sessions' || g === 'Session') return 'terminal';
   if (g === 'Git' || row.cmd.id.startsWith('repo.')) return 'branch';
+  if (g === 'IDE') return 'ide';
   if (g === 'Workspaces') return 'folder';
   if (g === 'Connections') return 'plug';
   if (g === 'Appearance' || g === 'View') return 'layout';

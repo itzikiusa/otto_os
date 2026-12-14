@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ReportReturn, reportQuickFilters } from '../src/modules/ide/security/reportReturn.ts';
 import type { ProjectScans, RunDastRequest, SecurityScanSummary } from '../src/lib/api/types/ide-security.ts';
 import {
   activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt,
@@ -62,26 +63,39 @@ test('reopening settings discards an edited draft and restores the saved schedul
 });
 
 test('idle polling is slower and skips unchanged findings and diagnostics', async () => {
-  const { diagnostics, latestFileScan, scanDetailChanged } = loadSource(
-    new URL('../src/modules/ide/security/projectSecurityData.ts', import.meta.url),
-    { '../../../lib/api/client': { api: {} } },
-    {}, { relative: true },
-  );
   let scan = running;
   let diagnosticsUpdates = 0;
   const calls: string[] = [];
-  const get = async (path: string) => {
+  const options: unknown[] = [];
+  const get = async (path: string, _signal?: AbortSignal, opts?: unknown) => {
     calls.push(path);
+    options.push(opts);
     return path.startsWith('/security?') || path === '/security'
       ? project([scan])
       : { scan, findings: [], annotations: { suppressions: {} } };
   };
+  // Both detail paths use the same request recorder and the real refresh logic.
+  const api = { get, bg: { get } };
+  const data = loadSource(
+    new URL('../src/modules/ide/security/projectSecurityData.ts', import.meta.url),
+    { '../../../lib/api/client': { api } },
+    {}, { relative: true },
+  );
+  const { EditorReportRefresh } = loadSource(
+    new URL('../src/modules/ide/security/editorReportRefresh.svelte.ts', import.meta.url),
+    { '../../../lib/api/client': { api }, './projectSecurityData': data },
+    {}, { relative: true },
+  );
+  const reportReturn = new ReportReturn('test', () => scan);
+  const quickFilters = reportQuickFilters(reportReturn, '');
   const state = componentFunctions(security, ['scanPollMs', 'refresh', 'resetSettings'], {
+    auth: { me: { id: 'owner' } }, ws: { currentId: 'test-workspace' }, projectId: 'test-project',
     active: undefined, alive: true, base: '/security', detail: null, overview: null,
-    settings: null, selected: '', lastDiagnostics: undefined, poller: undefined, request: 0,
+    reportReturn, quickFilters, quick: quickFilters.initial, limit: 100,
+    settings: null, selected: '', editorReport: new EditorReportRefresh(), poller: undefined, request: 0,
     excludes: '', cron: '', timezone: 'UTC', schedulePreview: null,
-    error: '', loading: false, api: { get, bg: { get } }, loadErrorText: String,
-    diagnostics, latestFileScan, scanDetailChanged, onDiagnostics() { diagnosticsUpdates++; },
+    error: '', loading: false, api, loadErrorText: String,
+    ...data, onDiagnostics() { diagnosticsUpdates++; },
   });
   assert.equal(state.scanPollMs(), 60_000);
   state.active = running;
@@ -101,21 +115,35 @@ test('idle polling is slower and skips unchanged findings and diagnostics', asyn
     '/security?include_engines=false&include_dast=false',
     '/security/scans/test',
   ]);
+  assert.equal(state.error, '');
   assert.equal(diagnosticsUpdates, 1);
+  // Poll reads may share an in-flight request; a person's read (no signal) never joins one.
+  assert.deepEqual(options, [undefined, undefined, undefined, undefined, undefined]);
+  await state.refresh();
+  assert.deepEqual(calls.slice(5), ['/security', '/security/scans/test']);
+  // (the loaded module runs in another realm, so compare its option object by value)
+  assert.equal(JSON.stringify(options.slice(5)), JSON.stringify([undefined, { noDedupe: true }]));
+  assert.equal(state.error, '');
 });
 
 test('the Security overflow menu uses the selected scan and baseline state', () => {
   let opened = false;
+  let exported = '';
+  let cleared = 0;
   const overview = project();
   const state = componentFunctions(security, ['securityMore'], {
     overview, detail: { scan: running }, acting: false, showRoutes: false, passiveRunReady: false,
-    importInput: { click() { opened = true; } }, exportSarif() {}, exportReport() {}, selectBaseline() {},
+    continuityOpen: false, exportNotice: { clear() { cleared++; } },
+    importer: { pick() { opened = true; } }, exportSarif() {}, exportReport(format: string) { exported = format; }, selectBaseline() {},
   });
   const choices = state.securityMore();
   assert.deepEqual(Array.from(choices, (item: {label: string}) => item.label), [
     'Export report (Markdown)',
     'Export report (JSON)',
+    'Export review counts (JSON)',
     'Export SARIF',
+    'Compare with SARIF…',
+    'Review continuity…',
     'Import SARIF',
     'Discover API routes / OpenAPI',
     'Set baseline',
@@ -123,13 +151,25 @@ test('the Security overflow menu uses the selected scan and baseline state', () 
   const byLabel = (label: string) => choices.find((item: { label: string }) => item.label === label);
   assert.equal(byLabel('Export report (Markdown)').disabled, true);
   assert.equal(byLabel('Export report (JSON)').disabled, true);
+  assert.equal(byLabel('Export review counts (JSON)').disabled, true);
   assert.equal(byLabel('Export SARIF').disabled, true);
+  assert.equal(byLabel('Compare with SARIF…').disabled, true);
+  assert.equal(byLabel('Review continuity…').disabled, true);
   assert.equal(byLabel('Set baseline').disabled, true);
   byLabel('Import SARIF').action();
   assert.equal(opened, true);
   state.detail = { scan: completed };
   overview.baseline = completed.id;
   const completedChoices = state.securityMore();
+  const counts = completedChoices.find((item: { label: string }) => item.label === 'Export review counts (JSON)');
+  assert.equal(counts.disabled, false);
+  counts.action();
+  assert.equal(exported, 'status');
+  const continuity = completedChoices.find((item: { label: string }) => item.label === 'Review continuity…');
+  assert.equal(continuity.disabled, false);
+  continuity.action();
+  assert.equal(cleared, 1);
+  assert.equal(state.continuityOpen, true);
   assert.equal(completedChoices.find((item: { label: string }) => item.label === 'Export SARIF').disabled, false);
   assert.equal(completedChoices.find((item: { label: string }) => item.label === 'Export report (Markdown)').disabled, false);
   assert.ok(completedChoices.some((item: { label: string }) => item.label === 'Clear baseline'));

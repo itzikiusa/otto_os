@@ -48,6 +48,18 @@ test('create / rename / flow prompts carry the shared validator with the local n
   assert.equal(g.mutations.length, 0, 'nothing was sent');
 });
 
+test('branch prompts show the selected base and distinguish the current branch without changing checkout', async () => {
+  const g = graph(['26.12.14', null, null], []);
+  await g.actions.startFlowBranch('release', 'develop');
+  await g.actions.createBranchFrom('main');
+  await g.actions.createBranchAt('0123456');
+  assert.match(g.prompts[0].message, /from “develop” .*currently on “main”/);
+  assert.match(g.prompts[1].message, /from “main”/);
+  assert.doesNotMatch(g.prompts[1].message, /currently on/);
+  assert.match(g.prompts[2].message, /from “0123456”/);
+  assert.deepEqual(structuredClone(g.mutations), [{ path: '/branch', body: { name: 'release/26.12.14', start_point: 'develop', checkout: true } }]);
+});
+
 test('a refused tag re-opens with the name and the message that were typed', async () => {
   const g = graph(['v1', 'notes', 'v1', 'notes'], [false, true]);
   await g.actions.createTagAt('a'.repeat(40), true);

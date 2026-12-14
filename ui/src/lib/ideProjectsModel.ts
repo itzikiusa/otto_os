@@ -157,6 +157,9 @@ if (typeof window !== 'undefined') {
   window.addEventListener('otto:ide-storage-cleared', () => {
     resetIdeProjectsFetchCacheForTests();
   });
+  window.addEventListener('storage', (event) => {
+    if (!event.key || event.key === LS_IDE_PROJECTS) resetIdeProjectsFetchCacheForTests();
+  });
 }
 
 export function normalizeNamedIdeProjects(
@@ -182,6 +185,9 @@ export function saveNamedIdeProjectsLocal(
   const prevRaw = lsGet(LS_IDE_PROJECTS);
   const hadLegacy = lsGet(LS_IDE_PROJECTS_LEGACY) !== null;
   if (hadLegacy) lsRemove(LS_IDE_PROJECTS_LEGACY);
+  // A GET started before create/delete may finish after it. Retire that
+  // request for every caller, including the initial IDE hydration.
+  if (opts?.source !== 'server') inFlightProjectsFetch = null;
   cachedServerProjects = normalized;
   cachedServerProjectsAt = Date.now();
   if (prevRaw === serialized && !hadLegacy) {
@@ -256,7 +262,8 @@ export async function fetchNamedIdeProjectsFromServer(opts?: {
       const body = await api.bg.get<{ projects?: ReadonlyArray<Record<string, unknown>> }>(
         '/ide/projects',
       );
-      const remote = Array.isArray(body?.projects) ? body.projects : [];
+      if (inFlightProjectsFetch !== run || !Array.isArray(body?.projects)) return null;
+      const remote = body.projects;
       const local = loadNamedIdeProjectsLocal();
       const merged = mergeBackendIdeProjects(local, remote, true);
       saveNamedIdeProjectsLocal(merged, { source: 'server' });

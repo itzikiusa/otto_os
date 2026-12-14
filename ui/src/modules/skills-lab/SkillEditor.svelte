@@ -5,6 +5,9 @@
   // place (type, then Save / ⌘S; Revert drops the draft); bundled and provider
   // copies are read-only, with the way to make them editable spelled out.
   import { onDestroy, untrack } from 'svelte';
+  import { EditorView } from '@codemirror/view';
+  import SkillDraftActions from './SkillDraftActions.svelte';
+  import type { SkillTabDraft } from './skillTabDrafts';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
   import type { SkillFileEntry } from '../../lib/api/types';
@@ -74,9 +77,11 @@
     theirs: string | null;
     hash: string | null;
     deleted?: boolean;
+    recovered?: boolean;
     lookupError?: string;
     retrying?: boolean;
   } | null>(null);
+  const recoveryMessage = $derived(`${currentFile} differs from the version used for this draft. Compare the versions before saving.`);
   let showConflictDiff = $state(false);
   $effect(() => {
     if (!conflict) showConflictDiff = false;
@@ -173,7 +178,7 @@
   }
 
   async function save(): Promise<void> {
-    if (!editable || saving || loading || loadError || binary || !dirty) return;
+    if (!editable || conflict || saving || loading || loadError || binary || !dirty) return;
     const owner = `${source}:${name}`;
     const target = name;
     const path = currentFile;
@@ -314,6 +319,40 @@
 
   // ⌘S inside the editor saves (captured before CodeMirror / the app keymap).
   let codeEl = $state<HTMLElement | null>(null);
+
+  function liveEditor() {
+    const el = codeEl?.querySelector<HTMLElement>('.cm-content');
+    const view = el && EditorView.findFromDOM(el);
+    if (!view) toasts.error('Editor is still loading', 'Wait for the editor, then try again.');
+    return view;
+  }
+
+  function captureDraft(): SkillTabDraft | null {
+    const view = liveEditor();
+    if (!view) return null;
+    const { anchor, head } = view.state.selection.main;
+    return { kind: 'edit', text: view.state.doc.toString(), anchor, head,
+      base: originalHash || sha256Hex(original), preview: previewOpen };
+  }
+
+  function restoreDraft(draft: SkillTabDraft) {
+    if (draft.kind !== 'edit') return;
+    const view = liveEditor();
+    if (!view) return;
+    const hash = originalHash || sha256Hex(original);
+    if (hash !== draft.base && original !== draft.text) {
+      conflict = { path: currentFile, theirs: original, hash, recovered: true };
+    }
+    // One transaction keeps the previous text undoable. Saving is still an
+    // explicit action, guarded by the version being compared.
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: draft.text },
+      selection: { anchor: draft.anchor, head: draft.head }, scrollIntoView: true,
+    });
+    content = draft.text;
+    previewOpen = draft.preview;
+    view.focus();
+  }
   $effect(() => {
     const el = codeEl;
     if (!el) return;
@@ -321,7 +360,7 @@
     return () => el.removeEventListener('keydown', onKey, true);
   });
   function onKey(e: KeyboardEvent): void {
-    if ((e.metaKey || e.ctrlKey) && e.key === 's' && editable) {
+    if (!e.isComposing && (e.metaKey || e.ctrlKey) && e.key === 's' && editable) {
       e.preventDefault();
       void save();
     }
@@ -383,6 +422,9 @@
         {#if !loading && !binary && !loadError}
           <button type="button" class="btn small ghost" aria-pressed={wrap} onclick={() => wrapOverride[currentFile] = !wrap}>Wrap</button>
         {/if}
+        {#if editable && currentFile === 'SKILL.md' && !loading && !binary && !loadError}
+          <SkillDraftActions skill={name} {dirty} disabled={saving || !!conflict} capture={captureDraft} restore={restoreDraft} />
+        {/if}
         {#if editable && !loading && !binary && !loadError && !conflict}
           {#if dirty}
             <button class="btn small ghost" onclick={revert} title="Drop your changes to {currentFile}">Revert</button>
@@ -392,7 +434,7 @@
           <button class="btn small primary" disabled={saving || !dirty} title={dirty ? 'Save (⌘S)' : 'No changes to save'} onclick={save} data-testid="save-skill">{saving ? 'Saving…' : 'Save'}</button>
         {/if}
         {#if onevaluate}
-          <button type="button" class="btn small ghost" disabled={saving} onclick={() => void quickEval()} title="Run a quick evaluation of {name} in Skills Evaluator" data-testid="editor-quick-eval">
+          <button type="button" class="btn small ghost" disabled={saving || !!conflict} onclick={() => void quickEval()} title="Run a quick evaluation of {name} in Skills Evaluator" data-testid="editor-quick-eval">
             <Icon name="target" size={12} /> Quick eval…
           </button>
         {/if}
@@ -404,7 +446,7 @@
         </details>
       {/if}
       {#if conflict && conflict.path === currentFile}
-        <div class="conflict" data-testid="skill-conflict" use:announceShown={{ text: conflict.lookupError ? `${currentFile} changed since you opened it, and Otto couldn’t load the version on disk. Your draft is still in the editor.` : `${currentFile} changed since you opened it. Your text is still in the editor.`, assertive: true }}>
+        <div class="conflict" data-testid="skill-conflict" use:announceShown={{ text: conflict.recovered ? recoveryMessage : conflict.lookupError ? `${currentFile} changed since you opened it, and Otto couldn’t load the version on disk. Your draft is still in the editor.` : `${currentFile} changed since you opened it. Your text is still in the editor.`, assertive: true }}>
           <Icon name="warning" size={14} />
           {#if conflict.lookupError}
             <span class="grow">
@@ -419,7 +461,9 @@
             >{conflict.retrying ? 'Reloading…' : 'Reload disk version'}</button>
           {:else}
             <span class="grow">
-              {#if conflict.deleted}
+              {#if conflict.recovered}
+                {recoveryMessage}
+              {:else if conflict.deleted}
                 {currentFile} was deleted on disk since you opened it. Your text is still in the editor; nothing was saved.
               {:else}
                 {currentFile} changed since you opened it — by a review fix, the self-improvement engine or another window. Your text is still in the editor; nothing was saved.

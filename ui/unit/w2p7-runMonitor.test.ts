@@ -56,7 +56,7 @@ function monitor(transport: Transport) {
     } },
     '../../lib/md': { renderMarkdownGfm: (md: string, opts?: { breaks?: boolean }) => (opts?.breaks ? md.replace(/\n/g, '<br>') : md) },
     '../../lib/stores/ui.svelte': { ui: { theme: 'system', accent: 'blue', resolvedScheme: 'light' } },
-    '../../lib/toast.svelte': { toasts: { success: (t: string) => toasts.push(t) } },
+    '../../lib/toast.svelte': { toasts: { success: (t: string) => toasts.push(t), info: (t: string) => toasts.push(t) } },
     '../../lib/toastError': { toastError: (t: string) => toasts.push(t) },
     './runContext': { runContextPath: (_d: string, p: string) => p },
     './runCheckpoints': runCheckpoints,
@@ -129,6 +129,30 @@ test('an approval posts the gate decision and the next snapshot resolves into th
   // A stale (older-rev) snapshot never regresses it.
   mon.applyRunSnapshot({ id: 'r1', status: 'running', rev: 2, waiting_approval: true, nodes: [node('gate', 'waiting')] });
   assert.equal(run.waiting_approval, false);
+});
+
+test('only known stale decisions are informational and refresh once without retrying', async () => {
+  for (const [status, message, stale] of [
+    [400, 'invalid: run is not currently waiting for approval', true],
+    [409, 'conflict: only a running run can be approved or rejected', true],
+    [400, 'approval node_id does not match the pending gate', false],
+    [409, 'The pending approval changed. Reload and review it before deciding.', false],
+    [403, 'invalid: run is not currently waiting for approval', false],
+    [500, 'The service is unavailable', false],
+  ] as const) {
+    let reads = 0;
+    const { mon, posts, toasts } = monitor({
+      post: async () => { throw new ApiError(status, message); },
+      progress: async () => { reads++; return { changed: false }; },
+    });
+    mon.run = { id: 'r1', status: 'running', rev: 1, waiting_approval: true, approval_node_id: 'gate', nodes: [node('gate', 'waiting')] };
+    mon.approvalNeedsPreview = false;
+    await mon.approveRun(false);
+    assert.deepEqual(toasts, [stale ? 'This step is no longer waiting' : 'Couldn’t record the approval']);
+    assert.equal(posts.length, 1);
+    assert.equal(reads, stale ? 1 : 0);
+    assert.equal(mon.approving, false);
+  }
 });
 
 test('approving is refused while the publication preview is missing or stale', async () => {

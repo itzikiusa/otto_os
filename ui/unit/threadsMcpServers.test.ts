@@ -60,3 +60,16 @@ test('the workspace list is read once for every open thread within 15 s', async 
   await nativeServerNames('ws-cache', get, 20_000);
   assert.equal(reads, 2);
 });
+
+test('a namesake in client config cannot supply the connection status for tools reached through Otto', () => {
+  const workspace = [{ name: 'Calendar', health_status: 'healthy' as const, health_error: null, tools: 2 }];
+  const client = s('otto', 'cli', 'connected');
+  const builtIn = s('otto', 'otto', 'failed');
+  for (const sources of [[client], [client, builtIn], [builtIn, client], [s('otto', 'workspace', 'connected')]]) {
+    const rows = mcpServerRows(sources, workspace, 'Codex');
+    assert.equal(rows.find(row => row.name === 'Calendar')?.status, 'Not available');
+  }
+  const rows = mcpServerRows([client, s('otto', 'otto', 'connected')], workspace, 'Codex', true);
+  assert.equal(rows.find(row => row.name === 'Calendar')?.status, 'Last reported connected');
+  assert.equal(rows.find(row => row.from === 'Codex’s own config')?.status, 'Connected');
+});

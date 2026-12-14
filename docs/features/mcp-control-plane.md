@@ -385,6 +385,30 @@ sessions calling with their per-session token): they reach every tool turned on 
 
 ### 3.2.1 Reach it over HTTP, not only locally — the Streamable-HTTP transport
 
+In **MCP → Tools → Connect an external client → Connection troubleshooting**,
+select the client transport and the message you saw. For a client on another
+Mac, `localhost` and `127.0.0.1` refer to that other Mac. Use the active HTTPS
+address shown by **Daemon settings** on the Otto host. A direct HTTP client
+has no local Otto bridge to restart.
+
+**Copy connection summary** copies the displayed text. The client section
+shows the selected transport, symptom and phase. Enter the duration from the
+client message in milliseconds and the last known client success in this
+computer’s local time if available. Otto converts it to UTC. Leave either
+field blank when unknown. Changing transport clears the client observations.
+The second section shows Otto’s measured catalog request time, the external
+tools setting and the last successful catalog read in this view. Addresses,
+tokens, tool names, account details and raw errors are excluded. Use
+**Refresh** or **Retry** after a catalog error. The observations survive a
+retry and clear when you leave the view.
+
+The catalog timing measures Otto’s own request. A remote client can still fail
+during initialization. A negotiation timeout describes a phase, and identifying
+the cause requires evidence from the affected client. A local bridge that exits
+requires the owning client to reconnect or relaunch it.
+See [checking a shared setup](remote-mcp.md#check-a-shared-setup) for
+hostname differences, older instructions and unsupported client transports.
+
 The stdio bridge above requires `ottod` on the **same machine**. For an external
 client to reach Otto's tools **over HTTP**, the daemon also serves the MCP
 **Streamable-HTTP transport** at:
@@ -1070,6 +1094,217 @@ UI tool called by name still works exactly as before (grant-gated
 server-side). The reply to a UI tool's governed call carries the session's grant
 after the call (`ui_granted` on CP26), so the bridge re-lists without a second
 request.
+
+### Daemon restart while the local helper stays open
+
+After its first listing, an updated local session helper (`ottod mcp-tools`)
+watches the daemon's startup marker. If a restart interrupts a catalog read,
+the helper retries with increasing delays
+from 300 ms to a per-process ceiling of 2.5–3 seconds in the first minute.
+Longer outages back off to 30 seconds. Network response time is additional.
+When the available listing changes, the bridge
+asks the client to list tools again. This works while the bridge process and
+its standard streams are still alive. The retry loop reads the catalog only.
+It does not repeat the interrupted tool call.
+
+Check the list in the affected client. In three offline tests an idle Codex
+app-server 0.177.4 thread still showed the old list about four to six seconds
+after a test helper announced a change. A notification alone cannot confirm
+that a client refreshed its list.
+
+The local and paired `ottod mcp-server` bridges and direct HTTP clients
+use [different connection paths](remote-mcp.md#separate-a-client-restart-from-host-downtime).
+They do not use this watcher.
+
+### Recover a local MCP connection
+
+In **MCP → Tools → Connect an external client → Connection troubleshooting**,
+choose **Local stdio bridge** if the client starts a helper to reach Otto
+on the same Mac. Check the affected client before
+changing anything. A successful catalog read in Otto only describes Otto's
+own view. A timeout or a missing tool alone cannot tell you the helper exited.
+
+| What you observed | What to do |
+| --- | --- |
+| Otto is updating or unavailable, and the helper is still running | Leave the client open. When Otto is ready, check the connection and tool list in the client. An updated session helper can retry catalog reads. |
+| Tools are listed but the connection failed | The list can be cached. Check the connection in the affected thread. A different client can have its own working helper. |
+| The client reports that the helper exited or its standard stream ended (EOF) | Choose **Bridge closed after update**. The client that launched the helper needs to start a fresh one. Refreshing the catalog cannot reopen a closed pipe. |
+| A tool was in progress when the connection failed | Check **Activity** and the destination for its outcome before deciding whether to repeat it. Reconnecting cannot establish whether the action completed. |
+
+#### Helper exited or its stream closed
+
+Wait for Otto to be ready. Check pending approvals and leave working clients
+alone. In Threads, open **⋯ → MCP servers** on the affected thread.
+**Added** means Otto supplied the server at launch. The agent has yet to
+confirm a connection. Only Codex offers **Reconnect Otto…** in Threads.
+
+| Client | What an exit means | What you can do |
+| --- | --- | --- |
+| Codex in Threads | A failed server can still show cached tools. Manual reload recovered the original idle thread in local tests. | Choose **Reconnect Otto…**, review the warning and confirm **Reconnect**. Check for **Connected**. |
+| [Standalone Codex CLI](https://learn.chatgpt.com/docs/developer-commands?surface=cli) | A fresh list can appear alongside `failed`. Manual resume by saved ID worked in local tests. | After work finishes, exit the affected CLI with Ctrl-C. Run its printed [`codex resume <id>` command](remote-mcp.md#resume-standalone-codex-after-a-local-helper-exits) in the same project. Check `/mcp verbose` for `connected` and the expected tools. |
+| Interactive Claude Code | A startup check can succeed just before a helper exits. Recovery in an open conversation remains unverified. | Open `/mcp`, select the Otto server and choose [**Reconnect**](https://code.claude.com/docs/en/mcp#stdio-servers-that-exit-or-fail-to-start). |
+| Claude in Threads | Startup status cannot establish continued availability after an exit. | Check the server in a new Claude thread. |
+| Gemini in Threads | **Added** can persist after exit. Same-thread recovery is unverified. | Start a new Gemini thread if a separate conversation is suitable. |
+| Antigravity in Threads | The agent reports no live connection state. | Start a new Antigravity thread if a separate conversation is suitable. |
+| Grok in Threads | The agent reports no live connection state. | Start a new Grok thread if a separate conversation is suitable. |
+| opencode in Threads | The agent reports no live connection state. | Start a new opencode thread if a separate conversation is suitable. |
+| Muse in Threads | The agent reports no live connection state. | Start a new Muse thread if a separate conversation is suitable. |
+| pi in Threads | pi 0.x cannot register MCP servers. Same-thread recovery on supported versions remains unverified. | Check the version first. On a version with MCP support, use a new pi thread if a separate conversation is suitable. |
+
+**New thread** starts a separate conversation. Keep the original open and
+select the same workspace and provider in **Threads → New thread**. This
+allows a fresh launch. It does not transfer active work or pending approvals.
+See [MCP support by provider](threads-structured-runtime.md#mcp-in-a-thread-every-provider).
+
+**Reconnect Otto…** requires the thread owner to have edit access, an idle
+running Codex process and Otto MCP enabled. Finish queued work and resolve
+pending approvals first. Confirm only when other MCP helpers in this process
+can also restart. Otto asks Codex to reload MCP settings, then checks the
+connection and tool list on the same thread. A connected server can have
+zero tools. A timeout leaves the outcome unconfirmed. Check the thread before
+trying again. Reconnecting never submits a prompt or repeats an interrupted
+tool call. It cannot start a stopped Codex process.
+
+#### Local helper compatibility across an update
+
+Check which helper the **affected client** launched. Replacing the app on
+disk leaves the code in a surviving process unchanged. Keep the client's
+launch path stable across updates. If it points into a versioned folder
+that no longer exists, correct the launch path before reconnecting.
+
+| Local helper | Daemon | What to expect |
+| --- | --- | --- |
+| Already running from v0.7.25 | Updated daemon | The older helper lacks the idle restart watcher. Check the connection in the affected client. If the helper exited, use the recovery steps above. |
+| Freshly launched from the updated app | Updated daemon | After the first tools listing, the helper watches the local startup marker. It retries catalog reads on interruption and requests a new listing after restart. The client decides whether to refresh. |
+| Updated helper | v0.7.25 after rollback | Both daemon versions write the same startup marker. Mixed-version operation remains unverified. Check the client and relaunch the helper from the installed version if needed. |
+| Any version with a closed stream | Either version | The owning client must start a new helper. The old stream cannot be reused. A working sibling connection can stay open. |
+
+The watcher applies only to the configured local port at `127.0.0.1`
+with the same Otto data directory. A direct LAN HTTP connection uses no
+local helper. The **Reconnect Otto…** action requires the updated Threads
+UI and daemon. On v0.7.25 use the affected client's own recovery controls.
+
+**What has been verified locally.** After a real helper exit, Codex 0.177.4
+app-server recovered the original idle thread in three trials after explicit
+reload and a status check. In three separate trials, the standalone CLI
+resumed its original saved conversation by ID with a new persistent helper.
+Both tests used a synthetic catalog and zero model turns. The Threads UI
+was checked separately with a simulated runtime. The Claude Code 2.1.346
+checks covered startup only. Automatic recovery and continuity of pending
+approvals remain unverified.
+
+The fixture below uses scripted clients. Both launch modes recovered from
+service downtime with their original helpers. After one helper exited, its
+owner launched a replacement. The other helper kept working. Neither vendor client ran in this
+test. Replacing the executable at the same path used the **same build**.
+It does not establish compatibility between different releases or through
+a signed desktop update.
+
+To reproduce this locally with a debug build, run the following from the
+repository root. The script uses two bridge subprocesses and an isolated
+loopback catalog. It stops and restarts the catalog on the same port, waits
+for both clients to receive a change notification, and checks clean shutdown.
+It never starts a real agent or invokes a tool. Add `--extended` for a
+12-second unavailable service, a five-second recovery budget after it
+returns, and a separate process exit. The test checks that the other client
+keeps working, relaunches the exited process explicitly and verifies that a
+denial stops retries. The test owner performs that relaunch. A real client
+must restart its stdio connection after EOF. This fixture does not exercise
+the signed updater or a direct LAN client.
+
+Use `--idle` to check a restart between catalog reads. After the first
+tool listing, a local helper checks the daemon's startup marker every
+three to four seconds. A change prompts fresh catalog reads and a tool-list
+notification, even if the names stayed the same. This adds no periodic
+HTTP request while Otto is idle. The marker applies to the configured
+local loopback address and port. A client may ignore notifications, and
+a stopped helper cannot see them. The fixture checks two listed helpers
+and a third that has never requested a list.
+
+In lifecycle mode, the fixture stops the two helpers in turn. It checks the
+surviving helper after each exit and launches a replacement for the stopped
+helper. The second exit tests whether the first replacement stays usable.
+
+Use `--lifecycle` to check the process and pipe outcomes. The harness
+replaces a temporary copy of the helper with another copy of the same build.
+Both running helpers must answer a ping before and after replacement. It
+then verifies that stopping one helper closes its pipes, while the other
+continues to respond. The client fixture starts a fresh helper and both
+must exit cleanly when the owner closes their input during an outage.
+The JSON records elapsed times and local client labels without process
+IDs, addresses or configuration. Use `--long-outage` to include these
+checks and keep the service unavailable for 72 seconds. This reaches the
+slower retry interval after the first minute.
+
+Use `--independent` to give each helper its own loopback service. The test
+closes one helper and its service, then checks that the other still reads
+its own catalog after cache expiry. It also interrupts each service in turn
+and measures the time from restoration to a fresh tool list. These are
+local stdio helpers. A direct HTTP client connects to the host without
+launching a helper. Testing that path through a host update, network
+interruption or sleep still requires a separate client and host.
+
+```sh
+OTTO_E2E_BIN="$PWD/target/debug/ottod" node scripts/test-mcp-restart.mjs
+OTTO_E2E_BIN="$PWD/target/debug/ottod" node scripts/test-mcp-restart.mjs --lifecycle
+OTTO_E2E_BIN="$PWD/target/debug/ottod" node scripts/test-mcp-restart.mjs --long-outage
+OTTO_E2E_BIN="$PWD/target/debug/ottod" node scripts/test-mcp-restart.mjs --independent
+```
+
+<a id="saved-review-counts"></a>
+
+### Compare saved review counts
+
+Use the same Otto account and completed report throughout. Project and
+folder access determine what each person can see. A decision made between
+reads can change the totals. Display filters and grouping leave them unchanged.
+
+1. In IDE → Security, open **Saved views → Compare CI policies**.
+   The line below the earlier report selector shows the current totals.
+2. With **MCP Control Plane → View**, expand **Compare these counts with MCP**.
+   This is a local preview. Choose **Show report IDs** to reveal the current
+   report’s `project_id` and `scan_id`, even if you selected an earlier
+   comparison. Choose **Hide report IDs** before sharing a screenshot.
+3. Check **MCP → Tools → Otto tools** for `otto.security_review_status`.
+   From your MCP client, call that tool with the two displayed arguments.
+   Compare the result’s content with the preview. Only this step calls MCP.
+   A workspace-pinned client can use the export workflow below instead.
+4. Close the dialog and choose **⋯ (More actions) → Export review counts (JSON)**.
+   This works without MCP viewing access. Match the scan ID in the downloaded
+   filename. The JSON contains counts and coverage flags only.
+
+If either report is incomplete, the dialog shows the reason and hides
+totals and IDs. For an incomplete earlier report, choose **None** under
+**Earlier report for comparison** to see the current report again.
+For an incomplete current report, use the JSON export to check coverage.
+
+To check a download saved as `counts.json`, run this from the repository root.
+
+```sh
+node ui/scripts/security-review-status.mjs --max-open 1 counts.json
+```
+
+For a complete report with one open item, this passes with exit code 0.
+Changing the limit to zero gives `policy_failed` and exit code 1.
+Incomplete reports return 2 and invalid input returns 3. See the
+[offline CI check](../testing/security-review-ci.md#exit-status) for the full contract.
+
+The tool is opt-in. Narrow review and draft jobs omit it from their
+listings. The IDE route requires Agents Edit and checks project access and
+which folders the user can still see. Workspace-pinned connections cannot
+use the tool because the project has no verifiable workspace binding.
+Existing tool governance and call auditing apply. Reading counts cannot
+start a scan, change a decision, post evidence or approve another action.
+
+One response covers all authorized pages. It has no cursor, detail list,
+dedicated resource or prompt. Open,
+in-progress and not-relevant counts add up to the total. Explicit false
+positives are a subset of not relevant. Older reports can omit that
+subset, which the offline check represents as unknown. Paths, report text,
+review reasons, assignees and pull-request references are excluded.
+If `scope_changed` or `truncated` is true, or `skipped_engines` is
+positive, treat the result as incomplete. The CI preview withholds a
+decision until complete counts are available.
 
 **Per-source listing.** A narrow session (source `review`,
 `review_summarizer`, `pr-draft`, `commit-draft`, `skillreview`, `skilleval`)

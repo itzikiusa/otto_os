@@ -61,7 +61,10 @@ function helpGuideIndex(): Plugin {
         const raw = readFileSync(path, 'utf8').replace(/\r\n?/g, '\n')
         const fm = /^\uFEFF?---\n[\s\S]*?\n---\n/.exec(raw)?.[0] ?? ''
         const keys = /^## Keyboard shortcuts\n[\s\S]*?(?=^## |(?![\s\S]))/m.exec(raw)?.[0] ?? ''
-        out['./sections/' + name] = fm + keys
+        // Keep shortcut rows (including their action names) available while
+        // the full guides load. Explanatory prose belongs to the lazy chunk.
+        const rows = keys.split('\n').filter(line => /^\s*\|/.test(line))
+        out['./sections/' + name] = rows.length ? fm + '## Keyboard shortcuts\n' + rows.join('\n') : fm
       }
       return 'export default ' + JSON.stringify(out)
     },
@@ -164,6 +167,14 @@ export default defineConfig({
               priority: 10,
               test: /src[\\/]lib[\\/]/,
               tags: ['$initial'],
+            },
+            {
+              // App loads the event feed and both projections together.
+              // Share one request without pulling additional modules into it.
+              name: 'shell-events',
+              priority: 6,
+              includeDependenciesRecursively: false,
+              test: /src[\\/]lib[\\/](events|stores[\\/](notifications|activity))\.svelte\.ts$/,
             },
             {
               name: 'shell-shared',

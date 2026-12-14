@@ -121,7 +121,7 @@ function notifySaved(path: string, content: string): void {
 
 /** `defer`: add the tab without reading it (a restored strip); it is read when activated or
  *  opened again. `lane: 'bg'`: read on the background lane (prefetching hidden tabs). */
-export type IdeOpenFileOpts = { line?: number; col?: number; preview?: boolean; inSplit?: boolean; reload?: boolean; background?: boolean; projectScoped?: boolean; defer?: boolean; lane?: 'bg' };
+export type IdeOpenFileOpts = { line?: number; col?: number; preview?: boolean; inSplit?: boolean; reload?: boolean; background?: boolean; projectScoped?: boolean; defer?: boolean; lane?: 'bg'; prefetched?: IdeFileReadResp };
 
 export interface IdeBufferHost {
   target: IdeTargetSpec; readonly targetPayload: IdeTargetSpec; readonly projectRoots?: IdeProjectRoot[];
@@ -315,7 +315,7 @@ export class IdeBufferPerfController {
     const live = this.liveBuffers.get(target);
     if (live !== undefined) { this.liveBuffers.delete(target); if (tab) this.syncTab(tab, live, true); return live; }
     if (!tab) return '';
-    if (!tab.loading) this.syncTab(tab, tab.content, true); // a placeholder would erase the saved draft
+    if (!tab.loading && !tab.error && !tab.readOnly && !tab.crashRecovery) this.syncTab(tab, tab.content, true);
     return tab.content;
   }
   flushAll(host: IdeBufferHost): void {
@@ -327,8 +327,8 @@ export class IdeBufferPerfController {
     this.flushHistorySnapshot(host);
     for (let i = 0; i < host.tabs.length; i++) {
       const t = host.tabs[i];
-      // A tab not read yet holds a placeholder: writing it would erase its saved draft.
-      if (!t.loading) writeIdeUndoDraftImmediate(t.path, t.savedContent, t.content);
+      // Neither a placeholder nor the disk side of an unresolved comparison is the person's draft.
+      if (!t.loading && !t.error && !t.readOnly && !t.crashRecovery) writeIdeUndoDraftImmediate(t.path, t.savedContent, t.content);
     }
     saveWorkspaceOpenTabs(host);
   }
@@ -466,7 +466,7 @@ export async function enforceTabCap(
 
   while (host.tabs.length > cap) {
     const candidates = host.tabs
-      .filter((t) => !t.pinned && !keep.has(t.path) && (autoSave || !perf.isTabDirty(t)))
+      .filter((t) => !t.pinned && !t.crashRecovery && !keep.has(t.path) && (autoSave || !perf.isTabDirty(t)))
       .sort((a, b) => (a.lastAccessedAt ?? 0) - (b.lastAccessedAt ?? 0));
     const victim = candidates[0];
     if (!victim) break;
@@ -554,7 +554,7 @@ export async function performOpenFile(
   const readTab = (): Promise<void> => { const p = read().finally(() => { if (perf.reads.get(fullPath) === p) perf.reads.delete(fullPath); }); perf.reads.set(fullPath, p); return p; };
   const read = async (): Promise<void> => { // the file, with the unsaved draft a page reload left behind (unless reloading)
     try {
-      const res = await (opts.lane === 'bg' ? api.bg : api).get<IdeFileReadResp>(readFileUrl());
+      const res = opts.prefetched?.path === fullPath ? opts.prefetched : await (opts.lane === 'bg' ? api.bg : api).get<IdeFileReadResp>(readFileUrl());
       const eol = detectTextEol(res.content); const normContent = normalizeEditorLf(res.content);
       const isReadOnly = Boolean(res.read_only) || Boolean(res.truncated) || sdkReadOnly;
       const tab = host.tabs.find((t) => t.path === fullPath);
@@ -568,7 +568,7 @@ export async function performOpenFile(
         } else if (persistedSaved !== null && persistedDraft !== null && persistedSaved !== normContent && persistedDraft !== normContent && !isReadOnly) {
           perf.markClean(tab, normContent, res.sha256, true);
           tab.crashRecovery = { draftContent: persistedDraft, savedContent: persistedSaved, diskContent: normContent, diskSha: res.sha256 };
-        } else perf.markClean(tab, normContent, res.sha256);
+        } else perf.markClean(tab, normContent, res.sha256, isReadOnly && !!persisted);
         tab.language = ideTabLanguage(res.language, fullPath, normContent); tab.truncated = Boolean(res.truncated);
         tab.binary = Boolean(res.binary); tab.readOnly = isReadOnly; tab.loading = false;
         saveWorkspaceOpenTabs(host);
@@ -647,10 +647,9 @@ async function saveFileNow(
   const targetPath = path ? host.resolvePath(path) : host.activePath;
   if (targetPath && host.tabs.find((t) => t.path === targetPath)?.deferred) await host.openFile(targetPath, { background: true }); await perf.reads.get(targetPath ?? ''); // read it (it may hold a draft), then save
   const tab = targetPath ? host.tabs.find((t) => t.path === targetPath) : null;
-  // A tab still loading (or whose read failed) holds a placeholder, not the file: saving it
-  // would write an empty file over the real one. Checked before the flush, which would
-  // otherwise also drop the crash-recovery draft the load is about to restore.
+  // Check before flushing. Never save a placeholder or the unmodified disk side of a recovery.
   if (!targetPath || !tab || tab.loading || tab.error) return false;
+  if (tab.crashRecovery && !perf.isTabDirty(tab)) return false;
   const rawFlushed = perf.flush(host, targetPath);
   const contentToSave = normalizeEditorLf(rawFlushed);
   if (tab.readOnly || tab.truncated || !host.canEditCollab) return false;
@@ -752,7 +751,7 @@ export async function reloadTabsFromDisk(host: IdeBufferHost, perf: IdeBufferPer
   await Promise.allSettled(
     matching.map(async (tab) => {
       perf.flush(host, tab.path);
-      if (perf.isTabDirty(tab)) { kept.push(tab.path); return; }
+      if (tab.crashRecovery || perf.isTabDirty(tab)) { kept.push(tab.path); return; }
       const before = perf.getBuffer(host, tab.path);
       const containing = host.target.kind === 'local' && host.projectRoots
         ? findContainingRoot(tab.path, host.projectRoots)

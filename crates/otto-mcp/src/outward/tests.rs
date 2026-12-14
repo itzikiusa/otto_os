@@ -3350,6 +3350,21 @@ fn close_session_uses_the_guarded_lifecycle_routes() {
 }
 
 #[test]
+fn review_status_is_opt_in_and_has_no_workspace_pin_fallback() {
+    use super::exec::{route_for, Method};
+    let tool = "security_review_status";
+    assert!(OPT_IN_READS.contains(&tool));
+    assert!(super::refs::PIN_UNVERIFIABLE.contains(&tool));
+    let call = route_for(tool, &json!({"project_id":"p/1","scan_id":"s 2"})).unwrap();
+    assert_eq!(call.method, Method::Get);
+    assert_eq!(
+        call.path,
+        "/api/v1/ide/projects/p%2F1/security/scans/s%202/review-status"
+    );
+    assert!(route_for(tool, &json!({"project_id":"p"})).is_err());
+}
+
+#[test]
 fn thread_flow_tools_have_governed_routes_and_encoded_ids() {
     use super::exec::{route_for, Method};
     let cases = [

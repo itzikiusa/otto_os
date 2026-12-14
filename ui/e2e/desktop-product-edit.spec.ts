@@ -312,3 +312,36 @@ test('product: saved local draft body survives the real detail endpoint and relo
     await ctx.dispose();
   }
 });
+
+test('receipt distinguishes Jira refusal from delivery and keeps the comment editable', async ({ page, context }) => {
+  const fx: Fixture = { summary: INITIAL_TITLE, description_md: INITIAL_DESC, fieldsPuts: [], descPuts: [] };
+  await installStubs(context, fx);
+  const sent: string[] = [];
+  await context.route('**/issue/' + ACCOUNT_ID + '/' + ISSUE_KEY + '/comment', route => {
+    sent.push(route.request().postDataJSON().body);
+    return sent.length === 1
+      ? route.fulfill({ status: 403, json: { code: 'forbidden', message: 'Comment refused' } })
+      : route.fulfill({ json: { id: 'comment1' } });
+  });
+  await openStoryOverview(page);
+  const editor = page.getByRole('textbox', { name: 'Comment', exact: true });
+  const send = async (text: string) => {
+    await editor.fill(text);
+    await page.getByRole('button', { name: 'Post comment to ' + ISSUE_KEY + '…' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Post comment', exact: true }).click();
+  };
+  await send('First private draft');
+  await expect(page.getByText('Couldn’t post comment')).toBeVisible();
+  await expect(editor).toBeEditable();
+  await expect(editor).toHaveValue('First private draft');
+  await send('Second private draft');
+  await expect(editor).toHaveValue('');
+  await page.goto('/#/home');
+  const card = page.locator('.receipts');
+  await card.locator('summary').click();
+  await expect(card).toContainText(ISSUE_KEY);
+  await expect(card).toContainText('Rejected');
+  await expect(card).toContainText('Accepted');
+  await expect(card).not.toContainText('private draft');
+  expect(sent).toEqual(['First private draft', 'Second private draft']);
+});

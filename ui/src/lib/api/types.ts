@@ -24,6 +24,7 @@ export * from './types/design-assist';
 export * from './types/events';
 export * from './types/fs';
 export * from './types/git';
+export * from './types/issue-follow-up';
 export * from './types/git-merge';
 export * from './types/git-commit';
 export * from './types/goal-loops';
@@ -31,7 +32,8 @@ export * from './types/ide';
 export * from './types/ide-notebooks';
 export * from './types/ide-db-watch';
 export * from './types/ide-intelligence';
-export * from './types/ide-security';
+export * from './types/review-policy'; // Includes optional, visibility-scoped event notes.
+export * from './types/ide-security'; // Includes SarifReportedSource on exported run properties.
 export * from './types/ide-unity';
 export * from './types/ide-go-opt';
 export * from './types/insights-share';
@@ -62,7 +64,7 @@ export * from './types/thread-flows';
 export * from './types/transcript';
 export * from './types/ui-control';
 export * from './types/usage-limits';
-export type { SessionUsage, UsageReport, UsageSummary } from './types/usage';
+export type { SessionUsage, UsageReport, UsageSummary, UnattendedBudget, UnattendedUpdate, UnattendedWindow, UnattendedStatus } from './types/usage';
 export * from './types/worktree-ready';
 export * from './types/vault';
 export * from './types/workflows';

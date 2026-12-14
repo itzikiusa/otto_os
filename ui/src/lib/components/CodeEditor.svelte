@@ -1,7 +1,6 @@
 <script module lang="ts">
   import type * as CmIdeThemeType from './cm-ide-theme';
   export type { CursorChangeInfo } from './cm-editor-helpers';
-
   export { registerIdeEditorCore } from './cm-ide-loader';
   let lspLoader: typeof import('./cm-editor-ondemand') | null = null;
 </script>
@@ -36,6 +35,7 @@
   } from './cm-editor-helpers';
   import { isIdeManifestPath } from './cm-ide-manifest';
   import { ui } from '../stores/ui.svelte';
+  import { canAutoFocus } from '../dialogFocus';
   import { keyContext } from '../keys';
   import { registerFindProvider } from '../findProviders';
   import { securityGutter, refreshSecurityGutter } from './cm-security-gutter';
@@ -273,9 +273,9 @@
 
   async function sendToAgent(): Promise<void> {
     if (!sel || !view) return;
-    const text = view.state.sliceDoc(sel.from, sel.to), { startLine, endLine } = sel;
+    const name = path, lang = language, doc = view.state.doc, { startLine, endLine, from, to } = sel;
     const m = await import('./cm-editor-ondemand');
-    await m.sendSelectionToAgentSession(path, language, startLine, endLine, text);
+    await m.sendSelectionToAgentSession(name, lang, startLine, endLine, doc.sliceString(from, to), () => view?.state.doc === doc && name === path);
   }
 
   const cmLangFor = (filePath: string, hint?: string): Extension | null => cmLangNow(langExtOf(filePath, hint), appliedDialect);
@@ -717,7 +717,7 @@
     emitSelection(view.state);
   }
 
-  const revealLine = (line: number, col?: number | null): void => revealEditorLine(() => view, line, col);
+  const revealLine = (line: number, col?: number | null): void => revealEditorLine(() => view, line, col, canAutoFocus);
   let prevPath = '', prevRoot = '', prevConnId: string | null = null, prevContent = '';
 
   $effect(() => {

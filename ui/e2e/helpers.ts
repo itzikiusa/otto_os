@@ -34,6 +34,7 @@ export const PAGES = [
   'loops',
   'canvas',
   'design',
+  'design/create',
   'design/brand',
   'design/learned',
   'browser',
@@ -224,13 +225,9 @@ export async function ensureGridView(page: Page, timeout = 20_000): Promise<void
  *  `OTTO_A11Y_RECORD=1 npm run test:e2e -- pages.spec.ts theme.spec.ts rtl.spec.ts`
  *  then `node scripts/a11y-baseline.mjs` (merges test-results/a11y-record.jsonl).
  *  Only ever shrink an entry by hand; never add a rule to make a test pass. */
-const A11Y_BASELINE: Record<string, string[]> = (() => {
-  try {
-    return JSON.parse(readFileSync(join(process.cwd(), 'e2e/a11y-baseline.json'), 'utf8')) as Record<string, string[]>;
-  } catch {
-    return {};
-  }
-})();
+const A11Y_BASELINE: Record<string, string[]> = JSON.parse(
+  readFileSync(new URL('./a11y-baseline.json', import.meta.url), 'utf8'),
+);
 
 /** The baseline key for the page on screen: its hash route without a query. */
 export function a11yKey(url: string): string {
@@ -261,10 +258,14 @@ export async function expectAccessible(
   if (process.env.OTTO_A11Y_RECORD) {
     mkdirSync(join(process.cwd(), 'test-results'), { recursive: true });
     appendFileSync(join(process.cwd(), 'test-results/a11y-record.jsonl'), `${JSON.stringify({ key, serious })}\n`);
-  } else if (A11Y_BASELINE[key]) {
+  }
+  if (Object.hasOwn(A11Y_BASELINE, key)) {
     const allowed = new Set(A11Y_BASELINE[key]);
     const fresh = serious.filter((id) => !allowed.has(id));
-    expect(fresh, `new serious a11y violations on "${key}" (not in e2e/a11y-baseline.json): ${fresh.join(', ')}`).toEqual([]);
+    const affected = results.violations.filter(v => fresh.includes(v.id)).map(({ id, nodes }) => ({
+      id, targets: nodes.map(node => node.target),
+    }));
+    expect(affected, `new serious a11y violations on "${key}" (not in e2e/a11y-baseline.json)`).toEqual([]);
   }
   return results.violations;
 }

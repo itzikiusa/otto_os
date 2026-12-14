@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { rightPanel } from '../../lib/stores/rightPanel.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -9,6 +10,7 @@
   // page (modules/connections/ConnectionsPage.svelte, `#/connections`).
   import { tick, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import ConnectionWorkspace from '../../lib/components/ConnectionWorkspace.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
@@ -20,7 +22,6 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import SchemaTree from './SchemaTree.svelte';
-  import QueryEditor from './QueryEditor.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -36,6 +37,8 @@
   import { closeDbWithGuard } from '../../lib/database/conn-close';
   import { connectionState, followTabs } from './workbenchTargets';
   import { databaseName } from '../../lib/database/connectionTarget';
+  import { targetLabels } from './targetLabels';
+  import ConnectionTabActions from './ConnectionTabActions.svelte';
   import CompactTargets from './CompactTargets.svelte';
   import { KIND_LABEL, type KindWithLabel } from '../../lib/database/kindLabel';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
@@ -57,8 +60,8 @@
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
   import type { BrokerCluster, Connection } from '../../lib/api/types';
-
-  // Secondary views and SSH/Kafka/SFTP panes load on first open (common views prefetch on idle).
+  // Editors and results are only needed for an open database connection.
+  const QueryEditorLazy = lazyComponent(() => import('./QueryEditor.svelte'));
   const StructureLazy = lazyComponent(() => import('./StructureView.svelte'));
   const DiagramLazy = lazyComponent(() => import('./DiagramView.svelte'));
   const DashboardsLazy = lazyComponent(() => import('./Dashboards.svelte'));
@@ -97,7 +100,6 @@
   let editingCluster = $state<BrokerCluster | null>(null);
   // Spinner guard while a terminal session is being spawned for a row.
   let opening = $state<Record<string, boolean>>({});
-
   // Dock this connection as a pane in the Agents split (beside an agent), with
   // the full DB Explorer. Right-clicked from a connection tab or sidebar row.
   function openConnInAgents(c: Connection): void {
@@ -205,15 +207,15 @@
       retrying = false;
     }
   }
+  const scopeName = $derived(database.schemaRoot.some(n => n.kind === 'schema') ? 'schema' : 'database');
   function dbMenu(e: MouseEvent): void {
     const items = database.isRedis
       ? database.keyspaces.map((k) => ({ label: k.label, checked: (database.activeDb ?? database.keyspaces[0]?.id) === k.id, action: () => database.setActiveDb(k.id) }))
-      : [{ label: 'Default database', checked: !database.activeDb, action: () => database.setActiveDb(null) }, ...database.databaseNames.map((n) => ({ label: n, checked: database.activeDb === n, action: () => database.setActiveDb(n) }))];
-    ctxMenu.show(e, items, { filter: items.length > 12, filterPlaceholder: 'Find a database' });
+      : [{ label: 'Default ' + scopeName, checked: !database.activeDb, action: () => database.setActiveDb(null) }, ...database.databaseNames.map((n) => ({ label: n, checked: database.activeDb === n, action: () => database.setActiveDb(n) }))];
+    ctxMenu.show(e, items, { filter: items.length > 12, filterPlaceholder: 'Find a ' + scopeName });
   }
   const dbChoice = $derived(database.isRedis ? database.keyspaces.length > 0 : !!database.capabilities?.sql && database.databaseNames.length > 0);
-  const activeDbLabel = $derived(database.isRedis ? (database.keyspaces.find((k) => k.id === database.activeDb)?.label ?? database.keyspaces[0]?.label ?? '') : databaseName(database.selectedConn, database.activeDb));
-
+  const activeDbLabel = $derived(database.isRedis ? (database.keyspaces.find((k) => k.id === database.activeDb)?.label ?? database.keyspaces[0]?.label ?? '') : scopeName === 'schema' ? database.activeDb || 'Default schema' : databaseName(database.selectedConn, database.activeDb));
   /** A Kafka cluster's menu — its sidebar row and its open tab (right-click or ⋯). */
   function clusterMenu(e: MouseEvent, cl: BrokerCluster): void {
     ctxMenu.show(e, [
@@ -243,10 +245,7 @@
       ?? page?.querySelector<HTMLInputElement>('[aria-label="Find an object"]'))?.focus();
   }
 
-  // The connection list is its own page now.
-  function showConnections(): void {
-    router.go('connections');
-  }
+  const showConnections = () => router.go('connections');
   function editConnection(c: Connection): void {
     editingConn = c; connFormOpen = true;
   }
@@ -324,19 +323,18 @@
     }
   }
 
-  // Load connections when the workspace changes. The workbench itself is
-  // GLOBAL — open connection tabs survive workspace switches. Restore the
-  // persisted workbench (open tabs + focus) ONLY after loadConnections
-  // resolves — the restore filters against the loaded list.
+  // Tabs survive workspace switches. Only the current load can restore them.
   $effect(() => {
-    if (ws.currentId) {
+    const wid = ws.currentId;
+    if (wid) {
       const target = untrack(() => deepId) || undefined;
       void (async () => {
         await database.loadConnections();
+        if (wid !== ws.currentId) return;
         await database.restoreWorkbench(target);
-        connsSettled = true;
+        if (wid === ws.currentId) connsSettled = true;
       })();
-      void brokers.ensure(ws.currentId); // Kafka tabs (the list page has usually read them)
+      void brokers.ensure(wid); // Kafka tabs (the list page has usually read them)
     }
   });
   // Saved queries load when they are shown (the Saved tab) or needed (a tab
@@ -442,12 +440,11 @@
       ? (database.sshTabs.find((t) => t.connId === database.activePane!.id) ?? null)
       : null,
   );
-  /** The header title: the open database, cluster or terminal. */
-  const workbenchTitle = $derived(
-    activeCluster?.name ?? activeSsh?.name ?? openConns.find((c) => c.id === database.selectedConnId)?.name ?? 'Connections',
-  );
   /** The profile behind an SSH/custom tab (null once it was deleted). */
   const sshConn = (id: string): Connection | null => database.otherConnections.find((c) => c.id === id) ?? database.connections.find((c) => c.id === id) ?? null;
+  rightPanel.inspect('database', () => ({ kind: 'table', db: database }));
+  const labels = $derived(targetLabels(openConns, brokers.openClusters, database.sshTabs, sshConn));
+  const workbenchTitle = $derived(labels.get(database.activePane?.id ?? database.selectedConnId ?? '') ?? 'Connections');
   const editableConn = (c: Connection | null) => (c && connectionAccess(c, 'configure', 'admin') ? editConnection : undefined);
   // Roving tabindex over the connection strip: the selected tab is the one Tab
   // stop; with none selected, the first tab is, so the strip stays reachable.
@@ -509,7 +506,7 @@
 {#snippet viewTabs()}<Tabs size="s" label="Workbench view" tabs={VIEWS.filter((v) => v.show())} value={database.mainTab} onchange={(id) => database.setMainTab(id)} />{/snippet}
 {#snippet scopeTitle()}
   {#if dbChoice}
-    <button class="compact-scope ellipsis" onclick={dbMenu} aria-haspopup="menu" title="Query database: {activeDbLabel}">{activeDbLabel} ▾</button>
+    <button class="compact-scope ellipsis" onclick={dbMenu} aria-haspopup="menu" title="Query {scopeName}: {activeDbLabel}">{activeDbLabel} ▾</button>
   {:else}
     {activeDbLabel}
   {/if}
@@ -541,7 +538,7 @@
           <span class="db-sub" class:db-prod={database.isProd} data-testid="db-guard-chip">· {database.isProd ? 'Production' : 'Read-only'}</span>
         {/if}
         {#if dbChoice && viewport.isDesktop}
-          <button class="db-link" onclick={dbMenu} aria-haspopup="menu" title="Active database — queries run scoped to it">· {activeDbLabel}</button>
+          <button class="db-link" onclick={dbMenu} aria-haspopup="menu" title="Active {scopeName} — queries run scoped to it">· {activeDbLabel}</button>
         {/if}
         {#if database.mainTab !== 'query'}
           <button class="chip" onclick={() => database.setMainTab('query')} aria-label="Back to the query editor (showing {viewLabel})">{viewLabel} <Icon name="x" size={12} /></button>
@@ -595,30 +592,29 @@
     {/snippet}
 
   <div class="db-main" class:danger-rail={activeIsProd} class:guard-rail={activeIsGuarded && !activeIsProd}>
-    {#if !hasAnyTab && connsSettled && !isPage}
+    {#if !hasAnyTab && !ws.currentId && ws.listSettled}
+      <ConnectionWorkspace />
+    {:else if !hasAnyTab && connsSettled && !isPage}
       <EmptyState icon="db" title="No connection open" body="Open one from the connection list." actionLabel="Open connections" onaction={showConnections} />
     {:else if !hasAnyTab}
       <!-- Restoring the open tabs, or about to go to the connection list. -->
       <LoadState what="the workbench" loading empty variant="page" />
     {:else}
       {#if viewport.isMobile}
-        <CompactTargets {openConns} {sshConn} {openCluster} {connMenu} {clusterMenu} {sshMenu} onlibrary={showConnections} />
+        <CompactTargets {labels} {openConns} {sshConn} {openCluster} {connMenu} {clusterMenu} {sshMenu} onlibrary={showConnections} />
       {:else}
-      <!-- Unified tab strip: DB connections, Kafka clusters, and SSH/custom terminals -->
-      <!-- Each tab is the main <button role="tab">; the status glyph, the ⋯ menu
-           (the right-click menu, reachable without a mouse) and the close button
-           are its siblings inside a presentational wrapper. -->
-      <!-- Keep the first tab and its actions mounted as more connections open. -->
-      <div class="conn-tabs" role="tablist" aria-label="Open connections" tabindex="-1" onkeydown={onTabKey} bind:this={connTabsEl}><!-- ui-guards: allow — closable document tabs (status glyph, ⋯ menu, close per tab): <Tabs> has no slot for per-tab controls -->
+      <!-- Each column holds a tab and separate actions. Only tabs belong to the tablist. -->
+      <div class="conn-tabs" style:--columns={allWorkbenchTabs.length} bind:this={connTabsEl}>
+        <div class="conn-tablist" role="tablist" aria-label="Open connections" tabindex="-1" onkeydown={onTabKey}><!-- ui-guards: allow — closable document tabs with status and per-tab controls -->
         {#each openConns as c (c.id)}
           {@const st = database.connStatus.get(c.id)}
           {@const on = database.activePane === null && database.selectedConnId === c.id}
           {@const stText = st?.phase === 'connecting' ? 'Connecting…' : st?.phase === 'error' ? (st.error ? `Couldn’t connect: ${st.error}` : 'Couldn’t connect — the server gave no reason') : st?.phase === 'idle' ? 'Not connected yet' : ''}
           <div use:rowMenu class="conn-tab" class:active={on} class:prod={isProdConn(c)} class:guarded={isGuardedConn(c) && !isProdConn(c)} role="presentation" oncontextmenu={(e) => { e.preventDefault(); connMenu(e, c); }}>
             <!-- The status glyphs below are decorative; the tab carries their state as its description. -->
-            <button class="conn-tab-main" role="tab" aria-selected={on} aria-describedby={stText ? `conn-st-${c.id}` : undefined} tabindex={connTabStop(on, `db:${c.id}`)} onclick={() => database.openConnection(c.id)} title="{c.name} — right-click to open beside agents">
+            <button class="conn-tab-main" role="tab" aria-selected={on} aria-describedby={stText ? `conn-st-${c.id}` : undefined} tabindex={connTabStop(on, `db:${c.id}`)} onclick={() => database.openConnection(c.id)} title="{labels.get(c.id)} — right-click to open beside agents">
               <span class="conn-tab-glyph {c.kind}"><Icon name={engineGlyph(c.kind)} size={12} /></span>
-              <span class="conn-tab-name ellipsis">{c.name}</span>
+              <span class="conn-tab-name ellipsis">{labels.get(c.id)}</span>
               {#if envBadge(c)}<EnvBadge env={c.environment} readOnly={c.read_only} />{/if}
             </button>
             {#if stText}<span id="conn-st-{c.id}" class="sr-only">{stText}</span>{/if}
@@ -628,20 +624,16 @@
               <!-- In words, never a bare dot; the open tab's header says it already. -->
               <span class="conn-tab-word" aria-hidden="true" title={st.error}>Can’t connect</span>
             {/if}
-            <button class="conn-tab-more" onclick={(e) => connMenu(e, c)} aria-haspopup="menu" aria-label="More actions for {c.name}" title="More actions for {c.name}"><Icon name="more" size={12} /></button>
-            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); void closeDbWithGuard(c.id); }} aria-label="Close connection tab {c.name}" title="Close connection tab {c.name}"><Icon name="x" size={12} /></button>
           </div>
         {/each}
         {#each brokers.openClusters as cl (cl.id)}
           {@const on = database.activePane?.kind === 'kafka' && database.activePane.id === cl.id}
           <div use:rowMenu class="conn-tab" class:active={on} class:prod={isProdConn(cl)} class:guarded={isGuardedConn(cl) && !isProdConn(cl)} role="presentation" oncontextmenu={(e) => { e.preventDefault(); clusterMenu(e, cl); }}>
-            <button class="conn-tab-main" role="tab" aria-selected={on} tabindex={connTabStop(on, `kafka:${cl.id}`)} onclick={() => openCluster(cl)} title={cl.name}>
+            <button class="conn-tab-main" role="tab" aria-selected={on} tabindex={connTabStop(on, `kafka:${cl.id}`)} onclick={() => openCluster(cl)} title={labels.get(cl.id)}>
               <span class="conn-tab-glyph kafka"><Icon name={engineGlyph('kafka')} size={12} /></span>
-              <span class="conn-tab-name ellipsis">{cl.name}</span>
+              <span class="conn-tab-name ellipsis">{labels.get(cl.id)}</span>
               {#if envBadge(cl)}<EnvBadge env={cl.environment} readOnly={cl.read_only} />{/if}
             </button>
-            <button class="conn-tab-more" onclick={(e) => clusterMenu(e, cl)} aria-haspopup="menu" aria-label="More actions for {cl.name}" title="More actions for {cl.name}"><Icon name="more" size={12} /></button>
-            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); closeKafkaTab(cl.id); }} aria-label="Close cluster tab {cl.name}" title="Close cluster tab {cl.name}"><Icon name="x" size={12} /></button>
           </div>
         {/each}
         {#each database.sshTabs as s (s.connId)}
@@ -649,15 +641,26 @@
           {@const sc = sshConn(s.connId)}
           {@const ended = sshTabs.liveness(s.sessionId) === 'exited'}
           <div use:rowMenu class="conn-tab" class:active={on} class:prod={!!sc && isProdConn(sc)} class:guarded={!!sc && isGuardedConn(sc) && !isProdConn(sc)} role="presentation" data-testid="ssh-tab" oncontextmenu={(e) => { e.preventDefault(); sshMenu(e, s); }}>
-            <button class="conn-tab-main" role="tab" aria-selected={on} aria-describedby={ended ? `ssh-st-${s.connId}` : undefined} tabindex={connTabStop(on, `ssh:${s.connId}`)} onclick={() => database.focusSsh(s.connId)} title={s.name}>
+            <button class="conn-tab-main" role="tab" aria-selected={on} aria-describedby={ended ? `ssh-st-${s.connId}` : undefined} tabindex={connTabStop(on, `ssh:${s.connId}`)} onclick={() => database.focusSsh(s.connId)} title={labels.get(s.connId)}>
               <span class="conn-tab-glyph {s.kind}"><Icon name={engineGlyph(s.kind)} size={12} /></span>
-              <span class="conn-tab-name ellipsis">{s.name}</span>
+              <span class="conn-tab-name ellipsis">{labels.get(s.connId)}</span>
               {#if sc && envBadge(sc)}<EnvBadge env={sc.environment} readOnly={sc.read_only} />{/if}
             </button>
             {#if ended}<span id="ssh-st-{s.connId}" class="sr-only">Session ended</span><span class="conn-tab-word" aria-hidden="true" title="Session ended — click the connection or Reconnect to start a new one" data-testid="ssh-tab-ended">Ended</span>{/if}
-            <button class="conn-tab-more" onclick={(e) => sshMenu(e, s)} aria-haspopup="menu" aria-label="More actions for {s.name}" title="More actions for {s.name}"><Icon name="more" size={12} /></button>
-            <button class="conn-tab-close" onclick={(e) => { e.stopPropagation(); void sshTabs.close(s.connId); }} aria-label="Close terminal tab {s.name}" title="Close terminal tab {s.name}"><Icon name="x" size={12} /></button>
           </div>
+        {/each}
+        </div>
+        {#each openConns as c, i (c.id)}
+          <ConnectionTabActions index={i} kind="connection" label={labels.get(c.id)} active={database.activePane === null && database.selectedConnId === c.id}
+            onmenu={e => connMenu(e, c)} onclose={() => void closeDbWithGuard(c.id)} />
+        {/each}
+        {#each brokers.openClusters as cl, i (cl.id)}
+          <ConnectionTabActions index={openConns.length + i} kind="cluster" label={labels.get(cl.id)} active={database.activePane?.kind === 'kafka' && database.activePane.id === cl.id}
+            onmenu={e => clusterMenu(e, cl)} onclose={() => closeKafkaTab(cl.id)} />
+        {/each}
+        {#each database.sshTabs as s, i (s.connId)}
+          <ConnectionTabActions index={openConns.length + brokers.openClusters.length + i} kind="terminal" label={labels.get(s.connId)} active={database.activePane?.kind === 'ssh' && database.activePane.id === s.connId}
+            onmenu={e => sshMenu(e, s)} onclose={() => void sshTabs.close(s.connId)} />
         {/each}
       </div>
       {/if}
@@ -716,7 +719,7 @@
 
 {#snippet activeMainView()}
   {#if database.mainTab === 'query'}
-    <QueryEditor />
+    <LazyMount lazy={QueryEditorLazy} what="the query editor" variant="panel" />
   {:else if database.mainTab === 'structure'}
     <LazyMount lazy={StructureLazy} what="the structure view" />
   {:else if database.mainTab === 'diagram'}
@@ -832,7 +835,6 @@
     font-size: var(--fs-s);
     cursor: pointer;
   }
-  .conn-tab:global([data-clipped]):not(.active) :is(.conn-tab-close, .conn-tab-more) { visibility: hidden; }
   .db-link {
     border: 0;
     padding: 0;
@@ -883,8 +885,17 @@
     border-color: color-mix(in srgb, var(--status-warn) 45%, transparent);
   }
   /* Top-level connection tabs (Workbench-style), above the main tab row. */
+  .conn-tablist {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-row: 1;
+    grid-template-columns: subgrid;
+    align-items: center;
+  }
   .conn-tabs {
-    display: flex;
+    --control: 24px;
+    display: grid;
+    grid-template-columns: repeat(var(--columns), max-content);
     align-items: center;
     gap: 2px;
     height: 36px;
@@ -902,7 +913,7 @@
     display: flex;
     align-items: center;
     height: 26px;
-    padding-block: 0; padding-inline: 8px 2px;
+    padding-block: 0; padding-inline: 8px calc(8px + 2 * var(--control));
     border-radius: var(--radius-s);
     border: 1px solid transparent;
     color: var(--text-dim);
@@ -948,56 +959,10 @@
     min-width: 0;
     max-width: 220px;
   }
-  .conn-tab-more,
-  .conn-tab-close {
-    display: grid;
-    place-items: center;
-    width: 24px;
-    height: 24px;
-    margin-inline-start: 4px;
-    padding: 0;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    cursor: pointer;
-    opacity: 0;
-    flex-shrink: 0;
-    transition: opacity var(--dur-fast) ease-out, background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
-  }
-  .conn-tab-more {
-    margin-inline-start: 6px;
-  }
-  .conn-tab-more + .conn-tab-close {
-    margin-inline-start: 0;
-  }
-  /* Revealed on hover, on the active tab and whenever focus is inside the tab;
-     always visible on touch (no hover to reveal them). */
-  .conn-tab:hover :is(.conn-tab-more, .conn-tab-close),
-  .conn-tab:focus-within :is(.conn-tab-more, .conn-tab-close),
-  .conn-tab.active :is(.conn-tab-more, .conn-tab-close),
-  .conn-tab-more:focus-visible,
-  .conn-tab-close:focus-visible {
-    opacity: 1;
-  }
   @media (hover: none), (pointer: coarse), (max-width: 1024px) {
-    .conn-tabs { height: 48px; }
-    .conn-tab {
-      height: 46px;
-      max-width: min(320px, 100%);
-    }
+    .conn-tabs { height: 48px; --control: 44px; }
+    .conn-tab { height: 46px; max-width: min(320px, 100%); }
     .conn-tab-main { min-width: 44px; }
-    .conn-tab-more,
-    .conn-tab-close {
-      opacity: 1;
-      width: 44px;
-      height: 44px;
-    }
-  }
-  .conn-tab-more:hover,
-  .conn-tab-close:hover {
-    background: var(--hover);
-    color: var(--text);
   }
   .conn-tab-spin {
     color: var(--text-dim);

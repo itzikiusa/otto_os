@@ -65,7 +65,20 @@ test('Mongo URI credentials are normalized by the server and SFTP errors wait fo
 });
 
 test('SSH settings can be tested before saving and a failure says what to fix', async ({ page }) => {
+  // The kind menu requires both a workspace and a populated list, even
+  // when this is the first case on a fresh daemon.
+  const { ctx, base } = await apiCtx();
+  const wsId = await seedWorkspace(ctx, base);
+  await ctx.dispose();
+  await page.addInitScript(w => localStorage.setItem('otto_workspace', w), wsId);
+  const row = {
+    id: 'saved-example', workspace_id: wsId, name: 'Saved example', kind: 'mysql',
+    params: { host: 'saved.invalid' }, environment: 'dev', read_only: true, section_id: null,
+  };
+  await page.route(`**/workspaces/${wsId}/connections`, route =>
+    route.request().method() === 'GET' ? route.fulfill({ json: [row] }) : route.fallback());
   await openPage(page, 'connections');
+  await expect(page.locator('.conn-row', { hasText: row.name })).toBeVisible();
   // One primary with the kind menu: SSH host opens straight on its fields.
   await page.getByRole('button', { name: /New connection/ }).first().click();
   await page.getByRole('menuitem', { name: 'SSH host…' }).click();

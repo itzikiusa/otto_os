@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { metadataKeys, conditionLabel, type MetadataFilters } from './savedViewFilters';
   import Icon from '../../../lib/components/Icon.svelte';
-  import type { SecurityCheck } from '../../../lib/api/types';
-  import type { SecurityGroupBy, SecurityRelevanceFilter } from './projectSecurity.svelte';
+  import ReportCounts from './ReportCounts.svelte';
+  import type { reviewState } from './securityReportActions';
+  import type { SecurityCheck, SecuritySeverity, SecurityFinding, SecurityScanDetail } from '../../../lib/api/types';
+  import { isReachCategory, type SecurityGroupBy, type SecurityRelevanceFilter } from './projectSecurity.svelte';
   import {
     CHECK_LABELS,
     checkLabel,
@@ -15,13 +18,18 @@
   } from './securityViewModel';
 
   interface Props {
+    metadata?: MetadataFilters;
     search: string;
     groupBy: SecurityGroupBy;
     showFilters: boolean;
     severity: string;
+    hiddenSeverities: readonly SecuritySeverity[];
+    hiddenBySeverity: number;
+    onToggleHidden: (level: SecuritySeverity) => void;
     checkFilter: string;
     engineFilter: string;
     repoFilter: string;
+    repoLabels?: ReadonlyMap<string, string>;
     relevanceFilter: SecurityRelevanceFilter;
     reachFilter: ReachFilter;
     showSuppressed: boolean;
@@ -32,11 +40,15 @@
     hasMultiGroups?: boolean;
     allExpanded?: boolean;
     selectedCount?: number;
+    hiddenCount?: number;
+    onSelectMatching?: () => void;
     acting?: boolean;
     activeSecondaryFilters: number;
     summary: FindingsSummary;
     groupCount: number;
-    findingCount: number;
+    findings: readonly SecurityFinding[];
+    detail: SecurityScanDetail | null;
+    reviews: ReturnType<typeof reviewState>;
     onReset: () => void;
     onToggleExpandAll?: () => void;
     onSelectAllVisible?: () => void;
@@ -45,13 +57,17 @@
   }
 
   let {
+    metadata = $bindable(),
     search = $bindable(),
     groupBy = $bindable(),
     showFilters = $bindable(),
     severity = $bindable(),
+    hiddenSeverities,
+    hiddenBySeverity,
+    onToggleHidden,
     checkFilter = $bindable(),
     engineFilter = $bindable(),
-    repoFilter = $bindable(),
+    repoFilter = $bindable(), repoLabels,
     relevanceFilter = $bindable(),
     reachFilter = $bindable(),
     showSuppressed = $bindable(),
@@ -61,12 +77,12 @@
     hasExistingHistory = false,
     hasMultiGroups = false,
     allExpanded = false,
-    selectedCount = 0,
+    selectedCount = 0, hiddenCount = 0, onSelectMatching,
     acting = false,
     activeSecondaryFilters,
     summary,
     groupCount,
-    findingCount,
+    findings, detail, reviews,
     onReset,
     onToggleExpandAll,
     onSelectAllVisible,
@@ -74,6 +90,8 @@
     onBulkSuppress,
   }: Props = $props();
 
+  let filterButton: HTMLButtonElement;
+  let searchInput: HTMLInputElement;
   interface ActiveChip {
     id: string;
     label: string;
@@ -85,6 +103,9 @@
     if (severity !== 'all') {
       chips.push({ id: 'severity', label: `Severity: ${severityLabel(severity as (typeof SEVERITY_ORDER)[number])}`, clear: () => { severity = 'all'; } });
     }
+    for (const level of hiddenSeverities) {
+      chips.push({ id: 'hidden-' + level, label: `Hidden ${severityLabel(level)}`, clear: () => onToggleHidden(level) });
+    }
     if (checkFilter !== 'all') {
       chips.push({ id: 'check', label: `Category: ${checkLabel(checkFilter as SecurityCheck)}`, clear: () => { checkFilter = 'all'; } });
     }
@@ -92,7 +113,7 @@
       chips.push({ id: 'engine', label: `Scanner: ${engineLabel(engineFilter)}`, clear: () => { engineFilter = 'all'; } });
     }
     if (repoFilter !== 'all') {
-      chips.push({ id: 'repo', label: `Repo: ${repoDisplayName(repoFilter)}`, clear: () => { repoFilter = 'all'; } });
+      chips.push({ id: 'repo', label: `Repo: ${repoDisplayName(repoFilter, repoLabels)}`, clear: () => { repoFilter = 'all'; } });
     }
     if (reachFilter !== 'all') {
       chips.push({ id: 'reach', label: reachLabels[reachFilter], clear: () => { reachFilter = 'all'; } });
@@ -108,7 +129,7 @@
       chips.push({ id: 'relevance', label: `Relevance: ${relLabel}`, clear: () => { relevanceFilter = 'actionable'; } });
     }
     if (showSuppressed) {
-      chips.push({ id: 'suppressed', label: 'Including suppressed', clear: () => { showSuppressed = false; } });
+      chips.push({ id: 'suppressed', label: 'Including reviewed', clear: () => { showSuppressed = false; } });
     }
     if (fixAvailableOnly) {
       chips.push({ id: 'fix', label: 'Fix available', clear: () => { fixAvailableOnly = false; } });
@@ -123,8 +144,32 @@
         clear: () => { comparisonFilter = 'all'; },
       });
     }
+    for (const key of metadataKeys) {
+      const value = metadata?.[key];
+      if (!value) continue;
+      chips.push({
+        id: 'metadata-' + key, label: conditionLabel(key, value),
+        clear: () => {
+          const next = { ...metadata };
+          delete next[key];
+          metadata = Object.keys(next).length ? next : undefined;
+        },
+      });
+    }
     return chips;
   });
+  const visibleChips = $derived(showFilters
+    ? activeFilterChips.filter(chip => chip.id.startsWith('metadata-')) : activeFilterChips);
+
+  // Whichever control the user picked last wins. Keep independent filters.
+  function chooseCategory(check: string) {
+    checkFilter = check;
+    if (!isReachCategory(check)) reachFilter = 'all';
+  }
+  function chooseReach(filter: ReachFilter) {
+    reachFilter = filter;
+    if (filter !== 'all' && !isReachCategory(checkFilter)) checkFilter = 'all';
+  }
 
   const checkFilterOptions: [SecurityCheck, string][] = [
     ['vulnerability', CHECK_LABELS.vulnerability],
@@ -152,7 +197,7 @@
       type="button"
       class="category-tab"
       aria-pressed={checkFilter === 'all'}
-      onclick={() => { checkFilter = 'all'; }}
+      onclick={() => chooseCategory('all')}
     >
       All ({summary.total})
     </button>
@@ -161,7 +206,7 @@
         type="button"
         class="category-tab"
         aria-pressed={checkFilter === item.check}
-        onclick={() => { checkFilter = checkFilter === item.check ? 'all' : item.check; }}
+        onclick={() => chooseCategory(checkFilter === item.check ? 'all' : item.check)}
       >
         {#if item.check === 'sast'}Source<span class="full-label">{' analysis'}</span>{:else}{item.label}{/if} ({item.count})
       </button>
@@ -173,15 +218,15 @@
   <div class="sec-search-wrap">
     <Icon name="search" size={13} />
     <input
-      type="search"
+      type="search" bind:this={searchInput}
       dir="auto"
       class="sec-search-input"
       aria-label="Search findings"
-      placeholder="Search findings" title="Search CVE, CWE, package, repository, file or symbol"
+      placeholder="Search findings" title="Search CVE, CWE, package, repository, file or symbol. Use id:CWE-79 or id:CVE-2025-12345 for exact IDs."
       bind:value={search}
     />
     {#if search}
-      <button type="button" class="icon-btn" aria-label="Clear search" title="Clear search" onclick={() => { search = ''; }}>
+      <button type="button" class="icon-btn" aria-label="Clear search" title="Clear search" onclick={() => { searchInput.focus(); search = ''; }}>
         <Icon name="x" size={12} />
       </button>
     {/if}
@@ -197,6 +242,7 @@
   <button
     type="button"
     class="btn small ghost"
+    bind:this={filterButton}
     aria-expanded={showFilters}
     onclick={() => { showFilters = !showFilters; }}
   >
@@ -204,21 +250,21 @@
     Filters{activeSecondaryFilters ? ` (${activeSecondaryFilters})` : ''}
   </button>
   {#if activeSecondaryFilters > 0 || search.trim()}
-    <button type="button" class="btn small ghost" onclick={onReset}>Reset</button>
+    <button type="button" class="btn small ghost" onclick={() => { filterButton.focus(); onReset(); }}>Reset</button>
   {/if}
 </div>
 
-{#if !showFilters && activeFilterChips.length > 0}
-  <div class="sec-active-chips" role="list" aria-label="Active filters">
-    {#each activeFilterChips as chip (chip.id)}
+{#if visibleChips.length > 0}
+  <div class="sec-active-chips" role="group" aria-label="Active filters">
+    {#each visibleChips as chip (chip.id)}
       <button
         type="button"
         class="chip sec-active-chip"
         aria-label={`Remove filter ${chip.label}`}
         title={`Remove filter: ${chip.label}`}
-        onclick={chip.clear}
+        onclick={() => { filterButton.focus(); chip.clear(); }}
       >
-        <span>{chip.label}</span>
+        <span dir="auto">{chip.label}</span>
         <Icon name="x" size={12} />
       </button>
     {/each}
@@ -285,7 +331,7 @@
     </label>
     <label class="sec-field">
       <span>Category</span>
-      <select bind:value={checkFilter}>
+      <select bind:value={() => checkFilter, chooseCategory}>
         <option value="all">All checks</option>
         {#each checkFilterOptions as [check, label] (check)}
           <option value={check}>{label}</option>
@@ -307,14 +353,14 @@
         <select bind:value={repoFilter}>
           <option value="all">All repos ({summary.uniqueRepos.length})</option>
           {#each summary.uniqueRepos as repo (repo.path)}
-            <option value={repo.path}>{repo.name} ({repo.count})</option>
+            <option value={repo.path}>{repoDisplayName(repo.path, repoLabels)} ({repo.count})</option>
           {/each}
         </select>
       </label>
     {/if}
     <label class="sec-field">
       <span>Reachability</span>
-      <select aria-label="Reachability" bind:value={reachFilter}>
+      <select aria-label="Reachability" bind:value={() => reachFilter, chooseReach}>
         {#each Object.entries(reachLabels) as [state, title] (state)}
           <option value={state}>{title}</option>
         {/each}
@@ -334,15 +380,25 @@
     </label>
     <label class="sec-check-inline">
       <input type="checkbox" bind:checked={showSuppressed} />
-      <span>Show suppressed</span>
+      <span>Include reviewed findings</span>
     </label>
+    <div class="sec-hide-severities" role="group" aria-label="Hide severities" aria-describedby="sec-visibility-note">
+      <strong>Hide severities</strong>
+      {#each SEVERITY_ORDER as level (level)}
+        <label class="sec-check-inline">
+          <input type="checkbox" aria-label={`Hide ${severityLabel(level)}`}
+            checked={hiddenSeverities.includes(level)} onchange={() => onToggleHidden(level)} />
+          <span>{severityLabel(level)}</span>
+        </label>
+      {/each}
+      <span class="sec-muted" id="sec-visibility-note">Saved for this project on this device. Reports and exports keep every severity.</span>
+    </div>
   </div>
 {/if}
 
 <div class="sec-count-row">
-  <span class="sec-muted">
-    Showing {groupCount} {groupCount === 1 ? 'group' : 'groups'} ({findingCount} {findingCount === 1 ? 'finding' : 'findings'})
-  </span>
+  <ReportCounts {groupCount} {findings} {detail} {reviews}
+    hidden={hiddenSeverities.length ? hiddenBySeverity : null} />
   {#if summary.hiddenByRelevanceCount > 0}
     <span class="sec-relevance-hint">
       <span class="sec-muted">
@@ -362,11 +418,14 @@
 {#if selectedCount > 0 && onBulkSuppress}
   <div class="sec-bulk-bar" role="region" aria-label="Bulk finding actions">
     <span class="sec-bulk-count">
-      {selectedCount} {selectedCount === 1 ? 'finding' : 'findings'} selected
+      {selectedCount} {selectedCount === 1 ? 'finding' : 'findings'} selected{hiddenCount ? ` · ${hiddenCount} outside displayed groups` : ''}
     </span>
     <div class="sec-bulk-actions">
       {#if onSelectAllVisible}
-        <button type="button" class="btn small ghost" onclick={onSelectAllVisible} disabled={acting}>Select all visible</button>
+        <button type="button" class="btn small ghost" onclick={onSelectAllVisible} disabled={acting}>Select displayed groups</button>
+      {/if}
+      {#if onSelectMatching}
+        <button type="button" class="btn small ghost" onclick={onSelectMatching} disabled={acting}>Select all matching</button>
       {/if}
       {#if onClearSelection}
         <button type="button" class="btn small ghost" onclick={onClearSelection} disabled={acting}>Clear selection</button>
@@ -393,7 +452,9 @@
   .sec-expand-all {
     margin-inline-start: auto;
   }
+  .sec-active-chip span { overflow: hidden; text-overflow: ellipsis; }
   .sec-active-chip {
+    max-inline-size: 100%;
     display: inline-flex;
     align-items: center;
     gap: var(--sp-2);
@@ -419,6 +480,8 @@
   .sec-search-wrap:focus-within {
     border-color: var(--accent-line-strong);
   }
+  /* The adjacent Clear search button is also keyboard accessible. */
+  .sec-search-input::-webkit-search-cancel-button { display: none; }
   .sec-search-input::placeholder { color: var(--text-dim); opacity: 1; }
   .sec-search-input {
     flex: 1;
@@ -467,6 +530,16 @@
     color: var(--text-dim);
     min-inline-size: 0;
   }
+  .sec-hide-severities {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2) var(--sp-5);
+    font-size: var(--fs-s);
+  }
+  .sec-hide-severities strong { font-weight: 600; }
+  .sec-hide-severities span[id] { flex-basis: 100%; }
   .sec-check-inline {
     display: inline-flex;
     align-items: center;
@@ -506,6 +579,7 @@
     .sec-count-row { gap: var(--sp-2); }
     .sec-relevance-hint { justify-content: space-between; flex: auto; }
     .sec-toolbar button, .sec-filter-drawer select { min-block-size: 38px; }
+    .sec-check-inline { min-block-size: var(--hit-min); }
   }
   .sec-bulk-bar {
     display: flex;

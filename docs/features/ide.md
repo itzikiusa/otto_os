@@ -168,6 +168,19 @@ Every IDE subsystem operates over a unified `IdeTargetSpec`:
   to list directories directly, including hidden ones. This skips detection
   in the picker only. **Create project** opens the named project, where the IDE
   reads the project files to identify its language and enables **Security**.
+  While more folders load, the first results are already selectable. Bulk
+  selection waits for the complete list. Retry a failed attachment without
+  reselecting folders. Creating a new local project is independent of the
+  current SSH connection.
+- **Check a project's languages.** Open IDE Settings → Project → **Modules**.
+  Visible local roots show all recognized ecosystems, including mixed projects.
+  A plain folder remains usable without a manifest. Choose **Refresh languages**
+  after an external manifest edit. To see recognized immediate child modules
+  such as a Java service inside a Go workspace, choose **Check submodules** on
+  that root. These checks leave the SDK selection and attached folders alone.
+  A module check reads the selected directory and up to 1 MiB of package
+  metadata. SSH and older daemons rely on the available file listing, so their
+  badges may be incomplete for very large folders or package-only frameworks.
 - **Project tabs.** IDE Settings › Appearance › **Show projects as tabs** (off by
   default; on for anyone who had the old Project | Scratches tabs) puts one tab
   per project in the header row: **Scratches** first (no delete or rename), then
@@ -185,6 +198,29 @@ Every IDE subsystem operates over a unified `IdeTargetSpec`:
 - **Switching.** With unsaved edits the switch asks first (**Discard & switch**);
   the switcher closes before it asks. Paths are compared in one spelling
   (`/private/var` ≡ `/var`).
+- **Recovering an editor draft.** When Otto has a local draft and the file has
+  changed, **Compare** shows the draft beside the current file. You can leave
+  the comparison and reopen it later. **Restore draft** loads your edits into
+  the editor. If Auto-save is on, Otto asks before restoring because the draft
+  will be written to disk. **Discard draft** asks before removing the recovered
+  copy. If the file cannot be read, use **Retry** after the connection returns.
+  Recovery uses limited storage on this device. Large files and sensitive paths
+  may have no recovery copy, and signing out clears stored drafts.
+- **Open a changed file from a folder.** Select the changed-files dot, or
+  press Shift+F10 on the folder and choose **Show changed files…**. Search by
+  path, including an earlier name if Git supplied it. Open a file in the
+  editor or choose **Show in Git** for a deletion. The list reflects loaded
+  Git status and flags truncated results.
+- **Preview Go Mod Tidy and check module checksums.** Right-click the local `go.mod` in the project tree
+  and choose **Preview Go Mod Tidy…**. Go reads the saved files and may
+  download dependencies. The preview shows proposed changes without editing
+  the module files. It requires a Go version that supports `go mod tidy -diff`.
+  In a terminal, that command returns a nonzero exit status when changes are
+  needed. Otto displays the diff as a successful preview. To apply tidy, save
+  your edits, open `go.mod` and choose **Dependency Analyzer → Go Mod Tidy**.
+  This can download dependencies, add or remove requirements in `go.mod`,
+  and create or update `go.sum`. A module with no external dependencies can
+  legitimately have no checksum file. See the [Go modules reference](https://go.dev/ref/mod#go-mod-tidy).
 - **What follows you back, per project:** open tabs, the active tab and split,
   breakpoints, the selected run target (`otto.ide.launchTarget:<target>`), the
   tree's expanded folders, the agent thread, the terminal's selected shell, and
@@ -1280,6 +1316,7 @@ Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api
   `GET /ide/history/entry`, `POST /ide/history/restore`,
   `POST /ide/history/snapshot`, `GET /ide/projects`, `POST /ide/projects`,
   `DELETE /ide/projects/{id}`, `POST /ide/projects/scan-repos`,
+  `POST /ide/projects/modules/languages`,
   `POST /ide/projects/folders`, `DELETE /ide/projects/folders`,
   `POST /ide/projects/folders/bulk`, `POST /ide/search`, `POST /ide/replace`,
   `POST /ide/gutter`.

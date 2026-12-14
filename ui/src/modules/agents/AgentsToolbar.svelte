@@ -7,11 +7,12 @@
 
 <script lang="ts">
   import CustomizeViewButton, { type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
+  import ComputerSelector from '../../lib/components/ComputerSelector.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
 
-  let { view, controls }: { view: ViewCustomization; controls: AgentToolbarAction[] } = $props();
+  let { view, controls, showComputer }: { showComputer: boolean; view: ViewCustomization; controls: AgentToolbarAction[] } = $props();
   const pinned = $derived(pagePrefs.pinnedActions(view.pageId, view.defaultActions ?? []));
   const other = $derived(controls.filter(({ id }) => !pinned.includes(id)));
 
@@ -30,6 +31,7 @@
 </script>
 
 <div class="agents-toolbar" {@attach mountInSessionBar}>
+  {#if showComputer}<ComputerSelector mode="sessions" />{/if}
   {#each controls as control (control.id)}
     {#if pinned.includes(control.id)}
       <button type="button" class="icon-btn" aria-label={control.label} title={control.label}

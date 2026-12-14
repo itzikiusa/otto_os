@@ -5,6 +5,21 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.8.0
+
+#### 0.8.0-rc.1
+
+- **Work across computers.** Open a paired computer’s Sessions or Threads inside Otto, choose a remote workspace and start a session there. You can still use a separate window.
+- **Find a connection and get back to work.** Search keeps your selection when you return. Double-click a database or schema to set the scope for queries.
+- **Read and edit JSON stored as bytes.** View UTF-8 BLOBs as formatted JSON, source or hex. Review edits before applying them. Masked, truncated and read-only values stay protected.
+- **Preview local files in Browser.** Open JSON, Markdown, HTML and source files, then switch to the original text.
+- **Review Git changes more easily.** Inspect outgoing commits and large changes before pushing. New branches account for history already on the remote.
+- **Keep saved reviews in context.** See report dates, filter findings and track dismissals or work already linked to a pull request. Coverage and reachability can still be incomplete. Check the underlying evidence before treating a report as complete.
+- **Recover interrupted work.** See the last reported MCP connection state during a retry. Closing a window waits for the editor’s decision. Some idle clients still need a manual refresh.
+- **Refresh Kubernetes access.** Update a saved kubeconfig or refresh an EKS context without recreating the connection.
+
+This is a release candidate. Signed upgrades, sleep and recovery on an installed Mac still need confirmation.
+
 ### What's new in 0.7.25
 
 - **Create an IDE project from any local project folder.** Choose **Use this folder** even for an empty directory. Scanning a parent now continues past the first 200 folders.

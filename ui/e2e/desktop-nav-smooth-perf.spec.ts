@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { AGENTS_READY, HEADER_BUDGET_MS, ROUTE, navigate } from './perfNavigation';
 import { apiCtx, seedWorkspace } from './seed';
 import { budgetMs, dist, isDesktopProject } from './perf';
 
@@ -15,12 +16,6 @@ import { budgetMs, dist, isDesktopProject } from './perf';
 //    end of the frame that shows it (after paint, not at a microtask).
 // Runs in desktop-browser and desktop-webkit (the engine closest to the app).
 // ─────────────────────────────────────────────────────────────────────────────
-
-const ROUTE = ['git', 'connections', 'home', 'vault', 'agents'] as const;
-type Stop = (typeof ROUTE)[number];
-
-/** Header paint budget per switch (a warm page: its chunk is in). */
-const HEADER_BUDGET_MS = 150;
 
 let wsId = '';
 
@@ -88,71 +83,11 @@ async function installProbes(page: Page): Promise<void> {
   });
 }
 
-/** Is `stop`'s page on screen? Data, not code: the page checks a selector
- *  or a header title (each a query, never a layout read). */
-type ReadySpec = { sel: string } | { title: string };
-function readySpec(stop: Stop): ReadySpec {
-  switch (stop) {
-    case 'git':
-      return { sel: '.shell .content .git-header' };
-    case 'connections':
-      return { title: 'Connections' };
-    case 'home':
-      return { title: 'Home' };
-    case 'vault':
-      return { sel: '.shell .content .vault-header' };
-    case 'agents':
-      // The session tab bar renders only while the Agents page is current.
-      return { sel: '[data-testid="agents-history-btn"]' };
-  }
-}
-
-async function navigate(page: Page, stop: Stop): Promise<number> {
-  await page.evaluate((ready) => {
-    const st = (window as unknown as { __nav: { t0: number; t: number } }).__nav;
-    st.t = -1;
-    const isReady = (): boolean =>
-      'sel' in ready
-        ? !!document.querySelector(ready.sel)
-        : [...document.querySelectorAll('.shell .content h1.ph-title')].some(
-            (h) => h.textContent?.trim() === ready.title,
-          );
-    window.addEventListener(
-      'click',
-      () => {
-        st.t0 = performance.now();
-        const poll = (): void => {
-          if (!isReady()) return void requestAnimationFrame(poll);
-          // This frame paints the header: end the sample after its paint.
-          const ch = new MessageChannel();
-          ch.port1.onmessage = () => {
-            ch.port1.close();
-            st.t = performance.now() - st.t0;
-          };
-          ch.port2.postMessage(null);
-        };
-        requestAnimationFrame(poll);
-      },
-      { capture: true, once: true },
-    );
-  }, readySpec(stop));
-  await page.locator(`.shell .sidebar [data-nav-id="${stop}"]`).first().click();
-  const handle = await page.waitForFunction(
-    () => {
-      const t = (window as unknown as { __nav: { t: number } }).__nav.t;
-      return t >= 0 ? t : null;
-    },
-    null,
-    { timeout: 20_000 },
-  );
-  return (await handle.jsonValue()) as number;
-}
-
 test('sidebar switches keep the shell mounted, never blank, and paint the next header within budget', async ({ page }) => {
   test.setTimeout(120_000);
   await page.goto('/#/agents');
   await expect(page.locator('.shell .sidebar [data-nav-id="git"]').first()).toBeVisible({ timeout: 30_000 });
-  await expect(page.locator('[data-testid="agents-history-btn"]')).toBeVisible();
+  await expect(page.locator(AGENTS_READY)).toBeVisible();
   // Give the main window's idle prefetch its window, as a person would.
   await page.waitForTimeout(2_000);
   await installProbes(page);
@@ -214,14 +149,14 @@ test('a slow cold page switch marks the tapped item busy and shows the progress 
   let release: () => void = () => {};
   const held = new Promise<void>((r) => (release = r));
   let holdHit = false;
-  // Hold the Vault page module (dev server URL, any query) until released.
-  await page.route(/\/src\/modules\/vault\/VaultPage\.svelte(\?|$)/, async (route) => {
+  // Hold the lazy Vault module in either Vite dev or a production preview.
+  await page.route(/\/(?:src\/modules\/vault\/VaultPage\.svelte|assets\/VaultPage-[\w-]+\.js)(?:\?|$)/, async (route) => {
     holdHit = true;
     await held;
     await route.continue();
   });
   await page.goto('/#/agents');
-  await expect(page.locator('[data-testid="agents-history-btn"]')).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator(AGENTS_READY)).toBeVisible({ timeout: 30_000 });
   const item = page.locator('.shell .sidebar [data-nav-id="vault"]').first();
   await page.evaluate(() => {
     const st = { t0: 0, busyAt: -1 };
@@ -245,7 +180,7 @@ test('a slow cold page switch marks the tapped item busy and shows the progress 
   console.log(`[nav-pending] busy ${busyAt.toFixed(1)} ms after the click`);
   expect(busyAt, 'pending indicator latency').toBeLessThanOrEqual(budgetMs(200));
   // The old page is still the one on screen while the chunk is held.
-  await expect(page.locator('[data-testid="agents-history-btn"]')).toBeVisible();
+  await expect(page.locator(AGENTS_READY)).toBeVisible();
 
   release();
   await expect(page.locator('.shell .content .vault-header')).toBeVisible({ timeout: 20_000 });

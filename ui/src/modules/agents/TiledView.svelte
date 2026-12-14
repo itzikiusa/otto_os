@@ -38,7 +38,7 @@
   import { layout } from '../../lib/stores/splitLayout.svelte';
   import { liveTracks, type Tracks } from './tileTracks';
   import { createTiledMountState } from './paneMountQueue.svelte';
-  import { buildRepoPathMap, matchesQuery, sessionBranch } from './agentsInbox';
+  import { buildRepoPathMap, sessionMatcher, sessionBranch } from './agentsInbox';
   import { agentsInboxState } from './agentsInboxState.svelte';
   import { startThreadFeeds } from './threadFeeds.svelte';
 
@@ -66,6 +66,11 @@
     const needsOnly = ws.needsYouFilter;
     if (!needsOnly && !q) return allOrdered;
     const [threads, nav] = threadFilters ?? [];
+    const matchesText = sessionMatcher(
+      q,
+      (id) => !id || id === SCRATCH_WORKSPACE_ID ? 'No workspace' : (workspaceNames.get(id) ?? 'Workspace'),
+      (session) => sessionBranch(session, repoByPath, (id) => git.statusById[id]?.branch ?? null),
+    );
     return allOrdered.filter((s) => {
       // Opening from the phone list can clear a session's attention flag.
       if (s.id === routedTile) return true;
@@ -80,12 +85,7 @@
           : sessionState(session, ws.statusMap[s.id], ws.needsYou[s.id] === true).key === 'needs-you';
         if (!waiting) return false;
       }
-      if (!q || idMatch) return true;
-      const branch = sessionBranch(session, repoByPath, (id) => git.statusById[id]?.branch ?? null);
-      const workspace = !session.workspace_id || session.workspace_id === SCRATCH_WORKSPACE_ID
-        ? 'No workspace'
-        : (workspaceNames.get(session.workspace_id) ?? 'Workspace');
-      return matchesQuery(session, q, [branch, workspace]);
+      return idMatch || matchesText(session);
     });
   });
   function clearFilters(): void {

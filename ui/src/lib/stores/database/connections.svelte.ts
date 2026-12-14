@@ -115,14 +115,14 @@ export class DbConnectionsStore {
     this.db.connectionsLoading = true;
     try {
       await connectionList.ensure(); // the ONE shared, event-invalidated list
-      if(accessEpoch!==this.db.accessEpoch)return;
+      if (wid !== ws.currentId || accessEpoch !== this.db.accessEpoch) return;
       if (connectionList.error && connectionList.rows.length === 0) {
         this.db.connectionsError = connectionList.error;
         return;
       }
       this.applyRows(connectionList.rows);
     } finally {
-      this.db.connectionsLoading = false;
+      if (!ws.currentId || wid === ws.currentId) this.db.connectionsLoading = false;
     }
   }
 
@@ -421,7 +421,7 @@ export class DbConnectionsStore {
     {
       epoch: number;
       promise: Promise<void>;
-      fetch: Promise<{ caps: DbCapabilities; root: SchemaNode[]; latencyMs: number }>;
+      fetch: Promise<{ caps: DbCapabilities; root: SchemaNode[]; latencyMs: number; serverVersion?: string }>;
       ctl: AbortController;
       promoted: boolean;
     }
@@ -489,15 +489,15 @@ export class DbConnectionsStore {
     const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const fetch = Promise.all([
       api.bg.get<DbCapabilities>(`${this.db.connBase(id)}/capabilities`, ctl.signal),
-      api.bg.get<SchemaNode[]>(`${this.db.connBase(id)}/schema`, ctl.signal),
-    ]).then(([caps, root]) => {
+      this.db.tree.readSchemaRoot(id, ctl.signal),
+    ]).then(([caps, schema]) => {
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      return { caps, root, latencyMs: Math.round(now - started) };
+      return { caps, ...schema, latencyMs: Math.round(now - started) };
     });
     const entry = { epoch, promise: Promise.resolve(), fetch, ctl, promoted: false };
     const run = async (): Promise<void> => {
       try {
-        const { caps, root, latencyMs } = await fetch;
+        const { caps, root, ...health } = await fetch;
         if (!this.db.epochs.live(id, epoch) || ctl.signal.aborted) return;
         // If `openConnection` promoted this warm-up into the foreground, it
         // applies `caps` + `root` directly to the active singletons.
@@ -514,7 +514,7 @@ export class DbConnectionsStore {
         this.mergeConnStatus(id, {
           phase: 'ready',
           error: undefined,
-          latencyMs,
+          ...health,
         });
       } catch (e) {
         if (!this.db.epochs.live(id, epoch)) return;
@@ -784,7 +784,7 @@ export class DbConnectionsStore {
       this.db.schemaLoading = true;
       const promoteWarm = async (): Promise<void> => {
         try {
-          const { caps, root, latencyMs } = await inflightWarm.fetch;
+          const { caps, root, ...health } = await inflightWarm.fetch;
           if (!this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id) return;
           this.db.capabilities = caps;
           this.db.schemaRoot = root;
@@ -793,7 +793,7 @@ export class DbConnectionsStore {
             if (ks) this.db.activeDb = ks.id;
           }
           this.touchActivity(id);
-          this.mergeConnStatus(id, { phase: 'ready', error: undefined, latencyMs });
+          this.mergeConnStatus(id, { phase: 'ready', error: undefined, ...health });
         } catch (e) {
           if (!this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id) return;
           if (inflightWarm.ctl.signal.aborted) {

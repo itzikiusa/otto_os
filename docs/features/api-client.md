@@ -272,13 +272,14 @@ with a one-line explanation of what the tab does. ←/→ move between them.
     (User-Agent/Referer/Cookie), `-I` (HEAD) and `--oauth2-bearer`; flags it
     doesn't model (`--cacert`, `--resolve`, `-c`, …) are skipped with their
     value, so they're never mistaken for the URL.
-  - **Enter** sends the request; **⌘↵** sends and **⌘S** saves while focus is
+  - **Enter** in the URL field runs the current request action. **⌘↵** runs
+    the same action and **⌘S** saves while focus is
     anywhere on the API page (or nothing is focused) — the right-panel builder
     answers them only while focus is inside the panel, so ⌘S in a note or ⌘↵
     in a dialog elsewhere never saves or sends the API request.
 - **Send** (label is `Send` / `Connect`/`Disconnect` / `Invoke` per kind).
-- **Stop** appears while an HTTP request is in flight or a stream is connected;
-  it aborts the request / disconnects.
+- **Stop** cancels the current HTTP or gRPC request in flight. For SSE or
+  WebSocket, choose **Disconnect** even if the connection is still opening.
 
 ### ⋯ menu tools
 
@@ -400,9 +401,9 @@ operation `description` / Postman request description.
 
 ### gRPC panel
 
-Shown when kind = gRPC: **Upload .proto** (parsed via `…/grpc/describe`) or
-**Reflect** (list services via server reflection, `…/grpc/reflect`, no proto
-needed). Pick a method from the grouped dropdown; the **Message** tab holds the
+For gRPC, choose **Upload .proto…** (parsed via `…/grpc/describe`) or
+**Load from server** (server reflection via `…/grpc/reflect`, no file
+needed). Pick a method from the grouped dropdown. The **Message** tab holds the
 JSON request, **Metadata** holds headers. **Invoke** calls `…/grpc/invoke`.
 
 ---
@@ -411,7 +412,7 @@ JSON request, **Metadata** holds headers. **Invoke** calls `…/grpc/invoke`.
 
 Choose **Authorization Code + PKCE (browser)** under Authorization, enter the authorization URL, token URL and client ID, and register the displayed callback with the provider. **Get token** saves the request, opens the system browser, exchanges the returned code using S256 PKCE, and stores access/refresh tokens in Keychain. The callback runs on the daemon host; the browser must reach that host's loopback address. Flows expire after ten minutes and each state can be used once. Public provider URLs require HTTPS; loopback development endpoints may use HTTP when local access is enabled. Changing request authorization while the browser is open rejects completion rather than replacing newer credentials. A pending flow is not resumed after quitting the application or daemon.
 
-Saved gRPC requests retain `.proto` text and the selected method in `extras.grpc`; reload and Invoke use those fields. **Re-parse** rebuilds the method chooser when needed. Saved extras are limited to 256 KiB. Clearing scripts/settings/docs saves an explicit `{v:1}` so old extras are removed.
+Saved gRPC requests retain `.proto` text and the selected method in `extras.grpc`. Reload and Invoke use those fields. **Re-read .proto** rebuilds the method chooser when needed. Saved extras are limited to 256 KiB. Clearing scripts/settings/docs saves an explicit `{v:1}` so old extras are removed.
 
 ## 5. Environments & variables
 
@@ -516,10 +517,21 @@ client, records a history entry, and returns the response.
 
 ### Streaming (SSE / WebSocket)
 
-When kind is SSE or WebSocket, the viewer becomes a **live console**: a status
-pill, a message count, a **Clear** button, and a virtualized log capped to the
-**last 500** messages. SSE shows named events; WebSocket shows ▲ sent / ▼ recv
-and has an input box to send a message while connected. The daemon bridges to the
+Choose **Connect** in an SSE or WebSocket tab. Switching request tabs leaves
+the stream running. Return to that tab to read its own console. SSE shows named
+events. WebSocket labels messages **Sent** or **Received**. Once connected, use
+**Message to send** and **Send message**. Scroll up to pause automatic scrolling
+and choose **Jump to latest** to resume it. **Clear** empties this tab's log
+without disconnecting.
+
+To reconnect, choose **Disconnect** if the stream is still active. After
+**Disconnected** or **Connection error**, check the URL and environment, then
+choose **Connect**. A new connection starts a fresh console. Closing a tab ends
+its stream. Switching workspaces closes all streams. Up to four request tabs
+can be connecting or connected at once. Opening a fifth stream disconnects
+the oldest and leaves an explanation in its log.
+
+The daemon bridges to the
 upstream over `ws://…/ws/api-client/stream` (so secrets stay server-side and CORS
 is bypassed).
 

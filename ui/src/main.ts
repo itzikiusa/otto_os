@@ -7,7 +7,6 @@ import { setToken, getToken, baseUrl } from './lib/api/client';
 import { isEmbedded } from './lib/desktop';
 import { installMacFunctionKeyGuard } from './lib/macFunctionKeyGuard';
 import { fitToVisualViewport } from './lib/viewportFit';
-import { holdTouchScroll } from './lib/holdTouchScroll';
 import { composerTraceOn } from './lib/composerTrace';
 import { installAppInactive } from './lib/appInactive';
 
@@ -24,7 +23,9 @@ if (
   navigator.maxTouchPoints > 0
 ) {
   fitToVisualViewport(window, document.documentElement);
-  holdTouchScroll(document);
+  // Install the gesture guard alongside boot. Non-touch windows never need
+  // its listeners. Keep viewport sizing and the first paint synchronous.
+  void import('./lib/holdTouchScroll').then(({ holdTouchScroll }) => holdTouchScroll(document));
 }
 
 if (mockEnabled()) {

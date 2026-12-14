@@ -17,12 +17,22 @@ export function fuzzyMatch(needle: string, haystack: string): FuzzyResult | null
 }
 
 function fuzzyMatchLower(n: string, h: string): FuzzyResult | null {
-  if (n.length === 0) return { score: 0, indices: [] };
+  const indices: number[] = [];
+  const score = fuzzyScoreLower(n, h, indices);
+  return score === null ? null : { score, indices };
+}
+
+// Rank without allocating an index array per candidate, then replay the
+// identical match for the visible rows that need highlights.
+function fuzzyScoreLower(n: string, h: string, indices?: number[]): number | null {
+  if (n.length === 0) return 0;
+  // A subsequence's final character must be at or beyond its own index.
+  // Reject long near-misses before walking a shared prefix.
+  if (n.length > 1 && h.indexOf(n[n.length - 1], n.length - 1) < 0) return null;
 
   let score = 0;
   let hi = 0;
   let prev = -2;
-  const indices: number[] = [];
 
   for (let ni = 0; ni < n.length; ni++) {
     const c = n[ni];
@@ -34,7 +44,7 @@ function fuzzyMatchLower(n: string, h: string): FuzzyResult | null {
     }
     if (found === prev + 1) score += 5; // consecutive
     score -= (found - hi) * 0.5; // gap penalty
-    indices.push(found);
+    indices?.push(found);
     prev = found;
     hi = found + 1;
   }
@@ -47,13 +57,15 @@ function fuzzyMatchLower(n: string, h: string): FuzzyResult | null {
     const contiguous = 8 + 5 * (n.length - 1) - word * 0.1;
     if (contiguous > score) {
       score = contiguous;
-      indices.length = 0;
-      for (let i = 0; i < n.length; i++) indices.push(word + i);
+      if (indices) {
+        indices.length = 0;
+        for (let i = 0; i < n.length; i++) indices.push(word + i);
+      }
     }
   }
   // shorter targets rank higher on equal matches
   score += Math.max(0, 10 - h.length * 0.05);
-  return { score, indices };
+  return score;
 }
 
 const BOUNDARY = ' -/:·';
@@ -205,38 +217,70 @@ export interface Ranked<T> {
   indices: number[];
 }
 
-/** Rank commands for `query`. An empty query lists the most-used first. */
+/** Rank commands for `query`. An empty query lists the most-used first.
+ *  A scoped search can observe all fuzzy matches, rejecting with null or
+ *  giving aliases one identity. Only the top page needs highlighting. */
 export function rankCommands<T extends Rankable>(
   cmds: readonly T[],
   query: string,
   frecency: FrecencyMap,
   now = Date.now(),
   limit = RESULT_LIMIT,
+  matchKey?: (cmd: T) => string | null,
 ): Ranked<T>[] {
-  const q = query.trim();
-  if (q === '') {
-    return cmds
-      .map((cmd) => ({ cmd, score: frecencyBoost(cmd.id, frecency, now), indices: [] }))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
-  }
-  const qLower = q.toLowerCase();
+  const q = query.trim().toLowerCase();
+  // Keep slice(0, limit) semantics for bulk requests and negative limits.
+  const take = limit < 0 ? cmds.length : Math.trunc(limit);
+  if (!take) return [];
   const out: Ranked<T>[] = [];
+  const unique = matchKey && new Map<string, Ranked<T>>();
+  const byScore = (a: Ranked<T>, b: Ranked<T>) => b.score - a.score;
+  let cutoff: number | undefined;
   for (const cmd of cmds) {
-    const entry = cachedHaystack(cmd);
-    const m = fuzzyMatchLower(qLower, entry.haystackLower);
-    if (!m) continue;
-    // Prefer title-only highlight indices when the query matches within the title,
-    // falling back to whichever characters of the full match landed in the title.
-    let indices = m.indices.filter((idx) => idx < cmd.title.length);
-    if (indices.length < qLower.length) {
-      const tm = fuzzyMatchLower(qLower, entry.titleLower);
-      if (tm) indices = tm.indices;
+    let score = 0;
+    if (q) {
+      const entry = cachedHaystack(cmd);
+      const match = fuzzyScoreLower(q, entry.haystackLower);
+      if (match === null) continue;
+      // A whole-word title hit ranks up, and a Navigate one a little more.
+      const hit = titleWordHitLower(entry.titleLower, q) ? 3 + (cmd.group === 'Navigate' ? 4 : 0) : 0;
+      score = match + hit;
     }
-    // A query that names a place ("git", "vault") most often means "go there":
-    // a whole-word title hit ranks up, and a Navigate one a little more.
-    const hit = titleWordHitLower(entry.titleLower, qLower) ? 3 + (cmd.group === 'Navigate' ? 4 : 0) : 0;
-    out.push({ cmd, score: m.score + hit + frecencyBoost(cmd.id, frecency, now), indices });
+    const key = matchKey?.(cmd);
+    if (key === null) continue;
+    score += frecencyBoost(cmd.id, frecency, now);
+    // Stable sort keeps earlier commands ahead on ties. Once we know K
+    // winners, a later tie cannot displace one. Re-select in batches to
+    // bound memory by 2K without shifting K entries on each better score.
+    if (cutoff !== undefined && score <= cutoff) continue;
+    if (unique && key !== undefined) {
+      const prior = unique.get(key);
+      if (prior && prior.score >= score) continue;
+      // Move a better alias to its own position in the stable tie order.
+      if (prior) unique.delete(key);
+      unique.set(key, { cmd, score, indices: [] });
+      if (unique.size === 2 * take) {
+        const best = [...unique].sort((a, b) => byScore(a[1], b[1]));
+        for (let i = take; i < best.length; i++) unique.delete(best[i][0]);
+        cutoff = best[take - 1][1].score;
+      }
+      continue;
+    }
+    out.push({ cmd, score, indices: [] });
+    if (out.length === 2 * take) {
+      out.sort(byScore);
+      out.length = take;
+      cutoff = out[take - 1].score;
+    }
   }
-  return out.sort((a, b) => b.score - a.score).slice(0, limit);
+  const rows = (unique ? [...unique.values()] : out).sort(byScore).slice(0, limit);
+  if (q) for (const row of rows) {
+    const entry = cachedHaystack(row.cmd);
+    fuzzyScoreLower(q, entry.haystackLower, row.indices);
+    // Prefer a complete title match if the winning full match used keywords.
+    if (row.indices.some(i => i >= row.cmd.title.length)) {
+      row.indices = fuzzyMatchLower(q, entry.titleLower)?.indices ?? row.indices.filter(i => i < row.cmd.title.length);
+    }
+  }
+  return rows;
 }

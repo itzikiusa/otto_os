@@ -559,6 +559,51 @@ fn parse_python_test_line(line: &str) -> Option<IdeTestCaseResult> {
     Some(simple_test_case(left.trim(), status, None))
 }
 
+/// Recent Jest versions may print only totals even with --verbose. Treat a
+/// complete, positive summary as evidence of execution without inventing a
+/// test name or conflating the suite count with its individual cases.
+pub(super) fn jest_summary_ran_tests(summary: &str) -> bool {
+    let Some((counts, total)) = summary.rsplit_once(',') else {
+        return false;
+    };
+    let Some(total) = total
+        .trim()
+        .strip_suffix(" total")
+        .and_then(|n| n.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    let mut passed = false;
+    let mut sum = 0_u64;
+    let mut seen = [false; 3];
+    for count in counts.split(',') {
+        let Some((n, label)) = count.trim().split_once(' ') else {
+            return false;
+        };
+        let Ok(n) = n.parse::<u64>() else {
+            return false;
+        };
+        let slot = match label {
+            "passed" => {
+                passed = n > 0;
+                0
+            }
+            "skipped" => 1,
+            "todo" => 2,
+            _ => return false,
+        };
+        if seen[slot] {
+            return false;
+        }
+        seen[slot] = true;
+        let Some(next) = sum.checked_add(n) else {
+            return false;
+        };
+        sum = next;
+    }
+    passed && sum == total
+}
+
 pub(crate) fn parse_js_test_line(line: &str) -> Option<IdeTestCaseResult> {
     let t = line.trim();
     // Playwright list reporter:
@@ -897,6 +942,28 @@ fn parse_dotnet_stack_location(trimmed: &str) -> Option<(String, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jest_summary_only_counts_consistent_nonempty_passes() {
+        for summary in [
+            "       1 passed, 1 total",
+            "2 skipped, 3 passed, 1 todo, 6 total",
+        ] {
+            assert!(jest_summary_ran_tests(summary), "{summary}");
+        }
+        for summary in [
+            "0 total",
+            "0 passed, 0 total",
+            "1 skipped, 1 total",
+            "1 passed, 2 total",
+            "1 failed, 1 passed, 2 total",
+            "1 passed, 1 passed, 2 total",
+            "1 passed, 1 total (incomplete)",
+            "18446744073709551615 passed, 2 skipped, 1 total",
+        ] {
+            assert!(!jest_summary_ran_tests(summary), "{summary}");
+        }
+    }
 
     #[test]
     fn parses_structured_test_results_across_go_rust_python_js_shell_and_jvm() {

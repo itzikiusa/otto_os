@@ -9,19 +9,20 @@
   // command sheet. Text that sits straight on the ambient backdrop is --text
   // only (AA over any backdrop pixel — unit/ambient.test.ts); dim text lives on
   // the cards.
-  import { untrack } from 'svelte';
-  import { announceShown } from '../../lib/announce.svelte';
+  import { tick, untrack } from 'svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { wordTone } from '../../lib/statusWords';
   import { auth } from '../../lib/stores/auth.svelte';
+  import { notifications } from '../../lib/stores/notifications.svelte';
+  import { plural } from '../../lib/plural';
   import { barStore } from '../../lib/stores/bar.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { now, rel } from '../../lib/stores/now.svelte';
-  import { today, type TodayRow } from './today.svelte';
+  import { filterWork, today, type TodayRow } from './today.svelte';
   import { isSlackPost } from '../../lib/slackMessage';
   import { router } from '../../lib/router.svelte';
 
@@ -29,9 +30,48 @@
 
   // Most visits have no pending decisions. Load the decision sheet only
   // when an actionable approval is present. The row itself always opens.
-  const actions = lazyComponent(() => import('../../lib/components/ApprovalActions.svelte'));
+  const actions = lazyComponent(() => import('./HomeDecision.svelte'));
+  const recent = lazyComponent(() => import('./HomeRecent.svelte'));
+  const briefing = lazyComponent(() => import('./MorningBriefing.svelte'));
+  const timeline = lazyComponent(() => import('./WorkTimeline.svelte'));
   const ROWS = 5;
-  let expanded = $state<Record<string, boolean>>({});
+  let filterInput = $state<HTMLInputElement>();
+  let briefingBtn = $state<HTMLButtonElement>();
+  let timelineBtn = $state<HTMLButtonElement>();
+  const briefingOpen = $derived(!!today.expanded.briefing);
+  const timelineOpen = $derived(!!today.expanded.timeline);
+  let filtering = $state(false);
+  function toggleBriefing() {
+    today.expanded.briefing = !today.expanded.briefing;
+  }
+  function closeBriefing() {
+    today.expanded.briefing = false;
+    void tick().then(() => briefingBtn?.focus({ preventScroll: true }));
+  }
+  function toggleTimeline() {
+    today.expanded.timeline = !today.expanded.timeline;
+  }
+  function closeTimeline() {
+    today.expanded.timeline = false;
+    void tick().then(() => timelineBtn?.focus({ preventScroll: true }));
+  }
+  const total = $derived(today.needs.length + today.running.length);
+  const showFilter = $derived(total > ROWS || today.workQuery.length > 0 || filtering);
+  const hasQuery = $derived(today.workQuery.trim().length > 0);
+  const needs = $derived(filterWork(today.needs, today.workQuery));
+  const working = $derived(filterWork(today.running, today.workQuery));
+  const matching = $derived(needs.length + working.length);
+
+  $effect(() => {
+    if (router.parts[0] !== 'home' || router.parts[1] !== 'needs') return;
+    today.workQuery = '';
+    today.expanded.needs = true;
+    router.replace('home');
+  });
+  function clearFilter() {
+    filterInput?.focus();
+    today.workQuery = '';
+  }
 
   // untrack: start() runs the first load synchronously, and that load reads
   // ws.currentId / auth.can(). Tracked, every boot change to them (grants
@@ -49,7 +89,7 @@
   // second full load (needs-you, tasks, approvals, designs…).
   let seenWs: string | undefined;
   $effect(() => {
-    const key = ws.listSettled ? `ws:${ws.currentId}` : 'pending';
+    const key = ws.listSettled ? `ws:${ws.currentId}:${auth.me?.id}` : 'pending';
     if (!paused && seenWs !== undefined && key !== seenWs) today.refresh();
     seenWs = key;
   });
@@ -68,8 +108,11 @@
     const parts: string[] = [];
     if (today.needs.length) parts.push(`${today.needs.length} ${today.needs.length === 1 ? 'needs' : 'need'} you`);
     if (today.running.length) parts.push(`${today.running.length} working`);
+    const updates = notifications.workCount?.();
+    if (updates) parts.push(plural(updates, 'work update'));
+    if (today.unconfirmed) parts.push(plural(today.unconfirmed, 'receipt') + ' to check');
     // Never claim "All quiet" before every source answered cleanly.
-    if (today.failed) {
+    if (today.failed || notifications.error) {
       return parts.length ? `${parts.join(' · ')} · some sources unavailable` : 'Some sources unavailable';
     }
     if (parts.length) return parts.join(' · ');
@@ -90,13 +133,12 @@
       {
         id: 'needs',
         title: 'Needs you',
-        rows: today.needs,
-        empty: today.approvalsReady ? 'Nothing needs you right now.' : 'Couldn’t check pending approvals.',
+        rows: needs,
+        empty: !today.approvalsReady ? 'Couldn’t check pending approvals.' : hasQuery ? 'No matching requests.' : 'Nothing needs you right now.',
         ready: today.loaded,
       },
-      { id: 'running', title: 'Working', rows: today.running, empty: 'Nothing is working right now.', ready: true },
+      { id: 'running', title: 'Working', rows: working, empty: hasQuery ? 'No matching work.' : 'Nothing is working right now.', ready: true },
       { id: 'next', title: 'Up next', rows: today.upNext, ready: today.scheduledReady },
-      { id: 'recent', title: 'Recent', rows: today.recent, ready: today.designsReady },
     ].filter((s) => s.empty || s.rows.length > 0),
   );
   const failedCopy = $derived(
@@ -108,7 +150,33 @@
 
 <section class="today read-col" aria-label="Today">
   <div class="greet">
-    <h2 class="hello">{greeting}{name ? `, ${name}` : ''}</h2>
+    <div class="greet-row">
+      <h2 class="hello">{greeting}{name ? `, ${name}` : ''}</h2>
+      <div class="greet-tools">
+        <button
+          bind:this={briefingBtn}
+          type="button"
+          class="btn small ghost"
+          data-testid="home-briefing-toggle"
+          aria-expanded={briefingOpen}
+          onclick={toggleBriefing}
+        >
+          <Icon name="calendar" size={12} />
+          Morning briefing
+        </button>
+        <button
+          bind:this={timelineBtn}
+          type="button"
+          class="btn small ghost"
+          data-testid="home-timeline-toggle"
+          aria-expanded={timelineOpen}
+          onclick={toggleTimeline}
+        >
+          <Icon name="clock" size={12} />
+          Work timeline
+        </button>
+      </div>
+    </div>
     <p class="line">{dateLine}{summary ? ` · ${summary}` : ''}</p>
     {#if today.failed}
       <!-- A source failed: say so via LoadState instead of letting an empty
@@ -119,6 +187,26 @@
     {/if}
   </div>
 
+  {#if briefingOpen}
+    {#if briefing.component}
+      <briefing.component onclose={closeBriefing} />
+    {:else if briefing.error}
+      <LoadState what="morning briefing" variant="compact" error={briefing.error} empty={false} onretry={() => briefing.retry()} />
+    {:else}
+      <LoadState what="morning briefing" variant="compact" loading empty />
+    {/if}
+  {/if}
+
+  {#if timelineOpen}
+    {#if timeline.component}
+      <timeline.component onclose={closeTimeline} />
+    {:else if timeline.error}
+      <LoadState what="work timeline" variant="compact" error={timeline.error} empty={false} onretry={() => timeline.retry()} />
+    {:else}
+      <LoadState what="work timeline" variant="compact" loading empty />
+    {/if}
+  {/if}
+
   {#if !barStore.mounted}
     <button type="button" class="ask" data-testid="home-ask" onclick={() => ui.openPalette('english')}>
       <Icon name="sparkle" size={16} />
@@ -126,6 +214,18 @@
     </button>
   {/if}
 
+  <span class="sr-only" role="status">{hasQuery ? `${matching} of ${total} matching requests and work items` : ''}</span>
+  {#if showFilter}
+    <div class="work-filter">
+      <input type="search" class="input" dir="auto" aria-label="Filter Needs you and Working"
+        placeholder="Filter by project, agent or task" bind:this={filterInput} bind:value={today.workQuery}
+        onfocus={() => filtering = true} onblur={() => filtering = false} />
+      {#if today.workQuery}
+        <span dir="auto">{matching} of {total}</span>
+        <button type="button" class="btn small" onclick={clearFilter}>Clear</button>
+      {/if}
+    </div>
+  {/if}
   {#each sections as sec (sec.id)}
     <section class="sec" data-card={sec.id} aria-labelledby="today-{sec.id}">
       <h3 class="sec-title" id="today-{sec.id}">
@@ -136,7 +236,7 @@
         {#if sec.ready}<p class="sec-empty">{sec.empty}</p>{:else}<LoadState what={sec.title.toLowerCase()} variant="compact" loading empty />{/if}
       {:else}
         <div class="sec-card">
-          {#each sec.rows.slice(0, expanded[sec.id] ? undefined : ROWS) as r (r.id)}
+          {#each sec.rows.slice(0, today.expanded[sec.id] ? undefined : ROWS) as r (r.id)}
             {@const post = r.approval && isSlackPost(r.approval) ? r.approval : null}
             {@const review = post ? () => router.go(`mcp/home/${encodeURIComponent(post.id)}`) : null}
             <div class="sec-row" class:has-actions={!!r.approval}>
@@ -160,54 +260,63 @@
                   <span class="sec-detail ellipsis" title={r.detail}>{r.detail}</span>
                 {/snippet}
               </InboxRow>
-              {#if review}
-                <div class="sec-actions">
-                  <button type="button" class="btn" onclick={review}>Review message</button>
-                </div>
-              {:else if r.approval}
-                {@const appr = r.approval}
-                {@const err = today.decideErrors[appr.id]}
-                <div class="sec-actions">
-                  {#if actions.component}
-                    <actions.component
-                      size="small"
-                      busy={today.deciding[appr.id] ?? null}
-                      disabled={!today.canDecideApproval(appr)}
-                      disabledReason={today.decideBlockedReason(appr)}
-                      denyTarget={appr.title}
-                      denyTitle="Deny approval request"
-                      testid={`home-approval-${appr.id}`}
-                      onapprove={() => void today.decideApproval(appr, true)}
-                      ondeny={(reason) => void today.decideApproval(appr, false, reason)}
-                    />
-                  {:else if actions.error}
-                    <LoadState variant="compact" what="approval actions" error={actions.error} onretry={() => actions.retry()} />
-                  {:else}
-                    <button class="btn small" disabled>Loading actions…</button>
-                  {/if}
-                </div>
-                {#if err}
-                  <p class="sec-err" use:announceShown={{ text: err, assertive: true }}>{err}</p>
+              {#if r.approval}
+                {#if actions.component}
+                  <actions.component approval={r.approval} {review} />
+                {:else if actions.error}
+                  <LoadState variant="compact" what="approval actions" error={actions.error} onretry={() => actions.retry()} />
+                {:else}
+                  <button class="btn small" disabled>Loading actions…</button>
                 {/if}
               {/if}
             </div>
           {/each}
           {#if sec.rows.length > ROWS}
-            <button type="button" class="sec-more" aria-expanded={!!expanded[sec.id]} onclick={() => (expanded[sec.id] = !expanded[sec.id])}>
-              {expanded[sec.id] ? 'Show less' : `${sec.rows.length - ROWS} more`}
+            <button type="button" class="sec-more" aria-expanded={!!today.expanded[sec.id]} onclick={() => (today.expanded[sec.id] = !today.expanded[sec.id])}>
+              {today.expanded[sec.id] ? 'Show less' : `${sec.rows.length - ROWS} more`}
             </button>
           {/if}
         </div>
       {/if}
     </section>
   {/each}
+  {#if recent.component}
+    <recent.component />
+  {:else if recent.error}
+    <LoadState what="recent work" variant="compact" error={recent.error} onretry={() => recent.retry()} />
+  {/if}
 </section>
 
 <style>
+  .work-filter {
+    display: flex;
+    gap: var(--sp-3);
+    align-items: center;
+    flex-wrap: wrap;
+    color: var(--text);
+    font-size: var(--fs-s);
+  }
+  .work-filter input { flex: 1 1 180px; min-inline-size: 0; }
+  @media (max-width: 640px) {
+    .work-filter input, .work-filter button { min-block-size: var(--hit-min); }
+  }
   .today {
     display: flex;
     flex-direction: column;
     gap: var(--sp-8);
+  }
+  .greet-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    flex-wrap: wrap;
+  }
+  .greet-tools {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex-wrap: wrap;
   }
   .hello {
     margin: 0;
@@ -288,15 +397,6 @@
   .sec-kind,
   .sec-detail {
     min-width: 0;
-  }
-  .sec-actions {
-    padding-inline: var(--sp-5);
-  }
-  .sec-err {
-    margin: var(--sp-2) 0 0;
-    padding-inline: var(--sp-5);
-    font-size: var(--fs-s);
-    color: var(--danger);
   }
   .sec-more {
     align-self: flex-start;

@@ -1002,7 +1002,7 @@ class WorkspaceStore {
             this.archivedKnown = true;
             this.hasArchived = true;
           });
-        });
+        }, 2000, 'read');
       }
       // Background engine sessions that ARE here (open tabs, live ones this
       // document saw created, `includeSources` panels) stay in `this.sessions`
@@ -1083,14 +1083,8 @@ class WorkspaceStore {
     layout.persist();
   }
 
-  /** Update tab + pane bookkeeping to make `id` the focused session.
-   *
-   * This is the **pure store mutation** — it does NOT navigate the router.
-   * Call it when you already know the route reflects the session (e.g. from
-   * a route→store sync `$effect` in App.svelte, or internal store housekeeping).
-   * To navigate AND open a session from a user action, call
-   * {@link navigateToSession} instead.
-   */
+  /** Focus a pane without navigating. App's route effect and store housekeeping
+   *  use this directly. User actions should call {@link navigateToSession}. */
   openSession(id: Id, kind?: PaneKind): void {
     const ref: PaneRef = { kind: kind ?? this.tabRefs.find((r) => r.id === id)?.kind ?? 'session', id };
     // Don't open a tab for a session that's known not to exist — e.g. a stale id
@@ -1106,7 +1100,7 @@ class WorkspaceStore {
     }
     // Opening a session counts as attending to it — drop any "needs you" flag.
     this.clearNeedsYou(id);
-    if (!this.openTabs.includes(id)) {
+    if (!this.openTabsSet.has(id)) {
       this.tabRefs = [...this.tabRefs, ref];
       if (!this.tabsHydrated) this.pendingTabs = [...this.pendingTabs, ref];
       this.persistTabs();
@@ -1121,16 +1115,22 @@ class WorkspaceStore {
     }
   }
 
-  /** Navigate to a session via the router (`#/agents/<id>`, or `#/threads/<id>` for a Threads-scope one).
-   *
-   * This is the **user-facing navigation action**: it pushes a history entry so
-   * browser/in-app Back/Forward walk session history. The route change triggers
-   * App.svelte's route→store `$effect`, which calls {@link openSession} to
-   * update tabs/panes — no double-push, no loop.
-   *
-   * All external callers (Navigator, TabBar, palette, notifications, …) should
-   * use this instead of the old `ws.openSession(id) + router.go('agents')` pair.
-   */
+  /** Restore task companions without focusing them or clearing their unread
+   *  state. Never close a tab, launch a session or change the split layout. */
+  addTaskTabs(ids: readonly Id[]): void {
+    const fresh = [...new Set(ids)].filter(id => {
+      const s = this.getSession(id);
+      return s && s.workspace_id === this.currentId && s.kind === 'agent' && !s.archived &&
+        !hiddenFromAgents(s) && !inThreadsScope(s, this.sessionById) && !this.openTabsSet.has(id);
+    }).map(sessionRef);
+    if (!fresh.length) return;
+    this.tabRefs = [...this.tabRefs, ...fresh];
+    if (!this.tabsHydrated) this.pendingTabs = [...this.pendingTabs, ...fresh];
+    this.persistTabs();
+  }
+
+  /** Push the Agents or Threads route so Back and Forward walk session
+   *  history. App's route effect then calls {@link openSession} once. */
   navigateToSession(id: Id): void {
     router.go(sessionRoute(this.sessionById.get(id), id, this.sessionById));
   }
@@ -1534,7 +1534,7 @@ class WorkspaceStore {
    */
   openInSplit(id: Id, kind: PaneKind = 'session'): boolean {
     // Keep tab bookkeeping consistent (same as openSession).
-    if (!this.openTabs.includes(id)) {
+    if (!this.openTabsSet.has(id)) {
       this.tabRefs = [...this.tabRefs, { kind, id }];
       this.persistTabs();
     }

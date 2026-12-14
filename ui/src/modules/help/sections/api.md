@@ -66,7 +66,13 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - **Headers**, **Cookies** (when the response set any), **Timeline** (request, waiting, redirects, download) and **Tests** (passed/failed plus the script console).
 - ⋯ menu: **Add to Docs as example**, **Download response…** and **Send to an agent…**.
 - A failed send explains what happened. A blocked private address offers **Allow private addresses…**; a timeout links to the Settings tab.
-- SSE and WebSocket show a live message console (last 500 messages) with **Clear**.
+
+**SSE and WebSocket connections**
+- Choose **Connect** on the request tab. When a WebSocket shows **Connected**, enter a message and choose **Send message**. SSE receives events only.
+- In the WebSocket message box, **Return** sends the text. **⌘Return** or **Ctrl+Return** disconnects and leaves unsent text in the box.
+- Switching tabs leaves the stream running. Return to its original tab to see its messages. **Jump to latest** resumes following the log. **Clear** empties that tab's console while keeping the connection open.
+- Use **Disconnect** to end the stream, even while it is connecting. To reconnect after **Disconnected** or **Connection error**, check the URL and environment and choose **Connect**. The new stream starts with a fresh console.
+- Up to four streams can be connecting or connected at once. Starting a fifth disconnects the oldest. Closing a tab ends its stream. Switching workspaces closes all streams. The console displays the latest 500 messages.
 
 **Request menu (⋯ next to Save)**
 - Duplicate, Save as a copy…, Copy as curl, Generate code… (cURL, JavaScript fetch, TypeScript fetch, Python requests, Go net/http), Import from curl…, Session variables…, Cookie jar… and Delete request….
@@ -97,8 +103,8 @@ Everything is scoped to the current workspace: collections, requests, environmen
 
 | Keys | Action |
 |---|---|
-| ⌘↵ | Send, connect or invoke the current request |
-| ↵ | Send, when the URL field is focused |
+| ⌘↵ | Send, invoke, connect or disconnect the current request |
+| ↵ | Run the current request action when the URL field is focused |
 | ⌘S | Save the request (asks for a name and place if it's new) |
 | ⌘T | New request tab (replaces the global new-session shortcut on this page) |
 | ⌘D | Duplicate the current request (replaces the global split shortcut on this page) |

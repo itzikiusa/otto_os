@@ -1326,7 +1326,14 @@ async fn a_worktree_task_builds_on_preexisting_dirty_files_and_keeps_the_index()
         if turn.role == AgentRole::Planner {
             return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update settings","owned_files":["user.txt"]}]});
         }
-        std::fs::write(turn.cwd.join("user.txt"), "worker overwrote this\n").unwrap();
+        if turn.role == AgentRole::Implementer {
+            let file = turn.cwd.join("user.txt");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "caller also has unstaged changes\n"
+            );
+            std::fs::write(file, "worker overwrote this\n").unwrap();
+        }
         json!({"summary":"updated"})
     });
     let (svc, _, fs) = setup(executor.clone()).await;
@@ -1361,7 +1368,12 @@ async fn a_worktree_task_builds_on_preexisting_dirty_files_and_keeps_the_index()
         .await
         .unwrap();
     assert_eq!(staged.stdout, b"caller staged change\n");
-    assert_ne!(executor.calls.lock().unwrap()[1].cwd, repo);
+    let calls = executor.calls.lock().unwrap();
+    let worker = calls
+        .iter()
+        .find(|t| t.role == AgentRole::Implementer)
+        .unwrap();
+    assert!(worker.cwd.starts_with(&svc.worktrees), "{:?}", worker.cwd);
 }
 
 #[tokio::test]

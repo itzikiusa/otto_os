@@ -25,7 +25,8 @@
   import { keepAwake, timeLeft } from '../lib/keepAwake.svelte';
   import { daemonStatus } from '../modules/settings/daemonStatus.svelte';
   import { listenerIndicator } from '../modules/settings/daemonIndicators';
-  import MachineChip from './MachineChip.svelte';
+  import LazyMount from '../lib/components/LazyMount.svelte';
+  import { MachineChipChunk } from './lazyDialogs';
   import { triage } from './triage.svelte';
   import './sidePanelBadges.svelte'; // registers the Side panel's live badges (sidePanelChrome.badges)
 
@@ -157,7 +158,7 @@
         {#if git.primaryStatus.behind > 0}<span class="dim">↓{git.primaryStatus.behind}</span>{/if}
       </button>
     {/if}
-    <MachineChip />
+    <LazyMount lazy={MachineChipChunk} what="machine status" quiet />
     {#if daemonStatus.secretsUnencrypted}
       <button
         type="button"

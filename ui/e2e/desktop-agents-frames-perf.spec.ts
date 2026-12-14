@@ -78,6 +78,7 @@ test('a streaming chat pane beside six streaming terminals: frame delay', async 
   const threadId = (await t.json()).id as string;
   if (process.env.OTTO_FRAMES_RENDERER !== 'dom') await useDefaultTerminalRenderer(page);
   await page.addInitScript((id) => {
+    Object.assign(window, { __ottoTermProbe: [] });
     localStorage.setItem('otto_workspace', id as string);
     localStorage.setItem('otto_firstrun_dismissed', '1');
     localStorage.setItem('otto_nav_all_ws', '0');
@@ -106,7 +107,10 @@ test('a streaming chat pane beside six streaming terminals: frame delay', async 
     const tick = (t: number) => { gaps.push(t - last); last = t; if (t < end) requestAnimationFrame(tick); else resolve({ frames: gaps.length, over50: gaps.filter((g) => g > 50).length, worst: Math.round(Math.max(...gaps)) }); };
     requestAnimationFrame(tick);
   }));
-  console.log('FRAMES+CHAT', info.project.name, JSON.stringify(r));
+  const renderers = await page.evaluate(() => (window as unknown as {
+    __ottoTermProbe: { disposed: boolean; renderer(): string }[];
+  }).__ottoTermProbe.filter(p => !p.disposed).map(p => p.renderer()));
+  console.log('FRAMES+CHAT', info.project.name, JSON.stringify({ ...r, renderers }));
   await ctx.post(`${base}/api/v1/runtime-sessions/${threadId}/close`).catch(() => {});
   // Gated on the pinned DOM renderer, like the six-terminal probe above.
   if (info.project.name === 'desktop-webkit' && process.env.OTTO_FRAMES_RENDERER === 'dom') expect(r.over50, 'frames over 50 ms').toBe(0);

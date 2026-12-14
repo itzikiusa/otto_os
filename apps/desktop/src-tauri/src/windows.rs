@@ -45,7 +45,7 @@ pub struct Registry {
 
 /// In-memory registry (single writer: the main thread's window events).
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
-/// Set on the quit path so per-window CloseRequested bookkeeping doesn't
+/// Set on the quit path so per-window Destroyed bookkeeping doesn't
 /// "forget" windows that are only closing because the app is exiting.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 /// Generation counter for debounced frame saves (drag emits Moved storms).
@@ -225,6 +225,13 @@ pub(crate) fn live_frame(win: &tauri::Window) -> Option<WinFrame> {
     })
 }
 
+fn remember_frame(reg: &mut Registry, frame: WinFrame) {
+    match reg.windows.iter_mut().find(|w| w.label == frame.label) {
+        Some(slot) => *slot = frame,
+        None => reg.windows.push(frame),
+    }
+}
+
 /// Write every live window's frame into the registry (+ disk). Used on quit and
 /// as the debounced Moved/Resized handler.
 pub fn snapshot_all(app: &tauri::AppHandle) {
@@ -235,11 +242,8 @@ pub fn snapshot_all(app: &tauri::AppHandle) {
         .filter_map(live_frame)
         .collect();
     with_registry(|reg| {
-        for f in frames {
-            match reg.windows.iter_mut().find(|w| w.label == f.label) {
-                Some(slot) => *slot = f,
-                None => reg.windows.push(f),
-            }
+        for frame in frames {
+            remember_frame(reg, frame);
         }
     });
     persist();
@@ -253,32 +257,67 @@ pub fn schedule_snapshot(app: &tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(400)).await;
         if SAVE_GEN.load(Ordering::SeqCst) == gen && !is_quitting() {
-            snapshot_all(&app);
+            // Serialize the read and merge with Destroyed. A worker holding
+            // an older frame could otherwise reinsert a closed window.
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if SAVE_GEN.load(Ordering::SeqCst) == gen && !is_quitting() {
+                    snapshot_all(&handle);
+                }
+            });
         }
     });
 }
 
-/// A window is being closed by the user (not by quit): forget it — unless it is
-/// the LAST app window, in which case its close IS the quit gesture on
-/// macOS-lite semantics, so snapshot instead. The always-alive hidden panels
-/// (assistant bar, tray popover) don't count — and because they keep the
-/// window set non-empty, tauri would no longer exit on its own, so the quit is
-/// requested explicitly (same outcome as before they existed). Returns true
-/// when this close requested the quit (the caller logs the exit reason).
-pub fn on_close_requested(app: &tauri::AppHandle, label: &str) -> bool {
-    if is_quitting() || !keeps_app_alive(label) {
-        return false;
+/// Tauri holds a close with a JS listener while the editor saves or cancels.
+/// Keep the final geometry while the native handle is still available. Only
+/// Destroyed commits a close, even if the same window requests it twice.
+pub fn on_close_requested(app: &tauri::AppHandle, label: &str) {
+    if !is_quitting() && is_registry_window(label) {
+        if let Some(frame) = app.get_window(label).as_ref().and_then(live_frame) {
+            with_registry(|reg| remember_frame(reg, frame));
+        }
     }
-    let real_windows = app.windows().keys().filter(|l| keeps_app_alive(l)).count();
-    if real_windows <= 1 {
-        mark_quitting();
-        snapshot_all(app);
-        app.exit(0);
-        return true;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AfterDestroy {
+    Ignore,
+    Forgotten,
+    Quit,
+}
+
+fn after_destroy(
+    reg: &mut Registry,
+    label: &str,
+    remaining: usize,
+    quitting: bool,
+) -> AfterDestroy {
+    if quitting || !keeps_app_alive(label) {
+        return AfterDestroy::Ignore;
     }
-    with_registry(|reg| reg.windows.retain(|w| w.label != label));
-    persist();
-    false
+    if remaining == 0 {
+        return AfterDestroy::Quit;
+    }
+    if !is_registry_window(label) {
+        return AfterDestroy::Ignore;
+    }
+    reg.windows.retain(|w| w.label != label);
+    AfterDestroy::Forgotten
+}
+
+/// Tauri has already removed the native window from its manager. The last
+/// working window keeps its saved frame for the normal quit snapshot. Hidden
+/// panels may still be open, so the caller must explicitly request exit.
+pub fn on_destroyed(label: &str, remaining: usize) -> bool {
+    match with_registry(|reg| after_destroy(reg, label, remaining, is_quitting())) {
+        AfterDestroy::Quit => true,
+        AfterDestroy::Forgotten => {
+            persist();
+            false
+        }
+        AfterDestroy::Ignore => false,
+    }
 }
 
 /// App windows (the ones that keep Otto running) other than `except`.
@@ -493,6 +532,98 @@ pub fn windows_registry() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(label: &str) -> WinFrame {
+        WinFrame {
+            label: label.into(),
+            x: 40,
+            y: 60,
+            w: 1000,
+            h: 700,
+            fullscreen: false,
+        }
+    }
+
+    #[test]
+    fn canceled_and_repeated_requests_keep_the_last_frame_for_relaunch() {
+        for label in ["main", "w2"] {
+            let mut reg = Registry {
+                next_id: 3,
+                windows: vec![frame(label)],
+            };
+            // A cancel delivers no Destroyed. A later request may have new geometry.
+            remember_frame(&mut reg, frame(label));
+            assert_eq!(reg.windows, [frame(label)]);
+            let mut moved = frame(label);
+            moved.x = 200;
+            moved.fullscreen = true;
+            remember_frame(&mut reg, moved.clone());
+            remember_frame(&mut reg, moved.clone());
+            assert_eq!(after_destroy(&mut reg, label, 0, false), AfterDestroy::Quit);
+            assert_eq!(reg.windows, [moved]);
+            assert_eq!(reg.next_id, 3);
+        }
+    }
+
+    #[test]
+    fn another_window_can_close_while_the_editor_is_deciding() {
+        let mut reg = Registry {
+            next_id: 3,
+            windows: vec![frame("main"), frame("w2")],
+        };
+        remember_frame(&mut reg, frame("w2"));
+        assert_eq!(reg.windows, [frame("main"), frame("w2")]);
+        assert_eq!(
+            after_destroy(&mut reg, "main", 1, false),
+            AfterDestroy::Forgotten
+        );
+        assert_eq!(reg.windows, [frame("w2")]);
+        assert_eq!(after_destroy(&mut reg, "w2", 0, false), AfterDestroy::Quit);
+        assert_eq!(reg.windows, [frame("w2")]);
+    }
+
+    #[test]
+    fn explicit_quit_preserves_all_windows_and_auxiliary_destruction_never_quits() {
+        let mut reg = Registry {
+            next_id: 3,
+            windows: vec![frame("main"), frame("w2")],
+        };
+        assert_eq!(after_destroy(&mut reg, "w2", 1, true), AfterDestroy::Ignore);
+        assert_eq!(
+            after_destroy(&mut reg, "main", 0, true),
+            AfterDestroy::Ignore
+        );
+        for label in [
+            "otto-tray",
+            "otto-bar",
+            "otto-clipboard",
+            "otto-pane-main",
+            "remote-otto-1",
+        ] {
+            assert_eq!(
+                after_destroy(&mut reg, label, 0, false),
+                AfterDestroy::Ignore
+            );
+        }
+        assert_eq!(reg.windows, [frame("main"), frame("w2")]);
+    }
+
+    #[test]
+    fn popouts_and_hosted_rooms_keep_otto_open_without_joining_the_registry() {
+        for label in ["popout-1", "host-room-1"] {
+            let mut reg = Registry {
+                next_id: 2,
+                windows: vec![frame("main")],
+            };
+            assert_eq!(
+                after_destroy(&mut reg, "main", 1, false),
+                AfterDestroy::Forgotten
+            );
+            assert!(reg.windows.is_empty());
+            assert_eq!(after_destroy(&mut reg, label, 0, false), AfterDestroy::Quit);
+            assert!(reg.windows.is_empty());
+        }
+    }
 
     #[test]
     fn ephemeral_and_remote_windows_never_enter_registry() {

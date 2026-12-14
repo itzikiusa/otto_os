@@ -9,6 +9,7 @@ const git = (name: string) => new URL(`../src/modules/git/${name}`, import.meta.
 test('#38 CreatePr.create uses the pushed source branch even if Source changes during push', async () => {
   const pushed: unknown[] = [];
   const created: Record<string, unknown>[] = [];
+  const resolved: string[] = [];
   let releasePush!: () => void;
   const pushWait = new Promise<void>((r) => (releasePush = r));
   const s = componentFunctions(git('CreatePr.svelte'), ['create'], {
@@ -39,7 +40,8 @@ test('#38 CreatePr.create uses the pushed source branch even if Source changes d
       },
     },
     invalidateFocusPrs() {},
-    toasts: { warn() {}, push() {} },
+    createErrorScope: 'this-composer',
+    toasts: { warn() {}, push() {}, resolveErrors(scope: string) { resolved.push(scope); } },
     toastError() {},
     router: { go() {} },
     oncreated() {},
@@ -55,6 +57,7 @@ test('#38 CreatePr.create uses the pushed source branch even if Source changes d
   assert.equal(created.length, 1);
   assert.equal(created[0].source_branch, 'feat-a');
   assert.equal(created[0].target_branch, 'main');
+  assert.deepEqual(resolved, ['this-composer']);
 });
 
 // ── #39 · CreatePr.draftWithAgent rejects stale text if Target changes ───────

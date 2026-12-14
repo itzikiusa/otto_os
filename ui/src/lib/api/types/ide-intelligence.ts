@@ -277,6 +277,8 @@ export interface IdeScannedRepo {
   name: string;
   path: string;
   kind: string;
+  /** Ordered ecosystems for this folder. Older daemons supply only kind + flags. */
+  languages?: string[];
   has_go_mod: boolean;
   has_pom_or_gradle: boolean;
   has_git: boolean;
@@ -378,12 +380,14 @@ export interface IdeDepsInspectResp {
 export interface IdeDepsActionReq {
   target?: IdeTargetSpec;
   path: string;
+  /** tidy_preview runs go mod tidy -diff on the saved local module. */
   action: string;
   module?: string | null;
   version?: string | null;
 }
 
 export interface IdeDepsActionResp {
+  /** A proposed tidy_preview diff is a success, with no updated_content. */
   ok: boolean;
   updated_content?: string | null;
   output: string;

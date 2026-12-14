@@ -4,6 +4,7 @@
   // Local History / Git context items, overflow tabs picker, and Split Right / Down controls.
   // A WAI-ARIA tablist (roving tabindex, ←/→, Delete closes the focused tab); the active tab
   // is scrolled into view; a preview tab (italic) is kept open by a double-click.
+  import { rightPanel } from '../../../lib/stores/rightPanel.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
@@ -140,6 +141,7 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'start' });
   }
 
+  rightPanel.inspect('ide', () => ({ kind: 'file', tab: ide.activeTab, project: ide.activeProject?.name ?? ide.target.root }));
   const keymapPreset = $derived(ideKeymapPresetOf(ide.keymapPreset));
   const backTooltip = $derived.by(() => {
     const k = ideShortcutLabel('navigateBack', keymapPreset);

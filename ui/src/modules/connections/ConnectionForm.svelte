@@ -650,7 +650,7 @@
           id="cf-user"
           class="input mono"
           bind:value={fUser}
-          placeholder={kind === 'ssh' ? 'default (~/.ssh/config or $USER)' : 'root'}
+          placeholder={kind === 'ssh' ? 'SSH default' : 'root'}
           spellcheck="false"
         />
         {#if kind === 'ssh'}

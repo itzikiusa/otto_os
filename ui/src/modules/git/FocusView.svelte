@@ -20,6 +20,7 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import IssueHandoff from './IssueHandoff.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { emptyPrList, freshPrs, groupPrRowsByForge, minePrRows, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
 
@@ -422,11 +423,10 @@
       {/if}
     </section>
   </div>
-
-  <!-- ── Issue quick view ── -->
   <DetailPane module="git" pane="issue" open={quickKey !== null} title={quickKey ?? 'Issue'} onclose={closeQuick}
     ontoggle={() => (quickKey !== null ? closeQuick() : lastQuick && void openQuick(lastQuick))} testid="fx-quick">
     {#snippet action()}
+      {#if quickIssue}<IssueHandoff issue={quickIssue} accountId={issueAccountId} label={issueAccounts.find(a => a.id === issueAccountId)?.label ?? tracker} />{/if}
       <button class="icon-btn" onclick={() => quickIssue && openExternal(quickIssue.url)} disabled={!quickIssue} aria-label="Open in {tracker}" title="Open in {tracker}">
         <Icon name="external" size={14} />
       </button>

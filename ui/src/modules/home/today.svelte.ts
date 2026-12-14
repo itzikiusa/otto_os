@@ -9,15 +9,13 @@
 //   Running    working agent sessions and threads · in-flight workflow runs
 //   Up next    scheduled-task runs due in the next 24 h — forward-looking only.
 //              Notices live in the bell.
-//   Recent     Design Hall artifacts
+//   Recent     Design Hall artifacts, workspace tasks and device history (HomeRecent)
 //
 // The live parts (ws) are derived; the fetched parts poll on a
 // quiet cadence only while Home is mounted (start/stop are ref-counted).
 
 import { api } from '../../lib/api/client';
-import { listArtifacts } from '../../lib/api/design';
 import { mcpCpApi } from '../../lib/api/mcp';
-import { scheduledTasksApi } from '../../lib/api/scheduledTasks';
 import type { IconName } from '../../lib/components/Icon.svelte';
 import type { DesignArtifact, McpApproval, ScheduledTask } from '../../lib/api/types';
 import { untrack } from 'svelte';
@@ -53,7 +51,18 @@ export interface TodayRow {
   project?: string | null;
   /** What it is when there is no project ("Approval", "Workflow", …). */
   kind?: string;
+  /** Keep provider searches stable when a working session starts waiting. */
+  provider?: string;
   open: () => void;
+}
+
+export function filterWork(rows: TodayRow[], query: string): TodayRow[] {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return rows;
+  return rows.filter(row => {
+    const text = [row.title, row.project, row.detail, row.word, row.kind, row.provider].join(' ').toLowerCase();
+    return terms.every(term => text.includes(term));
+  });
 }
 
 const POLL_MS = 60_000;
@@ -70,6 +79,10 @@ function timeOfDay(iso: string): string {
 }
 
 class TodayStore {
+  // Home unmounts on every trip into a session. Keep the current inbox view
+  // for the return trip only in this window, never in storage or the route.
+  workQuery = $state('');
+  expanded = $state<Record<string, boolean>>({});
   approvals: McpApproval[] = $state([]);
   designs: DesignArtifact[] = $state([]);
   /** Enabled scheduled tasks (their `next_run_at` feeds Up next). */
@@ -82,6 +95,7 @@ class TodayStore {
   scheduledReady = $state(false);
   /** Names of sources that failed on the most recent load. */
   failedSources = $state<string[]>([]);
+  unconfirmed = $state(0);
   /** The last fetch had a failing source — the cards say so (with Retry)
    *  instead of passing a broken backend off as "nothing here". */
   failed = $state(false);
@@ -102,10 +116,18 @@ class TodayStore {
     'scheduled tasks': false,
   };
   private workspace: string | null | undefined;
+  private viewer: string | undefined;
 
   private syncWorkspace(): void {
-    if (this.workspace === ws.currentId) return;
+    if (this.workspace === ws.currentId && this.viewer === auth.me?.id) return;
+    const switchedWorkspace = this.workspace !== undefined && this.workspace !== null && this.workspace !== ws.currentId;
+    const switchedViewer = this.viewer !== undefined && this.viewer !== auth.me?.id;
     this.workspace = ws.currentId;
+    this.viewer = auth.me?.id;
+    if (switchedWorkspace || switchedViewer) {
+      this.workQuery = '';
+      this.expanded = {};
+    }
     this.seq++;
     this.apprSeq++;
     this.designSeq++;
@@ -149,7 +171,10 @@ class TodayStore {
 
   /** Inline Approve / Deny for a pending MCP approval right on Home. */
   async decideApproval(approval: McpApproval, approved: boolean, note?: string | null): Promise<boolean> {
-    if (!this.canDecideApproval(approval) || this.deciding[approval.id]) return false;
+    const owner = auth.me?.id, workspace = ws.currentId;
+    const current = () => owner === auth.me?.id && workspace === ws.currentId;
+    if (!this.canDecideApproval(approval) || this.deciding[approval.id] ||
+      mcpCpApi.attention && !mcpCpApi.attention.active.some(a => a.id === approval.id)) return false;
     this.deciding = { ...this.deciding, [approval.id]: approved ? 'approve' : 'deny' };
     if (approval.id in this.decideErrors) {
       const next = { ...this.decideErrors };
@@ -159,16 +184,26 @@ class TodayStore {
     try {
       const trimmed = note?.trim();
       await mcpCpApi.cpDecide(approval.id, { approved, ...(trimmed ? { note: trimmed } : {}) });
+      if (!current()) return true;
+      this.apprSeq++;
       this.approvals = this.approvals.filter((x) => x.id !== approval.id);
       toasts.success(approved ? 'Approved' : 'Denied', approval.title);
       return true;
     } catch (e) {
-      this.decideErrors = { ...this.decideErrors, [approval.id]: loadErrorText(e) };
+      if (current()) {
+        this.decideErrors = { ...this.decideErrors, [approval.id]: loadErrorText(e) };
+        if ((e as { status?: number })?.status === 409) {
+          toasts.warn('This request is no longer pending', 'It expired or someone else decided it.');
+          void this.loadApprovals();
+        }
+      }
       return false;
     } finally {
-      const next = { ...this.deciding };
-      delete next[approval.id];
-      this.deciding = next;
+      if (current()) {
+        const next = { ...this.deciding };
+        delete next[approval.id];
+        this.deciding = next;
+      }
     }
   }
 
@@ -180,7 +215,8 @@ class TodayStore {
 
   needs: TodayRow[] = $derived.by(() => {
     const rows: TodayRow[] = [];
-    for (const a of this.approvals) {
+    for (const a of mcpCpApi.attention?.active ?? this.approvals) {
+      if (a.workspace_id && ws.currentId !== a.workspace_id) continue;
       rows.push({
         id: `approval:${a.id}`,
         title: a.title,
@@ -199,6 +235,7 @@ class TodayStore {
         id: `session:${s.id}`,
         title: s.title,
         detail: 'Waiting for your input',
+        provider: s.provider,
         icon: 'terminal',
         tone: 'warning',
         word: 'Needs you',
@@ -212,6 +249,7 @@ class TodayStore {
         id: `thread:${s.id}`,
         title: s.title,
         detail: 'Thread · waiting for your input',
+        provider: s.provider,
         icon: 'threads',
         tone: 'warning',
         word: 'Needs you',
@@ -262,6 +300,7 @@ class TodayStore {
         id: `session:${s.id}`,
         title: s.title,
         detail: s.provider === 'shell' ? 'Terminal' : `Agent · ${s.provider}`,
+        provider: s.provider,
         icon: 'terminal' as IconName,
         tone: 'working' as const,
         word: 'Working',
@@ -275,6 +314,7 @@ class TodayStore {
         id: `thread:${s.id}`,
         title: s.title,
         detail: `Thread · ${s.provider}`,
+        provider: s.provider,
         icon: 'threads',
         tone: 'working',
         word: 'Working',
@@ -287,13 +327,17 @@ class TodayStore {
       rows.push({
         id: `run:${r.run_id}`,
         title: r.workflow_name,
-        detail: r.nodes_total ? `Workflow · step ${Math.min(r.nodes_done + 1, r.nodes_total)} of ${r.nodes_total}` : 'Workflow',
+        detail: [
+          r.waiting_approval ? 'Awaiting approval' : 'Workflow',
+          r.nodes_total && `step ${Math.min(r.nodes_done + 1, r.nodes_total)} of ${r.nodes_total}`,
+          r.current_step,
+        ].filter(Boolean).join(' · '),
         icon: 'split',
         tone: 'working',
-        word: 'Working',
+        word: r.waiting_approval ? 'Approval' : 'Working',
         kind: 'Workflow',
         at: r.started_at,
-        open: () => router.go('workflows'),
+        open: () => router.go(`workflows/${encodeURIComponent(r.workflow_id)}/runs/${encodeURIComponent(r.run_id)}`),
       });
     }
     return rows;
@@ -319,20 +363,6 @@ class TodayStore {
         open: () => router.go('scheduled-tasks'),
       }));
     return runs.sort((a, b) => Date.parse(a.at ?? '') - Date.parse(b.at ?? ''));
-  });
-
-  recent: TodayRow[] = $derived.by(() => {
-    const rows: TodayRow[] = this.designs.map((a) => ({
-      id: `design:${a.id}`,
-      title: a.title,
-      detail: `Design Hall · ${a.studio}${a.head_seq ? ` · v${a.head_seq}` : ''}`,
-      icon: 'designHall' as IconName,
-      tone: 'accent' as const,
-      kind: 'Design',
-      at: a.updated_at,
-      open: () => router.go(`design/a/${encodeURIComponent(a.id)}`),
-    }));
-    return rows.sort((a, b) => Date.parse(b.at ?? '') - Date.parse(a.at ?? '')).slice(0, 5);
   });
 
   private async loadApprovals(signal?: AbortSignal): Promise<boolean> {
@@ -383,9 +413,7 @@ class TodayStore {
     if (wsId) designQs.set('workspace_id', wsId);
     const bgGet = api.bg?.get?.bind(api.bg);
     try {
-      const rows = await (bgGet
-        ? bgGet<DesignArtifact[]>(`/design/artifacts?${designQs}`, signal)
-        : listArtifacts({ workspace_id: wsId ?? undefined, limit: 4 }));
+      const rows = await (bgGet ?? api.get.bind(api))<DesignArtifact[]>(`/design/artifacts?${designQs}`, signal);
       if (mine !== this.seq || myDesign !== this.designSeq || ws.currentId !== wsId || signal?.aborted) return false;
       this.designs = rows;
       this.designsReady = true;
@@ -411,11 +439,8 @@ class TodayStore {
       this.syncFailed();
       return true;
     }
-    const bgGet = api.bg?.get?.bind(api.bg);
     try {
-      const rows = await (bgGet
-        ? bgGet<ScheduledTask[]>(`/workspaces/${encodeURIComponent(wsId)}/scheduled-tasks`, signal)
-        : scheduledTasksApi.list(wsId));
+      const rows = await api.bg.get<ScheduledTask[]>(`/workspaces/${encodeURIComponent(wsId)}/scheduled-tasks`, signal);
       if (mine !== this.seq || mySched !== this.schedSeq || ws.currentId !== wsId || signal?.aborted) return false;
       this.scheduled = rows;
       this.scheduledReady = true;
@@ -442,6 +467,7 @@ class TodayStore {
 
   /** Home mounted: start polling (each event family invalidates independently). */
   start(): void {
+    this.syncWorkspace();
     this.users += 1;
     if (this.users > 1) return;
     const opts = {

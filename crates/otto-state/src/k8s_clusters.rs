@@ -111,6 +111,8 @@ pub struct NewK8sCluster {
 /// double-optional fields clears them.
 #[derive(Debug, Default)]
 pub struct K8sClusterPatch {
+    /// Reject a change based on an older reviewed cluster.
+    pub expected_updated_at: Option<DateTime<Utc>>,
     pub name: Option<String>,
     pub kubeconfig_path: Option<Option<String>>,
     pub context_name: Option<String>,
@@ -305,15 +307,18 @@ impl K8sClustersRepo {
                 Value::Array(list.into_iter().map(Value::String).collect()),
             );
         }
-        sqlx::query(
+        let retarget = p.kubeconfig_path.is_some() || p.context_name.is_some();
+        let expected = p.expected_updated_at.map(fmt);
+        let result = sqlx::query(
             "UPDATE k8s_clusters SET name = COALESCE(?, name),
                     kubeconfig_path = CASE WHEN ? THEN ? ELSE kubeconfig_path END,
                     context_name = COALESCE(?, context_name),
                     default_namespace = CASE WHEN ? THEN ? ELSE default_namespace END,
                     environment = COALESCE(?, environment),
                     params_json = json_patch(CASE WHEN json_valid(params_json) THEN params_json ELSE '{}' END, ?),
+                    capabilities_json = CASE WHEN ? THEN NULL ELSE capabilities_json END,
                     updated_at = ?
-             WHERE id = ?",
+             WHERE id = ? AND (? IS NULL OR updated_at = ?)",
         )
         .bind(&name)
         .bind(p.kubeconfig_path.is_some())
@@ -323,13 +328,65 @@ impl K8sClustersRepo {
         .bind(p.default_namespace.flatten())
         .bind(p.environment.map(|e| e.as_str()))
         .bind(Value::Object(merge).to_string())
+        .bind(retarget)
         .bind(fmt(Utc::now()))
         .bind(id)
+        .bind(&expected)
+        .bind(&expected)
         .execute(&self.pool)
         .await
         .map_err(dberr("update k8s cluster"))?;
-        // An unknown id surfaces as the read's NotFound.
-        self.get(id).await
+        // Keep the missing-record error distinct from a competing edit.
+        let updated = self.get(id).await?;
+        if result.rows_affected() == 0 && expected.is_some() {
+            return Err(Error::Conflict(
+                "Cluster changed. Reopen it before saving.".into(),
+            ));
+        }
+        Ok(updated)
+    }
+
+    /// Publish a fully generated file only if the cluster has not changed
+    /// while AWS was running. A competing refresh must never win twice.
+    pub async fn replace_eks_config(&self, old: &K8sCluster, path: &str) -> Result<K8sCluster> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("begin EKS refresh"))?;
+        let row = sqlx::query(
+            "UPDATE k8s_clusters SET kubeconfig_path = ?, capabilities_json = NULL, updated_at = ?
+             WHERE id = ? AND source = 'eks' AND updated_at = ? AND kubeconfig_path IS ?
+             AND aws_account_id IS ? AND context_name = ? RETURNING *",
+        )
+        .bind(path)
+        .bind(fmt(Utc::now()))
+        .bind(&old.id)
+        .bind(fmt(old.updated_at))
+        .bind(&old.kubeconfig_path)
+        .bind(&old.aws_account_id)
+        .bind(&old.context_name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(dberr("refresh EKS configuration"))?
+        .ok_or_else(|| Error::Conflict("Cluster changed. Reload it before refreshing.".into()))?;
+        let updated = row_to_cluster(&row)?;
+        tx.commit().await.map_err(dberr("commit EKS refresh"))?;
+        Ok(updated)
+    }
+
+    /// Discard a late probe from a previous configuration.
+    pub async fn cache_probe(&self, cluster: &K8sCluster, caps: &Value) -> Result<()> {
+        sqlx::query(
+            "UPDATE k8s_clusters SET capabilities_json = ? WHERE id = ? AND updated_at = ?",
+        )
+        .bind(caps.to_string())
+        .bind(&cluster.id)
+        .bind(fmt(cluster.updated_at))
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("cache k8s probe"))?;
+        Ok(())
     }
 
     /// Replace the cached capability probe.
@@ -400,6 +457,88 @@ mod tests {
             params: serde_json::json!({"eks_region": "eu-west-1"}),
             created_by: None,
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_replaces_just_one_generation_and_ignores_late_probes() {
+        let repo = K8sClustersRepo::new(pool().await);
+        let old = repo
+            .create(new("eks", K8sClusterSource::Eks))
+            .await
+            .unwrap();
+        let caps = serde_json::json!({"metrics_server": true});
+        repo.cache_probe(&old, &caps).await.unwrap();
+        let fresh = repo.replace_eks_config(&old, "new.yaml").await.unwrap();
+        assert_eq!(fresh.id, old.id);
+        assert_eq!(fresh.params, old.params);
+        assert_eq!(fresh.color, old.color);
+        assert_eq!(fresh.default_namespace, old.default_namespace);
+        assert_eq!(fresh.kubeconfig_path.as_deref(), Some("new.yaml"));
+        assert!(fresh.capabilities.is_none());
+        assert!(matches!(
+            repo.replace_eks_config(&old, "late.yaml").await,
+            Err(Error::Conflict(_))
+        ));
+        repo.cache_probe(&old, &caps).await.unwrap();
+        assert!(repo.get(&old.id).await.unwrap().capabilities.is_none());
+        repo.cache_probe(&fresh, &caps).await.unwrap();
+        assert_eq!(repo.get(&old.id).await.unwrap().capabilities, Some(caps));
+    }
+
+    #[tokio::test]
+    async fn stale_file_update_leaves_current_path_context_and_probe_untouched() {
+        let repo = K8sClustersRepo::new(pool().await);
+        let old = repo
+            .create(new("file", K8sClusterSource::Kubeconfig))
+            .await
+            .unwrap();
+        let patch = |target: &str| K8sClusterPatch {
+            expected_updated_at: Some(old.updated_at),
+            context_name: Some(target.into()),
+            kubeconfig_path: Some(Some(format!("{target}.yaml"))),
+            ..Default::default()
+        };
+        let saved = repo.update(&old.id, patch("current")).await.unwrap();
+        let caps = serde_json::json!({"metrics_server":true});
+        repo.cache_probe(&saved, &caps).await.unwrap();
+        assert!(matches!(
+            repo.update(&old.id, patch("stale")).await,
+            Err(Error::Conflict(_))
+        ));
+        let current = repo.get(&old.id).await.unwrap();
+        assert_eq!(current.kubeconfig_path.as_deref(), Some("current.yaml"));
+        assert_eq!(current.context_name, "current");
+        assert_eq!(current.updated_at, saved.updated_at);
+        assert_eq!(current.capabilities, Some(caps));
+    }
+
+    #[tokio::test]
+    async fn updating_a_saved_context_clears_its_probe_without_replacing_the_file() {
+        let repo = K8sClustersRepo::new(pool().await);
+        let saved = repo
+            .create(new("file", K8sClusterSource::Kubeconfig))
+            .await
+            .unwrap();
+        assert!(repo
+            .replace_eks_config(&saved, "unrelated.yaml")
+            .await
+            .is_err());
+        repo.cache_probe(&saved, &serde_json::json!({"metrics_server":true}))
+            .await
+            .unwrap();
+        let next = repo
+            .update(
+                &saved.id,
+                K8sClusterPatch {
+                    context_name: Some("other".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(next.capabilities.is_none());
+        assert_eq!(next.kubeconfig_path, saved.kubeconfig_path);
+        assert_eq!(next.context_name, "other");
     }
 
     #[tokio::test]

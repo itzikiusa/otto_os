@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
+import { taskEvidence, taskTheme } from './task-evidence';
 
 // Snipping tool (screenshot → annotate → clipboard) — desktop-browser only.
 //
@@ -41,11 +42,13 @@ function pngDims(buf: Buffer): { w: number; h: number } {
 }
 
 let snipId = '';
+let daemonOrigin = '';
 
 test.beforeEach(async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
   if (!snipId) {
     const { ctx, base } = await apiCtx();
+    daemonOrigin = new URL(base).origin;
     const r = await ctx.post(`${base}/api/v1/snips`, {
       data: { data_b64: PNG_B64, filename: 'e2e.png' },
     });
@@ -64,10 +67,23 @@ test('upload auto-copies the original to the clipboard sink', async () => {
 
 test('editor draws box + arrow + text and auto-copies the annotated PNG', async ({ page }) => {
   const original = Buffer.from(PNG_B64, 'base64');
+  await taskTheme(page);
+  const writes: string[] = [];
   await page.goto(`/#/snip/${snipId}`);
   const canvas = page.locator('.snip-canvas');
   await expect(canvas).toBeVisible({ timeout: 15_000 });
   const editor = page.locator('.snip-editor');
+  const tools = editor.locator('[data-tool]');
+  await expect(tools.first()).toBeVisible();
+  for (const tool of await tools.all()) {
+    await expect(tool).toHaveAccessibleName((await tool.locator('.lbl').textContent())!.trim());
+  }
+  page.on('request', request => {
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method())) {
+      const url = new URL(request.url());
+      writes.push(url.origin === daemonOrigin ? url.pathname : 'other origin');
+    }
+  });
 
   // Rectangle (default tool) — drag on the canvas.
   const box = (await canvas.boundingBox())!;
@@ -91,6 +107,10 @@ test('editor draws box + arrow + text and auto-copies the annotated PNG', async 
   const entry = page.locator('.snip-textentry');
   await expect(entry).toBeVisible();
   await entry.fill('hello from e2e');
+  await entry.press('Backspace');
+  await expect(entry).toHaveValue('hello from e2');
+  await expect(editor).toHaveAttribute('data-count', '2');
+  await entry.press('e');
   await page.keyboard.press('Meta+Enter');
   await expect(editor).toHaveAttribute('data-count', '3');
 
@@ -99,6 +119,8 @@ test('editor draws box + arrow + text and auto-copies the annotated PNG', async 
   const sink = clipboardSink();
   expect(sink.equals(original)).toBeFalsy();
   expect(pngDims(sink)).toEqual({ w: 400, h: 300 }); // natural resolution kept
+  await taskEvidence(page, 'snip-review');
+  expect([...new Set(writes)]).toEqual(['/api/v1/snips/' + snipId + '/annotated']);
 });
 
 test('undo/redo, color choice, select + delete', async ({ page }) => {
@@ -127,6 +149,7 @@ test('undo/redo, color choice, select + delete', async ({ page }) => {
   // Select it (click inside its bbox) and delete with the keyboard.
   await page.locator('[data-tool="select"]').click();
   await canvas.click({ position: { x: 150, y: 130 } });
+  await expect(canvas).toBeFocused();
   await page.keyboard.press('Delete');
   await expect(editor).toHaveAttribute('data-count', '0');
 

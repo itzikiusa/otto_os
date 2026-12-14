@@ -18,6 +18,7 @@
   import { git } from '../../lib/stores/git.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import WipPanel from './WipPanel.svelte';
+  import { gitBusy, claimVerb } from '../../lib/stores/gitBusy.svelte';
   import { runPush } from './pushFlow';
   import GitToolbar from './GitToolbar.svelte';
 
@@ -90,7 +91,8 @@
     pr: 'Up to date with its pull request',
     commit: 'Nothing to commit',
   };
-  let busy = $state(false);
+  const held = $derived(gitBusy[repo.id]);
+  const busy = $derived((next.kind === 'push' || next.kind === 'publish') && (!!held?.remote || held?.local === 'commit'));
   let prOpen = $state(false);
 
   async function runNext(): Promise<void> {
@@ -98,11 +100,12 @@
     if (!s) return;
     if (next.kind === 'push' || next.kind === 'publish') {
       if (!branch) return;
-      busy = true;
+      const release = claimVerb(repo.id, 'push');
+      if (!release) return;
       try {
         await runPush(repo.id, { branch, upstream: s.upstream }, (st) => git.setStatus(repo.id, st));
       } finally {
-        busy = false;
+        release();
       }
     } else if (next.kind === 'create-pr') {
       prOpen = true;
@@ -139,7 +142,7 @@
           onclick={() => void runNext()}
         >
           <Icon name={next.kind === 'push' || next.kind === 'publish' ? 'arrowUp' : 'pr'} size={14} />
-          {busy ? 'Pushing…' : next.label}
+          {busy && held?.remote === 'push' ? 'Pushing…' : next.label}
         </button>
       {/if}
     </div>

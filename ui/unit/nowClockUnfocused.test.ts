@@ -24,3 +24,31 @@ test('an unfocused window ticks the shared clock at 15 s steps; focus catches up
   tick!();
   assert.ok(m.now() > t1, 'focused: every second');
 });
+
+test('the shared timer actually slows on blur and is disarmed while hidden', () => {
+  let focused = true;
+  const events = new Map<string, () => void>();
+  const intervals = new Map<number, number>();
+  const listen = (name: string, fn: () => void) => events.set(name, fn);
+  const doc = { hidden: false, hasFocus: () => focused, addEventListener: listen };
+  let seq = 0;
+  loadSource(new URL('../src/lib/stores/now.svelte.ts', import.meta.url), { svelte: { untrack: (f: () => unknown) => f() } }, {
+    window: { addEventListener: listen }, document: doc,
+    setInterval: (_: () => void, delay: number) => { intervals.set(++seq, delay); return seq; },
+    clearInterval: (id: number) => intervals.delete(id),
+  });
+  assert.deepEqual([...intervals.values()], [1000]);
+  focused = false;
+  events.get('blur')!();
+  assert.deepEqual([...intervals.values()], [15_000]);
+  doc.hidden = true;
+  events.get('visibilitychange')!();
+  assert.equal(intervals.size, 0);
+  doc.hidden = false;
+  events.get('visibilitychange')!();
+  assert.deepEqual([...intervals.values()], [15_000]);
+  focused = true;
+  events.get('focus')!();
+  events.get('focus')!();
+  assert.deepEqual([...intervals.values()], [1000]);
+});

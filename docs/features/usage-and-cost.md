@@ -675,6 +675,29 @@ can change its answer; Otto then reports "answered in a shape Otto doesn’t kno
 
 ## 7. System metrics
 
+Root can use **Usage → Diagnostics → Recent performance** to investigate
+an interaction in the current window. Select **Start recording**, try the
+action and return to pause and inspect the latest 200 events. **Frame stalls
+only** isolates waits longer than 50 ms. An interaction measures input handling
+to the next frame, plus a separate estimate of time queued before handling.
+A stall reports the longer of two successive frame waits. Repeated clicks,
+keystrokes and wheel events share one pending probe while the window is focused.
+There is no continuous frame loop.
+
+The preview samples the daemon's latest CPU and resident memory measurements
+through the existing metrics endpoint about every 30 seconds while visible.
+These samples have their own timestamps. They cannot establish that the
+daemon caused a specific delay. If application telemetry is already enabled,
+navigation, request queue and slow request timings also appear.
+
+The recording keeps fixed module and event labels, numeric measurements
+and times in memory. It never enables the collector or stores keystrokes,
+paths, request contents, trace identifiers or session names. **Clear history**
+stops recording and removes the preview. Account changes, closing or reloading
+the window, and the 15-minute deadline from the first start do the same.
+Pausing keeps the original deadline. The daemon's separate metrics store and
+any independently enabled telemetry keep their own retention periods.
+
 `crates/otto-usage/src/metrics.rs` samples host + process telemetry via `sysinfo`;
 `spawn_metrics_sampler` (`monitor.rs`) drives it on a loop. CPU % needs two refreshes
 a short window apart, so the sample sleeps ~200 ms and runs on a blocking thread. A
@@ -735,6 +758,31 @@ unavailable spend.
 `PUT /usage/budgets` replaces + persists the config and returns refreshed status. The
 UI editor (gated behind **Configure**) lets you toggle enforce / block, set the window,
 and add per-workspace / per-provider caps; blank rows are dropped on save.
+
+### Unattended work
+
+In **Usage → Budgets → Unattended work**, a signed-in administrator can
+choose a Codex or Claude subscription window to protect across all workspaces.
+The feature starts off. Select a window, enter a reserve, choose a stop date
+and time in an IANA time zone, then confirm **Enable budget**. Dollar caps,
+token counts and credit balances stay separate. Only local readings count.
+Opening the budget or checking permission to start work never requests new
+numbers from a provider.
+
+For example, with a 40% reserve and a 30 minute interval, 41% permits a
+new start. A reading of 40%, a missing reading or one at least 30 minutes
+old blocks it. At 02:00 work stops unless you enabled renewal and set a
+later final stop. A start at 02:01 then needs a reading from 02:00 or later,
+and at 02:30 it needs another reading. Sleep or a restart never extends a
+deadline. Both 15 and 30 minute intervals are supported. Refresh in this
+dialog to see the current decision and the last available reading.
+
+The daemon checks scheduled agent starts and retries, workflow agent
+prompts, and existing budget gates for goals, reviews and product runs.
+A refusal can fail that run. It never kills an existing turn, wakes a sleeping
+computer, queues refused work, or blocks ordinary interactive sessions or
+scheduled shell commands. Concurrent work can consume more allowance between
+readings. The reserve cannot guarantee a specific final balance.
 
 ### 8.1 The `budget_exceeded` event
 

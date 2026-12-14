@@ -614,6 +614,9 @@ async fn read(rig: &Rig, route: &str) -> (u128, usize, bool, Value) {
 /// Jenkins nothing at all, not even behind. `--nocapture` prints the table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_read_before_answers_at_once_even_after_a_restart() {
+    if !crate::cache_reset_child("perf::a_view_read_before_answers_at_once_even_after_a_restart") {
+        return;
+    }
     let rig = rig().await;
     // The page opens on the job first (its list says #FINISHED is finished).
     read(&rig, "job?job=team/app").await;
@@ -675,6 +678,9 @@ async fn a_view_read_before_answers_at_once_even_after_a_restart() {
 /// answered the saved copy and said a refresh runs behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fresh_waits_for_jenkins_and_returns_the_new_answer() {
+    if !crate::cache_reset_child("perf::fresh_waits_for_jenkins_and_returns_the_new_answer") {
+        return;
+    }
     let rig = rig().await;
     let (_, _, _, v) = read(&rig, "jobs").await;
     assert_eq!(v[0]["children"][0]["color"], "blue_anime", "{v}");
@@ -699,6 +705,11 @@ async fn fresh_waits_for_jenkins_and_returns_the_new_answer() {
 /// stale copy saying "waiting" can never submit: the action reads live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paused_build_answers_at_once_after_a_restart_and_acts_only_live() {
+    if !crate::cache_reset_child(
+        "perf::a_paused_build_answers_at_once_after_a_restart_and_acts_only_live",
+    ) {
+        return;
+    }
     let rig = rig().await;
     let header = format!("build?job=team/app&number={PAUSED}&mode=header&tests=counts&kept=1");
     let views = [
@@ -754,6 +765,9 @@ async fn a_paused_build_answers_at_once_after_a_restart_and_acts_only_live() {
 /// user (another token) on the same controller URL asks Jenkins itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_saved_answer_is_never_served_to_another_identity() {
+    if !crate::cache_reset_child("perf::a_saved_answer_is_never_served_to_another_identity") {
+        return;
+    }
     let st = Arc::new(Stand::default());
     let port = stand(st.clone()).await;
     let (base, id, ctx) = otto_with(port, Arc::new(SlowSecrets::default())).await;
@@ -809,6 +823,9 @@ async fn a_saved_answer_is_never_served_to_another_identity() {
 /// A finished build's copy can't be old: a plain read gets it with no request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_a_kept_read_gets_a_copy_that_may_be_old() {
+    if !crate::cache_reset_child("perf::only_a_kept_read_gets_a_copy_that_may_be_old") {
+        return;
+    }
     type State = fn(&Value) -> Value;
     let rig = rig().await;
     // The exact path `otto_mcp::outward::jenkins::route_for("jenkins_get_build")`

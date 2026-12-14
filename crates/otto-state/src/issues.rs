@@ -1,5 +1,7 @@
 //! Issue-tracking accounts repository. Mirrors git.rs but for issue accounts.
 
+pub mod follow_up;
+
 use crate::DbPool;
 use chrono::{DateTime, Utc};
 use otto_core::domain::{IssueAccount, IssueProviderKind};

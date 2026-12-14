@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { environmentLabel } from './environmentLabels.svelte';
   // Environments, edited in the main area (they used to be squeezed into the
   // 280 px sidebar). A list of environments on the left — the active one is
   // what {{variables}} resolve against when you send — and the selected
@@ -6,6 +7,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { focusAfterRowRemoval, rowListOf } from '../../lib/rowFocus';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
@@ -277,11 +279,23 @@
       primary={canEdit ? { icon: 'plus', label: 'New environment', onclick: () => void create(), testid: 'api-new-environment' } : undefined}
       loading={apiClient.environments.length === 0 && apiClient.listsPending}
       error={apiClient.environments.length === 0 ? apiClient.envLoadError : null}
+      issue={apiClient.envIssue}
       onretry={() => void apiClient.loadAll()}
     >
+      {#if apiClient.environments.length > 0 && apiClient.envLoadError}
+        <LoadState
+          what="environments"
+          variant="compact"
+          loading={apiClient.loading}
+          error={apiClient.envLoadError}
+          issue={apiClient.envIssue}
+          empty={false}
+          onretry={() => void apiClient.loadAll()}
+        />
+      {/if}
       {#each apiClient.environments as env (env.id)}
         <SideRow
-          title={env.name}
+          title={environmentLabel(env)}
           meta="{plural(varCount(env), 'variable')}{env.secret_keys.length ? ` · ${plural(env.secret_keys.length, 'secret')}` : ''}"
           selected={env.id === selected?.id}
           testid="api-env-row"
@@ -309,7 +323,7 @@
         <section class="editor" aria-label="Variables in {selected.name}">
           <header class="ed-head">
             <div class="ed-title">
-              <h2>{selected.name}</h2>
+              <h2>{environmentLabel(selected)}</h2>
               {#if selected.is_active}<span class="ed-status">Active: requests use these values</span>{/if}
             </div>
             <div class="ed-actions">

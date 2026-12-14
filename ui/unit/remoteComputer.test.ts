@@ -1,9 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRemote, remoteSuggestion, remoteLabels, savedComputers, remoteFingerprint, serializeComputers, tailnetMacs } from '../src/modules/settings/remoteComputer.ts';
+import { parseRemote, remoteComputerKey, remoteDisplayName, remoteSuggestion, remoteLabels, savedComputers, remoteFingerprint, serializeComputers, tailnetMacs } from '../src/lib/remoteComputer.ts';
 import { availableSections, filterSections } from '../src/modules/settings/sections.ts';
 
 const here = 'https://desk.example';
+
+test('computer labels keep the exact address and port readable in a mixed-direction confirmation', () => {
+  assert.equal(remoteDisplayName(here), here);
+  assert.equal(remoteDisplayName(here, ' \u2069 '), here);
+  assert.equal(remoteDisplayName(here + ':7701', 'משרד\u2069'), '\u2068משרד\u2069 (\u2066https://desk.example:7701\u2069)');
+});
 
 test('a remote address is the canonical HTTPS origin, with an optional explicit port', () => {
   for (const [input, origin] of [
@@ -92,4 +98,26 @@ test('pinned addresses keep their identity across legacy bookmarks, duplicates a
   assert.deepEqual(JSON.parse(serializeComputers(saved)), [{ origin, fingerprint }, second]);
   assert.deepEqual(savedComputers(serializeComputers(saved), here), saved);
   assert.equal(serializeComputers(saved.slice(1)).includes(fingerprint), false);
+});
+
+test('desktop pane and settings share the existing per-account computer list', () => {
+  assert.equal(remoteComputerKey(here, 'me'), 'otto.remoteComputers:https://desk.example:me');
+  assert.notEqual(remoteComputerKey(here, 'me'), remoteComputerKey(here, 'another'));
+  assert.notEqual(remoteComputerKey(here, 'me'), remoteComputerKey('https://lab.example', 'me'));
+});
+
+test('paired sign-in uses canonical v4 profile IDs only and keeps legacy formats', () => {
+  const pair = { origin: 'https://lab.example', fingerprint: 'ab'.repeat(32) };
+  const profile = '35a12731-c7b5-48e5-819f-47cab67b2eee';
+  const bookmark = 'https://browser.example';
+  const legacy = { ...pair, origin: 'https://other.example' };
+  const raw = JSON.stringify([bookmark, legacy, { ...pair, profile }]);
+  const list = savedComputers(raw, here);
+  assert.deepEqual(list, [{ origin: bookmark, fingerprint: null }, legacy, { ...pair, profile }]);
+  assert.equal(serializeComputers(list), raw);
+  for (const invalid of [null, '', {}, profile.toUpperCase(), profile.replace('-4', '-5'), profile.replace('-8', '-7'), profile + '/']) {
+    assert.deepEqual(savedComputers(JSON.stringify([{ ...pair, profile: invalid }]), here), [pair]);
+  }
+  assert.deepEqual(savedComputers(JSON.stringify([{ ...legacy, profile }, { ...pair, profile }]), here), [legacy, pair]);
+  assert.equal(serializeComputers([{ origin: bookmark, fingerprint: null, profile }]), JSON.stringify([bookmark]));
 });

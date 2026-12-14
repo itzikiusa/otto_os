@@ -772,9 +772,9 @@ export class DatabaseStore {
     }
   }
 
-  /** Database names available on the active connection (from the schema root). */
+  /** Query scopes at the root. PostgreSQL exposes schemas within the connected database. */
   get databaseNames(): string[] {
-    return this.schemaRoot.filter((n) => n.kind === 'database').map((n) => n.label);
+    return this.schemaRoot.filter((n) => n.kind === 'database' || n.kind === 'schema').map((n) => n.label);
   }
 
   /** Redis logical DBs (db0, db1, …) from the schema root. `id` is the keyspace

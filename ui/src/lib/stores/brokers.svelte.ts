@@ -119,7 +119,6 @@ class BrokersStore {
       const exists = (id: Id) => clusters.some((c) => c.id === id);
       this.openIds = this.openIds.filter(exists);
       if (this.selectedId && !exists(this.selectedId)) this.selectedId = null;
-      if (!this.selectedId && this.openIds.length > 0) this.selectedId = this.openIds[0];
     } catch (e) {
       // Inline (LoadState + Retry), never a toast — and this workspace's previous list stays.
       if (current()) this.loadError = loadErrorText(e);
@@ -239,6 +238,7 @@ class BrokersStore {
     await api.del(`/brokers/clusters/${id}`);
     this.clusters = this.clusters.filter((c) => c.id !== id);
     this.clusterTabs.delete(id);
+    if (this.selectedId === id) this.selectedId = null;
     this.close(id);
   }
 }

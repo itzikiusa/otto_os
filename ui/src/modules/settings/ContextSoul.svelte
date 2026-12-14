@@ -33,6 +33,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { openMemoryReview } from './memoryReview/openMemoryReview';
 
   // ---------------------------------------------------------------------------
   // State
@@ -411,7 +412,7 @@
         <div class="field">
           <label for="cs-shared-memory">Workspace memory</label>
           <textarea dir="auto" id="cs-shared-memory" class="input" rows={4} bind:value={cfg.memory_md} maxlength="32000" placeholder="The staging database is read-only."></textarea>
-          <span class="hint">Curated facts every session should know.</span>
+          <span class="hint">Curated facts every session should know. <button type="button" class="btn small ghost" data-testid="cs-memory-review" onclick={() => { if (ws.currentId) void openMemoryReview(ws.currentId, ws.current?.name ?? 'this workspace'); }}>Review remembered material…</button></span>
         </div>
         <div class="field">
           <label for="cs-decisions">Decisions</label>

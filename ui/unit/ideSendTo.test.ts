@@ -9,7 +9,7 @@ import {
   pasteTargets,
   planPaste,
   targetNote,
-} from '../src/modules/ide/filetools/send/pasteSafety.ts';
+} from '../src/lib/pasteSafety.ts';
 import { loadSource } from './sourceHarness.ts';
 
 const ESC = '\u001b';
@@ -134,7 +134,7 @@ function sendToModule(answer = true) {
   const sent: unknown[][] = [];
   const asked: string[] = [];
   const toastLog: unknown[][] = [];
-  const safety = loadSource(new URL('../src/modules/ide/filetools/send/pasteSafety.ts', import.meta.url), {});
+  const safety = loadSource(new URL('../src/lib/pasteSafety.ts', import.meta.url), {});
   const mod = loadSource(new URL('../src/modules/ide/filetools/send/sendTo.ts', import.meta.url), {
     '../../../../lib/router.svelte': { router: { go() {} } },
     '../../../../lib/uiCommands': { whenMounted: async () => null },
@@ -152,7 +152,7 @@ function sendToModule(answer = true) {
     '../../../../lib/api/vault': {},
     '../../../database/handoff.svelte': { dbHandoff: {} },
     '../../../../lib/loadError': { loadErrorText: String },
-    './pasteSafety': safety,
+    '../../../../lib/pasteSafety': safety,
   });
   return { mod, sent, asked, toastLog };
 }

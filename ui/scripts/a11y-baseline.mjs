@@ -4,8 +4,7 @@
 // ratcheted serious-violation allowlist e2e/a11y-baseline.json (S19-304).
 // Each recorded page's entry is REPLACED by the union of rule ids seen for it
 // in this recording (every project/viewport), so fixed rules drop out; pages
-// not in the recording keep their entry. Review the diff: an entry should
-// only ever shrink.
+// not in the recording keep their entry. Reject the entire update if any rule would be added.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -25,7 +24,14 @@ for (const line of readFileSync(rec, 'utf8').split('\n')) {
   seen.set(key, set);
 }
 const base = existsSync(out) ? JSON.parse(readFileSync(out, 'utf8')) : {};
-for (const [key, set] of seen) base[key] = [...set].sort();
+for (const [key, set] of seen) {
+  const fresh = [...set].filter(id => !base[key]?.includes(id));
+  if (fresh.length) {
+    console.error(`a11y-baseline: refusing new serious violations on "${key}" (${fresh.join(', ')})`);
+    process.exit(1);
+  }
+  base[key] = [...set].sort();
+}
 const sorted = Object.fromEntries(Object.entries(base).sort(([a], [b]) => a.localeCompare(b)));
 writeFileSync(out, `${JSON.stringify(sorted, null, 2)}\n`);
 console.log(`a11y-baseline: ${seen.size} page(s) recorded → ${out}`);

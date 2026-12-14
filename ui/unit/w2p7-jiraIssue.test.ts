@@ -65,3 +65,70 @@ test('dev status loads once, a failure does not re-trigger, and Refresh refetche
   assert.equal(ji.devError, null);
   assert.deepEqual(Object.keys(ji.dev), ['branches', 'commits', 'pull_requests']);
 });
+
+test('a slower Jira response cannot overwrite the current issue or clear newer loading state', async () => {
+  const old = deferred<any>();
+  const fresh = deferred<any>();
+  const reads = [old, fresh];
+  const { ji, switchTo } = jiraIssue({ issueFull: () => reads.shift()!.promise });
+  const first = ji.load();
+  switchTo('B');
+  ji.reset();
+  switchTo('A');
+  ji.reset();
+  const current = ji.load();
+  old.resolve({ id: 'stale' });
+  await first;
+  assert.equal(ji.loading, true);
+  assert.equal(ji.full, null);
+  fresh.resolve({ id: 'current' });
+  await current;
+  assert.equal(ji.full.id, 'current');
+  assert.ok(ji.checkedAt > 0);
+  ji.reset();
+  assert.equal(ji.checkedAt, null);
+});
+
+test('failed refresh hides prior details and invalidates late development data without losing the last success time', async () => {
+  const dev = deferred<any>();
+  let failed = false;
+  const { ji } = jiraIssue({
+    issueFull: async () => {
+      if (failed) throw { status: 403, message: 'forbidden: jira issue full A-1 was refused (403 Forbidden): private detail' };
+      return { id: '1' };
+    },
+    devStatus: () => dev.promise,
+  });
+  await ji.load();
+  const time = ji.checkedAt;
+  const pending = ji.loadDev();
+  failed = true;
+  await ji.load();
+  dev.resolve({ branches: ['stale'] });
+  await pending;
+  assert.match(ji.error, /Access denied/);
+  assert.doesNotMatch(ji.error, /private/);
+  assert.equal(ji.checkedAt, time);
+  assert.equal(ji.full, null);
+  assert.equal(ji.dev, null);
+  assert.equal(ji.devLoaded || ji.devLoading, false);
+});
+
+test('Jira reads distinguish Otto status and provider refusals without showing arbitrary response bodies', async () => {
+  for (const [status, message, expected] of [
+    [401, '', /session expired/],
+    [403, 'forbidden: jira issue full ABC-1 was refused (401 Unauthorized): private', /rejected the account/],
+    [403, 'forbidden: private', /Access denied/],
+    [502, 'upstream: jira issue full ABC-1 failed (404 Not Found): private', /no longer available/],
+    [410, 'private', /no longer available/],
+    [429, 'private', /limiting requests/],
+    [502, 'upstream: jira rate limited — retry in 31s', /31 seconds/],
+    [502, 'upstream: jira issue full ABC-1 failed (502 Bad Gateway): private jira rate limited', /unavailable/],
+    [0, '', /timed out/],
+  ] as const) {
+    const { ji } = jiraIssue({ issueFull: async () => { throw { status, message }; } });
+    await ji.load();
+    assert.match(ji.error, expected);
+    assert.doesNotMatch(ji.error, /private/);
+  }
+});

@@ -100,12 +100,22 @@ export function createGraphViewport(h: GraphViewportHost) {
     // Observer lifetime follows the panel. Tracking tight/rowH here would
     // reinstall the observer during its own delivery on a density change.
     untrack(sync);
+    // A change of row density can resize the observed panel again in
+    // WebKit. Apply the latest dimensions outside the observer delivery.
+    let frame = 0;
     const ro = new ResizeObserver(() => {
-      sync();
-      h.flushResync();
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        sync();
+        h.flushResync();
+      });
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      ro.disconnect();
+    };
   });
 
   /** Pull the next page in as the user approaches the bottom, so history just

@@ -20,7 +20,7 @@
   import { rel } from '../../../lib/stores/now.svelte';
   import type { HomeBox } from '../home.svelte';
   import { plural } from '../../../lib/plural';
-  import { threadRoute, threadSessions, unlistedWaiting } from '../homeThreads';
+  import { sessionRoster, threadRoute, threadSessions, unlistedWaiting } from '../homeThreads';
 
   interface Props {
     box: HomeBox;
@@ -42,17 +42,8 @@
     sessionState(s, ws.statusMap[s.id], ws.needsYou[s.id] === true, { stale: events.state !== 'connected' });
   const threads = $derived(threadSessions(ws.activeSessions, ws.sessionById));
   const threadIds = $derived(new Set(threads.map((s) => s.id)));
-  const sessions = $derived(
-    [...ws.plainAgentSessions, ...threads.filter((t) => !ws.plainAgentSessions.some((s) => s.id === t.id))].sort((a, b) => {
-      // Needs-you first (blocked on you), then working, then most recently active.
-      const rank = (s: Session): number => {
-        const k = stateOf(s).key;
-        return k === 'needs-you' ? 0 : k === 'working' ? 1 : 2;
-      };
-      return rank(a) - rank(b) || Date.parse(b.last_active_at) - Date.parse(a.last_active_at);
-    }),
-  );
-  const idle = $derived(sessions.filter((s) => (ws.statusMap[s.id] ?? s.status) === 'idle').length);
+  const sessions = $derived(sessionRoster(ws.plainAgentSessions, threads, stateOf));
+  const idle = $derived(sessions.filter(({ session: s }) => (ws.statusMap[s.id] ?? s.status) === 'idle').length);
   const working = $derived(ws.workingCount + (ws.threadsWorkingCount ?? 0));
   const needsYou = $derived(ws.needsYouCount + (ws.threadsNeedsYouCount ?? 0));
   // Runtime threads waiting on a person are counted, not listed: one row.
@@ -88,10 +79,10 @@
       </EmptyState>
     {/snippet}
     <ul class="rows">
-      {#each sessions as s (s.id)}
+      {#each sessions as { session: s, state } (s.id)}
         <li>
           <button class="srow" onclick={() => open(s)} title="Open {s.title}">
-            <StatusDot state={stateOf(s)} />
+            <StatusDot {state} />
             <ProviderIcon provider={s.provider} size={12} />
             <span class="title ellipsis">{s.title}</span>
             {#if threadIds.has(s.id)}<Badge tone="neutral" label="Thread" />{/if}

@@ -1,3 +1,4 @@
+import * as blobText from '../src/lib/database/blob-text.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
@@ -33,6 +34,7 @@ test('the grid delete flow cannot open or execute a Redis list mutation', async 
   let writes = 0;
   const explanations: string[][] = [];
   const { EditFlow } = loadSource(new URL('../src/modules/database/EditFlow.svelte.ts', import.meta.url), {
+    '../../lib/database/blob-text': blobText,
     '../../lib/toast.svelte': { toasts: { info: (...message: string[]) => explanations.push(message) } },
     '../../lib/stores/database.svelte': { database: { runManagedStatement: () => { writes++; } } },
     './results-format': { SET_NULL, SET_EMPTY },

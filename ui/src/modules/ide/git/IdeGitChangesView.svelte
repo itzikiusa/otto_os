@@ -12,6 +12,7 @@
   import { rowMenu as rowMenuAction } from '../../../lib/rowMenu';
   import { api, isAbortError } from '../../../lib/api/client';
   import type { DiffResp, FileChange, Repo, RepoStatusResp } from '../../../lib/api/types';
+  import { CommitCanceled } from '../../../lib/gitCommit';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { plural } from '../../../lib/plural';
@@ -59,6 +60,7 @@
     const reqPath = ideGit.focusedChangePath;
     if (reqPath && changes.some((c) => c.path === reqPath)) {
       selectedPath = reqPath;
+      phoneOpen = true; // As with tapping this row, a targeted diff must be visible over the list.
       const ch = changes.find((c) => c.path === reqPath);
       if (ch) selectedSection = ch.staged && !ch.unstaged ? 'staged' : 'unstaged';
       ideGit.focusedChangePath = null;
@@ -216,7 +218,7 @@
       toasts.success('Committed', `${res.sha.slice(0, 7)} on ${res.status.branch}`);
       oncommitted?.();
     } catch (err) {
-      toastError('Couldn’t create commit', err);
+      if (!(err instanceof CommitCanceled)) toastError('Couldn’t create commit', err);
     } finally {
       committing = false;
     }

@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  import { parseRemote, remoteFingerprint } from './remoteComputer';
+  import { parseRemote, remoteFingerprint } from '../../lib/remoteComputer';
 
   /** Exported configs contain only a reference. */
   export function remoteMcpConfig(address: string, fingerprint: string) {

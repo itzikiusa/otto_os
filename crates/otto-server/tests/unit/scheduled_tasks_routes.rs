@@ -78,6 +78,39 @@ async fn non_owner_editor_cannot_retarget_a_task() {
         patch("owner", json!({"prompt":"weekly digest"})).await,
         StatusCode::OK
     );
+    // Shell lifetime is an execution decision. An editor may save an
+    // unchanged value, but only the owner or admin can change it.
+    assert_eq!(
+        patch("owner", json!({"provider":"shell"})).await,
+        StatusCode::OK
+    );
+    let keep = json!({"keep_background_jobs":true});
+    assert_eq!(patch("bob", keep.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(patch("owner", keep.clone()).await, StatusCode::OK);
+    assert_eq!(patch("bob", keep.clone()).await, StatusCode::OK);
+    assert_eq!(
+        patch("adm", json!({"keep_background_jobs":false})).await,
+        StatusCode::OK
+    );
+    assert!(
+        !ctx.scheduled_tasks
+            .get(&task.id)
+            .await
+            .unwrap()
+            .keep_background_jobs
+    );
+    assert_eq!(patch("owner", keep).await, StatusCode::OK);
+    assert_eq!(
+        patch("owner", json!({"provider":"claude"})).await,
+        StatusCode::OK
+    );
+    assert!(
+        !ctx.scheduled_tasks
+            .get(&task.id)
+            .await
+            .unwrap()
+            .keep_background_jobs
+    );
     assert_eq!(patch("adm", evil).await, StatusCode::OK);
 }
 

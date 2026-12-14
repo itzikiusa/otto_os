@@ -1,7 +1,7 @@
 # Help — section guides and the tour film
 
 The in-app **Help** page (sidebar footer → **Help**, the native **Help → Otto
-Help** menu item, or ⌘K → "Open Help") replaces the old per-feature walkthrough
+Help** menu item, or ⌘K → "Go to Help") replaces the old per-feature walkthrough
 videos with:
 
 - **one README per part of Otto** — every sidebar module (Work, Automate,
@@ -27,12 +27,38 @@ routes keep working.
   (and `Home`/`End` in the list) move through the rail.
 - **Open <module>** (the header's primary action) goes to the module. It's
   disabled with an explanation when your role can't view that module.
-- **Watch this part** on a guide shows the film above it and plays the chapter
+- **Watch this part** (or **Watch: <chapter>** when a guide maps to multiple
+  chapters) on a guide shows the film above it and plays the chapter
   mapped to that guide. **Read the guide** on a chapter opens its guide.
   **Watch the tour** in the header brings the film back on any guide.
-- ⌘K has one **"Guide: <title>"** command per README, from anywhere in the app.
+- Press ⌘K and search for **Open the … guide**, for example **Open the Containers guide**.
 - Phone: push navigation — the film and the list are the page; opening a guide
   replaces it, with a back button in the header.
+- Returning from a module opened via **Open `<module>`** restores your previous
+  guide, search query, and scroll position via history state.
+
+## Shared terminology and first-task entry points
+
+All Help guides (`ui/src/modules/help/sections/*.md`) use the same terms as the
+installed UI:
+
+| Term | Meaning |
+|---|---|
+| **Workspace** | Shared project boundary for agent sessions, repositories, connections, and **Workspace context** (`Settings → Workspace context`). |
+| **Project** | Local folder or named multi-folder **IDE** project owning run configs, toolchains, and saved security reports. |
+| **Session** | Terminal-first PTY run on **Agents** (`⌘T`). |
+| **Thread** | Conversation-first inbox run on **Threads** (`⌘T` while in Threads). |
+| **Report / Group / Occurrence** | Saved **IDE → Security** scan snapshot (`Report`), grouping by rule/package (`Group`), and individual recorded finding location (`Occurrence`). **Insights** saves periodic narrative reports across agents. |
+| **Review states** | **Open**, **In progress**, **Not relevant**, **False positive** (subset of **Not relevant**), plus **Confirmed**, **Deferred**, **Accepted risk**, and **Duplicate** in **Review history**. |
+
+To find a page that does not appear in the sidebar, open **More** or press
+⌘K and search for its name. On a phone, open **Menu** first. The Getting
+started guide includes these four paths.
+
+1. **First project & file:** Sidebar **IDE** (or `⌘K` → **Go to IDE**) → project switcher / file tree / `⇧⇧` Search everywhere.
+2. **First agent:** Sidebar **Agents** (first-run checklist with **Dismiss** skip → `⌘T` **New session**) or **Threads** → **New thread**.
+3. **First connection:** Sidebar **Connections** → **New connection** (or `⌘K` → **New connection…**); desktop single-click inspects details, double-click / `Enter` / **Open** connects.
+4. **First saved report:** **IDE** (named local project) → **Security** → choose a date under **Report** (**Scan now** requests a new scan; **Back to IDE** returns to files), or **Insights** to open a saved report (owners can use **Run yesterday's report** / **Run now**).
 
 ## How it's built
 
@@ -40,12 +66,12 @@ routes keep working.
 |---|---|
 | Page | `ui/src/modules/help/Walkthroughs.svelte` |
 | Film player | `ui/src/modules/help/TourFilm.svelte` |
-| Loader (Vite glob, eager, `?raw`) | `ui/src/modules/help/sections.ts` |
+| Guide index and lazy text | `ui/src/modules/help/sectionsIndex.ts`, `ui/src/modules/help/sections.ts` |
 | Frontmatter parser, search ranking, film manifest (pure, unit-tested) | `ui/src/modules/help/guide.ts`, `ui/unit/helpGuide.test.ts` |
 | Markdown → HTML (marked + the allowlist sanitizer, then `<kbd>` chips, table wrappers) | `ui/src/modules/help/render.ts` |
 | Guides | `ui/src/modules/help/sections/<id>.md` |
 | Film manifest | `ui/src/lib/walkthroughs/film.json` |
-| ⌘K "Guide: …" commands | `ui/src/shell/App.svelte` (`registry.register('guides', …)`) |
+| ⌘K “Open the … guide” commands | `ui/src/shell/paletteSources.svelte.ts` |
 | E2E | `ui/e2e/desktop-help.spec.ts` |
 
 ### Adding or editing a guide
@@ -84,12 +110,8 @@ summary: One sentence, what it's for.
 
 ### The tour film
 
-`film.json`:
-
-```json
-{ "file": "otto-tour-20261031.mp4", "poster": "otto-tour-20261031-poster.jpg", "captions": "otto-tour-20261031.vtt",
-  "duration": 132, "chapters": [ { "id": "threads", "section": "threads", "title": "Threads", "start": 32, "duration": 10 } ] }
-```
+Use the [tour manifest](../../ui/src/lib/walkthroughs/film.json) for the
+video, poster and captions filenames, duration and chapter times in this build.
 
 - The MP4 and poster are **not bundled**. They are streamed from
   `VITE_WALKTHROUGHS_V2_BASE` ?? `VITE_WALKTHROUGHS_BASE` ?? the rolling
@@ -105,7 +127,7 @@ summary: One sentence, what it's for.
   the guide** and that guide shows **Watch this part**.
 - States: no/invalid manifest → a one-line "not part of this build" note;
   loading → poster + "Loading the tour…"; unreachable (offline, 404, blocked)
-  → an inline "can't load right now" with **Retry** (re-resolves the signed
+  → an inline "Tour video unavailable. The guides work offline." with **Retry** (re-resolves the signed
   URL) and **Open in browser**; never a raw error or a toast.
 
 ## Limits

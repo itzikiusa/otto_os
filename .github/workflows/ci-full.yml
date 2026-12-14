@@ -1225,6 +1225,7 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/unit/fixtures/builder-golden/
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 

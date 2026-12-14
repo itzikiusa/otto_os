@@ -12,28 +12,12 @@ import { router } from '../../../lib/router.svelte';
 import { noteRuntimeWaiting, syncRuntimeWaiting } from '../../../lib/stores/runtimeAttention.svelte';
 import { uiControl } from '../../../lib/stores/uiControl.svelte';
 import type {
-  ApprovalDecision,
-  AskChildReq,
-  AskChildResp,
-  EmbeddedOrigin,
-  EmbeddedThreadSource,
-  RuntimeAccessMode,
-  PeerInfo,
-  QuestionAnswer,
-  PromptDelivery,
-  ProviderSessionStatus,
-  RuntimeInterruptResp,
-  RuntimeEvent,
-  RuntimePromptReq,
-  RuntimePromptResp,
-  RuntimeProvider,
-  RuntimeProviderOrSlug,
-  RuntimeSession,
-  RuntimeSessionStatus,
-  Session,
-  UnqueuePromptResp,
+  ApprovalDecision, AskChildReq, AskChildResp, PeerInfo, QuestionAnswer, PromptDelivery, ProviderSessionStatus,
+  RuntimeInterruptResp, RuntimeEvent, RuntimePromptReq, RuntimePromptResp, RuntimeProvider, RuntimeSession,
+  RuntimeSessionStatus, Session, UnqueuePromptResp,
 } from '../../../lib/api/types';
 import { isRuntimeProvider, RUNTIME_PROVIDERS, sessionProviderSlug } from '../../../lib/providers';
+import type { RuntimeThreadStart } from './runtimeThreadStart';
 import { threads } from '../threadsStore.svelte';
 import { asThreadSession, keepOutcome, turnOutcomeOf } from './runtimeThreadStatus';
 import { inWatchedFamily, isEngineThread } from './childThreads';
@@ -172,13 +156,26 @@ class RuntimeThreads {
   childrenOf(parentId: string | null | undefined): RuntimeSession[] { return parentId ? (this.childrenByParentId[parentId] ?? []).filter((s) => s.status !== 'closed') : []; }
   patchUiControl(id: string, grant: RuntimeSession['ui_control']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, ui_control: grant }); }
   patchMeta(id: string, meta: RuntimeSession['meta']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, meta }); }
+  private identity = 0;
+  private checkIdentity(id: number): void {
+    if (id !== this.identity) throw new Error('The active account changed.');
+  }
+
+  // The cross-workspace list merges a page into cached rows. It cannot infer
+  // which omitted rows belonged to a previous user. Clear before remounting.
+  resetIdentity(): void {
+    this.identity++;
+    this.commitPartitioned({});
+    this.loaded = {}; this.loadErrors = {}; this.unread = {}; this.planIds = {}; this.seen = {};
+    this.loadedAllAt = 0; this.loadAllInFlight = null; this.loadAllPendingWs.clear();
+    this.readAt.clear(); this.linkedAt.clear(); this.reading.clear(); this.linking.clear();
+    this.fetching.clear(); this.gone.clear(); this.unreadable.clear(); this.queuedDrafts.clear();
+    this.embedded.clear(); this.watchedGroups.clear();
+    syncRuntimeWaiting([]);
+  }
   constructor() {
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('otto:auth-changed', () => {
-        this.unreadable.clear();
-        this.queuedDrafts.clear();
-        this.planIds = {};
-      });
+      window.addEventListener('otto:auth-changed', () => this.resetIdentity());
     }
   }
   markGone(id: string): void { this.gone.add(id); this.unreadable.delete(id); releaseQueuedDrafts(this.queuedDrafts, id); this.markRead(id); noteRuntimeWaiting(id, false); delete this.seen[id]; this.deleteRow(id); }
@@ -199,9 +196,10 @@ class RuntimeThreads {
   /** (Re)load a workspace's sessions. `loaded` is set even on failure, so
    *  a failed list never holds Threads' pane bookkeeping back. */
   async load(workspaceId: string): Promise<void> {
-    const before = this.byId;
+    const identity = this.identity, before = this.byId;
     try {
       const rows = await api.get<RuntimeSession[]>(`/workspaces/${workspaceId}/runtime-sessions`);
+      if (identity !== this.identity) return;
       const prev = this.byId;
       const next = { ...prev };
       const keptRoots = new Set<string>([...this.embedded.keys(), ...this.watchedGroups.keys()]);
@@ -225,10 +223,11 @@ class RuntimeThreads {
       this.commitPartitioned(next);
       delete this.loadErrors[workspaceId];
     } catch (error) {
+      if (identity !== this.identity) return;
       this.loadErrors[workspaceId] = loadErrorText(error);
       throw error;
     } finally {
-      this.loaded = { ...this.loaded, [workspaceId]: true };
+      if (identity === this.identity) this.loaded = { ...this.loaded, [workspaceId]: true };
     }
   }
 
@@ -246,10 +245,12 @@ class RuntimeThreads {
     }
     for (const w of wids) this.loadAllPendingWs.add(w);
     if (this.loadAllInFlight) return this.loadAllInFlight;
+    const identity = this.identity;
     const run = (async () => {
       try {
         const before = this.byId;
         const rows = await api.get<RuntimeSession[]>('/runtime-sessions');
+        if (identity !== this.identity) return;
         const next = { ...this.byId };
         const seenWs = new Set<string>(this.loadAllPendingWs);
         this.loadAllPendingWs.clear();
@@ -275,6 +276,7 @@ class RuntimeThreads {
           this.loaded = nextLoaded;
         }
       } catch (error) {
+        if (identity !== this.identity) return;
         const failedWs = [...this.loadAllPendingWs];
         this.loadAllPendingWs.clear();
         if (failedWs.length > 0) {
@@ -294,22 +296,25 @@ class RuntimeThreads {
   loadOne(id: string): Promise<RuntimeSession> {
     const busy = this.reading.get(id);
     if (busy) return busy;
-    const read = this.readOne(id).finally(() => this.reading.delete(id));
+    const read = this.readOne(id).finally(() => { if (this.reading.get(id) === read) this.reading.delete(id); });
     this.reading.set(id, read);
     return read;
   }
 
   private async readOne(id: string): Promise<RuntimeSession> {
+    const identity = this.identity;
     if (this.gone.has(id)) throw Object.assign(new Error('Thread not found'), { status: 404 });
     if (this.unreadable.has(id)) throw Object.assign(new Error('Thread forbidden'), { status: 403 });
     try {
       const incoming = await api.get<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(id)}`);
+      this.checkIdentity(identity);
       if (this.gone.has(id)) throw Object.assign(new Error('Thread not found'), { status: 404 });
       const r = this.acceptRow(incoming);
       this.setRow(r); this.readAt.set(r.id, Date.now());
       noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title); this.emitSequence(r.id, r.last_sequence, r.status);
       return r;
     } catch (e) {
+      this.checkIdentity(identity);
       const st = (e as { status?: unknown } | null)?.status;
       if (st === 404) this.markGone(id); else if (st === 403) this.unreadable.add(id);
       throw e;
@@ -329,6 +334,7 @@ class RuntimeThreads {
     if (!refresh && ms > 0 && Date.now() - (this.linkedAt.get(id) ?? -Infinity) < ms) return Promise.resolve();
     const busy = !refresh ? this.linking.get(id) : undefined;
     if (busy) return busy;
+    const identity = this.identity;
     const refreshOne = (cid: string): Promise<unknown> =>
       this.loadOne(cid).catch((e: unknown) => {
         if ((e as { status?: unknown } | null)?.status !== 404 || !this.rawGet(cid)) return;
@@ -337,6 +343,7 @@ class RuntimeThreads {
     const read = api
       .get<PeerInfo[]>(`/runtime-sessions/${id}/peers`)
       .then(async (peers) => {
+        if (identity !== this.identity) return;
         this.linkedAt.set(id, Date.now());
         const seen = new Set(peers.map((p) => p.id));
         const pending: Promise<unknown>[] = [];
@@ -406,6 +413,7 @@ class RuntimeThreads {
    *  watched/embedded engine families whose rows are omitted from workspace lists. */
   async resync(): Promise<void> {
     const loaded = Object.keys(this.loaded).filter((w) => this.loaded[w]);
+    const identity = this.identity;
     const watched = [...new Set([...this.watchedGroups.keys(), ...this.embedded.keys()])];
     await Promise.allSettled([
       ...loaded.map((w) => this.load(w)),
@@ -413,7 +421,7 @@ class RuntimeThreads {
       ...watched.map((id) =>
         this.loadOne(id)
           .catch(() => undefined)
-          .then(() => this.loadLinked(id, 0, true)),
+          .then(() => identity === this.identity ? this.loadLinked(id, 0, true) : undefined),
       ),
     ]);
   }
@@ -425,22 +433,24 @@ class RuntimeThreads {
    *  events: fetch the row once so it appears in the sidebar and the group. */
   private adopt(id: string): void {
     if (this.fetching.has(id) || this.gone.has(id) || this.unreadable.has(id)) return;
+    const identity = this.identity;
     this.fetching.add(id);
     void api
       .get<RuntimeSession>(`/runtime-sessions/${id}`)
       .then((incoming) => {
-        if (this.gone.has(id)) return;
+        if (identity !== this.identity || this.gone.has(id)) return;
         const r = this.acceptRow(incoming);
         this.setRow(r);
         noteRuntimeWaiting(r.id, r.status === 'awaiting_permission', r.title);
         this.emitSequence(r.id, r.last_sequence, r.status);
       })
       .catch((e: unknown) => {
+        if (identity !== this.identity) return;
         const status = (e as { status?: unknown } | null)?.status;
         if (status === 404) this.markGone(id);
         else if (status === 403) this.unreadable.add(id);
       })
-      .finally(() => this.fetching.delete(id));
+      .finally(() => { if (identity === this.identity) this.fetching.delete(id); });
   }
 
   /** `id`'s linked group — its root first, then the threads opened in it
@@ -547,31 +557,7 @@ class RuntimeThreads {
   /** Create a session (the CLI is spawned before this resolves) and send the opening prompt, if any. */
   async start(
     workspaceId: string,
-    req: {
-      provider: RuntimeProviderOrSlug;
-      cwd: string | null;
-      title: string;
-      /** `title` is a placeholder the agent's own name for it replaces. */
-      titleAuto?: boolean;
-      model: string | null;
-      accountId?: string | null; // a named provider account (`meta.account_id`); null = the default login
-      effort?: string;
-      /** The opening turn in plan mode (where the agent has one). */
-      plan?: boolean;
-      prompt: string;
-      /** Images / PDFs for the first message. */
-      attachments?: readonly { name: string; mime: string; data_base64: string }[];
-      /** The thread's access mode from the first turn on. Left out, a new
-       *  thread starts in the daemon's default — Full access while Settings ›
-       *  Providers skips permission prompts (the same rule terminal sessions
-       *  follow), else Approval required. Embeds always name one. */
-      accessMode?: RuntimeAccessMode;
-      /** An embedded thread's tag and what it is about (`meta.source` /
-       *  `meta.origin`, docs/features/threads-structured-runtime.md). */
-      usageSurface?: 'ide';
-      source?: EmbeddedThreadSource;
-      origin?: EmbeddedOrigin;
-    },
+    req: RuntimeThreadStart,
   ): Promise<RuntimeSession> {
     const path = `/workspaces/${workspaceId}/runtime-sessions`;
     const body = {
@@ -590,6 +576,7 @@ class RuntimeThreads {
       ...(req.effort ? { effort: req.effort } : {}),
       ...(req.source ? { source: req.source, ...(req.origin ? { origin: req.origin } : {}) } : {}),
     };
+    const identity = this.identity;
     let created: RuntimeSession;
     try {
       created = await api.post<RuntimeSession>(path, full);
@@ -603,9 +590,11 @@ class RuntimeThreads {
       const refused = (status === 400 || status === 422) && unknown &&
         (unknown === 'effort' ? !!req.effort : !!req.source) &&
         (!req.effort || !!req.prompt || !!req.attachments?.length);
+      this.checkIdentity(identity);
       if (!refused) throw e;
       created = await api.post<RuntimeSession>(path, body);
     }
+    this.checkIdentity(identity);
     this.put(created);
     if (req.plan) this.planIds[created.id] = true;
     this.emitSequence(created.id, created.last_sequence);
@@ -620,6 +609,7 @@ class RuntimeThreads {
           ...(docs.length ? { files: docs.map((d) => ({ ...d })) } : {}),
         }, req.attachments);
       } catch (err) {
+        this.checkIdentity(identity);
         // Thread already created: seed its draft so the caller opens it and retries on this ID.
         if (typeof runtimeDrafts.for === 'function') {
           const draft = runtimeDrafts.for(created.id);
@@ -632,6 +622,7 @@ class RuntimeThreads {
         }
       }
     }
+    this.checkIdentity(identity);
     return created;
   }
 
@@ -646,8 +637,10 @@ class RuntimeThreads {
     originId: string,
     rememberedId: string | null = null,
   ): Promise<RuntimeSession | null> {
+    const identity = this.identity;
     const q = `source=${encodeURIComponent(source)}&origin_id=${encodeURIComponent(originId)}`;
     const rows = await api.get<RuntimeSession[]>(`/workspaces/${workspaceId}/runtime-sessions?${q}`);
+    this.checkIdentity(identity);
     const originOf = (r: RuntimeSession): string | null => {
       const o = r.meta?.origin as { id?: unknown } | undefined;
       return typeof o?.id === 'string' ? o.id : null;
@@ -665,7 +658,9 @@ class RuntimeThreads {
   /** "Delegate to…" (or several): new threads linked to `parentId`,
    *  each sent `req.prompt`; all or none. Their rows land before this resolves. */
   async askChildren(parentId: string, req: AskChildReq): Promise<RuntimeSession[]> {
+    const identity = this.identity;
     const { children } = await api.post<AskChildResp>(`/runtime-sessions/${parentId}/children`, req);
+    this.checkIdentity(identity);
     for (const c of children) {
       // A fast subagent's turn can end before this answer lands: keep the
       // newer live status its events already brought (`put`), never a stale
@@ -719,10 +714,17 @@ class RuntimeThreads {
   async respond(id: string, requestId: string, decision: ApprovalDecision): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${requestId}`, { decision }); }
   async respondQuestion(id: string, requestId: string, answers: QuestionAnswer[]): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${encodeURIComponent(requestId)}`, { answers }); }
   async dismissQuestion(id: string, requestId: string, action: 'decline' | 'cancel'): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${encodeURIComponent(requestId)}`, { question_action: action }); }
-  async rename(id: string, title: string): Promise<void> { this.setRow(await api.patch<RuntimeSession>(`/runtime-sessions/${id}`, { title })); }
-  async close(id: string): Promise<void> { this.setRow(await api.post<RuntimeSession>(`/runtime-sessions/${id}/close`)); }
+  private async updateRow(request: Promise<RuntimeSession>): Promise<RuntimeSession> {
+    const identity = this.identity;
+    const row = await request;
+    this.checkIdentity(identity);
+    this.setRow(row);
+    return row;
+  }
+  async rename(id: string, title: string): Promise<void> { await this.updateRow(api.patch<RuntimeSession>(`/runtime-sessions/${id}`, { title })); }
+  async close(id: string): Promise<void> { await this.updateRow(api.post<RuntimeSession>(`/runtime-sessions/${id}/close`)); }
   /** Revive a closed or dormant thread; a live agent is preserved. */
-  async reopen(id: string): Promise<RuntimeSession> { const r = await api.post<RuntimeSession>(`/runtime-sessions/${id}/reopen`); this.setRow(r); this.emitSequence(id, r.last_sequence); return r; }
+  async reopen(id: string): Promise<RuntimeSession> { const r = await this.updateRow(api.post<RuntimeSession>(`/runtime-sessions/${id}/reopen`)); this.emitSequence(id, r.last_sequence); return r; }
 
   /** Stop the agent and remove the thread with its history. */
   async remove(id: string): Promise<void> {

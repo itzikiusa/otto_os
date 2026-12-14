@@ -247,7 +247,12 @@
         value={wsSend}
         oninput={(e) => onWsSendInput((e.currentTarget as HTMLInputElement).value)}
         disabled={apiStream.status !== 'open' || confirmingWsSend}
-        onkeydown={(e) => { if (e.key === 'Enter') void sendWs(); }}
+        onkeydown={(e) => {
+          // ⌘/Ctrl+Enter belongs to the request builder's Disconnect action.
+          if (e.key !== 'Enter' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey) return;
+          e.preventDefault();
+          void sendWs();
+        }}
       />
       <button class="btn small" onclick={() => void sendWs()} disabled={apiStream.status !== 'open' || !wsSend.trim() || confirmingWsSend}>Send message</button>
     </div>

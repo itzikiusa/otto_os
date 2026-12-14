@@ -14,17 +14,17 @@ Supported engines: **MySQL**, **PostgreSQL**, **MongoDB**, **Redis** and **Click
 ## Getting started
 
 1. Open **Connections** in the sidebar (`#/database` opens the same page).
-2. Choose **New connection** in the header, or the **+** menu next to the sidebar's connection filter (**New connection…**, **New Kafka cluster…**, **New section…**, **Import connections…** from MySQL Workbench, DBeaver, DataGrip or NoSQLBooster).
-3. Pick a kind (mysql, postgres, redis, mongodb, clickhouse), then fill in host, port, user, database and password, or a connection string for MongoDB. Set **Environment** (dev, staging, prod), and turn on **Read-only** if the connection must never write. Add TLS or an SSH tunnel if you need them.
-4. Open the connection. A green health dot next to the engine name shows it's ready (hover it for the server version and connect latency). Use **⋯ → Test connection** at the end of the view bar to check it again. A prod or read-only connection shows a **Production** / **Read-only** chip there.
-5. Expand the schema tree, right-click a table and choose **Select rows** (MongoDB: **Find rows**), or type a query in the **Query** tab and press ⌘↵.
+2. Choose **New connection → Database…** in the header. On an empty page, **New connection** opens setup directly. To import existing profiles, choose **Import from another tool…** on the empty page or **More actions → Import connections…** in the header.
+3. Choose an engine or use **Paste a connection URI** and choose **Continue**. Fill in the connection details and set **Environment**. Expand **More options** for TLS, an SSH tunnel or **Read-only**. With **Read-only**, you must type the connection name to confirm writes.
+4. Choose **Test** to check the settings, then **Create connection**. A new database opens in the workbench. Look for **Connected** or a check mark on a phone. To test again, open the connection tab’s **⋯** menu and choose **Test**.
+5. In **Tables**, right-click a table and choose **Select Rows**, or choose **Find Rows** for a MongoDB collection. The menu shows the row limit. To run your own query, use the **Query** tab and press ⌘↵.
 
 ## Everything it can do
 
 **Workbench layout**
 - One tab per open connection. Each tab shows its section path, and a **PROD** or **RO** badge with a red or amber rail when the connection is guarded.
 - Views per connection: **Query**, **Builder** (SQL engines only), **Structure**, **Diagram** (not for Redis) and **Dashboards**.
-- The sidebar has **Schema**, **Saved** and **History**. Saved queries can be searched, renamed or deleted (the row's **⋯** or right-click), updated in place or saved as new. History has search and **Load more**.
+- The sidebar has **Tables**, **Saved** and **History**. Saved queries can be searched, renamed or deleted (the row's **⋯** or right-click), updated in place or saved as new. History has search and **Load more**.
 - Group connections into nested sections and drag them between sections.
 - **Open beside agents (split)** from a connection's right-click menu docks the explorer next to an agent session.
 - The workbench restores itself after a reload: open connections, views, query tabs and the result view of each tab.
@@ -32,7 +32,11 @@ Supported engines: **MySQL**, **PostgreSQL**, **MongoDB**, **Redis** and **Click
 **Schema tree**
 - Lazy, per engine. SQL engines show database or schema, then tables, then columns. MongoDB shows database, collections, fields. Redis shows database, namespaces, keys.
 - Type in the tree's search box to filter objects. The filter button beside it sets the search scope (**this schema** / **all schemas**) and **Show row counts**.
-- Right-click a node for: **Set as active database**, **Select rows** / **Find rows** / **Get value**, **Send to editor**, **Open structure**, **Explain with agent**, **Copy name**, **Copy create statement**, **Import into…**, **Insert row…** / **Insert document…**, **Refresh**, and for SQL tables **Truncate table…** and **Drop table…** / **Drop view…**. These only fill in a query tab, so you still review and run them yourself. **Insert row…** opens the table and its **Add row** form.
+- Double-click a database or schema name to make it the target for queries. You can also choose **Use for queries** beside its name. Check the **In use** label before running a query.
+- Right-click a table or collection for more actions. **Send to SQL Editor** or **Send to Editor** lets you review a query before running it. **Insert row…** opens the table and its **Add row** form. For a collection, choose **Insert document…**.
+- For a total without browsing individual rows, choose **Count rows** on a table or **Count documents** on a collection. For Redis keys, choose **Get value** or **Check TTL**.
+- Depending on the object, the menu also offers **Open structure**, **Explain with agent**, **Copy name**, **Copy qualified name**, **Copy create statement**, **Import into…**, **Duplicate…**, **Rename…** and **Refresh**.
+- Check the selected SQL object carefully before using **Truncate Table…**, **Drop Table…** or **Drop View…**.
 
 **Query tabs and running queries**
 - Several query tabs per connection. Double-click to rename. Right-click for **Pin tab**, **Rename**, **Close others**, **Close all** and **Open in Builder**. Pinned tabs survive bulk closes and restarts.
@@ -48,7 +52,7 @@ Supported engines: **MySQL**, **PostgreSQL**, **MongoDB**, **Redis** and **Click
 **Results**
 - Three views: **Grid** (virtualized, resizable and reorderable columns), **Vertical** (one record per block, nested documents expanded) and **JSON** (one object per row). **Auto** clears your pick for the tab.
 - Default view: Vertical for MongoDB, Grid for everything else. Results wider than a per-engine column count switch to Vertical automatically. Set the count in **Settings → Appearance → Database Explorer**: on at 10 columns for MongoDB, off for the other engines. A view you pick on a tab always wins.
-- **Search rows…**, a **Filter row** under each header, click-to-sort headers, and a **Row detail** side panel.
+- Use **Filter rows…** above the results. In Grid, **Filter row** adds a filter under each header. Click a header to sort or open **Row detail** to inspect one record. On a phone, both **Filter row** and **Row detail** are in **⋯**.
 - Right-click a cell for **Filter** / **Exclude** by value, **Query by value** or **Add to query** (rewrites the query's `WHERE` or MongoDB filter but doesn't run it), **Go to** a foreign-key target, copy or expand the value.
 - **Export** (one menu): copy as TSV, CSV, JSON or column names, open rows as INSERT statements, download CSV or JSON, **Export all rows…**, or **Import file…**.
 - The **⋯** menu has **Aggregate pipeline…** (MongoDB stage builder), **Compare two records…**, **Insert row from JSON…**, **Expand JSON cells**, **Find in results** (⌘F), **Send to running agent…** and **Examine with AI**.
@@ -56,6 +60,8 @@ Supported engines: **MySQL**, **PostgreSQL**, **MongoDB**, **Redis** and **Click
 - MongoDB has a filter bar above `find` results, and Redis has a key filter.
 
 **Editing, always reviewed**
+- Double-click a BLOB or bytea cell containing UTF-8 text. For JSON, switch between **Pretty JSON** and **Source** to check the original text. **Hex** shows the bytes.
+- To change an editable value, choose **Edit** in the text view. In JSON mode you can use **Format JSON**. Choose **Stage change**, then **Review & apply** to inspect the proposed update before running it.
 - Double-click a cell to edit it (Vertical view reaches nested fields). Edits wait as pending changes. You can also duplicate, insert or delete rows.
 - **Add row** (results toolbar, and in an empty result) opens a form with one field per column of the table, taken from its schema, so an empty table works too. Each field is a value, **NULL** or **Default** (left out so the database fills in its default or auto-increment value). Generated columns are skipped. MongoDB opens **Insert document** (a JSON editor). Adding rows needs edit access and a plain single-table `SELECT` or `find`, but no primary key, so it also works on ClickHouse.
 - **Review & apply** builds the statements (`UPDATE`, MongoDB `updateOne` with dotted paths, Redis `SET`/`HSET`/…, ClickHouse `ALTER … UPDATE`) and shows a before-and-after diff. Nothing runs until you press **Run** in the review.
@@ -114,8 +120,8 @@ These work while the Query view has focus. The ⌨ button in the query toolbar l
 ## Tips and limits
 
 - **Production and read-only guard.** On a prod or read-only connection, any statement Otto can't prove is a read counts as a write. Before it runs, you type the connection's name. Imports go through the same check. Confirmed writes are audited.
-- **Access.** Connections appear to anyone with the Connections or Database feature. Only the owner (root) creates, imports or configures connections. Running queries, exporting and running widgets need Editor or higher in the workspace. Per-connection access rules can limit which databases and operations each person gets. Open them from **Access** in a connection's menu.
-- **Ask Otto** starts a coding agent, so it also needs agent access.
+- **Access.** Connections appear to anyone with the Connections or Database feature. Only the owner (root) creates, imports or configures connections. Running queries, exporting and running widgets need Editor or higher in the workspace. Per-connection access rules can limit which databases and operations each person gets. Choose **Access** in the connection tab’s menu or **Access…** on the Connections list.
+- **Ask AI** needs agent access and permission to run queries on this connection.
 - There are no multi-query transactions. Each run uses a pooled connection, so a `BEGIN … COMMIT` can't span two runs.
 - Redis has no Builder, Diagram, query plan or import. Stop on Redis doesn't cancel on the server.
 - Editing a key inside a SQL JSON column rewrites the whole column value. MongoDB edits only touch the fields you changed.

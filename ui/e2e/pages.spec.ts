@@ -16,7 +16,7 @@ import {
 //      (catches collapsed-pane bugs: blank terminal, missing DB results)
 //   2. not overflow the viewport horizontally
 //      (catches clipped-content bugs: Git graph / PR diff running off-screen)
-//   3. have no `critical` accessibility violations
+//   3. have no critical or newly introduced serious accessibility violations
 //
 // Deeper per-page interaction specs (drill-down + tabs) live in their own files.
 
@@ -25,7 +25,13 @@ async function openBaselinePage(page: Page, id: (typeof PAGES)[number]): Promise
     // Threads keeps background requests active. Wait for its rendered chrome
     // before measuring the page or running axe.
     await page.goto('/#/threads', { waitUntil: 'domcontentloaded' });
-    await expect(page.getByTestId('page-header').getByRole('heading', { name: 'Threads', exact: true })).toBeVisible();
+    // Phones can open on the list. The detail header shows the current
+    // thread's title and, when space allows, a project prefix.
+    const header = page.getByTestId('page-header');
+    const list = header.getByRole('heading', { level: 1, name: 'Threads', exact: true });
+    const detail = header.getByRole('heading', { level: 1, name: /\S/ })
+      .filter({ has: page.getByTestId('threads-breadcrumb') });
+    await expect(list.or(detail)).toBeVisible();
     return;
   }
   await openPage(page, id);

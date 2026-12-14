@@ -11,7 +11,7 @@ import type { Feature } from '../../lib/api/types';
 import { spaces } from '../../lib/stores/spaces.svelte';
 import { registerHomePort } from '../../lib/uiCommands/homePort';
 import { ws } from '../../lib/stores/workspace.svelte';
-import type { SeedBox } from './seed';
+import { probeSeedData, seedBoxes, type SeedBox } from './seed';
 
 export const MAX_VIEWS = 4;
 export const MAX_BOXES = 8;
@@ -61,6 +61,11 @@ function lsSet(key: string, val: string): void {
   } catch {
     /* private mode */
   }
+}
+
+function toBox({ kind, config }: SeedBox): HomeBox {
+  const { w, h } = kindDef(kind);
+  return { id: uid(), kind, w, h, config };
 }
 
 function uid(): string {
@@ -150,43 +155,42 @@ class HomeStore {
     spaces.setNames(this.views.map((v) => v.name));
   }
 
+  retrySeed = $state<(() => void) | null>(null);
+
   private persist(): void {
+    this.retrySeed = null;
     lsSet(LS.views, JSON.stringify(this.views));
     spaces.setNames(this.views.map((v) => v.name));
   }
 
-  /** First visit: seed one view so the page is never a blank canvas — Agents
-   *  at once, then Kubernetes / a DB dashboard only once the daemon says there
-   *  is a cluster / a dashboard (./seed.ts), so a new user never starts on
-   *  empty widgets. No-op when anything is already persisted; the late
-   *  widgets are only added while the seeded view is still untouched. */
+  /** Only seed widgets for existing clusters and dashboards on first visit.
+   *  Persist manual edits immediately. An interrupted read on a first-visit
+   *  reload must leave the untouched default eligible for the next visit. */
   ensureDefault(can: (f: Feature) => boolean): void {
     if (this.views.length > 0) return;
-    const toBox = (b: SeedBox): HomeBox => {
-      const def = kindDef(b.kind);
-      return { id: uid(), kind: b.kind, w: def.w, h: def.h, config: b.config };
-    };
     const view: HomeView = { id: uid(), name: 'Overview', boxes: [] };
     this.views = [view];
     this.activeIndex = 0;
-    this.persist();
-    if (!can('kubernetes') && !can('database')) return;
+    if (!can('kubernetes') && !can('database')) return this.persist();
+    const initial = this.views;
     const seeded = JSON.stringify(view.boxes);
-    void import('./seed').then(({ probeSeedData, seedBoxes }) => {
-      const runProbe = (targetWs: string | null) => {
-        void probeSeedData(targetWs, can).then((data) => {
-          const cur = this.views;
-          if (cur.length !== 1 || cur[0].id !== view.id || JSON.stringify(cur[0].boxes) !== seeded) return;
-          if (ws.currentId !== targetWs) {
-            runProbe(ws.currentId);
-            return;
-          }
-          const extra = seedBoxes(can, data).filter((b) => b.kind !== 'sessions').map(toBox);
-          if (extra.length) this.patchView(view.id, (x) => ({ ...x, boxes: [...x.boxes, ...extra].slice(0, MAX_BOXES) }));
-        });
-      };
-      runProbe(ws.currentId);
-    });
+    const load = async () => {
+      this.retrySeed = null;
+      for (;;) {
+        const target = ws.currentId;
+        const data = await probeSeedData(target, can);
+        const cur = this.views;
+        if (cur !== initial || JSON.stringify(cur[0].boxes) !== seeded) return;
+        if (ws.currentId !== target) continue;
+        if (!data) {
+          this.retrySeed = load;
+          return;
+        }
+        const boxes = seedBoxes(can, data).map(toBox);
+        return this.patchView(view.id, (x) => ({ ...x, boxes }));
+      }
+    };
+    void load();
   }
 
   // ── Views ────────────────────────────────────────────────────────────────
@@ -267,8 +271,7 @@ class HomeStore {
   addBox(viewId: string, kind: HomeBoxKind, config: Record<string, unknown> = {}): HomeBox | null {
     const v = this.views.find((x) => x.id === viewId);
     if (!v || v.boxes.length >= MAX_BOXES) return null;
-    const def = kindDef(kind);
-    const box: HomeBox = { id: uid(), kind, w: def.w, h: def.h, config };
+    const box = toBox({ kind, config });
     this.patchView(viewId, (x) => ({ ...x, boxes: [...x.boxes, box] }));
     return box;
   }

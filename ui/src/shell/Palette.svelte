@@ -13,7 +13,10 @@
   import type { Action, SearchHit } from '../lib/api/types';
   import { tick, untrack } from 'svelte';
   import { registry, type Command } from '../lib/commands.svelte';
-  import { loadFrecency, rankCommands, recordUsage } from '../lib/commandSearch';
+  import { RESULT_LIMIT, recordUsage } from '../lib/commandSearch';
+  import { preview, threadQuery } from '../lib/artifactSearch';
+  import { ArtifactResults } from '../lib/artifactResults.svelte';
+  import ArtifactMore from '../lib/components/ArtifactMore.svelte';
   import {
     describeAction,
     executePlan as runPlan,
@@ -22,6 +25,7 @@
   } from '../lib/orchestrate';
   import { plural } from '../lib/plural';
   import { ui } from '../lib/stores/ui.svelte';
+  import { auth } from '../lib/stores/auth.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
   import { storeContext } from '../lib/ask';
   import { toasts } from '../lib/toast.svelte';
@@ -35,6 +39,7 @@
   import { hitActions, hitContext, resolveHitKeyAction, type HitAction } from '../lib/floatingBar';
   import { hitIcon } from '../lib/components/floatingBarRowIcon';
   import { threadCommands } from '../lib/paletteThreads.svelte';
+  import { paletteFocusReturn } from './paletteFocus';
 
   const HIT_ACTION_LABEL: Record<HitAction, string> = {
     open: 'Open', rerun: 'Run again', review: 'Review', 'copy-context': 'Copy context', 'send-to-agent': 'Send to agent',
@@ -61,8 +66,6 @@
   let paletteInstanceId = 0;
   let plannerRequestSeq = 0;
   let inputEl: HTMLInputElement | null = $state(null);
-  /** The element focused when the palette opened (restored on close). */
-  let returnFocus: HTMLElement | null = null;
   let textareaEl: HTMLTextAreaElement | null = $state(null);
   /** The proposed plan's heading: focused when a plan arrives, so it is read. */
   let planTitleEl: HTMLElement | null = $state(null);
@@ -88,7 +91,6 @@
     searchError = null;
     searchHits = [];
     if (q.trim().length < 2 || !ws.currentId) {
-      searchHits = [];
       searchBusy = false;
       return;
     }
@@ -157,19 +159,15 @@
     }
   }
 
-  // Frecency-boosted fuzzy ranking, shared with the floating bar
-  // (lib/commandSearch.ts).
-  // Threads first (lib/paletteThreads.svelte.ts): what needs you, frozen while open; "New thread: …" last.
-  const threadPick = threadCommands(() => (ui.paletteOpen && mode === 'commands' ? query : null), () => close());
-  const filtered: { cmd: Command; score: number; indices: number[]; recent?: boolean }[] = $derived.by(() => {
-    const emptyQuery = query.trim() === '';
-    const ranked = rankCommands(registry.all, query, loadFrecency());
-    return [
-      ...threadPick.commands.map((cmd) => ({ cmd, score: 0, indices: [] as number[] })),
-      ...ranked.map((r) => ({ cmd: r.cmd, score: r.score, indices: r.indices, recent: emptyQuery && r.score > 0 })),
-      ...threadPick.tail.map((cmd) => ({ cmd, score: 0, indices: [] as number[] })),
-    ];
+  const threadPick = threadCommands(() => (ui.paletteOpen && mode === 'commands' ? threadQuery(query) : null), () => close());
+  const results = new ArtifactResults({
+    input: () => query, commands: () => registry.all, threads: () => threadPick.commands,
+    hits: () => searchHits, pageSize: RESULT_LIMIT, inApp: true,
   });
+  const filtered = $derived([
+    ...results.rows.map(r => ({ ...r, recent: !query.trim() && r.score > 0 })),
+    ...(results.scoped ? [] : threadPick.tail.map(cmd => ({ cmd, score: 0, indices: [] as number[], recent: false }))),
+  ]);
   const firstRecentIdx = $derived(query.trim() === '' ? filtered.findIndex((x) => x.recent) : -1);
 
   /** Split a title into highlighted/plain runs from matched character indices. */
@@ -192,13 +190,11 @@
     return segs;
   }
 
-  // Fire a debounced cross-module search whenever the query changes in commands
-  // mode. Using $effect ensures this tracks `query` and `mode` reactively.
   $effect(() => {
-    if (mode === 'commands') {
-      scheduleSearch(query);
+    void auth.me?.id; void auth.isRoot; void auth.capabilities;
+    if (ui.paletteOpen && mode === 'commands' && auth.phase === 'ready') {
+      scheduleSearch(results.query.remote);
     } else {
-      // Clear stale results when switching to English mode.
       searchHits = [];
       searchBusy = false;
       if (searchTimer !== null) { clearTimeout(searchTimer); searchTimer = null; }
@@ -222,6 +218,7 @@
 
   $effect(() => {
     const open = ui.paletteOpen;
+    const returnFocus = open ? paletteFocusReturn() : null;
     untrack(() => {
       paletteInstanceId++;
       plannerRequestSeq++;
@@ -229,7 +226,6 @@
       executing = false;
       if (open) {
         registry.want();
-        returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         mode = ui.paletteMode;
         threadPick.freeze();
         query = '';
@@ -249,11 +245,7 @@
       plannerRequestSeq++;
       busy = false;
       executing = false;
-      const back = returnFocus;
-      returnFocus = null;
-      queueMicrotask(() => {
-        if (back?.isConnected && (document.activeElement === document.body || document.activeElement === null)) back.focus();
-      });
+      returnFocus?.();
       if (searchTimer !== null) { clearTimeout(searchTimer); searchTimer = null; }
       searchAbort?.abort();
       searchAbort = null;
@@ -287,17 +279,15 @@
     });
   });
 
-  // Free text in commands mode is always offered as an orchestrator ask, so
-  // "open 2 claude sessions" works without knowing about the English mode.
-  const askRow = $derived(query.trim() !== '');
+  const askRow = $derived(!results.scoped && query.trim() !== '');
   // One keyboard row model: commands, then the ask row, then search hits —
   // ↑/↓ walk all three, so a cross-module hit is reachable without a mouse.
   const hitBase = $derived(filtered.length + (askRow ? 1 : 0));
-  const totalRows = $derived(hitBase + searchHits.length);
+  const totalRows = $derived(hitBase + results.hits.length);
   // The combobox's live line (always mounted, OUTSIDE the listbox, which may
   // only own options and groups): empty, searching, failed, or the hit count.
   const statusText = $derived(searchError ? `Search failed: ${searchError}` : searchBusy ? 'Searching…'
-    : filtered.length === 0 && !askRow ? 'No matching commands' : searchHits.length > 0 ? plural(searchHits.length, 'result') : '');
+    : filtered.length === 0 && !askRow && !results.hits.length && !results.query.help ? 'No matching commands' : results.hits.length > 0 ? plural(results.hits.length, 'result') : '');
 
   $effect(() => {
     void totalRows;
@@ -404,9 +394,7 @@
 
   async function run(cmd: Command): Promise<void> {
     if (cmd.disabled) return;
-    // Record this invocation before closing so loadFrecency() in the next open
-    // already sees the updated entry.
-    recordUsage(cmd.id);
+    if (!cmd.artifact?.temporary) recordUsage(cmd.id);
     close();
     try {
       await cmd.run();
@@ -431,9 +419,12 @@
       const item = filtered[selected];
       if (item && (e.metaKey || e.ctrlKey) && !item.cmd.disabled && threadPick.openBeside(item.cmd.id)) return;
       if (item) {
-        if (!item.cmd.disabled) void run(item.cmd);
+        if (item.cmd.disabled) return;
+        const hit = results.actionsFor(item.cmd);
+        if (hit && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)) hitDefault(hit, e);
+        else void run(item.cmd);
       } else if (askRow && selected === filtered.length) askOtto();
-      else if (searchHits[selected - hitBase]) hitDefault(searchHits[selected - hitBase], e);
+      else if (results.hits[selected - hitBase]) hitDefault(results.hits[selected - hitBase], e);
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -621,7 +612,7 @@
             onkeydown={onCommandsKey}
             spellcheck="false"
             role="combobox"
-            aria-label="Search commands"
+            aria-label="Search commands" title="Type in: for source filters"
             aria-expanded="true"
             aria-controls="pal-listbox"
             aria-autocomplete="list"
@@ -643,22 +634,28 @@
             </button>
           {/if}
         </div>
-        <div class="pal-status" id="pal-status" role="status" class:pal-error={!!searchError}>{#if searchError}{statusText} <button class="btn small" onclick={() => { scheduleSearch(query); inputEl?.focus(); }}>Retry</button>{:else if searchHits.length > 0 && !searchBusy}<span class="sr-only">{statusText}</span>{:else}{statusText}{/if}</div>
+        <div class="pal-status" id="pal-status" role="status" class:pal-error={!!searchError}><ArtifactMore {results} input={inputEl} />{#if searchError}{statusText} <button class="btn small" onclick={() => { scheduleSearch(results.query.remote); inputEl?.focus(); }}>Retry</button>{:else if results.hits.length > 0 && !searchBusy}<span class="sr-only">{statusText}</span>{:else}{statusText}{/if}</div>
         <div class="pal-list" role="listbox" id="pal-listbox" aria-label="Commands" bind:this={listEl}>
+          {#snippet hitButtons(hit: SearchHit, index: number)}
+              <div class="pal-hit-actions" aria-hidden="true">
+                {#each hitActions(hit) as action (action)}
+                  <button type="button" class="pal-hit-btn" tabindex="-1" onmousedown={(e) => e.preventDefault()} onclick={() => void hitAction(hit, action)}>{HIT_ACTION_LABEL[action]}{selected === index ? ` ${HIT_ACTION_KEY[action]}` : ''}</button>
+                {/each}
+              </div>
+          {/snippet}
           {#each filtered as item, i (item.cmd.id)}
+            {@const linked = results.actionsFor(item.cmd)}
             {#if i === 0 && item.cmd.id.startsWith('thread:') && item.cmd.id !== 'thread:new'}<div class="pal-section-header pal-first" aria-hidden="true">{threadPick.label}</div>{/if}
             {#if i === firstRecentIdx}<div class="pal-section-header" class:pal-first={i === 0} aria-hidden="true">Recent</div>{/if}
             <button
-              id="pal-opt-{i}"
-              tabindex="-1"
-              class="pal-item"
+              id="pal-opt-{i}" tabindex="-1" class="pal-item"
               class:selected={i === selected}
               class:disabled={item.cmd.disabled}
               role="option"
               aria-selected={i === selected}
               aria-disabled={item.cmd.disabled ? 'true' : undefined}
               data-cmd={item.cmd.id}
-              onmouseenter={() => (selected = i)}
+              onmousemove={(e) => { if (e.movementX || e.movementY) selected = i; }}
               onclick={() => run(item.cmd)}
             >
               <span class="pal-item-title" title={item.cmd.title.length > 48 ? item.cmd.title : undefined}
@@ -667,18 +664,18 @@
               {#if item.cmd.detail}<span class="pal-detail">{item.cmd.detail}</span>{/if}
               <span class="grow"></span>
               {#if item.cmd.group}<span class="pal-group" data-tone={threadPick.tone(item.cmd.id)}>{item.cmd.group}</span>{/if}
+              {#if linked && selected === i}<span class="sr-only">{hitActions(linked).map((a) => `${HIT_ACTION_LABEL[a]} ${HIT_ACTION_KEY[a]}`).join(', ')}</span>{/if}
               {#if item.cmd.shortcut}<kbd>{item.cmd.shortcut}</kbd>{/if}
             </button>
+            {#if linked}{@render hitButtons(linked, i)}{/if}
           {/each}
           {#if askRow}
             <button
-              id="pal-opt-{filtered.length}"
-              tabindex="-1"
-              class="pal-item pal-ask"
+              id="pal-opt-{filtered.length}" tabindex="-1" class="pal-item pal-ask"
               class:selected={selected === filtered.length}
               role="option"
               aria-selected={selected === filtered.length}
-              onmouseenter={() => (selected = filtered.length)}
+              onmousemove={(e) => { if (e.movementX || e.movementY) selected = filtered.length; }}
               onclick={askOtto}
             >
               <Icon name="sparkle" size={13} />
@@ -688,10 +685,10 @@
             </button>
           {/if}
 
-          {#if searchHits.length > 0}
+          {#if results.hits.length > 0}
           <div role="group" aria-label="Results">
           <div class="pal-section-header" aria-hidden="true">Results</div>
-          {#each searchHits as hit, h (hit.kind + ':' + hit.id)}
+          {#each results.hits as hit, h (hit.kind + ':' + hit.id)}
             <div
               class="pal-hit"
               class:selected={selected === hitBase + h}
@@ -699,25 +696,17 @@
               role="option"
               tabindex="-1"
               aria-selected={selected === hitBase + h}
-              onmouseenter={() => (selected = hitBase + h)}
+              onmousemove={(e) => { if (e.movementX || e.movementY) selected = hitBase + h; }}
             >
               <div class="pal-hit-main">
                 <Icon name={hitIcon(hit.kind)} size={12} />
                 <span class="pal-hit-title" title={hit.title}>{hit.title}</span>
-                {#if hit.subtitle}<span class="pal-hit-sub" title={hit.subtitle}>{hit.subtitle}</span>{/if}
+                {#if preview(hit)}<span class="pal-hit-sub" title={preview(hit)}>{preview(hit)}</span>{/if}
                 <span class="grow"></span>
                 <span class="pal-group pal-hit-kind">{hit.kind.replace('_', ' ')}</span>
                 {#if selected === hitBase + h}<span class="sr-only">{hitActions(hit).map((a) => `${HIT_ACTION_LABEL[a]} ${HIT_ACTION_KEY[a]}`).join(', ')}</span>{/if}
               </div>
-              <!-- The pills are a mouse shortcut only: out of the tab order and
-                   hidden from AT (an option holds no interactive children); the
-                   keyboard path is ⏎ / ⌥⏎ / ⇧⏎ on the selected hit. mousedown
-                   keeps focus in the palette input. -->
-              <div class="pal-hit-actions" aria-hidden="true">
-                {#each hitActions(hit) as action (action)}
-                  <button type="button" class="pal-hit-btn" tabindex="-1" onmousedown={(e) => e.preventDefault()} onclick={() => void hitAction(hit, action)}>{HIT_ACTION_LABEL[action]}{selected === hitBase + h ? ` ${HIT_ACTION_KEY[action]}` : ''}</button>
-                {/each}
-              </div>
+              {@render hitButtons(hit, hitBase + h)}
             </div>
           {/each}
           </div>
@@ -803,13 +792,14 @@
 <style>
   .pal-backdrop { position: fixed; inset: 0; z-index: var(--z-command); background: var(--scrim-soft); display: flex; flex-direction: column; align-items: center; animation: otto-fade-in var(--dur-fast) var(--ease-out); }
   .pal-backdrop::before { content: ''; flex: 0 0 12%; }
+  .palette.glass-raised { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; }
   .palette { width: 560px; max-width: calc(100% - 48px); max-height: 60%; min-height: 0; flex: 0 1 auto; display: flex; flex-direction: column; border-radius: var(--radius-l); overflow: hidden; animation: otto-pop-in var(--dur-enter) var(--ease-out); }
   .pal-mode-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px 0; }
   .pal-hint { font-size: var(--fs-xs); color: var(--text-dim); }
   .pal-input-row { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); color: var(--text-dim); }
   .pal-input-row input { flex: 1; border: none; background: transparent; font-size: var(--fs-l); color: var(--text); outline: none; }
   .pal-input-row:focus-within { box-shadow: inset 0 -2px 0 var(--accent-text); }
-  .pal-list { overflow-y: auto; padding: 6px; }
+  .pal-list { overflow-y: auto; padding: 6px; background: var(--surface); }
   .pal-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 10px; border: none; background: transparent; border-radius: var(--radius-s); font-size: var(--fs-m); color: var(--text); cursor: pointer; text-align: start; }
   .pal-item.selected { background: var(--accent-soft); }
   .pal-item.disabled { opacity: var(--disabled-opacity); cursor: default; }
@@ -822,12 +812,15 @@
   .pal-group[data-tone='danger'] { color: var(--danger); font-weight: 600; }
   .pal-group[data-tone='success'] { color: var(--success); }
   .pal-section-header.pal-first { border-top: 0; margin-top: 0; }
-  @media (pointer: coarse) { .pal-item { height: auto; min-height: 44px; } }
+  @media (pointer: coarse), (max-width: 640px) {
+    .pal-item, .pal-hit-btn, .pal-status button { height: auto; min-height: 44px; }
+    .pal-hit:has(.pal-hit-btn:only-child) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  }
   .pal-detail { font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   kbd { font-family: var(--font-ui); font-size: var(--fs-xs); color: var(--text-dim); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); padding: 1px 4px; }
   .pal-ask { border-top: 1px solid var(--border); border-radius: 0 0 var(--radius-s) var(--radius-s); color: var(--accent-text); }
   .pal-kbd-in { margin-inline-start: 6px; background: transparent; color: inherit; border-color: color-mix(in srgb, currentColor 45%, transparent); }
-  .pal-status { padding: 0 14px 6px; font-size: var(--fs-xs); color: var(--text-dim); }
+  .pal-status { flex: 0 0 auto; max-height: 16vh; padding: 4px 14px 6px; font-size: var(--fs-xs); color: var(--text-dim); overflow-wrap: anywhere; overflow-y: auto; }
   .pal-status:empty { display: none; }
   .pal-status.pal-error { color: var(--danger); }
   .pal-empty { padding: 16px; text-align: center; font-size: var(--fs-s); color: var(--text-dim); }
@@ -850,7 +843,7 @@
   .pal-hit-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
   .pal-hit-sub { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
   .pal-hit-kind { flex-shrink: 0; }
-  .pal-hit-actions { display: flex; gap: 4px; padding-inline-start: 18px; }
+  .pal-hit-actions { display: flex; flex-wrap: wrap; gap: 4px; padding-inline-start: 18px; }
   .pal-hit-btn { padding: 2px 6px; font-family: inherit; font-size: var(--fs-xs); border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); cursor: pointer; line-height: 1.6; }
   .pal-hit-btn:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
 </style>

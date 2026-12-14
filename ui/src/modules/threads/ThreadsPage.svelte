@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { rightPanel } from '../../lib/stores/rightPanel.svelte';
+  import { computerPane } from '../../lib/stores/computerPane.svelte';
   import { onMount, untrack } from 'svelte';
   import { whenIdle } from '../../lib/lazy-component.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -54,7 +56,10 @@
   import { personalAgentName } from '../../lib/personalAgentBadges';
   import { threads, type ThreadsLayoutMode } from './threadsStore.svelte';
   import { initialThreadId, openAdjacentThread } from './threadNav.svelte';
-
+  const Remote = lazyComponent(() => import('../../lib/components/EmbeddedComputer.svelte'));
+  const remote = $derived(computerPane.forMode('threads'));
+  $effect(() => computerPane.watch('threads'));
+  onMount(() => () => computerPane.release('threads'));
   let centerWidth = $state(1000);
   let roomSessionId = $state<string | null>(null);
   useThreadInbox();
@@ -130,9 +135,9 @@
   // The header's phone button used to learn this at mount; with the handoff
   // only in ⋯ now, a paired phone must know before the first menu opens.
   onMount(() => void phoneDevice.ensure());
-  // Structured runtime threads: their rows, and live events for open ones.
   onMount(() => runtimeThreads.mount());
-  // …and every workspace's terminal threads, whatever the sidebar toggle says.
+  // Reacquiring this when the empty sidebar remounts starts another refresh.
+  onMount(() => ws.includeSources('thread_flow'));
   onMount(() => {
     ws.otherWsWanted++;
     if (!ws.otherWsFresh()) void ws.refreshOtherSessions();
@@ -264,7 +269,7 @@
   // ⌘D split / open beside, ⌃Tab / ⌃⇧Tab / ⌘[ / ⌘] cycle panes or threads.
   $effect(() => {
     const claim = (e: KeyboardEvent): boolean => {
-      if (router.module !== 'threads' || ui.overlayOpen || e.isComposing || e.defaultPrevented) return false;
+      if (remote || router.module !== 'threads' || ui.overlayOpen || e.isComposing || e.defaultPrevented) return false;
       if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
         e.preventDefault();
         cycleThreadsOrPanes(e.shiftKey ? -1 : 1);
@@ -311,7 +316,7 @@
   // Page-level F2 (outside text inputs) renames the focused thread.
   onMount(() => {
     const onF2 = (e: KeyboardEvent): void => {
-      if (router.module !== 'threads' || ui.overlayOpen || e.key !== 'F2' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (remote || router.module !== 'threads' || ui.overlayOpen || e.key !== 'F2' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       const el = document.activeElement as HTMLElement | null;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable || el.closest('.cm-editor, .xterm'))) return;
       if (!focused) return;
@@ -327,7 +332,7 @@
 
   // Register ⌘K commands while Threads is open.
   $effect(() =>
-    registry.register('threads', [
+    remote ? undefined : registry.register('threads', [
       {
         id: 'threads.new',
         title: 'New thread',
@@ -400,6 +405,7 @@
     if (!id) return null;
     return knownThread(id) ?? null;
   });
+  rightPanel.inspect('threads', () => ({ kind: 'thread', session: remote ? null : focused }));
   const fileKey = $derived(threadFileKey(daemonOrigin(), focused?.workspace_id ?? ws.currentId, focused?.id ?? null));
   useThreadPanels(() => fileKey);
   const crumbProject = $derived.by(() => {
@@ -435,7 +441,7 @@
     !reading && cardFloats({
       centerWidth,
       compact,
-      rightPanel: threads.inspectorOpen,
+      rightPanel: threads.inspectorOpen || (ui.rightOpenNow && rightPanel.shown === 'page:selection'),
       panes: showWelcomeStage ? 1 : threads.paneIds.length,
       altView: !!threadsChrome.stageView,
     }),
@@ -538,8 +544,14 @@
   }
 </script>
 
+{#if remote}
+  {#key remote.instance}
+    <LazyMount lazy={Remote} what="remote threads" quiet onerror={() => computerPane.local()} props={{ selection: remote }} />
+  {/key}
+{/if}
+
 <div
-  class="th-page"
+  class="th-page" inert={!!remote} style:display={remote ? 'none' : undefined}
   class:kb-nohead={!typing.header}
   class:kb-nobanners={!typing.banners}
   class:kb-noterm={!typing.terminal}

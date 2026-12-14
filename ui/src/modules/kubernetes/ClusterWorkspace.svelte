@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { rightPanel } from '../../lib/stores/rightPanel.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
   import { toastError } from '../../lib/toastError';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
@@ -107,6 +108,10 @@
   const selRow = $derived(k8s.selectedRow);
   const rowsForKey = $derived(k8s.rowsKey === k8s.currentKey ? k8s.rows : []);
 
+  rightPanel.inspect('kubernetes', () => ({
+    kind: 'pod', cluster: cluster.name,
+    pod: !activeK9s && kind === 'pods' && cluster.id === k8s.clusterId && k8s.rowsKey === k8s.currentKey ? selRow : null,
+  }));
   let filterEl = $state<HTMLInputElement | null>(null);
   let nsPicker = $state<NamespacePicker | null>(null);
   let hintsOpen = $state(false);
@@ -136,6 +141,7 @@
    *  item). One-shot: every other open clears it, so moving through rows with
    *  j/k while the drawer sits on Terminal never opens a shell unasked. */
   function openRow(r: K8sRow, tab?: K8sDrawerTab, exec = false): void { autoExec = exec;
+    inspected = null;
     k8s.transientDrawerTab = null;
     if (tab) k8s.drawerTab = tab;
     router.go(`${base}/${kind}/${encodeURIComponent(r.namespace || '-')}/${encodeURIComponent(r.name)}`);
@@ -394,7 +400,8 @@
           const j = e.key === 'j' ? Math.min(rows.length - 1, i + 1) : Math.max(0, i - 1);
           const next = rows[j];
           if (next) {
-            if (k8s.selected) openRow(next);
+            if (inspecting) selectRow(next);
+            else if (k8s.selected) openRow(next);
             else k8s.select({ ns: next.namespace, name: next.name });
           }
           break;
@@ -414,7 +421,17 @@
   });
 
   const lastLoaded = $derived(k8s.rowsLoadedAt ? formatAge(Math.max(0, Math.floor((now() - k8s.rowsLoadedAt) / 1000))) : '');
-  const drawerOpen = $derived(!!sel);
+  // While inspecting pods, a single selection updates the shared inspector.
+  // Enter and double-click still open all resource controls. Closing the
+  // inspector must not immediately replace it with the resource sheet.
+  const inspecting = $derived(kind === 'pods' && ui.rightOpenNow && rightPanel.shown === 'page:selection');
+  let inspected = $state.raw<typeof k8s.selected>(null);
+  function selectRow(r: K8sRow): void {
+    k8s.transientDrawerTab = null;
+    k8s.select({ ns: r.namespace, name: r.name });
+    inspected = inspecting ? k8s.selected : null;
+  }
+  const drawerOpen = $derived(!!sel && sel !== inspected);
   const pinnedActions = $derived(pagePrefs.pinnedActions(clusterViewPrefs.pageId, clusterViewPrefs.defaultActions));
   const refresh = () => void k8s.loadResources(true);
   const toggleAutoRefresh = () => k8s.setAutoRefresh(!k8s.autoRefresh);
@@ -531,7 +548,7 @@
           loading={k8s.rowsLoading}
           error={k8s.rowsError}
           selected={sel}
-          onselect={(r) => { k8s.transientDrawerTab = null; k8s.select({ ns: r.namespace, name: r.name }); }}
+          onselect={selectRow}
           onopen={(r) => openRow(r)}
           onmenu={rowMenu}
           onretry={() => void k8s.loadResources()} filter={k8s.filter} onclearfilter={() => { k8s.filter = ''; filterEl?.focus(); }}

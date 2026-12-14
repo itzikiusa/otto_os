@@ -1,3 +1,4 @@
+import { newPickerDraft } from '../src/modules/ide/shell/pickerDraft.ts';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { EditorSelection, EditorState } from '@codemirror/state';
@@ -108,6 +109,17 @@ function makeFakeEditorView(text: string, anchor = 0, head = anchor) {
 }
 
 describe('Part 1: Cursor jump root-cause fixes', () => {
+  it('a dialog taking focus before reveal keeps the keyboard while the saved cursor is restored', () => {
+    withFakeRaf(({ flush }) => {
+      const editor = makeFakeEditorView('one\ntwo');
+      let dialogOpen = false;
+      revealEditorLine(() => editor.view as never, 2, 2, () => !dialogOpen);
+      dialogOpen = true;
+      flush();
+      assert.equal(editor.view.state.selection.main.head, 5);
+      assert.equal(editor.getFocusCalls(), 0);
+    });
+  });
   it('revealEditorLine cancels stale rAF on user pointerdown/keydown, doc swap, or selection move', () => {
     withFakeRaf(({ flush, pendingCount }) => {
       const sample = 'line 1\nline 2\nline 3\nline 4\n';
@@ -311,6 +323,7 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
         '../../lib/storage': { lsGet: () => null, lsSet: () => {}, lsRemove: () => {} },
         '../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws: { current: null, workspaces: [], listSettled: true } },
         '../../lib/toastError': { toastError: () => {} },
+        './shell/pickerDraft': { newPickerDraft },
         './shell/ideProjectHelpers': {
           attachProjectFolder: async () => false, canonicalizeLocalProjectPath: (p: string) => p, canonicalRootKey: (p: string) => p,
           createTemplatedFile: async () => false, detachProjectFolder: async () => false, detectBuildToolFromState: () => null,
@@ -496,6 +509,21 @@ describe('Part 2: File tree Select Opened File & Always Select Opened File', () 
     assert.equal(ideDockPrefs.alwaysSelectOpenedFile, true);
   });
 
+  it('the phone Files menu opens the report through the project action only on selection', () => {
+    let opens = 0;
+    const fns = componentFunctions(
+      new URL('../src/modules/ide/IdeProjectTree.svelte', import.meta.url),
+      ['explorerMenu'],
+      { ide: { target: { kind: 'local' } }, ideDockPrefs: {}, onOpenSecurity: () => { opens++; } },
+    );
+    const items = fns.explorerMenu() as Array<{ label?: string; action?: () => void }>;
+    const reports = items.filter((item) => item.label === 'Security');
+    assert.equal(reports.length, 1);
+    assert.equal(opens, 0);
+    reports[0].action?.();
+    assert.equal(opens, 1);
+  });
+
   it('IdeProjectTree explorerMenu toggles alwaysSelectOpenedFile and immediately reveals active file when turned on', () => {
     let alwaysSelect = false;
     const revealed: string[] = [];
@@ -518,10 +546,12 @@ describe('Part 2: File tree Select Opened File & Always Select Opened File', () 
         selectedDirPath: null,
         addFolderPickerOpen: false,
         openCompareModal: () => {},
+        onOpenSecurity: undefined,
       },
     );
 
     const items1 = fns.explorerMenu() as Array<{ label?: string; checked?: boolean; action?: () => void }>;
+    assert.equal(items1.some((item) => item.label === 'Security'), false);
     const toggle1 = items1.find((i) => i.label === 'Always select opened file');
     assert.ok(toggle1, 'explorerMenu must include "Always select opened file"');
     assert.equal(toggle1.checked, false);

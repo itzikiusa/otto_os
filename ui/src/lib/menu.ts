@@ -1,6 +1,7 @@
 // Bridges native Tauri menu-bar events to in-app actions. The Rust shell emits
 // `otto://menu` with the menu item id; the SPA owns all behavior.
 
+import { computerPane } from './stores/computerPane.svelte';
 import { ui } from './stores/ui.svelte';
 import { ws } from './stores/workspace.svelte';
 import { router } from './router.svelte';
@@ -26,6 +27,7 @@ export function handleMenu(id: string): void {
   // session items act on that pane (or ⌘W closes it) — not on the main pane
   // behind it. The pane runs the forwarded id through this same function.
   if (sidePane.handleMenu(id)) return;
+  if (computerPane.active && ['new-session', 'close-tab', 'session-restart', 'session-kill'].includes(id)) return;
   // Edit ▸ Undo / Redo (⌘Z / ⌘⇧Z): custom items, not the predefined ones —
   // see lib/undoredo.ts. A focused native side view doesn't take these ids,
   // so drop them rather than rewind an edit in the main pane behind it (and

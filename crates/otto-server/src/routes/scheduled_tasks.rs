@@ -151,6 +151,7 @@ struct CreateReq {
     max_retries: Option<i64>,
     #[serde(default)]
     notify_on_change: Option<bool>,
+    keep_background_jobs: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -177,6 +178,7 @@ struct UpdateReq {
     sandbox: Option<String>,
     max_retries: Option<i64>,
     notify_on_change: Option<bool>,
+    keep_background_jobs: Option<bool>,
 }
 
 /// The PATCH fields that would change WHAT a task runs or WHERE its result
@@ -214,6 +216,10 @@ fn owner_only_changes(task: &ScheduledTask, req: &UpdateReq) -> Vec<&'static str
     {
         out.push("workflow");
     }
+    let keep = task.keep_background_jobs;
+    if req.keep_background_jobs.is_some_and(|v| v != keep) {
+        out.push("background jobs");
+    }
     if diff(req.sandbox.as_deref(), &task.sandbox) {
         out.push("sandbox");
     }
@@ -246,6 +252,17 @@ fn check_provider(p: &str) -> Result<(), ApiError> {
         Err(ApiError(Error::Invalid(format!(
             "provider '{p}' is not a valid provider name"
         ))))
+    }
+}
+
+/// Preserve an omitted shell preference, but clear it when leaving shell mode.
+fn shell_jobs(shell: bool, keep: Option<bool>) -> Result<Option<bool>, ApiError> {
+    match (shell, keep) {
+        (true, _) => Ok(keep),
+        (false, Some(true)) => Err(ApiError(Error::Invalid(
+            "Only shell tasks can keep background jobs running".into(),
+        ))),
+        (false, _) => Ok(Some(false)),
     }
 }
 
@@ -344,6 +361,8 @@ async fn create(
     check_provider(&provider)?;
     let kind = req.kind.unwrap_or_else(|| "agent_prompt".into());
     check_kind(&kind)?;
+    let shell = kind == "agent_prompt" && provider == "shell";
+    let keep_background_jobs = shell_jobs(shell, req.keep_background_jobs)?;
     let sandbox = req.sandbox.unwrap_or_else(|| "none".into());
     check_sandbox(&sandbox)?;
     let max_retries = req.max_retries.unwrap_or(0);
@@ -381,6 +400,7 @@ async fn create(
                 sandbox,
                 max_retries,
                 notify_on_change: req.notify_on_change.unwrap_or(false),
+                keep_background_jobs: keep_background_jobs.unwrap_or(false),
                 ..NewScheduledTask::defaults(ws_id.clone(), req.name.trim().to_string())
             },
             if req.enabled { next } else { None },
@@ -414,6 +434,9 @@ async fn update(
     // email delivery), so what runs and where the result goes is the owner's
     // call: another Editor changing them would make A's agent run B's prompt
     // and mail it to B's address (S3-05). Schedule/enable edits stay open.
+    let shell =
+        task.kind == "agent_prompt" && req.provider.as_deref().unwrap_or(&task.provider) == "shell";
+    let keep_background_jobs = shell_jobs(shell, req.keep_background_jobs)?;
     let changed = owner_only_changes(&task, &req);
     agent_task_write(Some(&task.destination), req.destination.as_ref(), &changed)?;
     if !changed.is_empty()
@@ -478,6 +501,7 @@ async fn update(
                 sandbox: req.sandbox,
                 max_retries: req.max_retries,
                 notify_on_change: req.notify_on_change,
+                keep_background_jobs,
             },
             |task| {
                 cadence::next_run(

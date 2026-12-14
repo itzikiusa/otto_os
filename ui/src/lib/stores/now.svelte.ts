@@ -14,6 +14,7 @@ class Clock {
    *  re-run 60× less often than on the 1-second tick. */
   minuteMs = $state(Math.floor(Date.now() / 60_000) * 60_000);
   private timer: ReturnType<typeof setInterval> | null = null;
+  private cadence = 0;
 
   private tick(): void {
     this.ms = Date.now();
@@ -22,18 +23,18 @@ class Clock {
   }
 
   private start(): void {
-    if (this.timer !== null) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    const doc = typeof document === 'undefined' ? null : document;
+    if (doc?.hidden) { this.stop(); return; }
+    // Slow the timer itself when behind another app, not just its writes.
+    const cadence = doc?.hasFocus?.() === false ? UNFOCUSED_TICK_MS : 1000;
+    if (this.timer !== null && cadence === this.cadence) return;
+    this.stop();
+    this.cadence = cadence;
     this.timer = setInterval(() => {
-      if (typeof document !== 'undefined') {
-        if (document.hidden) {
-          this.stop();
-          return;
-        }
-        if (!document.hasFocus() && Date.now() - this.ms < UNFOCUSED_TICK_MS) return;
-      }
+      if (doc?.hidden) { this.stop(); return; }
+      if (cadence === UNFOCUSED_TICK_MS && Date.now() - this.ms < cadence) return;
       this.tick();
-    }, 1000);
+    }, cadence);
   }
 
   private stop(): void {
@@ -48,6 +49,7 @@ class Clock {
       // A hidden window paints nothing, so pause the 1s interval completely and
       // tick immediately when visible again. Unfocused windows step every 15 s.
       this.start();
+      window.addEventListener('blur', () => this.start());
       window.addEventListener('focus', () => {
         this.tick();
         this.start();

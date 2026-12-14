@@ -46,8 +46,8 @@
     {#each j.steps as s (s.number)}
       {@const st = ghaStatus(s)}
       <li>
-        <button type="button" class="step" aria-label="{s.name}: {st.label}{took(s) ? `, ${took(s)}` : ''}" title="{s.name} · {st.label}" onclick={() => onstep(j, s)} data-testid="gha-step">
-          {@render glyph(s)}<span class="nm" dir="auto">{s.name}</span><span class="dur">{took(s)}</span>
+        <button type="button" class="step" title="{s.name} · {st.label}" onclick={() => onstep(j, s)} data-testid="gha-step">
+          {@render glyph(s)}<span class="nm" dir="auto">{s.name}</span><span class="dur">{took(s)}</span><span class="sr-only"> · {st.label}</span>
         </button>
       </li>
     {/each}
@@ -68,7 +68,6 @@
             type="button"
             class="head"
             aria-expanded={isOpen}
-            aria-label="{n.name}: {st.label}{n.matrix ? `, ${mine.length} jobs` : ''}"
             title="{n.name} · {st.label}{n.uses ? ` · uses ${n.uses}` : ''}"
             onclick={() => {
               ontoggle(n.key);
@@ -79,6 +78,7 @@
             <span class="nm" dir="auto">{n.name}</span>
             {#if n.matrix}<span class="count">{mine.length}</span>{/if}
             {#if !n.matrix && mine[0]}<span class="dur">{took(mine[0])}</span>{/if}
+            <span class="sr-only">{n.matrix ? ' jobs' : ''} · {st.label}</span>
             <Icon name={isOpen ? 'chevronUp' : 'chevronDown'} size={12} />
           </button>
           {#if isOpen}
@@ -87,8 +87,8 @@
                 {#each mine as j (j.id)}
                   {@const js = ghaStatus(j)}
                   <li>
-                    <button type="button" class="job" class:sel={j.id === job} aria-pressed={j.id === job} aria-label="{j.name}: {js.label}" onclick={() => onjob(j)} data-testid="gha-job">
-                      {@render glyph(j)}<span class="nm" dir="auto">{j.name}</span><span class="dur">{took(j)}</span>
+                    <button type="button" class="job" class:sel={j.id === job} aria-pressed={j.id === job} onclick={() => onjob(j)} data-testid="gha-job">
+                      {@render glyph(j)}<span class="nm" dir="auto">{j.name}</span><span class="dur">{took(j)}</span><span class="sr-only"> · {js.label}</span>
                     </button>
                     {#if j.id === job}{@render steps(j)}{/if}
                   </li>

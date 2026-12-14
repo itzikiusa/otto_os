@@ -122,11 +122,29 @@ export function groupAgentSessions(
   return STATUS_ORDER.filter((key) => buckets[key].length > 0).map((key) => ({ kind: 'status', key, sessions: buckets[key] }));
 }
 
-/** Search: title, provider, folder, branch or workspace name. */
-export function matchesQuery(s: Session, q: string, extra: readonly (string | null | undefined)[] = []): boolean {
-  const n = q.trim().toLowerCase();
-  if (!n) return true;
-  return [s.title, s.provider, s.cwd, ...extra].some((v) => (v ?? '').toLowerCase().includes(n));
+/** Filter the already sorted groups. A query changes membership, never the
+ *  relative order. Family nesting happens afterwards so a matching worker is
+ *  still reachable if its parent doesn't match. */
+export function filterInboxGroups(groups: readonly InboxGroup[], matches: (s: Session) => boolean): InboxGroup[] {
+  const out: InboxGroup[] = [];
+  for (const group of groups) {
+    const sessions = group.sessions.filter(matches);
+    if (sessions.length) out.push(sessions.length === group.sessions.length ? group : { ...group, sessions });
+  }
+  return out;
+}
+
+/** Normalize once per query. Resolving the repository branch may walk the
+ *  entire folder path, so check the cheaper fields first. */
+export function sessionMatcher(
+  q: string,
+  workspace: (id: string) => string,
+  branch: (s: Session) => string | null,
+): (s: Session) => boolean {
+  const needle = q.trim().toLowerCase();
+  if (!needle) return () => true;
+  const hit = (v: string | null | undefined) => !!v && v.toLowerCase().includes(needle);
+  return (s: Session) => hit(s.title) || hit(s.provider) || hit(s.cwd) || hit(workspace(s.workspace_id)) || hit(branch(s));
 }
 
 /** Build a normalized path → repo map once so per-row branch lookup avoids
@@ -187,4 +205,25 @@ export function nextNeedsYouSession(
     return flagged[(idx + 1) % flagged.length];
   }
   return flagged[0];
+}
+
+export interface OverviewState {
+  status: string;
+  kind: InboxClass;
+  stale: boolean;
+  parentId: string | null;
+  workspace: string;
+}
+
+/** Keep a waiting child visible on its own, even when its parent is idle or
+ *  collapsed in the inbox. Join only within the already permitted scope. */
+export function sessionOverview(sessions: readonly Session[], describe: (s: Session) => OverviewState) {
+  const unique = new Map(sessions.map(s => [s.id, s]));
+  const rank: Record<InboxClass, number> = { needs: 0, failed: 1, working: 2, done: 3, rest: 4 };
+  return Array.from(unique.values(), session => {
+    const state = describe(session);
+    const parent = state.parentId && state.parentId !== session.id ? unique.get(state.parentId) : null;
+    const parentTitle = parent && parent.workspace_id === session.workspace_id ? parent.title : null;
+    return { ...state, session, parentTitle };
+  }).sort((a, b) => rank[a.kind] - rank[b.kind]);
 }

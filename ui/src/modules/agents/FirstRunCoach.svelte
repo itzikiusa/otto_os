@@ -7,10 +7,12 @@
   // seeded with a friendly starter prompt. Every step reuses an existing API —
   // no new backend is invented here. Dismissable; the dismissal is remembered
   // per-machine so it doesn't nag after the user has found their footing.
+  import { tick } from 'svelte';
   import { contextApi } from '../../lib/api/context';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { announceShown } from '../../lib/announce.svelte';
-  import { toastError } from '../../lib/toastError';
+  import { toastError, workspaceCreationScope } from '../../lib/toastError';
   import type { BundledSkill } from '../../lib/api/types';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -27,9 +29,10 @@
 
   interface Props {
     /** Called when the user dismisses the coach (falls back to the bare empty state). */
-    ondismiss: () => void;
+    ondismiss: (explicit?: boolean) => void;
+    oncreating: (busy: boolean) => void;
   }
-  let { ondismiss }: Props = $props();
+  let { ondismiss, oncreating }: Props = $props();
 
   // --- Step 1: agent CLIs ----------------------------------------------------
   // `providers` is the STATIC provider registry — it always lists claude/codex/agy
@@ -76,9 +79,17 @@
   });
   const canCreateWs = $derived(wsName.trim() !== '' && wsPath.trim() !== '' && !wsBusy);
 
-  async function createWorkspace(): Promise<void> {
+  let startButton: HTMLButtonElement | undefined = $state();
+  async function createWorkspace(event: MouseEvent): Promise<void> {
     if (!canCreateWs) return;
+    // The successful form disappears. Only advance keyboard focus if the
+    // user did not move to another control during folder validation.
+    let advance = event.detail === 0 && document.activeElement === event.currentTarget;
+    const moved = () => { advance = false; };
+    if (advance) document.addEventListener('focusin', moved, { once: true });
     wsBusy = true;
+    const owner = auth.me?.id;
+    let scope: string | undefined;
     pathError = '';
     try {
       const check = await checkFolder(wsPath, (url) => api.get(url));
@@ -87,11 +98,19 @@
         return;
       }
       wsPath = check.path;
+      scope = workspaceCreationScope(owner, wsPath);
+      oncreating(true);
       const w = await ws.createWorkspace(wsName, wsPath);
-      toasts.success('Workspace created', w.name);
+      toasts.resolveErrors(scope);
+      await tick();
+      if (advance && document.activeElement === document.body && !startButton?.disabled) startButton?.focus();
+      // The inline status already announces readiness. A toast covers Start on phones.
+      if (!viewport.isPhone) toasts.success('Workspace created', w.name);
     } catch (e) {
-      toastError('Couldn’t create workspace', e);
+      toastError('Couldn’t create workspace', e, scope);
     } finally {
+      document.removeEventListener('focusin', moved);
+      oncreating(false);
       wsBusy = false;
     }
   }
@@ -227,13 +246,13 @@
   }
   function dismiss(): void {
     remember();
-    ondismiss();
+    ondismiss(true);
   }
 </script>
 
 <div class="coach-wrap">
   <div class="coach card">
-    <button class="coach-close" title="Dismiss" aria-label="Dismiss the getting-started guide" onclick={dismiss}><Icon name="x" size={13} /></button>
+    <button class="coach-close" title="Dismiss the getting-started guide" aria-label="Dismiss the getting-started guide" onclick={dismiss}>Dismiss</button>
 
     <div class="coach-head">
       <div class="coach-mark"><Icon name="zap" size={24} /></div>
@@ -264,8 +283,7 @@
           </div>
         {:else}
           <div class="step-hint">
-            No coding-agent CLI found on your <span class="mono">PATH</span>. Install one, then
-            reopen Otto:
+            No coding-agent CLI found on your <span class="mono">PATH</span>. After installing one, choose <strong>Re-check</strong>.
             <ul class="install-list">
               <li class="install-row">
                 <strong>Claude Code</strong> —
@@ -295,7 +313,7 @@
         {#if hasWorkspace}<Icon name="check" size={12} />{:else}<span class="num">2</span>{/if}
       </span>
       <div class="step-body">
-        <div class="step-title">Workspace ready</div>
+        <div class="step-title" aria-live="polite">{hasWorkspace ? 'Workspace ready' : 'Set up a workspace'}</div>
         {#if hasWorkspace}
           <div class="step-hint">
             <span class="mono">{ws.current?.name}</span>
@@ -304,18 +322,20 @@
         {:else}
           <div class="step-hint">A workspace maps to a project directory. Sessions run inside it.</div>
           <div class="ws-form">
-            <input dir="auto" class="input" aria-label="Workspace name" bind:value={wsName} oninput={() => (wsNameTouched = true)} placeholder="my-project" />
+            <label for="frc-name">Workspace name</label>
+            <input id="frc-name" dir="auto" class="input" bind:value={wsName} oninput={() => (wsNameTouched = true)} placeholder="my-project" />
+            <label for="frc-folder">Workspace folder</label>
             <div class="path-row">
               <input
                 class="input mono path-input"
-                aria-label="Workspace folder"
+                id="frc-folder"
                 dir="ltr"
                 bind:value={wsPath}
                 oninput={() => (pathError = '')}
                 aria-invalid={pathError !== ''}
                 aria-describedby="frc-path-err"
                 spellcheck="false"
-                placeholder="~/code/my-project"
+                placeholder="~/app"
               />
               <button class="btn" type="button" onclick={() => (pickerOpen = true)}>Browse…</button>
             </div>
@@ -372,12 +392,15 @@
       {#if foundProviders.length > 1}
         <div class="segmented" role="group" aria-label="Choose agent CLI">
           {#each foundProviders as p (p)}
-            <button type="button" class:active={launchProvider === p} aria-pressed={launchProvider === p} onclick={() => (pickedProvider = p)}>{p}</button>
+            <button type="button" class:active={launchProvider === p} aria-pressed={launchProvider === p} onclick={() => (pickedProvider = p)}>
+              <span class="choice-mark"><Icon name="check" size={12} /></span>{p}
+            </button>
           {/each}
         </div>
       {/if}
       <button
         class="btn primary launch-btn"
+        bind:this={startButton}
         disabled={!hasAgentCli || !hasWorkspace || launchBusy}
         onclick={launchFirstSession}
       >
@@ -430,7 +453,8 @@
     border: none;
     cursor: pointer;
     color: var(--text-dim);
-    padding: 4px;
+    padding: var(--sp-2);
+    font-size: var(--fs-s);
     border-radius: var(--radius-s);
     line-height: 1;
   }
@@ -440,6 +464,7 @@
   }
   .coach-head {
     display: flex;
+    padding-inline-end: 60px;
     gap: 12px;
     align-items: flex-start;
     margin-bottom: 18px;
@@ -543,6 +568,10 @@
     gap: 8px;
     margin-top: 8px;
   }
+  .ws-form label {
+    font-size: var(--fs-s);
+    font-weight: 500;
+  }
   .path-row {
     display: flex;
     gap: 8px;
@@ -595,6 +624,24 @@
     align-items: center;
     gap: 8px;
   }
+  .coach-launch .segmented {
+    max-inline-size: 100%;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .coach-launch .segmented button {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+  }
+  .choice-mark {
+    display: inline-flex;
+    color: var(--accent-text);
+    visibility: hidden;
+  }
+  .active .choice-mark {
+    visibility: visible;
+  }
   .launch-btn {
     display: inline-flex;
     align-items: center;
@@ -622,6 +669,8 @@
     text-decoration: underline;
   }
   @media (max-width: 640px) {
+    .coach-wrap { padding: var(--sp-5); }
+    .coach { padding: var(--sp-6); }
     .coach button {
       min-height: 36px;
     }
@@ -629,9 +678,6 @@
       min-width: 36px;
       top: 6px;
       inset-inline-end: 6px;
-    }
-    .coach-head {
-      padding-inline-end: 20px;
     }
   }
   .path-err {

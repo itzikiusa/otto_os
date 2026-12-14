@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { mockDbRoutes, seedMockDbConnection } from './db-mock';
+import { holdResponse } from './controlled-transport';
 
 // Connections list states the review found wrong: parent sections don't
 // claim to be empty, a failed Kafka read says so with Retry, the hover ⋯ never
@@ -87,13 +88,43 @@ test('a slow deep link that settles last does not pin the URL (R1-048)', async (
   await page.evaluate((id) => (location.hash = `#/database/${id}`), b);
   await expect(page.locator('.conn-tab', { hasText: bName })).toBeVisible();
   await page.waitForTimeout(3500); // ui-guards: allow — A's slow open settles after B's
-  await page.locator('.conn-tab', { hasText: bName }).getByRole('button', { name: 'Close connection tab' }).click();
+  await page.getByRole('button', { name: 'Close connection tab ' + bName, exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`#/database/${a}$`));
+});
+
+test('a list refresh during initial load keeps the requested connection open', async ({ page }) => {
+  test.setTimeout(25_000);
+  const { ctx, base } = await apiCtx();
+  const name = 'refresh-' + crypto.randomUUID();
+  const id = await seedMockDbConnection(ctx, base, wsId, name);
+  await ctx.dispose();
+  await mockDbRoutes(page, id);
+  let changed: (() => void) | undefined;
+  await page.routeWebSocket('**/ws/events*', socket => {
+    changed = () => socket.send(JSON.stringify({ type: 'connections_changed', workspace_id: wsId }));
+  });
+  // Playwright matches the last route first. A second read supersedes the
+  // first, even when both responses include the requested connection.
+  const path = `**/workspaces/${wsId}/connections`;
+  const refresh = await holdResponse(page, { path, scope: 'refresh' });
+  const initial = await holdResponse(page, { path, scope: 'first read' });
+  await page.goto(`/#/database/${id}`);
+  await initial.pending;
+  await expect.poll(() => !!changed).toBe(true);
+  changed!();
+  await refresh.pending;
+  const read = page.waitForResponse(path);
+  await initial.release();
+  await (await read).finished();
+  await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  await refresh.release();
+  await expect(page.getByTestId('db-conn-state')).toContainText('Connected');
+  await expect(page).toHaveURL(new RegExp(`#/database/${id}$`));
 });
 
 test('saving an edit to a connection that could not connect connects again (R1-034)', async ({ page }) => {
   const { ctx, base } = await apiCtx();
-  const name = `fixme-${Date.now()}`;
+  const name = 'fixme-' + crypto.randomUUID();
   const id = await seedMockDbConnection(ctx, base, wsId, name);
   await ctx.dispose();
   await mockDbRoutes(page, id);
@@ -109,7 +140,9 @@ test('saving an edit to a connection that could not connect connects again (R1-0
   await page.getByRole('dialog').getByRole('button', { name: /^Save changes\b/ }).click();
   await expect(state).toContainText('Connected');
   await page.getByRole('button', { name: 'All connections', exact: true }).click();
-  await expect(page.locator('.conn-row', { hasText: name })).not.toContainText(/Can’t connect|Needs sign-in/);
+  const row = page.locator(`.conn-row[data-connection-id="${id}"]`);
+  await expect(row).toContainText(name);
+  await expect(row).not.toContainText(/Can’t connect|Needs sign-in/);
 });
 
 test('open connection tabs stay in place from one to two and back', async ({ page }) => {
@@ -124,7 +157,7 @@ test('open connection tabs stay in place from one to two and back', async ({ pag
   const ready = page.getByTestId('db-conn-state');
   await expect(ready).toContainText('Connected');
   await expect(first).toHaveAttribute('aria-selected', 'true');
-  for (const control of [strip.locator('.conn-tab-more'), strip.locator('.conn-tab-close')]) {
+  for (const control of [page.locator('.conn-tab-more'), page.locator('.conn-tab-close')]) {
     const box = await control.boundingBox();
     expect(Math.min(box!.width, box!.height)).toBeGreaterThanOrEqual(24);
   }
@@ -135,9 +168,9 @@ test('open connection tabs stay in place from one to two and back', async ({ pag
   await expect(ready).toContainText('Connected');
   expect(await strip.evaluate((el) => el.getBoundingClientRect().top)).toBe(top);
   if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/connections-two.png`, animations: 'disabled' });
-  await strip.locator('.conn-tab.active').getByRole('button', { name: 'Close connection tab' }).click();
+  await page.locator('.conn-tab-actions.active').getByRole('button', { name: 'Close connection tab' }).click();
   await expect(first).toHaveAttribute('aria-selected', 'true');
   await expect(strip.getByRole('tab')).toHaveCount(1);
-  await expect(strip.getByRole('button', { name: 'Close connection tab' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Close connection tab ' + names[0], exact: true })).toBeVisible();
   expect(await strip.evaluate((el) => el.getBoundingClientRect().top)).toBe(top);
 });

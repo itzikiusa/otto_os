@@ -161,3 +161,47 @@ mod tests {
         const { assert!(DEADLINE.as_secs() < 5) };
     }
 }
+
+#[cfg(test)]
+mod quit_lifecycle {
+    use super::{arm_with, on_signal, AtomicBool, Duration, OnSignal, Ordering};
+    use std::sync::{mpsc, Barrier};
+
+    #[test]
+    fn a_signal_and_last_window_exit_share_one_deadline() {
+        // A signal can observe a ready app just before the event loop handles
+        // ExitRequested. Use a local latch and record callbacks only.
+        let armed = AtomicBool::new(false);
+        let signal_action = || on_signal(true, armed.load(Ordering::SeqCst));
+        assert_eq!(signal_action(), OnSignal::Graceful);
+
+        let start = Barrier::new(2);
+        let (tx, rx) = mpsc::channel();
+        let compete = |reason: &'static str| {
+            let tx = tx.clone();
+            start.wait();
+            arm_with(&armed, Duration::ZERO, move || {
+                let _ = tx.send(reason);
+            })
+        };
+        let (signal, window) = std::thread::scope(|scope| {
+            let signal = scope.spawn(|| compete("signal"));
+            let window = compete("exit request");
+            (signal.join().unwrap(), window)
+        });
+        drop(tx);
+        assert_ne!(signal, window, "exactly one quit path must arm");
+        let winner = if signal { "signal" } else { "exit request" };
+        let limit = Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(limit), Ok(winner));
+        assert_eq!(
+            rx.recv_timeout(limit),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+
+        // Even after the injected callback returns, a repeated signal must
+        // escalate and the final Exit event must not install another timer.
+        assert_eq!(signal_action(), OnSignal::Default);
+        assert!(!arm_with(&armed, Duration::ZERO, || {}));
+    }
+}

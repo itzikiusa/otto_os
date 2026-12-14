@@ -77,20 +77,25 @@ export interface NamedProjectsHost extends ProjectHelperHost {
   ): Promise<boolean>;
 }
 
-export async function syncNamedProjectsFromBackend(host: NamedProjectsHost): Promise<void> {
+export async function syncNamedProjectsFromBackend(
+  host: NamedProjectsHost,
+  options?: { force?: boolean; listOnly?: boolean },
+): Promise<boolean> {
   try {
-    const serverList = await fetchNamedIdeProjectsFromServer();
-    if (!serverList) return;
+    const serverList = await fetchNamedIdeProjectsFromServer({ force: options?.force });
+    if (!serverList) return false;
     const merged = serverList.map(toIdeNamedProject);
     if (JSON.stringify(host.namedProjects) !== JSON.stringify(merged)) {
       host.namedProjects = merged;
     }
-    if (host.activeProjectId && !merged.some((p) => p.id === host.activeProjectId)) {
+    if (!options?.listOnly && host.activeProjectId && !merged.some((p) => p.id === host.activeProjectId)) {
       host.activeProjectId = null;
       saveActiveProjectIdLocal(null, merged, host.target.root);
     }
+    return true;
   } catch {
-    /* Optional endpoint; local persistence remains authoritative when unreachable */
+    // Keep the last usable list when offline.
+    return false;
   }
 }
 
@@ -220,8 +225,12 @@ export async function attachProjectFoldersBatch(
   host: NamedProjectsHost,
   rawFolders: string[],
   opts: { quiet?: boolean } = {},
-): Promise<number> {
+): Promise<number | null> {
+  const projectId = host.activeProjectId;
+  if (host.target.kind !== 'local' || !host.target.root) return null;
   const primary = normalizeRootPath(host.target.root);
+  const stillCurrent = () => host.target.kind === 'local' &&
+    host.activeProjectId === projectId && normalizeRootPath(host.target.root) === primary;
   const seenKeys = new Set<string>([
     canonicalRootKey(primary),
     ...host.additionalRoots.map((r) => canonicalRootKey(r)),
@@ -245,21 +254,23 @@ export async function attachProjectFoldersBatch(
     });
   } catch (e) {
     toastError('Couldn’t attach project folders', e);
-    return 0;
+    return null;
   }
 
+  // A delayed reply belongs to the original target. Never save its folders
+  // into whichever project was activated while waiting for the daemon.
+  if (!stillCurrent()) return null;
   if (host.activeProjectId) {
     const cur = host.namedProjects.find((p) => p.id === host.activeProjectId);
-    if (cur) {
-      const updated = await upsertNamedProject(host, {
-        id: cur.id,
-        name: cur.name,
-        primary_root: primary,
-        folders: [primary, ...nextRoots],
-        pinned: cur.pinned,
-      });
-      if (!updated) return 0;
-    }
+    if (!cur) return null;
+    const updated = await upsertNamedProject(host, {
+      id: cur.id,
+      name: cur.name,
+      primary_root: primary,
+      folders: [primary, ...nextRoots],
+      pinned: cur.pinned,
+    });
+    if (!updated || !stillCurrent()) return null;
   }
 
   host.additionalRoots = nextRoots;

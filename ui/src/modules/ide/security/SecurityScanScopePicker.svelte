@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { plural } from '../../../lib/plural';
+  import { canonicalRoot, disambiguateRepoNames, uniqueCanonicalRoots } from './scopeReconcile';
   import { repoDisplayName } from './securityViewModel';
 
   interface Props {
@@ -19,13 +21,18 @@
     onToggleRoot,
   }: Props = $props();
 
+  const uniqueRoots = $derived(uniqueCanonicalRoots(projectRoots));
+  const activeSet = $derived(new Set(uniqueCanonicalRoots(activeProjectRoots)));
+  const excludedCount = $derived(Math.max(0, uniqueRoots.length - activeSet.size));
+  const rootLabels = $derived(disambiguateRepoNames(uniqueRoots));
+  const labelFor = (root: string) => rootLabels.get(canonicalRoot(root)) ?? repoDisplayName(root);
   const validSelectedRoots = $derived(
-    selectedScanRoots ? selectedScanRoots.filter((r) => projectRoots.includes(r)) : null,
+    selectedScanRoots ? uniqueCanonicalRoots(selectedScanRoots).filter((r) => uniqueRoots.includes(r)) : null,
   );
   const scopeSelectValue = $derived(
     customScopeOpen
       ? '__custom__'
-      : !validSelectedRoots || validSelectedRoots.length === 0
+      : !validSelectedRoots
         ? '__all__'
         : validSelectedRoots.length === 1
           ? validSelectedRoots[0]
@@ -42,48 +49,51 @@
       onchange={(event) => onScopeSelect(event.currentTarget.value)}
     >
       <option value="__all__">
-        Entire project ({activeProjectRoots.length} active {activeProjectRoots.length === 1 ? 'repo' : 'repos'})
+        Entire project ({plural(activeSet.size, 'active repo')}{excludedCount ? ` · ${excludedCount} excluded` : ''})
       </option>
-      {#each projectRoots as root (root)}
-        <option value={root}>Only {repoDisplayName(root)}</option>
+      {#each uniqueRoots as root (root)}
+        <option value={root}>Only {labelFor(root)}{activeSet.has(root) ? '' : ' (excluded)'}</option>
       {/each}
       <option value="__custom__">
         Custom repos{validSelectedRoots && validSelectedRoots.length > 1 ? ` (${validSelectedRoots.length} selected)` : '…'}
       </option>
     </select>
   </label>
-  {#if validSelectedRoots && validSelectedRoots.length > 0}
+  {#if validSelectedRoots}
     <button type="button" class="btn small ghost" onclick={() => { selectedScanRoots = null; customScopeOpen = false; }}>
       Reset to all
     </button>
   {/if}
 </div>
 
+{#if validSelectedRoots?.length === 0}
+  <span class="sec-scope-title">Select at least one repository or reset to all.</span>
+{/if}
 {#if customScopeOpen}
   <div class="sec-custom-scope">
     <div class="sec-custom-scope-head">
       <span class="sec-scope-title">
-        Choose repositories to scan ({validSelectedRoots?.length ?? 0} of {projectRoots.length})
+        Choose repositories in this project ({validSelectedRoots?.length ?? 0} of {uniqueRoots.length}{excludedCount ? ` · ${excludedCount} excluded` : ''})
       </span>
       <div class="sec-inline-actions">
-        <button type="button" class="btn small ghost" onclick={() => { selectedScanRoots = [...projectRoots]; }}>
+        <button type="button" class="btn small ghost" onclick={() => { selectedScanRoots = [...uniqueRoots]; }}>
           Select all
         </button>
-        <button type="button" class="btn small ghost" onclick={() => { selectedScanRoots = [...activeProjectRoots]; }}>
+        <button type="button" class="btn small ghost" onclick={() => { selectedScanRoots = uniqueRoots.filter((r) => activeSet.has(r)); }}>
           Active only
         </button>
-        <button type="button" class="btn small ghost" onclick={() => { customScopeOpen = false; }}>Done</button>
+        <button type="button" class="btn small ghost" disabled={!validSelectedRoots?.length} onclick={() => { customScopeOpen = false; }}>Done</button>
       </div>
     </div>
     <div class="sec-scope-grid">
-      {#each projectRoots as root (root)}
+      {#each uniqueRoots as root (root)}
         <label class="sec-check-inline" title={root}>
           <input
             type="checkbox"
             checked={Boolean(validSelectedRoots?.includes(root))}
             onchange={(event) => onToggleRoot(root, event.currentTarget.checked)}
           />
-          <span>{repoDisplayName(root)}</span>
+          <span>{labelFor(root)}{activeSet.has(root) ? '' : ' (excluded)'}</span>
         </label>
       {/each}
     </div>
@@ -105,6 +115,7 @@
   .sec-inline-select {
     min-inline-size: 0; max-inline-size: 100%;
     display: inline-flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--sp-3);
     font-size: var(--fs-xs);
@@ -112,8 +123,8 @@
   }
   .sec-inline-select select {
     inline-size: auto;
-    flex: 1;
-    max-inline-size: min(100%, 260px);
+    flex: 1 1 auto;
+    max-inline-size: 100%;
     min-inline-size: 0;
     color: var(--text);
     background: var(--surface-2);

@@ -483,3 +483,133 @@ async fn reviewed_push_refuses_checkout_commit_and_upstream_changes() {
         "upstream/new-branch"
     );
 }
+
+#[tokio::test]
+async fn first_push_sets_upstream_only_if_the_existing_tracking_tip_matches() {
+    let (dir, local) = fixture();
+    let work = dir.path();
+    git(work, &["checkout", "-qb", "new-branch"]);
+    git(work, &["config", "push.default", "simple"]);
+    git(work, &["config", "remote.pushDefault", "upstream"]);
+    git(work, &["commit", "--allow-empty", "-qm", "outgoing"]);
+    let (fresh, _, tracking, publish) = local.push_target_with_url().await.unwrap();
+    assert!(publish && fresh.remote_sha.is_none());
+    let reference = tracking.as_deref().unwrap();
+
+    // A concurrent fetch of a different tip must not be overwritten.
+    git(work, &["update-ref", reference, "main"]);
+    local
+        .record_reviewed_push(fresh.clone(), tracking.clone(), publish)
+        .await;
+    assert_eq!(
+        git(work, &["rev-parse", reference]),
+        git(work, &["rev-parse", "main"])
+    );
+    assert_eq!(
+        git(
+            work,
+            &[
+                "for-each-ref",
+                "--format=%(upstream)",
+                "refs/heads/new-branch"
+            ]
+        ),
+        ""
+    );
+
+    // Git can advance the tracking ref itself on an unambiguous URL push.
+    git(work, &["update-ref", reference, "HEAD"]);
+    local.record_reviewed_push(fresh, tracking, publish).await;
+    assert_eq!(
+        git(work, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "upstream/new-branch"
+    );
+}
+
+#[tokio::test]
+async fn reviewed_push_accepts_one_stable_ssh_alias_and_binds_effective_url() {
+    let (dir, local) = fixture();
+    let work = dir.path();
+    git(
+        work,
+        &[
+            "remote",
+            "set-url",
+            "upstream",
+            "git@fixture.invalid:team/review.git",
+        ],
+    );
+    git(
+        work,
+        &[
+            "config",
+            "url.git@ssh.fixture.invalid:.insteadOf",
+            "git@fixture.invalid:",
+        ],
+    );
+    let target = local.push_target().await.unwrap();
+    assert_eq!(
+        target.destination_hash,
+        hex::encode(Sha256::digest(b"git@ssh.fixture.invalid:team/review.git"))
+    );
+}
+
+#[tokio::test]
+async fn reviewed_push_honors_push_alias_and_rejects_changed_destination() {
+    let (dir, local) = fixture();
+    let work = dir.path();
+    let bare = work.join("review.git");
+    git(work, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+    let before = local.push_target().await.unwrap();
+    git(
+        work,
+        &[
+            "config",
+            &format!("url.{}/.pushInsteadOf", work.display()),
+            "https://example.invalid/",
+        ],
+    );
+    assert!(matches!(
+        local.push_reviewed(None, &before).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(git(&bare, &["for-each-ref"]).is_empty());
+    let now = local.push_target().await.unwrap();
+    local.push_reviewed(None, &now).await.unwrap();
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/review"]),
+        now.source_sha
+    );
+}
+
+#[tokio::test]
+async fn new_branch_only_uses_selected_remotes_history_for_preview_and_preflight() {
+    let (dir, local) = fixture();
+    let work = dir.path();
+    git(work, &["config", "push.default", "current"]);
+    git(work, &["commit", "--allow-empty", "-qm", "only outgoing"]);
+    git(
+        work,
+        &["update-ref", "refs/remotes/upstream-fork/main", "HEAD"],
+    );
+    for (expected, name) in [(1, "upstream"), (2, "empty")] {
+        if name == "empty" {
+            git(work, &["remote", "add", "empty", "https://empty.invalid/"]);
+            git(work, &["config", "branch.main.pushRemote", "empty"]);
+        }
+        let outlook = local.push_outlook().await.unwrap();
+        assert_eq!(outlook.target.remote, name);
+        assert_eq!(outlook.target.remote_sha, None);
+        assert_eq!(outlook.outgoing_total, expected);
+        assert_eq!(outlook.outgoing[0].subject, "only outgoing");
+        let check = local
+            .push_preflight(&crate::preflight::PushPreflightReq {
+                expected_target: Some(outlook.target),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(check.commits_ahead, expected);
+        assert!(check.ok && !check.incomplete);
+    }
+}

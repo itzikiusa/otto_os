@@ -71,6 +71,7 @@ pub fn normalise_namespaces(list: &[String]) -> Vec<String> {
 /// nullable strings.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PatchK8sClusterReq {
+    pub expected_updated_at: Option<DateTime<Utc>>,
     pub name: Option<String>,
     pub kubeconfig_path: Option<String>,
     pub context_name: Option<String>,
@@ -614,6 +615,14 @@ impl<'a> Clusters<'a> {
     ) -> Result<K8sCluster> {
         crate::access::check(&self.ctx.pool(), user, id, "configure", None).await?;
         let cur = self.repo.get(id).await?;
+        if req
+            .expected_updated_at
+            .is_some_and(|stamp| stamp != cur.updated_at)
+        {
+            return Err(Error::Conflict(
+                "Cluster changed. Reopen it before saving.".into(),
+            ));
+        }
         if !otto_core::auth::root_authority(user) {
             let path_changed = req.kubeconfig_path.as_deref().is_some_and(|p| {
                 let p = p.trim();
@@ -646,6 +655,7 @@ impl<'a> Clusters<'a> {
             req.default_namespace = None;
             req.environment = None;
         }
+        let reloaded = req.context_name.is_some() || req.kubeconfig_path.is_some();
         let kubeconfig_path = match req.kubeconfig_path {
             None => None,
             Some(p) => {
@@ -704,6 +714,7 @@ impl<'a> Clusters<'a> {
             .update(
                 id,
                 K8sClusterPatch {
+                    expected_updated_at: req.expected_updated_at,
                     name: req.name,
                     kubeconfig_path,
                     context_name: req.context_name.map(|c| c.trim().to_string()),
@@ -714,8 +725,44 @@ impl<'a> Clusters<'a> {
                 },
             )
             .await?;
+        if c.kubeconfig_path != cur.kubeconfig_path
+            || c.context_name != cur.context_name
+            || reloaded
+        {
+            self.forget_target(id).await;
+        }
         self.broadcast(id, false);
         Ok(c)
+    }
+
+    pub async fn refresh_eks(
+        &self,
+        id: &Id,
+        user: &User,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<K8sCluster> {
+        let cluster = self.get(id).await?;
+        if expected.is_some_and(|stamp| stamp != cluster.updated_at) {
+            return Err(Error::Conflict(
+                "Cluster changed. Reopen it before refreshing.".into(),
+            ));
+        }
+        if cluster.source != K8sClusterSource::Eks {
+            return Err(Error::Invalid(
+                "Only EKS clusters can refresh from AWS".into(),
+            ));
+        }
+        let updated = self.ctx.refresh_eks(user, &cluster).await?;
+        self.forget_target(id).await;
+        self.broadcast(id, false);
+        Ok(updated)
+    }
+
+    async fn forget_target(&self, id: &Id) {
+        crate::list_cache::forget_cluster(id.as_str());
+        crate::list_gateway::forget(id.as_str());
+        crate::eks_token::forget(id.as_str(), self.ctx.data_dir());
+        crate::pod_http::forget(id.as_str()).await;
     }
 
     /// `DELETE /k8s/clusters/{id}` — removes the Otto-owned kubeconfig file for
@@ -751,10 +798,7 @@ impl<'a> Clusters<'a> {
                 }
             }
         }
-        // The cached EKS token file is a credential — never leave it behind.
-        crate::eks_token::forget(id.as_str(), self.ctx.data_dir());
-        // Nor a pooled mutating `kubectl proxy` holding its credentials.
-        crate::pod_http::forget(id.as_str()).await;
+        self.forget_target(id).await;
         self.broadcast(id, true);
         Ok(())
     }
@@ -813,10 +857,7 @@ impl<'a> Clusters<'a> {
         let k = kubectl_for(self.ctx, cluster).await?;
         let caps = probe_capabilities(&k).await?;
         self.repo
-            .set_capabilities(
-                &cluster.id,
-                &serde_json::to_value(&caps).unwrap_or(Value::Null),
-            )
+            .cache_probe(cluster, &serde_json::to_value(&caps).unwrap_or(Value::Null))
             .await?;
         Ok(caps)
     }

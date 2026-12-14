@@ -26,6 +26,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { renderMarkdownGfm } from '../../lib/md';
   import { formatBytes } from '../../lib/metric-format';
+  import SyncStatus from './SyncStatus.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
@@ -298,18 +299,6 @@
     ontab('edit');
   }
 
-  function syncLabel(): string {
-    switch (group.sync) {
-      case 'in_sync':
-        return 'In sync';
-      case 'drifted':
-        return 'Drifted';
-      case 'single':
-        return 'One copy';
-      default:
-        return 'Checking…';
-    }
-  }
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).
   $effect(() => { if (compareError) announce(compareError, { assertive: true }); });
@@ -319,17 +308,18 @@
   <header class="d-head">
     <div class="d-title-row">
       <h2 class="d-name mono" dir="ltr" data-testid="skill-name">{group.name}</h2>
-      <span class="sync {group.sync}" title={group.drift.join('\n') || syncLabel()}><span class="dot"></span>{syncLabel()}</span>
-      <span class="grow"></span>
-      <button class="btn small" onclick={onreview} data-testid="review-skill"><Icon name="eye" size={12} /> Review</button>
-      {#if isBundled}
-        {#if !hasLibrary || variant.bundledState === 'update_available'}
-          <button class="btn small" disabled={busy} onclick={install}>{hasLibrary ? 'Update library copy' : 'Install to library'}</button>
+      <SyncStatus state={group.sync} title={group.drift.join('\n')} />
+      <div class="skill-actions">
+        <button class="btn small" onclick={onreview} data-testid="review-skill"><Icon name="eye" size={12} /> Review</button>
+        {#if isBundled}
+          {#if !hasLibrary || variant.bundledState === 'update_available'}
+            <button class="btn small" disabled={busy} onclick={install}>{hasLibrary ? 'Update library copy' : 'Install to library'}</button>
+          {/if}
+        {:else if !hasLibrary}
+          <button class="btn small" disabled={busy} onclick={copyToLibrary}>Copy to library</button>
         {/if}
-      {:else if !hasLibrary}
-        <button class="btn small" disabled={busy} onclick={copyToLibrary}>Copy to library</button>
-      {/if}
-      <button class="icon-btn" onclick={more} aria-label="More actions for {group.name}" title="More actions" aria-haspopup="menu"><Icon name="more" size={14} /></button>
+        <button class="icon-btn" onclick={more} aria-label="More actions for {group.name}" title="More actions" aria-haspopup="menu"><Icon name="more" size={14} /></button>
+      </div>
     </div>
     {#if group.description}<p class="d-desc" title={group.description}>{group.description}</p>{/if}
     <div class="d-meta">
@@ -503,7 +493,15 @@
     flex-wrap: wrap;
     min-width: 0;
   }
+  .skill-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-inline-start: auto;
+    gap: 6px;
+  }
   .d-name {
+    flex: 1 1 14em;
     margin: 0;
     font-size: var(--fs-l);
     font-weight: 600;
@@ -562,37 +560,9 @@
     border-radius: 999px;
     background: var(--status-warn);
   }
-  .sync {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .sync .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 999px;
-    background: var(--status-idle);
-  }
-  .sync.in_sync {
-    color: var(--success);
-  }
-  .sync.in_sync .dot {
-    background: var(--status-working);
-  }
-  .sync.drifted {
-    color: var(--warning);
-  }
-  .sync.drifted .dot {
-    background: var(--status-warn);
-  }
-  .sync.single .dot {
-    background: transparent;
-    border: 1.5px solid var(--text-dim);
-  }
   .drift {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     gap: 8px;
     padding: 6px 10px;
@@ -608,6 +578,7 @@
     flex: none;
   }
   .drift ul {
+    flex: 1 1 16em;
     list-style: none;
     margin: 0;
     padding: 0;

@@ -3,7 +3,8 @@
   // edits: Compare (disk vs your buffer), Reload from disk (confirmed: it discards edits),
   // Keep mine (dismiss; the next save overwrites the disk copy knowingly). It also runs the
   // dirty-tab disk watcher (see store/ideDiskChange.svelte.ts) while the editor area is up.
-  import { removeIdeUndoDraft } from '../../../lib/components/cm-ide-drafts';
+  import { toastError } from '../../../lib/toastError';
+  import { idePreferences } from '../../../lib/idePreferences.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -63,17 +64,34 @@
     }));
   }
 
-  function restoreRecovery(): void {
-    if (!recovery) return;
-    const draft = recovery.draftContent;
-    tab.crashRecovery = null;
-    if (!ide.replaceBufferContent(tab.path, draft)) ide.updateBuffer(tab.path, draft);
-    else ide.updateBuffer(tab.path, draft);
-  }
-
-  function discardRecovery(): void {
-    tab.crashRecovery = null;
-    removeIdeUndoDraft(tab.path);
+  async function resolveRecovery(restore: boolean): Promise<void> {
+    const source = tab;
+    const record = recovery;
+    if (!record || source.readOnly || !ide.canEditCollab) return;
+    const before = ide.getBuffer(source.path);
+    const autosave = idePreferences.current.autoSave;
+    const overwrite = before !== source.savedContent;
+    if (!restore || autosave || overwrite) {
+      const message = restore
+        ? `Restore the recovered draft for ${rel}?${overwrite ? ' This replaces the edits currently in the editor.' : ''}${autosave ? ' Auto-save will write the restored draft to disk.' : ''}`
+        : `Discard the recovered draft for ${rel}? The file on disk and any current edits stay as they are.`;
+      const title = restore ? 'Restore draft' : 'Discard draft';
+      if (!(await confirmer.ask(message, { title, confirmLabel: title, danger: true }))) return;
+    }
+    const history = restore ? null : await import('../../../lib/components/cm-ide-history').catch(error => {
+      toastError('Couldn’t discard the draft', error);
+      return null;
+    });
+    if ((!restore && !history) || tab !== source || source.crashRecovery !== record || !ide.tabs.includes(source) ||
+        source.readOnly || !ide.canEditCollab || ide.getBuffer(source.path) !== before ||
+        (restore && idePreferences.current.autoSave !== autosave)) return;
+    source.crashRecovery = null;
+    if (restore) {
+      ide.replaceBufferContent(source.path, record.draftContent);
+      ide.updateBuffer(source.path, record.draftContent);
+    } else {
+      history?.discardIdeRecovery(source.path, record);
+    }
   }
 
   async function reload(skipConfirm = false): Promise<void> {
@@ -110,11 +128,11 @@
 {#if recovery}
   <div class="ide-disk-banner" use:announceShown={`Recovered draft differs from disk for ${rel}`} data-testid="ide-crash-recovery-banner">
     <Icon name="warning" size={12} />
-    <span class="msg">Recovered unsaved draft for <span class="mono path" dir="ltr">{rel}</span> differs from the newer file on disk.</span>
+    <span class="msg recovery">Recovered draft for <span class="mono path" dir="ltr">{rel}</span> differs from the file on disk.</span>
     <span class="grow"></span>
     <button type="button" class="btn small ghost" onclick={compareRecovery} data-testid="ide-recovery-compare">Compare</button>
-    <button type="button" class="btn small ghost" onclick={restoreRecovery} data-testid="ide-recovery-restore">Restore draft</button>
-    <button type="button" class="btn small" onclick={discardRecovery} data-testid="ide-recovery-discard">Discard draft</button>
+    <button type="button" class="btn small ghost" onclick={() => void resolveRecovery(true)} disabled={tab.readOnly || !ide.canEditCollab} data-testid="ide-recovery-restore">Restore draft</button>
+    <button type="button" class="btn small" onclick={() => void resolveRecovery(false)} disabled={tab.readOnly || !ide.canEditCollab} data-testid="ide-recovery-discard">Discard draft</button>
   </div>
 {/if}
 
@@ -146,6 +164,7 @@
   .ide-disk-banner :global(svg) { color: var(--warning); flex-shrink: 0; }
   .msg { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .path { font-weight: 600; }
+  .recovery { white-space: normal; overflow-wrap: anywhere; }
   .reload-err { color: var(--danger); font-weight: 500; }
   .grow { flex: 1; }
 </style>

@@ -59,6 +59,19 @@ pub trait K8sCtx: Send + Sync + 'static {
     /// `<data_dir>/kube`.
     fn data_dir(&self) -> &std::path::Path;
     fn spawner(&self) -> &Arc<dyn Spawner>;
+    /// Host dispatch keeps the AWS service out of the Kubernetes crate.
+    fn refresh_eks<'a>(
+        &'a self,
+        user: &'a otto_core::domain::User,
+        cluster: &'a otto_state::K8sCluster,
+    ) -> BoxFut<'a, otto_core::Result<otto_state::K8sCluster>> {
+        let _ = (user, cluster);
+        Box::pin(async {
+            Err(otto_core::Error::Invalid(
+                "EKS refresh is unavailable".into(),
+            ))
+        })
+    }
     /// Time-series store for the monitoring module (`None` = the daemon has
     /// no usage engine; monitoring cannot be enabled).
     fn monitor_sink(&self) -> Option<Arc<dyn MonitorSink>>;
@@ -79,6 +92,13 @@ impl K8sCtx for Arc<dyn K8sCtx> {
     }
     fn spawner(&self) -> &Arc<dyn Spawner> {
         (**self).spawner()
+    }
+    fn refresh_eks<'a>(
+        &'a self,
+        user: &'a otto_core::domain::User,
+        cluster: &'a otto_state::K8sCluster,
+    ) -> BoxFut<'a, otto_core::Result<otto_state::K8sCluster>> {
+        (**self).refresh_eks(user, cluster)
     }
     fn monitor_sink(&self) -> Option<Arc<dyn MonitorSink>> {
         (**self).monitor_sink()

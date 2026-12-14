@@ -27,7 +27,7 @@ and CPU or memory use, open [Usage](#/walkthroughs/usage).
 1. Install the `insights` skill: open **Skills Lab → Skills**, pick the
    **Bundled** filter and install it to the library. Every report is written by this skill, so nothing runs without it.
 2. Open **Insights** from the sidebar (Insight group).
-3. With no reports yet, click **Run yesterday's report**. With reports already
+3. Only the owner can run a report. With no reports yet, click **Run yesterday’s report**. With reports already
    there, pick a period in the header (Yesterday, 2 days ago, Last week,
    2 weeks ago, Last month, 2 months ago) and click **Run now**.
 4. Wait while the banner says the report is being generated. An agent session

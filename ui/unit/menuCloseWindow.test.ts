@@ -5,16 +5,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { loadSource } from './sourceHarness.ts';
 
-function menu(closedTab: boolean) {
+function menu(closedTab: boolean, attached = false) {
   const calls: string[] = [];
+  const ui = { modalCount: 0, newSessionOpen: false };
   const { handleMenu } = loadSource(new URL('../src/lib/menu.ts', import.meta.url), {
-    './stores/ui.svelte': { ui: { modalCount: 0 } },
-    './stores/workspace.svelte': { ws: { closeActiveTab: () => { calls.push('tab'); return closedTab; } } },
+    './stores/ui.svelte': { ui },
+    './stores/workspace.svelte': { ws: { activeSessionId: 'local', requestRestart: () => calls.push('restart'), requestCloseTab: () => calls.push('kill'), closeActiveTab: () => { calls.push('tab'); return closedTab; } } },
     './router.svelte': { router: { go() {} } },
     './snip': { startSnip() {} },
     './keepAwake.svelte': { keepAwake: { promptCustom() {} } },
     './selectall': { selectAllInFocus() {} },
     './undoredo': { undoRedoInFocus() {}, installUndoKeyGuard: () => () => {} },
+    './stores/computerPane.svelte': { computerPane: { active: attached ? {} : null } },
     './stores/sidePane.svelte': { sidePane: { handleMenu: () => false, nativeState: null, focused: false } },
     './nativePane': { nativePane: { focus: async () => {} } },
     './desktop': { isEmbedded: false, closePopoutWindow: async () => { calls.push('window'); return true; } },
@@ -23,7 +25,7 @@ function menu(closedTab: boolean) {
     './stores/sessionScope': { sessionVerbsApply: () => true },
     './stores/updates.svelte': { updates: { openDialog: (check?: boolean) => calls.push(`updates:${!!check}`), restartNow: async () => { calls.push('restartNow'); } } },
   });
-  return { handleMenu, calls };
+  return { handleMenu, calls, ui };
 }
 
 test('Close Tab with no tab to close closes the pop-out window', () => {
@@ -55,4 +57,11 @@ test('closePopoutWindow never closes the main window or a pane', () => {
   assert.match(src, /if \(!isPopout \|\| isEmbedded\) return false;/);
   const rs = readFileSync(new URL('../../apps/desktop/src-tauri/src/main.rs', import.meta.url), 'utf8');
   assert.match(rs, /"close-window",\s*"Close Window",\s*true,\s*Some\("Cmd\+Shift\+W"\)/, 'File ▸ Close Window (⌘⇧W)');
+});
+
+test('a remote computer keeps native session actions away from the hidden local tab', () => {
+  const m = menu(true, true);
+  for (const action of ['new-session', 'close-tab', 'session-restart', 'session-kill']) m.handleMenu(action);
+  assert.equal(m.ui.newSessionOpen, false);
+  assert.deepEqual(m.calls, []);
 });

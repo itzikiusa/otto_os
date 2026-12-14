@@ -46,6 +46,6 @@ export function binaryFilterOff(
   if (!column?.binary || typeof value !== 'string') return {};
   return {
     disabled: true,
-    title: 'Not for binary columns: the value is shown as base64 text, which the database would compare as text and match nothing. Open the value to copy it as hex.',
+    title: 'Text filters cannot compare raw bytes. Expand the value to copy hex or base64.',
   };
 }

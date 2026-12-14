@@ -275,6 +275,14 @@ test('buildScannedScopeSummary and summarizeFindings report explicit vs historic
   assert.equal(scope.repos[1].name, 'go_casino_kit');
   assert.equal(scope.repos[1].count, 0);
 
+  // A replaced folder can leave the project count unchanged.
+  const changed = buildScannedScopeSummary(detail, ['/work/go_utilities', '/work/replacement']);
+  assert.equal(changed?.headline, 'Report covers 2 repos · 1 unavailable');
+  assert.deepEqual([...(changed?.unavailable ?? [])], ['/work/go_casino_kit']);
+  const reordered = buildScannedScopeSummary(detail, ['/work/go_casino_kit', '/work/go_utilities']);
+  assert.equal(reordered?.headline, 'Scanned all 2 repos');
+  assert.equal(reordered?.unavailable.size, 0);
+
   // Older historical scan with no scanned_roots infers repos from findings.
   const legacyScope = buildScannedScopeSummary(
     { ...detail, scan: { ...baseScan, scanned_roots: [] } },
@@ -385,7 +393,7 @@ test('IdePage routes Security via #/ide/security and IdeSecurityPage polls live 
     new URL('../src/modules/ide/security/IdeSecurityPage.svelte', import.meta.url),
     ['scanPollMs', 'handleScopeSelect', 'scanNow'],
     {
-      base: '/security',
+      base: '/security', acting: false, invalidScope: false,
       active: { id: 'live-1', status: 'running', progress: { stage: 'scanning', elapsed_ms: 500 } },
       selectedScanRoots: null,
       customScopeOpen: false,
@@ -403,6 +411,13 @@ test('IdePage routes Security via #/ide/security and IdeSecurityPage polls live 
     },
   );
   assert.equal(secHandlers.scanPollMs(), 1200);
+  secHandlers.scanNow();
+  assert.equal(posts.length, 0);
+  secHandlers.active = null;
+  secHandlers.invalidScope = true;
+  secHandlers.scanNow();
+  assert.equal(posts.length, 0);
+  secHandlers.invalidScope = false;
   secHandlers.scanNow();
   assert.equal(posts.length, 1);
   assert.equal(posts[0].path, '/security/scans');
@@ -494,6 +509,14 @@ test('securityUiState preserves filters, selected scan, settings, and scope per 
   assert.equal(restoredA.search, 'CVE-2025');
   assert.equal(restoredA.showSuppressed, true);
   assert.deepEqual(Array.from(restoredA.selectedScanRoots), ['/work/go_utilities']);
+
+  assert.equal(initial.reachFilter, 'all');
+  mod.setSecurityUiState('proj-a', { reachFilter: 'needs_review' });
+  assert.equal(mod.getSecurityUiState('proj-a').reachFilter, 'all');
+  mod.setSecurityUiState('proj-a', { reachFilter: 'called', checkFilter: 'secret' });
+  assert.equal(mod.getSecurityUiState('proj-a').reachFilter, 'all');
+  mod.setSecurityUiState('proj-a', { reachFilter: 'called', checkFilter: 'vulnerability' });
+  assert.equal(mod.getSecurityUiState('proj-a').reachFilter, 'called');
 
   const restoredB = mod.getSecurityUiState('proj-b');
   assert.equal(restoredB.selected, 'scan-7');
@@ -751,6 +774,23 @@ test('review gaps includes missing, dependency-only and partial evidence at ever
   assert.equal(summarizeFindings(detail, true, 'all').reachReviewCount, 4);
 });
 
+test('saved formatting notes keep symbol, location and availability with partial step data', () => {
+  const finding: SecurityFinding = {
+    fingerprint: 'formatting', engine: 'sarif', check: 'sast', severity: 'low',
+    root: '/example/alpha', path: 'notes.md', line: 1, rule: 'wrap', title: 'Wrapping', description: '', fix: '',
+  };
+  const roots = [finding.root, '/example/beta', null];
+  const label = (step: Parameters<typeof traceLocation>[1]) => traceLocation(finding, step, roots).label;
+  const step = { symbol: 'wrap [if enabled]', path: 'notes.md', line: 12 };
+  assert.equal(label(step), 'wrap [if enabled] · notes.md:12');
+  assert.equal(label({ ...step, root_index: 1 }), 'wrap [if enabled] · beta/notes.md:12');
+  assert.equal(label({ ...step, root_index: 2 }), 'wrap [if enabled] · Repository unavailable · notes.md:12');
+  assert.equal(label({ symbol: 'wrap' }), 'wrap');
+  assert.equal(label({ path: 'notes.md' }), 'notes.md');
+  assert.equal(label({ line: 3 }), 'Line 3');
+  assert.equal(label({}), 'Location not supplied');
+});
+
 test('trace links and copied labels respect the saved root order and never fall back after removal', () => {
   const finding = makeFinding();
   const step = { root_index: 0, path: 'same.go', line: 3 };
@@ -763,4 +803,31 @@ test('trace links and copied labels respect the saved root order and never fall 
     });
   }
   assert.equal(traceLocation(finding, { path: 'same.go', line: 3 }, []).root, finding.root);
+});
+
+test('Fix available distinguishes adapter boilerplate from specific guidance and upgrades', () => {
+  const fallback = 'Review the Go AST security finding and replace the unsafe construct with a hardened alternative.';
+  const review = makeFinding({
+    fingerprint: 'review', engine: 'gosec', check: 'sast', fixed_version: null,
+    fix: '  ' + fallback + '  ', relevance: 'low_confidence',
+  });
+  const specific = { ...review, fingerprint: 'specific', fix: 'Apply the supplied change for this location.' };
+  const upgrade = makeFinding({ fingerprint: 'upgrade', fix: '', fixed_version: 'v1.2.3' });
+  const imported = { ...review, fingerprint: 'imported', engine: 'sample', fix: ' Review the rule guidance. ' };
+  const rows = [review, imported, specific, upgrade];
+  const options = defaultFilters({ relevanceFilter: 'all', fixAvailableOnly: true });
+  assert.deepEqual(filterFindings(rows, {}, options), [specific, upgrade]);
+  assert.deepEqual(filterFindings(rows, {}, { ...options, fixAvailableOnly: false }), rows);
+});
+
+test('imported producer and precise location are searchable without changing the engine filter', () => {
+  const rows = [16, 47].map(start_column => makeFinding({
+    path: 'labels.ts', line: 6, engine: 'sarif',
+    sarif_source: { name: 'typescript-eslint', version: '8.75.0', start_column },
+  }));
+  const search = (query: string) => filterFindings(rows, {}, defaultFilters({ engineFilter: 'sarif', search: query }));
+  assert.deepEqual(search('typescript-eslint 8.75.0'), rows);
+  assert.deepEqual(search('labels.ts:6:47'), [rows[1]]);
+  assert.deepEqual(search('labels.ts:6:22'), []);
+  assert.deepEqual(filterFindings(rows, {}, defaultFilters({ engineFilter: 'typescript-eslint' })), []);
 });

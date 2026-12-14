@@ -31,7 +31,7 @@
   import { now, nowMinute, rel } from '../../lib/stores/now.svelte';
   import { sessionUsage } from '../../lib/stores/sessionUsage.svelte';
   import { sessionUsageLabel } from '../../lib/sessionUsage';
-  import { suspendedNote } from '../../lib/status';
+  import { suspendedNote } from '../../lib/suspendedNote';
   import { idleSuspend } from '../../lib/stores/idleSuspend.svelte';
   import { suspendHint } from '../../lib/idleSuspend';
   import { ui } from '../../lib/stores/ui.svelte';

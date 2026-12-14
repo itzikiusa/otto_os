@@ -37,6 +37,7 @@ mod held_proc;
 mod keep_awake;
 mod loop_guard;
 mod mask;
+mod mcp_reload;
 mod outcome;
 mod paging;
 mod peers;
@@ -1252,6 +1253,7 @@ impl AgentRuntime {
     pub async fn prompt_with(&self, id: &Id, req: &RuntimePromptReq) -> Result<RuntimePromptResp> {
         let live = self.live(id).await?;
         let _prompt = live.prompt_lock.lock().await;
+        mcp_reload::check_pending(&live.lock())?;
         self.cancel_resume(id).await; // new input (a switch, a fresh start) takes over
         otto_telemetry::context::measure_result(
             "threads.prompt",
@@ -1945,6 +1947,7 @@ fn has_person_entry_raw(row: &otto_state::RawRuntimeEntityRow) -> bool {
 }
 
 fn check_can_prompt(st: &State) -> Result<()> {
+    mcp_reload::check_pending(st)?;
     if st.session.status == RuntimeSessionStatus::Closed {
         return Err(Error::Conflict("the session is closed".into()));
     }

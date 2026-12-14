@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { openPage, expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { taskEvidence, taskTheme } from './task-evidence';
 
 const account = { id: 'ux-account', name: 'Cloud review account', region: 'eu-west-1', auth_mode: 'profile', profile: 'review', environment: 'staging', created_by: 'root', created_at: '', updated_at: '' };
 const caps = { server_version: 'v1.30.3', metrics_server: true, argo_rollouts: true, argocd: true, checked_at: '' };
@@ -49,6 +50,36 @@ async function cloudFixture(page: Page) {
 
 test.setTimeout(90_000);
 test.beforeEach(async ({ page }) => cloudFixture(page));
+
+test('AWS overview opens and reopens the lazy access editor without changing the account', async ({ page }) => {
+  await taskTheme(page);
+  const writes: string[] = [];
+  await page.route('**/api/v1/access/aws_account/ux-account**', route => {
+    const req = route.request();
+    if (req.method() !== 'GET') {
+      writes.push(req.method());
+      return route.fulfill({ status: 405 });
+    }
+    const path = new URL(req.url()).pathname;
+    if (path.endsWith('/subjects')) return route.fulfill({ json: { users: [], groups: [], roles: [] } });
+    if (path.endsWith('/capabilities')) return route.fulfill({ json: { mode: 'legacy', operations: {} } });
+    return route.fulfill({ json: { kind: 'aws_account', resource_id: account.id, mode: 'legacy', revision: 0, rules: [] } });
+  });
+  await openPage(page, 'aws');
+  const card = page.getByTestId('aws-account-card').filter({ hasText: account.name });
+  const dialog = page.getByRole('dialog', { name: 'Manage access' });
+  for (const pass of ['first', 'reopen']) {
+    await card.getByRole('button', { name: /Actions for/ }).click();
+    await page.getByRole('menuitem', { name: 'Manage access…' }).click();
+    await expect(dialog.getByRole('navigation', { name: 'Access views' })).toBeVisible();
+    await expectFullyInViewport(page, dialog);
+    await taskEvidence(page, 'aws-access-' + pass);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(card).toBeVisible();
+  }
+  expect(writes).toEqual([]);
+});
 
 test('Kubernetes Enter activates focused kind button', async ({ page }) => {
   await openPage(page, 'kubernetes/ux-cluster/pods');
@@ -105,7 +136,7 @@ for (const variant of [
   { name: 'phone-light', theme: 'native', scheme: 'light', width: 375, height: 812, rtl: false },
   { name: 'tablet-rtl', theme: 'native', scheme: 'dark', width: 1024, height: 768, rtl: true },
 ]) {
-  test(`loaded cloud screens fit ${variant.name}`, async ({ page }) => {
+  test(`loaded cloud screens fit ${variant.name}`, async ({ page }, info) => {
     await page.setViewportSize(variant);
     await page.addInitScript(v => {
       localStorage.setItem('otto_theme', v.theme);
@@ -118,7 +149,7 @@ for (const variant of [
     await expectNoHorizontalOverflow(page);
     // The ✕ sits in the drawer chrome (DetailPane), outside the testid'd body on a phone sheet.
     await expectFullyInViewport(page, page.getByRole('button', { name: 'Close instance details' }));
-    await page.screenshot({ path: `/tmp/otto-ux-cloud-${variant.name}-aws-loaded.png` });
+    await page.screenshot({ path: info.outputPath(`otto-ux-cloud-${variant.name}-aws-loaded.png`) });
     await openPage(page, `kubernetes/ux-cluster/pods/default/${pod.name}`);
     const drawer = page.getByTestId('k8s-drawer');
     await drawer.getByRole('tab', { name: 'Logs', exact: true }).click();
@@ -127,7 +158,7 @@ for (const variant of [
     await expect(drawer.getByText('checkout started', { exact: true })).toBeHidden();
     await expectNoHorizontalOverflow(page);
     await expectFullyInViewport(page, page.getByRole('button', { name: 'Close Pod details' }));
-    await page.screenshot({ path: `/tmp/otto-ux-cloud-${variant.name}-kubernetes-loaded.png` });
+    await page.screenshot({ path: info.outputPath(`otto-ux-cloud-${variant.name}-kubernetes-loaded.png`) });
   });
 }
 

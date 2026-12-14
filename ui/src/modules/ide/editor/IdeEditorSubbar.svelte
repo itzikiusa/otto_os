@@ -29,7 +29,7 @@
   import type { IdeOutlineNode } from './ideLangAnalyzer';
   import { collapseIdeCrumbs, ideCrumbAbsPath, ideSymbolChainAt, ideSymbolSiblings } from './ideCrumbs';
   import { openIdeEditorMoreMenu } from './ideEditorMoreMenu';
-  import { isMultiLine } from '../filetools/send/pasteSafety';
+  import { isMultiLine } from '../../../lib/pasteSafety';
   import SessionPickerModal from '../filetools/send/SessionPickerModal.svelte';
   import type { IdeGutterHunk } from '../git/ideGutterHunks';
 

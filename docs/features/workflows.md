@@ -1320,6 +1320,78 @@ opens the new workflow in the editor.
    - **Game pipelines** (`game-slots` / `game-crash` / `game-scratch`), each chaining
      an agent design step into the game engine + verifier scaffold.
 
+### Record a workflow (opt-in)
+`modules/workflows/recording/`. **New workflow ▸ Record steps…** asks first and lists
+exactly what can be kept; nothing is observed before **Start recording**.
+- **Named semantic actions only** (`recordingModel.ts` allowlist): a Jenkins build
+  opened in CI/CD (controller id, job, build number — read from the console's
+  `taskTargets.ci` reader), the Otto page moved to (module name only, removed from
+  the draft), and outward actions Otto already sent with an action receipt
+  (`lib/receipts`: queue a Jenkins build, start a workflow, Jira comment by issue
+  key, PR approve/close/request changes). Never keystrokes, typed text, secrets,
+  bodies, build parameters, URLs, titles or log lines; a refused/unsent receipt is
+  not an action. Sources are listened to only while recording, in the workspace
+  it started in (leaving it pauses the recording).
+- **Visible state**: a recording bar on every page (red dot + words) with
+  **Pause / Resume**, **Stop** and **Discard**. Paused stretches capture nothing,
+  and the build on screen when you resume is not an action. A reload ends a
+  recording; nothing runs in the background.
+- **Stop** stores a local draft on this device (`localStorage`, per user +
+  workspace, re-validated on read) and opens **Review recorded workflow**.
+  If the device cannot save the draft, recording pauses. Keep the window
+  open, free up storage and choose **Stop** again. No workflow is created
+  or run until you explicitly choose to do so.
+- **Review** (`recordingDraft.ts`): each distinct build becomes a required run
+  parameter (`build`, `build_2`…; the start form's hint keeps the recorded and
+  reviewed numbers) and a read-only agent step; each outward action becomes a
+  **Human Approval** gate followed by a "You do it" log step (Otto never repeats it
+  by itself). Steps can be dropped or given an edge condition; *Needs permission
+  to* and *Not automated* list what the workflow needs; **Preview** shows the
+  replay with the typed inputs (change the build number to preview another build).
+  **Close** keeps the draft, **Discard draft…** forgets it — neither creates,
+  runs or schedules anything. **Create workflow** saves it (no trigger, no
+  schedule) and opens it in the editor; a replay stops at each approval.
+
+### Investigations (local, with a reviewed handoff)
+`modules/workflows/investigations/`. **New workflow ▸ Investigations…** keeps saved
+investigations **on this device, for you, in the current workspace only**
+(`localStorage`, keyed per user + workspace, re-validated on read; nothing is sent
+to the daemon). An investigation has a question, an environment and a time range,
+and only what you add yourself:
+- **Observations** — an excerpt you paste, frozen when added (remove only, never
+  edited), with its source and source time.
+- **Live links** — an Otto page (a route such as `ci`; never a URL) that may have
+  changed since. **Use the open CI build** fills one from the build open in CI/CD.
+- **Hypotheses** — editable, with a status, attributed to you or to a named agent
+  ("Agent suggestion · <name>").
+- **Related** deployments, commits, issues and incidents with source times; one
+  without a reference or a time shows **Missing link**; unanswered questions.
+Evidence from another environment is **refused**, never re-scoped (start a
+separate investigation); evidence outside the time range is marked.
+
+**Scope (runtime evidence).** An investigation can be **pinned to one connection**
+(name, environment, account, region, cluster, namespace). Pinning a connection
+from another environment is refused — a staging investigation never switches to
+production. New evidence takes its cues from the pin (connection, account,
+region, cluster, namespace, plus deployment and revision) and keeps them;
+evidence from a different connection is refused, and a different account /
+region / cluster / namespace is added but explained as *kept apart, not joined*.
+The scope panel lists why things don't join (several clusters, a deployment
+without a revision, a related deployment with no evidence from that revision,
+evidence with no cues). **Changing the connection** marks evidence gathered under
+the old one *Stale · from <connection>* and disables its **Open live**; pinning
+the old connection again clears the mark. The handoff carries the cues, the pin
+and the stale marks. The cues are typed or carried from the pin — Otto doesn't
+read them from Kubernetes, AWS or container views yet.
+
+**Prepare handoff…** builds an editable summary with source references, the
+material you excluded, unanswered questions and attributed agent suggestions, and
+previews it for an audience (only me, workspace members, a restricted observer,
+outside Otto). Restricted evidence is withheld from restricted observers and
+outside audiences and is counted, never named, in the text. **Outside Otto** asks
+again before copying; Otto creates no ticket and sends no message — the handoff is
+only ever copied by you. Cancel sends nothing.
+
 ### Edit (`editor/EditorPage.svelte`, `#/workflows/<wf>`)
 - The canvas lays the graph out **top to bottom** on every render (no dragging
   steps around, no "Tidy") and fits it on open; **+ / − / Fit** in the zoom pill,

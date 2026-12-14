@@ -1,10 +1,11 @@
 import { request, type FullConfig } from '@playwright/test';
 import { execFileSync, execSync, spawn } from 'node:child_process';
 import { orphanHolders } from './holders';
+import { checkFixturePort } from './fixture-port';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';import { tmpdir, homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TelemetryConfig, TelemetryStatus } from '../src/lib/api/types';
-import globalTeardown from './global-teardown.ts';
+import globalTeardown, { ownFixture } from './global-teardown.ts';
 
 /** Every built-in sidebar module id, read from the registry's source
  *  (lib/sidebar.ts imports Svelte types the e2e tsconfig cannot load). */
@@ -53,6 +54,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
   if (!existsSync(OTTOD)) {
     throw new Error(`[e2e] ottod binary not found at ${OTTOD} (set OTTO_E2E_BIN or install Otto)`);
   }
+  await checkFixturePort(PORT);
   // Holders an earlier run left behind (its teardown never ran): say so.
   const leftovers = orphanHolders(OTTOD);
   if (leftovers.length) {
@@ -119,6 +121,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
   // eslint-disable-next-line no-console
   console.log(`[e2e] launching test daemon: ${OTTOD}\n[e2e]   OTTO_DATA_DIR=${dataDir} OTTO_PORT=${PORT}`);
 
+  const launchAt = performance.now();
   const child = spawn(OTTOD, [], {
     env: {
       ...process.env,
@@ -188,6 +191,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
   const deadline = Date.now() + 90_000;
   let healthy = false;
   while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) break;
     try {
       const r = await ctx.get(`${API}/health`, { timeout: 2_000 });
       if (r.ok()) {
@@ -199,7 +203,8 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     }
     await new Promise((r) => setTimeout(r, 500));
   }
-  if (!healthy) {
+  if (!healthy || child.exitCode !== null || child.signalCode !== null) {
+    await ctx.dispose();
     try {
       child.kill('SIGKILL');
     } catch {
@@ -208,6 +213,9 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     throw new Error(`[e2e] test daemon never became healthy at ${API}/health`);
   }
 
+  // Upper bound including the existing 500 ms polling interval, not a native
+  // app launch time. Used only in the opt-in performance fixture.
+  const timing = process.env.OTTO_E2E_PERF_DIR ? { firstHealthMs: performance.now() - launchAt } : {};
   // Onboard root (valid only while 0 users — always true on a fresh data dir).
   const onb = await ctx.post(`${API}/onboarding/root`, {
     data: { password: PASSWORD, display_name: 'E2E Root' },
@@ -284,7 +292,8 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     command: execFileSync('ps', ['-p', String(child.pid), '-o', 'command='], { encoding: 'utf8' }).trim(),
     startedAt: execFileSync('ps', ['-p', String(child.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim(),
   } : undefined;
-  writeFileSync(META_FILE, JSON.stringify({ pid: child.pid, dataDir, port: PORT, ...(telemetry ? { telemetry, ...identity } : {}) }));
+  writeFileSync(META_FILE, JSON.stringify({ pid: child.pid, dataDir, port: PORT, ...timing, ...(telemetry ? { telemetry, ...identity } : {}) }));
+  ownFixture(child.pid, dataDir);
   if (telemetry) {
     try {
       const headers = { Authorization: `Bearer ${token}` };

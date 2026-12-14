@@ -19,11 +19,12 @@
   import Icon from '../../lib/components/Icon.svelte';
   import type { QueryResult } from '../../lib/api/types';
   import type { EditFlow } from './EditFlow.svelte';
+  import { gridValue } from '../../lib/database/blob-text';
   import { CELL_MAX, cellDisplay, cellStr, clip, copyWithToast, isComplex, previewJson } from './results-format';
   import { registerFindProvider } from '../../lib/findProviders';
   import { autoWidthCh, columnKind, columnZone, edgeAt, MIN_CH, moveColumn, pinFirst, rowNumberWidthCh, visibleOrder, withHidden, type ColumnKind } from './grid-format';
   import { buildCell, editorCell, hpadCell, sameSig, widthStyle } from './grid-cells';
-  import { cellRange, navTarget, nextCell, paintFocus, paintRange, rangeStats, rangeTsv, type GridPos } from './grid-range';
+  import { cellRange, describeActiveCell, navTarget, nextCell, paintFocus, paintRange, rangeStats, rangeTsv, type GridPos } from './grid-range';
   import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
   import { catchPaste, clipboardBlock, pasteNote, planPaste, rememberCopy, type PastePlan } from './grid-paste';
   import { registerSelectAll } from '../../lib/selectall';
@@ -148,12 +149,7 @@
   let pxPerCh = $state(7.2);
   let rnPx = $state(60);
 
-  // Track the scroll viewport height with a ResizeObserver rather than a plain
-  // `bind:clientHeight`. On mobile the flex height chain isn't settled at first
-  // paint, so the bind reads 0 → virtualization computes a tiny/empty window and
-  // the grid looks blank. The observer fires again once layout distributes the
-  // height (and on every later resize/orientation change), so `viewportH` — and
-  // the `endIdx` $derived that reads it — recalculates and rows render.
+  // Mobile flex heights can start at zero. Observe until layout settles and on resize.
   $effect(() => {
     const el = scrollEl;
     if (!el) return;
@@ -161,8 +157,12 @@
     viewportW = el.clientWidth;
     rtl = getComputedStyle(el).direction === 'rtl';
     const ro = new ResizeObserver(() => {
+      // Keep a visible cursor on shrink, but respect manual scrolling away from it.
+      const row = el.clientHeight < viewportH && document.activeElement === el ? focusCell?.r : undefined;
+      const keep = row !== undefined && row * ROW_H < el.scrollTop + viewportH - HEAD_H;
       viewportH = el.clientHeight;
       viewportW = el.clientWidth;
+      if (keep && row * ROW_H >= el.scrollTop) ensureRowVisible(row);
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -404,7 +404,7 @@
       count: () => viewRows.length,
       text: (i) => {
         const r = viewRows[i];
-        return r ? cols.map((ci) => findCellText(r.row[ci])).join('\t') : '';
+        return r ? cols.map((ci) => findCellText(gridValue(result, ci, r.row[ci]))).join('\t') : '';
       },
       reveal: async (i) => {
         if (!scrollEl) return;
@@ -519,7 +519,6 @@
   const rangeCells = (g: NonNullable<typeof range>) => viewRows.slice(g.r0, g.r1 + 1).flatMap((v) => cols.slice(g.c0, g.c1 + 1).map((ci) => v.row[ci]));
   let rangeFrom: GridPos | null = null;
 
-  // ── Delegated cell events ───────────────────────────────────────────────
   // One click / dblclick / contextmenu listener on <tbody> instead of three
   // closures (plus an Icon component) per rendered cell: a scroll step that
   // swaps in 40 rows × 30 columns no longer allocates ~3,600 handlers. Each
@@ -577,7 +576,7 @@
   function onBodyDblClick(e: MouseEvent): void {
     const h = cellHit(e);
     if (!h || h.expand) return;
-    if (h.kind === 'u') {
+    if (h.kind === 'u' || result.columns[h.ci]?.binary) {
       flow.openCell(cellValue(h), h.idx, h.ci);
     } else if (h.kind === 'j') {
       flow.openCell(cellValue(h), h.idx, h.ci);
@@ -616,10 +615,8 @@
   /** Fill a body row's data cells. Runs in the row's attachment effect: it
    *  re-runs (rebuilding that row) when anything the cells' markup reads
    *  changes — columns / order / kinds / editability, the open editor's
-   *  position, parked drafts, the search needle, Expand-JSON. Widths and the
-   *  keyboard ring are read untracked here and patched by `rowWidths` /
-   *  the focus effect below, so a column drag or an arrow key rebuilds
-   *  nothing. */
+   *  position, parked drafts, the search needle, Expand-JSON. Widths and focus
+   *  are read untracked so a column drag or arrow key rebuilds nothing. */
   function rowCells(row: unknown[], idx: number): Attachment<HTMLTableRowElement> {
     return (tr) => {
       const order = cols;
@@ -681,7 +678,7 @@
           const td =
             ci === editCol
               ? editorCell(flow, ci, pos, widthStyle(widthFor(ci)), (r, step) => editNextCell(r, ci, step), focusEditor)
-              : buildCell(row[ci], idx, ci, pos, {
+              : buildCell(gridValue(result, ci, row[ci]), idx, ci, pos, {
                   kind: kindsNow[ci],
                   editable: editableNow[ci],
                   widthCh: widthsCh[ci],
@@ -692,6 +689,8 @@
                   focused: pos === focusPos,
                   pinLeftCh: pinsNow.get(ci) ?? null,
                 });
+          // Late metadata can replace the focused cell without moving focus.
+          if (pos === focusPos && ci !== editCol && !mini) describeActiveCell(td, pos, columns[ci]?.name ?? '', activeCellDomId);
           cells.set(pos, td);
           return td;
         };
@@ -850,7 +849,7 @@
       // A real text selection keeps the native copy.
       if (window.getSelection()?.toString()) return;
       e.preventDefault();
-      const text = v === null || v === undefined ? '' : cellStr(v);
+      const text = v === null || v === undefined ? '' : cellStr(gridValue(result, ci, v));
       rememberCopy(text, v === null || v === undefined ? null : text); // NULL pastes back as NULL (C-288)
       void copyWithToast(text, ['Copied', 'Cell value copied']);
       return;
@@ -1029,7 +1028,7 @@
             {#if fkTargets && fkTargets.length > 0}<span class="th-fk" title="Foreign key → {fkTargets.join(', ')}">FK</span>{/if}
             <span class="th-sort-ind" class:on={sortCol === ci || !!thenMark(ci)} aria-hidden="true">{sortCol === ci ? (sortDir === 'asc' ? '▲' : '▼') : thenMark(ci) || '↕'}</span>
           </span>
-          <span class="th-type">{c.type_hint ?? ' '}{#if zoneOf(c)}<span class="th-zone" data-testid="db-col-zone"> · {zoneOf(c)?.label}</span>{/if}</span>
+          <span class="th-type">{c.type_hint ?? ' '}{#if zoneOf(c)}<span class="th-zone" data-testid="db-col-zone">&nbsp;· {zoneOf(c)?.label}</span>{/if}</span>
         </span>
       </button>
       <span role="presentation" class="th-resize" class:active={dragCol === ci} title="Drag to resize · double-click to fit"
@@ -1324,6 +1323,7 @@
   /* Fixed row height keeps the virtualization math exact (ROW_H in script). */
   .grid tbody :global(td) {
     box-sizing: border-box;
+    padding-block: var(--sp-1);
     height: 26px;
   }
   /* Expand-JSON mode: taller uniform rows (matches ROW_H via --row-h) so the

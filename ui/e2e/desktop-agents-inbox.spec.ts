@@ -1,4 +1,6 @@
-import { test, expect, type APIRequestContext, type Page, type Request } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Page, type Locator, type Request } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+import { expectFullyInViewport } from './helpers';
 import { apiCtx, seedWorkspace } from './seed';
 
 // The Agents inbox (spec A1): every session in one list beside the canvas —
@@ -13,7 +15,8 @@ const ids: Record<string, string> = {};
 const SHOTS = process.env.OTTO_E2E_SHOTS;
 
 test.beforeEach(async ({ page }, info) => {
-  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
+  const webkit = /^(session (overview|presets)|inbox keyboard) /.test(info.title);
+  test.skip(info.project.name !== 'desktop-browser' && !(webkit && info.project.name === 'desktop-webkit'), 'desktop inbox');
   ({ ctx, base } = await apiCtx());
   wsId = await seedWorkspace(ctx, base);
   for (const title of TITLES) {
@@ -147,6 +150,7 @@ test('select mode: Tile lays the checked sessions out side by side', async ({ pa
   const count = (await selectionCount.boundingBox())!;
   const archive = (await page.getByTestId('agents-archive-selected').boundingBox())!;
   expect(count.x + count.width).toBeLessThanOrEqual(archive.x + 0.5);
+  expect(await selectionCount.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
   await expect(page.locator('[data-testid="agents-inbox"] .side-pane-head.selecting')).toBeVisible();
   if (SHOTS) for (const s of ['light', 'dark'] as const) { await scheme(page, s); await page.screenshot({ path: `${SHOTS}/agents-select-mode-1440-${s}.png`, animations: 'disabled' }); }
   await page.getByTestId('agents-select-more').click();
@@ -188,7 +192,9 @@ test('a row opens its session; rename from the row menu; hide and show the list;
   await page.reload();
   await expect(page.getByTestId('show-list-pane')).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId('agents-inbox')).toBeHidden();
-  // (A focused terminal keeps ⌘B for itself: lib/keys.ts.)
+  // The lazy terminal initially focuses when it mounts. Wait before blurring
+  // it so it cannot reclaim ⌘B between blur and the keypress (lib/keys.ts).
+  await expect(page.locator(`[data-pane-key][data-session="${ids.Seedorf}"] .xterm-helper-textarea`).first()).toBeAttached();
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await page.keyboard.press('Meta+b');
   await expect(page.getByTestId('agents-inbox')).toBeVisible();
@@ -563,4 +569,617 @@ test('a thread in another workspace opens as an Agents pane, with a shortcut to 
   } finally {
     await ctx.post(`${base}/api/v1/runtime-sessions/${id}/close`);
   }
+});
+
+async function seedWorker() {
+  const created = await ctx.post(`${base}/api/v1/workspaces/${wsId}/sessions`, {
+    data: { kind: 'agent', provider: 'shell', title: 'Pirlo worker', cwd: '/tmp', meta: { origin: 'e2e', parent_session_id: ids.Pirlo } },
+  });
+  expect(created.ok(), await created.text()).toBeTruthy();
+  return (await created.json()).id as string;
+}
+
+test('search reports the number of matches and Enter follows the visible delegation order', async ({ page }) => {
+  const worker = await seedWorker();
+  await page.goto(`/#/agents/${ids.Seedorf}`);
+  await expect(rows(page)).toHaveCount(4, { timeout: 20_000 });
+  const search = page.getByTestId('agents-search');
+  const count = page.getByTestId('agents-match-count');
+  await search.fill('pirlo');
+  await expect(count).toHaveText('2 of 4 sessions');
+  await expect(rows(page).first().getByTestId(`agents-row-${ids.Pirlo}`)).toBeVisible();
+  for (const s of ['light', 'dark'] as const) {
+    await scheme(page, s);
+    if (SHOTS) await page.getByTestId('agents-inbox').screenshot({ path: `${SHOTS}/agents-search-${s}.png`, animations: 'disabled' });
+  }
+  await search.press('Enter');
+  await expect(page.getByTestId(`agents-row-${ids.Pirlo}`)).toHaveClass(/selected/);
+  await search.fill('worker');
+  await expect(count).toHaveText('1 of 4 sessions');
+  await search.press('Enter');
+  await expect(page.getByTestId(`agents-row-${worker}`)).toHaveClass(/selected/);
+  await search.fill('x'.repeat(300));
+  await expect(count).toHaveText('0 of 4 sessions');
+  await search.press('Escape');
+  await expect(count).toHaveCount(0);
+  await expect(rows(page)).toHaveCount(4);
+});
+
+async function verifyDialog(page: Page, modal: Locator, name: string, target: Locator) {
+  const original = page.viewportSize()!;
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(modal).toBeVisible();
+    await target.scrollIntoViewIfNeeded();
+    await expect.poll(() => modal.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return r.left >= -1 && r.right <= innerWidth + 1 && r.top >= -1 && r.bottom <= innerHeight + 1 &&
+        el.scrollWidth <= el.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1;
+    })).toBe(true);
+    await expect(target).toBeInViewport({ ratio: 0.95 });
+    for (const theme of ['light', 'dark'] as const) {
+      await scheme(page, theme);
+      await modal.evaluate(el => Promise.all(el.getAnimations({ subtree: true })
+        .filter(a => a.effect?.getComputedTiming().iterations === 1)
+        .map(a => a.finished.catch(() => undefined))));
+      expect(await page.locator('.toast.error').allTextContents()).toEqual([]);
+      if (name.endsWith('rtl')) await expect(modal).toHaveCSS('direction', 'rtl');
+      const { violations } = await new AxeBuilder({ page }).include('.sheet[role="dialog"]')
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+      const blocking = violations.filter(v => v.impact === 'serious' || v.impact === 'critical');
+      expect.soft(blocking.map(v => [v.id, v.nodes.map(n => [n.target, n.failureSummary])]), name + ' ' + width + ' ' + theme).toEqual([]);
+      if (SHOTS) await modal.screenshot({ path: `${SHOTS}/${test.info().project.name}-${name}-${width}-${theme}.png`, animations: 'disabled' });
+    }
+  }
+  await page.setViewportSize(original);
+}
+
+test('session overview exposes waiting workers even when the inbox search hides them', async ({ page }) => {
+  const workers: string[] = [];
+  for (let i = 1; i <= 17; i++) {
+    const created = await ctx.post(`${base}/api/v1/workspaces/${wsId}/sessions`, {
+      data: { kind: 'agent', provider: 'shell', title: `Build check ${i}`, cwd: '/tmp', meta: { origin: 'e2e', parent_session_id: ids.Pirlo } },
+    });
+    expect(created.ok()).toBe(true);
+    workers.push((await created.json()).id as string);
+  }
+  await page.goto(`/#/agents/${ids.Seedorf}`);
+  await expect(rows(page)).toHaveCount(20, { timeout: 20_000 });
+  await page.evaluate(async (waiting) => {
+    const path = '/src/lib/stores/workspace.svelte.ts';
+    const { ws } = await import(/* @vite-ignore */ path);
+    for (const id of waiting) ws.markNeedsYou(id);
+  }, [workers[2], workers[11]]);
+  await page.getByTestId('agents-search').fill('seedorf');
+  await expect(rows(page)).toHaveCount(1);
+  await page.getByTestId('agents-inbox-more').click();
+  await page.getByRole('menuitem', { name: 'Session overview…' }).click();
+  const modal = page.getByRole('dialog', { name: 'Session overview' });
+  await expect(modal).toContainText('20 sessions');
+  await modal.getByRole('button', { name: 'Needs review (2)' }).click();
+  const waiting = modal.getByRole('button', { name: /Build check/ });
+  await expect(waiting).toHaveCount(2);
+  await expect(waiting.first()).toContainText('Delegated by Pirlo');
+  await verifyDialog(page, modal, 'overview', waiting.first());
+  const target = waiting.filter({ hasText: 'Build check 12' });
+  await target.focus();
+  await expect(target).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(modal).toHaveCount(0);
+  await page.getByTestId('agents-search').clear();
+  await expect(page.getByTestId(`agents-row-${workers[11]}`)).toHaveClass(/selected/);
+  await expect(rows(page)).toHaveCount(20);
+});
+
+test('session overview distinguishes last-known status, missing usage and a real zero', async ({ page }) => {
+  let calls = 0;
+  await page.route('**/sessions/usage?days=30', route => {
+    if (++calls === 1) return route.fulfill({ status: 400, json: { error: 'Unavailable' } });
+    return route.fulfill({ json: { available: true, days: 30, sessions: [
+      { session_id: ids.Pirlo, workspace_id: wsId, cost_usd: 0, events: 1 },
+      { session_id: ids.Inzaghi, workspace_id: wsId, cost_usd: 0, events: 0 },
+    ] } });
+  });
+  await page.goto('/#/agents');
+  await expect(rows(page)).toHaveCount(3);
+  await page.getByTestId('agents-inbox-more').click();
+  await page.getByRole('menuitem', { name: 'Session overview…' }).click();
+  const modal = page.getByRole('dialog', { name: 'Session overview' });
+  await expect(modal).toContainText('Couldn’t load usage');
+  await modal.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(modal).toContainText('Last 30 days');
+  await expect(modal.getByText('$0.00', { exact: true })).toHaveCount(1);
+  expect(calls).toBe(2);
+  await page.evaluate(async () => {
+    const path = '/src/lib/stores/workspace.svelte.ts';
+    const { ws } = await import(/* @vite-ignore */ path);
+    ws.sessionsError = 'Offline';
+  });
+  await expect(modal).toContainText('Updates are delayed for 3 sessions');
+  await expect(modal.getByText('Last known · Refresh to confirm')).toHaveCount(3);
+  await verifyDialog(page, modal, 'overview-stale', modal.getByText('Last known · Refresh to confirm').first());
+  await page.keyboard.press('Escape');
+  await expect(modal).toHaveCount(0);
+});
+
+test('session presets survive reload and apply explicitly without starting anything or storing the draft', async ({ page }) => {
+  await page.goto('/#/agents');
+  const openOptions = async () => {
+    await expect(rows(page)).toHaveCount(3);
+    await page.keyboard.press('Meta+t');
+    const modal = page.getByRole('dialog', { name: 'New session' });
+    await modal.getByTestId('ns-options').click();
+    return modal;
+  };
+  const modal = await openOptions();
+  await modal.getByRole('radio', { name: /shell/i }).click();
+  await modal.locator('#ns-title').fill('private draft');
+  await modal.getByRole('button', { name: 'Save as preset…' }).click();
+  const save = page.getByRole('dialog', { name: 'Save session preset' });
+  await save.locator('.cf-input').fill('Local work');
+  await save.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(modal.locator('#ns-preset')).toHaveValue('Local work');
+  const raw = await page.evaluate(() => Object.entries(localStorage).find(([k]) => k.startsWith('otto.launch.presets.v1.'))?.[1]);
+  expect(JSON.parse(raw ?? '[]')).toEqual([{ name: 'Local work', provider: 'shell', model: '', effort: null }]);
+  await page.reload();
+  await openOptions();
+  await modal.getByRole('radio', { name: /claude/i }).click();
+  await modal.locator('#ns-title').fill('Another draft');
+  await modal.locator('#ns-preset').selectOption('Local work');
+  await expect(modal.getByRole('radio', { name: /claude/i })).toHaveAttribute('aria-checked', 'true');
+  const apply = modal.getByRole('button', { name: 'Apply preset' });
+  await verifyDialog(page, modal, 'preset', apply);
+  await modal.locator('#ns-preset').focus();
+  // WebKit on macOS uses Option-Tab for all keyboard targets, including buttons.
+  await page.keyboard.press(test.info().project.name === 'desktop-webkit' ? 'Alt+Tab' : 'Tab');
+  await expect(apply).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(modal.getByRole('radio', { name: /shell/i })).toHaveAttribute('aria-checked', 'true');
+  await expect(modal.locator('#ns-title')).toHaveValue('Another draft');
+  await expect(rows(page)).toHaveCount(3);
+  await page.setViewportSize({ width: 390, height: 640 });
+  await modal.getByRole('button', { name: 'Preset actions' }).click();
+  const remove = page.getByRole('menuitem', { name: 'Remove preset' });
+  await expectFullyInViewport(page, remove);
+  await remove.click();
+  await page.getByRole('dialog', { name: 'Remove Local work' }).getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(modal.locator('#ns-preset')).toBeDisabled();
+});
+
+test('session presets preview only the intended allowance and block missing choices', async ({ page }) => {
+  await page.route('**/api/v1/usage/limits*', route => {
+    const stamp = new Date(Date.now() - 90_000).toISOString();
+    const account = (key: string, left: number) => ({
+      key, provider: 'claude', label: key, source: key === 'default' ? 'default' : 'account',
+      account_id: key === 'default' ? null : key, status: 'ok', reason: null, plan: null,
+      limit_reached: null, credits: null, taken_at: stamp,
+      windows: [{ id: 'secondary', name: 'Weekly', window_minutes: 10080, left_percent: left,
+        used_percent: 100 - left, resets_at: null, reset_since_snapshot: false }],
+    });
+    return route.fulfill({ json: { generated_at: stamp, stale_after_secs: 1800,
+      accounts: [account('other', 75), account('default', 40)] } });
+  });
+  await page.goto('/#/agents');
+  await expect(rows(page)).toHaveCount(3);
+  await page.evaluate(async workspace => {
+    const path = '/src/lib/stores/auth.svelte.ts';
+    const { auth } = await import(/* @vite-ignore */ path);
+    const preset = { provider: 'claude', model: '', effort: null };
+    localStorage.setItem('otto.launch.presets.v1.' + JSON.stringify([auth.me.id, workspace, 'terminal']),
+      JSON.stringify([{ ...preset, name: 'Review' }, { ...preset, name: 'Legacy', model: 'archived-'.repeat(24) }]));
+  }, wsId);
+  await page.keyboard.press('Meta+t');
+  const modal = page.getByRole('dialog', { name: 'New session' });
+  await modal.getByTestId('ns-options').click();
+  const presets = modal.locator('#ns-preset');
+  await presets.selectOption('Review');
+  await expect(modal).toContainText('Weekly 40% left');
+  await expect(modal.getByRole('group', { name: 'Preset preview' })).toBeInViewport({ ratio: 0.95 });
+  await expect(modal).not.toContainText('75% left');
+  const apply = modal.getByRole('button', { name: 'Apply preset' });
+  await verifyDialog(page, modal, 'preset-allowance', apply);
+  await presets.selectOption('Legacy');
+  await expect(modal).toContainText('Model missing');
+  await expect(apply).toBeDisabled();
+  await page.evaluate(async () => {
+    const path = '/src/lib/stores/ui.svelte.ts';
+    const { ui } = await import(/* @vite-ignore */ path);
+    ui.setDirection('rtl');
+  });
+  await verifyDialog(page, modal, 'preset-missing-rtl', modal.getByText(/Model missing/));
+  await expect(rows(page)).toHaveCount(3);
+});
+
+async function captureInbox(page: Page, label: string) {
+  if (!SHOTS) return;
+  for (const mode of ['light', 'dark'] as const) {
+    await scheme(page, mode);
+    await page.getByTestId('agents-inbox').screenshot({ path: `${SHOTS}/${label}-${mode}.png`, animations: 'disabled' });
+  }
+}
+
+test('inbox keyboard keeps composition and selection in the search field', async ({ page }) => {
+  const worker = await seedWorker();
+  await page.goto(`/#/agents/${ids.Seedorf}`);
+  await expect(rows(page)).toHaveCount(4);
+  const search = page.getByTestId('agents-search');
+  const select = page.getByTestId('agents-select-toggle');
+  const target = page.getByTestId(`agents-row-${worker}`).locator('.tr-main');
+  await select.press('Enter');
+  await search.fill('worker');
+  await expect(page.getByTestId('agents-match-count')).toHaveText('1 of 4 sessions');
+  for (const init of [{ key: 'ArrowDown', isComposing: true }, { key: 'Enter', isComposing: true },
+    { key: 'Enter', keyCode: 229 }, { key: 'Escape', isComposing: true }]) {
+    await search.dispatchEvent('keydown', { ...init, bubbles: true, cancelable: true });
+    await expect(search).toBeFocused();
+    await expect(search).toHaveValue('worker');
+    await expect(select).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByLabel('Select Pirlo worker')).not.toBeChecked();
+  }
+  await search.press('ArrowDown');
+  await expect(target).toBeFocused();
+  await target.press('Enter');
+  await expect(page.getByLabel('Select Pirlo worker')).toBeChecked();
+  await target.press('Escape');
+  await expect(select).toHaveAttribute('aria-pressed', 'false');
+  await expect(target).toBeFocused();
+  await target.press('Meta+f');
+  await expect(search).toBeFocused();
+  await search.press('Escape');
+  await expect(search).toHaveValue('');
+  await expect(search).toBeFocused();
+  await expect(rows(page)).toHaveCount(4);
+  await expect(page.getByTestId(`agents-row-${ids.Seedorf}`)).toHaveClass(/selected/);
+  await expect(page.getByRole('search', { name: 'Find in page' })).toHaveCount(0);
+});
+
+test('inbox keyboard retry only targets checked, visible sessions after a failed batch', async ({ page }) => {
+  const worker = await seedWorker();
+  const targets: string[] = [];
+  await page.route('**/sessions/*/archive', route => {
+    targets.push(new URL(route.request().url()).pathname.split('/').at(-2)!);
+    return route.fulfill({ status: 503, json: { message: 'Temporarily unavailable' } });
+  });
+  await page.goto(`/#/agents/${ids.Seedorf}`);
+  await expect(rows(page)).toHaveCount(4);
+  const search = page.getByTestId('agents-search');
+  await page.getByTestId('agents-select-toggle').press('Enter');
+  await page.getByLabel('Select Pirlo worker').check();
+  await page.getByLabel('Select Inzaghi').check();
+  const archive = page.getByTestId('agents-archive-selected');
+  await archive.press('Enter');
+  const retry = page.getByTestId('agents-bulk-retry-bar');
+  await expect(retry).toContainText('2 sessions');
+  expect(targets.slice().sort()).toEqual([worker, ids.Inzaghi].sort());
+  await search.fill('Inzaghi');
+  await expect(rows(page)).toHaveCount(1);
+  await expect(page.getByTestId('agents-select-tools')).toContainText('1 session selected');
+  await expect(retry).toContainText('Couldn’t archive 1 session.');
+  await captureInbox(page, 'retry');
+  await retry.getByRole('button', { name: 'Retry' }).press('Enter');
+  await expect(archive).toBeEnabled();
+  await expect.poll(() => targets.length).toBeGreaterThan(2);
+  expect(targets.slice(2)).toEqual([ids.Inzaghi]);
+  await expect(retry).toContainText('1 session');
+  await search.clear();
+  await expect(page.getByLabel('Select Pirlo worker')).not.toBeChecked();
+  await page.getByLabel('Select Inzaghi').uncheck();
+  await expect(retry).toHaveCount(0);
+  await expect(archive).toBeDisabled();
+});
+
+test.describe('delayed terminal import', () => {
+  // Hold the actual lazy chunk with page.route. A controlling service worker
+  // can otherwise fetch the same chunk before the test sees the request.
+  // WebKit can include the held import in the load event. Navigate only
+  // to DOM readiness and wait for the real rows before releasing it.
+  test.use({ serviceWorkers: 'block' });
+
+  test('a late terminal mount preserves keyboard navigation until Enter opens a session', async ({ page }) => {
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => { release = resolve; });
+    // Hold the lazy import (dev server or preview) until focus is on the list.
+    await page.route(/\/Terminal(?:\.svelte|-[\w-]+\.js)(?:\?.*)?$/, async (route) => {
+      await ready;
+      await route.continue();
+    });
+    const second = rows(page).nth(1).locator('.tr-main');
+    try {
+      await page.goto(`/#/agents/${ids.Inzaghi}`, { waitUntil: 'domcontentloaded' });
+      await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
+      await rows(page).first().locator('.tr-main').press('ArrowDown');
+      await expect(second).toBeFocused();
+      await expect(page.locator('.xterm-helper-textarea')).toHaveCount(0);
+    } finally {
+      release();
+    }
+    await expect(page.locator('.xterm-helper-textarea').first()).toBeAttached();
+    await expect(second).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(second).toHaveAttribute('aria-current', 'true');
+    await expect(page.locator('.xterm-helper-textarea:focus')).toHaveCount(1);
+  });
+
+  for (const focus of ['search', 'selection'] as const) {
+    test(`inbox keyboard retains ${focus} while a delayed terminal mounts`, async ({ page }) => {
+      let release!: () => void;
+      const ready = new Promise<void>(resolve => { release = resolve; });
+      let intercepted = false;
+      await page.route(/\/Terminal(?:\.svelte|-[\w-]+\.js)(?:\?.*)?$/, async route => {
+        intercepted = true;
+        await ready;
+        await route.continue();
+      });
+      const search = page.getByTestId('agents-search');
+      const caller = focus === 'search' ? search : page.getByTestId('agents-archive-selected');
+      try {
+        await page.goto(`/#/agents/${ids.Seedorf}`, { waitUntil: 'domcontentloaded' });
+        await expect(rows(page)).toHaveCount(3);
+        await expect.poll(() => intercepted).toBe(true);
+        await search.fill('Pir');
+        if (focus === 'selection') {
+          await page.getByTestId('agents-select-toggle').press('Enter');
+          await page.getByLabel('Select Pirlo').check();
+          await caller.focus();
+        }
+        await expect(caller).toBeFocused();
+        await expect(page.locator('.xterm-helper-textarea')).toHaveCount(0);
+      } finally {
+        release();
+      }
+      await expect(page.locator('.xterm-helper-textarea').first()).toBeAttached();
+      await expect(caller).toBeFocused();
+      if (focus === 'selection') {
+        await page.keyboard.press('Escape');
+        await expect(search).toBeFocused();
+      }
+      await page.keyboard.insertText('lo');
+      await expect(search).toHaveValue('Pirlo');
+      await page.keyboard.press('Enter');
+      await expect(page.getByTestId(`agents-row-${ids.Pirlo}`)).toHaveClass(/selected/);
+      await expect(page.locator('.xterm-helper-textarea:focus')).toHaveCount(1);
+      await page.keyboard.press('Meta+f');
+      await expect(page.getByRole('textbox', { name: 'Find in terminal' })).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.xterm-helper-textarea:focus')).toHaveCount(1);
+    });
+  }
+});
+
+test('inbox keyboard requires a fresh choice when a waiting worker leaves the filter during confirmation', async ({ page }) => {
+  const worker = await seedWorker();
+  const sockets: { send(frame: string): void }[] = [];
+  await page.routeWebSocket('**/ws/events*', socket => { sockets.push(socket); });
+  const prompt = (id: string, reason: 'prompt_open' | 'prompt_closed') => {
+    for (const socket of sockets) socket.send(JSON.stringify({ type: 'session_attention', session_id: id, workspace_id: wsId, reason }));
+  };
+  const targets: string[] = [];
+  await page.route('**/api/v1/sessions/*', route => {
+    if (route.request().method() !== 'DELETE') return route.continue();
+    targets.push(new URL(route.request().url()).pathname.split('/').at(-1)!);
+    return route.fulfill({ status: 503, json: { message: 'Request recorded' } });
+  });
+  await page.goto(`/#/agents/${ids.Seedorf}`);
+  await expect(rows(page)).toHaveCount(4);
+  await expect.poll(() => sockets.length).toBeGreaterThan(0);
+  prompt(worker, 'prompt_open');
+  prompt(ids.Inzaghi, 'prompt_open');
+  await page.getByTestId('agents-sort-toggle').press('Enter');
+  await page.getByRole('menuitemcheckbox', { name: 'Only what needs you' }).press('Enter');
+  const count = page.getByTestId('agents-match-count');
+  await expect(count).toHaveText('Only what needs you · 2 of 4 sessions');
+  await page.getByTestId('agents-select-toggle').press('Enter');
+  await page.getByTestId('agents-select-tools').getByRole('checkbox', { name: 'Select all' }).check();
+  const more = page.getByTestId('agents-select-more');
+  const openDelete = async () => {
+    await more.press('Enter');
+    await page.getByRole('menuitem', { name: 'Delete…' }).press('Enter');
+    await expect(page.getByRole('dialog')).toBeVisible();
+  };
+  await openDelete();
+  await expect(page.getByRole('dialog')).toContainText('Pirlo worker');
+  prompt(worker, 'prompt_closed');
+  await expect(count).toHaveText('Only what needs you · 1 of 4 sessions');
+  const confirm = page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true });
+  await confirm.press('Enter');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByText('Selection changed', { exact: true }).first()).toBeVisible();
+  expect(targets).toEqual([]);
+  await expect(page.getByTestId('agents-select-tools')).toContainText('1 session selected');
+  await openDelete();
+  await expect(page.getByRole('dialog')).not.toContainText('Pirlo worker');
+  await expect(page.getByRole('dialog')).toContainText('Inzaghi');
+  await confirm.press('Enter');
+  await expect(page.getByTestId('agents-bulk-retry-bar')).toContainText('1 session');
+  expect(targets).toEqual([ids.Inzaghi]);
+});
+
+test('inbox keyboard returns to the worker after menu cancellation and narrow Back', async ({ page, browserName }) => {
+  const worker = await seedWorker();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/#/agents');
+  const search = page.getByTestId('agents-search');
+  const parent = page.getByTestId(`agents-row-${ids.Pirlo}`).locator('.tr-main');
+  const target = page.getByTestId(`agents-row-${worker}`).locator('.tr-main');
+  await expect(rows(page)).toHaveCount(4);
+  await search.fill('Pirlo');
+  await search.press('ArrowDown');
+  await expect(parent).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(target).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(parent).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(target).toBeFocused();
+  await captureInbox(page, 'phone');
+  await page.keyboard.press('Shift+F10');
+  const rename = page.getByRole('menuitem', { name: 'Rename…' });
+  await expect(rename).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(target).toBeFocused();
+  await page.keyboard.press('Shift+F10');
+  await rename.press('Enter');
+  const input = page.getByRole('dialog').getByRole('textbox');
+  await expect(input).toBeFocused();
+  const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+  await page.keyboard.press(tab);
+  await expect(page.getByRole('dialog').getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Shift+' + tab);
+  await expect(input).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(target).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.pane-title')).toHaveText('Pirlo worker');
+  await page.getByTestId('agents-back-to-list').press('Enter');
+  await expect(target).toBeFocused();
+  await expect(search).toHaveValue('Pirlo');
+  await expectFullyInViewport(page, target);
+});
+
+test('inbox keyboard follows visible groups and scrolls to both ends of a long list', async ({ page }) => {
+  const worker = await seedWorker();
+  await seedWorkspace(ctx, base, 'Second keyboard workspace');
+  const sockets: { send(frame: string): void }[] = [];
+  await page.routeWebSocket('**/ws/events*', socket => { sockets.push(socket); });
+  // Fill the scrollable region without starting extra shells. Activations below
+  // target only the real parent and worker in the isolated test daemon.
+  await page.route(`**/workspaces/${wsId}/sessions?*`, async route => {
+    if (new URL(route.request().url()).searchParams.get('archived') !== 'false') return route.continue();
+    const response = await route.fetch();
+    const sessions = await response.json();
+    const extras = Array.from({ length: 30 }, (_, i) => ({ ...sessions[0], meta: {}, id: 'filler-' + i, title: 'Queue ' + i }));
+    await route.fulfill({ response, json: [...sessions, ...extras] });
+  });
+  await page.goto(`/#/agents/${ids.Seedorf}`);
+  await expect(rows(page)).toHaveCount(34);
+  const search = page.getByTestId('agents-search');
+  const list = page.getByTestId('agents-list');
+  await search.press('ArrowDown');
+  const first = rows(page).first().locator('.tr-main');
+  const last = rows(page).last().locator('.tr-main');
+  await expect(first).toBeFocused();
+  await expect(last).not.toBeInViewport();
+  await page.keyboard.press('End');
+  await expect(last).toBeFocused();
+  await expect(last).toBeInViewport({ ratio: 0.95 });
+  await page.keyboard.press('Home');
+  await expect(first).toBeFocused();
+  await expect(first).toBeInViewport({ ratio: 0.95 });
+  const toggle = async (name: string) => {
+    await page.getByTestId('agents-sort-toggle').press('Enter');
+    await page.getByRole('menuitemcheckbox', { name, exact: true }).press('Enter');
+  };
+  await toggle('All workspaces');
+  const fold = page.getByTestId(`agents-workspace-${wsId}`);
+  await fold.press('ArrowLeft');
+  await expect(rows(page)).toHaveCount(0);
+  await expect.poll(() => sockets.length).toBeGreaterThan(0);
+  for (const socket of sockets) socket.send(JSON.stringify({
+    type: 'session_attention', session_id: worker, workspace_id: wsId, reason: 'prompt_open',
+  }));
+  await toggle('Only what needs you');
+  await expect(rows(page)).toHaveCount(1);
+  await toggle('Group by Status');
+  const target = page.getByTestId(`agents-row-${worker}`).locator('.tr-main');
+  await expect(list.getByRole('region', { name: 'Needs you' })).toContainText('Pirlo worker');
+  await search.fill('Pirlo worker');
+  await expect(page.getByTestId('agents-match-count')).toHaveText(/^Only what needs you · 1 of \d+ sessions$/);
+  await search.press('ArrowDown');
+  await expect(target).toBeFocused();
+  await captureInbox(page, 'grouped');
+  await search.press('Enter');
+  await expect(target).toHaveAttribute('aria-current', 'true');
+});
+
+test('session presets compare providers and apply supervised access only after a deliberate choice', async ({ page }) => {
+  const starts: Record<string, unknown>[] = [];
+  await page.route('**/api/v1/workspaces/*/runtime-sessions', route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    starts.push(route.request().postDataJSON());
+    // Observe the exact request and leave the draft open. Never launch an agent.
+    return route.fulfill({ status: 409, json: { code: 'conflict', message: 'Fixture stopped before launch' } });
+  });
+  await page.route('**/api/v1/usage/limits*', route => route.fulfill({ json: {
+    generated_at: new Date().toISOString(), stale_after_secs: 1800, accounts: [],
+  } }));
+  await page.goto('/#/agents');
+  await expect(rows(page)).toHaveCount(3);
+  await page.keyboard.press('Meta+t');
+  const modal = page.getByRole('dialog', { name: 'New session' });
+  await modal.getByTestId('ns-kind').getByRole('radio', { name: 'Thread' }).click();
+  await modal.getByRole('radio', { name: /codex/i }).click();
+  await modal.getByTestId('ns-options').click();
+  const supervised = modal.getByRole('checkbox', { name: 'Request supervised access' });
+  await expect(supervised).not.toBeChecked();
+  await supervised.check();
+  await modal.getByRole('button', { name: 'Save as preset…' }).click();
+  const save = page.getByRole('dialog', { name: 'Save session preset' });
+  await save.locator('.cf-input').fill('Check with me');
+  await save.getByRole('button', { name: 'Save', exact: true }).click();
+  const presets = modal.locator('#ns-preset');
+  await expect(presets).toHaveValue('Check with me');
+  await supervised.uncheck();
+  await modal.getByRole('radio', { name: /claude/i }).click();
+  await modal.getByRole('button', { name: 'Preset actions' }).click();
+  await page.getByRole('menuitem', { name: 'Rename preset' }).click();
+  const rename = page.getByRole('dialog', { name: 'Rename session preset' });
+  await rename.locator('.cf-input').fill('Second review');
+  await rename.getByRole('button', { name: 'Rename', exact: true }).click();
+  await expect(presets).toHaveValue('Second review');
+  const preview = modal.getByRole('group', { name: 'Preset preview' });
+  await expect(preview).toContainText('Inherit server permissions');
+  await expect(preview).toContainText('Supervised');
+  await expect(preview).toContainText('Allowance unknown');
+  await expect(preview).toContainText('Cost unknown');
+  await expect(modal).toContainText('Different provider family');
+  await expect(supervised).not.toBeChecked();
+  await expect(modal.getByRole('radio', { name: /claude/i })).toHaveAttribute('aria-checked', 'true');
+  await verifyDialog(page, modal, 'preset-supervised', preview);
+  await modal.getByRole('button', { name: 'Apply preset' }).press('Enter');
+  await expect(supervised).toBeChecked();
+  await expect(modal.getByRole('radio', { name: /codex/i })).toHaveAttribute('aria-checked', 'true');
+  expect(starts).toEqual([]);
+  const start = modal.getByRole('button', { name: 'Start thread', exact: true });
+  await start.click();
+  await expect.poll(() => starts.length).toBe(1);
+  expect(starts[0]).toMatchObject({ provider: 'codex', access_mode: 'approval-required' });
+  await supervised.uncheck();
+  await start.click();
+  await expect.poll(() => starts.length).toBe(2);
+  expect(starts[1]).not.toHaveProperty('access_mode');
+});
+
+test('session presets can turn off browser tools and never turn them on', async ({ page }) => {
+  await page.goto('/#/agents');
+  await expect(rows(page)).toHaveCount(3);
+  await page.keyboard.press('Meta+t');
+  const modal = page.getByRole('dialog', { name: 'New session' });
+  await modal.getByRole('radio', { name: /claude/i }).click();
+  await modal.getByTestId('ns-options').click();
+  const browser = modal.getByRole('checkbox', { name: /Browser tools/ });
+  const save = async (name: string) => {
+    await modal.getByRole('button', { name: 'Save as preset…' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Save session preset' });
+    await dialog.locator('.cf-input').fill(name);
+    await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(modal.locator('#ns-preset')).toHaveValue(name);
+  };
+  await browser.uncheck();
+  await save('No browser');
+  await modal.locator('#ns-preset').selectOption('');
+  await browser.check();
+  await save('Current tools');
+  await modal.locator('#ns-preset').selectOption('No browser');
+  await expect(browser).toBeChecked();
+  const preview = modal.getByRole('group', { name: 'Preset preview' });
+  await expect(preview).toContainText('Browser tools on');
+  await expect(preview).toContainText('Browser tools off');
+  const apply = modal.getByRole('button', { name: 'Apply preset' });
+  await apply.click();
+  await expect(browser).not.toBeChecked();
+  await modal.locator('#ns-preset').selectOption('Current tools');
+  await apply.click();
+  await expect(browser).not.toBeChecked();
+  const raw = await page.evaluate(() => Object.entries(localStorage).find(([k]) => k.startsWith('otto.launch.presets.v1.'))?.[1]);
+  expect(JSON.parse(raw ?? '[]').map((p: Record<string, unknown>) => p.restriction)).toEqual(['browser-off', undefined]);
 });

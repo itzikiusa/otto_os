@@ -17,6 +17,8 @@
   import { toastError } from '../../../lib/toastError';
   import { workflowsUi } from '../workflowsUiState.svelte';
   import { createBlankWorkflow } from './workflowActions';
+  import { loadDraft, recorder } from '../recording/recorder.svelte';
+  import { openInvestigations } from '../investigations/investigations.svelte';
 
   interface Props {
     workspaceId: string;
@@ -105,6 +107,12 @@
       busy = false;
     }
   }
+  // Recording (opt-in, asks first): close this dialog, then the recorder
+  // explains exactly what it keeps before anything is observed.
+  const recorded = $derived(recorder.scope ? loadDraft(recorder.scope.user, workspaceId) : null);
+  const record = () => { cancel(); void recorder.start(); };
+  const review = () => { cancel(); void recorder.openReview(); };
+  const investigations = () => { cancel(); void openInvestigations(); };
   const generate = () => void done(workflowsUi.generate(workspaceId), false);
   const blank = () => void done(createBlankWorkflow(workspaceId));
   const fromTemplate = (t: WorkflowTemplate) => void done(
@@ -178,6 +186,16 @@
   </div>
   {#snippet footer()}
     {#if !templatesOnly}<button type="button" class="btn ghost" disabled={busy} onclick={blank}><Icon name="plus" size={13} /> Start blank</button>{/if}
+    {#if !templatesOnly}
+      {#if recorded}
+        <button type="button" class="btn ghost" disabled={busy} onclick={review} data-testid="wf-rec-open-draft"><Icon name="note" size={13} /> Review recorded draft</button>
+      {:else}
+        <button type="button" class="btn ghost" disabled={busy || recorder.active} onclick={record} data-testid="wf-rec-start"
+          title={recorder.active ? 'A recording is already on' : 'Record named actions you take, then review them as a workflow'}><Icon name="dot" size={13} /> Record steps…</button>
+      {/if}
+      <button type="button" class="btn ghost" disabled={busy} onclick={investigations} data-testid="wf-inv-open"
+        title="Saved investigations: evidence, hypotheses and a reviewed handoff"><Icon name="search" size={13} /> Investigations…</button>
+    {/if}
     <span class="grow"></span>
     <button type="button" class="btn" onclick={cancel}>Cancel</button>
     {#if !templatesOnly}<button type="button" class="btn primary" disabled={busy || workflowsUi.generating || !workflowsUi.prompt.trim()}

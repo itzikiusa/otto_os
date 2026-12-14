@@ -17,12 +17,19 @@ You can **mark** elements on a page, add a note to each mark, and ask an agent a
 ## Getting started
 
 1. Open **Browser** in the sidebar (Infrastructure group).
-2. Type a URL in the address bar and press ↵. A missing `https://` is added for you. The page opens as a reader tab.
-3. To mark something, choose **Mark passage** above the page, click a passage, write a note and choose **Save mark**. The mark appears in the **Marks** rail.
-4. To ask an agent, use the dock under the page: **New agent** starts an agent session, or **Attach…** binds one you already have. Type your question in the ask bar and press ↵.
-5. To see the real page, switch the tab to **Live** with the globe button next to the address bar.
+2. Choose **New tab** (+) to keep your current page open. Type a web address and press Enter. Otto adds `https://` if needed. New tabs use **Reader** by default.
+3. In **Reader**, choose **Mark passage**, select a passage, write a note and choose **Save mark**. Choose **Show marks** to find it again. On narrow screens, look under **More browser tools** beside the address bar.
+4. Choose **Show agent**, or select **Agent** beside **Marks**. Choose **New agent** or **Attach…** to use an existing session. Check the session and which marks to include, then enter your question in the ask bar and press Enter.
+5. To interact with the site, choose **Live** beside the address bar. **Reader** returns to the text view.
 
 ## Everything it can do
+
+**Preview a local file**
+- Choose **More browser tools → Open local file…** beside the address bar. In Otto for Mac, you can also paste an absolute path or a local `file://` address and press Enter.
+- HTML and Markdown open in **Preview**. Choose **Source** to read the original text. For valid JSON, switch between **Source** and **Format**. Invalid JSON stays readable as text.
+- HTML scripts are off by default. For a file you trust, choose **Run scripts…** and confirm to run inline scripts in this preview. **Disable scripts** turns them off again. Reloading resets this choice. A preview cannot load sibling files or external scripts.
+- **Reload file** rereads a Mac path. If you used the picker and the file changed, choose **Open file…** and select it again. **Back to browser** returns to your web tabs.
+- Choose a UTF-8 text file up to 16 MiB. Directories and binary files are unsupported.
 
 **Tabs and navigation**
 - Tabs ride in the page header. The **+** button starts a new tab; the × on a tab closes it.
@@ -31,12 +38,12 @@ You can **mark** elements on a page, add a note to each mark, and ask an agent a
 
 **Reader mode**
 - The daemon fetches the page, strips it to its readable content and renders it as markdown.
-- JavaScript-rendered pages use the Lightpanda headless browser when it is installed on the Mac running Otto. Without it, Otto falls back to a plain fetch and shows **Degraded fetch — no JavaScript ran**, meaning some content may be missing.
+- JavaScript-rendered pages use the Lightpanda headless browser when it is installed on the Mac running Otto. When Reader falls back to a plain fetch, **Some content may be missing** means the page loaded without running JavaScript.
 - A site that fails with Lightpanda 3 times in a row goes straight to the plain fetch until it next succeeds.
 - Every fetch is anonymous: no cookies or sign-ins are carried over, so pages behind a login show their logged-out view.
 
 **Live mode**
-- **In the desktop app**, the chevron next to the mode toggle picks the live engine for this device:
+- **In the desktop app**, open a Live tab and choose **More browser tools → Live engine** to pick the engine for this device.
   - **This Mac's web view** — fastest, desktop app only, and agents can't drive it.
   - **Otto's Chromium** — streams to any device, uses Otto's network guard, and supports agent control.
 - **Everywhere else** live tabs always use Otto's Chromium.
@@ -60,20 +67,21 @@ You can **mark** elements on a page, add a note to each mark, and ask an agent a
 
 **Marks**
 - Reader: **Mark passage**, then click an element and add a note.
-- Live (this Mac's web view): the target button **Pick an element to mark**, then click in the page.
+- In **Live**, choose **Pick an element to mark** and click the element. This Mac's web view saves it directly. With Otto's Chromium, check the selected element in the inspector and choose **Mark element**.
 - Marks are tied to the page URL, so they reappear on any tab that opens the same page and are highlighted on the page.
-- In the **Marks** rail you can edit a note, delete a mark, or send one mark into a live agent session.
+- In **Marks** you can edit a note or delete a mark. To start an agent turn with one mark, choose **Send to session**, pick a session and review the excerpt before confirming **Send mark**.
 
 **Asking an agent**
-- The agent dock under the page shows the agent's real terminal; you can type to it directly. Drag its top edge to resize it, or collapse it with the chevron. **Detach** leaves the session running in Agents.
+- The **Agent** pane shows the session's terminal. **Switch** changes the attached session. **Detach session** leaves it running in Agents.
 - **New agent** starts an ordinary agent session (it also appears in Agents) with Otto's browser tools enabled. With more than one provider you can pick which agent to start.
-- The ask bar sends the page URL, your question and, by default, the page's newest 20 marks (untick the marks chip to leave them out). Marking an element focuses the ask bar.
-- The same Browser is available in the Side panel (**Browser** tab, **v2**) on every page but this one; beside an agent session its ask bar targets that session.
+- The ask bar sends your question, the page URL and title, and up to 20 recent marks by default. Clear the marks checkbox to leave out marks. On a Live tab, Otto can also include visible page text. Check the page for private information before sending.
+- With **The Browser module** selected in Settings, open the **Browser** tab in the Side panel beside an agent. Its ask bar targets that session.
 
 **Page tools**
-- **Summarize** — one short agent turn condenses the page into a few sentences.
-- **Save to vault** — writes the page summary and its marks as a note in a Vault. With several vaults you pick one.
-- **Autofill saved credentials** (key button) — appears on a live page in this Mac's web view when a saved site credential matches the domain and the page has a password field. It fills the form after you confirm; nothing is submitted for you.
+- **More browser tools → Summarize this page** asks an agent for a short summary.
+- **More browser tools → Save to vault** writes a note with the page summary and marks. With several vaults you pick one.
+- Open **Site credentials** from the key button in the Mac app or **More browser actions → Site credentials…** in the web app.
+- **More browser tools → Autofill saved credentials** appears in this Mac's web view when a saved entry matches the site and the page has a password field. Otto asks before filling the form. You decide when to submit it.
 
 **Agents' browser tools**
 - Every agent session gets these Otto tools:
@@ -82,40 +90,43 @@ You can **mark** elements on a page, add a note to each mark, and ask an agent a
   - `browser_query` returns the elements that match a CSS selector.
   - `browser_summarize` summarizes a page.
   - `browser_marks` lists your marks and notes, so "the element I marked" makes sense to the agent.
-  - `browser_login` signs in with a stored site credential, but only one you marked **allow agent use**. The password never appears in the tool call or its result.
+  - `browser_login` signs in with a stored site credential, only with the separate **Allow agent sessions to autofill this credential** permission. The password never appears in the tool call or its result.
 - Page content sent to an agent is fenced as untrusted, so a page can't pose as instructions from you.
 
 **Settings → Browser**
+- **Browser beside a session** lets you choose **The Browser module** (default) or **Classic session browser** (Mac app’s main window only).
 - **Live tabs on this device** (desktop app): this Mac's web view or Otto's Chromium.
 - **Browser engine** (admin): Chrome for Testing or the lighter engine, each with a **Download** button until it is installed.
 - **Show the window on this Mac** (admin): also opens the live browser as a visible Chrome window. Needs Chrome for Testing.
-- **Files pages download** (admin): **Keep in quarantine** or **Block**.
+- **Downloads from web pages** lets an admin choose **Keep in quarantine** or **Block**.
 
 ## Keyboard shortcuts
 
 | Keys | Action |
 |---|---|
-| ↵ | Open the URL in the address bar |
-| ⌘L | Focus the address bar (while a live page in Otto's Chromium has the keyboard) |
-| ⌘R | Reload the live page (while a live page in Otto's Chromium has the keyboard) |
-| ⌘V | Paste into the live page |
-| Esc | Give the keyboard back to Otto from a live page |
-| ⇧Esc | Send Esc to the live page |
-| ↵ | Ask bar: send the question |
-| ⇧↵ | Ask bar: new line |
+| `Enter` | Open the URL in the address bar |
+| `⌘L` | Focus the address bar on the Browser page |
+| `⌘R` | Reload the current Reader or Live page |
+| `↑` / `↓` | Move between passages while **Mark passage** is active |
+| `Enter` | Choose the highlighted passage |
+| `⌘↵` | Save the note you're writing on a passage |
+| `⌘V` | Paste into the live page |
+| `Esc` | Give the keyboard back to Otto from a live page |
+| `⇧Esc` | Send Esc to the live page |
+| `Enter` | Send your question in the ask bar |
+| `⇧Enter` | Start a new line in the ask bar |
 
 See [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts) for the global ones.
 
 ## Tips and limits
 
 - **Access:** the page needs the Browser feature. Reading needs view access; opening pages, marking and driving live pages need edit access. Downloading the Chromium engine and changing engine settings need Browser admin.
-- Loopback, private-network and cloud metadata addresses are refused, in both reader and live mode. This is intentional.
+- Reader and Otto's Chromium restrict access to private addresses. This Mac's web view uses the Mac's own network access.
 - Reader fetches are capped at 2 MB and 30 seconds.
 - For JavaScript-heavy pages in reader mode, install Lightpanda on the Mac running Otto (`brew install lightpanda-io/tap/lightpanda`). It is beta software, so some pages still come back degraded.
-- Otto's Chromium runs on Apple silicon Macs only for now. A daemon without the live engine shows reader view with **Open in new tab**.
+- If Otto offers **Enable live browsing**, follow the setup instructions or choose **Use Reader view instead**. When the connected Otto host doesn't support Live, the globe opens the page in a new browser tab.
 - A live session in Otto's Chromium is private to you (and workspace admins). Switching a tab back to Reader frees its Chromium session.
-- Element picking in live mode works only in this Mac's web view, not in Otto's Chromium.
-- The page has no screen for managing site credentials yet, so autofill and `browser_login` only work with credentials that already exist. `browser_login` always starts at `https://<domain>/`, needs Lightpanda, and allows 3 attempts a minute per domain.
+- Review saved permissions under **Site credentials**. `browser_login` always starts at `https://<domain>/`, needs Lightpanda, and allows 3 attempts a minute per domain.
 - Otto's `browser_*` agent tools work on fetched pages. They don't click or type in a live tab.
 
 ## Related

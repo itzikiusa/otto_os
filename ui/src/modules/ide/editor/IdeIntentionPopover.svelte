@@ -278,8 +278,10 @@
           kind: 'dep',
           disabled: readOnly,
           previewMinus: ['# Unsynced / unused module graph entries'],
-          previewPlus: [eco === 'go' ? 'go mod tidy (prunes unused & adds missing sums)' : 'Re-resolves lockfile and workspace classpath'],
-          previewNote: 'Synchronizes dependency graph and lockfile',
+          previewPlus: [eco === 'go' ? 'go mod tidy' : 'Re-resolves lockfile and workspace classpath'],
+          previewNote: eco === 'go'
+            ? 'May download dependencies, change go.mod and create or update go.sum. Preview in Terminal with go mod tidy -diff.'
+            : 'Synchronizes dependency graph and lockfile',
           run: () => runDepAction(eco === 'go' ? 'tidy' : eco === 'maven' ? 'maven_sync' : eco === 'gradle' ? 'gradle_sync' : 'sync'),
         },
         {

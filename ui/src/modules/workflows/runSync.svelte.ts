@@ -549,6 +549,17 @@ export class RunSync {
       });
       toasts.success(approved ? 'Approved — run resuming' : 'Denied — the run will stop with an error');
     } catch (e) {
+      // The same gate may have been decided on another device while the
+      // request was in flight. Keep validation, access and preview failures
+      // on their existing error paths. Never retry the decision.
+      if (!reviewedVersion && this.run?.id === runId && e instanceof ApiError && (
+        (e.status === 400 && e.message === 'invalid: run is not currently waiting for approval') ||
+        (e.status === 409 && e.message === 'conflict: only a running run can be approved or rejected')
+      )) {
+        void this.refetchRun(runId);
+        toasts.info('This step is no longer waiting', 'Your decision wasn’t applied.');
+        return;
+      }
       if (reviewedVersion && this.run?.id === runId && this.run.approval_node_id === nodeId && (e as {status?: number})?.status === 409) {
         this.approvalPreviewReady = false; this.approvalPreviewVersion = null;
         this.approvalPreviewError = 'The publication preview changed. Select Retry and review it again before deciding.';

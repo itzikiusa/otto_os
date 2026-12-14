@@ -1,5 +1,6 @@
-import { expect, test } from '@playwright/test';
-import { expectFullyInViewport } from './helpers';
+import { expect, test, type Page } from '@playwright/test';
+import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { taskTheme } from './task-evidence';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -25,7 +26,8 @@ test('another Otto signs in at its own origin and leaves this computer intact', 
     const req = route.request();
     const { pathname, search } = new URL(req.url());
     if (pathname === '/') {
-      expect(req.headers().referer).toBeUndefined();
+      // Playwright WebKit exposes a suppressed referrer as an empty value.
+      expect(req.headers().referer ?? '').toBe('');
       expect(req.headers().authorization).toBeUndefined();
     }
     if (pathname.startsWith('/api/')) {
@@ -201,16 +203,7 @@ test('desktop recovery keeps Retry available and reports failed supervisor actio
   await expect(page.getByRole('button', { name: 'Connect to another Otto…' })).toBeVisible();
 });
 
-test('desktop pairing requires a verified certificate before saving and refuses changed identities', async ({ page }, info) => {
-  test.setTimeout(90_000);
-  const origin = 'https://studio.example.invalid:7701';
-  const fingerprint = 'ab'.repeat(32);
-  const commands: unknown[] = [];
-  let reject = true;
-  await page.exposeFunction('fixtureOpen', (command: string, args: unknown) => {
-    commands.push({ command, args });
-    return !reject;
-  });
+async function installPairingFixture(page: Page) {
   await page.addInitScript(() => {
     let id = 0;
     Object.assign(window, {
@@ -223,15 +216,30 @@ test('desktop pairing requires a verified certificate before saving and refuses 
         async invoke(command: string, args: unknown) {
           if (command === 'keep_awake_state') return { active: false, until_ms: null };
           if (command === 'windows_registry') return ['main'];
-          if (command === 'open_remote_otto' || command === 'plugin:opener|open_url') {
+          if (command === 'open_remote_otto' || command === 'forget_remote_profile' || command === 'plugin:opener|open_url') {
             const fixture = window as Window & { fixtureOpen?: (cmd: string, args: unknown) => Promise<boolean> };
-            if (!await fixture.fixtureOpen!(command, args)) throw new Error('Certificate mismatch.');
+            if (!await fixture.fixtureOpen!(command, args)) {
+              throw new Error(command === 'forget_remote_profile' ? 'Close this computer first.' : 'Certificate mismatch.');
+            }
           }
           return null;
         },
       },
     });
   });
+}
+
+test('desktop pairing requires a verified certificate before saving and refuses changed identities', async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const origin = 'https://studio.example.invalid:7701';
+  const fingerprint = 'ab'.repeat(32);
+  const commands: unknown[] = [];
+  let reject = true;
+  await page.exposeFunction('fixtureOpen', (command: string, args: unknown) => {
+    commands.push({ command, args });
+    return !reject;
+  });
+  await installPairingFixture(page);
   const workspace = { id: 'pair-spec', name: 'Example workspace', my_role: 'admin', root_path: '/fixture', settings: {} };
   await page.route('**/api/v1/workspaces', route => route.fulfill({ json: [workspace] }));
   const added: unknown[] = [];
@@ -300,9 +308,9 @@ test('desktop pairing requires a verified certificate before saving and refuses 
   await expect.poll(() => commands.length).toBe(3);
   reject = true;
   await list.getByRole('button', { name: /Paired/ }).click();
-  await expect(page.locator('#remote-error')).toContainText('Certificate mismatch');
+  await expect(list.locator('#remote-error')).toContainText('Certificate mismatch');
   await expect(list).toContainText('Paired');
-  expect(commands).toEqual(Array(4).fill({ command: 'open_remote_otto', args: { origin, fingerprint } }));
+  expect(commands).toEqual(Array(4).fill({ command: 'open_remote_otto', args: { origin, fingerprint, profile: null } }));
   await list.getByRole('button', { name: 'Forget ' + origin }).click();
   await page.getByRole('button', { name: 'Forget', exact: true }).click();
   await expect(list).toBeHidden();
@@ -375,3 +383,480 @@ test('host pairing copies the active identity while a different port is pending'
   await expect(cert).toHaveCount(0);
   await expect(config).toHaveCount(0);
 });
+
+test('desktop sign-in is opt-in, isolated, reusable and removed only after confirmation and native success', async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const first = 'https://studio.example.invalid:7701';
+  const second = 'https://lab.example.invalid:7701';
+  const fingerprint = 'cd'.repeat(32);
+  const commands: { command: string; args: { origin: string; fingerprint: string; profile: string | null } }[] = [];
+  let reject = false;
+  await page.exposeFunction('fixtureOpen', (command: string, args: typeof commands[number]['args']) => {
+    commands.push({ command, args });
+    return !reject;
+  });
+  await installPairingFixture(page);
+  await taskTheme(page);
+  const capture = async (tag: string, narrow = false) => {
+    const theme = process.env.OTTO_TASK_THEME;
+    const size = page.viewportSize()!;
+    if (narrow) await page.setViewportSize({ width: 390, height: 844 });
+    if (theme) await expect(page.locator('html')).toHaveAttribute('data-scheme', theme);
+    await expectNoHorizontalOverflow(page);
+    if (narrow) {
+      const dialog = page.getByRole('dialog');
+      if (await dialog.count()) {
+        await expectFullyInViewport(page, dialog);
+        expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      } else {
+        await options(first).scrollIntoViewIfNeeded();
+        await expectFullyInViewport(page, options(first));
+        await expectFullyInViewport(page, savedRow(first).locator('.pairing-status'));
+      }
+    }
+    await page.screenshot({ path: info.outputPath(tag + (narrow ? '-phone' : '') + '.png'), animations: 'disabled' });
+    if (narrow) await page.setViewportSize(size);
+  };
+  await page.route('https://**', route => route.abort());
+  await page.addInitScript(() => {
+    window.addEventListener('otto:computers-changed', () => {
+      document.documentElement.dataset.computersChanged = 'true';
+    });
+  });
+  await page.goto('/#/settings/remote-computers');
+  const list = page.getByRole('list', { name: 'Saved computers' });
+  const savedRow = (origin: string) => list.getByRole('listitem').filter({ hasText: origin });
+  const options = (origin: string) => savedRow(origin).getByRole('button', { name: /^(Sign-in options|Remembered profile) for / });
+  const confirm = (name: string) => page.getByRole('dialog').getByRole('button', { name, exact: true });
+  const address = page.getByLabel('Otto address', { exact: true });
+  async function pair(origin: string) {
+    await address.fill(origin);
+    await address.press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Verify this computer' });
+    const remember = dialog.getByRole('checkbox', { name: /Remember sign-in/ });
+    await expect(remember).not.toBeChecked();
+    await remember.check();
+    await dialog.getByRole('textbox').fill(fingerprint);
+    if (origin === first && !commands.length) {
+      await capture('remember-prompt');
+      await capture('remember-prompt', true);
+    }
+    await confirm('Pair and open').click();
+  }
+  reject = true;
+  await pair(first);
+  await expect(page.locator('#remote-error')).toContainText('Certificate mismatch');
+  await expect(list).toBeHidden();
+  reject = false;
+  await pair(first);
+  await expect(savedRow(first)).toContainText('Remembered profile');
+  await expect(page.locator('html')).toHaveAttribute('data-computers-changed', 'true');
+  await pair(second);
+  await expect(savedRow(second)).toContainText('Remembered profile');
+  const firstProfile = commands[1].args.profile;
+  const secondProfile = commands[2].args.profile;
+  const validId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  expect(firstProfile).toMatch(validId);
+  expect(secondProfile).toMatch(validId);
+  expect(new Set(commands.map(command => command.args.profile)).size).toBe(3);
+  await capture('remember');
+  await capture('remember', true);
+  if (!process.env.OTTO_TASK_THEME) await page.evaluate(() => localStorage.setItem('otto_scheme', 'dark'));
+  await page.reload();
+  await expect(savedRow(first)).toContainText('Remembered profile');
+  await savedRow(first).getByRole('button', { name: /Paired/ }).click();
+  await expect.poll(() => commands.length).toBe(4);
+  expect(commands.at(-1)).toEqual({ command: 'open_remote_otto', args: { origin: first, fingerprint, profile: firstProfile } });
+  await options(first).click();
+  await expect(page.getByRole('dialog')).toContainText('sign out or your session expires');
+  await capture('remember-options');
+  await capture('remember-options', true);
+  await confirm('Open privately').click();
+  await expect.poll(() => commands.length).toBe(5);
+  expect(commands.at(-1)?.args.profile).toBeNull();
+  await expect(savedRow(first)).toContainText('Remembered profile');
+
+  reject = true;
+  await address.fill(second);
+  await list.getByRole('button', { name: 'Forget ' + first }).click();
+  await confirm('Cancel').click();
+  expect(commands.length).toBe(5);
+  await list.getByRole('button', { name: 'Forget ' + first }).click();
+  await confirm('Forget').click();
+  const problem = savedRow(first).locator('#remote-error');
+  await expect(problem).toContainText('Close this computer first');
+  await expect(savedRow(first)).toHaveAccessibleDescription(/Close this computer first/);
+  await expect(savedRow(second).locator('#remote-error')).toHaveCount(0);
+  await expect(address).toHaveValue(second);
+  await expect(address).toHaveAttribute('aria-invalid', 'false');
+  await expect(address).toHaveAttribute('aria-describedby', 'remote-help');
+  await expect(savedRow(first)).toContainText('Remembered profile');
+  expect(commands.at(-1)).toEqual({ command: 'forget_remote_profile', args: { origin: first, fingerprint, profile: firstProfile } });
+  await capture('remember-failure');
+  const desktop = page.viewportSize()!;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await options(first).click();
+  await confirm('Forget profile…').click();
+  await confirm('Forget profile').click();
+  await expect.poll(() => commands.length).toBe(7);
+  await expect(problem).toContainText('Close this computer first');
+  await expectFullyInViewport(page, problem, 'saved computer failure');
+  await expectNoHorizontalOverflow(page);
+  await page.screenshot({ path: info.outputPath('remember-failure-phone.png'), animations: 'disabled' });
+  await page.setViewportSize(desktop);
+  reject = false;
+  await page.reload();
+  await expect(savedRow(first)).toContainText('Remembered profile');
+  await options(first).click();
+  await confirm('Forget profile…').click();
+  await confirm('Forget profile').click();
+  await expect(savedRow(first)).toContainText('Sign-in…');
+  expect(commands.at(-1)).toEqual(commands.at(-2));
+  await savedRow(first).getByRole('button', { name: /Paired/ }).click();
+  await expect.poll(() => commands.length).toBe(9);
+  expect(commands.at(-1)?.args.profile).toBeNull();
+  await options(first).click();
+  await confirm('Remember and open').click();
+  await expect(savedRow(first)).toContainText('Remembered profile');
+  const next = commands.at(-1)?.args.profile;
+  expect(next).toMatch(validId);
+  expect(next).not.toBe(firstProfile);
+  await list.getByRole('button', { name: 'Forget ' + first }).click();
+  await confirm('Forget').click();
+  await expect(savedRow(first)).toHaveCount(0);
+  expect(commands.at(-1)).toEqual({ command: 'forget_remote_profile', args: { origin: first, fingerprint, profile: next } });
+  await expect(savedRow(second)).toContainText('Remembered profile');
+  await page.setViewportSize({ width: 790, height: 760 });
+  await expectFullyInViewport(page, options(second));
+  const chip = savedRow(second).locator('.chip');
+  await expectFullyInViewport(page, chip);
+  await expectFullyInViewport(page, list.getByRole('button', { name: 'Forget ' + second }));
+  expect(await chip.evaluate(el => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+  await capture('remember-tablet');
+});
+
+test('remembered profiles reopen only for the matching local account in a fresh window', async ({ context }, info) => {
+  const origin = 'https://studio.example.invalid:7701';
+  const fingerprint = 'cd'.repeat(32);
+  const opened: { origin: string; fingerprint: string; profile: string | null }[] = [];
+  const outbound: string[] = [];
+  await context.route('https://**', route => {
+    outbound.push(new URL(route.request().url()).origin);
+    return route.abort();
+  });
+  async function openSettings(owner: string) {
+    const view = await context.newPage();
+    const user = { id: owner, username: owner, display_name: 'Example', is_root: true };
+    await view.route('**/api/v1/auth/me', route => route.fulfill({ json: { user, real_user: user } }));
+    await view.exposeFunction('fixtureOpen', (command: string, args: typeof opened[number]) => {
+      expect(command).toBe('open_remote_otto');
+      opened.push(args);
+      return true;
+    });
+    await installPairingFixture(view);
+    await view.goto('/#/settings/remote-computers');
+    await expect(view.getByLabel('Otto address', { exact: true })).toBeVisible();
+    return view;
+  }
+  async function pair(owner: string) {
+    const view = await openSettings(owner);
+    await expect(view.getByRole('list', { name: 'Saved computers' })).toBeHidden();
+    const input = view.getByLabel('Otto address', { exact: true });
+    await input.fill(origin);
+    await input.press('Enter');
+    const dialog = view.getByRole('dialog', { name: 'Verify this computer' });
+    await dialog.getByRole('checkbox', { name: /Remember sign-in/ }).check();
+    await dialog.getByRole('textbox').fill(fingerprint);
+    await dialog.getByRole('button', { name: 'Pair and open' }).click();
+    await expect(view.getByRole('button', { name: 'Remembered profile for ' + origin })).toBeVisible();
+    await view.close();
+  }
+  await pair('fixture-one');
+  await pair('fixture-two');
+  expect(opened).toHaveLength(2);
+  expect(opened[0].profile).toBeTruthy();
+  expect(opened[1].profile).toBeTruthy();
+  expect(opened[0].profile).not.toBe(opened[1].profile);
+  const reopened = await openSettings('fixture-one');
+  await expect(reopened.getByRole('button', { name: 'Remembered profile for ' + origin })).toBeVisible();
+  await reopened.getByRole('list', { name: 'Saved computers' }).getByRole('button', { name: /Paired/ }).click();
+  await expect.poll(() => opened.length).toBe(3);
+  expect(opened[2]).toEqual(opened[0]);
+  await reopened.screenshot({ path: info.outputPath('remember-reopened.png'), animations: 'disabled' });
+  await reopened.close();
+  expect(outbound).toEqual([]);
+});
+
+test('a remembered profile still requires sign-in when the remote account expires', async ({ page }, info) => {
+  // Simulate the destination UI separately from the native profile picker.
+  // The destination decides whether a previous sign-in remains valid.
+  const user = { id: 'fixture', username: 'example', display_name: 'Example', is_root: true };
+  let expired = false;
+  let signIns = 0;
+  await page.route('https://**', route => route.abort());
+  await page.route('**/api/v1/auth/login', route => { signIns++; return route.abort(); });
+  await page.route('**/api/v1/auth/me', route => expired
+    ? route.fulfill({ status: 401, json: { code: 'unauthorized', message: 'Expired' } })
+    : route.fulfill({ json: { user, real_user: user } }));
+  await page.goto('/?ottoPane=sessions#/agents');
+  const active = page.getByRole('button', { name: 'Sign out', exact: true });
+  await expect(active).toBeVisible();
+  await page.reload();
+  await expect(active).toBeVisible();
+  expired = true;
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Sign In', exact: true })).toBeVisible();
+  await expect(active).toHaveCount(0);
+  await expect(page.getByTestId('remote-workspace')).toHaveCount(0);
+  expect(signIns).toBe(0);
+  await page.screenshot({ path: info.outputPath('remember-expired.png'), animations: 'disabled' });
+});
+
+test('blocked storage and stale dialogs cannot attach a remembered sign-in', async ({ page }) => {
+  const origin = 'https://lab.example.invalid:7701';
+  const fingerprint = 'ef'.repeat(32);
+  const commands: { profile: string | null }[] = [];
+  await page.exposeFunction('fixtureOpen', (_command: string, args: { profile: string | null }) => {
+    commands.push(args);
+    return true;
+  });
+  await installPairingFixture(page);
+  await page.route('https://**', route => route.abort());
+  await page.goto('/#/settings/remote-computers');
+  const address = page.getByLabel('Otto address', { exact: true });
+  await address.fill(origin);
+  await address.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Verify this computer' });
+  await dialog.getByRole('textbox').fill(fingerprint);
+  await dialog.getByRole('button', { name: 'Pair and open' }).click();
+  const options = page.getByRole('button', { name: 'Sign-in options for ' + origin });
+  await expect(options).toBeVisible();
+  expect(commands).toEqual([{ origin, fingerprint, profile: null }]);
+  await page.evaluate(() => {
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (key.startsWith('otto.storageCheck.')) throw new Error('Storage blocked');
+      set.call(this, key, value);
+    };
+  });
+  await options.click();
+  await page.getByRole('button', { name: 'Remember and open' }).click();
+  await expect(page.getByRole('listitem').locator('#remote-error')).toContainText('Allow storage');
+  expect(commands).toHaveLength(1);
+  await options.click();
+  await page.getByRole('button', { name: 'Open privately' }).click();
+  await expect.poll(() => commands.length).toBe(2);
+  expect(commands[1].profile).toBeNull();
+  await expect(page.locator('#remote-error')).toHaveCount(0);
+  await options.click();
+  // Simulate a concurrent window writing to storage before its event arrives.
+  await page.evaluate(origin => {
+    const owner = Object.keys(localStorage).find(k => k.startsWith('otto.remoteComputers:') && !k.endsWith('.labels'))!;
+    localStorage.setItem(owner, JSON.stringify([{ origin, fingerprint: 'ab'.repeat(32) }]));
+  }, origin);
+  await page.getByRole('button', { name: 'Remember and open' }).click();
+  await expect(page.getByRole('listitem').locator('#remote-error')).toContainText('changed in another window');
+  expect(commands).toHaveLength(2);
+});
+
+// No native profile or remote endpoint. The addresses deliberately share a
+// prefix, and after renaming both rows display the same name.
+async function savedComputerFixture(page: Page, hold?: Promise<void>, failFirst = false) {
+  await taskTheme(page);
+  await installPairingFixture(page);
+  const first = { origin: 'https://studio.example.invalid', fingerprint: 'aa'.repeat(32), profile: '00000000-0000-4000-8000-000000000001' };
+  const second = { origin: first.origin + ':7701', fingerprint: 'bb'.repeat(32), profile: '00000000-0000-4000-8000-000000000002' };
+  const user = { id: 'fixture-owner', username: 'fixture-owner', display_name: 'Example', is_root: true };
+  const calls: unknown[] = [];
+  await page.route('https://**', r => r.abort());
+  await page.routeWebSocket(/\/ws\/events/, () => {});
+  await page.route('**/api/v1/auth/me', r => r.fulfill({ json: { user, real_user: user } }));
+  await page.exposeFunction('fixtureOpen', async (command: string, args: unknown) => {
+    calls.push({ command, args });
+    await hold;
+    return !failFirst || calls.length > 1;
+  });
+  await page.goto('/#/settings/remote-computers');
+  const address = page.getByLabel('Otto address', { exact: true });
+  await expect(address).toBeVisible();
+  const key = await page.evaluate(({ first, second, owner }) => {
+    const daemon = new URL(localStorage.getItem('otto_base') || location.href, location.href).origin;
+    const key = 'otto.remoteComputers:' + daemon + ':' + owner;
+    localStorage.setItem(key, JSON.stringify([first, second]));
+    localStorage.setItem(key + '.labels', JSON.stringify({ [first.origin]: 'Studio', [second.origin]: 'Lab' }));
+    window.dispatchEvent(new StorageEvent('storage', { key }));
+    return key;
+  }, { first, second, owner: user.id });
+  const list = page.getByRole('list', { name: 'Saved computers' });
+  const row = (origin: string) => list.getByRole('listitem').filter({
+    has: page.getByRole('button', { name: 'Forget ' + origin, exact: true }),
+  });
+  const rename = row(second.origin).getByRole('button', { name: 'Rename ' + second.origin, exact: true });
+  const dialog = page.getByRole('dialog');
+  const action = (name: string) => dialog.getByRole('button', { name, exact: true });
+  const forgetProfile = async () => {
+    await row(second.origin).getByRole('button', { name: 'Remembered profile for ' + second.origin }).press('Enter');
+    await action('Forget profile…').press('Enter');
+    await expect(action('Forget profile')).toBeVisible();
+    await expect(dialog).toContainText(second.origin);
+  };
+  await expect(row(first.origin)).toContainText('Studio');
+  await expect(row(second.origin)).toContainText('Lab');
+  return { first, second, calls, address, key, row, rename, dialog, action, forgetProfile };
+}
+
+for (const width of [390, 1280]) test('saved computer rename keeps profile removal tied to the exact address · ' + width, async ({ page }, info) => {
+  await page.setViewportSize({ width, height: 844 });
+  const { first, second, calls, key, row, rename, dialog, action, forgetProfile } = await savedComputerFixture(page);
+  const title = page.getByRole('heading', { level: 1, name: /Remote computers/ });
+  const titleTop = () => title.evaluate(el => Math.round(el.getBoundingClientRect().top));
+  const initialTop = await titleTop();
+  await rename.press('Enter');
+  await dialog.getByRole('textbox').fill('Studio');
+  await action('Save').press('Enter');
+  await expect(rename).toBeFocused();
+  await expect(row(second.origin)).toContainText('Studio');
+  await expect(row(second.origin)).toContainText(second.origin);
+  await row(second.origin).getByRole('button', { name: 'Forget ' + second.origin }).press('Enter');
+  await expect(dialog).toContainText('Studio');
+  await expect(dialog).toContainText(second.origin);
+  await action('Cancel').press('Enter');
+  await expect(dialog).toBeHidden();
+  await forgetProfile();
+  await expect(dialog).toContainText('Studio');
+  await expectFullyInViewport(page, dialog);
+  await expectNoHorizontalOverflow(page);
+  await page.screenshot({ path: info.outputPath('aliased-profile-confirm.png'), animations: 'disabled' });
+  expect(calls).toEqual([]);
+  await action('Forget profile').press('Enter');
+  const options = row(second.origin).getByRole('button', { name: 'Sign-in options for ' + second.origin });
+  await expect(options).toBeFocused();
+  const status = row(second.origin).getByRole('status');
+  await expect(status).toContainText('Profile forgotten');
+  await expect(status).toContainText('Studio');
+  await expect(status).toContainText(second.origin);
+  await expectFullyInViewport(page, status);
+  await expectFullyInViewport(page, options);
+  expect(await titleTop(), 'Only the body should scroll when revealing the result').toBe(initialTop);
+  // A bottom toast can hide the focused control while it still passes toBeFocused.
+  for (const target of [options, status]) {
+    await expect.poll(() => target.evaluate(el => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    })).toBe(true);
+  }
+  await expectNoHorizontalOverflow(page);
+  await page.screenshot({ path: info.outputPath('aliased-profile-forgotten.png'), animations: 'disabled' });
+  await expect(row(first.origin)).toContainText('Remembered profile');
+  await expect(row(second.origin)).toContainText('Studio');
+  expect(calls).toEqual([{ command: 'forget_remote_profile', args: second }]);
+  expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)!), key))
+    .toEqual([first, { origin: second.origin, fingerprint: second.fingerprint }]);
+});
+
+for (const width of [390, 1280]) test('saved computer delayed profile removal respects a focus change · ' + width, async ({ page }) => {
+  await page.setViewportSize({ width, height: width === 390 ? 550 : 844 });
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const { address, forgetProfile, action, calls, row, first, second, rename } = await savedComputerFixture(page, hold);
+  try {
+    await forgetProfile();
+    await action('Forget profile').press('Enter');
+    await expect.poll(() => calls.length).toBe(1);
+    await expect(page.locator('form')).toContainText('Removing ' + second.origin + '…');
+    await expect(rename).toBeDisabled();
+    await expect(row(first.origin).getByRole('button', { name: 'Rename ' + first.origin, exact: true })).toBeDisabled();
+    await address.fill('https://draft.example.invalid');
+    await expectFullyInViewport(page, address);
+  } finally { release(); }
+  await expect(row(second.origin)).toContainText('Sign-in…');
+  await expect(rename).toBeEnabled();
+  const status = row(second.origin).getByRole('status');
+  for (const text of ['Profile forgotten', 'Lab', second.origin]) await expect(status).toContainText(text);
+  await expect(address).toBeFocused();
+  await expect(address).toHaveValue('https://draft.example.invalid');
+  await expectFullyInViewport(page, address);
+  expect(calls).toEqual([{ command: 'forget_remote_profile', args: second }]);
+});
+
+for (const width of [390, 1280]) for (const outcome of ['retry', 'removed on failure', 'removed on success']) {
+  test('saved computer pending removal · ' + outcome + ' · ' + width, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 844 });
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const removed = outcome !== 'retry';
+    const failed = outcome !== 'removed on success';
+    const { first, second, address, forgetProfile, action, calls, row, rename, key } = await savedComputerFixture(page, hold, failed);
+    const command = { command: 'forget_remote_profile', args: second };
+    const entries = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)!), key);
+    await address.fill('https://draft.example.invalid');
+    try {
+      await forgetProfile();
+      await action('Forget profile').press('Enter');
+      await expect.poll(() => calls.length).toBe(1);
+      if (removed) {
+        await page.evaluate(({ first, key }) => {
+          localStorage.setItem(key, JSON.stringify([first]));
+          localStorage.setItem(key + '.labels', JSON.stringify({ [first.origin]: 'Studio' }));
+          window.dispatchEvent(new StorageEvent('storage', { key }));
+        }, { first, key });
+        await expect(row(second.origin)).toHaveCount(0);
+      }
+    } finally { release(); }
+
+    const problem = (removed ? page.locator('form') : row(second.origin)).locator('#remote-error');
+    const reason = failed ? 'Close this computer first.' : 'This computer changed in another window.';
+    await expect(problem).toContainText(reason);
+    await expect(problem).toContainText(second.origin);
+    await expect(page.getByTestId('announcer-assertive')).toContainText(reason);
+    await expectFullyInViewport(page, problem);
+    await expectNoHorizontalOverflow(page);
+    await expect(address).toHaveValue('https://draft.example.invalid');
+    await expect(address).toHaveAttribute('aria-invalid', 'false');
+    await expect(address).toHaveAttribute('aria-describedby', 'remote-help');
+    await expect(row(first.origin).getByRole('button', { name: 'Rename ' + first.origin, exact: true })).toBeEnabled();
+    await expect(row(first.origin)).toContainText('Studio');
+    await expect(row(first.origin).locator('#remote-error')).toHaveCount(0);
+    await expect(page.getByRole('status').filter({ hasText: 'Profile forgotten' })).toHaveCount(0);
+    expect(calls).toEqual([command]);
+    expect(await entries()).toEqual(removed ? [first] : [first, second]);
+    await page.screenshot({ path: info.outputPath('profile-removal-error.png'), animations: 'disabled' });
+    if (removed) {
+      await expect(address).toBeFocused();
+      return;
+    }
+    await expect(rename).toBeEnabled();
+    await expect(row(second.origin)).toHaveAccessibleDescription(/Close this computer first/);
+    await forgetProfile();
+    await expect(problem).toHaveCount(0);
+    expect(calls).toEqual([command]);
+    await action('Forget profile').press('Enter');
+    await expect(row(second.origin).getByRole('status')).toContainText('Profile forgotten');
+    await expect(row(second.origin).getByRole('button', { name: 'Sign-in options for ' + second.origin })).toBeFocused();
+    expect(calls).toEqual([command, command]);
+    expect(await entries()).toEqual([first, { origin: second.origin, fingerprint: second.fingerprint }]);
+  });
+}
+
+for (const notified of [false, true]) {
+  test('saved computer stale rename does not restore a removed label · ' + (notified ? 'event received' : 'event pending'), async ({ page }, info) => {
+    const { first, second, calls, key, row, rename, dialog, action } = await savedComputerFixture(page);
+    await rename.press('Enter');
+    await dialog.getByRole('textbox').fill('New label');
+    await page.evaluate(({ first, key, notified }) => {
+      localStorage.setItem(key, JSON.stringify([first]));
+      localStorage.setItem(key + '.labels', JSON.stringify({ [first.origin]: 'Changed elsewhere' }));
+      if (notified) window.dispatchEvent(new StorageEvent('storage', { key }));
+    }, { first, key, notified });
+    await action('Save').press('Enter');
+    await expect(dialog).toBeHidden();
+    expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key + '.labels')!), key))
+      .toEqual({ [first.origin]: 'Changed elsewhere' });
+    await expect(row(second.origin)).toHaveCount(0);
+    await expect(row(first.origin)).toContainText('Changed elsewhere');
+    const message = page.locator('.settings-section').getByText('This computer changed in another window. Check the saved entry and try again.', { exact: true });
+    await expectFullyInViewport(page, message);
+    await page.screenshot({ path: info.outputPath('stale-rename.png'), animations: 'disabled' });
+    expect(calls).toEqual([]);
+  });
+}

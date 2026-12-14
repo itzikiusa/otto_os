@@ -25,9 +25,9 @@ Brokers page**. Message Brokers has no sidebar entry of its own.
 
 ## Getting started
 
-1. In **Connections**, click **New Kafka cluster**, the button next to **+**
-   above the tree. On the Message Brokers page, use **Add cluster** (**+**) or
-   **Add a cluster**.
+1. In **Connections**, choose **New connection → Kafka cluster…**. If the list
+   is empty, choose **Add a Kafka cluster**. On the Message Brokers page, use
+   **Add cluster** or **Add a cluster**.
 2. Enter a **Name** and **Bootstrap servers**, for example
    `broker1:9092,broker2:9092`. A missing port defaults to 9092.
 3. Pick **Security**: PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL. For SASL,
@@ -60,7 +60,7 @@ Brokers page**. Message Brokers has no sidebar entry of its own.
   - Drag clusters onto folders and folders onto folders. Drop on
     **Ungrouped** to move something back to the top level.
 - **Right-click a cluster** (Message Brokers page) for **Open in tab**,
-  **Test**, **Edit…** and **Remove**.
+  **Test**, **Edit…** and **Remove…**.
 - **Resizable lists.** Drag the dividers of the cluster list and the
   consumer-group list to resize them. Double-click a divider to reset it.
 
@@ -78,7 +78,7 @@ Brokers page**. Message Brokers has no sidebar entry of its own.
 
 ### Topics
 
-- **Search topics…**, **Show internal** (internal topics are hidden by
+- **Filter topics…**, **Show internal** (internal topics are hidden by
   default) and a cleanup-policy filter.
 - Columns: Partitions, RF (replication factor), Count and **Msg/s**. Counts
   load for the visible page only. Msg/s updates every 5 seconds. Size always

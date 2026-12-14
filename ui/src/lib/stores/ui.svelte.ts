@@ -1,8 +1,12 @@
 // Shell UI state: rail, right panel, palette, theme, zoom. Persisted bits go
 // to localStorage.
 
-import { lsGet, lsSet } from '../storage';
-import { railKey, savedRail, workspaceLook, type WorkspaceLook } from '../workspaceLooks';
+import { lsGet, lsSet, ssGet, ssSet, ssRemove } from '../storage';
+import {
+  ACTIVE_TASK_LAYOUT, clampRail, clampRight, geometryKeys, layoutKey, railKey, RIGHT_MIN,
+  savedLayout, savedRail, taskLayout, workspaceLook, type TaskLayout, type WorkspaceLook,
+} from '../workspaceLooks';
+export { RAIL_MAX, RAIL_MIN, RIGHT_MAX, RIGHT_MIN } from '../workspaceLooks';
 import { accentFill, accentText } from '../accent';
 import { ambientImage, isAmbientMode, type AmbientMode } from '../ambient';
 import {
@@ -14,15 +18,13 @@ import {
 } from '../db-view-prefs';
 import { insertFavorite, loadReconciledSidebarStorage, mergeSavedOrder, persistKnownSidebarModules, reorderAmong } from '../sidebar';
 import { newId } from '../id';
+import type { RightPanelTab } from '../panelTabTypes';
 import { isEmbedded } from '../desktop';
 
 export type ThemeName = 'native' | 'pro-dark' | 'warm';
 export type SchemePref = 'auto' | 'light' | 'dark';
 export type Direction = 'ltr' | 'rtl';
-export type RightTab = 'git' | 'files' | 'notes' | 'activity' | 'outputs' | 'info' | 'browser' | 'api' | 'canvas';
-/** What the Side panel can show: a shell tab, or a tab a page contributes
- *  while it is mounted (`page:<name>`, stores/rightPanel.svelte.ts). */
-export type RightPanelTab = RightTab | `page:${string}`;
+export type { RightTab, RightPanelTab } from '../panelTabTypes';
 /** Browser tab host. v1 uses per-session native tabs, v2 embeds the Browser module. */
 export type BrowserPanelVersion = 'v1' | 'v2';
 
@@ -47,11 +49,7 @@ const TERM_FONT_STACKS: Record<TermFontKey, string> = {
 };
 
 const LS = {
-  right: 'otto_right_open',
-  rightTab: 'otto_right_tab',
-  rightWidth: 'otto_right_width',
-  railWidth: 'otto_rail_width',
-  look: 'otto_workspace_look',
+  ...geometryKeys,
   palette: 'otto_workspace_palette',
   corners: 'otto_workspace_corners',
   theme: 'otto_theme',
@@ -84,12 +82,6 @@ const LS = {
   sidebarGroupOrder: 'otto_sidebar_group_order',
   apiBuilderH: 'otto_api_builder_h',
 };
-
-export const RIGHT_MIN = 260;
-// The shell applies its measured layout limit without losing the saved width.
-export const RIGHT_MAX = 2000;
-export const RAIL_MIN = 190;
-export const RAIL_MAX = 420;
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -124,12 +116,6 @@ export function clientId(): string {
   return id;
 }
 
-function clampRight(px: number): number {
-  return Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, Math.round(px)));
-}
-function clampRail(px: number): number {
-  return Math.max(RAIL_MIN, Math.min(RAIL_MAX, Math.round(px)));
-}
 /** API client builder pane height (above the response pane). */
 function clampApiBuilder(px: number): number {
   const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
@@ -137,29 +123,41 @@ function clampApiBuilder(px: number): number {
 }
 
 class UiStore {
-  look = $state.raw(workspaceLook(lsGet(LS.look)));
+  private view = $state(savedLayout(taskLayout(ssGet(ACTIVE_TASK_LAYOUT)), lsGet));
+  get look() { return this.view.look; }
+  get taskLayout() { return this.view.task; }
+  layoutKey(key: string): string { return layoutKey(key, this.taskLayout); }
+  get rightOpen() { return this.view.rightOpen; }
+  set rightOpen(open: boolean) { this.view.rightOpen = open; }
+  get rightTab() { return this.view.rightTab; }
+  set rightTab(tab: RightPanelTab) { this.view.rightTab = tab; }
+  get rightWidth() { return this.view.rightWidth; }
+  get railWidth() { return this.view.railWidth; }
   // No override means legacy installations follow their layout's palette.
   palette = $state(lsGet(LS.palette) ?? '');
   corners = $state(lsGet(LS.corners) ?? '');
-  private preferredRail = $state(savedRail(workspaceLook(lsGet(LS.look)), lsGet));
   railOverride = $state<{ folded: boolean; set: (fold: boolean) => void } | null>(null);
-  get railExpanded(): boolean { return this.preferredRail && !this.railOverride?.folded; }
+  get railExpanded(): boolean { return this.view.preferredRail && !this.railOverride?.folded; }
 
-  setLook(look: WorkspaceLook, palette = this.palette, corners = this.corners): void {
+  setLook(look: WorkspaceLook, palette = this.palette, corners = this.corners, task: TaskLayout | null = this.taskLayout): void {
+    if (task?.id !== this.taskLayout?.id) {
+      this.view = savedLayout(task, lsGet);
+      this.rightRestore = 0;
+      this.rightTransient = null;
+      this.rightOverlayOpen = false;
+      if (task) ssSet(ACTIVE_TASK_LAYOUT, task.id);
+      else ssRemove(ACTIVE_TASK_LAYOUT);
+    }
     if (palette !== this.palette) lsSet(LS.palette, this.palette = palette);
     if (corners !== this.corners) lsSet(LS.corners, this.corners = corners);
-    this.look = look;
-    this.preferredRail = savedRail(look, lsGet);
-    lsSet(LS.look, look.id);
+    this.view.look = look;
+    this.view.preferredRail = savedRail(look, key => lsGet(this.layoutKey(key)));
+    lsSet(this.layoutKey(LS.look), look.id);
     this.applyTheme();
   }
-  rightOpen = $state(lsGet(LS.right) === '1');
   /** Compact overlays are temporary, never a restored desktop preference. */
   rightOverlayMode = $state(false);
   rightOverlayOpen = $state(false);
-  rightTab: RightPanelTab = $state((lsGet(LS.rightTab) as RightPanelTab) ?? 'git');
-  rightWidth = $state(clampRight(Number(lsGet(LS.rightWidth)) || 440));
-  railWidth = $state(clampRail(Number(lsGet(LS.railWidth)) || 240));
   /** Agent-mode right panel: which Browser implementation to show (Settings →
    *  Browser). The Browser module (v2) by default; a desktop app that
    *  explicitly chose the classic per-session panel (a stored 'v1') keeps it.
@@ -182,7 +180,8 @@ class UiStore {
   newSessionOpen = $state(false);
   /** Open the New Session sheet pre-set to a workspace-less (scratch) session. */
   newSessionScratch = $state(false);
-  newWorkspaceOpen = $state(false);
+  /** A page's setup action continues there. General workspace creation opens Agents. */
+  newWorkspaceOpen = $state<boolean | 'continue-setup'>(false);
   /** Dedicated broadcast composer (separate from the ⌘K AI orchestrator). */
   broadcastOpen = $state(false);
 
@@ -203,7 +202,7 @@ class UiStore {
       this.paletteOpen ||
       this.modalCount > 0 ||
       this.newSessionOpen ||
-      this.newWorkspaceOpen ||
+      !!this.newWorkspaceOpen ||
       this.broadcastOpen
     );
   }
@@ -454,12 +453,12 @@ class UiStore {
   private media: MediaQueryList | null = null;
 
   toggleRail(): void {
-    this.preferredRail = !this.railExpanded;
+    this.view.preferredRail = !this.railExpanded;
     if (this.railOverride) {
-      this.railOverride.folded = !this.preferredRail;
-      this.railOverride.set(!this.preferredRail);
+      this.railOverride.folded = !this.view.preferredRail;
+      this.railOverride.set(!this.view.preferredRail);
     }
-    lsSet(railKey(this.look), this.railExpanded ? '1' : '0');
+    lsSet(this.layoutKey(railKey(this.look)), this.railExpanded ? '1' : '0');
   }
   /** Page-local view of the workspace panel. Never persist it across pages. */
   rightTransient: { open: boolean; tab: RightPanelTab } | null = $state(null);
@@ -496,14 +495,14 @@ class UiStore {
       return;
     }
     this.rightOpen = open;
-    lsSet(LS.right, open ? '1' : '0');
-    lsSet(LS.rightTab, tab);
+    lsSet(this.layoutKey(LS.right), open ? '1' : '0');
+    lsSet(this.layoutKey(LS.rightTab), tab);
   }
 
   /** `persist=false` while a drag is live — localStorage is written once, on release. */
   setRightWidth(px: number, persist = true): void {
-    this.rightWidth = clampRight(px);
-    if (persist) lsSet(LS.rightWidth, String(this.rightWidth));
+    this.view.rightWidth = clampRight(px);
+    if (persist) lsSet(this.layoutKey(LS.rightWidth), String(this.rightWidth));
   }
 
   /** Width to restore to when un-expanding the right panel. */
@@ -521,8 +520,8 @@ class UiStore {
 
   /** `persist=false` while a drag is live — localStorage is written once, on release. */
   setRailWidth(px: number, persist = true): void {
-    this.railWidth = clampRail(px);
-    if (persist) lsSet(LS.railWidth, String(this.railWidth));
+    this.view.railWidth = clampRail(px);
+    if (persist) lsSet(this.layoutKey(LS.railWidth), String(this.railWidth));
   }
 
   setApiBuilderHeight(px: number, persist = true): void {
@@ -752,7 +751,7 @@ class UiStore {
    */
   reloadAppearance(key: string | null): boolean {
     const keys: string[] = [
-      LS.look,
+      this.layoutKey(LS.look),
       LS.palette,
       LS.corners,
       LS.theme,
@@ -768,10 +767,10 @@ class UiStore {
     if (key !== null && !keys.includes(key)) return false;
     this.palette = lsGet(LS.palette) ?? '';
     this.corners = lsGet(LS.corners) ?? '';
-    const look = workspaceLook(lsGet(LS.look));
+    const look = workspaceLook(lsGet(this.layoutKey(LS.look)) ?? this.taskLayout?.look ?? null);
     if (look.id !== this.look.id) {
-      this.look = look;
-      this.preferredRail = savedRail(look, lsGet);
+      this.view.look = look;
+      this.view.preferredRail = savedRail(look, key => lsGet(this.layoutKey(key)));
     }
     this.theme = (lsGet(LS.theme) as ThemeName) ?? 'native';
     this.scheme = (lsGet(LS.scheme) as SchemePref) ?? 'auto';

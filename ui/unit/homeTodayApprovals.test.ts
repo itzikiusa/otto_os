@@ -27,7 +27,7 @@ function makeToday(opts: {
   const mod = loadSource(
     new URL('../src/modules/home/today.svelte.ts', import.meta.url),
     {
-      '../../lib/api/client': { api: { get: opts.get ?? (async () => []) } },
+      '../../lib/api/client': { api: { bg: { get: (path: string) => path.endsWith('/scheduled-tasks') ? Promise.resolve([]) : (opts.get ?? (async () => []))(path) } } },
       '../../lib/api/design': { listArtifacts: async () => [] },
       '../../lib/api/mcp': {
         mcpCpApi: {
@@ -38,7 +38,6 @@ function makeToday(opts: {
           },
         },
       },
-      '../../lib/api/scheduledTasks': { scheduledTasksApi: { list: async () => [] } },
       svelte: { untrack: <T>(fn: () => T) => fn() },
       '../../lib/router.svelte': { router: { go: () => {} } },
       '../../lib/stores/auth.svelte': {

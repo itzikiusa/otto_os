@@ -6,12 +6,14 @@
 // (./installShell.svelte.ts) installs these once from App's onMount. Each
 // source is its own effect, so one source's reads never re-register another's.
 
+import { lookDescriptions } from '../lib/workspaceLookDescriptions';
 import { workspaceLooks } from '../lib/workspaceLooks';
 import { untrack } from 'svelte';
 import { slackSend } from '../lib/slackSend.svelte';
 import { registry } from '../lib/commands.svelte';
+import { focusSessionCommands, listedSession, sessionFolder, sessionFolderCommand } from '../lib/paletteSessions';
 import { activeNavId, availableModules, goToEntries, moduleLabel } from '../lib/sidebar';
-import { availableSections, movedSections, groupLabel as settingsGroupLabel } from '../modules/settings/sections';
+import { availableSections, movedSections, groupLabel as settingsGroupLabel, SETTING_LINKS, SETTING_LINK_EVENT } from '../modules/settings/sections';
 import { loadConnectionCommands } from '../modules/connections/paletteCommands';
 import { repoCommands } from './paletteSources/repos';
 import { plugins } from '../lib/stores/plugins.svelte';
@@ -20,13 +22,14 @@ import { ui, isTauri } from '../lib/stores/ui.svelte';
 import { RIGHT_TABS, SIDE_PANEL } from '../lib/rightTabs';
 import { rightPanel } from '../lib/stores/rightPanel.svelte';
 import { isEmbedded, openPopout, currentRoute } from '../lib/desktop';
-import { hiddenFromAgents, ws } from '../lib/stores/workspace.svelte';
+import { visibleOnThisDevice, ws } from '../lib/stores/workspace.svelte';
 import { git } from '../lib/stores/git.svelte';
 import { auth } from '../lib/stores/auth.svelte';
 import { toasts } from '../lib/toast.svelte';
 import { toastError } from '../lib/toastError';
 import { startSnip } from '../lib/snip';
 import { keepAwake } from '../lib/keepAwake.svelte';
+import { taskPicker } from '../lib/taskTargets.svelte';
 import { triage } from './triage.svelte';
 import { lightMode, lightRouteAllowed } from '../lib/lightMode.svelte';
 import { viewport } from '../lib/stores/viewport.svelte';
@@ -88,7 +91,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
         // Keep layout search available without replacing the initial keyboard shortcuts.
         ...workspaceLooks.map((look) => ({
           id: `look.${look.id}`, title: `Use ${look.name} layout`, group: 'Appearance',
-          keywords: `workspace layout theme design ${look.description}`, run: () => ui.setLook(look),
+          keywords: `workspace layout theme design ${lookDescriptions[look.id]}`, run: () => ui.setLook(look),
         })),
         // One "Open <tab> panel" per Side-panel tab (lib/rightTabs.ts). A tab
         // that doesn't exist here (Activity off a session) says so instead.
@@ -218,6 +221,19 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
           keywords: `settings preferences ${s.id.replace(/-/g, ' ')} ${s.keywords ?? ''}`,
           run: () => router.go(`settings/${s.id}`),
         })).concat(
+          SETTING_LINKS.filter(link => sections.some(s => s.id === link.section)).map(link => ({
+            id: `settings.${link.section}.${link.id}`,
+            title: `Go to ${link.label} settings`,
+            group: 'Settings',
+            detail: 'Appearance',
+            keywords: 'settings preferences ' + link.aliases.join(' '),
+            run: () => {
+              // An open Settings editor can show the controls in place
+              // without closing its current form or discarding a draft.
+              const event = new CustomEvent(SETTING_LINK_EVENT, { detail: link.id, cancelable: true });
+              if (window.dispatchEvent(event)) router.go(`settings/${link.section}/${link.id}`);
+            },
+          })),
           // Sections that moved out of Settings keep a ⌘K entry at their new home
           // (not in the phone's light version when that home is a module it hides).
           movedSections(auth).filter((s) => !lightMode.active || lightRouteAllowed((s.movedTo ?? 'skills-eval').split('/')[0])).map((s) => ({
@@ -259,6 +275,44 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
       };
     });
 
+    $effect(() => {
+      const user = auth.me?.id;
+      const workspace = ws.current?.id;
+      if (!user || !workspace || isEmbedded) return;
+      return registry.register('workspace-tasks', [{
+        id: 'core.workspace-tasks', title: 'Workspace tasks…', group: 'Session',
+        detail: 'Save or resume work',
+        keywords: 'save to task link return resume context bookmark switch project story session file',
+        run: () => {
+          if (user === auth.me?.id && workspace === ws.current?.id) taskPicker.scope = { user, workspace };
+        },
+      }]);
+    });
+
+    // Don't read task storage on startup. One registration covers both
+    // command hosts and refreshes after edits here or in another window.
+    $effect(() => {
+      const user = auth.me?.id, workspace = ws.current?.id;
+      if (!registry.wanted || isEmbedded || !user || !workspace) return;
+      void taskPicker.revision;
+      void auth.capabilities;
+      void lightMode.active;
+      let stopped = false;
+      let unregister: (() => void) | undefined;
+      void import('./paletteSources/tasks').then(({ commandsForTasks }) => {
+        if (!stopped) unregister = registry.register('saved-tasks', commandsForTasks({ user, workspace }));
+      }, () => {});
+      const refresh = (event: StorageEvent) => {
+        if (!event.key || event.key.startsWith('otto.tasks.v1.')) taskPicker.revision++;
+      };
+      window.addEventListener('storage', refresh);
+      return () => {
+        stopped = true;
+        unregister?.();
+        window.removeEventListener('storage', refresh);
+      };
+    });
+
     // ---- palette commands: workspaces ----
     $effect(() => {
       const unreg = registry.register(
@@ -279,31 +333,42 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
     // per working agent) rewrites ws.sessions but must not re-register the set
     // (and re-rank the ⌘K bar).
     const sessionCmdKey = $derived(
-      ws.sessions.map((s) => (s.archived ? '' : `${s.id}\u0001${s.title}\u0001${s.provider}`)).join('\u0002'),
+      ws.sessions.map((s) => (!listedSession(s) || !visibleOnThisDevice(s) ? '' : `${s.id}\u0001${s.title}\u0001${s.provider}\u0001${s.kind}\u0001${s.cwd}\u0001${s.connection_id}`)).join('\u0002'),
     );
     $effect(() => {
       void sessionCmdKey;
       // Archived sessions are parked (restore them from the sidebar's Archived
       // list); "Focus" on one opened a dead tab. Same rule as the ⌥Space bar.
       const list = untrack(() => ws.sessions);
+      const active = ws.activeSessionId;
       const unreg = registry.register(
         'sessions',
-        list.filter((s) => !s.archived && !hiddenFromAgents(s)).map((s) => ({
-          id: `session.${s.id}`,
-          title: `Focus ${s.title}`,
-          detail: 'Session',
-          group: 'Session',
-          keywords: s.provider,
-          run: () => {
-            ws.navigateToSession(s.id);
-          },
-        })),
+        focusSessionCommands(list.filter(s => listedSession(s) && visibleOnThisDevice(s)), s => ws.navigateToSession(s.id), active),
       );
       return unreg;
     });
 
+    // Keep the focused Agents pane available when the user switches modules.
+    // No lookup or discovery request: Git can only point to a known repo.
+    const folder = $derived(ws.activeSession && visibleOnThisDevice(ws.activeSession) ? sessionFolder(ws.activeSession) : null);
+    const workspace = $derived(ws.activeSession?.workspace_id ?? null);
+    $effect(() => {
+      const id = ws.activeSessionId;
+      if (!folder || !id || !auth.can('agents', 'view') || lightMode.active) return;
+      return registry.register('session-folder', [sessionFolderCommand(id, folder, (path) => router.go(path))]);
+    });
+
     // ---- palette commands: repos ("open repo <name>") ----
-    $effect(() => registry.register('repos', repoCommands(git.repos, (route) => router.go(route))));
+    // The Git view retains its last good list during a workspace switch.
+    // Do not offer those commands while the new list is still loading.
+    const workspaceRepos = $derived.by(() => {
+      const id = ws.currentId;
+      return id && auth.can('git', 'view') ? git.repos.filter(r => r.workspace_id === id) : [];
+    });
+    $effect(() => registry.register('repos', repoCommands(
+      workspaceRepos, (route) => router.go(route),
+      workspace === ws.currentId ? folder : null, workspace,
+    )));
 
     // ---- palette commands: connections ("connect <name>") ----
     // Fetched only once ⌘K / the floating bar has been opened in this document

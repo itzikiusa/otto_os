@@ -72,13 +72,7 @@ pub async fn open(path: &Path) -> Result<DbPool> {
         .pragma("query_only", "ON")
         .pragma("cache_size", "-8192");
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(WRITE_CONNECTIONS)
-        // Local file SQLite never silently disconnects; skip `SELECT 1` on acquire.
-        .test_before_acquire(false)
-        .connect_with(opts)
-        .await
-        .map_err(|e| Error::Internal(format!("sqlite connect: {e}")))?;
+    let mut pool = open_writer(opts.clone()).await?;
 
     restrict_db_file_mode(path);
 
@@ -87,8 +81,13 @@ pub async fn open(path: &Path) -> Result<DbPool> {
     // is a single stat(2).
     maintain_backups_dir(path);
 
-    if !virgin_migrated {
-        ensure_migrated(&pool, path, migrator).await?;
+    if !virgin_migrated && ensure_migrated(&pool, path, migrator).await? {
+        // Another writer may still know the pre-ALTER schema. SQLite can
+        // recompile SELECT * on its first step, after sqlx has sized its
+        // column array, and panic in the worker. Start fresh after DDL only.
+        pool.close().await;
+        pool = open_writer(opts.create_if_missing(false)).await?;
+        restrict_db_file_mode(path);
     }
 
     // Lazily connected: the file (and its WAL) exist by now.
@@ -97,6 +96,16 @@ pub async fn open(path: &Path) -> Result<DbPool> {
         .test_before_acquire(false)
         .connect_lazy_with(read_opts);
     Ok(DbPool::split(read, pool))
+}
+
+async fn open_writer(opts: SqliteConnectOptions) -> Result<SqlitePool> {
+    SqlitePoolOptions::new()
+        .max_connections(WRITE_CONNECTIONS)
+        // Local file SQLite never silently disconnects; skip `SELECT 1` on acquire.
+        .test_before_acquire(false)
+        .connect_with(opts)
+        .await
+        .map_err(|e| Error::Internal(format!("sqlite connect: {e}")))
 }
 
 fn is_virgin_db_path(path: &Path) -> bool {
@@ -223,11 +232,12 @@ fn maintain_backups_dir(path: &Path) {
 /// or pre13-rescue rows exist, returns immediately without taking any SQLite
 /// write lock or invoking sqlx's migrator. Otherwise executes the full
 /// snapshot → repair → pre13 → migrate → restore pipeline.
+/// Returns true if the migration path ran and writers need a fresh schema.
 async fn ensure_migrated(
     pool: &SqlitePool,
     path: &Path,
     migrator: &sqlx::migrate::Migrator,
-) -> Result<()> {
+) -> Result<bool> {
     let markers: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master \
          WHERE name IN ('_sqlx_migrations', '_otto_pre13_improvement_edits')",
@@ -249,7 +259,7 @@ async fn ensure_migrated(
         pre13::restore(pool).await.inspect_err(|error| {
             tracing::error!(%error, "pre13 restoration failed; startup stopped and rescue table retained for retry");
         })?;
-        return Ok(());
+        return Ok(true);
     }
 
     let rows: Vec<(i64, String, bool, Vec<u8>)> =
@@ -315,7 +325,7 @@ async fn ensure_migrated(
         && !needs_renumber_repair
         && all_embedded_match
     {
-        return Ok(());
+        return Ok(false);
     }
 
     snapshot_before_migrations_with_applied(pool, path, &applied_ok, &embedded_versions).await;
@@ -340,7 +350,7 @@ async fn ensure_migrated(
             tracing::error!(%error, "pre13 restoration failed; startup stopped and rescue table retained for retry");
         })?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// `chmod 0600` the database and its WAL/SHM side files (best-effort): they

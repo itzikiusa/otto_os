@@ -6,6 +6,7 @@ import type { DbEngine, ObjectDetail } from '../../lib/api/types';
 import { backslashEscapes, binaryLiteral, boolLiteral, escapeSqlText, isBinaryType, quoteIdent } from '../../lib/database/sql-dialect.ts';
 import { cellStr, compactJson, isComplex, SET_EMPTY, SET_NULL } from './results-format';
 import type { DiffLine, EditAdapter, EditCtx, TypedValue } from './edit-types';
+import { blobBase64, blobSource, textBlobColumn } from '../../lib/database/blob-text.ts';
 import { plural } from '../../lib/plural';
 
 /** Quote a SQL identifier for the active engine — double-quotes for Postgres
@@ -174,6 +175,10 @@ function loadedGuard(ctx: EditCtx, rowIdx: number, ci: number): string | null {
   const v = ctx.liveRows[rowIdx][ci];
   const c = ctx.columns[ci];
   if (v === null || v === undefined) return `${ctx.qid(c.name)} IS NULL`;
+  if (c.binary && textBlobColumn(c) && typeof v === 'string') {
+    const loaded = binaryLiteral(ctx.engine, v);
+    return loaded ? `${ctx.qid(c.name)} = ${loaded}` : null;
+  }
   if (isBinaryType(c.type_hint) || isComplex(v) || (typeof v === 'number' && !Number.isInteger(v))) return null;
   if (/float|double|real|time|date|json|xml|money|geo|point|interval|bit/i.test(c.type_hint ?? '')) return null;
   return `${ctx.qid(c.name)} = ${valueLiteral(ctx.engine, v, c.type_hint)}`;
@@ -217,22 +222,31 @@ export const sqlAdapter: EditAdapter = {
       // The inverse (C-286): the loaded values back, by the same key (key columns are never edited).
       const back = entries.map(([ci]) => `${ctx.qid(ctx.columns[ci].name)} = ${valueLiteral(ctx.engine, ctx.liveRows[rowIdx][ci], ctx.columns[ci].type_hint)}`);
       undo.push(`UPDATE ${tableRef(ctx)} SET ${back.join(', ')} WHERE ${whereByPk(ctx, rowIdx)};`);
-      const sets = entries
-        .map(([ci, value]) =>
-          `${ctx.qid(ctx.columns[ci].name)} = ${sqlLiteral(ctx.engine, value, isNumericCell(ctx.liveRows[rowIdx][ci], ctx.columns[ci].type_hint))}`)
-        .join(', ');
+      const sets: string[] = [];
+      for (const [ci, value] of entries) {
+        const col = ctx.columns[ci];
+        const old = ctx.liveRows[rowIdx][ci];
+        // Only explicitly decoded UTF-8 drafts can cross the binary boundary.
+        // Never fall back to quoting base64, or turn an empty BLOB into NULL.
+        if (col.binary && (!textBlobColumn(col) || blobSource(old) === null || value === SET_NULL)) return null;
+        const literal = col.binary
+          ? binaryLiteral(ctx.engine, blobBase64(value === SET_EMPTY ? '' : value))
+          : sqlLiteral(ctx.engine, value, isNumericCell(old, col.type_hint));
+        if (!literal) return null;
+        sets.push(`${ctx.qid(col.name)} = ${literal}`);
+      }
       // Each edited column must still hold the loaded value: a row changed
       // since then matches nothing and lands in the "did not match" path,
       // which keeps the draft instead of overwriting the newer value.
       const where = [whereByPk(ctx, rowIdx), ...entries.map(([ci]) => loadedGuard(ctx, rowIdx, ci)).filter(Boolean)].join(' AND ');
-      stmts.push(`UPDATE ${tableRef(ctx)} SET ${sets} WHERE ${where};`);
+      stmts.push(`UPDATE ${tableRef(ctx)} SET ${sets.join(', ')} WHERE ${where};`);
       stmtRows.push(rowIdx);
       for (const [ci, value] of entries) {
         diff.push({
           row: rowIdx,
           path: ctx.columns[ci].name,
           op: 'cell',
-          before: shown(ctx.liveRows[rowIdx][ci]),
+          before: ctx.columns[ci].binary ? blobSource(ctx.liveRows[rowIdx][ci])! : shown(ctx.liveRows[rowIdx][ci]),
           after: draftShown(value),
         });
       }

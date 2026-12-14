@@ -1,41 +1,51 @@
 ---
 id: ci
-title: CI (Jenkins)
+title: CI/CD
 group: Infrastructure
 route: ci
-summary: Follow Jenkins builds — jobs, stage graph, live log, tests and artefacts — start, abort, rebuild and replay them, and write Jenkinsfiles with completion, lint and advice.
+summary: Follow Jenkins builds, Argo CD deployments and GitHub Actions runs.
 ---
 
 ## What it's for
 
-The CI page shows your CI connections' jobs and builds — today the provider
-is Jenkins, so a connection is a Jenkins controller: the job
-tree, the queue and agents, and for a build its stage graph, live log, test
-results, artefacts and changes. You can start, abort, rebuild and replay
-builds, each confirmed first.
+Open **CI/CD** in the sidebar or under **More**. Choose a connection in the toolbar
+to see its console. If your saved connection is unavailable, select
+**Choose connection**. The connection determines what you see.
 
-In the [IDE](#/walkthroughs/ide), Jenkinsfiles get colouring, an outline,
-completion and hover from the controller's own step catalogue, the
+- **Jenkins** shows jobs, builds, stage graphs, tests and logs.
+- **Argo CD** shows applications, their health and sync status.
+- **GitHub Actions** shows workflow runs, jobs and logs.
+
+In the [IDE](#/walkthroughs/ide), Jenkinsfiles get syntax highlighting, an outline,
+completion and hover from the controller's own step catalog, the
 controller's linter on save, and six advice rules with quick fixes. **Try on
 controller (Replay)** runs an edited Jenkinsfile on the controller without a
 commit.
 
 ## Getting started
 
-1. Open **CI** in the sidebar (Infrastructure group).
-2. Choose **Add connection** (needs CI Admin in Otto). The provider is
-   Jenkins. Enter a name, the
+1. With CI Admin access, choose **Add connection**. If a console is already
+   open, find **Add connection…** in the connection switcher.
+2. Choose **Jenkins**, **Argo CD** or **GitHub Actions**. The remaining steps
+   below apply to Jenkins.
+3. Enter a name, the
    URL, the Jenkins username and an API token (in Jenkins: your name →
    Security → API Token). The token is kept in the macOS Keychain.
-3. Pick an environment: `dev`, `staging` or `prod` (prod gets the red
+4. Pick an environment: `dev`, `staging` or `prod` (prod gets the red
    treatment and typed confirmations). For a controller on `localhost` or
    your network, turn on **Allow a private or local address**; a controller on
    another machine needs `https`.
-4. **Save & test** shows the Jenkins version, the user and what it may do:
+5. **Save & test** shows the Jenkins version, the user and what it may do:
    read, build, replay.
-5. The page opens on the controller's most recent failed or running build.
+6. Jenkins remembers the build you were viewing. To open the latest failed or running build on reload, turn on **Open on the latest failed or running build** in the jobs pane menu.
 
-## Everything it can do
+## Edit a saved connection
+
+Choose **Edit connection…** in the connection switcher. On a phone or when a saved selection is unavailable, use **More actions → Edit connection…**. Filter by name, provider or environment. You can edit a different entry without leaving the current console.
+
+CI Admin lets you edit Jenkins and Argo CD connections. CI Edit lets you edit your own GitHub Actions connections. If a GitHub account was removed, choose an available replacement before saving.
+
+## Jenkins builds and jobs
 
 **Jobs and builds**
 - The jobs pane: folders, multibranch projects and their branches as a tree,
@@ -79,13 +89,13 @@ commit.
   as a diff to apply.
 
 **Jenkinsfiles in the IDE**
-- Colouring and the **Structure** outline (Declarative and Scripted).
+- Syntax highlighting and the **Structure** outline (Declarative and Scripted).
 - Completion of steps, their parameters, directives, `env.` and `params.`
-  from the controller's step catalogue (Otto's bundled baseline when no
+  from the controller's step catalog (Otto's bundled baseline when no
   controller can be asked); hover shows a step's signature and help.
 - Go to definition (F12; ⌘B with the JetBrains keymap) into a shared
   library's `vars/` and `src/`.
-- **Jenkins: <controller> ▾** in the status strip picks the controller for the
+- **Jenkins: ‹controller› ▾** in the status strip picks the controller for the
   project. Saving a Declarative Jenkinsfile runs its linter; errors land in
   Problems.
 - Advice rules, with ⌥⏎ fixes: JX001 / JX002 (a credential or parameter
@@ -97,8 +107,16 @@ commit.
 - Read-only: `jenkins_list_controllers`, `jenkins_list_jobs`,
   `jenkins_get_build`, `jenkins_lint` and `jenkins_steps`.
 - `jenkins_build_log` is off until you enable it in
-  [MCP Control Plane](#/walkthroughs/mcp) → Otto server.
+  [MCP Control Plane](#/walkthroughs/mcp) → **Tools**.
 - No agent tool builds, aborts or replays.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| `⌘F` | Focus **Find in log** from a Jenkins build log. |
+| `Enter` / `⇧Enter` | Move to the next or previous match in **Find in log**. |
+| `Esc` | Clear the search text in **Find in log**. |
 
 ## Tips and limits
 
@@ -116,6 +134,7 @@ commit.
 
 ## Related
 
+- [Containers](#/walkthroughs/containers)
 - [IDE](#/walkthroughs/ide)
 - [MCP Control Plane](#/walkthroughs/mcp)
 - [Kubernetes](#/walkthroughs/kubernetes)

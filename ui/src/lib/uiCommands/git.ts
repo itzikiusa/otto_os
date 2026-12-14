@@ -11,6 +11,7 @@
 // amend and pull always ask (G-420); push is `outward` and ALWAYS confirms
 // (where, how many commits, who sees them).
 
+import { CommitCanceled } from '../gitCommit';
 import { registerUiCommands, registerUiState, UiCommandError, type UiCommandCtx } from '../uiCommands';
 import { git } from '../stores/git.svelte';
 import { router } from '../router.svelte';
@@ -269,6 +270,7 @@ registerUiCommands('git', {
       toasts.success('Committed', r.sha.slice(0, 8));
       return { sha: r.sha, ...statusResult(repo, r.status) };
     } catch (e) {
+      if (e instanceof CommitCanceled) throw new UiCommandError('cancelled_by_user', e.message);
       throw asUiError(e);
     }
   },

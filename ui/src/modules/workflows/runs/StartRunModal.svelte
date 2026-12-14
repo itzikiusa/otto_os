@@ -5,7 +5,9 @@
   // is the preview, so Run needs no second confirm. JSON is behind a
   // disclosure, both ways. Run validates the graph, starts the run and opens
   // its page; a refusal stays in the form. A Modal, a bottom sheet on a phone.
-  import { tick, untrack } from 'svelte';
+  import { tick, untrack, onDestroy } from 'svelte';
+  import ReceiptRecovery from '../../../lib/receipts/ReceiptRecovery.svelte';
+  import { intended, actionError, recovery } from '../../../lib/receipts/send';
   import Modal from '../../../lib/components/Modal.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { api } from '../../../lib/api/client';
@@ -94,6 +96,8 @@
   let { workflow, workflows = [], prefill = null, typicalMs = null, beforeRun, ongoal, onclose, onstarted }: Props = $props();
 
   let pickedId = $state(untrack(() => workflow?.id ?? workflows[0]?.id ?? ''));
+  let disposed = false;
+  onDestroy(() => { disposed = true; });
   const wf = $derived(workflow ?? workflows.find((w) => w.id === pickedId) ?? null);
   const trigger = $derived(wf?.graph.nodes.find((n) => n.kind === 'manual_trigger')?.params ?? {});
   const fields = $derived(startFields(trigger));
@@ -216,6 +220,7 @@
 
   let busy = $state(false);
   let error = $state('');
+  let unresolved = $state.raw<unknown>();
   /** Run was pressed: a missing field is said from now on. */
   let tried = $state(false);
   async function run(): Promise<void> {
@@ -231,11 +236,13 @@
     // Snapshot workflow id, graph, and form payload atomically BEFORE awaiting
     // save/validation so mid-flight picker or field edits cannot cause a mismatch.
     const targetId = wf.id;
+    const post = intended({ kind: 'workflow', workflow: targetId });
     const targetGraph = $state.snapshot(wf.graph);
     const snapForm = $state.snapshot(form);
     const snapInput = $state.snapshot(input);
     const snapReviewMode = reviewMode;
     busy = true;
+    unresolved = undefined;
     error = '';
     try {
       if (beforeRun && !(await beforeRun())) return;
@@ -251,14 +258,17 @@
         return;
       }
       const body: RunWorkflowReq = { input: snapInput, ...(snapReviewMode ? { review_mode: snapReviewMode } : {}) };
-      const started = await api.post<WorkflowRun>(`/workflows/${targetId}/run`, body);
+      const started = await post(() => api.post<WorkflowRun>(`/workflows/${targetId}/run`, body),
+        () => !disposed && wf?.id === targetId);
+      if (disposed) return;
       saveRecentInput(targetId, snapInput);
       clearDraft(targetId);
       onclose();
       if (onstarted) onstarted(started);
       else router.go(`workflows/${targetId}/runs/${started.id}`);
     } catch (e) {
-      error = `Couldn’t start the run. ${loadErrorText(e)}`;
+      if (recovery(e)) unresolved = e;
+      else error = actionError(e, 'Couldn’t start the run') + '. ' + loadErrorText(e);
     } finally {
       busy = false;
     }
@@ -356,7 +366,9 @@
         {#if routingStrippedNotice && sendTo === 'page'}<p class="sr-fixed">External result routing fields were omitted because “Only this page” is selected.</p>{/if}
       {/if}
     </details>
-    {#if error || (tried && (jsonError || problem))}
+    {#if unresolved}
+      <ReceiptRecovery error={unresolved} {onclose} />
+    {:else if error || (tried && (jsonError || problem))}
       <p class="sr-err" data-testid="wf-start-error" use:announceShown={{ text: error || jsonError || problem || '', assertive: true }}>
         {error || jsonError || problem}
         {#if validationFailed && wf}

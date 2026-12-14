@@ -15,6 +15,7 @@ import { ApiError } from '../api/client';
 import { providerErrorText } from '../loadError';
 import { formatBytes, formatMillicores } from '../k8s/kinds';
 import { k8sApi } from '../api/k8s';
+import { ClusterReads } from '../k8s/clusterReads';
 import { resourcesPollMs, resourcesValidator } from '../k8s/resourcePoll';
 import { TickCoalescer, browserTickEnv } from '../k8s/monitor/tickCoalescer';
 import { parseClusterUi, type K8sClusterUi, type K8sDrawerTab, type K8sMonitorUi } from '../k8s/viewState';
@@ -52,11 +53,7 @@ export interface K8sLogsIntent {
 export interface K8sTransientTab { ns: string; name: string; tab: K8sDrawerTab }
 
 /** An active k9s terminal session tagged with its owning cluster + namespace (UX #89). */
-export interface K8sK9sSession {
-  id: string;
-  clusterId: string;
-  namespace: string;
-}
+export interface K8sK9sSession { id: string; clusterId: string; namespace: string }
 
 const NS_KEY = (clusterId: string): string => `otto_k8s_ns:${auth.me?.id ?? 'anonymous'}:${clusterId}`;
 /** Namespaces this cluster is KNOWN to have — the default namespace plus every
@@ -78,16 +75,10 @@ const CLUSTER_RELOAD_COALESCE_MS = 150;
 function lsGet(key: string): string | null {
   try {
     return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 function lsSet(key: string, value: string): void {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    /* private mode / quota — the preference just doesn't stick */
-  }
+  try { localStorage.setItem(key, value); } catch { /* optional preference */ }
 }
 function knownNamespaces(clusterId: string): string[] {
   try {
@@ -311,11 +302,13 @@ class K8sStore {
 
   // --- clusters ---------------------------------------------------------------------
 
+  private clusterReads = new ClusterReads();
   async loadClusters(): Promise<void> {
+    const signal = this.clusterReads.signal();
     const revision=this.accessRevision;
     try {
-      const list = await k8sApi.listClusters();
-      if(revision!==this.accessRevision)return;
+      const list = await k8sApi.listClusters(signal);
+      if (signal.aborted || revision !== this.accessRevision) return;
       this.clusters = list;
       this.clustersError = '';
       // Seed capability chips from the cached probe on each row.
@@ -323,17 +316,18 @@ class K8sStore {
       for (const c of list) if (c.capabilities && !seeded[c.id]) seeded[c.id] = c.capabilities;
       this.capabilities = seeded;
     } catch (e) {
-      this.clustersError = providerErrorText(e);
+      if (!signal.aborted && revision === this.accessRevision) this.clustersError = providerErrorText(e);
     } finally {
-      this.clustersLoaded = true;
+      if (!signal.aborted && revision === this.accessRevision) this.clustersLoaded = true;
     }
   }
 
   async loadCapabilities(id: string, refresh = false): Promise<K8sCapabilities | null> {
     const revision=this.accessRevision;
+    const signal = this.clusterReads.signal(id);
     try {
-      const caps = await k8sApi.capabilities(id, refresh);
-      if(revision!==this.accessRevision)return null;
+      const caps = await k8sApi.capabilities(id, refresh, signal);
+      if (signal.aborted || revision !== this.accessRevision) return null;
       this.capabilities = { ...this.capabilities, [id]: caps };
       return caps;
     } catch {
@@ -342,23 +336,26 @@ class K8sStore {
   }
 
   async createCluster(body: UpsertK8sClusterReq): Promise<K8sCluster> {
-    const c = await k8sApi.createCluster(body);
-    this.upsertRow(c);
-    return c;
+    return this.upsertRow(await k8sApi.createCluster(body));
   }
-
   async importCluster(body: ImportK8sClusterReq): Promise<K8sCluster> {
-    const c = await k8sApi.importCluster(body);
-    this.upsertRow(c);
-    return c;
+    return this.upsertRow(await k8sApi.importCluster(body));
   }
-
   async updateCluster(id: string, body: Partial<UpsertK8sClusterReq>): Promise<K8sCluster> {
-    const c = await k8sApi.updateCluster(id, body);
-    this.upsertRow(c);
-    return c;
+    return this.upsertRow(await k8sApi.updateCluster(id, body));
   }
-
+  // The same ID can now point at a different cluster. Discard old responses and
+  // cached resources before returning to it, retaining namespace and UI preferences.
+  applyKubeconfig(c: K8sCluster): void {
+    this.clusterReads.invalidate(c.id);
+    if (this.clusterId === c.id) {
+      this.rowsAbort?.abort();
+      this.selectCluster(null);
+    }
+    for (const key of this.rowsCache.keys()) if (key.startsWith(c.id + '|')) this.rowsCache.delete(key);
+    delete this.capabilities[c.id];
+    this.upsertRow(c);
+  }
   async deleteCluster(id: string): Promise<void> {
     await k8sApi.deleteCluster(id);
     this.clusters = this.clusters.filter((c) => c.id !== id);
@@ -366,10 +363,11 @@ class K8sStore {
     if (this.clusterId === id) this.clusterId = null;
   }
 
-  private upsertRow(c: K8sCluster): void {
+  private upsertRow(c: K8sCluster): K8sCluster {
     const i = this.clusters.findIndex((x) => x.id === c.id);
     this.clusters = i < 0 ? [...this.clusters, c] : this.clusters.map((x) => (x.id === c.id ? c : x));
     if (c.capabilities) this.capabilities = { ...this.capabilities, [c.id]: c.capabilities };
+    return c;
   }
 
   // --- workspace selection ------------------------------------------------------------
@@ -568,17 +566,18 @@ class K8sStore {
   }
 
   async loadNamespaces(): Promise<void> {
-    const revision=this.accessRevision;
+    const revision = this.accessRevision;
     const id = this.clusterId;
     if (!id) return;
+    const signal = this.clusterReads.signal(id);
     try {
-      const r = await k8sApi.namespaces(id);
-      if (this.clusterId !== id || revision!==this.accessRevision) return;
+      const r = await k8sApi.namespaces(id, signal);
+      if (signal.aborted || this.clusterId !== id || revision !== this.accessRevision) return;
       this.namespaces = this.mergeKnown(id, r.namespaces);
       this.namespacesError = '';
       this.namespacesPartial = r.partial === true;
     } catch (e) {
-      if (this.clusterId !== id || revision!==this.accessRevision) return;
+      if (signal.aborted || this.clusterId !== id || revision !== this.accessRevision) return;
       // RBAC-limited user: fall back to the namespaces we know work here so
       // the picker still has real entries to switch between.
       this.namespaces = this.mergeKnown(id, []);

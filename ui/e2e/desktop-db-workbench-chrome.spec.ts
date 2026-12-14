@@ -25,7 +25,7 @@ async function openWorkbench(page: Page): Promise<void> {
 
 test('closing the only tab, or a link to a connection that is gone, lands on the connection list', async ({ page }) => {
   await openWorkbench(page);
-  await page.locator('.conn-tab.active .conn-tab-more').click();
+  await page.locator('.conn-tab-actions.active .conn-tab-more').click();
   await page.getByRole('menuitem', { name: 'Close', exact: true }).click();
   await expect(page).toHaveURL(/#\/connections$/);
   await page.goto('/#/database/01NOSUCHCONNECTION0000000000');
@@ -34,12 +34,12 @@ test('closing the only tab, or a link to a connection that is gone, lands on the
 
 test('the Database pane beside Agents keeps the window on Agents when its last tab closes', async ({ page }) => {
   await openWorkbench(page);
-  await page.locator('.conn-tab.active .conn-tab-more').click();
+  await page.locator('.conn-tab-actions.active .conn-tab-more').click();
   await page.getByRole('menuitem', { name: /^Open beside agents/ }).click();
   await expect(page).toHaveURL(/#\/agents/);
   const pane = page.locator('.db-root');
   await expect(pane.getByTestId('db-conn-state')).toBeVisible();
-  await pane.locator('.conn-tab.active .conn-tab-more').click();
+  await pane.locator('.conn-tab-actions.active .conn-tab-more').click();
   await page.getByRole('menuitem', { name: 'Close', exact: true }).click();
   await expect(pane.getByRole('button', { name: 'Open connections' })).toBeVisible();
   await expect(page).toHaveURL(/#\/agents/);

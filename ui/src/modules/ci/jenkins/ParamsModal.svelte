@@ -6,6 +6,9 @@
   // Submitting hands the values to the console, which asks the confirmation
   // (decision 8) before anything is sent; the form stays open until then.
   import Modal from '../../../lib/components/Modal.svelte';
+  import { loadErrorText } from '../../../lib/loadError';
+  import { recovery } from '../../../lib/receipts/send';
+  import ReceiptRecovery from '../../../lib/receipts/ReceiptRecovery.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type { JenkinsParamDef } from '../../../lib/api/types';
 
@@ -13,7 +16,7 @@
     job: string;
     params: JenkinsParamDef[];
     busy?: boolean;
-    error?: string;
+    error?: unknown;
     onsubmit: (values: Record<string, string>) => void | Promise<void>;
     onclose: () => void;
   }
@@ -44,8 +47,10 @@
 
 <Modal title="Build {job}" width={520} onclose={() => { if (!busy) onclose(); }}>
   <form id="jk-params" class="form" onsubmit={submit} data-testid="jk-params">
-    {#if error}
-      <LoadState variant="compact" what="the build" {error} onretry={() => { if (!busy) void onsubmit(collect()); }} empty={false} />
+    {#if recovery(error)}
+      <ReceiptRecovery {error} {onclose} />
+    {:else if error}
+      <LoadState variant="compact" what="the build" error={loadErrorText(error)} onretry={() => { if (!busy) void onsubmit(collect()); }} empty={false} />
     {/if}
     {#each params as p (p.name)}
       {@const id = `jk-p-${p.name}`}

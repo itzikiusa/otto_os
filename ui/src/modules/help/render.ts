@@ -70,3 +70,46 @@ export function renderGuideHtml(markdown: string): string {
   }
   return body.innerHTML;
 }
+
+/** Keep layout reads with the lazy article code. The list can be searched
+ * before this module loads, but body hits require the article itself. */
+export type Reading = { id: string; query: string; top: number; anchor: number; offset: number };
+const blocks = (pane: HTMLElement) =>
+  Array.from(pane.querySelectorAll<HTMLElement>('.guide-body :is(h2,h3,h4,p,li,pre,table)'));
+
+export function saveReading(pane: HTMLElement, id: string, query: string) {
+  const top = pane.getBoundingClientRect().top;
+  const items = blocks(pane);
+  const anchor = items.findIndex(el => el.getBoundingClientRect().bottom > top);
+  const offset = anchor < 0 ? 0 : items[anchor].getBoundingClientRect().top - top;
+  const reading: Reading = { id, query, top: pane.scrollTop, anchor, offset };
+  try {
+    history.replaceState({ ...history.state, ottoGuide: reading }, '');
+  } catch {
+    // A webview with unavailable history must still open the module.
+  }
+}
+
+export function restoreReading(pane: HTMLElement, saved: Reading) {
+  const anchor = blocks(pane)[saved.anchor];
+  pane.scrollTop = anchor
+    ? pane.scrollTop + anchor.getBoundingClientRect().top - pane.getBoundingClientRect().top - saved.offset
+    : saved.top;
+}
+
+/** Find literal text across inline links, emphasis and code. Never change the
+ * sanitized article HTML or scroll the navigator behind the detail pane. */
+export function revealMatch(pane: HTMLElement, query: string) {
+  const items = blocks(pane);
+  const words = query.trim().toLowerCase().split(/\s+/);
+  const text = items.map(el => el.textContent?.toLowerCase().replace(/\s+/g, ' ') ?? '');
+  const phrase = words.join(' ');
+  let index = text.findIndex(line => line.includes(phrase));
+  if (index < 0) index = text.findIndex(line => words.every(word => line.includes(word)));
+  const item = items[index];
+  if (!item) return;
+  item.setAttribute('data-guide-match', '');
+  const box = item.getBoundingClientRect();
+  const space = pane.clientHeight - box.height;
+  pane.scrollTop += box.top - pane.getBoundingClientRect().top - Math.max(8, space / 3);
+}

@@ -18,13 +18,25 @@ can open: admin-only panes are hidden rather than shown disabled.
 ## Getting started
 
 1. Open Settings with **⌘,**, the gear at the bottom of the sidebar, or
-   **Open Settings** in ⌘K. It opens on **Appearance**.
+   **Go to Settings** in ⌘K. The default pane is **Appearance**.
 2. Pick a pane in the left column. Each pane has its own address
    (`#/settings/<pane>`), so Back and Forward work between panes.
 3. Most panes save as you change them. Forms with several fields (Providers,
    Workspace context, Self-Improvement, Assistant, Daemon) have a **Save** button.
-4. Leave with the **×** next to the Settings title (or **⌘⇧←**). It returns to the
-   page you came from, or to Agents if there is nothing to go back to.
+4. Choose **⋯ → Close settings** or press **⌘⇧←** to return to the previous
+   page, or to Agents if there is no previous page. If Settings opened as a
+   sheet, use its close button.
+
+Search for **Terminal font** or **Terminal font size** in Settings or ⌘K
+and press Enter to focus the control. The links
+`#/settings/appearance/terminal-font` and
+`#/settings/appearance/terminal-font-size` open the same controls. If another
+Settings form is open, choose **Back to Settings** to return with your edits
+and filter intact. Opening a control leaves the current value unchanged.
+You can also search for **Inbox spacing**, **Color scheme** or **Layout
+direction**. The corresponding Appearance links end in `list-density`,
+`scheme` and `direction`. When Pro Dark fixes the scheme, the link focuses
+the explanation of how to switch themes.
 
 ## Everything it can do
 
@@ -32,14 +44,14 @@ can open: admin-only panes are hidden rather than shown disabled.
 
 **Appearance** — saved per device
 - Theme (Native, Pro Dark, Warm), scheme (Auto follows macOS, Light, Dark),
-  layout direction (left-to-right or right-to-left) and a custom accent colour
+  layout direction (left-to-right or right-to-left) and a custom accent color
   with Reset.
 - Backdrop behind the sidebar, toolbar and status bar: None, Subtle, or
   Wallpaper (generated, or your own photo, which stays on this device). A
   **Reduce transparency** switch makes the chrome solid; Otto also follows the
   macOS setting.
 - Terminal font (System, Cousine, Menlo) and **Right-to-left text** — per-block
-  bidirectional (BiDi) layout works automatically across Threads, Chat,
+  bidirectional (BiDi) layout works automatically across Threads,
   Markdown and Rooms, plus a **Right-to-left text in the terminal** switch for
   Hebrew, Arabic and other RTL text in raw terminals (reloads open terminals).
 - Floating bar mode: Auto, Always full, Docked or Hidden (Hidden makes ⌘K open
@@ -55,7 +67,7 @@ can open: admin-only panes are hidden rather than shown disabled.
   plugin pages, and **Reset to default**. You can also drag to reorder with
   **Customize sidebar** at the bottom of the expanded sidebar.
 
-**Session Names**
+**Session names**
 - Choose the theme new agent sessions are named from, or **Numbered**
   (`claude #1`, `codex #2`).
 - Create custom themes (a label plus one name per line) and delete them. When a
@@ -72,7 +84,7 @@ can open: admin-only panes are hidden rather than shown disabled.
 **Snipping** — see [Snipping tool](#/walkthroughs/snip)
 - Record, reset (default ⌘⌃⇧2) or disable the system-wide capture shortcut.
   Desktop app only.
-- **Take a snip now**, plus a reminder of the in-app triggers.
+- **Take a snip**, plus a reminder of the in-app triggers.
 
 **Browser** — shown when you can view the Browser; see [Browser](#/walkthroughs/browser)
 - Where live tabs render on this device: this Mac's web view, or Otto's
@@ -81,7 +93,7 @@ can open: admin-only panes are hidden rather than shown disabled.
   against a pinned checksum), show the window on this Mac (needs Chrome for
   Testing), and keep downloaded files in quarantine or block them.
 
-**API Tokens**
+**Personal access tokens**
 - Create personal access tokens for scripts, CI and the Otto API. The secret is
   shown once — copy it before you dismiss it.
 - Filter by personal, session or deleted-session tokens; see last-used and
@@ -92,7 +104,7 @@ can open: admin-only panes are hidden rather than shown disabled.
 
 **Git Accounts**
 - Add, edit and delete GitHub, Bitbucket and GitLab accounts: label, username,
-  token, optional organisation / workspace / group for repo search and cloning,
+  token, optional organization / workspace / group for repo search and cloning,
   API base URL for self-hosted GitLab, and optional token expiry.
 - Tokens live in the macOS Keychain and are used for PR actions and HTTPS
   pushes.
@@ -112,11 +124,11 @@ can open: admin-only panes are hidden rather than shown disabled.
   (through Otto's gateway). The old Settings link opens it there; the
   Connections MCP switch is "Give sessions … Otto's read-only tools" on its Tools page.
 
-**Language Servers**
+**Language servers**
 - Shows which language servers (Go, Python, TypeScript, JavaScript, Svelte (`svelteserver`), Vue (`vue-language-server`), Angular (`ngserver`), Rust, Zig (`zls`), C/C++ (`clangd`), Kotlin (`kotlin-lsp`, or `kotlin-language-server`), .NET C#/F# (`csharp-ls` / `fsautocomplete`), JSON,
   HTML, CSS, SCSS, Markdown, Java and more) are found on your PATH, with their
   install commands.
-- **Install** one, or **Install all missing**; installs run in a shell session.
+- Choose **Install…** for one server or **Install missing (N)…** for all available installs. Installation runs in a shell session.
 
 **Sharing**
 - A Gmail sender (with an App Password) so Otto can email a 6-digit code to a
@@ -204,7 +216,7 @@ can open: admin-only panes are hidden rather than shown disabled.
 - View one or all daemon log files, the full file or a tail of up to 50,000
   lines, filter by text, auto-refresh and follow the end.
 
-**Backup & Restore**
+**Backup & restore**
 - **Otto data archive**: download saved data (workflows, scheduled tasks,
   connections, API collections, session records, documents and Vault files).
   Restore previews first, keeps existing items, and leaves restored schedules
@@ -227,7 +239,7 @@ can open: admin-only panes are hidden rather than shown disabled.
   **Set all** for one user.
 - Feature grants: none, view, edit or admin per feature for each non-root user.
 
-**Groups & Access** — root only
+**Groups & access** — root only
 - Create groups and manage their members.
 - Role presets: named sets of operations (and grantable operations) for a
   resource type, which you copy into a resource's access rules.
@@ -241,9 +253,9 @@ can open: admin-only panes are hidden rather than shown disabled.
 
 | Keys | Action |
 |---|---|
-| ⌘, | Open Settings (Appearance) |
+| ⌘, | Open Settings |
 | ⌘⇧← | Close Settings and go back to the previous page |
-| ↵ | In API Tokens' label field: create the token |
+| ↵ | In the label field under Personal access tokens, review access before creating a token |
 | ↵ | In Plugins' source field: install the plugin |
 | ↵ | In Logs' line-count field: reload the log |
 | Esc | While recording the snip shortcut: cancel recording |
@@ -276,7 +288,7 @@ Global shortcuts are listed in [Keyboard shortcuts](#/walkthroughs/keyboard-shor
   sessions only.
 - **Token secrets are shown once.** If you lose one, revoke it and create a new
   one.
-- Right-click a pane in the left column for **Open <pane>**.
+- Right-click a pane in the left column for **Open ‹pane›**.
 
 ## Related
 

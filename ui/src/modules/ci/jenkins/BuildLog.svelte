@@ -196,6 +196,14 @@
   let pending: { line: number; offset: number; center: boolean } | null = null;
   let landed = false;
 
+  /** Closing a build change can follow a window resize. Return to the
+   *  original line even when the phone toolbar changed the viewport height. */
+  export function restorePosition(anchor: { line: number; offset: number }) {
+    if (!outline || !landed || (view.anchor?.line === anchor.line && view.anchor.offset === anchor.offset)) return;
+    pending = { ...anchor, center: false };
+    seek();
+  }
+
   /** Open what holds `line` and scroll to it. */
   function reveal(line: number, stageNo: number, block: number, center: boolean): void {
     if (!outline) return;

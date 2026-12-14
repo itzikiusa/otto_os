@@ -685,7 +685,8 @@ export interface FileDiff {
   old_path: string | null;
   is_binary: boolean;
   hunks: Hunk[];
-  /** Per-file cap hit (rendered text > 200 KB or > 5,000 lines): `hunks` is `[]`; `?full=true` loads it. */
+  /** Empty hunks after a per-file limit. A scoped preview over the raw capture
+   * ceiling also has too_large, even when requested with full=true. */
   too_large?: boolean | null;
   /** Hunks not included (summary mode, per-file cap, or response budget): fetch via `?path=` (+`old_path=`). */
   hunks_omitted?: boolean | null;
@@ -698,7 +699,8 @@ export interface FileDiff {
 
 export interface DiffResp {
   files: FileDiff[];
-  /** Response budget hit (20,000 lines / 4 MB of hunks); later files carry `hunks_omitted`. */
+  /** Later hunks omitted after 20,000 lines / 4 MB. Above 128 MiB of raw
+   * patch output all files are summaries with no hunks or fingerprints. */
   truncated?: boolean | null;
   total_added?: number | null;
   total_deleted?: number | null;
@@ -761,4 +763,34 @@ export interface CheckoutReq {
   create?: boolean;
   /** Stash -u → checkout → pop around a dirty tree. NEVER pulls or merges. */
   auto_stash?: boolean;
+}
+
+export interface PreflightFinding {
+  kind?: string;
+  path?: string;
+  file_path?: string;
+  detail?: string;
+  message?: string;
+  commit?: string;
+  line?: number;
+  bytes?: number;
+  size_bytes?: number;
+}
+
+export interface PushPreflightReq {
+  expected_target?: PushTarget;
+  remote?: string;
+  branch?: string;
+  force?: boolean;
+}
+
+export interface PushPreflightResp {
+  ok: boolean;
+  commits_ahead?: number;
+  secrets?: PreflightFinding[];
+  control_paths?: PreflightFinding[];
+  large_blobs?: PreflightFinding[];
+  /** Some outgoing commits or blob sizes could not be checked (G-010). */
+  incomplete?: boolean;
+  oversized_patches?: string[];
 }

@@ -12,6 +12,7 @@ MCP (Model Context Protocol) is how coding agents call tools. The MCP Control Pl
 
 - **Overview** — what waits on you: each approval as a row (who asks, the request, what it will do) with **Approve** and **Deny**. When nothing waits, four sentences say how many external servers are connected, how many tools agents may use, what asks first and how many calls were denied this week, each with one link.
 - **Tools** — Otto's own built-in MCP server. Choose which `otto.*` tools agents may use, whether a tool that can change things asks a person before every call, and connect external clients (Claude Code elsewhere, Copilot, scripts) with scoped access tokens.
+- **Profiles** — select a named set of tools. **Make default** sets the initial choice for new sessions. **Connect from outside** shows the selected profile’s **.mcp.json**, **HTTP** and **Codex** tabs.
 - **External servers** — register third-party MCP servers (GitHub, Linear, Blender…) so every call to them runs through one governance pipeline: allowlist → per-tool switch → policy → risk and approval → optional dry run → execute → audit.
   Every server shows how it **runs**: *Through Otto* (that pipeline) or *Direct* (the agent CLI launches it from `.mcp.json` under its own tool names, badged **No policy or audit**). ⋯ switches a server between the two; tools that run through Otto reach agents as `mcp__<server>__<tool>`, so skills and prompts that name the direct tools need updating. Settings ▸ MCP servers now opens this page.
 - **Activity** — the approval history, the audit log of every call that ran through Otto, and per-tool stats.
@@ -27,15 +28,35 @@ The page opens on the Overview (`#/mcp`). The other sections live at `#/mcp/otto
 5. To govern a third-party server, open **External servers** → **Add server**, fill in the form (or start from a template), then **Discover** its tools and turn it on.
 6. Approve or deny waiting calls on the **Overview**; check the audit log in **Activity**.
 
+## Reconnect after an update
+
+Open **Tools → Connect an external client → Connection troubleshooting**. Choose **Local stdio bridge** if your client starts a helper to reach Otto on the same Mac. A direct HTTP client uses no local helper.
+
+- **Otto is unavailable.** Leave the client open. A running helper retries after a temporary catalog error. It can also request a refresh when it detects a local restart. If the client was idle during the restart, check the connection and tools in that same session when Otto returns.
+- **Tools listed but disconnected.** The client may still show an old list. Check the full status in the affected session. A successful check in another session only tells you that session can connect. In Claude Code, look for a tool fetch failure even if the message starts with “Connected”.
+- **The client reports a stopped helper or end of file (EOF).** Choose **Bridge closed after update**. Refreshing the tool list cannot reopen a closed connection. Only the affected client needs a new helper.
+
+Before repeating an interrupted action, check **Activity** and the destination. The action may have finished or still need approval.
+
+If the helper stopped or the list still looks out of date, wait for Otto to return and for active work to finish. Check the affected conversation. **Last reported connected** describes an earlier result. A configured tool count can differ from the tools loaded in this thread.
+
+- **Codex in Otto Threads** — in your idle thread, choose **⋯ → MCP servers → Reconnect Otto…**. You need edit access and a running Codex process with Otto enabled. Other helpers in that process may also restart. Otto checks the connection and tool count in this thread without starting a turn.
+- **Interactive Claude Code** — open `/mcp`, choose the affected Otto server and select **Reconnect**.
+- **Standalone Codex CLI** — when active work finishes, exit the affected CLI. Run `codex resume` in the same project and pick your saved conversation. Check `/mcp` for Otto’s tools.
+
+Check the status again after reconnecting. A helper can announce a new list while an idle client continues showing the old one.
+
 ## Everything it can do
 
 **Tools (Otto's built-in server)**
 - **Give sessions Otto's read-only tools** — per workspace, gives new agent sessions Otto's tool server (`ottod mcp-tools`). Otto's sessions also get every catalog tool you enabled that the session server doesn't already serve natively (for example `otto_create_pr`), through the same gate.
 - **Let external clients use these tools** — serves the enabled `otto.*` tools over stdio (`ottod mcp-server`) or HTTP (`/api/v1/mcp/http`). Off by default.
 - **Otto tools** — the catalog, one row per feature category (Workflows, Git, Issues, Swarm, Vault, Sessions, AWS, Kubernetes, API client, Scheduled tasks and more), collapsed until you open it or search. Each tool says its state in words — Off · Allowed · Asks first · Runs without asking — and its first sentence; **Details** shows the rest. A category's ⋯ has **Turn all on** / **Turn all off**. The header counts the tools that are on and how many of them can change things.
-- **Auto-approve** — the opt-in way to let tools that can change things run without a human approval (e.g. agents opening PRs with `otto_create_pr`). A tool's **Details** has **Auto-approve everywhere**; a category's ⋯ has **Auto-approve eligible _category_ writes**. **Auto-approve → New rule** narrows a rule to one workspace or one agent session, including a structured thread. **Scoped rules** means the call must match the scope and any argument filters. Every auto-approved call is still audited as **Auto approved**, naming the rule. Irreversible tools (merging a PR, cluster actions, producing to a live queue or topic, arbitrary HTTP requests, hard deletes) are never covered by a category and need a per-tool rule plus a second confirmation. Disabling a tool drops its per-tool rules, so re-enabling it starts gated again.
+- **Auto-approve** — the opt-in way to let tools that can change things run without a human approval (e.g. agents opening PRs with `otto_create_pr`). A tool's **Details** has **Auto-approve eligible calls in all workspaces** (for Slack bot tools, **Auto-approve bot calls in all workspaces**). A category's ⋯ has **Auto-approve eligible _category_ writes**. **Auto-approve → New rule** narrows a rule to one workspace or one agent session, including a structured thread. **Scoped rules** means the call must match the scope and any argument filters. Every auto-approved call is still audited as **Auto approved**, naming the rule. Irreversible tools (merging a PR, cluster actions, producing to a live queue or topic, arbitrary HTTP requests, hard deletes) are never covered by a category and need a per-tool rule plus a second confirmation. Disabling a tool drops its per-tool rules, so re-enabling it starts gated again.
 - **What my sessions see** — whether the built-in tools are attached, plus the governed gateway tools from external servers (named `mcp__<server>__<tool>`). **Copy** copies the names; **Refresh** reloads them.
 - **Connect an external client** — the `.mcp.json` install snippet, the loopback HTTP URL and a ready `claude mcp add` command, each with a copy button.
+- **Connection troubleshooting** — select the transport to see which Mac to check. Direct HTTP connects to the host without a helper. On another Mac, `localhost` points back to the client. Compare shared setup instructions with **Settings → Daemon** on the host. If the installed client cannot use direct HTTP, choose a supported setup such as the paired bridge. That helper runs on the client Mac and connects to a saved remote computer. The local bridge uses Otto on the same Mac as the client.
+- **Copy connection summary** — choose a symptom and optionally enter the elapsed milliseconds from the client and its last successful connection in local time. The summary shows the reported phase separately from Otto’s catalog timing and omits addresses, raw errors and tokens. Changing transport clears the client observations.
 - **Network access (advanced)** — lets remote clients reach `https://<host>:<port>/api/v1/mcp/http` over TLS with a self-signed certificate. Pick a port other than the daemon's loopback port. Off by default; restart the daemon to apply.
 - **Access tokens** — **New token** with an owner (you or another user), a label, an optional workspace pin, **Allow tools that can change things** (otherwise read-only) and **Restrict to specific tools** (otherwise every enabled tool). Each row shows the label, prefix, owner, scope and last use, with **Rotate** (replaces only that token, shown once) and **Revoke**.
 

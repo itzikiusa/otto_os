@@ -7,6 +7,8 @@
 //! reach it. The HTTP faces (`GET`/`PUT /usage/budgets`) stay in
 //! `routes/usage.rs`; every gate caller imports `crate::budget` directly.
 
+pub(crate) mod unattended;
+
 use otto_core::api::{BudgetStatusRow, UsageBudgetConfig, UsageBudgetStatus};
 use otto_state::SettingsRepo;
 
@@ -254,6 +256,13 @@ async fn check_with(ctx: &ServerCtx, workspace_id: &str, provider: &str) -> Budg
             return config_unavailable_verdict();
         }
     };
+    if let Err(error) = unattended::admit(ctx).await {
+        return BudgetVerdict {
+            blocked: true,
+            exceeded: false,
+            reason: Some(error.to_string()),
+        };
+    }
     if !cfg.enforce {
         return BudgetVerdict::default();
     }

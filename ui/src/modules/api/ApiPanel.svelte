@@ -54,7 +54,7 @@
 <div class="panel">
   {#if apiClient.historyLoadingId}<span class="note"><span class="spinner" style="--spinner-size: 11px" aria-hidden="true"></span> Loading history request…</span>{/if}
   {#if apiClient.requestsLoadError}
-    <LoadState what="saved requests" variant="compact" empty error={apiClient.requestsLoadError} loading={apiClient.loading}
+    <LoadState what="saved requests" variant="compact" empty error={apiClient.requestsLoadError} issue={apiClient.requestsIssue} loading={apiClient.loading}
       onretry={() => void apiClient.loadAll()} />
   {/if}
   <div class="picker-row">

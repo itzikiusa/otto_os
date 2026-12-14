@@ -11,6 +11,8 @@
 //!    summary, labels, priority, parent and the description's block structure
 //!    and text. A failed check is reported, never "fixed" by deleting.
 
+mod requirements;
+
 use otto_core::{Error, Result};
 use serde_json::{json, Map, Value};
 
@@ -248,6 +250,32 @@ impl JiraClient {
         }
     }
 
+    /// Read the same create screen for a preview and for final validation.
+    async fn create_screen(
+        &self,
+        project: &str,
+        wanted_type: &str,
+    ) -> Result<(TypeMeta, Vec<FieldMeta>)> {
+        let mut types = self.create_meta_types(project).await?;
+        let Some(index) = types
+            .iter()
+            .position(|t| t.id == wanted_type || t.name.eq_ignore_ascii_case(wanted_type))
+        else {
+            let names: Vec<&str> = types.iter().map(|t| t.name.as_str()).collect();
+            return Err(Error::Invalid(format!(
+                "issue type '{wanted_type}' is not valid for project '{project}'; valid types: {}",
+                if names.is_empty() {
+                    "(none — this account cannot create issues there)".to_string()
+                } else {
+                    names.join(", ")
+                }
+            )));
+        };
+        let it = types.swap_remove(index);
+        let meta = self.create_meta_fields(project, &it.id).await?;
+        Ok((it, meta))
+    }
+
     /// Validate `req` against createmeta, create the issue, then read it back.
     pub async fn create_issue_checked(&self, req: &CreateIssueReq) -> Result<CreateIssueResp> {
         let project = req.project_key.trim();
@@ -261,22 +289,7 @@ impl JiraClient {
             None => None,
         };
 
-        let types = self.create_meta_types(project).await?;
-        let Some(it) = types
-            .iter()
-            .find(|t| t.id == wanted_type || t.name.eq_ignore_ascii_case(wanted_type))
-        else {
-            let names: Vec<&str> = types.iter().map(|t| t.name.as_str()).collect();
-            return Err(Error::Invalid(format!(
-                "issue type '{wanted_type}' is not valid for project '{project}'; valid types: {}",
-                if names.is_empty() {
-                    "(none — this account cannot create issues there)".to_string()
-                } else {
-                    names.join(", ")
-                }
-            )));
-        };
-        let meta = self.create_meta_fields(project, &it.id).await?;
+        let (it, meta) = self.create_screen(project, wanted_type).await?;
         let field = |id: &str| meta.iter().find(|f| f.id == id);
         let screen = format!("the create screen of {project} / {}", it.name);
         let mut problems = Vec::new();

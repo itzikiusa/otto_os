@@ -9,18 +9,11 @@
 // cheap; the renderer is paused while detached/offscreen), and the next
 // Terminal mounted for the same session adopts them — no snapshot, no replay.
 //
-// Bounds (memory note):
-//  - at most PARK_CAP entries AND at most PARK_BUDGET_BYTES of estimated
-//    xterm heap (perf 01 N2), least-recently parked evicted first;
-//  - each entry lives at most PARK_TTL_MS (the daemon's idle-suspend grace
-//    is 5 min of idle + unattached; a parked socket counts as attached, so
-//    the TTL caps how long parking can defer a suspend);
-//  - a parked xterm is trimmed to the daemon's own history depth (4000 rows,
-//    what a fresh attach would replay anyway) and holds no WebGL context.
-//    At ~12 B/cell that is ≤ 4000 × 200 × 12 ≈ 9.6 MB worst case per entry.
-//    By count alone a full lot of very wide, very long sessions was ~115 MB;
-//    the byte budget holds it to ~48 MB, while typical entries (≤ 150 cols,
-//    partly filled, a few MB) still fill all PARK_CAP slots.
+// Production uses RUNTIME_PARK_* limits: up to six entries, at most 500
+// scrollback lines each, and 16 MiB of estimated cells across all buffers.
+// A parked socket counts as attached, so the five-minute TTL caps how long
+// parking can defer idle suspend. The caller releases WebGL before parking.
+// The generic defaults below preserve the original count and byte policy.
 // Kept free of xterm/DOM imports so the LRU/TTL rules are unit-testable
 // (unit/termPark.test.ts); Terminal.svelte owns what "dispose" means.
 
@@ -34,12 +27,23 @@ export const PARK_CELL_BYTES = 12;
 /** Estimated heap the whole lot may hold (legacy default for unit tests). */
 export const PARK_BUDGET_BYTES = 48 * 1024 * 1024;
 /** Production runtime parking bounds used by Terminal.svelte: tighter count,
- *  realistic ~48 B/cell xterm heap accounting, 1000-line parked scrollback,
- *  and a 32 MiB total budget so parked terminals cannot bloat WebView RAM. */
+ *  realistic ~48 B/cell xterm heap accounting, 500-line parked scrollback,
+ *  and a 16 MiB total budget. A fresh attach replays the daemon snapshot. */
 export const RUNTIME_PARK_CAP = 6;
-export const RUNTIME_PARK_SCROLLBACK = 1000;
+export const RUNTIME_PARK_SCROLLBACK = 500;
 export const RUNTIME_PARK_CELL_BYTES = 48;
-export const RUNTIME_PARK_BUDGET_BYTES = 32 * 1024 * 1024;
+export const RUNTIME_PARK_BUDGET_BYTES = 16 * 1024 * 1024;
+
+interface ParkedTerminal {
+  cols: number;
+  buffer: { normal: { length: number }; alternate: { length: number } };
+}
+
+/** A full-screen app may switch to the alternate screen while xterm still
+ *  holds the normal screen and its history. Charge both, even offscreen. */
+export function parkedTerminalBytes(term: ParkedTerminal): number {
+  return term.cols * (term.buffer.normal.length + term.buffer.alternate.length) * RUNTIME_PARK_CELL_BYTES;
+}
 
 type TimerId = ReturnType<typeof setTimeout>;
 
@@ -57,6 +61,7 @@ export class TermPark<T> {
   private readonly clearT: (id: TimerId) => void;
   private readonly sizeOf: (value: T) => number;
   private readonly budget: number;
+  private readonly strictBudget: boolean;
   private readonly priorityOf?: (value: T) => number;
 
   constructor(
@@ -72,6 +77,8 @@ export class TermPark<T> {
     /** Optional eviction priority (higher = keep longer, e.g. last-focused
      *  timestamp). Absent = FIFO/oldest-parked first. */
     priorityOf?: (value: T) => number,
+    /** Reject a single engine larger than the total, even if parked last. */
+    strictBudget = false,
   ) {
     this.dispose = dispose;
     this.cap = cap;
@@ -81,6 +88,7 @@ export class TermPark<T> {
     this.sizeOf = sizeOf;
     this.budget = budget;
     this.priorityOf = priorityOf;
+    this.strictBudget = strictBudget;
   }
 
   /** Estimated bytes held by every parked entry right now. */
@@ -121,9 +129,13 @@ export class TermPark<T> {
 
   /** Park `value` under `key`. An entry already parked under the key is
    *  disposed (one parked engine per session); past the cap or the byte
-   *  budget the lowest-priority / oldest go. The entry just parked always stays. */
+   *  budget the lowest-priority / oldest go. The last entry stays unless strictBudget is set. */
   put(key: string, value: T): void {
     this.evict(key);
+    if (this.strictBudget && this.sizeOf(value) > this.budget) {
+      this.dispose(value, key);
+      return;
+    }
     const timer = this.setT(() => this.evict(key), this.ttl);
     this.slots.set(key, { value, timer });
     while (this.slots.size > this.cap) {
@@ -135,9 +147,16 @@ export class TermPark<T> {
   }
 
   /** Re-measure parked entries and evict lowest-priority / oldest ones past
-   *  `budget` (keeping `excludeKey` / at least one entry). */
+   *  `budget`. Strict mode also drops oversized entries, even `excludeKey`. */
   enforceBudget(excludeKey = ''): void {
-    let total = this.bytes;
+    let total = 0;
+    // A detached engine can grow after parking. Drop an oversized engine
+    // before choosing any normal-sized victims by priority.
+    for (const [key, slot] of this.slots) {
+      const size = this.sizeOf(slot.value);
+      if (this.strictBudget && size > this.budget) this.evict(key);
+      else total += size;
+    }
     while (total > this.budget && this.slots.size > 1) {
       const victim = this.victimKey(excludeKey);
       if (!victim) break;

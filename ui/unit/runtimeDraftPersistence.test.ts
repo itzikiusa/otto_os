@@ -84,6 +84,37 @@ test('failed initial load retry cannot overwrite typing and merges newly added c
   await p.load(); draft.text='typed while offline'; draft.context=[{id:'new',kind:'diff',label:'new',text:'new'}]; await p.retry();
   assert.equal(draft.text,'typed while offline'); assert.deepEqual(draft.context.map(c=>c.id),['old','new']);
 });
+test('offline draft errors give the next step without repeating the save failure heading', async () => {
+  const draft = emptyDraft();
+  const statuses: [string, string | undefined][] = [];
+  const revisions: number[] = [];
+  let reads = 0;
+  const p = new DraftPersistence(draft, {
+    load: async () => {
+      if (++reads === 2) throw { status: 503 };
+      return { revision: reads === 1 ? 0 : 5, draft: null };
+    },
+    save: async (value, revision) => {
+      revisions.push(revision);
+      if (revisions.length === 1) throw { status: 503 };
+      if (revision === 0) throw { status: 409 };
+      return { revision: revision + 1, draft: value };
+    },
+  }, () => true, (status, detail) => statuses.push([status, detail]));
+  await p.load();
+  draft.text = 'Keep this draft.  \n';
+  await p.save();
+  assert.deepEqual(statuses.at(-1), ['error', 'Retry when connected.']);
+  await p.retry();
+  assert.deepEqual(statuses.at(-1), ['error', 'This draft changed in another window. Retry to save this version.']);
+  await p.retry();
+  assert.deepEqual(statuses.at(-1), ['error', 'Retry when connected.']);
+  assert.deepEqual(revisions, [0, 0]);
+  await p.retry();
+  assert.deepEqual(revisions, [0, 0, 5]);
+  assert.equal(statuses.at(-1)?.[0], 'saved');
+  assert.equal(draft.text, 'Keep this draft.  \n');
+});
 test('conflicting window is never overwritten automatically; explicit Retry updates its revision', async () => {
   const draft=emptyDraft(); const calls:number[]=[]; let loadCount=0;
   const p=new DraftPersistence(draft,{load:async()=>({revision:loadCount++?5:0,draft:null}),save:async(d,r)=>{calls.push(r); if(r===0) throw {status:409}; return {revision:r+1,draft:d};}},()=>true);

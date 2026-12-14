@@ -633,6 +633,8 @@ pub(super) const NARROW_HIDDEN_PREFIXES: &[&str] = &[
     "canvas_",
     "browser_",
     "otto_sim_",
+    // Report counts are for interactive triage, outside narrow review / draft jobs.
+    "otto_security_review_status",
     "otto_jenkins_",
     "otto_ci_",
     "otto_argocd_",

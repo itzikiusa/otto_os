@@ -296,7 +296,7 @@ export class DraftPersistence {
           return;
         }
         this.conflicted = (e as { status?: number }).status === 409;
-        this.status('error', this.conflicted ? 'This draft changed in another window. Retry to save this version.' : 'Draft not saved. Retry when connected.');
+        this.status('error', this.conflicted ? 'This draft changed in another window. Retry to save this version.' : 'Retry when connected.');
         return;
       } finally {
         this.inSaveCall = false;
@@ -314,7 +314,7 @@ export class DraftPersistence {
         if (!this.owns()) return;
         this.revision = record.revision; this.conflicted = false;
         this.saved = JSON.stringify(record.draft ?? emptyDraft());
-      } catch { this.status('error', 'Draft not saved. Retry when connected.'); return; }
+      } catch { this.status('error', 'Retry when connected.'); return; }
     }
     await this.save();
   }

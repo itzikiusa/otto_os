@@ -9,7 +9,8 @@
   import { KIND_LABEL, type KindWithLabel } from '../../lib/database/kindLabel';
   import type { Connection, BrokerCluster } from '../../lib/api/types';
 
-  let { openConns, sshConn, openCluster, connMenu, clusterMenu, sshMenu, onlibrary }: {
+  let { labels, openConns, sshConn, openCluster, connMenu, clusterMenu, sshMenu, onlibrary }: {
+    labels: Map<string, string>;
     openConns: Connection[];
     sshConn: (id: string) => Connection | null;
     openCluster: (cl: BrokerCluster) => void;
@@ -23,18 +24,18 @@
   // surrounding tabs with their close buttons still live.
   const targets = $derived([
     ...openConns.map(c => ({
-      id: c.id, name: c.name, engine: KIND_LABEL[c.kind], env: c.environment, host: hostOf(c),
+      id: c.id, name: labels.get(c.id) ?? c.name, engine: KIND_LABEL[c.kind], env: c.environment, host: hostOf(c),
       active: !database.activePane && c.id === database.selectedConnId,
       select: () => void database.openConnection(c.id), menu: (e: MouseEvent) => connMenu(e, c),
     })),
     ...brokers.openClusters.map(c => ({
-      id: c.id, name: c.name, engine: 'Kafka', env: c.environment, host: c.bootstrap_servers,
+      id: c.id, name: labels.get(c.id) ?? c.name, engine: 'Kafka', env: c.environment, host: c.bootstrap_servers,
       active: database.activePane?.kind === 'kafka' && database.activePane.id === c.id, select: () => openCluster(c), menu: (e: MouseEvent) => clusterMenu(e, c),
     })),
     ...database.sshTabs.map(s => {
       const c = sshConn(s.connId);
       return {
-        id: s.connId, name: s.name, engine: KIND_LABEL[s.kind as KindWithLabel] ?? s.kind, env: c?.environment, host: c ? hostOf(c) : '',
+        id: s.connId, name: labels.get(s.connId) ?? s.name, engine: KIND_LABEL[s.kind as KindWithLabel] ?? s.kind, env: c?.environment, host: c ? hostOf(c) : '',
         active: database.activePane?.kind === 'ssh' && database.activePane.id === s.connId, select: () => database.focusSsh(s.connId), menu: (e: MouseEvent) => sshMenu(e, s),
       };
     }),
@@ -58,6 +59,8 @@
       </button>
     </div>
     <button class="more" aria-haspopup="menu" aria-label="More actions for {current.name}" title="More actions for {current.name}" onclick={current.menu}><Icon name="more" size={16} /></button>
+  {:else if targets.length}
+    <button class="btn small" aria-haspopup="dialog" onclick={() => open = true}>Choose connection</button>
   {/if}
 </div>
 

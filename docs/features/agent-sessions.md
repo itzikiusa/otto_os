@@ -25,7 +25,60 @@ process the daemon owns. Two kinds exist (`SessionKind`):
   MySQL, Redis, MongoDB, ClickHouse, custom). Connection sessions are created by
   `POST /connections/{id}/open`, not by the agent-create path, but they share
   the same PTY, terminal-WS, lifecycle, suspend, and trail machinery described
-  here. See `./connections.md`.
+  here. See [Connections](./connections-ssh-sftp.md).
+
+In **Agents → Sessions → ⋯ → Session overview**, check the open work in
+your current scope, including delegated workers. Inbox searches and collapsed
+groups do not hide pending items here. The workspace and Hide threads settings
+still apply. **Needs review** shows sessions that need input or have failed.
+Open a row to return to its session. A stale status means the displayed
+information is the last known state. Use **Refresh sessions** to check again.
+
+With usage access, opening the overview requests a single 30-day rollup for
+the current workspace. It shows the read time. No amount is displayed for
+a missing record or a session without any recorded events. **Retry usage**
+retries that rollup after a failed read.
+
+Choose **Work log** in Session overview to check a worker's status and next
+action. A parent shows the status of each group of visible workers, including
+stopped, scheduled and idle workers. The parent's own turn can finish while
+a worker is waiting. A scheduled time alone cannot confirm that work began.
+Refresh sessions to check a due worker.
+Open a summary to review recent recorded edits and test commands.
+Expand a result for its turn, event number and time. Patch counts can overlap.
+The log uses loaded events only, so open the conversation first if evidence
+is unavailable. Runner counts are reported separately from command exits.
+An interrupted run has no verified test result. **Continue in session**
+returns to the conversation without sending a message.
+
+With edit access in the current workspace, expand **Review changes** and
+choose **Review checkpoint** to inspect that event. The checkpoint view
+shows its file and turn. If the event is missing or no longer matches,
+return to the summary and check the latest evidence. **Back to summary**
+returns to the same edit. A restore still requires a file preview and
+confirmation. See [Recover one recorded edit](../testing/session-identity.md#recover-one-recorded-edit).
+
+For your own active threads in the current workspace, choose **Stop turn**
+or select individual workers and confirm **Stop selected turns**. This
+interrupts the selected turns and cancels pending requests. Otto reads each
+thread again after approval and skips changed assignments. Background tasks
+keep running. **Reopen thread** restarts a dormant agent without replaying
+its last turn. Stopping a turn cannot pause and resume its execution.
+
+For a single session, open **New session → Options → Session preset**.
+Save a provider, model and supported effort level for this user, workspace
+and launch mode on this device. A thread preset can request supervised access.
+A terminal preset can keep browser tools off. Applying a preset cannot enable
+browser tools or clear a supervised choice. Titles, prompts, account details,
+network profiles, MCP profiles and folders stay out of presets.
+
+Select a name to compare **Current** and **With preset**. **Apply preset**
+updates the draft. Review it before starting. Use **Preset actions** to rename,
+replace or remove the preset. A missing provider, model or effort blocks
+applying it. With usage access, Claude and Codex previews show available
+subscription windows for the selected login. An absent or stale reading
+stays unknown. Catalog descriptions provide guidance. The allowance does
+not predict cost, speed or quality.
 
 Channels (Slack/Telegram), the Agent Swarm, and PR Review all spawn **agent
 sessions under the hood** — every agent Otto runs is one of these sessions, with
@@ -94,7 +147,7 @@ modal (`NewSession.svelte`) offers:
 - **Title (optional)** — placeholder shows the auto-generated name. If left
   blank the daemon names the session `"{provider} #{n}"`, where `n` is one more
   than the current count of that provider in the workspace.
-- **Working directory** — *"Defaults to the workspace root"* if blank. Any
+- **Working folder** — *"Defaults to the workspace root"* if blank. Any
   folder on the daemon host works; it does **not** have to be inside a
   workspace, so a one-off job somewhere else needs no new workspace. **Browse…**
   opens the shared daemon-side folder picker (`GET /fs/browse`, using the OS

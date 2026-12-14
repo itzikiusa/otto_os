@@ -1,7 +1,7 @@
 # CI/CD
 
-Providers: Jenkins (the only one today; the page shell and the provider
-registry are `ui/src/modules/ci/CiPage.svelte` and `providers.ts`).
+CI/CD supports Jenkins, Argo CD and GitHub Actions. The page shell and
+provider registry live in `ui/src/modules/ci/CiPage.svelte` and `providers.ts`.
 
 Design: `jenkins-devops.md` (§4 layer 1 for this page's authoring section).
 Controllers and the console are described in `docs/contracts/api.md`
@@ -11,10 +11,20 @@ Controllers and the console are described in `docs/contracts/api.md`
 
 Sidebar → Infrastructure → **CI/CD** (route `#/ci`; the 0.7.1-rc.1 route
 `#/jenkins` still lands here; feature `ci`, which reads an rc.1 grant
-stored as `jenkins`). With no connection the page says **No CI connection
-yet** and offers **Add connection** (Admin): its form shows **Provider
-Jenkins**, then the controller's fields. With one it opens **where you left
-it** (job, build, stage, tab, filter, folded groups, scrolls — see "Kept
+stored as `jenkins`). To add a connection, choose **Add connection** as a CI
+admin, then choose the provider.
+
+To update an existing connection, open the connection switcher and choose
+**Edit connection…**. On a phone choose **More actions → Edit connection…**.
+Filter by name, provider or environment and select the saved entry. You can
+edit another entry without switching to its console. CI admins can edit
+Jenkins and Argo CD. CI Edit permission lets you edit your own GitHub Actions
+connections. Viewers can switch connections. If a GitHub account was removed,
+select an available account before saving. Cancel leaves the saved entry alone.
+
+## Jenkins
+
+Otto opens **where you left it** (job, build, stage, tab, filter, folded groups, scrolls — see "Kept
 state"); with no saved place, on the first job in **Waiting for input**, else
 the first **Pinned** job, else the job you had open, else the newest build.
 The jobs pane's ⋯ has **Open on the latest failed or running build**, the
@@ -76,6 +86,20 @@ instead of on the kept build.
   (up to 30 s). A parameter kind Otto cannot fill (File, Credentials,
   plugin kinds) shows read-only in the Build form and Jenkins uses its
   default.
+- **View change** opens Git’s read-only diff for a failed or unstable Jenkins
+  build. With its details visible, press ⌘K and choose **View change for
+  build #…** to use the same action from the keyboard. The command leaves the
+  palette when you leave the build. Otto verifies the full revision with
+  Jenkins and checks for the exact commit in a registered local repository in
+  the current workspace. Choose the repository if more than one is available.
+  The selected build, failed stages and log line stay visible in the sheet.
+  **Return to build** keeps the log position and stage selection without
+  starting a build.
+  On a linked repository, **Check open pull requests** reads the first 50 open
+  PRs on request. A matching full head SHA shows **Same revision**. A shared
+  branch name or abbreviated SHA shows **Possible**, including after a force
+  push. The diff stays pinned to the build’s commit. Open the numbered link
+  to read a PR in the browser.
 - **Build, Abort, Rebuild** always confirm (Build lists the values it sends;
   on a **prod** controller you type the job's full name). They are shown only
   when your Otto account has CI Edit **and** the controller's Jenkins

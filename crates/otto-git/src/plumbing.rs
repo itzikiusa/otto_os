@@ -2135,10 +2135,11 @@ mod tests {
         git(&dir, &["commit", "-qam", "main"]);
         let merge = std::process::Command::new("git")
             .current_dir(&dir)
+            .args(["-c", "user.email=o@t.l", "-c", "user.name=O"])
             .args(["-c", "merge.conflictStyle=zdiff3", "merge", "feat"])
             .output()
             .unwrap();
-        assert!(!merge.status.success(), "conflicts");
+        assert_eq!(merge.status.code(), Some(1), "expected conflict: {merge:?}");
         // The person deletes the markers by hand.
         std::fs::write(dir.join("f"), "hand edit\n").unwrap();
 

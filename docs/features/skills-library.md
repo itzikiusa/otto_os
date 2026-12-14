@@ -134,36 +134,27 @@ they power three features:
 
 ## 4. Browsing the bundled catalog
 
-Open **Skills Lab → Skills** and pick the **Bundled** filter (or follow the old **Skills Lab → Skills → Bundled** link, which forwards there). The list loads `GET /library/bundled`
-(`contextApi.listBundled()`), which returns every bundled skill plus its drift
-state against your installed copy.
+Open **Skills Lab → Skills** and select **Bundled** in the filter row.
+The Skills, Review and Evaluator tabs sit beside the desktop title. On a
+phone they appear on the next line. Use the arrow keys to move between tabs.
 
-Skills are shown **grouped by category**, in this preferred order, then
-alphabetically for anything else (`SkillsLibrary.svelte`):
+Each row represents one skill, grouped by category and sorted by name. The
+icons show its sources and [sync status](#skills-lab--skills-one-view-of-every-copy).
+Select the row to read the status, compare copies or open Files. The list
+menu **⋯** contains **Import a skill (.zip)…** and, for settings administrators,
+**Install all bundled skills…**.
 
-```
-product → project → development → review → design → insights
-```
+### Bundled copy states
 
-Each row shows the skill's **`name`** (monospace), a **state chip**, and the
-**`description`** (the selector signal). A per-category **"Install all in category"**
-button appears in each section header; it is disabled when every skill in that
-category is already up to date.
+The catalog request `GET /library/bundled` reports how the library copy
+relates to the bundled version. Select the Bundled copy in the detail pane.
 
-### State chips
-
-The chip text/color is driven by the per-skill `state` (`badge()` in the UI):
-
-| `state` | Chip | Meaning |
-|---|---|---|
-| `not_installed` | **Not installed** | No copy in your library. |
-| `up_to_date` | **Installed v{n}** (ok) | Installed at the same version as the bundle. |
-| `update_available` | **Update available v{i}→v{b}** (accent) | Installed, but the bundle is newer. |
-| `ahead` | **Edited (ahead)** (warn) | Your installed copy's version is ≥ the bundle — it was hand-edited / is ahead. **Never auto-touched.** |
-
-For `update_available` the row notes "Your installed copy is backed up first." For
-`ahead` it warns that updating backs up then replaces your edited copy, and that
-*doing nothing keeps your edited copy*.
+| State | Available action |
+|---|---|
+| `not_installed` | **Install to library** creates a copy. |
+| `up_to_date` | You already have the current version. |
+| `update_available` | **Update library copy** offers to back up and replace the older version. |
+| `ahead` or `modified` | **⋯ → Replace with bundled…** asks for confirmation before backing up and replacing the edited copy. Cancel to keep it. |
 
 ### What ships today (catalog snapshot)
 
@@ -215,10 +206,11 @@ explicit keep-old-vs-sync choice; the bundle is never silently pushed over your 
 
 ### Install all in a category
 
-The section header's **"Install all in category"** runs `POST /library/bundled/install-all?category=<cat>`
-(`contextApi.installAllBundled(category)`). It runs on a blocking worker thread (the
-recursive copies never stall the daemon's async workers) and iterates every bundled
-skill in that category:
+Choose a category that contains bundled skills, then select **⋯ → Install
+all bundled skills…** in the list header. Check the scope before confirming.
+A category without bundled skills leaves the full catalog in scope.
+The category request `POST /library/bundled/install-all?category=<cat>` runs
+on a blocking worker and handles each item separately.
 
 - skills already at the bundled version are **skipped** (no reinstall, no backup);
 - skills whose installed copy is **ahead** of the bundle (local edits) are skipped too,
@@ -303,28 +295,50 @@ These appear in your Context Library (editable, self-improvable) but **not** in 
 
 ### Skills Lab → Skills (one view of every copy)
 
-**Skills Lab** (`#/skills-eval`) shows every skill an agent can load, grouped by
-**name**: one row per skill with a badge per copy — the Otto **Library**, the
-**Claude / Codex / Antigravity** provider dirs (`~/.claude|.codex|.agy/skills`)
-and the **Bundled** catalog — and a sync dot:
+**Skills Lab** (`#/skills-eval`) groups copies by name. The row shows which
+copies exist in the Otto library, provider folders and bundled catalog. The
+same status icon appears with a text label in the selected skill.
 
-| Dot | Meaning |
+| Icon and label | Meaning |
 |---|---|
-| In sync (green) | Every copy that could be compared has the same `SKILL.md` (line endings and trailing spaces ignored), and the library copy matches the bundled version. |
-| Drifted (amber) | A copy's `SKILL.md` differs from the reference copy (Library when present), or the catalog reports `update_available` / `ahead`. The detail pane lists what differs, with **Compare** (a word diff). |
-| One copy (hollow) | It lives in one place only (bundled-but-not-installed counts as catalog, not a copy). |
+| Check mark · In sync | Compared copies agree. |
+| Warning triangle · Drifted | A copy differs from the reference, or the library version differs from the bundle. The detail pane lists differences and offers **Compare**. |
+| File · One copy | One copy is available. An uninstalled bundle is a catalog entry. |
+| Clock · Not compared | Some copies still need comparison or could not be read. |
 
-Provider bodies are read in the background (four at a time), only for skills
-with more than one editable copy. The list filters by source, category and
+The list compares hashes where available. When hashes are missing, it can
+read provider bodies in the background, up to four at a time.
+The list filters by source, category and
 "Drifted", and searches name + description. The detail pane opens on the
 last-viewed skill and has **Overview** (frontmatter as a metadata card + the
-rendered `SKILL.md` + files), **Edit** (the multi-file editor; library copies
+rendered `SKILL.md` + files), **Files** (the multi-file editor; library copies
 only — bundled copies offer *Install to library*, provider copies *Copy to
 library*), **Evals** (Evaluator runs of this skill: latest score, trend, runs)
 and **Usage** (where each copy lives, what loads it, and Otto's own reviews /
 evaluations / golden tasks of it — agents' mid-session skill loads aren't
 recorded). **New skill** (the header primary) starts from a blank scaffold, a
 bundled skill under a new name, or an imported `.zip`.
+
+### Recover an edit in this tab
+
+In **Files**, edit the library copy of `SKILL.md`, then choose **Tab draft →
+Keep draft in this tab**. The same action keeps the text fields in a new
+blank or bundled skill form. Otto stores a snapshot only when you ask.
+Choose **Keep draft in this tab** again to replace it after more edits.
+
+After a reload, open the same skill or **New skill**, then choose **Saved
+draft → Restore tab draft**. The editor restores your text, selection and
+preview state. If the library changed, **Compare** shows both versions.
+**Reload theirs** opens the library text. **Keep mine** writes your draft
+after checking the version again. A failed library read offers **Retry**.
+
+These snapshots use the current tab’s session storage and belong to the
+current account, workspace and daemon. **Clear tab draft…** removes the
+snapshot and leaves the open text alone. Signing out clears saved drafts.
+Closing the tab or restarting the app can lose them. Save important edits
+to the library before quitting. Keep sensitive text out of tab drafts.
+Otto never stores a selected upload in the draft or resends an interrupted
+request. Check whether the skill arrived before importing again.
 
 ## 7. How skills drive Review, Product & Insights
 

@@ -1,0 +1,81 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "ESLint",
+          "version": "9.39.2"
+        }
+      },
+      "results": [
+        {
+          "ruleId": "no-constant-condition",
+          "level": "error",
+          "message": {
+            "text": "Unexpected constant condition."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 5,
+                  "startColumn": 7,
+                  "endLine": 5,
+                  "endColumn": 11
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "no-constant-binary-expression",
+          "level": "error",
+          "message": {
+            "text": "Unexpected constant truthiness on the left-hand side of a `||` expression."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 6,
+                  "startColumn": 16,
+                  "endLine": 6,
+                  "endColumn": 20
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "no-constant-binary-expression",
+          "level": "error",
+          "message": {
+            "text": "Unexpected constant truthiness on the left-hand side of a `||` expression."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "labels.ts"
+                },
+                "region": {
+                  "startLine": 6,
+                  "startColumn": 47,
+                  "endLine": 6,
+                  "endColumn": 51
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

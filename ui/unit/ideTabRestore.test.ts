@@ -156,6 +156,26 @@ test('restoring more saved tabs than the tab cap keeps the active tab and opens 
   assert.deepEqual([...h.tabs.map((x) => x.path)], paths, 'no tab (least of all the active one) evicted or reordered by the restore itself');
 });
 
+test('a changed base, failed read or partial preview cannot overwrite a stored draft on page leave or Save', async () => {
+  for (const mode of ['changed', 'unavailable', 'partial', 'read-only']) {
+    const { buf, draftCalls } = modules({
+      get: async () => {
+        if (mode === 'unavailable') throw new Error('Offline');
+        return { ...fileResp('new disk'), truncated: mode === 'partial', read_only: mode === 'read-only' };
+      },
+    }, { '/repo/a.ts': { savedContent: 'original', draftContent: 'mine' } });
+    const { h, perf } = storeHost(buf);
+    await h.openFile('/repo/a.ts');
+    if (mode === 'changed') assert.ok(h.tabs[0].crashRecovery);
+    else if (mode === 'unavailable') assert.ok(h.tabs[0].error);
+    else assert.equal(h.tabs[0].readOnly, true);
+    perf.flush(h, '/repo/a.ts');
+    perf.flushAndSnapshotAll(h);
+    assert.equal(await buf.performSaveFile(h, perf, '/repo/a.ts', false, { silent: true }), false);
+    assert.deepEqual(draftCalls, []);
+  }
+});
+
 test('Save on a tab not read yet that has a draft reads it first, then writes the draft', async () => {
   const puts: { path: string; content: string }[] = [];
   const { buf } = modules(
@@ -294,4 +314,21 @@ test('a failed activation rejects its caller and does not block the next one', a
   await flush(); confirms[1].resolve(true);
   await b;
   assert.deepEqual(calls, ['/b']);
+});
+
+test('report prefetch supplies only the requested tab and preserves draft restoration', async () => {
+  const reads: string[] = [];
+  const { buf } = modules({ get: async (url: string) => {
+    reads.push(pathOf(url)!);
+    return fileResp('second');
+  } }, { '/repo/a.ts': { savedContent: 'first', draftContent: 'editing' } });
+  const { h } = storeHost(buf);
+  const prefetched = { ...fileResp('first'), path: '/repo/a.ts' };
+  await h.openFile('/repo/a.ts', { prefetched });
+  assert.equal(h.tabs[0].content, 'editing');
+  assert.equal(h.tabs[0].dirty, true);
+  assert.deepEqual(reads, []);
+  await h.openFile('/repo/b.ts', { prefetched });
+  assert.deepEqual(reads, ['/repo/b.ts']);
+  assert.equal(h.tabs[1].content, 'second');
 });

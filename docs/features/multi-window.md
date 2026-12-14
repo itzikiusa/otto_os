@@ -67,6 +67,11 @@ ui/src/lib/win.ts                          per-window identity + key namespacing
   daemon PTY, like two viewers of the same terminal).
 - The dock badge (working-agent count) is written by the **main** window only —
   it's app-global, so one writer keeps it consistent.
+- **Settings → Notifications → Hide notification previews** is off by default.
+  Turn it on to hide titles and details in the menu bar and in new macOS
+  banners across Otto windows on this Mac. You can still open each item in
+  Otto to see the details. The setting leaves existing macOS notifications,
+  the in-app notification center and delivery preferences unchanged.
 - The `main` window keeps the pre-multi-window localStorage keys, so upgrading
   (or ignoring the feature entirely) changes nothing.
 - Browser/E2E contexts select a window identity with `?win=<id>` — that's how

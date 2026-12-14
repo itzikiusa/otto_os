@@ -6,7 +6,7 @@ import { collectionPaths } from '../../lib/api/apiVars';
 import { forDuplicate } from '../../lib/api/apiSecretShapes';
 import { confirmer } from '../../lib/confirm.svelte';
 import { toasts } from '../../lib/toast.svelte';
-import { copyTextOrThrow } from '../../lib/clipboard';
+import { copyTextOrThrow, COPY_FAILED_BODY } from '../../lib/clipboard';
 import type { MenuItem } from '../../lib/contextmenu.svelte';
 import type { ApiRequest, ApiRequestItem, Id, UpsertApiRequestReq } from '../../lib/api/types';
 
@@ -115,11 +115,15 @@ export async function copySavedRequestCurl(r: ApiRequestItem): Promise<void> {
     auth: full.auth,
     ssh_connection_id: full.ssh_connection_id ?? null,
   };
+  await copyTabCurl(draft);
+}
+
+export async function copyTabCurl(draft: ApiDraft): Promise<void> {
   try {
     await copyTextOrThrow(apiClient.toCurl(draft));
     toasts.success('Copied as cURL');
   } catch {
-    toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
+    toasts.error('Couldn’t copy', COPY_FAILED_BODY);
   }
 }
 

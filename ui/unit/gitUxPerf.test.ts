@@ -111,6 +111,7 @@ test('graphSelection gitBridge.focus calls revealSha directly for commits older 
     repoId: 'repo-1',
     status: { branch: 'main', changes: [], ahead: 0, behind: 0, upstream: null },
     compact: false,
+    sheetOnOpen: () => false,
     phone: false,
     showGraph: async () => {},
     refs: { local: [], remote: [], tags: [] },

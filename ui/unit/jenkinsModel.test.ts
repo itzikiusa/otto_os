@@ -171,13 +171,13 @@ test('keepLoaded revives an exhausted folder cursor when the fresh read reports 
 test('matrix stage accessible labels include full branch ancestry', () => {
   assert.equal(
     stageAccessibleLabel(['Matrix', 'OS=linux'], 'Build', 'Failed', '2 s'),
-    'Matrix › OS=linux › Build: Failed, 2 s',
+    'Matrix › OS=linux › Build 2 s · Failed',
   );
   assert.equal(
     stageTooltip(['Matrix', 'OS=mac'], 'Build', 'Succeeded', '1 s'),
     'Matrix › OS=mac › Build · Succeeded · 1 s',
   );
-  assert.equal(stageAccessibleLabel([], 'Checkout', 'Succeeded', '0.5 s'), 'Checkout: Succeeded, 0.5 s');
+  assert.equal(stageAccessibleLabel([], 'Checkout', 'Succeeded', '0.5 s'), 'Checkout 0.5 s · Succeeded');
 });
 
 test('popover placement clamps inside small and resized viewports', () => {

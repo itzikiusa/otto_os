@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   SETTINGS_SECTIONS,
+  SETTING_LINKS,
   availableSections,
   canOpenSection,
   filterSections,
   findSection,
+  matchedSetting,
+  settingLink,
   movedSectionRoute,
   movedSections,
   sectionLabel,
@@ -20,6 +23,24 @@ const usersAdmin: SettingsAccess = {
   can: (f, level) => f === 'users' && level === 'admin',
   isRoot: false,
 };
+
+test('control aliases resolve one exact label in the available sections only', () => {
+  const sections = availableSections(member);
+  for (const link of SETTING_LINKS) {
+    const section = findSection(link.section)!;
+    assert.ok(section.settings.includes(link.label));
+    for (const name of [link.id, link.label, ...link.aliases]) {
+      const query = ' ' + name.toUpperCase().replaceAll(' ', '  ') + ' ';
+      assert.equal(settingLink(query), link);
+      assert.equal(filterSections(sections, query)[0], section);
+      assert.equal(matchedSetting(section, query), link.label);
+      assert.ok(!filterSections(sections.filter(s => s !== section), query).includes(section));
+    }
+  }
+  for (const unrelated of ['font', 'terminal', 'font/other', 'users', 'input:focus', '']) {
+    assert.equal(settingLink(unrelated), undefined);
+  }
+});
 
 test('section ids are unique and labels are sentence case', () => {
   const ids = SETTINGS_SECTIONS.map((s) => s.id);

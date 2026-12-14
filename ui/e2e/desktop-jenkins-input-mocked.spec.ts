@@ -149,6 +149,8 @@ test('Extended Choice checkboxes and a choice: the form Jenkins shows, and the b
   await openJob(page, 'farm-approval');
   const banner = page.getByTestId('jk-input-banner');
   await expect(banner).toContainText('Ready to production deployment?', { timeout: 20_000 });
+  await expect(page.getByTestId('jk-review-input')).toHaveClass(/primary/);
+  await expect(banner.getByRole('button')).not.toHaveClass(/primary/);
   await banner.getByRole('button', { name: 'Review approval…' }).click();
   const dlg = page.getByTestId('jk-input');
   await expect(dlg.getByRole('checkbox', { name: 'prod-eu' })).not.toBeChecked();
@@ -204,6 +206,8 @@ test('phone: the approval sheet', async ({ page }) => {
   await page.getByTestId('jk-job-farm-approval').locator('[data-side-row]').click();
   const banner = page.getByTestId('jk-input-banner');
   await expect(banner).toContainText('Ready to production deployment?', { timeout: 20_000 });
+  await expect(banner.getByRole('button')).toHaveClass(/primary/);
+  await expect(page.getByTestId('jenkins-page').locator('.btn.primary:visible')).toHaveCount(1);
   await banner.getByRole('button', { name: 'Review approval…' }).click();
   const row = page.getByTestId('jk-input').locator('.jk-irow').first();
   await expect(row).toBeVisible();

@@ -7,15 +7,18 @@
   // (commitComposer.ts) and the commit itself.
   import { tick, type Snippet } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
+  import { gitBusy } from '../../../lib/stores/gitBusy.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { CommitConfig, CommitInfo } from '../../../lib/api/types';
+  import Modal from '../../../lib/components/Modal.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { askIdentity } from '../../../lib/gitCommit';
   import { api } from '../../../lib/api/client';
+  import { toasts } from '../../../lib/toast.svelte';
   import { copyText } from '../../../lib/clipboard';
-  import { announceShown } from '../../../lib/announce.svelte';
+  import { announce, announceShown } from '../../../lib/announce.svelte';
 
   interface Props {
     reading: boolean;
@@ -45,6 +48,7 @@
     totalCount: number;
     /** Where "Commit and push" pushes ("origin/feat/x"); null → no push. */
     pushTo: string | null;
+    staleDestination?: boolean;
     signCfg: CommitConfig | null;
     /** The repository (⋯ → commit identity, G-140). */
     repoId: string;
@@ -63,13 +67,29 @@
   let {
     reading, reviewFirst, ontogglereview, otherDraft, subject = $bindable(), body = $bindable(), amend = $bindable(), signOn = $bindable(),
     amendSubject, amendPublished, drafting, draftElapsed, draftable, draftedAt, draftPreview, draftError, committing, staging, canCommit,
-    commitHint, stagedCount, totalCount, pushTo, signCfg, signError, repoId, commitError = null, ondismisserror, onkey, ondraft, onstopdraft, oncommit, onoptions,
+    commitHint, stagedCount, totalCount, pushTo, staleDestination = false, signCfg, signError, repoId, commitError = null, ondismisserror, onkey, ondraft, onstopdraft, oncommit, onoptions,
   }: Props = $props();
   const hintId = $props.id();
   // Below this height the full editor plus the two file headers leaves
   // less than a row. Give Files and the editor their own turn in the sheet.
   const tight = new MediaQuery('(orientation: landscape) and (pointer: coarse) and (max-height: 375px)');
   let folded = $state<boolean>();
+  let reportOpen = $state(false);
+  let composerHeight = $state(0);
+  let failure = $state<HTMLDivElement>();
+  export function revealFailure(): boolean {
+    if (!failure?.getClientRects().length || failure.closest('[inert], [aria-hidden="true"]') ||
+        getComputedStyle(failure).visibility !== 'visible') return false;
+    failure.scrollIntoView({ block: 'nearest' });
+    announce('Couldn’t commit the changes', { assertive: true });
+    return true;
+  }
+  // Keep other notices clear of View report, Copy and Dismiss.
+  $effect(() => {
+    if (!commitError || reportOpen || !composerHeight) return;
+    return viewport.isPhone ? toasts.setPhoneLift(composerHeight) : toasts.setPageLift(composerHeight);
+  });
+  const reportSummary = $derived(commitError?.trim().replace(/^git commit failed[^\n]*\n/i, '').split('\n', 1)[0]?.trim());
   let resume = $state<HTMLButtonElement>();
   let summaryField: HTMLInputElement;
   let lastField: HTMLInputElement | HTMLTextAreaElement | null = null;
@@ -164,9 +184,11 @@
       { label: 'Recent messages', disabled: recent.length === 0, title: recent.length ? undefined : 'No commits of yours here yet', children: recent },
     ], { align: 'end' });
   }
+  const held = $derived(gitBusy[repoId]);
+  const commitBusy = $derived(!!held?.local || held?.remote === 'push');
 </script>
 
-<div class="wp-composer" class:compact class:editor-only={tight.current && !compact && !reading} data-testid="commit-card">
+<div class="wp-composer" bind:clientHeight={composerHeight} class:compact class:editor-only={tight.current && !compact && !reading} data-testid="commit-card">
   {#if compact}
     <button type="button" class="wc-resume" bind:this={resume} onclick={edit}>
       <span dir="auto">{commitError ? 'Commit failed' : draftError ? 'Draft failed' : drafting ? 'Drafting…' : subject.trim() || body.trim() || 'Commit message'}</span><strong>Edit</strong>
@@ -222,7 +244,7 @@
     {/if}
     <span class="wc-shortcut"><kbd>⌘ / Ctrl + Enter</kbd> {verb}{pushTo ? ' and push' : ''}</span>
     <span data-testid="commit-card-included">{included}</span>
-    {#if pushTo}<span class="wc-destination" title="Push to {pushTo}">Push to <bdi class="mono" dir="ltr">{pushTo}</bdi></span>{/if}
+    {#if pushTo}<span class="wc-destination" title={staleDestination ? `Last known destination: ${pushTo}. Otto will check again before pushing.` : `Push to ${pushTo}`}>{staleDestination ? 'Last known destination' : 'Push to'} <bdi class="mono" dir="ltr">{pushTo}</bdi></span>{/if}
     {#if amend}<span class="chip wc-chip">Amend</span>{/if}
     {#if signOn}<span class="chip wc-chip">Signed</span>{/if}
   </p>
@@ -241,13 +263,13 @@
         <Icon name="more" size={16} />
       </button>
       {#if pushTo}
-        <button class="btn wc-btn wc-commit-only" disabled={!canCommit} onclick={() => oncommit(false)} title={commitHint || `${verb} without pushing`}>
+        <button class="btn wc-btn wc-commit-only" disabled={!canCommit || commitBusy} onclick={() => oncommit(false)} title={commitHint || `${verb} without pushing`}>
           {committing ? `${verb === 'Amend' ? 'Amending' : 'Committing'}…` : `${verb} only`}
         </button>
       {/if}
       <button
         class="btn primary small wc-btn wc-commit" aria-keyshortcuts="Meta+Enter Control+Enter"
-        disabled={!canCommit}
+        disabled={!canCommit || commitBusy || (!!pushTo && !!held?.remote)}
         onclick={() => oncommit(!!pushTo)}
         title={commitHint || (pushTo ? `${verb}, then push to ${pushTo} (⌘↵)` : `${verb} (⌘↵)`)}
         aria-describedby={commitHint ? hintId : undefined}
@@ -274,17 +296,29 @@
   {#if commitError}
     <!-- G-138: a refused commit (a hook's lint report, a signing error) stays
          here, beside the button that failed, until dismissed. -->
-    <div class="wc-fail" data-testid="commit-failure" use:announceShown={{ text: 'Couldn’t commit the changes', assertive: true }}>
+    <div class="wc-fail" data-testid="commit-failure" bind:this={failure}>
       <div class="wc-fail-head">
-        <Icon name="warning" size={12} /><span>Couldn’t commit the changes</span>
+        <Icon name="warning" size={14} /><strong>Commit failed</strong>
+        <button type="button" class="wc-link" onclick={() => reportOpen = true}>View report</button>
         <button type="button" class="wc-link" onclick={() => void copyText(commitError ?? '')}>Copy</button>
         <button type="button" class="icon-btn" aria-label="Dismiss the commit failure" title="Dismiss" onclick={() => ondismisserror?.()}><Icon name="x" size={12} /></button>
       </div>
-      <pre class="wc-fail-out mono" dir="ltr">{commitError}</pre>
+      <div class="wc-summary" dir="auto">{reportSummary}</div>
     </div>
   {/if}
   {#if commitHint}<span id={hintId} class="sr-only">{commitHint}</span>{/if}
 </div>
+
+{#if reportOpen && commitError}
+  <Modal title="Commit failed" width={620} onclose={() => reportOpen = false}>
+    <p>Your draft is still here. Review the report before trying again.</p>
+    <pre class="wc-fail-out mono" dir="ltr">{commitError}</pre>
+    {#snippet footer()}
+      <button type="button" class="btn" onclick={() => void copyText(commitError ?? '')}>Copy report</button>
+      <button type="button" class="btn primary" data-autofocus onclick={() => reportOpen = false}>Back to draft</button>
+    {/snippet}
+  </Modal>
+{/if}
 
 <style>
   /* Files and diff keep the available height. On very short screens and
@@ -469,7 +503,7 @@
     align-items: center;
     gap: 6px;
   }
-  .wc-fail-head span {
+  .wc-fail-head strong {
     flex: 1;
   }
   .wc-fail-head :global(svg) {
@@ -477,11 +511,14 @@
   }
   .wc-fail-out {
     margin: 0;
-    max-height: 200px;
-    overflow: auto;
-    white-space: pre;
-    font-size: var(--fs-xs);
+    padding: 10px;
+    border: 1px solid var(--separator);
+    border-radius: var(--radius-m);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: var(--fs-s);
   }
+  .wc-summary { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .wc-actions .draft-btn { margin-inline-end: auto; }
   /* A second row of actions pushes Commit out of view on a phone on its
      side. Keep its full label and the destination above it. */

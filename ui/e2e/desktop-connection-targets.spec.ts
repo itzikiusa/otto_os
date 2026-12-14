@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { mockDbRoutes } from './db-mock';
+import { taskEvidence, taskTheme } from './task-evidence';
 import { expectFullyInViewport } from './helpers';
 
 test.use({ hasTouch: true, serviceWorkers: 'block' });
@@ -10,6 +11,9 @@ let wsId = '';
 const ids: string[] = [];
 const profiles: unknown[] = [];
 test.beforeAll(async () => {
+  // A fully parallel worker can re-enter this hook for another test group.
+  // Never append a second set of same-name profiles to the intercepted list.
+  ids.length = profiles.length = 0;
   const { ctx, base } = await apiCtx();
   wsId = await seedWorkspace(ctx, base);
   for (const [i, name] of names.entries()) {
@@ -48,6 +52,21 @@ async function type(page: Page, text: string) {
   await expect(editor(page)).toContainText(text);
 }
 
+async function expectDraftStripFits(page: Page) {
+  const list = page.getByTestId('conn-open-sessions').locator('.open-strip-list');
+  const draft = list.getByText('PostgreSQL · Current · Draft', { exact: true });
+  await expect(draft).toBeVisible();
+  // A short strip fits without scrolling. Include the actual scrollport as
+  // WebKit can paint the horizontal scrollbar across the second line.
+  await expect.poll(() => draft.evaluate(meta => {
+    const strip = meta.closest('.open-strip-list')!;
+    const top = strip.getBoundingClientRect().top + strip.clientTop;
+    const { top: start, bottom } = meta.getBoundingClientRect();
+    return Math.max(strip.scrollWidth - strip.clientWidth, strip.scrollHeight - strip.clientHeight,
+      top - start, bottom - top - strip.clientHeight);
+  }), { message: 'Session subtitle fits inside the short strip without scrollbars' }).toBeLessThanOrEqual(1);
+}
+
 for (const width of [320, 390]) test(`${width} target menus, draft and filtered return`, async ({ page }) => {
   await setup(page, width);
   const search = page.getByRole('combobox', { name: 'Search connections' });
@@ -59,7 +78,7 @@ for (const width of [320, 390]) test(`${width} target menus, draft and filtered 
   }
   if (process.env.OTTO_E2E_SHOTS) await page.screenshot({animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/conn-list-' + width + '.png'});
   await search.fill('staging');
-  await row(page, 0).locator('.tr-main').tap();
+  await row(page, 0).locator('.tr-main').getByText('Open', { exact: true }).tap();
   await type(page, 'SELECT 42');
   await expect(page.getByTestId('db-conn-state')).toBeVisible();
   const scope = page.getByTitle('Query database: default');
@@ -92,6 +111,7 @@ for (const width of [320, 390]) test(`${width} target menus, draft and filtered 
   await expect(sessions).toHaveCount(2);
   await expect(sessions.filter({ hasText: names[0] })).toContainText('PostgreSQL · Current · Draft');
   await expect(sessions.filter({ hasText: names[1] })).toContainText('MySQL · Draft');
+  await expectDraftStripFits(page);
   for (const button of await sessions.locator('button').all()) {
     const size = (await button.boundingBox())!;
     expect(Math.min(size.width, size.height)).toBeGreaterThanOrEqual(44);
@@ -139,20 +159,31 @@ test('phone test action and keyboard preview keep a full failure and retry', asy
   await expect(page).toHaveURL(/#\/connections/);
 });
 
-test('pull refresh reloads connections and schema without changing scope or running SQL', async ({ page }) => {
+test('pull refresh reloads connections and schema without changing scope or running SQL', async ({ page, browserName }) => {
   await setup(page, 390);
-  const session = await page.context().newCDPSession(page);
+  const session = browserName === 'chromium' ? await page.context().newCDPSession(page) : null;
   async function pull(start: string, path: string) {
     await expect(page.locator('[data-pull-refresh="idle"]:visible').first()).toBeVisible();
     const el = page.locator(start).first();
     await expect(el).toBeVisible();
     const box = (await el.boundingBox())!;
     const pos = { x: box.x + 25, y: box.y + box.height / 2 };
-    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [pos] });
-    for (const delta of [25, 60, 110]) await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...pos, y: pos.y + delta }] });
+    async function touch(type: 'touchStart' | 'touchMove' | 'touchEnd', dy: number) {
+      const point = { x: pos.x, y: pos.y + dy };
+      if (session) return session.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [point] });
+      // WebKit has no CDP input driver. Exercise the same gesture handlers
+      // and release threshold with a DOM touch sequence.
+      await el.evaluate((node, { type, point }) => {
+        const finger = { identifier: 1, clientX: point.x, clientY: point.y };
+        const event = new Event(type.toLowerCase(), { bubbles: true, cancelable: true, composed: true });
+        node.dispatchEvent(Object.assign(event, { touches: type === 'touchEnd' ? [] : [finger], changedTouches: [finger] }));
+      }, { type, point });
+    }
+    await touch('touchStart', 0);
+    for (const delta of [25, 60, 110]) await touch('touchMove', delta);
     await expect(page.locator('[data-pull-refresh="armed"]')).toBeVisible();
     const response = page.waitForResponse(r => new URL(r.url()).pathname.endsWith(path));
-    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await touch('touchEnd', 110);
     expect((await response).ok()).toBeTruthy();
   }
   const queries: unknown[] = [];
@@ -162,7 +193,7 @@ test('pull refresh reloads connections and schema without changing scope or runn
   await type(page, 'SELECT 19');
   await page.getByRole('button', { name: 'Back to Tables' }).tap();
   await pull('.node-label', '/db/schema');
-  await expect(page.getByRole('button', { name: 'Use shop for queries' })).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('button', { name: /^(?:In use|Use for queries) — shop$/ })).toHaveAttribute('aria-pressed', 'false');
   expect(queries).toHaveLength(0);
 });
 
@@ -172,7 +203,7 @@ test('expansion does not select a database, Run and variable prompts name and bi
   const run = page.getByTestId('page-header').locator('.btn.primary');
   const queries: {node: string|null}[] = [];
   page.on('request', r => { if (r.url().endsWith('/db/query')) queries.push(r.postDataJSON()); });
-  const use = page.getByRole('button', {name:'Use shop for queries'});
+  const use = page.getByRole('button', {name:/^(?:In use|Use for queries) — shop$/});
   await page.locator('[data-node-id="db:shop"] .node-label').click();
   await expect(use).toHaveAttribute('aria-pressed', 'false');
   await type(page, 'SELECT * FROM orders LIMIT 10');
@@ -259,6 +290,7 @@ test('a filtered wide result keeps source rows 5 and 10, selection and scroll in
 
 test('returning to a scrolled list retains the saved position and highlighted row', async ({page}) => {
   await setup(page, 320);
+  await expect(page.locator('.conn-row')).toHaveCount(names.length);
   const search = page.getByRole('combobox', { name: 'Search connections' });
   await search.fill('staging');
   const body = page.locator('.conn-root .page-body');
@@ -269,4 +301,427 @@ test('returning to a scrolled list retains the saved position and highlighted ro
   await library(page).tap();
   await expect(row(page, 4)).toHaveAttribute('aria-selected', 'true');
   await expect.poll(() => body.evaluate(el => el.scrollTop)).toBe(96);
+});
+
+for (const mode of ['pointer', 'keyboard', 'narrow']) test(`Back keeps the unopened connection preview by ${mode}`, async ({ page }) => {
+  await taskTheme(page);
+  await setup(page, 1400);
+  if (mode === 'pointer') await page.emulateMedia({ colorScheme: 'light' });
+  await row(page, 0).locator('.tr-main').dblclick();
+  await type(page, 'SELECT 91');
+  await library(page).click();
+  if (mode === 'narrow') await page.setViewportSize({ width: 820, height: 644 });
+  const search = page.getByRole('combobox', { name: 'Search connections' });
+  const target = row(page, 4);
+  const detail = page.getByRole('region', { name: 'Connection details' });
+  const reads: string[] = [];
+  page.on('request', r => {
+    const path = new URL(r.url()).pathname;
+    if (path.includes('/connections/' + ids[4] + '/') || path.endsWith('/db/query')) reads.push(path);
+  });
+  await search.fill('staging');
+  await expect(target).toBeVisible();
+  if (mode === 'pointer') await target.locator('.tr-main').click();
+  else {
+    for (let i = 0; i < names.length && await target.getAttribute('aria-selected') !== 'true'; i++) {
+      await search.press('ArrowDown');
+    }
+  }
+  await expect(target).toHaveAttribute('aria-selected', 'true');
+  if (mode !== 'narrow') await expect(detail).toContainText(names[4]);
+  await taskEvidence(page, 'selected');
+  if (mode === 'pointer') await page.locator('[data-nav-id="home"]:visible').first().click();
+  else {
+    await page.keyboard.press('Meta+k');
+    const palette = page.getByRole('combobox', { name: 'Search commands' });
+    await expect(palette).toBeFocused();
+    await page.keyboard.type('hom');
+    await expect(page.locator('[data-cmd][aria-selected="true"]')).toContainText('Go to Home');
+    await page.keyboard.press('Enter');
+  }
+  await expect(page.getByRole('heading', { name: 'Home' }).first()).toBeVisible();
+  if (mode === 'pointer') await page.getByRole('button', { name: 'Go back', exact: true }).first().click();
+  else await page.keyboard.press('Meta+Shift+ArrowLeft');
+  await expect(search).toHaveValue('staging');
+  await expect(target).toBeVisible();
+  const hint = page.locator('.conn-search-hint');
+  await expect(hint).toContainText('Open ' + names[4] + ' · Staging · 127.0.0.1:9');
+  if (mode === 'pointer') await expect(search).not.toBeFocused();
+  else await expect(search).toBeFocused();
+  if (mode === 'narrow') {
+    for (const profile of [target, row(page, 0)]) {
+      await expectFullyInViewport(page, profile.locator('.tr-main').getByText('Open', { exact: true }));
+    }
+  } else {
+    const open = detail.getByRole('button', { name: 'Open ' + names[4] + ' in workbench' });
+    await expect(open).toBeVisible();
+    await expect(open).not.toHaveClass(/ghost|primary/);
+  }
+  await expectDraftStripFits(page);
+  await taskEvidence(page, 'returned');
+  await expect(target).toHaveAttribute('aria-selected', 'true');
+  if (mode !== 'pointer') {
+    await page.keyboard.press('ArrowDown');
+    await expect(target).toHaveAttribute('aria-selected', 'false');
+    await page.keyboard.press('ArrowUp');
+    await expect(target).toHaveAttribute('aria-selected', 'true');
+  }
+  if (mode !== 'narrow') await expect(detail).toContainText(names[4]);
+  expect(reads).toEqual([]);
+  if (mode === 'narrow') await page.setViewportSize({ width: 1400, height: 844 });
+  await row(page, 0).locator('.tr-main').dblclick();
+  await expect(editor(page)).toContainText('SELECT 91');
+  expect(reads).toEqual([]);
+});
+
+test('switching workbench tabs takes priority over the library preview', async ({ page }) => {
+  await setup(page, 1400);
+  await row(page, 0).locator('.tr-main').dblclick();
+  await type(page, 'SELECT 92');
+  await library(page).click();
+  const search = page.getByRole('combobox', { name: 'Search connections' });
+  await search.fill('staging');
+  await row(page, 1).locator('.tr-main').dblclick();
+  const tabs = page.getByRole('tablist', { name: 'Open connections' });
+  await expect(tabs.getByRole('tab', { name: names[1] })).toHaveAttribute('aria-selected', 'true');
+  await tabs.getByRole('tab', { name: names[0] }).click();
+  await expect(editor(page)).toContainText('SELECT 92');
+  await library(page).click();
+  await expect(search).toHaveValue('staging');
+  await expect(row(page, 0)).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('region', { name: 'Connection details' })).toContainText(names[0]);
+});
+
+test('connection details keeps Tab on its buttons and restores the actions trigger', async ({ page }) => {
+  await taskTheme(page);
+  await setup(page, 820);
+  await page.setViewportSize({ width: 820, height: 644 });
+  const calls: string[] = [];
+  await page.route('**/connections/' + ids[4] + '/**', route => {
+    calls.push(route.request().method());
+    return route.abort();
+  });
+  const actions = row(page, 4).getByRole('button', { name: 'Actions for ' + names[4] });
+  await actions.click();
+  await page.getByRole('menuitem', { name: 'Show details' }).click();
+  await checkDetailsKeys(page, 4);
+  expect(calls).toEqual([]);
+});
+
+async function checkDetailsKeys(page: Page, index: number) {
+  const actions = row(page, index).getByRole('button', { name: 'Actions for ' + names[index] });
+  const dialog = page.getByRole('dialog', { name: 'Connection details' });
+  const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+  const close = button('Close');
+  const pin = button('Pin ' + names[index]);
+  const check = button('Test ' + names[index]);
+  const open = button('Open ' + names[index] + ' in workbench');
+  // The details panel may load after the sheet has focused its close button.
+  for (const control of [pin, check, open]) await expect(control).toBeEnabled();
+  await expect(close).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(pin).toBeFocused();
+  await taskEvidence(page, 'connection-details-tab');
+  for (const next of [check, open, close]) {
+    await page.keyboard.press('Tab');
+    await expect(next).toBeFocused();
+  }
+  for (const previous of [open, check, pin, close]) {
+    await page.keyboard.press('Shift+Tab');
+    await expect(previous).toBeFocused();
+  }
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(actions).toBeFocused();
+  await expect(page).toHaveURL(/#\/connections$/);
+}
+
+for (const route of ['ready', 'resize', 'home', 'agents']) test('Back restores a scrolled preview before keyboard details and the draft stays unsent' +
+    (route === 'resize' ? ' after a resize' : route === 'ready' ? '' : ' immediately from ' + route), async ({ page }) => {
+  const shrink = route === 'resize';
+  await taskTheme(page);
+  await setup(page, 1400);
+  await row(page, 0).locator('.tr-main').dblclick();
+  const draft = 'SELECT 93';
+  await type(page, draft);
+  await library(page).click();
+  await page.setViewportSize({ width: 820, height: 644 });
+  await expectDraftStripFits(page);
+
+  const index = 2; // This profile matches staging by environment, after the name matches.
+  const target = row(page, index);
+  const search = page.getByRole('combobox', { name: 'Search connections' });
+  const body = page.locator('.conn-root .page-body');
+  const offset = () => body.evaluate(el => el.scrollTop);
+  // Only the existing editor may read its mocked schema. Never open or
+  // test the preview, run a query, or mutate a profile while navigating.
+  const blocked: string[] = [];
+  await page.route('**/api/v1/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method()) || path.endsWith('/db/query')
+        || path.split('/').includes(ids[index])) {
+      blocked.push(req.method() + ' ' + path.split('/').pop());
+      return route.abort();
+    }
+    return route.fallback();
+  });
+  await search.fill('staging');
+  await search.press('ArrowUp'); // Wrap from the current profile to the last match.
+  await expect(target).toHaveAttribute('aria-selected', 'true');
+  await expect(target).toBeInViewport();
+  await expect.poll(offset).toBeGreaterThan(0);
+  const top = await offset();
+  await taskEvidence(page, 'scrolled-preview');
+
+  await page.keyboard.press('Meta+k');
+  const commands = page.getByRole('combobox', { name: 'Search commands' });
+  await expect(commands).toBeFocused();
+  await page.keyboard.type(route === 'agents' ? 'agents' : 'hom');
+  await expect(page.locator('[data-cmd][aria-selected="true"]')).toContainText(route === 'agents' ? 'Go to Agents' : 'Go to Home');
+  await page.keyboard.press('Enter');
+  if (route === 'agents' || route === 'home') await expect(page).toHaveURL(new RegExp('#/' + route));
+  else await expect(page.getByRole('heading', { name: 'Home' }).first()).toBeVisible();
+  if (shrink) await page.setViewportSize({ width: 820, height: 500 });
+  await page.keyboard.press('Meta+Shift+ArrowLeft');
+
+  // Assert before bringing anything into view with Playwright.
+  await expect(page).toHaveURL(/#\/connections$/);
+  await expect(search).toHaveValue('staging');
+  await expect(search).toBeFocused();
+  await expect(target).toHaveAttribute('aria-selected', 'true');
+  await expect(search).toHaveAttribute('aria-activedescendant', (await target.getAttribute('id'))!);
+  await expectDraftStripFits(page);
+  if (!shrink) await expect.poll(offset).toBe(top);
+  // A pending resize on Back must not be treated as a software keyboard.
+  if (shrink) await expect(page.locator('html')).not.toHaveAttribute('data-kb', 'open');
+  await expect(target).toBeInViewport({ ratio: 0.98 });
+  await taskEvidence(page, shrink ? 'scrolled-shorter' : 'scrolled-return');
+  if (shrink) {
+    const trigger = target.getByRole('button', { name: 'Show details for ' + names[index] });
+    await expectFullyInViewport(page, trigger);
+    await trigger.tap();
+    const sheet = page.getByRole('dialog', { name: 'Connection details' });
+    await expect(sheet.getByRole('heading', { name: names[index], exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(sheet).toBeHidden();
+    await expect(trigger).toBeFocused();
+    await expect(target).toBeInViewport({ ratio: 0.98 });
+  }
+  const actions = target.getByRole('button', { name: 'Actions for ' + names[index] });
+  await actions.press('Enter');
+  await page.getByRole('menuitem', { name: 'Show details' }).press('Enter');
+  await checkDetailsKeys(page, index);
+  await expect(target).toHaveAttribute('aria-selected', 'true');
+  const tab = page.getByTestId('open-session-tab');
+  await expect(tab).toHaveCount(1);
+  await tab.getByRole('button', { name: /^staging postgres/ }).press('Enter');
+  await expect(editor(page)).toHaveText(draft);
+  expect(blocked).toEqual([]);
+});
+
+test('Escape from the palette restores normal text selection in Connections', async ({ page }) => {
+  await setup(page, 820);
+  const field = page.getByRole('combobox', { name: 'Search connections' });
+  await field.fill('staging');
+  await page.keyboard.press('Meta+k');
+  await expect(page.getByRole('combobox', { name: 'Search commands' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(field).toBeFocused();
+  await page.keyboard.press('End');
+  await page.keyboard.press('Meta+Shift+ArrowLeft');
+  await expect.poll(() => field.evaluate((el: HTMLInputElement) => [el.selectionStart, el.selectionEnd])).toEqual([0, 7]);
+  await expect(page).toHaveURL(/#\/connections$/);
+});
+
+test('Search opens one target when click counts restart across row contents', async ({ page }) => {
+  await setup(page, 1400);
+  const search = page.getByRole('combobox', { name: 'Search connections' });
+  await search.fill('warehouse');
+  const result = row(page, 4);
+  // Trackpad clicks can land on different descendants of the same button.
+  await result.evaluate(el => {
+    for (const selector of ['.tr-title', '.conn-meta']) {
+      el.querySelector(selector)!.dispatchEvent(new MouseEvent('click', {
+        bubbles: true, detail: 1, clientX: 270, clientY: 280,
+      }));
+    }
+  });
+  await expect(editor(page)).toBeVisible({ timeout: 4500 });
+  await expect(page).toHaveURL(new RegExp(ids[4]));
+});
+
+test('Search never opens an adjacent target on the second click', async ({ page }) => {
+  await setup(page, 1400);
+  const search = page.getByRole('combobox', { name: 'Search connections' });
+  await search.fill('warehouse');
+  await row(page, 4).locator('.tr-main').dispatchEvent('click', { detail: 1 });
+  await row(page, 5).locator('.tr-main').dispatchEvent('click', { detail: 2 });
+  expect(page.url()).toContain('#/connections');
+  await expect(row(page, 5)).toHaveAttribute('aria-selected', 'true', { timeout: 3500 });
+  await expect(page.locator('.conn-search-hint')).toContainText(names[5]);
+  await expect(editor(page)).toHaveCount(0);
+});
+
+for (const width of [1400, 390]) test(`Search shows the target and opens the named result at ${width}`, async ({ page }) => {
+  await taskTheme(page);
+  await setup(page, width);
+  const search = page.getByRole('combobox', { name: 'Search connections' });
+  await search.fill('postgres 127.0.0.1:9 default');
+  const results = page.locator('.conn-row');
+  await expect(results).toHaveCount(4);
+  await expect(results.first()).toContainText('127.0.0.1:9 · default');
+  const hint = page.locator('.conn-search-hint');
+  await expect(hint).toContainText('4 matches');
+  await expect(hint).toContainText('127.0.0.1:9 · default');
+  if (width === 1400) {
+    const detail = page.getByRole('region', { name: 'Connection details' });
+    await expect(detail.getByRole('heading', { name: names[0] })).toBeVisible();
+    await expect(detail.getByText('default', { exact: true })).toBeVisible();
+  }
+  const target = hint.getByRole('button');
+  await expectFullyInViewport(page, target);
+  const id = await results.first().getAttribute('data-connection-id');
+  await taskEvidence(page, 'matched-database-' + width);
+  await target.click();
+  await expect(editor(page)).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(String(id)));
+});
+
+test('Section and connection move menus keep their own destinations without writing', async ({ page }) => {
+  await page.route(`**/workspaces/${wsId}/brokers/clusters`, route => route.fulfill({ json: [
+    { id: 'lab-stream', name: 'Lab stream', environment: 'staging', bootstrap_servers: 'example.invalid:9092', read_only: true },
+  ] }));
+  await page.route(`**/workspaces/${wsId}/connection-sections`, route => route.fulfill({ json: [
+    { id: 'team', name: 'Team', parent_id: null, position: 0 },
+    { id: 'qa', name: 'QA', parent_id: 'team', position: 0 },
+    { id: 'lab', name: 'Lab', parent_id: null, position: 1 },
+  ] }));
+  await setup(page, 1400);
+  const section = page.getByRole('button', { name: 'Section actions for QA', exact: true });
+  await expect(section).toBeVisible();
+  const writes: string[] = [];
+  await page.route('**/api/v1/**', route => {
+    const method = route.request().method();
+    if (['GET', 'HEAD', 'OPTIONS'].includes(method)) return route.fallback();
+    writes.push(method);
+    return route.abort();
+  });
+  const checkMenu = async (name: string, labels: string[], current: string) => {
+    await page.getByRole('menuitem', { name, exact: true }).tap();
+    const menu = page.getByRole('menu', { name, exact: true });
+    await expect(menu.getByRole('menuitemcheckbox')).toHaveText(labels);
+    await expect(menu.getByRole('menuitemcheckbox', { checked: true })).toHaveText(current);
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menu')).toHaveCount(0);
+  };
+  await section.tap();
+  await checkMenu('Move into', ['Top level', 'Team', 'Lab'], 'Team');
+  await row(page, 0).getByRole('button', { name: 'Actions for ' + names[0] }).tap();
+  await checkMenu('Move to section', ['Ungrouped', 'Team', 'Team / QA', 'Lab'], 'Ungrouped');
+  for (const [command, title] of [
+    ['Add sub-section…', 'New sub-section'], ['Rename…', 'Rename section'], ['Delete…', 'Delete section'],
+  ]) {
+    await section.tap();
+    await page.getByRole('menuitem', { name: command, exact: true }).tap();
+    const dialog = page.getByRole('dialog', { name: title, exact: true });
+    await expect(dialog).toBeVisible();
+    if (title === 'Rename section') await expect(dialog.getByRole('textbox')).toHaveValue('QA');
+    if (title === 'Delete section') await expect(dialog).toContainText('“QA”');
+    await dialog.getByRole('button', { name: 'Cancel' }).tap();
+    await expect(dialog).toBeHidden();
+    await expect(section).toBeFocused();
+  }
+  for (const [name, command, title] of [
+    [names[0], 'Delete…', 'Delete connection'], ['Lab stream', 'Remove…', 'Remove cluster'],
+  ]) {
+    const actions = page.getByRole('button', { name: 'Actions for ' + name, exact: true });
+    await actions.tap();
+    await page.getByRole('menuitem', { name: command, exact: true }).tap();
+    const dialog = page.getByRole('dialog', { name: title, exact: true });
+    await expect(dialog).toContainText('“' + name + '”');
+    await dialog.getByRole('button', { name: 'Cancel' }).tap();
+    await expect(dialog).toBeHidden();
+    await expect(actions).toBeFocused();
+  }
+  expect(writes).toEqual([]);
+});
+
+// Reach the action from the combobox without locator.press() moving focus.
+for (const width of [320, 390, 820]) test(`Selected connection details without opening at ${width}`, async ({ page, browserName }) => {
+  await taskTheme(page);
+  await setup(page, width);
+  const blocked: string[] = [];
+  await expect(row(page, 2)).toBeVisible();
+  await page.route('**/api/v1/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method()) || path.split('/').includes(ids[2])) {
+      blocked.push(req.method() + ' ' + path.split('/').pop());
+      return route.abort();
+    }
+    return route.fallback();
+  });
+  const search = page.getByRole('combobox', { name: 'Search connections' });
+  const target = row(page, 2);
+  const trigger = target.getByRole('button', { name: 'Show details for ' + names[2] });
+  const shortcut = page.getByRole('button', { name: 'Details for ' + names[2], exact: true });
+  await expect(shortcut).toHaveCount(0);
+  await expect(trigger).toHaveCount(0);
+  await search.fill('staging');
+  await page.keyboard.press('ArrowUp');
+  await expect(target).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('button', { name: /^Show details for / })).toHaveCount(1);
+  await expect(target).toBeInViewport({ ratio: 0.98 });
+  await expectFullyInViewport(page, trigger);
+  const bounds = (await trigger.boundingBox())!;
+  expect(Math.min(bounds.height, bounds.width)).toBeGreaterThanOrEqual(44);
+  await taskEvidence(page, 'selected-connection-details');
+  // The last of ten matches is a single Tab away, without changing Enter
+  // on the search field or navigating every intervening connection.
+  const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+  const dialog = page.getByRole('dialog', { name: 'Connection details' });
+  await expect(search).toBeFocused();
+  await page.keyboard.press(tab);
+  await expect(shortcut).toBeFocused();
+  await expectFullyInViewport(page, shortcut);
+  await taskEvidence(page, 'search-details-focus');
+  await page.keyboard.press('Enter');
+  await expect(dialog.getByRole('heading', { name: names[2], exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('staging');
+  await expect(search).toHaveAttribute('aria-activedescendant', (await target.getAttribute('id'))!);
+  await expect(target).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press(tab);
+  await page.keyboard.press(tab);
+  await expect(page.getByTestId('conn-filter')).toBeFocused();
+  if (width === 820) {
+    // Select a unique match so the walk covers only this row.
+    await search.fill(names[2]);
+    await expect(page.locator('.conn-row')).toHaveCount(1);
+    await expect(search).toBeFocused();
+    // macOS WebKit uses Option+Tab to include buttons when Tab visits only fields.
+    for (let n = 0; n < 6 && !(await trigger.evaluate(el => el === document.activeElement)); n++) {
+      await page.keyboard.press(tab);
+    }
+    await expect(trigger).toBeFocused();
+    await page.keyboard.press('Enter');
+  } else await trigger.tap();
+  await expect(dialog.getByRole('heading', { name: names[2], exact: true })).toBeVisible();
+  await expect(dialog.getByText('default', { exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await expect(target).toHaveAttribute('aria-selected', 'true');
+  await expect(page).toHaveURL(/#\/connections$/);
+  await expect(page.getByTestId('open-session-tab')).toHaveCount(0);
+  await expect(editor(page)).toHaveCount(0);
+  expect(blocked).toEqual([]);
+  await search.fill('');
+  await expect(shortcut).toHaveCount(0);
+  await expect(trigger).toHaveCount(0);
 });

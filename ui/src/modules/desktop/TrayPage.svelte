@@ -18,9 +18,11 @@
   // Badge is a leaf (type-only import of lib/status): safe in the tray bundle.
   import Badge from '../../lib/components/Badge.svelte';
   import { sessionState } from '../../lib/status';
+  import { trayNotices } from '../../lib/trayStatus';
+  import { notificationPreviews } from '../../lib/stores/notificationPreviews.svelte';
   import { api, isAbortError } from '../../lib/api/client';
   import type { Poller } from '../../lib/poll';
-  import { liveQuery, EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
+  import { liveQuery, EVENT_COMPLETE_SAFETY_MS, type LiveSource } from '../../lib/live';
   import { TopicSocket } from '../../lib/topicSocket';
   import type { McpApproval, Notice, Session, WorkspaceWithRole } from '../../lib/api/types';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -43,6 +45,100 @@
 
   const POLL_MS = 20_000;
   const TODAY_MAX = 6;
+  // Hold off liveQuery's disconnect catch-up across a quick socket reconnect
+  // (TopicSocket retries at 1 s) and coalesce back-to-back resync signals
+  // (onopen + subscribe_ack / rapid drops) into one resync per list.
+  const DISCONNECT_GRACE_MS = 2_500;
+  const RESYNC_COALESCE_MS = 200;
+
+  interface TrayLiveAdapter {
+    source: LiveSource;
+    dispose(): void;
+  }
+
+  function createTrayLiveSource(
+    base: LiveSource,
+    opts?: { disconnectGraceMs?: number; resyncCoalesceMs?: number },
+  ): TrayLiveAdapter {
+    const disconnectGraceMs = opts?.disconnectGraceMs ?? 2_500;
+    const resyncCoalesceMs = opts?.resyncCoalesceMs ?? 200;
+    let exposedUp = base.connected();
+    let disposed = false;
+    let disconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let resyncTimer: ReturnType<typeof setTimeout> | undefined;
+    const connFns = new Set<(up: boolean) => void>();
+    const resyncFns = new Set<() => void>();
+
+    const clearDisconnect = (): void => {
+      if (disconnectTimer !== undefined) {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = undefined;
+      }
+    };
+    const clearResync = (): void => {
+      if (resyncTimer !== undefined) {
+        clearTimeout(resyncTimer);
+        resyncTimer = undefined;
+      }
+    };
+    const emitConn = (up: boolean): void => {
+      if (up === exposedUp) return;
+      exposedUp = up;
+      for (const fn of connFns) fn(up);
+    };
+    const scheduleResync = (): void => {
+      if (disposed || !base.connected()) return;
+      clearResync();
+      resyncTimer = setTimeout(() => {
+        resyncTimer = undefined;
+        if (disposed || !base.connected()) return;
+        for (const fn of resyncFns) fn();
+      }, resyncCoalesceMs);
+    };
+
+    const offConn = base.onConnection((up) => {
+      if (disposed) return;
+      if (up) {
+        clearDisconnect();
+        emitConn(true);
+      } else {
+        clearResync();
+        if (!exposedUp || disconnectTimer !== undefined) return;
+        disconnectTimer = setTimeout(() => {
+          disconnectTimer = undefined;
+          if (!disposed && !base.connected()) emitConn(false);
+        }, disconnectGraceMs);
+      }
+    });
+    const offResync = base.onResync(() => {
+      scheduleResync();
+    });
+
+    return {
+      source: {
+        on: (types, fn) => base.on(types, fn),
+        onResync: (fn) => {
+          resyncFns.add(fn);
+          return () => resyncFns.delete(fn);
+        },
+        onConnection: (fn) => {
+          connFns.add(fn);
+          return () => connFns.delete(fn);
+        },
+        connected: () => exposedUp,
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        clearDisconnect();
+        clearResync();
+        offConn();
+        offResync();
+        connFns.clear();
+        resyncFns.clear();
+      },
+    };
+  }
 
   // The supervisor's diagnosis + Restart, mirrored from the offline screen
   // (error-handling-5-01): a wedged daemon is recoverable from the menu bar.
@@ -155,14 +251,18 @@
       .map((s) => ({ session: s, workspace: names.get(s.workspace_id) ?? '' }));
   });
 
+  const list = $derived(trayNotices<Notice>(notices ?? []));
+  function preview(title: string, category: string, index: number, total: number) {
+    if (!notificationPreviews.hidden) return title;
+    return total > 1 ? `${index + 1}. ${category}` : category;
+  }
   const needs: NeedsRow[] = $derived.by(() => {
-    const list = notices ?? [];
     const waiting = list.filter(
       (n) => !n.read && n.kind === 'session' && (n.source_key ?? '').endsWith(':waiting'),
     );
     const alerts = list.filter((n) => !n.read && n.severity !== 'info' && !waiting.includes(n));
     return [
-      ...(approvals ?? []).map((a) => ({
+      ...Array.from(new Map((approvals ?? []).map(a => [a.id, a])).values(), (a) => ({
         id: `approval:${a.id}`,
         title: a.title,
         detail: a.server_name ? `Approval · ${a.server_name}` : 'Approval',
@@ -194,15 +294,14 @@
 
   const today: Notice[] = $derived.by(() => {
     const needIds = new Set(needs.map((r) => r.id));
-    return (notices ?? [])
+    return list
       .filter((n) => isToday(n.created_at) && !needIds.has(`notice:${n.id}`))
       .slice(0, TODAY_MAX);
   });
 
-  /** Popover visibility: lazily mounted when opened, so starts shown; set
-   *  false on `otto://tray-hidden` (or document hidden) to disconnect the
-   *  socket and stop pollers until the next `otto://tray-shown`. */
-  let shown = $state(true);
+  // A fast dismissal can hide the window while this lazy chunk loads.
+  // The native hide event already passed, so consult initial visibility.
+  let shown = $state(!document.hidden);
 
   /** One list: fetch on the background lane, keep the last good value on
    *  failure (the error shows with Retry). */
@@ -210,7 +309,9 @@
     return async (signal: AbortSignal): Promise<boolean> => {
       if (auth.phase !== 'ready') return true;
       try {
-        set(await api.bg.get<T>(path, signal));
+        const value = await api.bg.get<T>(path, signal);
+        if (signal.aborted) return true;
+        set(value);
         if (key in errors) {
           const rest = { ...errors };
           delete rest[key];
@@ -218,7 +319,7 @@
         }
         return true;
       } catch (e) {
-        if (isAbortError(e)) return true;
+        if (signal.aborted || isAbortError(e)) return true;
         errors = { ...errors, [key]: loadErrorText(e) };
         return false;
       }
@@ -245,14 +346,18 @@
   // Live only while signed in AND visible; hiding disconnects the socket and
   // stops all pollers so the hidden popover stays completely idle.
   $effect(() => {
-    if (auth.phase !== 'ready' || !shown) return;
+    if (auth.phase !== 'ready' || !auth.me?.id || !shown) return;
     const sock = new TopicSocket(TOPICS);
     sock.start();
     // The tray has its own socket — its dots go stale when THAT one drops.
     sockUp = sock.registry.connected();
     const offConn = sock.registry.onConnection((c) => (sockUp = c));
+    const traySource = createTrayLiveSource(sock.registry, {
+      disconnectGraceMs: DISCONNECT_GRACE_MS,
+      resyncCoalesceMs: RESYNC_COALESCE_MS,
+    });
     const q = (on: readonly string[], run: (s: AbortSignal) => Promise<boolean>, safetyMs?: number) =>
-      liveQuery({ run, on, fallbackMs: POLL_MS, hidden: 'pause', safetyMs }, sock.registry);
+      liveQuery({ run, on, fallbackMs: POLL_MS, hidden: 'pause', safetyMs }, traySource.source);
     const ps = [
       q([], part<WorkspaceWithRole[]>('workspaces', '/workspaces', (v) => (workspaces = v))),
       q(
@@ -268,7 +373,12 @@
     return () => {
       for (const p of ps) p.stop();
       offConn();
+      traySource.dispose();
       sock.stop();
+      // A decision may have been taken elsewhere, or a different user
+      // may open the tray next. Revalidate before rendering any old rows.
+      working = workspaces = notices = approvals = null;
+      errors = {};
       sockUp = false;
       if (pollers === ps) pollers = [];
     };
@@ -288,7 +398,11 @@
     let unlistenHidden: (() => void) | null = null;
     let unlistenDaemon: (() => void) | null = null;
     const onShown = (): void => {
-      if (shown) refreshAll();
+      // The native window can reappear without a visibility or storage event.
+      notificationPreviews.refresh();
+      // Native show and visibility can both arrive during the same wake.
+      // Keep manual Retry and real invalidations on their trailing-read path.
+      if (shown) for (const p of pollers) p.now({ ifIdle: true });
       else shown = true;
     };
     const onHidden = (): void => {
@@ -353,7 +467,8 @@
       />
     {/if}
     {#if auth.phase === 'loading' || (auth.phase === 'ready' && !loaded && !loadError)}
-      <Skeleton rows={3} height={32} label="your work" />
+      <!-- Clearing the tray on hide is not a new load. Don't animate a hidden webview. -->
+      {#if shown}<Skeleton rows={3} height={32} label="your work" />{/if}
     {:else if auth.phase === 'offline'}
       <LoadState
         what="the Otto daemon"
@@ -377,12 +492,13 @@
     {:else if loaded}
       <section aria-labelledby="tray-needs">
         <h2 id="tray-needs">Needs you{needs.length ? ` · ${needs.length}` : ''}</h2>
-        {#each needs as row (row.id)}
-          <button class="tray-row" onclick={() => open(row.route)} title={row.title}>
+        {#each needs as row, i (row.id)}
+          {@const label = preview(row.title, row.icon === 'shield' ? 'Approval request' : row.icon === 'warning' ? 'Alert' : 'Waiting for input', i, needs.length)}
+          <button class="tray-row" onclick={() => open(row.route)} title={label}>
             <span class="row-icon needs"><Icon name={row.icon} size={13} /></span>
             <span class="row-text">
-              <span class="row-title">{row.title}</span>
-              {#if row.detail}<span class="row-sub">{row.detail}</span>{/if}
+              <span class="row-title">{label}</span>
+              {#if row.detail && !notificationPreviews.hidden}<span class="row-sub">{row.detail}</span>{/if}
             </span>
           </button>
         {:else}
@@ -392,12 +508,13 @@
 
       <section aria-labelledby="tray-running">
         <h2 id="tray-running">Running{running.length ? ` · ${running.length}` : ''}</h2>
-        {#each running as r (r.session.id)}
-          <button class="tray-row" onclick={() => open(`agents/${r.session.id}`)} title={r.session.title}>
+        {#each running as r, i (r.session.id)}
+          {@const label = preview(r.session.title, 'Running session', i, running.length)}
+          <button class="tray-row" onclick={() => open(`agents/${r.session.id}`)} title={label}>
             <span class="row-icon"><StatusDot state={workingDot} size={7} /></span>
             <span class="row-text">
-              <span class="row-title">{r.session.title}</span>
-              {#if r.workspace}<span class="row-sub">{r.workspace}</span>{/if}
+              <span class="row-title">{label}</span>
+              {#if r.workspace && !notificationPreviews.hidden}<span class="row-sub">{r.workspace}</span>{/if}
             </span>
           </button>
         {:else}
@@ -407,12 +524,13 @@
 
       <section aria-labelledby="tray-today">
         <h2 id="tray-today">Today</h2>
-        {#each today as n (n.id)}
+        {#each today as n, i (n.id)}
           {@const route = noticeRouteOf(n)}
-          <button class="tray-row" onclick={() => open(route)} title={n.title}>
+          {@const label = preview(n.title, 'Notification', i, today.length)}
+          <button class="tray-row" onclick={() => open(route)} title={label}>
             <span class="row-icon"><Icon name="bell" size={13} /></span>
             <span class="row-text">
-              <span class="row-title">{n.title}</span>
+              <span class="row-title">{label}</span>
               <span class="row-sub">{timeOf(n.created_at)}</span>
             </span>
           </button>

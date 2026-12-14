@@ -21,6 +21,7 @@
   import AutomateGuide from '../../lib/components/LazyAutomateGuide.svelte';
   import AutomateGuideButton from '../../lib/components/AutomateGuideButton.svelte';
   import { api } from '../../lib/api/client';
+  import { intended, reportAction } from '../../lib/receipts/send';
   import type { RunWorkflowReq, Workflow, WorkflowRun, WorkflowValidationIssue } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
   import { registry } from '../../lib/commands.svelte';
@@ -38,7 +39,6 @@
   import GoalHost from './goal/GoalHost.svelte';
   import OlderLoopsLink from './goal/OlderLoopsLink.svelte';
   import { openGoal } from './goal/goalLauncher.svelte';
-  import { createBlankWorkflow, deleteWorkflow, duplicateWorkflow, renameWorkflow } from './list/workflowActions';
   import { EditorLazy, NewWorkflowLazy, OptimizeLazy, RunPageLazy, StartRunLazy, WorkflowListLazy } from './lazyViews';
   import type { RunQueuePosition, RunStatusFilter } from './runs/inboxFilter';
   import RunsInbox from './runs/RunsInbox.svelte';
@@ -165,8 +165,20 @@
     workflows = [wf, ...workflows.filter((w) => w.id !== wf.id)];
     router.go(`workflows/${wf.id}`);
   }
+  // A visit to Runs needs no workflow mutations or schedule management.
+  // A slow import must never carry an action across a workspace switch.
+  async function actionsFor(id: string) {
+    try {
+      const actions = await import('./list/workflowActions');
+      if (ws.currentId === id) return actions;
+    } catch (e) {
+      if (ws.currentId === id) toastError('Couldn’t load workflow actions', e);
+    }
+  }
   async function newBlank(): Promise<void> {
-    const wf = ws.currentId ? await createBlankWorkflow(ws.currentId) : null;
+    const id = ws.currentId;
+    if (!id) return;
+    const wf = await (await actionsFor(id))?.createBlankWorkflow(id);
     if (wf) created(wf);
   }
 
@@ -195,10 +207,10 @@
       { label: 'Runs of this workflow', icon: 'clock', action: () => runsOf(wf.id) },
       { label: 'Optimize…', icon: 'zap', action: () => router.go(`workflows/${wf.id}/optimize`) },
       { separator: true },
-      { label: 'Rename…', icon: 'edit', action: async () => { const w = await renameWorkflow(wf); if (w) workflows = workflows.map((x) => (x.id === w.id ? { ...x, name: w.name } : x)); } },
-      { label: 'Duplicate', icon: 'copy', action: async () => { const c = await duplicateWorkflow(wsId, wf); if (c) created(c); } },
+      { label: 'Rename…', icon: 'edit', action: async () => { const w = await (await actionsFor(wsId))?.renameWorkflow(wf); if (w) workflows = workflows.map((x) => (x.id === w.id ? { ...x, name: w.name } : x)); } },
+      { label: 'Duplicate', icon: 'copy', action: async () => { const c = await (await actionsFor(wsId))?.duplicateWorkflow(wsId, wf); if (c) created(c); } },
       { separator: true },
-      { label: 'Delete workflow…', icon: 'trash', danger: true, action: async () => { if (await deleteWorkflow(wf)) workflows = workflows.filter((x) => x.id !== wf.id); } },
+      { label: 'Delete workflow…', icon: 'trash', danger: true, action: async () => { if (await (await actionsFor(wsId))?.deleteWorkflow(wf)) workflows = workflows.filter((x) => x.id !== wf.id); } },
     ];
   }
 
@@ -227,6 +239,7 @@
       async start(body: RunWorkflowReq): Promise<WorkflowRun | null> {
         const id = routeWorkflowId;
         if (!id) return null;
+        const post = intended({ kind: 'workflow', workflow: id });
         try {
           const wf = await api.get<Workflow>(`/workflows/${encodeURIComponent(id)}`);
           const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph: wf.graph });
@@ -234,11 +247,11 @@
             toasts.error('The workflow has problems', check.issues[0]?.message ?? 'Open the workflow to fix them.');
             return null;
           }
-          const run = await api.post<WorkflowRun>(`/workflows/${id}/run`, body);
+          const run = await post(() => api.post<WorkflowRun>(`/workflows/${id}/run`, body), () => id === routeWorkflowId);
           router.go(runRoutePath(id, run.id));
           return run;
         } catch (e) {
-          toastError('Couldn’t start the run', e);
+          reportAction(e, 'Couldn’t start the run');
           return null;
         }
       },

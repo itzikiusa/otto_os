@@ -665,6 +665,7 @@ pub fn mutating_categories() -> Vec<(String, Vec<String>)> {
 /// or `OPT_IN_READS`; the classification invariant test asserts that.
 #[cfg(test)]
 pub const OPT_IN_READS: &[&str] = &[
+    "security_review_status",
     "search_codebase",
     "query_db_readonly",
     "open_pr_draft",
@@ -1151,48 +1152,9 @@ pub fn otto_tool_specs() -> Vec<Value> {
         json!({"name":"otto.list_agent_rooms","mutating":false,"category":"Scheduled Tasks",
             "description":"List agent rooms across EVERY workspace you can read — `{items, …}` with id, name, workspace_id + workspace_name. Pass a room's id OR name as `room_id` to otto.room_read / otto.room_post. Read-only.",
             "inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string","description":WS_DIR_DESC}}}}),
-        // ---- Scheduled Tasks ----
-        json!({"name":"otto.list_scheduled_tasks","mutating":false,"category":"Scheduled Tasks",
-            "description":"List scheduled tasks (recurring agent jobs) across EVERY workspace you can read — `{items, …}` with each task's full config + workspace_id / workspace_name. Pass a task's id OR name as `task_id` to the other scheduled-task tools. Read-only.",
-            "inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string","description":WS_DIR_DESC}}}}),
-        json!({"name":"otto.get_scheduled_task","mutating":false,"category":"Scheduled Tasks",
-            "description":"Get one scheduled task's full config (schedule, destination, last/next run). Read-only.",
-            "inputSchema":{"type":"object","required":["task_id"],"properties":{
-                "task_id":{"type":"string","description":TASK_REF_DESC}}}}),
-        json!({"name":"otto.list_scheduled_task_runs","mutating":false,"category":"Scheduled Tasks",
-            "description":"List the recent run history (status + summary) of a scheduled task. Read-only.",
-            "inputSchema":{"type":"object","required":["task_id"],"properties":{
-                "task_id":{"type":"string","description":TASK_REF_DESC}}}}),
-        json!({"name":"otto.create_scheduled_task","mutating":true,"category":"Scheduled Tasks",
-            "description":"Create a scheduled task: a recurring job that runs an agent (or hands off to a workflow) on a cadence, writes a Markdown report, and delivers it to a destination. DANGEROUS: an autonomous recurring capability — approval-gated. `schedule` = {cadence:'interval'|'daily'|'weekly'|'cron', every_min, at:'HH:MM', weekday, expr:'<5-field cron>'} interpreted in `timezone` (IANA). `provider` = claude|codex|agy|shell|<custom>. `kind` = 'agent_prompt'|'workflow' (workflow requires workflow_id). `sandbox` = 'none'|'worktree'. `max_retries` 0..5. `notify_on_change` only delivers when the report changes. `destination` = {type:'none'|'slack'|'telegram'|'email'|'webhook', ...}.",
-            "inputSchema":{"type":"object","required":["workspace_id","name"],"properties":{
-                "workspace_id":{"type":"string"},"name":{"type":"string"},"prompt":{"type":"string"},
-                "kind":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},
-                "schedule":{"type":"object"},"destination":{"type":"object"},"timezone":{"type":"string"},
-                "workflow_id":{"type":"string"},"sandbox":{"type":"string"},"max_retries":{"type":"integer"},
-                "notify_on_change":{"type":"boolean"},
-                "cwd":{"type":"string"},"skill":{"type":"string"},"enabled":{"type":"boolean"}}}}),
-        json!({"name":"otto.update_scheduled_task","mutating":true,"category":"Scheduled Tasks",
-            "description":"Update a scheduled task's fields (name/prompt/schedule/destination/provider/model/cwd/timezone/sandbox/max_retries/notify_on_change/workflow_id/skill/enabled); omitted fields keep their value, `null` clears `workflow_id` / `skill`. `kind` is fixed at creation. DANGEROUS — approval-gated.",
-            "inputSchema":{"type":"object","required":["task_id"],"properties":{
-                "task_id":{"type":"string","description":TASK_REF_DESC},"name":{"type":"string"},"prompt":{"type":"string"},
-                "provider":{"type":"string"},"model":{"type":"string"},"cwd":{"type":"string"},
-                "schedule":{"type":"object"},"destination":{"type":"object"},
-                "timezone":{"type":"string"},"workflow_id":{"type":["string","null"],"description":"Workflow id or name; null clears it."},"sandbox":{"type":"string"},
-                "max_retries":{"type":"integer"},"notify_on_change":{"type":"boolean"},
-                "skill":{"type":["string","null"]},"enabled":{"type":"boolean"}}}}),
-        json!({"name":"otto.set_scheduled_task_enabled","mutating":true,"category":"Scheduled Tasks",
-            "description":"Enable or disable a scheduled task. DANGEROUS — approval-gated.",
-            "inputSchema":{"type":"object","required":["task_id","enabled"],"properties":{
-                "task_id":{"type":"string","description":TASK_REF_DESC},"enabled":{"type":"boolean"}}}}),
-        json!({"name":"otto.run_scheduled_task","mutating":true,"category":"Scheduled Tasks",
-            "description":"Run a scheduled task once now (does not change its schedule). Starts the run in the background and returns it immediately with status `running` — poll otto.list_scheduled_task_runs for the result. DANGEROUS — approval-gated.",
-            "inputSchema":{"type":"object","required":["task_id"],"properties":{
-                "task_id":{"type":"string","description":TASK_REF_DESC}}}}),
-        json!({"name":"otto.delete_scheduled_task","mutating":true,"category":"Scheduled Tasks",
-            "description":"Delete a scheduled task and its run history. DANGEROUS — approval-gated.",
-            "inputSchema":{"type":"object","required":["task_id"],"properties":{
-                "task_id":{"type":"string","description":TASK_REF_DESC}}}}),
+    ]);
+    specs.extend(scheduled_task_specs());
+    specs.extend([
         // ================= AWS console =================
         // docs/design/aws-k8s-consoles.md §6. Accounts are global rows (no
         // workspace_id); the self-call reuses the per-service feature grants
@@ -1324,6 +1286,54 @@ pub fn otto_tool_specs() -> Vec<Value> {
     // entry (`otto.ui_*`, category "UI control") — see `crate::ui_commands`.
     specs.extend(extra_tool_specs());
     specs
+}
+
+fn scheduled_task_specs() -> [Value; 8] {
+    [
+        json!({"name":"otto.list_scheduled_tasks","mutating":false,"category":"Scheduled Tasks",
+            "description":"Read-only. List recurring tasks in all readable workspaces. Items include full config, workspace_id and workspace_name. Use id or name as task_id.",
+            "inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string","description":WS_DIR_DESC}}}}),
+        json!({"name":"otto.get_scheduled_task","mutating":false,"category":"Scheduled Tasks",
+            "description":"Get one scheduled task's full config (schedule, destination, last/next run). Read-only.",
+            "inputSchema":{"type":"object","required":["task_id"],"properties":{
+                "task_id":{"type":"string","description":TASK_REF_DESC}}}}),
+        json!({"name":"otto.list_scheduled_task_runs","mutating":false,"category":"Scheduled Tasks",
+            "description":"List the recent run history (status + summary) of a scheduled task. Read-only.",
+            "inputSchema":{"type":"object","required":["task_id"],"properties":{
+                "task_id":{"type":"string","description":TASK_REF_DESC}}}}),
+        json!({"name":"otto.create_scheduled_task","mutating":true,"category":"Scheduled Tasks",
+            "description":"Schedule recurring agent or workflow runs and deliver Markdown reports. DANGEROUS — approval-gated. Use IANA timezone and schedule {cadence:'interval'|'daily'|'weekly'|'cron', every_min, at:'HH:MM', weekday, expr:'<5-field cron>'}. provider = claude|codex|agy|shell|<custom>. kind = agent_prompt|workflow (requires workflow_id for workflows). sandbox = none|worktree. max_retries 0..5. notify_on_change delivers only changed reports. destination = {type:'none'|'slack'|'telegram'|'email'|'webhook', ...}.",
+            "inputSchema":{"type":"object","required":["workspace_id","name"],"properties":{
+                "workspace_id":{"type":"string"},"name":{"type":"string"},"prompt":{"type":"string"},
+                "kind":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},
+                "schedule":{"type":"object"},"destination":{"type":"object"},"timezone":{"type":"string"},
+                "workflow_id":{"type":"string"},"sandbox":{"type":"string"},"max_retries":{"type":"integer"},
+                "notify_on_change":{"type":"boolean"},
+                "keep_background_jobs":{"type":"boolean","description":"Shell only. Keep background jobs after successful shell exit. Defaults to false."},
+                "cwd":{"type":"string"},"skill":{"type":"string"},"enabled":{"type":"boolean"}}}}),
+        json!({"name":"otto.update_scheduled_task","mutating":true,"category":"Scheduled Tasks",
+            "description":"Update a scheduled task. Omitted fields stay unchanged. null clears workflow_id or skill. kind is fixed at creation. DANGEROUS — approval-gated.",
+            "inputSchema":{"type":"object","required":["task_id"],"properties":{
+                "task_id":{"type":"string","description":TASK_REF_DESC},"name":{"type":"string"},"prompt":{"type":"string"},
+                "provider":{"type":"string"},"model":{"type":"string"},"cwd":{"type":"string"},
+                "schedule":{"type":"object"},"destination":{"type":"object"},
+                "timezone":{"type":"string"},"workflow_id":{"type":["string","null"],"description":"Workflow id or name; null clears it."},"sandbox":{"type":"string"},
+                "max_retries":{"type":"integer"},"notify_on_change":{"type":"boolean"},
+                "keep_background_jobs":{"type":"boolean","description":"Shell only. Keep background jobs after successful shell exit. Defaults to false."},
+                "skill":{"type":["string","null"]},"enabled":{"type":"boolean"}}}}),
+        json!({"name":"otto.set_scheduled_task_enabled","mutating":true,"category":"Scheduled Tasks",
+            "description":"Enable or disable a scheduled task. DANGEROUS — approval-gated.",
+            "inputSchema":{"type":"object","required":["task_id","enabled"],"properties":{
+                "task_id":{"type":"string","description":TASK_REF_DESC},"enabled":{"type":"boolean"}}}}),
+        json!({"name":"otto.run_scheduled_task","mutating":true,"category":"Scheduled Tasks",
+            "description":"Run a scheduled task once now (does not change its schedule). Starts the run in the background and returns it immediately with status `running` — poll otto.list_scheduled_task_runs for the result. DANGEROUS — approval-gated.",
+            "inputSchema":{"type":"object","required":["task_id"],"properties":{
+                "task_id":{"type":"string","description":TASK_REF_DESC}}}}),
+        json!({"name":"otto.delete_scheduled_task","mutating":true,"category":"Scheduled Tasks",
+            "description":"Delete a scheduled task and its run history. DANGEROUS — approval-gated.",
+            "inputSchema":{"type":"object","required":["task_id"],"properties":{
+                "task_id":{"type":"string","description":TASK_REF_DESC}}}}),
+    ]
 }
 
 fn extra_tool_specs() -> impl Iterator<Item = Value> {

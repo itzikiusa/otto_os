@@ -155,10 +155,8 @@ test('a binary cell is read-only and its viewer shows hex bytes', async ({ page 
 
   // The viewer is titled with the column and row it shows.
   const viewer = page.getByRole('dialog', { name: 'notes · Row #1' });
-  if (!(await viewer.isVisible())) {
-    await binCell.click({ button: 'right' });
-    await page.getByRole('menuitem', { name: 'Expand value', exact: true }).click();
-  }
+  // Double-click opens the lazily loaded viewer. Wait for that one action
+  // instead of racing its modal with a second click on the obscured grid.
   await expect(viewer).toBeVisible();
   await expect(viewer).toContainText('Binary · 16 bytes');
   await expect(viewer).toContainText('01 23 45 67 89 ab cd ef 01 23 45 67 89 ab cd ef');

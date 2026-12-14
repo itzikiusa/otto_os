@@ -5320,6 +5320,7 @@ name = "otto-usage"
 version = "0.7.0"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "dirs",
  "futures-util",
  "notify",
@@ -5394,7 +5395,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.7.25"
+version = "0.8.0-rc.1"
 dependencies = [
  "axum",
  "axum-server",

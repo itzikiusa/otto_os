@@ -170,8 +170,8 @@ test('pinned tab survives close-all', async ({ page }) => {
   // two tabs, and ⌥⌘W on it refuses with a toast (the tab count doesn't change).
   await page.locator('.qe-tab-new').click();
   await expect(tabs).toHaveCount(2);
-  await expect(tabs.first().locator('.qe-tab-close')).toHaveCount(0);
-  await expect(tabs.nth(1).locator('.qe-tab-close')).toHaveCount(1);
+  await expect(page.locator('.qe-tab-actions').first().locator('.qe-tab-close')).toHaveCount(0);
+  await expect(page.locator('.qe-tab-actions').nth(1).locator('.qe-tab-close')).toHaveCount(1);
   await tabs.first().click();
   await expect(tabs.first()).toHaveClass(/active/);
   await content.click();
@@ -193,7 +193,7 @@ test('pinned tab survives close-all', async ({ page }) => {
   // Only the pinned tab is left, still pinned, still not closable.
   await expect(tabs).toHaveCount(1);
   await expect(tabs.first().locator('.qe-tab-pin')).toBeVisible();
-  await expect(tabs.first().locator('.qe-tab-close')).toHaveCount(0);
+  await expect(page.locator('.qe-tab-actions').first().locator('.qe-tab-close')).toHaveCount(0);
   await expect(page.locator('.qe-tab-label')).toHaveText(/pinned|SELECT/i);
 
   // The pin is persisted with the tab.

@@ -28,14 +28,27 @@ export function connectionState() {
 // with nothing hinting the strip scrolls. Bring the active tab into view
 // whenever the selection or the set of open tabs changes.
 export function followTabs(strip: HTMLElement) {
+  const controller = new AbortController();
+  const actions = new Map<Element, HTMLElement>();
   const observer = new IntersectionObserver(entries => {
-    for (const entry of entries) entry.target.toggleAttribute('data-clipped', entry.intersectionRatio < 0.995);
+    for (const entry of entries) actions.get(entry.target)?.toggleAttribute('data-clipped', entry.intersectionRatio < 0.995);
   }, { root: strip, threshold: 0.995 });
   const frame = requestAnimationFrame(() => {
     strip.querySelector<HTMLElement>('.conn-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    strip.querySelectorAll('.conn-tab').forEach(node => observer.observe(node));
+    // Each action group and its tab share a grid column, in the same order.
+    const buttons = strip.querySelectorAll<HTMLElement>('.conn-tab-actions');
+    strip.querySelectorAll('.conn-tab').forEach((node, i) => {
+      const group = buttons[i];
+      if (!group) return;
+      actions.set(node, group);
+      observer.observe(node);
+      const signal = controller.signal;
+      node.addEventListener('pointerenter', () => group.toggleAttribute('data-hover', true), { signal });
+      node.addEventListener('pointerleave', () => group.toggleAttribute('data-hover', false), { signal });
+      group.toggleAttribute('data-hover', node.matches(':hover'));
+    });
   });
-  return () => { cancelAnimationFrame(frame); observer.disconnect(); };
+  return () => { cancelAnimationFrame(frame); observer.disconnect(); controller.abort(); };
 }
 
 // Every asynchronous decision belongs to the exact connection, settings,

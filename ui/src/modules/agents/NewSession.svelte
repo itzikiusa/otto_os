@@ -14,6 +14,8 @@
   const ThreadPicker = lazyComponent(() => import('../../lib/components/ModelPickerPopover.svelte'));
   const NetworkProfilePickerLazy = lazyComponent(() => import('../connections/NetworkProfilePicker.svelte'));
   import Icon from '../../lib/components/Icon.svelte';
+  import SessionPresets from './SessionPresets.svelte';
+  import { loadPrefs, savePrefs, type LaunchPreset } from './sessionPresets';
   import SessionProviderGrid from './SessionProviderGrid.svelte';
   import ContextPreview from './ContextPreview.svelte';
   import SessionLaunchTarget from './SessionLaunchTarget.svelte';
@@ -128,7 +130,7 @@
   let submitSeq = 0;
   let modalOpen = true;
   onDestroy(() => { modalOpen = false; submitSeq += 1; });
-  let browser = $state(false);
+  let browser = $state(false), supervised = $state(false);
   let mcpProfileIds = $state<string[]>([]); // [] = the default MCP profile
   let busy = $state(false);
   interface PendingSpawn {
@@ -221,24 +223,6 @@
   let browsing: 'cwd' | 'extra' | null = $state(null);
 
   // Per-device memory of the last sheet (Browser toggle + last picked agent; accounts stay ephemeral).
-  const PREFS_KEY = 'otto_new_session_prefs';
-  type Prefs = { provider?: string; browser?: boolean };
-  function loadPrefs(): Prefs {
-    try {
-      const raw = localStorage.getItem(PREFS_KEY);
-      const v: unknown = raw ? JSON.parse(raw) : null;
-      return v && typeof v === 'object' ? (v as Prefs) : {};
-    } catch {
-      return {};
-    }
-  }
-  function savePrefs(p: Prefs): void {
-    try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify(p));
-    } catch {
-      /* private window / blocked storage: nothing is remembered */
-    }
-  }
   const prefs = loadPrefs();
   browser = prefs.browser === true;
 
@@ -335,9 +319,7 @@
     }
   }
 
-  /** Click / arrow selection: exclusive, exactly as before the batch stepper
-   *  existed — picking codex means "one codex", not "codex on top of claude".
-   *  Adding to a batch is the explicit ± affordance. */
+  /** Clicking a provider selects one session. Only the ± stepper creates a batch. */
   function selectProvider(p: string, focus = false): void {
     selectPrimary(p);
     counts = { [p]: 1 };
@@ -404,9 +386,7 @@
     }
   }
 
-  // Browser tools attach the `otto-browser` MCP server through each CLI's own
-  // config (claude: .mcp.json, agy: .agents/mcp_config.json, codex: per-spawn
-  // `-c` overrides). Other providers don't load it, so the toggle is hidden.
+  // Only these provider families load the otto-browser MCP server.
   const BROWSER_PROVIDERS = ['claude', 'codex', 'agy'];
   const providerFamily = $derived(inferProviderFamily(provider, auth.meta));
   const supportsBrowser = $derived(BROWSER_PROVIDERS.includes(providerFamily));
@@ -429,12 +409,13 @@
       kind === 'terminal' && networkProfileId ? 'Network profile' : null,
       title.trim() ? `Title: ${title.trim()}` : null,
       kind === 'terminal' && extraDirs.length ? `+${plural(extraDirs.length, 'folder')}` : null,
+      kind === 'chat' && supervised ? 'Supervised' : null,
       kind === 'terminal' && browser ? 'Browser tools' : null,
       kind === 'terminal' && mcpProfileIds.length ? 'MCP profile' : null,
     ].filter((c): c is string => c !== null),
   );
   /** Chat: a structured thread, opened as a chat pane here beside the terminals (chatPane.ts). */
-  async function startChat(snap?: { workspaceId: string; provider: string; cwd: string; home?: string; title: string; model: string; prompt: string; effort?: string; accountId?: string }): Promise<void> {
+  async function startChat(snap?: { workspaceId: string; provider: string; cwd: string; home?: string; title: string; model: string; prompt: string; effort?: string; accountId?: string; supervised?: boolean }): Promise<void> {
     busy = true;
     const args = snap ?? { workspaceId: scratchMode ? SCRATCH_WORKSPACE_ID : (ws.currentId ?? SCRATCH_WORKSPACE_ID), provider, cwd: cwd.trim(), home: ws.scratch?.root_path, title: title.trim(), model, prompt: prompt.trim() };
     const ok = await startChatPane({ ...args, meta: auth.meta });
@@ -485,7 +466,7 @@
         workspaceId: scratchMode ? SCRATCH_WORKSPACE_ID : (ws.currentId ?? SCRATCH_WORKSPACE_ID),
         provider,
         cwd: rawChatDir,
-        effort: effort ?? undefined,
+        effort: effort ?? undefined, supervised,
         accountId: accountIds[provider] || undefined,
         home: chatHome,
         title: title.trim(),
@@ -707,6 +688,13 @@
     {/if}
   </div>
   {#if optionsOpen}
+    {#if auth.me && total === 1 && !retryTarget}
+      {#key [auth.me.id, networkWorkspace, kind].join('/')}
+        <SessionPresets {accountIds} user={auth.me.id} workspace={networkWorkspace} {kind} {provider} {model} {effort}
+          providers={allP} disabled={busy || checkingCwd} bind:supervised bind:browser browserProviders={BROWSER_PROVIDERS}
+          apply={(p: LaunchPreset) => { selectProvider(p.provider); model = p.model; effort = p.effort; }} />
+      {/key}
+    {/if}
   <div class="field">
     <div id="ns-ws-label" class="provider-label">Workspace</div>
     <div class="seg" role="radiogroup" aria-labelledby="ns-ws-label">
@@ -753,10 +741,10 @@
     <LazyMount lazy={NetworkProfilePickerLazy} what="network profile picker" quiet props={{ workspaceId: networkWorkspace, value: networkProfileId, onchange: (id: string) => (networkProfileId = id), editable: auth.can('connections', 'edit') && (scratchMode || ws.myRole !== 'viewer'), disabled: busy }} />
   {/if}
 
-
   <div class="field">
     <label for="ns-title">Title <span class="dim">(optional)</span></label>
-    <input dir="auto" id="ns-title" class="input" bind:value={title} placeholder="Auto-named from your theme (Settings → Session Names)" />
+    <input dir="auto" id="ns-title" class="input" bind:value={title} placeholder="Automatic title"
+      title={kind === 'terminal' ? 'Change the naming theme in Settings → Session names' : undefined} />
     {#if total > 1 && title.trim() !== ''}
       <span class="hint">Numbered per session — “{title.trim()} 1” … “{title.trim()} {total}”.</span>
     {/if}
@@ -800,7 +788,7 @@
   <div class="field">
     <label for="ns-extra-dir">Additional directories <span class="dim">(optional)</span></label>
     <DirList bind:dirs={extraDirs} bind:draft={dirDraft} inputId="ns-extra-dir" onbrowse={() => (browsing = 'extra')} />
-    <span class="hint">Extra repos the agent may access (passed as <code>--add-dir</code>).</span>
+    <span class="hint"><code>--add-dir</code> gives the agent access to these folders.</span>
   </div>
 
   {#if supportsBrowser}

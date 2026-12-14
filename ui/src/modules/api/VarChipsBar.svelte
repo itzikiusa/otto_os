@@ -9,7 +9,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { copyTextOrThrow } from '../../lib/clipboard';
+  import { copyApiText } from './copyApiText';
   import type { VarResolution } from '../../lib/api/apiVars';
   import type { ApiEnvironment } from '../../lib/api/types';
 
@@ -41,14 +41,6 @@
     return `Value: ${raw.length > 44 ? `${raw.slice(0, 44)}…` : raw}`;
   }
 
-  async function copyValue(val: string): Promise<void> {
-    try {
-      await copyTextOrThrow(val);
-      toasts.success('Copied value');
-    } catch {
-      toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
-    }
-  }
 
   async function promptSessionOverride(v: VarResolution): Promise<void> {
     const initial = v.kind === 'session' || v.kind === 'env' ? (v.value ?? '') : '';
@@ -99,7 +91,7 @@
     ];
     const actions: MenuItem[] = [];
     if (v.kind !== 'secret' && v.kind !== 'dynamic' && v.value !== undefined) {
-      actions.push({ label: 'Copy value', icon: 'copy', action: () => void copyValue(v.value!) });
+      actions.push({ label: 'Copy value', icon: 'copy', action: () => void copyApiText(v.value!, 'value') });
     }
     if (v.kind !== 'dynamic') {
       actions.push({

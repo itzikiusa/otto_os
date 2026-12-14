@@ -44,7 +44,9 @@ export interface ListNavOptions {
 }
 
 function level(el: HTMLElement): number {
-  return Number(el.getAttribute('aria-level')) || 1;
+  // The main button and its separate actions may share a single treeitem.
+  const item = el.parentElement?.matches('[role="treeitem"]') ? el.parentElement : el;
+  return Number(el.getAttribute('aria-level') ?? item.getAttribute('aria-level')) || 1;
 }
 
 export function listNav(node: HTMLElement, opts: ListNavOptions = {}) {
@@ -54,7 +56,7 @@ export function listNav(node: HTMLElement, opts: ListNavOptions = {}) {
     [...node.querySelectorAll<HTMLElement>(sel)].filter((r) => r.getClientRects().length > 0 && !r.closest('[inert]'));
 
   function onKey(e: KeyboardEvent): void {
-    if (e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
     const target = e.target as HTMLElement | null;
     if (!target || target.closest(FIELD)) return;
     const row = target.closest<HTMLElement>(sel);

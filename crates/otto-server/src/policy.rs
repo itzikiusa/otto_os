@@ -398,7 +398,9 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
         "telemetry" if p.starts_with("/telemetry/") => Require(Usage, Admin),
         "usage" => match p {
             "/usage/config" | "/usage/install" => Require(Usage, Admin),
-            "/usage/budgets" => Require(Usage, if get { View } else { Admin }),
+            "/usage/budgets" | "/usage/budgets/unattended" => {
+                Require(Usage, if get { View } else { Admin })
+            }
             _ if p.starts_with("/usage/") => Require(Usage, View),
             _ => Deny,
         },
@@ -978,6 +980,9 @@ fn k8s_policy(p: &str, get: bool) -> Option<PolicyDecision> {
     use Feature::Kubernetes;
     use PolicyDecision::Require;
     if let Some(rest) = p.strip_prefix("/k8s/clusters/{id}/") {
+        if rest == "refresh-kubeconfig" {
+            return Some(Require(Kubernetes, Admin));
+        }
         if rest == "test" {
             return Some(Require(Kubernetes, View));
         }
@@ -1132,6 +1137,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/telemetry/config"
                     | "/usage/config"
                     | "/usage/budgets"
+                    | "/usage/budgets/unattended"
                     // Binaries the daemon downloads and runs.
                     | "/usage/install"
                     | "/aws/install"
@@ -1219,6 +1225,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                 "/k8s/clusters"
                     | "/k8s/clusters/{id}"
                     | "/k8s/clusters/import"
+                    | "/k8s/clusters/{id}/refresh-kubeconfig"
                     | "/aws/accounts/{id}/eks/clusters/{name}/import-kubeconfig"
             )
             // Channel bridges: tokens, allowed users and open_to_all decide

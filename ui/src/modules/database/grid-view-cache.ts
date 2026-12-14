@@ -27,7 +27,7 @@ export interface ViewRow {
   row: unknown[];
   idx: number;
 }
-type CellText = (v: unknown) => string;
+type CellText = (v: unknown, ci: number) => string;
 
 interface Entry {
   /** Lower-cased search text per row; rows [0, scanDone) are built. */
@@ -116,9 +116,10 @@ registerGridCacheHooks({
  *  clipped to SCAN_MAX and lower-cased. */
 export function rowScanText(row: unknown[], cell: CellText): string {
   let s = '';
-  for (const v of row) {
+  for (let ci = 0; ci < row.length; ci++) {
+    const v = row[ci];
     if (v === null || v === undefined) continue;
-    s += cell(v) + '\u0000';
+    s += cell(v, ci) + '\u0000';
     if (s.length >= SCAN_MAX) break;
   }
   return s.slice(0, SCAN_MAX).toLowerCase();
@@ -174,7 +175,7 @@ function buildCol(
   let total = totalEntryBytes(e);
   for (; i < to; i++) {
     const v = rows[i][ci];
-    const s = v === null || v === undefined ? null : clipScan(cell(v));
+    const s = v === null || v === undefined ? null : clipScan(cell(v, ci));
     const added = 8 + (s !== null ? 16 + s.length * 2 : 0);
     if (total + added > maxBytes && i > 0) {
       c.capped = true;
@@ -208,7 +209,7 @@ export function colCellAt(rows: unknown[][], ci: number, idx: number, cell: Cell
     if (idx < c.done) return c.text[idx];
   }
   const v = rows[idx][ci];
-  return v === null || v === undefined ? null : clipScan(cell(v));
+  return v === null || v === undefined ? null : clipScan(cell(v, ci));
 }
 
 /** The complete search text for `rows` (up to `maxBytes`; tail accessed via `scanRowAt`). */

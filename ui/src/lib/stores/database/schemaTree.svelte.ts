@@ -44,6 +44,17 @@ export class DbSchemaTreeStore {
     this.db = db;
   }
 
+  /** The schema read already carries the server version. Keep it with this
+   *  response until its connection epoch is checked, including on warm-up. */
+  async readSchemaRoot(id: Id, backgroundSignal?: AbortSignal) {
+    let serverVersion: string | undefined;
+    const lane = backgroundSignal ? api.bg : api;
+    const root = await lane.get<SchemaNode[]>(`${this.db.connBase(id)}/schema`, backgroundSignal, {
+      onHeaders: (headers) => { serverVersion = headers.get('X-Otto-Server-Version')?.trim(); },
+    });
+    return serverVersion ? { root, serverVersion } : { root };
+  }
+
   /** Load the root; true when it loaded. */
   async loadSchemaRoot(id: Id): Promise<boolean> {
     const epoch = this.db.epochs.of(id);
@@ -53,7 +64,7 @@ export class DbSchemaTreeStore {
     const started =
       typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
-      const root = await api.get<SchemaNode[]>(`${this.db.connBase(id)}/schema`);
+      const { root, ...version } = await this.readSchemaRoot(id);
       // Closed mid-fetch: write NOTHING (a status merge would resurrect the
       // connStatus entry closeConnection just deleted).
       if (!this.db.epochs.live(id, epoch)) return false;
@@ -70,13 +81,13 @@ export class DbSchemaTreeStore {
           if (ks) this.db.activeDb = ks.id;
         }
       }
-      // Ready — record the schema round-trip as an immediate latency figure for
-      // the health chip (no extra /db/test probe on open; explicit Test adds serverVersion).
+      // Preserve a previously reported version if this server omits the header.
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
       this.db.conn.touchActivity?.(id);
       this.db.conn.mergeConnStatus(id, {
         phase: 'ready',
         error: undefined,
+        ...version,
         latencyMs: Math.round(now - started),
       });
       return true;
@@ -208,7 +219,7 @@ export class DbSchemaTreeStore {
   }
 
   /** Toggle/lazy-load a node's children. */
-  async expand(node: SchemaNode): Promise<void> {
+  async expand(node: SchemaNode, onError?: (reason: string) => void): Promise<void> {
     const id = this.db.selectedConnId;
     if (!id || !node.has_children) return;
 
@@ -221,7 +232,7 @@ export class DbSchemaTreeStore {
     this.db.expanded = new Set(this.db.expanded);
 
     if (this.db.childrenCache.has(node.id)) return; // already loaded
-    await this.loadChildren(id, node.id);
+    await this.loadChildren(id, node.id, onError);
   }
 
   /** Current prefix filter typed for a node (empty string when none). */
@@ -393,7 +404,7 @@ export class DbSchemaTreeStore {
    *  newer one (a refined Redis filter, Refresh pressed twice) is dropped. */
   private childrenSeq = new Map<string, number>();
 
-  private async loadChildren(connId: string, nodeId: string): Promise<void> {
+  private async loadChildren(connId: string, nodeId: string, onError?: (reason: string) => void): Promise<void> {
     const epoch = this.db.epochs.of(connId);
     // The tree singletons (children/expanded/loading) always describe the
     // SELECTED connection — after any await, a completion for a connection
@@ -417,7 +428,8 @@ export class DbSchemaTreeStore {
       this.db.childrenCache = new Map(this.db.childrenCache);
     } catch (e) {
       if (stale()) return; // no toast / collapse for a dead view
-      toastError('Couldn’t load children', e);
+      if (onError) onError(loadErrorText(e));
+      else toastError('Couldn’t load children', e);
       this.db.expanded.delete(nodeId);
       this.db.expanded = new Set(this.db.expanded);
     } finally {

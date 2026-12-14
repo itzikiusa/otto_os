@@ -12,6 +12,7 @@ import {
 } from '../api/client';
 import { lsRemove, ssGet, ssSet, ssRemove } from '../storage';
 import { registerMetaSource } from '../freshRestart';
+import { pollWhileVisible, type Poller } from '../poll';
 import type { CapabilitiesResp, LoginResp, MeResp, MetaResp, User } from '../api/types';
 import type { Capability, Feature } from '../api/types';
 
@@ -69,7 +70,7 @@ const IDE_AUTH_CLEAR_PREFIXES = [
   'otto.ide.buildToolPrefs:',
 ];
 
-/** Purge user-scoped IDE drafts, undo journals, clipboard ring, project lists,
+/** Purge IDE and Skills Lab drafts, undo journals, clipboard ring, project lists,
  *  and cursor caches on sign-out, 401 expiry, sign-in, and impersonation switches,
  *  even when `#/ide` has not been mounted in the current session. */
 export function clearIdeAuthStorage(): void {
@@ -77,6 +78,7 @@ export function clearIdeAuthStorage(): void {
     lsRemove(IDE_AUTH_CLEAR_EXACT_KEYS[i]);
   }
   ssRemove('otto.ide.cursorPos.v1');
+  ssRemove('otto.skillTabDrafts.v1');
   try {
     if (typeof localStorage !== 'undefined' && typeof localStorage.length === 'number') {
       const toRemove: string[] = [];
@@ -190,24 +192,24 @@ class AuthStore {
   }
   private capsRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private capsAttempt = 0;
-  private provisionalMetaTimer: ReturnType<typeof setTimeout> | null = null;
+  private provisionalMetaPoll?: Poller;
 
   private clearProvisionalMetaRefresh(): void {
-    if (this.provisionalMetaTimer) clearTimeout(this.provisionalMetaTimer);
-    this.provisionalMetaTimer = null;
+    this.provisionalMetaPoll?.stop();
+    this.provisionalMetaPoll = undefined;
   }
-
-  private provisionalMetaReads = 0;
 
   /** Re-read `/meta` after boot while the cold response arrived before
    *  background shell-alias tool probes or model catalogs settled — the
    *  daemon says so with `provider_models_provisional` (a slow CLI such as
-   *  `muse serve` answers after the first read). At most 10 re-reads, 3.5 s
-   *  apart at first and doubling to 30 s (no event says the catalog settled;
-   *  a fixed 3.5 s cadence was 10 reads in the first 35 s of every load). */
-  private scheduleProvisionalMetaRefresh(first = true): void {
+   *  `muse serve` answers after the first read). At most 10 visible re-reads,
+   *  starting at 3.5 s and doubling to a base interval of 30 s. A hidden
+   *  window keeps its deadline without a timer and catches up once on return. */
+  private scheduleProvisionalMetaRefresh(): void {
     this.clearProvisionalMetaRefresh();
-    if (first) this.provisionalMetaReads = 0;
+    // The tray never presents a model picker. Its hidden webview should
+    // not keep waking to warm a provider catalog for another window.
+    if (typeof location !== 'undefined' && location.hash === '#/tray') return;
     const m = this.meta;
     if (!m || !Array.isArray(m.providers) || m.providers.length === 0) return;
     const toolNames = new Set((m.tools ?? []).map((t) => t.name));
@@ -216,19 +218,15 @@ class AuthStore {
     if (!missingTool && !emptyModels && !m.provider_models_provisional) return;
     // Missing tools / an empty catalog get one re-read; only a catalog the
     // daemon still calls provisional keeps being re-read.
-    if (!first && !m.provider_models_provisional) return;
-    if (this.provisionalMetaReads >= 10) return;
-    this.provisionalMetaReads += 1;
+    let reads = 0;
     const token = getToken();
-    this.provisionalMetaTimer = setTimeout(() => {
-      this.provisionalMetaTimer = null;
-      if (this.phase === 'ready' && token === getToken()) {
-        void this.refreshMeta().then((ok) => {
-          if (ok) this.scheduleProvisionalMetaRefresh(false);
-        });
+    this.provisionalMetaPoll = pollWhileVisible(async signal => {
+      const ok = this.phase === 'ready' && token === getToken() && await this.readMeta(signal);
+      if (signal.aborted) return;
+      if (!ok || !this.meta?.provider_models_provisional || !this.meta.providers?.length || ++reads >= 10) {
+        this.clearProvisionalMetaRefresh();
       }
-    }, Math.min(30_000, 3_500 * 2 ** (this.provisionalMetaReads - 1)));
-    (this.provisionalMetaTimer as { unref?: () => void } | null)?.unref?.();
+    }, { immediate: false, jitter: 0, get ms() { return Math.min(30_000, 3_500 * 2 ** reads); } });
   }
 
   /** True when the active bearer is an impersonation token. */
@@ -265,11 +263,17 @@ class AuthStore {
   }
 
   /** Re-fetch /meta without touching the boot phase (e.g. after provider changes). */
-  async refreshMeta(): Promise<boolean> {
+  refreshMeta(): Promise<boolean> {
     this.clearProvisionalMetaRefresh();
+    return this.readMeta();
+  }
+
+  private async readMeta(signal?: AbortSignal): Promise<boolean> {
     try {
-      this.meta = await api.get<MetaResp>('/meta');
-      setAltLoopbackBase(this.meta.alt_loopback_base);
+      const meta = await api.get<MetaResp>('/meta', signal);
+      if (signal?.aborted) return false;
+      this.meta = meta;
+      setAltLoopbackBase(meta.alt_loopback_base);
       return true;
     } catch {
       // non-fatal: keep the stale meta

@@ -4,6 +4,7 @@ import { history, undo } from '@codemirror/commands';
 import { EditorState } from '@codemirror/state';
 import {
   clearIdeSensitiveStorage,
+  discardIdeRecovery,
   IDE_CLIPBOARD_HISTORY_KEY,
   IDE_UNDO_DRAFT_INDEX_KEY,
   IDE_UNDO_DRAFT_PREFIX,
@@ -79,6 +80,22 @@ describe('cm-ide-history: secret-path filtering, per-path drafts, undo journal &
     assert.equal(store.getItem(IDE_UNDO_JOURNAL_KEY), null);
     assert.equal(store.getItem(`${IDE_UNDO_DRAFT_PREFIX}/repo/.env`), null);
     assert.deepEqual(readIdeClipboardHistory(store), []);
+  });
+
+  it('discard removes both matching recovery copies and leaves newer edits and neighboring files intact', () => {
+    const store = new MemoryStorage();
+    const draft = { savedContent: 'base', draftContent: 'mine' };
+    const a = '/repo/scratch.txt', b = '/repo/other.txt';
+    for (const path of [a, b]) {
+      writeIdeUndoDraftImmediate(path, 'base', 'mine', store);
+      persistIdeUndoJournal(path, EditorState.create({ doc: 'mine', extensions: [history()] }), 'base', 0, store);
+    }
+    discardIdeRecovery(a, draft, store);
+    assert.equal(readIdeUndoDraft(a, store), null);
+    assert.equal(readIdeUndoDraft(b, store)?.draftContent, 'mine');
+    writeIdeUndoDraftImmediate(b, 'base', 'newer', store);
+    discardIdeRecovery(b, draft, store);
+    assert.equal(readIdeUndoDraft(b, store)?.draftContent, 'newer');
   });
 
   it('persists savedContent + draftContent across reload and wipes all IDE storage on sign-out', () => {

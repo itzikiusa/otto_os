@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadSource } from './sourceHarness.ts';
+import { deferred, loadSource } from './sourceHarness.ts';
 
 /** A controllable document: visibility + visibilitychange listeners. */
 function fakeDocument() {
@@ -20,11 +20,14 @@ function fakeDocument() {
 /** Manual timers so cadence/backoff are asserted without real waiting. */
 function fakeTimers() {
   let seq = 0;
+  let now = 1_000_000;
   const pending = new Map<number, { fn: () => void; ms: number }>();
   return {
     setTimeout: (fn: () => void, ms: number) => { pending.set(++seq, { fn, ms }); return seq; },
     clearTimeout: (id: number) => { pending.delete(id); },
     pending,
+    Date: { now: () => now },
+    advance: (ms: number) => { now += ms; },
     /** Fire every armed timer once; returns the delays that were armed. */
     fire(): number[] {
       const due = [...pending.values()];
@@ -46,7 +49,7 @@ function load(doc?: ReturnType<typeof fakeDocument>, timers?: ReturnType<typeof 
     },
     {
       ...(doc ? { document: doc } : {}),
-      ...(timers ? { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout } : {}),
+      ...(timers ? { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, Date: timers.Date } : {}),
     },
   );
 }
@@ -102,6 +105,8 @@ test('hidden: pause skips ticks with no timer, and runs once on return', async (
   await flush();
   assert.equal(calls, 1);
   doc.set('hidden');
+  assert.equal(timers.pending.size, 0, 'disarm immediately on hide');
+  timers.advance(1_001);
   timers.fire(); await flush();
   assert.equal(calls, 1, 'no run while hidden');
   assert.equal(timers.pending.size, 0, 'and no timer chain while hidden');
@@ -175,4 +180,190 @@ test('mapLimit caps concurrency and keeps order', async () => {
   });
   assert.equal(peak, 2);
   assert.deepEqual([...out], [10, 20, 30, 40, 50, 60]);
+});
+
+test('short hides keep the original deadline and a duplicate wake never adds a timer', async () => {
+  const doc = fakeDocument();
+  const timers = fakeTimers();
+  const { pollWhileVisible } = load(doc, timers);
+  let calls = 0;
+  const p = pollWhileVisible(() => { calls++; }, { ms: 1000, jitter: 0, immediate: false });
+  timers.advance(200);
+  doc.set('hidden');
+  assert.equal(timers.pending.size, 0);
+  timers.advance(300);
+  doc.set('visible');
+  doc.set('visible');
+  assert.equal(calls, 0);
+  assert.deepEqual(timers.fire(), [500]);
+  await flush();
+  assert.equal(calls, 1);
+  p.stop();
+});
+
+test('a pending fetch can settle while hidden without arming a timeout or dropping a later invalidation', async () => {
+  const doc = fakeDocument();
+  const timers = fakeTimers();
+  const { pollWhileVisible } = load(doc, timers);
+  let calls = 0;
+  let release!: () => void;
+  const p = pollWhileVisible(() => {
+    calls++;
+    if (calls === 1) return new Promise<void>(done => { release = done; });
+  }, { ms: 60_000 });
+  doc.set('hidden');
+  release();
+  await flush();
+  assert.equal(timers.pending.size, 0);
+  p.now({ background: true });
+  p.now({ background: true });
+  assert.equal(timers.pending.size, 0);
+  doc.set('visible');
+  doc.set('visible');
+  const wake = [...timers.pending.values()];
+  assert.equal(wake.length, 1);
+  assert.ok(wake[0].ms >= 50 && wake[0].ms <= 450);
+  doc.set('hidden');
+  assert.equal(timers.pending.size, 0);
+  doc.set('visible');
+  timers.fire();
+  await flush();
+  assert.equal(calls, 2);
+  p.stop();
+});
+
+test('only identical focus reads join an in-flight request while updates can still queue a new read', async () => {
+  const timers = fakeTimers();
+  const { pollWhileVisible } = load(undefined, timers);
+  const releases: (() => void)[] = [];
+  let calls = 0;
+  const p = pollWhileVisible(() => {
+    calls++;
+    return new Promise<void>(r => releases.push(r));
+  }, { ms: 1000 });
+  for (let i = 0; i < 10; i++) p.now({ ifIdle: true, background: true });
+  releases.shift()!();
+  await flush();
+  assert.equal(calls, 1);
+  p.now({ ifIdle: true, background: true });
+  p.now({ background: true });
+  p.now({ ifIdle: true, background: true });
+  releases.shift()!();
+  await flush();
+  assert.equal(calls, 3);
+  releases.shift()!();
+  await flush();
+  p.stop();
+});
+
+const provisional = { providers: ['shell'], tools: [], provider_models_provisional: true };
+const settled = { ...provisional, provider_models_provisional: false };
+
+function catalog(read: (n: number) => unknown, hash = '#/home') {
+  const doc = fakeDocument();
+  const timers = fakeTimers();
+  let reads = 0;
+  const api = { async get(path: string) {
+    if (path === '/meta') return read(++reads);
+    if (path === '/auth/me') return { user: { id: 'fixture' } };
+    return { capabilities: {} };
+  } };
+  const { auth } = loadSource(new URL('../src/lib/stores/auth.svelte.ts', import.meta.url), {
+    '../poll': load(doc, timers),
+    '../api/client': {
+      api, getToken: () => 'fixture', getImpersonationToken: () => null, setAltLoopbackBase() {},
+    },
+    '../storage': { lsRemove() {}, ssGet: () => null, ssRemove() {} },
+  }, { document: doc, location: { hash }, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  return { auth, doc, timers, reads: () => reads };
+}
+
+test('catalog warm-up keeps the deadline across short hides and pays an overdue read once', async () => {
+  const { auth, doc, timers, reads } = catalog(n => n === 3 ? settled : provisional);
+  await auth.boot();
+  assert.equal(reads(), 1);
+  doc.set('hidden');
+  assert.equal(timers.pending.size, 0);
+  timers.advance(500);
+  doc.set('visible');
+  assert.deepEqual(timers.fire(), [3000]);
+  await flush();
+  assert.equal(reads(), 2);
+  doc.set('hidden');
+  timers.advance(60_000);
+  assert.deepEqual(timers.fire(), []);
+  assert.equal(reads(), 2);
+  doc.set('visible');
+  doc.set('visible');
+  await flush();
+  assert.equal(reads(), 3);
+  assert.equal(doc.listeners.size, 0);
+  assert.equal(timers.pending.size, 0);
+});
+
+test('hidden boot loads initial metadata but explicit refresh retires pending catalog warm-up', async () => {
+  const { auth, doc, timers, reads } = catalog(() => provisional);
+  doc.set('hidden');
+  await auth.boot();
+  assert.equal(reads(), 1);
+  assert.equal(timers.pending.size, 0);
+  timers.advance(60_000);
+  await auth.refreshMeta();
+  assert.equal(doc.listeners.size, 0);
+  doc.set('visible');
+  assert.equal(reads(), 2);
+  assert.equal(timers.pending.size, 0);
+});
+
+test('a late catalog warm-up cannot supersede an explicit refresh or restart the timer', async () => {
+  const pending = deferred<typeof provisional>();
+  const { auth, doc, timers, reads } = catalog(n => n === 1 ? provisional : n === 2 ? pending.promise : settled);
+  await auth.boot();
+  assert.deepEqual(timers.fire(), [3500]);
+  assert.equal(reads(), 2);
+  doc.set('hidden');
+  await auth.refreshMeta();
+  pending.resolve(provisional);
+  await flush();
+  doc.set('visible');
+  assert.equal(auth.meta.provider_models_provisional, false);
+  assert.equal(reads(), 3);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(doc.listeners.size, 0);
+});
+
+test('a catalog reply during a hide leaves no timer and a providerless reply ends warm-up', async () => {
+  const pending = deferred<typeof provisional>();
+  const { auth, doc, timers, reads } = catalog(n => n === 1 ? provisional : n === 2 ? pending.promise : { ...provisional, providers: [] });
+  await auth.boot();
+  timers.fire();
+  doc.set('hidden');
+  pending.resolve(provisional);
+  await flush();
+  assert.equal(timers.pending.size, 0);
+  timers.advance(7_000);
+  doc.set('visible');
+  await flush();
+  assert.equal(reads(), 3);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(doc.listeners.size, 0);
+});
+
+test('catalog warm-up remains capped, missing tools get one retry and tray gets none', async () => {
+  for (const [meta, hash, delays] of [
+    [provisional, '#/home', [3500, 7000, 14000, 28000, ...Array(6).fill(30000)]],
+    [{ ...settled, providers: ['example'] }, '#/home', [3500]],
+    [provisional, '#/tray', []],
+    [settled, '#/home', []],
+  ] as const) {
+    const { auth, timers, reads, doc } = catalog(() => meta, hash);
+    await auth.boot();
+    for (const delay of delays) {
+      assert.deepEqual(timers.fire(), [delay]);
+      await flush();
+    }
+    assert.equal(reads(), delays.length + 1);
+    assert.equal(timers.pending.size, 0);
+    assert.equal(doc.listeners.size, 0);
+  }
 });

@@ -10,7 +10,7 @@
   import { plural } from '../../../lib/plural';
   import { toasts } from '../../../lib/toast.svelte';
   import { ide, type IdeDetectedSdk, type IdeInstalledSdk, type IdeToolchainEcosystem } from '../ideStore.svelte';
-  import { loadAttachedRootEntries } from '../shell/ideProjectHelpers';
+  import IdeModuleLanguages from './IdeModuleLanguages.svelte';
   import { ideSettings } from './ideSettingsStore.svelte';
 
   const FolderPickerLazy = lazyComponent(() => import('../../../lib/components/FolderPicker.svelte'));
@@ -150,40 +150,7 @@
     } finally { busyInstall = null; }
   }
 
-  // Large projects keep attached roots collapsed. Read visible modules on demand
-  // so their language doesn't depend on picker badges or opening the folder first.
-  function inspectModule(node: HTMLElement, path: string) {
-    if (ide.target.kind !== 'local' || path === ide.target.root || ide.childrenByDir[path]) return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry?.isIntersecting) return;
-      observer.disconnect();
-      if (!ide.childrenByDir[path] && ide.additionalRoots.includes(path)) {
-        void loadAttachedRootEntries(ide, path);
-      }
-    });
-    observer.observe(node);
-    return { destroy: () => observer.disconnect() };
-  }
-
-  function inferModuleTech(modPath: string): string {
-    const entries = ide.childrenByDir[modPath] ?? (modPath === ide.target.root ? ide.treeRootEntries : []);
-    const names = new Set(entries.map((e) => e.name));
-    if (names.has('go.mod') || names.has('go.work')) return 'Go';
-    if (names.has('pom.xml') || names.has('build.gradle') || names.has('build.gradle.kts')) return 'Java';
-    if (names.has('Cargo.toml')) return 'Rust';
-    if (names.has('build.zig') || names.has('build.zig.zon')) return 'Zig';
-    if (names.has('CMakeLists.txt') || names.has('meson.build') || names.has('compile_commands.json') || [...names].some((n) => n.endsWith('.uproject'))) return 'C / C++';
-    if (names.has('Assets') && names.has('ProjectSettings')) return 'Unity';
-    if (names.has('global.json') || [...names].some((n) => n.endsWith('.sln') || n.endsWith('.slnx') || n.endsWith('.csproj') || n.endsWith('.fsproj'))) return '.NET';
-    if (names.has('angular.json') || names.has('.angular-cli.json')) return 'Angular';
-    if (names.has('next.config.ts') || names.has('next.config.mjs') || names.has('next.config.js')) return 'Next.js';
-    if (names.has('svelte.config.js') || names.has('svelte.config.ts')) return 'Svelte';
-    if (names.has('nuxt.config.ts') || names.has('nuxt.config.js')) return 'Nuxt';
-    if (names.has('vite.config.ts') || names.has('vite.config.js')) return 'Vite';
-    if (names.has('package.json')) return 'TS / Node';
-    if (names.has('pyproject.toml') || names.has('requirements.txt')) return 'Python';
-    return 'Polyglot';
-  }
+  let languageRefresh = $state(0);
 
   async function onPickedFolder(picked: string): Promise<void> {
     const act = folderPickAction;
@@ -220,22 +187,27 @@
     <div class="st-toolbar">
       <span class="st-count">{plural(ide.projectFolders.length, 'module root')} attached</span>
       <div class="st-toolbar-btns">
-        <button type="button" class="btn small ghost" onclick={() => (folderPickAction = 'module')}><Icon name="plus" size={12} />Add Folder…</button>
-        <button type="button" class="btn small" onclick={() => (ide.bulkRepoPickerMode = 'attach')} data-testid="ide-settings-bulk-attach"><Icon name="layers" size={12} />Bulk Attach Repos…</button>
+        {#if ide.target.kind === 'local'}
+          <button type="button" class="btn small ghost" onclick={() => languageRefresh++}>
+            <Icon name="refresh" size={12} />Refresh languages
+          </button>
+          <button type="button" class="btn small ghost" onclick={() => (folderPickAction = 'module')}><Icon name="plus" size={12} />Add Folder…</button>
+          <button type="button" class="btn small" onclick={() => (ide.bulkRepoPickerMode = 'attach')} data-testid="ide-settings-bulk-attach"><Icon name="layers" size={12} />Bulk Attach Repos…</button>
+        {/if}
       </div>
     </div>
 
     <div class="mod-list" data-testid="ide-settings-modules-list">
       {#each ide.projectFolders as mod (mod.path)}
         {@const curModSdk = ideSettings.draft.moduleSdkMap[mod.path] ?? ''}
-        <div class="mod-row" use:inspectModule={mod.path}>
+        <div class="mod-row" data-testid="ide-module-row">
           <Icon name="folder" size={14} />
           <div class="mod-copy">
             <div class="mod-title">
               <span class="mod-name" dir="ltr">{mod.name}</span>
               {#if mod.isPrimary}<Badge tone="accent" variant="outline" label="Primary" />{/if}
-              <Badge tone="neutral" variant="outline" label={inferModuleTech(mod.path)} />
             </div>
+            <IdeModuleLanguages path={mod.path} refresh={languageRefresh} />
             <span class="mod-path" dir="ltr">{mod.path}</span>
           </div>
           <select
@@ -370,7 +342,7 @@
   .st-field { display: flex; flex-direction: column; gap: 4px; }
   .st-lbl { font-size: var(--fs-xs); font-weight: 600; color: var(--text); }
   .st-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .st-toolbar-btns, .dl-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .st-toolbar-btns, .dl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-wrap: wrap; }
   .st-count { font-size: var(--fs-xs); color: var(--text-dim); font-weight: 500; }
   .sdk-drop-wrap { position: relative; }
   .sdk-drop-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; inline-size: 100%; padding-block: 6px; padding-inline: 10px; border: 1px solid var(--control-border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font-size: var(--fs-s); cursor: pointer; text-align: start; }
@@ -382,7 +354,11 @@
   .mod-row { display: flex; align-items: center; gap: 10px; padding-block: 6px; padding-inline: 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); }
   .mod-copy { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 2px; }
   .mod-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .mod-name { font-size: var(--fs-s); font-weight: 600; color: var(--text); }
+  .mod-name { min-inline-size: 0; max-inline-size: 100%; overflow-wrap: anywhere; font-size: var(--fs-s); font-weight: 600; color: var(--text); }
   .mod-path { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 1024px) {
+    .mod-row { flex-wrap: wrap; }
+    .mod-copy { flex-basis: calc(100% - 28px); }
+  }
   .mod-sdk-sel { max-inline-size: 180px; font-size: var(--fs-xs); }
 </style>

@@ -13,6 +13,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { rel } from '../../lib/stores/now.svelte';
+  import { rememberWork } from '../../lib/rememberWork';
   import { dbSidebarState } from './dbSidebarState.svelte';
   import type { DbSavedQuery } from '../../lib/api/types';
 
@@ -34,6 +35,10 @@
   function openSaved(q: DbSavedQuery): void {
     const other = otherConn(q);
     database.openSavedQuery(q);
+    const conn = database.selectedConn;
+    if (!other && conn && (!conn.workspace_id || conn.workspace_id === q.workspace_id)) {
+      rememberWork({ kind: 'database', id: q.id, connection: conn.id, environment: conn.environment, label: q.name }, q.workspace_id);
+    }
     if (other) toasts.info(`Saved for ${other}`, `Opened on ${database.selectedConn?.name ?? 'this connection'}.`);
   }
 
@@ -127,6 +132,7 @@
     variant="compact"
     loading={database.savedQueriesLoading}
     error={database.savedQueriesError}
+    issue={database.saved.savedQueriesIssue}
     empty={database.savedQueries.length === 0}
     onretry={() => database.loadSavedQueries()}
   />

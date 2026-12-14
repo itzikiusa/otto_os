@@ -839,6 +839,12 @@ fn start_personal_agents(ctx: &ServerCtx) -> impl Send + 'static {
 /// docs scrape / models.dev fallback); a failed chain keeps the last good
 /// list.
 fn start_model_catalog(ctx: &ServerCtx) {
+    // A disposable UI test must not probe installed provider CLIs or fetch
+    // the public catalog ten seconds into a navigation measurement.
+    if otto_core::e2e::isolated() {
+        tracing::info!("skipping scheduled model catalog refresh in isolated e2e mode");
+        return;
+    }
     crate::model_catalog::spawn_refresher(ctx.clone());
     tracing::info!("model-catalog refresher started");
 }

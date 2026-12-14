@@ -23,6 +23,8 @@
   import { paneResizer } from '../../lib/paneResizer';
   import { startMouseDrag } from '../../lib/dragCursor';
   import { prWorkspace } from './prWorkspaceStore.svelte';
+  import { git } from '../../lib/stores/git.svelte';
+  import { rememberWork } from '../../lib/rememberWork';
   import { invalidatePr, prDetailCache, prKey } from './pr-cache';
   import PrList from './PrList.svelte';
   import PrDetail from './PrDetail.svelte';
@@ -47,6 +49,12 @@
   let { repoId }: Props = $props();
 
   const tabs = $derived(prWorkspace.tabs(repoId));
+  $effect(() => {
+    const n = tabs.active;
+    const repo = git.allRepos.find(r => r.id === repoId);
+    if (n && repo) rememberWork({ kind: 'git', repo: repoId, tab: 'pr', ref: String(n),
+      path: repo.path, label: repo.name + ' · PR #' + n }, repo.workspace_id);
+  });
   /** Freshest copy of each PR the detail pane has read (list row patches). */
   let patch = $state<PrSummary | null>(null);
   /** Titles for the tab strip (from the list rows or the detail cache). */
@@ -298,7 +306,9 @@
   </button>
 {/snippet}
 
-<div class="prw" bind:this={prwEl}>
+<!-- WebKit can mount this lazy workspace before its stylesheet applies. Give
+     ListDetail its final height before its first resize notification. -->
+<div class="prw" bind:this={prwEl} style="display: flex; height: 100%; min-height: 0; min-width: 0">
   <ListDetail
     module="git"
     pane="prs"
@@ -469,12 +479,6 @@
 {/if}
 
 <style>
-  .prw {
-    display: flex;
-    height: 100%;
-    min-height: 0;
-    min-width: 0;
-  }
   .prw-switch { min-block-size: 44px; flex: none; align-self: stretch; justify-content: flex-start; }
   .prw-queue { display: contents; }
   .prw-files.tablet { flex: 1; max-block-size: none; }

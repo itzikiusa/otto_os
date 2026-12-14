@@ -48,9 +48,11 @@ class TriageStore {
    *  `refresh()` must not be absorbed by the coalesce window / an older in-flight read. */
   private approvalsDirty = false;
 
+  get activeApprovals() { return mcpCpApi.attention?.active ?? this.approvals; }
+
   items: TriageItem[] = $derived(
     buildTriageItems({
-      approvals: this.approvals,
+      approvals: this.activeApprovals,
       sessions: ws.sessions,
       otherWsSessions: this.fetchedSessions.length > 0 ? this.fetchedSessions : ws.otherWsSessions,
       needsYou: ws.needsYou,

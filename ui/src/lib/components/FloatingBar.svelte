@@ -22,9 +22,13 @@
   import ModelPicker from './ModelPicker.svelte';
   import { api, isAbortError } from '../api/client';
   import { loadErrorText } from '../loadError';
-  import type { Action, Repo, SearchHit, Session, WorkspaceWithRole } from '../api/types';
+  import type { Action, SearchHit } from '../api/types';
   import { registry, type Command } from '../commands.svelte';
-  import { loadFrecency, rankCommands, recordUsage } from '../commandSearch';
+  import { recordUsage } from '../commandSearch';
+  import { preview, threadQuery } from '../artifactSearch';
+  import { ArtifactResults } from '../artifactResults.svelte';
+  import ArtifactMore from './ArtifactMore.svelte';
+  import { FloatingWorkspaceCommands } from './floatingWorkspaceCommands.svelte';
   import {
     SPACE_COUNT,
     buildRows,
@@ -34,21 +38,18 @@
     moveSelection,
     panelBudget,
     spaceLabel,
-    type BarRow,
-    type BarTurn,
+    type BarRow, type BarTurn,
   } from '../floatingBar';
   import { ask, appHost, confirmClose, confirmPlan, windowHost, type AskReply } from '../ask';
   import { describeAction } from '../orchestrate';
   import { barStore } from '../stores/bar.svelte';
   import { auth } from '../stores/auth.svelte';
-  import { plugins } from '../stores/plugins.svelte';
   import { ui } from '../stores/ui.svelte';
-  import { hiddenFromAgents, isForeground, visibleOnThisDevice, ws } from '../stores/workspace.svelte';
+  import { ws } from '../stores/workspace.svelte';
   import { router } from '../router.svelte';
   import { keyContext } from '../keys';
   import { radioKey } from '../radioKey';
   import { agentProviders, defaultAgentProvider } from '../providers';
-  import { SIDEBAR_MODULES, availableModules, goToEntries } from '../sidebar';
   import { bar, onDesktopEvent, openInOtto } from '../desktop';
   import { openHitInApp } from '../searchHitOpen';
   import { threadCommands } from '../paletteThreads.svelte';
@@ -61,7 +62,6 @@
   const inApp = untrack(() => host) === 'app';
   const askHost = inApp ? appHost : windowHost;
 
-  /** Pill heights: the ⌥Space window's is fixed by the shell (PILL_H = 56). */
   const PILL_H = inApp ? 46 : 56;
   const CMD_LIMIT = 8;
   const HIT_LIMIT = 5;
@@ -76,13 +76,14 @@
 
   let query = $state('');
   let selected = $state(0);
-  /** Focus is inside the bar. */
   let focused = $state(false);
   /** Opening from the dock/rest chip before the input has focus. */
   let opening = $state(false);
   /** The space editor (name, workspace, agent, model) is showing. */
   let editing = $state(false);
-  /** A reply landed while the in-app bar was closed. */
+  // Only a session opened by this request gets focus when its terminal is ready.
+  let newSessionRoute = $state<string>();
+  const handoff = $derived(!!newSessionRoute && !query && !editing && router.module === 'agents' && newSessionRoute === `agents/${router.parts[1]}`);
   let unread = $state(false);
   // The unread dot is decorative; its meaning reaches AT as the buttons' description.
   const uid = $props.id();
@@ -112,9 +113,9 @@
   const thread = $derived(space.thread);
   const provider = $derived(space.provider || defaultAgentProvider());
 
-  let workspaces: WorkspaceWithRole[] = $state([]);
-  const workspaceList = $derived(inApp ? ws.workspaces : workspaces);
   const spaceWorkspace = $derived(space.workspaceId ?? askHost.currentWorkspace());
+  const popout = new FloatingWorkspaceCommands(() => spaceWorkspace);
+  const workspaceList = $derived(inApp ? ws.workspaces : popout.workspaces);
   const spaceWorkspaceName = $derived(
     workspaceList.find((w) => w.id === spaceWorkspace)?.name ?? null,
   );
@@ -134,112 +135,48 @@
   }
 
   // ── commands ────────────────────────────────────────────────────────────
-  // In-app: the palette's registry. In the ⌥Space window there is no shell to
-  // register commands, so a small set is built from the API: Go to <module>,
-  // Focus session, Open repo — each opens the main window at that route.
-  let windowCommands: Command[] = $state([]);
-  let cmdLoadInFlight: { key: string; promise: Promise<void> } | null = null;
-  let cmdLastLoaded: { key: string; at: number } | null = null;
-
-  async function loadWindowCommands(force = false): Promise<void> {
-    if (auth.phase !== 'ready') { windowCommands = []; cmdLastLoaded = null; return; }
-    const loadKey = `${auth.me?.id ?? ''}:${spaceWorkspace ?? ''}`;
-    if (cmdLoadInFlight?.key === loadKey) return cmdLoadInFlight.promise;
-    if (!force && cmdLastLoaded?.key === loadKey && Date.now() - cmdLastLoaded.at < 15_000) return;
-    const run = (async () => {
-      const go = (route?: string) => () => openInOtto(route);
-      const buildBase = (): Command[] => {
-        const pluginEntries = plugins.list
-          .filter((p) => auth.canPlugin(p.slug, 'view'))
-          .map((p) => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name }));
-        const mods = availableModules((f) => auth.can(f, 'view'), pluginEntries);
-        return [
-          { id: 'bar.open-otto', title: 'Open Otto', group: 'Navigate', keywords: 'main window app show', run: go() },
-          ...goToEntries(mods).map((e) => ({ id: e.id, title: e.title, group: 'Navigate', detail: e.detail, keywords: e.keywords, run: go(e.route) })),
-          { id: 'core.go-settings', title: 'Go to Settings', group: 'Navigate', keywords: 'preferences appearance', run: go('settings/appearance') },
-        ];
-      };
-      if (windowCommands.length === 0) windowCommands = buildBase();
-      const pluginsLoaded = plugins.load();
-      try { workspaces = await api.get<WorkspaceWithRole[]>('/workspaces'); } catch { workspaces = []; }
-      await pluginsLoaded;
-      const base = buildBase();
-      const wsId = spaceWorkspace;
-      if (!wsId) { windowCommands = base; cmdLastLoaded = { key: loadKey, at: Date.now() }; return; }
-      let failed = false;
-      const [sessions, repos] = await Promise.all([
-        api.get<Session[]>(`/workspaces/${wsId}/sessions?archived=false&foreground=true`).catch(() => ((failed = true), [] as Session[])),
-        api.get<Repo[]>(`/workspaces/${wsId}/repos`).catch(() => ((failed = true), [] as Repo[])),
-      ]);
-      windowCommands = [
-        ...base,
-        ...(failed ? [{ id: 'bar.load-failed', title: 'Couldn’t load sessions and repositories', group: 'Session', keywords: 'session repo focus open', disabled: true, run: () => {} }] : []),
-        ...sessions
-          .filter((s) => !s.archived && isForeground(s) && !hiddenFromAgents(s) && visibleOnThisDevice(s))
-          .map((s) => ({ id: `session.${s.id}`, title: `Focus ${s.title}`, detail: 'Session', group: 'Session', keywords: s.provider, run: go(`agents/${s.id}`) })),
-        ...repos.map((r) => ({ id: `repo.${r.id}`, title: `Open repository ${r.name}`, group: 'Git', keywords: `repository ${r.path}`, run: go(`git/${r.id}`) })),
-      ];
-      if (!failed) cmdLastLoaded = { key: `${auth.me?.id ?? ''}:${wsId}`, at: Date.now() };
-    })();
-    cmdLoadInFlight = { key: loadKey, promise: run };
-    try { await run; } finally { if (cmdLoadInFlight?.promise === run) cmdLoadInFlight = null; }
-  }
-
-  const commands = $derived(inApp ? registry.all : windowCommands);
-  const ranked = $derived(rankCommands(commands, query, loadFrecency(), Date.now(), CMD_LIMIT));
-  // Threads first (lib/paletteThreads.svelte.ts): what needs you, frozen while open.
-  const threadPick = threadCommands(() => (inApp && open ? query : null), () => closeBar());
+  const threadPick = threadCommands(() => (inApp && open ? threadQuery(query) : null), () => closeBar());
   $effect(() => void (open && untrack(() => threadPick.freeze())));
-
-  // Cross-module search (repos, workflows, stories, …) — the palette's
-  // /search fan-out, debounced; hits trail the commands.
-  let hits: SearchHit[] = $state([]);
+  let rawHits = $state.raw<SearchHit[]>([]);
+  const results = new ArtifactResults({
+    input: () => query, commands: () => inApp ? registry.all : popout.commands, threads: () => threadPick.commands,
+    hits: () => rawHits, get pageSize() { return query.trim() ? CMD_LIMIT : 6; }, inApp,
+  });
+  const hits = $derived(results.hits);
   let searching = $state(false);
-  let searchTimer: ReturnType<typeof setTimeout> | null = null;
-  let searchAbort: AbortController | null = null;
-
+  let failed = $state(false);
+  let retry = $state(0);
+  let showAll = $state(false);
   $effect(() => {
-    const q = query.trim();
-    const wsId = spaceWorkspace;
-    untrack(() => {
-      if (searchTimer) clearTimeout(searchTimer);
-      searchAbort?.abort();
-      searchAbort = null;
-      if (q.length < 2 || !wsId || auth.phase !== 'ready') {
-        hits = [];
-        searching = false;
-        return;
-      }
-      searching = true;
-      searchTimer = setTimeout(() => {
-        const ctrl = new AbortController();
-        searchAbort = ctrl;
-        api
-          .get<SearchHit[]>(`/workspaces/${wsId}/search?q=${encodeURIComponent(q)}`, ctrl.signal)
-          .then((r) => (hits = (r ?? []).slice(0, HIT_LIMIT)))
-          .catch((e: unknown) => {
-            if (!isAbortError(e)) hits = [];
-          })
-          .finally(() => {
-            if (searchAbort === ctrl) {
-              searchAbort = null;
-              searching = false;
-            }
-          });
-      }, SEARCH_DEBOUNCE_MS);
-    });
+    const q = results.query.remote;
+    const id = spaceWorkspace;
+    void auth.me?.id; void auth.isRoot; void auth.capabilities; void retry;
+    rawHits = [];
+    showAll = false;
+    failed = false;
+    searching = false;
+    if (q.length < 2 || !id || auth.phase !== 'ready' || (inApp && !open)) return;
+    const ctrl = new AbortController();
+    searching = true;
+    const timer = setTimeout(() => {
+      api.get<SearchHit[]>('/workspaces/' + id + '/search?q=' + encodeURIComponent(q), ctrl.signal)
+        .then(rows => { if (!ctrl.signal.aborted) rawHits = rows ?? []; })
+        .catch((e: unknown) => { if (!ctrl.signal.aborted && !isAbortError(e)) failed = true; })
+        .finally(() => { if (!ctrl.signal.aborted) searching = false; });
+    }, SEARCH_DEBOUNCE_MS);
+    return () => { clearTimeout(timer); ctrl.abort(); };
   });
 
   const rows: BarRow<Command, SearchHit>[] = $derived(
-    buildRows(query, [...threadPick.commands, ...(query.trim() === '' ? ranked.slice(0, 6) : ranked).map((r) => r.cmd), ...threadPick.tail], hits),
+    buildRows(query, [...results.rows.map(r => r.cmd), ...(results.scoped ? [] : threadPick.tail)], showAll ? hits : hits.slice(0, HIT_LIMIT)).filter(row => !results.scoped || row.kind !== 'ask'),
   );
 
-  // A new query puts the selection back on the Enter default (row 0). Rows
-  // that arrive later (debounced search hits) only append, so they never
-  // yank the selection out from under the arrow keys — just keep it in range.
+  // A new query restores row 0 and scrolls it into view. Late search hits
+  // only append. Preserve selection and scroll when those arrive.
   $effect(() => {
     void query;
     untrack(() => (selected = rows.length > 0 ? 0 : -1));
+    untrack(() => listOpen && (inApp ? panelInner?.querySelector('.list') : panelInner?.parentElement)?.scrollTo({ top: 0 }));
   });
   $effect(() => {
     // Closed → don't keep the command ranking alive just to clamp a selection
@@ -259,12 +196,7 @@
     if (thread.length > 0) return 'thread';
     return inApp && rows.length > 0 ? 'recent' : null;
   });
-  // A closed in-app bar short-circuits BEFORE `view` — reading it would rank
-  // every command (plus a frecency lookup) on each registry change while
-  // docked (SF-06). This was once reverted because ⌘K then showed a list
-  // without the Go-to entries; the real cause was the registry rebuilding its
-  // map from a teardown-time `$state` read (commands.svelte.ts,
-  // unit/commandRegistry.test.ts), which this gate merely exposed.
+  // Short-circuit before view to avoid ranking every command while docked (SF-06).
   const showPanel = $derived(inApp && !open ? false : view !== null);
   const listOpen = $derived(showPanel && (view === 'results' || view === 'recent'));
   const activeId = $derived(listOpen && selected >= 0 ? `fb-opt-${selected}` : undefined);
@@ -288,7 +220,7 @@
 
   async function runCommand(cmd: Command): Promise<void> {
     if (cmd.disabled) return;
-    recordUsage(cmd.id);
+    if (!cmd.artifact?.temporary) recordUsage(cmd.id);
     closeBar();
     try {
       await cmd.run();
@@ -338,6 +270,7 @@
     query = '';
     editing = false;
     const reply = await ask(t, sp, askHost);
+    if (inApp && focused && !query) newSessionRoute = reply.route;
     barStore.updateTurn(idx, id, replyPatch(reply));
     delete busy[id];
     if (inApp && !focused) unread = true;
@@ -391,12 +324,12 @@
       case 'run':
         e.preventDefault();
         if (listOpen) runRow(rows[selected]);
-        else if (query.trim() !== '') void submitAsk(query);
+        else if (!results.scoped && query.trim() !== '') void submitAsk(query);
         return;
       case 'ask':
         e.preventDefault();
         if (listOpen && rows[selected]?.kind === 'cmd' && threadPick.openBeside((rows[selected] as { cmd: Command }).cmd.id)) return;
-        void submitAsk(query);
+        if (!results.scoped) void submitAsk(query);
         return;
       case 'escape':
         e.preventDefault();
@@ -410,6 +343,7 @@
   }
 
   function onFocusIn(): void {
+    newSessionRoute = undefined;
     focused = true;
     if (inApp) registry.want();
     unread = false;
@@ -571,7 +505,7 @@
       let offShown: (() => void) | null = null;
       let offHidden: (() => void) | null = null;
       void onDesktopEvent('otto://bar-shown', () => {
-        void loadWindowCommands();
+        void popout.load();
         void openBar();
       }).then((fn) => (offShown = fn));
       void onDesktopEvent('otto://bar-hidden', () => {
@@ -580,6 +514,7 @@
       }).then((fn) => (offHidden = fn));
       void openBar();
       return () => {
+        popout.cancel();
         offShown?.();
         offHidden?.();
       };
@@ -626,9 +561,8 @@
   // Reload the ⌥Space command set once sign-in completes / the space moves.
   $effect(() => {
     if (inApp) return;
-    void auth.phase;
-    void spaceWorkspace;
-    untrack(() => void loadWindowCommands());
+    void popout.scope;
+    untrack(() => void popout.load());
   });
 
   // ── rendering helpers ───────────────────────────────────────────────────
@@ -650,7 +584,7 @@
     class:app={inApp}
     class:win={!inApp}
     data-presence={presence}
-    data-testid="floating-bar" data-preserve-focus
+    data-testid="floating-bar" data-preserve-focus={handoff ? undefined : true}
     bind:this={rootEl}
     onfocusin={onFocusIn}
     onfocusout={onFocusOut}
@@ -662,14 +596,13 @@
       <button
         class="dock"
         onclick={() => void openBar()}
-        title="Ask Otto or run a command"
-        aria-label="Open the Otto bar"
+        title="Open the Otto bar to ask a question or run a command"
         aria-describedby={unread ? `${uid}-unread` : undefined}
         aria-keyshortcuts="Meta+K"
       >
         <Icon name="sparkle" size={12} />
         <span>Ask Otto</span>
-        <kbd>⌘K</kbd>
+        <kbd aria-hidden="true">⌘K</kbd>
         {#if unread}<span class="unread" aria-hidden="true"></span>{/if}
       </button>
     {/if}
@@ -677,6 +610,7 @@
     <div
       class="surface"
       class:expanded={showPanel}
+      class:listing={listOpen}
       class:focused={inApp && focused}
       class:compact={presence === 'rest'}
       hidden={presence === 'dock'}
@@ -853,17 +787,38 @@
                       {#if row.cmd.shortcut}<kbd>{row.cmd.shortcut}</kbd>{/if}
                     {:else}
                       <span class="opt-title">{row.hit.title}</span>
-                      {#if row.hit.subtitle}<span class="opt-detail">{row.hit.subtitle}</span>{/if}
+                      {#if preview(row.hit)}<span class="opt-detail">{preview(row.hit)}</span>{/if}
                       <span class="grow"></span>
                       <span class="opt-meta" dir="auto">{row.hit.kind.replace('_', ' ')}</span>
                     {/if}
                   </li>
                 {/each}
               </ul>
+              <!-- WebKit blurs the input before button clicks, closing this panel.
+                   Keep the combobox focused on mouse press, as with its options. -->
+              <div class="search-status" role="status">
+                <ArtifactMore {results} input={inputEl} />
+                {#if !inApp && popout.failed}
+                  Couldn’t load {popout.failed}.
+                  <button class="btn small" onmousedown={(e) => e.preventDefault()} onclick={() => { inputEl?.focus(); void popout.load(true); }}>Retry sources</button>
+                {/if}
+                {#if searching || (!inApp && popout.loading)}
+                  Searching…
+                {:else if failed}
+                  Workspace search failed.
+                  <button class="btn small" onmousedown={(e) => e.preventDefault()} onclick={() => { inputEl?.focus(); retry++; }}>Retry</button>
+                {:else if hits.length > HIT_LIMIT && !showAll}
+                  <button class="btn small" onmousedown={(e) => e.preventDefault()} onclick={() => { inputEl?.focus(); showAll = true; }}>Show all {hits.length} workspace results</button>
+                {:else if hits.length}
+                  <span class="sr-only">{hits.length} workspace results</span>
+                {:else if results.query.source && !rows.length}
+                  No matching results
+                {/if}
+              </div>
               <div class="keys" aria-hidden="true">
                 <span><kbd>↑↓</kbd> select</span>
                 <span><kbd>↵</kbd> run</span>
-                <span><kbd>⌘↵</kbd> ask Otto</span>
+                {#if !results.scoped}<span><kbd>⌘↵</kbd> ask Otto</span>{/if}
                 <span><kbd>⌃1–4</kbd> space</span>
                 <span><kbd>esc</kbd> {inApp ? 'close' : 'hide'}</span>
               </div>
@@ -887,10 +842,11 @@
         <input dir="ltr"
           bind:this={inputEl}
           bind:value={query}
+          oninput={() => (newSessionRoute = undefined)}
           class="input-main"
           type="text"
           role="combobox"
-          aria-label="Ask Otto or search commands"
+          aria-label="Ask Otto or search commands" title="Type in: for source filters"
           aria-expanded={listOpen}
           aria-controls={listOpen ? 'fb-listbox' : undefined}
           aria-activedescendant={activeId}
@@ -1029,15 +985,14 @@
     }
   }
   @media (prefers-reduced-transparency: reduce) {
-    .app .surface {
+    .app .surface, .win .surface {
       background: var(--bg-sidebar);
       backdrop-filter: none;
       -webkit-backdrop-filter: none;
     }
-    .win .surface {
-      background: var(--bg-sidebar);
-    }
   }
+  /* Keep dashboard text out of command results even if WebKit skips blur. */
+  .app .surface.listing,
   :global(html[data-transparency='reduced']) .app .surface {
     background: var(--bg-sidebar);
     backdrop-filter: none;
@@ -1234,9 +1189,9 @@
     overscroll-behavior: contain;
     min-height: 0;
   }
-  .win .panel {
-    flex: 1;
-  }
+  .win .panel { flex: 1; }
+  .app .listing .panel-inner { max-height: inherit; }
+  .app .list { overflow-y: auto; overscroll-behavior: contain; }
   .panel-inner {
     padding: 8px 8px 6px;
     display: flex;
@@ -1265,6 +1220,7 @@
     flex-direction: column;
     gap: 1px;
   }
+  .search-status { padding-inline: 12px; font-size: var(--fs-s); color: var(--text-dim); }
   .sec {
     padding: 6px 12px 4px;
     font-size: var(--fs-xs);

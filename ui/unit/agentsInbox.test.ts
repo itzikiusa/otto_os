@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  agentsInboxPrefsKey, byCreated, byRecent, groupAgentSessions, matchesQuery, nextNeedsYouSession,
+  agentsInboxPrefsKey, byCreated, byRecent, filterInboxGroups, groupAgentSessions, sessionMatcher, nextNeedsYouSession, sessionOverview,
   parseAgentsInboxPreferences, sessionListStatus, visibleInboxThreads, type SessionListStatus,
 } from '../src/modules/agents/agentsInbox.ts';
 import type { Session } from '../src/lib/api/types';
@@ -130,14 +130,55 @@ test('byRecent keeps sub-millisecond daemon timestamps in order', () => {
   assert.deepEqual(out.map((x) => x.id), ['z-last', 'a-first']);
 });
 
-test('search matches title, provider, folder and extra fields', () => {
+test('search matches title, provider, folder, workspace and branch, resolving branches only as needed', () => {
   const row = s('fix-bug', undefined, { provider: 'codex', cwd: '/repos/otto' } as Partial<Session>);
-  assert.ok(matchesQuery(row, 'FIX'));
-  assert.ok(matchesQuery(row, 'codex'));
-  assert.ok(matchesQuery(row, 'otto'));
-  assert.ok(matchesQuery(row, 'main', ['main']));
-  assert.ok(!matchesQuery(row, 'nope', ['main']));
-  assert.ok(matchesQuery(row, '  '));
+  let lookups = 0;
+  const matches = (query: string) => sessionMatcher(query, () => 'Product', () => { lookups++; return 'main'; })(row);
+  for (const query of ['  FIX ', 'codex', 'otto', 'PRODUCT', '  ']) assert.ok(matches(query));
+  assert.equal(lookups, 0);
+  assert.ok(matches('main'));
+  assert.ok(!matches('nope'));
+  assert.equal(lookups, 2);
+});
+
+test('filtering reuses the sorted groups with the same order as grouping only the matches', () => {
+  const rows = Array.from({ length: 10_000 }, (_, i) => s(`session-${i}`, i % 2 ? old : recent, {
+    workspace_id: `workspace-${i % 8}`,
+  }));
+  const status = (row: Session): SessionListStatus => row.id.endsWith('1') ? 'needs' : 'idle';
+  for (const mode of ['workspace', 'status', 'none', 'single'] as const) {
+    let calls = 0;
+    const groups = groupAgentSessions(rows, (r) => { calls++; return status(r); }, mode, null);
+    const initial = calls;
+    for (const query of ['99', 'session-9991', 'missing']) {
+      const matches = sessionMatcher(query, (id) => id, () => null);
+      assert.deepEqual(filterInboxGroups(groups, matches), groupAgentSessions(rows.filter(matches), status, mode, null));
+    }
+    assert.equal(calls, initial, 'typing never re-buckets sessions');
+    assert.equal(filterInboxGroups(groups, () => true)[0], groups[0]);
+  }
+});
+
+test('bulk confirmation looks up titles in one pass and keeps selection order and working count', async () => {
+  let reads = 0;
+  const selectable = Array.from({ length: 1000 }, (_, i) => ({
+    get id() { reads++; return String(i); },
+    title: `Agent ${i}`,
+  }));
+  const ids = Array.from({ length: 1000 }, (_, i) => String(999 - i));
+  const { askClose } = componentFunctions(new URL('../src/modules/agents/AgentsInbox.svelte', import.meta.url), ['askClose'], {
+    selectable,
+    ws: { isAgentMidTurn: (id: string) => id === '3' },
+    closeConfirm: ({ titles, working, permanent }: { titles: string[]; working: number; permanent: boolean }) => {
+      assert.deepEqual(titles, [...ids.map((id) => `Agent ${id}`), 'missing']);
+      assert.equal(working, 1);
+      assert.equal(permanent, true);
+      return { message: 'Delete?' };
+    },
+    confirmer: { ask: async () => false },
+  });
+  assert.equal(await askClose([...ids, 'missing'], true), false);
+  assert.equal(reads, selectable.length);
 });
 
 for (const [name, query, needsYouFilter] of [
@@ -373,4 +414,21 @@ test('AgentsInbox sortMenu exposes Hide threads toggle and AgentsPage openNextNe
   const jumpedWhenShown = await pageCtx.openNextNeedsYou();
   assert.equal(jumpedWhenShown, true, 'jumps to the waiting thread once Hide threads is turned off');
   assert.deepEqual(navigated, ['thr-1']);
+});
+
+test('session overview groups decisions first across 20 tasks, keeps child context and never counts a session twice', () => {
+  const sessions = Array.from({ length: 20 }, (_, i) => s(String(i), old, inWorkspace(i === 8 ? 'other' : 'sample')));
+  const all = sessionOverview([...sessions, sessions[12]], row => ({
+    status: 'Test',
+    kind: ['8', '12', '19'].includes(row.id) ? 'needs' : row.id === '4' ? 'failed' : 'working',
+    parentId: row.id === '19' ? 'missing' : '0',
+    stale: row.id === '8', workspace: row.workspace_id,
+  }));
+  assert.equal(all.length, 20);
+  assert.deepEqual(all.slice(0, 4).map(r => r.session.id), ['8', '12', '19', '4']);
+  assert.equal(all[0].stale, true);
+  assert.equal(all[0].parentTitle, null);
+  assert.equal(all[1].parentTitle, '0');
+  assert.equal(all[2].parentTitle, null);
+  assert.equal(all.find(r => r.session.id === '0')?.parentTitle, null);
 });

@@ -620,7 +620,7 @@ impl SecurityScans {
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect();
                 let _ = store::set_scanned_roots(&update_pool, &scan_id, &root_strings).await;
-                let (runs, findings, skipped, truncated) = service
+                let (runs, mut findings, skipped, mut truncated) = service
                     .scan_sources_internal(
                         &roots,
                         &settings,
@@ -630,6 +630,16 @@ impl SecurityScans {
                         &busy,
                     )
                     .await?;
+                if findings.len() > crate::report::MAX_FINDINGS {
+                    truncated |= crate::report::sort_and_truncate_findings(
+                        &mut findings,
+                        crate::report::MAX_FINDINGS,
+                    );
+                }
+                // Bind later review decisions to this report, never to whatever
+                // happens to be in the working tree when someone opens it.
+                let findings =
+                    crate::triage::remember(&update_pool, &scan_id, roots, findings).await?;
                 Ok(JobOutput {
                     runs,
                     findings,

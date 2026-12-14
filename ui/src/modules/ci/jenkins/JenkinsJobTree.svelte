@@ -169,6 +169,18 @@
     return out;
   });
 
+  // One selection across the shortcut groups and the job hierarchy. Keep the
+  // row the person picked while visible, then prefer its job in All jobs.
+  let picked = $state('');
+  const selectedKey = $derived.by(() => {
+    if (!selected) return '';
+    const entries = head.head.filter((row) => row.kind === 'entry' && !row.entry.where &&
+      row.entry.job === selected && (row.group !== 'waiting' || row.entry.number == null || row.entry.number === selectedNumber));
+    if (entries.some((row) => row.key === picked)) return picked;
+    if (!entries.length || rows.some((row) => row.job.full_name === selected)) return `job:${selected}`;
+    return entries[0].key;
+  });
+
   let treeEl = $state<HTMLDivElement | null>(null);
   /** Phone rows are taller (DESIGN phone screen 1: 60 px, two lines). */
   const rowH = $derived(viewport.isPhone ? 60 : 48);
@@ -202,8 +214,9 @@
     scrollIndex = idx;
     scrollVersion++;
     await tick();
-    const target = treeEl?.querySelector<HTMLElement>(`[data-tree-idx="${idx}"] [data-side-row], [data-tree-idx="${idx}"] button`);
-    target?.focus();
+    const row = treeEl?.querySelector<HTMLElement>(`[data-tree-idx="${idx}"]`);
+    // Focus the named job, never its preceding pointer-only disclosure.
+    (row?.querySelector<HTMLElement>('[data-side-row]') ?? row?.querySelector('button'))?.focus();
   }
 
   const interactive = (it: FlatItem) => it.kind !== 'folder_loading' && it.kind !== 'folder_error';
@@ -295,12 +308,12 @@
   }
 </script>
 
-<div class="tree-wrap" style:--tree-row="{rowH}px" bind:this={treeEl} role="tree" aria-label="Jobs" tabindex="-1" onkeydown={onTreeKeydown} onscrollcapture={onScrollCapture}>
-  {#if treeError && tree.length > 0}
-    <div class="tree-stale" data-testid="jk-tree-stale">
-      <LoadState variant="compact" what="the job list" error={treeError} empty={false} onretry={onretrytree} />
-    </div>
-  {/if}
+{#if treeError && tree.length > 0}
+  <div class="tree-stale" data-testid="jk-tree-stale">
+    <LoadState variant="compact" what="the job list" error={treeError} empty={false} onretry={onretrytree} />
+  </div>
+{/if}
+<div class="tree-wrap" style:--tree-row="{rowH}px" bind:this={treeEl} role={items.length ? 'tree' : 'group'} aria-label="Jobs" tabindex="-1" onkeydown={onTreeKeydown} onscrollcapture={onScrollCapture}>
   {#if items.length === 0}
     <p class="none">No jobs match “{filter}”. <button type="button" class="btn link small" onclick={onclearfilter}>Clear</button></p>
   {:else}
@@ -316,7 +329,14 @@
       findText={(it) => (it.kind === 'job' ? jobLabel(it.job.full_name) : it.kind === 'entry' ? jobLabel(it.entry.job) : it.kind === 'group' ? it.label : '')}
     >
       {#snippet row(item, idx)}
-        <div class="tree-item" data-tree-idx={idx} onfocusin={() => (focusedIndex = idx)}>
+        {@const current = item.key === selectedKey}
+        {@const expanded = item.kind === 'group' ? item.open : item.kind === 'job' && isContainer(item.job) ? open.has(item.job.full_name) || hasFilter : undefined}
+        <!-- Each tree item owns its disclosure, title and actions. The native
+             buttons inside retain their existing tab stops and menu behavior. -->
+        <div class="tree-item" class:job={item.kind === 'job'} role="treeitem" tabindex="-1"
+          aria-expanded={expanded} aria-selected={current}
+          aria-level={item.depth + (item.kind !== 'group' && head.head.length ? 2 : 1)}
+          data-tree-idx={idx} onfocusin={() => (focusedIndex = idx)}>
           {#if item.kind === 'group'}
             <button type="button" class="group" aria-expanded={item.open} aria-disabled={hasFilter} onclick={() => !hasFilter && ontogglegroup?.(item.group)} data-testid="jk-group-{item.group}">
               <Icon name={item.open ? 'chevronDown' : 'chevronRight'} size={12} />
@@ -332,10 +352,10 @@
               status={item.group === 'waiting' ? 'approval' : st ? GLYPH[st.key] : 'idle'}
               title={label.slice(label.lastIndexOf('/') + 1)}
               meta={[en.where, en.number ?? en.build?.number ? `#${en.number ?? en.build?.number}` : '', en.note ?? st?.label ?? '', label.slice(0, Math.max(0, label.lastIndexOf('/')))].filter(Boolean).join(' · ')}
-              selected={!en.where && en.job === selected && (item.group !== 'waiting' || en.number == null || en.number === selectedNumber)}
+              selected={current}
               menu={entrymenu ? () => entrymenu(en) : undefined}
               testid="jk-{item.group}-{en.job}"
-              onclick={() => onopenentry?.(en)}
+              onclick={() => { picked = item.key; onopenentry?.(en); }}
             >
               {#snippet trailing()}{#if en.at}{rel(en.at, { compact: true })}{/if}{#if item.group === 'pinned' || (!en.where && pinned.has(en.job))}<span class="pin-mark" aria-label="Pinned"><Icon name="pin" size={12} /></span>{/if}{/snippet}
               {#snippet actions()}
@@ -347,7 +367,6 @@
           {:else if item.kind === 'job'}
             {@const j = item.job}
             <SideRow
-              tree
               icon={ICONS[j.kind] ?? 'file'}
               status={j.last_build && !isContainer(j) ? GLYPH[buildStatus(j.last_build).key] : undefined}
               meta={j.last_build && !isContainer(j) ? `#${j.last_build.number} · ${buildStatus(j.last_build).label}` : undefined}
@@ -355,12 +374,12 @@
               depth={item.depth}
               expanded={isContainer(j) ? open.has(j.full_name) || hasFilter : undefined}
               ontoggle={() => onexpand(j)}
-              selected={j.full_name === selected}
+              selected={current}
               menu={() => rowmenu(j)}
               testid="jk-job-{j.full_name}"
               onclick={() => {
                 if (isContainer(j)) onexpand(j);
-                else onselect(j);
+                else { picked = item.key; onselect(j); }
               }}
             >
               {#snippet trailing()}{#if j.last_build && !isContainer(j)}{rel(j.last_build.timestamp, { compact: true })}{/if}{#if pinned.has(j.full_name)}<span class="pin-mark" aria-label="Pinned"><Icon name="pin" size={12} /></span>{/if}{/snippet}
@@ -442,6 +461,9 @@
     flex-direction: column;
     justify-content: center;
     overflow: hidden;
+  }
+  .tree-item.job :global(.side-row-main) {
+    padding-inline-start: calc(20px + var(--side-depth, 0) * 16px);
   }
   .folder-state {
     display: flex;

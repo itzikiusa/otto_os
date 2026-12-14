@@ -1,7 +1,9 @@
-//! A paired Otto runs as a web client in a fresh private window. No local
+//! A paired Otto runs as a web client in an isolated WebKit profile. No local
 //! API URL, login, Tauri bridge or privileged shell capability travels with it.
 
+pub mod pane;
 use crate::room_trust;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -10,7 +12,7 @@ use tauri::{Url, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
 
 static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
-const PREPARE: &str = "Otto couldn’t prepare a private window.";
+const PREPARE: &str = "Otto couldn’t prepare an isolated view.";
 const UNREACHABLE: &str = "Couldn’t verify this computer. Check the address, network listener and connection, then try again.";
 const CHANGED: &str = "Certificate mismatch. Check the fingerprint on the other Mac. If it changed intentionally, forget the saved computer before pairing again.";
 
@@ -42,13 +44,7 @@ fn allowed(source: &Url, target: &Url) -> bool {
         && target.password().is_none()
 }
 
-#[tauri::command]
-pub async fn open_remote_otto(
-    app: tauri::AppHandle,
-    webview: tauri::Webview,
-    origin: String,
-    fingerprint: String,
-) -> Result<(), String> {
+fn validate_caller(webview: &tauri::Webview) -> Result<(), String> {
     let caller = webview.url().map_err(|_| PREPARE)?;
     if !crate::windows::is_app_window(webview.label())
         || !matches!(
@@ -58,10 +54,70 @@ pub async fn open_remote_otto(
     {
         return Err("Pair computers from the local Otto desktop app.".into());
     }
-    let url = destination(&origin).ok_or("Enter the other computer’s HTTPS address.")?;
-    let fingerprint = room_trust::parse_fingerprint(&fingerprint)
+    Ok(())
+}
+
+fn pairing(origin: &str, fingerprint: &str) -> Result<(Url, [u8; 32]), String> {
+    let url = destination(origin).ok_or("Enter the other computer’s HTTPS address.")?;
+    let fingerprint = room_trust::parse_fingerprint(fingerprint)
         .ok_or("Enter the SHA-256 fingerprint from the other computer.")?;
 
+    Ok((url, fingerprint))
+}
+
+// Bind each random per-account pairing to the canonical origin and pin. A
+// changed address or certificate can never reopen its predecessor's profile.
+fn store_id(url: &Url, fingerprint: &[u8; 32], profile: &str) -> Result<[u8; 16], String> {
+    let id = uuid::Uuid::parse_str(profile).map_err(|_| PREPARE)?;
+    if id.to_string() != profile || id.get_version_num() != 4 {
+        return Err(PREPARE.into());
+    }
+    let digest = Sha256::new()
+        .chain_update(b"otto-remote-v1\0")
+        .chain_update(url.origin().ascii_serialization())
+        .chain_update(fingerprint)
+        .chain_update(id.as_bytes())
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(bytes)
+}
+
+fn profile_id(
+    url: &Url,
+    fingerprint: &[u8; 32],
+    profile: Option<&str>,
+) -> Result<Option<[u8; 16]>, String> {
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    if !objc2::available!(macos = 14.0) {
+        return Err(
+            "Remembering sign-in requires macOS 14 or later. Open privately on this Mac.".into(),
+        );
+    }
+    store_id(url, fingerprint, profile).map(Some)
+}
+
+#[tauri::command]
+pub async fn forget_remote_profile(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    origin: String,
+    fingerprint: String,
+    profile: String,
+) -> Result<(), String> {
+    validate_caller(&webview)?;
+    let (url, pin) = pairing(&origin, &fingerprint)?;
+    let id = profile_id(&url, &pin, Some(&profile))?.ok_or(PREPARE)?;
+    app.remove_data_store(id)
+        .await
+        .map_err(|_| "Close the computer’s open views and try forgetting sign-in again.".to_owned())
+}
+
+async fn install_delegate(webview: &tauri::Webview) -> Result<(), String> {
     // WebKit checks delegates for optional methods at creation time.
     let (ready, installed) = oneshot::channel();
     webview
@@ -71,14 +127,21 @@ pub async fn open_remote_otto(
         })
         .map_err(|_| PREPARE)?;
     installed.await.map_err(|_| PREPARE)?;
-    open_private(&app, url, fingerprint).await
+    Ok(())
 }
 
-async fn open_private(
-    app: &tauri::AppHandle,
-    url: Url,
-    fingerprint: [u8; 32],
+#[tauri::command]
+pub async fn open_remote_otto(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    origin: String,
+    fingerprint: String,
+    profile: Option<String>,
 ) -> Result<(), String> {
+    validate_caller(&webview)?;
+    let (url, fingerprint) = pairing(&origin, &fingerprint)?;
+    let store = profile_id(&url, &fingerprint, profile.as_deref())?;
+    install_delegate(&webview).await?;
     let host = url
         .host_str()
         .ok_or(PREPARE)?
@@ -97,12 +160,11 @@ async fn open_private(
     // about:blank is local to WebKit. No request to the target is issued
     // until the per-view pin is registered and all IPC has been stripped.
     let blank = Url::parse("about:blank").map_err(|_| PREPARE)?;
-    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External(blank))
+    let builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(blank))
         .title(format!("Otto — {}", url.origin().ascii_serialization()))
         .inner_size(1180.0, 780.0)
         .min_inner_size(480.0, 360.0)
         .visible(false)
-        .incognito(true)
         .disable_drag_drop_handler()
         .on_navigation(move |next| allowed(&navigation, next))
         .on_new_window(|_, _| NewWindowResponse::Deny)
@@ -113,9 +175,13 @@ async fn open_private(
                     let _ = tx.send(());
                 }
             }
-        })
-        .build()
-        .map_err(|_| PREPARE)?;
+        });
+    let window = match store {
+        Some(id) => builder.data_store_identifier(id),
+        None => builder.incognito(true),
+    }
+    .build()
+    .map_err(|_| PREPARE)?;
 
     let (destroyed, closed) = oneshot::channel();
     let destroyed = Mutex::new(Some(destroyed));
@@ -131,7 +197,7 @@ async fn open_private(
         let (registered, ready) = oneshot::channel();
         window
             .with_webview(move |platform| {
-                // SAFETY: fresh private WebKit view, running on the main thread.
+                // SAFETY: fresh isolated WebKit view, running on the main thread.
                 let isolated = unsafe {
                     room_trust::isolate_and_pin(platform.inner(), host, port, fingerprint, checked)
                 };
@@ -164,6 +230,64 @@ async fn open_private(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_separate_users_hosts_and_certificates() {
+        let url = destination("https://studio.example:7701").unwrap();
+        let second = destination("https://studio.example:7702").unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let other = "00000000-0000-4000-8000-000000000002";
+        let a = store_id(&url, &[1; 32], id).unwrap();
+        assert_eq!(store_id(&url, &[1; 32], id).unwrap(), a);
+        assert_ne!(store_id(&second, &[1; 32], id).unwrap(), a);
+        assert_ne!(store_id(&url, &[2; 32], id).unwrap(), a);
+        assert_ne!(store_id(&url, &[1; 32], other).unwrap(), a);
+        assert_eq!(profile_id(&url, &[1; 32], None).unwrap(), None);
+        assert!(store_id(&url, &[1; 32], "").is_err());
+    }
+
+    #[test]
+    fn v1_profile_markers_survive_a_fresh_lookup() {
+        // Fixed v1 vectors, computed independently of store_id. Comparing two
+        // calls to the current implementation would miss an incompatible change.
+        // No WebKit instance or real website data participates in this test.
+        let mut stores = std::collections::HashMap::from([
+            (
+                uuid::Uuid::parse_str("05051594-cd4d-82fe-835f-07091bb812c9").unwrap(),
+                "first layout",
+            ),
+            (
+                uuid::Uuid::parse_str("174d576a-3c10-8064-b67f-3b84851b4793").unwrap(),
+                "second layout",
+            ),
+        ]);
+        let origin = "https://studio.example:7701";
+        let first = "00000000-0000-4000-8000-000000000001";
+        let second = "00000000-0000-4000-8000-000000000002";
+        let resolve = |origin, pin, profile| {
+            let url = destination(origin).unwrap();
+            profile_id(&url, &[pin; 32], profile).map(|id| id.map(uuid::Uuid::from_bytes))
+        };
+        assert_eq!(resolve(origin, 1, None).unwrap(), None);
+        if !objc2::available!(macos = 14.0) {
+            assert!(resolve(origin, 1, Some(first)).is_err());
+            return;
+        }
+        let lookup = |origin, pin, profile| resolve(origin, pin, Some(profile)).unwrap().unwrap();
+        assert_eq!(stores[&lookup(origin, 1, first)], "first layout");
+        assert_eq!(stores[&lookup(origin, 1, second)], "second layout");
+        for key in [
+            lookup("https://lab.example:7701", 1, first),
+            lookup("https://studio.example:7702", 1, first),
+            lookup(origin, 2, first),
+        ] {
+            assert!(!stores.contains_key(&key));
+        }
+        // Forget uses the same resolver as both the window and the pane.
+        stores.remove(&lookup(origin, 1, first));
+        assert!(!stores.contains_key(&lookup(origin, 1, first)));
+        assert_eq!(stores[&lookup(origin, 1, second)], "second layout");
+    }
 
     #[test]
     fn only_canonical_remote_https_origins() {
@@ -212,3 +336,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod profile_restart_tests;

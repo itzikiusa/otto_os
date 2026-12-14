@@ -44,6 +44,8 @@ import type {
 } from './store/ideTypes';
 
 
+import { newPickerDraft } from './shell/pickerDraft';
+
 const DOCK_OPEN_KEY = 'otto.ide.dockOpen';
 const DOCK_TAB_KEY = 'otto.ide.dockTab';
 
@@ -56,7 +58,14 @@ class IdeStore {
   additionalRoots = $state<string[]>([]);
   namedProjects = $state<IdeNamedProject[]>(loadNamedProjectsLocal());
   activeProjectId = $state<string | null>(loadActiveProjectIdLocal());
-  bulkRepoPickerMode = $state<'create' | 'attach' | null>(null);
+  bulkRepoDraft = $state<ReturnType<typeof newPickerDraft> | null>(null);
+  get bulkRepoPickerMode() { return this.bulkRepoDraft?.mode ?? null; }
+  set bulkRepoPickerMode(mode: 'create' | 'attach' | null) {
+    if (mode === this.bulkRepoPickerMode) return;
+    this.bulkRepoDraft = mode
+      ? newPickerDraft(mode, this.activeProjectId, this.target.root, this.target.kind === 'local', this.projectRoots)
+      : null;
+  }
   targetOs = $state('');
   targetArch = $state('');
   treeRootEntries = $state.raw<IdeFsEntry[]>([]);
@@ -330,7 +339,13 @@ class IdeStore {
 
   // Zero-wait cold open: launches saved active tab, language/IDE chunks, fast env load, and shallow tree in parallel.
   async setLocalTarget(root: string, workspaceId: string | null = null, opts: { additionalRoots?: string[]; projectId?: string | null; skipAutoOpen?: boolean; discardConfirmed?: boolean } = {}): Promise<boolean> {
-    const clean = normalizeRootPath(root);
+    // Named projects normalize /private/{var,tmp} before the workspace list
+    // arrives. Restore the spelling used by the existing tab and draft keys.
+    let clean = normalizeRootPath(root);
+    if (opts.projectId && !opts.skipAutoOpen && /^\/(var|tmp)\//.test(clean) && !loadWorkspaceOpenTabs(clean)) {
+      const original = '/private' + clean;
+      if (loadWorkspaceOpenTabs(original)) clean = original;
+    }
     if (!clean) return false;
     if (shouldSkipLocalTargetSwitch(this, clean, opts)) return true;
     if (!opts.discardConfirmed && !(await this.confirmDiscardUnsaved())) return false;
@@ -425,9 +440,9 @@ class IdeStore {
     if (ok) { persistIdeTreeExpansion(this); this.syncWorkspacePort(); void loadProjMod().then((m) => m.syncCurrentProjectFolders(this)); }
     return ok;
   }
-  async attachProjectFolders(paths: string[], opts?: { quiet?: boolean }): Promise<number> {
+  async attachProjectFolders(paths: string[], opts?: { quiet?: boolean }): Promise<number | null> {
     const count = await (await loadProjMod()).attachProjectFoldersBatch(withoutAutoExpandingNewRoots(this), paths, opts);
-    if (count > 0) { persistIdeTreeExpansion(this); this.syncWorkspacePort(); }
+    if (count !== null && count > 0) { persistIdeTreeExpansion(this); this.syncWorkspacePort(); }
     return count;
   }
   async removeProjectFolder(folderPath: string): Promise<boolean> {

@@ -1,0 +1,83 @@
+// Acceptance job for a disposable, pre-provisioned agent. No SCM, credentials,
+// external calls or production inputs. The job label and trusted agent root
+// are fixed by the sandbox administrator.
+def cases = ['pass', 'policy', 'incomplete', 'invalid', 'stale', 'retry', 'unavailable', 'timeout', 'cancel']
+properties([
+    disableConcurrentBuilds(),
+    buildDiscarder(logRotator(numToKeepStr: '12', daysToKeepStr: '14',
+        artifactNumToKeepStr: '6', artifactDaysToKeepStr: '7')),
+    parameters([choice(name: 'SAVED_CASE', choices: cases, description: 'Local saved report fixture')])
+])
+node('otto-saved-report-fixture') {
+    def scenario = params.SAVED_CASE ?: 'pass'
+    if (!cases.contains(scenario) || !(env.BUILD_NUMBER ==~ /[0-9]{1,16}/)) error('Invalid fixture selection')
+    def folder = 'saved-review-' + env.BUILD_NUMBER
+    def worker = '#!/bin/sh\nset +x\nexec node "$OTTO_FIXTURE_ROOT/dev/jenkins-sandbox/saved-report/job.mjs" '
+    def selection = ' ' + env.BUILD_NUMBER + ' ' + scenario
+    def unavailable = { message ->
+        currentBuild.description = 'Saved review · Worker unavailable'
+        currentBuild.result = 'FAILURE'
+        error(message)
+    }
+    def prepared
+    try {
+        stage('Prepare saved review') {
+            prepared = sh(script: worker + 'prepare' + selection, returnStatus: true)
+        }
+    } finally {
+        // Before prepare returns we cannot rely on any inputs for a cancel record.
+        if (prepared == null) currentBuild.description = 'Saved review · Interrupted'
+    }
+    if (prepared != 0) unavailable('Fixture unavailable')
+    def labels = ['Passed', 'Policy failed', 'Incomplete', 'Invalid input', 'Timed out', 'Cancelled', 'Worker unavailable']
+    def code
+    def settled = false
+    try {
+        stage('Check saved counts') {
+            timeout(time: 2, unit: 'MINUTES') {
+                if (scenario == 'cancel') {
+                    input(message: 'Abort this isolated build to test cancellation', ok: 'Continue the check')
+                }
+                code = sh(script: worker + 'check' + selection + ' 1', returnStatus: true)
+                if (code == 75) {
+                    echo 'Worker unavailable. Retrying once.'
+                    code = sh(script: worker + 'check' + selection + ' 2', returnStatus: true)
+                }
+            }
+        }
+        settled = true
+    } finally {
+        if (!settled) {
+            // Never convert an interrupted build into a successful comparison.
+            currentBuild.description = 'Saved review · Interrupted'
+            sh(script: worker + 'cancel' + selection, returnStatus: true)
+        } else if (code < 0 || code >= labels.size()) {
+            // A returned worker failure is distinct from an interrupted Pipeline.
+            unavailable('Saved review worker unavailable')
+        }
+        // A worker error may share exit 3 with a verified invalid-input result.
+        // Require the complete output set before publishing any verdict or link.
+        def files = []
+        def complete = true
+        for (name in ['summary.json', 'result.json', 'index.html', 'expected.json', 'manifest.json', 'policy.json']) {
+            def path = folder + '/' + name
+            if (!fileExists(path)) complete = false
+            files << path
+        }
+        def issue = complete ? null : 'Saved review artifacts incomplete'
+        if (complete && sh(script: worker + 'verify' + selection + ' ' + (settled ? code : 5), returnStatus: true) != 0) {
+            issue = 'Saved review artifacts inconsistent'
+        }
+        if (!issue) {
+            archiveArtifacts artifacts: files.join(','), fingerprint: true, onlyIfSuccessful: false, allowEmptyArchive: false
+        } else if (settled) {
+            unavailable(issue)
+        } else {
+            // Keep the original interruption if cancellation also lost its output.
+            echo issue
+        }
+    }
+    currentBuild.description = 'Saved review · ' + labels[code] +
+        (code < 2 ? ' · Open index.html in artifacts' : '')
+    currentBuild.result = code == 0 ? 'SUCCESS' : code in [4, 5] ? 'ABORTED' : 'FAILURE'
+}

@@ -31,7 +31,7 @@ function scheduled(create=false) {
     creating:create,editId:create?null:'task-A',busy:false,error:'',formSnapshot:'',originalDest:'',originalDelivery:'',tzSent:'UTC',
     fName:'name A',fPrompt:'prompt A',fSkill:'',fKind:'agent_prompt',fProvider:'claude',fModel:'',fWorkflowId:'',fCadence:'interval',
     fEveryMin:60,fAt:'03:00',fWeekday:0,fCronExpr:'0 9 * * 1',fRunAt:'',fTimezone:'UTC',fSandbox:'none',fMaxRetries:0,
-    fNotifyOnChange:false,fAttachProof:false,fDestType:'none',fChatId:'',fEmailTo:'',fUrl:'',fEnabled:true,fCwd:'/tmp',
+    fNotifyOnChange:false,fKeepJobs:false,fAttachProof:false,fDestType:'none',fChatId:'',fEmailTo:'',fUrl:'',fEnabled:true,fCwd:'/tmp',
     ws:{currentId:'ws-A'},tzOk:true,cronFieldCount:5,browserTz:'UTC',defaultAgentProvider:()=> 'claude',
     formGeneration:0,formWorkspaceId:'ws-A',alive:true,
     confirmer:{ask:async()=>{prompts++;return confirm;}},confirmOutward:async()=>true,toasts:{success(){},error(){}},
@@ -132,4 +132,21 @@ test('goal reversed same-workspace lists preserve the newer result',async()=>{
   const h=loopStore();const old=h.store.loadList('A');const current=h.store.loadList('A');
   h.requests[1].result.resolve([{id:'new'}]);await current;h.requests[0].result.resolve([{id:'old'}]);await old;
   assert.equal(h.store.list[0].id,'new');
+});
+
+test('background job consent stays with the shell task and participates in the dirty check',async()=>{
+  const h=scheduled();
+  h.ctx.fProvider='shell';
+  h.ctx.formSnapshot=h.ctx.formState();
+  h.ctx.fKeepJobs=true;
+  assert.notEqual(h.ctx.formState(),h.ctx.formSnapshot);
+  const saving=h.ctx.save();
+  assert.equal(h.calls[0].body.keep_background_jobs,true);
+  h.ctx.fProvider='claude';
+  h.calls[0].result.resolve({id:'task-A',...h.calls[0].body});
+  await saving;
+  const again=h.ctx.save();
+  assert.equal(h.calls[1].body.keep_background_jobs,false);
+  h.calls[1].result.resolve({id:'task-A',...h.calls[1].body});
+  await again;
 });

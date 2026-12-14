@@ -18,15 +18,18 @@
   import { plural } from '../../lib/plural';
   import { router } from '../../lib/router.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
-  import { viewport } from '../../lib/stores/viewport.svelte';
+  import { isTextEntry } from '../../lib/viewportFit';
   import { pageChrome } from '../../lib/stores/pageChrome.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { idePreferences } from '../../lib/idePreferences.svelte';
+  import { installTaskFileReader, restoreTaskFiles } from './shell/ideTaskFiles';
+  import { taskTargets } from '../../lib/taskTargets.svelte';
+  import { rememberWork } from '../../lib/rememberWork';
   import { ideWorkspacePort } from '../../lib/ideWorkspacePort.svelte';
   import type { IdeCompareMode } from './history/ideComparisonLoader';
   import { ideBreakpointsNav } from './debug/ideBreakpointsNav.svelte';
   import { ide, ideBasename } from './ideStore.svelte';
-  import { isJenkinsProjectFile } from './jenkins/ideJenkinsModel';
+  import { isJenkinsProjectFile } from './jenkins/jenkinsFile';
   import { findingPath, projectSecurity, securityDiagnosticsCache } from './security/projectSecurity.svelte';
   import type { SecurityFinding } from '../../lib/api/types';
   import type { IdeDiagnostic } from './store/ideTypes';
@@ -47,10 +50,14 @@
 
   const loadShellMenus = () => import('./shell/ideShellMenus');
 
+  const ReviewTaskRoute = lazyComponent(() => import('./security/ReviewTaskRoute.svelte'));
   const IdeSecurityPageLazy = lazyComponent(() => import('./security/IdeSecurityPage.svelte'));
-  // The empty IDE and project picker need no editor. Once a target opens,
-  // fetch the editor alongside its explorer and keep both mounted on resize.
+  // Load the editor with the explorer only on open, keeping both mounted on resize.
   const IdeEditorAreaLazy = lazyComponent(() => import('./IdeEditorArea.svelte'));
+  import { ManifestDialogs } from './history/manifestDialogs.svelte';
+  const manifests = new ManifestDialogs();
+  const ManifestDialogsLazy = lazyComponent(() => import('./history/IdeManifestDialogs.svelte'));
+  $effect(() => { void ide.target.root; void ide.activeProjectId; manifests.close(); });
   const IdeProjectTreeLazy = lazyComponent(() => import('./IdeProjectTree.svelte'));
   const FolderPickerLazy = lazyComponent(() => import('../../lib/components/FolderPicker.svelte'));
   const agentPort = lazyModule(() => import('./agentDebug/ideAgentPort.svelte'));
@@ -72,19 +79,14 @@
 
   let quickPrefs = $state(readQuickSchemePrefs());
   function isIdeSecurityRoute(parts: readonly string[]): boolean {
-    if (parts[0] === 'ide' && parts[1] === 'security') return true;
-    if (parts[0]?.startsWith('ide?')) {
-      return new URLSearchParams(parts[0].slice(4)).get('view') === 'security';
-    }
-    return false;
+    return (parts[0] === 'ide' && parts[1] === 'security') ||
+      (!!parts[0]?.startsWith('ide?') && new URLSearchParams(parts[0].slice(4)).get('view') === 'security');
   }
-  const securityOpen = $derived(isIdeSecurityRoute(router.parts));
-  function openSecurityView(): void {
-    router.go('ide/security');
-  }
-  function closeSecurityView(): void {
-    router.go('ide');
-  }
+  const reviewId = $derived(router.parts[0] === 'ide' && router.parts[1] === 'security' && router.parts[2] === 'review' && router.parts.length === 4 ? router.parts[3] : '');
+  const securityOpen = $derived(!reviewId && isIdeSecurityRoute(router.parts));
+  const onOpenSecurity = $derived(!ide.collabIsGuest && ide.activeProjectId && ide.target.kind === 'local' ? openSecurityView : undefined);
+  function openSecurityView(): void { router.go('ide/security'); }
+  function closeSecurityView(): void { router.go('ide'); }
   // Jenkins (ide/jenkins) for a Jenkinsfile or shared-library file: lint on save and the
   // controller's step catalogue for the Jenkinsfile server, in every layout (a phone has no
   // status strip). A changed controller choice syncs again.
@@ -126,15 +128,15 @@
 
   function draftSecurityFix(finding: SecurityFinding) {
     closeSecurityView();
-    ideAgent.composerText = [
-      ideAgent.composerText.trimEnd(),
+    const prior = ideAgent.composerText;
+    ideAgent.composerText = prior + (prior && !prior.endsWith('\n') ? '\n' : '') + [
       `Review and propose a fix for ${finding.rule} from ${finding.engine}.`,
       finding.check === 'dast' ? `URL ${finding.path}` : `File ${findingPath(finding)}${finding.line ? ` at line ${finding.line}` : ''}`,
       finding.description,
       finding.fix,
     ].filter(Boolean).join('\n');
     ideAgent.togglePanel(true);
-    focusAgentComposer();
+    if (!isTextEntry(document.activeElement)) focusAgentComposer();
   }
 
   function launchSecurityAudit() {
@@ -145,6 +147,7 @@
       ? `Project roots:\n${rootPaths.map((p) => `- ${p}`).join('\n')}`
       : (ide.target.root ? `Project root: ${ide.target.root}` : '');
     ideAgent.composerText = [
+      ideAgent.composerText,
       `Use the bundled \`security-audit\` skill to run a strictly read-only defensive security audit for ${projectName}.`,
       scope,
       'Focus on OWASP Top 10, authentication/authorization, IDOR and tenant isolation, triage of scanner findings, and Cloudflare/edge WAF defense-in-depth.',
@@ -284,12 +287,12 @@
   function focusAgentComposer(tries = 15, opener = document.activeElement): void {
     IdeAgentPanelLazy.prefetch();
     requestAnimationFrame(() => {
-      // A user may already have moved to the divider or another control
-      // while the agent view was mounting. Do not undo that focus change.
+      // Preserve focus if the user moved to the divider or another control while mounting.
       const active = document.activeElement;
       if (!ideAgent.panelOpen || (active && active !== opener && active !== document.body)) return;
       const el = document.querySelector<HTMLElement>('[data-testid="ide-agent-composer"]');
-      if (el) el.focus({ preventScroll: true });
+      // An already open composer stays mounted behind the report until the route changes.
+      if (el && !showingSecurity) el.focus({ preventScroll: true });
       else if (tries > 0) focusAgentComposer(tries - 1, opener);
     });
   }
@@ -327,7 +330,7 @@
     void ws.currentId;
     void ws.workspaces.length;
     void ws.listSettled;
-    untrack(() => ide.attachDefaultWorkspace());
+    if (!window.location.hash.startsWith('#/ide/task/')) untrack(() => ide.attachDefaultWorkspace());
   });
 
   // Know the Scratches folder up front: the switcher names it "Scratches"
@@ -346,6 +349,13 @@
       unbind?.();
     };
   });
+  $effect(() => installTaskFileReader(ide));
+  $effect(() => {
+    if (!ide.focusedTab || ide.focusedTab.loading || ide.focusedTab.error || router.module.split('?')[0] !== 'ide' || !ws.listSettled) return;
+    const link = untrack(() => ws.currentId && taskTargets.ide?.(ws.currentId)[0]);
+    if (link) rememberWork(link);
+  });
+  $effect(() => restoreTaskFiles(ide, () => showPane('editor')));
 
   let lastHandledQuery = '';
   $effect(() => {
@@ -370,7 +380,7 @@
 
     untrack(() => {
       if (collabId && token) {
-        history.replaceState(null, '', '#/ide');
+        router.replace('ide');
         lastHandledQuery = '';
         void ide.joinCollabRoom(collabId, token, guestName);
         return;
@@ -391,7 +401,7 @@
           }
         } finally {
           if (window.location.hash.endsWith(`?${rawQuery}`)) {
-            history.replaceState(null, '', '#/ide');
+            router.replace('ide');
             lastHandledQuery = '';
           }
         }
@@ -498,7 +508,12 @@
   bind:clientWidth={ideLayout.width}
   bind:clientHeight={ideLayout.height}
 >
-  {#if showingSecurity}
+  {#if reviewId && !ide.collabIsGuest}
+    {#key reviewId}
+      <LazyMount lazy={ReviewTaskRoute} what="review task" quiet onerror={closeSecurityView}
+        props={{ id: reviewId, onclose: () => router.replace('ide') }} />
+    {/key}
+  {:else if showingSecurity}
     {#if ide.activeProjectId}
       {#key ide.activeProjectId}
         {@const projectId = ide.activeProjectId}
@@ -507,6 +522,7 @@
           projectName: ide.activeProject?.name ?? (ide.target.root ? ideBasename(ide.target.root) : 'Project'),
           roots: ide.projectRoots.map((r) => r.path),
           onBack: closeSecurityView,
+          reportView: { active: () => showingSecurity, finish: () => { closeSecurityView(); showPane('editor'); } },
           onOpen: openSecurityFinding, onDraft: draftSecurityFix, onAudit: launchSecurityAudit,
           onDiagnostics: (items: IdeDiagnostic[]) => {
             securityDiagnosticsCache.set(projectId, items);
@@ -528,8 +544,8 @@
             variant="page"
             headingLevel={2}
             icon="shield"
-            title="No local project selected"
-            body="Open a local project in the IDE to view or run security scans."
+            title="Choose a named local project"
+            body="Return to the IDE and open a named local project to view saved reports or run a scan."
             actionLabel="Back to IDE"
             onaction={closeSecurityView}
           />
@@ -555,12 +571,6 @@
     {/snippet}
 
     {#snippet actions()}
-      <!-- Security is a header button on a desktop; a phone or tablet has it under the one ⋯. -->
-      {#if !stack && viewport.isDesktop && ide.activeProjectId && !ide.collabIsGuest && ide.target.kind === 'local'}
-        <button type="button" class="btn small ghost" data-icon="shield" onclick={openSecurityView}>
-          <Icon name="shield" size={14} /> Security
-        </button>
-      {/if}
       {#if !ide.collabIsGuest}<IdeHeaderActions
         {stack}
         bind:quickPrefs
@@ -568,7 +578,7 @@
         onAttachFolder={() => (folderPickerMode = 'attach')}
         onShowPane={showPane}
         onOpenScratches={() => void openScratches()}
-        onOpenSecurity={(stack || !viewport.isDesktop) && ide.activeProjectId && ide.target.kind === 'local' ? openSecurityView : undefined}
+        {onOpenSecurity}
         onToggleAgentDock={toggleAgentDock}
       />{/if}
     {/snippet}
@@ -646,13 +656,11 @@
         </button>
       </EmptyState>
     {:else}
-      <!-- The explorer is the list pane (its views are the header: Files |
-           Structure | Breakpoints; ⋯ › Hide <view> ⌘B); on a phone it is the
-           page and a file is pushed with "‹ Files". The build tools and the
-           agent are Detail panes. Both sides stay mounted, so Back or a
-           rotation never remounts the editor, terminal or agent. -->
+      <!-- On a phone the explorer owns the header until a file or report opens.
+           Keep both sides mounted to preserve editor, terminal and agent state. -->
       <ListDetail
         module="ide"
+        navVisible={stack && pane === 'files' ? router.module.split('?')[0] === 'ide' && !showingSecurity && !reviewId : undefined}
         name={EXPLORER_VIEW_LABEL[ideLayout.explorerView]}
         open={pane !== 'files'}
         onback={() => showPane('files')}
@@ -660,7 +668,7 @@
         legacy={{ w: 'otto.ide.treeW' }}
       >
         {#snippet list()}
-          <LazyMount lazy={IdeProjectTreeLazy} what="project explorer" variant="panel" props={{ onOpenCompare: openCompareModal, footer: stack ? projectFooter : undefined }} />
+          <LazyMount lazy={IdeProjectTreeLazy} what="project explorer" variant="panel" props={{ manifests, onOpenCompare: openCompareModal, onOpenSecurity: stack ? onOpenSecurity : undefined, footer: stack ? projectFooter : undefined }} />
         {/snippet}
         <div class="ide-center-col" class:tools-only={stack && pane === 'tools'}>
           <LazyMount lazy={IdeEditorAreaLazy} what="editor" variant="panel" />
@@ -706,6 +714,9 @@
       quiet
       onerror={() => (ide.bulkRepoPickerMode = null)}
     />
+  {/if}
+  {#if manifests.tidy || manifests.output}
+    <LazyMount lazy={ManifestDialogsLazy} what="module preview" quiet props={{ manifests }} onerror={() => manifests.close()} />
   {/if}
   {#if ide.searchEverywhereOpen}
     <LazyMount lazy={IdeSearchEverywhereLazy} what="search everywhere" quiet onerror={() => (ide.searchEverywhereOpen = false)} />

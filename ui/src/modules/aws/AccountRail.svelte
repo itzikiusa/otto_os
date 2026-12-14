@@ -123,10 +123,10 @@
       >
         <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
         <span class="dot" style="background:{a.color || 'var(--text-dim)'}"></span>
-        <span class="side-row-title acct-name">{a.name}</span>
+        <span class="side-row-title acct-name">{aws.accountLabels.get(a.id) ?? a.name}</span>
         <span class="side-row-trailing"><EnvBadge env={a.environment} /></span>
       </button>
-      <button class="icon-btn side-row-more" tabindex="-1" onclick={(e) => menu(e, a)} aria-label={`Actions for ${a.name}`} title="Actions">
+      <button class="icon-btn side-row-more" tabindex="-1" onclick={(e) => menu(e, a)} aria-label={`Actions for ${aws.accountLabels.get(a.id) ?? a.name}`} title="Actions">
         <Icon name="more" size={14} />
       </button>
     </div>

@@ -44,6 +44,18 @@ class SplitTest(unittest.TestCase):
         }
         self.assertEqual(mod.count_matches(listing), 2)
 
+    def test_native_platform_overrides_and_full_audit(self):
+        overrides = [
+            {"filter": "package(common)"},
+            {"platform": 'cfg(target_os = "macos")', "filter": "package(mac)"},
+            {"platform": "unknown", "filter": "package(other)"},
+        ]
+        config = {"profile": {"default": {"overrides": overrides}}}
+        expected = [("default", ov["filter"]) for ov in overrides]
+        self.assertEqual(mod.override_filters(config), expected)
+        self.assertEqual(mod.override_filters(config, host="darwin"), expected)
+        self.assertEqual(mod.override_filters(config, host="linux"), [expected[0], expected[2]])
+
     def test_repo_config_parses_into_disjuncts(self):
         # Every override in the real config yields at least one disjunct, and
         # none of them still names the pre-split otto-server lib paths.

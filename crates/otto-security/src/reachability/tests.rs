@@ -131,10 +131,15 @@ fn bounded_paths_and_separate_sarif_threads() {
             "{path}"
         );
     }
-    let long = flow(vec![loc("a%20b"); 50]);
+    for count in [24, 25, 60, MAX_SAVED_LOCATIONS] {
+        let saved = read(&flow(vec![loc("a%20b"); count])).unwrap();
+        assert_eq!(saved.steps.len(), count);
+        assert!(!saved.truncated);
+    }
+    let long = flow(vec![loc("a%20b"); MAX_SAVED_LOCATIONS + 1]);
     let r = read(&long).unwrap();
     assert!(r.truncated);
-    assert_eq!(r.steps.len(), MAX_STEPS);
+    assert_eq!(r.steps.len(), MAX_SAVED_LOCATIONS);
     assert_eq!(r.steps[0].path.as_deref(), Some("a b"));
     assert!(sarif(&long, &roots[..1], 0).is_none());
 }

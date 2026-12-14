@@ -2,6 +2,7 @@
   // Create-PR sheet: source/target branch, title, markdown description.
   // The message can be drafted by an agent from the branch diff, and the branch
   // is pushed automatically (with --set-upstream) right before the PR is opened.
+  import { untrack } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { toastError } from '../../lib/toastError';
   import { api } from '../../lib/api/client';
@@ -28,10 +29,14 @@
     /** When set, default the Source branch to this (e.g. opened from a branch /
      *  commit context menu). Still editable; target auto-picks a different one. */
     initialSource?: string;
+    initialDraft?: { title: string; description: string };
     onclose: () => void;
     oncreated: (pr: PrSummary) => void;
   }
-  let { repoId, initialSource, onclose, oncreated }: Props = $props();
+  let { repoId, initialSource, initialDraft, onclose, oncreated }: Props = $props();
+  // A retry supersedes only this sheet’s previous creation error. Two
+  // composers for the same repository can have independent outcomes.
+  const createErrorScope = $props.id();
 
   /** False once the sheet unmounts: an in-flight draft or lookup must not
    *  touch global UI (a ghost confirm supersedes whatever dialog is open). */
@@ -63,8 +68,8 @@
   let target = $state('');
   /** Target choices: local branches plus remote-only ones (`prTargetNames`). */
   let targetNames: string[] = $state([]);
-  let title = $state('');
-  let description = $state('');
+  let title = $state(untrack(() => initialDraft?.title ?? ''));
+  let description = $state(untrack(() => initialDraft?.description ?? ''));
   /** The repo's PR template the description was prefilled with (G-348). */
   let template = $state('');
   let busy = $state(false);
@@ -323,6 +328,7 @@
         ...(prDraft ? { draft: true } : {}),
         ...(prReviewers.length > 0 ? { reviewers: prReviewers } : {}),
       });
+      toasts.resolveErrors(createErrorScope);
       invalidateFocusPrs();
       // Every entry point gets a way into Otto's PR detail (review / post).
       toasts.push('success', 'Pull request created', `#${pr.number} ${pr.title}`, 8000, {
@@ -333,7 +339,8 @@
       }
       oncreated(pr);
     } catch (e) {
-      toastError('Couldn’t open the pull request', e);
+      toasts.resolveErrors(createErrorScope);
+      toastError('Couldn’t open the pull request', e, createErrorScope);
     } finally {
       busy = false;
       phase = '';

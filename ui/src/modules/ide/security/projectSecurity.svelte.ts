@@ -1,3 +1,5 @@
+import type { MetadataFilters } from './savedViewFilters';
+import type { ReviewFilter } from './securityReportActions';
 import type { ReachFilter } from './securityViewModel';
 import type { RouteDiscoveryReport, SecurityFinding } from '../../../lib/api/types';
 import type { IdeDiagnostic } from '../store/ideTypes';
@@ -6,6 +8,8 @@ export type SecurityGroupBy = 'issue' | 'cve' | 'cwe' | 'package' | 'repo' | 'fl
 export type SecurityRelevanceFilter = 'actionable' | 'all' | 'runtime_mitigated' | 'low_confidence' | 'unreachable';
 
 export interface SecurityUiState {
+  metadata?: MetadataFilters;
+  reviewFilter?: ReviewFilter;
   selected: string;
   showSettings: boolean;
   showFilters: boolean;
@@ -42,11 +46,19 @@ export function defaultSecurityUiState(): SecurityUiState {
 /** Per-project Security page UI state preserved across sidebar navigation and remounts. */
 export const securityUiState = new Map<string, SecurityUiState>();
 
+export function isReachCategory(check: string) {
+  return check === 'sast' || check === 'vulnerability';
+}
+
 export function getSecurityUiState(projectId: string): SecurityUiState {
   const saved = securityUiState.get(projectId);
   if (!saved) return defaultSecurityUiState();
   return {
     ...saved,
+    // Review gaps is a temporary drill-down. A reopened report should not
+    // silently exclude every category without call or flow information.
+    reachFilter: saved.reachFilter === 'needs_review' ||
+      (saved.checkFilter !== 'all' && !isReachCategory(saved.checkFilter)) ? 'all' : saved.reachFilter,
     selectedScanRoots: saved.selectedScanRoots ? [...saved.selectedScanRoots] : null,
   };
 }

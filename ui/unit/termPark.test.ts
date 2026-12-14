@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { parkedTerminalBytes, RUNTIME_PARK_BUDGET_BYTES, RUNTIME_PARK_CELL_BYTES } from '../src/lib/components/termPark.ts';
 import { PARK_BUDGET_BYTES, PARK_CAP, PARK_CELL_BYTES, PARK_SCROLLBACK, PARK_TTL_MS, TermPark } from '../src/lib/components/termPark.ts';
 import { TermFlow, WriteQueue } from '../src/lib/components/termFlow.ts';
 import type { WsTermFlowFrame } from '../src/lib/api/types.ts';
@@ -170,3 +171,23 @@ test('park: priorityOf keeps the most-recently-focused engine when a multi-pane 
   assert.deepEqual(disposed, ['s1', 's2', 's3'], 'oldest unfocused panes are evicted instead');
 });
 
+
+test('runtime parking counts both screens, rejects an oversized pane and releases parked growth', () => {
+  const t = timers();
+  const terminal = (cols: number) => ({ cols, buffer: { normal: { length: 550 }, alternate: { length: 50 } } });
+  const disposed: string[] = [];
+  const park = new TermPark<ReturnType<typeof terminal>>((_, id) => disposed.push(id),
+    6, 1000, t.setT, t.clearT, parkedTerminalBytes, RUNTIME_PARK_BUDGET_BYTES, undefined, true);
+  const wide = terminal(300);
+  assert.equal(parkedTerminalBytes(wide), 300 * 600 * RUNTIME_PARK_CELL_BYTES);
+  park.put('one', terminal(300));
+  park.put('two', wide);
+  assert.deepEqual(disposed, ['one'], 'two alternate screens plus normal history exceed 16 MiB');
+  park.put('oversized', terminal(660));
+  assert.deepEqual(disposed, ['one', 'oversized']);
+  assert.ok(park.has('two'), 'a rejected pane does not evict another session');
+  wide.cols = 660;
+  park.enforceBudget('two');
+  assert.equal(park.size, 0);
+  assert.equal(t.live(), 0);
+});

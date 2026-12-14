@@ -341,6 +341,28 @@ export function forgetIdeUndoJournal(
   }
 }
 
+/** A per-file draft also has a fallback copy in the undo journal. Discard
+ *  just the reviewed revision so a subsequent reload cannot revive it. */
+export function discardIdeRecovery(
+  path: string,
+  reviewed: Pick<IdeUndoDraftRecord, 'savedContent' | 'draftContent'>,
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>,
+): void {
+  if (!path || path === 'all' || isSecretIdePath(path)) return;
+  const stored = readIdeUndoDraft(path, storage);
+  if (stored?.savedContent === reviewed.savedContent && stored.draftContent === reviewed.draftContent) {
+    removeIdeUndoDraft(path, storage);
+  }
+  const matches = (entry?: IdeUndoJournalEntry) => entry?.unsaved &&
+    (entry.savedContent ?? entry.baseSavedContent) === reviewed.savedContent && entry.draftContent === reviewed.draftContent;
+  if (!storage && matches(getRuntimeJournalMap()[path])) forgetIdeUndoJournal(path);
+  const journal = readJournalMap(storage);
+  if (matches(journal[path])) {
+    delete journal[path];
+    writeJournalMap(journal, storage);
+  }
+}
+
 export function restoreDurableIdeState(
   filePath: string,
   diskContent: string,

@@ -11,6 +11,7 @@
   import { announceShown } from '../announce.svelte';
   import { ctxMenu, type MenuItem } from '../contextmenu.svelte';
   import { backCloses } from '../backCloses';
+  import { focusMenuTarget, menuPointer, titleIfClipped, whenMenuPositioned } from '../menuLayoutReady';
 
   // A phone's Back closes the open menu (lib/backCloses.ts).
   $effect(() => {
@@ -20,14 +21,14 @@
   $effect(() => {
     if (openSubIndex >= 0) return untrack(() => backCloses(() => closeSubmenu(true)));
   });
+  const pointer = menuPointer();
   const PAD = 8; // viewport margin
   const GAP = 4; // trigger ↔ menu
 
   let menuEl: HTMLDivElement | null = $state(null);
   let subEl: HTMLDivElement | null = $state(null);
 
-  // Final position + height cap. `ready` keeps the menu invisible for the one
-  // frame before it has been measured, so it never flashes at a wrong spot.
+  // Keep the menu invisible until its fixed-position box has been measured.
   let cx = $state(0);
   let cy = $state(0);
   let maxH = $state(0);
@@ -220,6 +221,7 @@
     void ctxMenu.seq; // re-run for a menu re-opened in the same tick
     cancelSubTimers();
     resetTypeAhead();
+    pointer.reset();
     ready = false;
     showAll = false; // every open starts capped
     openSubIndex = -1;
@@ -230,7 +232,7 @@
     const onResize = async (): Promise<void> => {
       sizeToViewport();
       await tick();
-      if (!ctxMenu.open) return;
+      if (!ctxMenu.open || !ready) return;
       place();
       if (openSubIndex >= 0) {
         await tick();
@@ -249,18 +251,17 @@
         if (openSubIndex >= 0) onMenuScroll();
       }
     });
-    // Defer one frame so the menu has rendered and can be measured.
-    const raf = requestAnimationFrame(async () => {
+    const cancelPlacement = whenMenuPositioned(() => menuEl, async (el) => {
       place();
-      if (menuEl) bounds.observe(menuEl);
+      bounds.observe(el);
       ready = true;
       await tick();
-      if (ctxMenu.filter) searchEl?.focus({ preventScroll: true });
+      if (ctxMenu.filter) focusMenuTarget(searchEl);
       else focusAt(0, menuEl, true);
     });
     return () => {
       bounds.disconnect();
-      cancelAnimationFrame(raf);
+      cancelPlacement();
       cancelSubTimers();
       resetTypeAhead();
       window.removeEventListener('keydown', onWindowKey, true);
@@ -274,7 +275,7 @@
   // Keep disabled items focusable so keyboard/SR users can reach them and read
   // why an action is unavailable (`aria-describedby` / `title`); activation stays blocked.
   function itemEls(root: HTMLElement | null = menuEl): HTMLButtonElement[] {
-    return root ? Array.from(root.querySelectorAll<HTMLButtonElement>(':scope > .ctx-item')) : [];
+    return root ? Array.from(root.querySelectorAll<HTMLButtonElement>('.ctx-item')) : [];
   }
   function focusAt(i: number, root: HTMLElement | null = menuEl, preferEnabled = false): void {
     const els = itemEls(root);
@@ -286,7 +287,7 @@
       preferEnabled && i === 0
         ? (els.find((b) => b.getAttribute('aria-disabled') !== 'true') ?? els[0])
         : els[(i + els.length) % els.length];
-    el.focus({ preventScroll: true });
+    focusMenuTarget(el);
     // A long (expanded) list scrolls inside the menu: keep the focused row in view.
     el.scrollIntoView({ block: 'nearest' });
   }
@@ -422,20 +423,6 @@
     }
   }
 
-  /** The menu caps at 260px: a long repo / branch / session name ellipsizes,
-   *  so hovering a clipped label shows it whole (unclipped rows get none). An
-   *  item's own `title` (e.g. why it is disabled) always wins. */
-  function titleIfClipped(e: MouseEvent, item: MenuItem): void {
-    const row = e.currentTarget as HTMLElement;
-    if (item.title) {
-      row.title = item.title;
-      return;
-    }
-    const el = row.querySelector<HTMLElement>('.ctx-label');
-    if (!el) return;
-    row.title = el.scrollWidth > el.clientWidth + 1 ? (el.textContent ?? '') : '';
-  }
-
   /** Conditional rows (`...(cond ? [...] : [])`) leave separators at the
    *  edges or doubled up; drop those so every menu reads clean. */
   function tidy(items: MenuItem[]): MenuItem[] {
@@ -485,7 +472,7 @@
         out.push(it);
         continue;
       }
-      if (q !== '' && !it.label.toLowerCase().includes(q)) continue;
+      if (q && !it.label.toLowerCase().includes(q) && !it.searchText?.toLowerCase().includes(q)) continue;
       if (shown < cap) {
         out.push(it);
         shown++;
@@ -556,9 +543,9 @@
     class:ctx-ready={ready}
     class:ctx-filterable={ctxMenu.filter}
     class:ctx-wide={ctxMenu.wide}
-    style="left:{cx}px;top:{cy}px;max-height:{maxH}px;--ctx-max-width:{maxW}px"
-    role="menu"
-    aria-label="Context menu"
+    style="left:{cx}px;top:{cy}px;max-height:{maxH}px;--ctx-max-width:{maxW}px;visibility:{ready ? 'visible' : 'hidden'}"
+    role={ctxMenu.filter ? 'group' : 'menu'}
+    aria-label={ctxMenu.filter ? 'Filter and options' : 'Context menu'}
     tabindex="-1"
     onscroll={onMenuScroll}
   >
@@ -584,6 +571,8 @@
         {/if}
       </div>
     {/if}
+    <!-- Search is a sibling of the menu, never an item within it. -->
+    {#snippet rows()}
     {#each view.items as item, i (i)}
       {#if item.separator || !item.label}
         <div class="ctx-sep" role="separator"></div>
@@ -608,14 +597,13 @@
           onclick={(e) => clickItem(item, i, e.currentTarget)}
           onmouseenter={(e) => {
             titleIfClipped(e, item);
+            if (!pointer.moved(e)) return;
             if (itemHasSub) openSubmenuAt(i, e.currentTarget, false);
             else if (openSubIndex >= 0) scheduleCloseSubmenu();
           }}
           onmousemove={(e) => {
-            // Pointer and keyboard share one highlight: hovering moves focus
-            // (not onto a disabled row — it only shows its tooltip).
+            if (!pointer.track(e) || item.disabled) return;
             const el = e.currentTarget;
-            if (item.disabled) return;
             if (document.activeElement !== el && document.activeElement !== searchEl) el.focus({ preventScroll: true });
           }}
         >
@@ -629,7 +617,7 @@
           {:else}
             <span class="ctx-icon-gap"></span>
           {/if}
-          <span class="ctx-label">{item.label}</span>
+          <span class="ctx-label" dir="auto">{item.label}</span>
           {#if descId}<span id={descId} class="sr-only">{item.title}</span>{/if}
           {#if item.icon && item.checked}<span class="ctx-icon ctx-check" data-check-end><Icon name="check" size={13} /></span>{/if}
           {#if itemHasSub}
@@ -640,6 +628,10 @@
         </button>
       {/if}
     {/each}
+    {/snippet}
+    {#if ctxMenu.filter && view.items.length}
+      <div class="ctx-options" role="menu" aria-label="Context menu">{@render rows()}</div>
+    {:else}{@render rows()}{/if}
     {#if noFilterMatches}
       <div class="ctx-empty" use:announceShown={'No matching items'}>No matching items</div>
     {/if}
@@ -680,7 +672,7 @@
             onmouseenter={(e) => titleIfClipped(e, subItem)}
             onmousemove={(e) => {
               const el = e.currentTarget;
-              if (subItem.disabled) return;
+              if (!pointer.track(e) || subItem.disabled) return;
               if (document.activeElement !== el) el.focus({ preventScroll: true });
             }}
           >
@@ -691,7 +683,7 @@
             {:else}
               <span class="ctx-icon-gap"></span>
             {/if}
-            <span class="ctx-label">{subItem.label}</span>
+            <span class="ctx-label" dir="auto">{subItem.label}</span>
             {#if subDescId}<span id={subDescId} class="sr-only">{subItem.title}</span>{/if}
             {#if subItem.icon && subItem.checked}<span class="ctx-icon ctx-check" data-check-end><Icon name="check" size={13} /></span>{/if}
             {#if subItem.hint}<span class="ctx-hint" class:ctx-keys={/^[⌘⇧⌥⌃]/.test(subItem.hint)}>{subItem.hint}</span>{/if}
@@ -712,13 +704,10 @@
   .ctx-menu {
     position: fixed;
     z-index: var(--z-popover);
-    /* A fixed element with auto width shrinks against its last x coordinate.
-       Measure the same intrinsic width before and after the initial clamp. */
+    /* Measure the same intrinsic width before and after the initial clamp. */
     inline-size: max-content;
     min-inline-size: min(160px, var(--ctx-max-width));
     max-inline-size: min(260px, var(--ctx-max-width));
-    /* Raised glass (tokens.css .glass-raised): tint, blur, --glass-border
-       hairline, --glass-shadow. */
     border-radius: var(--radius-m);
     padding: 4px;
     display: flex;
@@ -729,9 +718,7 @@
     outline: none;
     visibility: hidden;
   }
-  /* Shown once positioned (ctx-ready), with the shared entrance fade. */
-  /* Focus rests on the menu itself only until an item takes it (keyboard open
-     with nothing selected): a hairline ring says where keys go. */
+  /* Until an item takes focus, show the keyboard ring on the menu. */
   .ctx-menu:focus-visible {
     box-shadow: var(--glass-shadow), inset 0 0 0 1px var(--accent-text);
   }
@@ -781,10 +768,11 @@
   }
   .ctx-item.danger .ctx-icon { color: var(--danger); }
   .ctx-icon-gap { width: 13px; flex-shrink: 0; }
-  .ctx-label { flex: 1 1000 auto; min-inline-size: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ctx-label { text-align: match-parent; flex: 1 1000 auto; min-inline-size: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ctx-hint { flex: 0 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; margin-inline-start: 12px; font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
   .ctx-item.disabled .ctx-hint { opacity: 1; }
   .ctx-sep { height: 1px; background: var(--border); margin: 4px; flex-shrink: 0; }
+  .ctx-options { display: flex; flex-direction: column; flex: none; }
   .ctx-search { position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 6px; margin: -4px -4px 4px; padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border); color: var(--text-dim); flex-shrink: 0; }
   .ctx-search-input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); font-size: var(--fs-m); outline: none; }
   .ctx-search-clear { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; flex-shrink: 0; }

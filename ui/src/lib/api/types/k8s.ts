@@ -107,6 +107,11 @@ export interface UpsertK8sClusterReq {
   known_namespaces?: string[];
 }
 
+/** Optional precondition on the saved cluster selected in the review dialog. */
+export interface K8sClusterRevision {
+  expected_updated_at?: string;
+}
+
 /** `POST /k8s/clusters/import` — a pasted kubeconfig Otto stores itself. */
 export interface ImportK8sClusterReq {
   name: string;

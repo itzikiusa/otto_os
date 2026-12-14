@@ -9,6 +9,11 @@ import type { RuntimeProvider, RuntimeProviderOrSlug, ProviderSession, RuntimeCa
 export type RuntimeSessionStatus =
   | 'starting' | 'idle' | 'working' | 'awaiting_permission' | 'dormant' | 'closed';
 
+/** POST /runtime-sessions/{id}/mcp/reload. Verified Otto tools on the original Codex thread. */
+export interface RuntimeMcpReloadResp {
+  tool_count: number;
+}
+
 /** GET /runtime-sessions?browse=true. Use the last row's exact timestamp and id for the next page. */
 export interface RuntimeThreadMatch {
   id: Id;

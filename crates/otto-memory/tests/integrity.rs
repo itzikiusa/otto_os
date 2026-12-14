@@ -49,6 +49,40 @@ async fn fts_mids(svc: &MemoryService) -> Vec<String> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn forgetting_removes_a_note_from_fresh_context_and_keeps_the_source() {
+    let (pool, ws, user) = otto_memory::test_support::mem_pool().await;
+    let svc = MemoryService::with_defaults(pool.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("notes.md");
+    let contents = "The basilisk project uses the orchard theme.";
+    std::fs::write(&source, contents).unwrap();
+    let mut note = nm("Basilisk", contents);
+    note.source_ref = Some(source.to_string_lossy().into_owned());
+    let saved = svc.save(&ws, &user, vec![note]).await.unwrap().remove(0);
+    let query = || MemoryQuery {
+        text: Some("basilisk".into()),
+        k: 10,
+        ..Default::default()
+    };
+    let brief = svc.recall_context_brief(&ws, query(), None).await.unwrap();
+    assert!(brief.contains("orchard"), "{brief}");
+    assert_eq!(
+        search_ids(&svc, &ws, "basilisk").await,
+        std::slice::from_ref(&saved.id)
+    );
+    svc.soft_forget(&ws, &saved.id).await.unwrap();
+
+    let fresh = MemoryService::with_defaults(pool);
+    assert!(search_ids(&fresh, &ws, "basilisk").await.is_empty());
+    let brief = fresh
+        .recall_context_brief(&ws, query(), None)
+        .await
+        .unwrap();
+    assert!(brief.is_empty(), "{brief}");
+    assert_eq!(std::fs::read_to_string(source).unwrap(), contents);
+}
+
 /// Re-saving content identical to a forgotten memory used to hit the dedup
 /// unique index (it covers inactive rows) with a plain INSERT → 500, and a
 /// batch import stopped half-applied. Now the row is revived.

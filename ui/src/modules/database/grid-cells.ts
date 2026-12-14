@@ -81,7 +81,7 @@ export function buildCell(v: unknown, idx: number, ci: number, pos: number, o: C
     k = 'd';
     if (o.pv === '' || o.pv === SET_NULL) td.append(glyph('NULL'));
     else if (o.pv === SET_EMPTY) td.append(glyph("''"));
-    else td.append(o.pv);
+    else td.append(...withBreaks(clip(o.pv)));
   } else if (o.pendingUnder) {
     cls += ' dirty';
     td.title = TITLE_NESTED;

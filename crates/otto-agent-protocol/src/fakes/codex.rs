@@ -24,6 +24,8 @@
 //!
 //! `thread/resume` succeeds for ids this binary minted (`fake-th-*`) and
 //! fails otherwise. stdin EOF ends the process.
+//! `OTTO_FAKE_CODEX_RELOAD` opts into simulated reload/status replies and a
+//! method-only trace in the isolated session directory. No MCP is launched.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -390,10 +392,102 @@ fn make_image_turn(thread: &str, tid: &str) {
     );
 }
 
+/// Like the real client, a failed server can still report a cached tool and
+/// no toolsError. A second, explicit reload can recover on the same thread.
+fn reload_status(mode: &str, attempts: usize) -> Value {
+    let stale = mode == "stale-once" && attempts == 1;
+    let tools = if stale {
+        json!({"stale": {"name": "stale"}})
+    } else {
+        json!({"one": {"name": "one"}, "two": {"name": "two"}})
+    };
+    json!({"data": [{
+        "name": "otto", "runtimeStatus": if stale { "failed" } else { "connected" },
+        "tools": tools, "toolsError": (mode == "tools-error").then_some("fixture detail"),
+    }], "nextCursor": null})
+}
+
+struct McpReload {
+    mode: String,
+    attempts: usize,
+    awaiting_status: bool,
+    held_status: Option<Value>,
+}
+
+impl McpReload {
+    fn new(mode: String) -> Self {
+        Self {
+            mode,
+            attempts: 0,
+            awaiting_status: false,
+            held_status: None,
+        }
+    }
+
+    /// Observe session methods, but consume only the simulated reload RPCs.
+    fn handle(&mut self, cwd: &std::path::Path, thread: &str, method: &str, msg: &Value) -> bool {
+        if matches!(
+            method,
+            "thread/start"
+                | "thread/resume"
+                | "turn/start"
+                | "config/mcpServer/reload"
+                | "mcpServerStatus/list"
+        ) {
+            fake_script::append_line(&cwd.join("codex-reload.jsonl"), &json!(method));
+        }
+        let id = &msg["id"];
+        match method {
+            "config/mcpServer/reload" => {
+                if msg.get("params").is_some()
+                    || thread.is_empty()
+                    || self.awaiting_status
+                    || self.mode == "reject"
+                {
+                    out(json!({"id":id,"error":{"code":-32602,"message":"fixture refusal"}}));
+                    return true;
+                }
+                self.attempts += 1;
+                self.awaiting_status = true;
+                out(json!({"id":id,"result":{}}));
+            }
+            "mcpServerStatus/list" if self.awaiting_status => {
+                self.awaiting_status = false;
+                if msg["params"] != json!({"threadId":thread,"serverName":"otto","detail":"full"}) {
+                    out(json!({"id":id,"error":{"code":-32602,"message":"wrong thread or scope"}}));
+                    return true;
+                }
+                let result = reload_status(&self.mode, self.attempts);
+                let reply = json!({"id":id,"result":result});
+                if self.mode == "hold-status" {
+                    // A different server's notice synchronizes the test without
+                    // answering Otto's request. Release it only on the next turn.
+                    self.held_status = Some(reply);
+                    notify(
+                        "mcpServer/startupStatus/updated",
+                        json!({"threadId":thread,"name":"fixture-barrier","status":"ready"}),
+                    );
+                } else {
+                    out(reply);
+                }
+            }
+            "turn/start" => {
+                if let Some(reply) = self.held_status.take() {
+                    out(reply);
+                }
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 pub fn main() {
     fake_script::log_start();
     let cfg = fake_script::Config::from_env("codex", &["child", "finish-child"]);
     let cwd = fake_io::cwd();
+    let mut reload = fake_io::var("OTTO_FAKE_CODEX_RELOAD").map(McpReload::new);
     let mut owed: Vec<Owed> = Vec::new();
     let (tx, rx) = mpsc::channel::<In>();
     let lines = fake_io::stdin_lines();
@@ -488,6 +582,12 @@ pub fn main() {
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if reload
+            .as_mut()
+            .is_some_and(|r| r.handle(&cwd, &thread, method, &msg))
+        {
+            continue;
+        }
         match method {
             "initialize" => out(
                 json!({"id": id, "result": {"userAgent": "otto/0.166.0 (fake)",

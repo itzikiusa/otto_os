@@ -25,7 +25,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const GitLandingLazy = lazyComponent(() => import('./GitLanding.svelte'));
-  import { TABLET_MAX, viewport } from '../../lib/stores/viewport.svelte';
+  import { PHONE_MAX, TABLET_MAX, viewport } from '../../lib/stores/viewport.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -35,6 +35,7 @@
   let customize = $state<typeof import('../../lib/components/CustomizeViewButton.svelte') | null>(null);
   void import('../../lib/components/CustomizeViewButton.svelte').then((m) => (customize = m));
   const EmptyStateLazy = lazyComponent(() => import('../../lib/components/EmptyState.svelte'));
+  const ReportBacklinkLazy = lazyComponent(() => import('../../lib/components/ReportBacklink.svelte'));
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -89,6 +90,9 @@
   const GitToolbarLazy = lazyComponent(() => import('./GitToolbar.svelte'));
   // Sidebars and splits reduce the actual page width even on a wide monitor.
   let pageWidth = $state(0);
+  // Files can leave a phone-width Git pane in a desktop window. Keep all
+  // destinations visible without unpinning commands or changing phone routing.
+  const narrowPane = $derived(pageWidth > 0 && pageWidth <= PHONE_MAX);
   const compactToolbar = $derived(viewport.navDrawer || (pageWidth > 0 && pageWidth <= TABLET_MAX));
   const FocusViewLazy = lazyComponent(() => import('./FocusView.svelte'));
   // The Add repository sheet loads on first open.
@@ -386,8 +390,8 @@
       class="git-header"
       navigation={viewport.navDrawer ? undefined : desktopTabs}
       tabs={activeRepo && !focusView && !notFound ? viewTabs : undefined}
-      tabsPlacement={viewport.navDrawer ? 'below' : 'inline'}
-      tabsMin={0.24}
+      tabsPlacement={viewport.navDrawer || narrowPane ? 'below' : 'inline'}
+      tabsMin={compactToolbar ? 0.32 : 0.24}
       more={viewport.navDrawer || (activeRepo && !focusView && !notFound) ? () => [
         ...(activeRepo && !focusView && !notFound ? [
           ...(toolbar?.menuItems() ?? []),
@@ -416,6 +420,9 @@
         {#if !phoneMenuOnly && customize}<customize.default {...customization} />{/if}
       {/snippet}
     </PageHeader>
+    {#if route.pr || (activeRepo && git.subTabFor(activeRepo.id) === 'prs')}
+      <LazyMount lazy={ReportBacklinkLazy} what="the report link" quiet />
+    {/if}
 
     <!-- The phone header belongs to the repository switcher. History has
          room for touch actions in portrait. Short screens use the menu. -->
@@ -502,7 +509,7 @@
     min-inline-size: 0;
     align-items: center;
   }
-  .gitpage :global(.ph-navigation) { background: var(--surface); }
+  .gitpage :global(.ph-navigation) { background: transparent; }
   @media (min-width: 1025px) and (pointer: fine) {
     .gitpage :global(.git-header:not(.tauri-pad) .ph-navigation) { min-block-size: 36px; }
     .gitpage :global(.git-header:has(.ph-navigation) .ph-row) { block-size: 46px; }

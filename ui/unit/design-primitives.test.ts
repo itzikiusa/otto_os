@@ -99,9 +99,9 @@ test('status-* tokens are not used for text in shared components', () => {
   }
 });
 
-test('Modal names its dialog by the visible title and keeps aria-label for locators', () => {
+test('Modal labels its dialog using the visible title in its own reading direction', () => {
   const src = read('src/lib/components/Modal.svelte');
   assert.match(src, /const titleId = \$props\.id\(\);/);
   assert.match(src, /role="dialog"[\s\S]*?aria-labelledby=\{titleId\}[\s\S]*?aria-label=\{title\}/);
-  assert.match(src, /<h2 id=\{titleId\}>\{title\}<\/h2>/);
+  assert.match(src, /<h2 id=\{titleId\} dir="auto">\{title\}<\/h2>/);
 });

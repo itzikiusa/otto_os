@@ -52,6 +52,14 @@ function mockDaemon(page: Page, binary = true) {
   let live: WebSocketRoute | null = null;
   let hold = false;
   let pending: (() => void) | null = null;
+  function snapshot(ws: WebSocketRoute, payload: Buffer) {
+    if (binary) {
+      ws.send(JSON.stringify({ type: 'scrollback', binary: true, len: payload.length, epoch: 1 }));
+      ws.send(payload);
+    } else {
+      ws.send(JSON.stringify({ type: 'scrollback', data: payload.toString('base64'), epoch: 1 }));
+    }
+  }
   return {
     stats,
     holdSnapshots() { hold = true; },
@@ -60,8 +68,12 @@ function mockDaemon(page: Page, binary = true) {
       tag = next;
     },
     /** Raw PTY bytes to the live socket (e.g. to garble the screen). */
-    send(bytes: string) {
-      live?.send(Buffer.from(bytes));
+    send(bytes: string | Buffer) {
+      live?.send(typeof bytes === 'string' ? Buffer.from(bytes) : bytes);
+    },
+    replay(bytes: Buffer) {
+      if (!live) throw new Error('Missing mock terminal socket');
+      snapshot(live, bytes);
     },
     install: () =>
       page.routeWebSocket(/\/ws\/term\//, (ws) => {
@@ -74,14 +86,7 @@ function mockDaemon(page: Page, binary = true) {
           } else if (frame.type === 'scrollback') {
             stats.snapshots++;
             const payload = Buffer.from(tuiFrame(tag));
-            const reply = () => {
-              if (binary) {
-                ws.send(JSON.stringify({ type: 'scrollback', binary: true, len: payload.length, epoch: 1 }));
-                ws.send(payload);
-              } else {
-                ws.send(JSON.stringify({ type: 'scrollback', data: payload.toString('base64'), epoch: 1 }));
-              }
-            };
+            const reply = () => snapshot(ws, payload);
             if (hold) pending = reply;
             else reply();
           } else if (frame.type === 'resize') {
@@ -228,5 +233,99 @@ for (const binary of [false, true]) for (const parked of [false, true]) {
     if (parked) await page.getByRole('button', { name: 'Toggle terminal' }).click();
     await expect.poll(() => tuiRows(page)).toEqual(expectedRows('F2'));
     await expect.poll(() => screen(page)).toContain('AFTER-SNAPSHOT');
+  });
+}
+
+// A server repaint ends with the in-flight prefix, outside synchronized
+// output. The first live frame must finish that same parser operation.
+for (const binary of [true, false]) {
+  test('BiDi off completes CSI and UTF-8 across a ' + (binary ? 'binary' : 'JSON') + ' snapshot', async ({ page }) => {
+    const daemon = mockDaemon(page, binary);
+    await daemon.install();
+    await page.addInitScript(() => localStorage.setItem('otto_term_rtl_bidi', '0'));
+    await open(page);
+    await expect(page.locator('.term-host')).not.toHaveClass(/rtl-bidi/);
+    const repaint = Buffer.from('\x1b[?2026h\x1b[2J\x1b[H\x1b[?25lready \x1b[?2026l');
+    daemon.replay(Buffer.concat([repaint, Buffer.from('\x1b[38;5;')]));
+    daemon.send('201mDONE');
+    await expect.poll(async () => (await screen(page)).trim()).toBe('ready DONE');
+    daemon.replay(Buffer.concat([repaint, Buffer.from([0xd7])]));
+    daemon.send(Buffer.from([0x90, ...Buffer.from(' END')]));
+    await expect.poll(async () => (await screen(page)).trim()).toBe('ready א END');
+  });
+}
+
+// A buffer-only assertion misses corrupted WebGL glyphs. Compare the SAME
+// unchanged rows before and after a neighbor fits a different size and comes
+// back to the shared glyph atlas. Only row eight receives new output.
+for (const bidi of [false, true]) {
+  test('split agent keeps its glyphs after sibling auto-fit, BiDi ' + (bidi ? 'on' : 'off'), async ({ page }, info) => {
+    await page.setViewportSize({ width: 2250, height: 850 });
+    await page.addInitScript((bidi) => {
+      localStorage.removeItem('otto.term.renderer');
+      localStorage.setItem('otto_term_rtl_bidi', bidi ? '1' : '0');
+      localStorage.setItem('otto_base', location.origin);
+      (window as unknown as { __ottoTermProbe: unknown[] }).__ottoTermProbe = [];
+    }, bidi);
+    await page.route('**/api/v1/**', r => r.fulfill({ json: [] }));
+    const sockets = new Map<string, WebSocketRoute>();
+    const widths = new Map<string, number>();
+    const rows = ['ABCDE abcdefg 0123456789', 'Hello, world! שלום owner', 'ready? abc -- sample /studio/repo'];
+    await page.routeWebSocket(/\/ws\/term\//, socket => {
+      const sid = new URL(socket.url()).pathname.split('/').pop()!;
+      sockets.set(sid, socket);
+      socket.onMessage(message => {
+        const frame = JSON.parse(String(message));
+        if (frame.type === 'credit') socket.send(JSON.stringify({ type: 'credit', window: frame.window }));
+        if (frame.type === 'resize') widths.set(sid, frame.cols);
+        if (frame.type === 'scrollback') {
+          const body = sid === 'p1' ? rows.join('\r\n') : 'zZYXWVUT xyz987654321\r\n\x1b[31mABC\x1b[0m /// 444! קוד: 555';
+          const data = Buffer.from('\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H' + body).toString('base64');
+          socket.send(JSON.stringify({ type: 'scrollback', data, epoch: 1 }));
+        }
+      });
+    });
+    await page.goto('/e2e/fixtures/terminal-panes.html');
+    const pane = page.locator('[data-pane="p1"] .term-host');
+    const buffer = () => page.evaluate(() => {
+      type AgentProbe = { text(): string; renderer(): string; sessionId(): string; disposed: boolean };
+      const probes = (window as unknown as { __ottoTermProbe: AgentProbe[] }).__ottoTermProbe;
+      const active = probes.find(p => !p.disposed && p.sessionId() === 'p1');
+      const sibling = probes.find(p => !p.disposed && p.sessionId() === 'p2');
+      return { text: active?.text().trim(), renderer: active?.renderer(), sibling: sibling?.renderer() };
+    });
+    await expect.poll(async () => (await buffer()).text).toBe(rows.join('\n'));
+    await expect.poll(() => widths.get('p2') ?? 0).toBeGreaterThan(80);
+    const renderer = (await buffer()).renderer;
+    info.annotations.push({ type: 'renderer', description: renderer });
+    if (bidi) {
+      await expect(pane).toHaveClass(/rtl-bidi/);
+      expect(renderer).toBe('dom');
+    } else await expect(pane).not.toHaveClass(/rtl-bidi/);
+    await page.addStyleTag({ content: '.row .pane { flex: 0 0 744px; }' });
+    const clip = await pane.locator('.xterm-screen').boundingBox();
+    if (!clip) throw new Error('Missing terminal screen');
+    const capture = async (name: string) => {
+      // GPU-equipped runs can require actual atlas sharing. Ordinary CI also
+      // exercises layout and pixel stability on software-only runners.
+      if (!bidi && process.env.OTTO_E2E_REQUIRE_WEBGL === '1') {
+        expect(await buffer()).toMatchObject({ renderer: 'webgl', sibling: 'webgl' });
+      }
+      return page.screenshot({ path: info.outputPath(name + '.png'), clip: { ...clip, width: 390, height: 55 } });
+    };
+    const sibling = page.locator('[data-pane="p2"]');
+    const resize = (size: string) => sibling.evaluate((el, size) => { el.style.flexBasis = size; }, size);
+    await resize('460px');
+    await expect.poll(() => widths.get('p2')).toBe(80);
+    const before = await capture('before');
+    await resize('744px');
+    await expect.poll(() => widths.get('p2') ?? 0).toBeGreaterThan(80);
+    // Fragment both CSI and multi-byte text across separate live frames.
+    const update = '\x1b[?2026h\x1b[8;1H\x1b[2K\x1b[38;5;201mstep: ה✓ Z\x1b[0m\x1b[?2026l';
+    for (const byte of Buffer.from(update)) sockets.get('p1')!.send(Buffer.from([byte]));
+    await expect.poll(async () => (await buffer()).text).toBe(rows.join('\n') + '\n'.repeat(5) + 'step: ה✓ Z');
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    const after = await capture('after');
+    expect(before.equals(after), renderer + ' changed glyphs outside the updated row').toBe(true);
   });
 }

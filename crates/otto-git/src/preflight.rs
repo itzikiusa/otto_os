@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::local::{GitCmd, LocalGit, SpawnClass};
 
+mod batches;
+
 /// Blobs strictly larger than 5 MiB trigger a `large_blobs` preflight warning.
 pub const LARGE_BLOB_THRESHOLD_BYTES: u64 = 5 * 1024 * 1024;
 /// Maximum outgoing commits inspected in a single preflight call; a longer
@@ -60,6 +62,9 @@ pub struct PushPreflightResp {
     /// Some outgoing commits or blob sizes could not be checked (G-010).
     #[serde(default)]
     pub incomplete: bool,
+    /// Short commit IDs with a patch beyond the single-process budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oversized_patches: Vec<String>,
 }
 
 impl PushPreflightResp {
@@ -71,6 +76,7 @@ impl PushPreflightResp {
             control_paths: Vec::new(),
             large_blobs: Vec::new(),
             incomplete: false,
+            oversized_patches: Vec::new(),
         }
     }
 }
@@ -324,8 +330,16 @@ impl LocalGit {
         };
 
         let max_arg = format!("--max-count={MAX_COMMITS_SCANNED}");
-        let count_args = ["rev-list", "--count", &range_arg];
-        let list_args = ["rev-list", &max_arg, &range_arg];
+        let mut count_args = vec!["rev-list", "--count", range_arg.as_str()];
+        let mut list_args = vec!["rev-list", max_arg.as_str(), range_arg.as_str()];
+        let exclusion = req
+            .expected_target
+            .as_ref()
+            .and_then(|t| t.first_push_exclusion());
+        if let Some(pattern) = exclusion.as_deref() {
+            count_args.extend(["--not", pattern]);
+            list_args.extend(["--not", pattern]);
+        }
         let (count_res, list_res) = tokio::join!(
             self.run_raw_class(&count_args, &[], SpawnClass::LocalRead),
             self.run_raw_class(&list_args, &[], SpawnClass::LocalRead),
@@ -339,130 +353,39 @@ impl LocalGit {
                 ..PushPreflightResp::empty()
             });
         }
-        let commits_ahead = count_out.trim().parse::<usize>().unwrap_or(0);
-        if commits_ahead == 0 {
-            return Ok(PushPreflightResp::empty());
-        }
+        let commits_ahead = count_out
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| Error::Upstream("Git did not return a commit count".into()))?;
         let commits: Vec<String> = list_out
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
+        if commits.len() != commits_ahead.min(MAX_COMMITS_SCANNED) {
+            return Err(Error::Conflict(
+                "Outgoing history changed. Refresh and review the push again.".into(),
+            ));
+        }
         if commits.is_empty() {
             return Ok(PushPreflightResp::empty()); // a bare `git show` would read HEAD
         }
 
-        // Two spawns for the whole range, run concurrently via `tokio::join!`:
-        // `diff-tree --stdin` prints each commit's sha ahead of its entries,
-        // and `git show` over every commit starts each patch with a `\x1e`
-        // line, which no diff line can start with.
         let mut incomplete = commits_ahead > commits.len();
-        let revs: String = commits.iter().map(|s| format!("{s}\n")).collect();
-        let raw_cmd = GitCmd::read(&["diff-tree", "--stdin", "--root", "-r", "--raw", "-z"]);
-        // `--no-show-signature`: a user's `log.showSignature=true` prints the
-        // signature check ahead of a signed commit's record, which hid every
-        // patch from the scan. A record we cannot read fails the preflight
-        // instead of passing it unscanned.
-        let mut show = vec!["show", "--no-show-signature", "--format=%x1e%H"];
-        show.extend([
-            "--unified=0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-        ]);
-        show.extend(commits.iter().map(String::as_str));
-        let (dt_res, show_res) = tokio::join!(
-            self.exec(&raw_cmd, Some(revs.as_bytes())),
-            self.run_read(&show)
-        );
-        let (dt_ok, dt_bytes, dt_err, code) = dt_res?;
-        if !dt_ok {
-            let dt_out = String::from_utf8_lossy(&dt_bytes);
-            return Err(crate::local::upstream_err(&dt_err, &dt_out, code));
-        }
-        let show_out = show_res?;
+        // Target a fraction of the per-process ceiling for aggregate patches.
+        // An individual commit still gets the entire Git output budget.
+        let batches::Collected {
+            secrets,
+            control_paths,
+            blob_candidates,
+            oversized_patches,
+            ..
+        } = self
+            .collect_push_batches(&commits, 16 * 1024 * 1024)
+            .await?;
 
-        // Offload diff-tree parsing, control-path classification, and secret
-        // scanning off the Tokio runtime.
-        let scan_size = dt_bytes.len().saturating_add(show_out.len());
-        let (secrets, control_paths, blob_candidates) =
-            crate::local::off_runtime(scan_size, move || {
-                let dt_out = String::from_utf8_lossy(&dt_bytes);
-                let mut raw_by_commit: HashMap<String, Vec<(String, String, String)>> =
-                    HashMap::new();
-                for (commit, status, dst_oid, path) in parse_raw_diff_tree_z(&dt_out) {
-                    raw_by_commit
-                        .entry(commit)
-                        .or_default()
-                        .push((status, dst_oid, path));
-                }
-                let patches: HashMap<&str, &str> = show_out
-                    .strip_prefix('\u{1e}')
-                    .unwrap_or("")
-                    .split("\n\u{1e}")
-                    // An empty commit's record is its sha alone: when it is not the
-                    // last one, the split took its only newline.
-                    .map(|c| c.split_once('\n').unwrap_or((c, "")))
-                    .collect();
-                if commits.iter().any(|c| !patches.contains_key(c.as_str())) {
-                    return Err(Error::Upstream(
-                        "push preflight could not read the outgoing commits' patches".into(),
-                    ));
-                }
-
-                let mut secrets = Vec::new();
-                let mut secret_seen = HashSet::new();
-                let mut control_paths = Vec::new();
-                let mut control_seen = HashSet::new();
-                let mut blob_candidates: Vec<(String, String, String)> = Vec::new();
-                let mut blob_oids_seen = HashSet::new();
-
-                for sha in &commits {
-                    let short = &sha[..sha.len().min(7)];
-
-                    // 1. Touched files and new blob OIDs (diff-tree --raw -z).
-                    for (status, dst_oid, path) in raw_by_commit.remove(sha).unwrap_or_default() {
-                        if status == "D" {
-                            continue;
-                        }
-                        if control_paths.len() < MAX_FINDINGS_PER_BUCKET {
-                            if let Some(reason) = classify_control_path(&path) {
-                                if control_seen.insert(path.clone()) {
-                                    control_paths.push(PreflightFinding {
-                                        kind: "control_path".into(),
-                                        path: path.clone(),
-                                        detail: reason.into(),
-                                        commit: Some(short.to_string()),
-                                        line: None,
-                                        bytes: None,
-                                    });
-                                }
-                            }
-                        }
-                        if !dst_oid.chars().all(|c| c == '0')
-                            && blob_oids_seen.insert(dst_oid.clone())
-                        {
-                            blob_candidates.push((dst_oid, path, short.to_string()));
-                        }
-                    }
-
-                    // 2. Scan added diff lines for secrets.
-                    if let Some(patch) = patches.get(sha.as_str()) {
-                        if secrets.len() < MAX_FINDINGS_PER_BUCKET {
-                            scan_patch_for_secrets(
-                                patch,
-                                Some(short),
-                                &mut secrets,
-                                &mut secret_seen,
-                            );
-                        }
-                    }
-                }
-                Ok((secrets, control_paths, blob_candidates))
-            })
-            .await??;
-
+        incomplete |= !oversized_patches.is_empty();
         // 3. Batch-check blob sizes via `git cat-file --batch-check`.
         let mut large_blobs = Vec::new();
         if !blob_candidates.is_empty() {
@@ -499,23 +422,28 @@ impl LocalGit {
             control_paths,
             large_blobs,
             incomplete,
+            oversized_patches,
         })
     }
 
     /// Potential secrets on the staged side, checked before a commit (G-007).
     pub async fn refuse_staged_secrets(&self) -> Result<()> {
-        let patch = self
-            .run_read(&[
-                "diff",
-                "--cached",
-                "--unified=0",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-            ])
-            .await?;
+        let cmd = GitCmd::read(&[
+            "diff",
+            "--cached",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ])
+        .truncate_stdout(crate::local::GIT_STDOUT_CAP);
+        let (bytes, cut) = self.exec_truncated(&cmd, None).await?;
+        if cut {
+            return Err(Error::Conflict("commit refused: staged patch exceeds 128 MiB. Otto could not finish checking the staged content. Review your changes before committing.".into()));
+        }
+        let patch = String::from_utf8_lossy(&bytes);
         let (mut found, mut seen) = (Vec::new(), HashSet::new());
         scan_patch_for_secrets(&patch, None, &mut found, &mut seen);
         if found.is_empty() {
@@ -551,7 +479,11 @@ impl LocalGit {
             expected_target: target.cloned(),
             ..Default::default()
         };
-        let found = self.push_preflight(&req).await?.secrets;
+        let report = self.push_preflight(&req).await?;
+        if !report.oversized_patches.is_empty() {
+            return Err(Error::Conflict("A patch exceeded the review size limit. Review the incomplete check on the Git page before pushing.".into()));
+        }
+        let found = report.secrets;
         if found.is_empty() {
             return Ok(());
         }
@@ -942,6 +874,43 @@ mod tests {
             .unwrap();
         assert_eq!(r.commits_ahead, 70 + MAX_COMMITS_SCANNED);
         assert!(r.incomplete && !r.ok, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn push_preflight_splits_patches_and_keeps_first_publication_small() {
+        let td = tempfile::tempdir().unwrap();
+        let work = pushed_fixture(td.path());
+        fast_commits(&work, MAX_COMMITS_SCANNED + 5, "first.txt", "start");
+        let local = LocalGit::new(&work);
+        run_git(
+            &work,
+            &["update-ref", "refs/remotes/origin/develop", "HEAD"],
+        );
+        run_git(&work, &["config", "push.default", "current"]);
+        fast_commits(&work, 7, "next.txt", "added");
+        run_git(&work, &["checkout", "-qb", "release/demo"]);
+        let target = local.push_target().await.unwrap();
+        assert_eq!(target.remote_sha, None);
+        let r = local
+            .push_preflight(&PushPreflightReq {
+                expected_target: Some(target),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(r.commits_ahead, 7);
+        assert!(!r.incomplete);
+        let commits: Vec<String> = local
+            .run_read(&["rev-list", "-7", "HEAD"])
+            .await
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let split = local.collect_push_batches(&commits, 60).await.unwrap();
+        let full = local.collect_push_batches(&commits, 65536).await.unwrap();
+        assert!(!full.blob_candidates.is_empty());
+        assert_eq!(split.blob_candidates, full.blob_candidates);
     }
 
     /// G-010: a size check that could not run is "unknown", not "no large blobs".

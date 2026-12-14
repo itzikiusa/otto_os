@@ -707,6 +707,37 @@ atomic publication; private memories are not exported.
 
 ---
 
+### 7a. Reviewing remembered material (Settings ▸ Workspace context)
+
+**Review remembered material…** (next to *Workspace memory*) opens
+`modules/settings/memoryReview/`, a dialog over the existing routes only
+(`GET /memories`, `POST /memory/search`, `POST /memories`, `PATCH /memories/{id}`,
+`POST /memory/{id}/state`, `/forget`, `/forget/undo`):
+
+| Kind | Readable by | Where |
+|---|---|---|
+| Personal preference | only you (an administrator can manage it) | workspace memory, `visibility: private` |
+| Workspace decision | everyone in the workspace | workspace memory, shared |
+| Project convention | everyone in the workspace | workspace memory, shared |
+| Persona note | the personal agent's owner | Personal Agents ▸ Memory — not stored here |
+| Vault content | anyone who can open the vault folder | Vault notes (files) — not stored here |
+
+- **Suggest a memory** is a draft: kind, text, why it matters and where it came
+  from, with a preview of the exact scope ("this workspace only") and readers.
+  **Reject** sends nothing; **Approve and remember** sends one `POST /memories`
+  (`scope: workspace`, the kind's visibility, `source_ref` = the source).
+  Server-side suggestions (`state: suggested`, e.g. from an AGENTS.md import)
+  are approved with `state: accepted` or rejected with a forget (undoable).
+- **Remembered** shows each memory's readers, provenance (op, source), where it
+  was applied (`access_count`, `last_accessed_at`), conflict resolution
+  (`superseded_by`, `contradicted` / `stale`), expiry (read-only) and references
+  with no link or ref as *unavailable*. **Correct** patches the title/text;
+  **Forget…** soft-deletes after an inline confirm, with **Undo**; the source
+  documents are never touched, and the next search no longer returns it.
+- Limits: expiry can't be set (`MemoryPatch` has no `expires_at`); "applied"
+  is a count, not a per-session list; persona notes and Vault files are edited
+  where they live.
+
 ## 8. Capabilities & limitations
 
 **Capabilities**

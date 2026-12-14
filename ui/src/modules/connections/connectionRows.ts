@@ -24,6 +24,7 @@ export interface ListItem {
   kind: RowKind;
   /** "orders-db.internal:3306", "bastion → prod-mysql", "broker-1:9092". */
   host: string;
+  database?: string;
   sectionId: Id | null;
   environment: Connection['environment'];
   readOnly: boolean;
@@ -33,11 +34,13 @@ export interface ListItem {
 }
 
 export function fromConnection(c: Connection): ListItem {
+  const db = c.params?.database || c.params?.db;
   return {
     id: c.id,
     name: c.name,
     kind: c.kind,
     host: hostOf(c),
+    database: DATABASE_KINDS.includes(c.kind) && typeof db === 'string' ? db.trim() : '',
     sectionId: c.section_id,
     environment: c.environment,
     readOnly: c.read_only,
@@ -282,15 +285,30 @@ export function scoreMatch(
   const raw = f.q.trim().toLowerCase();
   if (!raw) return 0;
 
-  const tokens = raw.split(SEP_RE).filter(Boolean);
-  const queryTokens = tokens.length > 0 ? tokens : [raw];
+  // A complete address is one term. Splitting its digits allows a
+  // different host or a longer port to match across unrelated fields.
+  const queryTokens: string[] = [];
+  let address = false;
+  for (const term of raw.split(/\s+/)) {
+    if (/^(?:[^:]+|\[.+\]):\d+$/.test(term) || /^(?:\d{1,3}\.){3}\d{1,3}$/.test(term)) {
+      address = true;
+      if (!item.host.toLowerCase().split(' → ').some(h => h === term || h.replace(/:\d+$/, '') === term)) return null;
+    } else {
+      queryTokens.push(...term.split(SEP_RE).filter(Boolean));
+    }
+  }
+  if (!queryTokens.length) {
+    if (address) return 100;
+    queryTokens.push(raw);
+  }
 
-  const fields: { key: 'name' | 'section' | 'host' | 'env' | 'kind'; text: string; weight: number }[] = [
+  const fields: { key: 'name' | 'section' | 'host' | 'database' | 'env' | 'kind'; text: string; weight: number }[] = [
     { key: 'name', text: item.name, weight: 1.0 },
     { key: 'section', text: item.sectionId ? (idx!.paths.get(item.sectionId) ?? '') : '', weight: 0.78 },
+    { key: 'database', text: item.database ?? '', weight: 0.85 },
     { key: 'host', text: item.host, weight: 0.72 },
     { key: 'env', text: envAliases(item.environment), weight: 0.65 },
-    { key: 'kind', text: `${item.kind} ${KIND_LABEL[item.kind]}`, weight: 0.6 },
+    { key: 'kind', text: `${item.kind} ${KIND_LABEL[item.kind]}${item.kind === 'postgres' ? ' pg' : ''}`, weight: 0.6 },
   ];
 
   let total = 0;

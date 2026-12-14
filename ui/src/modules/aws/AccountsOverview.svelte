@@ -1,7 +1,8 @@
 <script lang="ts">
   import { rowMenu } from '../../lib/rowMenu';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
-  import ResourceAccess from '../../lib/components/ResourceAccess.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   // Accounts overview: one card per AWS account — identity (account id + role
   // from the caller ARN), region, per-service permission chips (green allowed /
   // grey denied / hollow unknown), "Sign in" when the probe says credentials
@@ -26,6 +27,8 @@
     ondelete: (a: AwsAccount) => void;
     onsignin: (a: AwsAccount) => void;
   }
+  const Access = lazyComponent(() => import('../../lib/components/ResourceAccess.svelte'));
+
   let { onadd, onedit, ondelete, onsignin }: Props = $props();
 
   // The account filter sits above the cards it narrows (only once there are
@@ -149,9 +152,9 @@
         >
           <div class="card-top">
             <span class="dot" style="background:{a.color || 'var(--text-dim)'}"></span>
-            <h2 class="name">{a.name}</h2>
+            <h2 class="name">{aws.accountLabels.get(a.id) ?? a.name}</h2>
             <EnvBadge env={a.environment} />
-            <button class="icon-btn more" onclick={(e) => menu(e, a)} aria-label={`Actions for ${a.name}`} title={`Actions for ${a.name}`}><Icon name="more" size={14} /></button>
+            <button class="icon-btn more" onclick={(e) => menu(e, a)} aria-label={`Actions for ${aws.accountLabels.get(a.id) ?? a.name}`} title={`Actions for ${aws.accountLabels.get(a.id) ?? a.name}`}><Icon name="more" size={14} /></button>
           </div>
           <dl class="meta">
             <dt>Identity</dt>
@@ -228,7 +231,7 @@
 
 {#if accessFor}
   <Modal title="Manage access" width={780} onclose={() => (accessFor = null)}>
-    <ResourceAccess kind="aws_account" resourceId={accessFor} />
+    <LazyMount lazy={Access} what="account access" variant="panel" props={{ kind: 'aws_account', resourceId: accessFor }} />
   </Modal>
 {/if}
 

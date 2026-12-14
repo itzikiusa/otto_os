@@ -70,7 +70,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import { copyTextOrThrow } from '../../lib/clipboard';
+  import { copyTextOrThrow, COPY_FAILED_BODY } from '../../lib/clipboard';
   import { formatBytes, formatSeconds } from '../../lib/metric-format';
   import { parseSetCookies } from '../../lib/api/apiVars';
   import { authedBlobUrl, authedText } from '../../lib/api/client';
@@ -399,37 +399,37 @@
 
   const MAX_FULL_COPY_BYTES = 10 * 1024 * 1024;
   let copyingBody = $state(false);
-  const canFetchFullBody = $derived(
-    !!resp && !!resp.truncated && !!resp.body_id && !!apiClient.wsId() && resp.size_bytes <= MAX_FULL_COPY_BYTES,
-  );
+  const canFetchFullBody = $derived(!!resp?.truncated && !!resp.body_id && !!apiClient.wsId() && resp.size_bytes <= MAX_FULL_COPY_BYTES);
+  const downloadHint = $derived(resp?.truncated && !resp.body_base64 && !(resp.body_id && apiClient.wsId())
+    ? 'Only the response preview is available.' : 'For the full body, choose More response actions → Download response…');
   async function copyBody(full = false): Promise<void> {
     if (!resp || copyingBody) return;
-    const r = resp;
-    const wantFull = full || (!isBodyFiltered && bodyView !== 'tree');
+    const r = resp, filtered = isBodyFiltered, hint = downloadHint;
+    const wantFull = full || (!filtered && bodyView !== 'tree');
     copyingBody = true;
     try {
       if (wantFull && r.truncated) {
-        if (r.body_id && apiClient.wsId() && r.size_bytes <= MAX_FULL_COPY_BYTES) {
-          const text = await authedText(`/workspaces/${apiClient.wsId()}/api-client/responses/${encodeURIComponent(r.body_id)}/raw`);
+        if (r.body_id && canFetchFullBody) {
+          let text: string;
+          try {
+            text = await authedText(`/workspaces/${apiClient.wsId()}/api-client/responses/${encodeURIComponent(r.body_id)}/raw`);
+          } catch {
+            toasts.error('Couldn’t load the full response', 'Nothing was copied. Try again or download the response from More response actions.');
+            return;
+          }
           await copyTextOrThrow(text);
           toasts.success('Full response body copied');
           return;
         }
         await copyTextOrThrow(r.body);
-        toasts.success('Response preview copied (truncated)', 'Download the response from More actions for the full payload.');
+        toasts.success('Response preview copied (truncated)', hint);
         return;
       }
-      const text = full
-        ? r.body
-        : isBodyFiltered
-          ? displayBody
-          : bodyView === 'raw'
-            ? r.body
-            : displayBody;
+      const text = full || (!filtered && bodyView === 'raw') ? r.body : displayBody;
       await copyTextOrThrow(text);
-      toasts.success(full ? 'Full response body copied' : isBodyFiltered ? 'Shown text copied' : 'Response body copied');
+      toasts.success(full ? 'Full response body copied' : filtered ? 'Shown text copied' : 'Response body copied');
     } catch {
-      toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
+      toasts.error('Couldn’t copy', r.truncated || filtered ? 'The clipboard isn’t available here. ' + hint : COPY_FAILED_BODY);
     } finally {
       copyingBody = false;
     }
@@ -651,7 +651,7 @@
           {#if resp.truncated}
             <div class="notice warn">
               <Icon name="info" size={14} />
-              <span>Showing the first 512 KB of {formatBytes(resp.size_bytes)}. Download the response from ⋯ to get all of it.</span>
+              <span>Showing the first 512 KB of {formatBytes(resp.size_bytes)}. {downloadHint}</span>
             </div>
           {/if}
           {#if isLargeUnformattedJson}

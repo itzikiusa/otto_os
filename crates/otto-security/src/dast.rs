@@ -984,6 +984,7 @@ pub(crate) fn parse_jsonl_line(
         path,
         line: None,
         end_line: None,
+        sarif_source: None,
         rule,
         title,
         description,

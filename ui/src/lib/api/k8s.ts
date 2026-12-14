@@ -10,6 +10,7 @@ import type {
   K8sActionResp,
   K8sCapabilities,
   K8sCluster,
+  K8sClusterRevision,
   K8sContainersResp,
   K8sDiscoverResp,
   K8sExecReq,
@@ -72,17 +73,18 @@ export const k8sApi = {
   discover: () => api.get<K8sDiscoverResp>('/k8s/discover'),
 
   // --- clusters ---------------------------------------------------------------
-  listClusters: () => api.get<K8sCluster[]>('/k8s/clusters'),
+  listClusters: (signal?: AbortSignal) => api.get<K8sCluster[]>('/k8s/clusters', signal),
   createCluster: (body: UpsertK8sClusterReq) => api.post<K8sCluster>('/k8s/clusters', body),
   importCluster: (body: ImportK8sClusterReq) =>
     api.post<K8sCluster>('/k8s/clusters/import', body),
   getCluster: (id: string) => api.get<K8sCluster>(`/k8s/clusters/${enc(id)}`),
-  updateCluster: (id: string, body: Partial<UpsertK8sClusterReq>) =>
+  updateCluster: (id: string, body: Partial<UpsertK8sClusterReq> & K8sClusterRevision) =>
     api.patch<K8sCluster>(`/k8s/clusters/${enc(id)}`, body),
+  refreshKubeconfig: (id: string, revision: K8sClusterRevision = {}) => api.post<K8sCluster>(`/k8s/clusters/${enc(id)}/refresh-kubeconfig`, revision),
   deleteCluster: (id: string) => api.del<void>(`/k8s/clusters/${enc(id)}`),
   testCluster: (id: string) => api.post<K8sTestResp>(`/k8s/clusters/${enc(id)}/test`, {}),
-  capabilities: (id: string, refresh = false) =>
-    api.get<K8sCapabilities>(`/k8s/clusters/${enc(id)}/capabilities${qs({ refresh: refresh || undefined })}`),
+  capabilities: (id: string, refresh = false, signal?: AbortSignal) =>
+    api.get<K8sCapabilities>(`/k8s/clusters/${enc(id)}/capabilities${qs({ refresh: refresh || undefined })}`, signal),
 
   // --- reads (View) -----------------------------------------------------------
   namespaces: (id: string, signal?: AbortSignal) =>

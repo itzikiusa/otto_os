@@ -272,21 +272,23 @@ class IdeGitController {
     return sum;
   });
 
-  /** Fast O(1) lookup maps for `IdeProjectTree.svelte` (letters + dirty folders), keyed in the
-   *  tree's spelling of each repo: see `ideGitTreeOverlay.ts`. One status per repo, not per row. */
-  readonly treeGitOverlay = $derived.by((): IdeTreeGitOverlay => {
-    const byId = new Map<string, { repo: Repo; aliases: string[] }>();
+  /** The tree and changed-files dialog must agree about repo membership and aliases. */
+  readonly treeGitRepos = $derived.by(() => {
+    const aliases = new Map<string, string[]>();
     for (const [alias, repo] of Object.entries(this.repoByRoot)) {
       if (!repo) continue;
-      const slot = byId.get(repo.id) ?? { repo, aliases: [] };
-      slot.aliases.push(alias);
-      byId.set(repo.id, slot);
+      const paths = aliases.get(repo.id) ?? [];
+      paths.push(alias);
+      aliases.set(repo.id, paths);
     }
-    for (const repo of this.repos) if (!byId.has(repo.id)) byId.set(repo.id, { repo, aliases: [] });
-    return buildIdeTreeGitOverlay(
-      [...byId.values()].map(({ repo, aliases }) => ({ path: repo.path, aliases, changes: git.statusById[repo.id]?.changes ?? null })),
-    );
+    return this.repos.map(({ id, path }) => ({
+      id, path, aliases: aliases.get(id) ?? [], changes: git.statusById[id]?.changes ?? null,
+    }));
   });
+
+  readonly treeGitOverlay = $derived.by((): IdeTreeGitOverlay =>
+    buildIdeTreeGitOverlay(this.treeGitRepos, ide.projectRoots.map((r) => r.path)),
+  );
 
   rootContainingPath(absPath: string): IdeProjectRoot | null {
     const clean = normSlash(absPath);

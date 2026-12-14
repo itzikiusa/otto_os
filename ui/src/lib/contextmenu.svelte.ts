@@ -28,6 +28,8 @@ export interface MenuItem {
   /** Dim trailing text on the row: a shortcut (⌘\\, ⌥-click) or a short
    *  qualifier. Not part of the accessible name's verb. */
   hint?: string;
+  /** Additional text a filter can match, e.g. the address beside an alias. */
+  searchText?: string;
   /** Tooltip for the row — most useful on a DISABLED row, to say why (a
    *  disabled row is still hoverable, so the reason isn't lost). */
   title?: string;

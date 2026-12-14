@@ -149,9 +149,9 @@
     and choose <strong>MCP setup</strong> for Claude Code, Codex or an Otto workspace.
     Create a scoped token below.
   </p>
-  <h4 class="sec">Install snippet</h4>
+  <h4 class="sec">Install snippet · Local bridge</h4>
   <p class="muted small">
-    Add this to the external agent’s <code>.mcp.json</code> and replace the token placeholder.
+    Use this on the Mac running the local bridge. Add it to the agent’s <code>.mcp.json</code> and replace the token placeholder.
   </p>
   <div class="snippet">
     <button class="btn small copy" onclick={() => void copy(snippet, '.mcp.json')}>
@@ -162,8 +162,9 @@
 
   <h4 class="sec">HTTP access</h4>
   <p class="muted small">
-    External MCP clients can connect over HTTP with a bearer token — no local subprocess. The
-    loopback URL is always available; opt in to network access for remote clients.
+    Direct HTTP uses no local bridge. <code>localhost</code> and <code>127.0.0.1</code> always refer to the
+    computer running the client. For another Mac, use the Otto host’s active HTTPS address from
+    <a href="#/settings/daemon">Daemon settings</a>.
   </p>
   <div class="urlrow">
     <code class="url" data-testid="mcp-http-url">{httpUrl}</code>

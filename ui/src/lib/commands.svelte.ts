@@ -11,6 +11,8 @@ export interface Command {
   detail?: string;
   /** extra fuzzy-match terms */
   keywords?: string;
+  /** In-memory search identity. Never serialize the raw destination. */
+  artifact?: import('./artifactSearch').Artifact;
   /** display-only shortcut hint, e.g. "⌘T" */
   shortcut?: string;
   /** A status row that can't run (e.g. "Couldn’t load sessions"): shown dim,
@@ -61,10 +63,13 @@ class CommandRegistry {
    *  opened in this document. Command sets that cost a request to build
    *  (connections) wait for it instead of fetching at boot (perf F8). */
   wanted = $state(false);
+  /** Promote pending idle work on each opening, even after switching workspaces. */
+  onDemand?: () => void;
 
   /** A command surface opened: let on-demand command sets load. */
   want(): void {
     if (!this.wanted) this.wanted = true;
+    this.onDemand?.();
   }
 }
 

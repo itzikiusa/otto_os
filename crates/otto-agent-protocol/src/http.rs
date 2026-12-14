@@ -100,6 +100,7 @@ pub fn api_router(ctx: Arc<dyn RuntimeCtx>) -> Router {
             post(prompt).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/runtime-sessions/{id}/interrupt", post(interrupt))
+        .route("/runtime-sessions/{id}/mcp/reload", post(reload_mcp))
         .route("/runtime-sessions/{id}/requests/{request_id}", post(answer))
         .route("/runtime-sessions/{id}/close", post(close))
         .route("/runtime-sessions/{id}/reopen", post(reopen))
@@ -578,6 +579,31 @@ async fn interrupt(
         interrupted,
         background_tasks,
     }))
+}
+
+#[derive(serde::Serialize)]
+struct McpReloadResp {
+    tool_count: usize,
+}
+
+async fn reload_mcp(
+    State(ctx): State<Arc<dyn RuntimeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<McpReloadResp>> {
+    require_human(&ctx, &auth)?;
+    let s = authorized(&ctx, &user, &id).await?;
+    if s.created_by != user.id {
+        return Err(ApiErr(Error::Forbidden(
+            "Only the thread owner can reconnect Otto.".into(),
+        )));
+    }
+    ctx.roles()
+        .check(&user, &s.workspace_id, WorkspaceRole::Editor)
+        .await?;
+    let tool_count = ctx.agent_runtime().reload_mcp(&id).await?;
+    Ok(Json(McpReloadResp { tool_count }))
 }
 
 async fn answer(
@@ -1068,8 +1094,15 @@ mod tests {
         .map_err(|e| e.into_response().status())
     }
 
-    #[tokio::test]
-    async fn thread_meta_patch_allow_list_rbac_and_live_event() {
+    async fn owner_fixture() -> (
+        tempfile::TempDir,
+        DbPool,
+        Arc<RecHost>,
+        TestRuntimeCtx,
+        RuntimeSession,
+        User,
+        User,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_str().unwrap().to_string();
         let opts = sqlx::sqlite::SqliteConnectOptions::new()
@@ -1122,6 +1155,39 @@ mod tests {
             roles: Arc::new(Roles { editor: true }),
         };
 
+        (dir, pool, host, ctx, s, owner, other)
+    }
+
+    #[tokio::test]
+    async fn reload_mcp_requires_the_human_owner_and_workspace_edit() {
+        let (_dir, _pool, host, ctx, s, owner, mut other) = owner_fixture().await;
+        other.is_root = true;
+        let viewer = TestRuntimeCtx {
+            rt: ctx.rt.clone(),
+            roles: Arc::new(Roles { editor: false }),
+        };
+        for (ctx, user, scoped, expected) in [
+            (&ctx, &other, false, StatusCode::FORBIDDEN),
+            (&ctx, &owner, true, StatusCode::FORBIDDEN),
+            (&viewer, &owner, false, StatusCode::FORBIDDEN),
+            // The owner reaches the runtime. This fixture has no live Codex process.
+            (&ctx, &owner, false, StatusCode::CONFLICT),
+        ] {
+            let result = reload_mcp(
+                State(Arc::new(ctx.clone()) as Arc<dyn RuntimeCtx>),
+                Extension(AuthUser(user.clone())),
+                Extension(auth(user, scoped)),
+                Path(s.id.clone()),
+            )
+            .await;
+            assert_eq!(result.into_response().status(), expected);
+        }
+        assert!(host.1.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn thread_meta_patch_allow_list_rbac_and_live_event() {
+        let (_dir, pool, host, ctx, s, owner, other) = owner_fixture().await;
         // Only the client-owned keys, with their types: 400 before anything is written.
         for bad in [
             serde_json::json!({"meta": {"source": "connection-diagnose"}}),

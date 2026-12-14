@@ -1,6 +1,6 @@
 [package]
 name = "otto-desktop"
-version = "0.7.25"
+version = "0.8.0-rc.1"
 edition = "2021"
 license = "MIT"
 
@@ -11,6 +11,8 @@ license = "MIT"
 tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
+sha2 = "0.10.9"
+uuid = "1"
 tauri = { version = "2.12.5", features = ["macos-private-api", "tray-icon", "unstable", "devtools"] }
 tauri-plugin-notification = "2.8.0"
 tauri-plugin-opener = "2.7.2"

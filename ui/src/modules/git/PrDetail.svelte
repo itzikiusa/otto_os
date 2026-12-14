@@ -1,5 +1,6 @@
 <script lang="ts">
-  // One pull request in the PR workspace (provider-neutral /repos/{id}/prs/* routes).
+  import { rightPanel } from '../../lib/stores/rightPanel.svelte';
+  import { intended, reportAction } from '../../lib/receipts/send';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { onTabKey } from '../../lib/tabKeys';
   import { api, isAbortError } from '../../lib/api/client';
@@ -51,7 +52,6 @@
   import { handleEditKeydown, isCompactPrHeaderTab, prCloseLabels, type PrTabId } from './gitUiHelpers';
   import { createPrAiOverlay } from './prAiOverlay.svelte';
   import { NEXT_LABEL, prStatusLine, reviewPlacement } from './prStatus';
-
   type PrTabDraft = { editMode: boolean; editTitle: string; editDesc: string; newComment: string; showRequestChanges: boolean; requestChangesBody: string };
   interface Props {
     repoId: string; number: number; onloaded?: (pr: PrSummary) => void; onview?: (tab: PrTabId) => void;
@@ -61,25 +61,22 @@
   let { repoId, number, onloaded, onview, lead, ondetails, initialDraft = null, ondraft }: Props = $props();
   $effect(() => (ondetails?.(sideCard), () => ondetails?.(null)));
   let disposed = false;
-  onDestroy(() => { disposed = true; });
-
-  type Tab = PrTabId;
-  const TABS: { id: Tab; label: string }[] = [
+  const TABS: { id: PrTabId; label: string }[] = [
     { id: 'summary', label: 'Conversation' }, { id: 'timeline', label: 'Commits' },
     { id: 'code', label: 'Files' }, { id: 'review', label: 'AI review' },
   ];
   const tabKey = (): string => `otto_pr_tab_${repoId}_${number}`;
-  function savedTab(): Tab {
+  function savedTab(): PrTabId {
     try {
       const s = localStorage.getItem(tabKey());
       if (s === 'files' || s === 'commits') return 'code';
-      return TABS.some((t) => t.id === s) ? (s as Tab) : 'summary';
+      return TABS.some((t) => t.id === s) ? (s as PrTabId) : 'summary';
     } catch { return 'summary'; }
   }
-  let activeTab: Tab = $state(untrack(savedTab));
+  let activeTab: PrTabId = $state(untrack(savedTab));
   $effect(() => onview?.(activeTab));
   let compactInfoOpen = $state(false);
-  function selectTab(t: Tab): void {
+  function selectTab(t: PrTabId): void {
     activeTab = t;
     compactInfoOpen = false;
     try { localStorage.setItem(tabKey(), t); } catch { /* not persisted */ }
@@ -108,10 +105,8 @@
     })));
   }
   const loadPrFile = $derived(prDiffFileLoader(repoId, number));
-  let diffAbort: AbortController | null = null;
-  let prAbort: AbortController | null = null;
-  let commitsAbort: AbortController | null = null;
-  onDestroy(() => { diffAbort?.abort(); prAbort?.abort(); commitsAbort?.abort(); });
+  let diffAbort: AbortController | null = null, prAbort: AbortController | null = null, commitsAbort: AbortController | null = null;
+  onDestroy(() => { disposed = true; diffAbort?.abort(); prAbort?.abort(); commitsAbort?.abort(); });
   let loading = $state(true);
   let prError = $state<string | null>(null);
   let diffLoading = $state(false);
@@ -154,22 +149,35 @@
   onDestroy(() => reviewReconciler.clear());
   let diffFor = '';
   let commitsFor = '';
+  /** 403/404/410 (direct or wrapped inside a 502 upstream error) mean access was revoked or the PR is gone. */
+  function isPrUnavailableError(e: unknown): boolean {
+    if (!e || typeof e !== 'object' || typeof (e as { status?: unknown }).status !== 'number') return false;
+    const status = (e as { status: number }).status;
+    if (status === 403 || status === 404 || status === 410) return true;
+    const msg = typeof (e as { message?: unknown }).message === 'string' ? (e as { message: string }).message : '';
+    return status === 502 && /^(?:upstream:\s*)?(?:[a-z][a-z0-9_-]*\s+(?:403|404|410)\b|(?:http|status)\s+(?:403|404|410)\b|.*?\b(?:returned|status|http|failed\s*\()\s*(?:403|404|410)\b)/i.test(msg);
+  }
+  function resetPrSubstate(): void {
+    diffAbort?.abort(); commitsAbort?.abort(); checksSeq++;
+    diffFor = ''; commitsFor = ''; diff = null; diffHead = ''; diffAsked = ''; diffLoading = false; diffError = null;
+    commits = null; commitsError = null; checks = null; checksForKey = ''; checksLoading = false; checksError = null;
+    pending = null; headNote = null; commitSha = null; commitDiff = null; commitError = null; commitLoading = false; compactInfoOpen = false;
+  }
+  function clearStalePrState(rid: string, num: number): void {
+    invalidatePr(rid, num); resetPrSubstate(); pr = null; editMode = false; mergeOpen = false; showRequestChanges = false;
+  }
   $effect(() => {
-    const rid = repoId;
-    const num = number;
+    const rid = repoId; const num = number;
     untrack(() => {
-      reviewReconciler.resetFor(rid, num);
-      diffFor = ''; commitsFor = ''; diff = null; diffHead = ''; diffAsked = ''; commits = null;
+      reviewReconciler.resetFor(rid, num); resetPrSubstate(); prError = null;
       const key = prKey(rid, num);
       const hit = prDetailCache.get(key);
-      if (hit) pr = hit.value;
+      const validHit = hit && hit.value.number === num ? hit : undefined;
+      pr = validHit ? validHit.value : null;
       const ch = prCommitsCache.get(key);
       if (ch?.fresh) { commits = ch.value; commitsFor = key; }
-      if (hit?.fresh) {
-        loading = false; prError = null;
-        notePrHead(rid, num, hit.value.head_sha ?? '');
-        onloaded?.(forRow(hit.value));
-      } else void load(rid, num, !!hit);
+      if (validHit?.fresh) { loading = false; notePrHead(rid, num, validHit.value.head_sha ?? ''); onloaded?.(forRow(validHit.value)); }
+      else void load(rid, num, !!validHit);
     });
   });
   // Defer diff/commits fetches until the user opens the Code / Timeline tab.
@@ -181,76 +189,52 @@
   });
 
   async function load(rid: string, num: number, quiet = false, fresh = false): Promise<boolean> {
-    prAbort?.abort();
-    const ctl = new AbortController();
-    prAbort = ctl;
+    prAbort?.abort(); const ctl = new AbortController(); prAbort = ctl;
     if (!quiet) loading = true;
     try {
       const raw = await api.get<PrDetail>(`/repos/${rid}/prs/${num}${fresh ? '?fresh=true' : ''}`, ctl.signal);
       if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return false;
+      if (raw.number != null && raw.number !== num) { clearStalePrState(rid, num); prError = `Received pull request #${raw.number} instead of #${num}.`; return false; }
       const next = reviewReconciler.reconcile(rid, num, raw, isMe, myName, () => {
         if (!disposed && rid === repoId && num === number) { invalidatePr(rid, num); void load(rid, num, true, true); }
       });
-      prDetailCache.set(prKey(rid, num), next);
-      pr = next;
-      prError = null;
-      pending = null;
-      onloaded?.(forRow(next));
-      const head = next.head_sha ?? '';
-      const shown = diff ? diffHead : diffAsked;
+      prDetailCache.set(prKey(rid, num), next); pr = next; prError = null; pending = null; onloaded?.(forRow(next));
+      const head = next.head_sha ?? ''; const shown = diff ? diffHead : diffAsked;
       if (head && shown && shown !== head) await loadDiff(rid, num);
-      else {
-        notePrHead(rid, num, head);
-        if (head && diff && !diffHead) diffHead = head;
-      }
+      else { notePrHead(rid, num, head); if (head && diff && !diffHead) diffHead = head; }
       return true;
     } catch (e) {
       if (isAbortError(e) || ctl.signal.aborted) return false;
-      if (!disposed && rid === repoId && num === number) prError = loadErrorText(e);
+      if (!disposed && rid === repoId && num === number) { if (isPrUnavailableError(e)) clearStalePrState(rid, num); prError = loadErrorText(e); }
       return false;
-    } finally {
-      if (!disposed && prAbort === ctl) { loading = false; prAbort = null; }
-    }
+    } finally { if (!disposed && prAbort === ctl) { loading = false; prAbort = null; } }
   }
 
   async function loadDiff(rid: string, num: number): Promise<boolean> {
-    diffAbort?.abort();
-    const ctl = new AbortController();
-    diffAbort = ctl;
-    diffLoading = true;
+    diffAbort?.abort(); const ctl = new AbortController(); diffAbort = ctl; diffLoading = true;
     const asked = (diffAsked = pr?.head_sha ?? '');
     try {
       const next = await prDiffSummary(rid, num, ctl.signal, asked || undefined, prIgnoreWhitespace());
       if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return false;
-      diff = next;
-      diffHead = asked || prDiffHead(rid, num);
-      diffError = null;
-      return true;
+      diff = next; diffHead = asked || prDiffHead(rid, num); diffError = null; return true;
     } catch (e) {
       if (isAbortError(e) || ctl.signal.aborted) return false;
       if (!disposed && rid === repoId && num === number) diffError = loadErrorText(e);
       return false;
-    } finally {
-      if (!disposed && diffAbort === ctl) { diffLoading = false; diffAbort = null; }
-    }
+    } finally { if (!disposed && diffAbort === ctl) { diffLoading = false; diffAbort = null; } }
   }
 
   async function loadCommits(rid: string, num: number): Promise<void> {
-    commitsAbort?.abort();
-    const ctl = new AbortController();
-    commitsAbort = ctl;
+    commitsAbort?.abort(); const ctl = new AbortController(); commitsAbort = ctl;
     try {
       const next = await api.get<PrCommit[]>(`/repos/${rid}/prs/${num}/commits`, ctl.signal);
       prCommitsCache.set(prKey(rid, num), next);
       if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return;
-      commits = next;
-      commitsError = null;
+      commits = next; commitsError = null;
     } catch (e) {
       if (isAbortError(e) || ctl.signal.aborted) return;
       if (!disposed && rid === repoId && num === number) commitsError = loadErrorText(e);
-    } finally {
-      if (commitsAbort === ctl) commitsAbort = null;
-    }
+    } finally { if (commitsAbort === ctl) commitsAbort = null; }
   }
 
   // CI checks: loaded per (PR, head_sha) so a pushed head refreshes checks automatically, with inline Retry.
@@ -285,20 +269,26 @@
   /** Said once the files followed a push (pr-head-follow.ts). */
   let headNote = $state<string | null>(null);
   $effect(() => {
-    const rid = repoId;
-    const num = number;
+    const rid = repoId; const num = number;
     const poller = pollWhileVisible(async (signal) => {
       if (disposed || !pr) return;
       prDetailCache.delete(prKey(rid, num));
-      const raw = await api.get<PrDetail>(`/repos/${rid}/prs/${num}`, signal);
-      if (disposed || rid !== repoId || num !== number || !pr) return;
-      const { detail: next, ownReviewSettled } = reviewReconciler.reconcileWithMeta(rid, num, raw, isMe, myName);
-      prDetailCache.set(prKey(rid, num), next);
-      onloaded?.(forRow(next));
-      if (headMoved(pr.head_sha, next.head_sha)) return void followHead(rid, num);
-      if (ownReviewSettled && next.state === pr.state && next.comments.length === pr.comments.length) { pr = next; pending = null; return; }
-      const moved = next.updated_at !== pr.updated_at || next.state !== pr.state || next.comments.length !== pr.comments.length;
-      pending = moved ? next : null;
+      try {
+        const raw = await api.get<PrDetail>(`/repos/${rid}/prs/${num}`, signal);
+        if (disposed || signal.aborted || rid !== repoId || num !== number || !pr) return;
+        if (raw.number != null && raw.number !== num) { clearStalePrState(rid, num); prError = `Received pull request #${raw.number} instead of #${num}.`; return false; }
+        const { detail: next, ownReviewSettled } = reviewReconciler.reconcileWithMeta(rid, num, raw, isMe, myName);
+        prDetailCache.set(prKey(rid, num), next);
+        onloaded?.(forRow(next));
+        if (headMoved(pr.head_sha, next.head_sha)) return void followHead(rid, num);
+        if (ownReviewSettled && next.state === pr.state && next.comments.length === pr.comments.length) { pr = next; pending = null; return; }
+        const moved = next.updated_at !== pr.updated_at || next.state !== pr.state || next.comments.length !== pr.comments.length;
+        pending = moved ? next : null;
+      } catch (e) {
+        if (isAbortError(e) || signal.aborted) return;
+        if (!disposed && rid === repoId && num === number && isPrUnavailableError(e)) { clearStalePrState(rid, num); prError = loadErrorText(e); }
+        return false;
+      }
     }, { ms: POLL_MS });
     return () => poller.stop();
   });
@@ -336,6 +326,7 @@
     const m = u.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?\/?$/);
     return m?.[1] ?? repoLabel;
   });
+  rightPanel.inspect('git', () => ({ kind: 'pr', repo: repoSlug, number, pr: pr && pr.number === number ? pr : null }));
   const closeCopy = $derived(prCloseLabels(prRepo?.provider));
   const compactHead = $derived(!editMode && isCompactPrHeaderTab(activeTab));
   // The phone shell already names the PR. Keep Review and its files visible
@@ -471,6 +462,11 @@
   }
   // A sheet over whatever tab you're on (it used to jump to Summary).
   const openRequestChanges = (): void => { showRequestChanges = true; };
+  function reviewAction(kind: 'approve' | 'decline' | 'changes') {
+    const repo = repoId, n = number, head = diffHead || pr?.head_sha;
+    const post = intended({ kind, repo, number: n });
+    return (send: () => Promise<unknown>) => post(send, () => !disposed && repo === repoId && n === number && head === (diffHead || pr?.head_sha));
+  }
   const prWhere = (): string => `${repoLabel} on ${providerName} · PR #${number}${pr ? ` “${pr.title}”` : ''}`;
   const withdraw = (kind: 'approved' | 'changes'): Promise<void> => withdrawMyReview(kind, {
     repoId, number, where: prWhere(), author: pr?.author ?? null, get: () => pr, patch: patchNow, isMe,
@@ -486,6 +482,7 @@
   const aiOverlay = createPrAiOverlay({ repoId: () => repoId, prNumber: () => number, where: prWhere, onPosted: () => { invalidatePr(repoId, number); void load(repoId, number, true, true); } });
 
   async function action(kind: 'approve' | 'decline'): Promise<void> {
+    const post = reviewAction(kind);
     const approve = kind === 'approve';
     const ok = await confirmOutward({
       verb: approve ? 'Approve PR' : closeCopy.verb,
@@ -499,14 +496,14 @@
     busy = kind;
     try {
       invalidatePr(repoId, number);
-      await api.post(`/repos/${repoId}/prs/${number}/${kind}${approve ? pinQuery(diffHead || pr?.head_sha) : ''}`);
+      await post(() => api.post(`/repos/${repoId}/prs/${number}/${kind}${approve ? pinQuery(diffHead || pr?.head_sha) : ''}`));
       if (approve) { rememberReviewedHead(repoId, number, diffHead || pr?.head_sha || ''); reviewReconciler.note(repoId, number, 'approved'); }
       if (disposed) return;
       toasts.success(`PR ${approve ? 'approved' : closeCopy.toastDone}`, `#${number}`);
       if (pr) patchNow(approve ? withMyReview(pr, 'approved', isMe, myName) : { ...pr, state: 'declined' });
       await load(repoId, number, true, true);
     } catch (e) {
-      toastError(approve ? 'Couldn’t approve the PR' : closeCopy.toastFail, e);
+      reportAction(e, approve ? 'Couldn’t approve the PR' : closeCopy.toastFail);
     } finally {
       if (!disposed) busy = '';
     }
@@ -514,6 +511,7 @@
 
   async function requestChanges(): Promise<void> {
     if (busy !== '') return;
+    const post = reviewAction('changes');
     showRequestChanges = false; // one dialog at a time; the draft stays bound
     const ok = await confirmOutward({
       verb: 'Request changes',
@@ -526,7 +524,7 @@
     busy = 'request-changes';
     try {
       invalidatePr(repoId, number);
-      await api.post(`/repos/${repoId}/prs/${number}/request-changes`, { body: requestChangesBody.trim() || null });
+      await post(() => api.post(`/repos/${repoId}/prs/${number}/request-changes`, { body: requestChangesBody.trim() || null }));
       rememberReviewedHead(repoId, number, diffHead || pr?.head_sha || ''); reviewReconciler.note(repoId, number, 'changes');
       if (disposed) return;
       toasts.success('Changes requested', `PR #${number}`);
@@ -535,17 +533,14 @@
       if (pr) patchNow(withMyReview(pr, 'changes', isMe, myName));
       await load(repoId, number, true, true);
     } catch (e) {
-      toastError('Couldn’t request changes', e);
+      reportAction(e, 'Couldn’t request changes');
       if (!disposed) showRequestChanges = true;
     } finally {
       if (!disposed) busy = '';
     }
   }
 
-  function openMerge(strategy?: MergeStrategy): void {
-    mergeStrategy = strategy;
-    mergeOpen = true;
-  }
+  function openMerge(strategy?: MergeStrategy): void { mergeStrategy = strategy; mergeOpen = true; }
 
   // ── Local: check out the branch (fetch, switch with edits stashed, verify) ─
   async function checkoutBranch(): Promise<void> {
@@ -664,7 +659,7 @@
 {/snippet}
 
 {#snippet sideCard()}
-  {#if pr}
+  {#if pr && pr.number === number}
     <PrSideColumn {pr} {checks} {checksLoading} {checksError} onrefreshchecks={() => void loadChecks(repoId, number, true)} {commits} {providerName} {repoId} where={prWhere()} onreviewerschanged={() => { invalidatePr(repoId, number); void load(repoId, number, true); }}
       ontimeline={() => selectTab('timeline')} onreview={() => selectTab('review')}
       checkingOut={busy === 'checkout'} oncheckout={() => void checkoutBranch()} onpreview={previewUrls.length > 0 ? openPreview : undefined} />
@@ -672,11 +667,10 @@
 {/snippet}
 
 <div class="prd" bind:this={prdEl} data-pr={number} data-diff-head={diffHead || null}>
-  {#if !pr && (loading || prError)}
-    <div class="prd-pad">
-      <LoadState what="this pull request" variant="page" rows={5} {loading} error={prError} empty onretry={() => void load(repoId, number)} />
-    </div>
-  {:else if pr}
+  {#if (!pr || pr.number !== number) && (loading || prError)}
+    {#if lead}<div class="prd-empty-lead">{@render lead()}</div>{/if}
+    <div class="prd-pad"><LoadState what="this pull request" variant="page" rows={5} {loading} error={prError} empty onretry={() => void load(repoId, number, false, true)} /></div>
+  {:else if pr && pr.number === number}
     <header class="prd-head" class:compact={compactHead} class:reading={phoneFiles}>
       <div class="prd-row prd-row-top">
         {@render lead?.()}
@@ -825,12 +819,12 @@
   {/if}
 </div>
 
-{#if showRequestChanges && pr}
+{#if showRequestChanges && pr && pr.number === number}
   <PrRequestChanges {number} bind:body={requestChangesBody} busy={busy === 'request-changes'} onsubmit={requestChanges} onclose={() => (showRequestChanges = false)}
     hint="Posts to PR #{number} on {repoLabel} · visible to the author and reviewers" />
 {/if}
 
-{#if mergeOpen && pr}
+{#if mergeOpen && pr && pr.number === number}
   <PrMergeModal {repoId} {number} {pr} initialStrategy={mergeStrategy} reviewedHead={diffHead} provider={prRepo?.provider ?? null}
     onreload={() => { mergeOpen = false; activeTab = savedTab(); refreshAll(); }}
     onclose={() => { mergeOpen = false; activeTab = savedTab(); }}
@@ -840,6 +834,7 @@
 
 <style>
   .prd { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; }
+  .prd-empty-lead { display: flex; align-items: center; gap: 8px; padding: 10px 16px 0; }
   .prd-pad { padding: 16px; }
   .prd-head { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 12px 16px 0; border-block-end: 1px solid var(--separator); }
   .prd-head.compact { gap: 4px; padding: 6px 16px; }

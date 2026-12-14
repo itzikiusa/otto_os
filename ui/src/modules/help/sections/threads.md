@@ -21,9 +21,10 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 ## Getting started
 
 1. Open **Threads** in the **Work** group of the sidebar (or press `⌘K` and run **Go to Threads**).
-2. Click **New thread**, pick the agent and model on the agent chip, check the folder, and type your opening prompt. To keep the work apart, pick **New worktree** in the checkout chip: when you send, Otto names a branch from your message, makes the worktree and starts the thread in it.
-3. Press `⌘K` in Threads: it opens on your threads, what needs you first. `↵` opens one, `⌘↵` opens it beside the current one.
-4. `⌘`-click a thread (or choose **Open beside**) to read up to 4 threads side by side in **Split** or **Grid**.
+2. If you see **What should we build?**, the composer is ready. If a conversation is open, choose **New thread**. Check the folder and use the agent button to pick an agent and model. Type your opening prompt.
+3. To keep work separate in a Git repository, choose **New worktree** from the checkout menu. When you send, Otto creates a branch and worktree and starts the thread there.
+4. Press `⌘K` in Threads: it opens on your threads, what needs you first. `↵` opens one, `⌘↵` opens it beside the current one.
+5. `⌘`-click a thread (or choose **Open beside**) to read up to 4 threads side by side in **Split** or **Grid**.
 
 ## Everything it can do
 
@@ -51,7 +52,7 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 
 **Composer**
 - **The composer**: **+** attaches a file, mentions a file or agent, turns on **Plan mode** or changes the thread's access; the one button says what it will do: **Send**, **Stop** while the agent works, or **Queue** / **Steer** when you type while it works (**↵** the default, **⌘↵** the other; set in ⋯ › **View**).
-- Type `/` for Otto's commands and, under "<Agent> commands", the agent's own commands and skills; picking one types `/name ` for you to finish.
+- Type `/` for Otto's commands and, under "‹Agent› commands", the agent's own commands and skills; picking one types `/name ` for you to finish.
 - In an empty composer **↑** brings back the prompts you sent in this thread (**↓** goes forward).
 - Type `@` to attach workspace files; paste or drop images and PDFs anywhere on the thread (a type the agent cannot take is refused by name).
 - Your unsent message, attachments and choices are saved per thread and come back after a reload or restart. `/clear` makes the next message start a fresh conversation in the same thread.
@@ -62,7 +63,7 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 - Just ask: "do this with a Codex subagent and a Gemini subagent". The thread's agent checks which providers and models are enabled, delegates, and is woken when each one finishes.
 - Or delegate yourself: **Delegate to…** (the people icon, or type `@cod`, `@opus`) adds provider chips; Send opens one subagent each. Their answers go to the thread's agent — tick **Answer to me only** to keep them with you.
 - A turn's subagents are one row in the timeline: provider icons, "3 subagents · 2 working", elapsed. Open it for one row each; a row opens its full answer.
-- Under the timeline: "Waiting on 2 subagents · <titles> · **Stop**". **Stop** (here or the composer's) stops the thread and all its subagents.
+- Under the timeline: "Waiting on 2 subagents · ‹titles› · **Stop**". **Stop** (here or the composer's) stops the thread and all its subagents.
 - **Open** puts a subagent in a tab on the right while the thread stays put; ⌘-click opens it in the main view. Settings ▸ Threads makes the main view the default on this device. Inside a subagent, the first line says whose subagent it is, with **Open parent**.
 - **Continue with another provider**: pick another agent's model on the model chip and your next message continues the same thread there, after a **Context handoff** divider that shows what was handed over.
 - **Compare models**: choose 2–10 workers beside the agent chip. **Repeat last** duplicates the previous model and login. Every worker has a read-only thread. Pick any in the strip to switch between up to four open panes. The strip above them has **Ask every model…**, **Compare answers** and **Continue with this answer**; the thread's ⋯ has **Open side by side** too.

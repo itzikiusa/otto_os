@@ -21,7 +21,7 @@
   import { toasts } from '../../../lib/toast.svelte';
   import { ideGit } from '../git/ideGitController.svelte';
   import { ide } from '../ideStore.svelte';
-  import { isJenkinsProjectFile } from '../jenkins/ideJenkinsModel';
+  import { isJenkinsProjectFile } from '../jenkins/jenkinsFile';
   import { openGoToLine } from '../search/ideQuickOpen.svelte';
   import {
     applyIdeLspLink, ideEolLabel, ideLanguageLabel, ideLanguageSettingsSection, ideLspItem, ideLspLangFor,

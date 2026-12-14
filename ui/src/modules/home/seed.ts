@@ -5,8 +5,7 @@
 // then pointed at that dashboard.
 
 import { api } from '../../lib/api/client';
-import { k8sApi } from '../../lib/api/k8s';
-import type { DbDashboard, Feature } from '../../lib/api/types';
+import type { DbDashboard, Feature, K8sCluster } from '../../lib/api/types';
 import type { HomeBoxKind } from '../../lib/home/kinds';
 
 export interface SeedData {
@@ -29,16 +28,15 @@ export function seedBoxes(can: (f: Feature) => boolean, data: SeedData): SeedBox
   return out;
 }
 
-/** Ask the daemon whether clusters / dashboards exist. A failed read counts
- *  as "none" — the widget can still be added from Add widget. */
-export async function probeSeedData(wsId: string | null, can: (f: Feature) => boolean): Promise<SeedData> {
-  const [clusters, dashboardId] = await Promise.all([
-    can('kubernetes')
-      ? k8sApi.listClusters().then((l) => l.length > 0, () => false)
-      : Promise.resolve(false),
-    can('database') && wsId
-      ? api.get<DbDashboard[]>(`/workspaces/${encodeURIComponent(wsId)}/db/dashboards`).then((l) => l[0]?.id ?? null, () => null)
-      : Promise.resolve(null),
+/** Keep these two optional reads independent. If there is nothing to
+ *  suggest, distinguish an interrupted request from an empty result. */
+export async function probeSeedData(wsId: string | null, can: (f: Feature) => boolean): Promise<SeedData | null> {
+  let failed = false;
+  const first = <T>(path: string) => api.get<T[]>(path).then(rows => rows[0], () => { failed = true; });
+  const [cluster, dashboard] = await Promise.all([
+    can('kubernetes') && first<K8sCluster>('/k8s/clusters'),
+    can('database') && wsId && first<DbDashboard>(`/workspaces/${encodeURIComponent(wsId)}/db/dashboards`),
   ]);
-  return { clusters, dashboardId };
+  if (failed && !cluster && !dashboard) return null;
+  return { clusters: !!cluster, dashboardId: dashboard ? dashboard.id : null };
 }

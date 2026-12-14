@@ -711,6 +711,21 @@ pub(crate) async fn head_tree(cwd: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&result).trim().to_string())
 }
 
+/// Keep the source index's timestamp as well as its stat cache. Git rechecks
+/// same-size edits made in the index's timestamp tick. Giving the copy a new
+/// timestamp can make those edits look unchanged on coarse filesystems.
+fn copy_index(source: &Path, target: &Path) -> std::io::Result<bool> {
+    let mut input = match std::fs::File::open(source) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut output = std::fs::File::create(target)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.set_modified(input.metadata()?.modified()?)?;
+    Ok(true)
+}
+
 /// Snapshot the working copy into a Git tree using a private index. This
 /// captures staged, unstaged and untracked source without moving refs or
 /// changing the user's index. Tree IDs make restart checkpoints portable.
@@ -721,7 +736,12 @@ pub(crate) async fn tree(cwd: &Path) -> Result<String> {
     // skip unchanged files instead of hashing the whole working copy.
     let source = git(cwd, &["rev-parse", "--git-path", "index"]).await?;
     let source = cwd.join(String::from_utf8_lossy(&source).trim());
-    if tokio::fs::copy(&source, &index).await.is_err() && head_commit(cwd).await?.is_some() {
+    let target = index.clone();
+    let copied = tokio::task::spawn_blocking(move || copy_index(&source, &target))
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?
+        .map_err(|e| Error::Internal(format!("copy flow index: {e}")))?;
+    if !copied && head_commit(cwd).await?.is_some() {
         checked(
             output(
                 command(cwd)
@@ -1106,6 +1126,42 @@ pub(crate) fn clip(s: &str, max: usize) -> &str {
 mod tests {
     use super::*;
     use crate::types::Severity;
+
+    #[tokio::test]
+    async fn snapshot_catches_same_size_edits_in_the_index_timestamp_tick() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd = cwd.path();
+        git(cwd, &["init", "-q"]).await.unwrap();
+        git(cwd, &["config", "core.checkStat", "minimal"])
+            .await
+            .unwrap();
+        git(cwd, &["config", "core.trustctime", "false"])
+            .await
+            .unwrap();
+        // Emulate a coarse filesystem without relying on the runner's clock.
+        let tick = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let set_tick = |path| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(tick)
+                .unwrap()
+        };
+        let file = cwd.join("a.txt");
+        std::fs::write(&file, "base\n").unwrap();
+        set_tick(&file);
+        git(cwd, &["add", "a.txt"]).await.unwrap();
+        let index = cwd.join(".git/index");
+        set_tick(&index);
+        std::fs::write(&file, "fast\n").unwrap();
+        set_tick(&file);
+
+        let snap = tree(cwd).await.unwrap();
+        assert_eq!(
+            git(cwd, &["show", &format!("{snap}:a.txt")]).await.unwrap(),
+            b"fast\n"
+        );
+        assert_eq!(git(cwd, &["show", ":a.txt"]).await.unwrap(), b"base\n");
+    }
 
     #[tokio::test]
     async fn the_mirror_skips_hidden_and_large_loose_files() {

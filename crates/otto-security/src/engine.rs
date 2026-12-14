@@ -103,9 +103,12 @@ where
         }
         _ = tokio::time::sleep(timeout) => {
             updates.cancel();
-            interrupted = Some(Error::internal_public(
-                "Scanner preparation reached the time limit.",
-            ));
+            interrupted = Some(Error::internal_public(format!(
+                "Scanner preparation reached the time limit ({} s) while updating scanner tools \
+                 or databases. Check the network connection and scan again, or raise the time \
+                 limit in Security settings.",
+                timeout.as_secs()
+            )));
             None
         }
         result = &mut prepared => Some(result),
@@ -232,7 +235,7 @@ impl Engine {
             mode: crate::ScanMode::Cached,
         };
         let key = crate::store::encode(&(
-            "4",
+            "5",
             &version.version,
             &cache,
             rules.as_ref().map(|rules| &rules.digest),
@@ -812,6 +815,7 @@ fn trivy_args(
     for entry in BASE_EXCLUDED_DIRS {
         args.extend(["--skip-dirs".into(), format!("**/{entry}")]);
     }
+    args.extend(dev_dependency_args(settings));
     for entry in excludes {
         args.extend([
             "--skip-dirs".into(),
@@ -824,9 +828,73 @@ fn trivy_args(
     args
 }
 
+/// Dependency scopes follow the "include tests" setting: development and test
+/// dependencies ship in CI images, build tools and test runners, so a project that
+/// scans its tests also wants their vulnerable dependencies reported.
+///
+/// Trivy 0.77 drops development-only dependencies by default.
+/// - `--include-dev-deps` restores them for npm, Yarn and Gradle lockfiles (the only
+///   ecosystems the flag supports in 0.77).
+/// - Cargo has no flag: Trivy reads the `Cargo.toml` beside a `Cargo.lock` only to mark
+///   `[dev-dependencies]` (and direct dependencies) and then drops the dev-only ones.
+///   Hiding `Cargo.toml` from Trivy reports every locked package. Trivy has no
+///   `Cargo.toml` misconfiguration checks, and gitleaks still scans it for secrets.
+/// - Maven `<scope>test</scope>` and pnpm/Bun dev entries stay unreported: Trivy 0.77
+///   has no option for them.
+fn dev_dependency_args(settings: &ScanSettings) -> Vec<String> {
+    if !settings.include_tests || !settings.checks.contains(&Check::Vulnerability) {
+        return Vec::new();
+    }
+    vec![
+        "--include-dev-deps".into(),
+        "--skip-files".into(),
+        "**/Cargo.toml".into(),
+    ]
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    fn trivy_args_for(include_tests: bool, checks: Vec<Check>) -> Vec<String> {
+        let settings = ScanSettings {
+            include_tests,
+            checks,
+            ..ScanSettings::default()
+        };
+        trivy_args(
+            Path::new("/repo"),
+            Path::new("/cache"),
+            Path::new("/out/report.json"),
+            Path::new("/out/config.yaml"),
+            &settings,
+            &["vendor/**".into()],
+        )
+    }
+
+    #[test]
+    fn trivy_reports_dev_and_test_dependencies_when_tests_are_included() {
+        let has = |args: &[String], flag: &str| args.iter().any(|a| a == flag);
+        let skips_cargo_toml = |args: &[String]| {
+            args.windows(2)
+                .any(|w| w[0] == "--skip-files" && w[1] == "**/Cargo.toml")
+        };
+        let with = trivy_args_for(true, vec![Check::Vulnerability, Check::Secret]);
+        assert!(has(&with, "--include-dev-deps"));
+        assert!(skips_cargo_toml(&with));
+        // Still offline, and the scan root stays the last argument.
+        assert!(has(&with, "--offline-scan"));
+        assert_eq!(with.last().map(String::as_str), Some("/repo"));
+
+        // Production-only scans keep Trivy's default dependency scope.
+        let production = trivy_args_for(false, vec![Check::Vulnerability, Check::Secret]);
+        assert!(!has(&production, "--include-dev-deps"));
+        assert!(!skips_cargo_toml(&production));
+        // So do scans without the vulnerability check: Cargo.toml stays visible.
+        let secrets = trivy_args_for(true, vec![Check::Secret, Check::Misconfiguration]);
+        assert!(!has(&secrets, "--include-dev-deps"));
+        assert!(!skips_cargo_toml(&secrets));
+    }
 
     #[tokio::test]
     async fn refresh_release_retries_a_missing_binary_and_leaves_no_attempt_on_cancel() {

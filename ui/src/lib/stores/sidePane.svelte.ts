@@ -16,7 +16,7 @@ import { untrack } from 'svelte';
 import { router } from '../router.svelte';
 import { viewport } from './viewport.svelte';
 import { toasts } from '../toast.svelte';
-import { isEmbedded, isPopout } from '../desktop';
+import { isEmbedded, isPopout, ottoPane } from '../desktop';
 import { paneSurfaceVisible, nativeSideFocused } from '../nativePanePolicy';
 import { paneWindowMenuItems } from '../nativePaneMenu';
 import { nativePane, nativePaneAvailable, observeNativePane, startNativePaneState, type PaneState, type PaneBounds } from '../nativePane';
@@ -92,7 +92,7 @@ class SidePaneStore {
   private leaveReqSeq = 0;
 
   constructor() {
-    if (isEmbedded || isPopout || typeof window === 'undefined') return;
+    if (isEmbedded || isPopout || ottoPane || typeof window === 'undefined') return;
     const saved = parseSaved(lsGet(winKey(SIDE_PANE_KEY)));
     this.route = saved.route;
     this.share = saved.share;
@@ -102,7 +102,7 @@ class SidePaneStore {
   // Booleans as $derived (not plain getters over `width`): readers — the
   // 'split' / 'side-pane-commands' registry effects in App — then re-run only
   // when the answer flips, not on every px of a window resize.
-  private supportedNow = $derived(!isEmbedded && !isPopout && (viewport.isDesktop || (nativePaneAvailable && this.route !== null)));
+  private supportedNow = $derived(!isEmbedded && !isPopout && !ottoPane && (viewport.isDesktop || (nativePaneAvailable && this.route !== null)));
   private fitsNow = $derived(this.width === 0 || fitsTwoPanes(this.width));
   private showingNow = $derived(this.supportedNow && !this.detached && this.route !== null && this.fitsNow && this.key !== this.primaryKey);
 
@@ -524,7 +524,7 @@ class SidePaneStore {
    * teardown. Call once from the main shell.
    */
   listen(hooks: HostHooks): () => void {
-    if (isEmbedded || isPopout) return () => {};
+    if (isEmbedded || isPopout || ottoPane) return () => {};
 
     router.setDelegate({
       claims: (route) => this.active && paneKey(route) === this.key,

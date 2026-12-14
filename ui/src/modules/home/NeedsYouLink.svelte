@@ -32,7 +32,11 @@
   class:has={count > 0}
   data-testid="needs-you-inbox-link"
   title="Everything waiting on you, from every part of Otto, is on Home → Needs you"
-  onclick={() => router.go('home')}
+  onclick={() => {
+    // This link promises every request in its count, even after a filtered visit.
+    today.workQuery = '';
+    router.go('home');
+  }}
 >
   <Icon name="bell" size={12} />
   <span>{label}</span>

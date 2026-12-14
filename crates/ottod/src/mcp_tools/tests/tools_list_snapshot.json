@@ -196,6 +196,7 @@
     "otto_search_confluence",
     "otto_search_issues",
     "otto_search_memory",
+    "otto_security_review_status",
     "otto_security_run_cases",
     "otto_send_message",
     "otto_set_personal_agent_autonomy",
@@ -589,6 +590,7 @@
     "otto_search_confluence",
     "otto_search_issues",
     "otto_search_memory",
+    "otto_security_review_status",
     "otto_security_run_cases",
     "otto_send_message",
     "otto_set_personal_agent_autonomy",
@@ -762,6 +764,7 @@
     "otto_run_workflow",
     "otto_search_codebase",
     "otto_search_confluence",
+    "otto_security_review_status",
     "otto_security_run_cases",
     "otto_set_personal_agent_autonomy",
     "otto_set_personal_agent_slack_as_me",
@@ -4824,6 +4827,10 @@
         "notify_on_change": {
           "type": "boolean"
         },
+        "keep_background_jobs": {
+          "type": "boolean",
+          "description": "Shell only. Keep background jobs after successful shell exit. Defaults to false."
+        },
         "cwd": {
           "type": "string"
         },
@@ -4884,6 +4891,10 @@
         },
         "notify_on_change": {
           "type": "boolean"
+        },
+        "keep_background_jobs": {
+          "type": "boolean",
+          "description": "Shell only. Keep background jobs after successful shell exit. Defaults to false."
         },
         "skill": {
           "type": [
@@ -5259,6 +5270,21 @@
           "description": "Personal agent id or name (otto.list_personal_agents)."
         },
         "schedule_id": {
+          "type": "string"
+        }
+      }
+    },
+    "otto_security_review_status": {
+      "type": "object",
+      "required": [
+        "project_id",
+        "scan_id"
+      ],
+      "properties": {
+        "project_id": {
+          "type": "string"
+        },
+        "scan_id": {
           "type": "string"
         }
       }

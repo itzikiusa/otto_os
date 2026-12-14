@@ -2739,6 +2739,9 @@ pub struct ScheduledTask {
     pub max_retries: i64,
     /// Deliver the report only when it meaningfully differs from the last ok run.
     pub notify_on_change: bool,
+    /// For a scheduled shell only, release child processes after the shell exits successfully.
+    #[serde(default)]
+    pub keep_background_jobs: bool,
     /// Internal dispatch/settlement ownership; never accepted from API clients.
     #[serde(skip)]
     pub schedule_generation: i64,

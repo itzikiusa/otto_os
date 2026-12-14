@@ -346,6 +346,7 @@ pub async fn run_with_routes(
                 path: ep_url.to_string(),
                 line: ep.line,
                 end_line: None,
+                sarif_source: None,
                 rule: rule.into(),
                 title: format!("Auth-annotated route {} returned HTTP {} without credentials", ep.path, resp.status().as_u16()),
                 description: format!(
@@ -556,6 +557,7 @@ pub(crate) fn inspect_headers(root: &Path, url: &Url, headers: &HeaderMap) -> Ve
                 path: url.to_string(),
                 line: None,
                 end_line: None,
+                sarif_source: None,
                 rule: check.rule.into(),
                 title: check.description.into(),
                 description: check.description.into(),

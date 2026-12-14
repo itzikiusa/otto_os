@@ -21,6 +21,7 @@ export interface ScheduledTaskInput {
   sandbox?: string;
   max_retries?: number;
   notify_on_change?: boolean;
+  keep_background_jobs?: boolean;
 }
 
 export const scheduledTasksApi = {

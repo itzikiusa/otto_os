@@ -111,6 +111,13 @@ a live Jira metadata panel. The tab id `mockups` is kept as a deep-link alias fo
 list itself is a **tree** — epics with folders and children — see
 [§4.13](#413-epic-tree--epics-folders-and-swarm-publishing).
 
+When tab storage is available, an unsent Jira comment survives a reload in the
+same tab. Otto keeps drafts separate by user, workspace, story, Jira account
+and issue. Clearing the field or receiving confirmation of a successful post
+removes the matching draft. If delivery is uncertain, check Jira before
+recording the outcome in **Home → Action receipts**. Reloading never sends a
+comment. The receipt contains no draft text.
+
 ### 4.1 Importing a story (search by project/space — no key prefix)
 
 **UI** — Click **Import** in the sidebar. The **Import story** dialog:
@@ -729,6 +736,32 @@ prefer it for real modelling and export a GLB back into the scene; otherwise the
 agent edits `scene.json`.
 
 ---
+
+### 4.15 From a Jira story to its branch, PR and workspace
+
+If Jira is unavailable, the saved story remains open. The details panel
+shows the last successful Jira check in this view or, on a first-load
+failure, when Otto saved the story. Use **Retry** beside the failure to
+check that source again. If only **Development** fails, retry it there.
+The story, current comment draft and other details stay in place. You can
+still open a branch, file or build already saved in **Workspace tasks**
+without waiting for Jira.
+
+The Jira **Development** card has **Open in Otto…** (or **Start a draft…** when
+Jira lists no branch). It lists each branch Jira links to the story and ties it
+to a registered repository **only by the repository's remote** — never by
+name. When the remote matches nothing exactly, or several repositories share
+it, or only the name matches, the row asks you to **Choose repository…**;
+two repositories named alike (in the same or different workspaces) never
+exchange links. Your choice — or **Remove link** — is kept per person and
+story on this device, so it survives a reload, a story switch and a workspace
+switch; it is re-checked against the repositories you can see each time, so a
+repository that is gone, moved or no longer visible shows as a lost link
+rather than silently matching another one. **Open branch** / **Open PR #n**
+switch to the repository's own workspace first, then open Git; Back returns to
+the story. Nothing here creates a branch or worktree, starts a session, or
+writes to Jira or the forge. A story with no branch gets a **draft only**: an
+editable branch name and agent prompt to copy.
 
 ### Stopping a conversational turn
 

@@ -17,7 +17,7 @@ function setup(fail: (title: string, attempt: number) => boolean) {
     if (fail(request.title, attempt)) throw new Error('temporary provider failure');
     successes.push(request.title); return {id: request.title};
   };
-  const context: Record<string, any> = {kind: 'terminal', unavailableChat: false, effort: null, busy: false, total: 2, chosen: ['claude'], counts: {claude: 2}, provider: 'claude',
+  const context: Record<string, any> = {kind: 'terminal', supervised: false, unavailableChat: false, effort: null, busy: false, total: 2, chosen: ['claude'], counts: {claude: 2}, provider: 'claude',
     providerReadiness: () => ({available: true}), inferProviderFamily: (p: string) => p, auth: {meta: null}, extraDirs: ['/shared'], dirDraft: '/pending', title: 'Review', prompt: 'Check ownership', cwd: '~/repo',
     accountIds: {claude: 'account-a'}, networkProfileId: 'net-a', mcpProfileIds: [], browser: true, BROWSER_PROVIDERS: ['claude', 'codex', 'agy'], supportsModel: true, model: 'model-a', scratchMode: true,
     pendingSpawns: [], batchFailures: [], batchSuccesses: [], batchProgress: null,
@@ -26,7 +26,7 @@ function setup(fail: (title: string, attempt: number) => boolean) {
     ws: {scratch: {root_path: '/home/owner'}, openSessionWithPrompt: launch, createSessionQuiet: launch,
       setViewMode: () => {}, openSession: (id: string) => opened.push(id), navigateToSession: (id: string) => opened.push(id)},
     toasts: {error: (...args: unknown[]) => errors.push(args)}, toastError: (...args: unknown[]) => errors.push(args), loadErrorText,
-    localStorage: {setItem: () => {}}, PREFS_KEY: 'fixture', onclose: () => {closes++;},
+    savePrefs: (prefs: unknown) => { context.savedPrefs = prefs; }, onclose: () => {closes++;},
   };
   runInNewContext(ts.transpileModule(functions, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText, context);
   return {context, calls, successes, opened, errors, closes: () => closes};
@@ -46,10 +46,12 @@ test('mixed batch keeps recovery open and retries only the failed submitted conf
 test('all-success batch opens each session once and closes', async () => {
   const h = setup(() => false); await h.context.create();
   assert.deepEqual(h.successes, ['Review 1', 'Review 2']); assert.equal(h.closes(), 1);
+  assert.deepEqual({ ...h.context.savedPrefs }, { provider: 'claude', browser: true });
 });
 test('all-failed batch stays open and can complete on retry', async () => {
   const h = setup((_title, attempt) => attempt === 1); await h.context.create();
   assert.equal(h.closes(), 0); assert.equal(h.successes.length, 0);
+  assert.equal(h.context.savedPrefs, undefined);
   await (h.context.retryFailed ? h.context.retryFailed() : h.context.create());
   assert.deepEqual(h.successes, ['Review 1', 'Review 2']); assert.equal(h.closes(), 1);
 });

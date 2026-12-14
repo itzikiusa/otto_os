@@ -26,6 +26,7 @@
   import Icon from './Icon.svelte';
   import ProjectBadge from './ProjectBadge.svelte';
   import { rowMenu } from '../rowMenu';
+  import { inboxDensity } from '../stores/inboxDensity.svelte';
   import type { WordTone } from '../statusWords';
 
   interface Props {
@@ -42,6 +43,8 @@
     child?: boolean;
     childKind?: 'internal' | 'external';
     compact?: boolean;
+    /** Keep list-specific spacing in consumers with their own density control. */
+    ownDensity?: boolean;
     /** Two lines: title … word, then `line3` (no project line). */
     twoLine?: boolean;
     /** Needs you / finished unread: the title goes bold. */
@@ -84,6 +87,7 @@
     childKind,
     child: nested = false,
     compact = false,
+    ownDensity = false,
     twoLine = false,
     strong = false,
     selected = false,
@@ -123,6 +127,7 @@
   class:in-pane={inPane && !selected && !checked}
   class:on-page={onPage}
   data-testid={testid}
+  data-inbox-density={ownDensity ? undefined : inboxDensity.value}
   data-child-kind={childKind}
   data-state={state}
   data-class={cls}
@@ -519,5 +524,24 @@
     .tr-row.compact { --tr-fold-h: var(--hit-min); }
     .compact:not(.child) .tr-fold { inset-block-start: calc(50% - var(--tr-fold-h) / 2); }
     .compact:not(.child) .tr-check { inset-block-start: calc(50% - 8px); }
+  }
+  /* Spacing never changes content, wrapping rules, row identity, or the
+     separate compact-inbox layout. Keep touch and phone geometry intact. */
+  @media (min-width: 641px) and (hover: hover) and (pointer: fine) {
+    .tr-row[data-inbox-density="compact"] { --tr-pad-block: var(--sp-2); }
+    .tr-row[data-inbox-density="comfortable"] { --tr-pad-block: var(--sp-5); }
+    .tr-row[data-inbox-density="compact"].two-line .tr-main { min-block-size: 48px; }
+    .tr-row[data-inbox-density="comfortable"]:not(.child) .tr-actions { inset-block-end: var(--sp-4); }
+    .tr-row[data-inbox-density="compact"]:not(.child) .tr-actions { inset-block-end: var(--sp-1); }
+    .compact:not(.child):is([data-inbox-density="compact"], [data-inbox-density="comfortable"]) .tr-main {
+      padding-block: var(--tr-pad-block);
+    }
+    .compact:not(.child):is([data-inbox-density="compact"], [data-inbox-density="comfortable"]) .tr-fold {
+      inset-block-start: calc(var(--tr-pad-block) + 9px - var(--tr-fold-h) / 2);
+    }
+    .compact:not(.child):is([data-inbox-density="compact"], [data-inbox-density="comfortable"]) .tr-check {
+      inset-block-start: calc(var(--tr-pad-block) + 1px);
+    }
+    .tr-row.child[data-inbox-density="comfortable"] .tr-main { min-block-size: 40px; }
   }
 </style>

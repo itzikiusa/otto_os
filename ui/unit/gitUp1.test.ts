@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
+import { loadSource } from './sourceHarness.ts';
 
 const createPr = new URL('../src/modules/git/CreatePr.svelte', import.meta.url);
 
@@ -16,13 +17,44 @@ function createState(preflightOk: boolean) {
     git: { push: async (_id: string, body: object) => { calls.push(`push ${JSON.stringify(body)}`); } },
     api: { post: async () => { calls.push('open pr'); return { number: 1, title: 'T' }; } },
     invalidateFocusPrs: () => {},
-    toasts: { push: () => {}, warn: () => {} },
+    createErrorScope: 'first-sheet',
+    toasts: { push: () => {}, warn: () => {}, resolveErrors: () => {} },
     toastError: (t: string) => calls.push(`error ${t}`),
     router: { go: () => {} },
     oncreated: () => {},
   });
   return { state, calls };
 }
+
+test('Create PR retry keeps other sheets, unrelated notices and the new Open PR action', async () => {
+  const { state } = createState(true);
+  const { toasts } = loadSource(new URL('../src/lib/toast.svelte.ts', import.meta.url), {});
+  state.toasts = toasts;
+  state.toastError = (title: string, e: Error, scope: string) => toasts.error(title, e.message, scope);
+  const other = toasts.error('Couldn’t open the pull request', 'Already open', 'second-sheet');
+  const unrelated = toasts.info('Saved draft');
+  const success = state.api.post;
+  try {
+    for (const reason of ['Already open', 'Permission denied']) {
+      state.api.post = async () => { throw new Error(reason); };
+      await state.create();
+      assert.equal(toasts.toasts.length, 3);
+      assert.equal(toasts.toasts[2].body, reason);
+    }
+    state.api.post = success;
+    await state.create();
+    assert.equal(toasts.toasts.length, 3);
+    assert.equal(toasts.toasts[0].id, other);
+    assert.equal(toasts.toasts[1].id, unrelated);
+    assert.equal(toasts.toasts[2].action.label, 'Open PR');
+    const destinations: string[] = [];
+    state.router.go = (route: string) => destinations.push(route);
+    await toasts.runAction(toasts.toasts[2].id);
+    assert.deepEqual(destinations, ['git/r1/pr/1']);
+  } finally {
+    toasts.dismissAll();
+  }
+});
 
 test('G-008: Create PR runs the push safety check and stops when it is declined', async () => {
   const { state, calls } = createState(false);

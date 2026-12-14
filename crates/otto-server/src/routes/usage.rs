@@ -437,6 +437,10 @@ pub fn read_routes() -> axum::Router<ServerCtx> {
         .route("/usage/report", get(report))
         .route("/usage/metrics", get(metrics))
         .route("/usage/limits", get(limits))
+        .route(
+            "/usage/budgets/unattended",
+            get(unattended).put(put_unattended),
+        )
         .route("/usage/limits/claude-check", put(limits_claude_check))
         .route("/usage/limits/claude-check/run", post(limits_claude_run))
         .into_router()
@@ -457,7 +461,7 @@ struct ActiveProvidersEntry(
 );
 static ACTIVE_PROVIDERS_CACHE: Mutex<Option<ActiveProvidersEntry>> = Mutex::new(None);
 
-async fn active_limit_providers_cached(
+pub(crate) async fn active_limit_providers_cached(
     manager: &Arc<otto_sessions::SessionManager>,
 ) -> ActiveProvidersSnap {
     let (rev, weak) = (manager.providers().revision(), Arc::downgrade(manager));
@@ -663,6 +667,29 @@ pub async fn install(
 // service itself — config, spend-vs-cap status and the admission check — is
 // `crate::budget` (architecture-3-03); these are its two HTTP faces.
 // ---------------------------------------------------------------------------
+
+pub async fn unattended(
+    State(ctx): State<ServerCtx>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<otto_core::api::UnattendedStatus>> {
+    require_root(&user)?;
+    Ok(Json(
+        budget::unattended::status(&ctx, &user.id, None).await?,
+    ))
+}
+
+pub async fn put_unattended(
+    auth: crate::auth::CurrentAuthContext,
+    State(ctx): State<ServerCtx>,
+    CurrentUser(user): CurrentUser,
+    Json(update): Json<otto_core::api::UnattendedUpdate>,
+) -> ApiResult<Json<otto_core::api::UnattendedStatus>> {
+    require_root(&user)?;
+    crate::auth::require_human(&auth.0)?;
+    Ok(Json(
+        budget::unattended::status(&ctx, &user.id, Some(update)).await?,
+    ))
+}
 
 /// `GET /usage/budgets` — the budget config plus live status rows (spend vs cap)
 /// over the configured window (root). Status is computed even when enforcement is

@@ -42,7 +42,7 @@ const MAX_REMEMBERED: usize = 200;
 /// label → route of every open pop-out.
 static OPEN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// Serializes read-modify-write persistence on `popouts.json` across debounced
-/// async `schedule_save` tasks and main-thread `on_close_requested` calls.
+/// async `schedule_save` tasks and main-thread close requests.
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -161,14 +161,27 @@ fn remembered(route: &str) -> Option<WinFrame> {
     load_store_at(&store_path()).frames.get(route).cloned()
 }
 
-/// Persist a pop-out's current frame under its route.
-fn save_frame(app: &AppHandle, label: &str) {
+/// Capture the live frame even on a close request. The editor may still
+/// cancel, so the same window must remain available to focus and resize.
+pub fn save_frame(app: &AppHandle, label: &str) {
+    save_frame_with(
+        label,
+        || app.get_window(label).as_ref().and_then(live_frame),
+        remember,
+    );
+}
+
+fn save_frame_with(
+    label: &str,
+    capture: impl FnOnce() -> Option<WinFrame>,
+    save: impl FnOnce(&str, WinFrame),
+) {
     let Some(route) = with_open(|o| o.get(label).cloned()) else {
         return;
     };
-    if let Some(frame) = app.get_window(label).as_ref().and_then(live_frame) {
+    if let Some(frame) = capture() {
         if !frame.fullscreen {
-            remember(&route, frame);
+            save(&route, frame);
         }
     }
 }
@@ -187,9 +200,8 @@ pub fn schedule_save(app: &AppHandle, label: &str) {
     });
 }
 
-/// Close: keep the final frame, forget the label.
-pub fn on_close_requested(app: &AppHandle, label: &str) {
-    save_frame(app, label);
+/// Only a confirmed close releases the route. The native frame is gone now.
+pub fn on_destroyed(label: &str) {
     with_open(|o| o.remove(label));
 }
 
@@ -264,13 +276,17 @@ fn build(
     Ok(win)
 }
 
-/// Focus an existing pop-out for `route`, if one is open.
-fn focus_existing(app: &AppHandle, route: &str) -> Option<String> {
-    let label = with_open(|o| {
+fn open_label(route: &str) -> Option<String> {
+    with_open(|o| {
         o.iter()
             .find(|(_, r)| r.as_str() == route)
             .map(|(l, _)| l.clone())
-    })?;
+    })
+}
+
+/// Focus an existing pop-out for `route`, if one is open.
+fn focus_existing(app: &AppHandle, route: &str) -> Option<String> {
+    let label = open_label(route)?;
     match app.get_webview_window(&label) {
         Some(win) => {
             let _ = win.unminimize();
@@ -532,6 +548,52 @@ pub fn handle_open_urls(app: &AppHandle, urls: &[tauri::Url]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canceled_close_keeps_the_route_for_focus_and_later_frame_saves() {
+        let (label, route) = ("popout-501", "snip/example");
+        assert!(route_ok(route));
+        with_open(|o| o.insert(label.into(), route.into()));
+        // Cancel the first close, move the window, then close it again.
+        let mut saved = Vec::new();
+        for x in [30, 150] {
+            save_frame_with(
+                label,
+                || {
+                    Some(WinFrame {
+                        label: label.into(),
+                        x,
+                        y: 30,
+                        w: 900,
+                        h: 700,
+                        fullscreen: false,
+                    })
+                },
+                |key, frame| saved.push((key.to_owned(), frame.x)),
+            );
+            assert_eq!(open_label(route).as_deref(), Some(label));
+        }
+        on_destroyed(label);
+        assert_eq!(open_label(route), None);
+        // A delayed resize timer for a destroyed label must be a no-op.
+        save_frame_with(
+            label,
+            || panic!("already gone"),
+            |_, _| panic!("extra write"),
+        );
+        assert_eq!(saved, [(route.to_string(), 30), (route.to_string(), 150)]);
+    }
+
+    #[test]
+    fn repeated_destroy_does_not_forget_a_reopened_route() {
+        let (first, next, route) = ("popout-502", "popout-503", "database/example");
+        with_open(|o| o.insert(first.into(), route.into()));
+        on_destroyed(first);
+        with_open(|o| o.insert(next.into(), route.into()));
+        on_destroyed(first);
+        assert_eq!(open_label(route).as_deref(), Some(next));
+        on_destroyed(next);
+    }
 
     #[test]
     fn route_guard_admits_app_routes() {

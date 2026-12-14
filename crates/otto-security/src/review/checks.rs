@@ -273,6 +273,7 @@ impl Job<'_> {
                 path: url,
                 line: None,
                 end_line: None,
+                sarif_source: None,
                 rule: rule.into(),
                 description: title.clone(),
                 title,

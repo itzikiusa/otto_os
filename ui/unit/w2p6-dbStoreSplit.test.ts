@@ -15,6 +15,7 @@ function setup() {
   const gets: Array<{ url: string; d: ReturnType<typeof deferred<unknown>> }> = [];
   const posts: Array<{ url: string; body: unknown; d: ReturnType<typeof deferred<unknown>> }> = [];
   const warned: string[] = [];
+  const errors: string[] = [];
   const client = {
     api: {
       get: (url: string) => { const d = deferred<unknown>(); gets.push({ url, d }); return d.promise; },
@@ -27,7 +28,7 @@ function setup() {
   const imports = {
     'lib/api/client': client,
     'lib/toast.svelte': { toasts: { error() {}, success() {}, info() {}, warn: (t: string) => warned.push(t) } },
-    'lib/toastError': { toastError() {} },
+    'lib/toastError': { toastError: (title: string) => errors.push(title) },
     'lib/stores/workspace.svelte': { ws: { currentId: 'w1' } },
     'lib/stores/dbPrefs.svelte': { dbPrefs: {}, saveFlag() {} },
     'lib/poll': { mapLimit: async () => {}, pollWhileVisible: () => ({ stop() {} }) },
@@ -77,10 +78,40 @@ function setup() {
     host.openConnIds = host.openConnIds.filter((x: string) => x !== id);
     host.openConnIds = [...host.openConnIds, id];
   };
-  return { host, gets, posts, tabs, statuses, warned, reconnect, prompt, objectOps };
+  return { host, gets, posts, tabs, statuses, warned, errors, reconnect, prompt, objectOps };
 }
 
 const db: Node = { id: 'db:shop', label: 'shop', kind: 'database', has_children: true };
+
+test('failed expansion reports the cause once and allows an explicit retry', async () => {
+  const h = setup();
+  const inline: string[] = [];
+  const first = h.host.tree.expand(db, (reason: string) => inline.push(reason));
+  h.posts[0].d.reject({ status: 503, message: 'Schema temporarily unavailable' });
+  await first;
+  assert.deepEqual(inline, ['Schema temporarily unavailable']);
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.host.expanded.has(db.id), false);
+  assert.equal(h.host.loadingNodes.has(db.id), false);
+  const retry = h.host.tree.expand(db);
+  h.posts[1].d.resolve([]);
+  await retry;
+  assert.equal(h.host.expanded.has(db.id), true);
+  assert.deepEqual(h.host.childrenCache.get(db.id), []);
+});
+
+test('a stale failure stays silent and an action outside the tree still reports an error', async () => {
+  const h = setup();
+  const first = h.host.tree.expand(db, () => assert.fail('stale expansion reached the view'));
+  h.reconnect('c1');
+  h.posts[0].d.reject(new Error('previous connection'));
+  await first;
+  h.host.expanded = new Set();
+  const second = h.host.tree.expand(db);
+  h.posts[1].d.reject(new Error('temporary outage'));
+  await second;
+  assert.deepEqual(h.errors, ['Couldn’t load children']);
+});
 
 test('a children response from before a reconnect is dropped; the new generation lands', async () => {
   const h = setup();

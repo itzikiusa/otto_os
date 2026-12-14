@@ -20,10 +20,12 @@ Both are off by default. The daemon only listens on `127.0.0.1`, so nothing is r
 1. **Make Otto reachable.** The recommended way is a Cloudflare tunnel from your Mac to `http://127.0.0.1:7700`. It needs no open ports and gives you a trusted HTTPS address. On a trusted local network, a root admin can instead turn on **Settings → Daemon → Enable network listener**.
 2. **Open Otto on your phone.** Go to your tunnel's address in Safari or Chrome and sign in as usual.
 3. **Install it as an app (optional).** In Safari, use the Share sheet → **Add to Home Screen**. In Chrome, use the menu → **Install app**. Otto then opens full screen from its own icon.
-4. **Open a session.** Tap **Agents** in the bottom bar, open a session and tap the terminal to type.
+4. **Open a session.** Tap **Agents** in the bottom bar or under **Menu**, open a session and tap the terminal to type.
 5. **Share one session.** Right-click a session tab, choose **Share…**, pick **Viewer** or **Editor** and an expiry, and send the link or let the other person scan the QR code.
 
 ## Everything it can do
+
+On the Mac, **Settings → Phone access** contains the Tailscale settings and shows **Pair phone** when serving is active. **Settings → Daemon → Network** shows **Copy certificate** when the active listener provides one.
 
 **Layouts for every screen**
 - **Phone** (up to 640 px wide): one page at a time. The sidebar is a drawer from the left, the Side panel is a drawer from the right, and a bottom bar holds your modules.
@@ -32,14 +34,14 @@ Both are off by default. The daemon only listens on `127.0.0.1`, so nothing is r
 - Rotating the device switches layouts straight away. Pages show the same content at every size; only the surrounding chrome changes.
 
 **Phone navigation**
-- **Bottom bar**: your first 4 modules, in your sidebar order, as large buttons. **More** opens the rest and Settings. The Agents button shows how many agents are working, and the Assistant button shows how many things need you.
-- **Quick-action bar**: buttons for the shortcuts you can't press on a touch screen: **Palette** (`⌘K`), **New** (`⌘T`), **Close** (`⌘W`), **Find** (`⌘F`) and, when sessions exist, **Broadcast** (`⌘⇧B`).
+- The **bottom bar** shows up to four modules, pinned favorites first and then those you use most. **Menu** opens the navigator with the other modules and Settings. The Agents button shows how many agents are working, and the Assistant button shows how many things need you.
+- **Menu → Commands** opens the command palette. A terminal session’s **⋯** menu includes **New session…** and **Find in terminal**. With multiple sessions and edit access, look under **Share and hand over** for **Broadcast to all sessions…**.
 - **Drawers**: close with a tap on the backdrop, the close button or `Esc`.
 - The command palette sheet replaces the floating bar on phones and tablets.
 
 **Light version (phone only, off by default)**
 - A thinner Otto for a phone: only **Threads**, **Connections**, **Git**, **API** and **Usage**, as five tabs in the bottom bar, opening on Threads.
-- Turn it on from the top of the bottom bar's **More** sheet, from **Settings → Appearance → Light version**, or with ⌘K **Use the light version**. Switch back the same ways (**Show the full app**). The choice is saved on this device.
+- Turn it on from **Menu → Light version**, from **Settings → Appearance → Light version**, or with ⌘K **Use the light version**. Switch back with **Menu → Full app** or ⌘K **Show the full app**. The choice is saved on this device.
 - It applies only on a phone-sized screen (a phone held on its side included). Tablets and desktops always show the full app.
 - A link to a page outside the five says so and offers **Open the full app**. A terminal session link can open just that session in the full app, once.
 
@@ -64,13 +66,13 @@ Both are off by default. The daemon only listens on `127.0.0.1`, so nothing is r
 
 ## Keyboard shortcuts
 
-None specific to this page. On a phone, the quick-action bar and the terminal key bar stand in for the keyboard shortcuts.
+None specific to this page. On a phone, **Menu → Commands** and the terminal key bar stand in for the keyboard shortcuts.
 
 ## Tips and limits
 
 - Your Mac must be on, awake and running Otto's daemon. If it sleeps, remote sessions stop responding.
 - Otto doesn't work offline. An installed app opens without a connection, but it can't do anything until it reaches your Mac again.
-- The network listener uses a self-signed certificate, so phones show a warning and may refuse to install the app. Use a Cloudflare tunnel for phones.
+- The network listener uses a self-signed certificate, so phones show a warning and may refuse to install the app. On the Mac, **Settings → Daemon → Network** offers **Copy certificate** when available. Other options include Tailscale pairing in **Settings → Phone access** and a Cloudflare tunnel.
 - The network listener setting takes effect when the daemon restarts. Turn it on only on networks you trust: anyone on the network can reach the sign-in page.
 - Don't put a single sign-on gate (such as Cloudflare Access) in front of the whole address: share-link guests don't have accounts. Otto's own sign-in and share tokens are the gate.
 - Remote users see only the modules and sessions their role allows. Share links are capped at editor and can't be raised.

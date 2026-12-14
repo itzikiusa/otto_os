@@ -49,3 +49,35 @@ test('two toolbars of one repo send one pull: the second waits on the shared cla
   assert.deepEqual(posts, ['pull', 'pull'], 'free again once the first ends');
   finish();
 });
+
+test('a local commit prevents a stale Publish without disturbing a running fetch', () => {
+  const { claimCommit, claimVerb } = load();
+  const plain = claimCommit('r1', false);
+  assert.equal(claimVerb('r1', 'push'), null);
+  assert.equal(claimCommit('r1', true), null);
+  assert.equal(claimVerb('r1', 'stash'), null);
+  const fetch = claimVerb('r1', 'fetch');
+  assert.ok(fetch);
+  plain.release();
+  assert.equal(claimCommit('r1', true), null);
+  assert.ok(claimCommit('r1', false));
+  fetch();
+});
+
+test('Commit and push owns publication until canceled or the final review resolves', () => {
+  const { claimCommit, claimVerb, gitBusy } = load();
+  const declined = claimCommit('r1', true);
+  assert.equal(claimVerb('r1', 'push'), null);
+  assert.ok(claimVerb('r2', 'push'));
+  declined.release();
+  const combined = claimCommit('r1', true);
+  combined.startPush();
+  assert.deepEqual({ ...gitBusy.r1 }, { remote: 'push' });
+  assert.equal(claimVerb('r1', 'push'), null);
+  assert.equal(claimCommit('r1', false), null);
+  const stash = claimVerb('r1', 'stash');
+  combined.release();
+  assert.deepEqual({ ...gitBusy.r1 }, { local: 'stash' });
+  assert.ok(claimVerb('r1', 'push'));
+  stash();
+});

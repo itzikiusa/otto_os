@@ -1,8 +1,8 @@
 <script lang="ts">
+  import { connectionLabels } from '../../lib/connectionLabels';
   import { rowMenu } from '../../lib/rowMenu';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { toastError } from '../../lib/toastError';
-  import ResourceAccess from '../../lib/components/ResourceAccess.svelte';
   // Clusters overview: one card per saved cluster (env pill, color dot, server
   // version + capability chips), "Add cluster" wizard (Admin), card context menu
   // (open / test / refresh capabilities / edit / delete).
@@ -28,11 +28,15 @@
   import Badge from '../../lib/components/Badge.svelte';
 
   const ClusterWizardLazy = lazyComponent(() => import('./ClusterWizard.svelte'));
+  const KubeconfigUpdate = lazyComponent(() => import('./KubeconfigUpdate.svelte'));
+  const AccessPanel = lazyComponent(() => import('../../lib/components/ResourceAccess.svelte'));
   const InstallPanelLazy = lazyComponent(() => import('./InstallPanel.svelte'));
 
+  const labels = $derived(connectionLabels(k8s.clusters, c => c.context_name || c.environment));
   const isAdmin = $derived(auth.isRoot);
   let wizardOpen = $state(false);
   let editing: K8sCluster | null = $state(null);
+  let configFor = $state<K8sCluster | null>(null);
   $effect(() =>
     registry.register('kubernetes-overview', [
       { id: 'k8s.add', title: 'Add a Kubernetes cluster…', group: 'Kubernetes', keywords: 'k8s kubeconfig context import eks', disabled: !isAdmin, run: () => { editing = null; wizardOpen = true; } },
@@ -87,6 +91,8 @@
         ? [
             { separator: true },
             { label: 'Edit…', icon: 'edit', action: () => { editing = c; wizardOpen = true; } },
+            ...(isAdmin && (c.source === 'kubeconfig' || c.source === 'eks')
+              ? [{ label: 'Update kubeconfig…', icon: 'refresh', action: () => { configFor = c; } }] : []),
             { label: 'Remove cluster…', icon: 'trash', danger: true, action: () => void remove(c) },
           ]
         : []),
@@ -153,7 +159,7 @@
              inside another interactive element. -->
         <div use:rowMenu
           role="group"
-          aria-label={c.name}
+          aria-label={labels.get(c.id)}
           class="card cluster"
           class:prod={c.environment === 'prod'}
           data-testid="k8s-cluster-card"
@@ -161,9 +167,9 @@
         >
           <div class="row1">
             <span class="dot" style="background:{c.color || 'var(--accent)'}"></span>
-            <button class="name open-link" title="Open {c.name}" onclick={() => open(c)} onkeydown={(e) => cardKey(e, c)}>{c.name}</button>
+            <button class="name open-link" title="Open {labels.get(c.id)}" onclick={() => open(c)} onkeydown={(e) => cardKey(e, c)}>{labels.get(c.id)}</button>
             <EnvBadge env={c.environment} />
-            <button class="icon-btn more" aria-label="Actions for {c.name}" title="Cluster actions" onclick={(e) => menu(e, c)}>
+            <button class="icon-btn more" aria-label="Actions for {labels.get(c.id)}" title="Cluster actions" onclick={(e) => menu(e, c)}>
               <Icon name="more" size={14} />
             </button>
           </div>
@@ -194,6 +200,13 @@
   <LazyMount lazy={ClusterWizardLazy} what="the cluster wizard" quiet onerror={() => { wizardOpen = false; editing = null; }} props={{ existing: editing, onclose: () => { wizardOpen = false; editing = null; } }} />
 {/if}
 
+{#if configFor && isAdmin}
+  {#key configFor}
+    <LazyMount lazy={KubeconfigUpdate} what="the kubeconfig settings" quiet onerror={() => (configFor = null)}
+      props={{ cluster: configFor, onreload: (c: K8sCluster) => (configFor = c), onclose: () => (configFor = null) }} />
+  {/key}
+{/if}
+
 {#if k9sSheet}
   <Modal title="Install k9s" width={520} onclose={() => (k9sSheet = false)}>
     <LazyMount lazy={InstallPanelLazy} what="the k9s setup guide" props={{ tool: 'k9s', compact: true }} />
@@ -205,7 +218,7 @@
 
 {#if accessFor}
   <Modal title="Manage access" width={780} onclose={() => (accessFor = null)}>
-    <ResourceAccess kind="k8s_cluster" resourceId={accessFor} />
+    <LazyMount lazy={AccessPanel} what="cluster access" props={{ kind: 'k8s_cluster', resourceId: accessFor }} />
   </Modal>
 {/if}
 

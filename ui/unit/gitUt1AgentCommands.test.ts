@@ -1,3 +1,4 @@
+import { CommitCanceled } from '../src/lib/gitCommit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
@@ -28,6 +29,7 @@ function fixture() {
   loadSource(new URL('../src/lib/uiCommands/git.ts', import.meta.url), {
     '../uiCommands': { registerUiCommands: (_m: string, h: typeof handlers) => Object.assign(handlers, h), registerUiState() {}, UiCommandError },
     '../stores/git.svelte': { git },
+    '../gitCommit': { CommitCanceled },
     '../router.svelte': { router: { parts: ['git'], go() {} } },
     '../api/client': { api: {}, isDirtyGitRefusal: () => false },
     '../toast.svelte': { toasts: { success() {}, info() {}, warn() {} } },

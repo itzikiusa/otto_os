@@ -36,7 +36,7 @@ import { isMakefilePath } from '../../../lib/components/makefilePath';
 import { findMakefileDefinition, makefileOutline, makefileWordAt } from '../../../lib/components/makefileModel';
 import type { IdeFileReadResp } from '../../../lib/api/types';
 import { auth } from '../../../lib/stores/auth.svelte';
-import { isJenkinsfilePath, isJenkinsProjectFile } from '../jenkins/ideJenkinsModel';
+import { isJenkinsfilePath, isJenkinsProjectFile } from '../jenkins/jenkinsFile';
 
 export function openIdeTabContextMenu(
   anchor: HTMLElement | MouseEvent,
