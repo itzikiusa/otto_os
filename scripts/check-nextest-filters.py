@@ -78,11 +78,15 @@ def regexes(disjunct: str) -> list[str]:
     return out
 
 
-def override_filters(config: dict) -> list[tuple[str, str]]:
-    """(profile, filter) for every override in every profile."""
+def override_filters(config: dict, *, host: str | None = None) -> list[tuple[str, str]]:
+    """List applicable overrides on a native runner, or all for config audits."""
     out = []
     for name, profile in config.get("profile", {}).items():
         for ov in profile.get("overrides", []):
+            # CI lists archives on their build OS. Keep checking unrecognized
+            # platform expressions so a typo cannot hide an orphaned override.
+            if host is not None and host != "darwin" and ov.get("platform") == 'cfg(target_os = "macos")':
+                continue
             if "filter" in ov:
                 out.append((name, ov["filter"]))
     return out
@@ -146,7 +150,7 @@ def main(argv: list[str]) -> int:
 
     config = tomllib.loads(CONFIG.read_text())
     disjuncts = []
-    for profile, flt in override_filters(config):
+    for profile, flt in override_filters(config, host=None if ns.print else sys.platform):
         for d in split_top_level_or(flt):
             disjuncts.append((profile, d))
     if ns.print:

@@ -89,6 +89,7 @@ filter = '''
 | (package(otto-jenkins) & binary(it) & test(/^perf::only_a_kept_read_gets_a_copy_that_may_be_old$/))
 | (package(otto-jenkins) & binary(it) & test(/^perf::the_pins_tick_does_not_wait_for_jenkins$/))
 | (package(otto-jenkins) & binary(it) & test(/^perf::a_paused_build_answers_at_once_after_a_restart_and_acts_only_live$/))
+| (package(otto-jenkins) & binary(it) & test(/^perf::fresh_waits_for_jenkins_and_returns_the_new_answer$/))
 '''
 test-group = 'timing'
 threads-required = 'num-test-threads'
@@ -104,7 +105,12 @@ package(otto-pty)
 | package(otto-automation)
 | package(otto-agent-run)
 | package(otto-agent-protocol)
-| (package(otto-ide) & test(/^http::security_active::/))
 | (package(otto-ide) & test(/^http::security_dast::/))
 '''
+test-group = 'processes'
+
+# This module's tests are compiled only on macOS.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(otto-ide) & test(/^http::security_active::/)'
 test-group = 'processes'
