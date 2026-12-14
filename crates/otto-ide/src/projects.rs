@@ -4,12 +4,12 @@
 mod scanner;
 
 pub use self::scanner::scan_parent_repos;
-pub(crate) use self::scanner::scan_parent_repos_page;
 use self::scanner::{
     build_stored_project, legacy_project_authorized, load_projects_from_db,
     migrate_legacy_projects_atomic, normalize_lookup_fast, normalize_upsert_req,
     stored_project_primary_matches, NormalizedUpsertProject, StoredProject,
 };
+pub(crate) use self::scanner::{module_languages, scan_parent_repos_page};
 
 use std::fs;
 use std::path::PathBuf;
@@ -31,10 +31,16 @@ struct ProjectCache {
     items: Vec<StoredProject>,
 }
 
+struct ProjectSnapshot {
+    generation: u64,
+    rows: Vec<(String, IdeNamedProject)>,
+}
+
 #[derive(Clone)]
 pub struct ProjectStore {
     legacy_file_path: PathBuf,
     cache: Arc<RwLock<ProjectCache>>,
+    next_generation: Arc<AtomicU64>,
     generation: Arc<AtomicU64>,
 }
 
@@ -54,6 +60,7 @@ impl ProjectStore {
                 hydrated: false,
                 items: initial,
             })),
+            next_generation: Arc::new(AtomicU64::new(2)),
             generation: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -77,14 +84,26 @@ impl ProjectStore {
     }
 
     pub async fn reload_from_db(&self, pool: &DbPool) -> Result<()> {
-        let mut raw_rows = load_projects_from_db(pool).await?;
-        if raw_rows.is_empty() && self.legacy_file_path.is_file() {
+        let mut snapshot = self.read_snapshot(pool).await?;
+        if snapshot.rows.is_empty() && self.legacy_file_path.is_file() {
             migrate_legacy_projects_atomic(pool, &self.legacy_file_path).await?;
-            raw_rows = load_projects_from_db(pool).await?;
+            snapshot = self.read_snapshot(pool).await?;
         }
+        self.finish_reload(snapshot).await
+    }
 
+    async fn read_snapshot(&self, pool: &DbPool) -> Result<ProjectSnapshot> {
+        // Reserve the generation before SELECT. Each write requests a reload
+        // after committing, so any later reload includes that write as well.
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let rows = load_projects_from_db(pool).await?;
+        Ok(ProjectSnapshot { generation, rows })
+    }
+
+    async fn finish_reload(&self, snapshot: ProjectSnapshot) -> Result<()> {
+        let ProjectSnapshot { generation, rows } = snapshot;
         let hydrated_items = tokio::task::spawn_blocking(move || {
-            let mut out: Vec<StoredProject> = raw_rows
+            let mut out: Vec<StoredProject> = rows
                 .into_iter()
                 .map(|(owner, proj)| build_stored_project(owner, proj))
                 .collect();
@@ -97,10 +116,15 @@ impl ProjectStore {
         .map_err(|e| Error::Internal(format!("hydrate projects worker failed: {e}")))?;
 
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        // Filesystem checks can complete out of order. Compare against the
+        // last published snapshot under the write lock. A failed or cancelled
+        // reload must not prevent an earlier successful one from publishing.
+        if generation <= self.cache_generation() {
+            return Ok(());
+        }
         guard.items = hydrated_items;
         guard.hydrated = true;
-        drop(guard);
-        self.generation.fetch_add(1, Ordering::Release);
+        self.generation.store(generation, Ordering::Release);
         Ok(())
     }
 
@@ -472,6 +496,68 @@ fn project_for_caller(entry: &StoredProject, is_root: bool) -> Option<IdeNamedPr
         Some(entry.project.clone())
     } else {
         entry.non_root_project.clone()
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn delayed_reload_cannot_hide_a_completed_project_creation() {
+        let data = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&data.path().join("test.db"))
+            .await
+            .unwrap();
+        let store = ProjectStore::new(data.path().to_owned());
+        let user = User {
+            id: "owner".into(),
+            username: "owner".into(),
+            display_name: "Owner".into(),
+            is_root: true,
+            disabled: false,
+            created_at: Utc::now(),
+        };
+        let request = |name: &str| IdeUpsertProjectReq {
+            id: Some(name.into()),
+            name: name.into(),
+            primary_root: data.path().to_string_lossy().into_owned(),
+            folders: vec![],
+            pinned: false,
+        };
+        store
+            .upsert_for_user(&pool, &user, request("first"))
+            .await
+            .unwrap();
+
+        // Pause a reload after its SELECT, as if its blocking path checks
+        // finished late. No sleeps or assumptions about worker scheduling.
+        let delayed = store.clone();
+        let pending = delayed.read_snapshot(&pool).await.unwrap();
+        let created = store
+            .upsert_for_user(&pool, &user, request("second"))
+            .await
+            .unwrap();
+        let generation = store.cache_generation();
+        delayed.finish_reload(pending).await.unwrap();
+
+        let visible = store.list_for_user(&pool, &user).await.unwrap();
+        assert!(
+            visible.iter().any(|p| p.id == created.id),
+            "lost the newer project"
+        );
+        assert_eq!(store.cache_generation(), generation);
+
+        // A stale reload must not bring a deleted project back either.
+        let pending = delayed.read_snapshot(&pool).await.unwrap();
+        assert!(store
+            .delete_for_user(&pool, &user, &created.id)
+            .await
+            .unwrap());
+        delayed.finish_reload(pending).await.unwrap();
+        let visible = store.list_for_user(&pool, &user).await.unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "first");
     }
 }
 

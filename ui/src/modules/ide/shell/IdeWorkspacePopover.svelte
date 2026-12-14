@@ -1,9 +1,12 @@
 <script lang="ts">
   import { shortenHomePath } from '../../../lib/homePath';
   // Lazy-loaded Workspace & Named Multi-Repo Project switcher popover.
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import { lsGet } from '../../../lib/storage';
+  import { loadProjMod } from '../store/ideLazyModules';
   import { placeAnchored, type AnchorPlacement } from '../../../lib/anchorPlace';
   import Badge from '../../../lib/components/Badge.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { plural } from '../../../lib/plural';
   import { rowMenu } from '../../../lib/rowMenu';
@@ -31,7 +34,35 @@
   let searchEl = $state<HTMLInputElement | undefined>(undefined);
   let width = $state(500);
   let pos = $state<AnchorPlacement>({ left: 12, top: 48, maxH: 460 });
-  let kbIndex = $state(0);
+  const canRefresh = $derived(!ide.collabIsGuest && lsGet('otto_mock') !== '1');
+  let refreshing = $state(false);
+  let failed = $state(false);
+  let mounted = false;
+
+  async function refreshProjects(force = false): Promise<void> {
+    if (!mounted || !canRefresh || refreshing) return;
+    // Retry disappears and Refresh disables itself. Keep keyboard input on the filter.
+    if (force) searchEl?.focus({ preventScroll: true });
+    refreshing = true;
+    failed = false;
+    try {
+      const mod = await loadProjMod();
+      if (!mounted || !canRefresh) return;
+      const ok = await mod.syncNamedProjectsFromBackend(ide, { force, listOnly: true });
+      if (mounted) failed = !ok;
+    } catch {
+      if (mounted) failed = true;
+    } finally {
+      if (mounted) refreshing = false;
+    }
+  }
+
+  onMount(() => {
+    mounted = true;
+    // A restored target can skip startup hydration. Share any pending read.
+    if (!ide.namedProjects.length) void refreshProjects();
+    return () => { mounted = false; };
+  });
 
   const projectEntries = $derived(projectListEntries(ide.namedProjects, query));
 
@@ -61,10 +92,55 @@
     return out;
   });
 
+  // A background load can insert projects above a highlighted workspace.
+  // Keep Enter tied to the row the user chose, even when its index changes.
+  let highlighted = $state.raw<FlatPickItem | undefined>(undefined);
+  const kbIndex = $derived.by(() => {
+    const item = highlighted;
+    if (!item) return 0;
+    return flatPickItems.findIndex((row) => {
+      if (row.kind === 'workspace') return item.kind === row.kind && item.id === row.id;
+      if (row.kind === 'project') return item.kind === row.kind && item.project.id === row.project.id;
+      return item.kind === row.kind;
+    });
+  });
+
   $effect(() => {
     void query;
-    kbIndex = 0;
+    highlighted = undefined;
+    if (scrollEl) scrollEl.scrollTop = 0;
   });
+
+  // A scrolling or re-ordered list can bring a different row under a
+  // stationary pointer. Only actual pointer movement changes the choice.
+  let lastX: number | undefined, lastY: number | undefined;
+  function hoverRow(event: PointerEvent, index: number): void {
+    if (event.pointerType !== 'mouse' || (event.clientX === lastX && event.clientY === lastY)) return;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    highlighted = flatPickItems[index];
+  }
+
+  function revealChoice(): void {
+    if (!highlighted || document.activeElement !== searchEl || !scrollEl) return;
+    const row = scrollEl.querySelector<HTMLElement>('.is-kb');
+    if (!row) return;
+    const panel = scrollEl.getBoundingClientRect();
+    const choice = row.getBoundingClientRect();
+    const warning = failed && scrollEl.querySelector<HTMLElement>('.ls-stale');
+    const top = warning ? warning.getBoundingClientRect().bottom : panel.top;
+    if (choice.top < top) scrollEl.scrollTop -= Math.ceil(top - choice.top);
+    else if (choice.bottom > panel.bottom) scrollEl.scrollTop += Math.ceil(choice.bottom - panel.bottom);
+  }
+
+  // WebKit can apply styles after the list is populated. Observe the entire
+  // result stack so changes above the selected row also trigger a recheck.
+  function observeResults(stack: HTMLElement) {
+    const observer = new ResizeObserver(revealChoice);
+    observer.observe(stack);
+    if (stack.parentElement) observer.observe(stack.parentElement);
+    return { destroy: () => observer.disconnect() };
+  }
 
   function branchForRoot(rootPath: string): string | null {
     const repo = ideGit.findKnownRepoForPath(rootPath);
@@ -99,15 +175,13 @@
   }
 
   function onSearchKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     const total = flatPickItems.length;
-    if (e.key === 'ArrowDown' && total > 0) {
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && total > 0) {
       e.preventDefault();
-      kbIndex = (kbIndex + 1) % total;
-      queueMicrotask(() => scrollEl?.querySelector<HTMLElement>(`[data-ws-idx="${kbIndex}"]`)?.scrollIntoView({ block: 'nearest' }));
-    } else if (e.key === 'ArrowUp' && total > 0) {
-      e.preventDefault();
-      kbIndex = (kbIndex - 1 + total) % total;
-      queueMicrotask(() => scrollEl?.querySelector<HTMLElement>(`[data-ws-idx="${kbIndex}"]`)?.scrollIntoView({ block: 'nearest' }));
+      const next = e.key === 'ArrowDown' ? kbIndex + 1 : Math.max(0, kbIndex) - 1 + total;
+      highlighted = flatPickItems[next % total];
+      void tick().then(revealChoice);
     } else if (e.key === 'Enter' && total > 0) {
       e.preventDefault();
       activateFlatIndex(kbIndex);
@@ -135,20 +209,26 @@
     });
   });
 
+  function fitResults(): void {
+    clampPosition();
+    void tick().then(revealChoice);
+  }
+
   $effect(() => {
-    void filteredWorkspaces.length;
-    void projectEntries.length;
-    void tick().then(clampPosition);
+    void flatPickItems;
+    void refreshing;
+    void failed;
+    void tick().then(fitResults);
   });
 
   $effect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
         e.stopPropagation();
         closePopover(true);
       }
     };
-    const onResize = (): void => clampPosition();
+    const onResize = (): void => fitResults();
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onResize);
     return () => {
@@ -196,9 +276,21 @@
     />
   </div>
 
-  <div class="ws-scroll" bind:this={scrollEl}>
+  {#snippet results()}
     <div class="ws-sec-head">
       <span class="ws-sec-label">Projects ({projectEntries.length})</span>
+      {#if canRefresh}
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Refresh projects"
+          title="Refresh projects"
+          disabled={refreshing}
+          onclick={() => void refreshProjects(true)}
+        >
+          <Icon name="refresh" size={13} />
+        </button>
+      {/if}
       <button
         type="button"
         class="btn small ghost"
@@ -209,7 +301,16 @@
         New project…
       </button>
     </div>
-    {#if projectEntries.length === 0}
+    <LoadState
+      what="projects"
+      variant="compact"
+      rows={1}
+      empty={!ide.namedProjects.length}
+      loading={canRefresh && refreshing}
+      error={canRefresh && failed ? 'Check the connection to Otto.' : null}
+      onretry={() => void refreshProjects(true)}
+    />
+    {#if !refreshing && !failed && projectEntries.length === 0}
       <div class="ws-empty">No projects match this filter.</div>
     {/if}
     {#each projectEntries as entry, pIdx (entry.kind === 'scratches' ? '' : entry.project.id)}
@@ -221,7 +322,7 @@
             type="button"
             class="ws-proj-select"
             title={SCRATCHES_LOCKED}
-            onmouseenter={() => (kbIndex = pIdx)}
+            onpointermove={(event) => hoverRow(event, pIdx)}
             onclick={() => { closePopover(true); void openScratches(); }}
             oncontextmenu={(e) => { e.preventDefault(); onclose(); ctxMenu.show(e, scratchesMenuItems()); }}
             use:rowMenu
@@ -246,7 +347,7 @@
           <button
             type="button"
             class="ws-proj-select"
-            onmouseenter={() => (kbIndex = pIdx)}
+            onpointermove={(event) => hoverRow(event, pIdx)}
             onclick={() => void pickNamedProject(proj)}
             oncontextmenu={(e) => onprojectcontextmenu(e, proj)}
             use:rowMenu
@@ -277,8 +378,8 @@
         </div>
       {/if}
     {/each}
-    {#if !query.trim() && ide.namedProjects.length === 0}
-      <div class="ws-empty">Group multiple repositories (e.g. Go or Java services) into one switchable project.</div>
+    {#if !query.trim() && !refreshing && !failed && ide.namedProjects.length === 0}
+      <div class="ws-empty">Choose New project… to open one folder or group several folders together.</div>
     {/if}
 
     {#if ide.hasTarget && ide.projectRoots.length > 1}
@@ -305,7 +406,7 @@
     <div class="ws-sec-label">Workspaces ({filteredWorkspaces.length})</div>
     {#if filteredWorkspaces.length === 0}
       <div class="ws-empty">
-        {query.trim() ? 'No workspaces match this filter.' : 'No registered workspaces yet — open a folder or create a multi-repo project below.'}
+        {query.trim() ? 'No workspaces match this filter.' : 'You can open a folder without registering a workspace.'}
       </div>
     {:else}
       {#each filteredWorkspaces as w, wIdx (w.id)}
@@ -317,7 +418,7 @@
           <button
             type="button"
             class="ws-proj-select"
-            onmouseenter={() => (kbIndex = flatIdx)}
+            onpointermove={(event) => hoverRow(event, flatIdx)}
             onclick={() => void pickWorkspace(w.root_path, w.id)}
             data-testid="ide-workspace-option"
           >
@@ -345,6 +446,9 @@
         </div>
       {/each}
     {/if}
+  {/snippet}
+  <div class="ws-scroll" bind:this={scrollEl}>
+    <div class="ws-results" use:observeResults>{@render results()}</div>
   </div>
 
   <div class="ws-actions-footer">
@@ -385,8 +489,10 @@
   .ws-search-bar { display: flex; align-items: center; gap: 8px; padding-block: 8px; padding-inline: 12px; border-block-end: 1px solid var(--border); background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
   .ws-search-bar:focus-within { border-color: var(--accent); box-shadow: inset 0 -1px 0 var(--accent); }
   .ws-search-in { flex: 1; min-inline-size: 0; border: 0; background: transparent; color: var(--text); font-size: var(--fs-s); outline: none; }
-  .ws-scroll { flex: 1; min-block-size: 0; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+  .ws-scroll { flex: 1; min-block-size: 0; overflow-y: auto; padding: 6px; }
+  .ws-results { display: flex; flex-direction: column; gap: 2px; }
   .ws-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline-end: 4px; }
+  .ws-sec-head .ws-sec-label { margin-inline-end: auto; }
   .ws-sec-label { padding-block: 6px 2px; padding-inline: 8px; font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
   .ws-empty { padding: 12px 8px; font-size: var(--fs-s); color: var(--text-dim); }
   .ws-attached-row {

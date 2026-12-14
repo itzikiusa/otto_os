@@ -171,6 +171,129 @@ async fn go_mod_update_one_surfaces_go_get_non_zero_exit_and_scrubs_daemon_env()
 
 #[cfg(unix)]
 #[tokio::test]
+async fn go_mod_tidy_preview_runs_only_diff_in_module_dir_without_history_or_editor_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("nested");
+    fs::create_dir(&dir).unwrap();
+    let manifest = dir.join("go.mod");
+    let original = "module example.test/app\n\ngo 1.23\n";
+    fs::write(&manifest, original).unwrap();
+    fs::write(dir.join("go.sum"), "unchanged\n").unwrap();
+    let history = LocalHistoryStore::new(root.join(".history"));
+    let fake_go = root.join("go");
+    fs::write(
+        &fake_go,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$LOG"
+test "$PWD" = "$MODULE" && test "$#" = 3 && test "$*" = "mod tidy -diff" || exit 9
+printf '%s' "$DIFF"
+printf '%s' "$DIAGNOSTIC" >&2
+exit "$CODE"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_go, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.join("calls");
+    let mut env = BTreeMap::from([
+        ("PATH".into(), root.to_string_lossy().into_owned()),
+        ("LOG".into(), log.to_string_lossy().into_owned()),
+        ("MODULE".into(), dir.to_string_lossy().into_owned()),
+    ]);
+    let mut req = IdeDepsActionReq {
+        target: None,
+        path: manifest.to_string_lossy().into_owned(),
+        action: "tidy_preview".into(),
+        module: None,
+        version: None,
+    };
+    let unsupported = "flag provided but not defined: -diff";
+    let failure = "go: errors parsing go.mod";
+    for (code, stdout, stderr, expected_ok, expected_output) in [
+        ("0", "", "", true, "No changes to go.mod or go.sum."),
+        ("1", MOD_DIFF, "", true, MOD_DIFF),
+        ("1", "", unsupported, false, unsupported),
+        ("1", "", failure, false, failure),
+        ("2", MOD_DIFF, "", false, MOD_DIFF),
+    ] {
+        env.insert("CODE".into(), code.into());
+        env.insert("DIFF".into(), stdout.into());
+        env.insert("DIAGNOSTIC".into(), stderr.into());
+        let response = run_deps_action(&root, &manifest, &req, &env, &history)
+            .await
+            .unwrap();
+        assert_eq!(response.ok, expected_ok, "{}", response.output);
+        assert_eq!(response.output, expected_output);
+        assert_eq!(response.updated_content, None);
+    }
+    let other = dir.join("package.json");
+    fs::write(&other, "{}").unwrap();
+    req.path = other.to_string_lossy().into_owned();
+    assert!(matches!(
+        run_deps_action(&root, &other, &req, &env, &history).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(log).unwrap(),
+        "mod tidy -diff\n".repeat(5)
+    );
+    assert_eq!(fs::read_to_string(manifest).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(dir.join("go.sum")).unwrap(),
+        "unchanged\n"
+    );
+    assert!(!root.join(".history").exists());
+}
+
+const MOD_DIFF: &str = "diff current/go.mod tidy/go.mod
+--- current/go.mod
++++ tidy/go.mod
+@@ -1,3 +1,1 @@
+ module example.test/app
+-
+-require example.test/unneeded v1.0.0";
+
+#[test]
+fn go_mod_tidy_preview_checks_stdout_and_keeps_go_sum_changes_and_diagnostics() {
+    let sum = "diff current/go.sum tidy/go.sum
+--- current/go.sum
++++ tidy/go.sum
+@@ -0,0 +1,1 @@
++example.test/dep v1.0.0 h1:sample";
+    let preview = |stdout: &str, stderr: &str, stdout_truncated| {
+        tidy_preview_result(ExecOutput {
+            exit_code: 1,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            stdout_truncated,
+        })
+    };
+    assert_eq!(preview(sum, "", false), (true, sum.into()));
+    let both = format!("{MOD_DIFF}\n\n{sum}");
+    let progress = "go: downloading example.test/dep v1.0.0";
+    assert_eq!(
+        preview(&both, progress, false),
+        (true, format!("{both}\n{progress}"))
+    );
+    assert_eq!(preview("", sum, false), (false, sum.into()));
+    assert!(!preview(sum, "", true).0);
+    for malformed in [
+        "",
+        "go: could not read go.sum",
+        "diff current/go.mod tidy/go.mod",
+        &sum.replace("+++ tidy/go.sum", "+++ tidy/go.mod"),
+        &sum.replace("@@ -0,0 +1,1 @@", "@@ invalid @@"),
+        sum.split("\n+example").next().unwrap(),
+    ] {
+        let (ok, message) = preview(malformed, "", false);
+        assert!(!ok && !message.is_empty(), "{message}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn go_mod_tidy_passes_ssh_auth_sock_only_for_root_actor() {
     use std::os::unix::fs::PermissionsExt;
 

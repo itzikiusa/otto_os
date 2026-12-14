@@ -282,6 +282,9 @@ pub struct IdeScannedRepo {
     pub name: String,
     pub path: String,
     pub kind: String,
+    /// All recognized ecosystems. The first one keeps the legacy kind priority.
+    #[serde(default)]
+    pub languages: Vec<String>,
     pub has_go_mod: bool,
     pub has_pom_or_gradle: bool,
     pub has_git: bool,

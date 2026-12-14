@@ -1213,3 +1213,68 @@ async fn fs_tree_lists_the_requested_folders_in_one_call() {
     let (st, body) = send_json(&app, Method::GET, &uri, None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
 }
+
+#[tokio::test]
+async fn module_languages_refresh_mixed_roots_and_respect_access() {
+    use crate::common::{non_root_user, router_as_with_write_roots};
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("allowed");
+    let child = ws.join("service");
+    let other = tmp.path().join("separate");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(child.join("pom.xml"), "").unwrap();
+    std::fs::write(other.join("go.mod"), "").unwrap();
+
+    let (ctx, _) = build_test_app(tmp.path().join("data"), &tmp.path().join("state.db")).await;
+    let app = router_as_with_write_roots(&ctx, non_root_user("reader"), vec![ws.clone()], vec![]);
+    let inspect = |root: &std::path::Path| {
+        send_json(
+            &app,
+            Method::POST,
+            "/ide/projects/modules/languages",
+            Some(json!({ "kind": "local", "root": root })),
+        )
+    };
+    let (status, empty) = inspect(&ws).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(
+        empty["languages"],
+        json!([]),
+        "nested modules must stay distinct"
+    );
+    assert_eq!(inspect(&child).await.1["languages"], json!(["java"]));
+    assert_eq!(inspect(&other).await.0, StatusCode::FORBIDDEN);
+    std::fs::write(ws.join("go.mod"), "module example.org/utils\n").unwrap();
+    std::fs::write(ws.join("Cargo.toml"), "").unwrap();
+    std::fs::write(
+        ws.join("package.json"),
+        r#"{"dependencies":{"@angular/core":"*"} }"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join("pyproject.toml"), "").unwrap();
+    let (_, mixed) = inspect(&ws).await;
+    assert_eq!(mixed["kind"], "go");
+    assert_eq!(
+        mixed["languages"],
+        json!(["go", "rust", "angular", "python"])
+    );
+    std::fs::write(
+        ws.join("package.json"),
+        r#"{"devDependencies":{"svelte":"*"} }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        inspect(&ws).await.1["languages"],
+        json!(["go", "rust", "svelte", "python"])
+    );
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/ide/projects/modules/languages",
+        Some(json!({ "kind": "ssh", "root": ws })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

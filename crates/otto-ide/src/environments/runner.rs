@@ -751,7 +751,17 @@ pub(super) async fn execute_run_task(
         let failed = results
             .iter()
             .any(|t| t.status == IdeTestCaseStatus::Failed);
-        (results.is_empty(), failed && ignore_run_fail)
+        // The runner already checked the process exit code. Only the last
+        // Jest tests summary can disambiguate an empty per-case list.
+        let no_cases = results.is_empty()
+            && !(guard.runner == IdeRunnerKind::Jest
+                && guard
+                    .output
+                    .iter()
+                    .rev()
+                    .find_map(|line| line.strip_prefix("Tests:"))
+                    .is_some_and(super::runner_parsers::jest_summary_ran_tests));
+        (no_cases, failed && ignore_run_fail)
     };
     let no_match = last_filter.filter(|_| ran_nothing);
     let (status, err) = match (kotest_err, no_match) {

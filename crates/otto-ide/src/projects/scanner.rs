@@ -360,7 +360,19 @@ fn detect_web_framework_kind(dir: &Path) -> Option<&'static str> {
     if dir.join("vue.config.js").is_file() || dir.join("vue.config.ts").is_file() {
         return Some("vue");
     }
-    let pkg = fs::read_to_string(dir.join("package.json")).ok()?;
+    // Discovery reads package metadata only. Avoid following links or loading
+    // an unbounded file when scanning a parent with many unrelated projects.
+    use std::io::Read;
+    let manifest = dir.join("package.json");
+    if !manifest.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut pkg = String::new();
+    fs::File::open(&manifest)
+        .ok()?
+        .take(1024 * 1024)
+        .read_to_string(&mut pkg)
+        .ok()?;
     let val: serde_json::Value = serde_json::from_str(&pkg).ok()?;
     let has_dep = |name: &str| -> bool {
         val.get("dependencies").and_then(|d| d.get(name)).is_some()
@@ -400,6 +412,90 @@ fn detect_web_framework_kind(dir: &Path) -> Option<&'static str> {
         return Some("vite");
     }
     None
+}
+
+/// The picker and the Settings › Modules inspector must agree even for a
+/// folder opened directly or one whose manifest is beyond the first tree page.
+/// Check fixed names directly. Stream extension checks without retaining file
+/// names or recursing into unrelated directories.
+#[allow(clippy::disallowed_methods)] // spawn_blocking only
+pub(crate) fn module_languages(dir: &Path, name: String) -> IdeScannedRepo {
+    let file = |leaf: &str| dir.join(leaf).is_file();
+    let has_go_mod = file("go.mod") || file("go.work");
+    let has_pom_or_gradle = file("pom.xml") || file("build.gradle") || file("build.gradle.kts");
+    let kotlin = dir.join("src/main/kotlin").is_dir()
+        || (file("build.gradle.kts") && !dir.join("src/main/java").is_dir());
+    let unity = dir.join("Assets").is_dir() && dir.join("ProjectSettings").is_dir();
+    let mut has_dotnet = unity || file("global.json") || file("Directory.Build.props");
+    let mut unreal = false;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for file in entries.flatten() {
+            let name = file.file_name();
+            let Some(suffix) = Path::new(&name).extension().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            match suffix.to_ascii_lowercase().as_str() {
+                "uproject" | "uplugin" => unreal = true,
+                "sln" | "slnx" | "csproj" | "fsproj" => has_dotnet = true,
+                _ => continue,
+            }
+            if unreal && has_dotnet {
+                break;
+            }
+        }
+    }
+
+    let mut languages = Vec::new();
+    let mut include = |present, language: &str| {
+        if present {
+            languages.push(language.to_owned());
+        }
+    };
+    include(has_go_mod, "go");
+    let java = has_pom_or_gradle && (!kotlin || dir.join("src/main/java").is_dir());
+    include(java, "java");
+    include(kotlin, "kotlin");
+    include(file("Cargo.toml"), "rust");
+    include(file("build.zig") || file("build.zig.zon"), "zig");
+    include(unreal, "unreal");
+    include(
+        !unreal
+            && (file("CMakeLists.txt")
+                || file("CMakePresets.json")
+                || file("meson.build")
+                || file("compile_commands.json")),
+        "cpp",
+    );
+    include(unity, "unity");
+    include(has_dotnet && !unity, "dotnet");
+    if file("package.json")
+        || file("angular.json")
+        || file(".angular-cli.json")
+        || ["js", "cjs", "mjs", "ts"]
+            .iter()
+            .any(|ext| file(&format!("svelte.config.{ext}")))
+    {
+        include(true, detect_web_framework_kind(dir).unwrap_or("node"));
+    }
+    include(
+        file("pyproject.toml") || file("requirements.txt") || file("setup.py") || file("Pipfile"),
+        "python",
+    );
+    let has_git = dir.join(".git").exists();
+    let kind = languages
+        .first()
+        .cloned()
+        .unwrap_or_else(|| if has_git { "git" } else { "folder" }.to_owned());
+    IdeScannedRepo {
+        name,
+        path: dir.to_string_lossy().into_owned(),
+        kind,
+        languages,
+        has_go_mod,
+        has_pom_or_gradle,
+        has_git,
+        has_dotnet,
+    }
 }
 
 /// Fast 1-level scan of `parent_path` returning child repositories and folders
@@ -461,93 +557,9 @@ pub(crate) fn scan_parent_repos_page(
             continue;
         }
 
-        let has_go_mod = canon.join("go.mod").is_file() || canon.join("go.work").is_file();
-        let has_kotlin =
-            canon.join("src/main/kotlin").is_dir() || canon.join("build.gradle.kts").is_file();
-        let has_pom_or_gradle = canon.join("pom.xml").is_file()
-            || canon.join("build.gradle").is_file()
-            || canon.join("build.gradle.kts").is_file();
-        let has_cargo = canon.join("Cargo.toml").is_file();
-        let has_zig = canon.join("build.zig").is_file() || canon.join("build.zig.zon").is_file();
-        let has_unreal = fs::read_dir(&canon).ok().is_some_and(|rd| {
-            rd.flatten().take(64).any(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.ends_with(".uproject") || n.ends_with(".uplugin"))
-            })
-        });
-        let has_cpp = canon.join("CMakeLists.txt").is_file()
-            || canon.join("CMakePresets.json").is_file()
-            || canon.join("meson.build").is_file()
-            || canon.join("compile_commands.json").is_file();
-        let is_unity = canon.join("Assets").is_dir() && canon.join("ProjectSettings").is_dir();
-        let has_dotnet = is_unity
-            || canon.join("global.json").is_file()
-            || canon.join("Directory.Build.props").is_file()
-            || fs::read_dir(&canon).ok().is_some_and(|rd| {
-                rd.flatten().any(|e| {
-                    e.file_name()
-                        .to_str()
-                        .map(|n| n.to_ascii_lowercase())
-                        .is_some_and(|n| {
-                            n.ends_with(".sln")
-                                || n.ends_with(".slnx")
-                                || n.ends_with(".csproj")
-                                || n.ends_with(".fsproj")
-                        })
-                })
-            });
-        let has_node = canon.join("package.json").is_file();
-        let web_fw = if has_node {
-            detect_web_framework_kind(&canon)
-        } else {
-            None
-        };
-        let has_py =
-            canon.join("pyproject.toml").is_file() || canon.join("requirements.txt").is_file();
-        let has_git = canon.join(".git").exists();
-
-        let kind = if has_go_mod {
-            "go"
-        } else if has_kotlin && !canon.join("src/main/java").is_dir() {
-            "kotlin"
-        } else if has_pom_or_gradle {
-            "java"
-        } else if has_cargo {
-            "rust"
-        } else if has_zig {
-            "zig"
-        } else if has_unreal {
-            "unreal"
-        } else if has_cpp {
-            "cpp"
-        } else if is_unity {
-            "unity"
-        } else if has_dotnet {
-            "dotnet"
-        } else if let Some(fw) = web_fw {
-            fw
-        } else if has_node {
-            "node"
-        } else if has_py {
-            "python"
-        } else if has_git {
-            "git"
-        } else {
-            "folder"
-        };
-
         let idx = repos.len();
-        seen_by_path.insert(canon_str.clone(), (idx, is_symlink));
-        repos.push(IdeScannedRepo {
-            name,
-            path: canon_str,
-            kind: kind.to_string(),
-            has_go_mod,
-            has_pom_or_gradle,
-            has_git,
-            has_dotnet,
-        });
+        seen_by_path.insert(canon_str, (idx, is_symlink));
+        repos.push(module_languages(&canon, name));
     }
     repos.sort_by(|a, b| {
         let a_is_repo = a.kind != "folder";

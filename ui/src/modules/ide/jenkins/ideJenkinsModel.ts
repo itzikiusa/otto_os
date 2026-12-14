@@ -3,6 +3,8 @@
 // OTTO_JENKINS_CONTROLLER, else the only controller), the linter's errors as Problems, and
 // the status strip's "Jenkins: <controller> ▾" text. The store is ideJenkins.svelte.ts.
 
+import { isJenkinsfilePath } from './jenkinsFile.ts';
+export { isJenkinsfilePath, isJenkinsProjectFile } from './jenkinsFile.ts';
 import type { JenkinsCatalogMeta, JenkinsController, JenkinsLintResp } from '../../../lib/api/types';
 import type { IdeDiagnostic, IdeEnvVar } from '../store/ideTypes';
 
@@ -10,19 +12,6 @@ import type { IdeDiagnostic, IdeEnvVar } from '../store/ideTypes';
 export const JENKINS_CONTROLLER_ENV = 'OTTO_JENKINS_CONTROLLER';
 /** The source of the controller linter's problems. */
 export const JENKINS_SOURCE = 'Jenkins';
-
-const base = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
-
-/** A pipeline file the controller's linter reads: `Jenkinsfile` or `*.jenkinsfile`. */
-export function isJenkinsfilePath(path: string): boolean {
-  const name = base(path).toLowerCase();
-  return name === 'jenkinsfile' || name.endsWith('.jenkinsfile');
-}
-
-/** A file the Jenkins status item is shown for: a pipeline, or shared-library Groovy (`vars/`, `src/`). */
-export function isJenkinsProjectFile(path: string): boolean {
-  return isJenkinsfilePath(path) || /(?:^|\/)(?:vars|src)\/(?:.*\/)?[^/]+\.groovy$/.test(path);
-}
 
 /** Declarative: a `pipeline {` at the start of a line (the parser's rule: a top-level
  *  `pipeline { }`); anything else is Scripted, which the controller's linter rejects. */

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { projectSecurity } from './security/projectSecurity.svelte';
+  import { onScratches } from './shell/ideScratches.svelte';
   import { ideGoOpt } from './goopt/ideGoOptState.svelte';
   import { onDestroy, untrack } from 'svelte';
   import CodeEditor, { registerIdeEditorCore } from '../../lib/components/CodeEditor.svelte';
@@ -680,7 +681,11 @@
     <div class="ide-empty-editor">
       <EmptyState
         headingLevel={2} icon="ide" title="Select a file to start coding"
-        body="Choose a file in the explorer or press ⇧⇧ to search everywhere."
+        body={onScratches()
+          ? ideLayout.stack
+            ? 'Tap Files, then open Scratches at the bottom and choose New project… to work in a folder.'
+            : 'Open the project switcher and choose New project… to work in a folder. Press ⇧⇧ to search everywhere.'
+          : 'Choose a file in the explorer or press ⇧⇧ to search everywhere.'}
         actionLabel="Search everywhere" actionIcon="search" actionKind="secondary"
         onaction={() => { ide.searchInitialTab = 'all'; ide.searchEverywhereOpen = true; }}
       />

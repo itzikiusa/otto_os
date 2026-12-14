@@ -9,7 +9,7 @@
   import { ws as wsStore } from '../../../../lib/stores/workspace.svelte';
   import type { Session } from '../../../../lib/api/types';
   import { sessionState } from '../../../../lib/status';
-  import { pasteTargets, targetNote } from './pasteSafety';
+  import { pasteTargets, targetNote } from '../../../../lib/pasteSafety';
 
   interface Props {
     ws: string;

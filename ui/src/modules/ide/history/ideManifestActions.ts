@@ -3,6 +3,7 @@
 // snapshots Local History first) and reloading open IDE tabs + Git status.
 
 import { api } from '../../../lib/api/client';
+import type { IdeTargetSpec } from '../../../lib/api/types';
 import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
@@ -68,10 +69,18 @@ export function buildManifestMenuItems(
   filePath: string,
   fileName: string,
   onTreeOutput?: (title: string, output: string) => void,
+  previewTidy?: (path: string, target: IdeTargetSpec) => void,
 ): MenuItem[] {
   if (fileName === 'go.mod') {
+    const target = ide.targetPayload;
     return [
       { separator: true },
+      ...(previewTidy && target.kind === 'local' ? [{
+        label: 'Preview Go Mod Tidy…',
+        title: 'Check saved files without editing go.mod or go.sum. Go may download dependencies.',
+        icon: 'file',
+        action: () => previewTidy(filePath, target),
+      }] : []),
       {
         label: 'Go Mod Tidy',
         icon: 'format',

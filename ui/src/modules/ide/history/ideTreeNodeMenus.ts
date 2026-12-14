@@ -1,5 +1,6 @@
 // Context menu builders and file/folder CRUD prompts for `IdeProjectTree.svelte`.
 
+import type { IdeTargetSpec } from '../../../lib/api/types';
 import { copyWithToast } from '../../../lib/clipboard';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { type MenuItem } from '../../../lib/contextmenu.svelte';
@@ -168,6 +169,9 @@ export async function confirmDetachProjectRoot(rootPath: string, rootName: strin
 }
 
 export interface TreeMenuCallbacks {
+  previewTidy?: (path: string, target: IdeTargetSpec) => void;
+  isDirty?: (path: string) => boolean;
+  showChanges?: (path: string) => void;
   openCompare: (opts: {
     mode: IdeCompareMode;
     path?: string;
@@ -216,6 +220,9 @@ export function showTreeNodeContextMenu(
 
   const items: MenuItem[] = [];
   if (isDir) {
+    if (cb.isDirty?.(entry.path) && cb.showChanges) {
+      items.push({ label: 'Show changed files…', icon: 'file', action: () => cb.showChanges?.(entry.path) });
+    }
     const repo = resolveRepoRootForPath(ide.target.root, ide.projectRoots, entry.path);
     items.push(
       {
@@ -249,7 +256,7 @@ export function showTreeNodeContextMenu(
         icon: 'assistant',
         action: () => void ideAgent.attachFile(entry.path, { openPanel: true }),
       },
-      ...buildManifestMenuItems(entry.path, entry.name, cb.onManifestOutput),
+      ...buildManifestMenuItems(entry.path, entry.name, cb.onManifestOutput, cb.previewTidy),
       { separator: true },
     );
   }

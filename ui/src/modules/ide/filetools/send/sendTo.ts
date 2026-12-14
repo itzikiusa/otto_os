@@ -18,7 +18,7 @@ import { listVaults, vaultNote, writeVaultNote } from '../../../../lib/api/vault
 import type { Session } from '../../../../lib/api/types';
 import { dbHandoff } from '../../../database/handoff.svelte';
 import { loadErrorText } from '../../../../lib/loadError';
-import { multiLineRefusal, pasteConfirmText, planPaste } from './pasteSafety';
+import { multiLineRefusal, pasteConfirmText, planPaste } from '../../../../lib/pasteSafety';
 
 export interface SendCtx {
   /** File name, e.g. `daily.sql`. */

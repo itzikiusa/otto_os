@@ -17,8 +17,8 @@ use crate::target::enforce_non_root_path;
 use crate::types::{
     IdeBuildToolsModelReq, IdeBuildToolsModelResp, IdeBulkFoldersReq, IdeBulkFoldersResp,
     IdeDepsActionReq, IdeDepsActionResp, IdeDepsInspectReq, IdeDepsInspectResp, IdeOkResp,
-    IdeProjectsResp, IdeScanReposReq, IdeScanReposResp, IdeTargetKind, IdeTargetSpec,
-    IdeUpsertProjectReq, IdeUpsertProjectResp,
+    IdeProjectsResp, IdeScanReposReq, IdeScanReposResp, IdeScannedRepo, IdeTargetKind,
+    IdeTargetSpec, IdeUpsertProjectReq, IdeUpsertProjectResp,
 };
 use crate::IdeCtx;
 
@@ -107,6 +107,31 @@ pub(super) async fn delete_project(
         .await?;
     ctx.ide().targets.invalidate_local_resolve_cache();
     Ok(Json(IdeOkResp { ok: true }))
+}
+
+pub(super) async fn module_languages(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Json(target): Json<IdeTargetSpec>,
+) -> ApiResult<Json<IdeScannedRepo>> {
+    if target.kind != IdeTargetKind::Local {
+        return Err(Error::Invalid("Module inspection needs a local folder".into()).into());
+    }
+    let resolved = ctx.ide().targets.resolve(&ctx, &user, &target).await?;
+    let crate::target::ResolvedTarget::Local { root, .. } = resolved else {
+        return Err(Error::Invalid("Expected a local module root".into()).into());
+    };
+    let repo = tokio::task::spawn_blocking(move || {
+        let name = root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        crate::projects::module_languages(&root, name)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("module inspection worker failed: {e}")))?;
+    Ok(Json(repo))
 }
 
 pub(super) async fn scan_repos(
@@ -293,7 +318,7 @@ pub(super) async fn deps_action(
         has_root_auth,
     )
     .await?;
-    if resp.ok {
+    if resp.ok && req.action.trim() != "tidy_preview" {
         let lsp_pool = &ctx.ide().lsp_pool;
         lsp_pool.notify_watched_file_if_build_manifest(&manifest_path, 2);
         if let Some(dir) = manifest_path.parent() {

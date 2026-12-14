@@ -83,9 +83,19 @@ async function shot(page: Page, name: string): Promise<void> {
   await page.emulateMedia({ colorScheme: 'light' });
 }
 
+async function expandFreshRoot(page: Page): Promise<void> {
+  // Fresh project roots are collapsed. Only expand on the first visit so
+  // returning to this project still exercises actual expansion persistence.
+  const root = tree(page).locator('[role=treeitem][aria-level="1"]').first();
+  await expect(root).toBeVisible();
+  if (await root.getAttribute('aria-expanded') !== 'true') await root.press('ArrowRight');
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+}
+
 async function openAlpha(page: Page): Promise<void> {
   await page.goto('/#/ide');
   await expect(switcher(page)).toContainText('alpha-web', { timeout: 20_000 });
+  await expandFreshRoot(page);
   await expect(tree(page).getByText('util.ts')).toBeVisible();
 }
 
@@ -124,6 +134,7 @@ test('same-name folders are told apart; the discard confirm is on top and switch
   await shot(page, 'discard-on-top');
   await discard.click();
   await expect(switcher(page)).toContainText('api — team-b');
+  await expandFreshRoot(page);
   await expect(tree(page).getByText('index.js')).toBeVisible();
 });
 
@@ -137,6 +148,8 @@ test('a folder opened by path stays listed after leaving it and after a reload; 
   // Open the unregistered folder by path, then go elsewhere.
   await page.goto(`/#/ide?root=${encodeURIComponent(rootLoose)}`);
   await expect(switcher(page)).toContainText('loose-folder', { timeout: 20_000 });
+  await expandFreshRoot(page);
+  await expect(tree(page).getByText('notes.md')).toBeVisible();
   await pickFolder(page, 'alpha-web');
   await expect(switcher(page)).toContainText('alpha-web');
   await expect(tree(page).getByText('deep.ts'), 'A → loose → A keeps the tree expanded').toBeVisible();

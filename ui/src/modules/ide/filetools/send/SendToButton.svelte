@@ -8,7 +8,7 @@
   import { ws as wsStore } from '../../../../lib/stores/workspace.svelte';
   import SessionPickerModal from './SessionPickerModal.svelte';
   import type { SendCtx } from './sendTo';
-  import { isMultiLine } from './pasteSafety';
+  import { isMultiLine } from '../../../../lib/pasteSafety';
 
   // The targets (DB / API / vault stores) load on first use, not with the editor.
   const send = () => import('./sendTo');

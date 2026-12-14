@@ -1,4 +1,4 @@
-// What may be typed into a live session from a Workbench file, and how.
+// What may be typed into a live session from a file or context draft, and how.
 //
 // Workbench files are not trusted: an agent can write one (`workbench_write`),
 // and its text reaches the PTY verbatim (`POST /sessions/{id}/input` with
@@ -16,7 +16,7 @@
 //
 // Kept free of runtime imports so the unit tests load it directly.
 
-import type { Session } from '../../../../lib/api/types';
+import type { Session } from './api/types';
 
 /** Sessions the text can be pasted into: this workspace's, not archived, still
  *  alive. Connection sessions stay listed — they take a single line. */

@@ -113,7 +113,7 @@
         Upgrade all
       </button>
       {#if eco === 'go'}
-        <button type="button" class="btn small ghost" disabled={readOnly || Boolean(busyAction)} onclick={() => void runAction('tidy')}>Go Mod Tidy</button>
+        <button type="button" class="btn small ghost" disabled={readOnly || Boolean(busyAction)} title="May change go.mod and create or update go.sum. Preview with go mod tidy -diff in Terminal." onclick={() => void runAction('tidy')}>Go Mod Tidy</button>
       {:else}
         <button type="button" class="btn small ghost" disabled={readOnly || Boolean(busyAction)} onclick={() => void runAction(eco === 'maven' ? 'maven_sync' : eco === 'gradle' ? 'gradle_sync' : 'sync')}>Sync</button>
       {/if}

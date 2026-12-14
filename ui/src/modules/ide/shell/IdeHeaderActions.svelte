@@ -1,8 +1,8 @@
 <script lang="ts">
   // The IDE header's actions — ONE toolbar row, one primary action (Run), the
-  // rest under ⋯ (AGENTS.md "Less is more"; review G13). Everything here is
-  // `data-keep`, so PageHeader never adds a second "⋯" of its own:
-  //   workbench: [launch cluster: config ▾ · Run · Debug · Stop · ⚙] [Agent] [⋯]
+  // rest under ⋯ (AGENTS.md "Less is more"; review G13). Security can
+  // collapse into PageHeader's overflow when room is tight.
+  //   workbench: [launch cluster: config ▾ · Run · Debug · Stop · ⚙] [Security] [Agent] [⋯]
   //   stack:     [Run] [Agent] [⋯]
   // Search, Git, Maven/Gradle, Share, colour scheme, Settings and Coverage
   // live in the ⋯ menu (ideShellMenus.ts).
@@ -10,6 +10,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { viewport } from '../../../lib/stores/viewport.svelte';
   import { ide } from '../ideStore.svelte';
   import { ideAgent } from '../store/ideAgentController.svelte';
   import type { IdeStackPane } from './ideLayout.svelte';
@@ -25,7 +26,7 @@
     onAttachFolder: () => void;
     onShowPane: (pane: IdeStackPane) => void;
     onOpenScratches: () => void;
-    /** A phone: Security is a ⋯ row (one ⋯ in the row). */
+    /** Desktop button or a single menu item on compact screens. */
     onOpenSecurity?: () => void;
     onToggleAgentDock: () => void;
   }
@@ -39,6 +40,7 @@
     onOpenSecurity,
     onToggleAgentDock,
   }: Props = $props();
+  const menuOnly = $derived(stack || !viewport.isDesktop);
 
   function openMore(e: MouseEvent): void {
     const anchor = e.currentTarget instanceof HTMLElement ? e.currentTarget : e;
@@ -49,7 +51,7 @@
         stack,
         onShowPane,
         onOpenScratches,
-        onOpenSecurity,
+        onOpenSecurity: menuOnly ? onOpenSecurity : undefined,
         scheme: { cur: quickPrefs, onChange: (next) => (quickPrefs = next) },
       }),
     );
@@ -58,7 +60,17 @@
 
 {#if ide.hasTarget}
   <LazyMount lazy={IdeRunToolbarLazy} what="launch controls" quiet props={{ compact: stack }} />
+{/if}
 
+<!-- Keep the button after the lazy toolbar to prevent a missed click.
+     A restored project can be selected before its target root is ready. -->
+{#if !menuOnly && onOpenSecurity}
+  <button type="button" class="btn small ghost" data-icon="shield" onclick={onOpenSecurity}>
+    <Icon name="shield" size={14} /> Security
+  </button>
+{/if}
+
+{#if ide.hasTarget}
   <!-- The Detail pane's toggle: an icon for what it holds (never the panel glyph). -->
   <button
     type="button"
