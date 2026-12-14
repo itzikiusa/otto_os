@@ -485,6 +485,48 @@ async fn reviewed_push_refuses_checkout_commit_and_upstream_changes() {
 }
 
 #[tokio::test]
+async fn first_push_sets_upstream_only_if_the_existing_tracking_tip_matches() {
+    let (dir, local) = fixture();
+    let work = dir.path();
+    git(work, &["checkout", "-qb", "new-branch"]);
+    git(work, &["config", "push.default", "simple"]);
+    git(work, &["config", "remote.pushDefault", "upstream"]);
+    git(work, &["commit", "--allow-empty", "-qm", "outgoing"]);
+    let (fresh, _, tracking, publish) = local.push_target_with_url().await.unwrap();
+    assert!(publish && fresh.remote_sha.is_none());
+    let reference = tracking.as_deref().unwrap();
+
+    // A concurrent fetch of a different tip must not be overwritten.
+    git(work, &["update-ref", reference, "main"]);
+    local
+        .record_reviewed_push(fresh.clone(), tracking.clone(), publish)
+        .await;
+    assert_eq!(
+        git(work, &["rev-parse", reference]),
+        git(work, &["rev-parse", "main"])
+    );
+    assert_eq!(
+        git(
+            work,
+            &[
+                "for-each-ref",
+                "--format=%(upstream)",
+                "refs/heads/new-branch"
+            ]
+        ),
+        ""
+    );
+
+    // Git can advance the tracking ref itself on an unambiguous URL push.
+    git(work, &["update-ref", reference, "HEAD"]);
+    local.record_reviewed_push(fresh, tracking, publish).await;
+    assert_eq!(
+        git(work, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "upstream/new-branch"
+    );
+}
+
+#[tokio::test]
 async fn reviewed_push_accepts_one_stable_ssh_alias_and_binds_effective_url() {
     let (dir, local) = fixture();
     let work = dir.path();

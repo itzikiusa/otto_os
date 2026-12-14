@@ -372,11 +372,21 @@ impl LocalGit {
         if !ok {
             return Err(push_err(&err, &out, code));
         }
-        // A URL push does not maintain tracking refs. Only advance the
-        // observed remote ref if it still has the value reviewed locally.
+        self.record_reviewed_push(fresh, tracking, publish).await;
+        Ok(())
+    }
+
+    async fn record_reviewed_push(
+        &self,
+        fresh: PushTarget,
+        tracking: Option<String>,
+        publish: bool,
+    ) {
+        // Git may already have advanced the tracking ref for a URL matching
+        // a single remote. Otherwise advance only the value we reviewed.
         if let Some(reference) = tracking.filter(|r| r.starts_with("refs/remotes/")) {
             let old = fresh.remote_sha.as_deref().unwrap_or_default();
-            let advanced = self
+            let _ = self
                 .run_raw_class(
                     &[
                         "update-ref",
@@ -388,11 +398,10 @@ impl LocalGit {
                     &[],
                     SpawnClass::LocalWrite,
                 )
-                .await
-                .is_ok_and(|(ok, ..)| ok);
-            if publish && advanced {
-                // SHA:ref cannot use push -u. Never reconfigure another
-                // checkout or overwrite an upstream set during the push.
+                .await;
+            if publish {
+                // SHA:ref cannot use push -u. Check the resulting tip and the
+                // entire reviewed target regardless of who advanced the ref.
                 let mut landed = fresh;
                 landed.remote_sha = Some(landed.source_sha.clone());
                 if self.push_target().await.is_ok_and(|now| now == landed) {
@@ -411,7 +420,6 @@ impl LocalGit {
                 }
             }
         }
-        Ok(())
     }
 
     /// Prepare exact argv without sending anything. An explicit lease binds the
@@ -487,8 +495,7 @@ impl LocalGit {
         if !ok {
             return Err(push_err(&err, &out, code));
         }
-        // The push went to a URL, so git left the tracking ref on the old sha
-        // (↑1 ↓1 until a fetch). Move it, leased on the sha we pushed over.
+        // If Git left the tracking ref behind, advance it with the same lease.
         let old = expected.remote_sha.as_deref().unwrap_or_default();
         let _ = self
             .run_raw_class(
