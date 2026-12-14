@@ -166,6 +166,7 @@ pub const GROUPS: &[ToolGroup] = &[
             "report_flow_finding",
             "run_flow_api_check",
             "security_run_cases",
+            "security_review_status",
         ],
     },
     ToolGroup {

@@ -394,6 +394,8 @@ pub const PIN_NARROW_TOOLS: &[&str] = &[
 /// whatever `workspace_id` the caller sends). Listed so the classification
 /// test forces a conscious choice for every new tool.
 pub const PIN_UNVERIFIABLE: &[&str] = &[
+    // IDE projects have no workspace binding we can prove.
+    "security_review_status",
     // Asks the person for a secret in the calling session; no workspace argument.
     "request_secret",
     // A schedule / run id alone names no workspace (no read route to probe).

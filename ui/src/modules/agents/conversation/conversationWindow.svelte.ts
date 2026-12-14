@@ -1,3 +1,4 @@
+import { conversationScope, initialPosition } from '../../../lib/conversationPosition';
 import { tick, untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { PAGE_TURNS, type Conversation } from '../../../lib/stores/transcript.svelte';
@@ -8,7 +9,7 @@ import { captureFirstTurnAnchor, restoreFirstTurnAnchor } from './conversationSc
 // The transcript store already scopes conversations to a daemon and identity.
 // Let its LRU evict reading positions too, without retaining any DOM nodes.
 type ChatPosition = { head: string; limit: number; anchor: ReadingAnchor };
-type ChatPane = { position?: ChatPosition; details: SvelteMap<string, boolean> };
+type ChatPane = { position?: ChatPosition | null; details: SvelteMap<string, boolean> };
 const panes = new WeakMap<Conversation, Map<string, ChatPane>>();
 
 function paneFor(conv: Conversation, scope: string): ChatPane {
@@ -23,7 +24,7 @@ function paneFor(conv: Conversation, scope: string): ChatPane {
 
 export function conversationWindow(host: {
   readonly conv: Conversation;
-  readonly scope: string[];
+  readonly scope: { workspaceId: string; surface: 'agents' | 'threads' };
   readonly listEl: HTMLDivElement | null;
   readonly colEl: HTMLDivElement | null;
 }) {
@@ -31,7 +32,7 @@ export function conversationWindow(host: {
   const t = $derived(conv.transcript);
   const listEl = $derived(host.listEl);
   const colEl = $derived(host.colEl);
-  const scope = $derived(JSON.stringify([...host.scope, listEl?.closest<HTMLElement>('[data-pane-key]')?.dataset.paneKey]));
+  const scope = $derived(conversationScope([host.scope.workspaceId], listEl, host.scope.surface));
   const pane = $derived(paneFor(conv, scope));
   // Mounted window: sized to the viewport height (bounded 24–80 turns) so long
   // variable-height chats never mount 300+ Markdown trees into the DOM at once.
@@ -66,7 +67,9 @@ export function conversationWindow(host: {
     mountedFor = source;
     touchedAt = -Infinity; // A gesture in the previous chat belongs to its own scroll position.
     cancelAnimationFrame(mountRaf);
-    const saved = pane.position;
+    const saved = pane.position === undefined
+      ? initialPosition(panes.get(source), scope, p => p.position)
+      : pane.position;
     const start = saved ? untrack(() => source.turns.findIndex((turn) => turn.id === saved.head)) : -1;
     if (saved && start >= 0) {
       mountAll = true;
@@ -167,7 +170,7 @@ export function conversationWindow(host: {
   function rememberReading(el: HTMLElement): void {
     lastTop = el.scrollTop;
     if (atBottom && !hasLater) {
-      delete pane.position;
+      pane.position = null;
       anchor = null;
       return;
     }
@@ -290,17 +293,22 @@ export function conversationWindow(host: {
     // Measure the viewport and its column together. Updating the window
     // limit inside a resize callback re-sized the column during delivery.
     let measureFrame = 0;
+    let viewportChanged = false;
     listHeight = list.clientHeight;
     const ro = new ResizeObserver((entries) => {
-      if (!measureFrame && entries.some(e => e.target === list)) {
+      viewportChanged ||= entries.some(e => e.target === list);
+      const following = untrack(() => atBottom);
+      if (!measureFrame && (viewportChanged || !following)) {
         measureFrame = requestAnimationFrame(() => {
           measureFrame = 0;
-          if (list.clientHeight) listHeight = list.clientHeight;
+          if (viewportChanged && list.clientHeight) listHeight = list.clientHeight;
+          viewportChanged = false;
+          // Restoring the anchor can reveal a new set of variable-height
+          // turns. Do that outside resize delivery and respect new input.
+          if (!atBottom && !scrollRaf && !pendingMovement(list)) restoreReadingAnchor(list, anchor);
         });
       }
-      if (!untrack(() => atBottom)) {
-        if (!scrollRaf && !pendingMovement(list)) restoreReadingAnchor(list, anchor);
-      } else if (performance.now() - lastPointer > 600) scrollToBottom();
+      if (following && performance.now() - lastPointer > 600) scrollToBottom();
     });
     ro.observe(list);
     ro.observe(col);

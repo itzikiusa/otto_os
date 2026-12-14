@@ -56,6 +56,14 @@ let lastVisibleAt = -Infinity;
 let visibilityBound = false;
 let dropped = 0;
 let flushScheduled = false;
+// Independent, window-local Diagnostics preview. Pass only numeric timing
+// and fixed component/operation labels, never span attributes or identifiers.
+type TimingListener = (component: string, name: string, start: number, ms: number) => void;
+let preview: TimingListener | null = null;
+export function observeTimings(listener: TimingListener): () => void {
+  preview = listener;
+  return () => { if (preview === listener) preview = null; };
+}
 
 function onVisibilityResume(): void {
   if (typeof document !== 'undefined' && !document.hidden) {
@@ -182,6 +190,9 @@ export function startMeasurement(
       const duration = typeof attributes['otto.duration_ms'] === 'number'
         ? attributes['otto.duration_ms'] : performance.now() - start;
       if (!Number.isFinite(duration) || duration < 0) return;
+      if (preview && (name === 'ui.request.queue' || name === 'ui.navigation' || name === 'ui.frame_delay' || name === 'http.client')) {
+        preview(telemetryComponent(component), name, start, duration);
+      }
       queue.push({ trace_id: context.traceId, span_id: context.spanId, parent_span_id: parentId,
         name: rename && SAFE_NAME.test(rename) ? rename : name, component: telemetryComponent(component), kind,
         // Exact u64 decimal string (accepted by Rust `deserialize_nano` in otto-telemetry/src/types.rs)

@@ -1,5 +1,7 @@
 <script lang="ts">
   // Structured agent runtime thread view shared between Threads and IDE Agent dock.
+  import { conversationScope } from '../../../lib/conversationPosition';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { backgroundTasks } from './backgroundTasks';
   import { setContext, tick, untrack, type Snippet } from 'svelte';
   import { CONV_CTX } from '../../agents/conversation/context'; // ui-guards: allow — shared conversation link context
@@ -167,11 +169,9 @@
   let paneEl = $state<HTMLElement | null>(null);
   let streamEl = $state<HTMLDivElement | null>(null);
   let followRef = $state<ReturnType<typeof RuntimeFollow> | null>(null);
-  const readingScope = $derived(JSON.stringify([
-    baseUrl(), auth.me?.id, session?.workspace_id,
-    paneEl?.closest<HTMLElement>('[data-pane-key]')?.dataset.paneKey ??
-      (onswitch ? 'embed' : compact ? 'child' : 'threads'),
-  ]));
+  const readingScope = $derived(conversationScope(
+    [baseUrl(), auth.me?.id, session?.workspace_id], paneEl, onswitch ? 'embed' : compact ? 'child' : 'threads',
+  ));
   const positionScope = $derived(threadsChrome.reading && focused && paneEl?.closest('.tc-canvas') ? readingScope + ':reading' : readingScope);
   let pendingMinimapTargetId: string | null = null;
   const reading = timelineWindow({
@@ -535,6 +535,7 @@
   $effect(() => {
     const el = composerEl;
     if (focused && el) untrack(() => {
+      if (ctxMenu.open || ui.overlayOpen) return;
       // A phone returning to a saved paragraph should not raise the keyboard.
       if (isTouchFirst() && runtimeViews.getSavedScrollState(sessionId, positionScope)?.anchor) return;
       el.focus({ preventScroll: true });
@@ -739,7 +740,7 @@
           onplan={(on) => (runtimeThreads.planIds[ownerId] = on)} onaccess={pickAccess}
         />
         {#if !agentChat}<RuntimeAskAgent part="button" {sessionId} {provider} access={accessMode} disabled={closed || !session} />{/if}
-        <RuntimeDraftStatus {draft} />
+        <RuntimeDraftStatus {draft} onrefocus={focusComposer} />
         {#if planOn}<RuntimePlanToggle id={ownerId} on={planOn} disabled={closed || !session} />{/if}
         {#if !agentChat && (session?.meta?.read_only || accessModeOverride || accessMode !== defaultAccess || accessMode === 'full-access')}
           <RuntimeAccessChip readOnly={!!session?.meta?.read_only} mode={accessMode} agent={harnessLabel(provider)} cwd={effectiveCwd ?? 'this folder'} disabled={closed || !session} onpick={pickAccess} />

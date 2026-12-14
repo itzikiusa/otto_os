@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { computerPane } from '../../lib/stores/computerPane.svelte';
   // Agent Mode: the inbox (AgentsInbox — every session, needs you first) beside
   // the canvas (tabbed split panes or the tiled grid), as a ListDetail (design.md
   // §2–§4): the list pane hides under its ⋯ or ⌘B ("Show Sessions" then sits at
@@ -39,6 +40,10 @@
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import { layout } from '../../lib/stores/splitLayout.svelte';
 
+  const Remote = lazyComponent(() => import('../../lib/components/EmbeddedComputer.svelte'));
+  const remote = $derived(computerPane.forMode('sessions'));
+  $effect(() => computerPane.watch('sessions'));
+  onMount(() => () => computerPane.release('sessions'));
   // The empty coach, tiled mode and the phone inbox need no split renderer.
   // Start a restored pane's import during workspace discovery.
   const Splits = lazyComponent(() => import('./Splits.svelte'));
@@ -68,7 +73,7 @@
   });
   // Until the person picks a Side panel tab, it opens on this one here (A5).
   onMount(() => {
-    if (lsGet('otto_right_tab') === null) ui.rightTab = SESSION_TAB;
+    if (!ui.taskLayout && lsGet('otto_right_tab') === null) ui.rightTab = SESSION_TAB;
   });
   $effect(() => {
     const props = sessionDetails;
@@ -215,8 +220,17 @@
   });
   const showCoach = $derived(coachMaybe && (coachReady || coachLatched));
   const coachPending = $derived(coachMaybe && !coachKnown && !coachLatched);
+  let coachCreating = $state(false);
+  let agentsBody: HTMLDivElement;
+  function dismissCoach(explicit = false): void {
+    coachDismissed = true;
+    // The empty state's action can itself be replaced while the workspace
+    // finishes loading. Keep the next Tab inside the same view. A successful
+    // launch hands focus to the session instead.
+    if (explicit) agentsBody.focus({ preventScroll: true });
+  }
   const preserveCoachDraft = $derived(
-    showCoach && ws.currentId === null && !tiled && ws.panes.length === 0,
+    showCoach && (ws.currentId === null || coachCreating) && !tiled && ws.panes.length === 0,
   );
 
   // ⌥⌘N: jump to the next session or structured Chat that needs attention across
@@ -265,13 +279,13 @@
     return true;
   }
   $effect(() =>
-    registry.register('agents-nav', [
+    remote ? undefined : registry.register('agents-nav', [
       { id: 'agents.next-needs-you', title: 'Next session that needs you', group: 'Sessions', shortcut: '⌥⌘N', keywords: 'waiting approval attention prompt', run: () => void openNextNeedsYou() },
     ]),
   );
   onMount(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (!sessionVerbsApply(router.module) || ui.overlayOpen) return;
+      if (remote || !sessionVerbsApply(router.module) || ui.overlayOpen) return;
       if (!(e.metaKey || e.ctrlKey) || !e.altKey || e.shiftKey || e.code !== 'KeyN') return;
       const el = document.activeElement as HTMLElement | null;
       if (el?.closest?.('.cm-editor')) return;
@@ -329,12 +343,18 @@
   });
 </script>
 
-<div class="agents-page">
+{#if remote}
+  {#key remote.instance}
+    <LazyMount lazy={Remote} what="remote sessions" quiet onerror={() => computerPane.local()} props={{ selection: remote }} />
+  {/key}
+{/if}
+
+<div class="agents-page" inert={!!remote} style:display={remote ? 'none' : undefined}>
 {#if viewport.navDrawer && !sessionRouted}
   <!-- Phone: the list page's one header row (☰ · Sessions N · New · ⋯ · Side panel). -->
   {#if PhoneHeader.component}<PhoneHeader.component title="Agents" more={phoneMenu} />{/if}
-{:else if !viewport.navDrawer}
-  <AgentsToolbar view={agentView} controls={toolbarControls} />
+{:else if !viewport.navDrawer && !remote}
+  <AgentsToolbar showComputer={listEmpty} view={agentView} controls={toolbarControls} />
 {/if}
 <PageBody width="full" padded={false} fill>
 <div class="agents">
@@ -347,10 +367,9 @@
     legacy={{ w: 'agents.inboxW', hidden: () => (lsGet('otto_agents_inbox_hidden') === '1' ? true : null) }}
   >
     {#snippet list()}<AgentsInbox {tileMenuItem} />{/snippet}
-  <div class="agents-body">
-  <!-- Scratch-session discovery can begin after the no-workspace coach has
-       accepted a draft. Keep that form mounted; real workspace navigation
-       and the ordinary empty state still show their loading skeleton. -->
+  <div class="agents-body" tabindex="-1" bind:this={agentsBody}>
+  <!-- Keep the coach mounted while discovering scratch sessions or selecting
+       the workspace it just created. Other switches retain the loading state. -->
   {#if ws.sessionsError}
     <LoadState variant="compact" what="sessions" error={ws.sessionsError} empty onretry={() => void ws.retrySessions()} />
   {/if}
@@ -362,7 +381,8 @@
     <LazyMount lazy={TiledView} what="the tiled view" variant="panel" props={{ onequalize: setEqualizeTiles, routedTile }} />
   {:else if ws.panes.length === 0}
     {#if showCoach}
-      <LazyMount lazy={FirstRunCoach} what="the getting-started guide" variant="panel" props={{ ondismiss: () => (coachDismissed = true) }} />
+      <LazyMount lazy={FirstRunCoach} what="the getting-started guide" variant="panel"
+        props={{ ondismiss: dismissCoach, oncreating: (busy: boolean) => (coachCreating = busy) }} />
     {:else if coachPending}
       <Skeleton rows={3} height={48} label="sessions" />
     {:else if ws.activeSessions.length === 0}

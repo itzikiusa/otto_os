@@ -109,6 +109,7 @@ use creds::load_creds;
 use creds::{config_path_in, parse_creds};
 // MCP profiles — the list/dispatch filter hook: `mcp_tools/profile.rs`.
 mod profile;
+mod reconnect;
 use budgets::{wait_session_budget, ReadCall, SUMMARIZE_CALL_TIMEOUT};
 // Twin schemas generated from the control-plane catalog: `mcp_tools/listing.rs`.
 mod listing;
@@ -182,6 +183,10 @@ struct Ctx {
     /// last `tools/list` advertised; a later difference (a tool or server
     /// turned on or off in the control plane) sends `list_changed`.
     advertised_listing: std::sync::Mutex<Option<u64>>,
+    /// Advances only on temporary failures of the local daemon catalog.
+    interruptions: tokio::sync::watch::Sender<u64>,
+    /// Local stdio only. Never watch this computer for a remote service.
+    restart_marker: Option<reconnect::RestartMarker>,
     /// The single stdout writer's channel, for server-initiated
     /// notifications. Taken (dropped) at shutdown so the writer can finish.
     notify: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>,
@@ -247,9 +252,20 @@ impl Ctx {
                 .send(),
         )
         .await
-        .map_err(|_| format!("upstream timeout after {}s", budget.as_secs()))?
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|_| {
+            self.catalog_interrupted(path);
+            format!("upstream timeout after {}s", budget.as_secs())
+        })?
+        .map_err(|e| {
+            if e.is_connect() || e.is_timeout() || e.is_request() {
+                self.catalog_interrupted(path);
+            }
+            format!("request failed: {e}")
+        })?;
         let status = resp.status();
+        if matches!(status.as_u16(), 502..=504) {
+            self.catalog_interrupted(path);
+        }
         // Read the body with a size cap. reqwest's `bytes()` would buffer the
         // whole thing; we guard on Content-Length first, then re-check the actual
         // length (a server may omit/lie about the header).
@@ -260,7 +276,12 @@ impl Ctx {
                 ));
             }
         }
-        let body = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
+        let body = resp.bytes().await.map_err(|e| {
+            if status.is_success() {
+                self.catalog_interrupted(path);
+            }
+            format!("read body: {e}")
+        })?;
         if body.len() > MAX_BODY_BYTES {
             return Err(format!(
                 "response too large ({} bytes > {MAX_BODY_BYTES} cap)",
@@ -511,8 +532,10 @@ impl Ctx {
                 }
             }
         }
+        let before = *self.interruptions.borrow();
         let tools = self.fetch_gateway_tools().await;
-        *cache = Some((Instant::now(), tools.clone()));
+        // A failed refresh is not a 30-second negative cache entry.
+        *cache = (*self.interruptions.borrow() == before).then(|| (Instant::now(), tools.clone()));
         tools
     }
 
@@ -572,6 +595,7 @@ impl Ctx {
                 Some(info)
             }
             Err(e) => {
+                *cache = None;
                 eprintln!(
                     "ottod mcp-tools: control-plane tool list unavailable: {e} — governed \
                      otto.* tools (e.g. otto_create_pr) will NOT appear on this stdio surface"
@@ -657,13 +681,21 @@ impl Ctx {
         {
             return;
         }
+        let before = *self.interruptions.borrow();
         let (gw, enabled) = tokio::join!(self.gateway_tools(false), self.enabled_info(false));
-        let now = listing_fingerprint(enabled.as_ref(), &gw);
+        if *self.interruptions.borrow() == before {
+            self.notify_listing_change(enabled.as_ref(), &gw, false);
+        }
+    }
+
+    fn notify_listing_change(&self, enabled: Option<&EnabledInfo>, gw: &[Value], restarted: bool) {
+        let now = listing_fingerprint(enabled, gw);
         let mut last = self
             .advertised_listing
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if *last != Some(now) {
+        // A replacement daemon can change a tool schema without renaming it.
+        if last.is_some() && (restarted || *last != Some(now)) {
             *last = Some(now);
             drop(last);
             self.send_notification(
@@ -1508,6 +1540,11 @@ fn listing_fingerprint(enabled: Option<&EnabledInfo>, gateway: &[Value]) -> u64 
     names.sort_unstable();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     names.hash(&mut h);
+    // A profile can change while the enabled tool names remain identical.
+    enabled.is_some().hash(&mut h);
+    if let Some(filter) = enabled.and_then(|info| info.filter.as_ref()) {
+        serde_json::to_vec(filter).ok().hash(&mut h);
+    }
     h.finish()
 }
 
@@ -1747,6 +1784,9 @@ pub async fn run() -> Result<(), String> {
 
     let mut ctx = Ctx::new(http, base, token, session_id, workspace_id, source, audit);
     ctx.profiles = profiles;
+    if !is_vault_docs_reviewer(ctx.source.as_deref()) {
+        ctx.restart_marker = reconnect::RestartMarker::local(&ctx.base, &Config::load()).await;
+    }
     let ctx = Arc::new(ctx);
     serve(ctx, BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await
 }
@@ -1775,6 +1815,8 @@ impl Ctx {
             gateway_cache: Default::default(),
             advertised_ui: Default::default(),
             advertised_listing: Default::default(),
+            interruptions: tokio::sync::watch::Sender::new(0),
+            restart_marker: None,
             notify: Default::default(),
             #[cfg(test)]
             last_budget: Default::default(),
@@ -1867,6 +1909,7 @@ where
 {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     *ctx.notify.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
+    let recovery = tokio::spawn(ctx.clone().restore_listing(ctx.interruptions.subscribe()));
     let writer_task = tokio::spawn(async move {
         let mut writer = writer;
         while let Some(msg) = rx.recv().await {
@@ -1937,6 +1980,7 @@ where
         while inflight.join_next().await.is_some() {}
     })
     .await;
+    recovery.abort();
     // Close the writer's channel (the loop's sender, the tasks' clones are
     // gone, and the notification sender) so it flushes and ends.
     drop(tx);
@@ -4126,6 +4170,121 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    // A CLI that saw no tools during an update cannot make a tool call to
+    // trigger recheck_listing. The existing stdio connection has to wake it.
+    #[tokio::test]
+    async fn sidecar_relists_after_a_daemon_gap_without_another_call() {
+        use tokio::net::TcpListener;
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+        let ctx = Arc::new(ctx_at(&format!("http://{addr}")));
+        let (mut input, server_r) = tokio::io::duplex(4096);
+        let (server_w, output) = tokio::io::duplex(1 << 22);
+        let bridge = tokio::spawn(serve(ctx, BufReader::new(server_r), server_w));
+        let mut lines = BufReader::new(output).lines();
+        let list = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+        input.write_all(list).await.unwrap();
+        let first = lines.next_line().await.unwrap().unwrap();
+        assert!(!first.contains("otto_create_pr"));
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let app = axum::Router::new().route(
+            "/api/v1/mcp/otto-server/enabled",
+            axum::routing::get(|| async { axum::Json(json!({"enabled":["otto.create_pr"]})) }),
+        );
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let notice = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .expect("client was never notified after daemon recovery")
+            .unwrap()
+            .unwrap();
+        assert!(notice.contains("notifications/tools/list_changed"));
+        input.write_all(list).await.unwrap();
+        assert!(lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("otto_create_pr"));
+        drop(input);
+        bridge.await.unwrap().unwrap();
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn two_live_bridges_recover_together_and_stop_on_denial() {
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::SeqCst};
+        let status = Arc::new(AtomicU16::new(200));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/api/v1/mcp/otto-server/enabled",
+            axum::routing::get({
+                let status = status.clone();
+                let reads = reads.clone();
+                move || {
+                    let code = status.load(SeqCst);
+                    reads.fetch_add(1, SeqCst);
+                    async move {
+                        (
+                            axum::http::StatusCode::from_u16(code).unwrap(),
+                            axum::Json(json!({"enabled":["otto.create_pr"]})),
+                        )
+                    }
+                }
+            }),
+        );
+        let daemon = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let ctx = Arc::new(ctx_at(&base));
+            let (input, server_r) = tokio::io::duplex(4096);
+            let (server_w, output) = tokio::io::duplex(1 << 22);
+            let bridge = tokio::spawn(serve(ctx.clone(), BufReader::new(server_r), server_w));
+            clients.push((ctx, input, BufReader::new(output).lines(), bridge));
+        }
+        let list = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+        let ping = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for code in [200, 503, 200, 403] {
+                status.store(code, SeqCst);
+                for (ctx, input, lines, _) in &mut clients {
+                    if code == 200 && ctx.advertised_listing.lock().unwrap().is_some() {
+                        let notice = lines.next_line().await.unwrap().unwrap();
+                        assert!(notice.contains("notifications/tools/list_changed"));
+                    }
+                    // Simulate the ordinary five-second TTL elapsing.
+                    *ctx.enabled_cache.lock().await = None;
+                    input.write_all(list).await.unwrap();
+                    let reply = lines.next_line().await.unwrap().unwrap();
+                    assert_eq!(reply.contains("otto_create_pr"), code == 200);
+                    input.write_all(ping).await.unwrap();
+                    let reply: Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(reply["id"], 2);
+                }
+            }
+            let before = reads.load(SeqCst);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                reads.load(SeqCst),
+                before,
+                "denials must not trigger retries"
+            );
+            for (_, input, mut lines, bridge) in clients {
+                drop(input);
+                bridge.await.unwrap().unwrap();
+                assert!(lines.next_line().await.unwrap().is_none());
+            }
+        })
+        .await
+        .expect("live stdio clients should recover and shut down");
+        daemon.abort();
     }
 
     fn ctx_at(base: &str) -> Ctx {

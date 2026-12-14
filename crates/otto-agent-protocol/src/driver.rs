@@ -628,6 +628,21 @@ pub trait StructuredDriver: Send + 'static {
         McpDelivery::Launcher
     }
 
+    /// Explicitly reconnect Otto on an idle thread. The host owns the timeout
+    /// and drops the receiver to cancel. Success is the verified tool count.
+    fn reload_mcp(
+        &mut self,
+        _result: tokio::sync::oneshot::Sender<Result<usize, DriverError>>,
+    ) -> Result<DriverStep, DriverError> {
+        Err(DriverError(
+            "This provider cannot reconnect Otto in an open thread.".into(),
+        ))
+    }
+
+    fn mcp_reload_pending(&self) -> bool {
+        false
+    }
+
     /// The host finished `launch`'s spec (context injection, MCP, sandbox):
     /// a driver may take what it delivers over the protocol out of it. Runs
     /// on a blocking thread, so it may read files.

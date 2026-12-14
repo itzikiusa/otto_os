@@ -72,7 +72,7 @@
     type="button"
     class="th-meter {meter.tone}"
     aria-haspopup={hasBreakdown ? 'menu' : undefined}
-    aria-label="Usage: {meter.partial ? `${meter.atLimit.join(', ')} at limit; others available, ` : ''}{meter.short} window {meter.used}% used. Show usage breakdown"
+    aria-label="{meter.short} {meter.used}% used{meter.partial ? ` partial. ${meter.atLimit.join(', ')} at limit, others available` : ''}. Show usage breakdown"
     title={tooltip}
     data-testid="threads-open-usage"
     data-partial={meter.partial || undefined}

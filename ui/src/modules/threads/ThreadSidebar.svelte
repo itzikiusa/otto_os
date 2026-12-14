@@ -7,6 +7,7 @@
   // "Group by project" (filter menu) brings back the per-project folders.
   // Below: the other modules' groups, folded History, and the footer (usage meter; Back while a stage view is open).
   import Icon from '../../lib/components/Icon.svelte';
+  import ComputerSelector from '../../lib/components/ComputerSelector.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import SelectionBar from '../../lib/components/side/SelectionBar.svelte';
@@ -86,7 +87,6 @@
   }
 
   $effect(() => inboxLive.mount());
-  $effect(() => ws.includeSources('thread_flow'));
   // Pins / History / "seen" live on the thread: hear other devices, move this
   // browser's old local lists over once, and mark the thread in front as seen.
   $effect(() => threadMeta.mount(() => (threads.newDraftMode ? null : threads.focusedSessionId)));
@@ -588,6 +588,7 @@
           <Icon name={selection.sel.active ? 'check' : 'square'} size={14} />
         </button>
       {/if}
+      <ComputerSelector mode="threads" />
       <button type="button" class="icon-btn" class:th-on={threads.projectFilters.length > 0} aria-haspopup="menu" aria-label="Filter by project: {activeFilterLabel}" title="Filter by project ({activeFilterLabel})" data-testid="threads-project-filter" aria-expanded={!!filterAnchor} onpointerenter={() => FilterPopover.prefetch()} onclick={(e) => (filterAnchor = filterAnchor ? null : e.currentTarget)}>
         <Icon name="filter" size={14} />
       </button>

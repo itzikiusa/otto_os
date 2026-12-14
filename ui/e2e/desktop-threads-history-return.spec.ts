@@ -5,7 +5,7 @@ async function changeWorkspace(page: Page, name: string) {
   const switcher = page.getByTestId('nav-ws-switcher');
   await switcher.click();
   await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: new RegExp(name) }).first().click();
-  await expect(switcher).toHaveAttribute('aria-label', new RegExp('^' + name));
+  await expect(switcher).toHaveAccessibleName(new RegExp('^' + name));
 }
 
 async function seed(page: Page) {

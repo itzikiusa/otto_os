@@ -7,6 +7,7 @@ pub mod input_authority;
 pub use input_authority::InputAuthorization;
 
 mod echo;
+mod snapshot_boundary;
 pub use echo::EchoStats;
 mod held;
 pub mod holder;
@@ -558,7 +559,7 @@ pub struct PtyHandle {
 #[derive(Clone)]
 pub(crate) struct Mirror {
     ring: Arc<Mutex<RingBuffer>>,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<snapshot_boundary::Parser>>,
     tx: broadcast::Sender<Bytes>,
     epoch: Instant,
     last_output_ms: Arc<AtomicU64>,
@@ -589,6 +590,12 @@ fn unpack_grid(packed: u32) -> (u16, u16) {
 }
 
 impl Mirror {
+    fn capture_and_subscribe(&self) -> (ScreenCapture, broadcast::Receiver<Bytes>) {
+        let parser = lock_unpoisoned(&self.parser);
+        let capture = parser.capture_for_stream();
+        (capture, self.tx.subscribe())
+    }
+
     fn new(cols: u16, rows: u16, ring: RingBuffer) -> Self {
         Self::with_scrollback(cols, rows, ring, EMULATOR_SCROLLBACK_LINES)
     }
@@ -610,9 +617,9 @@ impl Mirror {
             // the emulator agrees with the PTY from the very first byte —
             // avoids a spurious SIGWINCH on reconnect when the client echoes
             // back the same dimensions we already reported.
-            parser: Arc::new(Mutex::new(vt100::Parser::new(
-                nz(rows),
-                nz(cols),
+            parser: Arc::new(Mutex::new(snapshot_boundary::Parser::new(
+                rows,
+                cols,
                 scrollback_cap,
             ))),
             tx,
@@ -697,12 +704,14 @@ impl Mirror {
         let (cols, rows) = clamp_live_grid(cols, rows);
         // Parse snapshot and format any repaint off the parser mutex so
         // concurrent readers / snapshotters are not stalled for multi-MB walks.
-        let mut fresh = vt100::Parser::new(nz(rows), nz(cols), scrollback_cap);
+        let mut fresh = snapshot_boundary::Parser::new(rows, cols, scrollback_cap);
         fresh.process(&snapshot);
         let broadcast_payload = if initial {
             snapshot.clone()
         } else {
-            Bytes::from(PtyHandle::format_snapshot(fresh.screen(), 0))
+            let mut repaint = PtyHandle::format_snapshot(fresh.screen(), 0);
+            repaint.extend_from_slice(fresh.pending());
+            Bytes::from(repaint)
         };
         {
             let mut parser = lock_unpoisoned(&self.parser);
@@ -731,6 +740,8 @@ impl Mirror {
 /// (32-byte cells), a fraction of the formatting cost.
 pub struct ScreenCapture {
     inner: ScreenCaptureInner,
+    // Only a capture followed by the live stream needs an unfinished prefix.
+    pending: Vec<u8>,
 }
 
 enum ScreenCaptureInner {
@@ -742,12 +753,14 @@ impl ScreenCapture {
     fn from_screen(screen: vt100::Screen) -> Self {
         Self {
             inner: ScreenCaptureInner::Screen(Box::new(screen)),
+            pending: Vec::new(),
         }
     }
 
     pub(crate) fn preformatted(data: Vec<u8>, cols: u16, rows: u16) -> Self {
         Self {
             inner: ScreenCaptureInner::Preformatted { data, cols, rows },
+            pending: Vec::new(),
         }
     }
 
@@ -766,10 +779,12 @@ impl ScreenCapture {
     /// for this state. CPU-heavy for deep histories: call it off the async
     /// workers (`spawn_blocking`).
     pub fn format(&self, lines: usize) -> Vec<u8> {
-        match &self.inner {
+        let mut output = match &self.inner {
             ScreenCaptureInner::Screen(screen) => PtyHandle::format_snapshot(screen, lines),
             ScreenCaptureInner::Preformatted { data, .. } => data.clone(),
-        }
+        };
+        output.extend_from_slice(&self.pending);
+        output
     }
 }
 
@@ -1413,9 +1428,7 @@ impl PtyHandle {
                 }
             }
         }
-        let parser = lock_unpoisoned(&self.mirror.parser);
-        let capture = ScreenCapture::from_screen(parser.screen().clone());
-        (capture, self.mirror.tx.subscribe())
+        self.mirror.capture_and_subscribe()
     }
 
     /// Capture an existing subscriber's boundary under the output publication
@@ -1426,10 +1439,7 @@ impl PtyHandle {
         output: &broadcast::Receiver<Bytes>,
     ) -> (ScreenCapture, usize) {
         let parser = lock_unpoisoned(&self.mirror.parser);
-        (
-            ScreenCapture::from_screen(parser.screen().clone()),
-            output.len(),
-        )
+        (parser.capture_for_stream(), output.len())
     }
 
     /// Atomically replace a viewer's backlog with emulator state and a new

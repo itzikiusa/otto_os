@@ -39,9 +39,9 @@ adds the system-wide shortcut and opens the editor in its own window.
 - The global shortcut, **⌘⌃⇧2** by default (desktop app only; works while any
   other app is in front).
 - **⌘⇧S** anywhere in Otto, including the browser.
-- ⌘K → **Take screenshot (snip)**.
+- ⌘K → **Take a screenshot (snip)** in the desktop app with Agents edit access.
 - The desktop app's menu: **Take Snip**.
-- **Settings → Snipping → Take a snip now**.
+- **Settings → Snipping → Take a snip**.
 
 **Annotation tools** (toolbar, left to right)
 - **Select** — click an annotation to select it, drag to move it, drag its
@@ -113,7 +113,7 @@ shortcuts.
   update macOS may ask again. Until it is granted, capture fails with a
   message telling you what to do.
 - **The global shortcut needs the desktop app running** (it doesn't need to be
-  in front). In a plain browser, use ⌘⇧S, ⌘K or Settings → Snipping.
+  in front). In a browser, choose **Settings → Snipping → Take a snip**.
 - If the global shortcut does nothing, another app may own that chord — pick a
   different one in Settings → Snipping; registration errors show inline there.
   Otto doesn't use ⌘⌃⇧3–6 because macOS reserves them for its own screenshot

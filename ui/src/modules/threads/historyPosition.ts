@@ -5,6 +5,7 @@ const positions = new Map<string, Position>();
 
 export function keepHistoryPosition(node: HTMLElement, key: string | null) {
   let position = key ? positions.get(key) : undefined;
+  let lastScroll = node.scrollTop;
   const anchor = (id: string) => node.querySelector<HTMLElement>(`[data-thread-row-id="${CSS.escape(id)}"]`);
 
   function restore() {
@@ -14,6 +15,13 @@ export function keepHistoryPosition(node: HTMLElement, key: string | null) {
     if (position.id && !row) return;
     const delta = row ? row.getBoundingClientRect().top - node.getBoundingClientRect().top - position.offset : 0;
     node.scrollTop = row ? node.scrollTop + delta : position.scroll;
+    lastScroll = node.scrollTop;
+  }
+
+  // Layout observers may run after a wheel or keyboard jump, before its
+  // scroll event. Let the new position win instead of undoing that jump.
+  function onLayout() {
+    if (node.scrollTop === lastScroll) restore();
   }
 
   function remember(event: Event) {
@@ -23,10 +31,11 @@ export function keepHistoryPosition(node: HTMLElement, key: string | null) {
     const middle = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
     const row = target ?? middle?.closest<HTMLElement>('[data-thread-row-id]');
     const visible = row && node.contains(row) ? row : null;
+    lastScroll = node.scrollTop;
     position = {
       id: visible?.dataset.threadRowId,
       offset: visible ? visible.getBoundingClientRect().top - rect.top : 0,
-      scroll: node.scrollTop,
+      scroll: lastScroll,
     };
     positions.delete(key);
     positions.set(key, position);
@@ -35,9 +44,9 @@ export function keepHistoryPosition(node: HTMLElement, key: string | null) {
 
   // Folding, mobile push navigation and virtual rows can all replace the
   // contents without changing the scroller element or triggering a scroll.
-  const rows = new MutationObserver(restore);
+  const rows = new MutationObserver(onLayout);
   rows.observe(node, { childList: true });
-  const resizes = new ResizeObserver(restore);
+  const resizes = new ResizeObserver(onLayout);
   resizes.observe(node);
   node.addEventListener('scroll', remember, { passive: true });
   node.addEventListener('click', remember, true);
@@ -49,6 +58,7 @@ export function keepHistoryPosition(node: HTMLElement, key: string | null) {
       position = key ? positions.get(key) : undefined;
       if (!position) node.scrollTop = 0;
       else restore();
+      lastScroll = node.scrollTop;
     },
     destroy() {
       node.removeEventListener('scroll', remember);

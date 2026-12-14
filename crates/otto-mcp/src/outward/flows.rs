@@ -5,8 +5,11 @@ use serde_json::{json, Value};
 
 use super::exec::{arg_str, opt_query, seg, SelfCall};
 
-pub fn specs() -> [Value; 11] {
+pub fn specs() -> [Value; 12] {
     [
+        json!({"name":"otto.security_review_status","mutating":false,"category":"Agents",
+            "description":"Saved IDE Security report counts.",
+            "inputSchema":{"type":"object","required":["project_id","scan_id"],"properties":{"project_id":{"type":"string"},"scan_id":{"type":"string"}}}}),
         json!({"name":"otto.list_thread_flow_presets","mutating":false,"category":"Agents",
             "description":"List the built-in Thread Flow presets and any visible custom presets and overrides.",
             "inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"}}}}),
@@ -68,6 +71,7 @@ pub fn specs() -> [Value; 11] {
 
 pub(super) fn route_for(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
     const TOOLS: &[&str] = &[
+        "security_review_status",
         "list_thread_flow_presets",
         "list_thread_flows",
         "get_thread_flow",
@@ -103,6 +107,11 @@ fn build_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
     const ROOT: &str = "/api/v1/thread-flows";
     let in_workspace = |path| query(path, &[("workspace_id", "workspace_id")]);
     Ok(match tool {
+        "security_review_status" => SelfCall::get(format!(
+            "/api/v1/ide/projects/{}/security/scans/{}/review-status",
+            field("project_id")?,
+            field("scan_id")?
+        )),
         "list_thread_flow_presets" => SelfCall::get(query(
             format!("{ROOT}/presets"),
             &[("workspace_id", "workspace_id")],

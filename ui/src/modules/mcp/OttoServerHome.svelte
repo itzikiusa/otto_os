@@ -12,6 +12,8 @@
   import { toasts } from '../../lib/toast.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { mcpCpExtraApi, type McpGatewayToolRow } from './cp-api';
+  import McpConnectionHelp from './McpConnectionHelp.svelte';
+  import type { CatalogRead, ClientObservation, Symptom, Transport } from './connectionSummary';
   import ExposePanel from './ExposePanel.svelte';
   import ToolCatalog from './ToolCatalog.svelte';
   import { byCategory } from './toolCatalog';
@@ -62,16 +64,40 @@
   const shownGatewayNames = $derived(gatewayNames.slice(0, 60));
   const gatewayState = $derived(gatewayView(wsId, gatewayLoading, gatewayError, gatewayNames.length));
 
+  let helpOpen = $state(false);
+  const outage = $derived(loadError && !status);
+  // An initial outage offers help before the setup drawer is open. Keep that
+  // report (including its focused disclosure) in place across a catalog retry.
+  let standaloneHelp = $state(false);
+  function toggleReport(open: boolean): void {
+    helpOpen = open;
+    if (open && !exposeOpen) standaloneHelp = true;
+  }
+  let transport = $state<Transport>('unknown');
+  let symptom = $state<Symptom>('unknown');
+  let observation = $state<ClientObservation>({});
+  let catalogRead = $state.raw<CatalogRead | null>(null);
+  let lastSuccess: number | null = null;
+  let catalogRequest = 0;
+
   async function load(): Promise<void> {
+    const request = ++catalogRequest;
+    const start = performance.now();
     loading = true;
     loadError = null;
     try {
-      status = await mcpCpApi.cpOttoServer();
+      const next = await mcpCpApi.cpOttoServer();
+      if (request !== catalogRequest) return;
+      status = next;
+      lastSuccess = Date.now();
+      catalogRead = { elapsedMs: performance.now() - start, enabled: next.enabled, lastSuccess };
     } catch (e) {
+      if (request !== catalogRequest) return;
       status = null;
       loadError = loadErrorText(e);
+      catalogRead = { elapsedMs: performance.now() - start, enabled: null, lastSuccess };
     } finally {
-      loading = false;
+      if (request === catalogRequest) loading = false;
     }
   }
 
@@ -192,11 +218,15 @@
 
 </script>
 
-{#if loadError && !status}
+{#if outage}
   <!-- One outage, one line: the catalog, the attach switch, the gateway tools
        and the rules all come from the same daemon. -->
   <div data-testid="mcp-outage"><LoadState what="the MCP control plane" variant="compact" error={loadError} empty onretry={retryAll} /></div>
-{:else}
+{/if}
+{#if catalogRead && (outage || standaloneHelp)}
+  <McpConnectionHelp read={catalogRead} bind:open={() => helpOpen, toggleReport} bind:transport bind:symptom bind:client={observation} />
+{/if}
+{#if !outage}
 <div class="otto">
   {#snippet settings()}
   <details class="access" open={!viewport.isPhone || attachState === 'error'}>
@@ -300,12 +330,15 @@
       class="disclose"
       data-testid="mcp-expose-toggle"
       aria-expanded={exposeOpen}
-      onclick={() => (exposeOpen = !exposeOpen)}
+      onclick={() => { standaloneHelp = false; exposeOpen = !exposeOpen; }}
     >
       <span class:open={exposeOpen}><Icon name="chevronRight" noflip size={13} /></span>
       Connect an external client
     </button>
-    {#if exposeOpen}<ExposePanel groups={allGroups} {isMcpAdmin} />{/if}
+    {#if exposeOpen}
+      {#if catalogRead}<McpConnectionHelp read={catalogRead} bind:open={helpOpen} bind:transport bind:symptom bind:client={observation} />{/if}
+      <ExposePanel groups={allGroups} {isMcpAdmin} />
+    {/if}
   </div>
 </div>
 {/if}

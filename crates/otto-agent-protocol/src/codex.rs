@@ -9,6 +9,7 @@
 //!   `thread/tokenUsage/updated`, approvals, and `collabAgentToolCall`
 //!   subagent tracking (`codex_subagent.rs`).
 
+mod mcp_reload;
 #[path = "codex_subagent.rs"]
 mod subagent;
 
@@ -101,6 +102,9 @@ pub struct CodexDriver {
     failure: Option<ProviderFailure>,
     /// MCP servers that failed to start and are not shown yet: (name, error).
     mcp_failures: Vec<(String, String)>,
+    /// Owned by the requesting runtime. Never resume or replay on adoption.
+    #[serde(skip)]
+    mcp_reload: Option<mcp_reload::Reload>,
     #[serde(default)]
     pub(crate) subagents: HashMap<String, subagent::CodexSubagent>,
     #[serde(default)]
@@ -167,6 +171,7 @@ impl CodexDriver {
             pending: HashMap::new(),
             failure: None,
             mcp_failures: Vec::new(),
+            mcp_reload: None,
             subagents: HashMap::new(),
             child_thread_to_key: HashMap::new(),
             child_items: HashMap::new(),
@@ -352,6 +357,11 @@ impl CodexDriver {
         };
         let thread = params.get("threadId").and_then(Value::as_str);
         if thread.is_none() || (self.thread_id.is_some() && thread != self.thread_id.as_deref()) {
+            return;
+        }
+        // During reconnect, only the named thread status can confirm Otto.
+        // Startup notices precede that reply and may include raw CLI errors.
+        if name == "otto" && self.mcp_reload.is_some() {
             return;
         }
         self.mcp_failures.retain(|(n, _)| n != name);
@@ -909,6 +919,9 @@ impl CodexDriver {
         result: Option<Value>,
         error: Option<Value>,
     ) {
+        if self.handle_mcp_reply(step, id, result.as_ref(), error.is_some()) {
+            return;
+        }
         if id == self.init_id && !self.ready && self.thread_req.is_none() {
             if let Some(e) = error {
                 step.push(DriverEvent::Fatal(rpc_failure("handshake_error", &e)));
@@ -1325,6 +1338,19 @@ impl StructuredDriver for CodexDriver {
         RuntimeProvider::Codex
     }
 
+    fn reload_mcp(
+        &mut self,
+        result: tokio::sync::oneshot::Sender<Result<usize, DriverError>>,
+    ) -> Result<DriverStep, DriverError> {
+        self.begin_mcp_reload(result)
+    }
+
+    fn mcp_reload_pending(&self) -> bool {
+        self.mcp_reload
+            .as_ref()
+            .is_some_and(mcp_reload::Reload::pending)
+    }
+
     fn launch(&self, _ctx: &LaunchContext) -> LaunchSpec {
         // The model goes in `thread/start` (`codexThreadRuntimeParams`). The
         // context hook's flags (`--add-dir=`, `-c …`) are top-level codex
@@ -1587,6 +1613,8 @@ impl StructuredDriver for CodexDriver {
     }
 
     fn on_exit(&mut self, _code: Option<i32>) -> DriverStep {
+        self.ready = false;
+        self.abort_mcp_reload();
         self.steer_reqs.clear();
         self.pending.clear();
         self.items.clear();
@@ -1641,10 +1669,14 @@ impl CodexDriver {
         let Ok(env) = serde_json::from_str::<RpcEnvelope<'_>>(line) else {
             step.push(DriverEvent::Error(ProviderFailure {
                 class: "protocol_error".into(),
-                message: format!(
-                    "unparseable app-server output: {}",
-                    line.chars().take(200).collect::<String>()
-                ),
+                message: if self.mcp_reload.is_some() {
+                    "Codex returned an unreadable response while reconnecting Otto.".into()
+                } else {
+                    format!(
+                        "unparseable app-server output: {}",
+                        line.chars().take(200).collect::<String>()
+                    )
+                },
                 code: None,
                 retryable: None,
             }));

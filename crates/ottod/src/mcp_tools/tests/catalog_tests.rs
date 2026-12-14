@@ -4,6 +4,8 @@
 //! `mcp_tools.rs`'s test module to keep that file under its LOC ratchet.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use tokio::io::{DuplexStream, Lines};
 
 /// Twins whose native schema may still differ from the catalog. EMPTY since
 /// the twin schemas are generated from `otto_mcp::outward` (listing.rs,
@@ -449,4 +451,239 @@ fn session_comment_pr_does_not_claim_an_approval_gate() {
         !d.contains("approval-gated") && d.contains("no approval"),
         "{d}"
     );
+}
+
+struct CatalogHelper {
+    ctx: Arc<Ctx>,
+    input: DuplexStream,
+    output: Lines<BufReader<DuplexStream>>,
+    task: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl CatalogHelper {
+    fn start(base: &str, workspace: &str) -> Self {
+        let ctx = Arc::new(Ctx::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            base.into(),
+            String::new(),
+            None,
+            Some(workspace.into()),
+            None,
+            false,
+        ));
+        let (input, reader) = tokio::io::duplex(4096);
+        let (writer, output) = tokio::io::duplex(1 << 16);
+        let task = tokio::spawn(serve(ctx.clone(), BufReader::new(reader), writer));
+        Self {
+            ctx,
+            input,
+            output: BufReader::new(output).lines(),
+            task,
+        }
+    }
+
+    async fn next(&mut self) -> Value {
+        let line = self
+            .output
+            .next_line()
+            .await
+            .unwrap()
+            .expect("early bridge EOF");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn list(&mut self, id: usize, generation: usize) {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/list"});
+        self.input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = self.next().await;
+        assert_eq!(reply["id"], id, "unexpected or duplicate change notice");
+        let names: Vec<_> = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str()?.strip_prefix("mcp__fixture__"))
+            .collect();
+        if generation == 0 {
+            assert!(names.is_empty(), "stale gateway listing during restart");
+        } else {
+            let workspace = self.ctx.workspace_id.as_deref().unwrap();
+            assert_eq!(names, [format!("{workspace}_{generation}")]);
+        }
+    }
+
+    async fn expect_change(&mut self) {
+        assert_eq!(
+            self.next().await,
+            json!({
+                "jsonrpc":"2.0", "method":"notifications/tools/list_changed"
+            })
+        );
+    }
+
+    async fn expire(&self) {
+        // Age the entries rather than removing them. The cache windows
+        // should be checked by the next read, without a long test sleep.
+        self.ctx.enabled_cache.lock().await.as_mut().unwrap().0 -= ENABLED_CACHE_TTL;
+        self.ctx.gateway_cache.lock().await.as_mut().unwrap().0 -= GATEWAY_CACHE_TTL;
+    }
+
+    async fn close(mut self) {
+        drop(self.input);
+        self.task.await.unwrap().unwrap();
+        assert!(self.output.next_line().await.unwrap().is_none());
+    }
+}
+
+struct CatalogFixture {
+    base: String,
+    generation: Arc<AtomicUsize>,
+    unexpected: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CatalogFixture {
+    fn finish(self) {
+        self.task.abort();
+        assert_eq!(self.unexpected.load(SeqCst), 0);
+    }
+
+    async fn start() -> Self {
+        use axum::http::{Method, StatusCode, Uri};
+        // An ephemeral GET-only fixture. Generation zero models a temporary
+        // 503 from both catalog reads, not a disconnect of the stdio pipes.
+        let generation = Arc::new(AtomicUsize::new(1));
+        let unexpected = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().fallback({
+            let generation = generation.clone();
+            let unexpected = unexpected.clone();
+            let reads = reads.clone();
+            move |method: Method, uri: Uri| {
+                let version = generation.load(SeqCst);
+                reads.fetch_add(1, SeqCst);
+                let result = match (method, uri.path()) {
+                    (Method::GET, "/api/v1/mcp/otto-server/enabled") => json!({"enabled":[]}),
+                    (Method::GET, "/api/v1/mcp/gateway/tools") => {
+                        let ws = uri.query().unwrap().strip_prefix("workspace_id=").unwrap();
+                        json!({"tools":[{"name":format!("mcp__fixture__{ws}_{version}"),
+                        "description":"Fixture", "inputSchema":{"type":"object"}}]})
+                    }
+                    _ => {
+                        unexpected.fetch_add(1, SeqCst);
+                        Value::Null
+                    }
+                };
+                async move {
+                    let status = if version == 0 {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    };
+                    (status, axum::Json(result))
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            base,
+            generation,
+            unexpected,
+            reads,
+            task,
+        }
+    }
+}
+
+/// A second update needs to wake the same helpers again. A client whose
+/// pipe closed during the outage can explicitly start a new helper before
+/// the daemon returns, without disturbing the surviving clients.
+#[tokio::test]
+async fn two_catalog_restarts_wake_survivors_and_a_replacement_started_offline() {
+    let fixture = CatalogFixture::start().await;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let mut helpers =
+            ["blue", "gold", "green"].map(|ws| CatalogHelper::start(&fixture.base, ws));
+        for helper in &mut helpers {
+            helper.list(1, 1).await;
+        }
+        for version in [2, 3] {
+            fixture.generation.store(0, SeqCst);
+            for helper in &mut helpers {
+                helper.expire().await;
+                helper.list(version * 2, 0).await;
+            }
+            if version == 3 {
+                let [blue, gold, old] = helpers;
+                old.close().await;
+                let mut replacement = CatalogHelper::start(&fixture.base, "green");
+                replacement.list(1, 0).await;
+                helpers = [blue, gold, replacement];
+            }
+
+            fixture.generation.store(version, SeqCst);
+            // No user traffic until every live client has been notified.
+            for helper in &mut helpers {
+                helper.expect_change().await;
+            }
+            for helper in &mut helpers {
+                helper.list(version * 2 + 1, version).await;
+            }
+        }
+        for helper in helpers {
+            helper.close().await;
+        }
+    })
+    .await
+    .expect("a client stalled across consecutive catalog restarts");
+    fixture.finish();
+}
+
+/// Expiry is lazy. Only a helper that observed a failed catalog read is
+/// currently woken by recovery. An idle owner can still list on the same pipe.
+#[tokio::test]
+async fn idle_catalog_expiry_does_not_poll_and_the_next_list_refreshes() {
+    let fixture = CatalogFixture::start().await;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let mut idle = CatalogHelper::start(&fixture.base, "idle");
+        let mut witness = CatalogHelper::start(&fixture.base, "witness");
+        idle.list(1, 1).await;
+        witness.list(1, 1).await;
+        let first = fixture.reads.load(SeqCst);
+        assert_eq!(first, 4);
+
+        fixture.generation.store(0, SeqCst);
+        idle.expire().await;
+        witness.expire().await;
+        // Let the first recovery interval pass without either owner sending
+        // anything, then have only the witness observe service unavailability.
+        let quiet = Duration::from_millis(400);
+        tokio::time::sleep(quiet).await;
+        assert_eq!(fixture.reads.load(SeqCst), first);
+        witness.list(2, 0).await;
+        fixture.generation.store(2, SeqCst);
+        witness.expect_change().await;
+        witness.list(3, 2).await;
+
+        // The fixture changed and is demonstrably ready. The silent helper
+        // has neither discovered the interruption nor asked its owner to list.
+        let recovered = fixture.reads.load(SeqCst);
+        assert!(tokio::time::timeout(quiet, idle.output.next_line())
+            .await
+            .is_err());
+        assert_eq!(fixture.reads.load(SeqCst), recovered);
+        assert_eq!(*idle.ctx.interruptions.borrow(), 0);
+        idle.list(2, 2).await;
+        assert_eq!(fixture.reads.load(SeqCst), recovered + 2);
+        idle.close().await;
+        witness.close().await;
+    })
+    .await
+    .expect("idle helper failed to refresh on demand");
+    fixture.finish();
 }

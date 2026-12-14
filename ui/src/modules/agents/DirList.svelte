@@ -43,7 +43,7 @@
   </ul>
 {/if}
 {#snippet input()}
-  <input dir="ltr" id={inputId} aria-label="Add a folder" class="input mono" bind:value={draft} oninput={() => (dupNote = '')} spellcheck="false" placeholder="/absolute/path/to/repo" onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
+  <input dir="ltr" id={inputId} aria-label="Add a folder" class="input mono" bind:value={draft} oninput={() => (dupNote = '')} spellcheck="false" placeholder="/work/repo" onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
 {/snippet}
 <div class="dir-add">
   {#if field}{@render field(input)}{:else}{@render input()}{/if}
@@ -109,5 +109,15 @@
     margin: 4px 0 0;
     font-size: var(--fs-xs);
     color: var(--warning);
+    overflow-wrap: anywhere;
+  }
+  @media (pointer: coarse) {
+    .dir-add :global(.input), .dir-add :global(.btn), .dir-remove {
+      min-block-size: 44px;
+      min-inline-size: 44px;
+    }
+    /* The visible buttons already fill the touch target. Keep adjacent taps separate. */
+    .dir-add :global(.btn)::after { content: none; }
+    .dir-remove { justify-content: center; }
   }
 </style>

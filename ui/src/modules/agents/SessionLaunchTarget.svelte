@@ -15,7 +15,7 @@
   class="launch-target"
   data-testid="ns-target"
   title={`${destination} · ${workspace} · ${folder}`}
-  aria-label={`Working folder for ${workspace}, ${folder}, ${destination}`}
+  aria-label={`${workspace} · ${destination} ${folder} — Working folder`}
   {disabled}
   {onclick}
 >

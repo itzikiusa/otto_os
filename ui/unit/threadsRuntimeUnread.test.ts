@@ -27,6 +27,39 @@ function load(router: { module?: string; parts?: string[] }, threads: { focusedS
 const row = { id: 'A', workspace_id: 'ws', status: 'idle', title: 'A', last_active_at: '2026-11-12T10:00:00Z' };
 const done = (id: string, status = 'completed') => ({ session_id: id, sequence: 9, ts: 'now', type: 'turn.terminal', turn_id: 't', status });
 
+test('switching accounts clears cached threads and ignores pending lists, reads and errors', async () => {
+  for (const fail of [false, true]) {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const previous = { ...row, status: 'awaiting_permission' };
+    const current = { ...row, id: 'B', workspace_id: 'new' };
+    let switched = false;
+    const { runtimeThreads, waiting } = load({}, {}, async path => {
+      if (switched) return [current];
+      await gate;
+      if (fail) throw Object.assign(new Error('Old request failed'), { status: 404 });
+      return path.endsWith('/A') ? previous : [previous];
+    });
+    runtimeThreads.byId = { A: previous };
+    waiting.add('A');
+    const oldLists = [runtimeThreads.load('ws'), runtimeThreads.loadAll({ workspaces: ['ws'] })];
+    const oldRead = assert.rejects(runtimeThreads.loadOne('A'), /account changed/);
+    switched = true;
+    runtimeThreads.resetIdentity();
+    assert.equal(runtimeThreads.get('A'), null);
+    assert.equal(waiting.size, 0);
+    await runtimeThreads.loadAll({ workspaces: ['new'] });
+    release();
+    await Promise.all([...oldLists, oldRead]);
+    assert.deepEqual(Object.keys(runtimeThreads.byId), ['B']);
+    assert.equal(runtimeThreads.loaded.new, true);
+    assert.equal(runtimeThreads.loaded.ws, undefined);
+    assert.equal(runtimeThreads.loadErrors.ws, undefined);
+    assert.equal(runtimeThreads.removed('A'), false);
+    assert.equal(waiting.has('A'), false);
+  }
+});
+
 test('a finished turn off screen is unread until marked read', () => {
   const { runtimeThreads } = load({ module: 'agents' }, { focusedSessionId: 'A' });
   runtimeThreads.byId = { A: row };

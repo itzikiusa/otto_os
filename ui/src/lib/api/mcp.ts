@@ -10,6 +10,7 @@
 
 import { api } from './client';
 import { appLive } from '../live';
+import { approvalFeed } from '../stores/approvalFeed.svelte';
 import type {
   CreateMcpControlServerReq,
   CreateMcpPolicyReq,
@@ -81,19 +82,28 @@ function invalidatePendingApprovals(): void {
   pendingRead = null;
   pendingCache = null;
 }
-appLive.on(['mcp_approval_changed'], invalidatePendingApprovals);
+appLive.on(['mcp_approval_changed'], event => {
+  invalidatePendingApprovals();
+  if (typeof event?.approval_id === 'string' && ['approved', 'denied', 'expired', 'cancelled', 'consumed'].includes(String(event.status))) {
+    approvalFeed.settle(event.approval_id);
+  }
+});
 appLive.onResync(invalidatePendingApprovals);
 
 function fetchPendingApprovals(opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<McpApproval[]> {
-  if (opts.force) invalidatePendingApprovals();
+  const owner = approvalFeed.user;
+  if (opts.force || owner !== approvalFeed.owner) invalidatePendingApprovals();
+  approvalFeed.own(owner);
   if (pendingCache && Date.now() - pendingCache.at < 2_000) return Promise.resolve(pendingCache.rows);
   if (pendingRead && !pendingRead.signal?.aborted) return pendingRead.promise;
   // Share this generation here. The generic GET coalescer could join a
   // pre-event request that cannot yet contain the new approval.
   const promise = api.get<McpApproval[]>('/mcp/approvals?status=pending', opts.signal, { noDedupe: true })
     .then((rows) => {
-      if (pendingRead?.promise === promise) pendingCache = { at: Date.now(), rows: rows ?? [] };
-      return rows ?? [];
+      if (owner !== approvalFeed.user) return [];
+      if (pendingRead?.promise !== promise) return pendingCache?.rows ?? [];
+      pendingCache = { at: Date.now(), rows: approvalFeed.publish(rows ?? []) };
+      return pendingCache.rows;
     })
     .finally(() => { if (pendingRead?.promise === promise) pendingRead = null; });
   pendingRead = { promise, signal: opts.signal };
@@ -101,6 +111,7 @@ function fetchPendingApprovals(opts: { signal?: AbortSignal; force?: boolean } =
 }
 
 export const mcpCpApi = {
+  attention: approvalFeed,
   // --- registry / health / discovery ---
   cpList: (wsId: Id) => api.get<McpServerDetail[]>(`/workspaces/${wsId}/mcp/servers`),
   cpCreate: (wsId: Id, body: CreateMcpControlServerReq) =>
@@ -159,9 +170,28 @@ export const mcpCpApi = {
   cpApprovalsCount: (status?: string) =>
     api.get<McpApprovalCount>(`/mcp/approvals/count${qs({ status })}`),
   cpDecide: async (id: Id, body: DecideMcpApprovalReq): Promise<McpApproval> => {
-    const res = await api.post<McpApproval>(`/mcp/approvals/${id}/decide`, body);
-    invalidatePendingApprovals();
-    return res;
+    const owner = approvalFeed.user;
+    approvalFeed.own(owner);
+    if (approvalFeed.busy[id]) throw new Error('A decision is already in progress.');
+    approvalFeed.busy[id] = body.approved ? 'approve' : 'deny';
+    try {
+      const res = await api.post<McpApproval>(`/mcp/approvals/${id}/decide`, body);
+      if (owner === approvalFeed.user) {
+        invalidatePendingApprovals();
+        approvalFeed.settle(id);
+      }
+      return res;
+    } catch (error) {
+      // The daemon rejects an expired or already decided request with 409.
+      // Its live event can arrive later, or be missed while reconnecting.
+      if (owner === approvalFeed.user && (error as { status?: number })?.status === 409) {
+        invalidatePendingApprovals();
+        approvalFeed.settle(id);
+      }
+      throw error;
+    } finally {
+      if (approvalFeed.owner === owner) delete approvalFeed.busy[id];
+    }
   },
 
   // --- audit + stats ---

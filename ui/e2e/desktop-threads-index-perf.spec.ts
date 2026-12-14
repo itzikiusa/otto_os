@@ -5,6 +5,7 @@ import { basename, dirname, join } from 'node:path';
 import { cpus, freemem, tmpdir, totalmem } from 'node:os';
 import { apiCtx, tempDir } from './seed';
 import { dist, watchFatalUiErrors } from './perf';
+import { environment, PERF_DIR, saveEvidence } from './perfEvidence';
 
 // Opt-in only. Real SQLite, runtime replay and browser, no provider or live data.
 // Run this spec alone: the 10k synthetic sessions occupy the daemon's inbox.
@@ -121,11 +122,13 @@ async function open(page: Page, id: string, text: string) {
   }, { id, text });
 }
 
-test('100k mixed turns and 10k inbox — warm requests, seeks, visible click, idle cost', async ({ page, browserName }) => {
+test('100k mixed turns and 10k inbox — warm requests, seeks, visible click, idle cost', async ({ page, browserName }, info) => {
   const engine = process.env.OTTO_THREADS_INDEX_ENGINE ?? 'chromium';
   test.skip(!OUT || browserName !== engine, 'set OTTO_THREADS_INDEX_PERF_OUT and choose one engine per disposable daemon');
   test.setTimeout(180_000);
   const fatal = watchFatalUiErrors(page);
+  let historyErrors = 0;
+  page.on('pageerror', error => { if (error.message.includes('history.replaceState')) historyErrors++; });
   const { ctx, base } = await apiCtx();
   const meta = JSON.parse(readFileSync(join(process.cwd(), 'e2e', '.auth-' + (process.env.OTTO_E2E_SLOT ?? '0'), 'daemon.json'), 'utf8')) as { dataDir: string; port: string; pid: number };
   expect(base).toBe(`http://127.0.0.1:${meta.port}`);
@@ -228,11 +231,13 @@ test('100k mixed turns and 10k inbox — warm requests, seeks, visible click, id
     };
     page.on('request', count);
     const clicks = [];
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < (PERF_DIR ? 30 : 20); i++) {
       clicks.push(await open(page, long, 'Answer 100000.'));
       await open(page, short, 'Answer 1.');
     }
     page.off('request', count);
+    expect(historyErrors, 'route writes were rejected while changing threads').toBe(0);
+    await expect(page).toHaveURL(/#\/threads\/indexed-2$/);
     const counts = await page.evaluate(() => {
       const scope = window as unknown as { __ottoPerfCounts?: Record<string, number> };
       const counts = scope.__ottoPerfCounts;
@@ -251,6 +256,10 @@ test('100k mixed turns and 10k inbox — warm requests, seeks, visible click, id
     record('warmClickNextFrameMs', dist(clicks.map((x) => x.nextFrameMs)));
     const frames = await page.evaluate(() => (window as unknown as { stopPerf: () => number[] }).stopPerf());
     record('frameMs', { ...dist(frames), over33: frames.filter((v) => v > 33).length, over50: frames.filter((v) => v > 50).length });
+    if (PERF_DIR) saveEvidence(info, 'history', {
+      env: await environment(page, info), sessions, turns: N, clicks,
+      first: report.firstWarmDaemonClick, requests, counts,
+    });
     await cdp?.send('Performance.enable');
     await cdp?.send('HeapProfiler.collectGarbage');
     const host = cdp ? await page.context().browser()!.newBrowserCDPSession() : null;
@@ -358,6 +367,27 @@ test('100k mixed turns and 10k inbox — warm requests, seeks, visible click, id
       await expect(results.first()).toHaveAttribute('aria-current', 'true');
       await page.keyboard.press('Escape');
       await expect(dialog).toBeHidden();
+      if (PERF_DIR) {
+        // A replaced thread must be the entry the browser restores, including
+        // when a new page instance replays it from the isolated daemon.
+        await open(page, short, 'Answer 1.');
+        const url = /#\/threads\/indexed-2$/;
+        const active = page.getByTestId('runtime-thread-indexed-2');
+        await expect(page).toHaveURL(url);
+        await page.evaluate(() => { location.hash = '#/home'; });
+        await expect(page.getByRole('region', { name: 'Today', exact: true })).toBeVisible();
+        await page.goBack();
+        await expect(page).toHaveURL(url);
+        await expect(active).toBeVisible();
+        await page.goForward();
+        await expect(page.getByRole('region', { name: 'Today', exact: true })).toBeVisible();
+        await page.goBack();
+        await expect(active).toBeVisible();
+        await page.reload();
+        await expect(page).toHaveURL(url);
+        await expect(active.getByText('Answer 1.', { exact: false }).last()).toBeVisible();
+        expect(historyErrors).toBe(0);
+      }
     }
     if (process.env.OTTO_E2E_REQUIRE_FAKES === '1') {
       const ids: string[] = [];

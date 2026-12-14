@@ -249,7 +249,7 @@
           <h4 class="sec">Connect from outside</h4>
           <p class="muted small">
             Attach an external Claude Code or Codex as <strong>{cfg.label}</strong> only. Mint a token under
-            <em>Tools → Expose &amp; tokens</em> and replace the placeholder.{selected.locked ? ' Full is the plain all-tools connection.' : ''}
+            <em>Tools → Connect an external client</em> and replace the placeholder.{selected.locked ? ' Full is the plain all-tools connection.' : ''}
           </p>
           <Tabs label="Config format" size="s" tabs={CONFIG_TABS} value={configTab} onchange={(id) => (configTab = id)} />
           <div class="snippet" data-testid="mcp-profile-config">

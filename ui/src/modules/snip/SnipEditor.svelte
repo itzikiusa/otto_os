@@ -80,6 +80,7 @@
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let copyInFlight: Promise<boolean> | null = null;
   let leavePending: Promise<boolean> | null = null;
+  let closing = false;
   let allowClose = false;
   let deleting = false;
   // Fingerprint of the annotations last saved successfully — an unchanged
@@ -451,23 +452,17 @@
   $effect(() => router.guard(approveLeave));
   onMount(() => {
     if (!isTauri) return;
-    let disposed = false;
     let unlisten: (() => void) | undefined;
     void import('@tauri-apps/api/window').then(async ({ getCurrentWindow }) => {
       const win = getCurrentWindow();
       const stop = await win.onCloseRequested((event) => {
         if (allowClose) return;
         event.preventDefault();
-        void approveLeave().then(async (allowed) => {
-          if (!allowed || disposed) return;
-          allowClose = true;
-          try { await win.close(); }
-          catch (e) { allowClose = false; toastError('Couldn’t close the editor', e); }
-        });
+        void close(win);
       });
-      if (disposed) stop(); else unlisten = stop;
+      if (destroyed) stop(); else unlisten = stop;
     }).catch((e) => toasts.warn('Closing this window won’t ask about unsaved annotations', loadErrorText(e)));
-    return () => { disposed = true; unlisten?.(); };
+    return () => unlisten?.();
   });
 
   function undo(): void {
@@ -510,6 +505,7 @@
     dragLast = p;
 
     if (tool === 'select') {
+      canvasEl?.focus({ preventScroll: true });
       const sel = annos.find((a) => a.id === selected);
       if (sel) {
         const h = mod.hitHandle(sel, p.x, p.y);
@@ -689,8 +685,7 @@
     return `left:${left}px;top:${top}px;width:${width}px;max-width:${wrap.width - left - 8}px;max-height:${wrap.height - top - 8}px;font-size:${fs}px;color:${color};`;
   });
 
-  // Keyboard placement starts at the image center. The same selection, undo,
-  // move and copy paths serve both pointer and keyboard changes.
+  // Keyboard placement starts at the image center and shares the pointer selection path.
   async function focusCanvas(): Promise<void> {
     await tick();
     canvasEl?.focus();
@@ -813,20 +808,25 @@
     commit(next);
   }
 
-  // ── Chrome actions ─────────────────────────────────────────────────────────
-
-  async function close(): Promise<void> {
-    if (isTauri && isSecondaryWindow) {
-      if (!(await approveLeave())) return;
-      allowClose = true;
+  // Only the first request resumes the close after the shared save decision.
+  async function close(win?: import('@tauri-apps/api/window').Window): Promise<void> {
+    if (win || (isTauri && isSecondaryWindow)) {
+      if (closing || destroyed) return;
+      closing = true;
+      let approved = false;
       try {
-        const { getCurrentWindow } = await import('@tauri-apps/api/window');
-        await getCurrentWindow().close();
+        approved = await approveLeave();
+        if (!approved || destroyed) return;
+        const target = win ?? (await import('@tauri-apps/api/window')).getCurrentWindow();
+        if (destroyed) return;
+        allowClose = true;
+        await target.close();
         return;
-      } catch {
+      } catch (e) {
         allowClose = false;
-        // fall through to the guarded router
-      }
+        if (destroyed) return;
+        if (win || !approved) { toastError('Couldn’t close the editor', e); return; }
+      } finally { if (!allowClose) closing = false; }
     }
     if (router.canGoBack) router.back(); // a relaunch restores this route with nothing behind it
     else router.go('agents');
@@ -878,7 +878,7 @@
           class:active={tool === t.id}
           data-tool={t.id}
           title={t.title}
-          aria-label={t.title}
+          aria-label={t.label}
           aria-pressed={tool === t.id}
           onclick={() => pickTool(t.id)}
         >

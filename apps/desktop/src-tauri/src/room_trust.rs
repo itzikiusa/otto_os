@@ -25,7 +25,7 @@ use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThr
 static PINS: OnceLock<Mutex<HashMap<String, [u8; 32]>>> = OnceLock::new();
 static INSTALLED: OnceLock<()> = OnceLock::new();
 
-/// A paired computer has its own nonpersistent WebKit data store and a
+/// A paired computer has its own isolated WebKit data store and a
 /// single pin scoped to that exact webview. Never add these to room PINS.
 struct ViewPin {
     host: String,
@@ -58,7 +58,7 @@ unsafe fn view_pin(view: &AnyObject) -> Option<&ViewPin> {
 /// Our macOS minimum is 12.
 ///
 /// # Safety
-/// Only call from with_webview on the main thread, on a fresh private view.
+/// Only call from with_webview on the main thread, on a fresh isolated view.
 pub unsafe fn isolate_and_pin(
     webview: *mut c_void,
     host: String,

@@ -89,7 +89,12 @@
     // explicit re-open must see a regenerated report. Keep the last reader
     // visible until the fresh content arrives, preserving its scroll state.
     const selection = tabState;
-    if (!visible || !tab || !path || binary || (matchedRead && fileRead?.selection === selection)) return;
+    if (!tab || !path || binary) {
+      fileRead = null;
+      fileError = null;
+      return;
+    }
+    if (!visible || (matchedRead && fileRead?.selection === selection)) return;
     const ctl = new AbortController();
     fileError = null;
     void api.get<FsRead>(`/fs/read?path=${encodeURIComponent(path)}`, ctl.signal)
@@ -211,38 +216,42 @@
       {/if}
     </div>
 
-    {#key activeTab}
-      {#key binary ? tabState : preview ? matchedRead?.content : matchedRead}
-        <div class="tf-reader" hidden={browsing} use:fileReading={{ tab: activeTab, preview }}>
-          <LoadState what="file contents" variant="panel" loading={!binary && !matchedRead && !fileError}
-            error={binary ? null : fileError} empty={false} onretry={() => fileRetry++}>
-            {#if matchedRead?.truncated && !matchedRead.content}
-              <EmptyState variant="panel" icon="file" title="No text preview" body="This file contains binary data." />
-            {:else if binary || matchedRead}
-              {#if matchedRead?.truncated}
-                <div class="tf-limit" use:announceShown={'Showing the beginning of this large file.'}>Showing the beginning of this large file.</div>
+    <!-- Preserve media playback and preview state. A hidden source reader
+         only needs its tab and scroll offsets, not a live CodeMirror view. -->
+    {#if visible || preview}
+      {#key activeTab}
+        {#key binary ? tabState : preview ? matchedRead?.content : matchedRead}
+          <div class="tf-reader" hidden={browsing} use:fileReading={{ tab: activeTab, preview }}>
+            <LoadState what="file contents" variant="panel" loading={!binary && !matchedRead && !fileError}
+              error={binary ? null : fileError} empty={false} onretry={() => fileRetry++}>
+              {#if matchedRead?.truncated && !matchedRead.content}
+                <EmptyState variant="panel" icon="file" title="No text preview" body="This file contains binary data." />
+              {:else if binary || matchedRead}
+                {#if matchedRead?.truncated}
+                  <div class="tf-limit" use:announceShown={'Showing the beginning of this large file.'}>Showing the beginning of this large file.</div>
+                {/if}
+                {#if preview}
+                  <LazyMount lazy={FilePreview} what="the preview" variant="panel" props={{
+                    path: requested, text: matchedRead?.content ?? '', root: rootPath, mediaUrl: rawMediaSrc,
+                    htmlControls: false, onOpenLink: (p: string) => threads.openFileTab(wsKey, p, { pin: true }),
+                  }} />
+                {:else if matchedRead}
+                  {@const inProject = !!rootPath && matchedRead.path.startsWith(rootPath.replace(/\/+$/, '') + '/')}
+                  <div class="tf-editor" dir="ltr">
+                    <LazyCodeEditor path={matchedRead.path} content={matchedRead.content} root={rootPath}
+                      language={matchedRead.language} gotoLine={activeTab.line ?? null} gotoCol={activeTab.col ?? null}
+                      wrap={codeWrap.enabled} readOnly lsp={inProject}
+                      onDefinitionJump={inProject ? (target) => {
+                        if (target.path) threads.openFileTab(wsKey, target.path, { pin: true, line: target.line, col: target.column });
+                      } : null} />
+                  </div>
+                {/if}
               {/if}
-              {#if preview}
-                <LazyMount lazy={FilePreview} what="the preview" variant="panel" props={{
-                  path: requested, text: matchedRead?.content ?? '', root: rootPath, mediaUrl: rawMediaSrc,
-                  htmlControls: false, onOpenLink: (p: string) => threads.openFileTab(wsKey, p, { pin: true }),
-                }} />
-              {:else if matchedRead}
-                {@const inProject = !!rootPath && matchedRead.path.startsWith(rootPath.replace(/\/+$/, '') + '/')}
-                <div class="tf-editor" dir="ltr">
-                  <LazyCodeEditor path={matchedRead.path} content={matchedRead.content} root={rootPath}
-                    language={matchedRead.language} gotoLine={activeTab.line ?? null} gotoCol={activeTab.col ?? null}
-                    wrap={codeWrap.enabled} readOnly lsp={inProject}
-                    onDefinitionJump={inProject ? (target) => {
-                      if (target.path) threads.openFileTab(wsKey, target.path, { pin: true, line: target.line, col: target.column });
-                    } : null} />
-                </div>
-              {/if}
-            {/if}
-          </LoadState>
-        </div>
+            </LoadState>
+          </div>
+        {/key}
       {/key}
-    {/key}
+    {/if}
   {/if}
 </div>
 
