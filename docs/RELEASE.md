@@ -286,17 +286,28 @@ Latest; every installed copy would update to it.
 
 ## Local build
 
-> Prerequisites: macOS (Apple Silicon or Intel), Rust stable, Node 20+, and a
+> The commands below use macOS (Apple Silicon or Intel), Rust stable, Node 26.13.0 or newer, Python 3.13, and a
 > one-time signing identity (`packaging/make-cert.sh`). The Tauri CLI is invoked
 > via `npx --yes @tauri-apps/cli@^2` — no global install needed.
 
 ## 0. Pre-flight
 
 - [ ] On a clean tree (`git status` shows nothing unexpected) and the right branch.
-- [ ] Version bumped consistently if releasing a new version: root
-      `Cargo.toml` (`[workspace.package].version`),
+- [ ] For a new version, update the three shipping version fields in
+      `crates/ottod/Cargo.toml` (`[package].version`),
       `apps/desktop/src-tauri/Cargo.toml`, and
       `apps/desktop/src-tauri/tauri.conf.json` (`version`).
+      From the repository root, set `TAG` to the intended full tag including the
+      leading `v`. Check the version, review the extracted notes and validate
+      the signing configuration before packaging.
+
+      ```sh
+      python3.13 -I packaging/release-manifest.py check-version "${TAG:?Set TAG first}" &&
+        python3.13 -I packaging/release-manifest.py notes "${TAG#v}" &&
+        python3.13 -I packaging/release-manifest.py check-release-config
+      ```
+
+      Signed artifacts and the published updater feed require separate checks.
 - [ ] `docs/contracts/*.md` and `ui/src/lib/api/types.ts` are in sync (no drift).
 
 ## 1. Verify (gates — all must pass)

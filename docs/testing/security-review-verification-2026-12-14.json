@@ -1,0 +1,163 @@
+{
+  "measured": "2026-12-14",
+  "base": "v0.7.25 cb9336cd2 with local edits",
+  "synthetic": true,
+  "storedReports": {
+    "reports": 1000,
+    "total": 10000000,
+    "batchSize": 4,
+    "storeMs": 111020,
+    "verifyMs": 21512,
+    "ciMs": 132,
+    "beforeMiB": 256664,
+    "afterMiB": 252582
+  },
+  "batchIndex": [
+    {
+      "version": 1,
+      "suite": "saved-report-index",
+      "status": "passed",
+      "synthetic": true,
+      "rows": 100000000,
+      "verified": 100000000,
+      "batches": 200,
+      "batch": 500000,
+      "workers": 4,
+      "counts": {
+        "unknown": 20003016,
+        "called": 19998393,
+        "flow_reported": 20009114,
+        "no_call_found": 19993759,
+        "dependency_only": 19995718
+      },
+      "lookups": 5053600,
+      "elapsedMs": 7636.69,
+      "rowsPerSecond": 13094679,
+      "workerBuildMs": 21451.42,
+      "workerVerificationMs": 3666.52
+    },
+    {
+      "version": 1,
+      "suite": "saved-report-index",
+      "status": "passed",
+      "synthetic": true,
+      "rows": 1000000000,
+      "verified": 1000000000,
+      "batches": 2000,
+      "batch": 500000,
+      "workers": 4,
+      "counts": {
+        "unknown": 200005663,
+        "called": 200007527,
+        "flow_reported": 200000206,
+        "no_call_found": 199988119,
+        "dependency_only": 199998485
+      },
+      "lookups": 50536000,
+      "elapsedMs": 72990.26,
+      "rowsPerSecond": 13700459,
+      "workerBuildMs": 207990.54,
+      "workerVerificationMs": 36053.65
+    }
+  ],
+  "reviewBrowserRuns": {
+    "chromium": [
+      {
+        "size": 170,
+        "importMs": 8,
+        "statusMs": 3,
+        "openMs": 119,
+        "filterMs": 133,
+        "reviewMs": 95,
+        "reviewedStatusMs": 5
+      },
+      {
+        "size": 1000,
+        "importMs": 30,
+        "statusMs": 4,
+        "openMs": 145,
+        "filterMs": 131,
+        "reviewMs": 100,
+        "reviewedStatusMs": 5
+      },
+      {
+        "size": 10000,
+        "importMs": 285,
+        "statusMs": 20,
+        "openMs": 369,
+        "filterMs": 132,
+        "reviewMs": 391,
+        "reviewedStatusMs": 30
+      }
+    ],
+    "webkit": [
+      {
+        "size": 170,
+        "importMs": 8,
+        "statusMs": 3,
+        "openMs": 184,
+        "filterMs": 161,
+        "reviewMs": 117,
+        "reviewedStatusMs": 5
+      },
+      {
+        "size": 1000,
+        "importMs": 30,
+        "statusMs": 4,
+        "openMs": 174,
+        "filterMs": 146,
+        "reviewMs": 125,
+        "reviewedStatusMs": 5
+      },
+      {
+        "size": 10000,
+        "importMs": 293,
+        "statusMs": 21,
+        "openMs": 366,
+        "filterMs": 167,
+        "reviewMs": 424,
+        "reviewedStatusMs": 31
+      }
+    ]
+  },
+  "reviewPolicy": {
+    "before": {
+      "status": "passed",
+      "counts": {
+        "total": 170,
+        "open": 0,
+        "in_progress": 0,
+        "not_relevant": 170,
+        "false_positives": 170
+      },
+      "checks": [
+        {
+          "rule": "max_open",
+          "actual": 0,
+          "limit": 0,
+          "passed": true
+        }
+      ],
+      "delta": null
+    },
+    "after": {
+      "status": "policy_failed",
+      "counts": {
+        "total": 170,
+        "open": 1,
+        "in_progress": 0,
+        "not_relevant": 169,
+        "false_positives": 169
+      },
+      "checks": [
+        {
+          "rule": "max_open",
+          "actual": 1,
+          "limit": 0,
+          "passed": false
+        }
+      ],
+      "delta": null
+    }
+  }
+}

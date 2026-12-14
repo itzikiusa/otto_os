@@ -79,14 +79,16 @@ style, layout and paint dominate, so the gates could not see its regressions.
   `ui/scripts/bundle-budget.json`: more than 3 % growth, or a target with no
   budget, fails. Ratchet the file with `--update` after shrinking a chunk or
   after a deliberate growth. `--json` prints the numbers.
-- **Boot.** `desktop-boot-perf` budgets a cold load of `#/agents` and
-  `#/home`. It reads the shell's `otto:shell-mounted` and `otto:page-painted`
-  performance marks and the count of daemon requests started before the first
-  paint. It also asserts that `/auth/me` and `/auth/capabilities` overlap
-  `/meta`, and that the scratch workspace and the saved workspace's session
-  list overlap `/workspaces`. Ceilings come from the `[boot-perf]` log line:
-  times are the worst measured ×1.5 (4.0 s shell, 4.1 s paint on the dev
-  server), the request count is the worst measured + 2 (16; 14 on `#/home`).
+- **Boot.** `desktop-boot-perf` records the first page visit and a repeat
+  with a warmed development server. The latter must mount the shell in 4.0 s
+  and paint the first page in 4.1 s before applying the runner scale.
+  The request window closes after 1.5 s without a new request or at 15 s.
+  It allows at most 23 distinct requests on Agents and 36 on Home, with no
+  duplicates. Identity and capability reads must overlap metadata loading.
+  Scratch and saved workspace reads must overlap the workspace list.
+- **Release comparisons.** The [interaction reference](interaction-reference.md)
+  explains the nightly WebKit JSON artifact, component budgets, controlled
+  delay check, hardware metadata and temporary timing exceptions.
 - **Pending navigation.** `desktop-nav-smooth-perf` holds the Vault page
   chunk with `page.route` and expects `aria-busy` on the tapped item within
   200 ms and the progress bar after it. The spec blocks the service worker:
