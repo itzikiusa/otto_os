@@ -27,10 +27,12 @@
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import AskBar from './AskBar.svelte';
+  import { readerHistory } from './readerHistory.svelte';
   import BrowserUrlBar from './BrowserUrlBar.svelte';
   import type LiveBrowserStageView from './live/LiveBrowserStage.svelte';
   import type { LiveViewState } from './live/protocol';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const LocalFileView = lazyComponent(() => import('./LocalFileView.svelte'));
   const CredentialsPanel = lazyComponent(() => import('./CredentialsPanel.svelte'));
   const SimulatorPanel = lazyComponent(() => import('./simulators/SimulatorPanel.svelte'));
   const NotesRail = lazyComponent(() => import('./NotesRail.svelte'));
@@ -40,11 +42,7 @@
   const LiveBrowserStage = lazyComponent(() => import('./live/LiveBrowserStage.svelte'));
   const LiveEngineSetup = lazyComponent(() => import('./live/LiveEngineSetup.svelte')); // only before the engine is ready
   const SimulatorView = lazyComponent(() => import('./simulators/SimulatorView.svelte')); // rare: loads on first use
-  import {
-    DEFAULT_EMULATION_STATE,
-    stateForPreset,
-    type DeviceEmulationState,
-  } from './live/devicePresets';
+  import { DEFAULT_EMULATION_STATE, stateForPreset, type DeviceEmulationState } from './live/devicePresets';
   import { consumeBrowserDeepLink } from './deepLink';
   import { browserBookmarks } from './bookmarks.svelte';
   import { browserLive } from '../../lib/stores/browserLive.svelte';
@@ -63,6 +61,19 @@
   }
   let { embedded = false, targetSessionId = null }: Props = $props();
 
+  let local = $state.raw<{ input: string | File; tab: string | null; workspace: string | null }>();
+  const preview = $derived(local && local.tab === browser.activeId && local.workspace === ws.currentId ? local : undefined);
+  $effect(() => { if (local && !preview) local = undefined; });
+  function openFile(input: string | File) {
+    local = { input, tab: browser.activeId, workspace: ws.currentId };
+    urlInput = browser.activeTab?.url ?? '';
+  }
+  function submitAddress(address: string) {
+    if (/^(?:file:|\/)/i.test(address.trim())) return openFile(address.trim());
+    local = undefined;
+    urlInput = address;
+    void go();
+  }
   let urlInput = $state('');
   let vaultSaving = $state(false);
   let urlFocused = $state(false);
@@ -112,29 +123,8 @@
     if (!urlFocused && url !== null) urlInput = url;
   });
 
-  // Per-tab Reader Back/Forward history (Codex UX #118).
-  const readerHistory = new Map<string, { stack: string[]; idx: number }>();
-  let readerHistoryTick = $state(0);
-  function recordReaderVisit(tabId: string, url: string): void {
-    if (!tabId || !url) return;
-    const e = readerHistory.get(tabId);
-    if (!e) { readerHistory.set(tabId, { stack: [url], idx: 0 }); readerHistoryTick++; return; }
-    if (e.stack[e.idx] === url) return;
-    e.stack.splice(e.idx + 1);
-    e.stack.push(url);
-    if (e.stack.length > 50) e.stack.shift();
-    e.idx = e.stack.length - 1;
-    readerHistoryTick++;
-  }
-  $effect(() => {
-    const tab = browser.activeTab;
-    if (tab && tab.mode === 'reader' && tab.url) untrack(() => recordReaderVisit(tab.id, tab.url));
-  });
-  const activeReaderEntry = $derived.by(() => {
-    void readerHistoryTick;
-    const tab = browser.activeTab;
-    return tab && tab.mode === 'reader' ? (readerHistory.get(tab.id) ?? null) : null;
-  });
+  const { recordReaderVisit, activeEntry, moved } = readerHistory();
+  const activeReaderEntry = $derived(activeEntry());
   const readerCanBack = $derived(!!activeReaderEntry && activeReaderEntry.idx > 0);
   const readerCanForward = $derived(!!activeReaderEntry && activeReaderEntry.idx < activeReaderEntry.stack.length - 1);
   async function readerNav(nav: 'back' | 'forward' | 'reload'): Promise<void> {
@@ -144,10 +134,10 @@
       if (tab.url) await browser.loadPage(tab.url, { fresh: true }).catch((e) => { if (!browser.pageError) toastError('Couldn’t reload page', e); });
       return;
     }
-    const entry = readerHistory.get(tab.id);
+    const entry = activeEntry();
     const nextIdx = entry ? (nav === 'back' ? entry.idx - 1 : entry.idx + 1) : -1;
     if (!entry || nextIdx < 0 || nextIdx >= entry.stack.length) return;
-    entry.idx = nextIdx; readerHistoryTick++;
+    entry.idx = nextIdx; moved();
     urlInput = entry.stack[nextIdx];
     try { await browser.navigate(urlInput); browser.summary = ''; }
     catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
@@ -158,12 +148,12 @@
   let liveHostEl = $state<HTMLDivElement | null>(null);
   const fullSimActive = $derived(!!mirroredSim && !simSplit);
   const activeLive = $derived(
-    !fullSimActive && nativeBrowserAvailable && browserLive.renderer === 'native' && browser.activeTab?.mode === 'live'
+    !preview && !fullSimActive && nativeBrowserAvailable && browserLive.renderer === 'native' && browser.activeTab?.mode === 'live'
       ? browser.activeTab
       : null,
   );
   const activeRemote = $derived(
-    !fullSimActive && browserLive.renderer === 'remote' && browserLive.supported !== false && browser.activeTab?.mode === 'live'
+    !preview && !fullSimActive && browserLive.renderer === 'remote' && browserLive.supported !== false && browser.activeTab?.mode === 'live'
       ? browser.activeTab
       : null,
   );
@@ -511,16 +501,12 @@
 
   // Hide currently shown native webview on unmount; prune closed tabs' reader history.
   $effect(() => () => { if (nativeBrowserAvailable && shownNativeId) { void nativeBrowser.hide(shownNativeId); shownNativeId = null; } });
-  $effect(() => { const alive = new Set(browser.tabs.map((t) => t.id)); for (const id of readerHistory.keys()) if (!alive.has(id)) readerHistory.delete(id); });
 
-  function normalize(raw: string): string {
-    const t = raw.trim();
-    return !t ? t : /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`;
-  }
   async function go(): Promise<void> {
     if (/\s/.test(urlInput.trim())) { toasts.warn('Enter a web address', 'For example example.com/docs'); return; }
-    const url = normalize(urlInput);
-    if (!url) return;
+    const t = urlInput.trim();
+    if (!t || /^file:/i.test(t)) return;
+    const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`;
     urlInput = url;
     try {
       if (!browser.activeTab && opensNewTabLive(embedded, liveCapable, !nativeBrowserAvailable && browserLive.ready)) { await browser.openLiveTab(url); return; }
@@ -530,7 +516,7 @@
       browser.summary = '';
     } catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
   }
-  function newTab(): void { urlInput = ''; browser.deselect(); requestAnimationFrame(focusUrl); }
+  function newTab(): void { local = undefined; urlInput = ''; browser.deselect(); requestAnimationFrame(focusUrl); }
 
   const liveUnavailable = $derived(browser.activeTab?.mode === 'live' && !activeLive && !activeRemote);
   const liveCapable = $derived(nativeBrowserAvailable || browserLive.supported !== false);
@@ -659,7 +645,7 @@
   // ⌘K: the page's verbs (the module page only — the docked panel copy of this
   // view would register the same commands twice).
   $effect(() => {
-    if (embedded) return;
+    if (embedded || preview) return;
     const tab = browser.activeTab;
     const hasUrl = !!tab?.url;
     return registry.register('browser', [
@@ -694,13 +680,21 @@
   {/if}
   {#if embedded}
     {@render browserContent()}
-    <AskBar sessionId={targetSessionId} unboundHint="Open an agent session to ask about this page." />
+    {#if !preview}<AskBar sessionId={targetSessionId} unboundHint="Open an agent session to ask about this page." />{/if}
   {:else}
     <PageBody fill padded={false}>{@render browserContent()}</PageBody>
   {/if}
 </div>
 
 {#snippet browserContent()}
+  {#if preview}
+    <LazyMount lazy={LocalFileView} what="the local file preview" variant="panel" props={{ input: preview.input, close: () => { local = undefined; requestAnimationFrame(focusUrl); }, navigate: submitAddress, openFile }} />
+  {:else}
+    {@render webContent()}
+  {/if}
+{/snippet}
+
+{#snippet webContent()}
   <BrowserUrlBar
     bind:this={urlBar}
     {urlInput}
@@ -732,7 +726,7 @@
     actions={{
       onUrlInput: (v) => (urlInput = v),
       onUrlFocus: (f) => (urlFocused = f),
-      go: () => void go(),
+      go: () => submitAddress(urlInput), openFile,
       liveNav,
       readerNav: (nav) => void readerNav(nav),
       toggleMode: (m) => void toggleMode(m),

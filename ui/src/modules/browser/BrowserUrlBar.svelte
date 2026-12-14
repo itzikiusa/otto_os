@@ -33,6 +33,7 @@
     onUrlInput: (v: string) => void;
     onUrlFocus: (focused: boolean) => void;
     go: () => void;
+    openFile: (file: File) => void;
     liveNav: (nav: LiveNav) => void;
     readerNav?: (nav: 'back' | 'forward' | 'reload') => void;
     toggleMode: (mode: 'reader' | 'live') => void;
@@ -109,6 +110,7 @@
     (readerMarkButton?.offsetWidth ? readerMarkButton : moreEl)?.focus();
   }
 
+  let picker: HTMLInputElement;
   function onSubmit(e: SubmitEvent): void {
     e.preventDefault();
     actions.go();
@@ -150,7 +152,7 @@
 
   function openCompactTools(e: MouseEvent): void {
     const tab = browser.activeTab;
-    const items: MenuItem[] = [];
+    const items: MenuItem[] = [{ label: 'Open local file…', icon: 'file', action: () => picker.click() }];
     const anchor = e.currentTarget as HTMLElement;
     // Compact = the CSS below hid the inline extras (phone, short or narrow bar).
     const probe = barEl?.querySelector<HTMLElement>('.desktop-tool');
@@ -282,6 +284,11 @@
   }
 </script>
 
+<input type="file" hidden aria-label="Choose local file" bind:this={picker} onchange={() => {
+  const file = picker.files?.[0];
+  picker.value = '';
+  if (file) actions.openFile(file);
+}} />
 <div class="urlbar" bind:this={barEl}>
   {#if (live.activeRemote && browserLive.ready) || live.activeLive}
     {@const remote = live.activeRemote ? live.remoteState?.session : undefined}
@@ -319,7 +326,7 @@
       class="input address"
       type="text"
       dir="ltr"
-      placeholder="e.g. https://example.com"
+      placeholder="e.g. https://example.com" title="Web address or local file path"
       aria-label="Address"
       enterkeyhint="go"
       inputmode="url"
