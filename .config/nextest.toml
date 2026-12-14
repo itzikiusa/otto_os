@@ -83,6 +83,12 @@ filter = '''
 | (package(otto-ide) & binary(it) & test(/^debug_matrix_live::matrix_java_maven_hot_swap_while_paused$/))
 | (package(otto-ide) & binary(it) & test(/^debug_matrix_live::matrix_java_maven_hot_swap_while_running$/))
 | (package(otto-design) & test(/^http::tests::put_content_4mb_never_blocks_a_worker$/))
+| (package(otto-jenkins) & binary(it) & test(/^facts::history_opens_at_once_and_reads_only_what_is_new$/))
+| (package(otto-jenkins) & binary(it) & test(/^perf::a_finished_build_is_answered_from_memory$/))
+| (package(otto-jenkins) & binary(it) & test(/^perf::a_view_read_before_answers_at_once_even_after_a_restart$/))
+| (package(otto-jenkins) & binary(it) & test(/^perf::only_a_kept_read_gets_a_copy_that_may_be_old$/))
+| (package(otto-jenkins) & binary(it) & test(/^perf::the_pins_tick_does_not_wait_for_jenkins$/))
+| (package(otto-jenkins) & binary(it) & test(/^perf::a_paused_build_answers_at_once_after_a_restart_and_acts_only_live$/))
 '''
 test-group = 'timing'
 threads-required = 'num-test-threads'
