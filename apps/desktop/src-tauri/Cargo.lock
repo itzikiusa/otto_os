@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "otto-desktop"
-version = "0.7.25"
+version = "0.8.0-rc.1"
 dependencies = [
  "base64 0.23.1",
  "dirs",
@@ -2681,6 +2681,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook",
  "tar",
  "tauri",
@@ -2690,6 +2691,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-updater",
  "tokio",
+ "uuid",
  "window-vibrancy",
 ]
 
