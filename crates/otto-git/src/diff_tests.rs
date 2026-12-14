@@ -882,3 +882,98 @@ async fn ignore_whitespace_drops_whitespace_only_changes() {
     assert_eq!(counts("real.rs"), Some((1, 1)));
     assert!(matches!(counts("ws.rs"), None | Some((0, 0))));
 }
+
+#[tokio::test]
+async fn display_overflow_discards_all_partial_fingerprints_and_counts_the_tail() {
+    let (_tmp, dir) = init();
+    sh_git(&dir, &["commit", "--allow-empty", "-qm", "base"]);
+    write(&dir, "a.txt", b"first\n");
+    write(&dir, "generated.txt", lines("generated", 200).as_bytes());
+    write(&dir, "z.txt", b"last\n");
+    sh_git(&dir, &["add", "-A"]);
+    let git = LocalGit::new(dir);
+    let target = DiffTarget::Staged;
+    let opts = DiffOpts {
+        caps: Some(DiffCaps::DEFAULT),
+        ..Default::default()
+    };
+    let preview = git
+        .diff_with_output_limit(&target, &opts, 512)
+        .await
+        .unwrap();
+    assert_eq!(preview.truncated, Some(true));
+    assert_eq!(preview.total_added, Some(202));
+    assert_eq!(preview.files.len(), 3);
+    for f in &preview.files {
+        assert!(f.hunks.is_empty() && f.fingerprint.is_empty());
+        assert_eq!(f.hunks_omitted, Some(true));
+        assert_ne!(f.too_large, Some(true));
+    }
+
+    let scoped = DiffOpts {
+        path: Some("generated.txt".into()),
+        caps: Some(DiffCaps::FULL_FILE),
+        ..Default::default()
+    };
+    let preview = git
+        .diff_with_output_limit(&target, &scoped, 512)
+        .await
+        .unwrap();
+    assert_eq!(preview.truncated, Some(true));
+    assert_eq!(preview.files.len(), 1);
+    let f = by_path(&preview, "generated.txt");
+    assert_eq!(f.added, Some(200));
+    assert_eq!(f.too_large, Some(true));
+    assert!(f.hunks.is_empty() && f.fingerprint.is_empty());
+
+    // The fallback is display-only. The same bytes still hash identically
+    // for a normally rendered file and the internal complete diff.
+    let internal = git
+        .diff_with_output_limit(&target, &DiffOpts::default(), 512)
+        .await
+        .unwrap();
+    let small = DiffOpts {
+        path: Some("z.txt".into()),
+        ..opts
+    };
+    let full = git
+        .diff_with_output_limit(&target, &small, 512)
+        .await
+        .unwrap();
+    assert_ne!(full.truncated, Some(true));
+    assert_eq!(full.files[0].fingerprint.len(), 64);
+    assert_eq!(
+        full.files[0].fingerprint,
+        by_path(&internal, "z.txt").fingerprint
+    );
+    assert!(!full.files[0].hunks.is_empty());
+    assert!(!by_path(&internal, "generated.txt").hunks.is_empty());
+}
+
+#[tokio::test]
+async fn display_overflow_preserves_unborn_working_summary_and_real_errors() {
+    let (_tmp, dir) = init();
+    write(&dir, "a.txt", b"staged\n");
+    sh_git(&dir, &["add", "a.txt"]);
+    write(&dir, "a.txt", lines("worktree", 300).as_bytes());
+    write(&dir, "untracked.txt", b"new\n");
+    let git = LocalGit::new(dir);
+    let opts = DiffOpts {
+        caps: Some(DiffCaps::DEFAULT),
+        ..Default::default()
+    };
+    let resp = git
+        .diff_with_output_limit(&DiffTarget::Working, &opts, 300)
+        .await
+        .unwrap();
+    assert_eq!(resp.truncated, Some(true));
+    assert_eq!(by_path(&resp, "untracked.txt").added, Some(1));
+    assert!(resp
+        .files
+        .iter()
+        .all(|f| f.fingerprint.is_empty() && f.hunks.is_empty() && f.hunks_omitted == Some(true)));
+    let err = git
+        .diff_with_output_limit(&DiffTarget::Commit("nonexistent".into()), &opts, 512)
+        .await;
+    assert!(err.is_err());
+}

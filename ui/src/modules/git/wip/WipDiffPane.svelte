@@ -13,11 +13,14 @@
   import WipReviewBar from './WipReviewBar.svelte';
   import DiffViewer from '../DiffViewer.svelte';
   import { splitPath } from './wipTree';
+  import { api } from '../../../lib/api/client';
+  import { diffFile, diffSource } from '../../../lib/agentHandoff';
   import { localWs } from '../../../lib/diff/diff-load';
 
   interface Props {
     review?: ComponentProps<typeof WipReviewBar>;
     path: string;
+    sourceUrl: string;
     id: string;
     /** Staged and unstaged edits both exist: pick the side the hunk actions use. */
     both: boolean;
@@ -35,10 +38,25 @@
      *  all out so single hunks can be staged. */
     onpickhunks?: () => void;
   }
-  let { review, path, id, both, stagedView = $bindable(), diff, loading, error, refreshError = null, repoId, loadFile, wip, onretry, onclose, onpickhunks }: Props = $props();
+  let { review, path, sourceUrl, id, both, stagedView = $bindable(), diff, loading, error, refreshError = null, repoId, loadFile, wip, onretry, onclose, onpickhunks }: Props = $props();
   const reviewing = $derived(!!review);
   const parts = $derived(splitPath(path));
+  // A path-scoped preview which exceeded the raw capture ceiling cannot
+  // supply any mutation fingerprint. Don't retry it with "Load anyway".
+  const summaryOnly = $derived(diff?.truncated && diff.files.length > 0 &&
+    diff.files.every(file => file.hunks_omitted && !file.hunks.length && !file.fingerprint));
   $effect(() => localWs.on(onretry)); // "Hide whitespace changes" re-reads the diff
+
+  const shareable = $derived(!loading && !error && !refreshError && diffFile(diff, path));
+  async function prepareDiff() {
+    const file = shareable;
+    if (!file) return;
+    const url = sourceUrl;
+    const { openHandoff } = await import('../../../lib/openHandoff');
+    openHandoff(diffSource(file, url,
+      () => !!reader?.isConnected && sourceUrl === url && !!shareable && shareable.fingerprint === file.fingerprint,
+      signal => api.get<DiffResp>(url, signal, { noDedupe: true })));
+  }
 
   // Phone reading uses this same pane. Back returns to the initiating file
   // without dismissing Changes or clearing the draft under it.
@@ -84,7 +102,10 @@
           <button class:active={stagedView} aria-pressed={stagedView} onclick={() => (stagedView = true)}>Staged</button>
         </div>
       {/if}
-      {#if onpickhunks}
+      {#if shareable}
+        <button class="icon-btn" onclick={prepareDiff} title="Prepare this diff for an agent" aria-label="Prepare this diff for an agent"><Icon name="send" size={14} /></button>
+      {/if}
+      {#if onpickhunks && !summaryOnly}
         <button type="button" class="btn small ghost" title="Choose individual hunks to commit instead of including every file" onclick={onpickhunks}>Pick hunks</button>
       {/if}
       {#if viewport.navDrawer || reviewing}
@@ -94,7 +115,7 @@
       {/if}
     </div>
   {/snippet}
-  {#if !diff?.files.length}
+  {#if !diff?.files.length || summaryOnly}
     <div class="wp-diff-caption">
       <Icon name="file" size={12} />
       <span class="wp-diff-path" title={path} dir="ltr"><strong>{parts.name}</strong>{#if parts.dir}<span class="wp-diff-dir">{parts.dir}</span>{/if}</span>
@@ -113,6 +134,18 @@
   <div class="wp-diff-body">
     {#if loading && !diff}
       <div class="wp-diff-skel"><Skeleton rows={5} height={20} /></div>
+    {:else if diff && summaryOnly}
+      <section class="wp-summary" aria-label="Read-only change summary">
+        <strong use:announceShown={'This patch is too large to preview.'}>This patch is too large to preview.</strong>
+        <p>Only the change counts are available. Review the full diff outside Otto before committing.</p>
+        {#each diff.files as file}
+          <div>
+            {#if diff.files.length > 1}<bdi dir="ltr">{file.path}</bdi>{/if}
+            {#if file.is_binary}Binary file
+            {:else}{file.added?.toLocaleString() ?? '—'} added · {file.deleted?.toLocaleString() ?? '—'} deleted{/if}
+          </div>
+        {/each}
+      </section>
     {:else if diff && diff.files.length > 0}
       <DiffViewer {toolbarLead} {diff} {repoId} {loadFile} {wip} canIgnoreWs stateKey="{repoId}:{stagedView ? 'staged' : 'worktree'}:{path}" />
     {:else if error}
@@ -167,6 +200,10 @@
   .wp-diff-path > strong { font-weight: 600; flex-shrink: 0; }
   .wp-diff-dir { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-s); color: var(--text-dim); }
   .wp-diff-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .wp-summary { padding: 14px; overflow-wrap: anywhere; font-size: var(--fs-s); line-height: 1.5; }
+  .wp-summary strong { color: var(--text); }
+  .wp-summary p { color: var(--text-dim); margin-block: 4px 10px; }
+  .wp-summary bdi { display: block; }
   .wp-diff-skel { padding: 10px; }
   .wp-diff-empty { padding: 8px 14px; font-size: var(--fs-s); color: var(--text-dim); }
   .wp-target > button { height: 20px; padding: 0 6px; font-size: var(--fs-xs); }

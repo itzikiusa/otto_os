@@ -12,26 +12,28 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 
 ## Getting started
 
-1. Open **Git** in the sidebar and choose **Add Repository**. You can register a folder already on disk, clone a URL, or browse the repositories of an account.
-2. To work with pull requests or push over HTTPS, add a token in **Settings → Git Accounts** → **Add Account**. Pick GitHub, Bitbucket or GitLab, enter your username and token, and use **Test connection** to check it.
-3. Open the repository tab. The **Graph** tab shows the commit graph with a **WIP** row for your uncommitted changes.
-4. Select the WIP row, tick files to stage them, write a message (or choose **Draft** to have an agent write it), then choose **Commit**.
-5. Choose **Push**, then open the **Pull Requests** tab and choose **New PR**. **Draft message with agent** fills in the title and description from your branch diff.
+1. In **Git**, choose **Add repository** for your first repository. Choose **Local folder** for an existing checkout, **Browse remote** for an account's repositories or **Clone URL** for a repository address.
+2. To work with pull requests or push over HTTPS, choose **Settings → Git accounts → Add account**. Pick GitHub, Bitbucket or GitLab, enter your username and token, and use **Test connection** to check it.
+3. Open the repository and choose **History**. Select **WIP** in the commit graph to see your working changes.
+4. Review the included files and write a message or choose **Draft with agent**. For a local commit, choose **Commit only** or **Commit**. If you want to publish it too, check the destination before choosing **Commit and push**.
+5. To propose a merge, choose **Pull requests → New pull request**. Check the source and target branches. **Draft message with agent** can fill in the title and description from your branch diff.
 
 ## Everything it can do
 
 **Repositories and tabs**
 - Keep many repositories open as tabs; tabs and the selected sub-tab are restored when you restart Otto.
 - Add a repository three ways: a local folder, a clone from a URL (the clone folder is remembered), or **Browse remote** under an account's organisation, workspace or group.
-- Switch repositories from the repository name menu. Removing a repository only unregisters it; files on disk are never touched.
-- Each repository has the **Graph**, **Pull Requests**, **Review** and **Focus** tabs. A **Resolve conflicts** tab appears while an operation has conflicts.
-- Auto-fetch keeps open repositories fresh in the background. It pauses in hidden windows, and you can turn it off from the tab strip. Fetch never checks out or pulls.
+- Switch repositories by selecting a tab. Use **Open a repository** (+) to reopen a repository, add a local folder or clone another repository. On a phone, use the repository title menu or **More actions → Repository**.
+- Removing a repository unregisters it from Otto. Your files stay on disk.
+- Each repository has **History**, **Pull requests** and **Review**. **Resolve conflicts** appears during a conflict. **Focus** brings together work across repositories.
+- **More actions → Auto-fetch** toggles background refresh. Even when paused, opening a repository can trigger a fetch. Fetch leaves the working tree alone.
 - **Remotes**: list, add, change the URL of, and remove remotes.
-- **Recovery tools**: browse earlier HEAD positions and create a recovery branch, plan an interactive rebase (pick, squash into previous, edit, reorder), or run a bisect (Works, Broken, Cannot test).
+- In **Recovery tools**, browse earlier HEAD positions and create a recovery branch, plan an interactive rebase (pick, squash into previous, edit, reorder), or run a bisect. During a bisect, mark each revision **Works (good)**, **Broken (bad)** or **Can’t test (skip)**.
 
 **Commit graph**
 - Branch and tag chips on the graph, with ahead/behind counts for every local branch.
-- Commit search runs on the daemon over the whole history. Search by message or switch to **Author**. Matches are literal and case-insensitive.
+- Use **Search by** to choose **Message**, **Author**, **Path** or **Code**. **History scope** switches both the graph and the search between **All branches** and **Current branch**.
+- When the branch list is folded, choose **Show Branches** to open it.
 - Right-click a commit, branch, tag or stash for actions: check out, create a branch or tag here, cherry-pick, revert, merge into, rebase onto, pull, delete local or remote, push or delete a tag, apply or drop a stash, copy SHA or message, start a GitFlow feature, release or hotfix branch, update submodules, and create a pull request.
 - Set a branch as the cleanup base to mark merged branches as safe to delete.
 - Linked worktrees are shown in their own **Worktrees** section. Opening one opens it as its own tab, instead of checking out the branch.
@@ -41,10 +43,12 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 - Stage, unstage or discard a file, a whole folder, or a whole section.
 - Stage, unstage or discard a single hunk. Select lines in the gutter (shift-click for a range) to stage only those lines.
 - Every discard asks first. Discarding a hunk keeps a backup in Recovery for 30 days.
-- Commit with **Amend** and **Sign** options. **Draft with agent** streams the message into the editor. Each branch keeps its own draft.
-- Choose **Commit options → Review files first** to review one diff at a time. Finish review to return to the commit editor.
+- **Commit options** includes **Amend the last commit** and **Sign this commit**. **Draft with agent** streams the message into the editor. Each branch keeps its own draft.
+- Choose **Commit options → Review files first** to review one diff at a time. Choose **Done** to return to the commit editor.
 - The shortcut hint shows whether ⌘ Enter or Ctrl Enter will also push. If the reviewed commit or destination changed, review the updated target before retrying.
-- Toolbar: **Fetch**, **Pull** (choose fast-forward only, merge or rebase), **Push** (sets the upstream for a new branch), **Stash**, **Pop stash** and create a branch.
+- If a commit fails, choose **View report** beside **Commit failed** for the full output. **Back to draft** returns to your message. If you already switched away, look for a notification and return to the original branch.
+- On a branch with no upstream, choose **Publish** to push it for the first time. After that, use **Push**. Check the destination before sending your commits.
+- Use **Pull options** to choose fast-forward only, merge or rebase. **Stash** sets changes aside and **Pop** restores the newest stash. Look in **More actions** for commands that don't fit in the toolbar.
 - When a dirty working tree blocks a pull or a branch switch, Otto offers to stash, retry and restore your changes.
 
 **Conflicts**
@@ -55,14 +59,15 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 
 **Pull requests**
 - Filter the list by open, merged, declined or all.
-- **New PR** pushes the branch first, then opens the pull request. Options: **Draft message with agent**, **Open as draft** (remembered per repository), and reviewers with typeahead from the provider's members.
-- The PR page has **Summary**, **Files**, **Commits** and **Review** tabs. You can comment (inline, general or reply), approve, request changes, decline, edit the title and description, and see CI checks.
+- Creating a pull request pushes the branch first. In **New pull request**, you can choose **Draft message with agent**, **Open as draft** (remembered per repository) and reviewers from the provider's members.
+- The PR page opens with **Conversation**, **Commits** and **Files**. The **AI review** tab appears when you open it from the details pane. You can comment, approve, request changes, decline, edit the title and description, and see CI checks.
+- On an open PR, choose **Details → Edit reviewers** beside **Reviewers**. Add or remove people, then choose the save button for your provider, such as **Save to GitHub**. Check who will be notified before confirming.
 - **Merge** first shows a readiness check: CI checks, approvals, mergeability, open blocker findings and unpushed commits. Choose merge, squash or rebase, and whether to delete the source branch.
-- **Open as session** opens the pull request in an agent session of your choice. **View on provider** opens it in the browser.
+- Use the repository link in the PR header to open the pull request on its hosting service. The menu names that service, for example **Open on GitHub**.
 - The agent drafts for commit messages and PRs use the fast draft model set in **Settings → Providers**. When the `commit-message` and `pull-request` skills are installed, drafts follow them.
 
 **AI code review**
-- **PR review**: on a pull request's **Review** tab, optionally attach a Jira story and write what the reviewers should focus on, then choose **Send to review agents**.
+- On a pull request, **Details → Send to review agents** opens **AI review**. You can attach a Jira story and describe what to focus on. Choose **Send to review agents** in that tab to start the review.
 - **Local review**: on the repository's **Review** tab, pick a base in **Compare to** and choose **Review changes** to review your uncommitted work.
 - Each lens runs as a real agent session on each provider you choose (claude, codex, agy). **Open** shows its terminal; **Stop** and **Retry** act on one agent. A summarizer merges and ranks the findings.
 - **Configure** edits the review agents: add a lens from your installed review skills or a preset, choose providers and a model, edit the instructions, and save your own presets. The same agents run local reviews.
@@ -78,8 +83,9 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 
 | Keys | Action |
 |---|---|
-| `⌘F` | Search commits (in the graph) |
-| `Enter` | Jump to the first commit search result |
+| `⌘F` | Search commits in History. Use Ctrl+F on Windows or Linux outside a terminal. |
+| `↑` / `↓` | Highlight a commit search result |
+| `Enter` | Reveal the highlighted commit or the first match if none is highlighted |
 | `Esc` | Close the search results, then clear the search |
 | `]` or `n` | Next file in a diff |
 | `[` or `⇧N` | Previous file in a diff |
@@ -97,7 +103,7 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 - Local work (status, diff, stage, commit, branch, local merge) needs no account. Push, pull over HTTPS and pull requests need an account bound to the repository. SSH remotes use your SSH agent instead of a token.
 - Tokens are stored in the macOS Keychain and are never shown again after you save them. Only the account owner (or root) can use a repository's token.
 - Access needs the **Git** feature. Reading needs the workspace Viewer role; any change needs Editor.
-- Reviewers can't be edited on an existing pull request, and team or CODEOWNERS reviewers aren't supported.
+- On GitLab, pending reviewers may be missing from **Details**. You can only remove reviewers listed there.
 - Review agents are read-only. The summarizer runs on claude, so a signed-in claude CLI is needed for the merged result.
 - Review configuration is global and only root can save it.
 - A PR diff sent to reviewers is capped at 200 KB.

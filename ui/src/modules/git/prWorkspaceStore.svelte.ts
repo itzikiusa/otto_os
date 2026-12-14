@@ -6,6 +6,7 @@
 // here (persisted per repo) rather than in the component. A PR deep link
 // (#/git/<repo>/pr/<n>) opens its PR here; GitPage then drops the route.
 import { prTabsAfterClose, prTabsAfterOpen, type PrTabs } from './prTabs';
+import { bindPullRequestSelection } from '../../lib/prSelection';
 
 const KEY = 'otto_pr_tabs_v1';
 /** Tabs kept per repo; the oldest background tab is dropped past this. */
@@ -80,3 +81,4 @@ class PrWorkspaceStore {
 }
 
 export const prWorkspace = new PrWorkspaceStore();
+bindPullRequestSelection(repoId => prWorkspace.tabs(repoId).active);

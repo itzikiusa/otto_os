@@ -25,7 +25,7 @@ step-by-step way to set up a git token so PR creation works.
 | **How PRs authenticate** | A per-user **git account** (a PAT/app password) stored in the macOS Keychain. |
 | **Branch push on PR create** | Automatic (`git push --set-upstream` for a fresh branch) before the PR is opened. |
 | **Agent drafting** | Draft message with agent runs Claude in the background with the branch diff to produce a title and Markdown body. The `pr_draft_model` setting defaults to `haiku`. |
-| **Where it lives** | The **Git** section of the app (top-level nav); accounts under **Settings → Git Accounts**. |
+| **Where it lives** | Open **Git** from the sidebar and manage accounts under **Settings → Git accounts**. |
 | **Daemon** | `ottod` on `127.0.0.1:7700`; routes under `/api/v1` (contract endpoints #31–#56 plus the extras table). |
 
 ---
@@ -34,7 +34,7 @@ step-by-step way to set up a git token so PR creation works.
 
 The Git page is **workspace-independent**: it shows GitKraken-style top-level
 **repo tabs** (one per open repo) above the active repo's view. With no tab open
-it shows a landing page — a repo list plus the **Add Repository** flow. Open
+it shows a landing page — a repo list plus the **Add repository** flow. Open
 repos and the active tab **persist across app restarts** (stored in the UI's git
 store via `localStorage`).
 
@@ -45,15 +45,34 @@ which commands appear here. As the panel narrows, additional commands move
 to **More actions**. Turn off **More actions → Compact view** for roomier
 branches, history, changes and file rows. This choice is saved on the device.
 
-Each repo tab has three views: **History** (the commit graph — always where a
-repo opens), **Pull requests** and **Review**. There is no separate Changes
-view: the working tree is History's **WIP** row. A repo with uncommitted
-changes opens on History with the WIP row selected in the Changes pane. Phones
+Each repository tab has **History**, **Pull requests** and **Review**.
+New tabs open in **History** by default. In **Customize view**, you can
+choose a different starting view, including **Changes**. This opens the
+**WIP** row in History. If the repository has uncommitted changes, History
+selects that row and shows the changes in the details pane. Phones
 open Changes in a sheet. On a narrow desktop or tablet, select WIP to open the
 sheet. A clean repo opens on its checked-out commit or the phone's commit list.
 **Changes** (or **More actions → Open changes**), a `#/git/<repo>/changes` link or an agent's
 "show the working tree" request opens the same working tree. A conflicted merge
 surfaces a temporary **Resolve conflicts** view.
+
+### Prepare context for an agent
+
+In **History → Changes**, open a file and choose **Prepare this diff for an agent**.
+The preview includes that file's displayed diff and surrounding lines. The action
+requires a complete text diff. Summary-only and binary files stay read-only.
+In **Focus**, open an issue and choose **Prepare this issue for an agent**.
+The draft includes the key, summary, type, status and description.
+Editors with a **Send to agent** selection button use this preview too.
+
+Check the workspace and agent, then edit the draft. Changing the active pane
+keeps the selected recipient. **Cancel** discards the draft and leaves the source
+intact. **Paste into agent** reloads the diff or issue, or checks the selected
+editor buffer. If the source still matches, Otto checks the chosen recipient.
+If that conversation changed while the source was loading, the draft stays
+open for you to review. Reopen the preview if the source changed.
+Otto pastes without pressing Enter. Programs running inside
+a shell may act on pasted lines immediately.
 
 ### Where everything lives
 
@@ -91,8 +110,8 @@ in the macOS Keychain; the database holds only an opaque reference to it.
 ### 3.1 Where it goes in Otto
 
 1. Open **Settings** (gear / settings nav).
-2. Choose the **Git Accounts** page.
-3. Click **Add Account**.
+2. Choose **Git accounts**.
+3. Click **Add account**.
 4. Pick the **Provider** (GitHub / Bitbucket / GitLab — segmented control). The
    provider **cannot be changed after creation**; delete and re-add to switch.
 5. Fill in:
@@ -116,9 +135,9 @@ in the macOS Keychain; the database holds only an opaque reference to it.
    "ok — authenticated as <login>" (with token scopes where the provider exposes
    them via `X-OAuth-Scopes`) or the provider's error verbatim. A typed token
    tests the **draft** value (sent once, never persisted or logged); in Edit
-   mode with the token left blank it tests the **stored** one. Every saved
-   account row also has a **Test** button for the stored token.
-7. Click **Add Account**.
+   mode with the token left blank it tests the **stored** one. To check a saved
+   account, right-click its row and choose **Test connection**.
+7. Click **Add account**.
 
 When you add or clone a repo, Otto auto-binds it to your first account matching
 the repo's detected provider; you can also pick the account explicitly in the
@@ -200,12 +219,16 @@ push/pull with no git account bound.
 
 ### Adding a repository
 
-From the Git landing page, **Add Repository** offers three modes:
+For your first repository, choose **Add repository** and select a source.
+When you already have tabs open, choose **Open a repository** (+), then
+**Add a local repository…**, **Clone a repository…** or **Browse remote to clone…**.
+On a phone, choose **Add or clone a repository…** from the repository title
+menu or **More actions → Repository**.
 
-- **Register a local path** — point at an existing working tree already on disk.
+- **Local folder** — point at an existing working tree already on disk.
   Otto reads its `origin` remote, detects the provider, and auto-binds a matching
   account. (The daemon refuses a path that isn't a git repo.)
-- **Clone a URL** — clone a remote into a chosen parent directory. The
+- **Clone URL** — clone a remote into a chosen parent directory. The
   destination directory is **remembered** across sessions (`localStorage` key
   `otto_git_clone_dir`) so you never re-pick it; a **Browse…** folder picker is
   provided, and `~` is expanded to your home. The clone runs **asynchronously**:
@@ -225,8 +248,8 @@ From the Git landing page, **Add Repository** offers three modes:
 - Auto-fetch runs while the Git page is showing: the selected repo every 60 s,
   other tabs used in the last 15 minutes every two minutes. Opening the page,
   opening a tab or returning focus checks immediately if a fetch is due. Hidden or
-  unfocused windows pause automatic fetching. The tab-strip toggle pauses the
-  periodic rounds (the button then reads **Auto-fetch paused**); even paused, the
+  unfocused windows pause automatic fetching. Turn off **More actions → Auto-fetch**
+  to pause periodic checks. The toolbar shows **Auto-fetch paused**. Even then the
   selected repo is fetched once when the page or tab opens (at most once a minute).
 - A ref change made outside Otto (a terminal commit, an agent session, another git
   client's fetch) reaches the open graph through the repo watcher: the status and
@@ -248,8 +271,9 @@ From the Git landing page, **Add Repository** offers three modes:
 
 ### The Graph view & branch chips
 
-The **Graph** tab renders the commit graph with **branch chips drawn on the
-graph** at each ref's tip. Right-clicking a commit, branch chip, or tag opens a
+The **History** tab shows the commit graph with branch chips at each ref's
+tip. When the branch list is folded, choose **Show Branches** to open it.
+Right-clicking a commit, branch chip, or tag opens a
 context menu (see §[Context menus](#context-menus)). Removing a repo
 **unregisters** it only — `DELETE /repos/{id}` never touches the files on disk.
 
@@ -392,13 +416,15 @@ are safe to delete. Hover it for "Already in develop, main — safe to delete".
 
 ### Searching the graph
 
-Above the graph sits a **search box** (⌘F / Ctrl+F focuses it). Typing runs the
+In **History**, press ⌘F to focus the search box above the graph. On Windows
+or Linux use Ctrl+F outside a terminal. Typing runs the
 query **on the daemon** — `git log --all --grep=<text> --fixed-strings
 --regexp-ignore-case` — rather than filtering the rows already on screen, so a
 match is found even when it is thousands of commits back. Use **Search by** to
 switch between **Message**, **Author**, **Path** and **Code**. Choose **Current
-branch** to narrow the search and the graph together. Click a result to reveal
-the commit. Refocus the search box to return to the same place in the results.
+branch** to narrow the search and the graph together. Click a result or use
+the arrow keys and press Enter to reveal the commit. Refocus the search box
+to return to the same place in the results.
 **Clear** resets the search. Message and author patterns are literal, so a
 `*` or `(` matches itself. Git runs under `LC_ALL=C` and ignores case for ASCII
 characters only.
@@ -447,6 +473,12 @@ commits. Switch back to recover your own draft or use **Copy draft from**
 to reuse another branch's text in an empty message. A successful
 local commit clears the submitted message, even if the push fails. Undo
 restores the message unless you started another draft.
+
+If the commit fails, choose **View report** beside **Commit failed** for the
+full output. **Copy report** copies that output. **Back to draft** returns to
+the message. If the failure arrives after you leave the editor, Otto can show
+a short notification instead. Return to the same repository and branch to
+resume your draft.
 
 For a single wide diff, open **Commit options** and enable **Review files first**.
 Work through the remaining files, stage individual hunks or include a file,
@@ -573,7 +605,7 @@ Otto resolves conflicts entirely in-app, without dropping to a terminal — and
 not just merge conflicts: **rebase, cherry-pick, revert, and stash-pop
 conflicts** get the same first-class treatment. The repo status carries
 `op_in_progress` (`merge` / `rebase` / `cherry_pick` / `revert`), the graph's
-WIP row and the Graph tab badge show a ⚠ conflicted count, and the WIP panel
+WIP row and the **Resolve conflicts** tab show the conflict count, and the WIP panel
 lists conflicted files in their own **Conflicts** section (with "Ours"/"Theirs"
 whole-file quick-resolves and an "Open resolver" entry) instead of mixing them
 into the stage/unstage trees — staging a file that still contains conflict
@@ -620,7 +652,7 @@ markers is no longer one careless checkbox away.
 
 ## 7. Creating a pull request
 
-Open the **New Pull Request** sheet from a repo's Pull Requests tab (or from a
+Open **New pull request** from a repo's **Pull requests** tab (or from a
 branch/commit context menu, which pre-fills the source branch).
 
 **The flow:**
@@ -691,7 +723,7 @@ The sheet also carries:
   Bitbucket) come back as `reviewer_warnings` on the response and show as a
   warning toast — they never fail the PR creation.
 
-**After creation**, the PR appears in the **Pull Requests** list. Each open row
+**After creation**, the PR appears in the **Pull requests** list. Each open row
 shows where its review stands — **N approvals** (green), **Changes requested**
 (red) or **Awaiting review** (amber) — read from the list call itself
 (Bitbucket `fields=+values.participants`; GitHub one GraphQL read per page;
@@ -725,7 +757,7 @@ in parallel too).
   re-anchor it).
 - **Changes since your review.** When you approve, request changes or comment
   through Otto, the head you were reading is remembered for that PR (in this
-  browser). Once the author pushes past it, the Code tab shows **Since your
+  browser). Once the author pushes past it, the Files tab shows **Since your
   review** (also first in the commit picker): the diff from that head to the
   current one, computed in your local clone (`range:<reviewed>..<head>`,
   fetched once when a commit is missing). After a force-push it works as long
@@ -736,11 +768,11 @@ in parallel too).
   keeps the rows whose `requested_reviewers` name you, which GitHub empties
   once you have reviewed). It pages like the normal list and is remembered
   per repo; **Clear filters** turns it off.
-- **Edit reviewers** (the pencil beside *Reviewers* in the Summary's details
-  column, open PRs only): untick people with **Remove**, add people (typeahead
-  from the forge's collaborators; free text when that lookup fails), then
-  **Save** asks first, naming who is added — the forge notifies them — and who
-  is removed. GitHub requests / un-requests by login; Bitbucket and GitLab
+- On an open PR, open **Details** and choose **Edit reviewers** beside
+  **Reviewers**. Use **Remove** or add people by name. Choose the save button
+  for your provider, such as **Save to GitHub**. Review the additions and
+  removals before confirming. The provider notifies the people added.
+  GitHub requests or removes reviews by login. Bitbucket and GitLab
   rewrite the PR's whole reviewer list and refuse a name they can't resolve
   before anything is written. GitLab's details column lists approvers only,
   so a pending GitLab reviewer can be added but not removed from Otto.
@@ -1057,3 +1089,19 @@ edits are rejected even when line counts and `@@` headers have not changed. Refr
 and review the new content before retrying. Unstaging a rename unstages both names.
 GitHub branch cleanup after merge only deletes a verified same-repository source;
 Otto skips fork cleanup rather than targeting a namesake in the base repository.
+
+## First push from a new branch
+
+Otto uses the selected destination’s last fetched branches to identify shared
+history for the preview and the reviewed push. A commit on another remote
+still counts as outgoing. Fetch first if the destination has changed. With
+no matching history the entire branch is outgoing. More than 1,000 outgoing
+commits still produce an incomplete check. Otto reads large patches in smaller
+batches. If an individual patch exceeds 128 MiB, Otto marks its content
+check incomplete and still checks the other commits and file sizes. Review
+the changes, then cancel or choose **Push anyway**. Unattended pushes stop
+for this review. A large file alone never prevents a manual push.
+
+A stable Git URL alias can resolve once. If Git would rewrite the resolved
+destination again or the target changes after review, Otto stops before
+sending the reviewed push. Refresh the repository and check the destination.

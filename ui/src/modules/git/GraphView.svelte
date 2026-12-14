@@ -2,11 +2,6 @@
   import './graph/narrow.css';
   // Branches, history, then one shared detail slot (commit, changes or file
   // history). On phones, Branches pushes history and detail opens in a sheet.
-  // The state lives in graph/*.svelte.ts behind narrow hosts: the data and
-  // its (re)loading (graphData), what the refs mean (graphRefIndex), the
-  // row window and lane layout (graphViewport), the selection and reveal
-  // (graphSelection), the actions (graphActions), the menus (graphMenus) and
-  // the ref popover (refPopoverState). This file wires them and renders rows.
   import { tick, untrack } from 'svelte';
   import { graphCache } from './graph-cache';
   import { rowMenu } from '../../lib/rowMenu';
@@ -18,7 +13,7 @@
   import { focusAppContent } from '../../lib/announce.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
-  import type { PaneRange } from '../../lib/components/side/paneKeys';
+  import { detailFit, LIST_PANE, type PaneRange } from '../../lib/components/side/paneKeys';
   import { canOpenPrs } from '../../lib/api/git';
   import { rel } from '../../lib/stores/now.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -80,6 +75,8 @@
   /** The Detail pane holds diffs, so it may grow past the shared range; the
    *  graph keeps 320 px beside it (its old commit-list floor) or the pane
    *  becomes a sheet. */
+  const GRAPH_MIN = 320;
+  let graph: HTMLDivElement;
   const DETAIL: PaneRange = { default: 560, min: 340, max: 1200 };
 
   let checkoutBusy = $state('');
@@ -121,6 +118,9 @@
     get repoId() { return repoId; },
     get status() { return status; },
     get compact() { return detailSheet; },
+    // At initial selection the closed pane may not have reported its fit.
+    // Use the rendered graph width, allowing for the inline divider.
+    sheetOnOpen: () => detailSheet || detailFit(graph?.clientWidth ?? 0, DETAIL.default, DETAIL, GRAPH_MIN + 1).sheet,
     get phone() { return viewport.navDrawer; },
     showGraph: () => {
       if (!viewport.navDrawer) return Promise.resolve();
@@ -230,10 +230,6 @@
   const wipStagedCount = $derived(status.changes.filter((c) => c.staged).length);
   const wipConflictCount = $derived(status.changes.filter((c) => c.kind === 'conflicted').length);
 
-  /** The shared relative-time label (content.md §7), compact for dense rows. */
-  function fmtDate(iso: string): string {
-    return rel(iso, { compact: true });
-  }
   function fmtDateTitle(iso: string): string {
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
@@ -290,6 +286,7 @@
   name="Branches"
   open={phoneOpen}
   onback={() => (phoneOpen = false)}
+  drawerBelow={LIST_PANE.min + GRAPH_MIN + 1}
   defaultWidth={240}
   legacy={{ w: 'otto_git_graph_side_width' }}
   testid="git-history"
@@ -305,7 +302,7 @@
     />
   {/snippet}
 
-  <div class="graphview" class:touch={!viewport.isDesktop}>
+  <div class="graphview" bind:this={graph} class:touch={!viewport.isDesktop}>
   <GraphSearchBar {repoId} scope={data.scope} onscope={(s) => void data.setScope(s)} />
   <div class="graph-panel" class:tight={vp.tight} class:single-line={vp.singleLine} bind:this={vp.panelEl} onscroll={vp.onScroll}>
     {#if data.commitsError && data.commits.length === 0}
@@ -416,7 +413,7 @@
       onclose={closeDetail}
       ontoggle={() => (fileTool || sel.detailOpen ? closeDetail() : sel.reopen())}
       range={DETAIL}
-      minContent={320}
+      minContent={GRAPH_MIN}
       bind:sheet={detailSheet}
       testid="git-detail"
     >
@@ -581,7 +578,7 @@
       <div class="ci-meta">
         {#if vp.tight}<span class="mono ci-sha" dir="ltr">{row.commit.short_sha}</span>{/if}
         <span class="dim ci-author">{row.commit.author}</span>
-        <span class="dim ci-date" title={fmtDateTitle(row.commit.date)}>{fmtDate(row.commit.date)}</span>
+        <span class="dim ci-date" title={fmtDateTitle(row.commit.date)}>{rel(row.commit.date, { compact: true })}</span>
       </div>
     </div>
     {#if !vp.tight}<span class="mono ci-sha" dir="ltr">{row.commit.short_sha}</span>{/if}

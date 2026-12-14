@@ -65,18 +65,23 @@ export function treeAliasRoot(repoPath: string, alias: string): string | null {
   return aliasKey;
 }
 
+export function treeRepoPrefixes(repo: Pick<IdeTreeGitRepoInput, 'path' | 'aliases'>): string[] {
+  const prefixes = [gitTreeKey(repo.path)];
+  for (const alias of repo.aliases) {
+    const p = treeAliasRoot(repo.path, alias);
+    if (p && !prefixes.includes(p)) prefixes.push(p);
+  }
+  return prefixes;
+}
+
 /** Fast lookup maps for the tree, built once per status change (not per row). */
-export function buildIdeTreeGitOverlay(repos: readonly IdeTreeGitRepoInput[]): IdeTreeGitOverlay {
+export function buildIdeTreeGitOverlay(repos: readonly IdeTreeGitRepoInput[], projectRoots: readonly string[] = []): IdeTreeGitOverlay {
   const files = new Map<string, IdeGitLetter>();
   const dirtyDirs = new Set<string>();
   const loadedRoots: string[] = [];
   for (const repo of repos) {
     if (!repo.changes) continue;
-    const prefixes = [gitTreeKey(repo.path)];
-    for (const a of repo.aliases) {
-      const p = treeAliasRoot(repo.path, a);
-      if (p && !prefixes.includes(p)) prefixes.push(p);
-    }
+    const prefixes = treeRepoPrefixes(repo);
     for (const root of prefixes) {
       if (!loadedRoots.includes(root)) loadedRoots.push(root);
       for (const ch of repo.changes) {
@@ -91,6 +96,18 @@ export function buildIdeTreeGitOverlay(repos: readonly IdeTreeGitRepoInput[]): I
         }
         dirtyDirs.add(root);
       }
+    }
+  }
+  // Nested repositories may be inside a project folder with no repository of its own.
+  // Propagate their dots up to the opened folder, never above it.
+  const roots = new Set(projectRoots.map(gitTreeKey));
+  for (const root of loadedRoots) {
+    if (!dirtyDirs.has(root)) continue;
+    const ancestors: string[] = [];
+    for (let slash = root.lastIndexOf('/'); slash > 0; slash = root.lastIndexOf('/', slash - 1)) {
+      const parent = root.slice(0, slash);
+      ancestors.push(parent);
+      if (roots.has(parent)) for (const dir of ancestors) dirtyDirs.add(dir);
     }
   }
   return { files, dirtyDirs, loadedRoots };

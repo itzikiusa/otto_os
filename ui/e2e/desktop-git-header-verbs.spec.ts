@@ -1,6 +1,9 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
-import { EXPECT, VERB_STATES, seedVerbRepos, type VerbState } from './git-header-verbs-fixture';
-import { expectNoHorizontalOverflow } from './helpers';
+import { EXPECT, VERB_BRANCH, VERB_STATES, seedVerbRepos, type VerbState } from './git-header-verbs-fixture';
+import { taskEvidence, taskTheme } from './task-evidence';
+import { execFileSync } from 'node:child_process';
+import { seedCardRepo, stubForge, remoteSubject } from './git-commit-card-fixture';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openPage } from './helpers';
 
 // The core sync and stash actions stay visible before the optional actions.
 const VERBS = ['Pull', 'Push', 'Stash', 'Pop'] as const;
@@ -61,9 +64,9 @@ test('the four pinned verbs are visible, labelled and enabled by state at 1440',
     await expectNoHorizontalOverflow(page);
     const strip = await page.locator('.git-header .ph-navigation').boundingBox();
     expect(strip!.y + strip!.height).toBeLessThanOrEqual(row!.y + 1);
-    const centers = await header(page).locator('[data-verb] .verb-icon svg:visible').evaluateAll(icons =>
+    const centers = await header(page).locator('[data-verb] .verb-icon svg:visible, [data-verb] .verb-caption:visible, .split .caret:visible').evaluateAll(icons =>
       icons.map(icon => { const b = icon.getBoundingClientRect(); return b.y + b.height / 2; }));
-    expect(centers.length).toBeGreaterThanOrEqual(5);
+    expect(centers.length).toBeGreaterThanOrEqual(12);
     expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(1);
     await expect(verb(page, 'Fetch')).toBeEnabled();
     await expect(header(page).getByRole('button', { name: /^Switch branch/ })).toBeVisible();
@@ -97,9 +100,15 @@ test('a running fetch shows Cancel in the toolbar without breaking the page', as
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.route(/\/fetch(\?|$)/, () => {}); // hold the fetch open
+  let requests = 0;
+  await page.route(/\/fetch(\?|$)/, () => { requests++; }); // hold the fetch open
   await open(page, 'behind');
   await verb(page, 'Fetch').click();
+  const fetch = header(page).locator('[data-verb=fetch]');
+  await expect(fetch).toHaveAttribute('aria-busy', 'true');
+  await expect(fetch).toBeDisabled();
+  await fetch.evaluate(button => (button as HTMLButtonElement).click());
+  await expect.poll(() => requests).toBe(1);
   await expect(page.getByTestId('git-cancel-network').first()).toHaveAttribute('title', 'Stop the running fetch');
   expect(errors).toEqual([]);
 });
@@ -108,7 +117,13 @@ test('Pull keeps its modes on the caret; Pop lists the stashes', async ({ page }
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, 'behind');
   const menu = page.locator('.ctx-menu');
-  await header(page).getByRole('button', { name: 'Pull options', exact: true }).click();
+  const caret = header(page).getByRole('button', { name: 'Pull options', exact: true });
+  await caret.press('Enter');
+  await expectFullyInViewport(page, menu);
+  const bounds = (await caret.boundingBox())!;
+  const popup = (await menu.boundingBox())!;
+  expect(popup.y).toBeGreaterThanOrEqual(bounds.y + bounds.height - 1);
+  expect(popup.x + popup.width).toBeGreaterThan(bounds.x);
   await expect(menu.getByRole('menuitem', { name: /^Pull \(merge\)/ })).toContainText('default');
   await expect(menu.getByRole('menuitem', { name: /^Pull \(rebase\)/ })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: /^Pull \(fast-forward only\)/ })).toBeVisible();
@@ -168,6 +183,7 @@ test('Customize view unpins Fetch, persists it, and restores defaults', async ({
 });
 
 test('phone width: opening a repository lands on the History graph', async ({ page }) => {
+  await taskTheme(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => localStorage.setItem('otto_rail_expanded', '0'));
   await open(page, 'synced', '');
@@ -175,6 +191,7 @@ test('phone width: opening a repository lands on the History graph', async ({ pa
   await expect(page.getByRole('tab', { name: 'History' })).toHaveAttribute('aria-selected', 'true');
   await expect(history.locator('.graph-row[data-sha]').first()).toBeVisible();
   await expect(history.locator('.refs-panel')).toBeHidden();
+  await taskEvidence(page, 'toolbar-phone');
   await page.getByTestId('page-header').getByRole('button', { name: 'Back to Branches' }).click();
   await expect(history.locator('.refs-panel')).toBeVisible();
 });
@@ -209,3 +226,213 @@ test('compact rows keep the graph, lanes, branches and changes in sync across re
   await header(page).getByRole('button', {name: 'New branch'}).click();
   await expect(page.getByRole('dialog')).toContainText('New branch from');
 });
+
+test('push review shows every group, cancels safely and keeps the approved destination on a lease retry', async ({ page }) => {
+  await taskTheme(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const requests: Record<string, unknown>[] = [];
+  const checks: Record<string, unknown>[] = [];
+  const repo = '**/api/v1/repos/' + ids.ahead;
+  await page.route(repo + '/push/preflight', route => {
+    checks.push(route.request().postDataJSON());
+    return route.fulfill({ json: {
+      ok: false, commits_ahead: 5, incomplete: true,
+      oversized_patches: ['674c014', 'f45be34', 'db44f9d', '09876ac'],
+      secrets: [{ path: 'test/fixtures/sample.ts', line: 24, detail: 'Potential secret', commit: '674c014a' }],
+      control_paths: [{ path: '.github/workflows/test.yml', detail: 'Workflow definition', commit: 'f45be349' }],
+      large_blobs: Array.from({ length: 8 }, (_, i) => ({
+        path: 'artifacts/' + (i ? 'bundle' : 'long-path-'.repeat(10)) + '-' + i + '.zip',
+        bytes: (i + 8) * 1024 * 1024, detail: (i + 8) + '.0 MiB (> 5 MiB)', commit: '674c014a',
+      })),
+    } });
+  });
+  // Both requests end here. No Git operation reaches a remote.
+  await page.route(repo + '/push', route => {
+    requests.push(route.request().postDataJSON());
+    const message = requests.length === 1 ? 'push rejected: behind' : 'force push refused: changed';
+    return route.fulfill({ status: 409, json: { code: 'conflict', message } });
+  });
+  await open(page, 'ahead');
+  const push = header(page).locator('[data-verb="push"]');
+  await expect(push).toBeEnabled();
+  await expect(page.locator('.graph-row[data-sha]').first()).toBeVisible();
+  await taskEvidence(page, 'toolbar');
+  await page.setViewportSize({ width: 1060, height: 800 });
+  const detail = page.getByRole('dialog', { name: 'Commit detail' });
+  await expect(detail).toBeVisible();
+  await detail.getByRole('button', { name: 'Close Commit detail' }).click();
+  await expect(detail).toBeHidden();
+  await expectFullyInViewport(page, push);
+  await expectFullyInViewport(page, page.getByRole('tab', { name: 'Review', exact: true }));
+  await taskEvidence(page, 'toolbar-narrow');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const dialog = page.getByRole('dialog', { name: 'Push safety check found issues' });
+  await push.click();
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await expect(dialog).toContainText('origin/' + VERB_BRANCH);
+  await expect(dialog).toContainText('Part of this push could not be checked');
+  await expect(dialog).toContainText('Patch over 128 MiB');
+  await expect(dialog).toContainText('674c014, f45be34, db44f9d and 1 more');
+  await expect(dialog).not.toContainText('09876ac');
+  await expect(dialog).toContainText('test/fixtures/sample.ts:24');
+  await expect(dialog).toContainText('.github/workflows/test.yml');
+  await expect(dialog.getByText('8.0 MiB', { exact: true })).toHaveCount(1);
+  await expect(dialog.getByRole('heading', { name: /Large files.*8/ })).toBeVisible();
+  await taskEvidence(page, 'review');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expectFullyInViewport(page, dialog);
+  await expectFullyInViewport(page, dialog.getByRole('button', { name: 'Push anyway' }));
+  expect(await dialog.locator('.sheet-body').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await taskEvidence(page, 'review-phone');
+  await dialog.getByRole('button', { name: /Show 2 more/ }).click();
+  const finalItem = dialog.getByText('artifacts/bundle-7.zip');
+  await finalItem.scrollIntoViewIfNeeded();
+  await expect(finalItem).toBeInViewport();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  expect(requests).toHaveLength(0);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await push.click();
+  await dialog.getByRole('button', { name: 'Push anyway' }).click();
+  const retry = page.getByRole('dialog', { name: 'Push rejected' });
+  await expect(retry).toBeVisible();
+  expect(requests).toHaveLength(1);
+  await retry.getByRole('button', { name: 'Force push with lease' }).click();
+  await expect.poll(() => requests.length).toBe(2);
+  expect(checks).toHaveLength(2);
+  expect(checks[1].expected_target).toMatchObject({ remote: 'origin', branch: VERB_BRANCH });
+  expect(requests).toEqual([
+    { preflight_ack: true, expected_target: checks[1].expected_target },
+    { preflight_ack: true, expected_target: checks[1].expected_target, force_with_lease: true },
+  ]);
+});
+
+test('a refused commit separates the full report from the draft, and only a deliberate retry resubmits', async ({ page }) => {
+  await taskTheme(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const submitted: string[] = [];
+  const report = ['git commit failed (exit 1):', 'Formatting check failed', 'src/' + 'long-path-'.repeat(18) + 'index.ts:17', 'Review the marked lines.'].join('\n');
+  await page.route('**/api/v1/repos/*/commit', route => {
+    submitted.push(route.request().postDataJSON().message);
+    return route.fulfill({ status: 400, json: { code: 'bad_request', message: report } });
+  });
+  await open(page, 'dirty');
+  const card = page.getByTestId('commit-card');
+  const summary = card.getByLabel('Commit summary');
+  const body = card.getByLabel('Commit description (optional)');
+  const subject = 'feat: preserve this draft';
+  await summary.fill(subject);
+  await body.fill('Draft description');
+  const submit = card.locator('.wc-commit');
+  await submit.click();
+  const failure = card.getByTestId('commit-failure');
+  await expect(failure).toContainText('Formatting check failed');
+  await expect(failure).not.toContainText('index.ts:17');
+  await taskEvidence(page, 'commit-blocked');
+  const reportButton = failure.getByRole('button', { name: 'View report' });
+  await reportButton.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Commit failed', exact: true });
+  await expect(dialog).toContainText(report);
+  await taskEvidence(page, 'report');
+  await dialog.getByRole('button', { name: 'Back to draft' }).click();
+  await expect(summary).toHaveValue(subject);
+  await expect(body).toHaveValue('Draft description');
+  expect(submitted).toEqual([subject + '\n\nDraft description']);
+  await failure.getByRole('button', { name: 'Dismiss the commit failure' }).click();
+  await expect(page.locator('.toast.error').filter({ hasText: 'Couldn’t commit the changes' })).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole('dialog', { name: 'Changes' })).toBeVisible();
+  await expect(summary).toHaveValue(subject);
+  await expect(body).toHaveValue('Draft description');
+  await summary.fill('feat: retry');
+  await submit.click();
+  await expect(failure).toContainText('Formatting check failed');
+  expect(submitted).toEqual([subject + '\n\nDraft description', 'feat: retry\n\nDraft description']);
+  await expect(summary).toHaveValue('feat: retry');
+  await taskEvidence(page, 'commit-blocked-phone');
+  await reportButton.click();
+  await expect(dialog).toContainText(report);
+  await expectFullyInViewport(page, dialog);
+  await expectFullyInViewport(page, dialog.getByRole('button', { name: 'Back to draft' }));
+  expect(await dialog.locator('.sheet-body').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await taskEvidence(page, 'report-phone');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(summary).toHaveValue('feat: retry');
+  expect(submitted).toHaveLength(2);
+});
+
+for (const push of [false, true]) {
+  test(`cancel keeps a draft and a deliberate ${push ? 'Commit and push opens just one review' : 'Commit only never pushes'}`, async ({ page }) => {
+    await taskTheme(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const repo = await seedCardRepo('hv-' + Date.now());
+    // A branch without an upstream allows Publish even before the commit.
+    execFileSync('git', ['-C', repo.dir, 'branch', '--unset-upstream']);
+    await stubForge(page);
+    const path = '**/api/v1/repos/' + repo.id;
+    const requests: Record<string, unknown>[] = [];
+    let checks = 0, pushes = 0;
+    await page.route(path + '/commit', route => {
+      const body = route.request().postDataJSON();
+      requests.push(body);
+      if (body.allow_secrets) return route.continue();
+      return route.fulfill({ status: 409, json: { code: 'conflict', message: 'commit refused: staged patch exceeds 128 MiB' } });
+    });
+    // Pause before review so a second gesture could race the first one.
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    await page.route(path + '/push/preflight', async route => {
+      checks++;
+      if (push) await gate;
+      await route.fulfill({ json: { ok: false, commits_ahead: 1, incomplete: true, oversized_patches: ['674c014'], secrets: [], control_paths: [], large_blobs: [] } });
+    });
+    await page.route(path + '/push', route => { pushes++; return route.abort(); });
+    await openPage(page, 'git/' + repo.id);
+    const card = page.getByTestId('commit-card');
+    const summary = card.getByLabel('Commit summary');
+    const body = card.getByLabel('Commit description (optional)');
+    const subject = 'feat: review the draft';
+    await summary.fill(subject);
+    await body.fill('Keep this description');
+    const action = card.locator(push ? '.wc-commit' : '.wc-commit-only');
+    await expect(action).toHaveText(push ? 'Commit and push' : 'Commit only');
+    const large = page.getByRole('dialog', { name: 'Large commit · check incomplete' });
+    const toolbar = header(page).locator('[data-verb=push]');
+    await expect(toolbar).toBeEnabled();
+    await action.click();
+    await expect(large).toBeVisible();
+    await expect(toolbar).toBeDisabled();
+    await large.getByRole('button', { name: 'Cancel' }).click();
+    await expect(large).toBeHidden();
+    await expect(action).toBeEnabled();
+    await expect(toolbar).toBeEnabled();
+    await expect(summary).toHaveValue(subject);
+    await expect(body).toHaveValue('Keep this description');
+    await expect(card.getByTestId('commit-failure')).toHaveCount(0);
+    await expect(page.locator('.toast.error')).toHaveCount(0);
+    const original = { message: subject + '\n\nKeep this description', amend: false };
+    expect(requests).toEqual([original]);
+    expect([checks, pushes]).toEqual([0, 0]);
+    if (!push) await taskEvidence(page, 'commit-canceled');
+    await action.click();
+    await large.getByRole('button', { name: 'Commit anyway' }).click();
+    await expect(page.locator('.detail-subject')).toHaveText(subject);
+    expect(requests).toEqual([original, original, { ...original, allow_secrets: true }]);
+    if (push) {
+      await expect.poll(() => checks).toBe(1);
+      await expect(toolbar).toBeDisabled();
+      await toolbar.evaluate(button => (button as HTMLButtonElement).click());
+      resume();
+      const dialog = page.getByRole('dialog', { name: 'Push safety check found issues' });
+      await expect(dialog).toHaveCount(1);
+      await taskEvidence(page, 'single-push-review');
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await expect(dialog).toBeHidden();
+    }
+    await expect(toolbar).toBeEnabled();
+    await expect(page.locator('.toast.error')).toHaveCount(0);
+    expect([checks, pushes]).toEqual([push ? 1 : 0, 0]);
+    expect(remoteSubject(repo)).toBe('init');
+  });
+}

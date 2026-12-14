@@ -15,6 +15,7 @@ use tokio::process::Command;
 mod askpass;
 pub(crate) mod cancel;
 pub(crate) mod diff_flags;
+mod display_patch;
 mod errors;
 mod spawn_io;
 pub(crate) use spawn_io::*;
@@ -1079,6 +1080,19 @@ impl LocalGit {
         c: &GitCmd,
         stdin: Option<&[u8]>,
     ) -> Result<(bool, Vec<u8>, String, Option<i32>)> {
+        let (out, _) = self.capture_git(c, stdin, StdoutLimit::of(c)).await?;
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        Ok((out.status.success(), out.stdout, stderr, out.status.code()))
+    }
+
+    // Display reads also need the cut flag so a prefix is never parsed
+    // or fingerprinted as a complete file patch.
+    async fn capture_git(
+        &self,
+        c: &GitCmd,
+        stdin: Option<&[u8]>,
+        limit: StdoutLimit,
+    ) -> Result<(std::process::Output, bool)> {
         self.check_repo().await?;
         let argv = c.argv();
         let mut cmd = self.base_cmd();
@@ -1087,11 +1101,8 @@ impl LocalGit {
             cmd.env(k, v);
         }
         let stdin = stdin.or(c.stdin.as_deref());
-        let (out, _) = self
-            .spawn_limited(cmd, c.class, verb_of(&argv), stdin, StdoutLimit::of(c))
-            .await?;
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        Ok((out.status.success(), out.stdout, stderr, out.status.code()))
+        self.spawn_limited(cmd, c.class, verb_of(&argv), stdin, limit)
+            .await
     }
 
     /// [`Self::exec_bytes`] for a command built with
@@ -1103,18 +1114,9 @@ impl LocalGit {
         c: &GitCmd,
         stop: Option<StopFn>,
     ) -> Result<(Vec<u8>, bool)> {
-        self.check_repo().await?;
-        let argv = c.argv();
-        let mut cmd = self.base_cmd();
-        cmd.args(&argv);
-        for (k, v) in &c.envs {
-            cmd.env(k, v);
-        }
         let mut limit = StdoutLimit::of(c);
         limit.stop = stop;
-        let (out, cut) = self
-            .spawn_limited(cmd, c.class, verb_of(&argv), c.stdin.as_deref(), limit)
-            .await?;
+        let (out, cut) = self.capture_git(c, None, limit).await?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
             let err = upstream_err(
@@ -2420,30 +2422,8 @@ impl LocalGit {
     /// (file list + counts from `--raw --numstat`, never the patch) and `caps`
     /// (per-file cap + response budget, applied WHILE parsing).
     pub async fn diff_with(&self, target: &DiffTarget, opts: &DiffOpts) -> Result<DiffResp> {
-        let (paths, w) = (opts.pathspecs()?, opts.ignore_whitespace);
-        if opts.summary {
-            return self.diff_summary(target, &paths, w).await;
-        }
-        let ri = std::sync::atomic::AtomicBool::new(false);
-        let out = self.diff_patch_bytes(target, &paths, &ri, w).await?;
-        let captured_bytes = out.len();
-        let caps = opts.caps;
-        let need_fingerprints = matches!(
-            target,
-            DiffTarget::Worktree | DiffTarget::Staged | DiffTarget::Working
-        );
-        let mut resp = off_runtime(out.len(), move || {
-            crate::parse::parse_diff_bytes_capped(&out, caps.as_ref(), need_fingerprints)
-        })
-        .await?;
-        if matches!(target, DiffTarget::Working) {
-            self.append_untracked(&paths, &mut resp, caps, captured_bytes)
-                .await?;
-        }
-        if ri.load(std::sync::atomic::Ordering::Relaxed) {
-            resp.renames_incomplete = Some(true);
-        }
-        Ok(resp)
+        self.diff_with_output_limit(target, opts, GIT_STDOUT_CAP)
+            .await
     }
 
     /// Build `FileDiff`s for untracked files directly in-process inside
@@ -2490,79 +2470,6 @@ impl LocalGit {
         }
         crate::parse::fill_totals(resp);
         Ok(())
-    }
-
-    /// git's raw unified diff for `target`, scoped to `paths` (empty = all).
-    async fn diff_patch_bytes(
-        &self,
-        target: &DiffTarget,
-        paths: &[&str],
-        ri: &std::sync::atomic::AtomicBool,
-        w: bool,
-    ) -> Result<Vec<u8>> {
-        let run = |c: GitCmd| async move { self.exec_diff(&c, ri).await };
-        // Every call is a [`GitCmd::diff`] — fixed output format, raw UTF-8
-        // names (`core.quotePath=false`: the default octal-escaping broke
-        // feeding `ls-files` names back into `--no-index`) — scoped with a
-        // LITERAL `-- <path>` when one is given (`app/[id]/x.tsx` must not
-        // glob-match `app/d/x.tsx` into the same response). Bytes throughout:
-        // `parse_diff_bytes` fingerprints exactly what git printed.
-        let diff = |sub: &str, extra: &[&str]| -> GitCmd {
-            GitCmd::diff(sub)
-                .args(w.then_some("-w"))
-                .args(extra.iter().copied())
-                .maybe_paths(paths)
-        };
-        let [m, l] = RENAMES;
-        let out: Vec<u8> = match target {
-            DiffTarget::Worktree => run(diff("diff", &["-U3", m, l])).await?,
-            DiffTarget::Working => {
-                // Staged + unstaged tracked changes vs HEAD (a staged-new file
-                // shows as fully added). Falls back to cached+worktree ONLY when
-                // HEAD is unborn; any other failure is an error, not "no changes".
-                let (head_ok, head_out, head_err, code) = self
-                    .exec(&diff("diff", &["-U3", m, l, "HEAD"]), None)
-                    .await?;
-                note_renames(&head_err, ri);
-                // Untracked patches are streamed/parsed separately by diff_with.
-                if head_ok {
-                    head_out
-                } else {
-                    unborn_or_err(&head_err, &head_out, code)?;
-                    let mut s = run(diff("diff", &["-U3", m, l, "--cached"])).await?;
-                    s.extend(run(diff("diff", &["-U3", m, l])).await?);
-                    s
-                }
-            }
-            DiffTarget::Staged => run(diff("diff", &["-U3", m, l, "--cached"])).await?,
-            DiffTarget::Commit(sha) => {
-                // `-m --first-parent`: a merge commit's default `git show`
-                // output is a combined (--cc) diff — files identical to any
-                // parent are omitted (a normal integration merge shows "no
-                // changes") and its `@@@` hunks don't parse. Diffing against
-                // the first parent yields the reviewable "what this merge
-                // brought in" diff; non-merge commits are unaffected.
-                run(diff(
-                    "show",
-                    &[
-                        "-m",
-                        "--first-parent",
-                        "-U3",
-                        m,
-                        l,
-                        "--format=",
-                        "--end-of-options",
-                        sha,
-                    ],
-                ))
-                .await?
-            }
-            DiffTarget::Range(..) | DiffTarget::MergeBase(..) => {
-                let range = target.range_arg().unwrap_or_default();
-                run(diff("diff", &["-U3", m, l, "--end-of-options", &range])).await?
-            }
-        };
-        Ok(out)
     }
 
     /// The file list of a diff — status, rename origin, binary flag and line

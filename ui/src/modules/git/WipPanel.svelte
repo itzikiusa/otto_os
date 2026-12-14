@@ -14,6 +14,8 @@
   import { amendPublishedAt } from './refTracking';
   import { wipDiffUrl } from './wip/wipDiffUrl';
   import { toasts } from '../../lib/toast.svelte';
+  import { claimCommit } from '../../lib/stores/gitBusy.svelte';
+  import { CommitCanceled } from '../../lib/gitCommit';
   import { git } from '../../lib/stores/git.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -124,34 +126,28 @@
   let subject = $state('');
   let body = $state('');
   let amend = $state(false);
-  /** Sign this commit. Seeded from the repo's `commit.gpgsign`, then per-commit
-   *  — an explicit `sign` overrides the config without writing it. */
+  /** Seeded from commit.gpgsign. A per-commit override leaves the config intact. */
   let signOn = $state(false);
   let signCfg = $state<CommitConfig | null>(null);
   let committing = $state(false), commitError = $state<string | null>(null);
+  let composer = $state<ReturnType<typeof WipComposer>>();
   let drafting = $state(false);
   /** When the agent's message landed — drives the byline above the fields. */
   let draftedAt = $state<number | null>(null);
   let draftElapsed = $state(0);
-  /** The draft streams in: into empty fields directly (`streamed` = what we
-   *  wrote, so an edit stops it), else as a preview under them. */
+  /** Stream into empty fields until edited, otherwise show a preview. */
   let draftPreview = $state('');
   let streamed = $state.raw<{ s: string; b: string } | null>(null);
   let previewShown = $state(false);
   /** Why the last draft failed, in one line (shown with Retry). */
   let draftError = $state<string | null>(null);
 
-  // The composer outlives the panel (commitComposer.ts): restore this repo's
-  // summary / description, adopt a requested draft that finished while we
-  // were away, and resume the spinner on one still running. Declared before the
-  // `wipRequest` effect so a "Commit with message…" prefill still wins.
+  // Restore the parked draft before wipRequest so an explicit prefill wins.
   let composerRepo = '';
   const stagedSample = $derived(inStaged.slice(0, 32).map((c) => c.path));
   const branchName = $derived(status.branch);
   let otherDraft = $state.raw<ReturnType<typeof activateComposer>>();
-  /** False once unmounted: a draft landing after that must not reach the
-   *  confirmer (its ask() supersedes — cancels — whatever dialog is open) or
-   *  toast; the commitComposer parking slot delivers it to the next panel. */
+  /** Park late drafts for the next mount without interrupting another dialog. */
   let alive = true;
   let draftTick: ReturnType<typeof setInterval> | null = null;
   onDestroy(() => { alive = false; if (draftTick !== null) { clearInterval(draftTick); draftTick = null; } });
@@ -626,16 +622,11 @@
     if (!amend) return;
     const id = repoId;
     amendSubject = '';
-    void api
-      .get<CommitInfo[]>(`/repos/${id}/log?limit=1&skip=0`)
-      .then((commits) => {
-        if (amend && id === repoId) amendSubject = commits[0]?.subject ?? '';
-      })
-      .catch(() => {});
+    void api.get<CommitInfo[]>(`/repos/${id}/log?limit=1&skip=0`).then((commits) => {
+      if (amend && id === repoId) amendSubject = commits[0]?.subject ?? '';
+    }).catch(() => {});
   });
-  // Which remote refs already hold HEAD — asked only while Amend is ticked
-  // (a `--contains` walk is too costly per status poll), and again when HEAD
-  // may have moved (branch / ahead count change). null = unknown.
+  // Run the costly --contains walk only while amending, then only if HEAD may have moved.
   let headRemotes = $state.raw<string[] | null>(null);
   $effect(() => {
     if (!amend) return;
@@ -644,23 +635,18 @@
     void status.ahead;
     headRemotes = null;
     let live = true;
-    void api
-      .get<HeadRemotesResp>(`/repos/${id}/head/remotes`)
-      .then((r) => {
-        if (live && id === repoId) headRemotes = r.remotes;
-      })
-      .catch(() => {});
+    void api.get<HeadRemotesResp>(`/repos/${id}/head/remotes`).then((r) => {
+      if (live && id === repoId) headRemotes = r.remotes;
+    }).catch(() => {});
     return () => { live = false; };
   });
-  /** HEAD is already published: amending rewrites a pushed commit, and the
-   *  next push needs a force (with lease). Said BEFORE the user commits. */
+  // Warn before amending a published commit that the next push will need force with lease.
   const amendPublished = $derived(amend ? amendPublishedAt(status.upstream, status.ahead, headRemotes) : null);
 
   const canCommit = $derived(
     !committing && !staging && !drafting && (subject.trim() !== '' || amend) && (inStaged.length > 0 || amend),
   );
-  /** Why Commit is grey — a disabled button with no reason reads as broken
-   *  (a draft works from UNSTAGED changes, so a good message can exist). */
+  // A draft can come from unstaged changes, so explain why Commit is disabled.
   const commitHint = $derived(
     staging ? 'Updating included files…'
       : committing || drafting || canCommit ? ''
@@ -782,6 +768,12 @@
 
   async function commit(push = false): Promise<void> {
     if (committing || staging) return;
+    const claim = claimCommit(repoId, push);
+    if (!claim) return;
+    try { await submitCommit(repoId, push, claim.startPush); }
+    finally { claim.release(); }
+  }
+  async function submitCommit(repoId: string, push: boolean, startPush: () => void): Promise<void> {
     committing = true;
     const target = preview.target, branch = branchName;
     let pushed: { branch: string; upstream: string | null; sha: string } | null = null;
@@ -804,11 +796,16 @@
       if (push && r.status.branch) pushed = { branch, upstream: r.status.upstream, sha: r.sha };
       oncommitted(r.sha);
     } catch (e) {
-      toasts.error('Couldn’t commit the changes', (commitError = loadErrorText(e)).split('\n')[0]);
-    } finally {
-      committing = false;
-    }
-    if (pushed) await runPush(repoId, pushed, onstatus, { rewrote, sourceSha: pushed.sha, preview: target });
+      const ownsDraft = () => alive && composerRepo === repoId && branchName === branch;
+      if (e instanceof CommitCanceled) { if (ownsDraft()) commitError = null; return; }
+      const report = loadErrorText(e);
+      if (ownsDraft()) { commitError = report; await tick(); }
+      // The response can arrive after switching repositories or leaving Changes.
+      if (!ownsDraft() || !composer?.revealFailure()) toasts.error('Couldn’t commit the changes', report.split('\n')[0]);
+    } finally { committing = false; }
+    if (!pushed) return;
+    startPush();
+    await runPush(repoId, pushed, onstatus, { rewrote, sourceSha: pushed.sha, preview: target });
   }
 </script>
 
@@ -902,7 +899,7 @@
     {#if selectedPath !== null}
       {@const path = selectedPath}
       <LazyMount lazy={DiffPane} what="the diff" variant="panel">{#snippet children(Pane)}
-        <Pane {path} review={reviewing ? {
+        <Pane {path} sourceUrl={wipDiffUrl(repoId, selTarget, path, status.changes)} review={reviewing ? {
           count: remaining.length, onnext: () => nextChange(), onready: finishReview,
           oninclude: selTarget !== 'staged' && !staging && !conflicted.length ? () => void stagePaths([path], true) : undefined,
         } : undefined} id={diffId} both={partial.has(path)} bind:stagedView {diff} loading={diffLoading} error={diffError} refreshError={diffRefreshError} {repoId}
@@ -915,10 +912,10 @@
 
   <!-- Outside the scroll regions so the action follows the files at any list size. -->
   {#if !reviewing}
-    <WipComposer {reviewFirst} ontogglereview={toggleReview} {otherDraft} reading={selectedPath !== null}
+    <WipComposer bind:this={composer} {reviewFirst} ontogglereview={toggleReview} {otherDraft} reading={selectedPath !== null}
       bind:subject bind:body bind:amend bind:signOn
       {amendSubject} {amendPublished} {drafting} {draftElapsed} {draftable} {draftedAt} draftPreview={previewShown ? draftPreview : ''} {draftError}
-      {committing} {staging} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
+      {committing} {staging} {canCommit} {commitHint} stagedCount={inStaged.length} totalCount={status.changes.length + hiddenUntracked} {pushTo} staleDestination={preview.stale} {signCfg} {signError} {repoId} {commitError} ondismisserror={() => (commitError = null)}
       onkey={commitKey} ondraft={draftMessage} onstopdraft={stopDraft} oncommit={(push) => void commit(push)}
       onoptions={() => (signCfg || signCfgLoading ? undefined : loadSignCfg(repoId))}
     />

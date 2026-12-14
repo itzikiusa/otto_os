@@ -7,34 +7,8 @@
 // daemon versions. Pure formatting + gating logic stays free of top-level
 // Svelte/DOM imports so `node --test` can import this module directly.
 
-export interface PreflightFinding {
-  kind?: string;
-  path?: string;
-  file_path?: string;
-  detail?: string;
-  message?: string;
-  commit?: string;
-  line?: number;
-  bytes?: number;
-  size_bytes?: number;
-}
-
-export interface PushPreflightReq {
-  expected_target?: import('../../lib/api/types').PushTarget;
-  remote?: string;
-  branch?: string;
-  force?: boolean;
-}
-
-export interface PushPreflightResp {
-  ok: boolean;
-  commits_ahead?: number;
-  secrets?: PreflightFinding[];
-  control_paths?: PreflightFinding[];
-  large_blobs?: PreflightFinding[];
-  /** Some outgoing commits or blob sizes could not be checked (G-010). */
-  incomplete?: boolean;
-}
+import type { PreflightFinding, PushPreflightReq, PushPreflightResp } from '../../lib/api/types';
+export type { PreflightFinding, PushPreflightReq, PushPreflightResp } from '../../lib/api/types';
 
 export type PushPreflightResult =
   | { ok: true; skipped?: boolean; bypassed?: boolean; resp?: PushPreflightResp }
@@ -120,7 +94,8 @@ export function formatPreflightSummary(
     formatBucket('Sensitive control paths', resp.control_paths),
     formatBucket('Large files (> 5 MiB)', resp.large_blobs),
   ].filter((s): s is string => s !== null);
-  if (resp.incomplete) sections.push('• Part of this push could not be checked.');
+  if (resp.oversized_patches?.length) sections.push(`Patch over 128 MiB. Review incomplete for ${resp.oversized_patches.slice(0, 3).join(', ')}.`);
+  else if (resp.incomplete) sections.push('• Part of this push could not be checked.');
 
   const lead = `Review these findings before pushing to ${target}${ahead}:`;
   if (sections.length === 0) {
@@ -134,11 +109,6 @@ async function defaultPost(path: string, body: PushPreflightReq): Promise<PushPr
   return api.post<PushPreflightResp>(path, body);
 }
 
-async function defaultConfirm(message: string, opts: PushPreflightConfirmOpts): Promise<boolean> {
-  const { confirmer } = await import('../../lib/confirm.svelte');
-  return confirmer.ask(message, opts);
-}
-
 /** Run the outgoing push preflight gate and prompt on findings.
  *  Returns `{ ok: true }` when safe, skipped (404/405/501), or explicitly bypassed;
  *  returns `{ ok: false, canceled: true, resp }` when the user declines. */
@@ -148,7 +118,6 @@ export async function runPushPreflight(
   deps: PushPreflightDeps = {},
 ): Promise<PushPreflightResult> {
   const post = deps.post ?? defaultPost;
-  const askConfirm = deps.confirm ?? defaultConfirm;
   let resp: PushPreflightResp;
   try {
     resp = await post(`/repos/${repoId}/push/preflight`, req);
@@ -158,10 +127,13 @@ export async function runPushPreflight(
   }
   if (!hasPreflightIssues(resp)) return { ok: true, resp };
 
-  const proceed = await askConfirm(formatPreflightSummary(resp, { remote: req.remote, branch: req.branch }), {
+  const opts = {
     title: 'Push safety check found issues',
     confirmLabel: 'Push anyway',
     danger: true,
-  });
+  };
+  const proceed = deps.confirm
+    ? await deps.confirm(formatPreflightSummary(resp, req), opts)
+    : await (await import('./pushReview')).askPushReview(resp, req, opts);
   return proceed ? { ok: true, bypassed: true, resp } : { ok: false, canceled: true, resp };
 }
