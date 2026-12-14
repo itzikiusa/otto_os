@@ -176,6 +176,16 @@
     };
   });
 
+  // WebKit fires pointerenter when virtual rows scroll under a stationary
+  // mouse. Only intentional movement should replace the keyboard selection.
+  let lastX = -1, lastY = -1;
+  function hoverFolder(event: PointerEvent, index: number) {
+    if (event.pointerType !== 'mouse' || (event.clientX === lastX && event.clientY === lastY)) return;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    if (position.index !== index || position.action !== 0) position = { index, action: 0 };
+  }
+
   function folderName(path: string) { return path.split('/').filter(Boolean).at(-1) ?? '/'; }
 
   function traverse(index: number | null) {
@@ -287,7 +297,7 @@
               <div class="row-wrap" role="row" aria-rowindex={index + 1}>
                 <div class="entry-cell" role="gridcell" id={cellId(index, 0)} aria-colindex={1} aria-selected={position.index === index && position.action === 0}>
                   <button type="button" class="row" class:file-row={!e.is_dir} tabindex="-1" title={e.path}
-                    onpointerenter={() => (position = { index, action: 0 })}
+                    onpointermove={(event) => hoverFolder(event, index)}
                     onclick={() => activate(index, 0)}>
                     <Icon name={e.is_dir ? (e.is_git_repo ? 'branch' : 'folder') : 'file'} size={14} />
                     <span class="grow ellipsis">{e.name}</span>

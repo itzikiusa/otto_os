@@ -50,7 +50,7 @@ const LOADERS: Record<string, Loader> = {
   },
   threads: () => import('../modules/threads/ThreadsPage.svelte'),
   home: () => import('../modules/home/HomePage.svelte'),
-  ide: () => import('../modules/ide/IdePage.svelte'),
+  ide: () => import('./IdeRoute.svelte'),
   git: () => import('../modules/git/GitPage.svelte'),
   // The connection list (`#/connections`, the sidebar entry) is its own small
   // chunk; `#/database/<connection>` is the workbench.
@@ -259,176 +259,14 @@ export function prepareRoute(parts: readonly string[]): Promise<void> | null {
 
 // ── background prefetch ─────────────────────────────────────────────────────
 
-type IdleWindow = Window & {
-  requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-  cancelIdleCallback?: (id: number) => void;
-};
-
-/** Input-quiet window the timer fallback waits for (perf F9). */
-const INPUT_QUIET_MS = 800;
-const IDLE_INPUT_EVENTS = ['pointerdown', 'keydown', 'wheel'] as const;
-/** `performance.now()` of the last click / key / wheel while an idle callback is pending. */
-let lastInput = -Infinity;
-let idleWaiters = 0;
-const noteIdleInput = (): void => {
-  lastInput = performance.now();
-};
-
-function attachIdleInput(): void {
-  if (idleWaiters++ === 0 && typeof window !== 'undefined') {
-    for (const type of IDLE_INPUT_EVENTS) {
-      window.addEventListener(type, noteIdleInput, { capture: true, passive: true });
-    }
-  }
+export function canPrefetch(key: string): boolean {
+  return key in LOADERS && key !== 'snip' && key !== 'plugin';
 }
 
-function detachIdleInput(): void {
-  if (idleWaiters > 0 && --idleWaiters === 0 && typeof window !== 'undefined') {
-    for (const type of IDLE_INPUT_EVENTS) {
-      window.removeEventListener(type, noteIdleInput, { capture: true });
-    }
-  }
-}
-
-/** Run `cb` when the main thread is idle. WKWebView has no
- *  requestIdleCallback, so it falls back to a short timer — deferred while
- *  the person is clicking or typing, with input listeners attached ONLY while
- *  an idle callback is pending and detached as soon as it fires or cancels. */
-function whenIdle(cb: () => void, timeout: number): () => void {
-  const w = window as IdleWindow;
-  if (w.requestIdleCallback) {
-    const id = w.requestIdleCallback(cb, { timeout });
-    return () => w.cancelIdleCallback?.(id);
-  }
-  let t: ReturnType<typeof setTimeout> | null = null;
-  let done = false;
-  const cleanup = (): void => {
-    if (done) return;
-    done = true;
-    if (t !== null) {
-      clearTimeout(t);
-      t = null;
-    }
-    detachIdleInput();
-  };
-  attachIdleInput();
-  const attempt = (): void => {
-    t = null;
-    if (done) return;
-    const quiet = performance.now() - lastInput;
-    if (quiet < INPUT_QUIET_MS) {
-      t = setTimeout(attempt, INPUT_QUIET_MS - quiet);
-      return;
-    }
-    cleanup();
-    cb();
-  };
-  t = setTimeout(attempt, 120);
-  return cleanup;
-}
-
-/**
- * Warm `keys` (see lib/prefetchPlan.ts — the visible modules, capped) after
- * the first paint, one chunk per idle slot so a prefetch never lands as one
- * long frame. Returns a stop function. The main window only: a pop-out or
- * side pane shows one module, so it loads just that one (hover prefetch still
- * covers anything it links to).
- */
-export function prefetchPagesWhenIdle(keys: readonly string[], startDelayMs = 400): () => void {
-  const queue = keys.filter((k) => k in LOADERS && k !== 'snip' && k !== 'plugin');
-  let cancel: (() => void) | null = null;
-  let stopped = false;
-  const next = (): void => {
-    if (stopped) return;
-    const key = queue.shift();
-    if (!key) return;
-    if (resolved.has(key)) return next();
-    cancel = whenIdle(() => {
-      void loadPage(key)
-        .catch(() => {})
-        .then(() => next());
-    }, 1000);
-  };
-  const t = setTimeout(next, startDelayMs);
-  return () => {
-    stopped = true;
-    clearTimeout(t);
-    cancel?.();
-  };
-}
-
-/** The route id a sidebar/bottom-nav control navigates to (`data-nav-id`). */
-function navIdAt(target: EventTarget | null): string | null {
-  const el = (target as Element | null)?.closest?.('[data-nav-id]');
-  return el ? (el as HTMLElement).dataset.navId ?? null : null;
-}
-
-/** Hover-intent delay before prefetching a hovered nav item, avoiding wasted
- *  chunk downloads/parses when sweeping the pointer across the sidebar while
- *  warming chunks before a click lands. */
-export const NAV_HOVER_INTENT_MS = 20;
-
-/** Hover-intent (20 ms), immediate `pointerdown`, and keyboard `focusin` on any
- *  `[data-nav-id]` control warm that page's chunk idempotently per module ID. */
-export function installNavPrefetch(): () => void {
-  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
-  let hoveredId: string | null = null;
-
-  const clearHover = (): void => {
-    if (hoverTimer !== null) {
-      clearTimeout(hoverTimer);
-      hoverTimer = null;
-    }
-    hoveredId = null;
-  };
-
-  const warmNow = (id: string): void => {
-    const parts = id.split('/');
-    const key = pageKeyOf(parts);
-    if (!key || resolved.has(key) || pending.has(key)) return;
-    void loadPage(key).catch(() => {});
-  };
-
-  const onPointerOver = (e: Event): void => {
-    const id = navIdAt(e.target);
-    if (!id) {
-      clearHover();
-      return;
-    }
-    if (id === hoveredId) return;
-    clearHover();
-    const parts = id.split('/');
-    const key = pageKeyOf(parts);
-    if (!key || resolved.has(key) || pending.has(key)) return;
-    hoveredId = id;
-    hoverTimer = setTimeout(() => {
-      hoverTimer = null;
-      hoveredId = null;
-      void loadPage(key).catch(() => {});
-    }, NAV_HOVER_INTENT_MS);
-  };
-
-  const onPointerOut = (e: Event): void => {
-    if (!hoveredId) return;
-    const related = (e as PointerEvent).relatedTarget ?? null;
-    if (navIdAt(related) !== hoveredId) clearHover();
-  };
-
-  const onImmediate = (e: Event): void => {
-    clearHover();
-    const id = navIdAt(e.target);
-    if (id) warmNow(id);
-  };
-
-  document.addEventListener('pointerover', onPointerOver, { passive: true });
-  document.addEventListener('pointerout', onPointerOut, { passive: true });
-  document.addEventListener('pointerdown', onImmediate, { passive: true });
-  document.addEventListener('focusin', onImmediate);
-  return () => {
-    clearHover();
-    document.removeEventListener('pointerover', onPointerOver);
-    document.removeEventListener('pointerout', onPointerOut);
-    document.removeEventListener('pointerdown', onImmediate);
-    document.removeEventListener('focusin', onImmediate);
-  };
+// Route rendering tolerates unknown capabilities while booting. Speculative
+// work can wait. Check again at dispatch since a queued page may be stale.
+export function warmKey(parts: readonly string[]): string | null {
+  if (auth.phase !== 'ready' || !auth.me || auth.capabilitiesError) return null;
+  const key = pageKeyOf(parts);
+  return !key || key === ROUTE_GATE || resolved.has(key) || pending.has(key) ? null : key;
 }

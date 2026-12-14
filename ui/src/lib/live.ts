@@ -206,6 +206,15 @@ export function liveQuery(opts: LiveQueryOptions, source: LiveSource | null = ap
   };
   const bump = (): void => {
     if (stopped) return;
+    // A paused poller already coalesces invalidations into one wake-up.
+    // Avoid arming another debounce timer for every hidden event. Keep
+    // explicit rate limits and native badge cadences on their normal path.
+    if (!minIntervalMs && typeof opts.hidden !== 'number' &&
+        typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      if (timer !== undefined) clearTimeout(timer);
+      fire();
+      return;
+    }
     const now = Date.now();
     if (timer === undefined) {
       firstPendingAt = now;
@@ -281,8 +290,8 @@ export function liveQuery(opts: LiveQueryOptions, source: LiveSource | null = ap
 
   return {
     stop,
-    now: () => {
-      if (!stopped) poller.now();
+    now: options => {
+      if (!stopped) poller.now(options);
     },
     reschedule: () => {
       if (!stopped) poller.reschedule?.();

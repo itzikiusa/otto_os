@@ -1,10 +1,14 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
-  import { workspaceLooks, type WorkspaceLook } from '../../lib/workspaceLooks';
+  import { lookDescriptions } from '../../lib/workspaceLookDescriptions';
+  import { workspaceLooks, savedLayout, taskLayout, taskLayouts, type TaskLayout, type WorkspaceLook } from '../../lib/workspaceLooks';
+  import { lsGet } from '../../lib/storage';
+  import { RIGHT_TABS } from '../../lib/rightTabs';
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { radioKey } from '../../lib/radioKey';
   import Icon from '../../lib/components/Icon.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
 
   const examples = ['Threads', 'Files', 'Git', 'Usage'] as const;
@@ -13,24 +17,76 @@
   let dark = $state(untrack(() => ui.resolvedScheme === 'dark'));
   let zoom = $state(false);
   let actualSize = $state(false);
+  let openedLook = '';
+  let failedPreview = $state<string | null>(null);
+  let taskSelect: HTMLSelectElement;
+  let undoButton = $state<HTMLButtonElement>();
   let gallery = $state<HTMLElement>();
-  type Selection = { look: WorkspaceLook; palette: string; corners: string };
-  const applied = $derived({ look: ui.look, palette: ui.palette, corners: ui.corners });
+  type Selection = { task: TaskLayout | null; look: WorkspaceLook; palette: string; corners: string };
+  const applied = $derived({ task: ui.taskLayout, look: ui.look, palette: ui.palette, corners: ui.corners });
   let trial = $state.raw<Selection | null>(null);
   const choice = $derived(trial ?? applied);
-  const changed = $derived(choice.look.id !== ui.look.id || choice.palette !== ui.palette || choice.corners !== ui.corners);
+  const changed = $derived(choice.task?.id !== ui.taskLayout?.id || choice.look.id !== ui.look.id ||
+    choice.palette !== ui.palette || choice.corners !== ui.corners);
+  const panel = $derived(choice.task?.id === ui.taskLayout?.id ? ui : savedLayout(choice.task, lsGet));
+  const panelTab = $derived(RIGHT_TABS.find(tab => tab.id === panel.rightTab)?.label ?? 'Page tab');
   let previous = $state.raw<Selection | null>(null);
   const preview = $derived(`/looks/${choice.look.id}-${example.toLowerCase()}-${phone ? 'phone' : 'desktop'}-${dark ? 'dark' : 'light'}.webp`);
   const phoneReading = $derived(['paper', 'index', 'grid', 'signal'].includes(choice.look.id)
     ? 'Conversation styling changes too.' : 'Desktop navigation stays in the drawer.');
 
+  // A preset can select a look beyond the visible part of the narrow strip.
+  // Reveal just that button, without scrolling the settings page or moving focus.
+  $effect(() => {
+    const strip = gallery?.querySelector<HTMLElement>('.choices');
+    const button = strip?.querySelector<HTMLElement>(`[data-look-choice="${choice.look.id}"]`);
+    if (!strip || !button) return;
+    const reveal = () => {
+      if (strip.scrollWidth <= strip.clientWidth) return;
+      const bounds = strip.getBoundingClientRect();
+      const rect = button.getBoundingClientRect();
+      if (rect.left < bounds.left) strip.scrollLeft += rect.left - bounds.left;
+      else if (rect.right > bounds.right) strip.scrollLeft += rect.right - bounds.right;
+    };
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    return () => observer.disconnect();
+  });
+
   function select(look: WorkspaceLook): void {
     trial = { ...choice, look };
   }
+  function previewTask(id: string): void {
+    const task = taskLayout(id);
+    trial = { ...choice, task, look: task?.id === ui.taskLayout?.id ? ui.look : savedLayout(task, lsGet).look };
+  }
+  function focusChoice() {
+    gallery?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+  }
+  function retryPreview() {
+    failedPreview = null;
+    restoreFocus(() => {
+      if (!zoom) gallery?.querySelector<HTMLButtonElement>('.shot')?.focus();
+    });
+  }
+  function restoreFocus(action: () => void) {
+    void tick().then(() => {
+      // Never steal focus if another control has already taken it.
+      const active = document.activeElement;
+      if (gallery?.isConnected && (active === document.body ||
+        (active?.matches('button:disabled') && gallery.contains(active)))) action();
+    });
+  }
+  function cancel() {
+    const taskChanged = choice.task?.id !== ui.taskLayout?.id;
+    trial = null;
+    restoreFocus(() => taskChanged ? taskSelect.focus() : focusChoice());
+  }
   function apply(next: Selection, undo = false): void {
     previous = undo ? null : applied;
-    ui.setLook(next.look, next.palette, next.corners);
+    ui.setLook(next.look, next.palette, next.corners, next.task);
     trial = null;
+    restoreFocus(() => undo ? taskSelect.focus() : undoButton?.focus());
   }
   function step(by: number): void {
     const n = workspaceLooks.length;
@@ -38,7 +94,8 @@
     select(workspaceLooks[(current + n + by) % n]);
   }
   function key(e: KeyboardEvent): void {
-    if (!zoom || e.altKey || e.ctrlKey || e.metaKey || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    if (!zoom || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
+      e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
     e.preventDefault();
     e.stopPropagation();
     const rtl = gallery && getComputedStyle(gallery).direction === 'rtl';
@@ -47,8 +104,12 @@
   async function closeZoom(): Promise<void> {
     zoom = false;
     actualSize = false;
-    await tick();
-    gallery?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+    // The modal restores its launcher on simple dismissal. A new preview
+    // should return to its selected radio, as before.
+    if (openedLook !== choice.look.id) {
+      await tick();
+      if (document.activeElement === document.body || document.activeElement?.matches('.shot')) focusChoice();
+    }
   }
 </script>
 
@@ -59,13 +120,22 @@
     <h2 id="look-title">Workspace layout</h2>
     <span class="hint-line" role="status">{changed ? `Previewing ${choice.look.name}` : `In use · ${ui.look.name}`}</span>
   </div>
+  <div class="task">
+    <label for="task-layout">Task layout</label>
+    <select id="task-layout" bind:this={taskSelect} class="input" value={choice.task?.id ?? ''} onchange={e => previewTask(e.currentTarget.value)}>
+      <option value="">My layout</option>
+      {#each taskLayouts as task (task.id)}<option value={task.id}>{task.name}</option>{/each}
+    </select>
+    <span class="hint-line" aria-live="polite">{panel.rightOpen ? `Side panel · ${panelTab} · ${panel.rightWidth} px` : 'Side panel closed'}</span>
+  </div>
+  <p class="hint-line task-help">Choose a task for this window. Each remembers its layout, tabs and widths. Return to My layout to restore your view.</p>
   <div class="chooser">
     <div class="choices" role="radiogroup" aria-labelledby="look-title">
       {#each workspaceLooks as look (look.id)}
         {@const selected = choice.look.id === look.id}
         <button type="button" role="radio" aria-checked={selected} tabindex={selected ? 0 : -1}
           data-look-choice={look.id} onkeydown={radioKey} onclick={() => select(look)}>
-          <span>{look.name}<span class="nav-style">{look.description.split(' · ')[0]}</span></span>
+          <span>{look.name}<span class="nav-style">{lookDescriptions[look.id].split(' · ')[0]}</span></span>
           {#if selected}<Icon name="check" size={14} />{/if}
         </button>
       {/each}
@@ -87,11 +157,15 @@
           <button class:active={dark} aria-pressed={dark} onclick={() => dark = true}>Dark</button>
         </div>
       </div>
-      <button class="shot" class:phone aria-label={`Enlarge ${example} preview`} onclick={() => zoom = true}>
-        <img src={preview} alt="{example} with {choice.look.name} defaults" />
-        <span>Enlarge</span>
-      </button>
-      <p aria-live="polite"><strong>{choice.look.name}</strong> · {phone ? 'Phone drawer · ' + phoneReading : choice.look.description}</p>
+      {#if failedPreview === preview}
+        <LoadState what="layout preview" variant="compact" empty={true} error="You can still apply this layout." onretry={retryPreview} />
+      {:else}
+        <button class="shot" class:phone aria-label={`Enlarge ${example} preview`} onclick={() => { openedLook = choice.look.id; zoom = true; }}>
+          <img src={preview} alt="{example} with {choice.look.name} defaults" onerror={() => failedPreview = preview} />
+          <span>Enlarge</span>
+        </button>
+      {/if}
+      <p aria-live="polite"><strong>{choice.look.name}</strong> · {phone ? 'Phone drawer · ' + phoneReading : lookDescriptions[choice.look.id]}</p>
       <p class="hint-line">Examples show sample data and the layout’s default colors and corners. {phone ? 'Phones share the layout colors and keep full-screen navigation.' : 'Preview controls only change the example.'}</p>
       <div class="options">
         <label>Layout palette
@@ -112,9 +186,9 @@
       <div class="apply">
         <button class="btn primary" disabled={!changed} onclick={() => apply(choice)}>Apply layout</button>
         {#if changed}
-          <button class="btn ghost" onclick={() => trial = null}>Cancel</button>
+          <button class="btn ghost" onclick={cancel}>Cancel</button>
         {:else if previous}
-          <button class="btn" onclick={() => previous && apply(previous, true)}>Undo</button>
+          <button class="btn" bind:this={undoButton} onclick={() => previous && apply(previous, true)}>Undo</button>
         {/if}
       </div>
     </div>
@@ -124,7 +198,11 @@
 {#if zoom}
   <Modal title={`${choice.look.name} · ${example} · ${phone ? 'Phone' : 'Desktop'} · ${dark ? 'Dark' : 'Light'}`} width={1360} onclose={() => void closeZoom()}>
     <div class="zoom" class:actualSize>
-      <img src={preview} alt="{example} with {choice.look.name} defaults" />
+      {#if failedPreview === preview}
+        <LoadState what="layout preview" variant="compact" empty={true} error="Try another layout or reload the preview." onretry={retryPreview} />
+      {:else}
+        <img src={preview} alt="{example} with {choice.look.name} defaults" onerror={() => failedPreview = preview} />
+      {/if}
     </div>
     {#snippet footer()}
       <button class="btn small" aria-pressed={actualSize} onclick={() => actualSize = !actualSize}>{actualSize ? 'Fit' : 'Actual size'}</button>
@@ -138,6 +216,9 @@
   .looks { container-type: inline-size; margin-block-end: var(--sp-8); }
   .heading, .apply, .example-bar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); }
   .heading { justify-content: space-between; margin-block-end: var(--sp-4); }
+  .task { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); font-size: var(--fs-m); }
+  .task select { width: auto; max-inline-size: 100%; }
+  p.task-help { margin-block: var(--sp-2) var(--sp-4); }
   h2 { margin: 0; font-size: var(--fs-xl); font-weight: 600; }
   .chooser { display: grid; grid-template-columns: 174px minmax(0, 1fr); align-items: start; gap: var(--sp-6); }
   .choices { display: grid; gap: var(--sp-1); }

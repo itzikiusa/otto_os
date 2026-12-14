@@ -2,7 +2,7 @@
   import { announce } from '../../lib/announce.svelte';
   // Skills Lab → Skills. Every skill your agents can load, grouped by NAME —
   // one row per skill with a badge per copy (Library · Claude · Codex ·
-  // Antigravity · Bundled) and a sync dot (in sync / drifted / one copy). The
+  // Antigravity · Bundled) and a sync icon (in sync / drifted / one copy). The
   // list filters by category and source and searches name + description; the
   // detail pane (SkillDetail) opens on the last-viewed skill, else the first.
   //
@@ -26,6 +26,7 @@
   import { router } from '../../lib/router.svelte';
   import { skillsLabState } from '../../lib/stores/skillsLabState.svelte';
   import { installAllBundled as runInstallAll } from './bundledActions';
+  import SyncStatus from './SyncStatus.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -421,11 +422,11 @@
       case 'in_sync':
         return `In sync across ${g.variants.length} copies`;
       case 'drifted':
-        return g.drift.join('\n');
+        return ['Drifted', ...g.drift].join('\n');
       case 'single':
-        return 'Only in one place';
+        return 'One copy';
       default:
-        return 'Comparing copies…';
+        return 'Not compared';
     }
   }
   // Spoken at the state edge through the shell's always-mounted announcer: a
@@ -436,6 +437,13 @@
 <div class="browser" data-testid="skills-browser">
   {#if loadError}
     <LoadState what="skills" variant="page" loading={retrying} error={loadError} empty={true} onretry={retryLoad} />
+  {:else if groups.length === 0 && (partialError || retrying)}
+    <LoadState what="some skills" variant="page" loading={retrying} error={partialError} empty={true} onretry={retryLoad}>
+      {#snippet errorActions()}
+        <button class="btn ghost" onclick={openNew}>New skill…</button>
+        <button class="btn ghost" onclick={openImport}>Import a .zip</button>
+      {/snippet}
+    </LoadState>
   {:else if !loading && groups.length === 0}
     <EmptyState
       variant="page"
@@ -477,7 +485,7 @@
                 {/each}
                 {#if driftedCount > 0 || driftedOnly}
                   <button class="fchip warn" class:active={driftedOnly} aria-pressed={driftedOnly} onclick={() => (driftedOnly = !driftedOnly)} title="Skills whose copies differ">
-                    <span class="sdot drifted"></span>Drifted <span class="n">{driftedCount}</span>
+                    <SyncStatus state="drifted" /> <span class="n">{driftedCount}</span>
                   </button>
                 {/if}
               </div>
@@ -515,14 +523,14 @@
                       data-testid="skill-row"
                       onclick={() => pick(g)}
                     >
-                      <span class="sdot {g.sync}" title={syncTitle(g)}></span>
+                      <SyncStatus state={g.sync} compact title={syncTitle(g)} />
                       <span class="side-row-text">
                         <span class="side-row-title row-name" title={g.name}>{g.name}</span>
                         {#if g.description}<span class="side-row-meta" title={g.description}>{g.description}</span>{/if}
                       </span>
                       <!-- The sync state rides on the copies' label (after the name, so the
                            row still reads as the skill first). -->
-                      <span class="side-row-trailing badges" aria-label="Copies: {g.variants.map((v) => sourceLabel(v.source)).join(', ')} · {syncTitle(g).split('\n')[0]}">
+                      <span class="side-row-trailing badges" role="img" aria-label="Copies in {g.variants.map((v) => sourceLabel(v.source)).join(', ')} · {syncTitle(g).split('\n')[0]}">
                         {#each g.variants as v (v.source)}
                           <span class="src-tile" class:drift={g.driftedSources.includes(v.source)} title="{sourceLabel(v.source)}{g.driftedSources.includes(v.source) ? ' — differs' : ''}">
                             {#if v.source === 'library'}<Icon name="book" size={12} />{:else if v.source === 'bundled'}<Icon name="box" size={12} />{:else}<ProviderIcon provider={v.source} size={12} />{/if}
@@ -542,9 +550,9 @@
           </div>
           {#snippet footer()}
             <span class="legend" aria-hidden="true">
-              <span><span class="sdot in_sync"></span>In sync</span>
-              <span><span class="sdot drifted"></span>Drifted</span>
-              <span><span class="sdot single"></span>One copy</span>
+              <SyncStatus state="in_sync" />
+              <SyncStatus state="drifted" />
+              <SyncStatus state="single" />
             </span>
           {/snippet}
         </ListPane>
@@ -636,11 +644,13 @@
     scrollbar-width: none;
     mask-image: linear-gradient(to right, var(--text) calc(100% - 24px), transparent);
   }
+  .chips:dir(rtl) {
+    mask-image: linear-gradient(to left, var(--text) calc(100% - 24px), transparent);
+  }
+  .chips:focus-within { mask-image: none; }
   .fchip {
     white-space: nowrap;
     flex: none;
-  }
-  .fchip {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -687,33 +697,10 @@
   .src-tile.drift {
     box-shadow: inset 0 0 0 1.5px var(--status-warn);
   }
-  .sdot {
-    display: inline-block;
-    flex: none;
-    width: 8px;
-    height: 8px;
-    border-radius: 999px;
-    background: var(--status-idle);
-  }
-  .sdot.in_sync {
-    background: var(--status-working);
-  }
-  .sdot.drifted {
-    background: var(--status-warn);
-  }
-  .sdot.single {
-    background: transparent;
-    border: 1.5px solid var(--text-dim);
-  }
   .legend {
     display: flex;
-    gap: 12px;
-    padding-inline: 8px;
-  }
-  .legend > span {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
+    flex-wrap: wrap;
+    gap: 4px 12px;
   }
   .no-match {
     padding: 16px 8px;

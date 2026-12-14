@@ -53,7 +53,9 @@ export function dialogFocusReturn(previous = dialogReturnTarget()): () => void {
   const origin = path();
   const scope = previous?.closest<HTMLElement>(modal);
   const navId = previous?.dataset.navId;
+  const workspace = '[data-testid="nav-ws-switcher"]';
   const replacement = previous?.matches(edgeButton) ? edgeButton :
+    !scope && previous?.matches(workspace) ? workspace :
     navId && !scope ? `[data-nav-id="${CSS.escape(navId)}"]` : null;
   return () => {
     // The action can navigate just after closing the menu. Let an editor's
@@ -84,6 +86,24 @@ function tabbable(el: HTMLElement): boolean {
   return el.tabIndex >= 0 && isUsableControl(el);
 }
 
+export function dialogControls(node: HTMLElement): HTMLElement[] {
+  return Array.from(node.querySelectorAll<HTMLElement>(controls)).filter(tabbable);
+}
+
+/** WebKit can skip every button on plain Tab and send focus to the browser.
+ * Step explicitly for a button-only dialog. In a form let native Tab order
+ * handle controls such as radio groups and editors, wrapping at the edges. */
+export function trapDialogTab(event: KeyboardEvent, items: HTMLElement[]) {
+  if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey) return;
+  const i = items.indexOf(document.activeElement as HTMLElement);
+  const next = i + (event.shiftKey ? -1 : 1);
+  const wrap = i < 0 || next < 0 || next >= items.length;
+  if (!wrap && !items.every(el => el instanceof HTMLButtonElement && el.tabIndex === 0)) return;
+  event.preventDefault();
+  const target = wrap ? (event.shiftKey ? items.at(-1) : items[0]) : items[next];
+  target?.focus();
+}
+
 function focusDestination(): void {
   const root = document.querySelector<HTMLElement>('[data-shell-center]');
   if (!root) return;
@@ -105,14 +125,13 @@ function focusDestination(): void {
 
 export function dialogFocus(node: HTMLElement, onEscape: () => void) {
   const restoreFocus = dialogFocusReturn();
-  const itemsInDialog = () => Array.from(node.querySelectorAll<HTMLElement>(controls)).filter(tabbable);
   const topmost = () => {
     const dialogs = Array.from(document.querySelectorAll<HTMLElement>(modal))
       .filter((el) => el.getClientRects().length > 0);
     return dialogs.at(-1) === node;
   };
   const frame = requestAnimationFrame(() => {
-    if (topmost() && !node.contains(document.activeElement)) itemsInDialog()[0]?.focus({ preventScroll: true });
+    if (topmost() && !node.contains(document.activeElement)) dialogControls(node)[0]?.focus({ preventScroll: true });
   });
   function onKey(event: KeyboardEvent): void {
     if (event.key !== 'Escape' && event.key !== 'Tab') return;
@@ -122,12 +141,7 @@ export function dialogFocus(node: HTMLElement, onEscape: () => void) {
       event.stopImmediatePropagation();
       onEscape();
     } else if (event.key === 'Tab') {
-      const items = itemsInDialog();
-      const index = items.indexOf(document.activeElement as HTMLElement);
-      if (!items.length || index < 0 || (event.shiftKey ? index === 0 : index === items.length - 1)) {
-        event.preventDefault();
-        (event.shiftKey ? items.at(-1) : items[0])?.focus({ preventScroll: true });
-      }
+      trapDialogTab(event, dialogControls(node));
     }
   }
   window.addEventListener('keydown', onKey);

@@ -5,6 +5,13 @@ import { request } from '@playwright/test';
 import type { TelemetryConfig, TelemetryStatus } from '../src/lib/api/types';
 import { killHoldersFor } from './holders';
 
+// Playwright also runs teardown when setup rejects an occupied port. In that
+// case the on-disk metadata belongs to the other runner using this slot.
+let owned: { pid: number; dataDir: string } | undefined;
+export function ownFixture(pid: number | undefined, dataDir: string): void {
+  if (pid) owned = { pid, dataDir };
+}
+
 // Kill the throwaway daemon launched in global-setup and remove its temp data
 // dir. Best-effort: never throw from teardown.
 //
@@ -15,6 +22,9 @@ import { killHoldersFor } from './holders';
 // watchdog respawns its child on abnormal exit, so the watchdog (parent pid)
 // dies first.
 export default async function globalTeardown(): Promise<void> {
+  const owner = owned;
+  if (!owner) return;
+  owned = undefined;
   const SLOT = process.env.OTTO_E2E_SLOT ?? '0';
   const metaFile = join(process.cwd(), 'e2e', `.auth-${SLOT}`, 'daemon.json');
   let telemetry = false;
@@ -27,6 +37,7 @@ export default async function globalTeardown(): Promise<void> {
       command?: string;
       startedAt?: string;
     };
+    if (meta.pid !== owner.pid || meta.dataDir !== owner.dataDir) return;
     telemetry = meta.telemetry === true;
     if (telemetry) {
       await stopTelemetryFixture(meta, join(process.cwd(), 'e2e', `.auth-${SLOT}`, 'state.json'));
@@ -55,7 +66,7 @@ export default async function globalTeardown(): Promise<void> {
     }
   } catch (error) {
     if (telemetry) console.warn('[e2e] Telemetry cleanup incomplete; preserving fixture data:', error instanceof Error ? error.message : String(error));
-    /* no meta file — nothing to clean up */
+    return;
   }
   // The specs' fixture dirs (seed.ts tempDir), now that nothing holds them.
   const list = join(process.cwd(), 'e2e', `.auth-${SLOT}`, 'tmp-dirs');

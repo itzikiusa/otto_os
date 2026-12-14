@@ -73,6 +73,7 @@ test('runHitPowerAction handles repo review, workflow rerun confirmation, and ap
   const mod = loadSource(
     new URL('../src/lib/searchHitOpen.ts', import.meta.url),
     {
+      './receipts/send': { intended: () => (send: () => Promise<unknown>) => send(), reportAction: (_e: unknown, text: string) => toasts.push(text) },
       './api/client': {
         api: {
           post: async (path: string, body: unknown) => {

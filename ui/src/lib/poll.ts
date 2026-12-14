@@ -31,8 +31,9 @@ export interface Poller {
   stop(): void;
   /** Run immediately and restart the cadence. A manual refresh runs on the
    *  interactive lane; `{ background: true }` (a live event, a resync) on the
-   *  background one. */
-  now(opts?: { background?: boolean }): void;
+   *  background one. Use ifIdle only for equivalent reads on focus. A
+   *  write or an invalidation still needs a trailing refresh. */
+  now(opts?: { background?: boolean; ifIdle?: boolean }): void;
   /** Re-arm the pending tick at the CURRENT cadence without running (the
    *  cadence inputs changed — e.g. liveQuery's event socket came up). */
   reschedule?(): void;
@@ -136,17 +137,30 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
     return jitter > 0 ? Math.round(d * (1 - jitter + Math.random() * 2 * jitter)) : d;
   };
 
+  const disarm = (): void => {
+    if (handle !== undefined) clearTimeout(handle);
+    handle = undefined;
+  };
+
+  const arm = (wait: number): void => {
+    // Keep the absolute deadline across short hides. Discarding it would
+    // either fetch on every tab switch or postpone a due read indefinitely.
+    if (hiddenMode === 'pause' && docHidden()) return;
+    handle = setTimeout(() => {
+      disarm();
+      deadline = Infinity;
+      void tick(true);
+    }, wait);
+  };
+
   const schedule = (keepEarlier = false): void => {
     if (stopped) return;
     const wait = delay();
     const nextDeadline = Date.now() + wait;
-    if (keepEarlier && handle !== undefined && deadline <= nextDeadline) return;
-    if (handle !== undefined) clearTimeout(handle);
+    if (keepEarlier && deadline <= nextDeadline) return;
+    disarm();
     deadline = nextDeadline;
-    handle = setTimeout(() => {
-      deadline = Infinity;
-      void tick(true);
-    }, wait);
+    arm(wait);
   };
 
   const tick = async (background: boolean): Promise<void> => {
@@ -184,24 +198,28 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
   };
 
   const onVisibility = (): void => {
-    if (stopped || docHidden()) return;
-    if (owed) {
-      if (handle !== undefined) clearTimeout(handle);
-      if (jitter > 0) {
-        // Stagger owed wakeups over 50–450 ms to avoid a tab-switch thundering herd.
-        const stagger = WAKE_STAGGER_MIN_MS + Math.round(Math.random() * WAKE_STAGGER_SPAN_MS);
-        deadline = Date.now() + stagger;
-        handle = setTimeout(() => {
-          deadline = Infinity;
-          void tick(true);
-        }, stagger);
-      } else {
-        void tick(true);
-      }
-    } else if (typeof hiddenMode === 'number') {
-      // Back from a slow hidden cadence: re-arm at the visible one.
-      if (!inFlight) schedule();
+    if (stopped) return;
+    if (docHidden()) {
+      if (hiddenMode === 'pause') disarm();
+      return;
     }
+    if (inFlight) return;
+    if (typeof hiddenMode === 'number') {
+      // A native badge may still require its slower hidden cadence.
+      schedule();
+      return;
+    }
+    if (handle !== undefined) return;
+    const remaining = deadline - Date.now();
+    if (!owed && remaining > 0) {
+      if (deadline !== Infinity) arm(remaining);
+      return;
+    }
+    owed = true;
+    if (jitter > 0) {
+      // Spread overdue reads across 50–450 ms on return.
+      arm(WAKE_STAGGER_MIN_MS + Math.round(Math.random() * WAKE_STAGGER_SPAN_MS));
+    } else void tick(true);
   };
 
   const onFocusSnap = (): void => {
@@ -213,7 +231,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
     if (stopped) return;
     stopped = true;
     deadline = Infinity;
-    if (handle !== undefined) clearTimeout(handle);
+    disarm();
     inFlight?.abort();
     inFlight = null;
     focusReschedulers.delete(onFocusSnap);
@@ -235,8 +253,9 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
   return {
     stop,
     now(o) {
-      if (stopped) return;
-      if (handle !== undefined) clearTimeout(handle);
+      if (stopped || (o?.ifIdle && inFlight) || (owed && docHidden())) return;
+      disarm();
+      deadline = Infinity;
       failures = 0;
       void tick(o?.background === true);
     },

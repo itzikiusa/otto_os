@@ -42,13 +42,16 @@ test('a thread opens on #/threads/<id>; unlisted runtime waits never go negative
 
 test('Today lists a waiting thread (labelled, opening Threads) and counts the unlisted ones', () => {
   const routes: string[] = [];
-  const t1 = s('t1', { surface: 'threads' }, { cwd: '/p/app', last_active_at: '2026-11-20T10:00:00Z' });
+  const t1 = s('t1', { surface: 'threads' }, { provider: 'codex', cwd: '/p/app', last_active_at: '2026-11-20T10:00:00Z' });
   const ws = {
     currentId: 'w', listSettled: true, foregroundActive: [], activeSessions: [t1], sessionById: new Map([['t1', t1]]),
-    needsYou: { t1: true }, statusMap: {}, activeWorkflowRuns: [], threadsNeedsYouCount: 3,
+    needsYou: { t1: true }, statusMap: {}, activeWorkflowRuns: [{
+      workflow_id: 'w/1', run_id: 'r 1', workflow_name: 'Build', current_step: 'Release',
+      nodes_total: 4, nodes_done: 2, waiting_approval: true,
+    }], threadsNeedsYouCount: 3,
   };
-  const { today } = loadSource(src('modules/home/today.svelte.ts'), {
-    '../../lib/api/client': { api: {} }, '../../lib/api/design': {}, '../../lib/api/mcp': {}, '../../lib/api/scheduledTasks': {},
+  const { today, filterWork } = loadSource(src('modules/home/today.svelte.ts'), {
+    '../../lib/api/client': { api: {} }, '../../lib/api/design': {}, '../../lib/api/mcp': { mcpCpApi: {} }, '../../lib/api/scheduledTasks': {},
     svelte: { untrack: <T>(fn: () => T) => fn() },
     '../../lib/router.svelte': { router: { go: (r: string) => routes.push(r) } },
     '../../lib/stores/auth.svelte': { auth: {} },
@@ -66,15 +69,37 @@ test('Today lists a waiting thread (labelled, opening Threads) and counts the un
     ['thread:t1', 'Thread · waiting for your input', 't1'],
     ['threads:waiting', 'Threads', '2 threads waiting on you'],
   ]);
+  assert.equal(filterWork(today.needs, 'APP   codex Thread')[0].id, 'thread:t1');
+  assert.equal(filterWork(today.needs, 'APP Claude').length, 0);
+  assert.equal(filterWork(today.running, 'workflow release')[0].id, 'run:r 1');
   rows[0].open();
   assert.deepEqual(routes, ['threads/t1']);
+  const run = today.running.find((r: { id: string }) => r.id === 'run:r 1');
+  assert.equal(run.detail, 'Awaiting approval · step 3 of 4 · Release');
+  run.open();
+  assert.equal(routes.at(-1), 'workflows/w%2F1/runs/r%201');
 });
 
-function seedModule() {
+test('a large Agents widget computes state once per unique row, then puts needs-you first, working second and recent first within each', () => {
+  const sessions = Array.from({ length: 2000 }, (_, i) => s(String(i), {}, { last_active_at: new Date(i * 1000).toISOString() }));
+  let reads = 0;
+  const rows = threads.sessionRoster(sessions.slice(0, 1200), sessions.slice(1000), ({ id }: { id: string }) => {
+    reads++;
+    return { key: id === '1' ? 'needs-you' : id === '2' || id === '1500' ? 'working' : 'idle' };
+  });
+  assert.equal(reads, sessions.length);
+  assert.equal(rows.length, sessions.length);
+  assert.deepEqual(plain(rows.slice(0, 4).map(({ session }: { session: { id: string } }) => session.id)), ['1', '1500', '2', '1999']);
+});
+
+function seedModule(fail = '') {
   const calls: string[] = [];
   const mod = loadSource(src('modules/home/seed.ts'), {
-    '../../lib/api/client': { api: { get: async (u: string) => (calls.push(u), [{ id: 'd1' }, { id: 'd2' }]) } },
-    '../../lib/api/k8s': { k8sApi: { listClusters: async () => (calls.push('clusters'), []) } },
+    '../../lib/api/client': { api: { get: async (path: string) => {
+      calls.push(path);
+      if (fail && path.startsWith(fail)) throw new Error('offline');
+      return path === '/k8s/clusters' ? [] : [{ id: 'd1' }, { id: 'd2' }];
+    } } },
   });
   return { mod, calls };
 }
@@ -90,14 +115,23 @@ test('first-visit seed: no Agents widget (the inbox lists them); Kubernetes / DB
   assert.deepEqual(plain(mod.seedBoxes((f: string) => f === 'database', { clusters: true, dashboardId: 'd1' })).map((b: { kind: string }) => b.kind), ['db-dashboard']);
   // The probe asks only for what the role can see, and picks the first dashboard.
   assert.deepEqual(plain(await mod.probeSeedData('w 1', all)), { clusters: false, dashboardId: 'd1' });
-  assert.deepEqual(calls.sort(), ['/workspaces/w%201/db/dashboards', 'clusters']);
+  assert.deepEqual(calls.sort(), ['/k8s/clusters', '/workspaces/w%201/db/dashboards']);
   calls.length = 0;
   assert.deepEqual(plain(await mod.probeSeedData(null, (f: string) => f === 'agents')), { clusters: false, dashboardId: null });
   assert.deepEqual(calls, []);
 });
 
+test('first-visit suggestions distinguish a failed read from empty results and preserve partial success', async () => {
+  const all = () => true;
+  assert.equal(await seedModule('/').mod.probeSeedData('w', all), null);
+  assert.equal(await seedModule('/workspaces').mod.probeSeedData('w', all), null);
+  assert.deepEqual(plain(await seedModule('/k8s').mod.probeSeedData('w', all)), { clusters: false, dashboardId: 'd1' });
+  assert.deepEqual(plain(await seedModule().mod.probeSeedData('w', (f: string) => f === 'kubernetes')), { clusters: false, dashboardId: null });
+});
+
 test('the seed never touches a Home the person already arranged', () => {
   const home = read('modules/home/home.svelte.ts');
+  assert.doesNotMatch(home, /import\(['"]\.\/seed['"]\)/);
   const body = home.slice(home.indexOf('ensureDefault(can'), home.indexOf('// ── Views'));
   assert.match(body, /if \(this\.views\.length > 0\) return;/);
   assert.match(body, /JSON\.stringify\(cur\[0\]\.boxes\) !== seeded\) return;/);

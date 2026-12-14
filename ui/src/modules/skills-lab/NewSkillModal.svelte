@@ -14,6 +14,9 @@
   import { noteKeptCopies } from './bundledActions';
   import type { BundledSkillView, LibrarySkill } from '../../lib/api/types';
 
+  import SkillDraftActions from './SkillDraftActions.svelte';
+  import type { SkillTabDraft } from './skillTabDrafts';
+
   type Template = 'blank' | 'bundled' | 'import';
 
   interface Props {
@@ -73,6 +76,20 @@
       category = b.category || category;
       if (!description.trim()) description = b.description;
     }
+  }
+
+  function captureDraft(): SkillTabDraft | null {
+    return template === 'import' ? null : { kind: 'new', template, name, description, category, fromBundled };
+  }
+  function restoreDraft(draft: SkillTabDraft): void {
+    if (draft.kind !== 'new') return;
+    template = draft.template;
+    name = draft.name;
+    description = draft.description;
+    category = draft.category;
+    fromBundled = bundled.some(s => s.name === draft.fromBundled) ? draft.fromBundled : '';
+    touched = false;
+    error = null;
   }
 
   function blankBody(): string {
@@ -204,6 +221,9 @@
   {#if error}<p class="err">Couldn’t create the skill. {error}</p>{/if}
 
   {#snippet footer()}
+    {#if template !== 'import'}
+      <SkillDraftActions disabled={busy} dirty={!!(name || description || fromBundled || category !== 'development')} capture={captureDraft} restore={restoreDraft} />
+    {/if}
     <button class="btn" onclick={onclose}>Cancel</button>
     <button class="btn primary" onclick={create} disabled={!valid || busy} title={!valid ? blockReason : undefined} data-testid="create-skill">
       {busy ? (template === 'import' ? 'Importing…' : 'Creating…') : template === 'import' ? 'Import skill' : 'Create skill'}

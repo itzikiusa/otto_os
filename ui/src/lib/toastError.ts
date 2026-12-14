@@ -4,6 +4,12 @@
 import { toasts } from './toast.svelte';
 import { loadErrorText } from './loadError';
 
-export function toastError(title: string, e: unknown): number {
-  return toasts.error(title, loadErrorText(e));
+// A dismissed workspace request may be retried from either the guide or
+// the workspace menu, possibly with a corrected display name.
+export function workspaceCreationScope(owner: string | undefined, path: string): string {
+  return JSON.stringify(['create-workspace', owner, path.trim()]);
+}
+
+export function toastError(title: string, e: unknown, scope?: string): number {
+  return toasts.error(title, loadErrorText(e), scope);
 }

@@ -8,7 +8,7 @@ test('only the latest activation in the current thread can open the panel', asyn
   const location = { hash: '#/threads/thread-1' };
   const { activatePathLink } = loadSource(new URL('../src/lib/pathLinks/open.ts', import.meta.url), {
     '../api/client': { baseUrl: () => 'https://otto.test' },
-    '../clipboard': {}, '../contextmenu.svelte': {}, '../desktop': {}, '../folderCheck': {}, '../prefetchPlan': {},
+    '../clipboard': {}, '../contextmenu.svelte': {}, '../desktop': {}, '../folderCheck': {}, '../prefetchGate': {},
     '../stores/openfile.svelte': { openFile: { open: (path: string) => paths.push(path) } },
     '../stores/workspace.svelte': { ws }, '../toast.svelte': {}, '../toastError': {},
     './resolve': loadSource(new URL('../src/lib/pathLinks/resolve.ts', import.meta.url), {}),

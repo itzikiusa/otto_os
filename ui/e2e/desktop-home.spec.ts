@@ -33,7 +33,7 @@ async function boot(page: Page, route = 'home'): Promise<void> {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });
 }
 
-/** The active space's tab (its accessible name is the space name). */
+/** The active space's tab (its accessible name includes the visible number). */
 const current = (page: Page) => page.getByRole('tab', { selected: true });
 
 async function addView(page: Page, name: string): Promise<void> {
@@ -71,7 +71,7 @@ test('Home is the first sidebar entry and seeds a default view of live boxes', a
   await expect(home.locator('.btn.primary')).toHaveCount(0);
   // A single space: no cycling control; one numbered tab.
   await expect(page.getByRole('tab')).toHaveCount(1);
-  await expect(current(page)).toHaveAccessibleName('Overview');
+  await expect(current(page)).toHaveAccessibleName('01 Overview');
   await expect(current(page)).toContainText('01');
   await expect(page.getByRole('button', { name: /Auto-rotate/ })).toHaveCount(0);
   // Today: the greeting, then "Needs you" and "Working" always (a line when
@@ -103,10 +103,10 @@ test('spaces: add (max 4), switch with tabs / keys, rename, delete, persist', as
   await boot(page);
   // The first visit seeds "Overview" once auth + workspace are in; adding a
   // space before that would make it the only one.
-  await expect(current(page)).toHaveAccessibleName('Overview', { timeout: 15_000 });
+  await expect(current(page)).toHaveAccessibleName('01 Overview', { timeout: 15_000 });
   await addView(page, 'Second');
   await expect(page.getByRole('tab')).toHaveCount(2);
-  await expect(current(page)).toHaveAccessibleName('Second');
+  await expect(current(page)).toHaveAccessibleName('02 Second');
   await expect(current(page)).toContainText('02');
   // A new space starts empty with the add-widget empty state (+ quick adds).
   await expect(page.locator('.stage')).toContainText('This space is empty');
@@ -114,14 +114,14 @@ test('spaces: add (max 4), switch with tabs / keys, rename, delete, persist', as
   // Keyboard wraps around.
   await page.locator('.stage').click({ position: { x: 5, y: 5 } });
   await page.keyboard.press('ArrowRight');
-  await expect(current(page)).toHaveAccessibleName('Overview');
+  await expect(current(page)).toHaveAccessibleName('01 Overview');
   await page.keyboard.press('ArrowLeft');
-  await expect(current(page)).toHaveAccessibleName('Second');
+  await expect(current(page)).toHaveAccessibleName('02 Second');
   // Tabs.
   await page.getByRole('tab', { name: 'Overview' }).click();
-  await expect(current(page)).toHaveAccessibleName('Overview');
+  await expect(current(page)).toHaveAccessibleName('01 Overview');
   await page.getByRole('tab', { name: 'Second' }).click();
-  await expect(current(page)).toHaveAccessibleName('Second');
+  await expect(current(page)).toHaveAccessibleName('02 Second');
   // The floating bar follows: its active space is Home's.
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('otto_bar_spaces') ?? '{}').active)).toBe(1);
   // …and the other way round: the bar's 01 brings Home back to space 01.
@@ -133,15 +133,15 @@ test('spaces: add (max 4), switch with tabs / keys, rename, delete, persist', as
     // What another window's write looks like here (the ⌥Space panel).
     window.dispatchEvent(new StorageEvent('storage', { key: 'otto_bar_spaces', newValue: v }));
   });
-  await expect(current(page)).toHaveAccessibleName('Overview');
+  await expect(current(page)).toHaveAccessibleName('01 Overview');
   await page.getByRole('tab', { name: 'Second' }).click();
-  await expect(current(page)).toHaveAccessibleName('Second');
+  await expect(current(page)).toHaveAccessibleName('02 Second');
   // Rename via the space menu.
   await page.getByRole('button', { name: 'Space options' }).click();
   await page.getByRole('menuitem', { name: /Rename space/ }).click();
   await page.locator('.cf-input').fill('Ops');
   await page.getByRole('button', { name: 'Rename' }).click();
-  await expect(current(page)).toHaveAccessibleName('Ops');
+  await expect(current(page)).toHaveAccessibleName('02 Ops');
   // Cap at 4.
   await addView(page, 'Three');
   await addView(page, 'Four');
@@ -171,7 +171,7 @@ test('spaces: add (max 4), switch with tabs / keys, rename, delete, persist', as
   await page.reload();
   await expect(page.locator('.shell')).toBeVisible();
   await expect(page.getByRole('tab')).toHaveCount(4);
-  await expect(current(page)).toHaveAccessibleName('Four');
+  await expect(current(page)).toHaveAccessibleName('04 Four');
   await expect(page.getByRole('button', { name: /Auto-rotate/ })).toHaveAttribute('aria-pressed', 'false');
   // Delete the current space.
   await page.getByRole('button', { name: 'Space options' }).click();
@@ -278,7 +278,8 @@ test('zooming a loaded widget reuses it: no second mount, no new request', async
     if (r.url().includes('/insights/reports')) reports += 1;
   });
   await home.locator('.view:not([hidden]) .quick-chip', { hasText: 'Agents' }).click();
-  await page.getByRole('button', { name: 'Add widget' }).click();
+  await expect(home.locator('section.hbox[data-kind="sessions"]')).toBeVisible();
+  await home.getByRole('button', { name: 'Add widget' }).click();
   await page.getByRole('dialog').locator('.kind', { hasText: 'Insights' }).click();
   const box = home.locator('section.hbox[data-kind="insights"]');
   await expect.poll(() => reports).toBeGreaterThan(0);
@@ -327,21 +328,24 @@ test('a working session that needs you shows once, under Needs you', async ({ pa
   expect(r.ok(), await r.text()).toBeTruthy();
   const sid = (await r.json()).id as string;
   await ctx.dispose();
+  // Forward real status updates, then raise a prompt via the same event
+  // channel in Vite and production. Compiled previews have no source modules.
+  let prompt!: () => void;
+  await page.routeWebSocket(/\/ws\/events/, socket => {
+    socket.connectToServer();
+    prompt = () => socket.send(JSON.stringify({
+      type: 'session_attention', session_id: sid, workspace_id: wsId, reason: 'prompt',
+    }));
+  });
   await boot(page);
-  // A shell that keeps printing is working; then it raises "needs you".
   const c2 = await apiCtx();
-  await c2.ctx.post(`${c2.base}/api/v1/sessions/${sid}/input`, { data: { text: 'while true; do date; sleep 0.3; done', submit: true } });
+  const input = await c2.ctx.post(`${c2.base}/api/v1/sessions/${sid}/input`, {
+    data: { text: 'for n in $(seq 1 80); do date; sleep 0.3; done', submit: true },
+  });
+  expect(input.ok(), await input.text()).toBeTruthy();
   await c2.ctx.dispose();
-  await expect.poll(() => page.evaluate(async (id) => {
-    const path = '/src/lib/stores/workspace.svelte.ts';
-    const { ws } = await import(/* @vite-ignore */ path);
-    return ws.statusMap[id];
-  }, sid), { timeout: 20_000 }).toBe('working');
-  await page.evaluate(async (id) => {
-    const path = '/src/lib/stores/workspace.svelte.ts';
-    const { ws } = await import(/* @vite-ignore */ path);
-    ws.markNeedsYou(id);
-  }, sid);
+  await expect(page.locator('[data-card="running"]').getByTestId(`home-row-session:${sid}`)).toBeVisible({ timeout: 20_000 });
+  prompt();
   await expect(page.getByTestId(`home-row-session:${sid}`)).toHaveCount(1);
   await expect(page.locator('[data-card="needs"]').getByTestId(`home-row-session:${sid}`)).toBeVisible();
   await expect(page.locator('[data-card="running"]').getByTestId(`home-row-session:${sid}`)).toHaveCount(0);
@@ -361,4 +365,42 @@ test('Today says nothing waits only once its sources have answered', async ({ pa
   await expect(page.locator('.today .line')).not.toContainText('All quiet');
   release();
   await expect(needs.locator('.sec-empty, .sec-card').first()).toBeVisible();
+});
+
+test('busy Home filters existing requests without fetching again', async ({ page }) => {
+  let reads = 0;
+  await page.route(/\/api\/v1\/mcp\/approvals\?status=pending/, route => {
+    reads++;
+    return route.fulfill({ json: Array.from({ length: 9 }, (_, n) => ({
+      id: `request-${n}`, title: `Review task ${n}`, server_name: 'Accounts', status: 'pending',
+      requested_by: 'someone', created_at: new Date().toISOString(), workspace_id: wsId,
+    })) });
+  });
+  await boot(page);
+  const input = page.getByRole('searchbox', { name: 'Filter Needs you and Working' });
+  await expect(input).toBeVisible();
+  const before = reads;
+  await input.fill('Accounts task 8');
+  await expect(page.getByTestId('home-row-approval:request-8')).toBeVisible();
+  await expect(page.getByTestId('home-row-approval:request-0')).toHaveCount(0);
+  await input.fill('absent request');
+  await expect(page.getByText('No matching requests.')).toBeVisible();
+  await input.press('Tab');
+  await page.locator('.work-filter').getByRole('button', { name: 'Clear' }).press('Enter');
+  await expect(input).toBeFocused();
+  await expect(page.getByTestId('home-row-approval:request-0')).toBeVisible();
+  expect(reads).toBe(before);
+
+  // Agents can add its own history entry for the active session. Return via
+  // the Home button to exercise the same path with or without a session.
+  await input.fill('Accounts task');
+  const needs = page.locator('[data-card="needs"]');
+  await needs.getByRole('button', { name: '4 more' }).click();
+  await expect(page.getByTestId('home-row-approval:request-8')).toBeVisible();
+  await page.goto('/#/agents');
+  await expect(input).toHaveCount(0);
+  await page.locator('.rail-btn[aria-label="Home"], .sidebar-material button:has-text("Home")').first().click();
+  await expect(input).toHaveValue('Accounts task');
+  await expect(needs.getByRole('button', { name: 'Show less' })).toBeVisible();
+  await expect(page.getByTestId('home-row-approval:request-8')).toBeVisible();
 });

@@ -6,6 +6,8 @@
   // Also exposes the `channels.notify_self_improvement` opt-in flag so the user
   // can turn on Slack/Telegram self-improvement pings from one place (T6).
   import { notifications } from '../../lib/stores/notifications.svelte';
+  import { notificationPreviews } from '../../lib/stores/notificationPreviews.svelte';
+  import { isTauri } from '../../lib/desktop';
   import { api } from '../../lib/api/client';
   import { auth } from '../../lib/stores/auth.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -167,7 +169,19 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('notifications')} subtitle="Alerts and credential-expiry warnings" />
   <PageBody width="readable">
-  <SectionIntro>Only Otto’s owner can change these notifications, which apply to everyone using this daemon.</SectionIntro>
+  {#if isTauri}
+    <SettingsGroup title="On this Mac">
+      <SettingToggle
+        label="Hide notification previews"
+        hint="Hide titles and details in new macOS banners and the menu bar. Open Otto to see the full message."
+        checked={notificationPreviews.hidden}
+        onchange={value => {
+          if (!notificationPreviews.set(value)) toasts.error('Couldn’t save preview settings', 'Check local storage on this Mac and try again.');
+        }}
+      />
+    </SettingsGroup>
+  {/if}
+  <SectionIntro>Only Otto’s owner can change the alerts below. They apply to everyone using this daemon.</SectionIntro>
 
   <div class="section-title">Alerts</div>
   {#if prefsError}

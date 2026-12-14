@@ -354,3 +354,22 @@ test('GoLand-compact tree view model: 22px fine row height, home-shortened root 
   assert.equal(openProj.navRows[0].expanded, true);
   assert.equal(openProj.navRows[3].expanded, false);
 });
+
+test('bulk attach cannot report a failed write as zero changes or cross a project switch', async () => {
+  const host = makeHost('/w/a');
+  const denied = loadTreeStack(memStorage(), { post: async () => { throw new Error('denied'); } });
+  const offline = { ...host, target: { ...host.target, kind: 'ssh', connection_id: 'offline' } };
+  let attempts = 0;
+  const remote = loadTreeStack(memStorage(), { post: async () => { attempts++; } });
+  assert.equal(await remote.manager.attachProjectFoldersBatch(offline, ['/w/b']), null);
+  assert.equal(attempts, 0, 'a disconnected remote project cannot receive local folders');
+  assert.equal(await denied.manager.attachProjectFoldersBatch(host, ['/w/a']), 0);
+  assert.equal(await denied.manager.attachProjectFoldersBatch(host, ['/w/b']), null);
+  assert.deepEqual(host.additionalRoots, []);
+  const switched = loadTreeStack(memStorage(), { post: async () => {
+    host.target.root = '/w/c';
+    return { additional_roots: ['/w/b'] };
+  } });
+  assert.equal(await switched.manager.attachProjectFoldersBatch(host, ['/w/b']), null);
+  assert.deepEqual(host.additionalRoots, []);
+});

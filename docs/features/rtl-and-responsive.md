@@ -36,9 +36,47 @@ so the layout mirrors for RTL with zero per-component RTL code.
 | E2E (responsive + light/dark + RTL + per-device) | Playwright suite | `ui/e2e/*.spec.ts`, `ui/playwright.config.ts` |
 
 Everything user-visible is reachable from **Settings → Appearance**
-(`#/settings/appearance`). All preferences are **client-side and persist
-per-device** in `localStorage`; nothing here is stored on the daemon or scoped to
-the user account.
+(`#/settings/appearance`). Preferences stay on the device in `localStorage`.
+The active task layout is a window choice, saved in `sessionStorage` so it
+survives reloads without changing another open window.
+
+**Task layout** starts on **My layout**, which uses the existing workspace
+look and side panel. Choose a preset to preview it, then **Apply layout**.
+Use **Undo** to reverse the last application or switch back to **My layout**
+at any time. Regular layout changes still work with all ten looks.
+
+| Task | Starting look | Side panel tabs |
+|---|---|---|
+| Develop | Atlas | Files and Git |
+| Supervise | Signal | Info, plus Activity and Outputs in an agent session |
+| Investigate | Horizon | Git, Files and API |
+| Plan | Index | Notes and Info |
+| Focus | Focus | Closed |
+
+Each task remembers changes to its look, navigator expansion and width,
+panel width, open tabs, selected tab and workspace folder picks. Existing
+sidebar favorites, hidden modules, order, theme and density stay independent.
+Tabs remain subject to the current page and the compact drawer stays closed
+when applying a task on a phone.
+
+To follow the current item, open the **Side panel** and choose **+ → Selection**.
+In Threads, first choose **⋯ → View → Workspace tools**. The tab can show the
+active IDE file, local thread, pull request, Jira issue in Overview, database
+table or Kubernetes pod. It uses information already on the page and can
+copy a reference to the selected item. A table's history covers matching
+previews in open query tabs. Custom SQL stays outside that history.
+
+With Selection open, click a pod once for its summary. Double-click or
+press Enter for the full resource controls. Press Escape inside the inspector
+to close the panel and return focus to the current row or tab when visible.
+
+**List density** sets the spacing of desktop inbox rows, including Agents,
+Threads and Workflows. Default retains the layout each inbox shipped with.
+Compact reduces padding and Comfortable adds space, without changing row
+content or text sizes. Other open windows follow the same choice. Returning
+to Default removes the device override (`otto.density.inbox`). Phone and
+touch layouts keep their normal targets. Connections, the Git graph and the
+IDE retain their own view preferences.
 
 ---
 

@@ -13,17 +13,13 @@ test('open workspace modal keeps its draft and focus when the desktop floating b
     localStorage.setItem('otto_firstrun_dismissed', '1');
   }, workspace);
   await page.goto('/#/agents');
-  const trigger = page.locator('.navigator [data-nav-id="connections"]').first();
+  const trigger = page.getByTestId('nav-ws-switcher');
   await expect(trigger).toBeVisible();
   await expect(page.getByTestId('floating-bar')).toHaveCount(1);
   await trigger.focus();
-  // Open the same production form used by the native menu, without submitting
-  // a workspace or introducing a mock Modal/FloatingBar implementation.
-  await page.evaluate(async () => {
-    const path = '/src/lib/stores/ui.svelte.ts';
-    const { ui } = await import(/* @vite-ignore */ path);
-    ui.newWorkspaceOpen = true;
-  });
+  // Open through the workspace menu so the same check works in compiled builds.
+  await trigger.press('Enter');
+  await page.getByRole('menuitem', { name: 'Add workspace…' }).press('Enter');
   const sheet = page.getByRole('dialog', { name: 'Add Workspace', exact: true });
   const name = sheet.getByRole('textbox', { name: 'Name', exact: true });
   await expect(name).toBeFocused();

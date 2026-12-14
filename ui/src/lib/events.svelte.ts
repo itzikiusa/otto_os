@@ -365,8 +365,8 @@ class EventsClient {
   private presenceWired = false;
   private lastPresence = '';
   private lastQuickPresence = '';
-  // Deferred resync when a reconnect/lag happens while document.hidden.
-  private pendingHiddenResync = false;
+  // A hidden document can owe a full resync or just its delayed second batch.
+  private pendingHiddenResync: (() => void) | null = null;
   // Per-animation-frame coalescing buffer for bursty state-overwrite events
   // (status / canvas bursts) so rapid frames trigger one reactive pass.
   private burstQueue = new Map<string, { parsed: OttoEvent; rawBytes: number }>();
@@ -470,10 +470,7 @@ class EventsClient {
       if (!this.stopped && !document.hidden) {
         if (!this.sock || this.sock.readyState !== WebSocket.OPEN) {
           this.reconnectNow();
-        } else if (this.pendingHiddenResync) {
-          this.pendingHiddenResync = false;
-          this.resyncAfterReconnect();
-        }
+        } else if (this.pendingHiddenResync) this.resyncWhenVisible(this.pendingHiddenResync);
       }
     };
     window.addEventListener('hashchange', this.schedulePresence);
@@ -523,7 +520,7 @@ class EventsClient {
     if (this.deferredResyncTimer) { clearTimeout(this.deferredResyncTimer); this.deferredResyncTimer = null; }
     if (this.lagResyncTimer) { clearTimeout(this.lagResyncTimer); this.lagResyncTimer = null; }
     if (this.presenceTimer) { clearTimeout(this.presenceTimer); this.presenceTimer = null; }
-    this.pendingHiddenResync = false;
+    this.pendingHiddenResync = null;
     this.clearBurstQueue();
     uiSocketClosed();
     // Detach first (S13-08) so a quick stop→start never opens a second socket.
@@ -554,12 +551,18 @@ class EventsClient {
 
   /** Refetch shell stores after a missed-event gap (bg lane, TRANSPORT_PLAN §4). */
   private resyncAfterReconnect(immediateBg = false): void {
+    // A newer gap supersedes even a second batch that hasn't fired yet.
+    if (this.deferredResyncTimer) { clearTimeout(this.deferredResyncTimer); this.deferredResyncTimer = null; }
+    this.resyncWhenVisible(() => this.resyncStores(immediateBg));
+  }
+
+  private resyncWhenVisible(read: () => void): void {
     if (typeof document !== 'undefined' && document.hidden) {
-      this.pendingHiddenResync = true;
+      this.pendingHiddenResync = read;
       return;
     }
-    this.pendingHiddenResync = false;
-    inLane('bg', () => this.resyncStores(immediateBg));
+    this.pendingHiddenResync = null;
+    inLane('bg', read);
   }
 
   private resyncForIdentity(): void {
@@ -569,7 +572,6 @@ class EventsClient {
   }
 
   private resyncStores(immediateBg = false): void {
-    if (this.deferredResyncTimer) { clearTimeout(this.deferredResyncTimer); this.deferredResyncTimer = null; }
     // Active interactive state FIRST so the user's open screen gets 100% of
     // loopback sockets and daemon CPU immediately after restart.
     void ws.refreshSessions().catch(() => {});
@@ -591,7 +593,7 @@ class EventsClient {
     else {
       this.deferredResyncTimer = setTimeout(() => {
         this.deferredResyncTimer = null;
-        inLane('bg', resyncBackground);
+        this.resyncWhenVisible(resyncBackground);
       }, DEFERRED_RESYNC_MS);
     }
   }
@@ -746,6 +748,8 @@ class EventsClient {
     };
   }
 
+  // A hidden main window still delivers native alerts and menu-bar counts.
+  // Defer the refresh reads separately so live delivery can resume at once.
   private scheduleReconnect(): void {
     if (this.stopped) return;
     if (this.timer) clearTimeout(this.timer);

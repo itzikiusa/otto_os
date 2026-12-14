@@ -49,6 +49,37 @@ test('concurrent identical GETs coalesce into one fetch with isolated parsed obj
   assert.deepEqual(JSON.parse(JSON.stringify(r2)), { list: [1, 2], nested: { ok: true } }, 'mutating one caller copy never leaks to another');
 });
 
+test('a deduped schema response shares headers with all live subscribers, including late joiners', async () => {
+  const gate = deferred<Response>();
+  let fetches = 0;
+  const { api } = loadClient(() => { fetches++; return gate.promise; });
+  const path = '/connections/mongo/db/schema';
+  const versions: (string | null)[] = [];
+  const opts = { onHeaders: (headers: Headers) => versions.push(headers.get('X-Otto-Server-Version')) };
+  const plain = api.get(path);
+  const first = api.get(path, undefined, opts);
+  const cancel = new AbortController();
+  const stopped = api.get(path, cancel.signal, opts);
+  const last = api.get(path, undefined, opts);
+  cancel.abort();
+  await assert.rejects(stopped, { name: 'AbortError' });
+  gate.resolve(new Response('[]', { headers: { 'x-otto-server-version': '7.0.15' } }));
+  await Promise.all([plain, first, last]);
+  assert.equal(fetches, 1);
+  assert.deepEqual(versions, ['7.0.15', '7.0.15']);
+});
+
+test('unshared schema reads return missing headers and ignore failed responses', async () => {
+  let reads = 0;
+  const { api } = loadClient(async () => ++reads === 1
+    ? new Response('[]') : new Response('unavailable', { status: 503, headers: { 'x-otto-server-version': 'old' } }));
+  const versions: (string | null)[] = [];
+  const opts = { noDedupe: true, onHeaders: (headers: Headers) => versions.push(headers.get('X-Otto-Server-Version')) };
+  await api.get('/schema', undefined, opts);
+  await assert.rejects(api.get('/schema', undefined, opts));
+  assert.deepEqual(versions, [null]);
+});
+
 test('ref-counted AbortController keeps fetch alive when only one of two callers aborts', async () => {
   const signals: (AbortSignal | undefined)[] = [];
   const gate = deferred<Response>();
@@ -255,8 +286,30 @@ test('installNavPrefetch waits NAV_HOVER_INTENT_MS (20 ms) on hover-intent, fire
   const timers = new Map<number, { fn: () => void; ms: number }>();
   let seq = 0;
   const gitComp = { name: 'GitPage' };
+  const auth = { phase: 'ready', me: { id: 'one' }, capabilitiesError: false, can: () => true };
+  let permitted = true;
   const apiComp = { name: 'ApiPage' };
 
+  const browser = {
+    window: {
+      addEventListener: (t: string, fn: unknown) => {
+        if (!winListeners.has(t)) winListeners.set(t, new Set());
+        winListeners.get(t)!.add(fn);
+      },
+      removeEventListener: (t: string, fn: unknown) => {
+        winListeners.get(t)?.delete(fn);
+      },
+    },
+    document: {
+      addEventListener: (t: string, fn: (e: unknown) => void) => docListeners.set(t, fn),
+      removeEventListener: (t: string) => docListeners.delete(t),
+    },
+    setTimeout: (fn: () => void, ms: number) => {
+      timers.set(++seq, { fn, ms });
+      return seq;
+    },
+    clearTimeout: (id: number) => void timers.delete(id),
+  };
   const pages = loadSource(
     new URL('../src/shell/pages.svelte.ts', import.meta.url),
     {
@@ -264,49 +317,75 @@ test('installNavPrefetch waits NAV_HOVER_INTENT_MS (20 ms) on hover-intent, fire
       '../lib/loadError': { loadErrorText: String },
       '../lib/staleChunk': { reloadForStaleChunk: () => false },
       'svelte/reactivity': { SvelteMap: Map },
-      '../lib/stores/auth.svelte': { auth: { phase: 'loading', me: null, capabilitiesError: null, can: () => true } },
+      '../lib/stores/auth.svelte': { auth },
       '../lib/stores/ui.svelte': { ui: { rightOpenNow: false } },
       '../lib/toast.svelte': { toasts: { push() {} } },
-      '../lib/sidebar': { routeAllowed: () => true },
+      '../lib/sidebar': { routeAllowed: () => permitted },
       '../lib/routeKeys': { knownRoute: () => true },
       '../lib/lightMode.svelte': { LIGHT_HOME: 'threads', lightMode: { active: false }, lightRouteAllowed: () => true },
       '../modules/git/GitPage.svelte': { __esModule: true, default: gitComp },
       '../modules/api/ApiPage.svelte': { __esModule: true, default: apiComp },
     },
-    {
-      window: {
-        addEventListener: (t: string, fn: unknown) => {
-          if (!winListeners.has(t)) winListeners.set(t, new Set());
-          winListeners.get(t)!.add(fn);
-        },
-        removeEventListener: (t: string, fn: unknown) => {
-          winListeners.get(t)?.delete(fn);
-        },
-      },
-      document: {
-        addEventListener: (t: string, fn: (e: unknown) => void) => docListeners.set(t, fn),
-        removeEventListener: (t: string) => docListeners.delete(t),
-      },
-      setTimeout: (fn: () => void, ms: number) => {
-        timers.set(++seq, { fn, ms });
-        return seq;
-      },
-      clearTimeout: (id: number) => void timers.delete(id),
-    },
+    browser,
+  );
+  const nav = loadSource(
+    new URL('../src/shell/navPrefetch.ts', import.meta.url),
+    { '../lib/stores/auth.svelte': { auth }, './pages.svelte': pages },
+    browser,
+  );
+  const idle = loadSource(
+    new URL('../src/shell/idlePrefetch.ts', import.meta.url),
+    { '../lib/stores/auth.svelte': { auth }, './pages.svelte': pages },
+    browser,
   );
 
   // Lazy whenIdle input listeners: zero attached at module load!
   const totalWinListeners = () => [...winListeners.values()].reduce((s, set) => s + set.size, 0);
   assert.equal(totalWinListeners(), 0, 'no global input listeners attached at boot');
 
-  const stopNav = pages.installNavPrefetch();
+  const stopNav = nav.installNavPrefetch();
   const makeTarget = (navId: string) => ({ closest: () => ({ dataset: { navId } }) });
+
+  const fireTimer = () => {
+    const [id, timer] = [...timers.entries()][0];
+    timers.delete(id);
+    timer.fn();
+  };
+  const hover = () => docListeners.get('pointerover')?.({ target: makeTarget('git') });
+  auth.phase = 'loading';
+  hover();
+  assert.equal(timers.size, 0);
+  auth.phase = 'ready';
+  auth.capabilitiesError = true;
+  hover();
+  assert.equal(timers.size, 0);
+  auth.capabilitiesError = false;
+  hover();
+  permitted = false;
+  fireTimer();
+  permitted = true;
+  hover();
+  auth.me = { id: 'two' };
+  fireTimer();
+  await new Promise(r => setImmediate(r));
+  assert.equal(pages.loadedPage('git'), undefined, 'denied and superseded hover discarded');
+
+  for (const change of [() => { permitted = false; }, () => { auth.me = { id: 'three' }; }]) {
+    const stop = idle.prefetchPagesWhenIdle(['git'], 0);
+    fireTimer();
+    change();
+    fireTimer();
+    await new Promise(r => setImmediate(r));
+    assert.equal(pages.loadedPage('git'), undefined, 'idle dispatch rechecks the owner and route');
+    stop();
+    permitted = true;
+  }
 
   // Hover schedules a NAV_HOVER_INTENT_MS timer; moving away before it fires cancels without loading.
   docListeners.get('pointerover')?.({ target: makeTarget('git') });
   assert.equal(timers.size, 1);
-  assert.equal(pages.NAV_HOVER_INTENT_MS, 20);
-  assert.equal([...timers.values()][0].ms, pages.NAV_HOVER_INTENT_MS);
+  assert.equal(nav.NAV_HOVER_INTENT_MS, 20);
+  assert.equal([...timers.values()][0].ms, nav.NAV_HOVER_INTENT_MS);
   docListeners.get('pointerout')?.({ relatedTarget: null });
   assert.equal(timers.size, 0, 'pointerout before hover-intent elapsed cancelled hover prefetch');
   await new Promise((r) => setImmediate(r));
@@ -335,7 +414,7 @@ test('installNavPrefetch waits NAV_HOVER_INTENT_MS (20 ms) on hover-intent, fire
   assert.equal(docListeners.size, 0);
 
   // whenIdle fallback attaches input listeners only while pending, then detaches on cancel.
-  const stopIdle = pages.prefetchPagesWhenIdle(['home'], 0);
+  const stopIdle = idle.prefetchPagesWhenIdle(['home'], 0);
   const startTimer = [...timers.entries()][0];
   timers.delete(startTimer[0]);
   startTimer[1].fn();

@@ -51,6 +51,14 @@ test('an identical re-delivery is ignored', () => {
   assert.equal(n.notices[0], first, 'kept the local (read) copy');
 });
 
+test('replaying a superseded revision cannot reactivate the read current notice', () => {
+  const n = store();
+  const current = notice({ read: true, created_at: '2026-09-24T11:00:00Z' });
+  n.notices = [current];
+  n.ingest(notice());
+  assert.equal(n.notices[0], current);
+});
+
 test('a new notice is prepended', () => {
   const n = store();
   n.notices = [notice()];

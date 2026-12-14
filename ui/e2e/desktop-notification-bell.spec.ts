@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { openPage, expectFullyInViewport } from './helpers';
+import { taskEvidence, taskTheme } from './task-evidence';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The notification bell lives in the sidebar (Navigator header / collapsed
@@ -247,7 +248,9 @@ test('panel is anchored to the bell with a caret, and unread survives opening', 
   expect(hits.readIds).toEqual([]);
 
   // Closing marks what you saw as read (per notice — never the server-wide
-  // read-all), and focus returns to the bell.
+  // read-all), and focus returns to the bell. Wait for the intersection
+  // observer's dwell confirmation. A quick close intentionally keeps it unread.
+  await expect(panel.locator('.nb-item.unread')).toHaveAttribute('data-viewed', 'true');
   await page.keyboard.press('Escape');
   await expect(panel).toHaveCount(0);
   await expect(bell.locator('.count-bubble')).toHaveCount(0);
@@ -322,4 +325,86 @@ test('a failed load shows an error with Retry, not "all caught up"', async ({ pa
   await expect(failure.getByRole('button', { name: /Retry/ })).toBeVisible();
   await expect(panel.locator('[aria-busy="true"]')).toHaveCount(0);
   await expect(panel.getByText("You’re all caught up")).toHaveCount(0);
+});
+
+for (const failures of [0, 1, 2]) test(`keyboard dismiss keeps the next notice focused after ${failures} failed attempts`, async ({ page }) => {
+  await taskTheme(page);
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const notices = ['a', 'b', 'c'].map<MockNotice>((id, i) => ({
+    id, created_at: ago(i + 1), read: true, kind: 'system', severity: 'info',
+    title: 'Notice ' + id.toUpperCase(), body: 'Already read.', source_key: null, action: null,
+  }));
+  const hits = await mockList(page, notices);
+  const mutations: string[] = [];
+  page.on('request', req => {
+    const path = new URL(req.url()).pathname;
+    if (path.startsWith('/api/v1/notifications') && !['GET', 'HEAD', 'OPTIONS'].includes(req.method())) {
+      mutations.push(req.method() + ' ' + path);
+    }
+  });
+
+  // Pause each DELETE so the optimistic removal and its focus target are
+  // observable separately from rollback. GET reflects only a successful delete.
+  let release: (() => void) | undefined;
+  let calls = 0;
+  const endpoint = '**/api/v1/notifications/b';
+  await page.route(endpoint, async route => {
+    const index = ++calls;
+    await new Promise<void>(resolve => { release = resolve; });
+    if (index <= failures) return route.fulfill({ status: 500, json: { error: 'Simulated failure' } });
+    notices.splice(1, 1);
+    await route.fulfill({ status: 204, body: '' });
+  });
+  await setRail(page, true);
+  await openPage(page, 'git');
+  const bell = navBell(page);
+  await bell.press('Enter');
+  const panel = page.getByRole('dialog', { name: 'Notifications', exact: true });
+  const row = (name: string) => panel.locator('.nb-row').filter({ hasText: 'Notice ' + name });
+  const dismiss = (name: string) => panel.getByRole('button', { name: 'Dismiss Notice ' + name, exact: true });
+  const alert = panel.getByRole('alert');
+  const retry = alert.getByRole('button', { name: 'Retry', exact: true });
+  await expect(row('A')).toBeFocused();
+  for (const next of [dismiss('A'), row('B'), dismiss('B')]) {
+    await page.keyboard.press('Tab');
+    await expect(next).toBeFocused();
+  }
+  for (let attempt = 1; attempt <= failures + 1; attempt++) {
+    await page.keyboard.press('Enter');
+    try {
+      await expect.poll(() => calls).toBe(attempt);
+      await expect(panel.locator('.nb-item')).toHaveCount(2);
+      await expect(row('B')).toHaveCount(0);
+      await expect(row('C')).toBeFocused();
+    } finally {
+      release?.();
+    }
+    if (attempt > failures) break;
+    await expect(alert).toContainText('Couldn’t dismiss notification — it was restored.');
+    await expect(panel.locator('.nb-item')).toHaveCount(3);
+    await expect(row('B')).toBeVisible();
+    await expect(row('C')).toBeFocused();
+    await taskEvidence(page, 'restored-' + attempt);
+    for (const next of [dismiss('C'), panel.getByRole('button', { name: 'More notification actions' }), retry]) {
+      await page.keyboard.press('Tab');
+      await expect(next).toBeFocused();
+    }
+  }
+  await expect.poll(() => notices.length).toBe(2);
+  await expect(alert).toHaveCount(0);
+  await expect(row('C')).toBeFocused();
+  await taskEvidence(page, 'dismissed');
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(bell).toBeFocused();
+  await page.reload();
+  await bell.press('Enter');
+  await expect(panel.locator('.nb-item')).toHaveCount(2);
+  await expect(row('A')).toBeVisible();
+  await expect(row('C')).toBeVisible();
+  await expect(row('B')).toHaveCount(0);
+  expect(mutations).toEqual(Array(failures + 1).fill('DELETE /api/v1/notifications/b'));
+  expect(hits).toEqual({ readAll: 0, readIds: [] });
+  expect(errors).toEqual([]);
 });

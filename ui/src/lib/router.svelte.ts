@@ -9,7 +9,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { dropShareToken, storeShareToken, storedShareToken } from './shareTokenStore';
 import { winKey } from './win';
 import { lsGet, lsSet } from './storage';
-import { isEmbedded, isNativePane, nativePaneContext } from './desktop';
+import { isEmbedded, isNativePane, nativePaneContext, paneModule } from './desktop';
 import { captureRoomInvite } from './rooms/invites';
 import { parsePairRoute, savePairState } from './phonePair';
 import { activeNavId, moduleHome } from './sidebar';
@@ -116,7 +116,7 @@ export function navIdForHash(hash: string): string {
 }
 
 function loadLastByModule(scope: string): Map<string, string> {
-  if (typeof window === 'undefined' || isEmbedded) return new Map();
+  if (typeof window === 'undefined' || isEmbedded || paneModule) return new Map();
   return parseResumePoints(lsGet(winKey(LS_LAST_BY_MODULE)), scope);
 }
 
@@ -188,6 +188,7 @@ class Router {
   private index = $state(-1);
   /** set while doing an internal back/forward so onHashChange doesn't push. */
   private navigating = false;
+  private backAfterPush: string | null = null;
   /** True while physical browser history entries match `this.stack` 1:1.
    *  Cleared when a declined/diverted direct hash push leaves an extra physical
    *  entry so `back()`/`forward()` fall back to `replaceState` instead of
@@ -316,6 +317,11 @@ class Router {
   /** The hash as route segments (and the share/room-invite token capture). */
   private read(): string[] {
     let raw = window.location.hash.replace(/^#\/?/, '');
+    // Pin the initial URL too, before handling special invitation routes.
+    if (paneModule && raw.split('/')[0] !== paneModule) {
+      raw = paneModule;
+      history.replaceState(null, '', '#/' + raw);
+    }
     // A renamed module's old route (`#/jenkins` → `#/ci`) lands on its page.
     const renamed = renamedRoute(raw);
     if (renamed !== null) {
@@ -382,6 +388,8 @@ class Router {
 
   /** Hand `hash` to the delegate when it claims it; true = handled there. */
   private divert(hash: string): boolean {
+    // This also covers direct links, browser history and paste into the hash.
+    if (paneModule && hash.replace(/^#\/?/, '').split('/')[0] !== paneModule) return true;
     if (!this.claimed(hash)) return false;
     this.delegate!.deliver(hash.replace(/^#\/?/, ''));
     return true;
@@ -458,13 +466,10 @@ class Router {
 
   /** Set while our own `history.go()` undoes a refused native traversal, so
    *  the hashchange it fires is ignored. */
-  private undoing = false;
+  private undoing: { hash: string; done: () => void } | null = null;
 
-  /** Stamp the current browser history entry with its stack index (S13-09).
-   *  A native traversal (mouse back button, trackpad swipe, browser Back in
-   *  remote mode) lands on a stamped entry, which tells it apart from a new
-   *  navigation on hashchange — it used to truncate forward history and push,
-   *  so ⌘⇧←/→ diverged from the browser. */
+  /** The stack index distinguishes a native traversal from a push on hashchange
+   *  so Back and Forward keep the same history as the browser (S13-09). */
   private stamp(): void {
     if (!window.location.hash) return;
     try {
@@ -487,21 +492,24 @@ class Router {
     return typeof i === 'number' && i !== this.index && this.stack[i] === h ? i : null;
   }
 
-  /** Undo a native one-step traversal the router refused (diverted / a
+  /** Undo a native traversal the router refused (diverted / a
    *  leave-guard): step the browser back the other way instead of
    *  `replaceState(prev)`, which overwrote the back-target entry and
    *  corrupted browser history. */
-  private undoTraversal(target: number): number {
-    const dir = target < this.index ? 1 : -1;
-    this.undoing = true;
-    history.go(dir);
-    return dir;
+  private undoTraversal(target: number): Promise<void> {
+    const undone = new Promise<void>(done => { this.undoing = { hash: this.stack[this.index], done }; });
+    history.go(this.index - target);
+    return undone;
   }
 
   private onHashChange(): void {
+    const back = this.backAfterPush;
+    this.backAfterPush = null;
     if (this.undoing) {
-      this.undoing = false;
-      return;
+      const pending = this.undoing;
+      this.undoing = null;
+      pending.done();
+      if (this.currentHash() === pending.hash) return;
     }
     // A link (`<a href="#/…">`) or a direct hash write bypasses go(): divert a
     // claimed route after the fact and put this pane's hash back, leaving the
@@ -512,7 +520,7 @@ class Router {
       const traversal = prev !== undefined && h !== prev ? this.traversalIndex(h) : null;
       if (prev !== undefined && h !== prev && this.divert(h)) {
         if (traversal !== null) {
-          this.undoTraversal(traversal);
+          void this.undoTraversal(traversal);
         } else {
           // A direct hash push created an extra physical entry; leave it
           // unstamped and mark history unaligned so Otto Back never traverses
@@ -528,11 +536,17 @@ class Router {
       // guard agrees.
       if (prev !== undefined && h !== prev && this.guards.size > 0 && this.approved !== h) {
         if (traversal !== null) {
-          const dir = this.undoTraversal(traversal);
-          void this.mayLeave(h).then((ok) => {
-            if (!ok) return;
+          // history.go is asynchronous. A clean editor's guard may resolve
+          // before the undo lands. Replaying then can cancel the undo and
+          // leave the browser stuck on the PR instead of the prior story.
+          const from = this.index;
+          const undone = this.undoTraversal(traversal);
+          const allowed = this.mayLeave(h);
+          const seq = this.guardSeq;
+          void Promise.all([undone, allowed]).then(([, ok]) => {
+            if (!ok || this.guardSeq !== seq || this.index !== from || this.currentHash() !== prev) return;
             this.approved = h;
-            history.go(-dir);
+            history.go(traversal - from);
           });
         } else {
           const wasAligned = this.aligned;
@@ -586,6 +600,7 @@ class Router {
     this.stack = nextStack;
     this.index = this.stack.length - 1;
     this.stamp();
+    if (h === back) this.back();
   }
 
   /** first segment, '' when none */
@@ -618,12 +633,15 @@ class Router {
   replace(path: string): void {
     const hash = this.toHash(path);
     if (hash !== this.currentHash() && this.divert(hash)) return;
-    history.replaceState(null, '', hash);
+    // Stamp in the same write. WebKit limits history updates, and rapid
+    // thread switching used to spend two writes per replacement.
+    history.replaceState(this.aligned ? { ottoIdx: this.index } : null, '', hash);
     this.parse();
     persistLastRoute(this.currentHash());
     this.rememberModule();
     if (this.index >= 0) this.stack[this.index] = this.currentHash();
-    if (this.aligned) this.stamp();
+    // Parsing an alias or an invitation can rewrite the URL and its state.
+    if (this.aligned && this.currentHash() !== hash) this.stamp();
   }
 
   /** Record the current hash as its module's resume point (never a route no
@@ -634,7 +652,7 @@ class Router {
     const id = navIdForHash(h);
     if (this.lastByModule.get(id) === h) return;
     this.lastByModule.set(id, h);
-    if (isEmbedded || !this.resumeScoped) return;
+    if (isEmbedded || paneModule || !this.resumeScoped) return;
     if (!this.lastByModuleCache) {
       try {
         this.lastByModuleCache = (JSON.parse(lsGet(winKey(LS_LAST_BY_MODULE)) ?? '{}') as Record<string, unknown>) ?? {};
@@ -670,13 +688,8 @@ class Router {
     if (booting) this.rememberModule();
   }
 
-  /**
-   * Open a sidebar module the way the macOS sidebar convention does: from
-   * another module it resumes the module's last route (its view comes back
-   * as it was left); clicking the module that is ALREADY active goes to its
-   * main page (a second click = "home"). Used by the sidebar rail, the bottom
-   * nav and the ⌘K "Go to" commands.
-   */
+  /** Sidebar, bottom nav and ⌘K resume the last route of a different module.
+   *  Choosing the active module again opens its main page. */
   openModule(id: string): void {
     if (activeNavId(this.parts) === id) {
       this.go(moduleHome(id));
@@ -706,6 +719,12 @@ class Router {
   /** Back/forward step over entries the split-view partner now owns (a
    *  module that moved into the other pane) rather than opening it twice. */
   back(): void {
+    // A hash push is synchronous, but its stack entry arrives on hashchange.
+    // Back in between would skip the page the user just left.
+    if (!this.navigating && this.currentHash() !== this.stack[this.index]) {
+      this.backAfterPush = this.currentHash();
+      return;
+    }
     let i = this.index - 1;
     while (i >= 0 && this.claimed(this.stack[i])) i -= 1;
     if (i < 0) return;

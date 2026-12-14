@@ -55,6 +55,68 @@ function browser(initial = '#/home') {
   return { router, history, entries: () => entries.map((e) => e.hash), at: () => at, loc };
 }
 
+test('Back before hashchange returns to the actual source with Forward intact', async () => {
+  const b = browser('#/database');
+  b.router.go('connections'); await flush();
+  b.router.go('home');
+  b.router.back();
+  await flush();
+  assert.equal(b.router.module, 'connections');
+  assert.equal(b.at(), 1);
+  b.router.forward(); await flush();
+  assert.equal(b.router.module, 'home');
+  assert.deepEqual(b.entries(), ['#/database', '#/connections', '#/home']);
+});
+
+test('an immediate Back honors the destination leave guard', async () => {
+  const b = browser('#/connections');
+  const targets: string[] = [];
+  b.router.setPrepare(() => {
+    b.router.guard((to: string) => { targets.push(to); return false; });
+    return null;
+  });
+  b.router.go('home');
+  b.router.back();
+  await flush();
+  assert.deepEqual(targets, ['connections']);
+  assert.equal(b.router.module, 'home');
+  assert.equal(b.at(), 1);
+});
+
+test('a newer navigation supersedes an unrecorded Back request', async () => {
+  const b = browser('#/connections');
+  b.router.go('home');
+  b.router.back();
+  b.router.go('vault');
+  await flush();
+  assert.equal(b.router.module, 'vault');
+  assert.equal(b.at(), 2);
+});
+
+test('rapid thread replacement uses one history write and preserves native Back and Forward', async () => {
+  const b = browser();
+  b.router.go('threads');
+  await flush();
+  const replace = b.history.replaceState;
+  let calls = 0;
+  b.history.replaceState = (...args) => { calls++; replace(...args); };
+  for (let i = 1; i <= 60; i++) b.router.replace('threads/fixture-' + i);
+  assert.equal(calls, 60);
+  assert.equal((b.history.state as { ottoIdx: number }).ottoIdx, 1);
+  assert.deepEqual(b.entries(), ['#/home', '#/threads/fixture-60']);
+  b.history.go(-1);
+  await flush();
+  assert.equal(b.router.module, 'home');
+  b.router.forward();
+  await flush();
+  assert.equal(b.loc.hash, '#/threads/fixture-60');
+  // URL normalization can make an additional replacement. The final,
+  // canonical entry must still carry its native traversal index.
+  b.router.replace('jenkins');
+  assert.equal(b.router.module, 'ci');
+  assert.equal((b.history.state as { ottoIdx: number }).ottoIdx, 1);
+});
+
 test('native Back then Forward moves the in-app pointer and keeps forward history', async () => {
   const b = browser();
   b.router.go('git'); await flush();
@@ -93,6 +155,25 @@ test('an approved native Back under a guard lands on the target', async () => {
   assert.deepEqual(b.entries(), ['#/home', '#/git', '#/vault']);
   b.router.forward(); await flush();
   assert.equal(b.router.module, 'vault', 'forward history survived');
+});
+
+test('a quick leave guard waits for the browser to undo Back before replaying it', async () => {
+  const b = browser('#/product/story');
+  b.router.go('git/repo/pr/42'); await flush();
+  b.router.replace('git');
+  b.router.guard(async () => true);
+  const traverse = b.history.go;
+  const queued: number[] = [];
+  // In a real browser history.go schedules a traversal. An immediate second
+  // call can cancel the first traversal before its hashchange arrives.
+  b.history.go = n => { queued.push(n); };
+  traverse(-1); await flush();
+  assert.deepEqual(queued, [1]);
+  traverse(queued.shift()!); await flush();
+  assert.deepEqual(queued, [-1]);
+  traverse(queued.shift()!); await flush();
+  assert.equal(b.router.module, 'product');
+  assert.deepEqual(b.entries(), ['#/product/story', '#/git']);
 });
 
 test('a new link navigation after Back still truncates forward history', async () => {

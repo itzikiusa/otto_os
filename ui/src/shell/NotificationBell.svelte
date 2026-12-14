@@ -1,4 +1,8 @@
 <script lang="ts">
+  import ApprovalShortcut from '../lib/components/ApprovalShortcut.svelte';
+  import { approvalFeed } from '../lib/stores/approvalFeed.svelte';
+  import { ws } from '../lib/stores/workspace.svelte';
+  import { lightMode } from '../lib/lightMode.svelte';
   import { plural } from '../lib/plural';
   import Skeleton from '../lib/components/Skeleton.svelte';
   import LoadState from '../lib/components/LoadState.svelte';
@@ -16,6 +20,7 @@
   // arrive grouped per session (`notifications.rows`); a row is one button
   // that runs the notice's action.
   import { tick, untrack } from 'svelte';
+  import { dialogControls, trapDialogTab } from '../lib/dialogFocus';
   import Icon from '../lib/components/Icon.svelte';
   import ProviderIcon from '../lib/components/ProviderIcon.svelte';
   import { notifications, type NoticeRow } from '../lib/stores/notifications.svelte';
@@ -35,7 +40,7 @@
   let listEl = $state<HTMLDivElement | null>(null);
   let panelH = $state(0);
   /** Notice IDs actually viewed in the visible viewport while the panel was open. */
-  const viewedIds = new Set<string>();
+  const viewedIds = new Map<string, string>();
   /** `anchor` = the bell's centre along the caret edge, in panel coordinates. */
   let pos = $state({ top: 0, left: 0, width: 360, maxHeight: 400, anchor: 20 });
   /** Which panel edge carries the caret (physical, so RTL just flips it). */
@@ -129,8 +134,8 @@
       if (e.key === 'Escape' && isTopLayer()) {
         e.preventDefault();
         close();
-      } else if (e.key === 'Tab' && isTopLayer()) {
-        trapTab(e);
+      } else if (e.key === 'Tab' && panelEl && isTopLayer()) {
+        trapDialogTab(e, dialogControls(panelEl));
       }
     };
     window.addEventListener('resize', place);
@@ -159,23 +164,6 @@
       first?.focus();
     });
   });
-
-  const FOCUSABLE = 'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
-  function trapTab(e: KeyboardEvent): void {
-    if (!panelEl) return;
-    const els = Array.from(panelEl.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-      (el) => el.offsetParent !== null,
-    );
-    if (els.length === 0) return;
-    const idx = els.indexOf(document.activeElement as HTMLElement);
-    if (e.shiftKey && idx <= 0) {
-      e.preventDefault();
-      els[els.length - 1].focus();
-    } else if (!e.shiftKey && (idx === -1 || idx === els.length - 1)) {
-      e.preventDefault();
-      els[0].focus();
-    }
-  }
 
   // Move a node to <body> for its lifetime (escapes the sidebar's containing block).
   function portal(node: HTMLElement): { destroy(): void } {
@@ -214,7 +202,9 @@
                   dwellTimers.delete(target);
                   const raw = target.dataset.unreadIds;
                   if (!raw) return;
-                  for (const id of raw.split(',')) if (id) viewedIds.add(id);
+                  const notice = notifications.displayed.find(n => n.id === raw);
+                  if (notice) viewedIds.set(raw, notice.created_at);
+                  target.dataset.viewed = 'true';
                 }, VIEW_DWELL_MS),
               );
             }
@@ -254,7 +244,7 @@
     if (!open) return;
     open = false;
     if (viewedIds.size > 0) {
-      const ids = [...viewedIds];
+      const ids = notifications.displayed.filter(n => viewedIds.get(n.id) === n.created_at).map(n => n.id);
       viewedIds.clear();
       void notifications.markManyRead(ids);
     }
@@ -266,10 +256,7 @@
     const check = (): void => {
       const isClamped = node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
       if (isClamped === clipped.has(cur)) return;
-      const next = new Set(clipped);
-      if (isClamped) next.add(cur);
-      else next.delete(cur);
-      clipped = next;
+      clipped = toggled(clipped, cur);
     };
     const raf = requestAnimationFrame(check);
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(check) : null;
@@ -277,53 +264,52 @@
     return { update(nextId: string) { cur = nextId; check(); }, destroy() { cancelAnimationFrame(raf); ro?.disconnect(); } };
   }
 
-  function focusAfterDismiss(triggerEl: HTMLElement | null): void {
-    if (!panelEl) return;
-    const subItem = triggerEl?.closest<HTMLElement>('.nb-sub-item');
-    const curEl = subItem ?? triggerEl?.closest<HTMLElement>('.nb-item');
-    const scope = Array.from(panelEl.querySelectorAll<HTMLElement>(subItem ? '.nb-sub-item' : '.nb-item'));
-    const idx = curEl ? scope.indexOf(curEl) : -1;
-    const nextNeighbor = idx >= 0 ? (scope[idx + 1] ?? scope[idx - 1] ?? null) : null;
+  function dismissNeighbor(trigger: HTMLElement) {
+    const row = trigger.closest('.nb-sub-item, .nb-item');
+    if (!row || !panelEl) return;
+    const rows = Array.from(panelEl.querySelectorAll(row.matches('.nb-item') ? '.nb-item' : '.nb-sub-item'));
+    const i = rows.indexOf(row);
+    return rows[i + 1] ?? rows[i - 1];
+  }
+
+  async function runDismiss(ids: string[], neighbor?: Element): Promise<void> {
+    actionError = null;
+    // Retry removes the alert button. Return to the same surviving row
+    // immediately, without waiting for the server and moving focus again.
     void tick().then(() => {
       if (!open || !panelEl) return;
       const target =
-        nextNeighbor?.querySelector<HTMLElement>('.nb-row, .nb-sub-act, .nb-sub-dismiss') ??
-        panelEl.querySelector<HTMLElement>('.nb-row, .panel-head button:not([disabled])') ??
+        (neighbor?.isConnected ? neighbor.querySelector<HTMLElement>('.nb-row, .nb-sub-act, .nb-sub-dismiss') : null) ??
+        panelEl.querySelector<HTMLElement>('.nb-row') ??
+        panelEl.querySelector<HTMLElement>('.panel-head button:not([disabled])') ??
         panelEl;
-      target?.focus();
+      target.focus();
     });
-  }
-
-  async function runDismiss(ids: string[], triggerEl: HTMLElement | null): Promise<void> {
-    actionError = null;
-    focusAfterDismiss(triggerEl);
     if (ids.length > 1) await notifications.dismissMany(ids);
     else if (ids.length === 1) await notifications.dismiss(ids[0]);
     if (ids.some((id) => notifications.notices.some((x) => x.id === id))) {
       actionError = {
         message: ids.length > 1 ? 'Couldn’t dismiss notifications — they were restored.' : 'Couldn’t dismiss notification — it was restored.',
-        retry: () => void runDismiss(ids, null),
+        retry: () => void runDismiss(ids, neighbor),
       };
     }
   }
 
-  async function runMarkRead(ids: string[], label: string): Promise<void> {
+  async function runMarkRead(group?: string[], trigger?: HTMLButtonElement): Promise<void> {
     actionError = null;
-    if (ids.length === 0) return;
-    await notifications.markManyRead(ids);
-    if (ids.some((id) => notifications.notices.some((x) => x.id === id && !x.read))) {
-      actionError = { message: `Couldn’t mark ${label} read — unread state was restored.`, retry: () => void runMarkRead(ids, label) };
+    if (!group) viewedIds.clear();
+    const ids = new Set(group ?? notifications.notices.filter(n => !n.read).map(n => n.id));
+    if (!ids.size) return;
+    // The optimistic update removes this button. Move to the disclosure before
+    // a delayed response can take focus away from a different control.
+    if (trigger && trigger === document.activeElement) {
+      trigger.parentElement?.querySelector<HTMLButtonElement>('.nb-group-toggle')?.focus();
     }
-  }
-
-  async function runMarkAllRead(): Promise<void> {
-    actionError = null;
-    viewedIds.clear();
-    const hadUnread = notifications.notices.filter((n) => !n.read).map((n) => n.id);
-    if (hadUnread.length === 0) return;
-    await notifications.markAllRead();
-    if (hadUnread.some((id) => notifications.notices.some((x) => x.id === id && !x.read))) {
-      actionError = { message: 'Couldn’t mark all notifications read — unread state was restored.', retry: () => void runMarkAllRead() };
+    if (group) await notifications.markManyRead(group);
+    else await notifications.markAllRead();
+    if (notifications.notices.some(n => !n.read && ids.has(n.id))) {
+      const label = group ? 'group' : 'all notifications';
+      actionError = { message: `Couldn’t mark ${label} read — unread state was restored.`, retry: () => void runMarkRead(group) };
     }
   }
 
@@ -346,54 +332,24 @@
     return n.body.length > LONG_BODY || n.body.includes('\n');
   }
 
-  function toggleDetails(id: string): void {
-    const next = new Set(expanded);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    expanded = next;
-  }
-
-  function toggleGroup(key: string): void {
-    const next = new Set(expandedGroups);
-    if (next.has(key)) next.delete(key);
-    else next.add(key);
-    expandedGroups = next;
+  function toggled(current: Set<string>, id: string): Set<string> {
+    const next = new Set(current);
+    if (!next.delete(id)) next.add(id);
+    return next;
   }
 
   function activateNotice(notice: Notice): void {
+    void notifications.markRead(notice.id);
     if (notice.action) {
-      void notifications.markRead(notice.id);
       close(false);
       void notifications.runAction(notice);
-    } else {
-      void notifications.markRead(notice.id);
     }
   }
 
   function activate(row: NoticeRow): void {
     const n = row.latest;
-    const isExpandable = row.sessionId === null && (isLong(n) || clipped.has(n.id));
-    if (n.action) {
-      void notifications.markRead(n.id);
-      close(false);
-      void notifications.runAction(n);
-    } else if (isExpandable) {
-      toggleDetails(n.id);
-      void notifications.markRead(n.id);
-    } else {
-      void notifications.markRead(n.id);
-    }
-  }
-
-  function rowLabel(row: NoticeRow): string {
-    const parts = [row.title, row.text];
-    // The severity glyph is aria-hidden — say it in words instead.
-    if (row.severity === 'error') parts.unshift('Error');
-    else if (row.severity === 'warn') parts.unshift('Warning');
-    if (row.notices.length > 1) parts.push(`${row.notices.length} notifications`);
-    if (row.unread) parts.push('unread');
-    const act = actionLabel(row.latest);
-    return act ? `${parts.join(', ')}. ${act}` : parts.join(', ');
+    if (!n.action && row.sessionId === null && (isLong(n) || clipped.has(n.id))) expanded = toggled(expanded, n.id);
+    activateNotice(n);
   }
 
   async function copyDetail(n: Notice): Promise<void> {
@@ -439,9 +395,12 @@
     return out;
   });
 
-  const unreadCount = $derived(notifications.unreadRows);
+  const pending = $derived(lightMode.active ? 0 : approvalFeed.inWorkspace(ws.currentId).length);
+  const unreadCount = $derived(notifications.unreadRows + pending);
+  const label = $derived(['Notifications', notifications.unreadRows ? notifications.unreadRows + ' unread' : '',
+    pending ? plural(pending, 'approval') : ''].filter(Boolean).join(', '));
   const badge = $derived(unreadCount > 99 ? '99+' : String(unreadCount));
-  const allRead = $derived(notifications.notices.every((n) => n.read));
+  const allRead = $derived(notifications.displayed.every((n) => n.read));
 </script>
 
 <div class="bell-wrap">
@@ -450,10 +409,10 @@
     class="icon-btn bell-btn"
     class:has-unread={unreadCount > 0}
     onclick={toggle}
-    aria-label={unreadCount > 0 ? `Notifications, ${unreadCount} unread` : 'Notifications'}
+    aria-label={label}
     aria-haspopup="dialog"
     aria-expanded={open}
-    title={unreadCount > 0 ? `Notifications, ${unreadCount} unread` : 'Notifications'}
+    title={label}
   >
     <Icon name="bell" size={14} />
     {#if unreadCount > 0}
@@ -485,6 +444,7 @@
           bind:offsetHeight={panelH}
           class="panel glass-raised"
           role="dialog"
+          aria-modal="true"
           aria-label="Notifications"
         >
           <header class="panel-head">
@@ -492,7 +452,7 @@
             <span class="grow"></span>
             <button
               class="btn ghost small"
-              onclick={() => void runMarkAllRead()}
+              onclick={() => void runMarkRead()}
               disabled={allRead}
             >
               Mark all read
@@ -521,6 +481,7 @@
           {/if}
 
           <div class="panel-list" bind:this={listEl}>
+            {#if pending}<div class="nb-section"><ApprovalShortcut close={() => close(false)} /></div>{/if}
             {#if notifications.error && notifications.notices.length === 0}
               <LoadState
                 what="notifications"
@@ -535,10 +496,9 @@
                 <Skeleton rows={3} height={36} label="notifications" />
               </div>
             {:else if notifications.rows.length === 0}
-              <div class="panel-empty">
-                <Icon name="bell" size={24} />
-                <p>You’re all caught up</p>
-              </div>
+              {#if !pending}
+                <div class="panel-empty"><Icon name="bell" size={24} /><p>You’re all caught up</p></div>
+              {/if}
             {:else}
               <!-- A refresh failed but rows are here (kept, or ingested live
                    from /ws/events): LoadState shows them under its slim
@@ -566,9 +526,11 @@
                     <button
                       class="nb-row"
                       onclick={() => activate(row)}
-                      aria-label={rowLabel(row)}
                       title={act ?? (long ? (expanded.has(n.id) ? 'Hide details' : 'Show details') : undefined)}
                     >
+                      {#if row.severity !== 'info'}
+                        <span class="sr-only">{row.severity === 'error' ? 'Error' : 'Warning'}</span>
+                      {/if}
                       <span class="nb-dot" aria-hidden="true"></span>
                       <span class="nb-lead" aria-hidden="true">
                         {#if row.provider}
@@ -593,6 +555,7 @@
                           {/if}
                           {#if row.notices.length > 1}
                             <span class="nb-count">×{row.notices.length}</span>
+                            <span class="sr-only">notifications</span>
                           {/if}
                           <time class="nb-time" datetime={n.created_at} title={new Date(n.created_at).toLocaleString()}>{rel(n.created_at, { compact: true })}</time>
                         </span>
@@ -602,6 +565,8 @@
                           </span>
                         {/if}
                       </span>
+                      {#if row.unread}<span class="sr-only">Unread</span>{/if}
+                      {#if act}<span class="sr-only">{act}</span>{/if}
                     </button>
                     {#if row.notices.length > 1}
                       {@const older = row.notices.slice(1)}
@@ -611,13 +576,13 @@
                           type="button"
                           class="nb-disclose nb-group-toggle"
                           aria-expanded={groupOpen}
-                          onclick={() => toggleGroup(row.key)}
+                          onclick={() => { expandedGroups = toggled(expandedGroups, row.key); }}
                         >
                           <Icon name={groupOpen ? 'chevronUp' : 'chevronDown'} size={12} />
                           {groupOpen ? 'Hide earlier notices' : `Show ${plural(older.length, 'earlier notice')}`}
                         </button>
                         {#if unreadGroupIds.length > 0}
-                          <button type="button" class="nb-disclose nb-group-read" onclick={() => void runMarkRead(unreadGroupIds, 'group')}>
+                          <button type="button" class="nb-disclose nb-group-read" onclick={e => void runMarkRead(unreadGroupIds, e.currentTarget)}>
                             Mark group read
                           </button>
                         {/if}
@@ -647,7 +612,7 @@
                               <button
                                 type="button"
                                 class="nb-sub-dismiss"
-                                onclick={(e) => void runDismiss([item.id], e.currentTarget)}
+                                onclick={(e) => void runDismiss([item.id], dismissNeighbor(e.currentTarget))}
                                 aria-label={`Dismiss ${item.title}`}
                                 title={`Dismiss ${item.title}`}
                               >
@@ -663,7 +628,7 @@
                         type="button"
                         class="nb-disclose"
                         aria-expanded={expanded.has(n.id)}
-                        onclick={() => toggleDetails(n.id)}
+                        onclick={() => { expanded = toggled(expanded, n.id); }}
                       >
                         <Icon name={expanded.has(n.id) ? 'chevronUp' : 'chevronDown'} size={12} />
                         {expanded.has(n.id) ? 'Hide details' : 'Show details'}
@@ -680,7 +645,7 @@
                     <button
                       type="button"
                       class="nb-dismiss"
-                      onclick={(e) => void runDismiss(row.notices.length > 1 ? row.notices.map((x) => x.id) : [n.id], e.currentTarget)}
+                      onclick={(e) => void runDismiss(row.notices.map(x => x.id), dismissNeighbor(e.currentTarget))}
                       aria-label={row.notices.length > 1 ? `Dismiss all ${row.notices.length} notifications for ${row.title}` : `Dismiss ${row.title}`}
                       title={row.notices.length > 1 ? `Dismiss all ${row.notices.length} notifications for ${row.title}` : `Dismiss ${row.title}`}
                     >
@@ -710,6 +675,7 @@
   /* Below the global context menu (9998/9999) so the ⋯ menu opens on top. */
   .bell-backdrop { position: fixed; inset: 0; z-index: calc(var(--z-popover-backdrop) - 2); }
   .nb-pop { position: fixed; z-index: calc(var(--z-popover-backdrop) - 1); display: flex; flex-direction: column; }
+  .nb-pop { --glass-tint-raised: var(--surface); --glass-blur-raised: none; }
   .panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; border-radius: var(--radius-l); overflow: hidden; }
 
   /* The caret: a rotated square matched to the panel's surface/border without a second backdrop-filter. */
@@ -733,6 +699,7 @@
   .nb-action-err { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; font-size: var(--fs-xs); color: var(--danger); background: var(--danger-soft); border-block-end: 1px solid var(--border); flex-shrink: 0; }
   .nb-group-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -4px 0 6px; margin-inline-start: 40px; }
   .nb-group-controls .nb-disclose { margin: 0; }
+  .nb-item:has(.nb-group-controls) .nb-row { padding-block: 6px; min-height: 44px; }
   .panel-title { font-size: var(--fs-m); font-weight: 600; color: var(--text); }
   .nb-more-btn { padding: 0 6px; }
   .panel-list { overflow-y: auto; flex: 1; min-height: 0; padding-block: 4px; }

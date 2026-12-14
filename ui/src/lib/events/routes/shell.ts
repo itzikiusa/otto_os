@@ -28,6 +28,9 @@ const toActivity = (ev: EventOf<'trail_appended' | 'tasks_updated'>): void => {
 };
 
 export const shellRoutes: EventRoutes = {
+  // Owner-scoped invalidation from another window or a reminder handoff.
+  // load() queues one trailing read if an older snapshot is in flight.
+  notifications_changed: () => { void notifications.load(); },
   notification: (ev) => {
     notifications.ingest(ev.notice);
     // A "waiting"/blocked notice (Claude's Notification hook) means a session

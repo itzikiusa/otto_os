@@ -109,3 +109,11 @@ test('the feature tables do not route one type twice', () => {
     }
   }
 });
+
+test('a notification invalidation refreshes the main bell even without a notice payload', () => {
+  let reads = 0;
+  const { shellRoutes } = loadEventsModule('events/routes/shell.ts', {}, lib =>
+    lib === './stores/notifications.svelte' ? { notifications: { load() { reads++; } } } : inert);
+  shellRoutes.notifications_changed({ type: 'notifications_changed', user_id: 'operator' });
+  assert.equal(reads, 1);
+});

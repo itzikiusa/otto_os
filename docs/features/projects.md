@@ -38,3 +38,33 @@ retain their isolated homes.
 
 See [Workspace context contracts](../contracts/api.md) for request schemas,
 field limits and optimistic concurrency behavior.
+
+## Workspace tasks
+
+In the main window, open an item, press `⌘K` and choose **Workspace tasks…**.
+Create or select a task and choose **Add to task**. Repeat on another page to
+link the items. Search by task name or a linked Jira key to reopen one of its
+destinations. Tasks are optional personal bookmarks. Creating one has no effect
+on shared workspace context, session membership or agent instructions.
+
+| Destination | What Otto uses when you return |
+| --- | --- |
+| Agent session or thread | Existing session ID and surface. Related agent tabs can reopen in the background without restarting sessions. |
+| Local IDE file | Project ID when available, root, path, line and column. Back, Forward and reload resolve a local link ID. Other files in that project can reopen in the background. |
+| Git view | Registered repository ID and path, including a separately registered worktree. Branch history, PR number, PR list or review opens in that repository. Opening a link leaves the checked-out branch alone. |
+| Product story | Workspace story ID. A linked Jira key helps find other items in the task. |
+| Saved API request | Request ID. Sending remains explicit. |
+| Jenkins build | Controller ID, job path and build number. Opening a build does not start another run. |
+| Saved database query | Query ID, selected connection ID and environment. Select the original database connection in this window first. Existing editor changes are preserved and execution remains explicit. |
+
+Each account and workspace has a separate local list on this device. A task
+contains names, labels and the references above. It excludes document text,
+query statements, request bodies, credentials and results. It does not back up
+drafts. Remote and shared IDE targets are excluded.
+
+**Rename…** changes the task name. **Update link** refreshes a saved label
+or position. Names alone never select a destination. If a repository moves,
+remove the old link with **Unlink** and add the new location. If an item
+disappears or access changes, other links stay available. Use **Reload** if
+another window edited the task. **Remove…** removes the local task and its
+links without deleting the underlying items.

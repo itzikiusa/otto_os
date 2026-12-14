@@ -46,6 +46,7 @@ Object.assign(map, {
   '../../pullToRefresh': new URL('../../pullToRefresh.ts', SIDE).href,
   './listNav': at('listNav.mjs', 'export function listNav() {}'),
   './paneKeys': new URL('paneKeys.ts', SIDE).href,
+  './observeRowWidth': new URL('observeRowWidth.ts', SIDE).href,
   './context': new URL('context.ts', SIDE).href,
 });
 function component(file: string, source = readFileSync(new URL(file, SIDE), 'utf8')): string {

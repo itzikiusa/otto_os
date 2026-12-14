@@ -76,7 +76,26 @@ export function lazyComponent<T extends Component<any>>(loader: () => Promise<{ 
 }
 
 /** Run `fn` when the main thread is idle (requestIdleCallback, else a timeout). */
-export function whenIdle(fn: () => void, timeout = 2000): () => void {
+export function whenIdle(fn: () => void, timeout = 2000, kind?: 'read'): () => void {
+  // WebKit stops accepting fetches at beforeunload, even while the old
+  // document is still visible. Only defer speculative reads, never rendering.
+  if (kind === 'read' && typeof window !== 'undefined') {
+    const ctl = new AbortController();
+    const { signal } = ctl;
+    let departure: BeforeUnloadEvent | undefined;
+    let deferred = false;
+    const run = () => { ctl.abort(); fn(); };
+    window.addEventListener('beforeunload', e => { departure = e; }, { signal });
+    window.addEventListener('pageshow', () => {
+      departure = undefined;
+      if (deferred) run();
+    }, { signal });
+    const stop = whenIdle(() => {
+      if (departure && !departure.defaultPrevented && !departure.returnValue) deferred = true;
+      else run();
+    }, timeout);
+    return () => { ctl.abort(); stop(); };
+  }
   const w = globalThis as typeof globalThis & {
     requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number;
     cancelIdleCallback?: (h: number) => void;

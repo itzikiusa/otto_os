@@ -3,7 +3,7 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { ApiError, daemonOrigin } from '../../lib/api/client';
 
-  let { onremote }: { onremote: () => void } = $props();
+  let { onremote }: { onremote?: () => void } = $props();
 
   let username = $state('');
   let password = $state('');
@@ -60,7 +60,7 @@
     <button class="btn primary login-btn" type="submit" disabled={busy || !username || !password}>
       {busy ? 'Signing in…' : 'Sign In'}
     </button>
-    <button class="btn login-btn" type="button" disabled={busy} onclick={onremote}>Connect to another Otto…</button>
+    {#if onremote}<button class="btn login-btn" type="button" disabled={busy} onclick={onremote}>Connect to another Otto…</button>{/if}
   </form>
 </div>
 

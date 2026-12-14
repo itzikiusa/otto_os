@@ -280,7 +280,7 @@
         {/if}
       </LoadState>
 
-      <SettingsGroup title="Paired phones" role={devices.length ? 'list' : undefined} aria-label={devices.length ? 'Paired phones' : undefined}>
+      <SettingsGroup title="Paired phones">
         {#snippet actions()}
           {#if devices.length > 1}
             <button class="btn small danger" onclick={() => void revokeAll()}>Revoke all…</button>
@@ -292,19 +292,21 @@
             <EmptyState icon="phone" variant="panel" title="No paired phones"
               body={status?.serving ? 'Use Pair phone to sign a phone in with a QR code.' : 'Turn on Phone access, then pair a phone.'} />
           {/snippet}
-          {#each devices as d (d.id)}
-            <div class="pd" role="listitem">
-              <div class="pd-main">
-                <span class="dev-name">{d.name}{#if d.current}<Badge tone="accent" label="This device" />{/if}</span>
-                <span class="dim" title={abs(d.last_seen_at)}>Last seen {rel(d.last_seen_at)}{d.last_ip ? ` · ${d.last_ip}` : ''}</span>
-                <span class="dim">Paired <span title={abs(d.created_at)}>{rel(d.created_at)}</span> · signs out if idle <span title={abs(d.idle_expires_at)}>{rel(d.idle_expires_at)}</span> · expires <span title={abs(d.expires_at)}>{rel(d.expires_at)}</span></span>
+          <div role="list" aria-label="Paired phones">
+            {#each devices as d (d.id)}
+              <div class="pd" role="listitem">
+                <div class="pd-main">
+                  <span class="dev-name">{d.name}{#if d.current}<Badge tone="accent" label="This device" />{/if}</span>
+                  <span class="dim" title={abs(d.last_seen_at)}>Last seen {rel(d.last_seen_at)}{d.last_ip ? ` · ${d.last_ip}` : ''}</span>
+                  <span class="dim">Paired <span title={abs(d.created_at)}>{rel(d.created_at)}</span> · signs out if idle <span title={abs(d.idle_expires_at)}>{rel(d.idle_expires_at)}</span> · expires <span title={abs(d.expires_at)}>{rel(d.expires_at)}</span></span>
+                </div>
+                <div class="pd-actions">
+                  <button class="btn small" disabled={busy.has(d.id)} onclick={() => void rename(d)} aria-label="Rename {d.name}" title="Rename"><Icon name="edit" size={12} /></button>
+                  <button class="btn small danger" disabled={busy.has(d.id)} onclick={() => void revoke(d)}>Revoke…</button>
+                </div>
               </div>
-              <div class="pd-actions">
-                <button class="btn small" disabled={busy.has(d.id)} onclick={() => void rename(d)} aria-label="Rename {d.name}" title="Rename"><Icon name="edit" size={12} /></button>
-                <button class="btn small danger" disabled={busy.has(d.id)} onclick={() => void revoke(d)}>Revoke…</button>
-              </div>
-            </div>
-          {/each}
+            {/each}
+          </div>
         </LoadState>
         {#snippet footer()}
           <p class="note">Approve pairing on this Mac to let your phone sign in without a password.</p>
@@ -406,6 +408,12 @@
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
+  }
+  /* Match the SettingsGroup row spacing inside the list. */
+  .pd + .pd {
+    margin-block-start: var(--sp-5);
+    border-block-start: 1px solid var(--separator);
+    padding-block-start: var(--sp-5);
   }
   .pd-main {
     display: flex;

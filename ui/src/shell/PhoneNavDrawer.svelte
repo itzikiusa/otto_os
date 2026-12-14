@@ -10,7 +10,8 @@
   import Icon from '../lib/components/Icon.svelte';
   import { ui } from '../lib/stores/ui.svelte';
   import { lightMode } from '../lib/lightMode.svelte';
-  import MachineChip from './MachineChip.svelte';
+  import LazyMount from '../lib/components/LazyMount.svelte';
+  import { MachineChipChunk } from './lazyDialogs';
   import Navigator from './Navigator.svelte';
 </script>
 
@@ -46,7 +47,7 @@
         {/if}
         <div class="pnd-machine" data-testid="more-machine">
           <span class="pnd-grow">Machine</span>
-          <MachineChip />
+          <LazyMount lazy={MachineChipChunk} what="machine status" quiet />
         </div>
       </div>
     {/snippet}

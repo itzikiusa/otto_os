@@ -4,6 +4,7 @@
 // Vault page to bind its store (`vaultPort`, the same port the
 // `otto.ui_vault_open_note` handler drives) and selects the vault + note.
 
+import { intended, reportAction } from './receipts/send';
 import { api } from './api/client';
 import type { WorkflowRun } from './api/types';
 import { confirmer } from './confirm.svelte';
@@ -32,13 +33,14 @@ export async function runHitPowerAction(
     return;
   }
   if (action === 'rerun' && hit.kind === 'workflow') {
+    const id = hit.id, post = intended({ kind: 'workflow', workflow: id });
     const ok = await confirmer.ask(
       `Run workflow “${hit.title}” now? Its steps may touch repositories or external services.`,
       { title: 'Run workflow', confirmLabel: 'Run workflow' },
     );
     if (!ok) return;
     try {
-      const run = await api.post<WorkflowRun>(`/workflows/${encodeURIComponent(hit.id)}/run`, {});
+      const run = await post(() => api.post<WorkflowRun>(`/workflows/${encodeURIComponent(id)}/run`, {}), () => hit.id === id);
       router.go(
         run?.id
           ? `workflows/${encodeURIComponent(hit.id)}/runs/${encodeURIComponent(run.id)}`
@@ -46,7 +48,7 @@ export async function runHitPowerAction(
       );
       toasts.success('Workflow started', hit.title);
     } catch (e) {
-      toastError(`Couldn’t run “${hit.title}”`, e);
+      reportAction(e, `Couldn’t run “${hit.title}”`);
     }
     return;
   }

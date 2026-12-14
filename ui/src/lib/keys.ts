@@ -479,6 +479,10 @@ export function installKeyMap(dispatch: KeyDispatcher): () => void {
         // ⌘F → find. ⇧⌘F is NOT find (the DB editor uses it for Format), nor
         // ⌃⌘F (the native View ▸ Enter Full Screen).
         if (e.shiftKey || (e.ctrlKey && e.metaKey)) return;
+        // ListPane.findKey handles this on the way back up. Opening page
+        // find during capture would steal focus when its lazy import lands.
+        if (!term && !keyContext.openFind &&
+          document.activeElement?.closest('.side-list')?.querySelector('.side-pane-search input:enabled')) return;
         e.preventDefault();
         dispatch('find', e);
         return;

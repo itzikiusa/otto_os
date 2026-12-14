@@ -25,6 +25,7 @@ export const SlackSendChunk = lazyComponent(() => import('../lib/components/slac
 /** Shared by the Navigator and the TabBar; it bundles the QR encoder. */
 export const ShareModalChunk = lazyComponent(() => import('../modules/agents/ShareModal.svelte'));
 export const PaletteChunk = lazyComponent(() => import('./Palette.svelte'));
+export const WorkspaceTasksChunk = lazyComponent(() => import('./WorkspaceTasks.svelte'));
 export const TriageBarChunk = lazyComponent(() => import('./TriageBar.svelte'));
 export const ShortcutsOverlayChunk = lazyComponent(() => import('./ShortcutsOverlay.svelte'));
 /** Desktop updates: the shell's updater state + the Update dialog. */

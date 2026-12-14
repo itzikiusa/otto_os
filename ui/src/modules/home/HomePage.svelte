@@ -55,7 +55,9 @@
   let focusInside = $state(false);
   // A completed job can remove a row while someone is using a pinned widget.
   // Hold the space until they leave the widgets. A new approval can still grow Today.
-  let todayHeight = $state(0);
+  // Preserve fractional CSS pixels. Rounding offsetHeight up and writing it
+  // back as a minimum resizes this same wrapper during observer delivery.
+  let todayRect = $state<DOMRectReadOnly>();
   $effect(() => {
     const on = home.rotating && !picking && !hovering && !focusInside;
     void home.rotationEpoch;
@@ -269,8 +271,8 @@
         class="today"
         hidden={!!zoomId}
         inert={!!zoomId}
-        bind:offsetHeight={todayHeight}
-        style:min-block-size={focusInside || hovering || picking ? todayHeight + 'px' : null}
+        bind:contentRect={todayRect}
+        style:min-block-size={todayRect && (focusInside || hovering || picking) ? todayRect.height + 'px' : null}
       ><HomeToday paused={!!zoomId} /></div>
       <div class="pinned-head read-col" hidden={!!zoomId} inert={!!zoomId}>
         <h2 class="pinned-title">Pinned</h2>
@@ -284,7 +286,7 @@
                 role="tab"
                 aria-selected={i === home.activeIndex}
                 tabindex={i === home.activeIndex ? 0 : -1}
-                aria-label={v.name}
+                aria-label={`${spaceNumber(i)} ${v.name}`}
                 title="Space {spaceNumber(i)} · {v.name}"
                 onclick={() => home.goTo(i)}
                 oncontextmenu={(e) => {
@@ -358,7 +360,11 @@
             {#if v.boxes.length === 0}
               <!-- Calm: one line, never a second primary beside the composer. -->
               <div class="empty">
-                <p class="empty-line">This space is empty — pin live widgets here.</p>
+                {#if home.retrySeed}
+                  <LoadState what="suggested widgets" variant="compact" empty error="You can still add widgets below." onretry={home.retrySeed} />
+                {:else}
+                  <p class="empty-line">This space is empty — pin live widgets here.</p>
+                {/if}
                 <div class="quick" aria-label="Quick add">
                   {#each kinds.slice(0, 4) as k (k.kind)}
                     <button class="chip quick-chip" onclick={() => addBox(k.kind)}><Icon name={k.icon} size={12} />{k.label}</button>

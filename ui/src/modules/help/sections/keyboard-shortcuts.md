@@ -90,6 +90,8 @@ You can also press `?` anywhere outside a text field to open the shortcut sheet 
 | `+` / `-` | Add or remove one more session of the selected provider |
 | `⌘↵` | Create the sessions |
 
+On a provider card, `↑` and `↓` also move between available providers. Use `Home` or `End` to jump to the first or last available provider.
+
 **Split panes**
 
 | Keys | Action |
@@ -189,10 +191,11 @@ You can also press `?` anywhere outside a text field to open the shortcut sheet 
 ## Tips and limits
 
 - Shortcuts shown with `⌃` (like `⌃⇥` and `⌃1`) need the Control key. `⌘1` shows or hides the sidebar; `⌃1` jumps to the first session tab.
-- None of the global shortcuts use `⌥`. A chord with `⌥` added never triggers the plain `⌘` action, so pages can use their own `⌥⌘` chords.
-- In a terminal, `⌃C` still interrupts the running program. `⌘C` copies only when text is selected.
+- Adding `⌥` changes a shortcut. For example, `⌘B` toggles the list and `⌥⌘B` toggles the details pane on pages that support them.
+- In the [IDE](#/walkthroughs/ide), the active keymap takes precedence over matching app shortcuts. Open **Keymap** in IDE settings to check the bindings for **JetBrains**, **VS Code / Standard** or **Vim**.
+- In a terminal, `⌘C` or `⌃⇧C` copies selected text. Paste with `⌘V` or `⌃⇧V`. `⌃C` still interrupts the running program.
 - In a browser tab, the browser keeps `⌘T`, `⌘W` and `⌘⇧T` for itself. Use `⌃⇧T` and `⌃⇧W` instead, or install Otto as an app.
-- On a phone, a quick-action bar gives you the chords you can't press: Palette, New, Close, Find and Broadcast.
+- On a phone, choose **Menu → Commands** for the command palette. A terminal session’s **⋯** menu includes **New session…** and **Find in terminal**. With multiple sessions and edit access, choose **Share and hand over → Broadcast to all sessions…**.
 - The system-wide chords only work while the desktop app is running. Change or turn off the snip chord in **Settings → Snipping**. If another app already holds a chord, only that chord stops working.
 - Backspace outside a text field does nothing, so a missed click never navigates away from the page.
 

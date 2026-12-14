@@ -6,7 +6,6 @@
   import { tabKeys } from '../../lib/tabKeys';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
-  import RelTime from '../../lib/components/RelTime.svelte';
   import { storyStage } from '../../lib/status';
   import { tick, untrack } from 'svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -26,8 +25,6 @@
     buildStoryMenuItems,
     buildStoryTagsMap,
     collectAllTags,
-    computeRecentStories,
-    computeStageCounts,
     filterStories,
     flattenTreeOrder,
     sourceIcon,
@@ -43,9 +40,10 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
-
   // Split-out tabs and the import dialog: one promise each, with a designed
   // loading / failed-chunk state (LazyMount) instead of a bare `{#await}`.
+  const ReportLink = lazyComponent(() => import('../../lib/components/ReportBacklink.svelte'));
+  const SummaryLazy = lazyComponent(() => import('./ProductStorySummary.svelte'));
   const LearningsLazy = lazyComponent(() => import('./LearningsView.svelte'));
   const EmptyStateLazy = lazyComponent(() => import('../../lib/components/EmptyState.svelte'));
   const HistoryLazy = lazyComponent(() => import('./HistoryTab.svelte'));
@@ -295,7 +293,6 @@
       if (pick) void openStory(pick.id);
     });
   });
-  // ── URL-addressable selection: `#/product/<story id>` ─────────────────────
   // The route drives the selection (a deep link / reload / back lands on that
   // story) and the selection writes the route back with `router.replace`, so
   // the URL always names the open story. Opening still goes through
@@ -438,9 +435,6 @@
       void openStory(next.id);
     }
   }
-
-  const stageCounts = $derived(computeStageCounts(product.stories));
-  const recentStories = $derived(computeRecentStories(product.stories));
 
   /** Header title: the open story (Stories view), else the module. The parent
    *  epic is the one crumb, so a child reads `Epic / Child`. */
@@ -589,6 +583,7 @@
     {/if}
   {/snippet}
 </PageHeader>
+{#if product.selectedId && !routePending && ReportLink.component}<ReportLink.component />{/if}
 <PageBody fill padded={false}>
 <!-- .product-page and its m-*-open markers are kept for the specs that read them. -->
 <div class="product-page" class:m-list-open={mobileSection === 'list'} class:m-content-open={mobileSection === 'content'}>
@@ -764,33 +759,11 @@
       {:else if product.selectedId && detailError && product.detail?.story.id !== product.selectedId}
         <LoadState what="this story" variant="page" loading={product.loadingDetail} error={detailError} empty onretry={() => void openStory(product.selectedId!)} />
       {:else if !product.selectedId}
-        <!-- No story open (a phone, or the list is still loading): a summary
-             of the collection with every recent story one click away. -->
-        <section class="pp-summary" aria-label="Stories summary">
-          <h2 class="pp-summary-title">
-            {product.stories.length} {product.stories.length === 1 ? 'story' : 'stories'}
-          </h2>
-          {#if stageCounts.length}
-            <div class="pp-summary-stages">
-              {#each stageCounts as [st, n] (st)}
-                <StatusBadge status={storyStage(st)} label="{n} {storyStage(st).label.toLowerCase()}" />
-              {/each}
-            </div>
-          {/if}
-          <div class="section-title">Recently updated</div>
-          <ul class="pp-recent">
-            {#each recentStories as r (r.id)}
-              <li>
-                <button class="pp-recent-row" onclick={() => selectStory(r)}>
-                  <Icon name={r.tree_kind === 'doc' ? 'note' : r.tree_kind === 'epic' ? 'folder' : sourceIcon(r.source_kind)} size={13} />
-                  <span class="pp-recent-title">{r.title}</span>
-                  <StatusBadge status={storyStage(r.stage)} variant="text" />
-                  <RelTime iso={r.updated_at} class="pp-recent-time" />
-                </button>
-              </li>
-            {/each}
-          </ul>
-        </section>
+        {#if routePending || !product.stories.length}
+          <LoadState what="stories" variant="panel" loading empty />
+        {:else}
+          <LazyMount lazy={SummaryLazy} what="the stories summary" variant="panel" props={{ stories: product.stories, selectStory }} />
+        {/if}
       {:else if product.tab === 'overview'}
         <!-- Keyed by story: inline editors, Jira loaders and their in-flight
              state are per story, so A's editor/transitions can never write to B. -->
@@ -1109,66 +1082,6 @@
     font-family: var(--font-mono);
   }
 
-  /* ── Collection summary (no story open) ──────────────────────────── */
-  .pp-summary {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    max-width: 720px;
-    width: 100%;
-  }
-  .pp-summary-title {
-    margin: 0;
-    font-size: var(--fs-l);
-    font-weight: 600;
-  }
-  .pp-summary-stages {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .pp-recent {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    overflow: hidden;
-  }
-  .pp-recent li + li {
-    border-top: 1px solid var(--border);
-  }
-  .pp-recent-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    min-height: 32px;
-    padding: 4px 10px;
-    border: none;
-    background: var(--surface);
-    color: var(--text);
-    font-size: var(--fs-m);
-    text-align: start;
-    cursor: pointer;
-  }
-  .pp-recent-row:hover {
-    background: var(--hover);
-  }
-  .pp-recent-title {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .pp-recent-row :global(.pp-recent-time) {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    flex-shrink: 0;
-  }
   .pp-key {
     font-size: var(--fs-xs);
     color: var(--text-dim);

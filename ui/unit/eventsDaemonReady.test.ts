@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { loadSource } from './sourceHarness.ts';
 
 const SRC = new URL('../src/lib/', import.meta.url);
 
@@ -49,6 +50,7 @@ function setup() {
     }
   }
   const target = {
+    hidden: false,
     addEventListener: (t: string, fn: (ev: any) => void) => listeners.set(t, [...(listeners.get(t) ?? []), fn]),
     dispatchEvent: (ev: { type: string }) => {
       dispatched.push(ev.type);
@@ -115,8 +117,15 @@ function setup() {
       };
     }
     if (p === './events/routes') {
+      const { shellRoutes } = loadSource(new URL('events/routes/shell.ts', SRC), {
+        '../../stores/notifications.svelte': { notifications: { ingest: () => log.push('notifications.ingest') } },
+        '../../stores/workspace.svelte': {}, '../../stores/runtimeAttention.svelte': {},
+        '../../stores/activity.svelte': {}, '../../stores/transcript.svelte': {},
+        '../../stores/git.svelte': {}, '../../stores/uiControl.svelte': {}, '../../stores/secretRequests.svelte': {},
+      });
       return new Proxy(
         {
+          featureRoutes: shellRoutes,
           personalAgentsStore: { peek: () => null },
           resyncAutomation: (id: string | null) => void log.push(`automation:${id}`),
         },
@@ -133,7 +142,7 @@ function setup() {
       };
     }
     if (p === './uiCommands') {
-      return new Proxy({ handleUiFrame: () => false, helloFrame: () => ({}), presenceFrame: () => ({}) }, {
+      return new Proxy({ handleUiFrame: () => false, helloFrame: () => ({ visible: !target.hidden }), presenceFrame: () => ({ visible: !target.hidden }) }, {
         get: (t: any, k) => (k in t ? t[k] : () => {}),
       });
     }
@@ -165,7 +174,11 @@ function setup() {
     console: { error() {} },
     String,
   });
-  return { events: exports.events, sockets, log, lanes, timers, dispatched, flushTimer, target, FakeEvent };
+  const hide = (hidden: boolean) => {
+    target.hidden = hidden;
+    target.dispatchEvent(new FakeEvent('visibilitychange'));
+  };
+  return { events: exports.events, sockets, log, lanes, timers, dispatched, flushTimer, target, FakeEvent, hide };
 }
 
 test('events: otto:daemon-ready cancels backoff and reconnects immediately, no-op when connected or stopped', () => {
@@ -272,4 +285,101 @@ test('events: smooth reconnect ladder stays responsive across a 1–5 s restart 
   h.sockets[h.sockets.length - 1].onclose();
   const resetDelay = [...h.timers.values()][0].ms;
   assert.ok(resetDelay >= 187 && resetDelay <= 313, `reset delay: ${resetDelay}`);
+});
+
+test('a hidden main shell keeps one capped reconnect chain, delivers an alert and catches up once on reveal', () => {
+  const h = setup();
+  h.events.start();
+  h.sockets[0].onopen();
+  h.hide(true);
+  h.flushTimer(() => true); // presence update
+  for (let i = 0; i < 15; i++) {
+    const socket = h.sockets.at(-1);
+    socket.close();
+    socket.onclose();
+    assert.equal(h.timers.size, 1, 'one reconnect attempt pending');
+    const delay = [...h.timers.values()][0].ms;
+    if (i >= 11) assert.ok(delay >= 22500 && delay <= 37500, '30 s ceiling with jitter');
+    h.flushTimer(() => true);
+    assert.equal(h.sockets.length, i + 2);
+  }
+  const recovered = h.sockets.at(-1);
+  recovered.onopen();
+  assert.equal(JSON.parse(recovered.sent[0]).visible, false);
+  recovered.onmessage({ data: JSON.stringify({ type: 'notification', notice: { severity: 'warn' } }) });
+  h.flushTimer(() => true);
+  assert.deepEqual(h.log, ['notifications.ingest'], 'live alert reaches the shell without a hidden store refresh');
+  h.hide(false);
+  h.hide(false);
+  h.flushTimer(() => true);
+  assert.equal(h.sockets.length, 16, 'reveal leaves a healthy stream intact');
+  assert.equal(h.log.filter(row => row === 'ws.refreshSessions').length, 1);
+  assert.equal(h.log.filter(row => row === 'notifications.load').length, 1);
+  assert.equal(h.timers.size, 0);
+});
+
+test('revealing during hidden backoff opens one socket immediately and stops the old retry', () => {
+  const h = setup();
+  h.events.start();
+  h.sockets[0].onopen();
+  h.hide(true);
+  h.sockets[0].close();
+  h.sockets[0].onclose();
+  h.hide(false);
+  assert.equal(h.sockets.length, 2);
+  h.sockets[1].onopen();
+  h.flushTimer(() => true);
+  assert.equal(h.sockets.length, 2);
+  h.hide(true);
+  h.sockets[1].close();
+  h.sockets[1].onclose();
+  h.events.stop();
+  h.hide(false);
+  h.flushTimer(() => true);
+  assert.equal(h.sockets.length, 2, 'a stopped client stays stopped');
+});
+
+test('hiding during the 350 ms reconnect delay parks only the remaining reads until reveal', () => {
+  const h = setup();
+  h.events.start();
+  h.sockets[0].onopen();
+  h.sockets[0].close();
+  h.sockets[0].onclose();
+  h.flushTimer(() => true);
+  h.sockets[1].onopen();
+  assert.deepEqual(h.log, ['ws.refreshSessions', 'liveEvents.resync', 'transcript.resyncVisible']);
+  h.hide(true);
+  h.flushTimer(() => true);
+  assert.equal(h.log.length, 3, 'no new background reads after the document is hidden');
+  h.hide(false);
+  h.hide(false);
+  h.flushTimer(() => true);
+  assert.equal(h.log.filter(row => row === 'ws.refreshSessions').length, 1);
+  assert.equal(h.log.filter(row => row === 'notifications.load').length, 1);
+  assert.equal(h.log.filter(row => row === 'activity.resync').length, 1);
+});
+
+test('a second hidden reconnect replaces an outstanding batch with one full catch-up, and stop drops it', () => {
+  for (const stop of [false, true]) {
+    const h = setup();
+    h.events.start();
+    h.sockets[0].onopen();
+    h.sockets[0].close();
+    h.sockets[0].onclose();
+    h.flushTimer(() => true);
+    h.sockets[1].onopen();
+    h.hide(true);
+    h.sockets[1].close();
+    h.sockets[1].onclose();
+    h.target.dispatchEvent(new h.FakeEvent('otto:daemon-ready'));
+    h.sockets[2].onopen();
+    h.flushTimer(() => true);
+    assert.equal(h.log.length, 3);
+    if (stop) h.events.stop();
+    h.hide(false);
+    h.flushTimer(() => true);
+    assert.equal(h.log.filter(row => row === 'ws.refreshSessions').length, stop ? 1 : 2);
+    assert.equal(h.log.filter(row => row === 'notifications.load').length, stop ? 0 : 1);
+    assert.equal(h.timers.size, 0);
+  }
 });

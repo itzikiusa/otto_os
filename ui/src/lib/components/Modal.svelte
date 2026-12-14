@@ -6,7 +6,7 @@
   import { untrack } from 'svelte';
   import { ui } from '../stores/ui.svelte';
   import Icon from './Icon.svelte';
-  import { dialogFocusReturn } from '../dialogFocus';
+  import { dialogFocusReturn, trapDialogTab } from '../dialogFocus';
   import { backCloses } from '../backCloses';
   import { confirmer } from '../confirm.svelte';
 
@@ -104,8 +104,10 @@
   }
   // `[contenteditable]` covers CodeMirror's content node: without it, focus
   // inside an editor counts as "outside" the list and Tab jumps to the ✕.
+  // Native disclosures participate in tab order even without a tabindex.
+  // Otherwise Tab from an expanded summary jumps back to the first control.
   const FOCUSABLE =
-    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"], [contenteditable=""], [tabindex]:not([tabindex="-1"])';
+    'a[href], details > summary:first-of-type, button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"], [contenteditable=""], [tabindex]:not([tabindex="-1"])';
 
   function focusables(): HTMLElement[] {
     if (!sheetEl) return [];
@@ -203,18 +205,7 @@
         sheetEl?.focus?.({ preventScroll: true });
         return;
       }
-      const active = document.activeElement;
-      const inside = active instanceof HTMLElement && sheetEl?.contains(active);
-      const idx = inside ? els.indexOf(active as HTMLElement) : -1;
-      if (e.shiftKey) {
-        if (idx <= 0) {
-          e.preventDefault();
-          els[els.length - 1].focus({ preventScroll: true });
-        }
-      } else if (idx === -1 || idx === els.length - 1) {
-        e.preventDefault();
-        els[0].focus({ preventScroll: true });
-      }
+      trapDialogTab(e, els);
     }
   }
 </script>
@@ -249,7 +240,7 @@
     style:height={height === undefined ? undefined : `${height}px`}
   >
     <header>
-      <h2 id={titleId}>{title}</h2>
+      <h2 id={titleId} dir="auto">{title}</h2>
       <button class="icon-btn sheet-close" onclick={() => void requestClose()} disabled={!dismissable} aria-label="Close" title="Close" aria-keyshortcuts="Escape">
         <Icon name="x" size={14} />
       </button>

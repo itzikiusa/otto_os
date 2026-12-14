@@ -46,7 +46,14 @@
 
 {#if confirmer.open}
   <Modal title={confirmer.title} onclose={() => confirmer.dismiss()} width={400}>
-    {#if confirmer.message}<p class="cf-msg">{confirmer.message}</p>{/if}
+    {#if confirmer.message}<p class="cf-msg" dir="auto">{confirmer.message}</p>{/if}
+    {#if confirmer.detail}
+      <div class="cf-detail">
+        <strong dir="auto">{confirmer.detail.label}</strong>
+        <blockquote dir="auto">{confirmer.detail.text}</blockquote>
+        <p dir="auto">{confirmer.detail.audience}</p>
+      </div>
+    {/if}
     {#if confirmer.isPrompt}
       {#snippet promptInput()}
       <div class="cf-input-wrap">
@@ -148,6 +155,16 @@
 {/if}
 
 <style>
+  .cf-detail { display: grid; gap: var(--sp-2); overflow-wrap: anywhere; }
+  .cf-detail blockquote {
+    margin: 0;
+    padding: var(--sp-3);
+    background: var(--surface-2);
+    border-radius: var(--radius-s);
+    white-space: pre-wrap;
+    user-select: text;
+  }
+  .cf-detail p { margin: 0; color: var(--text-dim); }
   .cf-msg {
     margin: 2px 0 4px;
     font-size: var(--fs-m);

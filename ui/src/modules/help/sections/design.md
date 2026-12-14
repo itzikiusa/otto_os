@@ -37,9 +37,9 @@ Design Hall is where your team's visual work lives. Every design is an artifact 
 **A design**
 - A breadcrumb to its project, a status menu (draft, review, approved, shipped, archived), and a version strip. Only a person can approve.
 - **Compare** shows two versions side by side or as text changes. **Restore** saves the older version as a new one; history never goes back.
-- ⋯ menu: **Save named version…**, **Discard edits…**, **Rename…**, **Move to project…**, **Make an editable copy**, **Download**, open in a new window, and **Archive…**.
+- Open **⋯** for **Save named version…**, **Discard edits…**, **Compare versions…** or **Approve v‹n›…**. The same menu offers **Rename…**, **Move to project…**, **Make a copy**, **Export…**, window options and **Archive…** or **Unarchive**.
 - **Links** shows what the design uses and where it is used, and lets you add or remove links. **References** searches the library: add a design as a reference, start from it, or compare with it.
-- Designs that come from a Product story or a Canvas board are badged **From a story** / **From Canvas** and stay in sync with it, read-only, until you press **Edit here**. After that the design is yours: a later change at the source arrives as a version you can accept. **Make an editable copy** forks it instead.
+- Designs that come from a Product story or a Canvas board are badged **From a story** / **From Canvas** and stay in sync with it, read-only, until you press **Edit here**. After that the design is yours: a later change at the source arrives as a version you can accept. Choose **Make a copy** to edit a separate design.
 - If someone else saves while you edit, you choose between saving yours on top or loading theirs.
 - **Comments** (a tab beside Links): press **C** or **Comment** on the design, click or tap a spot and type to pin a note there, or write one about the whole design. Threads show who wrote them and which version they were about (**made on v3** opens it); reply, **Resolve** or **Reopen**. When you ask Otto to change the design it reads the open comments and says which ones it addressed; resolving stays yours.
 
@@ -53,7 +53,7 @@ Design Hall is where your team's visual work lives. Every design is an artifact 
 - A hierarchy (primitives, lights, groups, GLB import), environments, saved named views and a scene card showing the brand kit.
 - A viewport with a move, rotate and scale gizmo, a view cube, named states that animate between each other, and a stats pill.
 - An inspector for transform, corner radius, material presets, brand colours, material sliders, notes and where the scene is used.
-- **✨ Generate ▾**: a blockout from a prompt, text to 3D model, image to 3D model, or refine in Blender through the Blender MCP. Each runs one agent turn and asks before any Blender tool runs.
+- Open **Generate** for **Generate 3D asset…**, **Image → 3D model…** or **Manage 3D providers…**. For scenes, you can also choose **Blockout from prompt (scene JSON)…** or **Refine in Blender (MCP)…**. Refinement runs one agent turn and asks for approval before each Blender tool call.
 - **Turntable**, **Play**, **Source** (the scene JSON), and **Export ▾** as GLB, USDZ, PNG snapshot, PNG turntable or scene JSON. **Optimize for web** compresses a GLB on your Mac.
 
 **Site Studio**

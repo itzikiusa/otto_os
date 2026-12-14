@@ -7,8 +7,8 @@ import {
   filterSections,
   findSection,
   matchedSetting,
-  scopeDescription,
 } from '../src/modules/settings/sections.ts';
+import { scopeDescription } from '../src/modules/settings/scopeDescription.ts';
 import { listenerIndicator, secretsUnencrypted } from '../src/modules/settings/daemonIndicators.ts';
 import { archiveDaysError, archiveDaysFrom } from '../src/modules/settings/sessionArchive.ts';
 import { channelAccess } from '../src/modules/settings/channelAccess.ts';

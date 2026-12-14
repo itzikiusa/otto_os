@@ -91,7 +91,7 @@
 </script>
 
 <div class="skills-lab">
-  <PageHeader title="Skills Lab" subtitle={tab === 'skills' ? 'Every skill your agents can load, in one place' : undefined} tabsPlacement="below" more={pageMore}>
+  <PageHeader title="Skills Lab" more={pageMore}>
     {#snippet tabs()}
       <div class="lab-tabs">
         <div class="segmented" role="tablist" aria-label="Skills Lab section" data-testid="lab-tabs" tabindex="-1" onkeydown={onTabKey}>

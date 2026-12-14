@@ -23,10 +23,31 @@ The bar has 4 **spaces** (01–04). Each space remembers its own name, workspace
 5. Press `⌃1`, `⌃2`, `⌃3` or `⌃4` in the bar to switch spaces. Click the active space's number again to change its settings.
 6. Press `Esc` to clear what you typed, and `Esc` again to close the bar.
 
+## Save a task and come back to it
+
+1. Open a story, agent session, thread, local IDE file, Git view, saved request, saved query or Jenkins build.
+2. In the main window, press `⌘K`, choose **Workspace tasks…** and select **New task…**. Name the task and choose **Create**.
+3. Select **Add to task**. You can also include other open local files or sessions. Repeat on another page with the same task selected.
+4. Press `⌘K` and search for the task name or a linked Jira key. Choose the destination you want to open.
+
+To refresh a file position, open the file and choose **Update link**. To correct an association, choose **Unlink** and add the intended item. **Remove…** removes the task and its links. Files and sessions stay in place.
+
+Task names, item labels, file paths and references stay in this account’s current workspace on this device. Otto leaves branch checkout, sending a request, starting a build and running a query to you. For saved queries, select the original connection first. If access changes or an item moves, check the destination and add it again.
+
+## Move between a session, the IDE and Git
+
+From any page in Otto, press `⌘K` and type one of these phrases.
+
+- **active session** returns to the focused Agents session.
+- **session folder** opens that session’s local project folder in the IDE.
+- **session repo** opens the closest registered Git repository containing that folder in the current workspace.
+
+To find another session, search by folder name or provider. The **Focus** rows show both when available, so you can tell sessions with the same title apart. Remote connections have no local folder shortcut.
+
 ## Everything it can do
 
 **Commands**
-- Every command Otto registers: "Go to <module>" for each module you can see (including hidden ones), "Focus <session>", "Open repository …", "Switch to workspace …", "Connect: …" for saved connections, session actions (restart, archive, rename, hand over, attach a Jira issue or product story), layout presets ("Use grid layout"), schemes and themes ("Use dark color scheme"), an "Open the … guide" command for every Help guide, and more.
+- Every command Otto registers: "Go to ‹module›" for each module you can see (including hidden ones), "Focus ‹session›", "Open repository …", "Switch to workspace …", "Connect: …" for saved connections, session actions (restart, archive, rename, hand over, attach a Jira issue or product story), layout presets ("Use grid layout"), schemes and themes ("Use dark color scheme"), an "Open the … guide" command for every Help guide, and more.
 - Ranking is fuzzy over the title, keywords and group, and boosted by how often and how recently you ran each command.
 - Rows show the command's group and its shortcut, if it has one.
 - With nothing typed, the bar lists your 6 most recent commands.
@@ -37,9 +58,9 @@ The bar has 4 **spaces** (01–04). Each space remembers its own name, workspace
 **Ask Otto**
 - Free text defaults to Ask Otto: when what you typed doesn't read like a command name, the **Ask Otto** row comes first and `↵` sends it. `⌘↵` always asks, whatever row is selected.
 - Otto understands these requests without an AI call:
-  - closing sessions ("close sessions 1,2", "close all claude sessions", "close <name>");
+  - closing sessions ("close sessions 1,2", "close all claude sessions", "close ‹name›");
   - deleting sessions permanently ("delete …"), which always asks you to confirm first;
-  - sending text to sessions ("send to <name> hi", "session 1: hi", "all: hi");
+  - sending text to sessions ("send to ‹name› hi", "session 1: hi", "all: hi");
   - opening sessions ("open 2 claude sessions").
 - Anything else goes to the AI planner, which returns a plan (open sessions, send a message, broadcast, open a connection). You confirm with **Run plan**.
 - Every answer is labelled with its source ("Ask Otto" or "Ask Otto · planner") and the time. Answers that point somewhere have an **Open** button.

@@ -8,13 +8,12 @@
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import { initialSelection, rememberSelection } from '../../lib/lastSelection';
+  import { recallSelection, rememberSelection } from '../../lib/lastSelection';
   import { api } from '../../lib/api/client';
   import { brokers } from '../../lib/stores/brokers.svelte';
   import { brokersPagePort } from '../../lib/uiCommands/brokers';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { toasts } from '../../lib/toast.svelte';
-  import { confirmer } from '../../lib/confirm.svelte';
+  import { connectionLabels } from '../../lib/connectionLabels';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import type { BrokerCluster, ConnectionSection, TestClusterResp } from '../../lib/api/types';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -65,13 +64,15 @@
     brokers.select(id);
     phoneOpen = true;
   }
+  const labels = $derived(connectionLabels(brokers.clusters, c => c.environment));
+  const label = (c: BrokerCluster) => labels.get(c.id) ?? c.name;
   // ⌘K verbs.
   $effect(() =>
     registry.register('brokers', [
       { id: 'brokers.add', title: 'Add a Kafka cluster…', group: 'Message Brokers', keywords: 'kafka broker new', run: openAdd },
-      { id: 'brokers.refresh', title: 'Refresh Kafka clusters', group: 'Message Brokers', keywords: 'kafka reload', run: () => { if (ws.currentId) void brokers.load(ws.currentId); } },
+      { id: 'brokers.refresh', title: 'Refresh Kafka clusters', group: 'Message Brokers', keywords: 'kafka reload', run: refreshClusters },
       ...brokers.clusters.map((c) => ({
-        id: `brokers.open.${c.id}`, title: `Open cluster ${c.name}`, group: 'Message Brokers', detail: c.environment, keywords: 'kafka broker topics groups',
+        id: `brokers.open.${c.id}`, title: `Open cluster ${label(c)}`, group: 'Message Brokers', detail: c.environment, keywords: 'kafka broker topics groups',
         run: () => pick(c.id),
       })),
     ]),
@@ -101,7 +102,7 @@
 
   const selected = $derived(ws.currentId ? brokers.selected : null);
   const openClusterTabs = $derived<TabItem<string>[]>(
-    brokers.openClusters.map((c) => ({ id: c.id, label: c.name, title: c.name })),
+    brokers.openClusters.map((c) => ({ id: c.id, label: label(c), title: label(c) })),
   );
 
   // The URL carries the open cluster (`#/brokers/<id>`) so a reload / share /
@@ -110,37 +111,36 @@
   // place.
   $effect(() => {
     const [mod, id] = router.parts;
-    if (mod !== 'brokers' || !id || !brokers.clusters.some((c) => c.id === id)) return;
+    if (mod !== 'brokers' || !id || loadedFor !== ws.currentId || brokers.loading) return;
+    if (!brokers.clusters.some((c) => c.id === id)) {
+      brokers.selectedId = null;
+      return;
+    }
     untrack(() => {
       if (id !== brokers.selectedId) pick(id);
     });
   });
-  let routedId: string | null = null;
   $effect(() => {
     const id = brokers.selectedId;
-    const was = routedId;
-    routedId = id;
-    if (!id && !was) return;
+    // Clearing a stale destination must keep its URL. Replacing it with the
+    // bare route would immediately restore a different remembered cluster.
+    if (!id || loadedFor !== ws.currentId) return;
     untrack(() => {
-      if (router.module === 'brokers' && (router.parts[1] ?? null) !== id) router.replace(id ? `brokers/${id}` : 'brokers');
+      if (router.module === 'brokers' && router.parts[1] !== id) router.replace(`brokers/${id}`);
     });
   });
 
-  // Never show an empty "pick a cluster" pane when clusters exist: open the
-  // last-selected cluster (or the first) on load, and again whenever the last
-  // open tab is closed. On a phone it is only marked: the list is the page
-  // until a cluster is tapped.
+  // Preserve first-visit defaults. If an explicit destination vanished,
+  // leave the list usable while waiting for a deliberate choice.
   let autoPickedFor = $state<string | null>(null);
   $effect(() => {
-    const wsId = ws.currentId;
-    if (!wsId || brokers.selectedId) return;
-    if (brokers.loading || brokers.clusters.length === 0) return;
-    const first = autoPickedFor !== wsId;
-    autoPickedFor = wsId;
-    const id = first
-      ? initialSelection('brokers', brokers.clusters, (c) => c.id)
-      : [...brokers.clusters].sort(byName)[0]?.id;
-    if (id) untrack(() => brokers.select(id));
+    const id = ws.currentId, rows = brokers.clusters;
+    if (!id || loadedFor !== id || brokers.selectedId || brokers.loading || !rows.length) return;
+    const preferred = router.parts[1] || recallSelection('brokers');
+    if (preferred && !rows.some(c => c.id === preferred)) return;
+    const next = autoPickedFor === id ? [...rows].sort(byName)[0].id : preferred || rows[0].id;
+    autoPickedFor = id;
+    untrack(() => brokers.select(next));
   });
   $effect(() => {
     if (brokers.selectedId) rememberSelection('brokers', brokers.selectedId);
@@ -156,27 +156,20 @@
   async function testConn(c: BrokerCluster) {
     testing = true;
     try {
-      const r = await api.post<TestClusterResp>(`/brokers/clusters/${c.id}/test`, {});
-      if (r.ok) toasts.success('Connected', `${r.message} · ${r.latency_ms}ms`);
-      else toasts.error('Couldn’t connect', r.message);
-    } catch (e) {
-      toastError('Couldn’t run the test', e);
+      await manage(m => m.testConn(c));
     } finally {
       testing = false;
     }
   }
 
-  async function removeCluster(c: BrokerCluster) {
-    const ok = await confirmer.ask(
-      `Remove cluster "${c.name}"? Topics on the broker are not touched.`,
-      { title: 'Remove cluster', confirmLabel: 'Remove', danger: true },
-    );
-    if (!ok) return;
+  const removeCluster = (target: BrokerCluster) => manage(m => m.removeCluster(target));
+  async function manage(action: (commands: typeof import('./clusterActions')) => Promise<void>) {
+    const owner = ws.currentId;
     try {
-      await brokers.remove(c.id);
-      toasts.success('Cluster removed');
+      const commands = await import('./clusterActions');
+      if (owner && owner === ws.currentId) await action(commands);
     } catch (e) {
-      toastError('Couldn’t remove', e);
+      toastError('Couldn’t open that action', e);
     }
   }
 
@@ -267,107 +260,27 @@
       const s = brokers.sections.find((x) => x.id === id);
       if (!s) return;
       ctxMenu.show(e, [
-        { label: 'New sub-section', action: () => void newSection(s.id) },
-        { label: 'Rename…', action: () => void renameSec(s) },
-        { label: 'Delete…', danger: true, action: () => void delSec(s) },
+        { label: 'New sub-section', action: () => void manage(m => m.newSection(s.id)) },
+        { label: 'Rename…', action: () => void manage(m => m.renameSec(s)) },
+        { label: 'Delete…', danger: true, action: () => void manage(m => m.delSec(s)) },
       ]);
     }
   }
 
-  async function newSection(parentId: string | null): Promise<void> {
-    const name = await confirmer.promptText(parentId ? 'Sub-section name' : 'Section name', {
-      title: parentId ? 'New sub-section' : 'New section',
-      confirmLabel: 'Create',
-      placeholder: 'e.g. Production',
-    });
-    if (!name) return;
-    try {
-      await brokers.createSection(parentId, name);
-    } catch (e) {
-      toastError('Couldn’t create the section', e);
-    }
+  function refreshClusters(): void {
+    if (ws.currentId) void brokers.load(ws.currentId);
   }
 
-  async function renameSec(sec: ConnectionSection): Promise<void> {
-    const name = await confirmer.promptText('Rename section', {
-      title: 'Rename section',
-      confirmLabel: 'Rename',
-      initial: sec.name,
-    });
-    if (!name || name === sec.name) return;
-    try {
-      await brokers.renameSection(sec.id, name);
-    } catch (e) {
-      toastError('Couldn’t rename', e);
-    }
-  }
-
-  async function delSec(sec: ConnectionSection): Promise<void> {
-    if (
-      !(await confirmer.ask(
-        `Delete section “${sec.name}”? Sub-sections are removed too and their clusters become ungrouped.`,
-        { title: 'Delete section', confirmLabel: 'Delete', danger: true },
-      ))
-    )
-      return;
-    try {
-      await brokers.deleteSection(sec.id);
-    } catch (e) {
-      toastError('Couldn’t delete', e);
-    }
-  }
-
-  function isDescendantOf(nodeId: string, ancestorId: string): boolean {
-    let cur = brokers.sections.find((s) => s.id === nodeId);
-    while (cur?.parent_id) {
-      if (cur.parent_id === ancestorId) return true;
-      cur = brokers.sections.find((s) => s.id === cur!.parent_id);
-    }
-    return false;
-  }
-
-  async function moveCluster(id: string, sectionId: string | null): Promise<void> {
-    try {
-      await brokers.moveCluster(id, sectionId);
-    } catch (e) {
-      toastError('Couldn’t move', e);
-    }
-  }
-
-  async function reparent(id: string, parentId: string | null): Promise<void> {
-    const sec = brokers.sections.find((s) => s.id === id);
-    if (!sec || (sec.parent_id ?? null) === parentId) return;
-    if (parentId && (parentId === id || isDescendantOf(parentId, id))) {
-      toasts.error('Invalid move', 'Cannot nest a section inside itself');
-      return;
-    }
-    try {
-      await brokers.reparentSection(id, parentId);
-    } catch (e) {
-      toastError('Couldn’t move', e);
-    }
-  }
-
-  function onSectionDrop(sectionId: string): void {
+  // Both move commands use null for the root of the sidebar tree.
+  function onSectionDrop(sectionId: string | null): void {
     if (draggedClusterId) {
       const id = draggedClusterId;
       draggedClusterId = null;
-      void moveCluster(id, sectionId);
+      void manage(m => m.moveCluster(id, sectionId));
     } else if (draggedSectionId) {
       const src = draggedSectionId;
       draggedSectionId = null;
-      void reparent(src, sectionId);
-    }
-  }
-  function onRootDrop(): void {
-    if (draggedClusterId) {
-      const id = draggedClusterId;
-      draggedClusterId = null;
-      void moveCluster(id, null);
-    } else if (draggedSectionId) {
-      const src = draggedSectionId;
-      draggedSectionId = null;
-      void reparent(src, null);
+      void manage(m => m.reparent(src, sectionId));
     }
   }
 </script>
@@ -375,7 +288,7 @@
 <div class="brokers-root brokers-page">
 <PageHeader
   class="cluster-head"
-  title={selected?.name ?? 'Message Brokers'}
+  title={selected ? label(selected) : 'Message Brokers'}
   subtitle={selected?.bootstrap_servers}
   more={clusterActions}
 >
@@ -413,12 +326,12 @@
         count={brokers.clusters.length}
         primary={{ icon: 'plus', label: 'Add cluster', onclick: openAdd, testid: 'brokers-add-cluster' }}
         menu={() => [
-          { label: 'New section…', icon: 'folder', action: () => void newSection(null) },
-          { label: 'Refresh', icon: 'refresh', action: () => ws.currentId && void brokers.load(ws.currentId) },
+          { label: 'New section…', icon: 'folder', action: () => void manage(m => m.newSection(null)) },
+          { label: 'Refresh', icon: 'refresh', action: refreshClusters },
         ]}
         loading={waiting && noRows}
         error={noRows ? brokers.loadError : null}
-        onretry={() => ws.currentId && void brokers.load(ws.currentId)}
+        onretry={refreshClusters}
         testid="brokers-cluster-list"
       >
         <div class="cluster-list" role="tree" aria-label="Clusters">
@@ -440,7 +353,7 @@
               }}
               ondrop={(e) => {
                 e.preventDefault();
-                onRootDrop();
+                onSectionDrop(null);
               }}
               title="Clusters with no section (drop here to remove from a section / make a section top-level)"
             >
@@ -514,9 +427,9 @@
           actionIcon="plus"
           onaction={openAdd}
         />
+      {:else if !waiting && brokers.clusters.length}
+        <EmptyState variant="page" icon="box" title="Cluster unavailable" body="Choose a cluster from the list to continue." />
       {/if}
-      <!-- No "pick a cluster" pane: with clusters present one is always open
-           (see the auto-pick above); on a phone the list IS the page. -->
     </main>
   </ListDetail>
 </PageBody>
@@ -603,16 +516,16 @@
       role="treeitem"
       aria-level={depth + 1}
       aria-selected={sel}
-      title={c.name}
+      title={label(c)}
       onclick={() => pick(c.id)}
       oncontextmenu={(e) => openMenu(e, 'cluster', c.id)}
       use:rowMenu
     >
       <span class="dot" style="background: {c.color || 'var(--accent)'}"></span>
-      <span class="side-row-text"><span class="side-row-title cn" dir="auto">{c.name}</span></span>
+      <span class="side-row-text"><span class="side-row-title cn" dir="auto">{label(c)}</span></span>
       <span class="side-row-trailing"><EnvBadge env={c.environment} /></span>
     </button>
-    <button type="button" class="icon-btn side-row-more" tabindex="-1" aria-label="Actions for {c.name}" title="More" onclick={(e) => openMenu(e, 'cluster', c.id)}>
+    <button type="button" class="icon-btn side-row-more" tabindex="-1" aria-label="Actions for {label(c)}" title="More" onclick={(e) => openMenu(e, 'cluster', c.id)}>
       <Icon name="more" size={14} />
     </button>
   </div>

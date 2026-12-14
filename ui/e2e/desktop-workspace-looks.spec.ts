@@ -139,6 +139,123 @@ test('layout is keyboard selectable and persists without changing the base theme
   await expectNoHorizontalOverflow(page);
 });
 
+test('task layouts preview, restore and retain independent panel tabs and widths', async ({ page, context }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop side panel');
+  test.setTimeout(60_000);
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    Object.assign(localStorage, {
+      otto_mock: '1', otto_workspace: 'wsp_otto', otto_workspace_look: 'paper',
+      otto_theme: 'warm', otto_scheme: 'light', otto_workspace_palette: 'prism',
+      otto_rail_width: '282', 'otto_rail_expanded.paper': '1',
+      otto_right_width: '374', otto_right_open: '1', otto_right_tab: 'notes',
+      otto_right_open_tabs: '["notes","info"]', otto_sidebar_favorites: '["git"]',
+      otto_sidebar_hidden: '["usage"]', otto_sidebar_order: '["ide","git","home"]',
+    });
+  });
+  await page.goto('/#/settings/appearance');
+  const select = page.getByLabel('Task layout', { exact: true });
+  const layout = page.locator('html');
+  const panel = page.locator('.rpanel');
+  const tabs = page.getByTestId('rpanel-tabs').getByRole('tab');
+  const active = page.getByTestId('rpanel-tabs').getByRole('tab', { selected: true });
+  const rail = page.getByRole('separator', { name: 'Resize the navigator' });
+  const apply = page.getByRole('button', { name: 'Apply layout' });
+  const choose = async (id: string) => {
+    await select.selectOption(id);
+    await apply.focus();
+    await apply.press('Enter');
+    await expect(apply).toBeDisabled();
+  };
+  const personal = () => page.evaluate(() => Object.fromEntries(Object.entries(localStorage).filter(
+    ([key]) => /^otto_(workspace_|rail_|right_|sidebar_|theme|scheme)/.test(key) && !key.includes('.task.'))));
+  await expect(select).toHaveValue('');
+  await expect(active).toHaveAccessibleName('Notes');
+  await expect(rail).toHaveAttribute('aria-valuenow', '282');
+  const original = await personal();
+  await select.selectOption('develop');
+  await expect(layout).toHaveAttribute('data-look', 'paper');
+  await expect(panel).toHaveCSS('width', '374px');
+  await page.locator('.looks').getByRole('button', { name: 'Cancel' }).click();
+  await expect(select).toHaveValue('');
+  await choose('develop');
+  await expect(layout).toHaveAttribute('data-look', 'atlas');
+  await expect(panel).toHaveCSS('width', '420px');
+  await expect(active).toHaveAccessibleName('Files');
+  await expect(tabs).toHaveCount(2);
+  await page.getByTestId('rpanel-add-tab').click();
+  await page.getByRole('menuitemcheckbox', { name: /^Notes( |$)/ }).click();
+  await expect(tabs).toHaveCount(3);
+  await tabs.filter({ hasText: 'Git' }).click();
+  await panel.getByRole('separator', { name: /Resize the Side panel/ }).press('ArrowLeft');
+  await rail.press('ArrowRight');
+  const width = await panel.evaluate(el => el.clientWidth);
+  const left = await rail.getAttribute('aria-valuenow');
+  expect(width).toBeGreaterThan(420);
+  expect(left).not.toBe('220');
+  await select.scrollIntoViewIfNeeded();
+  await info.attach('develop', { body: await page.screenshot(), contentType: 'image/png' });
+  await choose('focus');
+  await expect(panel).toBeHidden();
+  await expect(layout).toHaveAttribute('data-look', 'focus');
+  await page.locator('.looks').getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(active).toHaveAccessibleName('Git');
+  await expect(tabs).toHaveCount(3);
+  await expect.poll(() => panel.evaluate(el => el.clientWidth)).toBe(width);
+  await expect(rail).toHaveAttribute('aria-valuenow', left!);
+  for (const [task, tab] of [['supervise', 'Info'], ['investigate', 'Git'], ['plan', 'Notes']]) {
+    await choose(task);
+    await expect(active).toHaveAccessibleName(tab);
+    await expectNoHorizontalOverflow(page);
+  }
+  await choose('develop');
+  await page.locator('[data-look-choice="prism"]').click();
+  await apply.click();
+  await page.reload();
+  await expect(select).toHaveValue('develop');
+  await expect(layout).toHaveAttribute('data-look', 'prism');
+  await expect(active).toHaveAccessibleName('Git');
+  await expect(tabs).toHaveCount(3);
+  await page.locator('[data-look-choice="atlas"]').click();
+  await apply.click();
+  await expect(rail).toHaveAttribute('aria-valuenow', left!);
+  await expect.poll(() => panel.evaluate(el => el.clientWidth)).toBe(width);
+  const other = await context.newPage();
+  try {
+    await other.goto('/#/settings/appearance');
+    await expect(other.getByLabel('Task layout', { exact: true })).toHaveValue('');
+    await expect(other.locator('html')).toHaveAttribute('data-look', 'paper');
+  } finally {
+    await other.close();
+  }
+  await choose('');
+  await expect(active).toHaveAccessibleName('Notes');
+  await expect(tabs).toHaveCount(2);
+  await expect(rail).toHaveAttribute('aria-valuenow', '282');
+  await expect(panel).toHaveCSS('width', '374px');
+  await expect(layout).toHaveAttribute('data-look', 'paper');
+  await expect(layout).toHaveAttribute('data-palette', 'prism');
+  await expect(layout).toHaveAttribute('data-theme', 'warm');
+  expect(await personal()).toEqual(original);
+  await page.getByRole('group', { name: 'Scheme', exact: true }).getByRole('button', { name: 'Dark' }).click();
+  await choose('focus');
+  await page.getByRole('group', { name: 'Preview scheme' }).getByText('Dark').click();
+  await select.scrollIntoViewIfNeeded();
+  await expect(layout).toHaveAttribute('data-scheme', 'dark');
+  await info.attach('focus', { body: await page.screenshot(), contentType: 'image/png' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: 'Right-to-left', exact: true }).click();
+  await choose('plan');
+  await expect(layout).toHaveAttribute('dir', 'rtl');
+  await expect(panel).toBeHidden();
+  await expectNoHorizontalOverflow(page);
+  await select.evaluate(el => el.closest('.page-body')?.scrollTo({ top: 0, behavior: 'instant' }));
+  await expect(select).toBeInViewport();
+  await expect(page.locator('[data-look-choice="index"]')).toBeInViewport({ ratio: 0.99 });
+  await info.attach('task-rtl', { body: await page.screenshot(), contentType: 'image/png' });
+});
+
 for (const example of ['threads', 'files', 'git', 'usage']) {
   test(`all layouts keep ${example} reachable and fit the window`, async ({ page }) => {
     test.setTimeout(100000);

@@ -32,6 +32,7 @@
   import { tick, untrack } from 'svelte';
   import { detailRoom } from './detailRoom.svelte';
   import { pageNav } from './pageNav.svelte';
+  import { observeRowWidth } from './observeRowWidth';
   import type { DetailOpen } from './detailOpen.svelte';
   import { DETAIL_PANE, MIN_CONTENT, detailFit, fitPaneMax, loadPaneW, paneKey, paneStorage, type PaneLegacy, type PaneRange } from './paneKeys';
 
@@ -110,15 +111,15 @@
 
   let anchor = $state<HTMLElement | null>(null);
   let rowW = $state(0);
+  let rowSize: ReturnType<typeof observeRowWidth> | undefined;
   $effect(() => {
     const row = anchor?.parentElement;
     if (!row) return;
-    const ro = new ResizeObserver((entries) => {
-      rowW = entries[0]?.contentRect.width ?? row.clientWidth;
-    });
-    ro.observe(row);
-    rowW = row.clientWidth;
-    return () => ro.disconnect();
+    rowSize = observeRowWidth(row, (w) => rowW = w);
+    return () => {
+      rowSize?.destroy();
+      rowSize = undefined;
+    };
   });
   const requested = $derived(openProp && (control?.open ?? true));
   const room = detailRoom({
@@ -150,7 +151,7 @@
     // for its removal before deciding whether to mount a modal sheet.
     void tick().then(() => {
       if (!ui.rightOpenNow) {
-        rowW = anchor?.parentElement?.clientWidth ?? rowW;
+        rowSize?.measure();
         suspended = false;
       }
     });

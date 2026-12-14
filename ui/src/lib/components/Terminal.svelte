@@ -1,10 +1,9 @@
 <script module lang="ts">
   // ── GPU renderer budget (shared by every Terminal in this window) ─────────
-  // WebKit keeps at most 16 live WebGL contexts per page and silently LOSES
-  // the oldest past that. 8 keeps split panes and visible terminals on the GPU
-  // without evicting active panes onto the slower DOM renderer, while leaving
-  // headroom below WebKit's 16-context ceiling for tiled grids and embeds.
-  export const MAX_WEBGL_TERMINALS = 8;
+  import { MAX_WEBGL_TERMINALS, softwareRendering, gpuSlots } from './termRenderer';
+  export { MAX_WEBGL_TERMINALS };
+  let softwareGpu: boolean | undefined;
+  const gpuLimit = () => gpuSlots(softwareGpu, gpuClients.size);
   let liveWebgl = 0;
   /** Escape hatch: `localStorage['otto.term.renderer'] = 'dom'` forces the
    *  DOM renderer everywhere (read once per load). */
@@ -17,8 +16,6 @@
   })();
 
   // ── GPU slot arbitration (review 01 L4) ───────────────────────────────────
-  // A full budget used to deny the GPU to whichever terminal asked last — the
-  // focused pane included — and a lost context fell back to DOM for good.
   // Every mounted Terminal registers here: a freed slot goes to the most
   // recently focused terminal still waiting for one, and focusing a DOM-
   // rendered pane while the budget is full takes the slot of the least
@@ -45,7 +42,7 @@
     });
   }
   function grantFreeGpuSlots(): void {
-    while (liveWebgl < MAX_WEBGL_TERMINALS) {
+    while (liveWebgl < gpuLimit()) {
       let best: GpuClient | null = null;
       for (const c of gpuClients) if (c.waiting() && (!best || c.lastFocus > best.lastFocus)) best = c;
       if (!best) return;
@@ -54,7 +51,7 @@
     }
   }
   function stealGpuSlotFor(me: GpuClient): void {
-    if (liveWebgl < MAX_WEBGL_TERMINALS) return;
+    if (liveWebgl < gpuLimit()) return;
     let victim: GpuClient | null = null;
     for (const c of gpuClients) if (c !== me && c.hasGpu() && (!victim || c.lastFocus < victim.lastFocus)) victim = c;
     victim?.yieldGpu();
@@ -67,13 +64,8 @@
   import type { SessionStatus as ParkedStatus } from '../api/types';
   import { type TermFlow as FlowT, type WriteQueue as QueueT } from './termFlow';
   import { applySnapshot, decodeTermFrame, type SnapshotTarget } from './termProtocol';
-  import {
-    RUNTIME_PARK_BUDGET_BYTES,
-    RUNTIME_PARK_CAP,
-    RUNTIME_PARK_CELL_BYTES,
-    RUNTIME_PARK_SCROLLBACK,
-    TermPark,
-  } from './termPark';
+  import { RUNTIME_PARK_BUDGET_BYTES, RUNTIME_PARK_CAP, RUNTIME_PARK_SCROLLBACK, parkedTerminalBytes, TermPark } from './termPark';
+  import { clearFindMemos } from './termFindMemo';
   import { CompactQueue } from './termCompactQueue';
 
   /** Resize compacts for every Terminal in this window: one in flight, the
@@ -135,13 +127,14 @@
     }
   }
 
-  const PARK_SCROLLBACK_CAP = Math.min(RUNTIME_PARK_SCROLLBACK, 500);
-  const PARK_BUDGET_CAP_BYTES = Math.min(RUNTIME_PARK_BUDGET_BYTES, 16 * 1024 * 1024);
-  /** Estimated heap of a parked xterm (~48 B/cell), capped at 16 MiB total. */
-  function parkedBytes(e: ParkedEngine): number {
-    try { return e.term.cols * e.term.buffer.active.length * RUNTIME_PARK_CELL_BYTES; } catch { return 0; }
-  }
-  const termPark = new TermPark<ParkedEngine>(disposeParked, RUNTIME_PARK_CAP, undefined, undefined, undefined, parkedBytes, PARK_BUDGET_CAP_BYTES, (e) => e.lastFocus);
+  const termPark = new TermPark<ParkedEngine>(disposeParked, RUNTIME_PARK_CAP, undefined, undefined, undefined,
+    e => parkedTerminalBytes(e.term), RUNTIME_PARK_BUDGET_BYTES, e => e.lastFocus, true);
+  let parkIdentity = 0;
+  if (typeof window !== 'undefined') window.addEventListener('otto:auth-changed', () => {
+    parkIdentity++;
+    termPark.clear();
+    clearFindMemos();
+  });
 
   /** While parked the engine keeps up with its session on its own: bytes
    *  parse (the renderer is paused while detached), credit acks flow, snapshots
@@ -151,7 +144,12 @@
       if (e.sock.readyState === WebSocket.OPEN) e.sock.send(JSON.stringify(frame));
     });
     e.writes.rebind(
-      (bytes, done) => e.term.write(bytes, done),
+      // Charge growth after parsing, once per coalesced write. A buffered
+      // frame may arrive before a session is adopted or re-parked.
+      (bytes, done) => e.term.write(bytes, () => {
+        done();
+        if (termPark.has(key)) termPark.enforceBudget(key);
+      }),
       () => e.sock.readyState === WebSocket.OPEN,
     );
     e.sock.onopen = null;
@@ -169,18 +167,12 @@
       reset: () => e.term.reset(),
       paint: (bytes) => e.writes.push(bytes),
     };
-    let parkedRxBytes = 0;
     e.sock.onmessage = (ev: MessageEvent) => {
       const f = decodeTermFrame(ev, e.sock);
       if (!f) return;
       switch (f.type) {
         case 'output':
           e.writes.push(f.bytes, undefined, e.flow.credit);
-          parkedRxBytes += f.bytes.byteLength;
-          if (parkedRxBytes >= 256 * 1024) {
-            parkedRxBytes = 0;
-            termPark.enforceBudget(key);
-          }
           break;
         case 'snapshot': {
           const g = f.grid ?? e.grid;
@@ -418,7 +410,7 @@
         v: `${document.visibilityState}${document.hasFocus() ? ' · focused' : ''}`,
         title: 'document.visibilityState and window focus',
       },
-      { k: 'render', v: `${gpu} (${liveWebgl}/${MAX_WEBGL_TERMINALS})`, title: 'Renderer, and GPU terminals in this window / budget' },
+      { k: 'render', v: `${gpu} (${liveWebgl}/${gpuLimit()})`, title: 'Renderer, and GPU terminals in this window / budget' },
       {
         k: 'queue',
         v: `${Math.round(writes.backlog / 1024)} KB${loopMonitor.longTaskSupported ? ` · ${loopMonitor.longTasks} long tasks` : ''}`,
@@ -473,6 +465,7 @@
   // Effect 2 and tears down + reconnects the WS on every render, which became a
   // ~20–90 reconnect-per-second storm that left the terminal stuck "reconnecting".
   let connectedSid: string | null = null;
+  let engineIdentity = parkIdentity;
 
   /** The socket dropped right AFTER an `exit` frame. That is the daemon going
    *  away, not the session ending on its own (a live socket outlives its
@@ -777,6 +770,7 @@
     closedByUs = false;
     disconnected = false;
     connectedSid = sessionId;
+    engineIdentity = parkIdentity;
     compactPending = false;
     snapshotEpoch = null;
     // The new socket's first `grid` frame describes the PTY afresh, and the
@@ -1390,7 +1384,6 @@
     onfontfit?.(target);
     if (target !== cur) {
       term.options.fontSize = target;
-      clearWebglAtlas();
       dims = fit.proposeDimensions();
       if (!dims) return false;
     }
@@ -1465,10 +1458,7 @@
     writes.push(bytes, after, stream);
   }
 
-  /** Force the emulator to repaint every visible row (a true redraw). Does
-   *  NOT drop the WebGL glyph atlas: re-rasterizing every glyph cost ~3 ms per
-   *  small shell frame (SA-03). The font/size/theme paths that actually
-   *  invalidate glyphs call clearWebglAtlas() themselves before this. */
+  /** Repaint every visible row without rebuilding the shared glyph atlas. */
   function forceViewportRefresh(): void {
     if (!term) return;
     try {
@@ -1497,7 +1487,7 @@
    *  budget allows; otherwise xterm keeps its DOM renderer. */
   function attachWebgl(): void {
     if (!term || webglAddon || !webglWanted) return;
-    if (liveWebgl >= MAX_WEBGL_TERMINALS) return;
+    if (liveWebgl >= gpuLimit()) return;
     try {
       const webgl = new WebglAddon();
       // xterm itself waits 3 s for `webglcontextrestored` after a loss and,
@@ -1513,6 +1503,8 @@
       term.loadAddon(webgl);
       webglAddon = webgl;
       liveWebgl++;
+      softwareGpu ??= softwareRendering(term.element);
+      if (gpuLimit() === 0) dropWebgl();
     } catch {
       // WebGL2 unavailable (headless, blocked GPU): DOM renderer.
       webglAddon = null;
@@ -1567,7 +1559,7 @@
       if (webglAddon) forceViewportRefresh();
       // Still DOM with a free slot: the context could not be created yet
       // (GPU still waking). A full budget hands the slot over when one frees.
-      else if (liveWebgl < MAX_WEBGL_TERMINALS) scheduleWebglRetry();
+      else if (liveWebgl < gpuLimit()) scheduleWebglRetry();
     }, delay);
   }
 
@@ -1584,16 +1576,6 @@
   function cancelWebglRetry(): void {
     if (webglRetryTimer !== null) clearTimeout(webglRetryTimer);
     webglRetryTimer = null;
-  }
-
-  /** Drop cached WebGL glyph tiles after metrics/theme change so the next
-   *  paint can't reuse stale cells from the previous font/palette. */
-  function clearWebglAtlas(): void {
-    try {
-      webglAddon?.clearTextureAtlas();
-    } catch {
-      /* addon disposed */
-    }
   }
 
 
@@ -2179,7 +2161,7 @@
    *  applied). Anything else simply reconnects next time. */
   function canPark(): boolean {
     return !!term?.element && !!fit && !!search && !!sock && sock.readyState === WebSocket.OPEN
-      && connectedSid !== null && snapshotEpoch !== null && exitCode === null;
+      && engineIdentity === parkIdentity && connectedSid !== null && snapshotEpoch !== null && exitCode === null;
   }
 
   /** Hand the engine to the parking lot (caller checked canPark and already
@@ -2189,7 +2171,7 @@
     const t = term!;
     const key = connectedSid!;
     dropWebgl();
-    if ((t.options.scrollback ?? 0) > PARK_SCROLLBACK_CAP) t.options.scrollback = PARK_SCROLLBACK_CAP;
+    if ((t.options.scrollback ?? 0) > RUNTIME_PARK_SCROLLBACK) t.options.scrollback = RUNTIME_PARK_SCROLLBACK;
     // Park at the PTY's grid, not at whatever passing size the leaving layout
     // measured: a parked engine keeps parsing the TUI's cursor moves for
     // minutes, and at the wrong size they land on the wrong cells (G1).
@@ -2288,6 +2270,7 @@
     gridSync.snapshotAsked = false; gpuClient.lastFocus = Math.max(gpuClient.lastFocus, e.lastFocus);
     keyLat?.reset();
     connectedSid = sid;
+    engineIdentity = parkIdentity;
     closedByUs = false;
     connected = true;
     disconnected = false;
@@ -2349,7 +2332,7 @@
   function switchEngine(sid: string): void {
     const hadFocus = !!term?.textarea && document.activeElement === term.textarea;
     // The find bar's hits (and its ring-buffer list) belong to the old session: park them with it.
-    resetFind(connectedSid);
+    resetFind(canPark() ? connectedSid : null);
     unbindTerm();
     tuiCleanup.cancel();
     if (tuiRefreshRaf !== null) {
@@ -2423,7 +2406,8 @@
     // Renderer selection: WebGL2 on desktop (up to MAX_WEBGL_TERMINALS), DOM on phone/RTL/screen-reader.
     webglRetries = 0;
     webglWanted = !rtl && !wantDom;
-    gpuClients.add(gpuClient);
+    if (webglWanted) gpuClients.add(gpuClient);
+    if (gpuLimit() === 0 && liveWebgl) stealGpuSlotFor(gpuClient);
     attachWebgl();
     const onGpuWake = (): void => {
       if (document.visibilityState === 'visible') {
@@ -2605,7 +2589,7 @@
       tuiCleanup.cancel();
       cancelWebglRetry();
       cancelWebglIdle();
-      gpuClients.delete(gpuClient);
+      if (gpuClients.delete(gpuClient) && softwareGpu && gpuClients.size === 1) queueMicrotask(grantFreeGpuSlots);
       document.removeEventListener('visibilitychange', onGpuWake);
       document.removeEventListener('visibilitychange', onPageVis);
       document.removeEventListener('visibilitychange', gridSync.onWindowBack);
@@ -2700,7 +2684,6 @@
     const size = effFontSize;
     if (term && term.options.fontSize !== size) {
       term.options.fontSize = size;
-      clearWebglAtlas();
       if (safeFit()) sendResize();
       forceViewportRefresh(); syncViewportScroll(term); wheelCtl?.syncScrollbar();
     }
@@ -2725,7 +2708,7 @@
   // react to terminal font-family choice (live, no rebuild needed)
   $effect(() => {
     const family = ui.termFontStack;
-    if (term && term.options.fontFamily !== family) { term.options.fontFamily = family; invalidateFitCache(); clearWebglAtlas(); if (safeFit()) sendResize(); forceViewportRefresh(); }
+    if (term && term.options.fontFamily !== family) { term.options.fontFamily = family; invalidateFitCache(); if (safeFit()) sendResize(); forceViewportRefresh(); }
   });
   // A web font finishing its load AFTER measuring with a fallback face leaves wrong metrics/glyphs.
   $effect(() => {
@@ -2734,7 +2717,12 @@
     const onLoaded = (): void => {
       if (!term) return;
       try { (term as unknown as { _core?: { _charSizeService?: { measure?: () => void } } })._core?._charSizeService?.measure?.(); } catch { /* private API moved */ }
-      invalidateFitCache(); clearWebglAtlas(); if (safeFit()) sendResize(); forceViewportRefresh();
+      // xterm selects a matching shared glyph atlas on font, size and theme
+      // changes. Clearing it from just one pane leaves siblings pointing at
+      // stale glyph coordinates. Only a loaded face changes glyphs under the
+      // same cache key, and this document event reaches all mounted panes.
+      try { webglAddon?.clearTextureAtlas(); } catch { /* addon disposed */ }
+      invalidateFitCache(); if (safeFit()) sendResize(); forceViewportRefresh();
     };
     fonts.addEventListener('loadingdone', onLoaded);
     return () => fonts.removeEventListener('loadingdone', onLoaded);
@@ -2766,7 +2754,6 @@
     if (term && key !== lastAppliedThemeKey) {
       lastAppliedThemeKey = key;
       term.options.theme = theme;
-      clearWebglAtlas();
       forceViewportRefresh();
     }
   });

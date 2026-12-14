@@ -568,6 +568,9 @@ test('switching thread preferences keeps the next control stationary on phones a
   await expect(page.getByTestId('threads-pref-max-linked')).toBeVisible();
   for (const width of [1440, 810, 375, 320]) {
     await page.setViewportSize({ width, height: 900 });
+    // Desktop and tablet both expose the subagent radio group. Wait for
+    // the tablet rail to replace the sidebar before measuring text wrap.
+    if (width === 810) await expect(page.locator('.shell.tablet')).toBeVisible();
     await expect(area.locator('[aria-labelledby="th-sub"]')).toHaveCount(width > 640 ? 1 : 0);
     const next = area.locator('#th-sub');
     const top = async () => (await next.boundingBox())!.y;

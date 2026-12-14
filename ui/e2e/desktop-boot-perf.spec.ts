@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { budgetMs, isDesktopProject } from './perf';
+import { environment, PERF_DIR, saveEvidence } from './perfEvidence';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Boot / time-to-first-page budget (perf F1/F3). The shell marks
@@ -176,12 +177,25 @@ function duplicates(keys: string[]): string[] {
 }
 
 for (const hash of ['#/agents', '#/home']) {
-  test(`cold boot of ${hash}: shell + first page within budget, no duplicate requests, bounded request count, no serial auth waterfall`, async ({ page }) => {
+  test(`cold boot of ${hash}: shell + first page within budget, no duplicate requests, bounded request count, no serial auth waterfall`, async ({ page }, info) => {
     test.setTimeout(90_000);
     // One warm-up load so the dev server has transformed every module; the
     // measured load is the second (what a person sees on every app start).
-    await bootSample(page, hash);
+    const first = await bootSample(page, hash);
     const s = await bootSample(page, hash);
+    if (PERF_DIR) {
+      const component = hash.slice(2);
+      const numeric = (m: BootSample) => ({
+        shellMs: m.shellMounted, paintedMs: m.pagePainted, requestsBeforePaint: m.apiBeforePaint,
+        distinctRequests: new Set(m.bootRequests).size, duplicates: duplicates(m.bootRequests).length,
+        overlap: m.overlap,
+      });
+      saveEvidence(info, 'boot-' + component, {
+        env: await environment(page, info), component, firstVisit: numeric(first), warmedDevServer: numeric(s),
+        limits: { shellMs: budgetMs(SHELL_MOUNT_BUDGET_MS), paintedMs: budgetMs(PAGE_PAINT_BUDGET_MS),
+          distinctRequests: MAX_DISTINCT_BOOT_REQUESTS[hash], duplicates: 0 },
+      });
+    }
     // eslint-disable-next-line no-console
     console.log(`[boot-perf] ${hash} ${JSON.stringify({ ...s, distinct: new Set(s.bootRequests).size })}`);
 

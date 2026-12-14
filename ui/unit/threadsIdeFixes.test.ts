@@ -292,6 +292,20 @@ test('IdeProjectsBridge and fetchNamedIdeProjectsFromServer coalesce fetches and
   assert.equal(bridge.namedProjects.length, 1);
 });
 
+test('picker drafts preselect only local attachments and never reuse a previous selection', async () => {
+  const { newPickerDraft } = await import('../src/modules/ide/shell/pickerDraft.ts');
+  const roots = [{ path: '/work/a' }, { path: '/work/b' }];
+  const attach = newPickerDraft('attach', 'local-1', '/work/a/', true, roots);
+  assert.equal(attach.parentInput, '/work');
+  assert.deepEqual(Object.keys(attach.selectedMap), ['/work/a', '/work/b']);
+  attach.selectedMap['/work/c'] = true;
+  const create = newPickerDraft('create', 'local-1', '/work/a/', true, roots);
+  assert.deepEqual(create.selectedMap, {});
+  const remote = newPickerDraft('create', null, '/remote/ws/', false, roots);
+  assert.equal(remote.parentInput, '~');
+  assert.deepEqual(remote.selectedMap, {});
+});
+
 test('buildDedupedBulkRepos deduplicates symlinked sibling repositories sharing a canonical path', async () => {
   const { buildDedupedBulkRepos } = await import('../src/modules/ide/shell/bulkRepoModel.ts');
   const built = buildDedupedBulkRepos([
@@ -410,4 +424,47 @@ test('networkBridgeModel serializes K8s cluster + namespace + SSH tunnel + host 
     ],
   );
   assert.deepEqual(nsSuggestions, ['cbo', 'mscasino', 'payments', 'auth']);
+});
+
+test('a delayed project list cannot undo a local save, deletion or newer refresh', async () => {
+  const replies: Array<(value: { projects: unknown[] }) => void> = [];
+  const model = loadSource(
+    new URL('../src/lib/ideProjectsModel.ts', import.meta.url),
+    { 'lib/api/client': { api: { bg: {
+      get: () => new Promise(resolve => replies.push(resolve)),
+    } } } },
+    {},
+    { relative: true },
+  ) as typeof import('../src/lib/ideProjectsModel.ts');
+  const old = { id: 'old', name: 'Old', primaryRoot: '/ws/old', folders: ['/ws/old'], pinned: true, updatedAt: 1 };
+  const next = { ...old, id: 'new', name: 'New' };
+  const delayed = async () => {
+    const result = model.fetchNamedIdeProjectsFromServer({ force: true });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const resolve = replies.shift();
+    assert.ok(resolve);
+    return { result, resolve };
+  };
+
+  for (const projects of [[next], []]) {
+    const stale = await delayed();
+    model.saveNamedIdeProjectsLocal(projects);
+    stale.resolve({ projects: [old] });
+    assert.equal(await stale.result, null);
+    assert.deepEqual(Array.from(model.loadNamedIdeProjectsLocal(), p => p.id), projects.map(p => p.id));
+    assert.deepEqual(Array.from((await model.fetchNamedIdeProjectsFromServer()) ?? [], p => p.id), projects.map(p => p.id));
+  }
+  const stale = await delayed();
+  const fresh = await delayed();
+  fresh.resolve({ projects: [next] });
+  assert.equal((await fresh.result)?.[0].id, 'new');
+  stale.resolve({ projects: [] });
+  assert.equal(await stale.result, null);
+  assert.equal(model.loadNamedIdeProjectsLocal()[0].id, 'new');
+
+  const cleared = await delayed();
+  model.resetIdeProjectsFetchCacheForTests();
+  cleared.resolve({ projects: [old] });
+  assert.equal(await cleared.result, null);
+  assert.equal(model.loadNamedIdeProjectsLocal()[0].id, 'new');
 });

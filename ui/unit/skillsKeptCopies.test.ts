@@ -26,7 +26,7 @@ test('the toast names the edited copy and where it was kept', () => {
 test('a save reports the kept copy even when the person moved on to another skill', async () => {
   const noted: unknown[] = []; let published = 0;
   const state = componentFunctions(new URL('../src/modules/skills-lab/SkillEditor.svelte', import.meta.url), ['save'], {
-    editable: true, saving: false, loading: false, loadError: null, binary: false, dirty: true,
+    editable: true, conflict: null, saving: false, loading: false, loadError: null, binary: false, dirty: true,
     name: 'grill', source: 'library', currentFile: 'SKILL.md', content: 'new', original: 'old', loadGeneration: 1, disposed: false,
     skillLabApi: { putFile: async () => { state.loadGeneration++; return { files: [], kept_copies: [kept] }; } },
     onsaved() { published++; }, toasts: { success() {}, info() {} }, toastError() {}, sha256Hex: () => 'base',

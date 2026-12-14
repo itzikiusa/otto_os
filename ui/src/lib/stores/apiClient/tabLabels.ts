@@ -39,7 +39,8 @@ export function requestLabels(tabs: readonly Tab[]) {
   });
   return parts.map(({ method, path, host, key, name }) => {
     const destination = ambiguous.has(key) ? host : '';
-    const title = path ? [name === key ? null : name, key, destination].filter(Boolean).join(' · ') : name || 'New Request';
-    return { method, path: path || title, destination, title };
+    const requestName = path && name !== key ? name : '';
+    const title = path ? [requestName, key, destination].filter(Boolean).join(' · ') : name || 'New Request';
+    return { method, path: path || title, destination, title, requestName };
   });
 }

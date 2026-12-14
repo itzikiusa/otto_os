@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { environmentLabel } from './environmentLabels.svelte';
   // Environment picker: dropdown of environments with an active indicator,
   // create/activate/delete, and an inline variable editor (key/value rows).
   import Icon from '../../lib/components/Icon.svelte';
@@ -14,7 +15,6 @@
   let { compact = false }: Props = $props();
 
   const canEdit = $derived(apiClient.home.canEdit);
-  const origins = $derived(apiClient.home.origins(apiClient.environments));
   let editing: string | null = $state(null);
 
   // Local key/value rows for the env being edited. A `secret` row's value
@@ -152,8 +152,7 @@
               <span class="radio" class:on={env.is_active}>
                 {#if env.is_active}<Icon name="check" size={12} />{/if}
               </span>
-              <span class="env-name ellipsis grow">{env.name}</span>
-              {#if origins.get(env.id)}<span class="origin ellipsis" title="From {origins.get(env.id)}">{origins.get(env.id)}</span>{/if}
+              <span class="env-name ellipsis grow">{environmentLabel(env)}</span>
               <span class="env-count">{Object.keys(env.variables).length + env.secret_keys.length} variables{#if env.secret_keys.length}{' '}· {env.secret_keys.length} secret{/if}</span>
             </button>
             {#if !compact && canEdit}
@@ -310,12 +309,5 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  /* Origin workspace — only on rows whose names collide (originLabels). */
-  .origin {
-    flex: none;
-    max-inline-size: 40%;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
   }
 </style>

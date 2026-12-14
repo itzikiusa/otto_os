@@ -22,6 +22,7 @@
   import { tick, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
   import Skeleton from './Skeleton.svelte';
+  import type { ReadIssue } from '../readIssue';
   import { announceEdge } from '../announce.svelte';
 
   interface Props {
@@ -32,6 +33,7 @@
     loading?: boolean;
     /** Human cause of the last failed load (see `loadErrorText`); null/'' = ok. */
     error?: string | null;
+    issue?: ReadIssue | null;
     /** Loaded, nothing to show. */
     empty?: boolean;
     onretry?: () => void;
@@ -43,7 +45,7 @@
     errorActions?: Snippet;
     children?: Snippet;
   }
-  let { what, errorTitle, loading = false, error = null, empty = false, onretry, variant = 'panel', rows = 4, emptyView, errorActions, children }: Props = $props();
+  let { what, errorTitle, loading = false, error = null, issue, empty = false, onretry, variant = 'panel', rows = 4, emptyView, errorActions, children }: Props = $props();
 
   // First-load skeleton waits ~150 ms so a fast response never flashes it; the
   // block keeps its height meanwhile so nothing below jumps when it appears.
@@ -119,20 +121,35 @@
   });
 </script>
 
-<span class="sr-only" tabindex="-1" bind:this={focusAnchor} aria-label={`${what} region`}></span>
+{#snippet diagnostics()}
+  {#if issue}
+    {#await import('./ReadDiagnostics.svelte') then view}
+      <view.default {issue} stale={!empty} />
+    {:catch}
+      <span>Preview unavailable. Retry the load.</span>
+    {/await}
+  {/if}
+{/snippet}
+
+<span class="sr-only" role="group" tabindex="-1" bind:this={focusAnchor} aria-label={`${what} region`}></span>
 {#if error && empty}
   {#if variant === 'compact'}
     <div class="ls-compact" role="alert" data-testid="load-error">
       <span class="ls-compact-text"><Icon name="warning" size={12} /> {errorTitle ?? `Couldn’t load ${what}`}. <span class="ls-detail">{error}</span></span>
-      {#if onretry}<button class="btn small" onclick={handleRetry} disabled={loading}>{loading ? 'Retrying…' : 'Retry'}</button>{/if}
-      {#if errorActions}{@render errorActions()}{/if}
+      {#if onretry || issue || errorActions}
+        <div class="ls-actions">
+          {#if onretry}<button class="btn small" onclick={handleRetry} disabled={loading}>{loading ? 'Retrying…' : 'Retry'}</button>{/if}
+          {@render diagnostics()}
+          {#if errorActions}{@render errorActions()}{/if}
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="ls-error" class:page={variant === 'page'} role="alert" data-testid="load-error">
       <div class="ls-icon"><Icon name="warning" size={variant === 'page' ? 26 : 24} /></div>
       <h3>{errorTitle ?? `Couldn’t load ${what}`}</h3>
       <p class="ls-detail">{error}</p>
-      {#if onretry || errorActions}
+      {#if onretry || issue || errorActions}
         <div class="ls-actions">
           {#if onretry}
             <button class="btn ls-retry" onclick={handleRetry} disabled={loading}>
@@ -140,6 +157,7 @@
               {loading ? 'Retrying…' : 'Retry'}
             </button>
           {/if}
+          {@render diagnostics()}
           {#if errorActions}{@render errorActions()}{/if}
         </div>
       {/if}
@@ -169,6 +187,7 @@
           </button>
         {/if}
         {#if onretry}<button class="btn small ghost" onclick={handleRetry} disabled={loading}>Retry</button>{/if}
+        {@render diagnostics()}
       </div>
     </div>
   {/if}
@@ -224,6 +243,7 @@
     gap: 8px;
     margin-top: 8px;
   }
+  .ls-compact .ls-actions { margin: 0; justify-content: flex-start; }
   .ls-retry {
     display: inline-flex;
     align-items: center;
@@ -267,6 +287,8 @@
     /* Opaque base so list rows don't show through while it is stuck. */
     background: linear-gradient(var(--warning-soft), var(--warning-soft)), var(--surface);
   }
+  .ls-stale-row:has(:global(.ls-info)) { flex-wrap: wrap; }
+  .ls-stale-row:has(:global(.ls-info)) .ls-stale-text { flex-basis: calc(100% - 18px); }
   .ls-stale-row {
     display: flex;
     gap: 6px;

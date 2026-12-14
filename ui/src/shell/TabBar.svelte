@@ -83,13 +83,14 @@
   // ⌃Tab / ⌘] activation can land on a tab scrolled fully out of view with no
   // visual feedback at all.
   let tabsEl: HTMLElement | null = $state(null);
+  const stripTabs = $derived(ws.viewMode === 'tabs' && ws.openTabs.length > 1 ? ws.openTabs : []);
   let overflowing = $state(false);
   let fadeStart = $state(false);
   let fadeEnd = $state(false);
 
   function measureOverflow(): void {
     const el = tabsEl;
-    if (!el) {
+    if (!el || !stripTabs.length) {
       overflowing = false;
       fadeStart = false;
       fadeEnd = false;
@@ -126,16 +127,20 @@
   }
 
   $effect(() => {
-    void ws.openTabs.length; // re-measure when tabs come and go
     measureOverflow();
   });
 
   $effect(() => {
     const el = tabsEl;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => measureOverflow());
+    if (!el || !stripTabs.length || typeof ResizeObserver === 'undefined') return;
+    // The overflow button takes width from the strip. Measuring and
+    // inserting it during resize delivery can drop a WebKit notification.
+    let frame = 0;
+    const ro = new ResizeObserver(() => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; measureOverflow(); });
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => { ro.disconnect(); cancelAnimationFrame(frame); };
   });
 
   $effect(() => {
@@ -451,7 +456,7 @@
   <!-- The strip only with two or more tabs in the tabbed view (A3): one tab
        repeats the pane's own header, and the tiled grid shows every tab. -->
   <div class="tabs" class:fade-start={fadeStart} class:fade-end={fadeEnd} bind:this={tabsEl} onscroll={measureOverflow} onwheel={onTabsWheel} role="tablist" aria-label="Session tabs">
-    {#each ws.viewMode === 'tabs' && ws.openTabs.length > 1 ? ws.openTabs : [] as id, tabIdx (id)}
+    {#each stripTabs as id, tabIdx (id)}
       <!-- The tab is the main <button role="tab">; the × is its SIBLING (a
            button inside a tab is a nested control screen readers can't
            reach). The wrapper only draws the shared chrome. -->
@@ -557,7 +562,7 @@
       </div>
     {/each}
   </div>
-  {#if overflowing && ws.viewMode === 'tabs' && ws.openTabs.length > 1}
+  {#if overflowing && stripTabs.length}
     <button
       type="button"
       class="icon-btn new-tab"

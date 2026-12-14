@@ -20,7 +20,7 @@
   import { appLive } from './lib/live';
   import { router } from './lib/router.svelte';
   import { ui } from './lib/stores/ui.svelte';
-  import { isEmbedded, isTauri } from './lib/desktop';
+  import { isEmbedded, isTauri, ottoPane } from './lib/desktop';
   import type * as DaemonStateMod from './modules/desktop/daemonState';
   import { loadPage, preloadRoute } from './shell/pages.svelte';
 
@@ -92,7 +92,7 @@
   // invited teammates have no owner account, so bypass login/onboarding and
   // keep guest mode active even after IdePage strips the token query via replaceState.
   function hasIdeCollabInviteHash(): boolean {
-    if (typeof window === 'undefined') return false;
+    if (ottoPane || typeof window === 'undefined') return false;
     const h = window.location.hash;
     if (!h.startsWith('#/ide?')) return false;
     const q = new URLSearchParams(h.slice('#/ide?'.length));
@@ -256,7 +256,7 @@
     <div class="boot-mark">Otto</div>
     {#snippet retryButtons()}
       <button class="btn primary" onclick={retryNow} disabled={retrying}>{retrying ? 'Retrying…' : 'Retry now'}</button>
-      <button class="btn" onclick={openRemote}>Connect to another Otto…</button>
+      {#if !ottoPane}<button class="btn" onclick={openRemote}>Connect to another Otto…</button>{/if}
     {/snippet}
     {#if isTauri}
       {#await import('./modules/desktop/DaemonRecovery.svelte')}
@@ -276,7 +276,7 @@
 {:else if auth.phase === 'onboarding'}
   {#await onboarding()}{@render chunkWait()}{:then m}<m.default />{:catch}{@render chunkError()}{/await}
 {:else if auth.phase === 'login'}
-  {#await login()}{@render chunkWait()}{:then m}<m.default onremote={openRemote} />{:catch}{@render chunkError()}{/await}
+  {#await login()}{@render chunkWait()}{:then m}<m.default onremote={ottoPane ? undefined : openRemote} />{:catch}{@render chunkError()}{/await}
 {:else if router.module === 'room-host'}
   <!-- Local authenticated host windows own their room lifecycle independently
        of the workspace shell. Remote guests still use the unprivileged route. -->

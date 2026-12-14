@@ -16,6 +16,17 @@ export const BOOT_PREFETCH_CAP = 6;
 export const BOOT_PREFETCH_BYTES = 256 * 1024;
 export interface ChunkCosts { bytes: number[]; chunks: Record<string, number[]> }
 
+// This manifest may come from a different cached build. Treat it as one
+// complete measurement, including the chunks of the currently open page.
+function measured(value: unknown): value is ChunkCosts {
+  if (!value || typeof value !== 'object') return false;
+  const { bytes, chunks } = value as Partial<ChunkCosts>;
+  if (!Array.isArray(bytes) || !bytes.every(n => Number.isSafeInteger(n) && n >= 0)) return false;
+  if (!chunks || typeof chunks !== 'object' || Array.isArray(chunks)) return false;
+  return Object.values(chunks).every(ids =>
+    Array.isArray(ids) && ids.every(id => Number.isSafeInteger(id) && id >= 0 && id < bytes.length));
+}
+
 /** Page keys to warm, in order: the user's Favorites, then the rest of the
  *  visible sidebar order, then Settings — each mapped to its page key through
  *  `pageKeyOf` (Connections → the Database page), deduped, minus `skip` (the
@@ -52,35 +63,13 @@ export function prefetchQueue(
   return out;
 }
 
-/** Hosts whose daemon is on this machine (prefetch costs no network there). */
-export function isLoopbackHost(host: string): boolean {
-  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
-  return h === 'localhost' || h === '::1' || /^127(?:\.\d{1,3}){3}$/.test(h) || h.endsWith('.localhost');
-}
-
-/** Whether idle prefetch should run at all. */
-export function shouldPrefetch(env: {
-  isPhone: boolean;
-  saveData?: boolean;
-  /** The daemon's base URL (`baseUrl()`), '' = same origin. */
-  base: string;
-  /** `location.href`, to resolve a same-origin / relative base. */
-  href: string;
-}): boolean {
-  if (env.isPhone || env.saveData) return false;
-  try {
-    return isLoopbackHost(new URL(env.base || env.href, env.href).hostname);
-  } catch {
-    return false;
-  }
-}
-
 export async function idleQueue(visible: string[], favorites: string[], pageKeyOf: (id: string) => string | null,
   current: string, recent: string[], signal: AbortSignal): Promise<string[]> {
   // Generated from this release's actual static-import closure. Missing or
   // invalid measurements disable speculative downloads, never navigation.
   const response = await fetch('/idle-costs.json', { signal });
   if (!response.ok) return [];
-  const costs = await response.json() as ChunkCosts;
+  const costs: unknown = await response.json().catch(() => null);
+  if (signal.aborted || !measured(costs)) return [];
   return prefetchQueue(visible, favorites, pageKeyOf, { recent, costs, skip: [current], cap: BOOT_PREFETCH_CAP });
 }

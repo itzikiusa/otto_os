@@ -49,6 +49,59 @@ for (const variant of themes) {
   });
 }
 
+for (const light of [false, true]) {
+  test(`phone navigation labels fit at 320px in the ${light ? 'light' : 'full'} version`, async ({ page }, info) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.addInitScript(value => {
+      localStorage.setItem('otto_phone_light', value);
+      localStorage.setItem('otto_sidebar_favorites', JSON.stringify(['agents', 'git', 'connections', 'threads']));
+    }, light ? '1' : '0');
+    await page.goto(light ? '/#/threads' : '/#/agents');
+    const nav = page.locator('nav.bottomnav');
+    await expect(nav.locator('[data-nav-id="connections"]')).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [320, 375]) {
+      await page.setViewportSize({ width, height: 800 });
+      await nav.screenshot({ path: info.outputPath(`tabs-${width}.png`) });
+      const clipped = await nav.locator('.bn-label').evaluateAll(labels =>
+        labels.filter(label => label.scrollWidth > label.clientWidth).map(label => label.textContent),
+      );
+      expect(clipped).toEqual([]);
+      for (const button of await nav.getByRole('button').all()) {
+        expect((await button.boundingBox())!.width).toBeGreaterThanOrEqual(44);
+      }
+      await expectNoHorizontalOverflow(page);
+    }
+  });
+}
+
+test('coach distinguishes keyboard focus from selection and keeps the next action reachable after dismissal', async ({ page }, info) => {
+  await emptyWorkspace(page);
+  await page.route('**/api/v1/meta', async (route) => {
+    const meta = await (await route.fetch()).json();
+    await route.fulfill({ json: withAgentClis({ ...meta, providers: ['claude', 'codex'], default_provider: 'claude' }, true, 'Synthetic CLI') });
+  });
+  await page.goto('/#/agents');
+  const coach = page.locator('.coach');
+  const choices = coach.getByRole('group', { name: 'Choose agent CLI' });
+  const first = choices.getByRole('button', { name: 'claude', exact: true });
+  const second = choices.getByRole('button', { name: 'codex', exact: true });
+  await second.focus();
+  await expect(first).toHaveAttribute('aria-pressed', 'true');
+  await expect(first.locator('.choice-mark')).toBeVisible();
+  await expect(second.locator('.choice-mark')).toBeHidden();
+  await expect(second).toBeFocused();
+  await coach.screenshot({ path: info.outputPath('focus-and-selection.png') });
+  await second.press('Enter');
+  await expect(second.locator('.choice-mark')).toBeVisible();
+  await expect(first.locator('.choice-mark')).toBeHidden();
+  await expect(coach.locator('.launch-hint')).toContainText('Opens a codex session');
+  await coach.getByRole('button', { name: 'Dismiss the getting-started guide' }).press('Enter');
+  await expect(page.locator('.agents-body')).toBeFocused();
+  await page.keyboard.press(info.project.name.includes('webkit') ? 'Alt+Tab' : 'Tab');
+  await expect(page.getByTestId('page-empty').getByRole('button', { name: 'New session…' })).toBeFocused();
+});
+
 test('coach failed skill discovery has inline retry and skill installation recovers', async ({ page }, info) => {
   await emptyWorkspace(page);
   let discoveryFailed = true;
@@ -174,17 +227,24 @@ test('coach workspace and first-agent flow retries safely and sends the starter 
   await page.evaluate(() => new Promise(requestAnimationFrame));
   const coach = page.locator('.coach');
   await expect(coach.getByText('grill', { exact: true })).toBeVisible();
+  await expect(coach.getByText('Set up a workspace', { exact: true })).toBeVisible();
+  await expect(coach.getByText('Workspace ready', { exact: true })).toHaveCount(0);
   await coach.getByRole('textbox', { name: 'Workspace name', exact: true }).fill('Synthetic project');
   await expect(coach.getByRole('textbox', { name: 'Workspace name', exact: true })).toHaveValue('Synthetic project');
   await coach.getByRole('textbox', { name: 'Workspace folder', exact: true }).fill('/synthetic/project');
   await expect(coach.getByRole('textbox', { name: 'Workspace name', exact: true })).toHaveValue('Synthetic project');
   await coach.getByRole('button', { name: 'Create workspace', exact: true }).click();
   await expect(page.getByText('Synthetic workspace failure')).toBeVisible();
+  await expect(coach.getByText('Set up a workspace', { exact: true })).toBeVisible();
   await expect(coach.getByRole('textbox', { name: 'Workspace name', exact: true })).toHaveValue('Synthetic project');
   workspaceFailed = false;
-  await coach.getByRole('button', { name: 'Create workspace', exact: true }).click();
+  await coach.getByRole('button', { name: 'Create workspace', exact: true }).press('Enter');
   const launch = coach.getByRole('button', { name: 'Start your first agent', exact: true });
   await expect(launch).toBeEnabled();
+  await expect(coach.getByText('Workspace ready', { exact: true })).toBeVisible();
+  await expect(page.getByText('Synthetic workspace failure')).toHaveCount(0);
+  await expect(launch).toBeFocused();
+  expect(launches).toHaveLength(0);
   await launch.click();
   await expect(page.getByText('Synthetic launch failure')).toBeVisible();
   await expect(launch).toBeEnabled();

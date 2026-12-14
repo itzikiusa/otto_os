@@ -20,20 +20,20 @@
   import Skeleton from '../lib/components/Skeleton.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import LoadState from '../lib/components/LoadState.svelte';
-  import LazyMount from '../lib/components/LazyMount.svelte'; import { whenIdle } from '../lib/lazy-component.svelte';
+  import LazyMount from '../lib/components/LazyMount.svelte'; import { lazyComponent, whenIdle } from '../lib/lazy-component.svelte';
   import {
-    ContextMenuChunk, SharePageChunk, HandoverChunk, AttachIssueChunk, AttachProductStoryChunk,
+    ContextMenuChunk, SharePageChunk,
     BroadcastModalChunk, NewSessionChunk, NewWorkspaceChunk, SlackSendChunk,
     PaletteChunk, TriageBarChunk, ShortcutsOverlayChunk, FloatingBarChunk, UpdateHostChunk, FindInPageChunk,
     SidePaneChunk,
   } from './overlays.svelte';
+  import TaskDialogs from './TaskDialogs.svelte';
   import { triage } from './triage.svelte';
   import { loadErrorText } from '../lib/loadError';
   import { announceShown } from '../lib/announce.svelte';
   import StatusBar from './StatusBar.svelte';
   import CapsBanner from './CapsBanner.svelte';
   import { barStore } from '../lib/stores/bar.svelte';
-  import { confirmer } from '../lib/confirm.svelte';
   import { serviceHealth } from '../lib/stores/serviceHealth.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
   import { slackSend } from '../lib/slackSend.svelte';
@@ -49,16 +49,15 @@
   import { rightPanel } from '../lib/stores/rightPanel.svelte';
   import { sidePanelChrome } from '../lib/stores/sidePanelChrome.svelte';
   import { startWindowDrag, windowDrag } from '../lib/windowDrag';
-  import { isPopout, isEmbedded, popoutTitle, currentRoute, closePopoutWindow } from '../lib/desktop';
+  import { computerPane } from '../lib/stores/computerPane.svelte';
+  import { ottoPane, isPopout, isEmbedded, popoutTitle, currentRoute, closePopoutWindow } from '../lib/desktop';
   import {
     pageKeyOf,
     loadedPage,
     loadPage, showPage,
     pageError,
     prepareRoute,
-    prefetchPagesWhenIdle,
     ensureRightPanel,
-    installNavPrefetch,
     loadedRightPanel,
   } from './pages.svelte';
   import AgentDrivingBar from '../lib/components/AgentDrivingBar.svelte';
@@ -75,7 +74,7 @@
   import { ctxMenu } from '../lib/contextmenu.svelte'; import { copyText } from '../lib/clipboard';
   import { viewport } from '../lib/stores/viewport.svelte';
   import { lightMode } from '../lib/lightMode.svelte';
-  import { resyncViewportFit } from '../lib/viewportFit';
+  import { isTextEntry, resyncViewportFit } from '../lib/viewportFit';
   import { ws, LS_ATTENTION } from '../lib/stores/workspace.svelte';
   import { git } from '../lib/stores/git.svelte';
   import { auth, impersonationStartedMs } from '../lib/stores/auth.svelte';
@@ -87,15 +86,16 @@
   import { gcWindowKeys } from '../lib/win';
   import { openExternal, isExternalUrl } from '../lib/external';
   import { registry, type Command } from '../lib/commands.svelte';
-  import { availableModules, groupLabel, moduleLabel, resolveOrder, visibleOrder } from '../lib/sidebar';
-  import { shouldPrefetch } from '../lib/prefetchPlan';
-  import { api, baseUrl, getToken } from '../lib/api/client';
-  import type { Session } from '../lib/api/types';
+  import { availableModules, groupLabel, moduleLabel } from '../lib/sidebar';
+  import { installNavPrefetch } from './navPrefetch';
+  import { shouldPrefetch } from '../lib/prefetchGate';
+  import { baseUrl, getToken } from '../lib/api/client';
   import { toasts } from '../lib/toast.svelte';
   import { now } from '../lib/stores/now.svelte';
   import { notifications } from '../lib/stores/notifications.svelte';
 
-  // Transcript store: follows page visibility; reset on unmount.
+  const focused = !!ottoPane || isEmbedded || isPopout;
+  const RemoteBar = lazyComponent(() => import('./RemotePaneHeader.svelte'));
   $effect(() => {
     const onVis = (): void => transcriptStore.setVisible(!document.hidden);
     onVis();
@@ -139,9 +139,7 @@
     if (!untrack(() => loadedPage(key))) void showPage(key);
   });
   $effect(() => installNavPrefetch());
-  // Boot timing marks (perf F1: e2e/desktop-boot-perf.spec.ts budgets them).
-  // Once per document: `otto:shell-mounted` on the shell's first effect,
-  // `otto:page-painted` after the frame that first paints a page.
+  // Boot marks once per document for desktop-boot-perf.spec.ts.
   $effect(() => {
     if (!performance.getEntriesByName('otto:shell-mounted').length) performance.mark('otto:shell-mounted');
   });
@@ -156,22 +154,26 @@
     if (showRightPanel && ui.rightOpenNow && !loadedRightPanel()) void ensureRightPanel();
   });
   $effect(() => {
-    if (isEmbedded || isPopout) return;
-    const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
-    if (!untrack(() => shouldPrefetch({ isPhone: viewport.isPhone, saveData: conn?.saveData, base: baseUrl(), href: location.href }))) return;
+    if (focused) return;
+    let departure: BeforeUnloadEvent | undefined;
+    const allowed = () => (!departure || departure.defaultPrevented || !!departure.returnValue) && !document.hidden && shouldPrefetch({
+      isPhone: viewport.isPhone, base: baseUrl(), href: location.href,
+      saveData: (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData,
+    });
+    if (!untrack(allowed)) return;
     const stop = new AbortController();
     const current = untrack(() => pageKey);
-    let cancel = whenIdle(() => {
-      void Promise.all([import('../lib/prefetchPlan'), import('./pagePerformance')]).then(async ([plan, perf]) => {
-        const visible = visibleOrder(resolveOrder(splitModules, ui.sidebarOrder), ui.sidebarHidden).map(m => m.id);
-        const queue = await plan.idleQueue(visible, ui.sidebarFavorites, id => pageKeyOf(id.split('/')), current, perf.recentPages(), stop.signal);
-        if (!stop.signal.aborted) cancel = prefetchPagesWhenIdle(queue);
-      }).catch(() => {});
+    const cancel = whenIdle(() => {
+      if (!allowed() || stop.signal.aborted) return;
+      void import('./warmPages').then(m => m.warmPages(splitModules, current, allowed, stop.signal)).catch(() => {});
     }, 1500);
-    return () => { stop.abort(); cancel(); };
+    const leave = () => { stop.abort(); cancel(); };
+    window.addEventListener('beforeunload', e => { departure = e; }, { signal: stop.signal });
+    window.addEventListener('pagehide', leave, { once: true, signal: stop.signal });
+    return leave;
   });
-  $effect(() => Page && !isEmbedded && !isPopout ? watchPageReady(pageKey) : undefined);
-  const compactShell = $derived(!viewport.isDesktop && !isPopout && !isEmbedded);
+  $effect(() => Page && !focused ? watchPageReady(pageKey) : undefined);
+  const compactShell = $derived(!viewport.isDesktop && !focused);
   // A tablet shows the Rail unless the person expanded the Navigator (persisted, viewport.tabletNavFolded).
   const navFolded = $derived(compactShell && viewport.isTablet && viewport.tabletNavFolded);
   // Never a class the compact layout toggles in the same update (`.mcenter`):
@@ -207,7 +209,7 @@
   // just "Otto". Not in a pop-out (its title comes from the shell) or the
   // embedded side pane (its document title is never shown).
   $effect(() => {
-    if (isEmbedded || isPopout) return;
+    if (focused) return;
     const page = moduleName === 'agents' ? (ws.activeSession?.title ?? 'Agents') : moduleName === 'ide' && ideWindowTitle.project ? `${ideWindowTitle.project} — IDE` : moduleTitle;
     document.title = page ? `${page} — Otto` : 'Otto';
   });
@@ -215,7 +217,14 @@
   let drawerRoute: string | undefined;
   $effect.pre(() => { const route = router.parts.join('/'), compact = compactShell; void [viewport.mode, viewport.isShort, lightMode.active]; untrack(() => ui.resetDrawers(compact, route === drawerRoute)); drawerRoute = route; });
   let prevModule = '';
-  $effect(() => { const mod = router.module; if (prevModule && prevModule !== mod) { window.getSelection()?.removeAllRanges(); if (untrack(() => findInPage.open)) findInPage.hide(); } prevModule = mod; });
+  $effect(() => {
+    const changed = prevModule && prevModule !== router.module;
+    prevModule = router.module;
+    if (!changed) return;
+    // WebKit also clears the caret if the palette gained focus while the route loaded.
+    if (!isTextEntry(document.activeElement)) window.getSelection()?.removeAllRanges();
+    if (untrack(() => findInPage.open)) findInPage.hide();
+  });
   $effect(() => { void [router.parts.join('/'), viewport.mode, viewport.isShort, lightMode.active]; resyncViewportFit(); const raf = requestAnimationFrame(() => resyncViewportFit()); return () => cancelAnimationFrame(raf); });
 
   // The Side panel (Git/Files/Notes/…, plus a page's own tabs) is on every
@@ -224,7 +233,7 @@
   // elsewhere a workspace folder (stores/rightPanel.svelte.ts). The
   // side-by-side pane's document keeps the old rule — only beside an agent
   // session — so a split never shows two rails.
-  const topNav = $derived(!compactShell && !isPopout && !isEmbedded && !ui.railExpanded && isTopNavigation(ui.look));
+  const topNav = $derived(!compactShell && !focused && !ui.railExpanded && isTopNavigation(ui.look));
   const showRightPanel = $derived(!isEmbedded || rightPanel.session);
 
   // ---- "needs you" raise/lower flag (lib/attention.ts) ----
@@ -365,24 +374,15 @@
   async function renameActiveSession(): Promise<void> {
     const s = ws.activeSession;
     if (!s) return;
-    const next = await confirmer.promptText('Rename session', {
-      title: 'Rename session',
-      confirmLabel: 'Rename',
-      initial: s.title,
-      placeholder: 'Session name',
-    });
-    if (!next || next === s.title) return;
     try {
-      await ws.renameSession(s.id, next);
+      const { confirmRename } = await import('./sessionCommands');
+      if (ws.activeSession?.id === s.id) await confirmRename(s);
     } catch (e) {
       toastError('Couldn’t rename the session', e);
     }
   }
 
-  // ---- mobile action bar helpers ----
-  // These are the SAME actions the keyboard map calls (App.svelte:187-270).
-  // `?` (no modifier, not while typing) opens the shortcuts cheat-sheet. The
-  // global keymap in lib/keys.ts only handles modifier chords, so `?` lives here.
+  // The global keymap handles modifier chords. Plain `?` opens shortcuts outside editors.
   $effect(() => {
     function onHelpKey(e: KeyboardEvent): void {
       if (e.key !== '?' || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -390,12 +390,8 @@
       // in the capture phase and marks it consumed.
       if (e.defaultPrevented) return;
       const el = document.activeElement as HTMLElement | null;
-      const typing =
-        !!el &&
-        (el.tagName === 'INPUT' ||
-          el.tagName === 'TEXTAREA' ||
-          el.isContentEditable ||
-          !!el.closest('.cm-editor'));
+      const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ||
+        el.isContentEditable || el.closest('.cm-editor'));
       if (typing || ui.overlayOpen) return;
       e.preventDefault();
       // In the side-by-side pane the sheet belongs to the window.
@@ -439,10 +435,8 @@
     let disposed = false;
     let unlistenMenu: (() => void) | null = null;
     let unlistenClose: (() => void) | null = null;
-    // Once per WINDOW, never in the side-by-side pane (an iframe of this
-    // window): window-key GC and the native menu bridge (the host forwards
-    // the pane its menu items — a second listener would run each one twice).
-    if (!isEmbedded) {
+    // Only the host owns the native menu bridge and window cleanup.
+    if (!isEmbedded && !ottoPane) {
       void gcWindowKeys();
       void attachMenuBridge().then((fn) => (disposed ? fn() : (unlistenMenu = fn)));
       void attachCloseHandler().then((fn) => (disposed ? fn() : (unlistenClose = fn)));
@@ -502,18 +496,20 @@
     };
   });
 
-  // keep git store in sync with workspace (eager status only on Git surfaces; idle list elsewhere)
   $effect(() => {
     const wid = ws.currentId; if (!wid) return;
     const rootPath = ws.current?.root_path;
     if (moduleName === 'git' || moduleName === 'threads' || (ui.rightOpenNow && ui.rightTabNow === 'git')) {
       void git.loadRepos(wid, false, rootPath).then(() => { if (git.primary && !git.primaryStatus) void git.selectPrimary(git.primary); }); return;
     }
-    // Defer cold-boot repo enumeration off non-Git pages so startup doesn't
-    // hammer Git when the user never visits Git; lazy surfaces load on demand.
-    return whenIdle(() => {
-      if (ws.currentId === wid && !document.hidden) void git.loadRepos(wid, false, rootPath, { fetchPrimaryStatus: false });
-    }, 15_000);
+    // Demand from either palette can promote the idle list read without requesting status.
+    const load = () => untrack(() => {
+      if (ws.currentId === wid && !document.hidden && auth.can('git', 'view'))
+        void git.loadRepos(wid, false, rootPath, { fetchPrimaryStatus: false });
+    });
+    const cancel = whenIdle(load, 15_000, 'read');
+    registry.onDemand = load;
+    return () => { cancel(); registry.onDemand = undefined; };
   });
   $effect(() => {
     const retry = (): void => { if (git.reposError && ws.currentId) void git.loadRepos(ws.currentId, false, ws.current?.root_path, { fetchPrimaryStatus: moduleName === 'git' || moduleName === 'threads' || (ui.rightOpenNow && ui.rightTabNow === 'git') }); };
@@ -537,6 +533,8 @@
       return dismissTopDialog();
     }
     if (verdict === 'drop') return;
+    if (computerPane.active && ['newSession', 'closeTab', 'reopenTab', 'nextTab', 'prevTab', 'nextSession', 'prevSession', 'jumpSession', 'broadcast', 'splitVertical', 'splitHorizontal'].includes(action)) return;
+    if (ottoPane && ['palette', 'askOtto', 'settings', 'toggleRail', 'triage', 'updateCLIs', 'snip', 'toggleSidePane'].includes(action)) return;
     switch (action) {
       case 'shortcuts':
         shortcutsOpen = true;
@@ -549,7 +547,7 @@
         // Desktop: ⌘K focuses the floating bar (the one command surface).
         // Phone/tablet, pop-outs and a hidden bar keep the palette sheet.
         if (ui.paletteOpen) ui.paletteOpen = false;
-        else if (barStore.mounted || (!isPopout && !isEmbedded && viewport.isDesktop && barStore.pref !== 'hidden' && !FloatingBarChunk.error)) barStore.requestFocus();
+        else if (!computerPane.active && (barStore.mounted || (!focused && viewport.isDesktop && barStore.pref !== 'hidden' && !FloatingBarChunk.error))) barStore.requestFocus();
         else ui.openPalette('commands');
         break;
       case 'askOtto':
@@ -663,16 +661,9 @@
   async function updateAllCLIs(): Promise<void> {
     const wsId = ws.currentId;
     if (!wsId) { toasts.error(NO_WORKSPACE); return; }
-    // One chord (⌘U) used to launch a global install with no way back — ask.
-    const ok = await confirmer.ask(
-      'Otto opens an "Update CLIs" session that installs the latest Claude Code, Codex and other agent CLIs on this Mac. Running sessions keep their current version until they restart.',
-      { title: 'Update all agent CLIs?', confirmLabel: 'Update', danger: false },
-    );
-    if (!ok) return;
     try {
-      const session = await api.post<Session>(`/workspaces/${wsId}/providers/update`, {});
-      ws.addSession(session);
-      toasts.info('Updating CLIs…', 'Watch the Update CLIs session for progress');
+      const { confirmUpdate } = await import('./sessionCommands');
+      if (ws.currentId === wsId) await confirmUpdate(wsId);
     } catch (e) {
       toastError('Couldn’t update the CLIs', e);
     }
@@ -983,10 +974,8 @@
       <button class="pb-dismiss" onclick={() => serviceHealth.dismiss()} aria-label="Dismiss notice" title="Dismiss notice"><Icon name="x" size={12} /></button>
     </div>
   {/if}
-  <!-- A phone (or one on its side) shows one session at a time (#/agents is the list): no strip. -->
-  {#if moduleName === 'agents' && !viewport.navDrawer}
-    <TabBar />
-  {/if}
+  {#if ottoPane}<LazyMount lazy={RemoteBar} what="the remote workspace" />{/if}
+  {#if moduleName === 'agents' && !viewport.navDrawer && !computerPane.active}<TabBar />{/if}
   {#if workspaceLoadError}
     <div data-testid="workspace-load-error">
       <LoadState what="workspaces" variant="compact" error={workspaceLoadError}
@@ -1086,7 +1075,7 @@
     </div>
   {/if}
   <div class="shell-main" class:mbody={compactShell} class:top-nav={topNav}>
-    {#if !isPopout && !isEmbedded && !viewport.navDrawer}
+    {#if !focused && !viewport.navDrawer}
     <div class="sidebar" class:msidebar={compactShell} class:mfolded={navFolded} class:tauri-top={isTauri && !compactShell}>
       <!-- Leave a drag target above navigation for the native traffic lights. -->
       {#if isTauri && !compactShell}
@@ -1113,7 +1102,7 @@
         <div class="primary-row" bind:clientWidth={primaryWidth}>
           <div class="center" class:mcenter={compactShell} data-shell-center>
             {@render centerContent()}
-            {#if !isPopout && !isEmbedded && viewport.isDesktop}
+            {#if !focused && viewport.isDesktop && !computerPane.active}
               <!-- The floating "Type or speak… ⌘K" bar (layout.md §7): bottom-
                    centre over the content column, docking into the status bar
                    while you scroll or type elsewhere. -->
@@ -1146,7 +1135,7 @@
   {#if compactShell && viewport.isPhone}
     <BottomNav />
   {/if}
-  {#if !isPopout && !isEmbedded && (!viewport.navDrawer || events.state !== 'connected')}
+  {#if !focused && (!viewport.navDrawer || events.state !== 'connected')}
     <StatusBar />
   {/if}
 </div>
@@ -1159,24 +1148,11 @@
   </Drawer>
 {/if}
 
-{#if ui.paletteOpen}<LazyMount lazy={PaletteChunk} what="the command palette" quiet onerror={() => (ui.paletteOpen = false)} />{/if}
+{#if ui.paletteOpen && !ottoPane}<LazyMount lazy={PaletteChunk} what="the command palette" quiet onerror={() => (ui.paletteOpen = false)} />{/if}
 {#if triage.open}<LazyMount lazy={TriageBarChunk} what="the triage bar" quiet onerror={() => triage.close()} />{/if}
 {#if shortcutsOpen}<LazyMount lazy={ShortcutsOverlayChunk} what="keyboard shortcuts" quiet onerror={() => (shortcutsOpen = false)} props={{ open: true, onclose: () => (shortcutsOpen = false) }} />{/if}
 
-<!-- Focused-session action modals opened from the palette (mirror SessionView). -->
-<!-- These dialogs load on first open (their chunks are shared with the
-     Agents page, which the main window has already warmed by then). -->
-{#if sessionAction?.kind === 'handover'}
-  {@const id = sessionAction.sessionId}
-  <LazyMount lazy={HandoverChunk} what="the handover dialog" quiet onerror={closeSessionAction} props={{ sessionId: id, onclose: closeSessionAction }} />
-{:else if sessionAction?.kind === 'attach-issue'}
-  {@const id = sessionAction.sessionId}
-  <LazyMount lazy={AttachIssueChunk} what="the attach-issue dialog" quiet onerror={closeSessionAction} props={{ sessionId: id, onclose: closeSessionAction }} />
-{:else if sessionAction?.kind === 'attach-product'}
-  {@const id = sessionAction.sessionId}
-  <LazyMount lazy={AttachProductStoryChunk} what="the attach-story dialog" quiet onerror={closeSessionAction} props={{ sessionId: id, onclose: closeSessionAction }} />
-{/if}
-
+<TaskDialogs {sessionAction} {closeSessionAction} />
 {#if ui.broadcastOpen}<LazyMount lazy={BroadcastModalChunk} what="the broadcast dialog" quiet onerror={() => (ui.broadcastOpen = false)} />{/if}
 {#if ui.newSessionOpen}<LazyMount lazy={NewSessionChunk} what="the new-session sheet" quiet onerror={closeNewSession} props={{ initialScratch: ui.newSessionScratch, onclose: closeNewSession }} />{/if}
 {#if ui.newWorkspaceOpen}<LazyMount lazy={NewWorkspaceChunk} what="the new-workspace dialog" quiet onerror={closeNewWorkspace} props={{ onclose: closeNewWorkspace }} />{/if}
@@ -1345,16 +1321,10 @@
     cursor: pointer;
     flex-shrink: 0;
   }
-  /* Phone: every app-bar control (menu, back/forward, bell, side panel) is a
-     44 px target; on a 38 px titled bar they overhang it a little. */
+  /* Phone controls keep a 44 px target even on a 38 px titled bar. */
   .shell.bnav .mtopbar :global(button) {
     min-inline-size: 44px;
     min-block-size: 44px;
-  }
-  /* …and the bell's count stays on the icon, inside the bar. */
-  .shell.bnav .mtopbar :global(.count-bubble) {
-    top: 6px;
-    inset-inline-end: 4px;
   }
   .mtop-btn:hover {
     background: color-mix(in srgb, var(--text-dim) 14%, transparent);
@@ -1379,24 +1349,17 @@
   .shell.page-titled .mtop-title {
     display: none;
   }
-  .mbody { flex: 1; display: flex; min-width: 0; min-height: 0; }
   .msidebar {
-    height: 100%;
     width: 220px;
-    flex-shrink: 0;
-    display: flex;
     overflow: hidden;
     border-inline-end: 1px solid var(--border);
   }
   .msidebar.mfolded { width: auto; border-inline-end: 0; } /* tablet, folded: the Rail (own border) */
   .mcenter {
-    /* the single content pane fills the remaining width */
-    flex: 1;
-    min-width: 0;
-    /* …and the remaining HEIGHT. Without min-height:0 a flex item refuses to
+    /* Without min-height:0 a flex item refuses to
        shrink below its content's intrinsic height, which breaks the flex height
        chain for nested panes (terminal output, DB results grid, diff viewers),
-       collapsing them to ~0 on the narrow mobile shell. Mirrors `.mbody`. */
+       collapsing them to ~0 on the narrow mobile shell. Mirrors `.shell-main`. */
     min-height: 0;
   }
 

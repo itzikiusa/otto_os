@@ -298,3 +298,34 @@ export interface UsageBudgetStatus {
    *  not a zero-spend reading. Absent/false on a normal answer. */
   spend_unavailable?: boolean;
 }
+
+/** Local wall times are YYYY-MM-DDTHH:MM interpreted in the named IANA zone. */
+export interface UnattendedBudget {
+  login: string;
+  window: string;
+  reserve_percent: number;
+  interval_minutes: number;
+  timezone: string;
+  stop_at: string;
+  renew_until: string | null;
+}
+
+export type UnattendedUpdate = { action: 'enable'; config: UnattendedBudget } | { action: 'disable' };
+
+export interface UnattendedWindow {
+  login: string;
+  window: string;
+  label: string;
+  left_percent: number | null;
+  observed_at: string | null;
+  resets_at: string | null;
+  current: boolean;
+}
+
+export interface UnattendedStatus {
+  config: UnattendedBudget | null;
+  windows: UnattendedWindow[];
+  checked_at: string;
+  paused_reason: string | null;
+  valid_until: string | null;
+}

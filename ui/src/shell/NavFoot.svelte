@@ -66,7 +66,8 @@
     </div>
   {:else}
     <div class="foot-row">
-      <button type="button" class="me" aria-haspopup="menu" onclick={account} title={`${name} — account`} aria-label={`Account: ${name}, ${role}`} data-testid="nav-account">
+      <button type="button" class="me" aria-haspopup="menu" onclick={account} title={`${name} — account`} data-testid="nav-account">
+        <span class="sr-only">Account</span>
         <span class="avatar" aria-hidden="true">{(name || '?').slice(0, 1).toUpperCase()}</span>
         <span class="me-t">
           <span class="me-n ellipsis">{name}</span>

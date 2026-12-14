@@ -33,6 +33,135 @@ the "Add box" picker only offers kinds the user can view.
 
 ## Walkthrough
 
+### Requests and work updates
+
+From the notification bell or Agents, choose the approval count to open
+**Needs you** in the current workspace. Opening a request leaves the decision
+to you. If another reviewer decides it, Otto removes the request and updates
+the badges when it receives the decision. A request that expires or closes
+while you are deciding shows a message explaining why the decision failed.
+
+**Work updates** lists unread workspace notices, including failed tasks and
+blocked workflows. Open an update to inspect the original work. **Mark read**
+acknowledges the notice. It leaves the task and its outcome unchanged.
+
+Choose **Snooze 15 min** on a request or update to set it aside on this
+device. Expand **Snoozed** and choose **Show now** to bring it back earlier.
+Only identifiers and timing are stored with your local snoozes. A fresh
+update about the same task appears again. A snooze never extends an approval
+deadline.
+
+### Action receipts
+
+Expand **Action receipts** on Home to check recent Jira comments from the
+story overview, Jenkins builds, PR approvals, requests for changes, PR
+closures and workflow starts. **Open destination** checks the original
+workspace and opens the relevant item. It does not repeat the action.
+
+**Accepted** means the destination acknowledged the request. A queued build
+can still fail later. A rejected request leaves the draft editable. When a
+response is lost, **Outcome unknown** means the action may have happened.
+Otto blocks another submission to the same destination until you check.
+Choose **Record result** in the form, the notification or Home. If you
+verified delivery, choose **It arrived**. If you verified nothing was sent,
+choose **It wasn’t sent**, edit and submit when ready. Cancel if unsure.
+
+This history is local to your browser or app on this device, account and
+workspace. It keeps the latest 50 settled receipts plus unresolved attempts,
+with destination identifiers, action, times and outcome. Comment contents,
+build parameters, workflow inputs and provider URLs stay out of receipts.
+When device storage is unavailable, **Send once** asks for explicit
+confirmation and keeps the receipt in that window until reload. Check
+other windows and devices before retrying an uncertain action.
+
+### Recent and Continue
+
+**Recent** combines the current workspace’s local editor files, saved queries,
+connections and pull requests with saved task links, paused or finished
+foreground sessions and recent designs. When a file or review also belongs to
+a saved task, it appears once. **Continue** prefers your last available saved
+task, then another recent item. Its label tells you which destination will open.
+If Otto cannot verify a link, it stays on Home and offers the next available
+item. You can retry the original link or remove it.
+
+Opening a connection from Recent shows its details. Select the original
+connection in Database Explorer before reopening a saved query. Opening the
+query preserves any unsaved edits and leaves execution to **Run**.
+
+The device keeps up to 50 recent visits per account and workspace, including
+local paths and display names. Saved task visits use a reference to the
+original link. File contents, SQL, request bodies and headers stay out of
+history. Use **Remove from Recent** on a row, or **Manage recent history**
+to clear this workspace or all your workspaces on this device. Your tasks,
+files, designs, sessions and pinned widget layouts stay in place. Opening an
+item again or updating a design can bring it back into Recent.
+
+### Morning briefing (on-demand)
+
+Choose **Morning briefing** in the Home greeting row to assemble a quiet,
+on-demand summary of what needs your review since your last visit. The briefing
+stays closed by default and never changes your default opening route, sends
+automatic messages, starts agent runs, or triggers active provider checks.
+
+It reuses already-accessible read-only data for the current workspace (pending
+approvals, waiting sessions and threads, work updates, scheduled-task and
+personal-agent routines, open pull requests and local reviews, cached CI build
+pins, local action receipts) alongside account-level Kubernetes monitor status,
+existing Insights reports and passive remaining-usage readings. Each line links
+to its evidence and deduplicates overlapping notices so the same event appears
+once. Items completed or resolved overnight are listed separately from
+unresolved work.
+
+If a source is partial, unavailable, stale or fails to load — including missing
+usage or quota readings, or when a workspace has more than 6 repositories or a
+repository exceeds the initial 10-PR page cap — the briefing flags that source
+explicitly (with **Check all repos**, **Open Git**, or a source-specific
+**Retry** button) and never presents an empty list as a clean slate. On each
+unresolved row you can **Review** (read-only navigation to the evidence),
+**Snooze 15 min** (sharing snooze state with Home and Notifications for
+approvals and work updates), or **Dismiss** (hiding that exact revision until
+it changes). Choosing **Refresh** reconciles changes made elsewhere so
+completed reviews or resolved failures disappear without creating duplicate
+tasks.
+
+Expand **Timezone & quiet hours** inside the briefing to adjust your local IANA
+timezone and quiet-hours marker on this device. Preferences, visit timestamps,
+snoozes and dismissals are stored per account and workspace in `localStorage`
+(`otto.briefing.v1.*`) using only opaque IDs, revisions and timestamps — never
+titles, payloads or secrets.
+
+### Work timeline (on-demand)
+
+Choose **Work timeline** in the Home greeting row to open a lazy-loaded,
+chronological view of already-accessible activity in the current workspace:
+agent sessions, threads, workflow runs, Git commits, pull requests, local AI
+reviews, saved task links, action receipts and work updates. Repeated
+notifications fold into the same durable event instead of creating duplicates,
+and events from other workspaces never appear.
+
+For a saved issue, a dated entry shows when you last visited its link. Pull
+requests show the opening time when supplied and the latest state with the
+provider’s update time. The PR author may differ from the person who merged
+it. A late notification keeps the original event’s time. The task filter also
+includes a saved PR’s head commit when its full ID matches a loaded commit in
+the same repository. Abbreviated IDs and branch names cannot establish this link.
+
+Filter the timeline by **time window** (`24h`, `7d`, `30d`, `All`), **Task**,
+**Repository**, **Person**, **Agent** or free-text search, and switch the
+display IANA timezone inside **Timezone**. Use **Load more** to reveal more
+of the current results. Undated saved links appear after dated events and
+show **Time unavailable**. Git history and pull requests each cover up to
+six repositories per refresh, with up to 20 commits or 15 pull requests per
+repository. **All** includes the entire loaded history.
+
+Choose **Resume** to open an entry’s source or restore its saved task link.
+Git commits open their repository's history. Returning to Home keeps the
+filters and loaded page depth and focuses the previous entry. If that entry
+has disappeared, focus moves to the timeline search box. A saved link with a
+missing source shows **Source unavailable**. The timeline uses in-memory
+state for the current account and workspace. Changing either clears the
+filters and selection.
+
 ### Views
 
 | Action | How |

@@ -22,6 +22,11 @@
             : 'light';
     var el = document.documentElement;
     var look = ls.getItem('otto_workspace_look') || 'atlas';
+    // Match the window's explicitly applied task before the first paint.
+    try {
+      var task = window.sessionStorage.getItem('otto_task_layout');
+      if (task) look = ls.getItem('otto_workspace_look.task.' + task) || look;
+    } catch (e) { /* session storage blocked: use the ordinary layout */ }
     el.setAttribute('data-look', look);
     el.setAttribute('data-palette', ls.getItem('otto_workspace_palette') || look);
     el.setAttribute('data-corners', ls.getItem('otto_workspace_corners') || '');

@@ -2,9 +2,11 @@
   // Add-workspace sheet: name + project directory. The backend expands `~`
   // and creates the directory if missing, then makes the creator its admin.
   import Modal from '../../lib/components/Modal.svelte';
-  import { toastError } from '../../lib/toastError';
+  import { toastError, workspaceCreationScope } from '../../lib/toastError';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { auth } from '../../lib/stores/auth.svelte';
+  import { ui } from '../../lib/stores/ui.svelte';
   import { router } from '../../lib/router.svelte';
   import { toasts } from '../../lib/toast.svelte';
 
@@ -12,6 +14,14 @@
     onclose: () => void;
   }
   let { onclose }: Props = $props();
+
+  // The opener owns the destination for this instance, even if a menu fires again.
+  const continueSetup = ui.newWorkspaceOpen === 'continue-setup';
+  let dismissed = false;
+  function close(): void {
+    dismissed = true;
+    onclose();
+  }
 
   let name = $state('');
   let rootPath = $state('~/');
@@ -31,14 +41,28 @@
 
   async function create(): Promise<void> {
     if (!canCreate) return;
+    const scope = workspaceCreationScope(auth.me?.id, rootPath);
     busy = true;
     try {
       const w = await ws.createWorkspace(name, rootPath);
-      onclose();
-      router.go('agents');
+      toasts.resolveErrors(scope);
+      // A late response must not close a newer sheet or navigate away from it.
+      if (!dismissed) {
+        onclose();
+        if (!continueSetup) {
+          router.go('agents');
+          // Let the modal restore focus first. Only repair a lost target
+          // when navigation has replaced the opener.
+          requestAnimationFrame(() => {
+            if (document.activeElement === document.body && router.parts[0] === 'agents' && !ui.newWorkspaceOpen) {
+              document.getElementById('app-content')?.focus({ preventScroll: true });
+            }
+          });
+        }
+      }
       toasts.success('Workspace created', w.name);
     } catch (e) {
-      toastError('Couldn’t create workspace', e);
+      toastError('Couldn’t create workspace', e, scope);
     } finally {
       busy = false;
     }
@@ -49,7 +73,7 @@
   }
 </script>
 
-<Modal title="Add Workspace" {onclose}>
+<Modal title="Add Workspace" onclose={close}>
   <div class="field">
     <label for="nw-name">Name</label>
     <input dir="auto"
@@ -72,7 +96,7 @@
   </div>
 
   {#snippet footer()}
-    <button class="btn" onclick={onclose}>Cancel</button>
+    <button class="btn" onclick={close}>{busy ? 'Hide' : 'Cancel'}</button>
     <button class="btn primary" disabled={!canCreate} onclick={create}>
       {busy ? 'Creating…' : 'Create Workspace'}
     </button>

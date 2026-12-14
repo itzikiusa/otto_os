@@ -7,7 +7,7 @@
 // account ids are uuids, but issue keys, project keys and attachment ids come
 // from the tracker and must never be able to add a path segment or a param.
 
-import { api, authedBlobUrl } from './client';
+import { api, authedBlobUrl, type GetOptions } from './client';
 import { unwrapListing } from '../listingPage';
 import type {
   IssueAccount,
@@ -15,6 +15,7 @@ import type {
   IssueProject,
   IssueProviderKind,
   IssueSummary,
+  JiraCreateRequirements,
   ListingPage,
   MyWorkIssue,
 } from './types';
@@ -104,6 +105,11 @@ export function listIssueTypes(accountId: string, projectKey: string): Promise<s
   return api.get<string[]>(issuePath(accountId, projectKey, '/issue-types'));
 }
 
+export function jiraCreateRequirements(account: string, project: string, kind: string, signal: AbortSignal) {
+  const endpoint = issuePath(account, project, '/issue-types') + query({ requirements_for: kind });
+  return api.get<JiraCreateRequirements>(endpoint, signal, { noDedupe: true });
+}
+
 // ── Search ──────────────────────────────────────────────────────────────────
 
 /** `q` is a text search (optionally within `project`); `jql` (Jira) and
@@ -135,14 +141,14 @@ export function myWork(accountId: string, signal?: AbortSignal): Promise<MyWorkI
 
 // ── One issue ───────────────────────────────────────────────────────────────
 
-export function getIssue(accountId: string, key: string, signal?: AbortSignal): Promise<IssueDetail> {
-  return api.get<IssueDetail>(issuePath(accountId, key), signal);
+export function getIssue(accountId: string, key: string, signal?: AbortSignal, options?: GetOptions): Promise<IssueDetail> {
+  return api.get<IssueDetail>(issuePath(accountId, key), signal, options);
 }
-export function issueFull(accountId: string, key: string, signal?: AbortSignal): Promise<IssueFull> {
-  return api.get<IssueFull>(issuePath(accountId, key, '/full'), signal);
+export function issueFull(accountId: string, key: string, signal?: AbortSignal, options?: GetOptions): Promise<IssueFull> {
+  return api.get<IssueFull>(issuePath(accountId, key, '/full'), signal, options);
 }
-export function devStatus(accountId: string, key: string, issueId?: string | null): Promise<DevStatus> {
-  return api.get<DevStatus>(issuePath(accountId, key, `/devstatus${query({ issueId })}`));
+export function devStatus(accountId: string, key: string, issueId?: string | null, options?: GetOptions): Promise<DevStatus> {
+  return api.get<DevStatus>(issuePath(accountId, key, `/devstatus${query({ issueId })}`), undefined, options);
 }
 export function transitions(accountId: string, key: string): Promise<JiraTransition[]> {
   return api.get<JiraTransition[]>(issuePath(accountId, key, '/transitions'));

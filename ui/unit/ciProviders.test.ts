@@ -15,12 +15,12 @@ test('three providers, Jenkins, Argo CD and GitHub Actions, each with its own la
   }
 });
 
-test('the selected connection is the remembered one while it exists, else the first', () => {
+test('only a first visit may default to the first connection', () => {
   const [jenkins] = ciProviders;
   const e = (id: string): CiEntry => ({ provider: jenkins, connection: { id, name: id, environment: 'dev' } });
   const list = [e('a'), e('b')];
   assert.equal(pickEntry(list, 'b')?.connection.id, 'b');
-  assert.equal(pickEntry(list, 'gone')?.connection.id, 'a');
+  assert.equal(pickEntry(list, 'gone'), null);
   assert.equal(pickEntry(list, null)?.connection.id, 'a');
   assert.equal(pickEntry([], 'a'), null);
 });

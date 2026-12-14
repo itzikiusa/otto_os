@@ -7,6 +7,7 @@ test('pending MCP reads follow live events even without the desktop triage watch
   let change: (() => void) | undefined;
   let resync: (() => void) | undefined;
   const { mcpCpApi } = loadSource(new URL('../src/lib/api/mcp.ts', import.meta.url), {
+    '../stores/approvalFeed.svelte': { approvalFeed: { user: 'u', owner: 'u', own() {}, publish: (rows: string[]) => rows } },
     './client': { api: { get(path: string, _signal: unknown, opts: { noDedupe?: boolean }) {
       assert.equal(path, '/mcp/approvals?status=pending');
       assert.equal(opts.noDedupe, true);

@@ -40,6 +40,7 @@
   import PaneDivider from '../PaneDivider.svelte';
   import { viewport } from '../../stores/viewport.svelte';
   import { pageNav } from './pageNav.svelte';
+  import { observeRowWidth } from './observeRowWidth';
   import { LIST_PANE, WIDE_LIST_PANE, fitPaneMax, loadPaneHidden, loadPaneW, nestedPush, paneKey, paneStorage, savePaneHidden, type PaneLegacy } from './paneKeys';
   import ListHost from './ListHost.svelte';
   import { LIST_DETAIL, LIST_HOST, type ListDetailCtx, type PaneHeader } from './context';
@@ -54,6 +55,9 @@
     open: boolean;
     /** Phone Back: return to the list (keep the selection; it stays marked). */
     onback: () => void;
+    /** A top-level pane hidden by its route can release the header before
+     *  ResizeObserver fires. Changing header tabs during delivery resizes it again. */
+    navVisible?: boolean;
     /** Phone: the open item's title after "‹ <name>" in PageHeader, when the
      *  page's header is shared by several views (Git: "#482 Fix the login"). */
     title?: string;
@@ -74,7 +78,7 @@
     testid?: string;
     children: Snippet;
   }
-  let { module, pane = 'list', name, open, onback, title, empty = false, wide = false, drawerBelow = 0, drawerOpen = $bindable(false), defaultWidth, legacy, list, detail, testid, children }: Props = $props();
+  let { module, pane = 'list', name, open, onback, navVisible, title, empty = false, wide = false, drawerBelow = 0, drawerOpen = $bindable(false), defaultWidth, legacy, list, detail, testid, children }: Props = $props();
 
   // svelte-ignore state_referenced_locally
   const range = wide ? WIDE_LIST_PANE : LIST_PANE;
@@ -113,29 +117,19 @@
     const prev = prevPhoneOpen;
     prevPhoneOpen = isPhoneOpen;
     if (!phone || empty || prev === isPhoneOpen) return;
-    if (isPhoneOpen) {
-      void tick().then(() => {
-        const active = document.activeElement as HTMLElement | null;
-        if (!canAutoFocus(mainEl) || mainEl?.contains(active)) return;
-        const heading = mainEl?.querySelector<HTMLElement>('h1, h2, h3');
-        if (heading) {
-          if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
-          heading.focus({ preventScroll: true });
-        } else {
-          mainEl?.focus({ preventScroll: true });
-        }
-      });
-    } else {
-      void tick().then(() => {
-        const active = document.activeElement as HTMLElement | null;
-        if (!canAutoFocus(listEl) || listEl?.contains(active)) return;
-        const target =
-          (lastListFocus && listEl?.contains(lastListFocus) ? lastListFocus : null) ??
-          listEl?.querySelector<HTMLElement>('[aria-selected="true"], [aria-current="true"], button:not([disabled]), [tabindex="0"]') ??
-          listEl;
-        target?.focus({ preventScroll: true });
-      });
-    }
+    void tick().then(() => {
+      const destination = isPhoneOpen ? mainEl : listEl;
+      if (!destination || !canAutoFocus(destination) || destination.contains(document.activeElement)) return;
+      let target: HTMLElement | null;
+      if (isPhoneOpen) {
+        target = destination.querySelector<HTMLElement>('h1, h2, h3');
+        if (target && !target.hasAttribute('tabindex')) target.tabIndex = -1;
+      } else {
+        target = destination.contains(lastListFocus) ? lastListFocus
+          : destination.querySelector<HTMLElement>('[aria-selected="true"], [aria-current="true"], button:not([disabled]), [tabindex="0"]');
+      }
+      (target ?? destination).focus({ preventScroll: true });
+    });
   });
 
   function setHidden(h: boolean): void {
@@ -174,7 +168,7 @@
   $effect(() =>
     pageNav.claim({
       depth,
-      active: () => visible() && rowW > 0,
+      active: () => visible() && (navVisible ?? rowW > 0),
       back: () => (phone && open && !empty ? { label: name, onclick: onback, title } : null),
       show: () => (!phone && (drawer || hidden) && !empty ? { label: name, onclick: () => setHidden(false) } : null),
       toggle: () => (!phone && !empty ? () => setHidden(drawer ? drawerOpen : !hidden) : null),
@@ -183,7 +177,7 @@
   );
 </script>
 
-<div class="ld" class:phone bind:clientWidth={rowW} data-testid={testid}>
+<div class="ld" class:phone use:observeRowWidth={(w) => rowW = Math.round(w)} data-testid={testid}>
   {#if !empty && drawer}
     <Drawer bind:open={drawerOpen} side="left" label={name} title={name}>
       <ListHost {ctx}>{@render list()}</ListHost>

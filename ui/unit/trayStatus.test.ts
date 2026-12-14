@@ -6,6 +6,19 @@ import { trayStatusCounts, trayStatusWriter } from '../src/lib/trayStatus.ts';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+test('tray counts one live wait per session without collapsing distinct alerts or sessions', () => {
+  const waiting = { read: false, kind: 'session', severity: 'info', source_key: 'session:s1:waiting' } as const;
+  const alert = { read: false, kind: 'system', severity: 'warn', source_key: null } as const;
+  const notices = [
+    waiting, { ...waiting, severity: 'warn' as const },
+    { ...waiting, source_key: 'session:s2:waiting' },
+    alert, alert,
+  ];
+  assert.equal(trayStatusCounts({ running: 0, approvalsCount: 0, notices }).needsYou, 4);
+  const seen = { ...waiting, read: true, created_at: '2026-01-02T00:00:00Z' };
+  assert.equal(trayStatusCounts({ running: 0, approvalsCount: 0, notices: [...notices, seen] }).needsYou, 3);
+});
+
 test('trayStatusCounts counts pending approvals, unread waiting session notices, and unread non-info alerts', () => {
   const counts = trayStatusCounts({
     running: 3,

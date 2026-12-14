@@ -3,10 +3,10 @@ import { apiCtx, seedWorkspace } from './seed';
 import { expectNoHorizontalOverflow, runBarCommand } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Help (#/walkthroughs) — section guides + the tour film (desktop-browser).
+// Help (#/walkthroughs) — section guides + the tour film (desktop browsers).
 //
 // The default view is the film + Getting started (never an empty pane); an
-// unreachable film shows its inline "can't load" state with Retry (network is
+// unreachable film shows its offline guidance with Retry (network is
 // stubbed so this never depends on GitHub); the rail search finds a guide by a
 // shortcut; ↑/↓ walk the rail; #/walkthroughs/<id> deep-links; "Open <module>"
 // routes; ⌘K has one "Open the … guide" command per README.
@@ -23,7 +23,7 @@ test.beforeAll(async () => {
 });
 
 test.beforeEach(async ({ page }, info) => {
-  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
+  test.skip(!['desktop-browser', 'desktop-webkit'].includes(info.project.name), 'desktop projects only');
   await page.addInitScript((id) => localStorage.setItem('otto_workspace', id as string), wsId);
   // The film streams from the internet: make it unreachable, deterministically.
   await page.route('**/walkthroughs/resolve**', (r) => r.fulfill({ status: 502, body: '{}' }));
@@ -66,7 +66,9 @@ test('opens on the film + Getting started; an unreachable film shows Retry, not 
   await expect(film).toBeVisible();
   const unavailable = page.getByTestId('tour-film-unavailable');
   await expect(unavailable).toBeVisible({ timeout: 20_000 });
-  await expect(unavailable).toContainText('can’t load');
+  await expect(unavailable).toContainText('Tour video unavailable');
+  await expect(unavailable).toContainText('The guides work offline.');
+  await expect(unavailable.getByRole('link', { name: 'Open in browser' })).toBeVisible();
   await unavailable.getByRole('button', { name: 'Retry' }).click();
   await expect(page.getByTestId('tour-film-unavailable')).toBeVisible({ timeout: 20_000 });
 

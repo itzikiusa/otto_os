@@ -16,6 +16,9 @@ class SessionUsageStore {
   bySession: Record<Id, SessionTotals | null> = $state({});
   /** Workspace rollup: session id → totals (sessions with usage only). */
   byWorkspace: Record<Id, Record<Id, SessionTotals>> = $state({});
+  /** Timestamp of the last successful workspace read. Never advance it on failure. */
+  workspaceReadAt: Record<Id, number> = $state({});
+  workspaceLoad: Record<Id, 'loading' | 'error' | 'ready'> = $state({});
   /** False once the daemon said usage tracking is unavailable. */
   available = $state(true);
 
@@ -43,16 +46,20 @@ class SessionUsageStore {
   /** Load the workspace rollup the inbox sorts by (throttled). */
   async loadWorkspace(wid: Id, force = false): Promise<void> {
     const t = Date.now();
+    if (this.workspaceLoad[wid] === 'loading') return;
     if (!force && t - (this.lastWorkspace.get(wid) ?? 0) < MIN_INTERVAL_MS) return;
     this.lastWorkspace.set(wid, t);
+    this.workspaceLoad[wid] = 'loading';
     try {
       const r = await api.get<WorkspaceSessionsUsage>(`/workspaces/${encodeURIComponent(wid)}/sessions/usage?days=30`);
       this.available = r.available;
       const map: Record<Id, SessionTotals> = {};
       for (const row of r.sessions) map[row.session_id] = row;
       this.byWorkspace = { ...this.byWorkspace, [wid]: map };
+      this.workspaceReadAt[wid] = Date.now();
+      this.workspaceLoad[wid] = 'ready';
     } catch {
-      /* keep what we had */
+      this.workspaceLoad[wid] = 'error';
     }
   }
 

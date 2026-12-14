@@ -71,3 +71,15 @@ test('switcherItems disambiguates same-named workspaces with searchable path suf
   assert.equal(items[0].title, '/work/main/otto');
   assert.equal(items[1].title, '/work/feat/otto');
 });
+
+test('shared workspace roots stay searchable and select the right id with similar workspace ids', () => {
+  const a = { id: '01M9TW-A-112233', name: 'App', root_path: 'C:\\projects\\src' };
+  const b = { ...a, id: '01M9TW-B-112233' };
+  const picked: string[] = [];
+  const items = switcherItems([a, b], [], new Map(), b.id, id => picked.push(id));
+  assert.deepEqual(items.map(item => item.label), ['App (src · A-112233)', 'App (src · B-112233)']);
+  assert.equal(items[1].searchText, b.root_path);
+  assert.equal(items[1].checked, true);
+  items[1].action?.();
+  assert.deepEqual(picked, [b.id]);
+});

@@ -9,8 +9,10 @@
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
+  import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import MethodTag, { methodWord } from './MethodTag.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
@@ -36,6 +38,7 @@
     onopen?: () => void;
   }
   let { views, onopen }: Props = $props();
+  const treeId = $props.id();
 
   interface TreeNode {
     col: ApiCollection;
@@ -240,6 +243,9 @@
     saveCollapsed();
   }
   function paneMenu(): MenuItem[] {
+    if (apiClient.home.needsWorkspace && isEmpty) {
+      return [{ label: 'Refresh collections', icon: 'refresh', action: () => void apiClient.loadAll() }];
+    }
     const items: MenuItem[] = [];
     if (canEdit) items.push({ label: 'New collection…', icon: 'folder', action: () => void newCollection(null) });
     if (apiClient.collections.length > 0) {
@@ -249,6 +255,8 @@
         { label: 'Collapse all folders', icon: 'chevronRight', action: () => setAllCollapsed(true) },
       );
     }
+    if (items.length > 0) items.push({ separator: true });
+    items.push({ label: 'Refresh collections', icon: 'refresh', action: () => void apiClient.loadAll({ force: true }) });
     return items;
   }
 
@@ -440,69 +448,88 @@
 
 <ListPane
   {views}
-  menu={canEdit || apiClient.collections.length > 0 ? paneMenu : undefined}
+  menu={canEdit || apiClient.collections.length > 0 || apiClient.requests.length > 0 ? paneMenu : undefined}
   searchRow={isEmpty ? undefined : searchField}
   filterRow={isEmpty ? undefined : methodChips}
   loading={isEmpty && apiClient.listsPending}
-  error={isEmpty ? apiClient.requestsLoadError : null}
+  error={isEmpty && !apiClient.home.needsWorkspace ? apiClient.requestsLoadError : null}
+  issue={apiClient.requestsIssue}
   onretry={() => void apiClient.loadAll()}
 >
-  <div
-    class="tree-wrap"
-    class:root-drop={dropTarget === '__ungrouped__'}
-    role="tree"
-    tabindex="-1"
-    aria-label="Collections"
-    style:--request-row-height={`${ROW_H - 1}px`}
-    ondragover={(e) => onDropZoneOver(e, null)}
-    ondragleave={(e) => onDropZoneLeave(e, '__ungrouped__')}
-    ondrop={(e) => onDropZoneDrop(e, null)}
-  >
-    {#if isEmpty}
-      <EmptyState
-        icon="folder"
-        title="No saved requests yet"
-        body="Choose Save in a request to add it here. Collections group requests by API or feature."
-      >
-        {#if canEdit}
-          <button class="btn ghost small" onclick={() => newCollection(null)}><Icon name="folder" size={12} />New collection</button>
-        {/if}
-      </EmptyState>
-    {:else if isFiltering && rows.length === 0}
-      <div class="state no-match">
-        No requests match{query.trim() ? ` “${query.trim()}”` : ''}{methodFilter !== 'ALL' ? ` (${methodFilter})` : ''}.
-        <button class="btn ghost small" onclick={() => { search = ''; methodFilter = 'ALL'; }}>Clear filters</button>
-      </div>
-    {:else}
-      <VirtualList items={rows} estimateHeight={ROW_H} class="tree" key={(r) => r.id} pinnedIndex={activeIndex} findText={rowFindText}>
-        {#snippet row(item: Row)}
-          {#if item.kind === 'col'}
-            {@render collectionNode(item.node, item.depth, item.open)}
-          {:else if item.kind === 'req'}
-            {@render requestRow(item.r, item.depth)}
-          {:else if item.kind === 'empty'}
-            <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, item.col.id)} ondragleave={(e) => onDropZoneLeave(e, item.col.id)} ondrop={(e) => onDropZoneDrop(e, item.col.id)}>
-              <button class="side-row-main empty-folder" class:drop-target={dropTarget === item.col.id} data-side-row style:--side-depth={item.depth + 1} onclick={() => newRequestIn(item.col)}>
-                Empty — add a request
-              </button>
-            </div>
-          {:else}
-            <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, null)} ondragleave={(e) => onDropZoneLeave(e, '__ungrouped__')} ondrop={(e) => onDropZoneDrop(e, null)}>
-              <div class="side-section-head ungrouped" class:drop-target={dropTarget === '__ungrouped__'}><span class="ssh-title">Ungrouped</span></div>
-            </div>
-          {/if}
-        {/snippet}
-      </VirtualList>
+  {#if isEmpty && apiClient.home.needsWorkspace}
+    <EmptyState icon="folder" title="Add a workspace to save requests"
+      body="Collections need a workspace where you can edit requests."
+      actionLabel="Add workspace" actionIcon="plus" onaction={() => (ui.newWorkspaceOpen = true)} />
+  {:else}
+    {#if !isEmpty && !apiClient.home.needsWorkspace && apiClient.requestsLoadError}
+      <LoadState
+        what="requests"
+        variant="compact"
+        loading={apiClient.loading}
+        error={apiClient.requestsLoadError}
+        issue={apiClient.requestsIssue}
+        empty={false}
+        onretry={() => void apiClient.loadAll({ force: true })}
+      />
     {/if}
-    <!-- Always mounted (A11y-5-15): a live region inserted WITH its text is silent. -->
+    <div
+      class="tree-wrap"
+      class:root-drop={dropTarget === '__ungrouped__'}
+      role={rows.length ? 'tree' : 'group'}
+      tabindex="-1"
+      aria-label="Collections"
+      style:--request-row-height={`${ROW_H - 1}px`}
+      ondragover={(e) => onDropZoneOver(e, null)}
+      ondragleave={(e) => onDropZoneLeave(e, '__ungrouped__')}
+      ondrop={(e) => onDropZoneDrop(e, null)}
+    >
+      {#if isEmpty}
+        <EmptyState
+          icon="folder"
+          title="No saved requests yet"
+          body="Choose Save in a request to add it here. Collections group requests by API or feature."
+        >
+          {#if canEdit}
+            <button class="btn ghost small" onclick={() => newCollection(null)}><Icon name="folder" size={12} />New collection</button>
+          {/if}
+        </EmptyState>
+      {:else if isFiltering && rows.length === 0}
+        <div class="state no-match">
+          No requests match{query.trim() ? ` “${query.trim()}”` : ''}{methodFilter !== 'ALL' ? ` (${methodFilter})` : ''}.
+          <button class="btn ghost small" onclick={() => { search = ''; methodFilter = 'ALL'; }}>Clear filters</button>
+        </div>
+      {:else}
+        <VirtualList items={rows} estimateHeight={ROW_H} class="tree" key={(r) => r.id} pinnedIndex={activeIndex} findText={rowFindText}>
+          {#snippet row(item: Row)}
+            {#if item.kind === 'col'}
+              {@render collectionNode(item.node, item.depth, item.open)}
+            {:else if item.kind === 'req'}
+              {@render requestRow(item.r, item.depth)}
+            {:else if item.kind === 'empty'}
+              <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, item.col.id)} ondragleave={(e) => onDropZoneLeave(e, item.col.id)} ondrop={(e) => onDropZoneDrop(e, item.col.id)}>
+                <button class="side-row-main empty-folder" role="treeitem" aria-selected="false" aria-level={item.depth + 1} class:drop-target={dropTarget === item.col.id} data-side-row style:--side-depth={item.depth + 1} onclick={() => newRequestIn(item.col)}>
+                  Empty — add a request
+                </button>
+              </div>
+            {:else}
+              <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, null)} ondragleave={(e) => onDropZoneLeave(e, '__ungrouped__')} ondrop={(e) => onDropZoneDrop(e, null)}>
+                <div class="side-section-head ungrouped" class:drop-target={dropTarget === '__ungrouped__'}><span class="ssh-title">Ungrouped</span></div>
+              </div>
+            {/if}
+          {/snippet}
+        </VirtualList>
+      {/if}
+    </div>
+    <!-- Announce filter results across both the tree and its empty state. -->
     <span class="sr-only" role="status">{isFiltering ? plural(reqCount, 'matching request') : ''}</span>
-  </div>
+  {/if}
 </ListPane>
 
 {#snippet collectionNode(node: TreeNode, depth: number, isOpen: boolean)}
   <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, node.col.id)} ondragleave={(e) => onDropZoneLeave(e, node.col.id)} ondrop={(e) => onDropZoneDrop(e, node.col.id)}>
-    <div class="side-row col-head" class:drop-target={dropTarget === node.col.id} style:--side-depth={depth}>
-      <button use:rowMenu class="side-row-main col-toggle" data-side-row data-side-toggle role="treeitem" aria-level={depth + 1} aria-selected="false" aria-expanded={isOpen} onclick={() => toggle(node.col.id)} oncontextmenu={(e) => collectionMenu(e, node.col)}>
+    <div class="side-row col-head" role="treeitem" tabindex="-1" aria-level={depth + 1} aria-selected="false"
+      aria-labelledby={`${treeId}-col-${node.col.id}`} aria-expanded={isOpen} class:drop-target={dropTarget === node.col.id} style:--side-depth={depth}>
+      <button use:rowMenu class="side-row-main col-toggle" id={`${treeId}-col-${node.col.id}`} data-side-row data-side-toggle aria-expanded={isOpen} onclick={() => toggle(node.col.id)} oncontextmenu={(e) => collectionMenu(e, node.col)}>
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
         <Icon name="folder" size={14} />
         <span class="side-row-title col-name" title={node.col.name}>{node.col.name}</span>
@@ -518,14 +545,15 @@
 
 {#snippet requestRow(r: ApiRequest, depth: number)}
   <div class="vrow" role="none">
-    <div class="side-row req-row" class:selected={activeRequestId === r.id} class:dragging={draggedReqId === r.id} style:--side-depth={depth + 1}>
+    <div class="side-row req-row" role="treeitem" tabindex="-1" aria-level={depth + 1}
+      aria-labelledby={`${treeId}-req-${r.id}`} aria-selected={activeRequestId === r.id}
+      class:selected={activeRequestId === r.id} class:dragging={draggedReqId === r.id} style:--side-depth={depth + 1}>
       <button
         use:rowMenu
         class="side-row-main req-open"
+        id={`${treeId}-req-${r.id}`}
         data-side-row
-        role="treeitem"
-        aria-level={depth + 1}
-        aria-selected={activeRequestId === r.id}
+        aria-current={activeRequestId === r.id ? 'true' : undefined}
         draggable={canEdit}
         ondragstart={(e) => onReqDragStart(e, r)}
         ondragend={onReqDragEnd}

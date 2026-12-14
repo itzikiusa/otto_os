@@ -156,18 +156,20 @@
   class:compact
   data-testid="nav-ws-switcher"
   aria-haspopup="menu"
-  aria-label={`${cur?.name ?? 'No workspace'}, ${folder}${elsewhereCount > 0 ? `, ${elsewhereCount} waiting in other workspaces` : ''} — switch workspace`}
   title={[cur ? `${cur.root_path} — switch, add or manage workspaces` : 'Switch, add or manage workspaces', elsewhereTip].filter(Boolean).join(' · ')}
   onclick={open}
   oncontextmenu={(e) => (cur ? ctxMenu.show(e, curItems()) : open(e))}
 >
   <span class="ws-tile" style:--ws-tile={tileTint} aria-hidden="true">{tileText}</span>
-  {#if !compact}
+  {#if compact}
+    <span class="sr-only">{cur?.name ?? 'No workspace'}</span>
+  {:else}
     <span class="ws-text">
       <span class="ws-name">{cur?.name ?? 'No workspace'}</span>
-      <span class="ws-sub" use:fitPath={folder}></span>
+      <span class="ws-sub" aria-hidden="true" use:fitPath={folder}></span>
     </span>
   {/if}
+  <span class="sr-only">, {folder}{elsewhereCount > 0 ? `, ${elsewhereCount} waiting in other workspaces` : ''} — switch workspace</span>
   {#if elsewhereCount > 0}
     <span class="ws-else" title={elsewhereTip} aria-hidden="true">{elsewhereCount}</span>
   {/if}

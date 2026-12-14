@@ -16,6 +16,13 @@ import { expectFullyInViewport, expectNoHorizontalOverflow, openApiEditor, openP
 
 let wsEmpty = '';
 let wsFull = '';
+// Lists span every workspace, including other workers' beforeAll fixtures.
+// Give the visible items distinct names so a strict locator selects our row.
+const itemName = (label: string) => `${label} ${wsFull.slice(-8)}`;
+// Another worker can already have an active environment. It must not
+// resolve this fixture's variables before the user selects Env 07.
+const baseVariable = () => `base_url_${wsFull.slice(-8)}`;
+const invoiceUrl = () => `{{${baseVariable()}}}/v1/invoices/{{invoice_id}}`;
 
 async function post(ctx: APIRequestContext, url: string, data: unknown): Promise<any> {
   const r = await ctx.post(url, { data });
@@ -28,14 +35,14 @@ test.beforeAll(async () => {
   wsEmpty = await seedWorkspace(s.ctx, s.base);
   wsFull = await seedWorkspace(s.ctx, s.base);
   const api = `${s.base}/api/v1/workspaces/${wsFull}/api-client`;
-  const col = await post(s.ctx, `${api}/collections`, { name: 'Billing' });
+  const col = await post(s.ctx, `${api}/collections`, { name: itemName('Billing') });
   await post(s.ctx, `${api}/requests`, {
-    collection_id: col.id, name: 'Get invoice', method: 'GET',
-    url: '{{base_url}}/v1/invoices/{{invoice_id}}', headers: [], query: [], body_mode: 'none', body: '', auth: { type: 'none' },
+    collection_id: col.id, name: itemName('Get invoice'), method: 'GET',
+    url: invoiceUrl(), headers: [], query: [], body_mode: 'none', body: '', auth: { type: 'none' },
   });
   // Enough environments to overflow the window: the switcher must clamp + scroll.
   for (let i = 0; i < 40; i++) {
-    await post(s.ctx, `${api}/environments`, { name: `Env ${String(i).padStart(2, '0')}`, variables: { base_url: `https://env${i}.example.com` } });
+    await post(s.ctx, `${api}/environments`, { name: itemName(`Env ${String(i).padStart(2, '0')}`), variables: { [baseVariable()]: `https://env${i}.example.com` } });
   }
   await s.ctx.dispose().catch(() => {});
 });
@@ -62,18 +69,18 @@ test('environment switcher clamps into the window and drives {{variable}} values
   await page.setViewportSize({ width: 1280, height: 600 });
   await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), wsFull);
   await openApiEditor(page);
-  await page.locator('.req-open', { hasText: 'Get invoice' }).click();
+  await page.locator('.req-open', { hasText: itemName('Get invoice') }).click();
 
   const vars = page.locator('.vars');
-  await expect(vars.locator('.var-chip.missing')).toHaveCount(2); // no active env yet
+  await expect(vars.locator('.var-chip.missing')).toHaveCount(2); // neither variable has been supplied by this fixture yet
   await page.getByRole('button', { name: /^Environment:/ }).click();
   const menu = page.locator('.ctx-menu');
   await page.waitForTimeout(100); // post-render clamp (rAF)
   await expectFullyInViewport(page, menu, 'environment menu');
-  await menu.getByRole('menuitem', { name: 'Env 07' }).click();
+  await menu.getByRole('menuitem', { name: itemName('Env 07') }).click();
 
-  await expect(page.getByRole('button', { name: 'Environment: Env 07' })).toBeVisible();
-  await expect(vars.locator('.var-chip', { hasText: 'base_url' })).toContainText('https://env7.example.com');
+  await expect(page.getByRole('button', { name: itemName('Environment: Env 07') })).toBeVisible();
+  await expect(vars.locator('.var-chip', { hasText: baseVariable() })).toContainText('https://env7.example.com');
   await expect(vars.locator('.var-chip.missing')).toHaveCount(1);
   await expect(vars.locator('.var-chip.missing')).toContainText('invoice_id');
 });
@@ -86,18 +93,18 @@ test('⌘S on a new request opens the save sheet; ⌘D duplicates into a new tab
   await page.keyboard.press('ControlOrMeta+s');
   const dlg = page.getByRole('dialog', { name: 'Save request' });
   await expect(dlg).toBeVisible();
-  await dlg.getByLabel('Name').fill('Ping');
-  await dlg.getByLabel('Save to').selectOption({ label: 'Billing' });
+  await dlg.getByLabel('Name').fill(itemName('Ping'));
+  await dlg.getByLabel('Save to').selectOption({ label: itemName('Billing') });
   await dlg.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(page.locator('.req-open', { hasText: 'Ping' })).toBeVisible();
-  await expect(page.locator('.where')).toContainText('Billing');
+  await expect(page.locator('.req-open', { hasText: itemName('Ping') })).toBeVisible();
+  await expect(page.locator('.where')).toContainText(itemName('Billing'));
 
   const tabs = page.locator('.req-tab');
   const before = await tabs.count();
   await page.getByLabel('Request URL').click();
   await page.keyboard.press('ControlOrMeta+d');
   await expect(tabs).toHaveCount(before + 1);
-  await expect(page.getByLabel('Request name')).toHaveValue('Ping copy');
+  await expect(page.getByLabel('Request name')).toHaveValue(`${itemName('Ping')} copy`);
   await expect(page.locator('.where')).toContainText('Not saved');
 });
 
@@ -107,9 +114,9 @@ test('phone: no horizontal scroll, and the list is one tap away', async ({ page 
   await openApiEditor(page);
   await expectNoHorizontalOverflow(page);
   await page.getByRole('button', { name: 'Back to Collections', exact: true }).click();
-  await expect(page.locator('.req-open', { hasText: 'Get invoice' })).toBeVisible();
+  await expect(page.locator('.req-open', { hasText: itemName('Get invoice') })).toBeVisible();
   await expectNoHorizontalOverflow(page);
-  await page.locator('.req-open', { hasText: 'Get invoice' }).click();
-  await expect(page.getByLabel('Request URL')).toHaveValue('{{base_url}}/v1/invoices/{{invoice_id}}');
+  await page.locator('.req-open', { hasText: itemName('Get invoice') }).click();
+  await expect(page.getByLabel('Request URL')).toHaveValue(invoiceUrl());
   await expectNoHorizontalOverflow(page);
 });

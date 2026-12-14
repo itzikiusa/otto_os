@@ -5,6 +5,7 @@
   // / Stop, rows with state word, health, image and ports, and the count in
   // the footer. Rows draw their own three lines with the global .side-row
   // classes (one look, one keyboard walk).
+  import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
@@ -100,7 +101,6 @@
     collapsed = { ...collapsed, [key]: !collapsed[key] };
   }
 
-
   function openRowMenu(e: MouseEvent, c: ContainerSummary): void {
     e.preventDefault();
     const st = c.state.toLowerCase();
@@ -131,15 +131,6 @@
     }
     items.push({ label: 'Remove container…', icon: 'trash', danger: true, action: () => onaction(c, 'remove') });
     ctxMenu.show(e, items);
-  }
-
-  function dotToneClass(state: string): string {
-    const info = containerStateInfo(state);
-    if (info.tone === 'ok') return 'ct-dot-ok';
-    if (info.tone === 'warn') return 'ct-dot-warn';
-    if (info.tone === 'bad') return 'ct-dot-bad';
-    if (info.tone === 'info') return 'ct-dot-info';
-    return 'ct-dot-idle';
   }
 </script>
 
@@ -275,20 +266,19 @@
                 oncontextmenu={(e) => openRowMenu(e, c)}
                 use:rowMenu
               >
-                <span class="ct-dot {dotToneClass(c.state)}" class:live={st.live} title={st.label} aria-hidden="true"></span>
                 <span class="side-row-text">
                   <span class="ct-item-top">
                     <span class="side-row-title ct-item-name" dir="auto" title={c.name}>{c.name}</span>
-                    <span class="ct-item-state" data-testid="container-state">{st.label}</span>
-                    {#if health}
-                      <span class="ct-health ct-health-{health.tone}" title={`Health: ${health.label}`}>{health.label}</span>
-                    {/if}
+                    <Badge tone={st.tone} label={st.label} dot live={st.live} testid="container-state" />
                   </span>
                   <span class="side-row-meta ct-item-sub">
                     <span class="ct-item-image" dir="ltr" title={c.image}>{c.image}</span>
                     {#if item.service && item.service !== c.name}
                       <span aria-hidden="true">·</span>
-                      <span class="ct-item-svc">{item.service}</span>
+                      <span class="ct-item-svc" title={item.service}>{item.service}</span>
+                    {/if}
+                    {#if health}
+                      <Badge tone={health.tone} label={health.label} variant="outline" testid="container-health" />
                     {/if}
                   </span>
                   {#if busy}
@@ -298,7 +288,7 @@
                   {/if}
                 </span>
               </button>
-              <button type="button" class="icon-btn side-row-more" tabindex="-1" aria-label="{c.name} actions" title="More" onclick={(e) => openRowMenu(e, c)}>
+              <button type="button" class="icon-btn side-row-more" tabindex="-1" aria-haspopup="menu" aria-label="{c.name} actions" title="More" onclick={(e) => openRowMenu(e, c)}>
                 <Icon name="more" size={14} />
               </button>
             </div>
@@ -348,10 +338,16 @@
   }
   .ct-state-filter {
     display: flex;
+    flex-wrap: wrap;
     inline-size: 100%;
   }
   .ct-state-filter > button {
-    flex: 1;
+    display: inline-flex;
+    flex: 1 0 auto;
+    align-items: center;
+    white-space: nowrap;
+    padding-inline: 6px;
+    min-block-size: 1.7em;
     justify-content: center;
     gap: 4px;
   }
@@ -380,11 +376,16 @@
     flex: 1;
     min-block-size: 0;
   }
+  /* Leave room for the full touch target (app.css extends it by 6px).
+     Otherwise WebKit adds a horizontal scrollbar to the virtual list. */
+  @media (pointer: coarse) {
+    .ct-row.selected > .side-row-more { margin-inline-end: 6px; }
+  }
   .ct-stack-head {
     position: static;
   }
-  /* Three lines (name · state · health / image · service / ports): the row
-     grows past the two-line 44 px and the dot sits on the first line. */
+  /* State and health share the detail badges on separate lines so a long
+     name and image can each yield space without displacing the status. */
   .ct-item {
     align-items: flex-start;
     padding-block: 6px;
@@ -397,24 +398,6 @@
   }
   .ct-item-name {
     flex: 1;
-  }
-  .ct-item-state {
-    flex: none;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .ct-health {
-    flex: none;
-    font-size: var(--fs-xs);
-  }
-  .ct-health-ok {
-    color: var(--success);
-  }
-  .ct-health-bad {
-    color: var(--danger);
-  }
-  .ct-health-warn {
-    color: var(--warning);
   }
   .ct-item-sub {
     display: flex;
@@ -429,8 +412,12 @@
     white-space: nowrap;
     font-family: var(--font-mono);
   }
+  .ct-item-sub :global(.badge) { margin-inline-start: auto; }
   .ct-item-svc {
     flex: none;
+    max-inline-size: 32%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .ct-item-meta {
     overflow: hidden;
@@ -444,35 +431,5 @@
   }
   .ct-item-busy {
     color: var(--warning);
-  }
-  .ct-dot {
-    flex: none;
-    inline-size: 8px;
-    block-size: 8px;
-    margin-block-start: 6px;
-    border-radius: 50%;
-  }
-  .ct-dot-ok {
-    background: var(--status-working);
-  }
-  .ct-dot-warn {
-    background: var(--status-warn);
-  }
-  .ct-dot-bad {
-    background: var(--status-exited);
-  }
-  .ct-dot-info {
-    background: var(--info);
-  }
-  .ct-dot-idle {
-    background: var(--status-idle);
-  }
-  .ct-dot.live {
-    animation: otto-pulse 1.8s ease-in-out infinite;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .ct-dot.live {
-      animation: none;
-    }
   }
 </style>

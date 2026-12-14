@@ -445,13 +445,12 @@
     class="nav-search"
     onclick={() => { ui.navDrawerOpen = false; ui.openPalette('commands'); }}
     title="Quick jump or run a command (⌘K)"
-    aria-label="Quick jump"
     aria-keyshortcuts="Meta+K"
     data-testid="nav-quick-jump"
   >
     <Icon name="search" size={16} />
     <span class="grow ellipsis">Quick jump…</span>
-    <kbd>⌘K</kbd>
+    <kbd aria-hidden="true">⌘K</kbd>
   </button>
   <NavNowSlot />
   <div

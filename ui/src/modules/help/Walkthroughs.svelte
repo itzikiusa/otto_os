@@ -55,12 +55,12 @@
   let texts = $state<Map<string, GuideSection> | null>(null);
   let textsError = $state<string | null>(null);
   // The guide renderer (markdown) comes with the text: nothing renders before it.
-  let renderGuideHtml: (body: string) => string = () => '';
+  let reader: typeof import('./render');
   function loadTexts(): void {
     textsError = null;
     Promise.all([import('./sections'), import('./render')]).then(
       ([m, r]) => {
-        renderGuideHtml = r.renderGuideHtml;
+        reader = r;
         texts = new Map(m.GUIDES.map((g) => [g.id, g]));
       },
       (e: unknown) => (textsError = e instanceof Error ? e.message : String(e)),
@@ -129,7 +129,7 @@
     if (!full) return '';
     let h = htmlCache.get(full.id);
     if (h === undefined) {
-      h = renderGuideHtml(full.body);
+      h = reader.renderGuideHtml(full.body);
       htmlCache.set(full.id, h);
     }
     return h;
@@ -168,22 +168,9 @@
   // ---- search ----
   // Store the reading position on this history entry only. A fresh Help visit
   // gets a fresh search. A paragraph anchor also survives changes in width.
-  type Reading = { id: string; query: string; top: number; anchor: number; offset: number };
-  const saved: Reading | undefined = history.state?.ottoGuide;
-  const blocks = () => [...(mainEl?.querySelectorAll<HTMLElement>('.guide-body :is(h2,h3,h4,p,li,pre,table)') ?? [])];
+  const saved: import('./render').Reading | undefined = history.state?.ottoGuide;
   function openModule(path: string) {
-    if (mainEl) {
-      const top = mainEl.getBoundingClientRect().top;
-      const items = blocks();
-      const anchor = items.findIndex(el => el.getBoundingClientRect().bottom > top);
-      const offset = anchor < 0 ? 0 : items[anchor].getBoundingClientRect().top - top;
-      const reading: Reading = { id: selectedId, query, top: mainEl.scrollTop, anchor, offset };
-      try {
-        history.replaceState({ ...history.state, ottoGuide: reading }, '');
-      } catch {
-        // A webview with unavailable history must still open the module.
-      }
-    }
+    if (mainEl && texts) reader.saveReading(mainEl, selectedId, query);
     router.go(path);
   }
   let query = $state(saved?.id === (router.parts[1] ?? DEFAULT_GUIDE_ID) ? saved.query : '');
@@ -192,9 +179,25 @@
     if (returned || !saved || !mainEl || !texts || (FILM === undefined && !filmError)) return;
     returned = true;
     if (saved.id !== selectedId) return;
-    const el = mainEl;
-    const anchor = blocks()[saved.anchor];
-    el.scrollTop = anchor ? el.scrollTop + anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.offset : saved.top;
+    reader.restoreReading(mainEl, saved);
+  });
+
+  // Typing filters the list without moving the article. Only following a
+  // body result moves it, once the hash change and the detail pane are ready.
+  let pending = $state.raw<{ id: string; query: string } | null>(null);
+  function follow(id: string, replace = false) {
+    const body = searching && hits.find(h => h.section.id === id)?.match?.kind === 'body';
+    pending = body ? { id, query } : null;
+    open(id, replace);
+  }
+  $effect(() => {
+    void query;
+    mainEl?.querySelector('[data-guide-match]')?.removeAttribute('data-guide-match');
+  });
+  $effect(() => {
+    if (!pending || pending.id !== param || !mainEl || !texts) return;
+    if (pending.query === query) reader.revealMatch(mainEl, query);
+    pending = null;
   });
   let searchEl: HTMLInputElement | undefined = $state();
   // Search the synchronous guide index immediately (titles, summaries, groups,
@@ -252,7 +255,7 @@
       const top = railOrder[0];
       if (top) {
         e.preventDefault();
-        open(top);
+        follow(top);
       }
       return;
     }
@@ -271,7 +274,7 @@
     if (!next) return;
     // Arrow browsing replaces the history entry (Back leaves the page, not
     // every guide you arrowed past); on a phone it only moves focus.
-    if (!viewport.navDrawer) open(next, true);
+    if (!viewport.navDrawer) follow(next, true);
     void tick().then(() => focusRow(next));
   }
 
@@ -290,7 +293,7 @@
       data-guide={g.id}
       data-testid="guide-row"
       aria-current={g.id === selectedId ? 'page' : undefined}
-      onclick={() => open(g.id)}
+      onclick={() => follow(g.id)}
       onkeydown={onRailKey}
     >
       <span class="side-row-text">
@@ -535,6 +538,10 @@
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+  }
+  .guide-body :global([data-guide-match]) {
+    background: var(--accent-soft);
+    outline: 2px solid var(--accent-soft);
   }
   .guide-body :global(.table-wrap:focus-visible) {
     outline: 2px solid var(--accent-text);

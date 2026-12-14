@@ -20,7 +20,7 @@ test('file deletion confirmation keeps the skill shown in the question', async (
 test('save completing after selecting another skill cannot replace its body or files', async () => {
   const response = deferred<unknown>(); let published = 0;
   const state = componentFunctions(new URL('../src/modules/skills-lab/SkillEditor.svelte', import.meta.url), ['save'], {
-    editable: true, saving: false, loading: false, loadError: null, binary: false, dirty: true,
+    editable: true, conflict: null, saving: false, loading: false, loadError: null, binary: false, dirty: true,
     name: 'original', source: 'library', currentFile: 'SKILL.md', content: 'old submitted', original: 'old', loadGeneration: 1, disposed: false,
     skillLabApi: { putFile: () => response.promise }, onsaved() { published++; }, toasts: quiet, toastError() {}, sha256Hex: () => 'base',
     noteKeptCopies() {},
@@ -98,7 +98,7 @@ test('provider comparison cannot cache old text under a different selected skill
 test('unchanged save acknowledges only submitted text while newer typing stays dirty',async()=>{
   const response=deferred<any>();let body='';
   const state=componentFunctions(new URL('../src/modules/skills-lab/SkillEditor.svelte',import.meta.url),['save'],{
-    editable:true,saving:false,loading:false,loadError:null,binary:false,dirty:true,name:'same',source:'library',currentFile:'SKILL.md',
+    editable:true,conflict:null,saving:false,loading:false,loadError:null,binary:false,dirty:true,name:'same',source:'library',currentFile:'SKILL.md',
     content:'submitted',original:'old',loadGeneration:1,disposed:false,skillLabApi:{putFile:()=>response.promise},
     onsaved(_files:unknown,md:string){body=md;},toasts:quiet,toastError(){},sha256Hex:()=>'base',noteKeptCopies(){},
   });

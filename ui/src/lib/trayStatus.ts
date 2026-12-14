@@ -15,6 +15,25 @@ export interface TrayStatusCounts {
 
 export type TrayStatusSink = (running: number, needsYou: number) => void | Promise<void>;
 
+type TrayNotice = Pick<Notice, 'read' | 'kind' | 'severity' | 'source_key'> & Partial<Pick<Notice, 'id' | 'created_at'>>;
+
+/** A reconnect can replay a wait with another notice ID. Share the
+ *  newest revision between the popover and the menu glyph. Other alerts
+ *  are independent even when they have the same title or source. */
+export function trayNotices<T extends TrayNotice>(input: readonly T[]): T[] {
+  const rows = new Map<string | number, T>();
+  for (const n of input) {
+    const key = n.kind === 'session' && /^session:.+:waiting$/.test(n.source_key ?? '')
+      ? n.source_key!
+      : n.id ? 'notice:' + n.id : rows.size;
+    const prev = rows.get(key);
+    if (!prev || (Date.parse(n.created_at ?? '') || 0) > (Date.parse(prev.created_at ?? '') || 0)) {
+      rows.set(key, n);
+    }
+  }
+  return [...rows.values()];
+}
+
 /** Tauri sink: lazily imports the invoke bridge; failures are swallowed (an
  *  older shell or plain browser must never break the page). */
 export const tauriTrayStatusSink: TrayStatusSink = async (running, needsYou) => {
@@ -34,11 +53,11 @@ export const tauriTrayStatusSink: TrayStatusSink = async (running, needsYou) => 
  */
 export function trayStatusCounts(input: {
   running: number;
-  notices: readonly Pick<Notice, 'read' | 'kind' | 'severity' | 'source_key'>[];
+  notices: readonly TrayNotice[];
   approvalsCount: number;
 }): TrayStatusCounts {
   let noticeNeeds = 0;
-  for (const n of input.notices) {
+  for (const n of trayNotices(input.notices)) {
     if (n.read) continue;
     const isWaiting = n.kind === 'session' && (n.source_key ?? '').endsWith(':waiting');
     if (isWaiting || n.severity !== 'info') noticeNeeds += 1;

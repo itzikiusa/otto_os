@@ -34,6 +34,8 @@ test('provider recheck announces pending and failed detection, then recovers wit
   const coach = page.locator('.coach');
   const recheck = coach.getByRole('button', { name: 'Re-check', exact: true });
   await expect(recheck).toBeVisible({ timeout: 60_000 });
+  await expect(coach).toContainText('After installing one, choose Re-check.');
+  await expect(coach.getByRole('button', { name: 'Start your first agent' })).toBeDisabled();
   phase = 'fail';
   await recheck.focus();
   await page.keyboard.press('Enter');
@@ -67,6 +69,10 @@ test('folder picker keeps a deliberate workspace name through error retry and ke
   const browse = coach.getByRole('button', { name: 'Browse…', exact: true });
   await browse.click();
   const dialog = page.getByRole('dialog', { name: 'Choose project directory' });
+  const alert = dialog.getByRole('alert');
+  await expect(alert.getByText('Couldn’t open this folder. Retry or choose another folder.')).toBeVisible();
+  await expect(dialog.getByText('Synthetic folder unavailable')).toBeHidden();
+  await alert.getByText('Technical details', { exact: true }).click();
   await expect(dialog.getByText('Synthetic folder unavailable')).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Use this folder', exact: true })).toBeDisabled();
   fail = false;

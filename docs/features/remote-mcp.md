@@ -10,7 +10,204 @@ Claude Code can connect directly over HTTPS on your LAN. For the paired stdio br
 4. In the trusted project root, paste the configuration into `.mcp.json`. If it exists, merge the new entry under `mcpServers`. Keep the literal `${OTTO_REMOTE_TOKEN}` reference. Never put a token in project files.
 5. Choose **Copy zsh command** and run it from the project directory. Paste the token at the hidden prompt, approve the project server in Claude Code, then check `/mcp`. This sets `NODE_EXTRA_CA_CERTS` for the launched process. If you already use a company CA bundle, use a separate combined PEM file containing both certificates instead of replacing the company bundle.
 
-An ordinary app update preserves the certificate. If the LAN addresses change, the daemon may reissue it on restart. Verify the new fingerprint, replace `~/otto-lan.pem`, update the URL if needed and restart Claude Code. Copying from Otto does not automatically change files on other computers.
+Otto is designed to keep the certificate during an app update. If the LAN addresses change, the daemon may reissue it on restart. Verify the new fingerprint, replace `~/otto-lan.pem`, update the URL if needed and restart Claude Code. Copying from Otto does not automatically change files on other computers.
+
+## Check a shared setup
+
+When using instructions such as `Otto-Claude-Code.zip`, check the actual
+connection type and the version installed on **each** computer. An older
+example might use an address from the author's Mac. Compare it with the
+current address shown in **Settings → Daemon** on the Mac running Otto.
+Keep any existing listener settings unchanged during diagnosis.
+
+| What the client uses | Where it runs | What to compare |
+| --- | --- | --- |
+| Direct HTTP or HTTPS | The client talks to Otto itself. | The host's active address, port and `/api/v1/mcp/http` path. An example such as `otto.local` works only when it resolves to that host on the client network. |
+| Local stdio bridge | The client starts its helper on the same computer. | The installed helper and the local Otto version. Reconnect the affected client if that helper exited during an update. |
+| Paired remote bridge | The helper runs on the client Mac and reaches another Mac's Otto. | The saved computer and the active address on the remote Mac. |
+
+In a client address, `localhost` and `127.0.0.1` mean the computer running
+that client. They do not name a different Otto host. A refusal from
+`localhost` says nothing about whether that other Mac is reachable.
+
+On the Otto host open **MCP → Tools → Connect an external client →
+Connection troubleshooting**. Choose the client transport to see which
+computer to check. For a paired bridge, compare **Settings → Remote
+computers** on the client with **Settings → Daemon** on the host. If you
+change the transport, the client observations reset so a previous
+connection’s timing stays out of the new summary.
+
+Choose the message shown by the affected client. A missing server or
+unsupported transport is a setup issue. A
+refusal is a connection issue. A version negotiation timeout means the
+client did not finish initialization in time. Enter the reported duration,
+for example `5000` for a 5000 ms timeout. A connected client with no tools
+needs a catalog check. Compare the enabled tools and refresh the client
+catalog. If the installed version cannot use its configured transport,
+use a supported setup such as the paired bridge where available.
+
+Check the tool list **in the affected client**. Choose **Tools visible** or
+**Tools missing** to record what you saw and when you recorded it. A catalog
+retry in Otto leaves this observation alone. Changing the symptom clears
+the tool check. Each phase keeps its own elapsed time. Switching back to
+initialization restores the time you entered for that phase. Reloading the
+page clears the whole report.
+
+Before repeating an interrupted action, check **MCP → Activity** and
+the destination. The action may already have finished. Check pending
+approvals separately.
+
+**Copy connection summary** includes only the displayed diagnostic text.
+Client observations are optional and unverified. The measured local
+catalog duration and last successful catalog read describe Otto's own
+view. Neither proves another computer connected. Share the summary and
+version numbers instead of raw client logs or configuration files.
+
+### Separate a client restart from host downtime
+
+Record a separate summary for each affected connection. A restart of a
+local app can stop its helper, while a direct HTTP client connected to
+another host has no dependency on that helper. A restart or sleep of the
+computer **hosting** Otto can interrupt every client using it.
+
+| Reported state | Next step |
+| --- | --- |
+| Client reconnecting | Note whether that client reconnects automatically. Check its tool list afterward. Leave working clients alone. |
+| Local service unavailable | Keep the client open while Otto restarts. Once Otto returns, check the connection and tool names in that client. [Automatic refresh](#when-tools-refresh-automatically) depends on the helper and client. |
+| Local bridge closed | A refresh cannot reopen a closed connection. [Resume standalone Codex](#resume-standalone-codex-after-a-local-helper-exits) or follow the [local recovery steps for Otto Threads or Claude Code](mcp-control-plane.md#recover-a-local-mcp-connection). Leave working clients alone. |
+| Paired bridge closed | The helper (`ottod mcp-server --remote …`) runs on the client Mac, and a catalog refresh cannot reopen closed standard streams. Check the saved host in **Settings → Remote computers** on the client Mac, then reconnect or restart only the affected client once the remote host is reachable. |
+| Host unavailable | Check whether the host is awake, on the expected network and finished updating. Record when it was last reachable. |
+| Host configuration changed | Compare the current host address with the saved destination. Confirm the change with the host owner before updating the client. |
+| Access denied | Stop automatic retries from the affected client. Ask the host owner to review its access. |
+
+These are reports entered by a person. Refreshing the Otto catalog updates
+the local measurement only. Keep the client observation until you have
+checked the client itself. Changing transports clears the old observation.
+
+### When tools refresh automatically
+
+An updated local session helper (`ottod mcp-tools`) retries temporary catalog
+errors. When it uses the configured `127.0.0.1` port and the daemon’s data
+directory, it starts watching the local startup marker after its first tool
+listing. If the helper stays running, it reads the catalog again when the
+marker changes after a restart and sends
+`notifications/tools/list_changed`, even when idle. It can also send that
+notice when it detects a changed list after a tool call.
+
+The client decides whether to fetch the new list automatically. If the list
+looks stale, request a fresh list in that client once Otto is available.
+The local and paired `ottod mcp-server` bridges, direct HTTP or HTTPS clients
+and helpers from the released v0.7.25 build do not use this restart watcher.
+
+### Resume standalone Codex after a local helper exits
+
+**Check the connection status even if new tools appear.** In three offline
+trials with standalone Codex CLI 0.177.4 and a local `ottod mcp-tools`
+helper, `/mcp verbose` showed `otto: failed (2 tools)` after the helper exited.
+A short-lived helper fetched the new list, but the conversation stayed
+disconnected.
+
+1. Once Otto is available, run `/mcp verbose` in the affected conversation.
+   Check the status beside the Otto server name. A tool count alone cannot
+   tell you whether the connection recovered.
+2. If the helper exited and Codex still says `failed`, wait for active
+   work to finish. For a saved conversation, exit only that Codex CLI with
+   Ctrl-C. Keep the `codex resume <id>` command it prints.
+3. Run that command in the same project. Confirm the original conversation
+   reopened, then run `/mcp verbose` again. Look for `connected` and the
+   expected tool names. If it still says `failed`, check the
+   [client setup](#check-a-shared-setup) before continuing.
+4. Before repeating any interrupted action, check **MCP → Activity**, pending
+   approvals and the destination.
+
+Each trial resumed its original saved conversation by ID. A new helper
+stayed running and Codex showed `otto: connected (3 tools)`. The counts
+came from a test catalog that changed between checks. The conversations
+were idle, with no model turns. These trials did not establish automatic
+reconnection, recovery of work in progress or recovery over a paired bridge.
+
+### Surviving vs closed helpers, directions and supported limits
+
+**Surviving vs closed helpers.** Replacing the `ottod` binary on disk during an
+update or rollback does not restart the daemon and does not terminate a
+running helper. A **surviving** helper keeps its original process, code image
+and open standard streams (`stdin`/`stdout`), and unaffected sibling helpers
+stay open when another client's helper exits or is replaced.
+
+**The version number alone cannot identify the restart behavior.** The
+released and updated builds tested both reported `0.7.25`. Check which build
+the client launched for its local `ottod mcp-tools` helper.
+
+- **After updating from the released v0.7.25 build**, a surviving release
+  helper keeps its open pipes but lacks the idle restart watcher. Request
+  a fresh list after its 30-second cache window or relaunch the helper.
+- **After rolling back to the released v0.7.25 build**, a surviving updated helper still
+  watches the local startup marker and requests a refresh when that marker
+  changes, while newly launched helpers run the rolled-back binary.
+
+Once a helper exits or is terminated (**closed**), its standard streams stay
+at EOF and cannot be reused. Refreshing the tool list cannot reopen closed
+pipes; only the client that owns that helper can launch a fresh one.
+
+**Directions.** Check which computer runs the helper and which direction each
+request travels before restarting anything:
+
+| Connection path | Helper location & direction | Restart / update effect | Recovery when interrupted |
+| --- | --- | --- | --- |
+| Local session helper (`ottod mcp-tools`) | Same Mac → local `127.0.0.1` daemon | A daemon restart can interrupt catalog reads. An updated helper watches the startup marker after its first listing and requests a refresh. | Keep the client open while the helper runs. If it exits (EOF), [resume standalone Codex](#resume-standalone-codex-after-a-local-helper-exits) or follow the [recovery steps for Otto Threads or Claude Code](mcp-control-plane.md#recover-a-local-mcp-connection). |
+| Local outward bridge (`ottod mcp-server`) | Same Mac → local daemon (`kind='mcp'` token) | Fetches tools on client request only; does not watch the startup marker or emit `list_changed` notifications. | Request a fresh tool list once Otto returns; if closed, reconnect or restart only that client. |
+| Paired remote bridge (`ottod mcp-server --remote …`) | Client Mac helper → host Mac `POST /api/v1/mcp/http` | Restarting Otto on the client Mac never restarts the remote host (though it may stop a client-owned helper). Host downtime fails per-request HTTPS calls without closing standalone local pipes; no marker watcher, no `list_changed` and no automatic HTTP retries. | Wait for the host and issue a fresh client request; if the helper closed, reconnect or restart only that client on the client Mac. |
+| Direct HTTP or HTTPS | No local helper; client Mac → host Mac `POST /api/v1/mcp/http` | Independent of any local Otto app or helper restart on the client Mac. Affected only by the host Mac's daemon/network or the client's own network/process. | Wait for host or network return, then refresh the client's tool list. |
+
+**Supported limits and unverified boundaries.**
+
+- **No automatic replay of interrupted tool calls.** Neither the local
+  `ottod mcp-tools` catalog retry loop nor the paired remote bridge repeats an
+  interrupted `tools/call`. Check **MCP → Activity**, pending approvals and
+  the destination before repeating a write.
+- **Transport and protocol boundaries.** `POST /api/v1/mcp/http` is
+  request/response only (`GET /api/v1/mcp/http` returns `405`; there is no
+  standalone SSE stream). Direct HTTP or HTTPS has no helper to close
+  (**Bridge closed after update** does not apply). The paired remote bridge
+  requires a plain `https://` origin and a 64-character SHA-256 leaf
+  fingerprint, refuses redirects, disables automatic HTTP retries and enforces
+  an 8-second connect timeout and a 32 MiB response limit.
+- **Unconfirmed client state.** Otto's troubleshooting panel measures only
+  Otto's own catalog read and never contacts external clients (copied summaries
+  record `Client connection and negotiation · Unverified`). A cached tool list
+  in a client cannot confirm a live connection.
+- **Boundaries of local verification.** In separate tests, scripted clients
+  refreshed synthetic catalogs through surviving helpers after a local daemon
+  restart. Other trials covered explicit helper relaunch, binary replacement
+  and rollback. The standalone Codex result above covers manual resume after
+  a helper exit. Vendor client continuity across daemon restarts, signed
+  updates, sleep, mixed daemon versions, interactive Claude Code recovery,
+  pending approvals and two-computer recovery remain unverified.
+
+### Check a recovery on two computers
+
+For a planned check, use a separate test host and a standalone direct
+client on another computer. Keep the client open and leave access and
+approval settings unchanged. Record the client and host versions, the
+transport and the last successful client tool-list refresh. Use a fresh
+read each time. A cached list or a successful read in Otto's troubleshooting
+panel cannot establish that the client reached the host.
+
+Observe each event separately. Start the next observation only after the
+client can refresh its list again.
+
+| Event | What to record |
+| --- | --- |
+| Only the Otto app on the client computer restarts | While the host stays available, check the direct client before, during and after the restart. Record any disconnect, reconnect or failed refresh as an interruption. If you missed the restart window, leave continuity unverified. |
+| The Otto host updates | Record when the host becomes ready and the first fresh list in each affected client. Include the host version before and after. |
+| The client loses its network connection | Record when connectivity returns on that computer and when that client next refreshes successfully. Record another client's observation separately if available. |
+| The host sleeps | Record wake time, host readiness and each client's first successful refresh separately. |
+
+Measure each client's recovery from service availability or network return
+to its first confirmed refresh. Record whether it reconnected on its own
+or required a manual step. If access is denied or configuration changed,
+pause and record that state separately. Leave missing times unknown.
+Keep addresses, configuration files and raw logs out of shared notes.
 
 ## Pair and authorize
 

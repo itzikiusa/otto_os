@@ -35,6 +35,38 @@ function node(path: number[], cls: string[] = []) {
 
 const PANE = node([0]);
 
+test('list search handles its own find key without opening a second search', () => {
+  let handle!: (e: KeyboardEvent) => void;
+  const window = {
+    addEventListener(type: string, listener: typeof handle) { if (type === 'keydown') handle = listener; },
+    removeEventListener() {},
+  };
+  let searchable = true;
+  const list = { querySelector: (s: string) => searchable && s === '.side-pane-search input:enabled' ? {} : null };
+  const document = { activeElement: { closest: (s: string) => s === '.side-list' ? list : null } };
+  const k = loadSource(new URL('../src/lib/keys.ts', import.meta.url), {}, { document, window, navigator: { platform: 'Linux' } });
+  const calls: string[] = [];
+  const off = k.installKeyMap((action: string) => calls.push(action));
+  function press(metaKey: boolean) {
+    let prevented = false;
+    handle({ key: 'f', metaKey, ctrlKey: !metaKey, preventDefault() { prevented = true; } } as KeyboardEvent);
+    return prevented;
+  }
+  assert.equal(press(true), false);
+  assert.equal(press(false), false);
+  k.keyContext.openFind = () => {};
+  assert.equal(press(true), true, 'a focused editor retains its registered find');
+  k.keyContext.openFind = null;
+  k.keyContext.terminalFocused = true;
+  assert.equal(press(false), false, 'the terminal keeps Ctrl+F');
+  assert.equal(press(true), true, 'the terminal receives the find command');
+  k.keyContext.terminalFocused = false;
+  searchable = false;
+  assert.equal(press(true), true, 'lists without search retain the normal fallback');
+  assert.deepEqual(calls, ['find', 'find', 'find']);
+  off();
+});
+
 function owner(rank: number, log: string[], name: string, pane: unknown = PANE) {
   return { rank: () => rank, pane: () => pane, open: () => log.push(name) };
 }

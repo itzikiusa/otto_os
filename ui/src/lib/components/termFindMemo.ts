@@ -13,6 +13,8 @@ export interface FindMemo {
 const MAX_MEMOS = 64;
 const memos = new Map<string, FindMemo>();
 
+export function clearFindMemos(): void { memos.clear(); }
+
 /** Park `memo` for `sid` (a closed, empty bar just forgets it). */
 export function parkFind(sid: string | null, memo: FindMemo): void {
   if (!sid) return;

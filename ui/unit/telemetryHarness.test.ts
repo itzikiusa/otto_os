@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { loadSource } from './sourceHarness.ts';
 
-function teardownFixture({ staleInitially = false, replaceOnConfigRead = false } = {}) {
+function teardownFixture({ staleInitially = false, replaceOnConfigRead = false, telemetry = true, ownership = 'current' } = {}) {
   const meta = {
-    telemetry: true, pid: 4242, dataDir: '/fixture/otto-e2e-owned', port: '7843',
+    telemetry, pid: 4242, dataDir: '/fixture/otto-e2e-owned', port: '7843',
     command: '/fixture/ottod', startedAt: 'Mon Oct 5 10:00:00 2026',
   };
   let stale = staleInitially;
@@ -28,6 +28,7 @@ function teardownFixture({ staleInitially = false, replaceOnConfigRead = false }
     'node:fs': {
       readFileSync(path: string) {
         if (path.endsWith('daemon.json')) return JSON.stringify(meta);
+        if (path.endsWith('tmp-dirs')) return '/fixture/temporary-directory';
         if (path.endsWith('state.json')) return JSON.stringify({ origins: [{ localStorage: [{ name: 'otto_token', value: 'still-valid-fixture-token' }] }] });
         throw new Error(`Unexpected fixture read: ${path}`);
       },
@@ -49,8 +50,32 @@ function teardownFixture({ staleInitially = false, replaceOnConfigRead = false }
     process: { env: { OTTO_E2E_SLOT: 'ownership-regression' }, cwd: () => '/fixture/ui', kill: (...args: unknown[]) => { calls.signals.push(args); } },
     console: { warn: (...args: unknown[]) => { calls.warnings.push(args); }, log() {} },
   });
+  if (ownership !== 'failed') {
+    module.ownFixture(ownership === 'different-pid' ? 8888 : meta.pid, ownership === 'different-dir' ? '/fixture/other' : meta.dataDir);
+  }
   return { calls, teardown: module.default as () => Promise<void> };
 }
+
+test('failed setup and replaced fixtures leave the other run and its workspace list intact', async () => {
+  for (const telemetry of [false, true]) {
+    for (const ownership of ['failed', 'different-pid', 'different-dir']) {
+      const { calls, teardown } = teardownFixture({ telemetry, ownership });
+      await teardown();
+      assert.equal(calls.contexts, 0);
+      assert.deepEqual(calls.signals, []);
+      assert.deepEqual(calls.scans, []);
+      assert.deepEqual(calls.deletes, []);
+    }
+  }
+});
+
+test('the runner that started a plain fixture still cleans it up exactly once', async () => {
+  const { calls, teardown } = teardownFixture({ telemetry: false });
+  await teardown();
+  await teardown();
+  assert.deepEqual(calls.signals, [[4242, 'SIGKILL']]);
+  assert.equal(calls.deletes.length, 4);
+});
 
 test('stale daemon identity with a reachable API cannot mutate, signal or delete a fixture', async () => {
   const fixture = teardownFixture({ staleInitially: true });

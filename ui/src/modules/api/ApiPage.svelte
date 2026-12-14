@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { environmentLabel } from './environmentLabels.svelte';
   // The API module page (workbench archetype).
   //
   //   PageHeader: API · [Environment: Staging ▾] [Quick look] [Import…] [Sync with Git…] [New request]
@@ -335,11 +336,8 @@
   }
   function envMenu(e: MouseEvent): void {
     const canEdit = apiClient.home.canEdit;
-    // Two "dev"s from different workspaces: the hint names each one's origin.
-    const origins = apiClient.home.origins(apiClient.environments);
     const items: MenuItem[] = apiClient.environments.map((env) => ({
-      label: env.name,
-      hint: origins.get(env.id),
+      label: environmentLabel(env),
       icon: env.is_active ? 'check' : 'dot',
       disabled: !canEdit,
       action: () => void apiClient.activateEnvironment(env.id),
@@ -461,8 +459,8 @@
     ]);
   });
 
-  const activeEnvName = $derived(apiClient.activeEnv?.name ?? null);
-  const activeEnvProd = $derived(isProdApiEnv(activeEnvName));
+  const activeEnvName = $derived(apiClient.activeEnv ? environmentLabel(apiClient.activeEnv) : null);
+  const activeEnvProd = $derived(isProdApiEnv(apiClient.activeEnv?.name ?? null));
   const automationName = $derived(view.kind === 'automation' ? (apiClient.automations.find((a) => a.id === (view as { id: Id }).id)?.name ?? 'Automation') : '');
   let responsePane = $state<HTMLElement | null>(null);
   let previousResultTab: string | undefined;

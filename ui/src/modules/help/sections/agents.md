@@ -3,21 +3,21 @@ id: agents
 title: Agents
 group: Work
 route: agents
-summary: Run Claude Code, Codex, Antigravity, custom agent CLIs and plain shells as live terminal sessions you can split, tile, chat with and resume.
+summary: Run Claude Code, Codex, Antigravity, custom agent CLIs and plain shells as live terminal sessions you can split, tile, hand over and resume.
 ---
 
 ## What it's for
 
-Agents is where your coding agents run. Each session is a real terminal on this Mac, owned by the Otto daemon, so it keeps running when you close the tab, the window or the app. You can watch many at once, type into any of them, read them as a chat, hand work from one agent to another, and pick a conversation back up after a restart.
+In Agents you can open a **Terminal** session or a **Thread** in a pane. A terminal session runs a CLI on your Mac and a thread gives you a conversation with an agent. Otto keeps them running when you close the window. Open [Threads](#/walkthroughs/threads) for an inbox with approvals and review notes.
 
 ## Getting started
 
-1. Press `⌘T` (or **New session** in the tab bar) to open the New Session sheet.
-2. Choose where it runs: the current workspace, or **No workspace** for a one-off job in your home folder.
-3. Pick a provider card: `claude`, `codex`, `agy`, `shell`, or a custom provider. A card is greyed out when its CLI isn't installed; the tooltip says why.
-4. Optionally set a title, a working folder (**Browse…** opens the folder picker) and extra folders the agent may read.
-5. Press **Start Session** (or `⌘↵`). The session opens as a tab and its folder is trusted automatically, so the agent doesn't stop on a "do you trust this folder?" prompt.
-6. Type into the terminal, or switch the pane to **Chat** to read the conversation and send messages from a composer.
+1. On first use, set up a workspace and choose an installed agent CLI. If Otto found none, install one and choose **Re-check**. Recommended skills are optional. **Start your first agent** opens a session and asks the agent to explain your project. To start without that request, choose **Dismiss** to close the setup guide and continue below.
+2. To start a session yourself, choose **New session** or press `⌘T`. Keep **Terminal** for a command line or choose **Thread** for a conversation.
+3. Choose an available provider. Hover over a disabled card to see why it is unavailable. You can enter a **First message** or leave it blank.
+4. Open **Options** to check the **Workspace**. With **No workspace**, the default working folder is your home folder. Check the destination before starting.
+5. In **Options** you can also set a **Title** or use **Browse…** to choose a **Working folder**.
+6. Choose **Start session** for a terminal or **Start thread** for a conversation. You can also press `⌘↵`. The new pane opens in Agents.
 
 ## Everything it can do
 
@@ -34,9 +34,9 @@ Agents is where your coding agents run. Each session is a real terminal on this 
 
 **Views**
 - **Tabs**: one tab per open session. Drag tabs to reorder; middle-click closes. Right-click a tab for Rename, Close others, Close to the right, Close all tabs, Reopen closed tab, Share…, Open in New Window (desktop app) and view switching.
-- **Split panes**: split any pane left/right/up/down, up to 15 panes. Drag any divider (arrow keys, `Home` and `End` also work on a focused divider). Drag a pane by its grip onto another pane's centre to swap, or onto an edge to split beside it. Layout presets: Equal columns, Equal rows, One above two, One beside two, Grid (pane ⋯ menu or ⌘K). The layout is remembered per workspace.
+- **Split panes**: split any pane left/right/up/down, up to 15 panes. Drag any divider (arrow keys, `Home` and `End` also work on a focused divider). Drag a pane by its grip onto another pane's center to swap, or onto an edge to split beside it. Layout presets: Equal columns, Equal rows, One above two, One beside two, Grid (pane ⋯ menu or ⌘K). The layout is remembered per workspace.
 - **Tiled view**: every session in a grid. Up to 15 tiles are live at once; the rest show a light placeholder and only connect when you click **Click to attach**, so opening the grid doesn't wake every suspended agent. Drag tiles to reorder. **Free layout** turns the grid into split panes.
-- Every pane is the session's **Terminal**. The old per-pane Chat view (and its `⌘⇧C` toggle) was removed; for a chat-style conversation with an agent, use **Threads**.
+- A **Terminal** pane stays a terminal. To open a conversation alongside it, choose **New session** and select **Thread**.
 
 **Terminal**
 - Full scrollback survives reconnects (the daemon keeps 10,000 lines per session). Find (`⌘F`, or the search button in the pane header) searches the screen and the daemon's full buffer. `⌘F` reaches the active pane's terminal even when you last clicked its header or a side panel
@@ -47,11 +47,11 @@ Agents is where your coding agents run. Each session is a real terminal on this 
 - Terminal font size: the zoom keys while the terminal is focused, or *Settings → Appearance → Terminal font size*.
 
 **Broadcast**
-- With 2 or more panes open, **↗ broadcast** sends one line to every visible session. `⌘⇧B` opens Ask Otto pre-filled to broadcast to the sessions you name.
-- Broadcast works only when every target is in the same workspace (or all are workspace-less); the bar says when it isn't available.
+- Choose **Broadcast** above the panes when at least two terminal sessions are visible and all are in one workspace or all are under **No workspace**. Type a message and press `Enter` to send it to those sessions. Choose **Exit broadcast** to leave, or press `Esc` in the field to exit and clear the draft.
+- To choose recipients, press `⌘⇧B` to open **Broadcast message**. All eligible live sessions start selected. Review **Sessions** before pressing `Enter` to send.
 
 **Hand over**
-- **Hand over to…** (pane ⋯ menu or ⌘K) moves an agent's working context to a new agent or an existing one in the same workspace. Otto summarises the recent work into a brief and types it into the target.
+- **Hand over to…** (pane ⋯ menu or ⌘K) moves an agent's working context to a new agent or an existing one in the same workspace. Otto summarizes the recent work into a brief and types it into the target.
 - Options: a focus note, include git state, review the brief before sending, fast summary, and archive the source once you confirm the target received it. Failed deliveries keep the brief and can be retried.
 
 **Session lifecycle**
@@ -74,8 +74,8 @@ Agents is where your coding agents run. Each session is a real terminal on this 
 | Keys | Action |
 | --- | --- |
 | `⌘T` | New session (`⌃⇧T` when Otto runs in a browser tab) |
-| `⌘↵` | Start the session from anywhere in the New Session sheet |
-| `←` `→` `↑` `↓` | Switch provider card in the New Session sheet |
+| `⌘↵` | Start the session from anywhere in the **New session** sheet |
+| `←` `→` `↑` `↓` | Switch between available providers in **New session** (`Home` / `End` for first / last) |
 | `+` / `−` | One more / one less session for the selected provider card |
 | `⌘W` | Close tab (`⌃⇧W` in a browser tab) |
 | `⌘⇧T` | Reopen closed tab |
@@ -92,7 +92,7 @@ Agents is where your coding agents run. Each session is a real terminal on this 
 | `⇧↵` | New line in the agent's prompt |
 | `⌥`-drag | Select text in an agent terminal |
 | `⌘+` / `⌘−` / `⌘0` | Terminal font larger / smaller / reset (terminal focused) |
-| `⌘⇧B` | Broadcast to sessions |
+| `⌘⇧B` | Open **Broadcast message** to choose sessions |
 | `⌘U` | Update all agent CLIs |
 | `⌘J` | Toggle the Side panel |
 
@@ -109,6 +109,8 @@ Agents is where your coding agents run. Each session is a real terminal on this 
 
 ## Related
 
+- [Threads](#/walkthroughs/threads)
+- [IDE](#/walkthroughs/ide)
 - [Command bar](#/walkthroughs/command-bar)
 - [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts)
 - [Phone and remote access](#/walkthroughs/phone-and-remote)

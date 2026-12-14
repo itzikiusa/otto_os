@@ -229,3 +229,60 @@ test('LiveRegistry isolates a throwing listener and reports its types', () => {
   reg.setConnected(false);
   assert.deepEqual(conn, [true, false], 'transitions only');
 });
+
+test('hidden invalidations need no debounce timers, wake once, and keep native badge updates live', async () => {
+  const clock = fakeClock();
+  const listeners = new Set<() => void>();
+  const doc = {
+    visibilityState: 'hidden',
+    addEventListener(_type: string, cb: () => void) { listeners.add(cb); },
+    removeEventListener(_type: string, cb: () => void) { listeners.delete(cb); },
+  };
+  const globals = { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, Date: clock.Date, document: doc };
+  const poll = loadSource(new URL('../src/lib/poll.ts', import.meta.url), { './api/lane': loadSource(new URL('../src/lib/api/lane.ts', import.meta.url), {}) }, globals);
+  const live = loadSource(new URL('../src/lib/live.ts', import.meta.url), { './poll': poll }, globals);
+  const reg = new live.LiveRegistry();
+  reg.setConnected(true);
+  let screen = 0, badge = 0;
+  const options = { on: ['update'], fallbackMs: 5000, immediate: false, jitter: 0 };
+  const view = live.liveQuery({ ...options, run: () => { screen++; } }, reg);
+  assert.deepEqual(clock.delays(), []);
+  for (let i = 0; i < 100; i++) {
+    reg.dispatch({ type: 'update' });
+    assert.deepEqual(clock.delays(), []);
+  }
+  const tray = live.liveQuery({ ...options, hidden: 30000, run: () => { badge++; } }, reg);
+  reg.dispatch({ type: 'update' });
+  clock.advance(250);
+  await flush();
+  assert.equal(badge, 1);
+  assert.equal(screen, 0);
+  doc.visibilityState = 'visible';
+  for (const fn of listeners) fn();
+  await flush();
+  assert.equal(screen, 1);
+  assert.equal(badge, 1);
+  view.stop();
+  tray.stop();
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(clock.delays(), []);
+});
+
+test('an overlapping show event reuses the read, but a new invalidation still queues another', async () => {
+  let release!: () => void;
+  let runs = 0;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const { q } = setup({ run: async () => { runs++; await held; } });
+  await flush();
+  q.now({ ifIdle: true });
+  q.now({ ifIdle: true });
+  release();
+  await flush();
+  assert.equal(runs, 1);
+  q.now();
+  q.now({ ifIdle: true });
+  q.now();
+  await flush();
+  assert.equal(runs, 3);
+  q.stop();
+});

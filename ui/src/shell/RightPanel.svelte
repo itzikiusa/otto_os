@@ -9,7 +9,7 @@
   import { paneResizer, pxWide, RESIZE_TITLE } from '../lib/paneResizer';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   type PanelComponent = Component<any>;
-  export type PanelKey = 'git' | 'files' | 'activity' | 'outputs' | 'canvas' | 'info' | 'browserV1' | 'browserV2' | 'api';
+  export type PanelKey = 'git' | 'files' | 'activity' | 'outputs' | 'canvas' | 'info' | 'browserV1' | 'browserV2' | 'api' | 'page:selection';
   export const PANEL_LOADERS: Record<PanelKey, () => Promise<{ default: PanelComponent }>> = {
     git: () => import('../modules/git/GitPanel.svelte'),
     files: () => import('../modules/panels/FilesPanel.svelte'),
@@ -20,6 +20,7 @@
     browserV1: () => import('../modules/panels/BrowserPanel.svelte'),
     browserV2: () => import('../modules/panels/BrowserPanelV2.svelte'),
     api: () => import('../modules/api/ApiPanel.svelte'),
+    'page:selection': () => import('../modules/panels/SelectionInspector.svelte'),
   };
   const panels = new SvelteMap<PanelKey, PanelComponent>();
   const failedPanels = new SvelteMap<PanelKey, string>();
@@ -120,10 +121,11 @@
 
   // Read task preferences only on opening or changing screen class. A
   // switch between tabs must never shift the conversation under the pointer.
-  const widthKey = () => `otto.pane.side.${viewport.mode}.${shown}.w`;
+  const widthKey = () => ui.layoutKey(`otto.pane.side.${viewport.mode}.${shown}.w`);
   $effect.pre(() => {
     if (!open || forceOpen) return;
     void viewport.mode;
+    void ui.taskLayout;
     untrack(() => ui.setRightWidth(loadPaneWidth(widthKey(), ui.rightWidth, RIGHT_MIN, RIGHT_MAX), false));
   });
   let resizing = $state(false);
@@ -263,7 +265,7 @@
   });
   $effect(() => {
     const onStorage = (e: StorageEvent): void => {
-      if (e.storageArea === localStorage && e.key === LS_PICKS) rightPanel.reloadPicks();
+      if (e.storageArea === localStorage && e.key === ui.layoutKey(LS_PICKS)) rightPanel.reloadPicks();
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -497,7 +499,9 @@
     {/if}
 
     <div class="rpanel-body" id="rpanel-panel-{shown}" role="tabpanel" aria-labelledby={shown ? `rpanel-tab-${shown}` : undefined}>
-      {#if pageTab}
+      {#if pageTab?.component === 'page:selection'}
+        {#if open}{@render lazyPanel(pageTab.component, pageTab.props)}{/if}
+      {:else if pageTab}
         {@const PagePanel = pageTab.component}
         <PagePanel {...pageTab.props ?? {}} />
       {:else if shown === 'git' || shown === 'activity' || shown === 'outputs' || shown === 'canvas' || shown === 'info'}

@@ -17,6 +17,21 @@ const filter = (page: Page) => page.getByRole('searchbox', { name: 'Filter setti
 const title = (page: Page) => page.locator('.settings-body h1.ph-title');
 const back = (page: Page) => page.getByRole('button', { name: 'Back to Settings' });
 
+test('the terminal font link targets the selected option and Back restores the search', async ({ page }) => {
+  await openPage(page, 'settings');
+  await filter(page).fill('Terminal font');
+  await nav(page).getByRole('button', { name: /^Appearance/ }).click();
+  const family = page.getByRole('group', { name: 'Terminal font', exact: true });
+  const font = family.getByRole('button', { pressed: true });
+  await expect(font).toBeFocused();
+  await expect(font).toBeInViewport({ ratio: 0.99 });
+  expect((await font.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectNoHorizontalOverflow(page);
+  await back(page).click();
+  await expect(filter(page)).toHaveValue('Terminal font');
+  await expect(filter(page)).toBeFocused();
+});
+
 test('list → filter → section → back, and deep links open the section', async ({ page }) => {
   await openPage(page, 'settings');
 

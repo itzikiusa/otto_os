@@ -55,6 +55,9 @@ class ToastStore {
   private pageLifts = new Map<symbol, number>();
   private phoneLifts = new Map<symbol, number>();
   private timers = new Map<number, Timer>();
+  // A retry can resolve one operation without clearing another error with
+  // identical text. Keep operation identities outside the displayed toast.
+  private errorScopes = new Map<number, string>();
   private pauseReasons = new Map<number, Set<string>>();
 
   /** Raise the desktop/tablet toast stack while a page with a bottom composer is mounted. */
@@ -96,11 +99,12 @@ class ToastStore {
     title: string,
     body?: string,
     ttlMs = 4500,
-    opts: { action?: ToastAction; onClose?: (reason: ToastCloseReason) => void } = {},
+    opts: { action?: ToastAction; onClose?: (reason: ToastCloseReason) => void; errorScope?: string } = {},
   ): number {
     const dup = this.toasts.find(
       (t) =>
-        t.level === level && t.title === title && (t.body ?? '') === (body ?? '') && !t.action && !opts.action && !opts.onClose && !this.onClose.has(t.id),
+        t.level === level && t.title === title && (t.body ?? '') === (body ?? '') &&
+        this.errorScopes.get(t.id) === opts.errorScope && !t.action && !opts.action && !opts.onClose && !this.onClose.has(t.id),
     );
     if (dup) {
       this.toasts = this.toasts.map((t) => (t.id === dup.id ? { ...t, count: t.count + 1 } : t));
@@ -115,6 +119,7 @@ class ToastStore {
       return dup.id;
     }
     const id = nextId++;
+    if (level === 'error' && opts.errorScope !== undefined) this.errorScopes.set(id, opts.errorScope);
     if (opts.onClose) this.onClose.set(id, opts.onClose);
     let next = [...this.toasts, { id, level, title, body, count: 1, action: opts.action }];
     while (next.length > MAX_VISIBLE) {
@@ -137,11 +142,17 @@ class ToastStore {
   warn(title: string, body?: string): number {
     return this.push('warn', title, body);
   }
-  error(title: string, body?: string): number {
+  error(title: string, body?: string, errorScope?: string): number {
     // Errors linger longer than the 4.5s default: git failures are often
     // multi-line instructions ("your changes remain stashed — …") that 7s
     // wasn't enough to actually read.
-    return this.push('error', title, body, 12000);
+    return this.push('error', title, body, 12000, { errorScope });
+  }
+
+  resolveErrors(scope: string): void {
+    for (const [id, key] of this.errorScopes) {
+      if (scope === key) this.dismiss(id);
+    }
   }
 
   /** Run a toast's action, then dismiss it. */
@@ -200,6 +211,7 @@ class ToastStore {
 
   /** Fire (once) the toast's `onClose`; a throwing callback never breaks the stack. */
   private notifyClose(id: number, reason: ToastCloseReason): void {
+    this.errorScopes.delete(id);
     const cb = this.onClose.get(id);
     if (!cb) return;
     this.onClose.delete(id);

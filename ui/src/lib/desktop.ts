@@ -21,6 +21,15 @@ export const nativePaneContext = readNativePaneContext(isTauri,
   typeof window === 'undefined' ? null : (window as { __OTTO_NATIVE_PANE__?: unknown }).__OTTO_NATIVE_PANE__);
 export const isNativePane = nativePaneContext !== null;
 
+// A paired computer serves its own browser client. It has neither a native
+// bridge nor an iframe parent to receive commands. This is a layout choice
+// only. The remote daemon still authenticates and authorizes every request.
+const requestedPane = !isTauri && typeof window !== 'undefined' && window.parent === window
+  ? new URLSearchParams(window.location.search).get('ottoPane') : null;
+export const ottoPane = requestedPane === 'sessions' || requestedPane === 'threads' ? requestedPane : null;
+export const paneModule = ottoPane === 'sessions' ? 'agents' : ottoPane;
+if (ottoPane) document.documentElement.dataset.ottoPane = ottoPane;
+
 type PopoutInit = { title?: unknown };
 
 /** True inside a pop-out window: the shell hides the sidebar + status bar and

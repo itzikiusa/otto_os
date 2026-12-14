@@ -86,7 +86,7 @@ test('shared folder picker navigates ancestors and history while retaining searc
     await page.setViewportSize({ width: 390, height: 844 });
     await expectFullyInViewport(page, picker, 'folder picker with long path');
     await expectFullyInViewport(page, picker.locator('.crumb'), 'scrollable ancestor path');
-    await page.screenshot({ path: '/tmp/otto-folder-picker-mobile.png' });
+    await page.screenshot({ path: info.outputPath('otto-folder-picker-mobile.png') });
     await picker.getByRole('button', { name: 'Use this folder', exact: true }).click();
     await expect(dialog.locator('#ns-cwd')).toHaveValue(parent);
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -129,7 +129,7 @@ test('large folder listing stays bounded and fully keyboard reachable', async ({
     expect(await picker.locator('.row-wrap').count()).toBeLessThan(80);
     await grid.focus();await grid.press('End');
     await expect(grid).toBeFocused();
-    await expect(picker.getByText('Folder09999',{exact:true})).toBeVisible();
+    await expect(grid.getByText('Folder09999',{exact:true})).toBeVisible();
     await picker.locator('.picker-rows').evaluate(el=>{el.scrollTop=0;el.dispatchEvent(new Event('scroll'));});
     const active=await grid.getAttribute('aria-activedescendant');
     expect(active).toBeTruthy();

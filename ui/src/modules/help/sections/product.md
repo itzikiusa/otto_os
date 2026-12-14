@@ -45,7 +45,7 @@ Product is the product owner's workspace. Import a Jira issue or Confluence page
 **Publishing**
 - Publish a rewrite over the live Jira issue or Confluence page. Otto asks first, because it replaces the existing text.
 - Publish a draft as a Jira story or a Confluence RFC. The draft then links to what it created.
-- Post questions as one combined comment. Publish approved test cases to a page titled "Test Cases — <story title>".
+- Post questions as one combined comment. Publish approved test cases to a page titled "Test Cases — ‹story title›".
 
 **Learnings**
 - A knowledge base of patterns to follow and cases to avoid, with tags.

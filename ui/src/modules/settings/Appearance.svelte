@@ -1,15 +1,65 @@
 <script lang="ts">
   import { toastError } from '../../lib/toastError';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
-  import { sectionLabel } from './sections';
+  import { sectionLabel, type SettingLink } from './sections';
   import PageBody from '../../lib/components/PageBody.svelte';
   import WorkspaceLooks from './WorkspaceLooks.svelte';
   import SettingToggle from './SettingToggle.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  let { focusSetting, focusRequest = 0, controlOnly = false }: {
+    focusSetting?: SettingLink['id']; focusRequest?: number; controlOnly?: boolean;
+  } = $props();
+  const controls = $state<Partial<Record<SettingLink['id'], HTMLDivElement>>>({});
+  let schemeHelp = $state<HTMLParagraphElement>();
+  $effect(() => {
+    if (!focusSetting) return;
+    const group = controls[focusSetting];
+    const fallback = focusSetting === 'scheme' ? schemeHelp : undefined;
+    if (!group) return;
+    // Repeating the same search should focus the control again. Don't react
+    // to preference changes or move the focus after the user starts editing.
+    void focusRequest;
+    let active = true;
+    let ready: ResizeObserver | undefined;
+    let frame = 0;
+    function focus(group: HTMLDivElement) {
+      if (!active || !group.isConnected) return;
+      const control = group.querySelector<HTMLButtonElement>('button[aria-pressed="true"]:enabled, button[aria-checked="true"]:enabled')
+        ?? group.querySelector<HTMLButtonElement>('button:enabled') ?? fallback;
+      if (!control) return;
+      group.scrollIntoView({ block: 'center', inline: 'nearest' });
+      control.focus({ preventScroll: true });
+    }
+    void tick().then(() => {
+      if (!active || !group.isConnected) return;
+      // WebKit can mount a lazy section before its stylesheet constrains
+      // PageBody. Scrolling then moves the outer frame, which snaps back
+      // once the section fits. Wait for the actual scroller in that case.
+      const pane = group.closest<HTMLElement>('.page-body');
+      const host = pane?.closest<HTMLElement>('.settings-body');
+      if (!pane || !host || (pane.clientHeight && pane.clientHeight <= host.clientHeight)) {
+        focus(group);
+        return;
+      }
+      const caller = document.activeElement;
+      ready = new ResizeObserver(() => {
+        if (!pane.clientHeight || pane.clientHeight > host.clientHeight) return;
+        ready?.disconnect();
+        frame = requestAnimationFrame(() => {
+          if (document.activeElement === caller) focus(group);
+        });
+      });
+      ready.observe(pane);
+      ready.observe(host);
+    });
+    return () => { active = false; ready?.disconnect(); cancelAnimationFrame(frame); };
+  });
+
   // Theme (native / pro-dark / warm), scheme (auto / light / dark), accent.
   import { ui, TERM_FONT_OPTIONS, type SchemePref, type ThemeName, type Direction } from '../../lib/stores/ui.svelte';
+  import { inboxDensity } from '../../lib/stores/inboxDensity.svelte';
   import { agentEmoji } from '../../lib/stores/agentEmoji.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { radioKey } from '../../lib/radioKey';
@@ -36,6 +86,11 @@
     { id: 'pro-dark', name: 'Pro Dark', desc: 'Always-dark, violet accent' },
     { id: 'warm', name: 'Warm', desc: 'Paper tones, green accent' },
   ];
+  const inboxDensities = [
+    { id: 'default', label: 'Default' },
+    { id: 'compact', label: 'Compact' },
+    { id: 'comfortable', label: 'Comfortable' },
+  ] as const;
   const schemes: { id: SchemePref; label: string }[] = [
     { id: 'auto', label: 'Auto' },
     { id: 'light', label: 'Light' },
@@ -132,6 +187,83 @@
   };
 </script>
 
+{#snippet terminalFont()}
+  <div bind:this={controls['terminal-font']} class="segmented term-family" role="group" aria-label="Terminal font">
+    {#each TERM_FONT_OPTIONS as f (f.id)}
+      <button
+        class:active={ui.termFontFamily === f.id}
+        aria-pressed={ui.termFontFamily === f.id}
+        title={f.desc}
+        onclick={() => ui.setTermFontFamily(f.id)}>{f.name}</button
+      >
+    {/each}
+  </div>
+  <p class="hint-line">
+    Hebrew &amp; other right-to-left text renders crisply via the bundled Cousine font in every
+    option. Change applies to open terminals instantly.
+  </p>
+  <!-- Same store setters as the session header’s terminal controls, so the
+       two can’t drift; also the only way back when those controls are hidden. -->
+  <div bind:this={controls['terminal-font-size']} class="row term-size-row" role="group" aria-label="Terminal font size">
+    <span class="term-size-label">Font size</span>
+    <button class="sb-btn" onclick={() => ui.termZoomOut()} disabled={ui.termFontSize <= 8} title="Smaller (⌘− in a terminal)" aria-label="Terminal font smaller"><Icon name="minus" size={12} /></button>
+    <span class="mono term-size-val" aria-live="polite">{ui.termFontSize}px</span>
+    <button class="sb-btn" onclick={() => ui.termZoomIn()} disabled={ui.termFontSize >= 28} title="Larger (⌘+ in a terminal)" aria-label="Terminal font larger"><Icon name="plus" size={12} /></button>
+    {#if ui.termFontSize !== 13}
+      <button class="btn small ghost" onclick={() => ui.termZoomReset()}>Reset</button>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet listDensity()}
+  <div bind:this={controls['list-density']} class="segmented" role="radiogroup" aria-label="List density">
+    {#each inboxDensities as option (option.id)}
+      <button type="button" role="radio" aria-checked={inboxDensity.value === option.id}
+        tabindex={inboxDensity.value === option.id ? 0 : -1} onkeydown={radioKey}
+        class:active={inboxDensity.value === option.id}
+        onclick={() => inboxDensity.set(option.id)}>{option.label}</button>
+    {/each}
+  </div>
+  <p class="hint-line">Adjust spacing in desktop inboxes, including Agents, Threads and Workflows. Touch targets and lists with their own view settings stay the same.</p>
+{/snippet}
+
+{#snippet colorScheme()}
+  <!-- Pro Dark resolves to dark whatever the scheme says (ui.applyTheme), so
+       the picker is shown as not applying instead of silently doing nothing. -->
+  <div bind:this={controls['scheme']} class="segmented" class:off={ui.theme === 'pro-dark'} role="group" aria-label="Scheme">
+    {#each schemes as s (s.id)}
+      <button
+        class:active={ui.scheme === s.id}
+        aria-pressed={ui.scheme === s.id}
+        disabled={ui.theme === 'pro-dark'}
+        title={ui.theme === 'pro-dark' ? 'Pro Dark is always dark' : undefined}
+        onclick={() => ui.setScheme(s.id)}>{s.label}</button>
+    {/each}
+  </div>
+  <p class="hint-line" bind:this={schemeHelp} tabindex="-1">
+    {ui.theme === 'pro-dark'
+      ? 'Pro Dark is always dark. Pick Native or Warm to use a light scheme.'
+      : 'Auto follows the system light/dark preference.'}
+  </p>
+{/snippet}
+
+{#snippet layoutDirection()}
+  <div bind:this={controls['direction']} class="segmented" role="group" aria-label="Direction">
+    {#each directions as d (d.id)}
+      <button class:active={ui.direction === d.id} aria-pressed={ui.direction === d.id} onclick={() => ui.setDirection(d.id)}>{d.label}</button>
+    {/each}
+  </div>
+  <p class="hint-line">Right-to-left mirrors the layout for RTL languages (Hebrew, Arabic).</p>
+{/snippet}
+
+{#if controlOnly}
+  <div class="appearance-row">
+    {#if focusSetting === 'list-density'}{@render listDensity()}
+    {:else if focusSetting === 'scheme'}{@render colorScheme()}
+    {:else if focusSetting === 'direction'}{@render layoutDirection()}
+    {:else}{@render terminalFont()}{/if}
+  </div>
+{:else}
 <div class="settings-section">
   <PageHeader title={sectionLabel('appearance')} subtitle="Preview layouts before applying. Theme changes save immediately on this device." />
   <PageBody width="readable">
@@ -155,34 +287,17 @@
         {/each}
       </div>
     </div>
+    <div class="appearance-row">
+      <h3 class="section-title">List density</h3>
+      {@render listDensity()}
+    </div>
     <div class="appearance-row inline-setting">
       <h3 class="section-title">Color scheme</h3>
-      <!-- Pro Dark resolves to dark whatever the scheme says (ui.applyTheme), so
-           the picker is shown as not applying instead of silently doing nothing. -->
-      <div class="segmented" class:off={ui.theme === 'pro-dark'} role="group" aria-label="Scheme">
-        {#each schemes as s (s.id)}
-          <button
-            class:active={ui.scheme === s.id}
-            aria-pressed={ui.scheme === s.id}
-            disabled={ui.theme === 'pro-dark'}
-            title={ui.theme === 'pro-dark' ? 'Pro Dark is always dark' : undefined}
-            onclick={() => ui.setScheme(s.id)}>{s.label}</button>
-        {/each}
-      </div>
-      <p class="hint-line">
-        {ui.theme === 'pro-dark'
-          ? 'Pro Dark is always dark. Pick Native or Warm to use a light scheme.'
-          : 'Auto follows the system light/dark preference.'}
-      </p>
+      {@render colorScheme()}
     </div>
     <div class="appearance-row inline-setting">
       <h3 class="section-title">Direction</h3>
-      <div class="segmented" role="group" aria-label="Direction">
-        {#each directions as d (d.id)}
-          <button class:active={ui.direction === d.id} aria-pressed={ui.direction === d.id} onclick={() => ui.setDirection(d.id)}>{d.label}</button>
-        {/each}
-      </div>
-      <p class="hint-line">Right-to-left mirrors the layout for RTL languages (Hebrew, Arabic).</p>
+      {@render layoutDirection()}
     </div>
     <LazyMount lazy={LightModeSection} what="light mode settings" quiet />
 
@@ -254,31 +369,7 @@
     <h2 class="appearance-heading" id="appearance-terminal">Terminal</h2>
     <div class="appearance-row">
       <h3 class="section-title">Terminal font</h3>
-      <div class="segmented" role="group" aria-label="Terminal font">
-        {#each TERM_FONT_OPTIONS as f (f.id)}
-          <button
-            class:active={ui.termFontFamily === f.id}
-            aria-pressed={ui.termFontFamily === f.id}
-            title={f.desc}
-            onclick={() => ui.setTermFontFamily(f.id)}>{f.name}</button
-          >
-        {/each}
-      </div>
-      <p class="hint-line">
-        Hebrew &amp; other right-to-left text renders crisply via the bundled Cousine font in every
-        option. Change applies to open terminals instantly.
-      </p>
-      <!-- Same store setters as the session header’s terminal controls, so the
-           two can’t drift; also the only way back when those controls are hidden. -->
-      <div class="row term-size-row" role="group" aria-label="Terminal font size">
-        <span class="term-size-label">Font size</span>
-        <button class="sb-btn" onclick={() => ui.termZoomOut()} disabled={ui.termFontSize <= 8} title="Smaller (⌘− in a terminal)" aria-label="Terminal font smaller"><Icon name="minus" size={12} /></button>
-        <span class="mono term-size-val" aria-live="polite">{ui.termFontSize}px</span>
-        <button class="sb-btn" onclick={() => ui.termZoomIn()} disabled={ui.termFontSize >= 28} title="Larger (⌘+ in a terminal)" aria-label="Terminal font larger"><Icon name="plus" size={12} /></button>
-        {#if ui.termFontSize !== 13}
-          <button class="btn small ghost" onclick={() => ui.termZoomReset()}>Reset</button>
-        {/if}
-      </div>
+      {@render terminalFont()}
       <div class="toggle-block">
         <SettingToggle
           label="Copy on select"
@@ -395,6 +486,7 @@
   </div>
   </PageBody>
 </div>
+{/if}
 
 <style>
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
@@ -531,6 +623,14 @@
   .term-size-row {
     margin-top: 12px;
     gap: 4px;
+    flex-wrap: wrap;
+  }
+  .term-size-row button:focus, .term-family button:focus {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+  }
+  @media (pointer: coarse), (max-width: 640px) {
+    .term-size-row button, .term-family button { min-height: 44px; min-width: 44px; }
   }
   .term-size-label {
     font-size: var(--fs-m);

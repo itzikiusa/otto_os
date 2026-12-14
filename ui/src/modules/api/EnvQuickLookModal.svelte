@@ -6,7 +6,7 @@
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { copyTextOrThrow } from '../../lib/clipboard';
+  import { copyApiText } from './copyApiText';
   import type { Id } from '../../lib/api/types';
 
   interface Props {
@@ -21,14 +21,6 @@
   const envSecrets = $derived(env ? [...env.secret_keys].sort((a, b) => a.localeCompare(b)) : []);
   const sessionEntries = $derived(Object.entries(apiClient.runtimeVars).sort(([a], [b]) => a.localeCompare(b)));
 
-  async function copyVal(v: string): Promise<void> {
-    try {
-      await copyTextOrThrow(v);
-      toasts.success('Copied value');
-    } catch {
-      toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
-    }
-  }
 
   async function editEnvVar(key: string, currentVal: string): Promise<void> {
     if (!env || !canEdit) return;
@@ -94,7 +86,7 @@
                 <td class="mono ql-key">{k}</td>
                 <td class="mono ql-val" title={v}>{v === '' ? '(empty)' : v}</td>
                 <td class="ql-acts">
-                  <button type="button" class="icon-btn" title="Copy value" aria-label={`Copy ${k}`} onclick={() => void copyVal(v)}><Icon name="copy" size={12} /></button>
+                  <button type="button" class="icon-btn" title="Copy value" aria-label={`Copy ${k}`} onclick={() => void copyApiText(v, 'value')}><Icon name="copy" size={12} /></button>
                   {#if canEdit}
                     <button type="button" class="icon-btn" title="Edit in environment" aria-label={`Edit ${k}`} onclick={() => void editEnvVar(k, v)}><Icon name="edit" size={12} /></button>
                   {/if}

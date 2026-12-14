@@ -6,7 +6,9 @@
   // lazy editmeta fetch, and lazy-loads dev status when Development opens.
   // The tab keeps the story body, its comments/history/attachments and the
   // collapse state they share with these cards.
+  import { rightPanel } from '../../lib/stores/rightPanel.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { openStoryLinks } from './storyLinks/openStoryLinks';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import IssueEditor from './jira/IssueEditor.svelte';
@@ -24,11 +26,18 @@
 
   const jira = $derived(issue.editor);
   const issueFull = $derived(issue.full);
+  rightPanel.inspect('product', () => ({ kind: 'issue', key: story.source_key, issue: issueFull }));
   const issueLoading = $derived(issue.loading);
   const issueError = $derived(issue.error);
   const devStatus = $derived(issue.dev);
   const devLoading = $derived(issue.devLoading);
   const devError = $derived(issue.devError);
+  const checked = $derived(issue.checkedAt ? new Date(issue.checkedAt).toLocaleString() : '');
+
+  async function retryIssue(): Promise<void> {
+    await issue.load();
+    if (issue.full && !collapsed.development) await issue.loadDev();
+  }
 
   $effect(() => {
     // `!issueError`: a failed load stays failed until Retry — without it the
@@ -79,8 +88,12 @@
     {#if issueLoading}
       <Skeleton rows={6} height={36} label="Jira details" />
     {:else if issueError}
-      <LoadState what="Jira details" variant="compact" error={issueError} empty onretry={() => void issue.load()} />
+      <LoadState what="Jira details" variant="compact" error={issueError} empty onretry={() => void retryIssue()} />
+      <p class="jira-source" data-testid="jira-source">
+        Saved story may be out of date. {checked ? 'Last Jira check' : 'Story saved'} · {checked || new Date(story.updated_at).toLocaleString()}
+      </p>
     {:else if issueFull}
+      {#if checked}<p class="jira-source" data-testid="jira-source">Jira checked · {checked}</p>{/if}
 
       <!-- ── Status + Transition ──────────────────────────── -->
       <div class="jira-card">
@@ -325,8 +338,9 @@
         </button>
         {#if !collapsed.development}
           <div class="dev-body">
+            {#if devStatus && !devLoading && !devError}<button class="btn sm" data-testid="story-dev-open" onclick={() => void openStoryLinks({ storyId: story.id, storyKey: story.source_key, storyTitle: story.title, branches: devStatus.branches, prs: devStatus.pull_requests })}>{devStatus.branches.length ? 'Open in Otto…' : 'Start a draft…'}</button>{/if}
             {#if devLoading || devError}
-              <LoadState what="development info" variant="compact" loading={devLoading} error={devError} empty onretry={() => { issue.devLoaded = false; void issue.loadDev(); }} />
+              <LoadState what="development info" variant="compact" loading={devLoading} error={devError} empty onretry={() => void issue.reloadDev()} />
             {:else if devStatus && (devStatus.branches.length || devStatus.commits.length || devStatus.pull_requests.length)}
               {#if devStatus.pull_requests.length}
                 <div class="dev-group">
@@ -409,6 +423,12 @@
   }
   .collapsible-card {
     padding: 0;
+  }
+  .jira-source {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    margin: 0;
+    overflow-wrap: anywhere;
   }
   .jira-card-header {
     display: flex;

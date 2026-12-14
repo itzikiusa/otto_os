@@ -115,6 +115,7 @@ test('menu.ts routes the undo/redo ids', () => {
     './keepAwake.svelte': { keepAwake: { promptCustom() {} } },
     './selectall': { selectAllInFocus() {} },
     './undoredo': { undoRedoInFocus: (a: string) => calls.push(a), installUndoKeyGuard: () => () => {} },
+    './stores/computerPane.svelte': { computerPane: { active: null } },
     './stores/sidePane.svelte': { sidePane: { handleMenu: () => false, nativeState: null, focused: false } },
     './nativePane': { nativePane: { focus: async () => { calls.push('focus'); } } },
     './desktop': { isEmbedded: false, closePopoutWindow: async () => true },

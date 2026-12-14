@@ -15,6 +15,8 @@
   // "Menu" to its glyph.
   import Icon from '../lib/components/Icon.svelte';
   import { notifications } from '../lib/stores/notifications.svelte';
+  import { approvalFeed } from '../lib/stores/approvalFeed.svelte';
+  import { ws } from '../lib/stores/workspace.svelte';
   import { plural } from '../lib/plural';
   import { LIGHT_BAR_TABS, LIGHT_MODULES, lightMode } from '../lib/lightMode.svelte';
   import { router } from '../lib/router.svelte';
@@ -61,6 +63,7 @@
   const overflow = $derived(modules.slice(light ? LIGHT_BAR_TABS : PRIMARY_COUNT));
   // The bell lives at the top of the drawer; this tab carries its unread dot.
   const unread = $derived(notifications.unreadRows);
+  const pending = $derived(light ? 0 : approvalFeed.inWorkspace(ws.currentId).length);
 
   // Badges on spilled modules (a session waiting on you must not hide in More).
   // Keep waiting (needs attention) and running counts separate so active sessions
@@ -96,37 +99,39 @@
     if (unread > 0) {
       parts.push(plural(unread, 'unread notification'));
     }
+    if (pending) parts.push(plural(pending, 'approval'));
     return parts.join(', ');
   });
-  const menuLabel = $derived(menuSummary ? `Menu, ${menuSummary}` : 'Menu');
   const menuTitle = $derived(menuSummary ? `Menu — ${menuSummary}` : 'Menu');
 </script>
 
 <nav class="bottomnav" aria-label="Primary">
   {#each primary as m (m.id)}
-    <button class="bn-btn" class:active={current === m.id && !ui.navDrawerOpen} aria-current={current === m.id ? 'page' : undefined} data-nav-id={m.id} aria-busy={navPending.id === m.id || undefined} aria-label="{m.label}{navBadge(m.id)?.spoken ?? ''}" onclick={() => go(m.id)}>
+    {@const b = navBadge(m.id)}
+    <button class="bn-btn" class:active={current === m.id && !ui.navDrawerOpen} aria-current={current === m.id ? 'page' : undefined} data-nav-id={m.id} aria-busy={navPending.id === m.id || undefined} onclick={() => go(m.id)}>
       <span class="bn-icon">
         <Icon name={m.icon} size={20} />
-        {#if navBadge(m.id)}
-          {@const b = navBadge(m.id)!}
-          <span class="bn-badge" class:needs={b.tone === 'needs'} title={b.title}>{b.count}</span>
+        {#if b}
+          <span class="bn-badge" aria-hidden="true" class:needs={b.tone === 'needs'} title={b.title}>{b.count}</span>
         {/if}
       </span>
       <span class="bn-label">{m.label}</span>
+      {#if b}<span class="sr-only">{b.spoken}</span>{/if}
     </button>
   {/each}
 
   <!-- Always present: the drawer holds every other module, the workspaces,
        Commands (the phone's palette entry), the bell, Help and Settings. In
        the light version it is a narrow glyph beside the five tabs. -->
-  <button class="bn-btn" class:bn-compact={light} class:active={menuActive} aria-haspopup="dialog" aria-expanded={ui.navDrawerOpen} aria-label={menuLabel} title={menuTitle} data-testid="bottomnav-menu" onclick={() => (ui.navDrawerOpen = true)}>
+  <button class="bn-btn" class:bn-compact={light} class:active={menuActive} aria-haspopup="dialog" aria-expanded={ui.navDrawerOpen} title={menuTitle} data-testid="bottomnav-menu" onclick={() => (ui.navDrawerOpen = true)}>
     <span class="bn-icon">
       <Icon name="sidebar" size={20} />
       {#if moreBadge && moreBadge.waiting > 0}<span class="bn-badge needs" aria-hidden="true">{moreBadge.waiting}</span>
       {:else if moreBadge && moreBadge.running > 0}<span class="bn-badge" aria-hidden="true">{moreBadge.running}</span>
-      {:else if unread > 0}<span class="bn-dot" aria-hidden="true"></span>{/if}
+      {:else if unread + pending > 0}<span class="bn-dot" aria-hidden="true"></span>{/if}
     </span>
-    {#if !light}<span class="bn-label">Menu</span>{/if}
+    <span class={light ? 'sr-only' : 'bn-label'}>Menu</span>
+    {#if menuSummary}<span class="sr-only">, {menuSummary}</span>{/if}
   </button>
 </nav>
 
@@ -154,7 +159,9 @@
     display: none;
   }
   .bn-btn {
-    flex: 1;
+    /* Share spare room after measuring each label, so Connections can
+       use more space than Git on a narrow phone. */
+    flex: 1 1 auto;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -165,7 +172,7 @@
     color: var(--text-dim);
     cursor: pointer;
     padding: 4px 0;
-    min-width: 0;
+    min-inline-size: min(44px, 16vw);
     position: relative;
   }
   /* The Rail / Navigator selection language: an accent tint behind the glyph,

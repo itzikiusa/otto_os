@@ -43,7 +43,7 @@ class LimitsStore {
   }
   /** Back in front after the slow unfocused pace: read now if past the cadence. */
   private onFocus = (): void => {
-    if (Date.now() - this.lastReadAt >= LIMITS_MS) this.poller?.now({ background: true });
+    if (Date.now() - this.lastReadAt >= LIMITS_MS) this.poller?.now({ background: true, ifIdle: true });
   };
 
   /** Keep polling while mounted; returns the release. An answer younger than

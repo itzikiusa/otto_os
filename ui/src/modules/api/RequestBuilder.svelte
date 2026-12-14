@@ -54,7 +54,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import { copyTextOrThrow } from '../../lib/clipboard'; import { reindentJson } from '../../lib/jsonReindent';
+  import { copyApiText } from './copyApiText'; import { reindentJson } from '../../lib/jsonReindent';
 
   type Tab = 'params' | 'headers' | 'body' | 'auth' | 'settings' | 'scripts' | 'docs';
 
@@ -697,39 +697,33 @@
         break;
     }
   }
-  const sendLabel = $derived(draft.kind === 'grpc' ? 'Invoke' : isStreaming ? (apiStream.active ? 'Disconnect' : 'Connect') : 'Send');
-  const sendBusy = $derived(apiClient.sending || apiStream.status === 'connecting');
+  // A stream can be disconnected even while its handshake is pending.
+  const canDisconnect = $derived(isStreaming && apiStream.active);
+  const sendLabel = $derived(draft.kind === 'grpc' ? 'Invoke' : isStreaming ? (canDisconnect ? 'Disconnect' : 'Connect') : 'Send');
+  const sendBusy = $derived(!canDisconnect && apiClient.sending);
 
   function onUrlKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter') { e.preventDefault(); send(); }
+    if (e.key === 'Enter' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
   }
 
   // ⌘↵ send · ⌘S save (⌘T / ⌘D are claimed by the page via keyContext).
-  // Window-level, but SCOPED: only while focus is inside this builder's own
-  // surface — the API page for the full builder (or nothing focused at all),
-  // the right panel for the compact one. Otherwise ⌘S in a vault note or ⌘↵
-  // in a DB dialog would also save / SEND the API request, and with the page
-  // and the panel both mounted one keypress would send twice.
+  // Only the focused builder handles shortcuts. The full page owns idle body focus.
   let rootEl = $state<HTMLDivElement>();
-  function ownsShortcut(): boolean {
-    if (!rootEl) return false;
-    const active = document.activeElement;
-    if (!active || active === document.body) return !compact;
-    const scope = (compact ? rootEl.closest('.panel') : rootEl.closest('.api-root')) ?? rootEl;
-    return scope.contains(active);
-  }
+  let sendButton: HTMLButtonElement;
   function onDocKeydown(e: KeyboardEvent): void {
-    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || ui.overlayOpen) return;
-    if (e.defaultPrevented || (e.key !== 'Enter' && e.key !== 's') || !ownsShortcut()) return;
-    if (e.key === 'Enter') { e.preventDefault(); send(); }
-    else { e.preventDefault(); void save(); }
+    if (!rootEl || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || ui.overlayOpen) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || (e.key !== 'Enter' && e.key !== 's')) return;
+    const active = document.activeElement;
+    const scope = rootEl.closest(compact ? '.panel' : '.api-root') ?? rootEl;
+    if (!active || active === document.body ? compact : !scope.contains(active)) return;
+    e.preventDefault();
+    if (e.key === 's') { void save(); return; }
+    // Disconnect disables the message input. Keep focus on the reconnect action.
+    if (canDisconnect && active?.matches('.ws-send input')) sendButton.focus();
+    void send();
   }
 
-  function stopRequest(): void {
-    if (draft.kind === 'http' || draft.kind === 'grpc') apiClient.cancelExecute();
-    else apiStream.disconnect(draft.tabId);
-  }
-  const canStop = $derived(((draft.kind === 'http' || draft.kind === 'grpc') && apiClient.sending) || (isStreaming && apiStream.active));
+  const canStop = $derived((draft.kind === 'http' || draft.kind === 'grpc') && apiClient.sending);
 
   /** Paste a curl command straight into the address bar → import it. */
   function onUrlPaste(e: ClipboardEvent): void {
@@ -780,14 +774,6 @@
   let codeOpen = $state(false);
   let codeLang = $state<CodeLang>('curl');
   const codeSnippet = $derived(codeOpen ? generateCode(draft, codeLang) : '');
-  async function copyNotify(text: string, what: string): Promise<void> {
-    try {
-      await copyTextOrThrow(text);
-      toasts.success(`Copied ${what}`);
-    } catch {
-      toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
-    }
-  }
 
   let importOpen = $state(false);
 
@@ -836,7 +822,7 @@
       { label: 'Duplicate  ⌘D', icon: 'copy', action: () => apiClient.duplicateDraft() },
       ...(saved && canEdit ? [{ label: 'Save as a copy…', icon: 'plus', action: saveAsCopy }] : []),
       { separator: true },
-      { label: 'Copy as curl', icon: 'terminal', action: () => void copyNotify(apiClient.toCurl(), 'as curl') },
+      { label: 'Copy as curl', icon: 'terminal', action: () => void copyApiText(apiClient.toCurl(), 'as curl') },
       { label: 'Generate code…', icon: 'function', action: () => (codeOpen = true) },
       { label: 'Import from curl…', icon: 'download', action: () => (importOpen = true) },
       { separator: true },
@@ -935,11 +921,11 @@
         dir="ltr"
       />
     </div>
-    <button class="btn primary send" onclick={send} disabled={sendBusy} title="{sendLabel} (⌘↵)">
-      <Icon name="send" size={13} />{sendBusy ? 'Sending…' : sendLabel}
+    <button class="btn primary send" bind:this={sendButton} onclick={send} disabled={sendBusy} title="{sendLabel} (⌘↵)">
+      <Icon name={canDisconnect ? 'stop' : 'send'} size={13} />{sendBusy ? 'Sending…' : sendLabel}
     </button>
     {#if canStop}
-      <button class="btn stop" onclick={stopRequest} title="Stop the in-flight request"><Icon name="stop" size={12} />Stop</button>
+      <button class="btn stop" onclick={() => apiClient.cancelExecute()} title="Stop the in-flight request"><Icon name="stop" size={12} />Stop</button>
     {/if}
   </div>
 
@@ -996,7 +982,7 @@
         <div class="full-url">
           <div class="full-url-head">
             <span class="full-url-label" id="api-full-url-label">Full URL</span>
-            <button class="icon-btn" title="Copy the full URL" aria-label="Copy the full URL" onclick={() => void copyNotify(sentUrl, 'URL')}><Icon name="copy" size={12} /></button>
+            <button class="icon-btn" title="Copy the full URL" aria-label="Copy the full URL" onclick={() => void copyApiText(sentUrl, 'URL')}><Icon name="copy" size={12} /></button>
           </div>
           <!-- Not an <output>: that is an implicit live region and would
                re-announce the whole URL on every keystroke. -->
@@ -1357,7 +1343,7 @@
     <pre class="code-snippet mono" dir="ltr">{codeSnippet}</pre>
     {#snippet footer()}
       <button class="btn" onclick={() => (codeOpen = false)}>Close</button>
-      <button class="btn primary" onclick={() => void copyNotify(codeSnippet, 'code')}><Icon name="copy" size={13} />Copy code</button>
+      <button class="btn primary" onclick={() => void copyApiText(codeSnippet, 'code')}><Icon name="copy" size={13} />Copy code</button>
     {/snippet}
   </Modal>
 {/if}

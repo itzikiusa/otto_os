@@ -43,6 +43,10 @@ registerSqlResults(
 );
 
 export function installShell(deps: PaletteDeps): () => void {
+  let disposed = false, stopWork: (() => void) | undefined;
+  void import('../lib/stores/workAttention.svelte').then(({ workAttention }) => {
+    if (!disposed) stopWork = workAttention.install();
+  }, () => { /* keep raw notices available when offline */ });
   const stopPalette = installPaletteSources(deps);
   const stopBadge = $effect.root(() => {
     // Dock badge = sessions waiting on you (A1). Once per window; the shell
@@ -61,8 +65,8 @@ export function installShell(deps: PaletteDeps): () => void {
       if (auth.phase !== 'ready') return;
       const counts = trayStatusCounts({
         running: ws.workingCount + ws.threadsWorkingCount,
-        notices: notifications.notices,
-        approvalsCount: triage.approvals.length,
+        notices: notifications.displayed,
+        approvalsCount: triage.activeApprovals.length,
       });
       status.set(counts.running, counts.needsYou);
     });
@@ -119,6 +123,8 @@ export function installShell(deps: PaletteDeps): () => void {
     stopKnown();
     stopTrayStatus();
     stopBadge();
+    disposed = true;
+    stopWork?.();
     stopPalette();
   };
 }

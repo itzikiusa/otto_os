@@ -6,7 +6,7 @@
 // themselves are mapped in Settings.svelte (this file must stay importable
 // from plain Node).
 
-import { workspaceLooks } from '../../lib/workspaceLooks.ts';
+import { taskLayouts, workspaceLooks } from '../../lib/workspaceLooks.ts';
 import type { Capability, Feature } from '../../lib/api/types';
 
 /** Nav groups, in display order (macOS source-list style). */
@@ -28,21 +28,6 @@ export const SETTINGS_GROUPS: { id: SettingsGroupId; label: string }[] = [
  * off each page's own save calls; `scopeNote` says when a page mixes two.
  */
 export type SettingsScope = 'device' | 'me' | 'workspace' | 'everyone';
-
-export const SCOPE_LABEL: Record<SettingsScope, string> = {
-  device: 'Device',
-  me: 'You',
-  workspace: 'Workspace',
-  everyone: 'Everyone',
-};
-
-/** The tooltip / accessible description behind each label. */
-export const SCOPE_HINT: Record<SettingsScope, string> = {
-  device: 'Saved on this device only',
-  me: 'Yours only; other users have their own',
-  workspace: 'Applies to the current workspace only',
-  everyone: 'Applies to everyone using this Otto',
-};
 
 /** Who may open a section: a feature at a capability, or the root account. */
 export type SettingsGate = { feature: Feature; level: Capability } | 'root';
@@ -67,7 +52,7 @@ const USERS_ADMIN: SettingsGate = { feature: 'users', level: 'admin' };
  */
 export const SETTINGS_SECTIONS = [
   // ── General ──
-  { id: 'appearance', label: 'Appearance', group: 'general', keywords: 'theme scheme dark light accent colour color backdrop wallpaper transparency direction rtl right-to-left terminal font size copy select emoji shortcode agent replies floating bar isolate device close tab archive delete database vertical columns sidebar customize hide reorder favorites favourites star pin sections order', scope: 'device', settings: ['Workspace layout', 'Layout palette', 'Corner style', ...workspaceLooks.map((look) => look.name), 'Theme', 'Scheme', 'Accent color', 'Backdrop', 'Transparency', 'Direction', 'Right-to-left text', 'Terminal font', 'Terminal font size', 'Copy on select', 'Agent replies', 'Floating bar', 'Sessions on this device', 'Closing a session tab', 'Database Explorer', 'Sidebar'] }, // UK search synonyms (colour, favourites); ui-guards: allow
+  { id: 'appearance', label: 'Appearance', group: 'general', keywords: 'list density spacing compact comfortable inbox theme scheme dark light accent colour color backdrop wallpaper transparency direction rtl right-to-left terminal font size copy select emoji shortcode agent replies floating bar isolate device close tab archive delete database vertical columns sidebar customize hide reorder favorites favourites star pin sections order', scope: 'device', settings: ['Workspace layout', 'Task layout', 'My layout', ...taskLayouts.map(task => task.name), 'Layout palette', 'Corner style', ...workspaceLooks.map((look) => look.name), 'Theme', 'List density', 'Scheme', 'Accent color', 'Backdrop', 'Transparency', 'Direction', 'Right-to-left text', 'Terminal font', 'Terminal font size', 'Copy on select', 'Agent replies', 'Floating bar', 'Sessions on this device', 'Closing a session tab', 'Database Explorer', 'Sidebar'] }, // UK search synonyms (colour, favourites); ui-guards: allow
   { id: 'threads', label: 'Threads', group: 'general', keywords: 'threads queue steer enter while working tool calls hide successful sidebar group project subagent side panel details card sub-threads concurrency limit max open parallel workflow steps agent-to-agent messages loop guard hops pause', scope: 'device', settings: ['While the agent works, Enter', 'Tool calls', 'Open a subagent in', 'Group the sidebar by project', 'Show the thread details card', 'Open sub-threads per group', 'Parallel workflow steps per run', 'Agent-to-agent messages before pause'] },
   { id: 'session-names', label: 'Session names', group: 'general', keywords: 'theme auto name rename agent session', scope: 'me', settings: ['Active theme', 'Custom themes', 'Theme name'] },
   { id: 'notifications', label: 'Notifications', group: 'general', keywords: 'alerts credential expiry warnings native macos session finished waiting banner', scope: 'everyone', settings: ['Alerts', 'Channel notifications', 'Credential expiry', 'Warn before a credential expires'] },
@@ -196,10 +181,26 @@ export function movedSectionRoute(id: string): string | null {
   return findSection(id)?.movedTo ?? null;
 }
 
-/** The section's scope as one line: "Workspace — Applies to the current…". */
-export function scopeDescription(section: SettingsSection): string {
-  const base = `${SCOPE_LABEL[section.scope]}: ${SCOPE_HINT[section.scope]}.`;
-  return section.scopeNote ? `${base} ${section.scopeNote}` : base;
+// Stable control IDs are independent of the visible label. Resolve only
+// known names, never a selector supplied in the URL or by the search box.
+export const SETTING_LINKS = [
+  { section: 'appearance', id: 'terminal-font', label: 'Terminal font',
+    aliases: ['terminal font family', 'terminal typeface', 'console font', 'shell font', 'font family', 'term font'] },
+  { section: 'appearance', id: 'terminal-font-size', label: 'Terminal font size',
+    aliases: ['terminal text size', 'terminal zoom', 'console font size', 'shell font size', 'font size', 'term font size'] },
+  { section: 'appearance', id: 'list-density', label: 'List density',
+    aliases: ['inbox density', 'inbox spacing', 'list spacing'] },
+  { section: 'appearance', id: 'scheme', label: 'Scheme',
+    aliases: ['color scheme', 'system appearance', 'light or dark'] },
+  { section: 'appearance', id: 'direction', label: 'Direction',
+    aliases: ['layout direction', 'text direction', 'right to left', 'rtl'] },
+] as const;
+export type SettingLink = (typeof SETTING_LINKS)[number];
+export const SETTING_LINK_EVENT = 'otto:open-setting';
+
+export function settingLink(value: string): SettingLink | undefined {
+  const name = value.trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+  return SETTING_LINKS.find(l => l.label.toLowerCase() === name || l.aliases.some(alias => alias === name));
 }
 
 /**
@@ -210,6 +211,8 @@ export function scopeDescription(section: SettingsSection): string {
 export function matchedSetting(section: SettingsSection, query: string): string | null {
   const q = query.trim().toLowerCase();
   if (!q || section.label.toLowerCase().includes(q)) return null;
+  const link = settingLink(q);
+  if (link?.section === section.id) return link.label;
   const terms = q.split(/\s+/);
   return section.settings.find((l) => terms.every((t) => l.toLowerCase().includes(t))) ?? null;
 }
@@ -228,11 +231,12 @@ export function filterSections(sections: readonly SettingsSection[], query: stri
   if (!q) return [...sections];
   const terms = q.split(/\s+/);
   const scored: { s: SettingsSection; score: number; i: number }[] = [];
+  const link = settingLink(q);
   sections.forEach((s, i) => {
     const label = s.label.toLowerCase();
     const settings = s.settings.join(' ').toLowerCase();
     const hay = `${label} ${s.keywords ?? ''} ${settings} ${groupLabel(s.group)} ${s.id.replace(/-/g, ' ')}`.toLowerCase();
-    if (!terms.every((t) => hay.includes(t))) return;
+    if (link?.section !== s.id && !terms.every((t) => hay.includes(t))) return;
     const score = label.startsWith(q) ? 0 : label.includes(q) ? 1 : matchedSetting(s, q) ? 2 : 3;
     scored.push({ s, score, i });
   });

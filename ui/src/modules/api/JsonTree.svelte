@@ -7,8 +7,7 @@
   // node to copy its JSONPath or value. Large containers render in pages.
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { copyTextOrThrow } from '../../lib/clipboard';
-  import { toasts } from '../../lib/toast.svelte';
+  import { copyApiText } from './copyApiText';
   import { autoOpenPaths, childPath, preview, searchTree } from '../../lib/api/jsonTree';
   import { flattenJsonTree, JSON_TREE_BRANCH_PAGE, JSON_TREE_ROW_BUDGET } from './jsonTreeRows';
 
@@ -54,18 +53,10 @@
       branchPage: PAGE,
     }),
   );
-  async function copy(text: string, what: string): Promise<void> {
-    try {
-      await copyTextOrThrow(text);
-      toasts.success(`Copied ${what}`);
-    } catch {
-      toasts.error('Couldn’t copy', 'The clipboard isn’t available here. Select the text and copy it manually.');
-    }
-  }
   function menu(e: MouseEvent | KeyboardEvent, path: string, v: unknown): void {
     ctxMenu.show(e, [
-      { label: 'Copy JSONPath', icon: 'link', action: () => void copy(path, 'JSONPath') },
-      { label: 'Copy value', icon: 'copy', action: () => void copy(typeof v === 'string' ? v : JSON.stringify(v, null, 2), 'value') },
+      { label: 'Copy JSONPath', icon: 'link', action: () => void copyApiText(path, 'JSONPath') },
+      { label: 'Copy value', icon: 'copy', action: () => void copyApiText(typeof v === 'string' ? v : JSON.stringify(v, null, 2), 'value') },
     ]);
   }
 </script>

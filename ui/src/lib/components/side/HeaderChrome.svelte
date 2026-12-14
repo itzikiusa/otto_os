@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ottoPane } from '../../desktop';
   // The shell's controls inside the page's top header row:
   //   part="lead"   on a phone ☰ (the Navigator drawer) or the list's ‹ Back;
   //                 on desktop / tablet "Show <pane>" while a list pane is hidden
@@ -47,7 +48,7 @@
 {:else if part === 'lead'}
   {#if back}
     <PhoneBack label={back.label} onclick={back.onclick} />
-  {:else if drawer}
+  {:else if drawer && !ottoPane}
     <button
       type="button"
       class="icon-btn hc-btn"
