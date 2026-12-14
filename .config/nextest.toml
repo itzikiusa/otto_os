@@ -90,6 +90,7 @@ filter = '''
 | (package(otto-jenkins) & binary(it) & test(/^perf::the_pins_tick_does_not_wait_for_jenkins$/))
 | (package(otto-jenkins) & binary(it) & test(/^perf::a_paused_build_answers_at_once_after_a_restart_and_acts_only_live$/))
 | (package(otto-jenkins) & binary(it) & test(/^perf::fresh_waits_for_jenkins_and_returns_the_new_answer$/))
+| (package(otto-vault) & test(/^engine::performance_tests::status_polls_reuse_counts_and_skip_walks_when_watched$/))
 '''
 test-group = 'timing'
 threads-required = 'num-test-threads'
