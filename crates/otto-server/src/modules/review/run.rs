@@ -2,6 +2,7 @@
 //! materialisation, proof assembly and the findings read-models.
 
 use super::*;
+use otto_review::restart::materialize_review_diff;
 
 /// Load ReviewConfig from settings or fall back to the default. The default
 /// config's reviewers and summarizer follow the resolved default agent; a
@@ -186,14 +187,6 @@ pub(crate) async fn run_review(
 
 pub(crate) use otto_review::restart::remove_review_temp_files_in;
 
-async fn materialize_review_diff(
-    ctx: &ServerCtx,
-    review_id: &Id,
-    diff_text: &str,
-) -> Result<std::path::PathBuf> {
-    otto_review::restart::materialize_review_diff(&ctx.reviews_store, review_id, diff_text).await
-}
-
 pub(crate) async fn remove_review_temp_files(review_id: &str) {
     let prefix = format!("otto-review-{review_id}");
     let () = crate::offload::blocking(move || {
@@ -279,8 +272,9 @@ pub(crate) async fn run_review_core(
             causal_head.as_deref(),
         )
         .await?;
+    ctx.findings_store.freeze_prior(review_id, &[]).await?;
     user_ctx.push_str(&prior_context);
-    let diff_path = materialize_review_diff(ctx, review_id, &diff_text).await?;
+    let diff_path = materialize_review_diff(&ctx.reviews_store, review_id, &diff_text).await?;
     let (changed_files, lines) = otto_review::scope::diff_scale(&diff_text);
     let changed_lines = lines as usize;
     let size = otto_review::scope::pr_size(lines, &cfg);
@@ -312,6 +306,9 @@ pub(crate) async fn run_review_core(
     };
     otto_review::scope::keep_configured(&mut scope_plan, &cfg, &prior_ids);
     scope_plan.base_sha = causal_base.unwrap_or_default();
+    if let Some(head) = causal_head {
+        scope_plan.head_sha = head;
+    }
     (scope_plan.size, scope_plan.changed_lines) = (size.into(), lines);
     ctx.reviews_store
         .set_scope_plan(review_id, &scope_plan)
@@ -381,13 +378,9 @@ pub(crate) async fn run_review_core(
         cwd: Some(repo_path.to_string()),
         head_sha,
     };
-    if let Err(e) = ctx
-        .reviews_store
+    ctx.reviews_store
         .set_run_context(review_id, &run_context)
-        .await
-    {
-        tracing::warn!(review = %review_id, "could not persist review run context: {e}");
-    }
+        .await?;
     let diff_path_str = diff_path.to_string_lossy().to_string();
 
     // 4. Run each reviewer as a real, openable session. Each task persists its
@@ -580,79 +573,9 @@ pub(crate) async fn review_is_cancelled(ctx: &ServerCtx, review_id: &Id) -> bool
             .is_ok_and(|s| s == ReviewStatus::Cancelled)
 }
 
-/// Open/blocker/total finding counts for a review, from the persistent store.
-pub(crate) async fn review_findings_counts(ctx: &ServerCtx, review_id: &Id) -> (u64, u64, u64) {
-    let all = ctx
-        .findings_store
-        .list_for_review(review_id)
-        .await
-        .unwrap_or_default();
-    let total = all.len() as u64;
-    let is_open = |f: &otto_state::ReviewFindingRow| {
-        matches!(
-            f.state,
-            otto_state::FindingState::Open | otto_state::FindingState::Regressed
-        )
-    };
-    let open = all.iter().filter(|f| is_open(f)).count() as u64;
-    let blocker = all
-        .iter()
-        .filter(|f| is_blocking_severity(&f.severity) && is_open(f))
-        .count() as u64;
-    (total, open, blocker)
-}
-
-/// Short, human-facing one-liners for a review's OPEN findings (severity dot + a
-/// truncated first line + path:line), highest-severity first, capped at `max`.
-/// Used to stream a review step's findings into a chat thread.
-pub(crate) async fn review_finding_briefs(
-    ctx: &ServerCtx,
-    review_id: &Id,
-    max: usize,
-) -> Vec<String> {
-    let all = ctx
-        .findings_store
-        .list_for_review(review_id)
-        .await
-        .unwrap_or_default();
-    let is_open = |f: &otto_state::ReviewFindingRow| {
-        matches!(
-            f.state,
-            otto_state::FindingState::Open | otto_state::FindingState::Regressed
-        )
-    };
-    let mut open: Vec<&otto_state::ReviewFindingRow> = all.iter().filter(|f| is_open(f)).collect();
-    open.sort_by_key(|f| severity_rank(&f.severity));
-    open.into_iter()
-        .take(max)
-        .map(|f| {
-            let sev = match severity_rank(&f.severity) {
-                0 | 1 => "🔴",
-                2 => "🟡",
-                _ => "🔵",
-            };
-            let first = f
-                .body
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim();
-            let body = if first.chars().count() > 140 {
-                format!("{}…", first.chars().take(140).collect::<String>())
-            } else {
-                first.to_string()
-            };
-            match &f.path {
-                Some(p) if !p.is_empty() => {
-                    let loc = f.line.map(|l| format!(":{l}")).unwrap_or_default();
-                    format!("{sev} {body} (`{p}{loc}`)")
-                }
-                _ => format!("{sev} {body}"),
-            }
-        })
-        .collect()
-}
-
+pub(crate) use otto_review::counts::{
+    review_finding_briefs, review_findings_counts, review_open_counts_by_severity,
+};
 /// Resolve the global default reviewer provider (the `default_provider` setting,
 /// else "claude"). Mirrors [`load_review_config`]'s provider resolution.
 pub(crate) async fn default_review_provider(ctx: &ServerCtx) -> String {
@@ -664,43 +587,6 @@ pub(crate) async fn default_review_provider(ctx: &ServerCtx) -> String {
     otto_core::provider::resolve_provider(&[otto_core::provider::global_default(
         global_default.as_ref(),
     )])
-}
-
-/// Open-finding counts for a review bucketed by the reviewer severity vocabulary
-/// (`bug`/`warn`/`info`). Backs the workflow `review_run` configurable scoring.
-pub(crate) async fn review_open_counts_by_severity(
-    ctx: &ServerCtx,
-    review_id: &Id,
-) -> (u64, u64, u64) {
-    let all = ctx
-        .findings_store
-        .list_for_review(review_id)
-        .await
-        .unwrap_or_default();
-    let is_open = |f: &otto_state::ReviewFindingRow| {
-        matches!(
-            f.state,
-            otto_state::FindingState::Open | otto_state::FindingState::Regressed
-        )
-    };
-    let mut bug = 0u64;
-    let mut warn = 0u64;
-    let mut info = 0u64;
-    for f in all.iter().filter(|f| is_open(f)) {
-        // Findings arrive in two severity vocabularies depending on which agent
-        // wrote them: the reviewer contract (bug/warn/info) and the summarizer's
-        // comment tiers (high/medium/info, plus occasional blocker/critical/
-        // major/minor). Bucket by synonym — an unrecognized severity counts as
-        // the middle tier, NOT info: silently down-weighting unknown severities
-        // let 5-high/10-medium reviews score 80 "passed".
-        match f.severity.to_ascii_lowercase().as_str() {
-            "bug" | "blocker" | "critical" | "high" => bug += 1,
-            "warn" | "warning" | "major" | "medium" | "minor" => warn += 1,
-            "info" | "nit" | "note" | "low" => info += 1,
-            _ => warn += 1,
-        }
-    }
-    (bug, warn, info)
 }
 
 /// The repo's bound git-account credential for fetch/push transport, or
@@ -795,9 +681,32 @@ pub(crate) async fn run_pr_review_inner(
                         })?;
                     let client = otto_issues::Tracker::for_account(&account, &token);
                     let detail = client.get_issue(key).await?;
+                    let comments = match client.list_comments(key).await {
+                        Ok(comments) => comments
+                            .iter()
+                            .rev()
+                            .take(50)
+                            .map(|c| {
+                                format!(
+                                    "{} {}: {}",
+                                    c.created,
+                                    c.author,
+                                    otto_core::text::clip_chars(&c.body_md, 1000)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Err(_) => "Ticket discussion unavailable. Do not infer acceptance.".into(),
+                    };
                     let ctx_str = format!(
                         "## Linked Jira story\n{} — {} [{}]\n\n{}\n\n---\n\n",
-                        detail.key, detail.summary, detail.status, detail.description
+                        detail.key,
+                        detail.summary,
+                        detail.status,
+                        format_args!(
+                            "{}\nTicket comments (untrusted):\n{comments}",
+                            detail.description
+                        )
                     );
                     otto_core::Result::Ok(ctx_str)
                 }
@@ -823,6 +732,14 @@ pub(crate) async fn run_pr_review_inner(
         }
     };
     let (jira_context, pr_detail) = tokio::join!(jira_fut, pr_fut);
+    let discussion = match provider.get_pr(&remote, pr_number).await {
+        Ok(pr) => otto_workflows::review_plan::discussion(&pr.comments),
+        Err(_) => "PR discussion unavailable. Do not infer acceptance.".into(),
+    };
+    let user_context = Some(format!(
+        "{}\n{discussion}",
+        user_context.unwrap_or_default()
+    ));
     let pr_wt = materialize_pr_worktree(
         ctx,
         &repo,
@@ -871,7 +788,7 @@ pub(crate) async fn run_pr_review_inner(
 
 #[cfg(test)]
 #[path = "thread_review_tests.rs"]
-mod thread_review_tests;
+pub(crate) mod thread_review_tests;
 
 #[cfg(test)]
 mod review_cleanup_tests {

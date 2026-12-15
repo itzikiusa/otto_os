@@ -6,12 +6,23 @@ use otto_core::{Error, Id, Result};
 /// Prior issues are verifier inputs even when every fresh lens overlooks them.
 /// Rebuild from the persisted scope on retry, so restart cannot erase coverage.
 pub async fn prior_claims(
+    review_id: &str,
     plan: &otto_core::domain::ReviewScopePlan,
     findings: &otto_state::ReviewFindingsRepo,
 ) -> Result<Vec<otto_core::domain::ReviewFinding>> {
+    let frozen = findings.frozen_prior(review_id).await?;
     let mut claims = Vec::new();
     for prior in &plan.prior_findings {
-        let original = findings.get_full(&prior.finding_id).await?;
+        let original = match &frozen {
+            Some(items) => items
+                .iter()
+                .find(|f| f.id == prior.finding_id)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Internal("prior evidence missing from review snapshot".into())
+                })?,
+            None => findings.get_full(&prior.finding_id).await?,
+        };
         claims.push(otto_core::domain::ReviewFinding {
             path: original.path,
             line: original.line,
@@ -47,7 +58,15 @@ pub async fn load_prior_review(
 ) -> Result<Option<PriorReviewSnapshot>> {
     let previous = if let Some(id) = explicit {
         let prior = reviews.get_review(id).await?;
-        if prior.repo_id != *repo_id || prior.pr_number != pr || prior.id == *current {
+        let legacy = pr != 0
+            && prior.pr_number == 0
+            && branches.is_some_and(|b| !b.source.is_empty())
+            && reviews
+                .get_run_context(id)
+                .await?
+                .and_then(|c| c.source_branch)
+                == branches.map(|b| b.source.clone());
+        if prior.repo_id != *repo_id || (prior.pr_number != pr && !legacy) || prior.id == *current {
             return Err(Error::Invalid(
                 "Previous review must belong to the same repository and PR".into(),
             ));
@@ -83,18 +102,30 @@ pub async fn load_prior_review(
                     .filter(|s| !s.is_empty())
             });
         let mut findings = findings_store.list_seen_for_review(&review.id).await?;
+        let inherited = findings_store
+            .frozen_prior(&review.id)
+            .await?
+            .unwrap_or_default();
         if let Some(plan) = &review.scope_plan {
             for prior in &plan.prior_findings {
                 if !findings.iter().any(|f| f.id == prior.finding_id) {
-                    findings.push(findings_store.get_full(&prior.finding_id).await?);
+                    findings.push(match inherited.iter().find(|f| f.id == prior.finding_id) {
+                        Some(f) => f.clone(),
+                        None => findings_store.get_full(&prior.finding_id).await?,
+                    });
                 }
             }
         }
+        findings_store.freeze_prior(current, &findings).await?;
         let finding_ids = findings.iter().map(|f| f.id.clone()).collect();
+        let prior_decisions = review
+            .scope_plan
+            .as_ref()
+            .map(|plan| (&plan.prior_findings, &plan.verification_notes));
         let context = format!(
             "\n## Prior review {} — verify before fresh review\nFor EACH prior finding, cite its ID and record fixed + concrete current-code/check evidence, still_open + trigger/evidence, or not_relevant + causal-scope reason. Missing from fresh output is NOT proof of a fix. Do not inherit earlier claims without rechecking. Then perform an additional fresh review of the current causal diff.\n{}\n",
             review.id,
-            serde_json::to_string(&findings).map_err(|e| Error::Internal(e.to_string()))?
+            serde_json::to_string(&(findings.as_slice(),prior_decisions)).map_err(|e| Error::Internal(e.to_string()))?
         );
         return Ok(Some(PriorReviewSnapshot {
             review_id: review.id,
@@ -220,7 +251,7 @@ mod tests {
         .unwrap();
         assert_eq!(ids, vec![finding.id.clone()]);
         assert!(context.contains("Anonymous access reaches protected data"));
-        let injected = prior_claims(&plan, &findings).await.unwrap();
+        let injected = prior_claims(&second.id, &plan, &findings).await.unwrap();
         assert_eq!(injected.len(), 1);
         assert!(injected[0].body.contains(&finding.id));
         assert_eq!(injected[0].severity, "high");

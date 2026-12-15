@@ -74,6 +74,10 @@ pub fn confirmed_fixed(
                 && covering.all(|c| {
                     c.verification_complete()
                         && c.disposition.as_deref() == Some(FIXED_PRIOR_DISPOSITION)
+                        && c.evidence
+                            .as_deref()
+                            .and_then(|e| e.trim().strip_prefix("fixed:"))
+                            .is_some_and(|e| !e.trim().is_empty())
                 })
         })
         .map(|(_, p)| p.finding_id.clone())
@@ -192,7 +196,7 @@ mod tests {
             item(
                 &[id(0)],
                 "not_relevant",
-                "auth.rs:9 rejects anonymous callers",
+                "fixed: auth.rs:9 rejects anonymous callers",
             ),
             // The verifier disagrees with scope: still there.
             item(
@@ -239,7 +243,17 @@ mod tests {
     #[test]
     fn a_run_that_cannot_vouch_closes_nothing() {
         let p = plan(&[("F0", "fixed", "auth.rs:9")]);
-        let parsed = vec![item(&[id(0)], "not_relevant", "gone")];
+        let accepted = vec![item(
+            &[id(0)],
+            "not_relevant",
+            "accepted behavior per decision",
+        )];
+        assert!(confirmed_fixed(Some(&p), 2, &accepted, None, None).is_empty());
+        let parsed = vec![item(
+            &[id(0)],
+            "not_relevant",
+            "fixed: auth.rs:9 guards caller",
+        )];
         let ok = |cause, blocked| confirmed_fixed(Some(&p), 2, &parsed, cause, blocked);
         assert!(
             ok(Some("summarizer timed out"), None).is_empty(),

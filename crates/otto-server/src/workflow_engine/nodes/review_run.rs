@@ -107,7 +107,7 @@ pub(in crate::workflow_engine) async fn execute(
                     &mut target_logs,
                 )
                 .await?;
-                let out = score_target(plan, &launched, &status, &mut target_logs).await;
+                let out = score_target(plan, &launched, &status, &mut target_logs).await?;
                 Ok((Some(out), target_logs))
             }) as futures_util::future::BoxFuture<'_, _>
         })
@@ -136,9 +136,7 @@ pub(in crate::workflow_engine) async fn execute(
     // step's own chat post already said "incomplete" and why).
     let incomplete = out.get("outcome").and_then(Value::as_str) == Some("incomplete");
     if (require_pass && !passed) || incomplete {
-        let reason = if plan.multi() {
-            "one or more review targets did not pass or did not complete".to_string()
-        } else {
+        let reason = {
             out.get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or("review did not pass")
@@ -250,14 +248,19 @@ async fn plan_review<'a>(
     let goals: Vec<String> = p
         .get("goals")
         .and_then(Value::as_array)
-        .or_else(|| input.get("goals").and_then(Value::as_array))
+        .or_else(|| {
+            input
+                .get("goals")
+                .filter(|v| env.run_input["trigger"] != "chat" || **v != env.run_input["goals"])
+                .and_then(Value::as_array)
+        })
         .map(|a| {
             a.iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect()
         })
         .unwrap_or_default();
-    let (jira_context, run_context, context_log) = prior_run_context(&env.files, p);
+    let (jira_context, run_context, context_log) = prior_run_context(&env.files, p, &env.run_input);
     logs.extend(context_log);
     let plan = ReviewPlan {
         ctx,
@@ -320,6 +323,7 @@ struct Launched {
     no_changes: bool,
     /// " [label i/n]" in the multi-repo case, else empty.
     tag: String,
+    label: String,
 }
 
 /// Launch phase: validate the repo, post the start line, and start (or adopt,
@@ -413,7 +417,7 @@ async fn launch(
         &plan.env.run_input,
         at,
     );
-    let prev_id = previous.await;
+    let prev_id = previous.await?;
     let has_overlays =
         otto_review::engine::has_workflow_review_overlays(&node.params, &plan.check_specs);
     if cfg_override.is_some() || has_overlays || prev_id.is_some() {
@@ -441,6 +445,50 @@ async fn launch(
         }
         cfg_override = Some(cfg);
     }
+    // The preceding agent's output is not authoritative for PR identity.
+    // Bind the checkout registry to this repository and verify the local
+    // HEAD in the launch path. A stale registry cannot select another PR.
+    let pinned = otto_workflows::review_targets::pinned(&plan.env.files, repo_id, &label)?;
+    let pr = pinned.as_ref();
+    let mut context = plan.run_context.clone();
+    if let Some(pr) = pr.filter(|_| node.params["include_context"] != false) {
+        let repo = ctx.git_store.get_repo(repo_id).await?;
+        let discussion = async {
+            let (provider, remote) =
+                crate::modules::resolve_provider_remote(ctx, plan.user, &repo).await?;
+            provider.invalidate_repo_reads(&remote);
+            provider.get_pr(&remote, pr.number).await
+        }
+        .await;
+        let text = match discussion {
+            Ok(detail) => {
+                if detail
+                    .summary
+                    .head_sha
+                    .as_ref()
+                    .is_some_and(|h| Some(h) != pr.head_sha.as_ref())
+                    || detail.summary.target_branch != pr.base
+                {
+                    return Err(otto_core::Error::Conflict(format!(
+                        "{label} PR #{} changed. Refresh checkout.",
+                        pr.number
+                    )));
+                }
+                otto_workflows::review_plan::discussion(&detail.comments)
+            }
+            Err(_) => "PR discussion unavailable. Report uncertainty and do not infer acceptance."
+                .to_string(),
+        };
+        context = Some(otto_workflows::review_plan::with_discussion(
+            context.unwrap_or_default(),
+            &label,
+            pr,
+            &text,
+            &ctx.reviews_store
+                .prior_requests(repo_id, pr.number, run_id)
+                .await?,
+        ));
+    }
     let (review_id, resolved_base, no_changes) = match crate::modules::run_review_for_branch(
         ctx,
         repo_id,
@@ -448,9 +496,10 @@ async fn launch(
         want_base.as_deref(),
         cfg_override,
         plan.jira_context.clone(),
-        plan.run_context.clone(),
+        context,
         Some(plan.mode),
         review_deadline,
+        pr,
         (run_id, association),
     )
     .await
@@ -504,6 +553,7 @@ async fn launch(
         base,
         no_changes,
         tag,
+        label,
     }))
 }
 
@@ -568,27 +618,25 @@ async fn score_target(
     t: &Launched,
     status: &str,
     logs: &mut Vec<String>,
-) -> serde_json::Map<String, Value> {
+) -> Result<serde_json::Map<String, Value>> {
     let ctx = plan.ctx;
     let (threshold, iter_label) = (plan.threshold, &plan.iter_label);
     let (review_id, base, tag, no_changes) = (&t.review_id, &t.base, &t.tag, t.no_changes);
-    let (total, open, blocker) = crate::modules::review_findings_counts(ctx, review_id).await;
+    let findings = ctx.findings_store.list_for_review(review_id).await?;
+    let (total, open, blocker) = crate::modules::review_findings_counts(&findings);
     let blocking = blocker as i64;
     let advisory = (open.saturating_sub(blocker)) as i64;
-    let (bugs, warns, infos) = crate::modules::review_open_counts_by_severity(ctx, review_id).await;
+    let (bugs, warns, infos) = crate::modules::review_open_counts_by_severity(&findings);
     let review_score = review_score(bugs, warns, infos, plan.weights, no_changes);
     let (goals_score, goals_detail) = grade_goals(plan, t, review_score, logs).await;
     let score = blended_score(review_score, goals_score);
-    let review_row = ctx.reviews_store.get_review(review_id).await;
-    let lens_scores = otto_review::prompts::lens_scores_json(review_row.as_ref().ok());
-    let report = otto_review::verification::report(review_row.as_ref().ok(), status);
+    let review_row = ctx.reviews_store.get_review(review_id).await?;
+    let lens_scores = otto_review::prompts::lens_scores_json(Some(&review_row));
+    let report = otto_review::verification::report(Some(&review_row), status);
     // Opt-in: when ONLY the verifier failed, the reviewers' stored (unverified)
     // findings are scored as the result. Off by default: not a verdict.
     let allow_fallback = plan.node.params["allow_summary_fallback"] == true;
-    let coverage_complete = review_row
-        .as_ref()
-        .map(|review| review_coverage_complete(review, allow_fallback))
-        .unwrap_or(false);
+    let coverage_complete = review_coverage_complete(&review_row, allow_fallback);
     let v = review_verdict(
         report.gate_status(status, allow_fallback),
         coverage_complete,
@@ -611,14 +659,14 @@ async fn score_target(
     logs.push(format!(
         "review_run{tag}: score {score_text} (goals {goals_score:?}) — {reason}"
     ));
-    let finding_briefs = crate::modules::review_finding_briefs(ctx, review_id, 10).await;
+    let finding_briefs = crate::modules::review_finding_briefs(&findings, 10);
     let out = json!({
         "review_id": review_id, "status": status,
         // Publish the exact reference reviewed so a downstream git_pr
         // (or another review) opens the PR on the SAME
         // repo/branch/worktree — no need to re-type them on the PR
         // node (design: PR is aware).
-        "repo_id": t.repo_id, "base": base, "worktree": t.worktree,
+        "repo_id": t.repo_id, "repo_name": t.label, "base": base, "worktree": t.worktree,
         "total": total, "open": open, "blocking": blocking, "advisory": advisory,
         "severity": { "bug": bugs, "warn": warns, "info": infos },
         "review_score": s.review_score, "goals_score": goals_score, "goals": goals_detail,
@@ -645,12 +693,10 @@ async fn score_target(
         plan.progress
             .post(otto_review::verification::step_chat(&head, &out, &report));
     }
-    out
+    Ok(out)
 }
 
-/// One review target: `(repo_id, worktree, want_base, label)`.
-type ReviewTarget = (String, String, Option<String>, String);
-
+use otto_workflows::review_targets::ReviewTarget;
 /// Which repo(s)/worktree(s)/base(s) to review — (repo_id, worktree,
 /// want_base, label), in priority order:
 ///
@@ -682,124 +728,7 @@ async fn resolve_targets(
     env: &RunEnv,
     run_cwd: &str,
 ) -> Result<(Vec<ReviewTarget>, Vec<String>)> {
-    let params_explicit = p
-        .get("repo_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some()
-        || p.get("worktree_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some();
-    // Notes emitted while resolving targets, before the per-target log
-    // buffer below exists; folded into it verbatim.
-    let mut logs_pre: Vec<String> = Vec::new();
-    let input_repo_targets: Vec<(String, String, Option<String>, String)> = input
-        .get("repos")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    let rid = t
-                        .get("repo_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())?;
-                    let wt = t
-                        .get("worktree")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())?;
-                    let base = t
-                        .get("base")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    Some((rid.to_string(), expand_tilde(wt), base, String::new()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let input_worktree_ref = input
-        .get("worktree")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some()
-        || input
-            .get("worktree_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some();
-    let mut targets: Vec<(String, String, Option<String>, String)> = Vec::new();
-    if !params_explicit && !input_repo_targets.is_empty() {
-        // `repos[]` is threaded VERBATIM from node to node (every
-        // agent_prompt copies it into its output), so it is a snapshot of
-        // what the run started with. `repos.json` is the live registry —
-        // run-brief.md calls it "the authoritative list", and a checkout
-        // step that discovers the PR's real destination branch corrects it
-        // there. Let the registry win on `base` for an entry it also
-        // declares, or that correction is silently discarded and the
-        // review diffs against the stale branch anyway.
-        let declared = env.files.repos();
-        targets = input_repo_targets
-            .into_iter()
-            .map(|(rid, wt, base, label)| {
-                let live = declared
-                    .iter()
-                    .find(|e| e.repo_id.as_deref() == Some(rid.as_str()))
-                    .or_else(|| {
-                        declared
-                            .iter()
-                            .find(|e| e.worktree.as_deref() == Some(wt.as_str()))
-                    })
-                    .and_then(|e| e.base.clone())
-                    .filter(|b| !b.trim().is_empty());
-                match live {
-                    Some(b) if Some(&b) != base.as_ref() => {
-                        logs_pre.push(format!(
-                            "review_run: base for {rid} taken from repos.json ({b}), \
-                                     not the value threaded through the run input ({})",
-                            base.as_deref().unwrap_or("unset")
-                        ));
-                        (rid, wt, Some(b), label)
-                    }
-                    _ => (rid, wt, base, label),
-                }
-            })
-            .collect();
-    } else if !params_explicit && !input_worktree_ref {
-        // Declarations: EVERY entry failed to resolve → fail with the
-        // reasons. Falling through to the run-cwd path would review
-        // whatever happens to be checked out — and an empty diff there
-        // reads as a false-green "score 100" on a run whose declared
-        // target never resolved.
-        let declared = env.files.repos();
-        if let Some(msg) = crate::workflow_context::all_declared_errored(&declared) {
-            return Err(otto_core::Error::Invalid(format!(
-                "review_run: no declared repos[] entry resolved — {msg}"
-            )));
-        }
-        for e in declared
-            .iter()
-            .filter(|e| e.error.is_none() && e.repo_id.is_some() && e.worktree.is_some())
-        {
-            targets.push((
-                e.repo_id.clone().unwrap_or_default(),
-                e.worktree.clone().unwrap_or_default(),
-                // Declared source, else per-repo default-branch
-                // detection inside run_review_for_branch.
-                e.base.clone(),
-                e.repo.clone(),
-            ));
-        }
-    }
-    // An explicit node `base` wins over every declared / threaded entry's (DR-103).
-    explicit_base(&mut targets, p);
+    let (mut targets, logs_pre) = otto_workflows::review_targets::declared(p, input, &env.files)?;
     if targets.is_empty() {
         // Resilient repo resolution (design §B): explicit repo_id wins,
         // else derive it from the step's worktree_path / the run's
@@ -815,32 +744,8 @@ async fn resolve_targets(
                         .into(),
                 )
             })?;
-        // The directory the implementer worked in (the run's
-        // working_directory) IS what we review — fall back to it
-        // (run_cwd), not the bare repo checkout, so the reviewer sees the
-        // same place the agent changed. A prior step's published
-        // `worktree` (e.g. another review) wins first.
-        let worktree = p
-            .get("worktree_path")
-            .and_then(Value::as_str)
-            .or_else(|| input.get("worktree").and_then(Value::as_str))
-            .or_else(|| input.get("worktree_path").and_then(Value::as_str))
-            .or_else(|| input.get("working_directory").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(expand_tilde)
-            .unwrap_or_else(|| run_cwd.to_string());
-        // The DESIRED base: node params → input → the run's ambient base.
-        // `None` ⇒ run_review_for_branch resolves the repo's default
-        // branch; a named branch that doesn't exist falls back the same
-        // way instead of exiting 128.
-        let want_base = p
-            .get("base")
-            .and_then(Value::as_str)
-            .or_else(|| input.get("base").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| env.run_base.clone());
+        let (worktree, want_base) =
+            otto_workflows::review_targets::single(p, input, run_cwd, env.run_base.as_deref());
         targets.push((repo_id, worktree, want_base, String::new()));
     }
     Ok((targets, logs_pre))
@@ -967,32 +872,6 @@ async fn await_review(
         }
     }
     Ok(status)
-}
-
-/// Every target takes the node's explicit `params.base` when it sets one.
-fn explicit_base(targets: &mut [ReviewTarget], p: &Value) {
-    let base = p.get("base").and_then(Value::as_str).map(str::trim);
-    if let Some(b) = base.filter(|s| !s.is_empty()) {
-        targets.iter_mut().for_each(|t| t.2 = Some(b.to_string()));
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn an_explicit_base_overrides_every_declared_entry() {
-    let mut t: Vec<ReviewTarget> = vec![
-        (
-            "r1".into(),
-            "/w1".into(),
-            Some("develop".into()),
-            String::new(),
-        ),
-        ("r2".into(), "/w2".into(), None, String::new()),
-    ];
-    explicit_base(&mut t, &json!({}));
-    assert_eq!(t[0].2.as_deref(), Some("develop"), "absent = today");
-    explicit_base(&mut t, &json!({"base": "release/2"}));
-    assert!(t.iter().all(|t| t.2.as_deref() == Some("release/2")));
 }
 
 /// The review's rows to the step: every row as a sub-thread (`children`),

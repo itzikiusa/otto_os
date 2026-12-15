@@ -3274,10 +3274,9 @@ step posts that to the run's chat thread and FAILS (`_workflow_error`) regardles
 of `require_pass`, so downstream post/notify steps error-skip. The review row
 stays `error` (its `error` contains `Review incomplete — not a verdict:`) with the
 reviewers' findings stored as draft comments whose body starts `[unverified] `
-(never posted automatically). A verifier that leaves some claims unaccounted for no
-longer errors the review: those claims are stored `[unverified] ` and count toward
-the score; `scope_plan.verification_notes` records `Verification coverage: N of M
-reviewer claims verified`. A passing review must be
+(never posted automatically). The verifier must account for each source ID exactly once, including prior
+claims. Missing, repeated or unknown IDs make verification incomplete. Multiple
+source IDs can support a single fix. The scope notes record coverage. A passing review must be
 finished, nonempty, cover all requested reviewers (including sibling-covered skips),
 have no open must-fix findings, and meet the score threshold. Custom weights and
 goals scores cannot override the must-fix veto. Partial/error reviewer rows cannot pass. A failed
@@ -3346,7 +3345,13 @@ entries are normalized and seeded into the input (`working_directory`, `base`,
 `repo_id` from the first valid entry — explicit keys win — plus normalized
 `repos[]`); with **multiple** valid entries and no explicit target, `review_run`
 reviews every entry (aggregate: `score` = min, `passed` = all; per-repo detail
-under `reviews[]`) and `git_pr` drafts/opens one PR per entry.
+under `reviews[]`) and `git_pr` drafts/opens one PR per entry. For multiple targets,
+`review_id` belongs to each entry. Top-level `total`, `open`, `blocking`, `advisory`
+and `severity` sum the targets. `limiting_repo` names the lowest scoring repository
+or is null without a verdict. `target_counts` groups passed, failed and incomplete
+targets. Any incomplete target makes `complete` and `passed` false and `score` null.
+`reason` identifies affected targets and review IDs where available. Chat Goals are
+review guidance. Explicit node grading remains separate.
 
 **Run context files.** Every run owns `<data_dir>/workflow-context/<run_id>/`,
 the file-based step-handoff layer (`otto_workflows::context`). Every write here is

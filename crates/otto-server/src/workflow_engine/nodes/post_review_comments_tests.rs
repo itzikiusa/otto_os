@@ -446,3 +446,429 @@ async fn one_inline_post_failing_of_two_is_a_partial_delivery() {
         "{out}"
     );
 }
+
+/// A repeat review with two accepted prior claims and three new warnings.
+/// The only network peer is the mock forge, including the discussion read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::disallowed_methods)]
+async fn goals_only_repeat_review_scores_and_posts_only_verified_current_claims() {
+    use otto_review::engine::raw_claim_id;
+    let p = post_fixture(201).await;
+    let mut f = p.f;
+    let root = f.dir.path();
+    let main = root.join("main");
+    let fake = root.join("fakes");
+    std::fs::create_dir(&fake).unwrap();
+    crate::modules::review::thread_review_tests::install_fake_review_runtime(
+        &mut f.ctx, root, &fake,
+    );
+    otto_state::SettingsRepo::new(f.ctx.pool.clone())
+        .put("agent_admission_enabled", &json!(false))
+        .await
+        .unwrap();
+    let git = |args: &[&str]| {
+        let output = otto_git::hardened_std_command()
+            .current_dir(&main)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    git(&["commit", "--allow-empty", "-qm", "base"]);
+    git(&["branch", "-M", "develop"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-qb", "f"]);
+    let lines = (1..=343)
+        .map(|n| format!("deposit({n})\n"))
+        .collect::<String>();
+    std::fs::write(main.join("pay.go"), lines).unwrap();
+    git(&["add", "pay.go"]);
+    git(&["commit", "-qm", "deposit"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let mr = json!({"iid":7,"title":"Deposit","state":"opened","source_branch":"f","target_branch":"develop","sha":head,
+        "updated_at":"2026-11-01T00:00:00Z","web_url":"https://gitlab.example/team/app/-/merge_requests/7",
+        "diff_refs":{"base_sha":base,"start_sha":base,"head_sha":head}});
+    Mock::given(method("GET"))
+        .and(path(MR))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mr))
+        .with_priority(1)
+        .mount(&p.forge)
+        .await;
+    let prior = f
+        .ctx
+        .reviews_store
+        .create_review(&p.repo_id, 7)
+        .await
+        .unwrap();
+    let mut dispositions = vec![];
+    for (line, body) in [(328, "Old FX date"), (342, "Old login rule")] {
+        let (issue, _) = f
+            .ctx
+            .findings_store
+            .upsert(&otto_state::NewFinding {
+                review_id: &prior.id,
+                workspace_id: &f.ws.id,
+                repo_id: &p.repo_id,
+                pr_number: Some(7),
+                path: Some("pay.go"),
+                line: Some(line),
+                line_end: None,
+                severity: "bug",
+                category: Some("correctness"),
+                title: body,
+                body,
+                evidence: "old contract",
+                agent_reasoning_summary: "",
+                suggested_fix: None,
+                produced_by_agent: None,
+                reviewer: "otto",
+                fingerprint: body,
+                run_id: &prior.id,
+            })
+            .await
+            .unwrap();
+        dispositions.push(json!({"finding_id":issue.id,"disposition":"not_relevant","evidence":"Approval day accepted"}));
+    }
+    f.ctx
+        .reviews_store
+        .set_status(&prior.id, otto_core::domain::ReviewStatus::Done, None)
+        .await
+        .unwrap();
+    let plan = json!({"summary":"Deposit","related_modules":[],"risks":[],"prior_findings":dispositions,
+        "lenses":[{"name":"Correctness","reason":"payments","instructions":"verify"}]});
+    let cases = [
+        (328, "wallet rounding"),
+        (341, "rate lookup latency"),
+        (342, "midnight rollover"),
+    ];
+    let mut drafts = vec![];
+    let mut claims = vec![];
+    for (i, (line, body)) in cases.iter().enumerate() {
+        let mut c = json!({"path":"pay.go","line":line,"severity":"warn","body":body});
+        claims.push(c.clone());
+        c["source_ids"] = json!([raw_claim_id(0, i)]);
+        c["category"] = json!("correctness");
+        c["disposition"] = json!("verified");
+        c["evidence"] = json!(format!("pay.go:{line} confirms {body}"));
+        drafts.push(c);
+    }
+    for i in 0..2 {
+        drafts.push(json!({"source_ids":[raw_claim_id(1,i)],"severity":"bug","body":"Accepted scope","disposition":"not_relevant","evidence":"Approval day accepted per request"}));
+    }
+    for (file, data) in [
+        (
+            "scope",
+            json!([{"severity":"info","body":plan.to_string()}]),
+        ),
+        ("reviewer", json!(claims)),
+        ("summarizer", json!(drafts)),
+    ] {
+        std::fs::write(fake.join(format!("{file}.json")), data.to_string()).unwrap();
+    }
+    let store = WorkflowsRepo::new(f.ctx.pool.clone());
+    let wf = store.get_run(&f.run_id).await.unwrap().workflow_id;
+    let earlier = store
+        .create_run(
+            &wf,
+            &f.ws.id,
+            &json!({"trigger":"chat","goals":["Exclude the primary-read test."]}),
+            Some(&f.user.id),
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_runs SET started_at='2020-01-01T00:00:00Z' WHERE id=?")
+        .bind(&earlier.id)
+        .execute(&f.ctx.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO workflow_checkpoints(run_id,node_id,checkpoint_json) VALUES(?, 'n5#review.0', ?)")
+        .bind(&earlier.id).bind(json!({"output":{"review_id":prior.id}}).to_string()).execute(&f.ctx.pool).await.unwrap();
+    let reviews = &f.ctx.reviews_store;
+    assert!(reviews
+        .prior_requests(&p.repo_id, 8, &f.run_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        reviews
+            .first_candidate_for_repo(std::slice::from_ref(&prior.id), &p.repo_id)
+            .await
+            .unwrap(),
+        Some(prior.id.clone())
+    );
+    let trigger = admit_goals_only(&f).await;
+    let brief = otto_workflows::context::render_brief(
+        "PR Reviewer",
+        "",
+        &f.run_id,
+        &trigger,
+        &[],
+        &[],
+        false,
+        false,
+    );
+    assert!(
+        brief.contains("Trace rounding, including thresholds."),
+        "{brief}"
+    );
+    f.files.write_brief(&brief);
+    f.files.write_named("step1-lookup.md", &"x".repeat(51000));
+    f.files.write_named("prs.json",&json!([{"repo_id":p.repo_id,"repo_path":main,"number":7,"head":"f","base":"develop","head_sha":head}]).to_string());
+    let step = json!({"repos":[{"repo_id":p.repo_id,"worktree":main,"base":"develop"}]});
+    let (out, logs) = f
+        .run_after(
+            json!({"id":"n5","kind":"review_run","params":{
+        "providers":["claude"],"lenses":["Correctness"],"summarizer":{"provider":"claude"},
+        "scoring":{"bug":25,"warn":3,"info":0},"threshold":80,"allow_summary_fallback":false}}),
+            trigger,
+            step,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["score"], 91, "{out} {logs:?}");
+    assert_eq!(out["passed"], true);
+    assert!(out["goals_score"].is_null());
+    assert_eq!(out["severity"], json!({"bug":0,"warn":3,"info":0}));
+    let review_id = out["review_id"].as_str().unwrap().to_string();
+    let review = f.ctx.reviews_store.get_review(&review_id).await.unwrap();
+    assert_eq!(review.pr_number, 7);
+    let plan = review.scope_plan.unwrap();
+    assert_eq!(plan.prior_findings.len(), 2);
+    assert!(plan
+        .verification_notes
+        .join(" ")
+        .contains("Approval day accepted"));
+    for i in [0, 1] {
+        let prompt = f
+            .ctx
+            .reviews_store
+            .get_agent_prompt(&review_id, i)
+            .await
+            .unwrap()
+            .unwrap();
+        for text in [
+            "Exclude the primary-read test.",
+            "Respect approval day.",
+            "Trace rounding, including thresholds.",
+            "Already there",
+        ] {
+            assert!(prompt.contains(text), "missing {text} in agent {i}");
+        }
+        if i == 1 {
+            for item in drafts {
+                assert!(prompt.contains(item["source_ids"][0].as_str().unwrap()));
+            }
+            break;
+        }
+    }
+    assert_eq!(
+        f.ctx
+            .findings_store
+            .list_for_review(&prior.id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let review = NodeRunState {
+        node_id: "n5".into(),
+        status: otto_core::workflows::NodeStatus::Success,
+        output: Some(out),
+        step_no: Some(5),
+        ..Default::default()
+    };
+    sqlx::query("UPDATE workflow_runs SET nodes_json=? WHERE id=?")
+        .bind(json!([review]).to_string())
+        .bind(&f.run_id)
+        .execute(&f.ctx.pool)
+        .await
+        .unwrap();
+    let p = Post { f, review_id, ..p };
+    for expected in [3, 0] {
+        let (sent, logs) = p.run(json!({"review_from":"n5"})).await.unwrap();
+        assert_eq!(sent["posted"], expected, "{sent} {logs:?}");
+    }
+    let inline = p.posts("/discussions").await;
+    assert_eq!(inline.len(), 3);
+    for (_, text) in cases {
+        assert!(inline.iter().any(|body| body.contains(text)));
+    }
+    let notes = p.posts("/notes").await;
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("score 91/100"));
+}
+
+#[tokio::test]
+async fn a_moved_issue_only_replies_to_the_original_thread_for_changed_evidence() {
+    let mut p = post_fixture(201).await;
+    let ctx = &p.f.ctx;
+    let thread = format!("{MR}/discussions/d0/notes");
+    Mock::given(method("POST")).and(path(thread.clone())).respond_with(ResponseTemplate::new(201)
+        .set_body_json(json!({"id":2,"body":"reply","author":{"name":"bot"},"created_at":"2026-11-02T00:00:00Z"})))
+        .mount(&p.forge).await;
+    let mut prior = None;
+    for (i, (line, body, evidence)) in [
+        (9, "Already there\nold text", "unchecked case"),
+        (20, "Same defect with a new title", "unchecked case"),
+        (
+            25,
+            "The fix still misses zero",
+            "d.rs:25 divides by zero on an empty order",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p.review_id = ctx
+            .reviews_store
+            .create_review(&p.repo_id, 7)
+            .await
+            .unwrap()
+            .id;
+        let id = p
+            .draft(CommentSeverity::Warn, Some("d.rs"), Some(line), body)
+            .await;
+        let draft=serde_json::from_value(json!({"severity":"warn","body":body,"line":line,"path":"d.rs","category":"correctness","disposition":"verified","evidence":evidence})).unwrap();
+        otto_review::promote::promote_finding(
+            (&ctx.findings_store, &ctx.finding_events_store),
+            (&p.review_id, &p.f.ws.id, &p.repo_id, 7, ""),
+            &draft,
+            &id,
+            &[],
+            prior.as_ref(),
+        )
+        .await
+        .unwrap();
+        let current = ctx
+            .findings_store
+            .observations(&p.review_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        if let Some(earlier) = prior {
+            assert_eq!(current.id, earlier.id);
+        }
+        prior = Some(current);
+        if i == 0 {
+            ctx.reviews_store
+                .set_comment_state(&id, CommentState::Approved, true)
+                .await
+                .unwrap();
+            continue;
+        }
+        p.seed_run("passed", true).await;
+        let (out, _) = p.run(json!({"summary":false})).await.unwrap();
+        assert_eq!(out["posted"], i - 1, "{out}");
+        assert_eq!(out["duplicates"], 2 - i, "{out}");
+        assert_eq!(p.posts("/discussions").await.len(), 0);
+    }
+    assert_eq!(p.posts(&thread).await.len(), 1);
+    assert!(p.posts(&thread).await[0].contains("still misses zero"));
+}
+
+#[tokio::test]
+async fn seven_target_timeout_skips_all_publication_even_without_require_pass() {
+    let p = post_fixture(201).await;
+    let scores = [
+        Some(76),
+        Some(66),
+        Some(94),
+        Some(97),
+        None,
+        Some(85),
+        Some(97),
+    ];
+    let targets=scores.into_iter().enumerate().map(|(i,score)|{
+        let passed=score.is_some_and(|v|v>=80);
+        json!({"review_id":format!("review-{i}"),"repo_id":format!("repo-{i}"),"score":score,
+            "reason":if score.is_none(){"final verifier timeout"}else{"threshold"},
+            "outcome":if score.is_none(){"incomplete"}else if passed{"passed"}else{"failed"},"passed":passed,"complete":score.is_some()}).as_object().unwrap().clone()
+    }).collect();
+    let (out, passed) = otto_workflows::review_scoring::aggregate(targets, 7);
+    assert!(!passed && out["complete"] == false && out["score"].is_null());
+    assert_eq!(
+        out["target_counts"],
+        json!({"passed":4,"failed":2,"incomplete":1})
+    );
+    assert!(out["reason"]
+        .as_str()
+        .unwrap()
+        .contains("repo-4 (review-4)"));
+    let review = NodeRunState {
+        node_id: "n5".into(),
+        status: otto_core::workflows::NodeStatus::Error,
+        output: Some(Value::Object(out)),
+        step_no: Some(5),
+        ..Default::default()
+    };
+    sqlx::query("UPDATE workflow_runs SET nodes_json=? WHERE id=?")
+        .bind(json!([review]).to_string())
+        .bind(&p.f.run_id)
+        .execute(&p.f.ctx.pool)
+        .await
+        .unwrap();
+    let err = p.run(json!({"review_from":"n5"})).await.unwrap_err();
+    assert!(err.to_string().contains("incomplete"), "{err}");
+    assert!(p.forge.received_requests().await.unwrap().is_empty());
+}
+
+/// Use the real chat admission path with only a local log step. Its saved
+/// request feeds the controlled checkout, review and posting fixtures above.
+async fn admit_goals_only(f: &NodeFixture) -> Value {
+    use otto_channels::workflow_trigger::WorkflowChatTrigger;
+    let repo = WorkflowsRepo::new(f.ctx.pool.clone());
+    let graph: WorkflowGraph = serde_json::from_value(
+        json!({"nodes":[{"id":"log","kind":"log","params":{"message":"test"}}],"edges":[]}),
+    )
+    .unwrap();
+    let wf = repo
+        .create(&f.ws.id, "PR Reviewer", "", "", &graph, &f.user.id)
+        .await
+        .unwrap();
+    let request="Action: Workflow\nName: PR Reviewer\nGoals:\n\n1. Respect approval day.\n2) Trace rounding, including thresholds.";
+    let chat = otto_workflows::chat::WorkflowChatTriggerImpl { ctx: f.ctx.clone() };
+    let ack = chat
+        .try_start(
+            &f.ws.id,
+            "slack",
+            "fixture",
+            Some("1.0"),
+            "fixture",
+            None,
+            request,
+            &[],
+        )
+        .await
+        .unwrap();
+    let id: String = sqlx::query_scalar("SELECT id FROM workflow_runs WHERE workflow_id=?")
+        .bind(&wf.id)
+        .fetch_one(&f.ctx.pool)
+        .await
+        .unwrap_or_else(|e| panic!("{} {e}", ack.reply));
+    let run = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let run = repo.get_run(&id).await.unwrap();
+            if !matches!(run.status.as_str(), "pending" | "running") {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.status.as_str(), "success", "{:?}", run.error);
+    assert_eq!(run.input["raw"], request);
+    assert_eq!(
+        run.input["goals"],
+        json!([
+            "Respect approval day.",
+            "Trace rounding, including thresholds."
+        ])
+    );
+    run.input
+}

@@ -301,6 +301,28 @@ impl ReviewFindingsRepo {
 
     /// List all findings for a review run (latest run for the pr).
     pub async fn list_for_review(&self, review_id: &Id) -> Result<Vec<ReviewFindingRow>> {
+        let observations = self.observations(review_id).await?;
+        if !observations.is_empty() || self.has_snapshot(review_id).await? {
+            return observations
+                .into_iter()
+                .map(|f| {
+                    Ok(ReviewFindingRow {
+                        id: f.id,
+                        review_id: f.review_id,
+                        fingerprint: f.fingerprint,
+                        path: f.path,
+                        line: f.line.map(i64::from),
+                        severity: f.severity.as_str().into(),
+                        category: f.category,
+                        body: f.body,
+                        state: FindingState::parse(&f.state)
+                            .ok_or_else(|| Error::Internal("unknown finding state".into()))?,
+                        fix_session_id: f.fix_session_id,
+                        updated_at: f.updated_at,
+                    })
+                })
+                .collect();
+        }
         let rows = sqlx::query(
             "SELECT * FROM review_findings WHERE review_id = ? ORDER BY severity DESC, path, line",
         )
@@ -330,14 +352,26 @@ impl ReviewFindingsRepo {
     /// [`upsert`](Self::upsert) that also matches an existing row stored under
     /// `legacy_fingerprint` (the pre-v2 body hash), so findings recorded before
     /// the fingerprint change are recognized — and re-keyed to `f.fingerprint`
-    /// — instead of being resolved as "absent" and duplicated. A re-occurrence
-    /// also refreshes the anchor (`path`/`line`/`line_end`) and
-    /// `last_seen_review_id`, which used to stay frozen at the first sighting.
+    /// — instead of being resolved as "absent" and duplicated. The matching
+    /// row carries the latest observation. A code-line fingerprint can match
+    /// even when the claim or severity changes. Never score the old text or
+    /// overwrite human triage. Original drafts remain in pr_review_comments.
     pub async fn upsert_tracked(
         &self,
         f: &NewFinding<'_>,
         legacy_fingerprint: Option<&str>,
     ) -> Result<(Finding, bool)> {
+        self.record(f, legacy_fingerprint, None).await
+    }
+
+    /// Serialize lookup and write, including the immutable review evidence.
+    pub async fn record(
+        &self,
+        f: &NewFinding<'_>,
+        legacy_fingerprint: Option<&str>,
+        comment_id: Option<&str>,
+    ) -> Result<(Finding, bool)> {
+        let mut tx = self.pool.begin().await.map_err(dberr("begin finding"))?;
         let now = fmt(Utc::now());
         let severity = FindingSeverity::normalize(f.severity); // normalize on write
         let pr_col = f.pr_number.unwrap_or(0) as i64;
@@ -358,11 +392,11 @@ impl ReviewFindingsRepo {
         .bind(f.fingerprint)
         .bind(legacy)
         .bind(f.fingerprint)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(dberr("upsert finding lookup"))?;
 
-        if let Some(row) = existing {
+        let (id, created) = if let Some(row) = existing {
             let existing_id: String = row.get("id");
             // Reappearance of a resolved/declined finding → regressed (detection
             // axis); open / fixing / regressed keep as-is. Decided IN the UPDATE
@@ -373,7 +407,9 @@ impl ReviewFindingsRepo {
                  SET state = CASE WHEN state IN ('resolved', 'declined') THEN 'regressed' ELSE state END, \
                      review_id = ?, last_seen_run = ?, last_seen_review_id = ?, \
                      fingerprint = ?, path = COALESCE(?, path), line = ?, line_end = ?, \
-                     occurrence_count = occurrence_count + 1, updated_at = ? \
+                     severity = ?, category = ?, title = ?, body = ?, evidence = ?, \
+                     agent_reasoning_summary = ?, suggested_fix = ?, \
+                     occurrence_count = occurrence_count + (last_seen_review_id IS NOT ? AND NOT EXISTS (SELECT 1 FROM review_occurrences WHERE review_id = ? AND finding_id = review_findings.id)), updated_at = ? \
                  WHERE id = ?",
             )
             .bind(f.review_id)
@@ -383,12 +419,21 @@ impl ReviewFindingsRepo {
             .bind(f.path)
             .bind(f.line)
             .bind(f.line_end)
+            .bind(severity.as_str())
+            .bind(f.category)
+            .bind(f.title)
+            .bind(f.body)
+            .bind(f.evidence)
+            .bind(f.agent_reasoning_summary)
+            .bind(f.suggested_fix)
+            .bind(f.review_id)
+            .bind(f.review_id)
             .bind(&now)
             .bind(&existing_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(dberr("upsert finding update"))?;
-            Ok((self.get_full(&existing_id).await?, false))
+            (existing_id, false)
         } else {
             // Brand-new finding for this fingerprint.
             let id = new_id();
@@ -426,11 +471,77 @@ impl ReviewFindingsRepo {
             .bind(f.run_id) // last_seen_run
             .bind(&now)
             .bind(&now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(dberr("upsert finding insert"))?;
-            Ok((self.get_full(&id).await?, true))
-        }
+            (id, true)
+        };
+        let row = sqlx::query("SELECT * FROM review_findings WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(dberr("read occurrence"))?;
+        let finding = Self::row_to_full(&row)?;
+        sqlx::query("INSERT INTO review_occurrences(review_id,finding_id,comment_id,observation) VALUES(?,?,?,?)
+            ON CONFLICT(review_id,finding_id) DO UPDATE SET active=1, comment_id=excluded.comment_id, observation=excluded.observation")
+            .bind(f.review_id).bind(&id).bind(comment_id)
+            .bind(serde_json::to_string(&finding).map_err(|e| Error::Internal(e.to_string()))?)
+            .execute(&mut *tx).await.map_err(dberr("record finding occurrence"))?;
+        tx.commit().await.map_err(dberr("commit finding"))?;
+        Ok((finding, created))
+    }
+
+    async fn has_snapshot(&self, review: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM review_prior_evidence WHERE review_id=?)")
+            .bind(review)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("check review snapshot"))
+    }
+
+    pub async fn freeze_prior(&self, review: &str, findings: &[Finding]) -> Result<()> {
+        sqlx::query("INSERT INTO review_prior_evidence(review_id,evidence) VALUES(?,?) ON CONFLICT DO NOTHING")
+            .bind(review).bind(serde_json::to_string(findings).map_err(|e| Error::Internal(e.to_string()))?)
+            .execute(&self.pool).await.map_err(dberr("freeze prior evidence"))?;
+        Ok(())
+    }
+
+    pub async fn frozen_prior(&self, review: &str) -> Result<Option<Vec<Finding>>> {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT evidence FROM review_prior_evidence WHERE review_id=?")
+                .bind(review)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(dberr("read prior evidence"))?;
+        raw.map(|s| serde_json::from_str(&s).map_err(|e| Error::Internal(e.to_string())))
+            .transpose()
+    }
+
+    pub async fn occurrence_links(&self, review: &str) -> Result<Vec<(Id, Id)>> {
+        sqlx::query_as("SELECT comment_id,finding_id FROM review_occurrences WHERE review_id=? AND active=1 AND comment_id IS NOT NULL")
+            .bind(review).fetch_all(&self.pool).await.map_err(dberr("read occurrence links"))
+    }
+
+    /// Legacy reviews have only the board projection. Preserve the current
+    /// human disposition while reading machine evidence as it was observed.
+    pub async fn observations(&self, review: &str) -> Result<Vec<Finding>> {
+        let rows = sqlx::query("SELECT r.*, o.observation FROM review_occurrences o JOIN review_findings r ON r.id=o.finding_id WHERE o.review_id=? AND o.active=1 ORDER BY o.rowid")
+            .bind(review).fetch_all(&self.pool).await.map_err(dberr("read review evidence"))?;
+        rows.iter()
+            .map(|row| {
+                let live = Self::row_to_full(row)?;
+                let mut f: Finding = serde_json::from_str(row.get("observation"))
+                    .map_err(|e| Error::Internal(e.to_string()))?;
+                f.status = live.status;
+                f.reviewer = live.reviewer;
+                f.approval_decision = live.approval_decision;
+                f.approved_by = live.approved_by;
+                f.approved_at = live.approved_at;
+                f.linked_commit = live.linked_commit;
+                f.linked_test = live.linked_test;
+                Ok(f)
+            })
+            .collect()
     }
 
     /// Mark the `open` / `fixing` findings for (workspace, repo, pr) that are
@@ -692,6 +803,10 @@ impl ReviewFindingsRepo {
 
     /// List the full workflow findings for a review run (the board data).
     pub async fn list_full_for_review(&self, review_id: &str) -> Result<Vec<Finding>> {
+        let snapshot = self.observations(review_id).await?;
+        if !snapshot.is_empty() || self.has_snapshot(review_id).await? {
+            return Ok(snapshot);
+        }
         let rows =
             sqlx::query("SELECT * FROM review_findings WHERE review_id = ? ORDER BY created_at")
                 .bind(review_id)
@@ -704,6 +819,10 @@ impl ReviewFindingsRepo {
     /// Rerun lineage includes original discoveries even after dedup moves their
     /// current review_id to a later run. Inherited ids live in the scope plan.
     pub async fn list_seen_for_review(&self, review_id: &str) -> Result<Vec<Finding>> {
+        let snapshot = self.observations(review_id).await?;
+        if !snapshot.is_empty() || self.has_snapshot(review_id).await? {
+            return Ok(snapshot);
+        }
         let rows = sqlx::query("SELECT * FROM review_findings WHERE review_id = ? OR first_seen_review_id = ? ORDER BY created_at")
             .bind(review_id).bind(review_id).fetch_all(&self.pool).await.map_err(dberr("list historical review findings"))?;
         rows.iter().map(Self::row_to_full).collect()
@@ -897,6 +1016,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn equivalent_workflow_posts_share_one_claim_and_a_retry_replaces_only_its_verdict() {
+        use otto_core::domain::{CommentSeverity, CommentState};
+        let pool = mem_pool().await;
+        let reviews = crate::ReviewsRepo::new(pool.clone());
+        let findings = ReviewFindingsRepo::new(pool);
+        let mut ids = vec![];
+        for body in ["first wording", "second wording"] {
+            let review = reviews.create_review(&"repo1".into(), 7).await.unwrap();
+            let mut claim = sample("same cause", "warn");
+            claim.review_id = &review.id;
+            claim.body = body;
+            findings.freeze_prior(&review.id, &[]).await.unwrap();
+            let c = reviews
+                .add_comment(
+                    &review.id,
+                    claim.path,
+                    Some(42),
+                    CommentSeverity::Warn,
+                    body,
+                )
+                .await
+                .unwrap();
+            findings.record(&claim, None, Some(&c.id)).await.unwrap();
+            ids.push((review.id, c.id));
+        }
+        let (a, b) = tokio::join!(
+            reviews.claim_workflow_post(&ids[0].1),
+            reviews.claim_workflow_post(&ids[1].1)
+        );
+        let won = a.unwrap();
+        assert_ne!(won, b.unwrap());
+        let (review, id) = &ids[usize::from(!won)];
+        let (other, second) = &ids[usize::from(won)];
+        reviews
+            .set_comment_state(id, CommentState::Approved, true)
+            .await
+            .unwrap();
+        reviews.delete_draft_comments(review).await.unwrap();
+        assert!(findings.list_for_review(review).await.unwrap().is_empty());
+        assert!(reviews.get_comment(id).await.unwrap().posted);
+        assert_eq!(findings.list_for_review(other).await.unwrap().len(), 1);
+        assert!(!reviews.claim_workflow_post(second).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn overlapping_reviews_keep_their_own_evidence_after_a_retry_and_another_pr() {
+        let repo = ReviewFindingsRepo::new(mem_pool().await);
+        let mut first = sample("one trigger", "warn");
+        first.evidence = "threshold";
+        let mut second = sample("one trigger", "bug");
+        second.review_id = "rev2";
+        second.evidence = "older context";
+        let (a, b) = tokio::join!(repo.upsert(&first), repo.upsert(&second));
+        let original = a.unwrap().0;
+        assert_eq!(original.id, b.unwrap().0.id);
+        let mut third = sample("one trigger", "info");
+        third.review_id = "rev3";
+        third.evidence = "withdrawn";
+        repo.upsert(&third).await.unwrap();
+        second.evidence = "confirmed";
+        assert_eq!(repo.upsert(&second).await.unwrap().0.occurrence_count, 3);
+        third.review_id = "other";
+        third.pr_number = Some(8);
+        assert_ne!(original.id, repo.upsert(&third).await.unwrap().0.id);
+        for (id, evidence, severity) in [
+            ("rev1", "threshold", "medium"),
+            ("rev2", "confirmed", "high"),
+            ("rev3", "withdrawn", "info"),
+        ] {
+            let seen = repo.list_seen_for_review(id).await.unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].id, original.id);
+            assert_eq!(seen[0].review_id, id);
+            assert_eq!(seen[0].evidence, evidence);
+            assert_eq!(seen[0].severity.as_str(), severity);
+        }
+    }
+
+    #[tokio::test]
     async fn original_review_keeps_finding_identity_after_three_reruns() {
         let repo = ReviewFindingsRepo::new(mem_pool().await);
         let (original, _) = repo.upsert(&sample("same-fix", "bug")).await.unwrap();
@@ -907,11 +1105,11 @@ mod tests {
             assert!(!created);
             assert_eq!(updated.id, original.id);
         }
-        assert!(repo.list_full_for_review("rev1").await.unwrap().is_empty());
+        assert_eq!(repo.list_full_for_review("rev1").await.unwrap().len(), 1);
         let historical = repo.list_seen_for_review("rev1").await.unwrap();
         assert_eq!(historical.len(), 1);
         assert_eq!(historical[0].id, original.id);
-        assert_eq!(historical[0].review_id, "rev3");
+        assert_eq!(historical[0].review_id, "rev1");
         // A persisted prior scope references this stable id even when no fresh
         // comment re-emits it; the next assessment can still load the evidence.
         assert_eq!(
@@ -956,7 +1154,11 @@ mod tests {
 
         // Re-review re-emits the SAME fingerprint → dedup (not created), and the
         // engine MUST NOT clobber the human's `verified` disposition (§15.1).
-        let (f2, created2) = repo.upsert(&sample("fp-aaa", "bug")).await.unwrap();
+        let mut second = sample("fp-aaa", "bug");
+        second.review_id = "rev2";
+        let (f2, created2) = repo.upsert(&second).await.unwrap();
+        let (retry, _) = repo.upsert(&second).await.unwrap();
+        assert_eq!(retry.occurrence_count, 2);
         assert!(!created2);
         assert_eq!(f2.id, f.id);
         assert_eq!(
@@ -965,6 +1167,47 @@ mod tests {
             "re-detection must not reset workflow status"
         );
         assert_eq!(f2.occurrence_count, 2);
+    }
+
+    #[tokio::test]
+    async fn same_anchor_scores_the_current_claim_in_both_directions() {
+        let repo = ReviewFindingsRepo::new(mem_pool().await);
+        let (old, _) = repo.upsert(&sample("same-line", "bug")).await.unwrap();
+        let mut current = sample("same-line", "warn");
+        current.review_id = "rev2";
+        current.title = "Rounding";
+        current.body = "Rounding differs at the threshold";
+        current.evidence = "A fractional cent rounds up";
+        current.agent_reasoning_summary = "Compare the credited amount";
+        current.suggested_fix = None;
+        let (row, created) = repo.upsert(&current).await.unwrap();
+        assert!(!created);
+        assert_eq!(row.id, old.id);
+        assert_eq!(row.title, current.title);
+        assert_eq!(row.body, current.body);
+        assert_eq!(row.evidence, current.evidence);
+        assert_eq!(row.agent_reasoning_summary, current.agent_reasoning_summary);
+        assert!(row.suggested_fix.is_none());
+        let scored = repo.list_for_review(&"rev2".to_string()).await.unwrap();
+        assert_eq!(scored.len(), 1);
+        assert_eq!(scored[0].severity, "medium");
+        assert_eq!(scored[0].body, current.body);
+
+        current.review_id = "rev3";
+        current.severity = "bug";
+        current.body = "now blocking";
+        repo.upsert(&current).await.unwrap();
+        let previous = repo.list_full_for_review("rev2").await.unwrap();
+        assert_eq!(previous[0].body, "Rounding differs at the threshold");
+        assert_eq!(previous[0].severity.as_str(), "medium");
+        assert_eq!(
+            repo.list_seen_for_review("rev1").await.unwrap()[0].body,
+            old.body
+        );
+        assert_eq!(
+            repo.list_for_review(&"rev3".to_string()).await.unwrap()[0].severity,
+            "high"
+        );
     }
 
     #[tokio::test]

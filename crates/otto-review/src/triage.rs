@@ -235,7 +235,10 @@ pub async fn review_links(
     review: &Review,
 ) -> Result<(Vec<Finding>, HashMap<Id, Id>)> {
     let seen = findings.list_seen_for_review(&review.id).await?;
-    let created = created_links(events, &seen).await?;
+    let mut created = created_links(events, &seen).await?;
+    for (comment, finding) in findings.occurrence_links(&review.id).await? {
+        created.insert(finding, comment);
+    }
     let links = link_comments(&review.comments, &seen, &created);
     Ok((seen, links))
 }

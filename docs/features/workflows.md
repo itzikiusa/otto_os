@@ -769,6 +769,9 @@ are deleted when the run's worktrees are reaped. The node publishes the **resolv
 its output `base` (what a downstream `git_pr` targets). With multiple `repos[]`
 declared on the run and no explicit target, one review runs per entry and the
 output aggregates (`score` = min, `passed` = all, per-repo `reviews[]`).
+Counts are totals across repositories. `limiting_repo` identifies the minimum
+and `target_counts` splits the outcomes. An incomplete target clears the
+aggregate score. Check the named review and revision before retrying.
 
 Workflows gate "move forward" on the review through **edge conditions**, not a human
 approval: put `output.satisfied == true` (the loop's pass flag) — or rely on
@@ -884,7 +887,10 @@ with the score (its opening text can be an earlier agent step's answer,
 comment already on the PR (same file, line and first line) is skipped and
 every posted draft is marked, so a retry or a re-run never posts twice. A
 local review with no PR posts nothing and says so; an incomplete review posts
-nothing. What was posted is on the run as **Delivered** (§7).
+nothing. For PR-backed reviews, a changed head requires a fresh review.
+An unchanged tracked issue can still count toward the score without another
+reply. Changed evidence can be posted back to the original thread. A forge
+delivery failure leaves the review verdict intact. What was posted is on the run as **Delivered** (§7).
 
 **Check criteria (`check`).** Decides each criterion and keeps the evidence:
 command criteria run first, one after another, in the run's working directory
@@ -993,7 +999,7 @@ A structured inbound channel message can **start a workflow run by name** instea
 opening a normal session — wired through the channels `Bridge` via the
 `WorkflowChatTrigger` hook (`otto-workflows/src/chat.rs`; `ottod` injects
 `WorkflowChatTriggerImpl`, mirroring the swarm/run triggers). The message shape
-(field labels case-insensitive; `Goals:` may be a bullet list **or** an inline
+(field labels case-insensitive; `Goals:` accepts numbered paragraphs, bullets or an inline
 comma/semicolon list):
 
 ```text
@@ -1008,6 +1014,27 @@ Goals:
   - 100% test coverage
   - under 2 minutes runtime
 ```
+
+A request can omit `Msg`. For example, this supplies a checklist to reviewers
+and the final verifier even when an intermediate step omits the original fields.
+
+```text
+Action: Workflow
+Name: PR Reviewer
+Goals:
+
+1. Check rounding, including thresholds.
+2) Respect the approved rate date.
+   - Reconcile reversals at the next login.
+```
+
+The review uses the stored request before adding other step reports. For
+a pinned PR it also checks up to eight earlier chat requests from completed
+reviews of that PR in the same workflow. Each contributes up to 1,500 bytes
+of Goals and message text, newest first. Current decisions take precedence.
+Set
+`include_context: false` to omit this guidance. A chat checklist does not turn
+on a numeric goals grade. Set the review node's `goals` to request that grade.
 
 The parser requires `Action: Workflow` **and** a non-empty `Name:`. On a match it
 starts a run whose **input carries every parsed field** (`trigger:"chat"`, `channel`,

@@ -137,6 +137,10 @@ pub fn settle(
         .enumerate()
         .flat_map(|(b, f)| (0..f.len()).map(move |j| raw_claim_id(b, j)))
         .collect();
+    let exact = crate::engine::verifier_covers_claims(
+        &parsed,
+        &batches.iter().map(Vec::len).collect::<Vec<_>>(),
+    );
     let covered: HashSet<&String> = parsed
         .iter()
         .filter(|c| c.verification_complete())
@@ -194,7 +198,7 @@ pub fn settle(
         accounted,
         total,
         unverified,
-        incomplete: total > 0 && accounted == 0,
+        incomplete: !exact,
     }
 }
 
@@ -274,6 +278,8 @@ pub fn incomplete_reason(
         )
     } else if let Some(cause) = fallback_cause.filter(|_| s.incomplete) {
         format!("the final verifier agent failed ({cause}); {stored}. Retry the summarizer to verify them.")
+    } else if s.incomplete && s.accounted > 0 {
+        format!("the final verifier did not account for each claim exactly once ({} of {} distinct claims covered); {stored}. Retry the summarizer.",s.accounted,s.total)
     } else if s.incomplete {
         format!(
             "the final verifier accounted for none of the {} reviewer claims; {stored}. Retry the summarizer.",

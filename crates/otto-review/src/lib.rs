@@ -17,6 +17,7 @@
 //! otto-server mounts the routes and drives the ctx-bound orchestration.
 
 pub mod contract;
+pub mod counts;
 pub mod delta;
 pub mod engine;
 pub mod fallback;

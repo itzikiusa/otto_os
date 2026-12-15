@@ -102,8 +102,8 @@ findings remain available, including when final verification fails.
 
 | Outcome | Review status | What it means |
 |---|---|---|
-| Verified | `done` | The verifier accounted for the reviewers' claims. A claim it did not account for is still stored, as a draft whose body starts `[unverified] `, and still counts; omitting a claim never makes it disappear. **Verification coverage** in the scope notes says "N of M reviewer claims verified; K carried forward unverified". |
-| Incomplete — not a verdict | `error`, message `Review incomplete — not a verdict: …` | The reviewers' findings are stored, but there is no verdict: the verifier did not run or accounted for no claim (every finding is stored unverified), a reviewer did not finish (named with why it failed, e.g. `Security (timed out with no result)`), or the reviewed change was only partly covered (a partial diff, or a PR source that could not be checked out). Never read it as clean or as a score of 0. |
+| Verified | `done` | Each current and prior source ID is accounted for exactly once. Several claims may share one remedy. The scope notes record coverage and decisions. |
+| Incomplete | `error` | Missing, duplicate or unknown source IDs, a verifier failure, an unfinished reviewer or incomplete diff prevent a verdict. Unaccounted claims remain available as `[unverified]` drafts. |
 | Error | `error`, any other message | Nothing usable (the diff could not be written, the checkout failed, …). Re-run the review. |
 
 To finish an incomplete review: when every reviewer finished and only the
@@ -163,6 +163,14 @@ explicit `fixed`, `still_open` or `not_relevant` disposition with evidence, and 
 also handed to the final verifier as a claim of its own. These dispositions are
 visible in **Review scope** and under **Resolved since the last run**.
 
+Each review stores its own observations and a snapshot of the prior evidence.
+Repeat reviews recheck the earlier decisions before reviewing the full diff
+from the merge base. The latest applicable decision and current code matter.
+A shared line alone cannot transfer a human decision to a different defect.
+Use the prior source ID for a verified repeat even if the code moved. The
+finding board keeps human triage while scores use each run's own observations.
+Older reviews without snapshots use available legacy records.
+
 A prior finding is marked resolved (its tracked `state` becomes `resolved`) only
 when all of these hold:
 
@@ -170,7 +178,7 @@ when all of these hold:
   `not assessed by scope`, or by a fallback plan, never counts);
 - the final verifier re-checked that claim and answered it as fixed. Its prompt
   gives one answer per case: fixed in the current code → `not_relevant` with
-  evidence citing the code that fixes it; still present → `verified` with the
+  evidence starting with `fixed:` and citing the code that fixes it; still present → `verified` with the
   current file:line (it stays a comment); cannot tell → `unverified`. Any item
   keeping the claim (`verified`, `duplicate` or `unverified`) vetoes the close;
 - the managed verifier ran (not the deterministic fallback), the diff was not

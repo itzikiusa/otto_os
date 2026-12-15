@@ -54,13 +54,18 @@ pub async fn previous_review_for_target(
     node_id: &str,
     in_loop: bool,
     repo_id: &Id,
-) -> Option<Id> {
+) -> otto_core::Result<Option<Id>> {
     let store = WorkflowsRepo::new(pool.clone());
-    let previous = store.get_run(&prior.to_string()).await.ok()?;
-    let current = store.run_head(run_id, false).await.ok()??;
+    let previous = store.get_run(&prior.to_string()).await?;
+    let current = store
+        .run_head(run_id, false)
+        .await?
+        .ok_or_else(|| otto_core::Error::Internal("Current review run missing".into()))?;
     if previous.workspace_id != current.workspace_id || previous.workflow_id != current.workflow_id
     {
-        return None;
+        return Err(otto_core::Error::Invalid(
+            "Previous run belongs to another workflow".into(),
+        ));
     }
     let mut ids = Vec::new();
     if let Some(node) = previous.nodes.iter().find(|n| n.node_id == node_id) {
@@ -71,7 +76,7 @@ pub async fn previous_review_for_target(
     }
     if in_loop {
         let logical_step = logical_review_step(node_id);
-        for (checkpoint, output) in store.review_checkpoint_outputs(&previous.id).await.ok()? {
+        for (checkpoint, output) in store.review_checkpoint_outputs(&previous.id).await? {
             if logical_review_step(&checkpoint) == logical_step {
                 ids.extend(review_ids_from_output(&output));
             }
@@ -81,8 +86,6 @@ pub async fn previous_review_for_target(
     otto_state::ReviewsRepo::new(pool.clone())
         .first_candidate_for_repo(&ids, repo_id)
         .await
-        .ok()
-        .flatten()
 }
 
 fn review_ids_from_output(output: &Value) -> Vec<Id> {
@@ -135,12 +138,12 @@ pub async fn previous_for_launch(
     params: &Value,
     run_input: &Value,
     (run_id, node_id, in_loop, repo_id, target): (&Id, &str, bool, &Id, usize),
-) -> Option<Id> {
+) -> otto_core::Result<Option<Id>> {
     if params.get("chain_iterations").and_then(Value::as_bool) == Some(true) {
         if let Some(wanted) = previous_iteration_checkpoint_id(node_id, target) {
-            if let Ok(Some(cp)) = WorkflowsRepo::new(pool.clone())
+            if let Some(cp) = WorkflowsRepo::new(pool.clone())
                 .checkpoint(run_id, &wanted)
-                .await
+                .await?
             {
                 if let Some(id) = cp
                     .output
@@ -148,12 +151,17 @@ pub async fn previous_for_launch(
                     .and_then(|o| o.get("review_id"))
                     .and_then(Value::as_str)
                 {
-                    return Some(id.to_string());
+                    return Ok(Some(id.to_string()));
                 }
             }
         }
     }
-    let prior = run_input.get(crate::rereview::PREVIOUS_RUN_KEY)?.as_str()?;
+    let Some(prior) = run_input
+        .get(crate::rereview::PREVIOUS_RUN_KEY)
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
     previous_review_for_target(pool, run_id, prior, node_id, in_loop, repo_id).await
 }
 
