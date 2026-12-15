@@ -28,6 +28,7 @@ pub mod location;
 pub mod optimize;
 pub mod post_comments;
 pub mod prepare;
+pub mod prompt_edit;
 pub mod rereview;
 pub mod retry;
 pub mod review_context;

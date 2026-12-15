@@ -747,3 +747,30 @@ export interface McpApprovalPage {
   has_more: boolean;
   next_cursor?: McpApprovalCursor | null;
 }
+
+// Governed otto.update_workflow content. Omit preview_hash to preview.
+export interface McpWorkflowEdit {
+  node_id: string;
+  field: 'prompt' | 'summarizer.instructions';
+  value: string;
+}
+export interface McpUpdateWorkflowArgs {
+  workflow_id: string;
+  expected_version: number;
+  edits: McpWorkflowEdit[];
+  preview_hash?: string;
+}
+export interface McpWorkflowChange {
+  node_id: string;
+  node_name: string | null;
+  field: McpWorkflowEdit['field'];
+  old: string | null;
+  new: string;
+}
+export type McpUpdateWorkflowResult = {
+  workflow_id: string;
+  changes: McpWorkflowChange[];
+} & (
+  | { name: string; workspace_id: string; expected_version: number; preview_hash: string; saved?: never }
+  | { saved: true; version: number }
+);

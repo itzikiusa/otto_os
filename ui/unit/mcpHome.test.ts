@@ -22,6 +22,9 @@ test('an open category lists its tools; a search opens every category it matches
 test('each tool says its state in words; descriptions show their first sentence', () => {
   assert.deepEqual(CATALOG.map((t) => toolState(t, true)), ['Allowed', 'Asks first', 'Off', 'Runs without asking']);
   assert.equal(toolState(CATALOG[1], false), 'Runs without asking');
+  const edit = tool('otto.update_workflow', 'Workflows', true, true);
+  assert.equal(toolState(edit, false), 'Asks first');
+  assert.equal(toolState({ ...edit, approval_exempt: true }, false), 'Runs without asking');
   assert.equal(firstSentence('Search code for a literal query. Returns file:line matches.'), 'Search code for a literal query.');
   assert.equal(firstSentence('No full stop here\nsecond line'), 'No full stop here');
 });

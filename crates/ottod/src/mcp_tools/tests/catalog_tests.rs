@@ -341,6 +341,21 @@ fn update_issue_reaches_sessions_through_the_governed_bridge() {
     );
 }
 
+#[test]
+fn enabled_workflow_edit_reaches_sessions_through_the_governed_bridge() {
+    let tools = governed_tools_for(&["otto.update_workflow".to_string()]);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "otto_update_workflow");
+    assert_eq!(
+        tools[0]["inputSchema"]["required"],
+        json!(["workflow_id", "expected_version", "edits"])
+    );
+    assert_eq!(
+        governed_tool_for_stdio_name("otto_update_workflow").as_deref(),
+        Some("otto.update_workflow")
+    );
+}
+
 /// Control-plane parity for the issue-create family: enabling
 /// `otto.create_issue` (approval-gated) and its discovery reads under MCP →
 /// Otto server makes them visible to a session under the stdio names, with

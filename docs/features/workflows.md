@@ -850,6 +850,30 @@ Seatbelt confinement as a scheduled shell task.
   **Advanced**, beside **Exit codes that count as success**); otherwise its
   outcome is unknown and the run stops for you (§7 *Restart resume*).
 
+**Editing review prompts through MCP.** Enable `update_workflow` in
+**MCP → Otto server**. Read the workflow with `get_workflow` first. For example,
+on a copy of PR Reviewer, identify the gathering and posting nodes by their
+stable IDs (`n4` and `n6` in the example workflow) and use field `prompt`.
+Use `summarizer.instructions` on the review node (`n5`). Send the complete
+desired text for each field, including any existing instructions to retain.
+
+1. In the gathering prompt, request Goals and the latest Jira decisions and
+   developer replies by repository, PR, commit and cause, including resolved
+   threads. Keep accepted decisions until superseded and flag missing context.
+2. Ask the verifier to check earlier claims against the current code and replies,
+   then review the entire diff and affected consumers for new regressions.
+3. Ask the posting agent to skip confirmations and unchanged summaries, explain
+   material counterevidence in the existing thread and flag score discrepancies
+   without inventing a replacement score.
+
+Preview all three edits in one call with the current `expected_version`. Inspect
+the old and new values, then submit the same edits with the returned
+`preview_hash`. Approve the diff in Otto and retry if the call was pending.
+To skip the approval card, turn on **Auto-approve** for this tool. Read back
+the saved version. A stale version requires a fresh read and preview.
+This operation leaves triggers, providers, edges, scoring and thresholds intact.
+It never runs the workflow or publishes comments.
+
 **Post review comments (`post_review_comments`).** Posts the findings of the
 nearest review step before it (or the one named in `review_from`) on the
 run's pull request, taken from `prs.json`: bugs and warnings as inline

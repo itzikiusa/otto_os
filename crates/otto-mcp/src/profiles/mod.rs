@@ -231,6 +231,7 @@ pub const GROUPS: &[ToolGroup] = &[
         exact: &[
             "list_workflows",
             "get_workflow",
+            "update_workflow",
             "run_workflow",
             "list_workflow_runs",
             "get_workflow_run",

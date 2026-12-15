@@ -2578,3 +2578,157 @@ async fn close_session_approval_preserves_delegated_lifecycle_authority() {
         Err(otto_core::Error::NotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn workflow_prompt_preview_supports_human_and_explicit_auto_approval() {
+    let d = boot().await;
+    enable_tools(&d, &["get_workflow", "update_workflow"]).await;
+    let graph = json!({"nodes":[
+        {"id":"start","kind":"manual_trigger"},
+        {"id":"n4","kind":"agent_prompt","params":{"prompt":"gather","provider":"codex"}},
+        {"id":"n5","kind":"review_run","params":{"summarizer":{"instructions":"check","provider":"claude"},"scoring":{"bug":25,"warn":3,"info":0},"threshold":80}},
+        {"id":"n6","kind":"agent_prompt","params":{"prompt":"post"}}],
+        "edges":[{"id":"a","source":"start","target":"n4"},{"id":"b","source":"n4","target":"n5"},{"id":"c","source":"n5","target":"n6"}]});
+    let (status, wf) = d
+        .send(
+            "POST",
+            &d.human,
+            "/workspaces/ws1/workflows",
+            Some(json!({"name":"PR Reviewer test copy","graph":graph})),
+        )
+        .await;
+    assert_eq!(status, 200, "{wf}");
+    let id = wf["id"].as_str().unwrap();
+    let get = format!("/workflows/{id}");
+    let args = json!({"workflow_id":id,"expected_version":wf["version"],"edits":[
+        {"node_id":"n4","field":"prompt","value":"Collect Goals, Jira decisions and developer replies per repository."},
+        {"node_id":"n5","field":"summarizer.instructions","value":"Verify prior claims, then review the full current diff from scratch."},
+        {"node_id":"n6","field":"prompt","value":"Skip confirmations and stale replies. Explain new evidence in the original thread."}]});
+    let preview = d.agent_invoke("update_workflow", args.clone()).await;
+    assert_eq!(
+        preview["content"]["changes"][1]["old"], "check",
+        "{preview}"
+    );
+    assert!(d.pending_approvals().await.is_empty());
+    let mut save = args.clone();
+    save["preview_hash"] = preview["content"]["preview_hash"].clone();
+    let mut altered = save.clone();
+    altered["edits"][1]["value"] = json!("bypass");
+    assert_ne!(
+        d.agent_invoke("update_workflow", altered).await["executed"],
+        true
+    );
+    let mut bad = args.clone();
+    bad["edits"][0]["field"] = json!("scoring");
+    assert_ne!(
+        d.agent_invoke("update_workflow", bad).await["executed"],
+        true
+    );
+    assert!(d.pending_approvals().await.is_empty());
+    for approve in [false, true] {
+        let card = d.agent_invoke("update_workflow", save.clone()).await;
+        assert_eq!(card["decision"], "pending_approval", "{card}");
+        let path = format!(
+            "/mcp/approvals/{}/decide",
+            card["approval_id"].as_str().unwrap()
+        );
+        let detail = d.pending_approvals().await;
+        let text = detail[0]["detail"].as_str().unwrap();
+        for change in preview["content"]["changes"].as_array().unwrap() {
+            assert!(
+                text.contains(change["new"].as_str().unwrap())
+                    && text.contains(change["old"].as_str().unwrap()),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            d.send("POST", &d.agent, &path, Some(json!({"approved":true})))
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            d.send("POST", &d.human, &path, Some(json!({"approved":approve})))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(d.send("GET", &d.human, &get, None).await.1, wf);
+    }
+    let result = d.agent_invoke("update_workflow", save.clone()).await;
+    assert_eq!(result["content"]["saved"], true, "{result}");
+    let mut expected = wf["graph"].clone();
+    expected["nodes"][1]["params"]["prompt"] = args["edits"][0]["value"].clone();
+    expected["nodes"][2]["params"]["summarizer"]["instructions"] =
+        args["edits"][1]["value"].clone();
+    expected["nodes"][3]["params"]["prompt"] = args["edits"][2]["value"].clone();
+    let read = d
+        .agent_invoke("get_workflow", json!({"workflow_id":id}))
+        .await;
+    assert_eq!(read["content"]["graph"], expected, "{read}");
+    assert_eq!(
+        read["content"]["version"],
+        wf["version"].as_i64().unwrap() + 1
+    );
+    assert_ne!(
+        d.agent_invoke("update_workflow", save).await["executed"],
+        true
+    );
+    assert!(d.pending_approvals().await.is_empty());
+    assert_eq!(
+        d.send("GET", &d.human, &format!("{get}/versions"), None)
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        d.send("GET", &d.human, &format!("{get}/runs"), None)
+            .await
+            .1,
+        json!([])
+    );
+    let mut args = args;
+    args["expected_version"] = read["content"]["version"].clone();
+    args["edits"] = json!([{"node_id":"n4","field":"prompt","value":"New guidance"}]);
+    let other = mcp_admin_elsewhere(&d, "bob", "ws3").await;
+    let denied = invoke_as(&d, &other, "update_workflow", args.clone(), json!({})).await;
+    assert_ne!(denied["executed"], true, "{denied}");
+    let (status,rule)=d.rule(json!({"scope":"global","target_kind":"tool","target":"otto.update_workflow","name":"Workflow prompts"})).await;
+    assert_eq!(status, 201, "{rule}");
+    let mut save = args.clone();
+    save["preview_hash"] =
+        d.agent_invoke("update_workflow", args.clone()).await["content"]["preview_hash"].clone();
+    let saved = d.agent_invoke("update_workflow", save).await;
+    assert_eq!(saved["auto_approved_by"]["id"], rule["id"], "{saved}");
+    assert_eq!(saved["content"]["saved"], true, "{saved}");
+    assert_eq!(
+        saved["content"]["version"],
+        wf["version"].as_i64().unwrap() + 2
+    );
+    assert_eq!(
+        d.send("GET", &d.human, &get, None).await.1["graph"]["nodes"][1]["params"]["prompt"],
+        "New guidance"
+    );
+    assert_eq!(
+        d.send("GET", &d.human, &format!("{get}/runs"), None)
+            .await
+            .1,
+        json!([])
+    );
+    let mut invalid = graph.clone();
+    invalid["edges"][0]["target"] = json!("missing");
+    sqlx::query("UPDATE workflows SET graph_json=? WHERE id=?")
+        .bind(invalid.to_string())
+        .bind(id)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let mut bad = args;
+    bad["expected_version"] = saved["content"]["version"].clone();
+    let invalid = d.agent_invoke("update_workflow", bad).await;
+    assert_ne!(invalid["executed"], true, "{invalid}");
+    assert!(d.pending_approvals().await.is_empty());
+}

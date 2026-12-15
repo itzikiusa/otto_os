@@ -14,6 +14,7 @@
 //! [`otto_mcp::outward`] and is re-exported here; this module keeps only the
 //! glue that needs [`ServerCtx`] (settings, approvals, audit, ref lookups).
 
+mod workflow;
 use std::time::Duration;
 
 use axum::extract::{Query, State};
@@ -397,8 +398,17 @@ pub(crate) async fn governed_invoke(
         }
     }
 
-    // A `jenkins_build` dry run sends nothing: a read, no card.
-    let dangerous = DANGEROUS.contains(&short.as_str())
+    let edit = if short == "update_workflow" {
+        match workflow::prepare(ctx, user, arguments).await {
+            Ok(edit) => Some(edit),
+            Err(Error::Forbidden(reason)) => return Ok(deny_audit(ctx, &mut audit, &reason).await),
+            Err(e) => return Ok(unresolved_audit(ctx, &mut audit, &e).await),
+        }
+    } else {
+        None
+    };
+    let dangerous = edit.as_ref().is_none_or(|e| e.save)
+        && DANGEROUS.contains(&short.as_str())
         && !otto_mcp::outward::jenkins::is_preview(&short, arguments);
     // A `kind='mcp'` token carrying an EXPLICIT write grant (`allow_writes`) has
     // already cleared this decision at issue time: someone deliberately minted a
@@ -478,6 +488,7 @@ pub(crate) async fn governed_invoke(
         args_hash: &args_hash,
         audit,
         repo_label: repo_label.as_deref(),
+        workflow_detail: edit.as_ref().filter(|e| e.save).map(|e| e.detail()),
         forced_approval: forced_approval.as_ref(),
         calling_agent: calling_agent.as_ref(),
         wait_seconds,
@@ -505,23 +516,8 @@ pub(crate) async fn governed_invoke(
     // omit `session_id` and post as the human, or read a room it is not a
     // member of. The route then refuses a session that is not a room-member
     // personal agent.
-    let binds = matches!(short.as_str(), "room_post" | "room_read")
-        || short.starts_with("thread_")
-        || short.starts_with("personal_agent_")
-        || is_agent_own_tool(&short);
-    let bound_session = crate::ui_bridge::calling_session(auth).filter(|_| binds);
-    let rebound;
-    let arguments = match bound_session.map(String::as_str) {
-        Some(sid) => {
-            let mut a = arguments.clone();
-            if let Some(o) = a.as_object_mut() {
-                o.insert("session_id".into(), json!(sid));
-            }
-            rebound = a;
-            &rebound
-        }
-        _ => arguments,
-    };
+    let bound = bound_arguments(auth, &short, arguments);
+    let arguments = bound.as_ref().unwrap_or(arguments);
     // Agent UI control: routed to the session owner's Otto window by the
     // bridge (session-bound, grant-gated, target-picked), not a self-call —
     // it needs `auth`'s session binding, which `execute_otto_tool` discards.
@@ -560,16 +556,20 @@ pub(crate) async fn governed_invoke(
             }
         });
     }
-    let result = execute_decided(
-        ctx,
-        auth,
-        &short,
-        arguments,
-        decision,
-        identity_gate,
-        session_ws.as_deref(),
-    )
-    .await;
+    let result = if let Some(edit) = edit {
+        edit.execute(ctx, user, decision).await
+    } else {
+        execute_decided(
+            ctx,
+            auth,
+            &short,
+            arguments,
+            decision,
+            identity_gate,
+            session_ws.as_deref(),
+        )
+        .await
+    };
     let latency = started.elapsed().as_millis() as i64;
     match result {
         Ok(value) => {
@@ -606,6 +606,23 @@ pub(crate) async fn governed_invoke(
     }
 }
 
+fn bound_arguments(auth: &AuthContext, short: &str, arguments: &Value) -> Option<Value> {
+    let binds = matches!(short, "room_post" | "room_read")
+        || short.starts_with("thread_")
+        || short.starts_with("personal_agent_")
+        || is_agent_own_tool(short);
+    let bound_session = crate::ui_bridge::calling_session(auth).filter(|_| binds);
+    match bound_session.map(String::as_str) {
+        Some(sid) => {
+            let mut a = arguments.clone();
+            if let Some(o) = a.as_object_mut() {
+                o.insert("session_id".into(), json!(sid));
+            }
+            Some(a)
+        }
+        _ => None,
+    }
+}
 fn forced_approval_for(
     agent_gate: &crate::personal_agent_policy::AgentGate,
     person_only_by_agent: bool,
@@ -728,6 +745,7 @@ struct OttoStages<'a> {
     /// The call's audit row, inserted by exactly one terminal stage.
     audit: NewCallLog,
     repo_label: Option<&'a str>,
+    workflow_detail: Option<String>,
     forced_approval: Option<&'a (String, &'static str)>,
     calling_agent: Option<&'a crate::personal_agent_policy::CallingAgent>,
     wait_seconds: Option<u64>,
@@ -764,9 +782,11 @@ impl governance::Stages for OttoStages<'_> {
         // `mcp_require_approval_dangerous`. A forced approval (sensitive
         // action / agent rule) never consults ordinary rules. Only a bound
         // personal Slack grant can already be present at this stage.
-        let gate_applies = approval_gated(self.dangerous, false, self.token_write_grant)
-            && require_approval_dangerous(self.ctx).await
-            && self.forced_approval.is_none();
+        // Writing future instructions requires a decision even with a broad write grant.
+        let gate_applies = self.forced_approval.is_none()
+            && (self.workflow_detail.is_some()
+                || (approval_gated(self.dangerous, false, self.token_write_grant)
+                    && require_approval_dangerous(self.ctx).await));
         governance::ApprovalGate {
             needed: gate_applies || self.forced_approval.is_some(),
             auto_approvable: gate_applies || self.auto_rule.is_some(),
@@ -903,6 +923,7 @@ impl governance::Stages for OttoStages<'_> {
                             Some(s) => format!("{}{detail}", s.write.display),
                             None => detail,
                         };
+                        let detail = self.workflow_detail.clone().unwrap_or(detail);
                         ctx.mcp
                             .approvals()
                             .create(NewApproval {

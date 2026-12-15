@@ -242,6 +242,7 @@
     "otto_update_personal_agent_schedule",
     "otto_update_pr",
     "otto_update_scheduled_task",
+    "otto_update_workflow",
     "otto_usage_summary",
     "otto_vault_backlinks",
     "otto_vault_delete",
@@ -378,6 +379,7 @@
     "otto_update_issue",
     "otto_update_pr",
     "otto_update_scheduled_task",
+    "otto_update_workflow",
     "otto_usage_summary",
     "otto_vault_backlinks",
     "otto_vault_delete",
@@ -636,6 +638,7 @@
     "otto_update_personal_agent_schedule",
     "otto_update_pr",
     "otto_update_scheduled_task",
+    "otto_update_workflow",
     "otto_usage_summary",
     "otto_vault_backlinks",
     "otto_vault_delete",
@@ -802,6 +805,7 @@
     "otto_update_personal_agent_schedule",
     "otto_update_pr",
     "otto_update_scheduled_task",
+    "otto_update_workflow",
     "otto_vault_backlinks",
     "otto_vault_dir",
     "otto_vault_graph",
@@ -929,6 +933,7 @@
     "otto_update_issue",
     "otto_update_pr",
     "otto_update_scheduled_task",
+    "otto_update_workflow",
     "otto_usage_summary",
     "otto_vault_backlinks",
     "otto_vault_delete",
@@ -3123,6 +3128,55 @@
         "workflow_id": {
           "type": "string",
           "description": "Workflow id or name (otto.list_workflows)."
+        }
+      }
+    },
+    "otto_update_workflow": {
+      "type": "object",
+      "required": [
+        "workflow_id",
+        "expected_version",
+        "edits"
+      ],
+      "properties": {
+        "workflow_id": {
+          "type": "string",
+          "description": "Workflow id or name (otto.list_workflows)."
+        },
+        "expected_version": {
+          "type": "integer"
+        },
+        "preview_hash": {
+          "type": "string"
+        },
+        "edits": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "node_id",
+              "field",
+              "value"
+            ],
+            "properties": {
+              "node_id": {
+                "type": "string"
+              },
+              "field": {
+                "type": "string",
+                "enum": [
+                  "prompt",
+                  "summarizer.instructions"
+                ]
+              },
+              "value": {
+                "type": "string"
+              }
+            }
+          }
         }
       }
     },

@@ -113,7 +113,7 @@ test('a Slack rule cannot silently widen its arguments or cover a personal send'
   await expect(filter).toHaveAttribute('aria-invalid', 'true');
   await filter.fill('as=user');
   await expect(save).toBeDisabled();
-  await expect(form).toContainText('always need approval to act as you');
+  await expect(form).toContainText('For personal Slack actions, open the tool’s details and check its Slack approval rules.');
   await filter.fill('channel=#daily');
   await expect(save).toBeEnabled();
   await form.getByRole('radio', { name: 'One agent session' }).check();
@@ -156,4 +156,68 @@ test('"Approve & always allow…" on a pending card creates the rule and approve
   const check = await apiCtx();
   expect((await rules(check.ctx)).some((r) => r.target === 'create_pr')).toBeTruthy();
   await check.ctx.dispose();
+});
+
+test('the workflow approval shows the stored prompt and proposed replacement', async ({ page }) => {
+  const { ctx } = await apiCtx();
+  const old = 'Gather the context.';
+  const value = 'Gather Goals and latest decisions.\nInclude developer replies.';
+  try {
+    const graph = {
+      nodes: [{ id: 'start', kind: 'manual_trigger' },
+        { id: 'n4', kind: 'agent_prompt', name: 'Gather context', params: { prompt: old, provider: 'codex' } }],
+      edges: [{ id: 'a', source: 'start', target: 'n4' }],
+    };
+    const created = await ctx.post(`${base}/api/v1/workspaces/${workspaceId}/workflows`, {
+      data: { name: 'PR Reviewer copy', graph },
+    });
+    expect(created.ok(), await created.text()).toBeTruthy();
+    const wf = await created.json();
+    const edit = { workflow_id: wf.id, expected_version: wf.version, edits: [{ node_id: 'n4', field: 'prompt', value }] };
+    const invoke = async (args: object) => (await ctx.post(`${base}/api/v1/mcp/otto-tools/invoke`, {
+      data: { tool: 'otto.update_workflow', arguments: args },
+    })).json();
+    const preview = await invoke(edit);
+    expect(preview.content?.preview_hash, JSON.stringify(preview)).toBeTruthy();
+    const pending = await invoke({ ...edit, preview_hash: preview.content.preview_hash });
+    expect(pending.decision).toBe('pending_approval');
+    await page.goto('/#/mcp/activity');
+    const diff = page.getByTestId('workflow-changes');
+    await expect(diff).toContainText('PR Reviewer copy');
+    await expect(diff).toContainText('Gather context (n4)');
+    await expect(diff.locator('pre')).toHaveText([old, value]);
+    const shots = process.env.OTTO_E2E_SHOTS;
+    if (shots) {
+      for (const colorScheme of ['light', 'dark'] as const) {
+        await page.emulateMedia({ colorScheme });
+        await expect(page.locator('html')).toHaveAttribute('data-scheme', colorScheme);
+        await page.screenshot({ path: `${shots}/workflow-approval-${colorScheme}.png`, animations: 'disabled' });
+      }
+    }
+  } finally {
+    await ctx.dispose();
+  }
+});
+
+test('enabled workflow editing offers an explicit Auto-approve rule', async ({ page }) => {
+  await page.goto('/#/mcp/otto');
+  await page.locator('.otto .filter').fill('update_workflow');
+  const details = page.getByTestId('mcp-tool-details-otto.update_workflow');
+  await details.click();
+  const toggle = page.getByTestId('mcp-auto-otto.update_workflow');
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).not.toBeChecked();
+  const shots = process.env.OTTO_E2E_SHOTS;
+  if (shots) {
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme });
+      await expect(page.locator('html')).toHaveAttribute('data-scheme', colorScheme);
+      await page.screenshot({ path: `${shots}/workflow-edit-${colorScheme}.png`, animations: 'disabled' });
+    }
+  }
+  await toggle.click();
+  await page.getByRole('dialog', { name: 'Auto-approve', exact: true }).getByRole('button', { name: 'Auto-approve', exact: true }).click();
+  await expect(toggle).toBeChecked();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('mcp-auto-approve-rule-update_workflow')).toBeVisible();
 });
