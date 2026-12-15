@@ -35,7 +35,10 @@
   let onboardingChunk: Promise<typeof import('./modules/settings/Onboarding.svelte')> | null = null;
   let loginChunk: Promise<typeof import('./modules/settings/Login.svelte')> | null = null;
   let Remote = $state.raw<typeof import('./modules/settings/RemoteComputers.svelte').default | null>(null);
-  async function openRemote(): Promise<void> {
+  async function openRemote(event: MouseEvent): Promise<void> {
+    // WebKit does not focus a clicked button. Preserve the trigger through
+    // a cold settings import so dismissing the sheet returns to it.
+    if (event.currentTarget instanceof HTMLButtonElement) event.currentTarget.focus({ preventScroll: true });
     try {
       Remote = (await import('./modules/settings/RemoteComputers.svelte')).default;
     } catch {
