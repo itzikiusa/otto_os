@@ -15,11 +15,11 @@
 
 use std::path::{Path, PathBuf};
 
-use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path as AxPath, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{header, StatusCode};
 use axum::response::Response;
+use axum::Json;
 use base64::Engine;
 use futures_util::StreamExt;
 use otto_core::api::{CreateAgentTaskReq, InboxUploadReq, InboxUploadResp};
@@ -31,12 +31,12 @@ use otto_core::event::Event;
 use otto_core::{Error, Id};
 use otto_state::NewTrail;
 use otto_transcript::{
-    Artifact, FoldOpts, Folded, Provider, Transcript, fold_file_limited, subagent_path_for, window,
+    fold_file_limited, subagent_path_for, window, Artifact, FoldOpts, Folded, Provider, Transcript,
 };
 use serde::Deserialize;
 
 use crate::auth::{
-    CurrentAuthContext, CurrentUser, require_session_owner_or_admin, require_ws_role,
+    require_session_owner_or_admin, require_ws_role, CurrentAuthContext, CurrentUser,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::ServerCtx;
