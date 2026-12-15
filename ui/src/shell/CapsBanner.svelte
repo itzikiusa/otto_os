@@ -28,24 +28,20 @@
   }
 </script>
 
-<!-- Root never depends on the map; anyone else would otherwise see a silently
-     all-deny shell. -->
-{#if auth.capabilitiesError && !auth.isRoot && !auth.capabilitiesNoticeDismissed}
-  <div class="caps-banner" data-testid="caps-banner">
-    <LoadState what="your permissions" variant="compact" empty error="Some pages may be hidden." loading={retrying} onretry={retry}>
-      {#snippet errorActions()}
-        <button
-          class="icon-btn"
-          onclick={dismiss}
-          title="Dismiss until the next failed retry"
-          aria-label="Dismiss permissions notice"
-        >
-          <Icon name="x" size={12} />
-        </button>
-      {/snippet}
-    </LoadState>
-  </div>
-{/if}
+<div class="caps-banner" data-testid="caps-banner">
+  <LoadState what="your permissions" variant="compact" empty error="Some pages may be hidden." loading={retrying} onretry={retry}>
+    {#snippet errorActions()}
+      <button
+        class="icon-btn"
+        onclick={dismiss}
+        title="Dismiss until the next failed retry"
+        aria-label="Dismiss permissions notice"
+      >
+        <Icon name="x" size={12} />
+      </button>
+    {/snippet}
+  </LoadState>
+</div>
 
 <style>
   .caps-banner {

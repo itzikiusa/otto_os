@@ -678,3 +678,18 @@ test('changing the role view cannot overwrite an in-flight membership replacemen
     [{ user_id: 'alice', role: 'editor' }, { user_id: 'bob', role: 'viewer' }],
   ]);
 });
+
+test('a failed permissions read loads a visible notice and Retry restores access', async ({ page }) => {
+  const user = { id: 'viewer', username: 'viewer', display_name: 'Viewer', is_root: false, disabled: false };
+  await page.route('**/api/v1/auth/me', route => route.fulfill({ json: { user, real_user: user } }));
+  let available = false;
+  await page.route('**/api/v1/auth/capabilities', route => available
+    ? route.fulfill({ json: { capabilities: { git: 'view' } } })
+    : fail(route));
+  await page.goto('/#/home');
+  const notice = page.getByTestId('caps-banner');
+  await expect(notice).toContainText('Some pages may be hidden.');
+  available = true;
+  await notice.getByRole('button', { name: 'Retry' }).click();
+  await expect(notice).toBeHidden();
+});

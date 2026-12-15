@@ -412,17 +412,6 @@
     router.go('agents');
   }
 
-  async function duplicate(c: Connection): Promise<void> {
-    try {
-      const copy = await api.post<Connection>(`/connections/${c.id}/duplicate`, {});
-      connectionList.upsert(copy);
-      edit(copy);
-      toasts.info('Configuration duplicated', 'Set a password for the new connection. Access grants were not copied.');
-    } catch (e) {
-      toastError('Couldn’t duplicate connection', e);
-    }
-  }
-
   async function moveTo(c: Connection, sectionId: string | null): Promise<void> {
     if ((c.section_id ?? null) === sectionId) return;
     try {
@@ -466,7 +455,7 @@
       { separator: true },
       { label: 'Test', icon: 'refresh', disabled: !!testing[c.id], action: () => void test(c) },
       ...(admin ? [{ label: 'Edit', icon: 'edit', action: () => edit(c) }] : []),
-      ...(admin && auth.isRoot ? [{ label: 'Duplicate without password', icon: 'copy', action: () => void duplicate(c) }] : []),
+      ...(admin && auth.isRoot ? [{ label: 'Duplicate without password', icon: 'copy', action: () => void showPrompt({ action: 'duplicate', profile: c, edit }) }] : []),
       ...(admin && connectionList.sections.length > 0 ? [{ label: 'Move to section', icon: 'folder', children: moveItems(c.section_id, (id) => void moveTo(c, id)) }] : []),
       ...(auth.isRoot || can(c, 'manage_access', 'admin') ? [{ label: 'Access…', icon: 'key', action: () => (accessFor = c) }] : []),
       ...(admin ? [{ separator: true }, { label: 'Delete…', icon: 'trash', danger: true, action: () => void showPrompt({ action: 'removeProfile', profile: c }) }] : []),

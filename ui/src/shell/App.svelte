@@ -32,7 +32,6 @@
   import { loadErrorText } from '../lib/loadError';
   import { announceShown } from '../lib/announce.svelte';
   import StatusBar from './StatusBar.svelte';
-  import CapsBanner from './CapsBanner.svelte';
   import { barStore } from '../lib/stores/bar.svelte';
   import { serviceHealth } from '../lib/stores/serviceHealth.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
@@ -95,6 +94,7 @@
   import { notifications } from '../lib/stores/notifications.svelte';
 
   const focused = !!ottoPane || isEmbedded || isPopout;
+  const CapsBanner = lazyComponent(() => import('./CapsBanner.svelte'));
   const RemoteBar = lazyComponent(() => import('./RemotePaneHeader.svelte'));
   $effect(() => {
     const onVis = (): void => transcriptStore.setVisible(!document.hidden);
@@ -1131,7 +1131,7 @@
     </div>
   </div>
 
-  <CapsBanner />
+  {#if auth.capabilitiesError && !auth.isRoot && !auth.capabilitiesNoticeDismissed}<LazyMount lazy={CapsBanner} what="the permissions notice" variant="compact" />{/if}
   {#if compactShell && viewport.isPhone}
     <BottomNav />
   {/if}
