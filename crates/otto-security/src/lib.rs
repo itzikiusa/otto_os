@@ -24,6 +24,7 @@ mod service;
 mod store;
 pub mod triage;
 mod types;
+pub mod verifier;
 pub mod zap;
 
 pub use relevance::RuntimeHints;

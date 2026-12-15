@@ -235,10 +235,15 @@ impl Engine {
             mode: crate::ScanMode::Cached,
         };
         let key = crate::store::encode(&(
-            "5",
+            "6",
             &version.version,
             &cache,
             rules.as_ref().map(|rules| &rules.digest),
+            if self.kind == EngineKind::Opengrep {
+                Some(crate::verifier::VERIFIER_VERSION)
+            } else {
+                None
+            },
             settings,
         ))?;
         let cache_context = crate::incremental::CacheContext::new(&self.dir, &key, settings);
@@ -345,18 +350,53 @@ impl Engine {
             tokio::fs::write(&config, "{}\n").await.map_err(io_error)?;
             trivy_args(root, cache, &report, &config, settings, excludes)
         };
-        let metrics = governor::run(program, &args, root, cache, &output, settings, cancel).await?;
+        let scope = scan_network_scope(self.kind);
+        let metrics = governor::run_with_network(
+            program, &args, root, cache, &output, settings, scope, cancel,
+        )
+        .await?;
         let path = root.to_path_buf();
         let data = tokio::fs::read(&report).await.map_err(io_error)?;
         let kind = self.kind;
         let rules = rules.cloned();
+        let verify_excludes = excludes.to_vec();
+        let selected_files = match selection {
+            crate::incremental::Selection::Full => None,
+            crate::incremental::Selection::Files(files) => Some(files.clone()),
+        };
+        let verify_cancel = cancel.clone();
         let findings = tokio::task::spawn_blocking(move || match kind {
             EngineKind::Trivy => crate::report::parse_report(&data, &path),
-            EngineKind::Opengrep => crate::sast::parse(
-                &data,
-                &path,
-                rules.as_ref().expect("prepared Opengrep rules"),
-            ),
+            EngineKind::Opengrep => {
+                let mut parsed = crate::sast::parse(
+                    &data,
+                    &path,
+                    rules.as_ref().expect("prepared Opengrep rules"),
+                )?;
+                let stats = crate::verifier::verify_sast_findings_with_options(
+                    &path,
+                    &mut parsed,
+                    &crate::verifier::VerifyOptions {
+                        excludes: &verify_excludes,
+                        selected_files: selected_files.as_deref(),
+                        augment: true,
+                        cancel: Some(&verify_cancel),
+                    },
+                );
+                if verify_cancel.is_cancelled() {
+                    return Err(cancelled());
+                }
+                tracing::debug!(
+                    root = %path.display(),
+                    files_verified = stats.files_verified,
+                    refuted_dead_branch = stats.refuted_dead_branch,
+                    refuted_safe_args = stats.refuted_safe_args,
+                    augmented = stats.augmented_findings,
+                    wall_ms = stats.wall_ms,
+                    "Stage-2 deterministic SAST verification complete"
+                );
+                Ok(parsed)
+            }
             EngineKind::Nuclei => unreachable!("Nuclei runs through dast::run"),
             EngineKind::Gosec | EngineKind::Gitleaks => {
                 unreachable!("gosec and gitleaks run through extra_scanners")
@@ -753,6 +793,14 @@ async fn unpack_zip(
     })
     .await
     .map_err(|_| Error::Internal("security download worker stopped".into()))?
+}
+
+fn scan_network_scope(kind: EngineKind) -> governor::NetworkScope {
+    if kind == EngineKind::Trivy {
+        governor::NetworkScope::OfflineLargeReport
+    } else {
+        governor::NetworkScope::Offline
+    }
 }
 
 fn trivy_args(
@@ -1216,6 +1264,18 @@ mod tests {
                 );
             })
             .await;
+    }
+
+    #[test]
+    fn scan_network_scope_gives_large_report_cap_only_to_trivy() {
+        assert_eq!(
+            scan_network_scope(EngineKind::Trivy),
+            governor::NetworkScope::OfflineLargeReport
+        );
+        assert_eq!(
+            scan_network_scope(EngineKind::Opengrep),
+            governor::NetworkScope::Offline
+        );
     }
 
     fn print_metrics(run: &crate::EngineRun, start: std::time::Instant) {

@@ -199,14 +199,21 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
                 Vec::new(),
             )
         } else {
-            let mut cve_ids = extract_cve_ids(&[&rule, &issue.title, &issue.description]);
-            if check == Check::Vulnerability {
+            let cve_ids = if check == Check::Vulnerability {
+                // Vulnerability advisories routinely mention *earlier, already-fixed* CVEs in
+                // prose ("incomplete fix for CVE-XXXX-YYYY"). Populate advisory IDs strictly from
+                // Trivy's structured VulnerabilityID + VendorIDs fields so historical references in
+                // descriptions never create false-positive advisory matches.
+                let mut ids = extract_cve_ids(&[&rule]);
                 let rule_id = std::iter::once(rule.as_str());
                 merge_advisory_ids(
-                    &mut cve_ids,
+                    &mut ids,
                     rule_id.chain(issue.vendor_ids.iter().map(String::as_str)),
                 );
-            }
+                ids
+            } else {
+                extract_cve_ids(&[&rule, &issue.title, &issue.description])
+            };
             let cwe_refs: Vec<&str> = issue.cwe_ids.iter().map(String::as_str).collect();
             let cwe_ids = extract_cwe_ids(&cwe_refs);
             let package_name = trimmed_non_empty(&issue.pkg_name, 180);
@@ -535,6 +542,23 @@ mod tests {
         // Only dependency findings carry advisory ids; a misconfiguration rule is not one.
         assert_eq!(findings[3].check, Check::Misconfiguration);
         assert!(findings[3].cve_ids.is_empty());
+    }
+
+    #[test]
+    fn vulnerability_findings_ignore_historical_cves_mentioned_in_prose_description() {
+        let data = br#"{"Results":[{"Target":"pom.xml","Vulnerabilities":[
+          {"VulnerabilityID":"CVE-2026-41409","VendorIDs":["GHSA-xxxx-yyyy-zzzz"],
+           "PkgName":"mina-core","InstalledVersion":"2.2.4","FixedVersion":"2.2.5",
+           "Title":"Incomplete fix for CVE-2024-52046",
+           "Description":"The fix for CVE-2024-52046 in Apache MINA was incomplete.",
+           "Severity":"HIGH"}
+        ]}]}"#;
+        let findings = parse_report(data, Path::new("/repo")).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].cve_ids,
+            vec!["CVE-2026-41409", "GHSA-xxxx-yyyy-zzzz"]
+        );
     }
 
     #[test]
