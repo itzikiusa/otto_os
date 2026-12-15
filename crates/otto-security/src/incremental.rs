@@ -150,8 +150,23 @@ fn plan(cached: Option<Cache>, files: Option<Snapshot>, key: &str, kind: EngineK
                         })
                 })
             });
+            // The Stage-2 Java verifier reads helper classes, `.properties` files, and
+            // `.gitignore` across files, so any change/removal of those files must trigger a full
+            // re-verification so unchanged callers do not keep stale verdicts.
+            let verifier_cross_file_input = |path: &str| {
+                path.ends_with(".java")
+                    || path.ends_with(".properties")
+                    || path.ends_with(".gitignore")
+            };
+            let changed_or_removed_verifier_input =
+                changed.iter().any(|path| verifier_cross_file_input(path))
+                    || cache
+                        .files
+                        .keys()
+                        .any(|path| verifier_cross_file_input(path) && !current.contains_key(path));
             if !cross_file_change
                 && !removed_scope_input
+                && !changed_or_removed_verifier_input
                 && changed.len() <= 64
                 && changed.iter().all(|path| {
                     include_safe(path)
@@ -273,7 +288,7 @@ fn stat_stamp(path: &Path) -> Option<(u128, u64, bool)> {
     Some((mtime_nanos, meta.len(), safe_to_cache))
 }
 
-const EXTRA_PRUNED_BUILD_DIRS: &[&str] = &[
+pub(crate) const EXTRA_PRUNED_BUILD_DIRS: &[&str] = &[
     "vendor",
     "dist",
     "build",
@@ -738,5 +753,62 @@ mod tests {
             plan(Some(create()), Some(before.clone()), "k", EngineKind::Trivy).mode,
             ScanMode::Cached
         );
+
+        // Editing or removing a `.java`, `.properties`, or `.gitignore` file promotes Opengrep
+        // to Full scan so cross-file Java helper/config verification cannot leave stale verdicts.
+        let java_before = Snapshot::from([
+            ("A.java".into(), "1".into()),
+            ("Util.java".into(), "1".into()),
+            ("app.properties".into(), "1".into()),
+            (".gitignore".into(), "1".into()),
+        ]);
+        for (label, after) in [
+            (
+                "edit .java",
+                Snapshot::from([
+                    ("A.java".into(), "1".into()),
+                    ("Util.java".into(), "2".into()),
+                    ("app.properties".into(), "1".into()),
+                    (".gitignore".into(), "1".into()),
+                ]),
+            ),
+            (
+                "remove .java",
+                Snapshot::from([
+                    ("A.java".into(), "1".into()),
+                    ("app.properties".into(), "1".into()),
+                    (".gitignore".into(), "1".into()),
+                ]),
+            ),
+            (
+                "edit .properties",
+                Snapshot::from([
+                    ("A.java".into(), "1".into()),
+                    ("Util.java".into(), "1".into()),
+                    ("app.properties".into(), "2".into()),
+                    (".gitignore".into(), "1".into()),
+                ]),
+            ),
+            (
+                "edit .gitignore",
+                Snapshot::from([
+                    ("A.java".into(), "1".into()),
+                    ("Util.java".into(), "1".into()),
+                    ("app.properties".into(), "1".into()),
+                    (".gitignore".into(), "2".into()),
+                ]),
+            ),
+        ] {
+            let java_cache = Cache {
+                key: "k".into(),
+                files: java_before.clone(),
+                findings: vec![],
+            };
+            assert_eq!(
+                plan(Some(java_cache), Some(after), "k", EngineKind::Opengrep).mode,
+                ScanMode::Full,
+                "case `{label}` must promote Opengrep to Full scan"
+            );
+        }
     }
 }

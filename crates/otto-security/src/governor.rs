@@ -8,6 +8,10 @@ use crate::{ScanMetrics, ScanSettings};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NetworkScope {
     Offline,
+    /// Offline scan permitted to write up to 256 MiB JSON reports (Trivy dependency/monorepo
+    /// scans with `--include-dev-deps`). Opengrep stays on `Offline` (32 MiB) so a runaway SAST
+    /// report cannot OOM the daemon's JSON parser.
+    OfflineLargeReport,
     LoopbackPort(u16),
     TemplateUpdate,
 }
@@ -16,31 +20,10 @@ pub(crate) enum NetworkScope {
 #[path = "governor/macos.rs"]
 mod platform;
 
+#[cfg(all(test, target_os = "macos"))]
+use platform::run;
 #[cfg(target_os = "macos")]
-pub(crate) use platform::{run, run_with_network, run_with_network_lines};
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) async fn run(
-    program: &Path,
-    args: &[String],
-    project: &Path,
-    cache: &Path,
-    output: &Path,
-    settings: &ScanSettings,
-    cancel: &CancellationToken,
-) -> Result<ScanMetrics> {
-    run_with_network(
-        program,
-        args,
-        project,
-        cache,
-        output,
-        settings,
-        NetworkScope::Offline,
-        cancel,
-    )
-    .await
-}
+pub(crate) use platform::{run_with_network, run_with_network_lines};
 
 #[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
@@ -334,5 +317,87 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         panic!("child descendant survived stdout limit breach");
+    }
+
+    #[tokio::test]
+    async fn offline_scan_allows_reports_larger_than_32_mib() {
+        let _guard = GOVERNOR_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let cache = root.join("cache");
+        let output = root.join("output");
+        for path in [&project, &cache, &output] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let report = output.join("big-report.json");
+        // Write 36 MiB (> old 32 MiB RLIMIT_FSIZE that broke large --include-dev-deps npm scans)
+        // using pure POSIX shell I/O inside Seatbelt (no /dev/zero read needed).
+        let args = vec![
+            "-c".into(),
+            format!(
+                "s='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+                 s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"; \
+                 s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"; \
+                 s=\"$s$s$s$s\"; \
+                 i=0; while [ $i -lt 576 ]; do printf '%s' \"$s\"; i=$((i+1)); done > '{}'",
+                report.display()
+            ),
+        ];
+        let token = CancellationToken::new();
+        let settings = ScanSettings::default();
+        run_with_network(
+            Path::new("/bin/sh"),
+            &args,
+            &project,
+            &cache,
+            &output,
+            &settings,
+            NetworkScope::OfflineLargeReport,
+            &token,
+        )
+        .await
+        .expect("36 MiB Trivy offline report must succeed under OFFLINE_REPORT_FSIZE_LIMIT");
+        assert!(std::fs::metadata(&report).unwrap().len() > 32 * 1024 * 1024);
+
+        // Meanwhile standard `NetworkScope::Offline` (used by Opengrep) MUST keep the 32 MiB cap.
+        let opengrep_report = output.join("opengrep-big.json");
+        let args_og = vec![
+            "-c".into(),
+            format!(
+                "s='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+                 s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"; \
+                 s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"; \
+                 s=\"$s$s$s$s\"; \
+                 i=0; while [ $i -lt 576 ]; do printf '%s' \"$s\"; i=$((i+1)); done > '{}'",
+                opengrep_report.display()
+            ),
+        ];
+        let og_err = run_with_network(
+            Path::new("/bin/sh"),
+            &args_og,
+            &project,
+            &cache,
+            &output,
+            &settings,
+            NetworkScope::Offline,
+            &token,
+        )
+        .await
+        .expect_err(
+            "36 MiB report under NetworkScope::Offline must hit the 32 MiB RLIMIT_FSIZE cap",
+        );
+        let og_msg = format!("{og_err:?}");
+        assert!(
+            og_msg.contains("file-size limit"),
+            "36 MiB report under NetworkScope::Offline must surface the file-size limit error, got: {og_msg}"
+        );
+        assert!(
+            std::fs::metadata(&opengrep_report)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                <= 32 * 1024 * 1024,
+            "NetworkScope::Offline must enforce the 32 MiB RLIMIT_FSIZE ceiling"
+        );
     }
 }

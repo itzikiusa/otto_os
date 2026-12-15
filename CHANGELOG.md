@@ -7,6 +7,14 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.0
 
+#### 0.8.0-rc.2
+
+- **Cut static security false alarms across IDE languages and 180+ frameworks.** Otto now runs a deterministic, zero-AI Tree-sitter verification pass with opt-in method-level soundness and declarative catalogs covering 20+ web, ORM, database, template, and HTTP frameworks per language across Java, Python, JavaScript/TypeScript/Angular/Svelte, Go, Rust, C#, C/C++, and Zig. Editing, adding, or removing `.java`, `.properties`, or `.gitignore` files runs a full Opengrep scan so cross-file Java verification stays consistent.
+- **Scan large npm projects without hitting report caps.** Raised the offline Trivy report file limit from 32 MiB to 256 MiB (while keeping Opengrep at 32 MiB) so large npm repositories with dev dependencies finish cleanly.
+- **Improve dependency accuracy and multi-module coverage.** Vulnerability parsing now uses structured advisory IDs instead of prose descriptions, and `gosec` scans nested Go modules at higher confidence while honoring per-root excludes (`govulncheck` reachability remains scoped to top-level Go modules).
+
+This is a release candidate. Signed upgrades, sleep and recovery on an installed Mac still need confirmation.
+
 #### 0.8.0-rc.1
 
 - **Work across computers.** Open a paired computer’s Sessions or Threads inside Otto, choose a remote workspace and start a session there. You can still use a separate window.

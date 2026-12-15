@@ -20,6 +20,9 @@ const REGISTRY: &str = "https://semgrep.dev/c/p/default";
 const SECONDARY_REGISTRIES: &[&str] = &[
     "https://semgrep.dev/c/p/owasp-top-ten",
     "https://semgrep.dev/c/p/golang",
+    "https://semgrep.dev/c/p/rust",
+    "https://semgrep.dev/c/p/csharp",
+    "https://semgrep.dev/c/p/c",
 ];
 const MAX_PACK_BYTES: usize = 8 * 1024 * 1024;
 const RULES_SCHEMA_VERSION: u8 = 3;
@@ -136,7 +139,7 @@ pub(crate) async fn refresh_rules(
 
 /// Bumped whenever [`with_scan_policy`] changes what a scan runs or reports, so cached
 /// per-file results keyed on the rules digest are not reused across policies.
-const SCAN_POLICY: &str = "otto-sast-policy-1";
+const SCAN_POLICY: &str = "otto-sast-policy-2";
 
 /// Otto's own, version-pinned analysis options for every taint-mode rule. The remote
 /// pack's `options` are stripped at compile time; these are the only ones re-added:
@@ -154,9 +157,10 @@ fn taint_policy_options() -> Value {
     })
 }
 
-/// Applies Otto's scan policy to compiled (or cached) rules: the taint options above and
-/// CWE normalisation of the static descriptions. Idempotent. The digest is recomputed
-/// from the effective config + policy version so the result cache follows the policy.
+/// Applies Otto's scan policy to compiled (or cached) rules: the taint options above,
+/// MITRE CWE normalization, and technology-guarded `taint_supersedes_audit_lowconf`
+/// relevance tiering. Idempotent. The digest is recomputed from the effective config +
+/// policy version so the result cache follows the policy.
 fn with_scan_policy(mut rules: Rules) -> Result<Rules> {
     if let Some(list) = rules.config["rules"].as_array_mut() {
         for rule in list.iter_mut() {
@@ -170,6 +174,7 @@ fn with_scan_policy(mut rules: Rules) -> Result<Rules> {
     for (id, description) in rules.descriptions.iter_mut() {
         normalize_cwes(id, &mut description.cwe);
     }
+    apply_taint_supersedes_audit_tiering(&rules.config, &mut rules.descriptions);
     let encoded = crate::store::encode(&rules.config)?;
     rules.digest = hex::encode(Sha256::digest(
         format!("{SCAN_POLICY}\0{encoded}").as_bytes(),
@@ -177,29 +182,182 @@ fn with_scan_policy(mut rules: Rules) -> Result<Rules> {
     Ok(rules)
 }
 
+fn canonical_rule_language(lang: &str) -> &str {
+    match lang.to_ascii_lowercase().as_str() {
+        "golang" | "go" => "go",
+        "js" | "javascript" | "ts" | "typescript" => "js",
+        "kt" | "kotlin" => "kotlin",
+        "c#" | "csharp" => "csharp",
+        "java" => "java",
+        "python" | "py" => "python",
+        "rust" => "rust",
+        "c" => "c",
+        "cpp" | "c++" => "cpp",
+        _ => lang,
+    }
+}
+
+fn rule_technologies(rule: &Value) -> HashSet<String> {
+    value_strings(&rule["metadata"]["technology"])
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| {
+            !matches!(
+                s.as_str(),
+                "java" | "go" | "golang" | "javascript" | "typescript" | "python" | "rust"
+            )
+        })
+        .collect()
+}
+
+fn technologies_compatible(audit_tech: &HashSet<String>, taint_tech: &HashSet<String>) -> bool {
+    if audit_tech.is_empty() {
+        // A generic (framework-agnostic) audit rule may only be superseded by a generic
+        // taint rule, never by a single-framework (e.g. Spring-only) taint rule.
+        return taint_tech.is_empty();
+    }
+    if taint_tech.is_empty() {
+        return false;
+    }
+    audit_tech.iter().any(|t| taint_tech.contains(t))
+}
+
+/// Replaces blanket `confidence == "LOW"` demotion (which hid high-signal standalone rules
+/// like `weak-random` and `cookie-missing-secure-flag`) with technology-guarded
+/// `taint_supersedes_audit_lowconf`: a pattern-only (`mode != "taint"`), `subcategory: audit`,
+/// `confidence: LOW` rule is placed in the `LowConfidence` (Audit) tier if and only if an active
+/// `mode == "taint"`, `subcategory: vuln` rule already covers the same `(language, CWE)` with
+/// compatible framework/technology metadata.
+fn apply_taint_supersedes_audit_tiering(
+    config: &Value,
+    descriptions: &mut BTreeMap<String, Description>,
+) {
+    let Some(list) = config["rules"].as_array() else {
+        return;
+    };
+    let mut taint_coverage: BTreeMap<(String, String), Vec<HashSet<String>>> = BTreeMap::new();
+    for rule in list {
+        let Some(id) = rule["id"].as_str() else {
+            continue;
+        };
+        if rule["mode"].as_str() != Some("taint") {
+            continue;
+        }
+        let is_vuln = value_strings(&rule["metadata"]["subcategory"])
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("vuln"));
+        if !is_vuln {
+            continue;
+        }
+        let cwes = descriptions
+            .get(id)
+            .map(|d| d.cwe.clone())
+            .unwrap_or_default();
+        let tech = rule_technologies(rule);
+        for lang in value_strings(&rule["languages"]) {
+            let canon = canonical_rule_language(lang).to_owned();
+            for cwe in &cwes {
+                taint_coverage
+                    .entry((canon.clone(), cwe.clone()))
+                    .or_default()
+                    .push(tech.clone());
+            }
+        }
+    }
+
+    for rule in list {
+        let Some(id) = rule["id"].as_str() else {
+            continue;
+        };
+        let Some(desc) = descriptions.get_mut(id) else {
+            continue;
+        };
+        let is_low_conf = rule["metadata"]["confidence"]
+            .as_str()
+            .is_some_and(|c| c.eq_ignore_ascii_case("low"));
+        if !is_low_conf {
+            desc.low_confidence = false;
+            continue;
+        }
+        let is_search_audit = rule["mode"].as_str() != Some("taint")
+            && value_strings(&rule["metadata"]["subcategory"])
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("audit"));
+        if !is_search_audit {
+            // Standalone low-confidence rules (e.g., weak-random, cookie-missing-secure-flag)
+            // without a superseding taint rule stay in the default Applicable tier.
+            desc.low_confidence = false;
+            continue;
+        }
+        let audit_tech = rule_technologies(rule);
+        let superseded = value_strings(&rule["languages"]).iter().any(|lang| {
+            let canon = canonical_rule_language(lang).to_owned();
+            desc.cwe.iter().any(|cwe| {
+                taint_coverage
+                    .get(&(canon.clone(), cwe.clone()))
+                    .is_some_and(|taint_techs| {
+                        taint_techs
+                            .iter()
+                            .any(|tt| technologies_compatible(&audit_tech, tt))
+                    })
+            })
+        });
+        desc.low_confidence = superseded;
+    }
+}
+
 /// Algorithm names (as rule-id tokens) of ciphers MITRE lists as broken or risky
 /// (CWE-327): single DES, Triple DES / DESede, RC2 and RC4.
 const BROKEN_CIPHER_TOKENS: &[&str] = &["des", "desede", "3des", "tripledes", "rc2", "rc4", "arc4"];
 
-/// Community rules tag "DES/3DES is deprecated" as CWE-326 (Inadequate Encryption
-/// Strength) only. CWE-326 is about key length; using a broken or risky algorithm is
-/// CWE-327, which MITRE's own entry names DES as an example of. Keep 326 and add 327 for
-/// rules whose id names such a cipher, so the finding is reachable under either CWE.
-/// Key-size rules (RSA, Blowfish key size, EC curves) stay CWE-326 only.
+/// Algorithm names (as rule-id tokens) of weak one-way hashes (CWE-328).
+const WEAK_HASH_TOKENS: &[&str] = &["md2", "md4", "md5", "sha1"];
+
+/// Normalizes upstream CWE tags along MITRE's hierarchy so findings are consistently
+/// reachable under parent and sibling weak-crypto/hash CWEs across languages and tools:
+/// - CWE-326 + broken cipher token -> add CWE-327
+/// - CWE-327 + weak hash token -> add CWE-328
+/// - CWE-916 -> add CWE-328
+/// - Child CWEs -> add MITRE parent (23/36 -> 22, 80/81/83 -> 79, 338 -> 330)
 fn normalize_cwes(rule_id: &str, cwe: &mut Vec<String>) {
-    if !cwe.iter().any(|c| c == "CWE-326") || cwe.iter().any(|c| c == "CWE-327") {
-        return;
-    }
+    let push_unique = |list: &mut Vec<String>, id: &str| {
+        if !list.iter().any(|existing| existing == id) {
+            list.push(id.into());
+        }
+    };
     let name = rule_id
         .rsplit('.')
         .next()
         .unwrap_or(rule_id)
         .to_ascii_lowercase();
-    if name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|token| BROKEN_CIPHER_TOKENS.contains(&token))
+    let has_token = |tokens: &[&str]| {
+        name.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| tokens.contains(&token))
+    };
+
+    if cwe.iter().any(|c| c == "CWE-326") && has_token(BROKEN_CIPHER_TOKENS) {
+        push_unique(cwe, "CWE-327");
+    }
+    if cwe.iter().any(|c| c == "CWE-327") && has_token(WEAK_HASH_TOKENS) {
+        push_unique(cwe, "CWE-328");
+    }
+    if cwe.iter().any(|c| c == "CWE-916") {
+        push_unique(cwe, "CWE-328");
+    }
+    if cwe
+        .iter()
+        .any(|c| matches!(c.as_str(), "CWE-23" | "CWE-36"))
     {
-        cwe.push("CWE-327".into());
+        push_unique(cwe, "CWE-22");
+    }
+    if cwe
+        .iter()
+        .any(|c| matches!(c.as_str(), "CWE-80" | "CWE-81" | "CWE-83"))
+    {
+        push_unique(cwe, "CWE-79");
+    }
+    if cwe.iter().any(|c| c == "CWE-338") {
+        push_unique(cwe, "CWE-330");
     }
 }
 
@@ -230,6 +388,17 @@ fn retain_security_rule(rule: &Value) -> bool {
                             | "kt"
                             | "js"
                             | "ts"
+                            | "html"
+                            | "xml"
+                            | "yaml"
+                            | "dockerfile"
+                            | "bash"
+                            | "sh"
+                            | "swift"
+                            | "ruby"
+                            | "php"
+                            | "scala"
+                            | "generic"
                     )
                 )
             })
@@ -299,17 +468,42 @@ fn compile_rules_multi(packs: &[Vec<u8>]) -> Result<Rules> {
             "id": "otto.zig.runtime-safety-disabled",
             "languages": ["generic"],
             "severity": "WARNING",
+            "metadata": {"category": "security", "cwe": ["CWE-703"]},
             "message": "This Zig code explicitly disables runtime safety checks.",
             "paths": {"include": ["*.zig"]},
             "pattern": "@setRuntimeSafety(false)"
         }),
         json!({
-            "id": "otto.cpp.unbounded-input",
-            "languages": ["cpp"],
+            "id": "otto.zig.c-system-exec",
+            "languages": ["generic"],
             "severity": "ERROR",
+            "metadata": {"category": "security", "cwe": ["CWE-78"]},
+            "message": "Calling C system()/popen() from Zig invokes a shell and risks command injection.",
+            "paths": {"include": ["*.zig"]},
+            "pattern-either": [{"pattern": "std.c.system(...)"}, {"pattern": "std.c.popen(...)"}],
+            "fix": "Use std.process.Child with an explicit argument slice instead of a shell command."
+        }),
+        json!({
+            "id": "otto.zig.weak-hash",
+            "languages": ["generic"],
+            "severity": "WARNING",
+            "metadata": {"category": "security", "cwe": ["CWE-328"]},
+            "message": "MD5 and SHA-1 are cryptographically broken hash algorithms.",
+            "paths": {"include": ["*.zig"]},
+            "pattern-either": [
+                {"pattern": "std.crypto.hash.Md5"},
+                {"pattern": "std.crypto.hash.Sha1"}
+            ],
+            "fix": "Use std.crypto.hash.sha2.Sha256 or std.crypto.hash.Blake3 instead."
+        }),
+        json!({
+            "id": "otto.cpp.unbounded-input",
+            "languages": ["cpp", "c"],
+            "severity": "ERROR",
+            "metadata": {"category": "security", "cwe": ["CWE-120"]},
             "message": "gets reads unchecked input into a fixed-size buffer.",
             "pattern-either": [{"pattern": "gets(...)"}, {"pattern": "std::gets(...)"}],
-            "fix": "Use std::getline for strings or a bounded input API."
+            "fix": "Use std::getline for strings or fgets with an explicit buffer length."
         }),
     ];
     for rule in builtins {
@@ -413,6 +607,22 @@ pub(crate) async fn args(
 pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Finding>> {
     let report: Value = serde_json::from_slice(bytes)
         .map_err(|_| Error::internal_public("Opengrep returned an unreadable report."))?;
+    if let Some(errors) = report["errors"].as_array().filter(|e| !e.is_empty()) {
+        let oom_count = errors
+            .iter()
+            .filter(|e| {
+                e["type"]
+                    .as_str()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Out of memory"))
+            })
+            .count();
+        tracing::warn!(
+            root = %root.display(),
+            error_count = errors.len(),
+            oom_count,
+            "Opengrep reported engine errors during scan"
+        );
+    }
     let matches = report["results"]
         .as_array()
         .ok_or_else(|| Error::internal_public("Opengrep did not return findings."))?;
@@ -686,5 +896,95 @@ mod tests {
         )
         .unwrap();
         assert_eq!(findings[0].cwe_ids, vec!["CWE-326", "CWE-327"]);
+    }
+
+    #[test]
+    fn tsal_demotes_only_superseded_low_conf_audit_rules_with_overlapping_tech() {
+        let pack = json!({"rules": [
+            // Generic Java SQLi taint rule (no framework restriction) supersedes generic audit rule.
+            {"id":"java.lang.tainted-sql-string", "mode":"taint", "languages":["java"],
+                "metadata":{"category":"security", "subcategory":["vuln"], "confidence":"MEDIUM",
+                    "technology":["java"], "cwe":"CWE-89: SQL Injection"},
+                "pattern-sources":[{"pattern":"req.getParameter(...)"}],
+                "pattern-sinks":[{"pattern":"stmt.execute(...)"}]},
+            // Framework-specific (spring-only) XSS taint rule MUST NOT supersede generic audit rule.
+            {"id":"java.spring.tainted-xss", "mode":"taint", "languages":["java"],
+                "metadata":{"category":"security", "subcategory":["vuln"], "confidence":"MEDIUM",
+                    "technology":["java","spring"], "cwe":"CWE-79: XSS"},
+                "pattern-sources":[{"pattern":"req.getParameter(...)"}],
+                "pattern-sinks":[{"pattern":"resp.getWriter().print(...)"}]},
+            // Same language + CWE + generic technology -> superseded LOW audit rule.
+            {"id":"java.lang.security.audit.sqli.jdbc-sqli", "languages":["java"],
+                "metadata":{"category":"security", "subcategory":["audit"], "confidence":"LOW",
+                    "technology":["java"], "cwe":"CWE-89: SQL Injection"},
+                "pattern":"stmt.execute(...)"},
+            // Generic XSS audit rule must NOT be demoted by a Spring-only taint rule.
+            {"id":"java.lang.security.audit.xss.generic-xss", "languages":["java"],
+                "metadata":{"category":"security", "subcategory":["audit"], "confidence":"LOW",
+                    "technology":["java"], "cwe":"CWE-79: XSS"},
+                "pattern":"resp.getWriter().print(...)"},
+            // Same language + CWE but disjoint framework technology -> NOT superseded.
+            {"id":"java.hibernate.audit.hql-sqli", "languages":["java"],
+                "metadata":{"category":"security", "subcategory":["audit"], "confidence":"LOW",
+                    "technology":["hibernate"], "cwe":"CWE-89: SQL Injection"},
+                "pattern":"session.createQuery(...)"},
+            // LOW confidence audit rule for CWE-330 with NO taint rule -> MUST stay Applicable.
+            {"id":"java.lang.security.audit.weak-random", "languages":["java"],
+                "metadata":{"category":"security", "subcategory":["audit"], "confidence":"LOW",
+                    "technology":["java"], "cwe":"CWE-330: Insufficient Randomness"},
+                "pattern":"new Random()"}
+        ]});
+        let rules =
+            with_scan_policy(compile_rules(&serde_json::to_vec(&pack).unwrap()).unwrap()).unwrap();
+        let report = json!({"results":[
+            {"check_id":"java.lang.security.audit.sqli.jdbc-sqli", "path":"src/A.java",
+                "start":{"line":10,"col":1}, "end":{"line":10,"col":20}, "extra":{"severity":"WARNING"}},
+            {"check_id":"java.lang.security.audit.xss.generic-xss", "path":"src/A.java",
+                "start":{"line":15,"col":1}, "end":{"line":15,"col":20}, "extra":{"severity":"WARNING"}},
+            {"check_id":"java.hibernate.audit.hql-sqli", "path":"src/A.java",
+                "start":{"line":20,"col":1}, "end":{"line":20,"col":20}, "extra":{"severity":"WARNING"}},
+            {"check_id":"java.lang.security.audit.weak-random", "path":"src/A.java",
+                "start":{"line":30,"col":1}, "end":{"line":30,"col":20}, "extra":{"severity":"WARNING"}}
+        ]});
+        let findings = parse(
+            &serde_json::to_vec(&report).unwrap(),
+            Path::new("/project"),
+            &rules,
+        )
+        .unwrap();
+        let rel_of = |id: &str| {
+            findings
+                .iter()
+                .find(|f| f.rule == id)
+                .expect("finding present")
+                .relevance
+        };
+        assert_eq!(
+            rel_of("java.lang.security.audit.sqli.jdbc-sqli"),
+            Some(FindingRelevance::LowConfidence)
+        );
+        assert_eq!(rel_of("java.lang.security.audit.xss.generic-xss"), None);
+        assert_eq!(rel_of("java.hibernate.audit.hql-sqli"), None);
+        assert_eq!(rel_of("java.lang.security.audit.weak-random"), None);
+    }
+
+    #[test]
+    fn normalize_cwes_adds_mitre_parents_and_weak_hash_cwe_328() {
+        let mut path = vec!["CWE-23".to_string()];
+        normalize_cwes("java.io.relative-path", &mut path);
+        assert_eq!(path, vec!["CWE-23", "CWE-22"]);
+
+        let mut xss = vec!["CWE-80".to_string()];
+        normalize_cwes("java.web.xss", &mut xss);
+        assert_eq!(xss, vec!["CWE-80", "CWE-79"]);
+
+        let mut hash = vec!["CWE-327".to_string()];
+        normalize_cwes("java.lang.security.audit.crypto.use-of-md5", &mut hash);
+        assert_eq!(hash, vec!["CWE-327", "CWE-328"]);
+
+        // Cipher rule under CWE-327 must NOT gain CWE-328.
+        let mut cipher = vec!["CWE-327".to_string()];
+        normalize_cwes("java.lang.security.audit.crypto.ecb-cipher", &mut cipher);
+        assert_eq!(cipher, vec!["CWE-327"]);
     }
 }
