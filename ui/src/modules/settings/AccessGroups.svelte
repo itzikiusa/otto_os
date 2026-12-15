@@ -258,7 +258,7 @@
 <!-- The shared row look, drawn here so a row is named by its title and is
      disabled while a save is in flight (selection locks until it returns). -->
 {#snippet row(title: string, meta: string | null | undefined, tip: string, on: boolean, pick: () => void)}
-  <div class="side-row" class:two-line={!!meta} class:selected={on}>
+  <div class="side-row" class:two-line={!!meta} class:selected={on} class:is-disabled={busy}>
     <button type="button" class="side-row-main" data-side-row aria-label={title} title={tip} aria-current={on ? 'true' : undefined} disabled={busy} onclick={pick}>
       <span class="side-row-text"><span class="side-row-title" dir="auto">{title}</span>{#if meta}<span class="side-row-meta" dir="auto">{meta}</span>{/if}</span>
     </button>

@@ -197,7 +197,7 @@
   }
 
   // ── messages ──
-  let messages = $state<SqsMessage[]>([]);
+  let messages = $state.raw<SqsMessage[]>([]);
   let peekN = $state(10);
   let peeking = $state(false);
   let peekVersion = 0;

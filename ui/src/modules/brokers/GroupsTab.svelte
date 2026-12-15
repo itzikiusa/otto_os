@@ -14,6 +14,8 @@
   import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
   import { pollWhileVisible } from '../../lib/poll';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import type { BrokerCluster, GroupDetail, GroupOffset, GroupSummary } from '../../lib/api/types';
   import type { DryRunResp, GroupCatalogResp, GroupLagDeltasResp, TopicJumpTarget } from './types';
@@ -112,14 +114,9 @@
 
   // 5s auto-refresh for the open group's lag when toggled on (never interrupts reset draft/confirm).
   $effect(() => {
-    if (!autoRefresh || !selected) return;
+    if (!isPageActive() || !autoRefresh || !selected) return;
     const gid = selected;
-    const poller = pollWhileVisible(
-      async () => {
-        if (!detailLoading && !resetting && selected === gid) refreshDetail(gid);
-      },
-      { ms: 5000, immediate: false },
-    );
+    const poller = pollWhileVisible(async () => { if (!detailLoading && !resetting && selected === gid) refreshDetail(gid); }, { ms: 5000, immediate: false });
     return () => poller.stop();
   });
 

@@ -61,7 +61,7 @@
   const sync = new RunSync();
   sync.track();
 
-  let graph = $state<WorkflowGraph>({ nodes: [], edges: [] });
+  let graph = $state.raw<WorkflowGraph>({ nodes: [], edges: [] });
   let workflowName = $state('');
   let fellBackToCurrentDef = $state(false);
   let defUnavailable = $state(false);

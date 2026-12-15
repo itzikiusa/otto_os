@@ -1268,8 +1268,10 @@
   }
 
   $effect(() => {
-    void localView;
+    const lv = localView;
     untrack(() => {
+      if (lv && webglAddon) dropWebgl();
+      else if (!lv && term && onScreen && webglWanted && !webglAddon) retryWebglNow();
       if (term && container && measuredGrid && mirroring() && gridSync.pty) displayGrid(gridSync.pty);
     });
   });
@@ -1458,7 +1460,7 @@
   /** Load the WebGL renderer when this terminal wants it and the window's GPU
    *  budget allows; otherwise xterm keeps its DOM renderer. */
   function attachWebgl(): void {
-    if (!term || webglAddon || !webglWanted) return;
+    if (!term || webglAddon || !webglWanted || localView) return;
     if (liveWebgl >= gpuLimit()) return;
     try {
       const webgl = new WebglAddon();

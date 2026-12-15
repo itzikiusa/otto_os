@@ -60,10 +60,10 @@
   }
   let { workflowId, onrunsof, ondeleted }: Props = $props();
 
-  let wf = $state<Workflow | null>(null);
-  let graph = $state<WorkflowGraph>({ nodes: [], edges: [] });
-  let types = $state<NodeTypeSpec[]>([]);
-  let triggers = $state<WorkflowTrigger[]>([]);
+  let wf = $state.raw<Workflow | null>(null);
+  let graph = $state.raw<WorkflowGraph>({ nodes: [], edges: [] });
+  let types = $state.raw<NodeTypeSpec[]>([]);
+  let triggers = $state.raw<WorkflowTrigger[]>([]);
   let triggersError = $state<string | null>(null);
   let loadError = $state<string | null>(null);
   let dirty = $state(false);
@@ -78,7 +78,7 @@
   let conflictTheirs = $state<Workflow | null>(null);
   let selectedId = $state<string | null>(null);
   let selectedEdgeId = $state<string | null>(null);
-  let issues = $state<WorkflowValidationIssue[]>([]);
+  let issues = $state.raw<WorkflowValidationIssue[]>([]);
   let blockers = $state<{ text: string; nodeId: string | null }[]>([]);
   let showProblems = $state(false);
   let panel = $state<'instructions' | 'triggers' | 'versions' | null>(null);
@@ -198,12 +198,12 @@
       return;
     }
     if (!selected) return;
-    history.pushLazy(() => $state.snapshot(graph), { coalesceKey: `node:${selected.id}` });
+    const id = selected.id;
+    history.pushLazy(() => $state.snapshot(graph), { coalesceKey: `node:${id}` });
     histVer++;
-    mutate(selected);
-    clearIssues((i) => i.node_id === selected.id);
-    editSeq++;
-    dirty = true;
+    const nextNode = structuredClone(selected); mutate(nextNode);
+    graph = { ...graph, nodes: graph.nodes.map((n) => (n.id === id ? nextNode : n)) };
+    clearIssues((i) => i.node_id === id); editSeq++; dirty = true;
   }
   /** A changed step or connection drops its validation marks until the next check. */
   function clearIssues(match: (i: WorkflowValidationIssue) => boolean): void {
@@ -211,17 +211,17 @@
   }
   function editEdge(mutate: (e: WorkflowEdge) => void): void {
     if (!selectedEdge) return;
-    history.pushLazy(() => $state.snapshot(graph), { coalesceKey: `edge:${selectedEdge.id}` });
+    const id = selectedEdge.id;
+    history.pushLazy(() => $state.snapshot(graph), { coalesceKey: `edge:${id}` });
     histVer++;
-    mutate(selectedEdge);
-    clearIssues((i) => i.edge_id === selectedEdge.id);
-    editSeq++;
-    dirty = true;
+    const nextEdge = { ...selectedEdge }; mutate(nextEdge);
+    graph = { ...graph, edges: graph.edges.map((e) => (e.id === id ? nextEdge : e)) };
+    clearIssues((i) => i.edge_id === id); editSeq++; dirty = true;
   }
   function connect(source: string, target: string): void {
     if (source === target || graph.edges.some((e) => e.source === source && e.target === target)) return;
     pushHistory($state.snapshot(graph));
-    graph.edges = [...graph.edges, { id: nextEdgeId(graph.edges, source, target), source, target }];
+    graph = { ...graph, edges: [...graph.edges, { id: nextEdgeId(graph.edges, source, target), source, target }] };
     editSeq++;
     dirty = true;
   }
@@ -240,8 +240,7 @@
     const target = graph.nodes.find((n) => n.id === id);
     if (!target || target.kind === 'manual_trigger') return;
     pushHistory($state.snapshot(graph));
-    graph.nodes = graph.nodes.filter((n) => n.id !== id);
-    graph.edges = graph.edges.filter((e) => e.source !== id && e.target !== id);
+    graph = { ...graph, nodes: graph.nodes.filter((n) => n.id !== id), edges: graph.edges.filter((e) => e.source !== id && e.target !== id) };
     setRawDraft(id, null);
     if (selectedId === id) selectedId = null;
     editSeq++;
@@ -288,7 +287,7 @@
   }
   function deleteEdge(id: string): void {
     pushHistory($state.snapshot(graph));
-    graph.edges = graph.edges.filter((e) => e.id !== id);
+    graph = { ...graph, edges: graph.edges.filter((e) => e.id !== id) };
     if (selectedEdgeId === id) selectedEdgeId = null;
     editSeq++;
     dirty = true;
@@ -299,13 +298,14 @@
     const id = `${t.kind}-${Math.random().toString(36).slice(2, 7)}`;
     const layers = autoLayout(graph).layers;
     const after = selectedId ?? layers.at(-1)?.at(-1) ?? null;
-    graph.nodes = [...graph.nodes, { id, kind: t.kind, name: t.label, x: 0, y: 0, params: newStepParams(t.kind) }];
+    const nextNodes = [...graph.nodes, { id, kind: t.kind, name: t.label, x: 0, y: 0, params: newStepParams(t.kind) }];
     const edges: { id: string }[] = [...graph.edges];
-    graph.edges = wireAfter(graph.edges, after, id, (s, tg) => {
+    const nextEdges = wireAfter(graph.edges, after, id, (s, tg) => {
       const eid = nextEdgeId(edges, s, tg);
       edges.push({ id: eid });
       return eid;
     });
+    graph = { ...graph, nodes: nextNodes, edges: nextEdges };
     selectedId = id;
     selectedEdgeId = null;
     panel = null;
@@ -465,7 +465,7 @@
     }
   }
 
-  let versions = $state<WorkflowVersionSummary[] | null>(null);
+  let versions = $state.raw<WorkflowVersionSummary[] | null>(null);
   let versionsError = $state<string | null>(null);
   let versionsMoreError = $state<string | null>(null);
   let versionsLoadingMore = $state(false);
@@ -619,7 +619,7 @@
         const seqAtSave = editSeq;
         if (!(await save(candidate)) || workflowId !== targetId) return;
         const liveIdx = graph.nodes.findIndex((n) => n.id === draftSnap.id);
-        if (liveIdx >= 0) { pushHistory($state.snapshot(graph)); graph.nodes[liveIdx] = draftSnap; editSeq++; }
+        if (liveIdx >= 0) { pushHistory($state.snapshot(graph)); graph = { ...graph, nodes: graph.nodes.map((n, i) => (i === liveIdx ? draftSnap : n)) }; editSeq++; }
         if (editSeq === seqAtSave + 1) dirty = false;
         // Edits typed while saving stay open and unsaved.
         if (phoneDraft && JSON.stringify($state.snapshot(phoneDraft)) !== JSON.stringify(draftSnap)) return;

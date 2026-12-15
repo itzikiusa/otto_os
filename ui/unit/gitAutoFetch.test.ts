@@ -214,10 +214,12 @@ test('paused auto-fetch still fetches the selected repo once when Git or a repo 
 // not just the status.
 test('a live ref change bumps refsRev; a worktree-file change does not', async () => {
   const f = fixture(); f.git.openRepoIds = ['one'];
-  f.git.applyRepoChanged('one', ['src/a.ts']); await flush();
+  const leave = f.git.enterLiveSurface();
+  f.git.applyRepoChanged('one', ['src/a.ts']); await f.advance(300);
   assert.equal(f.git.refsRev.one ?? 0, 0);
-  f.git.applyRepoChanged('one', []); await flush();
+  f.git.applyRepoChanged('one', []); await f.advance(300);
   assert.equal(f.git.refsRev.one, 1, 'remote refs moved (another client fetched)');
-  f.git.applyRepoChanged('one', null); await flush();
+  f.git.applyRepoChanged('one', null); await f.advance(300);
   assert.equal(f.git.refsRev.one, 2, 'HEAD / branch refs may have moved');
+  leave();
 });

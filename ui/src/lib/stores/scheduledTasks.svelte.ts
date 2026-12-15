@@ -9,13 +9,13 @@ import { announceModule } from '../lazyModule';
 import { latestByKey } from '../latest';
 
 class ScheduledTasksStore {
-  list: ScheduledTask[] = $state([]);
+  list: ScheduledTask[] = $state.raw([]);
   loadingList = $state(false);
   /** Last list-load failure (human text) — rendered inline with Retry, never as "no tasks". */
   listError = $state<string | null>(null);
-  presets: ScheduledTaskPreset[] = $state([]);
+  presets: ScheduledTaskPreset[] = $state.raw([]);
   /** task_id → its recent runs (loaded on demand when a task is expanded). */
-  runsByTask: Record<string, ScheduledTaskRun[]> = $state({});
+  runsByTask: Record<string, ScheduledTaskRun[]> = $state.raw({});
   /** task_id → why its run history failed to load (absent = ok). */
   runsError: Record<string, string> = $state({});
   private wsId = '';

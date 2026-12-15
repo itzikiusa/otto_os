@@ -457,7 +457,7 @@
   <!-- One tree row: an epic (▾/▸ + 🗂 + count), a top-level story (unchanged
        look) or an indented child (depth 1 = unfiled, 2 = inside a folder). -->
   <div use:rowMenu
-    class="story-row-wrap side-row"
+    class="story-row-wrap side-row has-acts" class:has-twisty={Boolean(node?.isEpic)}
     class:selected={product.selectedId === s.id}
     class:active={product.selectedId === s.id}
     class:child={depth > 0}

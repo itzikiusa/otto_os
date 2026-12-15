@@ -8,8 +8,8 @@ import type { McpProfile, McpToolGroup } from '../api/types';
 import { selectionLabel } from '../mcpProfiles';
 
 class McpProfilesStore {
-  profiles = $state<McpProfile[]>([]);
-  groups = $state<McpToolGroup[]>([]);
+  profiles = $state.raw<McpProfile[]>([]);
+  groups = $state.raw<McpToolGroup[]>([]);
   defaultId = $state('full');
   loaded = $state(false);
   loading = $state(false);

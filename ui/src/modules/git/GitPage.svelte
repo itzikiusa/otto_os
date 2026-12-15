@@ -121,6 +121,12 @@
   }
 
   const isPageActive = usePageActive();
+  // Gate live repo status refreshes to while the Git page is active; returning
+  // to Git flushes any `liveDirty` repos that changed while off-page (IU-1).
+  $effect(() => {
+    if (!isPageActive()) return;
+    return git.enterLiveSurface();
+  });
   // ⌘K: adding a repository and reopening closed repo tabs (the open repo's
   // verbs come from GitToolbar).
   $effect(() => {

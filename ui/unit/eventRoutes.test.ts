@@ -110,10 +110,20 @@ test('the feature tables do not route one type twice', () => {
   }
 });
 
-test('a notification invalidation refreshes the main bell even without a notice payload', () => {
+test('a notification invalidation refreshes the main bell even without a notice payload (trailing-debounced)', () => {
   let reads = 0;
-  const { shellRoutes } = loadEventsModule('events/routes/shell.ts', {}, lib =>
+  const pending: Array<() => void> = [];
+  let delayMs = -1;
+  const { shellRoutes } = loadEventsModule('events/routes/shell.ts', {
+    setTimeout: (fn: () => void, ms: number) => { pending.push(fn); delayMs = ms; return pending.length; },
+    clearTimeout: () => { pending.length = 0; },
+  }, lib =>
     lib === './stores/notifications.svelte' ? { notifications: { load() { reads++; } } } : inert);
   shellRoutes.notifications_changed({ type: 'notifications_changed', user_id: 'operator' });
+  shellRoutes.notifications_changed({ type: 'notifications_changed', user_id: 'operator' });
+  shellRoutes.notifications_changed({ type: 'notifications_changed', user_id: 'operator' });
+  assert.equal(reads, 0, 'burst is coalesced behind the trailing debounce');
+  assert.equal(delayMs, 250);
+  for (const fn of pending.splice(0)) fn();
   assert.equal(reads, 1);
 });

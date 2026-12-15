@@ -39,7 +39,7 @@
   }
   let { servers, refreshKey = 0, initialServer = '', initialTool = '', initialRule = '', initialRuleName = '', onback }: Props = $props();
 
-  let rows = $state<McpCallLogRow[]>([]);
+  let rows = $state.raw<McpCallLogRow[]>([]);
   let loading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);

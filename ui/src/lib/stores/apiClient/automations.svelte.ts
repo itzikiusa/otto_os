@@ -37,7 +37,7 @@ export interface AutomationsHost {
 }
 
 export class ApiAutomations {
-  automations: ApiAutomation[] = $state([]);
+  automations: ApiAutomation[] = $state.raw([]);
   /** The automations list is loading / failed to (shown inline with Retry —
    *  a failed load must never read as "No automations yet"). */
   automationsLoading = $state(false);

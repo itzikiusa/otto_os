@@ -827,11 +827,11 @@ textarea,
   box-shadow: inset 0 0 0 2px var(--accent-text);
 }
 .side-row.disabled,
-.side-row:has(> .side-row-main:disabled) {
+.side-row.is-disabled {
   opacity: var(--disabled-opacity);
 }
 .side-row.disabled:hover,
-.side-row:has(> .side-row-main:disabled):hover {
+.side-row.is-disabled:hover {
   background: none;
 }
 .side-row-main {
@@ -867,11 +867,9 @@ textarea,
 }
 .side-row > .side-row-main:focus-visible {
   outline: none;
-}
-.side-row:has(> .side-row-main:focus-visible) {
   box-shadow: inset 0 0 0 2px var(--accent-text);
 }
-.side-row.selected:has(> .side-row-main:focus-visible) {
+.side-row.selected > .side-row-main:focus-visible {
   box-shadow:
     inset 0 0 0 2px var(--accent-text),
     var(--sel-edge);
@@ -922,7 +920,7 @@ textarea,
   color: var(--text);
 }
 .side-row.tree .side-row-main,
-.side-row:has(.side-twisty) .side-row-main {
+.side-row.has-twisty .side-row-main {
   padding-inline-start: calc(20px + var(--side-depth, 0) * 16px);
 }
 .side-row-text {
@@ -987,7 +985,7 @@ textarea,
   opacity: 1;
   margin-inline-end: 4px;
 }
-.side-row:is(:hover, :focus-within, .selected):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
+.side-row.has-acts:is(:hover, :focus-within, .selected) .side-row-trailing {
   display: none;
 }
 /* Touch (no hover): only the selected row shows them; the long-press menu
@@ -999,7 +997,7 @@ textarea,
     opacity: 0;
     margin-inline-end: 0;
   }
-  .side-row:not(.selected):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
+  .side-row.has-acts:not(.selected) .side-row-trailing {
     display: inline-flex;
   }
 }
@@ -1891,4 +1889,11 @@ kbd {
   html .th-page.kb-tight .rt-foot :is([data-testid='runtime-context-meter'], .draft-status:not(:has(.attach-error))) {
     display: none;
   }
+}
+
+/* Pause infinite CSS animations inside hidden keep-alive page slots (IU-4c). */
+.page-slot.inactive *,
+.page-slot.inactive *::before,
+.page-slot.inactive *::after {
+  animation-play-state: paused !important;
 }

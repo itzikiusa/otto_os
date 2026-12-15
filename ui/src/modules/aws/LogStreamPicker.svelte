@@ -16,7 +16,7 @@
   }
   let { accountId, group, region, value = $bindable('') }: Props = $props();
 
-  let streams = $state<AwsLogStream[]>([]);
+  let streams = $state.raw<AwsLogStream[]>([]);
   let nextToken = $state<string | null>(null);
   let loading = $state(false);
   let error = $state('');

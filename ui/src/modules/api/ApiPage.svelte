@@ -43,6 +43,8 @@
   import { apiStream } from '../../lib/stores/apiStream.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { startMouseDrag } from '../../lib/dragCursor';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -407,6 +409,7 @@
   // Claim ⌘T (new), ⌘D (duplicate), ⌘W / ⌥⌘W (close tab), ⌥⌘← / ⌥⌘→ (cycle tabs)
   // via `keyContext.pageChords`, plus capture-phase ⌃Tab / ⌃⇧Tab cycling.
   $effect(() => {
+    if (!isPageActive()) return;
     keyContext.pageChords = (e) => {
       if (!(e.metaKey || e.ctrlKey) || e.shiftKey || ui.overlayOpen) return false;
       const k = e.key.toLowerCase();
@@ -417,38 +420,25 @@
           else void closeRequestTab(apiClient.activeTab);
           return true;
         }
-        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-          e.preventDefault();
-          cycleRequestTab(e.key === 'ArrowRight' ? 1 : -1);
-          return true;
-        }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); cycleRequestTab(e.key === 'ArrowRight' ? 1 : -1); return true; }
         return false;
       }
       if (k === 't') { e.preventDefault(); void newRequest(); return true; }
       if (k === 'd') { e.preventDefault(); apiClient.duplicateDraft(); void showRequest(); return true; }
-      if (k === 'w') {
-        e.preventDefault();
-        if (view.kind !== 'request') void showRequest();
-        else void closeRequestTab(apiClient.activeTab);
-        return true;
-      }
+      if (k === 'w') { e.preventDefault(); if (view.kind !== 'request') void showRequest(); else void closeRequestTab(apiClient.activeTab); return true; }
       return false;
     };
     const onCtrlTab = (e: KeyboardEvent): void => {
       if (!e.ctrlKey || e.metaKey || e.altKey || e.key !== 'Tab' || ui.overlayOpen) return;
       if (keyContext.terminalFocused || (document.activeElement as HTMLElement | null)?.closest?.('.xterm')) return;
       if (apiClient.tabs.length <= 1) return;
-      e.preventDefault();
-      e.stopPropagation();
-      cycleRequestTab(e.shiftKey ? -1 : 1);
+      e.preventDefault(); e.stopPropagation(); cycleRequestTab(e.shiftKey ? -1 : 1);
     };
     window.addEventListener('keydown', onCtrlTab, true);
-    return () => {
-      keyContext.pageChords = null;
-      window.removeEventListener('keydown', onCtrlTab, true);
-    };
+    return () => { keyContext.pageChords = null; window.removeEventListener('keydown', onCtrlTab, true); };
   });
   $effect(() => {
+    if (!isPageActive()) return;
     return registry.register('api', [
       { id: 'api.new', title: 'New API request', group: 'API', shortcut: '⌘T', keywords: 'http rest call postman', run: newRequest },
       { id: 'api.duplicate', title: 'Duplicate API request', group: 'API', shortcut: '⌘D', keywords: 'copy clone', run: () => { apiClient.duplicateDraft(); showRequest(); } },

@@ -254,7 +254,7 @@
             {@const st = containerStateInfo(c.state)}
             {@const health = containerHealthInfo(c.health)}
             {@const busy = busyIds.has(c.id)}
-            <div class="side-row two-line ct-row" class:selected={active}>
+            <div class="side-row has-acts two-line ct-row" class:selected={active}>
               <button
                 type="button"
                 class="side-row-main ct-item"

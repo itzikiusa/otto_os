@@ -194,18 +194,18 @@ class K8sStore {
   unavailable = $state(false);
 
   // --- clusters ------------------------------------------------------------------
-  clusters: K8sCluster[] = $state([]);
+  clusters: K8sCluster[] = $state.raw([]);
   clustersLoaded = $state(false);
   clustersError = $state('');
   /** cluster id → last probe (seeded from the row's cached `capabilities`). */
-  capabilities: Record<string, K8sCapabilities> = $state({});
+  capabilities: Record<string, K8sCapabilities> = $state.raw({});
 
   // --- workspace selection ------------------------------------------------------
   clusterId: string | null = $state(null);
   kind: K8sResourceKind = $state('pods');
   /** '' = all namespaces. */
   namespace = $state('');
-  namespaces: K8sNamespace[] = $state([]);
+  namespaces: K8sNamespace[] = $state.raw([]);
   namespacesError = $state('');
   /** The daemon could not list namespaces cluster-wide: `namespaces` is only
    *  the known ones (RBAC-limited user). */
@@ -283,11 +283,14 @@ class K8sStore {
 
   // --- status / install ------------------------------------------------------------
 
-  async loadStatus(): Promise<void> {
+  private statusLoadedAt = 0;
+  private clustersLoadedAt = 0;
+  private clustersLoadedRev = -1;
+  async loadStatus(force = false): Promise<void> {
+    if (!force && this.status && !this.statusError && Date.now() - this.statusLoadedAt < 30_000) return;
     try {
       this.status = await k8sApi.status();
-      this.statusError = '';
-      this.unavailable = false;
+      this.statusError = ''; this.unavailable = false; this.statusLoadedAt = Date.now();
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) this.unavailable = true;
       else this.statusError = providerErrorText(e);
@@ -303,14 +306,14 @@ class K8sStore {
   // --- clusters ---------------------------------------------------------------------
 
   private clusterReads = new ClusterReads();
-  async loadClusters(): Promise<void> {
+  async loadClusters(force = false): Promise<void> {
+    if (!force && this.clustersLoaded && !this.clustersError && this.clustersLoadedRev === this.accessRevision && Date.now() - this.clustersLoadedAt < 30_000) return;
     const signal = this.clusterReads.signal();
-    const revision=this.accessRevision;
+    const revision = this.accessRevision;
     try {
       const list = await k8sApi.listClusters(signal);
       if (signal.aborted || revision !== this.accessRevision) return;
-      this.clusters = list;
-      this.clustersError = '';
+      this.clusters = list; this.clustersError = ''; this.clustersLoadedAt = Date.now(); this.clustersLoadedRev = revision;
       // Seed capability chips from the cached probe on each row.
       const seeded = { ...this.capabilities };
       for (const c of list) if (c.capabilities && !seeded[c.id]) seeded[c.id] = c.capabilities;
@@ -353,7 +356,7 @@ class K8sStore {
       this.selectCluster(null);
     }
     for (const key of this.rowsCache.keys()) if (key.startsWith(c.id + '|')) this.rowsCache.delete(key);
-    delete this.capabilities[c.id];
+    if (c.id in this.capabilities) { const { [c.id]: _drop, ...rest } = this.capabilities; this.capabilities = rest; }
     this.upsertRow(c);
   }
   async deleteCluster(id: string): Promise<void> {
@@ -778,13 +781,13 @@ class K8sStore {
         if (this.clustersReloadTimer === null) {
           this.clustersReloadTimer = setTimeout(() => {
             this.clustersReloadTimer = null;
-            void this.loadClusters();
+            void this.loadClusters(true);
           }, CLUSTER_RELOAD_COALESCE_MS);
         }
       }
     } else {
       // Installer state moved — refetch the status (carries the log tail).
-      void this.loadStatus();
+      void this.loadStatus(true);
     }
   }
 }

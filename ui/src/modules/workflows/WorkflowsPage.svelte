@@ -25,6 +25,7 @@
   import type { RunWorkflowReq, Workflow, WorkflowRun, WorkflowValidationIssue } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
   import { registry } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { router } from '../../lib/router.svelte';
@@ -58,9 +59,10 @@
   const route = $derived(parseWorkflowsRoute(router.parts, untrack(() => pagePrefs.defaultView(customization.pageId, customization.fallbackView, customization.views))));
   const routeWorkflowId = $derived(route.view === 'runs' || route.view === 'list' ? null : route.workflowId);
 
+  const isPageActive = usePageActive();
   // The workspace's workflows: the Workflows tab, the inbox's filter, the
   // start form's picker and the agent port read the same list.
-  let workflows = $state<Workflow[]>([]);
+  let workflows = $state.raw<Workflow[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let runsRefreshTick = $state(0);
@@ -81,12 +83,16 @@
     if (id !== returnTo?.workspaceId || (view !== 'runs' && view !== 'run')) returnTo = null;
     if (id && id !== workflowsUi.runsWorkspace) workflowsUi.setRunsFilter(id, null);
   });
+  const WORKFLOWS_SWR_MS = 15_000;
   let loadSeq = 0;
   let loadAc: AbortController | null = null;
+  let loadedWs = '';
+  let loadedAt = 0;
   onDestroy(() => loadAc?.abort());
-  async function load(): Promise<void> {
+  async function load(force = false): Promise<void> {
     const wsId = ws.currentId;
     if (!wsId) return;
+    if (!force && loadedWs === wsId && error === null && Date.now() - loadedAt < WORKFLOWS_SWR_MS) return;
     loadAc?.abort();
     const ac = new AbortController();
     loadAc = ac;
@@ -97,21 +103,23 @@
       if (seq !== loadSeq || ac.signal.aborted) return;
       workflows = rows;
       error = null;
+      loadedWs = wsId;
+      loadedAt = Date.now();
     } catch (e) {
       if (seq === loadSeq && !ac.signal.aborted) error = loadErrorText(e);
     } finally {
       if (seq === loadSeq && !ac.signal.aborted) loading = false;
     }
   }
-  // Per workspace, and again whenever a tab is shown (a save or a run in
-  // another screen changed its rows).
+  // Per workspace, and again whenever a tab is shown (SWR-guarded for 15 s on warm returns).
   $effect(() => {
+    if (!isPageActive()) return;
     const id = ws.currentId;
     const tab = route.view === 'runs' || route.view === 'list';
     if (!id || !tab) return;
     untrack(() => {
-      workflows = workflows.filter((w) => w.workspace_id === id);
-      void load();
+      if (loadedWs !== id) workflows = workflows.filter((w) => w.workspace_id === id);
+      void load(false);
       // Skip redundant `/workflow-runs/active` refetches on tab switches when
       // live runs are already loaded for this workspace and the WS is connected.
       if (!workflowRuns.isLoadedFor(id) || events.state !== 'connected') {
@@ -125,7 +133,7 @@
       void ws.refreshActiveWorkflowRuns();
       runsRefreshTick++;
     }
-    void load();
+    void load(true);
   }
 
   const needsCount = $derived(ws.activeWorkflowRuns.filter((r) => inboxFold(fromActive(r).state) === 'needs').length);
@@ -216,6 +224,7 @@
 
   // ⌘K: the module's verbs (the run page and the editor add their own).
   $effect(() => {
+    if (!isPageActive()) return;
     const open = routeWorkflowId;
     return registry.register('workflows', [
       { id: 'workflows.new', title: 'New workflow…', group: 'Workflows', keywords: 'create describe generate automation template', run: () => (creating = 'new') },

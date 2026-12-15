@@ -10,6 +10,12 @@ import { uiControl } from '../../stores/uiControl.svelte';
 import { secretRequests } from '../../stores/secretRequests.svelte';
 import type { EventOf, EventRoutes } from './types';
 
+let notifTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleNotificationsReload(): void {
+  if (notifTimer !== null) clearTimeout(notifTimer);
+  notifTimer = setTimeout(() => { notifTimer = null; void notifications.load(); }, 250);
+}
+
 /** The workspace store's own events (`ws.applyEvent` switches on them). */
 const toWorkspace = (ev: EventOf<'session_status' | 'session_created' | 'session_archive_changed' | 'session_renamed' | 'session_attention' | 'notice'>): void => {
   ws.applyEvent(ev);
@@ -29,8 +35,8 @@ const toActivity = (ev: EventOf<'trail_appended' | 'tasks_updated'>): void => {
 
 export const shellRoutes: EventRoutes = {
   // Owner-scoped invalidation from another window or a reminder handoff.
-  // load() queues one trailing read if an older snapshot is in flight.
-  notifications_changed: () => { void notifications.load(); },
+  // Trailing-debounced (250 ms) so bursty updates fire one reload.
+  notifications_changed: () => { scheduleNotificationsReload(); },
   notification: (ev) => {
     notifications.ingest(ev.notice);
     // A "waiting"/blocked notice (Claude's Notification hook) means a session

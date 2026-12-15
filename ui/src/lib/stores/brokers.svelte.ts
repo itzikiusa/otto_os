@@ -39,6 +39,8 @@ class BrokersStore {
    *  switch A→B must never let A's slower response land under B — Test,
    *  Remove and Move act on these ids by id alone (`/brokers/clusters/{id}`). */
   private loadedWs: Id | null = null;
+  private loadedAt = 0;
+  private sectionsLoadedWs: Id | null = null;
   private loadGen = latestOnly();
   /** Coalesce concurrent `/connection-sections` fetches per workspace so
    *  clusters + sections run in parallel without duplicating section GETs on supersede. */
@@ -55,11 +57,20 @@ class BrokersStore {
     this.clusterTabs.set(id, view);
   }
 
-  /** Load unless this workspace's clusters are here already (read, or being
-   *  read, by the page that came before — the Connections list). */
-  ensure(wsId: Id): Promise<void> {
-    if (this.loadedWs === wsId && !this.loadError) return Promise.resolve();
-    return this.load(wsId, { withSections: false });
+  /** Load unless this workspace's clusters (and sections, when requested) are
+   *  already warm within 30 s. */
+  ensure(wsId: Id, { withSections = false }: { withSections?: boolean } = {}): Promise<void> {
+    const fresh = this.loadedWs === wsId && !this.loadError && Date.now() - this.loadedAt < 30_000;
+    if (fresh && (!withSections || this.sectionsLoadedWs === wsId)) return Promise.resolve();
+    if (fresh && withSections) {
+      return this.loadSectionsFor(wsId).then((sections) => {
+        if (this.loadedWs === wsId) {
+          this.sections = sections;
+          this.sectionsLoadedWs = wsId;
+        }
+      });
+    }
+    return this.load(wsId, { withSections });
   }
 
   private loadSectionsFor(wsId: Id): Promise<ConnectionSection[]> {
@@ -115,6 +126,7 @@ class BrokersStore {
       if (!current()) return;
       this.clusters = clusters;
       this.loadError = null;
+      this.loadedAt = Date.now();
       // Prune tabs/selection for clusters that no longer exist.
       const exists = (id: Id) => clusters.some((c) => c.id === id);
       this.openIds = this.openIds.filter(exists);
@@ -128,7 +140,10 @@ class BrokersStore {
     }
     if (!current() || !sectionsP) return;
     const sections = await sectionsP;
-    if (current()) this.sections = sections;
+    if (current()) {
+      this.sections = sections;
+      this.sectionsLoadedWs = wsId;
+    }
   }
 
   // ---- sections (sidebar grouping) ----------------------------------------

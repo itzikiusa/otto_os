@@ -107,7 +107,7 @@
   {#each aws.accounts as a (a.id)}
     {@const open = !collapsed[a.id]}
     {@const note = sessionNote(a)}
-    <div class="side-row" data-testid="aws-account-{a.id}">
+    <div class="side-row has-acts" data-testid="aws-account-{a.id}">
       <button
         use:rowMenu
         class="side-row-main"

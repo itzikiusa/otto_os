@@ -51,8 +51,12 @@ class ActivityStore {
   trailBySession: Record<string, TrailEvent[]> = $state.raw({});
   /** session id -> task list, in display order (shallow reactive; replaced whole on write) */
   tasksBySession: Record<string, AgentTask[]> = $state.raw({});
-  /** session id -> task roll-up (for sidebar chips); kept fresh from events */
+  /** session id -> task roll-up (done/total/in_progress for sidebar/pane chips).
+   *  Recency (`last_ts`) lives separately in `lastTsBySession` so high-frequency
+   *  `trail_appended` tool-call bursts incur 0 invalidations on task-chip readers. */
   summaryBySession: Record<string, SessionActivitySummary> = $state.raw({});
+  /** session id -> latest trail event timestamp (updated independently of task chips). */
+  lastTsBySession: Record<string, string> = $state.raw({});
   /** session id -> artifacts the transcript folder registered (Outputs panel) */
   artifactsBySession: Record<string, Artifact[]> = $state.raw({});
   /** Artifact fetch states stay scoped to the session while panels switch. */
@@ -143,6 +147,10 @@ class ActivityStore {
     return sessionId ? (this.summaryBySession[sessionId] ?? null) : null;
   }
 
+  lastTs(sessionId: string | null): string | null {
+    return sessionId ? (this.lastTsBySession[sessionId] ?? this.summaryBySession[sessionId]?.last_ts ?? null) : null;
+  }
+
   private commitTrail(sessionId: string, entries: TrailEvent[]): void {
     this.trailLru.delete(sessionId);
     this.trailLru.add(sessionId);
@@ -216,12 +224,21 @@ class ActivityStore {
       );
       if (epoch !== this.epoch || token !== getToken() || revision !== this.summaryRead) return;
       const next: Record<string, SessionActivitySummary> = {};
-      for (const r of rows) next[r.session_id] = r;
+      const nextTs: Record<string, string> = { ...this.lastTsBySession };
+      let tsChanged = false;
+      for (const r of rows) {
+        next[r.session_id] = r;
+        if (r.last_ts && (!nextTs[r.session_id] || r.last_ts > nextTs[r.session_id])) {
+          nextTs[r.session_id] = r.last_ts;
+          tsChanged = true;
+        }
+      }
       for (const [id, delta] of this.summaryDeltas) {
         const live = this.summaryBySession[id];
         if (live) next[id] = { ...(next[id] ?? live), ...delta };
       }
       this.summaryBySession = next;
+      if (tsChanged) this.lastTsBySession = nextTs;
     } catch {
       if (revision === this.summaryRead) this.summaryFor = null; // the next arrival retries
     } finally {
@@ -296,30 +313,64 @@ class ActivityStore {
     await api.post<TrailEvent>(`/workspaces/${workspaceId}/sessions/${sessionId}/trail`, body);
   }
 
+  /** Apply a coalesced batch of `trail_appended` events in one reactive flush:
+   *  - Updates `lastTsBySession` once across the whole batch (0 `summaryBySession` writes!).
+   *  - Appends to `trailBySession` at most once per loaded/watched session. */
+  applyTrailBatch(events: ReadonlyArray<{ session_id: string; event: TrailEvent }>): void {
+    if (events.length === 0) return;
+    let nextTs: Record<string, string> | null = null;
+    let perLoaded: Map<string, TrailEvent[]> | null = null;
+
+    for (let i = 0; i < events.length; i++) {
+      const { session_id: sid, event } = events[i];
+      const pending = this.reads.get(sid);
+      if (pending) pending.trail = [...pending.trail, event].slice(-TRAIL_CAP);
+
+      const curTs = nextTs ? nextTs[sid] : this.lastTsBySession[sid];
+      if (event.ts && event.ts !== curTs) {
+        if (!nextTs) nextTs = { ...this.lastTsBySession };
+        nextTs[sid] = event.ts;
+      }
+
+      if (!this.loaded.has(sid) && !pending) continue;
+      if (!perLoaded) perLoaded = new Map();
+      let bucket = perLoaded.get(sid);
+      if (!bucket) {
+        bucket = [];
+        perLoaded.set(sid, bucket);
+      }
+      bucket.push(event);
+    }
+
+    if (perLoaded) {
+      for (const [sid, additions] of perLoaded) {
+        const list = this.trailBySession[sid] ?? [];
+        const seen = new Set(list.map((e) => e.id));
+        let added: TrailEvent[] | null = null;
+        for (let i = 0; i < additions.length; i++) {
+          const ev = additions[i];
+          if (seen.has(ev.id)) continue;
+          seen.add(ev.id);
+          if (!added) added = [];
+          added.push(ev);
+        }
+        if (added) {
+          const merged = list.length + added.length > TRAIL_CAP
+            ? [...list, ...added].slice(-TRAIL_CAP)
+            : [...list, ...added];
+          this.commitTrail(sid, merged);
+        }
+      }
+    }
+
+    if (nextTs) this.lastTsBySession = nextTs;
+  }
+
   /** Route the activity-related WS events into the per-session maps. */
   applyEvent(ev: OttoEvent): boolean {
     switch (ev.type) {
       case 'trail_appended': {
-        const pending = this.reads.get(ev.session_id);
-        if (pending) pending.trail = [...pending.trail, ev.event].slice(-TRAIL_CAP);
-        // Only sessions whose trail was fetched (an Activity panel / chat
-        // opened them) keep entries. Every other session used to accumulate
-        // 500 entries with their tool inputs in a deep $state record — for
-        // every session that emitted while the window was open, in every
-        // document (r3-05-03). Opening the panel loads the trail fresh anyway.
-        if (!this.loaded.has(ev.session_id) && !pending) {
-          this.bumpSummary(ev.session_id, { last_ts: ev.event.ts });
-          return true;
-        }
-        const list = this.trailBySession[ev.session_id] ?? [];
-        if (list.some((e) => e.id === ev.event.id)) return true;
-        const next = [...list, ev.event];
-        this.commitTrail(
-          ev.session_id,
-          next.length > TRAIL_CAP ? next.slice(next.length - TRAIL_CAP) : next,
-        );
-        // Keep the roll-up's recency fresh.
-        this.bumpSummary(ev.session_id, { last_ts: ev.event.ts });
+        this.applyTrailBatch([ev]);
         return true;
       }
       case 'tasks_updated': {
@@ -384,6 +435,7 @@ class ActivityStore {
     this.trailBySession = {};
     this.tasksBySession = {};
     this.summaryBySession = {};
+    this.lastTsBySession = {};
     this.artifactsBySession = {};
     this.artifactsLoadingBySession = {};
     this.artifactsErrorBySession = {};
@@ -416,6 +468,10 @@ class ActivityStore {
     if (sessionId in this.summaryBySession) {
       const { [sessionId]: _s, ...rest } = this.summaryBySession;
       this.summaryBySession = rest;
+    }
+    if (sessionId in this.lastTsBySession) {
+      const { [sessionId]: _ts, ...rest } = this.lastTsBySession;
+      this.lastTsBySession = rest;
     }
     if (sessionId in this.artifactsBySession) {
       const { [sessionId]: _a, ...rest } = this.artifactsBySession;

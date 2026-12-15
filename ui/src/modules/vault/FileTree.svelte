@@ -68,10 +68,13 @@
     });
   }
 
+  const EMPTY_RANKS = new Map<string, number>();
+
   const flat = $derived.by(() => {
-    void vault.roots;
     const mode = sortMode;
-    const ranks = recentRank;
+    // Read `recentRank` (`vault.recentPaths`) ONLY when sorting by mtime so
+    // clicking a note in default `name-asc`/`name-desc` triggers 0 tree work (IU-2).
+    const ranks = mode === 'mtime-desc' ? recentRank : EMPTY_RANKS;
     const out: TreeNode[] = [];
     const visit = (nodes: TreeNode[]) => {
       for (const n of sortSiblings(nodes, mode, ranks)) {

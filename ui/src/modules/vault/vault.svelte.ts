@@ -1,6 +1,12 @@
 import { vaultConflictKind } from './vaultConflict';
 import { passages } from './passages.svelte';
-import { refreshVisibleTree } from './treeRefresh';
+import {
+  collapseAllNodes,
+  findTreeNode,
+  patchTreeNode,
+  refreshVisibleTree,
+  revealTreeNodes,
+} from './treeRefresh';
 import { appendBacklinks, toBacklinkPage } from './backlinkPaging';
 import {
   ancestorFoldersOf, buildDirAgentPrefill, buildGroupAgentPrefill, buildReviewFixBundlePrefill,
@@ -78,8 +84,8 @@ class VaultStore {
   historyPath = $state('');
   historySince = $state('');
 
-  // File tree (roots of the current vault).
-  roots = $state<TreeNode[]>([]);
+  // File tree (roots of the current vault) — $state.raw avoids deep-proxying 10k+ nodes (IU-2).
+  roots = $state.raw<TreeNode[]>([]);
   treeLoading = $state(false);
   treeError = $state('');
 
@@ -264,30 +270,21 @@ class VaultStore {
 
   // -- lifecycle -------------------------------------------------------------
 
-  async load(): Promise<void> {
+  private lastLoadedAt = 0;
+  private lastLoadedWs = '';
+
+  async load(force = false): Promise<void> {
     if (!this.wsId) return;
+    if (!force && this.lastLoadedWs === this.wsId && this.vaults.length > 0 && this.current && this.roots.length > 0 && Date.now() - this.lastLoadedAt < 30_000) return;
     this.loading = true;
     try {
       this.vaults = await listVaults(this.wsId);
-      this.loadError = null;
-      // Vaults are GLOBAL (the ws in the URL is auth context only) — the
-      // last-vault choice and per-vault view keys are ws-independent too.
-      const lastId = Number(
-        lsGet(LAST_VAULT_KEY) ??
-          lsGet(`${LAST_VAULT_KEY}:${this.wsId}`) ??
-          0,
-      );
+      this.loadError = null; this.lastLoadedAt = Date.now(); this.lastLoadedWs = this.wsId;
+      const lastId = Number(lsGet(LAST_VAULT_KEY) ?? lsGet(`${LAST_VAULT_KEY}:${this.wsId}`) ?? 0);
       const pick = this.vaults.find((v) => v.id === lastId) ?? this.vaults[0] ?? null;
       if (pick) await this.select(pick.id);
-      else {
-        this.current = null;
-        this.centerMode = 'empty';
-      }
-    } catch (e) {
-      this.loadError = msg(e);
-    } finally {
-      this.loading = false;
-    }
+      else { this.current = null; this.centerMode = 'empty'; }
+    } catch (e) { this.loadError = msg(e); } finally { this.loading = false; }
   }
 
   async select(id: number): Promise<void> {
@@ -311,7 +308,7 @@ class VaultStore {
     this.backlinks = []; this.backlinksTotal = 0; this.backlinksGeneration++;
     this.backlinksLoading = false; this.backlinksError = ''; this.loadingMoreBacklinks = false;
     this.searchSeq++; this.searchHits = []; this.searchedQuery = ''; this.searching = false; this.searchError = null;
-    this.okfReport = null; this.okfBusy = false; this.roots = []; this.treeLoading = false; this.treeError = '';
+    this.okfReport = null; this.okfBusy = false; this.treeEpoch++; this.roots = []; this.treeLoading = false; this.treeError = '';
     this.docsRun = null; this.docsRuns = []; this.docsRunsSig = ''; this.docsAgentsDir = '';
     this.tabs = []; this.activeTab = -1; this.backStack = []; this.forwardStack = [];
     passages.reset();
@@ -490,6 +487,7 @@ class VaultStore {
     try {
       const listing = await vaultDir(wsId, id, '');
       if (!current()) return;
+      this.treeEpoch++;
       this.roots = mergeTreeLevel(this.roots, listing.entries, 0);
     } catch (e) {
       if (current()) this.treeError = msg(e);
@@ -498,44 +496,48 @@ class VaultStore {
     }
   }
 
-  private directoryLoads = new WeakMap<TreeNode, object>();
+  private directoryLoads = new Map<string, object>();
+  private treeEpoch = 0;
 
   async toggleDir(node: TreeNode): Promise<void> {
     this.invalidateTreeRefresh();
+    const path = node.entry.path;
+    const live = findTreeNode(this.roots, path) ?? node;
     const owner = {};
-    this.directoryLoads.set(node, owner);
-    node.loading = false;
-    node.open = !node.open;
-    if (node.open && !node.loaded && this.current) {
-      const id = this.current.id, wsId = this.wsId, roots = this.roots;
-      const current = () => this.current?.id === id && this.wsId === wsId && this.roots === roots
-        && this.directoryLoads.get(node) === owner;
-      node.loading = true;
+    this.directoryLoads.set(path, owner);
+    const nextOpen = !live.open;
+    if (nextOpen && !live.loaded && this.current) {
+      const id = this.current.id, wsId = this.wsId, epoch = this.treeEpoch;
+      const current = () => this.current?.id === id && this.wsId === wsId && this.treeEpoch === epoch
+        && this.directoryLoads.get(path) === owner;
+      this.roots = patchTreeNode(this.roots, path, { open: true, loading: true });
       try {
-        const children = await refreshVisibleTree(node.children,
-          async path => (await vaultDir(wsId, id, path)).entries, current,
-          node.entry.path, node.depth + 1);
-        if (current()) { node.children = children; node.loaded = true; }
+        const children = await refreshVisibleTree(live.children,
+          async p => (await vaultDir(wsId, id, p)).entries, current,
+          path, live.depth + 1);
+        if (current()) {
+          this.roots = patchTreeNode(this.roots, path, { children, loaded: true, loading: false });
+        }
       } catch (e) {
         if (current()) {
-          node.open = false;
-          toasts.error(`Couldn’t open “${node.entry.name}”`, msg(e));
+          this.roots = patchTreeNode(this.roots, path, { open: false, loading: false });
+          toasts.error(`Couldn’t open “${live.entry.name}”`, msg(e));
         }
       } finally {
-        if (this.directoryLoads.get(node) === owner) node.loading = false;
+        if (this.directoryLoads.get(path) === owner && this.treeEpoch === epoch) {
+          const cur = findTreeNode(this.roots, path);
+          if (cur?.loading) this.roots = patchTreeNode(this.roots, path, { loading: false });
+        }
       }
+      return;
     }
+    this.roots = patchTreeNode(this.roots, path, { open: nextOpen, loading: false });
   }
 
   collapseAll(): void {
     this.invalidateTreeRefresh();
-    const visit = (nodes: TreeNode[]) => {
-      for (const n of nodes) {
-        n.open = false;
-        visit(n.children);
-      }
-    };
-    visit(this.roots);
+    this.treeEpoch++;
+    this.roots = collapseAllNodes(this.roots);
   }
 
   async expandAll(): Promise<void> {
@@ -589,7 +591,10 @@ class VaultStore {
     const current = () => this.current?.id === id && this.wsId === wsId && sequence === this.treeRefreshSequence;
     const roots = await refreshVisibleTree(this.roots,
       async path => (await vaultDir(wsId, id, path)).entries, current);
-    if (current()) this.roots = roots;
+    if (current()) {
+      this.treeEpoch++;
+      this.roots = roots;
+    }
   }
 
   async revealInTree(path: string): Promise<void> {
@@ -610,20 +615,7 @@ class VaultStore {
       if (this.current?.id !== id) return;
       for (let i = 0; i < toFetch.length; i++) if (listings[i]) fetched.set(toFetch[i], listings[i]!);
     }
-    let level = this.roots;
-    for (const dirPath of dirs) {
-      const node = level.find((n) => n.entry.kind === 'dir' && n.entry.path === dirPath);
-      if (!node) break;
-      node.open = true;
-      if (!node.loaded) {
-        const entries = fetched.get(dirPath);
-        if (!entries) break;
-        node.children = entries.map((entry) => ({ entry, depth: node.depth + 1, open: false, loaded: false, loading: false, children: [] }));
-        node.loaded = true;
-      }
-      level = node.children;
-    }
-    this.roots = [...this.roots];
+    this.roots = revealTreeNodes(this.roots, dirs, fetched);
     this.revealRequest = { path, seq: ++this.revealSeq };
   }
 

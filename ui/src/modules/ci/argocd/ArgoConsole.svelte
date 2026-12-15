@@ -29,6 +29,8 @@
   import { copyWithToast } from '../../../lib/clipboard';
   import { openExternal } from '../../../lib/external';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { argocdApi, type ArgoAppRef } from '../../../lib/api/argocd';
   import type { ArgoCdActionResult, ArgoCdConnection, ArgoCdHistoryEntry } from '../../../lib/api/types';
@@ -194,10 +196,17 @@
       },
     };
     appPoller = untrack(() => pollWhileVisible((signal) => loadApp(r, key, signal), opts));
+    appPoller.setPaused?.(!untrack(isPageActive));
     return () => {
       appPoller?.stop();
       appPoller = null;
     };
+  });
+
+  $effect(() => {
+    const paused = !isPageActive();
+    listPoller?.setPaused?.(paused);
+    appPoller?.setPaused?.(paused);
   });
 
   async function loadApp(r: ArgoAppRef, key: string, signal: AbortSignal): Promise<boolean> {

@@ -19,8 +19,8 @@ test('KeepAlivePool keeps hot pages in stable insertion order and enforces LRU c
     KEEP_ALIVE_PAGES: ReadonlySet<string>;
   };
 
-  assert.equal(KEEP_ALIVE_CAP, 6);
-  for (const k of ['agents', 'threads', 'connections', 'database', 'git', 'usage']) {
+  assert.equal(KEEP_ALIVE_CAP, 8);
+  for (const k of ['agents', 'threads', 'connections', 'database', 'git', 'usage', 'ide', 'vault', 'api', 'workflows', 'kubernetes', 'ci', 'brokers']) {
     assert.equal(KEEP_ALIVE_PAGES.has(k), true);
   }
   const pool = new KeepAlivePool();
@@ -39,8 +39,16 @@ test('KeepAlivePool keeps hot pages in stable insertion order and enforces LRU c
   pool.touch('agents', comps.agents);
   pool.touch('threads', comps.threads);
   pool.touch('git', comps.git);
-  assert.equal(pool.slots.length, 6);
+  pool.touch('ide', comps.ide);
+  pool.touch('vault', comps.vault);
+  assert.equal(pool.slots.length, 8);
   assert.equal(pool.has('database'), true);
+  // Touching a 9th hot page evicts the LRU ('connections', since 'database' was re-touched).
+  pool.touch('api', comps.api);
+  assert.equal(pool.slots.length, 8);
+  assert.equal(pool.has('connections'), false);
+  assert.equal(pool.has('database'), true);
+  assert.equal(pool.has('api'), true);
   pool.clear();
   assert.equal(pool.slots.length, 0);
 });

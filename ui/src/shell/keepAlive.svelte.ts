@@ -1,16 +1,15 @@
 // Bounded LRU Keep-Alive pool for hot shell pages (`shell/App.svelte`).
 //
-// Hot pages (`agents`, `threads`, `connections`, `database`, `git`, `usage`)
-// remain mounted in hidden + inert `.page-slot` wrappers up to `KEEP_ALIVE_CAP`
-// so returning preserves CodeMirror, ResultsGrid, SchemaTree, xterm, scroll
-// positions, and DOM without cold-remount teardown.
+// Hot pages remain mounted in hidden + inert `.page-slot` wrappers up to
+// `KEEP_ALIVE_CAP` so returning preserves CodeMirror, ResultsGrid, SchemaTree,
+// xterm, GraphView, console views, scroll positions, and DOM without teardown.
 
 import type { Component } from 'svelte';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type KeptPageComponent = Component<any>;
 
-export const KEEP_ALIVE_CAP = 6;
+export const KEEP_ALIVE_CAP = 8;
 
 /** Hot top-level pages eligible for LRU keep-alive in the desktop/mobile shell. */
 export const KEEP_ALIVE_PAGES: ReadonlySet<string> = new Set([
@@ -20,6 +19,13 @@ export const KEEP_ALIVE_PAGES: ReadonlySet<string> = new Set([
   'database',
   'git',
   'usage',
+  'ide',
+  'vault',
+  'api',
+  'workflows',
+  'kubernetes',
+  'ci',
+  'brokers',
 ]);
 
 export interface KeptSlot {

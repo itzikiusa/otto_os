@@ -1,4 +1,4 @@
-import { refreshVisibleTree } from '../src/modules/vault/treeRefresh.ts';
+import * as treeRefresh from '../src/modules/vault/treeRefresh.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -39,7 +39,7 @@ function setup(overrides: Record<string, unknown> = {}) {
     require: strictRequire([
       ['/vaultConflict', sibling('vaultConflict')],
       ['/passages.svelte', sibling('passages.svelte')],
-      ['/treeRefresh', {refreshVisibleTree}],
+      ['/treeRefresh', treeRefresh],
       ['/backlinkPaging', backlinkPaging],
       ['/vaultNavigation', vaultNavigation],
       ['/api/vault', api],
@@ -255,7 +255,7 @@ test('reopening a still-loading branch ignores the older directory response', as
   await latest;
   releases[0]({entries: [{kind: 'note', path: 'folder/old.md', name: 'old.md'}]});
   await first;
-  assert.equal(node.children[0].entry.path, 'folder/new.md');
+  assert.equal(v.roots[0].children[0].entry.path, 'folder/new.md');
 });
 
 /** Let the store's promise chains settle without advancing the (mocked) clock. */

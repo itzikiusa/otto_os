@@ -49,16 +49,16 @@ const errorLine = (e: unknown): string =>
   loadErrorText(e).replace(/^(invalid|upstream|conflict|forbidden|not found):\s*/i, '');
 
 class IdePythonConsole {
-  entries = $state<IdeConsoleEntry[]>([]);
-  kernels = $state<IdeNotebookKernelInfo[]>([]);
+  entries = $state.raw<IdeConsoleEntry[]>([]);
+  kernels = $state.raw<IdeNotebookKernelInfo[]>([]);
   kernelId = $state('');
   kernelsLoading = $state(false);
-  status = $state<IdeNotebookKernelStatus | null>(null);
-  variables = $state<IdeNotebookVariable[]>([]);
+  status = $state.raw<IdeNotebookKernelStatus | null>(null);
+  variables = $state.raw<IdeNotebookVariable[]>([]);
   inputReq = $state<{ prompt: string; password: boolean } | null>(null);
   error = $state<string | null>(null);
   /** What was run, oldest first (↑ / ↓ in the prompt). */
-  history = $state<string[]>([]);
+  history = $state.raw<string[]>([]);
   private target: IdeTargetSpec | null = null;
   private seq = 0;
   private liveRunId: string | null = null;

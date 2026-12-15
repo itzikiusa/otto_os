@@ -861,7 +861,7 @@
           {#if !collapsedGroups[g.name]}
             {#each g.rows as r (r.att.id)}
               <div use:rowMenuKeys
-                class="mockup-row side-row"
+                class="mockup-row side-row has-acts"
                 class:selected={selectedId === r.att.id}
                 class:active={selectedId === r.att.id}
                 role="presentation"

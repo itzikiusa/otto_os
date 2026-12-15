@@ -26,6 +26,8 @@
   import { arrivalKind } from './clusterViewPrefs';
   import { monitorPath, parseK8sRoute } from '../../lib/k8s/viewState';
   import { registry } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
 
   // perf K8s R5: the Monitor views (and MonitorInsights → `marked`) load on
   // first use, so the console chunk stays small; LazyMount designs the
@@ -61,6 +63,7 @@
   let skipInstall = $state(false);
 
   $effect(() => {
+    if (!isPageActive()) { k8s.suspend(); return; }
     void k8s.accessRevision;
     void k8s.loadStatus();
     void k8s.loadClusters();
@@ -96,12 +99,13 @@
   });
 
   // ⌘K: the module's verbs, plus one "Open cluster …" per known cluster.
-  $effect(() =>
-    registry.register('kubernetes', [
+  $effect(() => {
+    if (!isPageActive()) return;
+    return registry.register('kubernetes', [
       { id: 'k8s.clusters', title: 'Show Kubernetes clusters', group: 'Kubernetes', keywords: 'k8s overview contexts', run: () => router.go('kubernetes') },
       { id: 'k8s.monitor', title: 'Open Kubernetes monitoring', group: 'Kubernetes', keywords: 'k8s metrics restarts health pods', run: () => router.go('kubernetes/monitor') },
       { id: 'k8s.fleet', title: 'Open the Kubernetes fleet dashboard', group: 'Kubernetes', keywords: 'k8s every cluster memory latency req/s', run: () => router.go('kubernetes/monitor/fleet') },
-      { id: 'k8s.refresh', title: 'Refresh Kubernetes clusters', group: 'Kubernetes', keywords: 'k8s reload reachability', run: () => void k8s.loadClusters() },
+      { id: 'k8s.refresh', title: 'Refresh Kubernetes clusters', group: 'Kubernetes', keywords: 'k8s reload reachability', run: () => void k8s.loadClusters(true) },
       ...k8s.clusters.map((c) => ({
         id: `k8s.open.${c.id}`,
         title: `Open cluster ${c.name}`,
@@ -110,8 +114,8 @@
         keywords: 'k8s cluster workloads pods',
         run: () => router.go(`kubernetes/${encodeURIComponent(c.id)}`),
       })),
-    ]),
-  );
+    ]);
+  });
 
   const needsInstall = $derived(!!k8s.status && !k8s.status.kubectl.installed && !skipInstall);
   const cluster = $derived(
