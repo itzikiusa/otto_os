@@ -15,11 +15,11 @@
 
 use std::path::{Path, PathBuf};
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path as AxPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::Response;
-use axum::Json;
 use base64::Engine;
 use futures_util::StreamExt;
 use otto_core::api::{CreateAgentTaskReq, InboxUploadReq, InboxUploadResp};
@@ -31,12 +31,12 @@ use otto_core::event::Event;
 use otto_core::{Error, Id};
 use otto_state::NewTrail;
 use otto_transcript::{
-    fold_file_limited, subagent_path_for, window, Artifact, FoldOpts, Folded, Provider, Transcript,
+    Artifact, FoldOpts, Folded, Provider, Transcript, fold_file_limited, subagent_path_for, window,
 };
 use serde::Deserialize;
 
 use crate::auth::{
-    require_session_owner_or_admin, require_ws_role, CurrentAuthContext, CurrentUser,
+    CurrentAuthContext, CurrentUser, require_session_owner_or_admin, require_ws_role,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::ServerCtx;
@@ -190,8 +190,6 @@ fn page(
     } else {
         subagents
     };
-    // Byte-windowed folds are already bounded at `before_byte` during fold;
-    // record-index cursors filter within the folded turns.
     let before_record = match before {
         Some(window::WindowCursor::Record(r)) => Some(r),
         _ => None,
@@ -317,27 +315,20 @@ pub(crate) async fn transcript_page(
     if is_live {
         crate::transcript_tail::touch(&ctx, &session, provider, &resolved.path);
     }
-    let live_before = match before {
-        None => Some(None),
-        Some(window::WindowCursor::Record(r)) => Some(Some(r)),
-        Some(window::WindowCursor::Byte(_)) => None,
-    };
-    let live = match (sub, live_before) {
-        (None, Some(before_rec)) if is_live => {
-            crate::transcript_tail::live_page_settled(
-                &id,
-                provider,
-                &resolved.path,
-                before_rec,
-                limit,
-            )
-            .await
+    let live = match (sub, before) {
+        (None, Some(window::WindowCursor::Byte(_))) | (Some(_), _) => None,
+        (None, b) => {
+            let r = match b {
+                Some(window::WindowCursor::Record(r)) => Some(r),
+                _ => None,
+            };
+            if is_live {
+                crate::transcript_tail::live_page_settled(&id, provider, &resolved.path, r, limit)
+                    .await
+            } else {
+                crate::transcript_tail::live_page(&id, provider, &resolved.path, r, limit).await
+            }
         }
-        (None, Some(before_rec)) => {
-            crate::transcript_tail::live_page(&id, provider, &resolved.path, before_rec, limit)
-                .await
-        }
-        _ => None,
     };
     // Paging sizes (serializes) up to a 2 MB page of turns — off the runtime.
     let sub_owned = sub.map(str::to_string);
