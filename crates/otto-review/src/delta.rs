@@ -180,7 +180,7 @@ pub fn format_delta_section(
         || (delta.commits.is_empty() && delta.delta_diff.is_empty())
     {
         out.push_str(&format!(
-            "No new commits landed since the previous review (HEAD remains `{short_head}`). Re-verify open prior findings against the current code and review the full causal diff as needed.\n"
+            "No new commits landed since the previous review (HEAD remains `{short_head}`). Re-verify open prior findings against the current code then review the full causal diff from scratch.\n"
         ));
     } else {
         out.push_str(

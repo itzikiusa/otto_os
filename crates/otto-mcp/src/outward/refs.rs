@@ -23,6 +23,7 @@ pub const REF_ARGS: &[(&str, &str, &str)] = &[
     ("query_db_readonly", "connection_id", "connection"),
     ("db_schema_summary", "connection_id", "connection"),
     ("query_db", "connection_id", "connection"),
+    ("update_workflow", "workflow_id", "workflow"),
     ("get_workflow", "workflow_id", "workflow"),
     ("list_workflow_runs", "workflow_id", "workflow"),
     ("run_workflow", "workflow_id", "workflow"),

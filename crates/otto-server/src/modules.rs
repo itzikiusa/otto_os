@@ -41,9 +41,9 @@ use otto_core::cancel::{CancelGuard, CancelRegistryExt};
 // are the review code's own imports (children see them through `use super::*`).
 use otto_review::engine::{
     append_to_review_file, default_review_config, general_comment_body, inline_anchor_rejected,
-    is_blocking_severity, mode_source, orchestrator_budget, repo_review_binding_key,
-    resolve_blocker, review_agent_cancel_key, review_agent_timeout, reviewer_slots,
-    same_draft_comment, severity_rank, ReviewBranches,
+    mode_source, orchestrator_budget, repo_review_binding_key, resolve_blocker,
+    review_agent_cancel_key, review_agent_timeout, reviewer_slots, same_draft_comment,
+    ReviewBranches,
 };
 pub(crate) use otto_review::engine::{resolve_skill_inline, CHECKS_REVIEWER_NAME};
 use otto_review::worktree::{teardown_pr_worktree, PrWorktree};

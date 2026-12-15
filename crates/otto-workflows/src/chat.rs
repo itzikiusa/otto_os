@@ -570,6 +570,39 @@ pub(crate) fn mentions_someone(text: &str) -> bool {
     })
 }
 
+/// Slack may leave a blank paragraph before a numbered list. Require a
+/// separator and whitespace so version numbers and decimals stay intact.
+fn goal_item(line: &str) -> Option<&str> {
+    if let Some(item) = line.strip_prefix(['-', '*', '•', '◦']) {
+        return Some(item.trim());
+    }
+    let tail = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    if tail.len() == line.len() {
+        return None;
+    }
+    let item = tail.strip_prefix(['.', ')'])?;
+    item.starts_with(char::is_whitespace).then(|| item.trim())
+}
+
+// Slack can join the message label directly to the last list item.
+fn split_goal_message(value: &str) -> (&str, Option<&str>) {
+    let lower = value.to_ascii_lowercase();
+    for (i, _) in lower.match_indices(':') {
+        let prefix = lower[..i].trim_end();
+        for key in ["msg", "message"] {
+            if let Some(before) = prefix.strip_suffix(key) {
+                if before.ends_with(['.', '!', '?', ' ', ';', ')']) {
+                    return (
+                        value[..before.len()].trim_end(),
+                        Some(value[i + 1..].trim()),
+                    );
+                }
+            }
+        }
+    }
+    (value, None)
+}
+
 /// Parse a structured workflow command. Returns `None` unless the text declares
 /// `Action: Workflow` and carries a non-empty `Name:`. Tolerant of an `@bot`
 /// line above the fields (the Slack listener already strips a leading bot
@@ -584,46 +617,66 @@ pub fn parse_workflow_command(text: &str) -> Option<WorkflowCommand> {
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        // Bullet line under the Goals label → a goal item.
-        let bullet = line
-            .strip_prefix('-')
-            .or_else(|| line.strip_prefix('*'))
-            .or_else(|| line.strip_prefix('•'));
-        if let Some(rest) = bullet {
-            if current_label.as_deref() == Some("goals") {
-                let g = rest.trim();
-                if !g.is_empty() {
-                    goals.push(g.to_string());
-                }
-                continue;
-            }
+        if line.is_empty() {
+            continue;
         }
-        // Label: value
-        if let Some((label, val)) = line.split_once(':') {
-            let key = label.trim().to_lowercase();
-            let is_labelish = !key.is_empty()
+        let label = line
+            .split_once(':')
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim()));
+        let mut inline = false;
+        let mut value = line;
+        if let Some((key, v)) = label {
+            if !key.is_empty()
                 && key.len() <= 24
                 && key
                     .chars()
-                    .all(|c| c.is_alphabetic() || c == ' ' || c == '_');
-            if is_labelish {
-                let v = val.trim().to_string();
+                    .all(|c| c.is_alphabetic() || c == ' ' || c == '_')
+            {
                 current_label = Some(key.clone());
-                if key == "goals" {
-                    for g in v.split([',', ';']) {
-                        let g = g.trim();
-                        if !g.is_empty() {
-                            goals.push(g.to_string());
-                        }
-                    }
-                } else {
-                    fields.insert(key, v);
+                if key != "goals" {
+                    fields.insert(key, v.to_string());
+                    continue;
                 }
-                continue;
+                inline = true;
+                value = v;
             }
         }
-        if line.is_empty() {
-            current_label = None;
+        match current_label.as_deref() {
+            Some("goals") => {
+                let (value, message) = split_goal_message(value);
+                if let Some(item) = goal_item(value) {
+                    if !item.is_empty() {
+                        goals.push(item.into());
+                    }
+                } else if inline {
+                    goals.extend(
+                        value
+                            .split([',', ';'])
+                            .map(str::trim)
+                            .filter(|g| !g.is_empty())
+                            .map(str::to_owned),
+                    );
+                } else if !value.is_empty() {
+                    if let Some(last) = goals.last_mut() {
+                        last.push(' ');
+                        last.push_str(value);
+                    } else {
+                        goals.push(value.into());
+                    }
+                }
+                if let Some(msg) = message {
+                    fields.insert("msg".into(), msg.into());
+                    current_label = Some("msg".into());
+                }
+            }
+            Some(key @ ("msg" | "message")) => {
+                let msg = fields.entry(key.to_string()).or_default();
+                if !msg.is_empty() {
+                    msg.push('\n');
+                }
+                msg.push_str(line);
+            }
+            _ => {}
         }
     }
 
@@ -1196,8 +1249,12 @@ impl ChatTrigger<'_> {
                 "goals": cmd.goals,
                 "raw": cmd.raw,
             });
+            // Keep full goals in the run, without echoing a long review
+            // checklist back into the originating channel.
             let goals_txt = if cmd.goals.is_empty() {
                 "none".to_string()
+            } else if cmd.goals.iter().map(String::len).sum::<usize>() > 500 {
+                format!("{} items in the run brief", cmd.goals.len())
             } else {
                 cmd.goals.join("; ")
             };
@@ -1967,6 +2024,34 @@ mod tests {
         assert!(!mentions_someone("mail a@b.co about it"));
         assert!(!mentions_someone("no mention <@U1> raw"));
         assert!(!mentions_someone("a lone @ sign"));
+    }
+
+    #[test]
+    fn numbered_goals_need_no_message_and_stop_at_the_next_field() {
+        let cmd = parse_workflow_command(
+            "Action: Workflow\nName: PR Reviewer\nGoals:\n\n1. Check: A, B and C\n    ◦ 1.2 stays valid\n2) Check the fix\nPR: 126",
+        ).unwrap();
+        assert_eq!(
+            cmd.goals,
+            ["Check: A, B and C", "1.2 stays valid", "Check the fix"]
+        );
+        assert!(cmd.msg.is_empty());
+        assert_eq!(cmd.pr.as_deref(), Some("126"));
+        assert_eq!(goal_item("1.25"), None);
+    }
+
+    #[test]
+    fn rich_text_message_after_numbered_goals_is_separate() {
+        let cmd = parse_workflow_command(
+            "Action: Workflow\nName: PR Reviewer\nGoals: Recheck\n\n1. Verify rounding.Msg:Skip accepted scope\n2. No extra cases",
+        ).unwrap();
+        assert_eq!(cmd.goals, ["Recheck", "Verify rounding."]);
+        assert_eq!(cmd.msg, "Skip accepted scope\n2. No extra cases");
+        let raw = "Action: Workflow\nName: Review\nGOALS: 1. Validate A, B\n  1.20 and 0.8.0-rc.3!mEsSaGe : Skip X\n- keep Y\nPR: 71";
+        let parsed = parse_workflow_command(raw).unwrap();
+        assert_eq!(parsed.goals, ["Validate A, B 1.20 and 0.8.0-rc.3!"]);
+        assert_eq!(parsed.msg, "Skip X\n- keep Y");
+        assert_eq!(parsed.raw, raw);
     }
 
     #[test]

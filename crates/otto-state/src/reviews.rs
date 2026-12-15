@@ -20,6 +20,17 @@ pub struct ReviewRunContext {
     pub head_sha: Option<String>,
 }
 
+/// Last delivered observation of a tracked cause, keyed by the current
+/// comment. A changed line alone cannot justify a new reply.
+pub struct PreviousDelivery {
+    pub body: String,
+    pub path: Option<String>,
+    pub evidence: String,
+    pub current_evidence: String,
+    pub severity: String,
+    pub current_severity: String,
+}
+
 #[derive(Clone)]
 pub struct ReviewsRepo {
     pool: DbPool,
@@ -85,7 +96,7 @@ impl ReviewsRepo {
     pub async fn first_candidate_for_repo(&self, ids: &[Id], repo_id: &Id) -> Result<Option<Id>> {
         let ids = serde_json::to_string(ids).map_err(|e| Error::Internal(e.to_string()))?;
         sqlx::query_scalar(
-            "SELECT r.id FROM json_each(?) candidate JOIN reviews r ON r.id=candidate.value
+            "SELECT r.id FROM json_each(?) candidate JOIN pr_reviews r ON r.id=candidate.value
              WHERE r.repo_id=? ORDER BY candidate.key LIMIT 1",
         )
         .bind(ids)
@@ -93,6 +104,26 @@ impl ReviewsRepo {
         .fetch_optional(&self.pool)
         .await
         .map_err(dberr("previous review"))
+    }
+
+    /// Earlier requests on this workflow and PR, newest first. Only carry
+    /// guidance from completed review targets, never chat or user metadata.
+    pub async fn prior_requests(&self, repo: &Id, pr: u64, run: &Id) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT json_object('goals',json_extract(w.input_json,'$.goals'),
+                                'message',json_extract(w.input_json,'$.msg'))
+             FROM pr_reviews r JOIN workflow_checkpoints c
+               ON (CASE WHEN json_valid(c.checkpoint_json) THEN json_extract(c.checkpoint_json,'$.output.review_id') END)=r.id
+             JOIN workflow_runs w ON w.id=c.run_id
+             JOIN workflow_runs current ON current.id=? AND current.workflow_id=w.workflow_id
+                  AND current.workspace_id=w.workspace_id AND w.started_at<current.started_at
+             WHERE r.repo_id=? AND r.pr_number=? AND r.status='done'
+               AND json_valid(c.checkpoint_json) AND json_extract(c.checkpoint_json,'$.output.review_id') IS NOT NULL
+               AND c.node_id LIKE '%#review.%' AND json_extract(w.input_json,'$.trigger')='chat'
+             GROUP BY w.id ORDER BY w.started_at DESC LIMIT 8",
+        )
+        .bind(run).bind(repo).bind(pr as i64)
+        .fetch_all(&self.pool).await.map_err(dberr("read prior review guidance"))
     }
 
     pub async fn set_scope_plan(
@@ -394,14 +425,29 @@ impl ReviewsRepo {
     /// Delete a review's unposted draft comments (a summarizer re-run replaces
     /// them). Approved/declined/posted comments are user decisions and stay.
     pub async fn delete_draft_comments(&self, review_id: &Id) -> Result<u64> {
+        // Retain delivery links and occurrence counts across retries. Only
+        // claims verified again are reactivated, even for kept comments.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("begin draft replacement"))?;
+        sqlx::query("UPDATE review_occurrences SET active=0 WHERE review_id=?")
+            .bind(review_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("retire previous verdict"))?;
         let res = sqlx::query(
             "DELETE FROM pr_review_comments
              WHERE review_id = ? AND state = 'draft' AND posted = 0",
         )
         .bind(review_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(dberr("delete draft comments"))?;
+        tx.commit()
+            .await
+            .map_err(dberr("commit draft replacement"))?;
         Ok(res.rows_affected())
     }
 
@@ -610,6 +656,53 @@ impl ReviewsRepo {
             .await
             .map_err(dberr("release comment post"))?;
         Ok(())
+    }
+
+    /// Two runs can read the same empty discussion before either sends.
+    /// Serialize the final evidence check with the claim. An in-flight post
+    /// reserves this cause until the forge call finishes or is released.
+    pub async fn claim_workflow_post(&self, id: &Id) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE pr_review_comments SET posted=1
+             WHERE id=? AND posted=0 AND state='draft' AND NOT EXISTS (
+               SELECT 1 FROM review_occurrences cur
+               JOIN review_occurrences prev ON prev.finding_id=cur.finding_id AND prev.review_id<>cur.review_id
+               JOIN pr_review_comments sent ON sent.id=prev.comment_id
+               JOIN pr_reviews r ON r.id=cur.review_id
+               WHERE cur.comment_id=pr_review_comments.id AND r.pr_number<>0 AND sent.posted=1
+                 AND (sent.state='draft' OR sent.body=pr_review_comments.body OR
+                      (json_extract(prev.observation,'$.evidence')=json_extract(cur.observation,'$.evidence')
+                       AND json_extract(prev.observation,'$.severity')=json_extract(cur.observation,'$.severity')))
+             )",
+        ).bind(id).execute(&self.pool).await.map_err(dberr("claim workflow finding"))?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn previous_deliveries(&self, id: &str) -> Result<HashMap<Id, PreviousDelivery>> {
+        let rows=sqlx::query("SELECT cur.comment_id, c.body, c.path,
+              json_extract(prev.observation,'$.evidence') AS evidence, json_extract(cur.observation,'$.evidence') AS current_evidence,
+              json_extract(prev.observation,'$.severity') AS severity, json_extract(cur.observation,'$.severity') AS current_severity
+            FROM review_occurrences cur JOIN review_occurrences prev ON prev.finding_id=cur.finding_id
+            JOIN pr_review_comments c ON c.id=prev.comment_id
+            WHERE cur.review_id=? AND cur.active=1 AND prev.review_id<>cur.review_id AND cur.comment_id IS NOT NULL
+              AND c.posted=1 AND c.state='approved' ORDER BY c.created_at")
+            .bind(id).fetch_all(&self.pool).await.map_err(dberr("previous review deliveries"))?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get("comment_id"),
+                    PreviousDelivery {
+                        body: r.get("body"),
+                        path: r.get("path"),
+                        evidence: r.get("evidence"),
+                        current_evidence: r.get("current_evidence"),
+                        severity: r.get("severity"),
+                        current_severity: r.get("current_severity"),
+                    },
+                )
+            })
+            .collect())
     }
 
     /// Fetch ALL reviews for a (repo_id, pr_number) pair, newest-first, each

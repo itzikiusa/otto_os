@@ -232,6 +232,7 @@ pub const DANGEROUS: &[&str] = &[
     "run_personal_agent",
     // ---- Feature writes — mutating / outward-facing / agent-spawning. Off by
     // default, approval-gated by the control plane.
+    "update_workflow",
     "run_workflow",
     "cancel_workflow_run",
     "produce_broker_message",
@@ -784,25 +785,33 @@ pub fn otto_tool_specs() -> Vec<Value> {
     specs.extend([
         // ================= Workflows =================
         json!({"name":"otto.list_workflows","mutating":false,"category":"Workflows",
-            "description":"List workflows (visual node-graph automations) across EVERY workspace you can read — `{items, current_workspace_id, workspace_count}`, each item id, name, description, version, workspace_id + workspace_name (graph omitted: use otto.get_workflow). Pass a workflow's id OR its name as `workflow_id` to the other workflow tools. Read-only.",
+            "description":"Read-only. List readable workflows across workspaces (id, name, description, version, workspace_id/name). Use id or name with otto.get_workflow for the graph.",
             "inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string","description":WS_DIR_DESC}}}}),
         json!({"name":"otto.get_workflow","mutating":false,"category":"Workflows",
-            "description":"Get one workflow's full definition (graph nodes + edges + metadata). Read-only.",
+            "description":"Read workflow nodes, edges and metadata.",
             "inputSchema":{"type":"object","required":["workflow_id"],"properties":{"workflow_id":{"type":"string","description":WORKFLOW_REF_DESC}}}}),
         json!({"name":"otto.list_workflow_runs","mutating":false,"category":"Workflows",
-            "description":"List the most recent runs (newest first, at most 50) of a workflow. `summary` (default true) returns the lightweight run rows (id, status, timing, waiting_approval); pass false for full rows with node states and outputs. Use a run id with otto.get_workflow_run. Read-only.",
+            "description":"Read up to 50 runs, newest first (id, status, timing, waiting_approval). Set summary=false for node states and outputs.",
             "inputSchema":{"type":"object","required":["workflow_id"],"properties":{"workflow_id":{"type":"string","description":WORKFLOW_REF_DESC},
                 "summary":{"type":"boolean","description":"Default true."}}}}),
         json!({"name":"otto.get_workflow_run","mutating":false,"category":"Workflows",
-            "description":"Get one workflow run's status, per-node step states and outputs by run id. Read-only.",
+            "description":"Read run status, node states and outputs.",
             "inputSchema":{"type":"object","required":["run_id"],"properties":{"run_id":{"type":"string","description":"Workflow run id."}}}}),
+        json!({"name":"otto.update_workflow","mutating":true,"category":"Workflows",
+            "description":"Preview exact prompt changes by node ID, then repeat with preview_hash to save without running. If pending, approve in Otto and retry. Auto-approve skips approval. Preview again on version conflict.",
+            "inputSchema":{"type":"object","required":["workflow_id","expected_version","edits"],"properties":{
+                "workflow_id":{"type":"string","description":WORKFLOW_REF_DESC},"expected_version":{"type":"integer"},
+                "preview_hash":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":100,"items":{
+                    "type":"object","additionalProperties":false,"required":["node_id","field","value"],"properties":{
+                        "node_id":{"type":"string"},"field":{"type":"string","enum":["prompt","summarizer.instructions"]},"value":{"type":"string"}
+                    }}}}}}),
         json!({"name":"otto.run_workflow","mutating":true,"category":"Workflows",
-            "description":"Execute a workflow now; returns the new run (poll otto.get_workflow_run). Optionally pass `input` (seed JSON) and `start_node` (run that node + downstream). Optional `review_mode` (\"fan_out\" | \"orchestrator\") overrides every review step's execution mode for this run. DANGEROUS: spawns agents / external effects — approval-gated.",
+            "description":"Run from start_node onward with optional JSON input and review_mode override. Poll otto.get_workflow_run. DANGEROUS: spawns agents / external effects — approval-gated.",
             "inputSchema":{"type":"object","required":["workflow_id"],"properties":{
                 "workflow_id":{"type":"string","description":WORKFLOW_REF_DESC},"input":{"type":"object"},"start_node":{"type":"string"},
                 "review_mode":{"type":"string","enum":["fan_out","orchestrator"]}}}}),
         json!({"name":"otto.cancel_workflow_run","mutating":true,"category":"Workflows",
-            "description":"Cancel a running workflow run by id. DANGEROUS — approval-gated.",
+            "description":"Cancel a run. DANGEROUS — approval-gated.",
             "inputSchema":{"type":"object","required":["run_id"],"properties":{"run_id":{"type":"string"}}}}),
         // ================= Message Brokers =================
         json!({"name":"otto.list_broker_clusters","mutating":false,"category":"Message Brokers",
@@ -1900,13 +1909,13 @@ fn own_tool_specs() -> [Value; 6] {
 fn approval_specs() -> [Value; 4] {
     [
         json!({"name":"otto.list_workspaces","mutating":false,"category":"Code & Context",
-            "description":"List the Otto workspaces you can read — `{items}` with id, name, root_path, my_role. Every `workspace_id` argument accepts one of these ids OR the workspace's name. Read-only.",
+            "description":"Read workspaces (id, name, root_path, my_role). workspace_id accepts id or name.",
             "inputSchema":{"type":"object","properties":{}}}),
         json!({"name":"otto.list_goal_loops","mutating":false,"category":"Agents",
-            "description":"List goals and older goal loops in every workspace you can read — `{items}`; goals carry run_id, older loops legacy: true. Read-only.",
+            "description":"Read goals (run_id) and older loops (legacy: true) across readable workspaces.",
             "inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string","description":WS_DIR_DESC}}}}),
         json!({"name":"otto.ask_human_approval","mutating":false,"category":"Approvals",
-            "description":"Request a human's approval for an action and (optionally) wait for the decision. Creates a pending item in the MCP approval queue.",
+            "description":"Queue a human approval in Otto and optionally wait for a decision.",
             "inputSchema":{"type":"object","required":["title"],"properties":{
                 "workspace_id":{"type":"string"},"title":{"type":"string"},
                 "detail":{"type":"string"},"wait_seconds":{"type":"integer"}}}}),

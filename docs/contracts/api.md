@@ -3274,10 +3274,9 @@ step posts that to the run's chat thread and FAILS (`_workflow_error`) regardles
 of `require_pass`, so downstream post/notify steps error-skip. The review row
 stays `error` (its `error` contains `Review incomplete — not a verdict:`) with the
 reviewers' findings stored as draft comments whose body starts `[unverified] `
-(never posted automatically). A verifier that leaves some claims unaccounted for no
-longer errors the review: those claims are stored `[unverified] ` and count toward
-the score; `scope_plan.verification_notes` records `Verification coverage: N of M
-reviewer claims verified`. A passing review must be
+(never posted automatically). The verifier must account for each source ID exactly once, including prior
+claims. Missing, repeated or unknown IDs make verification incomplete. Multiple
+source IDs can support a single fix. The scope notes record coverage. A passing review must be
 finished, nonempty, cover all requested reviewers (including sibling-covered skips),
 have no open must-fix findings, and meet the score threshold. Custom weights and
 goals scores cannot override the must-fix veto. Partial/error reviewer rows cannot pass. A failed
@@ -3346,7 +3345,13 @@ entries are normalized and seeded into the input (`working_directory`, `base`,
 `repo_id` from the first valid entry — explicit keys win — plus normalized
 `repos[]`); with **multiple** valid entries and no explicit target, `review_run`
 reviews every entry (aggregate: `score` = min, `passed` = all; per-repo detail
-under `reviews[]`) and `git_pr` drafts/opens one PR per entry.
+under `reviews[]`) and `git_pr` drafts/opens one PR per entry. For multiple targets,
+`review_id` belongs to each entry. Top-level `total`, `open`, `blocking`, `advisory`
+and `severity` sum the targets. `limiting_repo` names the lowest scoring repository
+or is null without a verdict. `target_counts` groups passed, failed and incomplete
+targets. Any incomplete target makes `complete` and `passed` false and `score` null.
+`reason` identifies affected targets and review IDs where available. Chat Goals are
+review guidance. Explicit node grading remains separate.
 
 **Run context files.** Every run owns `<data_dir>/workflow-context/<run_id>/`,
 the file-based step-handoff layer (`otto_workflows::context`). Every write here is
@@ -5273,6 +5278,26 @@ CP24's per-tool `approval_exempt` (and top-level `approval_exempt_tools`) = the 
 **Goals (goal.md §8).** `otto.run_goal_loop` keeps its name and input schema and starts a goal (`POST /workspaces/{ws}/goals/from-loop`; returns the route's `{workflow, run, workflow_id, run_id, ignored}`). `otto.list_goal_loops` lists the directory kind `goal` (`GET /workspaces/{ws}/goals`: goal runs, then older loops with `legacy: true`). New `otto.control_workflow_run {run_id, action: pause|resume, extend?: {iterations?, active_s?}}` (Workflows, mutating, DANGEROUS) → `POST /workflow-runs/{id}/pause` or `/resume {extend}`; its approval card reads "Pause workflow run '<id>'" / "Resume workflow run '<id>'" / "… with up to N iterations, up to M min of active time". Both are governed only (never native twins, DR-104): sessions see `otto_run_goal_loop` / `otto_control_workflow_run` through the governed bridge, so every call passes the allow-list, the approval queue and audit; review sessions do not list them. The specs, routes and approval texts live in `otto-mcp`'s `outward/goals.rs`.
 
 **New tools (CP26).** Reads (default on): `list_workspaces`, `list_goal_loops`, `list_agent_rooms`, `list_issue_accounts`, `list_issue_transitions`, `get_scheduled_task`, `list_swarm_projects`, `list_swarm_tasks`, `list_design_projects`, `list_pr_reviews` (the `review_id` for `list_findings`), `get_pr_checks`. Opt-in read: `get_pr_diff`. Mutating (DANGEROUS, off by default): `merge_pr`, `vault_write_file`. Existing installs keep their saved `mcp_otto_server_tools` list — tick the new tools under MCP → Otto server. Other fixes: `list_prs` pages (`page`, `per_page`); `create_pr` forwards `draft`, `reviewers`, `proof_pack_id`; `start_pr_review` forwards `context`, `issue_key`, `issue_account_id`; `list_workflow_runs` defaults to summary rows (`summary`); `list_improvement_edits` takes `status`; `get_swarm_board` / `list_swarm_runs` take their filters; `search_issues` pages with `start_at` (its `query` is free text, not JQL); `k8s_describe` omits `namespace` for cluster-scoped kinds; `update_scheduled_task` exposes `model` / `cwd` and clears `workflow_id` / `skill` with `null`; `api_upsert_request` on update keeps every omitted field (the stored request fills them — the PATCH route replaces the row) and returns the masked agent shape; `api_execute` forwards `decode_jwt`. A self-call error now carries the daemon's whole message (≤ 4000 chars) and a 204 answers `{"ok":true}`; self-calls that legitimately run long (an API request up to its `timeout_ms`, automations, pod logs, Athena) get a longer budget than the default 30 s.
+
+**Workflow prompt editing.** Enable `otto.update_workflow` (session name
+`otto_update_workflow`) in MCP → Otto server. This write tool is off by default.
+It requires the workflow workspace's Editor role, Workflows edit capability and
+the usual token scope. Supply `workflow_id`, integer `expected_version` and 1–100
+`edits` of `{node_id, field, value}`. The only supported fields are `prompt` for
+`agent_prompt` and `summarizer.instructions` for `review_run`. Values are strings.
+Each node and field pair may occur once. Unknown nodes, invalid graphs and
+unchanged fields fail validation.
+
+Omit `preview_hash` for a read-only preview. Its content includes `workflow_id`,
+`name`, `workspace_id`, `expected_version`, `changes` and `preview_hash`.
+Each change has `node_id`, `node_name`, `field`, `old` and `new`. Resubmit the same
+arguments with that hash. The default card shows the exact changes. After a
+`pending_approval` response, retry the same call once the user approves in Otto.
+Only an explicit Auto-approve rule for this tool can skip the card. Broader
+category rules and write grants do not cover editing future instructions.
+Personal-agent restrictions still apply. The normal workflow save rechecks the
+version and records one revision. A conflict requires another preview. Success
+returns `{workflow_id, version, changes, saved: true}`. Saving starts no run.
 
 **Issue creation (CP26).** `otto.create_issue` (DANGEROUS, off by default, reversible — same tier and `Issues` category as `comment_issue`) self-calls `POST /issue/{account_id}/issues` with `{project_key, issue_type, summary, description?, labels?, priority?, parent?, epic?, fields?}` (empty values are not forwarded). The envelope's `content` is the route's `{key, url, verification}`, so an agent sees whether Jira stored what it asked for; a pre-check failure comes back as the route's 400 message listing every problem and the valid values. Two default-on discovery reads feed it: `otto.list_issue_projects` (`GET /issue/projects?account_id=&meta=1` → `{items:[{key,name}], truncated}`) and `otto.list_issue_types` (`GET /issue/{account_id}/{project_key}/issue-types` → type names). All three take an issue-account reference as `account_id` (omittable with one account). Sessions see them through the governed stdio bridge as `otto_create_issue` / `otto_list_issue_projects` / `otto_list_issue_types`. `otto.comment_issue`'s `body` is Markdown, converted the same way. The Confluence write tools (`create_confluence_page`, `update_confluence_page`, `comment_confluence_page`) return their route's `verification` the same way. Existing installs keep their saved `mcp_otto_server_tools` list — tick the new tools under MCP → Otto server.
 

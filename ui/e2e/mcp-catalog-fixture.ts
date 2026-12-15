@@ -22,7 +22,7 @@ export async function checkApprovalFixture(fixture: unknown): Promise<McpOttoSer
 // additions could erase another worker's tools even while preserving defaults.
 const REQUIRED_TOOLS = [
   'otto.create_pr', 'otto.comment_pr', 'otto.merge_pr',
-  'otto.list_repos', 'otto.list_workflows', 'otto.run_workflow',
+  'otto.list_repos', 'otto.list_workflows', 'otto.run_workflow', 'otto.update_workflow',
   'otto.broadcast_message',
 ];
 

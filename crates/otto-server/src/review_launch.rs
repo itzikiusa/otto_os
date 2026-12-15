@@ -33,6 +33,7 @@ pub(crate) async fn run_review_for_branch(
     run_context: Option<String>,
     mode_override: Option<otto_core::domain::ReviewMode>,
     review_deadline: Option<std::time::Instant>,
+    pr: Option<&otto_workflows::run_refs::RunPr>,
     workflow: (&Id, otto_core::workflows::WorkflowCheckpoint),
 ) -> Result<(Id, otto_git::ResolvedBase, bool)> {
     start_review_for_branch(
@@ -45,6 +46,7 @@ pub(crate) async fn run_review_for_branch(
         run_context,
         mode_override,
         review_deadline,
+        pr,
         Some(workflow),
     )
     .await
@@ -62,13 +64,32 @@ async fn start_review_for_branch(
     run_context: Option<String>,
     mode_override: Option<otto_core::domain::ReviewMode>,
     review_deadline: Option<std::time::Instant>,
+    pr: Option<&otto_workflows::run_refs::RunPr>,
     mut workflow: Option<(&Id, otto_core::workflows::WorkflowCheckpoint)>,
 ) -> Result<(Id, otto_git::ResolvedBase, bool, usize)> {
     let repo = ctx.git_store.get_repo(repo_id).await?;
     let workspace = ctx.workspaces.get(&repo.workspace_id).await?;
     let git = otto_git::LocalGit::new(worktree_path);
-    let resolved = git.resolve_base(base).await?;
-    let diff_text = git.review_diff_text(&resolved.diff_ref).await?;
+    let resolved = git
+        .resolve_base(pr.map(|p| p.base.as_str()).or(base))
+        .await?;
+    let pr_number = pr.map_or(LOCAL_REVIEW_PR_NUMBER, |p| p.number);
+    let diff_text = if let Some(pr) = pr {
+        let head = git.rev_parse("HEAD").await?;
+        if pr.repo_id != *repo_id
+            || !review::same_dir(&pr.repo_path, &repo.path)
+            || pr.number == 0
+            || resolved.branch != pr.base
+            || pr.head_sha.as_deref() != Some(&head)
+        {
+            return Err(Error::Conflict(
+                "PR checkout changed. Refresh the PR before reviewing.".into(),
+            ));
+        }
+        git.causal_review_diff(&resolved.diff_ref).await?.text
+    } else {
+        git.review_diff_text(&resolved.diff_ref).await?
+    };
     if let Some((run_id, checkpoint)) = workflow.as_mut() {
         use sha2::{Digest, Sha256};
         // Freeze the actual reviewed content and effective configuration. A node
@@ -82,7 +103,7 @@ async fn start_review_for_branch(
             .await?;
         config.thread_meta = otto_review::thread_run::run_meta(&run, &checkpoint.node_id);
         checkpoint.input = serde_json::json!({
-            "request": checkpoint.input, "repo_id":repo_id, "worktree":worktree_path,
+            "pr_number":pr_number,"request": checkpoint.input, "repo_id":repo_id, "worktree":worktree_path,
             "base":resolved.diff_ref, "head":git.rev_parse("HEAD").await?,
             "diff_sha256":hex::encode(Sha256::digest(diff_text.as_bytes())),
             "config":config, "mode":mode_override, "jira_context":jira_context, "run_context":run_context,
@@ -123,10 +144,7 @@ async fn start_review_for_branch(
     }
     // Adopting completed work consumes no review budget.
     review_budget_gate(ctx, &repo.workspace_id).await?;
-    let review = ctx
-        .reviews_store
-        .create_review(repo_id, LOCAL_REVIEW_PR_NUMBER)
-        .await?;
+    let review = ctx.reviews_store.create_review(repo_id, pr_number).await?;
     let review_id = review.id.clone();
     let no_changes = diff_text.trim().is_empty();
     let diff_len = diff_text.len();
@@ -184,11 +202,19 @@ async fn start_review_for_branch(
         // The worktree already holds the branch's real code; name both sides
         // for the reviewers. A SHA base shows as itself — still meaningful.
         let dest = resolved.branch.clone();
-        let branches = git.branch_identity().await.map(|source| ReviewBranches {
-            source,
-            dest,
-            checked_out: true,
-        });
+        let branches = if let Some(pr) = pr {
+            Some(ReviewBranches {
+                source: pr.head.clone(),
+                dest: pr.base.clone(),
+                checked_out: true,
+            })
+        } else {
+            git.branch_identity().await.map(|source| ReviewBranches {
+                source,
+                dest,
+                checked_out: true,
+            })
+        };
         otto_core::supervise::spawn_boxed(async move {
             run_review(
                 ctx_bg,
@@ -199,7 +225,7 @@ async fn start_review_for_branch(
                 run_context,
                 workspace,
                 repo_id_bg,
-                0,
+                pr_number,
                 branches,
                 cfg_override,
                 mode_override,

@@ -28,6 +28,16 @@ async fn ctx_on_pool(
     fakes: &std::path::Path,
 ) -> ServerCtx {
     let mut ctx = ServerCtx::for_tests(pool, root.join("data")).await;
+    install_fake_review_runtime(&mut ctx, root, fakes);
+    ctx
+}
+
+pub(crate) fn install_fake_review_runtime(
+    ctx: &mut ServerCtx,
+    root: &std::path::Path,
+    fakes: &std::path::Path,
+) {
+    let pool = &ctx.pool;
     let host = SessionManagerHost {
         manager: Arc::clone(&ctx.manager),
         workspaces: otto_state::WorkspacesRepo::new(pool.clone()),
@@ -51,7 +61,6 @@ async fn ctx_on_pool(
             ..RuntimeConfig::default()
         },
     );
-    ctx
 }
 
 /// `extra`: lenses the scope agent adds beyond the declared ones.
@@ -363,6 +372,13 @@ async fn a_configured_scope_drops_the_lens_the_scope_agent_adds() {
     let plan = json!({"summary": "s", "related_modules": [], "risks": [], "lenses": lenses});
     let scope = json!([{"severity": "info", "body": plan.to_string()}]);
     std::fs::write(tmp.path().join("fakes/scope.json"), scope.to_string()).unwrap();
+    let path = tmp.path().join("fakes/summarizer.json");
+    let mut drafts: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    drafts[0]["source_ids"] = json!((0..LENSES - 1)
+        .map(|b| otto_review::engine::raw_claim_id(b, 0))
+        .collect::<Vec<_>>());
+    std::fs::write(path, drafts.to_string()).unwrap();
     let review = ctx
         .reviews_store
         .create_review(&repo.id, LOCAL_REVIEW_PR_NUMBER)

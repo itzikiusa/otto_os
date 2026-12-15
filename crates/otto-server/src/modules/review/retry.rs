@@ -321,8 +321,10 @@ pub(crate) async fn retry_review_agent(
         } else {
             // A branch review re-enters the checkout it ran in (S2-06), not
             // the user's main checkout on whatever branch it is on now.
-            let rc = reviews.get_run_context(&review_id_bg).await.ok().flatten();
-            branch_retry_checkout(rc, &repo.path, &review_id_bg, &suffix).await
+            match reviews.get_run_context(&review_id_bg).await {
+                Ok(rc) => branch_retry_checkout(rc, &repo.path, &review_id_bg, &suffix).await,
+                Err(error) => Err(error),
+            }
         };
         let (cwd, pr_wt) = match checkout {
             Ok(v) => v,
@@ -456,23 +458,16 @@ pub(crate) async fn rerun_summarizer(
     let pr_number = review.pr_number;
     otto_core::supervise::spawn_boxed(async move {
         let _cancel_guard = attempt_registration;
-        // Fingerprints anchor on the flagged line's TEXT; a PR review's lines
-        // are in the PR head, not the user's checkout. Rebuild a head worktree
-        // for anchoring so the retry re-keys onto the original findings.
+        // Verify the stored claims against exactly the original reviewed revision.
         let checkout = if pr_number != 0 {
             pr_retry_worktree(&ctx_bg, &user, &repo, &review_id_bg, pr_number, "-sum")
                 .await
                 .map(|wt| (wt.path.clone(), Some(wt)))
         } else {
-            // Anchor on the branch review's own checkout/head (S2-06): the
-            // user's checkout holds other line text and would re-key nothing.
-            let rc = ctx_bg
-                .reviews_store
-                .get_run_context(&review_id_bg)
-                .await
-                .ok()
-                .flatten();
-            branch_retry_checkout(rc, &repo.path, &review_id_bg, "-sum").await
+            match ctx_bg.reviews_store.get_run_context(&review_id_bg).await {
+                Ok(rc) => branch_retry_checkout(rc, &repo.path, &review_id_bg, "-sum").await,
+                Err(error) => Err(error),
+            }
         };
         let (repo_path, pr_wt) = match checkout {
             Ok(v) => v,
@@ -521,36 +516,30 @@ pub(crate) async fn rerun_summarizer(
         };
         // A re-run replaces the previous draft comments; posted/approved/
         // declined ones are user decisions and stay untouched.
-        match ctx_bg
-            .reviews_store
-            .delete_draft_comments(&review_id_bg)
+        let result = async {
+            ctx_bg
+                .reviews_store
+                .delete_draft_comments(&review_id_bg)
+                .await?;
+            summarize_and_persist(
+                &ctx_bg,
+                &review_id_bg,
+                &repo_path,
+                &workspace,
+                &user,
+                &repo_id,
+                pr_number,
+                &cfg,
+                review_deadline,
+                &agent_findings,
+                &context,
+                // The original run's cwd/head is gone (a PR worktree is torn down
+                // after the run; the head may have moved since), so this attempt
+                // cannot prove a finding absent — it only re-summarizes.
+                Some(otto_review::verification::SUMMARIZER_RETRY_BLOCKER),
+            )
             .await
-        {
-            Ok(n) if n > 0 => {
-                tracing::info!(review = %review_id_bg, "summarizer retry: cleared {n} draft comments")
-            }
-            Err(e) => {
-                tracing::warn!(review = %review_id_bg, "summarizer retry: clear drafts failed: {e}")
-            }
-            _ => {}
         }
-        let result = summarize_and_persist(
-            &ctx_bg,
-            &review_id_bg,
-            &repo_path,
-            &workspace,
-            &user,
-            &repo_id,
-            pr_number,
-            &cfg,
-            review_deadline,
-            &agent_findings,
-            &context,
-            // The original run's cwd/head is gone (a PR worktree is torn down
-            // after the run; the head may have moved since), so this attempt
-            // cannot prove a finding absent — it only re-summarizes.
-            Some(otto_review::verification::SUMMARIZER_RETRY_BLOCKER),
-        )
         .await;
         if let Some(wt) = pr_wt {
             teardown_pr_worktree(&repo.path, wt).await;

@@ -145,8 +145,8 @@ pub fn goals_from_reply(reply: &str, review_score: i64) -> (Option<i64>, Value) 
 
 /// Fold the per-target outputs into the step output: `(output, passed)`.
 ///
-/// Single target: its output as is. Several: the FIRST reviewed repo's fields
-/// stay mirrored at the top level (back-compat for single-repo consumers);
+/// A single target keeps its shape. Several share counts and a verdict;
+/// only the first reference stays available for legacy git consumers.
 /// the strict union gates multi-repo runs — worst score, pass only when EVERY
 /// target was reviewed and passed — with per-repo detail under `reviews[]`
 /// and every reviewed reference under `repos[]`. `outs` is non-empty.
@@ -159,36 +159,133 @@ pub fn aggregate(
         let passed = out.get("passed").and_then(Value::as_bool).unwrap_or(false);
         return (out, passed);
     }
-    let agg_score = outs
-        .iter()
-        .filter_map(|o| o.get("score").and_then(Value::as_i64))
-        .min()
-        .unwrap_or(0);
-    let agg_passed = outs.len() == n_targets
-        && outs
-            .iter()
-            .all(|o| o.get("passed").and_then(Value::as_bool).unwrap_or(false));
-    // One target that did not complete makes the whole step not a verdict:
-    // no score (the min of the others would read as the result) and
-    // `outcome: incomplete`, which fails the step.
-    let incomplete = outs
-        .iter()
-        .any(|o| o.get("outcome").and_then(Value::as_str) == Some("incomplete"));
-    let outcome = match (agg_passed, incomplete) {
-        (true, _) => "passed",
-        (_, true) => "incomplete",
-        _ => "failed",
+    let field =
+        |o: &serde_json::Map<String, Value>, k: &str| o.get(k).cloned().unwrap_or(Value::Null);
+    let missing = n_targets.saturating_sub(outs.len());
+    let unfinished = |o: &serde_json::Map<String, Value>| {
+        field(o, "outcome") == "incomplete"
+            || (field(o, "complete") == false && field(o, "outcome") != "pending")
     };
-    out.insert(
-        "score".into(),
-        if incomplete {
-            Value::Null
+    let incomplete = missing > 0 || outs.iter().any(unfinished);
+    let pending = outs.iter().any(|o| field(o, "outcome") == "pending");
+    let complete = !incomplete && !pending;
+    let agg_passed =
+        complete && outs.len() == n_targets && outs.iter().all(|o| field(o, "passed") == true);
+    let outcome = if incomplete {
+        "incomplete"
+    } else if pending {
+        "pending"
+    } else if agg_passed {
+        "passed"
+    } else {
+        "failed"
+    };
+    let limiting = outs
+        .iter()
+        .filter_map(|o| Some((o.get("score")?.as_i64()?, o)))
+        .min_by_key(|(score, _)| *score);
+    let score = limiting.filter(|_| complete).map(|(s, _)| s);
+    let repo = |o: &serde_json::Map<String, Value>| {
+        o.get("repo_name")
+            .or_else(|| o.get("repo_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown repo")
+            .to_owned()
+    };
+    let mut reasons = Vec::new();
+    if missing > 0 {
+        reasons.push(format!("{missing} target(s) could not be launched"));
+    }
+    for o in outs.iter().filter(|o| field(o, "passed") != true) {
+        let id = o
+            .get("review_id")
+            .and_then(Value::as_str)
+            .unwrap_or("no review");
+        let reason = o
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("did not pass");
+        let hint = if unfinished(o) && reason.contains("verifier") {
+            " Retry summarizer on the same revision, otherwise start a new review."
         } else {
-            json!(agg_score)
-        },
+            ""
+        };
+        reasons.push(format!("{} ({id}) — {reason}{hint}", repo(o)));
+    }
+    let counts = |kind: &str| outs.iter().filter(|o| field(o, "outcome") == kind).count();
+    out.insert("target_counts".into(),json!({"passed":counts("passed"),"failed":counts("failed"),"incomplete":counts("incomplete")+missing}));
+    out.insert(
+        "reason".into(),
+        json!(if reasons.is_empty() {
+            "passed".to_string()
+        } else {
+            reasons.join("; ")
+        }),
+    );
+    out.insert("score".into(), json!(score));
+    out.insert(
+        "score_text".into(),
+        json!(score.map_or_else(|| outcome.to_string(), |s| format!("{s}/100"))),
     );
     out.insert("passed".into(), json!(agg_passed));
     out.insert("outcome".into(), json!(outcome));
+    out.insert("complete".into(), json!(complete));
+    out.insert(
+        "coverage_complete".into(),
+        json!(complete && outs.iter().all(|o| field(o, "coverage_complete") == true)),
+    );
+    out.insert(
+        "limiting_repo".into(),
+        json!(limiting.filter(|_| complete).map(|(_, o)| repo(o))),
+    );
+    // Keep the first worktree reference for legacy git nodes. All review
+    // identities, evidence and individual grades belong under reviews[].
+    for key in [
+        "review_id",
+        "repo_name",
+        "status",
+        "verification",
+        "lens_scores",
+        "goals_score",
+        "goals",
+        "review_score",
+        "partial_score",
+    ] {
+        out.remove(key);
+    }
+    for key in ["total", "open", "blocking", "advisory"] {
+        out.insert(
+            key.into(),
+            json!(outs
+                .iter()
+                .filter_map(|o| o.get(key)?.as_u64())
+                .sum::<u64>()),
+        );
+    }
+    let mut severity = json!({});
+    for key in ["bug", "warn", "info"] {
+        severity[key] = json!(outs
+            .iter()
+            .filter_map(|o| o.get("severity")?.get(key)?.as_u64())
+            .sum::<u64>());
+    }
+    out.insert("severity".into(), severity);
+    out.insert(
+        "no_changes".into(),
+        json!(outs.iter().all(|o| field(o, "no_changes") == true)),
+    );
+    let briefs = outs
+        .iter()
+        .flat_map(|o| {
+            o.get("findings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(move |f| format!("{} — {f}", repo(o)))
+        })
+        .collect::<Vec<_>>();
+    out.insert("findings".into(), json!(briefs));
     // EVERY reviewed reference, in the `repos[]` shape collect_pr_targets
     // consumes — without this a downstream git_pr would see only the first
     // repo mirrored at top level and never open the other entries' PRs.
@@ -216,6 +313,52 @@ pub fn aggregate(
 mod tests {
     use super::*;
 
+    #[test]
+    fn seven_targets_keep_the_timeout_distinct_from_low_scores() {
+        let make = |i: usize, score: Option<i64>| {
+            let passed = score.is_some_and(|v| v >= 80);
+            json!({"repo_name":format!("repo{i}"),"review_id":format!("r{i}"),"score":score,"complete": score.is_some(),
+              "reason":if score.is_none() {"final verifier timeout"} else {"score"}, "passed":passed,"total":i,
+              "outcome":if score.is_none() {"incomplete"} else if passed {"passed"} else {"failed"}}).as_object().unwrap().clone()
+        };
+        let outputs = [
+            Some(76),
+            Some(66),
+            Some(94),
+            Some(97),
+            None,
+            Some(85),
+            Some(97),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| make(i, v))
+        .collect();
+        let (out, pass) = aggregate(outputs, 7);
+        assert!(!pass && out["complete"] == false && out["score"].is_null());
+        assert_eq!(
+            out["target_counts"],
+            json!({"passed":4,"failed":2,"incomplete":1})
+        );
+        assert!(out["reason"]
+            .as_str()
+            .unwrap()
+            .contains("repo4 (r4) — final verifier timeout Retry summarizer"));
+        let (out, pass) = aggregate(vec![make(9, Some(97)), make(19, Some(19))], 2);
+        assert!(!pass);
+        assert_eq!(out["total"], 28);
+        assert_eq!(out["limiting_repo"], "repo19");
+        assert_eq!(out["score"], 19);
+        assert!(!out.contains_key("review_id"));
+        let w = ScoreWeights {
+            bug: 25,
+            warn: 3,
+            info: 0,
+        };
+        assert_eq!(review_score(0, 3, 0, w, false), 91);
+        assert_eq!(review_score(0, 9, 1, w, false), 73);
+    }
+
     /// 2026-11-12: a target whose verifier never started read as "score 0,
     /// FAILED". Across repos it must stay "incomplete" with no score.
     #[test]
@@ -226,6 +369,19 @@ mod tests {
                 .cloned()
                 .unwrap()
         };
+        let (waiting, passed) = aggregate(
+            vec![
+                t(Value::Null, false, "pending"),
+                t(json!(95), true, "passed"),
+            ],
+            2,
+        );
+        assert!(
+            !passed
+                && waiting["outcome"] == "pending"
+                && waiting["score"].is_null()
+                && waiting["complete"] == false
+        );
         let (out, passed) = aggregate(
             vec![
                 t(json!(95), true, "passed"),

@@ -16,7 +16,7 @@
   import { mcpCpExtraApi } from './cp-api';
   import { tick, type Snippet } from 'svelte';
   import SlackRuleCheck from './SlackRuleCheck.svelte';
-  import { catalogRows, firstSentence, toolState } from './toolCatalog';
+  import { catalogRows, firstSentence, toolApprovalApplies, toolState } from './toolCatalog';
   import { personalSlackTool, slackBotTool } from '../../lib/mcpApprovals';
 
   interface Props {
@@ -247,7 +247,7 @@
     {/if}
     {#if detail.mutating && detail.enabled && (!(personal || detail.person_only) || own)}
       <label class="ask-toggle" title="This rule applies in all workspaces. Other rules remain in effect.">
-        <input type="checkbox" data-testid="mcp-auto-{detail.name}" checked={!!own} disabled={off || !approvalsOn}
+        <input type="checkbox" data-testid="mcp-auto-{detail.name}" checked={!!own} disabled={off || !toolApprovalApplies(detail.name, approvalsOn)}
           onchange={(event) => void setRule('tool', detail.name, own, event.currentTarget.checked, bot ? `${detail.name} as the bot` : detail.name, !!detail.irreversible, event.currentTarget)} />
         <span>{bot ? 'Auto-approve bot calls in all workspaces' : 'Auto-approve eligible calls in all workspaces'}</span>
       </label>

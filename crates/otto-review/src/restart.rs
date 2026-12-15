@@ -387,9 +387,7 @@ pub async fn materialize_review_diff(
         tracing::warn!(review = %review_id, "could not write review diff file: {e}");
         return Err(Error::Internal(diff_write_failure(&e)));
     }
-    if let Err(e) = reviews.set_diff(review_id, diff_text).await {
-        tracing::warn!(review = %review_id, "could not persist review diff: {e}");
-    }
+    reviews.set_diff(review_id, diff_text).await?;
     Ok(diff_path)
 }
 

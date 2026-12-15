@@ -59,6 +59,14 @@ impl NodeFixture {
 
     /// Execute one node as step 2 of this run.
     pub async fn run(&self, node: Value, run_input: Value) -> Result<(Value, Vec<String>)> {
+        self.run_after(node, run_input.clone(), run_input).await
+    }
+    pub async fn run_after(
+        &self,
+        node: Value,
+        run_input: Value,
+        step_input: Value,
+    ) -> Result<(Value, Vec<String>)> {
         let node: WorkflowNode = serde_json::from_value(node).unwrap();
         let env = RunEnv {
             budget: budget::ActiveBudget::new(RUN_WALL_CLOCK_TIMEOUT),
@@ -68,7 +76,7 @@ impl NodeFixture {
             run_base: None,
             files: self.files.clone(),
             default_provider: "no-such-cli".into(),
-            run_input: run_input.clone(),
+            run_input,
         };
         let (sessions, _sr) = tokio::sync::mpsc::unbounded_channel();
         let (logs, _lr) = tokio::sync::mpsc::unbounded_channel();
@@ -79,7 +87,7 @@ impl NodeFixture {
             &self.ws,
             &self.user,
             &node,
-            run_input,
+            step_input,
             &env,
             &StepScope {
                 step_no: 2,

@@ -1,8 +1,6 @@
 //! The `post_review_comments` step (engine.md §7.3, DR-004): the posting
-//! part of "Post Inline PR Comments" in code. A workflow review's drafts are
-//! stored with PR 0 (a local review), so the PR number comes from the run's
-//! `prs.json` (admission and `git_checkout` write it), never from the review
-//! row. Drafts of the chosen severities go inline (at most `max_inline`, the
+//! part of "Post Inline PR Comments" in code. Check the stored PR against
+//! the checkout registry. Legacy local reviews use the registry alone. Drafts of the chosen severities go inline (at most `max_inline`, the
 //! rest in one "More findings" comment), the others in one combined comment,
 //! then one summary; a draft already on the PR (same path, line and first
 //! line) is skipped, and every listed draft is claimed so a resumed step
@@ -59,9 +57,9 @@ pub async fn run(
         .iter()
         .filter(|n| from.is_none_or(|f| n.node_id == f))
         .filter(|n| {
-            n.output
-                .as_ref()
-                .is_some_and(|o| o.get("review_id").is_some())
+            n.output.as_ref().is_some_and(|o| {
+                o.get("review_id").is_some() || o.get("reviews").is_some_and(Value::is_array)
+            })
         })
         .max_by_key(|n| n.step_no)
         .and_then(|n| n.output.clone())
@@ -119,6 +117,16 @@ pub async fn run(
         Some(per_repo) => per_repo.clone(),
         None => vec![review.clone()],
     };
+    if targets.iter().any(|t| {
+        t["complete"] == false
+            || t["outcome"] == "incomplete"
+            || t["outcome"] == "pending"
+            || t["verification"]["unverified"].as_u64().unwrap_or(0) > 0
+    }) {
+        return Err(otto_core::Error::Conflict(
+            "Incomplete or unverified review. No comments posted.".into(),
+        ));
+    }
     let mut tally = Tally::default();
     let mut logs = Vec::new();
     let mut pr_link = Value::Null;
@@ -127,6 +135,15 @@ pub async fn run(
             continue;
         };
         let stored = reviews.get_review(&review_id.into()).await?;
+        if stored.pr_number != 0
+            && prs
+                .iter()
+                .any(|p| p.repo_id == stored.repo_id && p.number != stored.pr_number)
+        {
+            return Err(otto_core::Error::Conflict(
+                "Review and checkout refer to different PRs".into(),
+            ));
+        }
         let pr = prs
             .iter()
             .find(|pr| pr.repo_id == stored.repo_id)
@@ -291,18 +308,44 @@ async fn post_target(
     logs: &mut Vec<String>,
 ) -> Result<bool> {
     let (provider, remote) = host.forge(&review.repo_id).await?;
-    let existing: Vec<(Option<String>, Option<u32>, String)> = provider
-        .get_pr(&remote, number)
-        .await?
+    provider.invalidate_repo_reads(&remote);
+    let detail = provider.get_pr(&remote, number).await?;
+    if let Some(head) = review
+        .scope_plan
+        .as_ref()
+        .map(|p| p.head_sha.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if detail.summary.head_sha.as_deref() != Some(head) {
+            return Err(otto_core::Error::Conflict(format!(
+                "PR #{number} has changed since review {}. Run a fresh review.",
+                review.id
+            )));
+        }
+    }
+    let existing = &detail.comments;
+    let on_pr = |c: &ReviewComment| {
+        existing.iter().any(|root| {
+            (root.path == c.path
+                && root.line == c.line
+                && first_line(&root.body) == first_line(&c.body))
+                || (root.path == c.path && root.body.trim() == c.body.trim())
+                || root
+                    .replies
+                    .iter()
+                    .any(|reply| reply.body.trim() == c.body.trim())
+        })
+    };
+    if review
         .comments
         .iter()
-        .map(|c| (c.path.clone(), c.line, first_line(&c.body).to_string()))
-        .collect();
-    let on_pr = |c: &ReviewComment| {
-        existing
-            .iter()
-            .any(|(p, l, f)| *p == c.path && *l == c.line && f == first_line(&c.body))
-    };
+        .any(|c| c.body.starts_with("[unverified] "))
+    {
+        return Err(otto_core::Error::Conflict(
+            "Unverified claims cannot be posted".into(),
+        ));
+    }
+    let prior = reviews.previous_deliveries(&review.id).await?;
     let mut drafts: Vec<&ReviewComment> = review
         .comments
         .iter()
@@ -316,7 +359,12 @@ async fn post_target(
     let before = (tally.posted, tally.duplicates, tally.overflow);
     let mut more = Vec::new();
     for c in inline {
-        if on_pr(c) {
+        let earlier = prior.get(&c.id);
+        if earlier.is_some_and(|old| {
+            old.body.trim() == c.body.trim()
+                || (old.evidence == old.current_evidence && old.severity == old.current_severity)
+        }) || (earlier.is_none() && on_pr(c))
+        {
             tally.duplicates += 1;
             continue;
         }
@@ -324,7 +372,62 @@ async fn post_target(
             more.push(c);
             continue;
         }
-        match post_draft(host, reviews, &review.repo_id, number, c).await {
+        // Changed evidence for the same verified cause goes back to the
+        // original thread, even if the line has moved. Never guess by line.
+        let thread = earlier.and_then(|old| {
+            existing.iter().find(|root| {
+                (root.path == old.path && root.body.trim() == old.body.trim())
+                    || root
+                        .replies
+                        .iter()
+                        .any(|reply| reply.body.trim() == old.body.trim())
+            })
+        });
+        if earlier.is_some() && thread.is_none() {
+            tally.failed.push(format!(
+                "{}: previous discussion unavailable, no new thread posted",
+                cite(c)
+            ));
+            continue;
+        }
+        if thread.is_some_and(|root| {
+            root.replies
+                .iter()
+                .any(|reply| reply.body.trim() == c.body.trim())
+        }) {
+            tally.duplicates += 1;
+            continue;
+        }
+        if !reviews.claim_workflow_post(&c.id).await? {
+            tally.duplicates += 1;
+            continue;
+        }
+        let result = if let Some(root) = thread {
+            let req = otto_core::api::NewPrCommentReq {
+                body: c.body.clone(),
+                in_reply_to: Some(root.id.clone()),
+                path: None,
+                line: None,
+                side: None,
+                old_line: None,
+                commit_id: None,
+                old_path: None,
+            };
+            match provider.comment(&remote, number, &req).await {
+                Ok(_) => reviews
+                    .set_comment_state(&c.id, CommentState::Approved, true)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                Err(e) => {
+                    reviews.release_comment_post(&c.id).await?;
+                    Err(e.to_string())
+                }
+            }
+        } else {
+            post_draft(host, reviews, &review.repo_id, number, c).await
+        };
+        match result {
             Ok(()) => tally.posted += 1,
             Err(e) => tally.failed.push(format!("{}: {e}", cite(c))),
         }
@@ -345,7 +448,7 @@ async fn post_target(
     // The drafts a general comment lists are claimed first, so a resumed
     // step never lists one twice.
     let mut bodies = Vec::new();
-    let more = claim(reviews, more).await;
+    let more = claim(reviews, more).await?;
     if !more.is_empty() {
         bodies.push((
             "More findings",
@@ -354,7 +457,21 @@ async fn post_target(
         ));
     }
     let info = match opts.info {
-        true => claim(reviews, info.into_iter().filter(|c| !on_pr(c)).collect()).await,
+        true => {
+            claim(
+                reviews,
+                info.into_iter()
+                    .filter(|c| {
+                        !on_pr(c)
+                            && !prior.get(&c.id).is_some_and(|old| {
+                                old.evidence == old.current_evidence
+                                    && old.severity == old.current_severity
+                            })
+                    })
+                    .collect(),
+            )
+            .await?
+        }
         false => vec![],
     };
     if !info.is_empty() {
@@ -366,7 +483,23 @@ async fn post_target(
     }
     if opts.summary && !summary_done {
         let body = summary_body(out, review, number, url, opts, worktree_head(out).await);
-        bodies.push(("Summary", body, vec![]));
+        let stable = |s: &str| {
+            s.lines()
+                .filter(|l| !l.starts_with("Reviewed HEAD:"))
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if tally.posted == before.0
+            && bodies.is_empty()
+            && existing
+                .iter()
+                .any(|root| root.path.is_none() && stable(&root.body) == stable(&body))
+        {
+            tally.duplicates += 1;
+        } else {
+            bodies.push(("Summary", body, vec![]));
+        }
     }
     let mut summary_posted = false;
     for (what, body, listed) in bodies {
@@ -382,13 +515,13 @@ async fn post_target(
         };
         let ok = provider.comment(&remote, number, &req).await;
         for c in &listed {
-            let _ = match ok {
+            match ok {
                 Ok(_) => reviews
                     .set_comment_state(&c.id, CommentState::Approved, true)
                     .await
                     .map(|_| ()),
                 Err(_) => reviews.release_comment_post(&c.id).await,
-            };
+            }?;
         }
         match ok {
             Ok(_) if what == "Summary" => {
@@ -409,14 +542,17 @@ async fn post_target(
 }
 
 /// The drafts whose post this call claimed (posted 0→1).
-async fn claim<'a>(reviews: &ReviewsRepo, items: Vec<&'a ReviewComment>) -> Vec<&'a ReviewComment> {
+async fn claim<'a>(
+    reviews: &ReviewsRepo,
+    items: Vec<&'a ReviewComment>,
+) -> Result<Vec<&'a ReviewComment>> {
     let mut out = Vec::new();
     for c in items {
-        if matches!(reviews.claim_comment_post(&c.id).await, Ok(true)) {
+        if reviews.claim_workflow_post(&c.id).await? {
             out.push(c);
         }
     }
-    out
+    Ok(out)
 }
 
 /// The reviewed HEAD: the target's worktree as the review left it.
@@ -461,11 +597,16 @@ fn summary_body(
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| out.get("score").map_or("—".into(), |s| s.to_string()));
+    let score = score.strip_suffix("/100").unwrap_or(&score);
     let threshold = out.get("threshold").and_then(Value::as_u64).unwrap_or(80);
     md.push_str(&format!(
         "**Review {verdict}** — score {score}/100 (pass ≥ {threshold})\n\n"
     ));
-    let count = |s: CommentSeverity| review.comments.iter().filter(|c| c.severity == s).count();
+    let count = |s: CommentSeverity| {
+        out["severity"][sev(s)]
+            .as_u64()
+            .unwrap_or_else(|| review.comments.iter().filter(|c| c.severity == s).count() as u64)
+    };
     md.push_str(&format!(
         "Findings: {} bug · {} warn · {} info\n",
         count(CommentSeverity::Bug),
@@ -495,17 +636,6 @@ async fn post_draft(
     number: u64,
     c: &ReviewComment,
 ) -> std::result::Result<(), String> {
-    if !store
-        .claim_comment_post(&c.id)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(());
-    }
-    if matches!(store.get_comment(&c.id).await, Ok(f) if f.state == CommentState::Declined) {
-        let _ = store.release_comment_post(&c.id).await;
-        return Ok(());
-    }
     if let Err(e) = host.post(repo_id, number, c).await {
         let _ = store.release_comment_post(&c.id).await;
         return Err(e);

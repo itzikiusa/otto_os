@@ -2617,8 +2617,8 @@ impl<'a> PolyEvaluator<'a> {
         };
         if let Some(hit) = hit {
             // For Rust `.arg`/`.args`, always record `line_sink_args` for refutation safety
-            // (so `Command::new("git").args(["clone", url])` never gets refuted by the constant
-            // `"git"` binary), while scoping augmented CWE-78 detections to `Command::new` or
+            // (a constant git executable does not make a variable clone URL safe),
+            // while scoping augmented CWE-78 detections to `Command::new` or
             // shell invocations (`sh`/`bash`/`cmd`/`powershell`).
             let allow_augment = !(self.lang == PolyLang::Rust
                 && hit.cwe == "CWE-78"

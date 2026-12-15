@@ -49,6 +49,11 @@ export function catalogRows<T extends CatalogTool>(tools: readonly T[], open: Re
   return rows;
 }
 
+// The workflow editor accepts an explicit per-tool rule even if ordinary
+// approvals are off. Its graph save still needs a decision in that case.
+export const toolApprovalApplies = (name: string, approvalsOn: boolean) =>
+  approvalsOn || name === 'otto.update_workflow';
+
 /** Rules are listed across all scopes. A grant on a single thread, workspace
  *  or argument set must never read like a global exemption. */
 export function toolState(t: CatalogTool, approvalsOn: boolean): string {
@@ -57,7 +62,7 @@ export function toolState(t: CatalogTool, approvalsOn: boolean): string {
   if (t.person_only || personalSlackTool(t.name)) return 'Asks first';
   const rules = t.auto_approved_by ?? [];
   const bot = slackBotTool(t.name);
-  if (!approvalsOn || t.approval_exempt || rules.some((r) => r.scope === 'global' && !r.narrowed)) {
+  if (!toolApprovalApplies(t.name, approvalsOn) || t.approval_exempt || rules.some((r) => r.scope === 'global' && !r.narrowed)) {
     return bot ? 'Bot auto-approved' : 'Runs without asking';
   }
   if (rules.length) return bot ? 'Scoped Slack rules' : 'Scoped rules';

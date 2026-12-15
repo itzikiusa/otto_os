@@ -977,15 +977,11 @@ pub fn verifier_covers_claims(comments: &[DraftComment], batch_sizes: &[usize]) 
 }
 
 /// Whether a freshly summarized comment is the same one as an already-decided
-/// comment of this review: same file and either the same anchored line or the
-/// same (whitespace-normalized) text. The summarizer re-words between runs, so
-/// the line is the primary key and the text covers path-/line-less comments.
+/// comment of this review: same file and whitespace-normalized claim.
+/// A shared line alone must never transfer a human decision.
 pub fn same_draft_comment(kept: &ReviewComment, c: &DraftComment) -> bool {
     if kept.path != c.path {
         return false;
-    }
-    if kept.line.is_some() && kept.line == c.line {
-        return true;
     }
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     norm(&kept.body) == norm(&c.body)
@@ -1576,8 +1572,12 @@ mod review_scope_tests {
     fn decided_comments_are_not_redrafted_by_a_summarizer_rerun() {
         use super::same_draft_comment;
         let k = kept(Some("a.rs"), Some(10), "Unchecked unwrap");
-        // Re-worded on the same line → the same comment.
+        // Same line alone cannot transfer a posting decision to another claim.
         assert!(same_draft_comment(
+            &k,
+            &draft(Some("a.rs"), Some(11), "Unchecked unwrap")
+        ));
+        assert!(!same_draft_comment(
             &k,
             &draft(Some("a.rs"), Some(10), "unwrap may panic")
         ));

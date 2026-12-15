@@ -118,11 +118,9 @@ fn a_failed_verifier_keeps_every_reviewer_finding_marked_unverified() {
         .all(|c| !c.body[UNVERIFIED_MARK.len()..].starts_with(UNVERIFIED_MARK)));
 }
 
-/// Item 3: one claim the verifier did not account for no longer errors the
-/// whole review — the verified comments stand, the claim is carried forward
-/// unverified (and still counts), and coverage is reported.
+/// Retain partial results but require complete accounting before publication.
 #[test]
-fn one_uncovered_claim_is_carried_forward_not_fatal() {
+fn one_uncovered_claim_is_carried_forward_and_blocks_publication() {
     let b = vec![vec![
         finding("a.ts", 1, "bug", "first"),
         finding("a.ts", 40, "warn", "second"),
@@ -141,7 +139,7 @@ fn one_uncovered_claim_is_carried_forward_not_fatal() {
         ),
     ];
     let s = settle(parsed, &b, None);
-    assert!(!s.incomplete);
+    assert!(s.incomplete);
     assert_eq!((s.accounted, s.total, s.unverified), (2, 3, 1));
     assert_eq!(s.comments.len(), 2, "one verified + one carried");
     assert!(!is_unverified(&s.comments[0].body));
@@ -155,7 +153,9 @@ fn one_uncovered_claim_is_carried_forward_not_fatal() {
         "{COVERAGE_NOTE_PREFIX}2 of 3 reviewer claims verified; 1 carried forward unverified"
     )));
     let done = vec![agent("correctness", "done")];
-    assert_eq!(incomplete_reason(&s, None, None, &done), None);
+    assert!(incomplete_reason(&s, None, None, &done)
+        .unwrap()
+        .contains("exactly once"));
 }
 
 /// Anti-laundering: an unknown id is not coverage, a repeated id counts
@@ -176,6 +176,7 @@ fn unknown_duplicate_and_unevidenced_ids_never_count_as_coverage() {
         verdict(&["batch:1:claim:2"], "verified", None),
     ];
     let s = settle(parsed, &b, None);
+    assert!(s.incomplete);
     assert_eq!((s.accounted, s.total), (1, 2));
     assert_eq!(s.unverified, 1);
     assert!(s

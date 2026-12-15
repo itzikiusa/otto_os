@@ -1,4 +1,4 @@
-import type { McpApproval } from './api/types.ts';
+import type { McpApproval, McpUpdateWorkflowResult } from './api/types.ts';
 
 /** Dual-identity tools. General approval rules cover only the bot. */
 export function slackBotTool(name: string): boolean {
@@ -26,5 +26,21 @@ export function canOfferRule(a: McpApproval): boolean {
       (!('as' in args) || (typeof args.as === 'string' && args.as.trim() === 'bot'));
   } catch {
     return false;
+  }
+}
+
+// Only the built-in tool has a server-computed diff in the detail. Preserve
+// any policy explanation before it. Older cards use the plain text fallback.
+export function workflowApproval(a: McpApproval) {
+  if (a.kind !== 'tool_call' || a.server_id || a.server_name !== 'otto' ||
+      a.tool?.replace(/^otto\./, '') !== 'update_workflow' || !a.detail) return null;
+  const start = a.detail.indexOf('{');
+  if (start < 0) return null;
+  try {
+    const diff = JSON.parse(a.detail.slice(start)) as McpUpdateWorkflowResult;
+    if (diff.saved || !diff.preview_hash || !Array.isArray(diff.changes) || !diff.changes.length) return null;
+    return { message: a.detail.slice(0, start).trim(), diff };
+  } catch {
+    return null;
   }
 }

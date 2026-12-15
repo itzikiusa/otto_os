@@ -284,6 +284,7 @@ async fn workspace_default_provider_wins_over_global_claude_for_goals_and_explic
     .await;
     assert!(checks_plan.cfg_override.is_none());
     let launched = Launched {
+        label: "r1".into(),
         repo_id: "r1".into(),
         worktree: dir.path().to_string_lossy().into_owned(),
         review_id: "rv-1".into(),

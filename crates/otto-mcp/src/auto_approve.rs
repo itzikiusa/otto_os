@@ -155,7 +155,12 @@ fn targets(rule: &McpAutoApproveRule, call: &AutoApproveCall) -> bool {
     match rule.target_kind.as_str() {
         TARGET_TOOL => rule.target == call.tool && (!call.irreversible || rule.allow_irreversible),
         // A category never reaches an irreversible tool, whatever the flag says.
-        TARGET_CATEGORY => !call.irreversible && call.category == Some(rule.target.as_str()),
+        // Existing workflow category rules must not silently authorize rewriting future prompts.
+        TARGET_CATEGORY => {
+            call.tool != "update_workflow"
+                && !call.irreversible
+                && call.category == Some(rule.target.as_str())
+        }
         _ => false,
     }
 }

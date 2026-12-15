@@ -7,6 +7,14 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.0
 
+#### 0.8.0-rc.3
+
+- **Review the current PR.** Otto keeps each review’s evidence separate, checks earlier decisions and reviews the full diff. Goals work without a message. Incomplete reviews identify the affected repository, withhold the score and skip automatic posting.
+- **Edit workflow prompts through MCP.** Preview each change and approve it in Otto, or turn on Auto-approve for the workflow editing tool. Saving creates a version without starting a run.
+- **Open paired computers sooner.** Otto can show the verified remote page while other resources load. Connection errors now tell you whether the certificate matched.
+
+This is a release candidate. Signed upgrades and pairing in the installed app still need confirmation.
+
 #### 0.8.0-rc.2
 
 - **Cut static security false alarms across IDE languages and 180+ frameworks.** Otto now runs a deterministic, zero-AI Tree-sitter verification pass with opt-in method-level soundness and declarative catalogs covering 20+ web, ORM, database, template, and HTTP frameworks per language across Java, Python, JavaScript/TypeScript/Angular/Svelte, Go, Rust, C#, C/C++, and Zig. Editing, adding, or removing `.java`, `.properties`, or `.gitignore` files runs a full Opengrep scan so cross-file Java verification stays consistent.

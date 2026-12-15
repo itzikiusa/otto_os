@@ -89,16 +89,32 @@ pub(crate) async fn summarize_and_persist(
         agent_findings.len(),
     );
     if let Some(plan) = &plan {
-        let prior = otto_review::history::prior_claims(plan, &ctx.findings_store).await?;
+        let prior =
+            otto_review::history::prior_claims(review_id, plan, &ctx.findings_store).await?;
         if !prior.is_empty() {
             agent_findings.push(prior);
         }
     }
     let agent_findings = agent_findings.as_slice();
     let total_findings: usize = agent_findings.iter().map(|f| f.len()).sum();
-    let context = context.to_string() + &lens_scores_block(&agent_states[..summarizer_idx]);
+    // The verifier may be a retry after a reboot. Restore the same diff,
+    // including for a large PR or a fallback scope assessment.
+    let mut context = context.to_string() + &lens_scores_block(&agent_states[..summarizer_idx]);
+    if let Some(plan) = &plan {
+        if !plan.base_sha.is_empty() {
+            otto_review::restart::ensure_review_diff(&ctx.reviews_store, review_id).await?;
+            let path = std::env::temp_dir().join(format!("otto-review-{review_id}.diff"));
+            context.push_str(&format!(
+                "\nRead the full current diff at {}.",
+                path.display()
+            ));
+        }
+    }
     let summarizer_prompt = summarizer_prompt(&context, summarizer_cfg, agent_findings);
 
+    ctx.reviews_store
+        .set_agent_prompt(review_id, summarizer_idx, &summarizer_prompt)
+        .await?;
     let now = Instant::now();
     let remaining = review_deadline.map(|at| Instant::from_std(at).saturating_duration_since(now));
     let budget = summarizer_budget(total_findings, remaining);
@@ -221,6 +237,7 @@ pub(crate) async fn summarize_and_persist(
         repo_id,
         pr_number,
         parsed,
+        (plan.as_ref(), prior_batch),
         &flag_tripped,
     )
     .await?
@@ -230,7 +247,9 @@ pub(crate) async fn summarize_and_persist(
     if is_cancelled().await {
         return Ok(());
     }
-    otto_review::resolution::resolve_confirmed(&ctx.findings_store, review_id, &fixed).await;
+    if verified && incomplete.is_none() {
+        otto_review::resolution::resolve_confirmed(&ctx.findings_store, review_id, &fixed).await;
+    }
     let stores = (
         &ctx.reviews_store,
         &ctx.findings_store,
@@ -254,6 +273,7 @@ async fn persist_comments(
     repo_id: &Id,
     pr_number: u64,
     parsed: Vec<otto_review::engine::DraftComment>,
+    (plan, prior_batch): (Option<&otto_core::domain::ReviewScopePlan>, usize),
     flag_tripped: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Vec<String>>> {
     // 6. Persist draft comments AND promote each into a tracked workflow Finding
@@ -273,9 +293,11 @@ async fn persist_comments(
         .into_iter()
         .filter(|k| k.state != CommentState::Draft || k.posted)
         .collect();
-    // File contents read for fingerprint anchoring, one read per path.
-    let mut anchor_files: std::collections::HashMap<String, Option<Vec<String>>> =
-        std::collections::HashMap::new();
+    let frozen = ctx
+        .findings_store
+        .frozen_prior(review_id)
+        .await?
+        .unwrap_or_default();
     for (n, c) in parsed.into_iter().enumerate() {
         // The flag per comment, the durable status once per batch: the loop
         // inserts comments, so a full review load per comment was O(N²).
@@ -310,15 +332,28 @@ async fn persist_comments(
             pr_number,
             repo_path,
         );
+        let prior = plan
+            .filter(|_| !c.suppressed() && !otto_review::verification::is_unverified(&c.body))
+            .and_then(|plan| {
+                let mut matched = plan.prior_findings.iter().enumerate().filter(|(i, _)| {
+                    c.source_ids
+                        .contains(&otto_review::engine::raw_claim_id(prior_batch, *i))
+                });
+                let (_, first) = matched.next()?;
+                if matched.next().is_some() {
+                    return None;
+                }
+                frozen.iter().find(|f| f.id == first.finding_id)
+            });
         let fp = otto_review::promote::promote_finding(
             stores,
             at,
             &c,
             &comment_id,
             &seen_fingerprints,
-            &mut anchor_files,
+            prior,
         )
-        .await;
+        .await?;
         seen_fingerprints.push(fp);
     }
     Ok(Some(seen_fingerprints))
@@ -365,10 +400,10 @@ impl SummarizerTurn<'_> {
         &self,
         agent_states: &mut [otto_core::domain::ReviewAgentState],
     ) -> std::result::Result<Vec<otto_review::engine::DraftComment>, String> {
-        let text = self
-            .drive(agent_states)
-            .await
-            .map_err(|e| otto_core::text::clip_chars(e.trim(), 200))?;
+        let started = Instant::now();
+        let result = self.drive(agent_states).await;
+        tracing::info!(review=%self.review_id,elapsed_ms=started.elapsed().as_millis() as u64,remaining_ms=self.deadline.saturating_duration_since(Instant::now()).as_millis() as u64,success=result.is_ok(),"verifier attempt ended");
+        let text = result.map_err(|e| otto_core::text::clip_chars(e.trim(), 200))?;
         otto_review::summarizer::parse_summarizer_comments(
             self.review_id,
             &mut agent_states[self.row],
@@ -457,7 +492,9 @@ impl SummarizerTurn<'_> {
             flag_tripped,
             || review_is_cancelled(ctx, review_id),
         );
+        let requested = Instant::now();
         let publish = move |sid: String| async move {
+            tracing::info!(review=%review_id,session=%sid,wait_and_start_ms=requested.elapsed().as_millis() as u64,"verifier ready");
             let row = &mut agent_states[summarizer_idx];
             (row.session_id, row.thread) = (Some(sid.clone()), self.threads.is_some());
             ctx.reviews_store
@@ -500,6 +537,7 @@ impl SummarizerTurn<'_> {
             _ = tokio::time::sleep_until(deadline) => return Err(DEADLINE_EXCEEDED.into()),
             a = ctx.manager.admit_background("review_summarizer") => a,
         };
+        tracing::info!(review=%review_id,admission_ms=requested.elapsed().as_millis() as u64,"verifier admitted");
         admission.stamp(&mut attempt.meta);
         let prompt = attempt.prompt(summarizer_prompt);
         let turn = crate::agent_session::run_session_turn_with(

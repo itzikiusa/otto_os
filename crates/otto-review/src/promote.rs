@@ -5,7 +5,7 @@
 use otto_core::Id;
 
 /// Where a finding lands: `(review_id, workspace_id, repo_id, pr_number,
-/// repo_path)` — the checkout is read for the flagged line's text.
+/// repo_path)`. The checked-out line alone cannot identify a cause.
 pub type FindingAt<'a> = (&'a Id, &'a str, &'a Id, u64, &'a str);
 
 /// Promote one draft comment into a tracked workflow Finding (created →
@@ -15,13 +15,13 @@ pub async fn promote_finding(
         &otto_state::ReviewFindingsRepo,
         &otto_state::FindingEventsRepo,
     ),
-    (review_id, workspace_id, repo_id, pr_number, repo_path): FindingAt<'_>,
+    (review_id, workspace_id, repo_id, pr_number, _repo_path): FindingAt<'_>,
     c: &crate::engine::DraftComment,
     comment_id: &Id,
     seen_fingerprints: &[String],
-    anchor_files: &mut std::collections::HashMap<String, Option<Vec<String>>>,
-) -> String {
-    // PR #0 is the local-review sentinel → dedup within the review, not across PRs.
+    prior: Option<&otto_core::finding::Finding>,
+) -> otto_core::Result<String> {
+    // PR #0 is the local-review sentinel, separate from every numbered PR.
     let pr_opt = if pr_number == 0 {
         None
     } else {
@@ -40,45 +40,40 @@ pub async fn promote_finding(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| c.body.clone());
     let reasoning = c.reasoning.clone().unwrap_or_default();
-    // Stable (v2) fingerprint anchored on the flagged code line's text (or
-    // the title), NOT the summarizer's re-worded body — see
-    // `compute_finding_fingerprint`. The legacy body hash rides along so
-    // rows stored before v2 are recognized and re-keyed, not duplicated.
-    let legacy_fp = otto_state::review_findings::compute_fingerprint(
-        repo_id,
-        pr_number,
-        c.path.as_deref(),
-        c.category.as_deref(),
-        &c.body,
+    // A line identifies a place, not a defect. An explicit, verified
+    // prior source id is the evidence for a reworded or moved claim.
+    // Otherwise match the cause and remedy, independent of line and title.
+    let key = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let identity = format!(
+        "claim:{}\0{}",
+        key(&c.body),
+        key(c.suggested_fix.as_deref().unwrap_or(""))
     );
-    let line_text = match (c.path.as_deref(), c.line) {
-        (Some(p), Some(l)) => {
-            crate::engine::anchored_line_text(repo_path, p, l, anchor_files).await
-        }
-        _ => None,
-    };
-    let anchor = otto_state::review_findings::finding_anchor(line_text.as_deref(), &title, &c.body);
-    let mut fp = otto_state::review_findings::compute_finding_fingerprint(
-        repo_id,
-        pr_number,
-        c.path.as_deref(),
-        c.category.as_deref(),
-        &anchor,
-    );
-    if seen_fingerprints.contains(&fp) {
-        // A second, distinct finding on the same line/category in this run:
-        // disambiguate by title so it is not folded into the first one.
-        let titled = format!(
-            "{anchor}|{}",
-            otto_state::review_findings::normalize_anchor_text(&title)
-        );
-        fp = otto_state::review_findings::compute_finding_fingerprint(
+    let fingerprint = |key: &str| {
+        otto_state::review_findings::compute_finding_fingerprint(
             repo_id,
             pr_number,
             c.path.as_deref(),
             c.category.as_deref(),
-            &titled,
-        );
+            key,
+        )
+    };
+    let mut fp = prior
+        .filter(|f| {
+            f.repo_id == *repo_id
+                && f.workspace_id == workspace_id
+                && f.pr_number == pr_opt
+                && !seen_fingerprints.contains(&f.fingerprint)
+        })
+        .map(|f| f.fingerprint.clone())
+        .unwrap_or_else(|| fingerprint(&identity));
+    if seen_fingerprints.contains(&fp) {
+        fp = fingerprint(&format!(
+            "{identity}\0{}\0{:?}\0{}",
+            evidence,
+            c.line,
+            seen_fingerprints.len()
+        ));
     }
     // Anchor the finding to a sane (line, line_end) span — an end without a
     // start, or an inverted/degenerate range, collapses appropriately.
@@ -103,24 +98,19 @@ pub async fn promote_finding(
         fingerprint: &fp,
         run_id: review_id,
     };
-    match findings.upsert_tracked(&nf, Some(&legacy_fp)).await {
-        Ok((f, created)) => {
-            if created {
-                // Anchor the audit trail + link the originating comment id.
-                let _ = events
-                    .append(
-                        &f.id,
-                        &f.workspace_id,
-                        "created",
-                        "review",
-                        None,
-                        Some("open"),
-                        serde_json::json!({ "comment_id": comment_id }),
-                    )
-                    .await;
-            }
-        }
-        Err(e) => tracing::warn!(review = %review_id, "persist finding failed: {e}"),
+    let (f, created) = findings.record(&nf, None, Some(comment_id)).await?;
+    if created {
+        events
+            .append(
+                &f.id,
+                &f.workspace_id,
+                "created",
+                "review",
+                None,
+                Some("open"),
+                serde_json::json!({ "comment_id": comment_id }),
+            )
+            .await?;
     }
-    fp
+    Ok(fp)
 }

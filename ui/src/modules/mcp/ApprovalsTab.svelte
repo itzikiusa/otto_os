@@ -40,7 +40,7 @@
   import { userLabel } from '../../lib/userLabel';
   import { scrollBehavior } from '../../lib/motion';
   import { approvalTriageAction } from './approvalKeys';
-  import { canOfferRule, slackBotTool } from '../../lib/mcpApprovals';
+  import { canOfferRule, slackBotTool, workflowApproval } from '../../lib/mcpApprovals';
   import { slackMessage } from '../../lib/slackMessage';
   import SlackMessage from './SlackMessage.svelte';
   import SlackRuleCheck from './SlackRuleCheck.svelte';
@@ -431,6 +431,7 @@
     <div class="list">
       {#each approvals as a (a.id)}
         {@const post = slackMessage(a)}
+        {@const workflow = workflowApproval(a)}
         <div
           class="ap-card"
           class:triage-focus={a.status === 'pending' && a.id === focusedId}
@@ -471,6 +472,20 @@
           </div>
           {#if post}
             <SlackMessage {post} raw={prettyArgs(a.args_redacted_json)} />
+          {:else if workflow}
+            <div class="workflow-changes" data-testid="workflow-changes">
+              <p class="detail">{workflow.message}</p>
+              <strong>{workflow.diff.name} · version {workflow.diff.expected_version}</strong>
+              <span class="by">{workflow.diff.workflow_id}</span>
+              {#each workflow.diff.changes as change}
+                <p class="detail"><strong>{change.node_name || change.node_id}</strong>
+                  {change.node_name ? '(' + change.node_id + ')' : ''} · {change.field}</p>
+                <span class="by">Before</span>
+                <pre class="args">{change.old ?? '(unset)'}</pre>
+                <span class="by">After</span>
+                <pre class="args">{change.new}</pre>
+              {/each}
+            </div>
           {:else}
             {#if a.detail}<p class="detail">{a.detail}</p>{/if}
             {#if a.args_redacted_json && a.args_redacted_json !== '{}'}
@@ -639,6 +654,12 @@
     margin: 8px 0 0;
     font-size: var(--fs-m);
     color: var(--text);
+  }
+  .workflow-changes {
+    overflow-wrap: anywhere;
+  }
+  .workflow-changes .args {
+    margin-block: 4px 8px;
   }
   .args {
     margin: 8px 0 0;
