@@ -807,16 +807,6 @@ pub(crate) async fn run_extra_scanners(
     let want_govulncheck = settings.checks.contains(&Check::Vulnerability) && !go_roots.is_empty();
     let want_gosec = settings.checks.contains(&Check::Sast) && !go_roots.is_empty();
     let want_gitleaks = settings.checks.contains(&Check::Secret) && !roots.is_empty();
-    let cargo_locks = if settings.checks.contains(&Check::Vulnerability) {
-        discover_manifest_files(roots, "Cargo.lock")
-    } else {
-        Vec::new()
-    };
-    let maven_poms = if settings.checks.contains(&Check::Vulnerability) {
-        discover_manifest_files(roots, "pom.xml")
-    } else {
-        Vec::new()
-    };
 
     let govulncheck_tool = if want_govulncheck {
         match resolve_govulncheck(
@@ -1170,84 +1160,138 @@ pub(crate) async fn run_extra_scanners(
         }
     }
 
-    // 4. cargo-audit RustSec advisory check (closes RUSTSEC-* gaps missed by Trivy)
-    if !cargo_locks.is_empty() && !cfg!(test) {
-        if let Some(bin) = find_binary("cargo-audit") {
-            let mut total_wall_ms = 0u64;
-            let mut any_ok = false;
-            for (root, lock_path) in &cargo_locks {
-                if cancel.is_cancelled() {
-                    return Err(cancelled());
-                }
-                let args = vec![
-                    "audit".to_owned(),
-                    "--json".to_owned(),
-                    "-f".to_owned(),
-                    lock_path.to_string_lossy().into_owned(),
-                ];
-                let path_env = build_tool_path_env(root, hints);
-                if let Ok(out) =
-                    run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
-                        .await?
-                {
-                    total_wall_ms += out.wall_ms;
-                    if let Ok(parsed) = parse_cargo_audit_report(&out.stdout, root, lock_path) {
-                        any_ok = true;
-                        merge_deduplicated_vuln_findings(findings, parsed);
-                    }
-                }
-            }
-            if any_ok {
-                runs.push(engine_run_with_version(
-                    "cargo-audit",
-                    local_engine_version("local"),
-                    total_wall_ms,
-                ));
-            }
-        }
-    }
-
-    // 5. Scoped osv-scanner for Java Maven pom.xml (closes test/optional scope misses without
-    //    paying npm DB cost or Go open-range false positives)
-    if !maven_poms.is_empty() && !cfg!(test) {
-        if let Some(bin) = find_binary("osv-scanner") {
-            let mut total_wall_ms = 0u64;
-            let mut any_ok = false;
-            for (root, pom_path) in &maven_poms {
-                if cancel.is_cancelled() {
-                    return Err(cancelled());
-                }
-                let args = vec![
-                    "scan".to_owned(),
-                    "source".to_owned(),
-                    "--format=json".to_owned(),
-                    format!("--lockfile=pom.xml:{}", pom_path.to_string_lossy()),
-                ];
-                let path_env = build_tool_path_env(root, hints);
-                if let Ok(out) =
-                    run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
-                        .await?
-                {
-                    total_wall_ms += out.wall_ms;
-                    if let Ok(parsed) =
-                        parse_osv_pom_report(&out.stdout, root, pom_path, settings.include_tests)
-                    {
-                        any_ok = true;
-                        merge_deduplicated_vuln_findings(findings, parsed);
-                    }
-                }
-            }
-            if any_ok {
-                runs.push(engine_run_with_version(
-                    "osv-scanner",
-                    local_engine_version("local"),
-                    total_wall_ms,
-                ));
-            }
-        }
+    if settings.checks.contains(&Check::Vulnerability) && !cfg!(test) {
+        run_extra_sca_enrichment(
+            roots,
+            settings.include_tests,
+            hints,
+            timeout,
+            findings,
+            runs,
+            cancel,
+        )
+        .await?;
     }
 
     Ok(truncated)
+}
+
+async fn run_extra_sca_enrichment(
+    roots: &[PathBuf],
+    include_tests: bool,
+    hints: &RuntimeHints,
+    timeout: Duration,
+    findings: &mut Vec<Finding>,
+    runs: &mut Vec<EngineRun>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let cargo_locks = discover_manifest_files(roots, "Cargo.lock");
+    if !cargo_locks.is_empty() {
+        run_cargo_audit_enrichment(&cargo_locks, hints, timeout, findings, runs, cancel).await?;
+    }
+    let maven_poms = discover_manifest_files(roots, "pom.xml");
+    if !maven_poms.is_empty() {
+        run_osv_pom_enrichment(
+            &maven_poms,
+            include_tests,
+            hints,
+            timeout,
+            findings,
+            runs,
+            cancel,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn run_cargo_audit_enrichment(
+    cargo_locks: &[(PathBuf, PathBuf)],
+    hints: &RuntimeHints,
+    timeout: Duration,
+    findings: &mut Vec<Finding>,
+    runs: &mut Vec<EngineRun>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let Some(bin) = find_binary("cargo-audit") else {
+        return Ok(());
+    };
+    let mut total_wall_ms = 0u64;
+    let mut any_ok = false;
+    for (root, lock_path) in cargo_locks {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let args = vec![
+            "audit".to_owned(),
+            "--json".to_owned(),
+            "-f".to_owned(),
+            lock_path.to_string_lossy().into_owned(),
+        ];
+        let path_env = build_tool_path_env(root, hints);
+        if let Ok(out) =
+            run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel).await?
+        {
+            total_wall_ms += out.wall_ms;
+            if let Ok(parsed) = parse_cargo_audit_report(&out.stdout, root, lock_path) {
+                any_ok = true;
+                merge_deduplicated_vuln_findings(findings, parsed);
+            }
+        }
+    }
+    if any_ok {
+        runs.push(engine_run_with_version(
+            "cargo-audit",
+            local_engine_version("local"),
+            total_wall_ms,
+        ));
+    }
+    Ok(())
+}
+
+async fn run_osv_pom_enrichment(
+    maven_poms: &[(PathBuf, PathBuf)],
+    include_tests: bool,
+    hints: &RuntimeHints,
+    timeout: Duration,
+    findings: &mut Vec<Finding>,
+    runs: &mut Vec<EngineRun>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let Some(bin) = find_binary("osv-scanner") else {
+        return Ok(());
+    };
+    let mut total_wall_ms = 0u64;
+    let mut any_ok = false;
+    for (root, pom_path) in maven_poms {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let args = vec![
+            "scan".to_owned(),
+            "source".to_owned(),
+            "--format=json".to_owned(),
+            format!("--lockfile=pom.xml:{}", pom_path.to_string_lossy()),
+        ];
+        let path_env = build_tool_path_env(root, hints);
+        if let Ok(out) =
+            run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel).await?
+        {
+            total_wall_ms += out.wall_ms;
+            if let Ok(parsed) = parse_osv_pom_report(&out.stdout, root, pom_path, include_tests) {
+                any_ok = true;
+                merge_deduplicated_vuln_findings(findings, parsed);
+            }
+        }
+    }
+    if any_ok {
+        runs.push(engine_run_with_version(
+            "osv-scanner",
+            local_engine_version("local"),
+            total_wall_ms,
+        ));
+    }
+    Ok(())
 }
 
 fn discover_manifest_files(roots: &[PathBuf], file_name: &'static str) -> Vec<(PathBuf, PathBuf)> {
