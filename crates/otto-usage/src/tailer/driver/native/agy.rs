@@ -1,8 +1,7 @@
 //! Read Antigravity's authoritative per-conversation SQLite usage snapshots.
 //! Connections are read-only and never migrate or modify a provider database.
 use otto_transcript::agy::{
-    default_agy_conversation_dirs, parse_agy_conversation_blobs_from, parse_agy_trajectory_lineage,
-    AgyParseSeed, AgyUsageRecord,
+    parse_agy_conversation_blobs_from, parse_agy_trajectory_lineage, AgyParseSeed, AgyUsageRecord,
 };
 use sqlx::{Connection, Row};
 use std::path::{Path, PathBuf};
@@ -48,13 +47,9 @@ pub(super) struct Mark {
 }
 
 #[allow(clippy::disallowed_methods)] // Called only from spawn_blocking.
-pub(super) fn discover(home: &Path, extra: Option<&Path>) -> Vec<(PathBuf, Fingerprint)> {
+pub(super) fn discover(dirs: Vec<PathBuf>) -> Vec<(PathBuf, Fingerprint)> {
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let dirs = extra
-        .map(Path::to_path_buf)
-        .into_iter()
-        .chain(default_agy_conversation_dirs(home));
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -338,9 +333,23 @@ mod tests {
     /// when the id appears.
     #[tokio::test]
     async fn a_young_unowned_conversation_waits_for_its_session() {
+        check_late_owner(false).await;
+    }
+
+    #[tokio::test]
+    async fn account_conversations_are_metered_even_before_a_brain_log_exists() {
+        check_late_owner(true).await;
+    }
+
+    async fn check_late_owner(account: bool) {
         let temp = std::env::temp_dir().join(format!("otto-agy-owner-{}", otto_core::new_id()));
         let home = temp.join("home");
-        let path = home.join(".gemini/antigravity-cli/conversations/late-conv.db");
+        let cli_home = if account {
+            temp.join("data/provider-accounts/test")
+        } else {
+            home.clone()
+        };
+        let path = cli_home.join(".gemini/antigravity-cli/conversations/late-conv.db");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(&path)

@@ -5,7 +5,7 @@
   // rollouts); a login Otto has nothing for says so, with why, and so does
   // a stale one. A percent is never shown
   // without its age once it is old (limitsText.ts keeps that rule).
-  import { MediaQuery } from 'svelte/reactivity';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { router } from '../../lib/router.svelte';
   import { limits } from '../../lib/stores/usageLimits.svelte';
@@ -30,7 +30,6 @@
   } from './limitsText';
 
   // One shared poller (lib/stores/usageLimits.svelte.ts) — the Threads sidebar's meter reads it too.
-  const compact = new MediaQuery('(max-width: 640px)');
   const data = $derived(limits.data);
   const error = $derived(limits.error);
   const loading = $derived(limits.loading);
@@ -99,7 +98,7 @@
             {#if a.status === 'unknown'}
               <!-- A failed check: the check line below says why (once). -->
               {#if !(a.check?.enabled && a.check.error)}
-                <details class="explanation" open={!compact.current}>
+                <details class="explanation" open={!viewport.navDrawer}>
                   <summary class="small">No reading yet · Why?</summary>
                   <p class="reason small dim" data-testid="limits-unknown">{a.reason ?? 'Otto has no reading for this login.'}</p>
                 </details>

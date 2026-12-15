@@ -164,7 +164,7 @@
   }
 </script>
 
-<section bind:this={section} class="where" aria-labelledby="usage-where-title" data-testid="usage-where">
+<section bind:this={section} class="where" class:models={activeWhere === 'model'} aria-labelledby="usage-where-title" data-testid="usage-where">
   <div class="where-head">
     <h3 id="usage-where-title">{historyOnly ? 'Session history' : 'Where it went'}</h3>
     {#if !historyOnly}
@@ -207,6 +207,8 @@
 </section>
 
 <style>
+  /* Hold the viewport while the lazy model chart replaces the previous rows. */
+  .where.models { min-block-size: min(440px, 60svh); }
   .where {
     display: flex;
     flex-direction: column;

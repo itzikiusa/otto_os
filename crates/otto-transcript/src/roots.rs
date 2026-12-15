@@ -268,14 +268,16 @@ impl RootsEnv {
                     .codex
                     .push(Root::new(sessions, "codex", RootKind::Account));
             }
-            if brain.is_dir() {
+            // Native usage can precede the first JSONL mirror. Keep the
+            // account root discoverable as soon as its SQLite store exists.
+            if brain.is_dir() || account.join("conversations").is_dir() {
                 roots.agy.push(Root::new(brain, "agy", RootKind::Account));
             }
             let gemini_brain = account
                 .join(".gemini")
                 .join("antigravity-cli")
                 .join("brain");
-            if gemini_brain.is_dir() {
+            if gemini_brain.is_dir() || gemini_brain.with_file_name("conversations").is_dir() {
                 roots
                     .agy
                     .push(Root::new(gemini_brain, "agy", RootKind::Account));

@@ -15,6 +15,7 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import type WhereItWent from './WhereItWent.svelte';
   import { breakdownTitle, summaryParts, tokenSegs } from './tokenParts';
+  import { scrollFocus } from './scrollFocus';
   import { outageTime } from './usageHealth';
   import { budgetHeadsUp, monthOutlook } from './usageOutlook';
 
@@ -44,8 +45,15 @@
   }
 
   const summary = $derived(usage.summary);
-  const scope = $derived(summary?.scope === 'own' || !admin ? 'Your sessions only'
-    : usage.summaryOttoOnly ? 'Otto sessions only' : 'All sessions');
+  const canChangeScope = $derived(admin && summary?.scope !== 'own');
+
+  function changeScope(select: HTMLSelectElement): void {
+    // The native select changes immediately. Keep the displayed scope with
+    // the displayed totals until the new request succeeds, including on error.
+    const ottoOnly = select.value === 'otto';
+    select.value = usage.summaryOttoOnly ? 'otto' : 'all';
+    void usage.setOttoOnly(ottoOnly);
+  }
   const hasUsage = $derived(Boolean(summary && (summary.total_tokens > 0 || summary.total_events > 0 || summary.sessions.length > 0)));
   const unmetered = $derived(summary?.unmetered_session_count ?? 0);
   const cost = $derived(usageUi.chartMetric === 'cost');
@@ -58,8 +66,24 @@
   const paceText = $derived(summary && summary.days > 0 ? formatUsd(summary.total_cost_usd / summary.days) : '');
 </script>
 
+{#snippet scopeLine(days: number)}
+  <div class="scope">
+    {#if canChangeScope}
+      <select class="input" aria-label="Session scope" title="Select All sessions on this Mac to include provider activity that Otto could not match to a session."
+        value={usage.summaryOttoOnly ? 'otto' : 'all'} disabled={usage.loading}
+        onchange={e => changeScope(e.currentTarget)}>
+        <option value="otto">Otto sessions only</option>
+        <option value="all">All sessions on this Mac</option>
+      </select>
+    {:else}
+      Your sessions only
+    {/if}
+    <span>Last {days} days</span>
+  </div>
+{/snippet}
+
 <div class="ov-wrap">
-<div class="ov" class:needsSetup={!!gate}>
+<div class="ov">
   <div class="ov-summary">
     {#if gate}
       {@render gate()}
@@ -75,9 +99,11 @@
       <EmptyState
         icon="chart"
         title="No usage in this window"
-        body={admin && usage.summaryOttoOnly
-          ? 'Choose a longer window or turn off Otto sessions only in More actions.'
+        body={canChangeScope && usage.summaryOttoOnly
+          ? 'Include activity that Otto could not match to a session, or choose a longer window.'
           : 'Choose a longer window. New agent activity will appear here.'}
+        actionLabel={canChangeScope && usage.summaryOttoOnly ? 'Show all sessions on this Mac' : undefined}
+        onaction={() => { if (canChangeScope && !usage.loading) void usage.setOttoOnly(false); }}
       />
     {:else if summary}
       <section class="spend" aria-label="Activity overview" data-testid="usage-spend">
@@ -92,7 +118,7 @@
         {#if hasUsage}
         <div class="headline">
           <div>
-            <p class="scope">{scope} · Last {summary.days} days</p>
+            {@render scopeLine(summary.days)}
             <strong title={summary.total_tokens.toLocaleString() + ' tokens'}>{cost ? '≈ ' + formatUsd(summary.total_cost_usd) : formatCount(summary.total_tokens)}</strong>
             <span>{cost ? 'estimated' : 'tokens'}</span>
           </div>
@@ -131,7 +157,7 @@
           <button class="jump" disabled={!where} onclick={() => where?.jump()}>Jump to breakdown <Icon name="chevronDown" size={12} /></button>
         </div>
         {:else}
-          <p class="scope">{scope} · Last {summary.days} days</p>
+          {@render scopeLine(summary.days)}
           <p class="sub">Otto recorded activity, but no provider reported token counts in this window.</p>
         {/if}
         {#if unmetered}
@@ -146,8 +172,8 @@
       </section>
     {/if}
   </div>
-  <aside class="ov-side" aria-label="Plan limits">
-    <LazyMount lazy={RemainingLimits} what="plan limits" variant="compact" />
+  <aside class="ov-side" aria-label="Plan limits" use:scrollFocus>
+    <div><LazyMount lazy={RemainingLimits} what="plan limits" variant="compact" /></div>
   </aside>
   <div class="ov-main">
     {#if !gate && summary && (hasUsage || unmetered)}
@@ -212,12 +238,23 @@
   @media (max-width: 1024px) { .jump { display: inline-flex; min-block-size: 44px; } }
   .jump.coverage { display: inline-flex; }
   .ov-main { gap: var(--sp-7); }
+  /* Reserve the spend panel while status and summary arrive in either order. */
+  .ov-summary { min-block-size: 212px; }
+  @container (width < 520px) {
+    .ov-summary { min-block-size: 280px; }
+  }
   .daily { min-block-size: 290px; }
   .ov-tools :global([data-testid="usage-details"]) { background: var(--surface); border: 1px solid var(--separator); box-shadow: none; }
-  /* Plan readings are independent of local history. Keep them reachable
-     while setup, loading and error states replace one another below. */
+  /* A slow plan check must never push the active chart or model selector
+     down the page. Keep the same reading area for one or many accounts. */
   @container (width < 820px) {
-    .needsSetup .ov-side { grid-row: 1; }
+    .ov-side {
+      block-size: clamp(220px, 36svh, 360px);
+      overflow-y: auto;
+      scrollbar-gutter: stable;
+      border-block: 1px solid var(--separator);
+      padding-block: var(--sp-4);
+    }
   }
   @container (min-width: 820px) {
     .ov {
@@ -237,6 +274,8 @@
       padding-inline-start: var(--sp-7);
     }
   }
+  .scope { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); }
+  .scope select { inline-size: auto; max-inline-size: 100%; font-size: var(--fs-s); }
   .spend { gap: var(--sp-3); container-type: inline-size; }
   .spend-head {
     display: flex;

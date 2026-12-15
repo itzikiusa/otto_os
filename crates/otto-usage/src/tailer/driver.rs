@@ -310,6 +310,13 @@ impl UsageTailer {
             .chain(otto_transcript::agy::default_agy_conversation_dirs(
                 &self.home,
             ))
+            .chain(
+                self.roots
+                    .agy
+                    .iter()
+                    .filter(|r| r.kind == RootKind::Account)
+                    .map(|r| r.dir.with_file_name("conversations")),
+            )
             .collect()
     }
 

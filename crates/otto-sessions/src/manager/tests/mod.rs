@@ -2436,6 +2436,22 @@ fn scan_agy_conversation_matches_fresh_unclaimed_cwd() {
         scan_agy_conversation(root, "/work/proj", floor, &none),
         Some("AAA".to_string())
     );
+    // Live SQLite writes can land entirely in the WAL. A stale database
+    // by itself (or a stray sidecar without a database) isn't evidence.
+    let db = root.join("conversations/AAA.db");
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    std::fs::File::open(&db).unwrap().set_modified(old).unwrap();
+    let recent = old + std::time::Duration::from_secs(10);
+    assert_eq!(
+        scan_agy_conversation(root, "/work/proj", recent, &none),
+        None
+    );
+    std::fs::write(root.join("conversations/AAA.db-wal"), b"update").unwrap();
+    assert_eq!(
+        scan_agy_conversation(root, "/work/proj", recent, &none).as_deref(),
+        Some("AAA")
+    );
+    std::fs::write(root.join("conversations/BBB.db-wal"), b"update").unwrap();
     // /other maps to BBB but there is no conversation file → not captured.
     assert_eq!(scan_agy_conversation(root, "/other", floor, &none), None);
     // Already claimed by another session → skip.
