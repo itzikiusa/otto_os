@@ -1,4 +1,5 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
+import { taskEvidence, taskTheme } from './task-evidence';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport, expectNoHorizontalOverflow, openApiEditor, openPage } from './helpers';
 
@@ -49,6 +50,7 @@ test.beforeAll(async () => {
 
 test.beforeEach(async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop-browser', 'desktop-browser only');
+  await taskTheme(page);
   await page.addInitScript(() => localStorage.setItem('otto_rail_expanded', '0'));
 });
 
@@ -60,6 +62,7 @@ test('an empty workspace opens on onboarding, and New request shows the editor',
   await openPage(page, 'api');
   await expect(page.getByText('Create your first request', { exact: true })).toBeVisible();
   await expect(page.getByLabel('Request URL')).toHaveCount(0);
+  await taskEvidence(page, 'api-start', true);
   await page.getByRole('button', { name: 'New request', exact: true }).click();
   await expect(page.getByLabel('Request URL')).toBeFocused();
   await expect(page.locator('.req-tab')).toHaveCount(1);
@@ -119,4 +122,41 @@ test('phone: no horizontal scroll, and the list is one tap away', async ({ page 
   await page.locator('.req-open', { hasText: itemName('Get invoice') }).click();
   await expect(page.getByLabel('Request URL')).toHaveValue(invoiceUrl());
   await expectNoHorizontalOverflow(page);
+});
+
+test('the request bar spans both panes and the phone can return from a response', async ({ page }) => {
+  await page.addInitScript(id => localStorage.setItem('otto_workspace', id), wsFull);
+  let calls = 0;
+  await page.route('**/api-client/execute', r => {
+    calls++;
+    return r.fulfill({ json: {
+      status: 200, status_text: 'OK', headers: [{key:'Content-Type', value:'application/json'}],
+      body: '{"id":"inv_042","status":"paid","currency":"USD","total":8400}', body_base64: '',
+      truncated: false, too_large: false, size_bytes: 65, duration_ms: 84, content_type:'application/json', trace: [],
+    } });
+  });
+  await openApiEditor(page);
+  await page.locator('.req-open', { hasText: itemName('Get invoice') }).click();
+  const url = page.getByLabel('Request URL', { exact: true });
+  await expect(url).toHaveValue(invoiceUrl());
+  await url.fill('https://billing.example.invalid/v1/invoices/inv_042');
+  await url.press('ControlOrMeta+Enter');
+  const response = page.getByRole('region', { name: 'Response', exact: true });
+  await expect(response).toContainText('200');
+  await expect(response).toContainText('inv_042');
+  expect(calls).toBe(1);
+  const work = await page.locator('.work-split').boundingBox();
+  const bar = await page.locator('.request-strip .urlbar').boundingBox();
+  expect(bar!.width).toBeGreaterThan(work!.width - 48);
+  expect(bar!.y + bar!.height).toBeLessThanOrEqual(work!.y);
+  await taskEvidence(page, 'api-send');
+  await page.setViewportSize({ width: 390, height: 844 });
+  const jump = page.getByRole('navigation', { name: 'Request and response' });
+  await jump.getByRole('button', { name: 'Response' }).click();
+  await expect(response).toBeInViewport();
+  await taskEvidence(page, 'api-response-phone');
+  await jump.getByRole('button', { name: 'Edit request' }).click();
+  await expect(url).toBeInViewport();
+  await expect(url).toHaveValue('https://billing.example.invalid/v1/invoices/inv_042');
+  await taskEvidence(page, 'api-request-phone');
 });

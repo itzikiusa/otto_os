@@ -78,9 +78,49 @@ pub async fn browser_read_local_file(
         .map_err(String::from)
 }
 
+// Packaged HTML inherits Tauri's app-wide script policy. Only this fixed
+// bootstrap has a separate origin and script policy. No URL maps to disk.
+pub fn preview(uri: &tauri::http::Uri) -> tauri::http::Response<&'static [u8]> {
+    use tauri::http::Response;
+    if uri.authority().map(|a| a.as_str()) != Some("localhost")
+        || uri.path() != "/file-preview.html"
+        || uri.query().is_some()
+    {
+        return Response::builder().status(404).body(&[][..]).unwrap();
+    }
+    Response::builder()
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header(
+            "Content-Security-Policy",
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
+             style-src 'unsafe-inline'; img-src data:; font-src data:; \
+             base-uri 'none'; form-action 'none'; frame-ancestors tauri://localhost",
+        )
+        .body(&include_bytes!("../../../../ui/public/file-preview.html")[..])
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_has_one_opaque_bootstrap_and_no_file_access() {
+        let get = |url: &str| preview(&url.parse().unwrap());
+        let page = get("otto-preview://localhost/file-preview.html");
+        assert_eq!(page.status(), 200);
+        let csp = page.headers()["content-security-policy"].to_str().unwrap();
+        assert!(csp.starts_with("sandbox allow-scripts; default-src 'none'"));
+        assert!(!csp.contains("allow-same-origin"));
+        for path in [
+            "other/file-preview.html",
+            "localhost/file-preview.html?x",
+            "localhost/etc/passwd",
+        ] {
+            assert_eq!(get(&format!("otto-preview://{path}")).status(), 404);
+        }
+    }
+
     #[test]
     fn file_addresses_preserve_literal_names_and_decode_urls_once() {
         let literal = "/tmp/שלום #20%25.json";

@@ -12,28 +12,36 @@ webview driven by the person, so it loads whatever they navigate to, including
 localhost and private-network pages — the daemon never fetches it and the
 guard does not apply to it.
 
-## Open a local file
+## Open a page or file
 
-On the Mac, paste an absolute path or a local `file://` address into the
-address bar. Spaces and escaped characters are supported. In a web browser,
-use the address bar’s **More browser tools → Open local file…**. The picker
-is also available on desktop. Opening a file does not put its contents into
-a daemon tab, a web request, a bookmark or an agent message.
+Open a new tab with **+**. Type a site address, reopen a tab or pick a bookmark.
+The full page starts in Live when the selected engine is ready. A saved Reader
+preference takes priority. You can switch modes in an open web tab.
 
+- **Connected Mac** (or **Browse this Mac** in the desktop app) lets you find
+  a file on the computer running Otto. You can also paste an absolute path
+  or a local `file://` address into the address bar. For example, from a
+  remote browser paste the full path to a design gallery on the host.
+  The web app uses the signed-in file reader with its existing access rules
+  and a 400 KiB preview limit. It refuses truncated documents.
+- **This device** opens a file picker. The contents stay on the device.
+  This is also useful for a larger file you have locally. The device picker
+  and the desktop app's direct path reader accept up to 16 MiB.
+- File tabs stay in the current pane and clear when you switch workspaces.
+  Paths and file contents aren't saved as shared browser tabs or bookmarks.
 - HTML and Markdown open in an isolated preview. Choose **Source** to see
   the original text and **Preview** to return. HTML scripts are off by default.
   Choose **Run scripts…** for a trusted document with inline JavaScript.
-  Choose **Disable scripts** to turn them off again. Reloading resets this choice.
+  Choose **Disable scripts** to turn them off again. Reloading the file or
+  reopening its tab resets this choice.
   The preview cannot load sibling files or external scripts, so a multi-file
   site can look different. Use a web server for a complete site.
 - For valid JSON, **Source** shows the original and **Format** restores the
   indented view without changing long integers, repeated keys or escapes.
   Invalid JSON remains readable as text. Other UTF-8 files open as text.
-- **Back to browser** restores the web view. **Reload file** rereads a
-  desktop path. If you used the picker, choose **Open file…** and select the
-  file again after editing it on disk. A missing file can be retried.
-  Directories, binary data and files larger than 16 MiB are refused without
-  showing partial content.
+- **Back to browser** closes the file tab. **Reload file** rereads a path.
+  For a device file, use **Open file…** to select an updated copy.
+  If a read fails, correct the address or choose **Retry**.
 
 ## What's in it
 

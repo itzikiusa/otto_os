@@ -1,14 +1,19 @@
-import { prettySource, validJson } from '../../lib/database/blob-text.ts';
-
 export type FileInput = string | File;
 export type LocalDocument = { name: string; text: string; kind: 'HTML' | 'Markdown' | 'JSON' | 'Text'; warning?: string; formatted?: string };
 
-export function localName(address: string): string {
-  if (/^\/(?!\/)/.test(address)) return address.split('/').pop() || address;
+export function localPath(address: string): string {
+  if (/^\/(?!\/)/.test(address)) return address;
   if (!/^file:\/\//i.test(address)) throw new Error('Enter an absolute path or local file URL.');
   const url = new URL(address);
   if (url.hostname || url.search || url.pathname.startsWith('//')) throw new Error('Choose a local file on this computer.');
-  return decodeURIComponent(url.pathname.split('/').pop() || url.pathname);
+  const path = decodeURIComponent(url.pathname);
+  if (!/^\/(?!\/)/.test(path) || path.includes('\0')) throw new Error('Enter a local file path.');
+  return path;
+}
+
+export function localName(address: string): string {
+  const path = localPath(address);
+  return path.split('/').pop() || path;
 }
 
 export async function readFileInput(input: FileInput, readPath: (address: string) => Promise<string>): Promise<LocalDocument> {
@@ -26,6 +31,7 @@ export async function readFileInput(input: FileInput, readPath: (address: string
   if (/\.html?$/i.test(name)) return { name, text, kind: 'HTML' };
   if (/\.(?:md|markdown|mdown)$/i.test(name)) return { name, text, kind: 'Markdown' };
   if (/\.json$/i.test(name)) {
+    const { prettySource, validJson } = await import('../../lib/database/blob-text.ts');
     if (!validJson(text)) return { name, text, kind: 'JSON', warning: 'Invalid JSON. Showing the original source.' };
     const formatted = prettySource(text);
     return formatted === null ? { name, text, kind: 'JSON', warning: 'Too large or deeply nested to indent. Showing source.' }

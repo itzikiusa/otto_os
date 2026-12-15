@@ -14,7 +14,7 @@ Outputs:
   plugin  The Team Performance plugin suites (examples/plugins/
           team-performance), which also read ui/src/lib/tokens.css.
   daemon  macOS daemon crates (macos.yml): anything outside apps/desktop/.
-  desktop macOS Tauri app (macos.yml): apps/desktop/ or macos.yml itself.
+  desktop macOS Tauri app, its embedded preview, or macos.yml itself.
   db_ui   The route-mocked DB Explorer specs in the E2E gate (ui/e2e/gate-specs.ts
           DB_PR_SPECS): the DB module, its stores and helpers, or a DB spec.
 
@@ -51,7 +51,7 @@ PLUGIN = re.compile(
     r"^(?:examples/plugins/team-performance/|ui/src/lib/tokens\.css$"
     r"|ui/package(?:-lock)?\.json$|\.github/workflows/ci\.yml$)"
 )
-DESKTOP = re.compile(r"^(?:apps/desktop/|\.github/workflows/macos\.yml$)")
+DESKTOP = re.compile(r"^(?:apps/desktop/|ui/public/file-preview\.html$|\.github/workflows/macos\.yml$)")
 DB_UI = re.compile(
     r"^ui/(?:src/modules/database/|src/lib/database/|src/lib/stores/database/"
     r"|e2e/(?:desktop-)?db-|e2e/gate-specs\.ts$)"

@@ -3,6 +3,7 @@
   // built from, and per-tool overrides (a tool its groups leave out can be
   // added, one they include can be removed). "All tools" is the Full shape —
   // every tool minus the removed ones.
+  import ToolSelection from './ToolSelection.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -11,6 +12,7 @@
   import type { McpProfile, McpToolGroup } from '../../lib/api/types';
   import {
     draftToReq,
+    selectProfileTools,
     profileAllows,
     profileTools,
     toggleGroup,
@@ -38,6 +40,13 @@
   let open = $state<Record<string, boolean>>({});
   const error = $derived(validateDraft(draft, profiles, editing?.id ?? null));
   const count = $derived(profileTools(groups, draft).length);
+
+  const listed = $derived([...new Set(groups.flatMap(g => g.tools))]);
+  const selected = (tools: string[]) => tools.filter(t => profileAllows(groups, draft, t)).length;
+  function selectListed(all: boolean) {
+    draft = all ? selectProfileTools(groups, draft, listed, true)
+      : { ...draft, all_tools: false, groups: [], include_tools: [], exclude_tools: [] };
+  }
 
   const inGroup = (g: McpToolGroup) => draft.all_tools || draft.groups.includes(g.id);
 
@@ -71,11 +80,13 @@
   </div>
   <label class="toggle-row">
     <input type="checkbox" bind:checked={draft.all_tools} data-testid="mcp-profile-all" />
-    <span><strong>All tools</strong> <span class="dim">— every Otto tool, minus any you remove below</span></span>
+    <span><strong>All tools</strong> <span class="dim">— includes future tools, minus any you remove below</span></span>
   </label>
 
   <div class="field">
     <span class="field-label" id="mcp-profile-groups">Tool groups <span class="dim">· {count} tools listed</span></span>
+    <ToolSelection scope="Listed profile tools" count={selected(listed)} total={listed.length} disabled={busy}
+      canClear={draft.all_tools || !!draft.groups.length || !!draft.include_tools.length} change={selectListed} />
     <ul class="groups" aria-labelledby="mcp-profile-groups">
       {#each groups as g (g.id)}
         <li class="group">
@@ -102,6 +113,8 @@
           </div>
           {#if open[g.id]}
             <p class="dim small g-desc">{g.description}{g.prefixes.length ? ` Also every ${g.prefixes.map((p) => p + '*').join(', ')} tool.` : ''}</p>
+            <ToolSelection scope={g.label} count={selected(g.tools)} total={g.tools.length} disabled={busy}
+              change={all => draft = selectProfileTools(groups, draft, g.tools, all)} />
             <ul class="tools">
               {#each g.tools as t (t)}
                 <li>

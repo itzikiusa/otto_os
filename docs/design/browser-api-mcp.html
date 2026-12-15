@@ -1,0 +1,1031 @@
+<!doctype html>
+<html lang="en" data-scheme="light" data-theme="native">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Otto · Browser / API / MCP</title>
+<style>
+/* Otto design tokens. Themes: native | pro-dark | warm. Scheme: light | dark
+   (data-scheme on <html>; "auto" resolves via prefers-color-scheme in app code).
+   The terminal palette is set separately in Terminal.svelte per theme.
+
+   Only use names defined in this file (or app.css) — `npm run check` runs
+   scripts/ui-guards.mjs, which fails on a var(--x) that is defined nowhere.
+   Canonical set: --bg --bg-sidebar --surface --surface-2 --surface-3 --border
+   --border-strong --hover --text --text-dim --accent(-soft/-text/-solid/
+   -contrast) --danger/--warning/--success/--info (+ -soft, --danger-solid)
+   --status-* (indicators) --fs-* --radius-* --font-ui --font-mono --glass-shadow / --shadow-card / --shadow-xs.
+   Also defined here: --glass-* / --separator / --shadow-card (chrome
+   materials), --scrim / --scrim-soft / --scrim-media + --on-scrim (overlay backdrops and
+   the text on them), --shadow-xs, --accent-soft-strong, --control-border, the
+   .otto-force-dark island, --cat-1…6 (chart
+   series), --term-bg, --worktree(-text), --studio-*, --z-* (layers), --code-* (syntax + find highlights), --dur-* / --ease-out (motion).
+   The full catalogue, with usage rules, is docs/design/guidelines/foundations.md §1.2. */
+
+:root {
+  --font-ui: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', monospace;
+
+  /* Type scale. 11px is the floor for anything a user has to read; smaller
+     sizes are for decorative counters only. The shared primitives in app.css
+     use these; modules migrate onto them over time. */
+  --fs-xs: 11px;
+  --fs-s: 12px;
+  --fs-m: 13px;
+  --fs-l: 15px;
+  --fs-xl: 18px;
+  --fs-2xl: 22px;
+  /* Wordmark / boot screen only — never body or page titles. */
+  --fs-hero: 28px;
+
+  /* Spacing scale (foundations.md §3): 2 px steps to 24, 4 px above. Every
+     padding/margin/gap value sits on it; ui-guards ratchets off-grid px. */
+  --sp-1: 2px;
+  --sp-2: 4px;
+  --sp-3: 6px;
+  --sp-4: 8px;
+  --sp-5: 12px;
+  --sp-6: 16px;
+  --sp-7: 20px;
+  --sp-8: 24px;
+  --sp-9: 32px;
+
+  --radius-s: 5px;
+  --radius-m: 8px;
+  --radius-l: 12px;
+
+  /* A disabled control is the control at this opacity (app.css .btn, .icon-btn,
+     .segmented, .pill-toggle); ui-guards ratchets other literals (foundations §3). */
+  --disabled-opacity: 0.45;
+  /* Minimum touch HIT size on a coarse pointer (layout.md: ≥ 36 px on phone).
+     The global coarse-pointer rule in app.css grows the shared controls; a
+     module control that needs it sets min-block-size: var(--hit-min) inside
+     @media (pointer: coarse) instead of its own number. */
+  --hit-min: 36px;
+  /* Readable column for chat / prose surfaces (Assistant, conversation) —
+     narrower than PageBody's --page-readable (1200px), which is for whole pages of cards/forms. */
+  --prose-readable: 820px;
+  /* The shared reading surface (patterns.md "Reading surface"): prose and
+     conversations sit in a 760 px column, lists and tables in a 1200 px one;
+     tools (terminals, editors, grids) fill. Used through app.css .read-col /
+     .list-col. */
+  --read-col: 760px;
+  --list-col: 1200px;
+
+  /* Layers (docs/design/guidelines/foundations.md §6). Floating UI picks one
+     of these instead of inventing a number; scripts/ui-guards.mjs ratchets
+     z-index literals outside 0–10 (in-pane stacking). Nothing exceeds
+     --z-overlay-max. */
+  --z-sticky: 10; /* in-pane: sticky headers, resize handles */
+  --z-floating-bar: 40; /* FloatingBar over the content column */
+  --z-mobile-nav: 60; /* BottomNav */
+  --z-drawer: 90; /* Drawer (+1 panel) — also the phone "More" overflow and Detail pane sheets */
+  --z-command: 150; /* Palette, ShortcutsOverlay */
+  --z-modal: 200; /* Modal (and ConfirmDialog) */
+  --z-toast: 300; /* Toasts */
+  --z-find: 9000; /* FindInPage */
+  --z-popover-backdrop: 9998; /* ContextMenu / popover click-catcher */
+  --z-popover: 9999; /* ContextMenu, NotificationBell panel — above sheets */
+  --z-overlay-max: 9999;
+  /* How far the toast stack rises above its resting spot — the floating
+     command bar sets it while its pill floats over the content column. */
+  --toast-lift: 0px;
+
+  /* Motion (foundations.md §8): one short duration + one easing for hovers and
+     entrances; app.css has the matching otto-fade-in / otto-pop-in keyframes. */
+  --dur-fast: 130ms;
+  --dur-enter: 160ms;
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+  --accent: #3b82f6;
+  /* Text/icon colour on an --accent-solid fill (see the warm/dark override). */
+  --accent-contrast: #ffffff;
+
+  /* Status INDICATOR colours (dots, bars, rails). Dark-scheme values here;
+     the light scheme swaps in darker ones below so they also pass as text. */
+  --status-working: #28c840;
+  /* Idle reads as the dimmed text colour of the active theme, never a near-miss grey. */
+  --status-idle: var(--text-dim);
+  --status-exited: #ff5f57;
+  /* Amber "warning/attention" status (ahead-behind, dirty, pending, warn
+     severity): one amber with the --warning tone, so the two can't drift. */
+  --status-warn: var(--warning);
+
+  /* Semantic tones (dark-scheme defaults; light values below). The bare name
+     is TEXT-SAFE: >= 4.5:1 on --bg, --bg-sidebar, --surface, --surface-2,
+     --surface-3 and on its own -soft tint over each, in every theme
+     (unit/tokenContrast.test.ts enforces it). Use -soft for tinted backgrounds/chips and
+     --danger-solid for a filled destructive button carrying white text. */
+  --danger: #ffa49f;
+  --warning: #e3b64a;
+  --success: #5dd372;
+  --info: #8ac1ff;
+  --danger-solid: #c42b22;
+  /* Text/icon on a --danger-solid fill (the confirm sheet's red button). */
+  --danger-contrast: #ffffff;
+
+  /* Derived tokens. Declared once: they resolve on <html> against whichever
+     theme block (or custom accent) is active, so every theme gets them. */
+  --danger-soft: color-mix(in srgb, var(--danger) 14%, transparent);
+  --warning-soft: color-mix(in srgb, var(--warning) 14%, transparent);
+  --success-soft: color-mix(in srgb, var(--success) 14%, transparent);
+  --info-soft: color-mix(in srgb, var(--info) 14%, transparent);
+  --status-warn-soft: color-mix(in srgb, var(--status-warn) 14%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  /* A stronger accent tint for a selected row that must still read when it
+     also hovers, or a drop target under a drag. */
+  --accent-soft-strong: color-mix(in srgb, var(--accent) 22%, transparent);
+  /* The rest of the accent ladder: a barely-there wash (hover on accent rows,
+     drop targets) and two line strengths (accent borders/outlines/rings).
+     Hand-typed `color-mix(var(--accent) N%)` is ratcheted (accent-mix-literal). */
+  --accent-faint: color-mix(in srgb, var(--accent) 6%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 40%, transparent);
+  --accent-line-strong: color-mix(in srgb, var(--accent) 60%, transparent);
+  /* Accent as TEXT (links, accent labels): pulled toward --text so it clears
+     4.5:1 in every theme, a user-picked custom accent included. */
+  --accent-text: color-mix(in srgb, var(--accent) 62%, var(--text));
+  /* Accent as a FILL under --accent-contrast text (primary buttons). */
+  --accent-solid: color-mix(in srgb, var(--accent) 84%, black);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent);
+  --border-strong: color-mix(in srgb, var(--text) 22%, transparent);
+  /* The outline of an interactive control (text inputs, selects, input
+     groups): >= 3:1 against --bg, --surface and --surface-2 (WCAG 1.4.11
+     non-text contrast), where the decorative --border is not. Light schemes
+     set a measured value below (unit/tokenContrast.test.ts). */
+  --control-border: color-mix(in srgb, var(--text) 34%, transparent);
+
+  /* Design Hall studio identity — the categorical fill of a studio's BADGE
+     TILE only (a 16–28px square behind a --studio-glyph icon, always shown
+     next to the studio's name). Never text, never large areas, never status.
+     Each fill keeps the white glyph at >= 3:1 (graphics contrast) and reads on
+     both schemes, so there is one set for every theme. */
+  --studio-frames: #2563eb;
+  --studio-graphics: #ea580c;
+  --studio-site: #16a34a;
+  --studio-3d: #7c3aed;
+  --studio-whiteboard: #d97706;
+  --studio-brand: #db2777;
+  --studio-spatial: #0d9488;
+  --studio-glyph: #ffffff;
+
+  /* Git worktree identity (a branch checked out in ANOTHER worktree): violet,
+     so it never reads as the local-branch accent. --worktree is the indicator
+     (pip fill, tints, borders); --worktree-text is text-safe (>= 4.5:1 on
+     --surface/--surface-2 and on its own 18% tint). Light values below. */
+  --worktree: #a78bfa;
+  --worktree-text: #c4b5fd;
+
+  /* Categorical chart series (bars, stacked segments, legend swatches) —
+     GRAPHICS only (>= 3:1 on --surface), never text or status. Always pair a
+     series with its legend label. Light values below. */
+  --cat-1: #6cb2ff;
+  --cat-2: #e3b341;
+  --cat-3: #3fcf8e;
+  --cat-4: #b18cff;
+  --cat-5: #ff8fb1;
+  --cat-6: #5ad1d1;
+
+  /* Sidebar redesign (sidebars/redesign.md "New tokens"). Native Dark values
+     here; other themes set their own --sel-fill.
+     --sel-fill / --sel-edge  the raised neutral selection pill (Rail,
+                              list-pane rows, Side-panel strip): a state
+                              carried by weight + edge too, never fill alone
+     --field-fill             the quiet filled search field (no border)
+     --tint-<group>           Navigator group icon tints — aliases of --cat-*
+                              so the palette doesn't grow; GRAPHICS only
+     --knock                  the check / ✕ / ! knocked out of a status glyph
+     --run-track              the running ring's track (the arc is
+                              --status-working)
+     --env-dev / --env-prod   the workspace environment dot (always with the word)
+     --badge-*                live Navigator / Rail / BottomNav badges */
+  --sel-fill: #272732;
+  --sel-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.07);
+  --field-fill: rgba(255, 255, 255, 0.07);
+  --tint-work: var(--cat-1);
+  --tint-automate: var(--cat-4);
+  --tint-build: var(--cat-2);
+  --tint-infra: var(--cat-6);
+  --tint-insight: var(--cat-5);
+  --knock: #1b1b20;
+  --run-track: color-mix(in srgb, var(--status-working) 25%, transparent);
+  --env-dev: #3fcf8e;
+  --env-prod: #ff8a83;
+  --badge-needs-bg: #4a3d1e;
+  --badge-needs-text: #f2cb6b;
+  --badge-fail-bg: #4d2a29;
+  --badge-fail-text: #ffb3ae;
+  --badge-solid-needs: #e3b64a;
+  --badge-solid-fail: #ff8a83;
+  --badge-solid-text: #1b1b20;
+
+  /* Code (highlight.js tokens + find-in-page highlights). Every --code-* text
+     colour is >= 4.5:1 on --surface, --surface-2 and --surface-3 in its scheme
+     (docs/design/guidelines/foundations.md §1.4). Light values below. */
+  --code-keyword: #d08bf7;
+  --code-string: #6ee787;
+  --code-number: #f4a261;
+  --code-builtin: #56c8d8;
+  --code-attr: #7dc4ff;
+  --code-fn: #ffd166;
+  --code-var: #ff8fa3;
+  --code-meta: #a8b3cf;
+  --code-find: #ffd54a;
+  --code-find-current: #ff9800;
+  --code-find-text: #1a1a1a;
+
+  /* Native form controls (checkboxes, radios, scrollbars, date pickers,
+     select popups) follow the scheme and tint with the theme accent, so a
+     dark page never shows a white system checkbox. */
+  color-scheme: dark;
+  accent-color: var(--accent);
+}
+
+/* Light-scheme tones (Pro Dark is always dark, whatever the scheme says).
+   The status indicators share the text-safe tone where the value is the same,
+   so the two can never drift apart. */
+html[data-scheme='light']:not([data-theme='pro-dark']) {
+  color-scheme: light;
+  --danger: #a7221e;
+  --warning: #804c00;
+  --success: #17662a;
+  --info: #0855af;
+  --status-working: var(--success);
+  --status-idle: var(--text-dim);
+  --status-exited: var(--danger);
+  --status-warn: var(--warning);
+  --worktree: #7c3aed;
+  --worktree-text: #6d28d9;
+  --cat-1: #1f6fd1;
+  --cat-2: #b26a00;
+  --cat-3: #178a4c;
+  --cat-4: #7a4fd6;
+  --cat-5: #c2417a;
+  --cat-6: #0f8a8a;
+  --sel-fill: #ffffff;
+  --sel-edge:
+    0 0 0 0.5px rgba(0, 0, 0, 0.07),
+    0 1px 2px rgba(0, 0, 0, 0.08);
+  --field-fill: rgba(0, 0, 0, 0.055);
+  --knock: #ffffff;
+  --run-track: color-mix(in srgb, var(--status-working) 22%, transparent);
+  --env-dev: #178a4c;
+  --env-prod: #b3261e;
+  --badge-needs-bg: #f7e5c3;
+  --badge-needs-text: #6b3f00;
+  --badge-fail-bg: #f6d9d7;
+  --badge-fail-text: #8f1c18;
+  --badge-solid-needs: #9a5200;
+  --badge-solid-fail: #b3261e;
+  --badge-solid-text: #ffffff;
+  --code-keyword: #8e24c8;
+  --code-string: #166b2c;
+  --code-number: #a8470c;
+  --code-builtin: #0b6e6e;
+  --code-attr: #0a58b8;
+  --code-fn: #7c4d00;
+  --code-var: #b4234a;
+  --code-meta: #525d73;
+}
+
+/* ---------- Native theme (default) ---------- */
+
+html[data-theme='native'][data-scheme='light'] {
+  --bg: #f8f8fa;
+  --bg-sidebar: #f0f0f4;
+  --surface: #ffffff;
+  --surface-2: #f3f3f7;
+  --surface-3: #e8e8ef;
+  --border: rgba(15, 15, 20, 0.09);
+  --text: #141418;
+  /* --text-dim and --accent-text are measured to clear 4.5:1 on every
+     surface AND on the --accent-soft / --accent-soft-strong tints over them
+     (a selected row on --surface-3) — tokenContrast.test.ts. */
+  --text-dim: #535360;
+  --accent: #0066e6;
+  --accent-text: color-mix(in srgb, var(--accent) 56%, var(--text));
+  --term-bg: #fbfbfd;
+  --control-border: #86868b;
+}
+
+html[data-theme='native'][data-scheme='dark'] {
+  --bg: #141418;
+  --bg-sidebar: #18181e;
+  --surface: #1e1e25;
+  --surface-2: #25252e;
+  --surface-3: #2d2d37;
+  --border: rgba(255, 255, 255, 0.08);
+  --text: #f3f3f6;
+  /* --text-dim and --accent-text are measured to clear 4.5:1 on every
+     surface AND on the --accent-soft / --accent-soft-strong tints over them
+     (a selected row on --surface-3) — tokenContrast.test.ts. */
+  --text-dim: #b4b4c0;
+  --accent-text: color-mix(in srgb, var(--accent) 47%, var(--text));
+  --term-bg: #101014;
+  --control-border: #7a7a88;
+}
+
+/* ---------- Pro Dark theme ---------- */
+
+html[data-theme='pro-dark'][data-scheme='light'],
+html[data-theme='pro-dark'][data-scheme='dark'] {
+  --bg: #111116;
+  --bg-sidebar: #15151c;
+  --surface: #1b1b23;
+  --surface-2: #22222c;
+  --surface-3: #2a2a36;
+  --border: rgba(255, 255, 255, 0.08);
+  --text: #eff0f6;
+  /* --text-dim and --accent-text are measured to clear 4.5:1 on every
+     surface AND on the --accent-soft / --accent-soft-strong tints over them
+     (a selected row on --surface-3) — tokenContrast.test.ts. */
+  --text-dim: #a9a9b8;
+  --accent-text: color-mix(in srgb, var(--accent) 51%, var(--text));
+  --term-bg: #0c0c10;
+  --accent: #6c5ce7;
+  --sel-fill: #262632;
+}
+
+/* ---------- Warm theme ---------- */
+
+html[data-theme='warm'][data-scheme='light'] {
+  --bg: #faf9f7;
+  --bg-sidebar: #f3f1ed;
+  --surface: #ffffff;
+  --surface-2: #f0ede8;
+  --surface-3: #e7e3dc;
+  --border: rgba(60, 50, 30, 0.12);
+  --text: #3d3a35;
+  --text-dim: #59554f;
+  --term-bg: #fbfaf7;
+  --control-border: #87827a;
+  --accent: #0f9d58;
+  /* This green needs a firmer pull toward --text to clear 4.5:1 on
+     --surface-3 and on its own --accent-soft / -soft-strong tints
+     (tokenContrast.test.ts). */
+  --accent-text: color-mix(in srgb, var(--accent) 38%, var(--text));
+}
+
+html[data-theme='warm'][data-scheme='dark'] {
+  --bg: #151412;
+  --bg-sidebar: #191815;
+  --surface: #201e1a;
+  --surface-2: #272520;
+  --surface-3: #302d27;
+  --border: rgba(255, 245, 225, 0.08);
+  --text: #f2eee6;
+  /* Lighter than the other dark themes' dim: the green tint lifts a selected
+     row on --surface-3 the most (tokenContrast.test.ts). */
+  --text-dim: #c2bdb2;
+  --accent-text: color-mix(in srgb, var(--accent) 48%, var(--text));
+  --term-bg: #11100e;
+  --accent: #2bb673;
+  --sel-fill: #2d2a24;
+  /* White on this bright green is 2.61:1 — fill with the accent itself and
+     put dark text on it instead (6.8:1). */
+  --accent-solid: var(--accent);
+  --accent-contrast: #0f1a14;
+}
+
+/* ---------- Ambient backdrop + glass materials ----------
+
+   The ambient backdrop (Settings → Appearance: None / Subtle / Wallpaper) is a
+   soft full-bleed image generated in lib/ambient.ts and set inline on <html>
+   as --ambient-art. It is painted by the shell (seen through the sidebar's
+   blur), by the chrome strips (toolbar / status bar, fixed-attached so it
+   lines up with the sidebar), and by Home's desktop. Every ambient pixel stays
+   inside a scheme luminance band, which is what keeps text on glass AA
+   (unit/ambient.test.ts measures it against these values).
+
+   Glass is for CHROME ONLY — sidebar, toolbar strip, status bar, menus,
+   popovers, the palette, the menu-bar popover. Never behind tables, editors,
+   terminals, logs or forms (foundations.md §7).
+
+   --glass-tint          sidebar material (over the ambient backdrop)
+   --glass-tint-native   sidebar / menu-bar popover over the desktop app's
+                         NATIVE vibrancy (the real desktop, not luminance-
+                         banded, so it keeps the stronger 84% tint)
+   --glass-tint-bar      toolbar strip + status bar (over the ambient)
+   --glass-tint-raised   menus, popovers, palette (over app content)
+   --glass-blur(-raised) the backdrop-filter that goes with them
+   --glass-border        the hairline edge of a floating glass surface
+   --glass-shadow        elevation of a floating glass surface
+   --separator           the quiet hairline between chrome and content
+   --shadow-card         elevation 1: content cards resting on the page */
+:root {
+  --ambient-image: var(--ambient-art, none);
+  --glass-tint: color-mix(in srgb, var(--bg-sidebar) 72%, transparent);
+  --glass-tint-native: color-mix(in srgb, var(--bg-sidebar) 84%, transparent);
+  --glass-tint-bar: color-mix(in srgb, var(--bg) 72%, transparent);
+  --glass-tint-raised: color-mix(in srgb, var(--surface) 90%, transparent);
+  --glass-blur: blur(24px) saturate(1.5);
+  --glass-blur-raised: blur(20px) saturate(1.4);
+  --glass-border: color-mix(in srgb, var(--text) 10%, transparent);
+  --glass-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.06),
+    0 10px 36px rgba(0, 0, 0, 0.16);
+  --separator: color-mix(in srgb, var(--text) 8%, transparent);
+  --shadow-card:
+    0 1px 2px rgba(0, 0, 0, 0.05),
+    0 2px 8px rgba(0, 0, 0, 0.03);
+  /* Elevation 0.5: a tiny lift for pins, handles, swatches and knobs that sit
+     ON a surface (not floating over it). */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.14);
+  /* Dimmed backdrop behind a modal / drawer / bottom sheet; -soft behind the
+     command palette (which stays transparent enough to keep context). */
+  --scrim: rgba(0, 0, 0, 0.4);
+  --scrim-soft: rgba(0, 0, 0, 0.25);
+  /* Gradient/caption veil over an image, video or 3D viewport — the media is
+     the backdrop, so the same in both schemes (text on it is white). */
+  --scrim-media: rgba(0, 0, 0, 0.6);
+  /* Text and icons ON a scrim / media veil (captions, lightbox controls) —
+     the backdrop is always dark, so this is white in every scheme. */
+  --on-scrim: #ffffff;
+  /* The letterbox behind a video, black in every theme like any player. */
+  --media-letterbox: #000000;
+  /* The page a user's own document paints on (an HTML report preview):
+     white in every scheme, as its author designed it. */
+  --paper: #ffffff;
+}
+html[data-scheme='dark'],
+html[data-theme='pro-dark'] {
+  --glass-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.5),
+    0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-card:
+    0 1px 2px rgba(0, 0, 0, 0.28),
+    0 2px 10px rgba(0, 0, 0, 0.12);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --scrim-soft: rgba(0, 0, 0, 0.4);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+/* ---------- Force-dark island ----------
+
+   A widget that is ALWAYS dark whatever the app scheme (the embedded
+   terminal with `forceDark`). In a light scheme its subtree re-declares the
+   dark token set, so everything inside — find bar, overlays, badges, the
+   toolbar — renders dark too, not just the canvas. Derived tokens are
+   re-declared as well: a custom property resolves its var()s where it is
+   DECLARED (on <html>), so the inherited light --hover / --accent-text would
+   otherwise leak in. In a dark scheme nothing changes (the theme's own dark
+   values already apply). */
+html[data-scheme='light']:not([data-theme='pro-dark']) .otto-force-dark {
+  color-scheme: dark;
+  --bg: #141418;
+  --bg-sidebar: #18181e;
+  --surface: #1e1e25;
+  --surface-2: #25252e;
+  --surface-3: #2d2d37;
+  --border: rgba(255, 255, 255, 0.08);
+  --text: #f3f3f6;
+  --text-dim: #b4b4c0;
+  --term-bg: #101014;
+  --sel-fill: #272732;
+  --sel-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.07);
+  --danger: #ffa49f;
+  --warning: #e3b64a;
+  --success: #5dd372;
+  --info: #8ac1ff;
+  --status-working: #28c840;
+  --status-idle: var(--text-dim);
+  --status-exited: #ff5f57;
+  --status-warn: var(--warning);
+  --status-warn-soft: color-mix(in srgb, var(--status-warn) 14%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 14%, transparent);
+  --warning-soft: color-mix(in srgb, var(--warning) 14%, transparent);
+  --success-soft: color-mix(in srgb, var(--success) 14%, transparent);
+  --info-soft: color-mix(in srgb, var(--info) 14%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --accent-soft-strong: color-mix(in srgb, var(--accent) 22%, transparent);
+  --accent-faint: color-mix(in srgb, var(--accent) 6%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 40%, transparent);
+  --accent-line-strong: color-mix(in srgb, var(--accent) 60%, transparent);
+  --accent-text: color-mix(in srgb, var(--accent) 47%, var(--text));
+  --hover: color-mix(in srgb, var(--text) 7%, transparent);
+  --border-strong: color-mix(in srgb, var(--text) 22%, transparent);
+  --control-border: #7a7a88;
+  --separator: color-mix(in srgb, var(--text) 8%, transparent);
+  --glass-border: color-mix(in srgb, var(--text) 10%, transparent);
+  --glass-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.5),
+    0 12px 40px rgba(0, 0, 0, 0.5);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+  color: var(--text);
+}
+
+/* Reduced transparency (the system setting, or Settings → Appearance): every
+   glass surface is its opaque token and the ambient backdrop is off. */
+html[data-transparency='reduced'] {
+  --ambient-image: none;
+  --glass-tint: var(--bg-sidebar);
+  --glass-tint-native: var(--bg-sidebar);
+  --glass-tint-bar: var(--bg);
+  --glass-tint-raised: var(--surface);
+  --glass-blur: none;
+  --glass-blur-raised: none;
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --ambient-image: none;
+    --glass-tint: var(--bg-sidebar);
+    --glass-tint-native: var(--bg-sidebar);
+    --glass-tint-bar: var(--bg);
+    --glass-tint-raised: var(--surface);
+    --glass-blur: none;
+    --glass-blur-raised: none;
+  }
+}
+
+/* The sidebar material: glass over the ambient backdrop in a browser, over
+   the window's native NSVisualEffect vibrancy in the desktop app. */
+.sidebar-material {
+  background: var(--glass-tint);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+html.otto-vibrant .sidebar-material {
+  background: var(--glass-tint-native);
+  /* The native NSVisualEffectView already blurs the desktop; the page behind
+     the sidebar is transparent here, so a CSS blur only samples empty pixels
+     and re-composites a window-tall backdrop layer on every sidebar repaint. */
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+/* Mobile & tablet browsers: opaque sidebar avoids Android Chromium's
+   backdrop-filter + nested scroll-layer tile ghosting on `.nav-scroll`. */
+@media (pointer: coarse) {
+  .sidebar-material {
+    background: var(--bg-sidebar);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* A chrome strip (toolbar row, status bar): the ambient, fixed to the
+   viewport so it lines up with what the sidebar shows, under the bar tint.
+   Opaque paint — no backdrop-filter, so it never becomes the containing
+   block of fixed-position popups inside it. */
+.chrome-material {
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--glass-tint-bar), var(--glass-tint-bar)), var(--ambient-image);
+  background-size: cover;
+  background-position: center;
+}
+
+/* A floating glass surface over app content: menus, popovers, the palette. */
+.glass-raised {
+  background: var(--glass-tint-raised);
+  backdrop-filter: var(--glass-blur-raised);
+  -webkit-backdrop-filter: var(--glass-blur-raised);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+}
+/* Touch: opaque like the sidebar above — a long menu scrolls the same way. */
+@media (pointer: coarse) {
+  .glass-raised {
+    background: var(--surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* ---------- Curated IDE Editor Color Schemes (JetBrains & VS Code) ---------- */
+
+:root,
+html[data-scheme='light']:not([data-theme='pro-dark']) .otto-force-dark,
+.code-editor-outer.is-ide[data-ide-scheme='jetbrains-islands-dark'],
+.code-preview[data-ide-scheme='jetbrains-islands-dark'] {
+  --syn-bg: #191a1c;
+  --syn-gutter-bg: #191a1c;
+  --syn-gutter-border: rgba(255, 255, 255, 0.06);
+  --syn-active-line: rgba(255, 255, 255, 0.045);
+  --syn-selection: rgba(33, 66, 131, 0.65);
+  --syn-fg: #bcbec4;
+  --syn-keyword: #cf8e6d;
+  --syn-control-keyword: #cf8e6d;
+  --syn-func-decl: #56a8f5;
+  --syn-func-call: #39cc9b;
+  --syn-field: #c77dbb;
+  --syn-type: #6fafbd;
+  --syn-annotation: #bbb529;
+  --syn-string: #6aab73;
+  --syn-escape: #cf8e6d;
+  --syn-number: #2aacb8;
+  --syn-param: #d5b778;
+  --syn-comment: #7a7e85;
+  --syn-doc-comment: #5f826b;
+  --syn-doc-tag: #629755;
+  --syn-doc-param: #b3ae60;
+  --syn-punct: #bcbec4;
+  --syn-operator: #bcbec4;
+  --syn-unresolved: #f75464;
+  --syn-inlay-bg: rgba(188, 190, 196, 0.12);
+  --syn-inlay-fg: #868a91;
+  --syn-rb-1: #e6b450;
+  --syn-rb-2: #c77dbb;
+  --syn-rb-3: #56a8f5;
+  --syn-rb-4: #39cc9b;
+}
+
+.code-editor-outer.is-ide[data-ide-scheme='jetbrains-darcula'],
+.code-preview[data-ide-scheme='jetbrains-darcula'] {
+  --syn-bg: #2b2b2b;
+  --syn-gutter-bg: #313335;
+  --syn-gutter-border: rgba(255, 255, 255, 0.08);
+  --syn-active-line: rgba(255, 255, 255, 0.05);
+  --syn-selection: rgba(33, 66, 131, 0.72);
+  --syn-fg: #a9b7c6;
+  --syn-keyword: #cc7832;
+  --syn-control-keyword: #cc7832;
+  --syn-func-decl: #ffc66d;
+  --syn-func-call: #4eb89d;
+  --syn-field: #9876aa;
+  --syn-type: #6fafbd;
+  --syn-annotation: #bbb529;
+  --syn-string: #6a8759;
+  --syn-escape: #cc7832;
+  --syn-number: #6897bb;
+  --syn-param: #d0b078;
+  --syn-comment: #808080;
+  --syn-doc-comment: #629755;
+  --syn-doc-tag: #629755;
+  --syn-doc-param: #8a653b;
+  --syn-punct: #a9b7c6;
+  --syn-operator: #a9b7c6;
+  --syn-unresolved: #bc3f3c;
+  --syn-inlay-bg: rgba(169, 183, 198, 0.12);
+  --syn-inlay-fg: #787878;
+  --syn-rb-1: #ffc66d;
+  --syn-rb-2: #9876aa;
+  --syn-rb-3: #6897bb;
+  --syn-rb-4: #6a8759;
+}
+
+html[data-scheme='light']:not([data-theme='pro-dark']),
+.code-editor-outer.is-ide[data-ide-scheme='jetbrains-islands-light'],
+.code-preview[data-ide-scheme='jetbrains-islands-light'] {
+  --syn-bg: #ffffff;
+  --syn-gutter-bg: #f7f8fa;
+  --syn-gutter-border: rgba(0, 0, 0, 0.08);
+  --syn-active-line: rgba(0, 0, 0, 0.04);
+  --syn-selection: rgba(166, 210, 255, 0.6);
+  --syn-fg: #080808;
+  --syn-keyword: #0033b3;
+  --syn-control-keyword: #0033b3;
+  --syn-func-decl: #00627a;
+  --syn-func-call: #066d68;
+  --syn-field: #871094;
+  --syn-type: #007080;
+  --syn-annotation: #9e880d;
+  --syn-string: #067d17;
+  --syn-escape: #0037a6;
+  --syn-number: #1750eb;
+  --syn-param: #7a5200;
+  --syn-comment: #8c8c8c;
+  --syn-doc-comment: #4c7d4c;
+  --syn-doc-tag: #3d663d;
+  --syn-doc-param: #6b5800;
+  --syn-punct: #080808;
+  --syn-operator: #080808;
+  --syn-unresolved: #d92626;
+  --syn-inlay-bg: rgba(8, 8, 8, 0.07);
+  --syn-inlay-fg: #6c707e;
+  --syn-rb-1: #a66f00;
+  --syn-rb-2: #871094;
+  --syn-rb-3: #0451a5;
+  --syn-rb-4: #098658;
+}
+
+.code-editor-outer.is-ide[data-ide-scheme='vscode-dark-modern'],
+.code-preview[data-ide-scheme='vscode-dark-modern'] {
+  --syn-bg: #1f1f1f;
+  --syn-gutter-bg: #1f1f1f;
+  --syn-gutter-border: rgba(255, 255, 255, 0.07);
+  --syn-active-line: rgba(255, 255, 255, 0.045);
+  --syn-selection: rgba(38, 79, 120, 0.72);
+  --syn-fg: #d4d4d4;
+  --syn-keyword: #569cd6;
+  --syn-control-keyword: #c586c0;
+  --syn-func-decl: #dcdcaa;
+  --syn-func-call: #d7ba7d;
+  --syn-field: #9cdcfe;
+  --syn-type: #4ec9b0;
+  --syn-annotation: #dcdcaa;
+  --syn-string: #ce9178;
+  --syn-escape: #d7ba7d;
+  --syn-number: #b5cea8;
+  --syn-param: #9cdcfe;
+  --syn-comment: #6a9955;
+  --syn-doc-comment: #608b4e;
+  --syn-doc-tag: #569cd6;
+  --syn-doc-param: #9cdcfe;
+  --syn-punct: #d4d4d4;
+  --syn-operator: #d4d4d4;
+  --syn-unresolved: #f14c4c;
+  --syn-inlay-bg: rgba(212, 212, 212, 0.1);
+  --syn-inlay-fg: #858585;
+  --syn-rb-1: #ffd700;
+  --syn-rb-2: #da70d6;
+  --syn-rb-3: #179fff;
+  --syn-rb-4: #4ec9b0;
+}
+
+.code-editor-outer.is-ide[data-ide-scheme='vscode-light-modern'],
+.code-preview[data-ide-scheme='vscode-light-modern'] {
+  --syn-bg: #ffffff;
+  --syn-gutter-bg: #f8f8f8;
+  --syn-gutter-border: rgba(0, 0, 0, 0.08);
+  --syn-active-line: rgba(0, 0, 0, 0.035);
+  --syn-selection: rgba(173, 214, 255, 0.65);
+  --syn-fg: #1f1f1f;
+  --syn-keyword: #0000ff;
+  --syn-control-keyword: #af00db;
+  --syn-func-decl: #795e26;
+  --syn-func-call: #5e491d;
+  --syn-field: #001080;
+  --syn-type: #267f99;
+  --syn-annotation: #795e26;
+  --syn-string: #a31515;
+  --syn-escape: #ee0000;
+  --syn-number: #098658;
+  --syn-param: #001080;
+  --syn-comment: #008000;
+  --syn-doc-comment: #008000;
+  --syn-doc-tag: #0000ff;
+  --syn-doc-param: #001080;
+  --syn-punct: #1f1f1f;
+  --syn-operator: #1f1f1f;
+  --syn-unresolved: #e51400;
+  --syn-inlay-bg: rgba(31, 31, 31, 0.07);
+  --syn-inlay-fg: #6e7681;
+  --syn-rb-1: #0431fa;
+  --syn-rb-2: #319331;
+  --syn-rb-3: #7b3814;
+  --syn-rb-4: #af00db;
+}
+
+/* Pause infinite CSS pulse / shimmer / spinner animations while the window is
+   unfocused or hidden so an idle background WebView does zero compositor work.
+   Scoped to animated selectors instead of `*` so Cmd+Tab doesn't restyle every DOM node. */
+html.window-unfocused .spinner,
+html.window-unfocused .indeterminate::after,
+html.window-unfocused .nav-pending-bar::after,
+html.window-unfocused .skel,
+html.window-unfocused .skel-bar::after,
+html.window-unfocused .skeleton-row::after,
+html.window-unfocused .pulse,
+html.window-unfocused .live-dot,
+html.window-unfocused [data-agent-target],
+html.window-unfocused [data-agent-target]::after,
+html.window-unfocused .status-dot.pulse,
+html.window-unfocused [class*='working-dot'] {
+  animation-play-state: paused !important;
+}
+
+/* Workspace layouts change scale and material without replacing the user's
+   scheme, color override or terminal colors. Keep surfaces opaque. */
+html[data-look="paper"] {
+  --read-col: 680px;
+  --radius-l: 6px;
+  --radius-m: 4px;
+  --radius-s: 4px;
+}
+html[data-look="grid"] {
+  --radius-s: 2px;
+  --radius-m: 4px;
+  --radius-l: 4px;
+  --read-col: 920px;
+}
+html[data-look="index"] { --read-col: 1000px; --radius-l: 8px; --radius-m: 4px; }
+html[data-look="focus"] { --read-col: 700px; --list-col: 1000px; }
+html[data-look="horizon"] { --read-col: 860px; }
+html[data-look="signal"] { --radius-s: 8px; --radius-m: 10px; --radius-l: 16px; }
+html[data-look="prism"] { --radius-m: 10px; --radius-l: 16px; }
+html[data-look="studio"] { --read-col: 840px; --radius-l: 12px; --radius-m: 8px; }
+html[data-look="relay"] { --read-col: 880px; --radius-m: 6px; --radius-l: 8px; }
+
+/* Native is the adaptive palette. Explicit Warm, Pro Dark and an individual
+   accent remain authoritative. Surface tokens stay concrete sRGB values so
+   editor integrations and the custom-accent contrast solver can read them. */
+html[data-theme="native"][data-palette="horizon"][data-scheme="light"] {
+  --bg: #ffffff; --bg-sidebar: #ecf2fa; --surface: #fafcff; --surface-2: #eff4fb; --surface-3: #e4ebf6;
+  --text: #14233a; --text-dim: #455670;
+}
+html[data-theme="native"][data-palette="horizon"][data-scheme="dark"] {
+  --bg: #0c1526; --bg-sidebar: #111e34; --surface: #152239; --surface-2: #1c2b44; --surface-3: #23314b;
+  --text: #edf4ff; --text-dim: #b4c4db;
+}
+html[data-theme="native"][data-palette="paper"][data-scheme="light"] {
+  --bg: #fffdf7; --bg-sidebar: #f4efe4; --surface: #fffefa; --surface-2: #f6f2e9; --surface-3: #eee8dc;
+  --text: #302720; --text-dim: #625246;
+}
+html[data-theme="native"][data-palette="paper"][data-scheme="dark"] {
+  --bg: #201b17; --bg-sidebar: #171411; --surface: #28211c; --surface-2: #2c251f; --surface-3: #39312b;
+  --text: #fff6e6; --text-dim: #d2c0ad;
+}
+html[data-theme="native"][data-palette="signal"][data-scheme="light"] {
+  --bg: #fbfdfd; --bg-sidebar: #e8f3f2; --surface: #ffffff; --surface-2: #edf6f6; --surface-3: #e1eeee;
+  --text: #102527; --text-dim: #3f5759;
+}
+html[data-theme="native"][data-palette="signal"][data-scheme="dark"] {
+  --bg: #0d1a1c; --bg-sidebar: #112225; --surface: #18282b; --surface-2: #1a2f31; --surface-3: #223636;
+  --text: #f1faf9; --text-dim: #acc9c9;
+}
+html[data-theme="native"][data-palette="focus"][data-scheme="light"] {
+  --bg: #ffffff; --bg-sidebar: #ffffff; --surface: #fafafa; --surface-2: #f4f4f4; --surface-3: #eeeeee;
+  --text: #181818; --text-dim: #505050;
+}
+html[data-theme="native"][data-palette="focus"][data-scheme="dark"] {
+  --bg: #101010; --bg-sidebar: #101010; --surface: #1b1b1b; --surface-2: #242424; --surface-3: #303030;
+  --text: #f5f5f5; --text-dim: #bebebe;
+}
+html[data-theme="native"][data-palette="grid"][data-scheme="light"] {
+  --bg: #fffcff; --bg-sidebar: #f2edf5; --surface: #ffffff; --surface-2: #f6f0f8; --surface-3: #f0e7f3;
+  --text: #261c31; --text-dim: #594961;
+}
+html[data-theme="native"][data-palette="grid"][data-scheme="dark"] {
+  --bg: #1b1420; --bg-sidebar: #120e17; --surface: #261e2e; --surface-2: #2e2537; --surface-3: #382b41;
+  --text: #fbf2ff; --text-dim: #cebcd9;
+}
+html[data-theme="native"][data-palette="index"][data-scheme="light"] {
+  --bg: #fafcf8; --bg-sidebar: #eaf0e8; --surface: #ffffff; --surface-2: #f1f5ee; --surface-3: #e4ebe0;
+  --text: #182516; --text-dim: #465642;
+}
+html[data-theme="native"][data-palette="index"][data-scheme="dark"] {
+  --bg: #131b17; --bg-sidebar: #0c120e; --surface: #1a241c; --surface-2: #232c24; --surface-3: #2b352b;
+  --text: #f2f9ef; --text-dim: #c1cfb9;
+}
+html[data-theme="native"][data-palette="relay"][data-scheme="light"] {
+  --bg: #fffaf9; --bg-sidebar: #f6eeee; --surface: #ffffff; --surface-2: #f8eeee; --surface-3: #f2e7e7;
+  --text: #301b21; --text-dim: #644751;
+}
+html[data-theme="native"][data-palette="relay"][data-scheme="dark"] {
+  --bg: #191619; --bg-sidebar: #241c20; --surface: #261f23; --surface-2: #30262c; --surface-3: #3c2c34;
+  --text: #fff4f8; --text-dim: #d3bec5;
+}
+html[data-theme="native"][data-palette="studio"][data-scheme="light"] {
+  --bg: #f6fafc; --bg-sidebar: #e3eff4; --surface: #ffffff; --surface-2: #edf5f9; --surface-3: #e2edf3;
+  --text: #142632; --text-dim: #405463;
+}
+html[data-theme="native"][data-palette="studio"][data-scheme="dark"] {
+  --bg: #10181d; --bg-sidebar: #0c1217; --surface: #1b242a; --surface-2: #213039; --surface-3: #243441;
+  --text: #f2f7fa; --text-dim: #bdcdd7;
+}
+
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg-sidebar);color:var(--text);font:13px/1.5 var(--font-ui)}
+button,input,select{font:inherit;color:inherit;border:1px solid var(--border);border-radius:7px;background:var(--surface);padding:6px 11px}
+button,select{cursor:pointer;font-weight:500}
+button:hover{background:var(--hover)}
+button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-text);border-color:transparent}
+:focus-visible{outline:2px solid var(--accent-solid);outline-offset:1px}
+header,.line,.bar,nav,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,footer{padding:14px 3vw}
+nav{padding:0 3vw 14px;gap:4px}
+header strong{font-size:16px;margin-inline-end:20px}
+.spacer{flex:1}
+main{margin:0 3vw;background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow-card);overflow:hidden;min-height:65vh}
+.bar{padding:10px 14px;background:var(--surface-2);border-bottom:1px solid var(--border)}
+.bar b{font-size:15px;margin-right:16px}
+.bar button:not([aria-pressed=true]),nav button:not([aria-pressed=true]){background:transparent;border-color:transparent}
+.bar button:hover,nav button:hover{background:var(--hover)}
+.line{padding:12px 16px}
+.line+.line{border-top:1px solid var(--border)}
+.action,.action:hover{background:var(--accent-solid);color:var(--accent-contrast);border-color:transparent}
+input:not([type=checkbox]){flex:1;min-width:120px}
+input[type=checkbox]{accent-color:var(--accent-solid);width:16px;height:16px}
+small,footer{color:var(--text-dim);font-size:12px}
+small{display:block;font-weight:400}
+aside{background:var(--surface-2);padding:12px;border-inline-end:1px solid var(--border)}
+aside button,.list button{display:block;text-align:start;width:100%;border:0;background:transparent;padding:9px 10px;margin-bottom:2px}
+.split,.wide,.tiles,.three{display:grid;grid-template-columns:230px minmax(0,1fr)}
+.wide{grid-template-columns:repeat(2,1fr)}
+.three{grid-template-columns:204px 1fr 1fr}
+.wide>*+*,.three>section+section{border-inline-start:1px solid var(--border)}
+.tiles{grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr));padding:16px;gap:12px}
+.tiles button{text-align:start;min-height:100px;padding:18px;box-shadow:var(--shadow-xs)}
+h1,h2,p{margin:0 0 12px}h1{font-size:24px;letter-spacing:-.7px}h2{font-size:15px;letter-spacing:-.25px}
+article{max-width:770px;margin:0 auto;padding:clamp(20px,5vw,60px) 24px}
+article p{font-size:15px;line-height:1.6}
+section{padding:18px}
+.list{padding:4px}
+code,pre,.mono{font:13px/1.75 var(--font-mono);overflow-wrap:anywhere;white-space:pre-wrap}
+pre{background:var(--surface-2);padding:18px;border-radius:8px;margin:14px 0}
+em,.badge{font:600 11px var(--font-mono);color:var(--success);background:var(--success-soft);padding:4px 7px;border-radius:5px}
+em{margin-right:6px}em.write{color:var(--warning);background:var(--warning-soft)}
+.tile-icon{display:block;font-size:22px;margin-bottom:12px;color:var(--accent-text)}
+.progress{display:block;background:var(--surface-3);height:5px;border-radius:5px;overflow:hidden;margin:12px 0}
+.progress i{display:block;background:var(--accent-solid);height:100%}
+.row{display:flex;align-items:center;gap:10px;padding:12px 8px;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
+.row>*:nth-child(2){flex:1}
+.row:hover{background:var(--hover)}
+#hint{margin-left:12px;color:var(--text-dim)}
+@media(max-width:760px){
+ .three,.wide,.split{display:block}body{font-size:14px}
+ header strong{width:100%;font-size:14px}nav{display:grid;grid-template-columns:repeat(5,1fr)}
+ nav button,button,input,select{min-height:42px}#hint{grid-column:1/-1;margin:4px 0}
+ main{margin:0 6px}aside{display:flex;overflow:auto;gap:4px}aside button{flex:0 0 auto;width:auto}
+ .line,.bar,section{padding:10px}.line input:not([type=checkbox]){flex-basis:45%}
+ article{padding:22px 14px}.tiles{padding:10px;gap:6px;grid-template-columns:repeat(2,1fr)}
+ .tiles button{padding:10px;overflow-wrap:anywhere}.three>section+section,.wide>*+*{border-top:1px solid var(--border)}
+ .row{flex-wrap:wrap}.row>*:nth-child(2){min-width:120px}.bar b{margin-right:4px}
+}
+</style>
+<header><strong>Otto <small style="display:inline"> / Design review</small></strong><div id="modules"></div><span class="spacer"></span><button data-do="theme" id="theme">Dark</button></header>
+<nav aria-label="Design options"></nav>
+<main></main>
+<footer>Interactive samples · No external requests or permission changes<span class="spacer"></span><button data-do="reset">Reset sample</button></footer>
+<script>
+const concepts = [
+  ['Tab bar|Keep navigation and tabs above the page','Vertical tabs|Keep full titles visible beside the document','Launchpad|Start with a destination or a file source','Library|Organize recent pages by source','Reading desk|Give text the whole canvas','Split comparison|Keep a reference open while browsing','File shelf|Keep documents one click away','Tab overview|Choose pages from a grid','Research|Keep the reading list on the right','Bottom controls|Keep navigation near your thumb'],
+  ['Three columns|Compare request and response without moving','Stacked|Give each editor full width','Request strip|Place the address above both panes','Response focus|Read the latest result above its inputs','Collection cards|Choose an endpoint before editing','Request notebook|Group results with their requests','History rail|Replay recent calls alongside a draft','Compact editor|Switch between details and output','Inspector|Keep request settings on the right','Command first|Start from a request line and reveal details'],
+  ['Category list|Manage access within one group at a time','Full catalog|Filter, select and inspect all tools together','Group cards|Scan coverage and edit in place','Permission review|Separate reads and writes','Two lists|Move tools between allowed and off','Enabled first|Audit everything agents can use','Scope rail|Choose a category without losing the list','Checklist|Focus on one group and advance','Access overview|Start with the selection and write count','Write review|Edit tools beside a running list of enabled writes']
+];
+const modules=['Browser','API','MCP'], $=s=>document.querySelector(s);
+const escape=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
+const btn=(label,action,on=false,cls='')=>`<button data-do="${action}" aria-pressed="${on}" class="${cls}">${label}</button>`;
+const line=s=>`<div class="line">${s}</div>`, section=s=>`<section>${s}</section>`;
+const grid=(a,b,cls='wide')=>`<div class="${cls}">${a}${cls==='split'?'<div>'+b+'</div>':b}</div>`, rail=s=>`<aside>${s}</aside>`;
+const tiles=s=>`<div class="tiles">${s}</div>`, gap='<span class="spacer"></span>';
+let mod=0,variant=0,tab,query,address,previous,req,part,sent,group,allowed,method,url;
+const pages=['Build guide','Release checklist','Git concepts','Query explorer'];
+const urls=['https://docs.example/build','https://docs.example/release','/work/git/index.html','/work/query.html'];
+const endpoints=['List projects','Create project','Get activity','List members'];
+const paths=['projects','projects','activity','members'];
+const groups=['Git','Workflows','API','Issues'];
+const tools=['list_repos','get_pr','create_pr','list_workflows','get_workflow','run_workflow','api_list','api_history','api_execute','get_issue','search_issues','comment_issue'];
+function selectReq(n){req=n;method=n===1?'POST':'GET';url='https://api.example/v1/'+paths[n];sent=false;part=0}
+function reset(){tab=[2,3,6,7].includes(variant)?-1:0;address=urls[tab]||'';previous=[];selectReq(0);query='';allowed=new Set([0,1,3,4,6,9]);group=0}
+function browser(){
+ const picks=pages.map((p,i)=>btn(`${p}<small>${i<2?'Web page':i===2?'Connected Mac':'This device'}</small>`,'page'+i,tab===i)).join('');
+ const cards=tiles(pages.map((p,i)=>btn(`<span class="tile-icon">${i<2?'◎':'▤'}</span>${p}<small>${urls[i]}</small>`,'page'+i,tab===i)).join(''));
+ const bar=line(btn('←','back')+btn('＋','new')+`<input aria-label="Address" placeholder="Website or file path" value="${escape(address)}">`+btn('Go','go',false,'action'));
+ const files=line(btn('Connected Mac','page2')+btn('This device','page3'));
+ const page=tab===-1?`<article><h1>Open a page</h1>${files}${cards}</article>`:
+ `<article><p><span class="badge">${tab>=2?'HTML preview':'Reader'}</span></p><h1>${escape(pages[tab]||address)}</h1>
+ <p>${['Build Otto from source. Start with the web interface, then connect the local daemon.','Check the signed application and verify the update before publishing.','Compare repository history, branches and file changes in one workspace.','Inspect recent queries alongside their results.'][tab]||'Sample page'}</p>
+ <pre>${['cd ui\\nnpm ci\\nnpm run dev','✓ Application signed\\n✓ Update verified','●  main     Release notes\\n│╲\\n│ ●  fix    Retain tabs','SELECT * FROM projects\\nORDER BY updated DESC'][tab]?.replaceAll('\\n','\n')||escape(address)}</pre>
+ ${btn('Next page →','page'+((tab+1)%4))}</article>`;
+ const tabs=line(pages.map((p,i)=>btn(p,'page'+i,tab===i)).join(''));
+ return [tabs+bar+page,grid(rail(picks),bar+page,'split'),bar+page,grid(rail(picks),bar+files+page,'split'),bar+page,bar+grid(page,section('<h2>Compare with</h2>'+cards)),files+bar+grid(rail(picks),page,'split'),tabs+bar+(tab===-1?cards:page),bar+grid(page,section('<h2>Reading list</h2>'+picks),'wide'),page+bar][variant]
+}
+function api(){
+ const list=endpoints.map((p,i)=>btn(`<em class="${i===1?'write':''}">${i===1?'POST':'GET'}</em>${p}`,'req'+i,req===i)).join('');
+ const addressBar=line(`<select aria-label="Method">${['GET','POST','PUT','DELETE'].map(m=>`<option ${m===method?'selected':''}>${m}</option>`).join('')}</select><input aria-label="Request URL" value="${escape(url)}">`+btn('Send','send',false,'action'));
+ const edit=section(line(['Params','Headers','Body','Auth'].map((p,i)=>btn(p,'part'+i,part===i)).join(''))+`<pre>${['limit      25\nsort       updated','Accept      application/json','{\n  "name": "Otto"\n}','Bearer    ••••••••'][part]}</pre>`);
+ const output=section('<h2>Response</h2>'+(sent?`<span class="badge">200 OK</span>　84 ms · 74 B<pre>${escape(JSON.stringify({method,url,items:2},null,2))}</pre>`:'<small>Send a request to inspect its response.</small>'));
+ const tabs=line(list),sidebar=rail(list);
+ return [grid(sidebar,section(addressBar+edit)+output,'three'),grid(sidebar,addressBar+edit+output,'split'),grid(sidebar,addressBar+grid(edit,output),'split'),tabs+addressBar+output+edit,tiles(list)+addressBar+grid(edit,output),section('<h2>'+endpoints[req]+'</h2>'+addressBar+output)+tabs,grid(rail('<h2>History</h2>'+list),addressBar+output+edit,'split'),tabs+addressBar+(sent?output+line(btn('Edit request','edit')):edit),addressBar+grid(output,edit)+tabs,`<article><h1>Send a request</h1>${addressBar}${sent?output:tabs+edit}</article>`][variant]
+}
+function visible(){
+ return tools.map((_,i)=>i).filter(i=>(![0,2,6,7].includes(variant)||Math.floor(i/3)===group)&&tools[i].includes(query.toLowerCase()))
+}
+function mcp(){
+ const ids=visible(), writes=ids.filter(i=>i%3===2), enabled=ids.filter(i=>allowed.has(i));
+ const controls=line(`<input type="search" aria-label="Search tools" placeholder="Search tools" value="${escape(query)}"><b>${enabled.length} of ${ids.length}</b>`+btn('All','all')+btn('None','none'));
+ const cats=groups.map((g,i)=>btn(g+`<small>${idsFor(i)} of 3 enabled</small>`,'group'+i,group===i)).join('');
+ function idsFor(i){return [...allowed].filter(j=>Math.floor(j/3)===i).length}
+ const rows=list=>list.map(i=>`<label class="row"><input data-tool="${i}" type="checkbox" ${allowed.has(i)?'checked':''}><span><code>otto.${tools[i]}</code><small>${groups[Math.floor(i/3)]}</small></span><em class="${i%3===2?'write':''}">${i%3===2?'Asks first':'Read'}</em></label>`).join('')||'<small>No tools here</small>';
+ const heading=`<h2>${allowed.size} tools enabled · ${[...allowed].filter(i=>i%3===2).length} writes</h2><div class="progress"><i style="width:${allowed.size/12*100}%"></i></div>`;
+ const cards=tiles(groups.map((g,i)=>btn(g+`<div class="progress"><i style="width:${idsFor(i)*100/3}%"></i></div>${idsFor(i)} of 3`,'group'+i,group===i)).join(''));
+ const body=section(rows(ids));
+ const allowedList=section('<h2>Enabled</h2>'+rows(enabled)), off=section('<h2>Off</h2>'+rows(ids.filter(i=>!allowed.has(i))));
+ return [section(heading)+line(cats)+controls+body,controls+body,cards+controls+section('<h2>'+groups[group]+'</h2>'+rows(ids.filter(i=>Math.floor(i/3)===group))),controls+grid(section('<h2>Reads</h2>'+rows(ids.filter(i=>i%3!==2))),section('<h2>Writes</h2>'+rows(writes))),controls+grid(allowedList,off),controls+allowedList+off,grid(rail(cats),controls+body,'split'),`<article><small>Step ${group+1} / 4</small><h1>${groups[group]}</h1>${controls}${body}${btn('Next group →','group'+(group+1)%4)}</article>`,section(heading)+controls+body,controls+grid(body,section(heading+'<h2>Enabled writes</h2>'+rows(writes.filter(i=>allowed.has(i)))))][variant]
+}
+function draw(){
+ $('#modules').innerHTML=modules.map((m,i)=>btn(m,'module'+i,mod===i)).join(' ');
+ const [title,desc]=concepts[mod][variant].split('|');
+ $('nav').innerHTML=concepts[mod].map((c,i)=>btn(String(i+1).padStart(2,'0'),'v'+i,i===variant)).join('')+`<span id="hint"><b>${title}${[2,2,8][mod]===variant?" · Selected":""}</b>　${desc}</span>`;
+ $('main').innerHTML=`<div class="bar"><b>${modules[mod]}</b>${gap}<small>${['Workspace tabs','Development　/　Projects','Otto server　/　Tools'][mod]}</small></div>`+[browser,api,mcp][mod]();
+}
+function act(a){
+ const n=Number(a.slice(-1));
+ if(a==='theme'){const d=document.documentElement.dataset;d.scheme=d.scheme==='dark'?'light':'dark';$('#theme').textContent=d.scheme==='dark'?'Light':'Dark';return}
+ if(a.startsWith('module')){mod=n;variant=0;reset()}
+ if(a.startsWith('v')){variant=n;reset()}
+ if(a==='reset')reset();
+ if(a.startsWith('page')||a==='go'||a==='new'){
+   previous.push(tab);tab=a==='new'?-1:a==='go'?urls.indexOf(address):n;
+   if(a==='go'&&tab<0&&address){tab=4;urls[4]=address}
+   address=urls[tab]||''
+ }
+ if(a==='back'){tab=previous.pop()??-1;address=urls[tab]||''}
+ if(a.startsWith('req'))selectReq(n);
+ if(a.startsWith('part'))part=n;
+ if(a==='send'||a==='edit')sent=a==='send';
+ if(a.startsWith('group'))group=n;
+ if(a==='all'||a==='none')for(const i of visible())a==='all'?allowed.add(i):allowed.delete(i);
+ draw();
+ if(a==='new')$('input').focus()
+}
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(b)act(b.dataset.do)});
+document.addEventListener('input',e=>{
+ const t=e.target;
+ if(t.type==='checkbox'){const i=+t.dataset.tool;t.checked?allowed.add(i):allowed.delete(i);draw();$(`[data-tool="${i}"]`)?.focus()}
+ else if(mod===0)address=t.value;
+ else if(mod===1){if(t.tagName==='SELECT')method=t.value;else url=t.value}
+ else {query=t.value;const pos=t.selectionStart;draw();const field=$('input[type=search]');field.focus();field.setSelectionRange(pos,pos)}
+});
+document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT'&&mod!==2)act(mod?'send':'go')});
+reset();draw()
+</script>
+</html>

@@ -44,11 +44,14 @@ If the helper stopped or the list still looks out of date, wait for Otto to retu
 - **Interactive Claude Code** — open `/mcp`, choose the affected Otto server and select **Reconnect**.
 - **Standalone Codex CLI** — when active work finishes, exit the affected CLI. Run `codex resume` in the same project and pick your saved conversation. Check `/mcp` for Otto’s tools.
 
-Check the status again after reconnecting. A helper can announce a new list while an idle client continues showing the old one.
+For scripted clients, reconnect the transport, then request a fresh tool list before resuming. Check the status again after reconnecting. A helper can announce a new list while an idle client continues showing the old one.
 
 ## Everything it can do
 
 **Tools (Otto's built-in server)**
+
+Use **All** or **None** to change the entire catalog. With a search active, only matching tools change. Expand a category to change its tools together. Check the number of writes in the confirmation before applying. Approval rules and token permissions stay as configured.
+
 - **Give sessions Otto's read-only tools** — per workspace, gives new agent sessions Otto's tool server (`ottod mcp-tools`). Otto's sessions also get every catalog tool you enabled that the session server doesn't already serve natively (for example `otto_create_pr`), through the same gate.
 - **Let external clients use these tools** — serves the enabled `otto.*` tools over stdio (`ottod mcp-server`) or HTTP (`/api/v1/mcp/http`). Off by default.
 - **Otto tools** — the catalog, one row per feature category (Workflows, Git, Issues, Swarm, Vault, Sessions, AWS, Kubernetes, API client, Scheduled tasks and more), collapsed until you open it or search. Each tool says its state in words — Off · Allowed · Asks first · Runs without asking — and its first sentence; **Details** shows the rest. A category's ⋯ has **Turn all on** / **Turn all off**. The header counts the tools that are on and how many of them can change things.

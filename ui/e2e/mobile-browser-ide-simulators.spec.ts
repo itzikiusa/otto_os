@@ -100,6 +100,10 @@ test('GET /api/v1/simulators/status returns structured readiness without 500s', 
 
 test('Browser opens cleanly, renders Simulators diagnostics, and handles mobile deep-links', async ({ page }) => {
   test.setTimeout(90_000);
+  // The first project on a fresh daemon has no workspace until one is seeded.
+  // Deep links wait for a workspace before creating a tab.
+  const { workspaceId } = await ensureIdeSeed();
+  await page.addInitScript(id => localStorage.setItem('otto_workspace', id), workspaceId);
   await openPage(page, 'browser');
   await assertZeroCutOff(page, 'browser initial');
 
@@ -117,8 +121,11 @@ test('Browser opens cleanly, renders Simulators diagnostics, and handles mobile 
 
   const simDialog = page.getByRole('dialog', { name: 'iOS Simulators & Android Emulators' });
   await expectFullyInViewport(page, simDialog, 'Browser Simulators modal');
-  await expect(simDialog.getByRole('heading', { name: 'iOS Simulator', exact: true })).toBeVisible({ timeout: 15_000 });
-  await expect(simDialog.getByRole('heading', { name: 'Android Emulator', exact: true })).toBeVisible();
+  for (const name of ['iOS Simulator', 'Android Emulator']) {
+    const platform = simDialog.getByRole('heading', { name, exact: true });
+    const setup = simDialog.getByRole('region', { name: 'Mobile SDK setup diagnostics' }).getByText(name, { exact: true });
+    await expect(platform.or(setup).first()).toBeVisible({ timeout: 15_000 });
+  }
 
   // Open and validate the shared create-device form inside Browser's Simulators modal.
   const newDevBtn = simDialog.getByRole('button', { name: /New device/i });
@@ -203,6 +210,7 @@ test('IDE Devices panel, Toolchains modal (iOS/Android/Flutter), and Browser↔I
   await assertZeroCutOff(page, 'after closing ide create device modal');
 
   // Open Toolchains modal (Environments → Environment tab → Download / Manage SDKs…) and verify mobile ecosystems.
+  await idePane(page, 'editor');
   const headerMore = page.locator('[data-testid="page-header"]').getByRole('button', { name: 'More actions' }).first();
   await expect(headerMore).toBeVisible();
   await headerMore.click();

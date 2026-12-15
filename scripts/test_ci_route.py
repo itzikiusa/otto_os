@@ -54,6 +54,10 @@ class CiRouteTests(unittest.TestCase):
         r = route(["newdir/thing.toml"])
         self.assertTrue(r["rust"] and r["code"])
 
+    def test_file_preview_is_built_into_the_desktop_app(self) -> None:
+        r = route(["ui/public/file-preview.html"])
+        self.assertTrue(r["desktop"] and r["code"])
+
     def test_plugin_and_desktop_routes(self) -> None:
         self.assertTrue(route(["examples/plugins/team-performance/server.js"])["plugin"])
         self.assertTrue(route(["ui/src/lib/tokens.css"])["plugin"])

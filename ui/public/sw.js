@@ -62,6 +62,9 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   // Only the app's own origin is ours to cache.
   if (url.origin !== self.location.origin) return;
+  // The sandbox bootstrap is also HTML. Never let it replace the offline
+  // app shell under '/' or fall back to loading the app inside the preview.
+  if (url.pathname === '/file-preview.html') return;
   // Third-party content (the take-over proxy, plugin UIs) and any URL that
   // carries a credential must never land in (or be served from) the cache.
   if (/^\/(browser|plugins)\//.test(url.pathname)) return;

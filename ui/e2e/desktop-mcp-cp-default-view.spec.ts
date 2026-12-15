@@ -42,7 +42,8 @@ async function attached(ctx: APIRequestContext, workspaceId: string): Promise<bo
 
 test('landing says what waits on you; Tools holds Otto’s server and catalog', async ({ page }) => {
   // Nothing pending here, whatever another spec left waiting on the shared daemon.
-  await page.route('**/api/v1/mcp/approvals?status=pending', (route) => route.fulfill({ json: [] }));
+  await page.route(/\/api\/v1\/mcp\/approvals\?.*status=pending/, (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/v1/mcp/approvals/count?status=pending', route => route.fulfill({ json: { count: 0 } }));
   await page.goto('/#/mcp');
   await expect(page.locator('[data-testid="mcp-nav-home"]')).toHaveAttribute('aria-selected', 'true');
   const summary = page.getByTestId('mcp-summary');

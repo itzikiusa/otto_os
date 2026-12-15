@@ -30,6 +30,7 @@ test('site credentials are reachable and summaries identify degraded fetches', a
   const ws = await seedWorkspace(ctx, base);
   await ctx.dispose();
   await page.addInitScript(ws => localStorage.setItem('otto_workspace', ws), ws);
+  await page.addInitScript(() => localStorage.setItem('otto.pagePrefs', JSON.stringify({ browser: { view: 'reader' } })));
   await page.route('**/browser/page?url=**', r => r.fulfill({ json: { url: 'https://example.invalid/page', title: 'Page', markdown: '# **Page**\n\n## A separate heading\nBody', html: '<p>Body</p>', engine: 'plain-fetch', degraded: true } }));
   await page.route('**/browser/summarize', r => r.fulfill({ json: { summary: 'A draft summary', engine: 'plain-fetch', degraded: true } }));
   await page.goto('/#/browser');

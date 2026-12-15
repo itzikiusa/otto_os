@@ -78,16 +78,24 @@ pub const SPA_CSP: &str = "default-src 'self'; \
     frame-ancestors 'self'";
 
 /// Stamp hardening headers on SPA responses; CSP applies only to HTML documents.
-fn harden(mut response: Response) -> Response {
+fn harden(mut response: Response, preview: bool) -> Response {
     let h = response.headers_mut();
     let is_html = h
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("text/html"));
     if is_html {
+        // Inline scripts run only inside the confirmed, opaque preview.
+        let policy = if preview {
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
+             style-src 'unsafe-inline'; img-src data:; font-src data:; \
+             base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        } else {
+            SPA_CSP
+        };
         h.insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(SPA_CSP),
+            HeaderValue::from_static(policy),
         );
     }
     h.insert(
@@ -113,7 +121,7 @@ fn cow_body(data: Cow<'static, [u8]>) -> Body {
 }
 
 fn serve_spa(path: &str, load: AssetLoader) -> Response {
-    harden(serve_spa_inner(path, load))
+    harden(serve_spa_inner(path, load), path == "/file-preview.html")
 }
 
 fn serve_spa_inner(path: &str, load: AssetLoader) -> Response {
@@ -133,6 +141,8 @@ fn serve_spa_inner(path: &str, load: AssetLoader) -> Response {
             .into_response();
         let cache = if candidate == "index.html" {
             Some(REVALIDATE)
+        } else if candidate == "file-preview.html" {
+            Some("no-store")
         } else if is_hashed_asset(candidate) {
             Some(IMMUTABLE)
         } else {
@@ -148,7 +158,7 @@ fn serve_spa_inner(path: &str, load: AssetLoader) -> Response {
     // Build output is never a client route. A chunk missing after a deploy
     // must fail as a 404, not as index.html served under a script's URL
     // (a MIME error that hides the real cause).
-    if candidate.starts_with("assets/") {
+    if candidate.starts_with("assets/") || candidate == "file-preview.html" {
         return (StatusCode::NOT_FOUND, "asset not found").into_response();
     }
     // History-API fallback: unknown non-asset paths get index.html.
@@ -251,6 +261,7 @@ mod tests {
             "assets/App-Dx-3l_Gc.js" | "assets/mermaid.core-B7Hx2kzQ.js" => {
                 Some(Cow::Borrowed(b"export {}"))
             }
+            "file-preview.html" => Some(Cow::Borrowed(b"<title>Sandbox</title>")),
             "sw.js" => Some(Cow::Borrowed(b"self")),
             _ => None,
         }
@@ -302,6 +313,27 @@ mod tests {
         assert_eq!(directive("object-src "), "object-src 'none'");
         assert_eq!(directive("frame-ancestors "), "frame-ancestors 'self'");
         assert!(!SPA_CSP.contains('*'), "no wildcard sources");
+    }
+
+    #[test]
+    fn only_the_dedicated_preview_asset_can_run_inline_scripts() {
+        let preview = serve_spa("/file-preview.html", fixture);
+        let headers = preview.headers();
+        let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(policy.starts_with("sandbox allow-scripts; default-src 'none';"));
+        assert!(policy.contains("script-src 'unsafe-inline'"));
+        assert!(!policy.contains("allow-same-origin"));
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serve_spa("/file-preview.html", |_| None).status(),
+            StatusCode::NOT_FOUND
+        );
+        for path in ["/", "/other/file-preview.html"] {
+            assert_eq!(
+                serve_spa(path, fixture).headers()[header::CONTENT_SECURITY_POLICY],
+                SPA_CSP
+            );
+        }
     }
 
     #[tokio::test]
