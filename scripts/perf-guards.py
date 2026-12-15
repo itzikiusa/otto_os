@@ -274,6 +274,100 @@ CANONICAL_QUERIES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         """,
         ("idx_db_hist_conn_user",),
     ),
+    # 0302_product_review_media_indexes.sql canonical queries (I4-3/I4-4/I4-5)
+    (
+        "product_stories_list",
+        """
+        SELECT id FROM product_stories
+        ORDER BY created_at DESC
+        """,
+        ("idx_product_stories_created",),
+    ),
+    (
+        "product_stories_watching",
+        """
+        SELECT id FROM product_stories
+        WHERE watch_enabled = 1
+        ORDER BY created_at DESC
+        """,
+        ("idx_product_stories_watching",),
+    ),
+    (
+        "product_analyses_running",
+        """
+        SELECT id FROM product_analyses
+        WHERE status = 'running'
+        """,
+        ("idx_product_analyses_running",),
+    ),
+    (
+        "pr_reviews_running",
+        """
+        SELECT id FROM pr_reviews
+        WHERE status = 'running'
+        """,
+        ("idx_pr_reviews_running",),
+    ),
+    (
+        "pr_reviews_orphaned_agents",
+        """
+        SELECT id, agents_json FROM pr_reviews
+        WHERE status != 'running'
+          AND (instr(agents_json, '"pending"') > 0
+            OR instr(agents_json, '"running"') > 0
+            OR instr(agents_json, '"waiting"') > 0)
+        """,
+        ("idx_pr_reviews_live_agents",),
+    ),
+    (
+        "pr_reviews_latest_id",
+        """
+        SELECT id FROM pr_reviews
+        WHERE repo_id = 'r1' AND pr_number = 7
+        ORDER BY created_at DESC
+        LIMIT 1
+        """,
+        ("idx_pr_reviews_repo_pr_created",),
+    ),
+    (
+        "pr_reviews_prior_done",
+        """
+        SELECT r.id, c.head_sha
+        FROM pr_reviews r
+        LEFT JOIN review_run_context c ON c.review_id = r.id
+        WHERE r.repo_id = 'r1' AND r.pr_number = 7 AND r.status = 'done' AND r.id != 'cur'
+        ORDER BY r.created_at DESC
+        LIMIT 1
+        """,
+        ("idx_pr_reviews_repo_pr_created",),
+    ),
+    (
+        "media_3d_jobs_ws",
+        """
+        SELECT id FROM media_3d_jobs
+        WHERE workspace_id = 'ws1'
+        ORDER BY created_at DESC, id DESC
+        LIMIT 50
+        """,
+        ("idx_media_3d_jobs_ws_created",),
+    ),
+    (
+        "media_3d_jobs_all",
+        """
+        SELECT id FROM media_3d_jobs
+        ORDER BY created_at DESC, id DESC
+        LIMIT 50
+        """,
+        ("idx_media_3d_jobs_created",),
+    ),
+    (
+        "ws_ids_for_role",
+        """
+        SELECT workspace_id FROM workspace_members
+        WHERE user_id = 'u1' AND role IN ('viewer', 'editor', 'admin')
+        """,
+        ("idx_ws_members_user",),
+    ),
 )
 
 # Wholesale-replaced store collections that MUST stay `$state.raw` so large
@@ -360,6 +454,7 @@ def check_sqlite_connection(
         )
 
     scan_re = re.compile(r"\bSCAN\b")
+    indexed_scan_re = re.compile(r"\bSCAN\s+\S+\s+USING\s+(?:COVERING\s+)?INDEX\s+(\S+)")
     temp_btree_re = re.compile(r"\bUSE TEMP B-TREE\b")
     for name, sql, expected_indexes in queries:
         try:
@@ -371,6 +466,11 @@ def check_sqlite_connection(
         joined = " | ".join(details)
         for line in details:
             if scan_re.search(line):
+                idx_m = indexed_scan_re.search(line)
+                # Ordered-index and partial-index scans print `SCAN <tbl> USING [COVERING] INDEX <idx>`.
+                # Allow those ONLY when SQLite is scanning one of the query's expected indexes.
+                if idx_m and idx_m.group(1) in expected_indexes:
+                    continue
                 errors.append(f"sqlite plan [{name}] contains unallowlisted SCAN: {joined}")
                 break
         for line in details:

@@ -371,6 +371,7 @@ impl AuthCache {
     pub fn evict_user(&self, user_id: &str) {
         self.grants.invalidate_user(user_id);
         evict_user_in(&self.entries, &self.by_user, &self.generation, user_id);
+        crate::tokens::signal_revocation();
     }
 }
 
@@ -686,5 +687,17 @@ mod tests {
             );
             assert!(cache.get("fresh-h").is_some());
         }
+    }
+
+    #[test]
+    fn evict_user_signals_global_revocation_generation() {
+        let cache = AuthCache::new();
+        let before = crate::tokens::revocation_generation();
+        cache.evict_user("u-grants");
+        let after = crate::tokens::revocation_generation();
+        assert!(
+            after > before,
+            "evict_user must bump revocation_generation so live WS/stream observers re-auth"
+        );
     }
 }

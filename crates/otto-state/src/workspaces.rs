@@ -536,6 +536,42 @@ impl WorkspacesRepo {
         .map_err(dberr("role"))?;
         Ok(row.and_then(|r| WorkspaceRole::parse(&r.get::<String, _>("role"))))
     }
+
+    /// All workspace IDs where `user` holds at least `min` role, in 1 SQL query.
+    /// Mirrors [`Self::role_of`]: root sees every workspace, every authenticated
+    /// user holds implicit `Editor` on [`SCRATCH_WORKSPACE_ID`], and ordinary
+    /// workspaces come from `workspace_members` via `idx_ws_members_user`.
+    pub async fn ids_for_role(&self, user: &User, min: WorkspaceRole) -> Result<Vec<Id>> {
+        if user.is_root {
+            return sqlx::query_scalar("SELECT id FROM workspaces ORDER BY archived, created_at")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("workspace ids for role"));
+        }
+        let sql = match min {
+            WorkspaceRole::Viewer => {
+                "SELECT workspace_id FROM workspace_members \
+                 WHERE user_id = ? AND role IN ('viewer', 'editor', 'admin')"
+            }
+            WorkspaceRole::Editor => {
+                "SELECT workspace_id FROM workspace_members \
+                 WHERE user_id = ? AND role IN ('editor', 'admin')"
+            }
+            WorkspaceRole::Admin => {
+                "SELECT workspace_id FROM workspace_members \
+                 WHERE user_id = ? AND role = 'admin'"
+            }
+        };
+        let mut ids: Vec<Id> = sqlx::query_scalar(sql)
+            .bind(&user.id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("workspace ids for role"))?;
+        if WorkspaceRole::Editor >= min && !ids.iter().any(|id| id == SCRATCH_WORKSPACE_ID) {
+            ids.push(SCRATCH_WORKSPACE_ID.to_string());
+        }
+        Ok(ids)
+    }
 }
 
 fn validate_workspace_context(context: &serde_json::Value) -> Result<()> {
@@ -705,5 +741,70 @@ mod tests {
         // ordinary workspace still has no role there.
         let other = repo.create("Other", "/tmp/other", &root.id).await.unwrap();
         assert_eq!(repo.role_of(&member, &other.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn ids_for_role_batches_memberships_and_matches_role_of() {
+        let pool = mem_pool().await;
+        let repo = WorkspacesRepo::new(pool.clone());
+        repo.ensure_scratch("/Users/me").await.unwrap();
+        let root = seed_user(&pool, true).await;
+        let user = seed_user(&pool, false).await;
+
+        let w_view = repo.create("View", "/tmp/v", &root.id).await.unwrap();
+        let w_edit = repo.create("Edit", "/tmp/e", &root.id).await.unwrap();
+        let w_admin = repo.create("Admin", "/tmp/a", &root.id).await.unwrap();
+        let w_none = repo.create("None", "/tmp/n", &root.id).await.unwrap();
+        repo.set_member(&w_view.id, &user.id, WorkspaceRole::Viewer)
+            .await
+            .unwrap();
+        repo.set_member(&w_edit.id, &user.id, WorkspaceRole::Editor)
+            .await
+            .unwrap();
+        repo.set_member(&w_admin.id, &user.id, WorkspaceRole::Admin)
+            .await
+            .unwrap();
+
+        let as_set = |v: Vec<Id>| -> std::collections::HashSet<Id> { v.into_iter().collect() };
+        let scratch = SCRATCH_WORKSPACE_ID.to_string();
+
+        let viewers = as_set(
+            repo.ids_for_role(&user, WorkspaceRole::Viewer)
+                .await
+                .unwrap(),
+        );
+        assert!(viewers.contains(&w_view.id));
+        assert!(viewers.contains(&w_edit.id));
+        assert!(viewers.contains(&w_admin.id));
+        assert!(viewers.contains(&scratch));
+        assert!(!viewers.contains(&w_none.id));
+
+        let editors = as_set(
+            repo.ids_for_role(&user, WorkspaceRole::Editor)
+                .await
+                .unwrap(),
+        );
+        assert!(!editors.contains(&w_view.id));
+        assert!(editors.contains(&w_edit.id));
+        assert!(editors.contains(&w_admin.id));
+        assert!(editors.contains(&scratch));
+
+        let admins = as_set(
+            repo.ids_for_role(&user, WorkspaceRole::Admin)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            admins,
+            std::collections::HashSet::from([w_admin.id.clone()])
+        );
+
+        let root_ids = as_set(
+            repo.ids_for_role(&root, WorkspaceRole::Admin)
+                .await
+                .unwrap(),
+        );
+        assert!(root_ids.contains(&w_none.id));
+        assert!(root_ids.contains(&scratch));
     }
 }

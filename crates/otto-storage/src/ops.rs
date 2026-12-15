@@ -9,8 +9,8 @@ use otto_core::{Error, Id, Result};
 use otto_state::audit::NewAuditEntry;
 
 use super::{
-    category, clean, measure, retention, Category, Clean, CleanReport, StorageCtx, StorageReport,
-    MAX_DAYS, MIN_DAYS, RETENTION_SETTING,
+    category, clean, measure_with_wake, retention, Category, Clean, CleanReport, StorageCtx,
+    StorageReport, MAX_DAYS, MIN_DAYS, RETENTION_SETTING,
 };
 
 /// The last measurement, per data dir. Measuring walks the whole data dir, so
@@ -46,7 +46,7 @@ pub async fn report(ctx: &dyn StorageCtx, refresh: bool) -> Result<StorageReport
     let mut report = match cache.as_ref() {
         Some((dir, r)) if !refresh && dir == ctx.data_dir() => r.clone(),
         _ => {
-            let r = measure(ctx).await?;
+            let r = measure_with_wake(ctx, refresh).await?;
             *cache = Some((ctx.data_dir().to_path_buf(), r.clone()));
             r
         }

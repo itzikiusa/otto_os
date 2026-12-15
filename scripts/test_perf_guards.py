@@ -71,6 +71,25 @@ class PerfGuardsSqliteTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_detects_dropped_0302_indexes(self) -> None:
+        for idx, query_name in (
+            ("idx_product_stories_created", "product_stories_list"),
+            ("idx_product_analyses_running", "product_analyses_running"),
+            ("idx_pr_reviews_running", "pr_reviews_running"),
+            ("idx_pr_reviews_live_agents", "pr_reviews_orphaned_agents"),
+            ("idx_media_3d_jobs_ws_created", "media_3d_jobs_ws"),
+        ):
+            conn = self._migrated_conn()
+            try:
+                conn.execute(f"DROP INDEX {idx}")
+                errs = mod.check_sqlite_connection(conn)
+                self.assertTrue(
+                    any(query_name in e for e in errs),
+                    f"dropping {idx} should fail {query_name}, got: {errs}",
+                )
+            finally:
+                conn.close()
+
 
 class PerfGuardsStaticRatchetTests(unittest.TestCase):
     def test_supervisor_ratchet(self) -> None:

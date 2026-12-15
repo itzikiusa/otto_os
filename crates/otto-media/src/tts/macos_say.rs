@@ -6,6 +6,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,7 +20,36 @@ use crate::types::{
 const SAY_BIN: &str = "/usr/bin/say";
 const AFCONVERT_BIN: &str = "/usr/bin/afconvert";
 const VOICE_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const VOICE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const SYNTH_TIMEOUT: Duration = Duration::from_secs(60);
+
+type CachedSayVoices = (Instant, Vec<TtsVoice>);
+
+static SAY_VOICES_CACHE: OnceLock<Mutex<Option<CachedSayVoices>>> = OnceLock::new();
+
+fn voices_cache() -> &'static Mutex<Option<CachedSayVoices>> {
+    SAY_VOICES_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn cached_voices(provider_id: &str) -> Option<Vec<TtsVoice>> {
+    let guard = voices_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let (fetched_at, voices) = guard.as_ref()?;
+    if fetched_at.elapsed() >= VOICE_CACHE_TTL {
+        return None;
+    }
+    let mut out = voices.clone();
+    if out.first().is_some_and(|v| v.provider_id != provider_id) {
+        for v in &mut out {
+            v.provider_id = provider_id.to_string();
+        }
+    }
+    Some(out)
+}
+
+fn store_cached_voices(voices: &[TtsVoice]) {
+    let mut guard = voices_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((Instant::now(), voices.to_vec()));
+}
 
 pub struct MacOsSayDriver;
 
@@ -88,6 +118,9 @@ impl TtsDriver for MacOsSayDriver {
         if !Path::new(SAY_BIN).is_file() {
             return Ok(Vec::new());
         }
+        if let Some(hit) = cached_voices(&provider.id) {
+            return Ok(hit);
+        }
         let mut cmd = tokio::process::Command::new(SAY_BIN);
         cmd.arg("-v")
             .arg("?")
@@ -109,7 +142,9 @@ impl TtsDriver for MacOsSayDriver {
             )));
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        Ok(parse_say_voices(&text, &provider.id))
+        let voices = parse_say_voices(&text, &provider.id);
+        store_cached_voices(&voices);
+        Ok(voices)
     }
 
     async fn synthesize(
@@ -299,5 +334,22 @@ Bad News            en_US    # Hello! My name is Bad News.
         assert!(validate_voice_name("-o").is_err());
         assert!(validate_voice_name("   ").is_err());
         assert!(validate_voice_name("Samantha").is_ok());
+    }
+
+    #[test]
+    fn voice_cache_serves_warm_hits_and_remaps_provider_id() {
+        let parsed = parse_say_voices(
+            "Samantha            en_US    # Hello! My name is Samantha.\n",
+            "builtin-say",
+        );
+        store_cached_voices(&parsed);
+        let same = cached_voices("builtin-say").expect("warm cache hit");
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].provider_id, "builtin-say");
+        let remapped = cached_voices("custom-say").expect("warm cache hit with custom id");
+        assert_eq!(remapped.len(), 1);
+        assert_eq!(remapped[0].provider_id, "custom-say");
+        // Clear so other tests in the process start clean.
+        *voices_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
