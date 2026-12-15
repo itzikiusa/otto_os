@@ -22,6 +22,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cli::{self, Kubectl};
+use crate::monitor::gateway::KubeProxy;
 use crate::resources;
 
 /// One-shot budget (covers both admission wait and execution).
@@ -285,9 +286,121 @@ pub fn cap_tail(text: String, cap: usize) -> String {
     )
 }
 
+/// Parse a Go-style relative duration (`30s`, `10m`, `1h30m`, `2d`) into whole
+/// seconds for the K8s `/log?sinceSeconds=` query parameter. Returns `None` for
+/// unrecognized syntax so the caller can fall back to `kubectl logs`.
+fn parse_go_duration_secs(raw: &str) -> Option<u64> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut total: u64 = 0;
+    while !s.is_empty() {
+        let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let n: u64 = s[..digits].parse().ok()?;
+        s = &s[digits..];
+        let unit_end = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        let unit = &s[..unit_end];
+        let mult: u64 = match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            "d" => 86_400,
+            _ => return None,
+        };
+        total = total.checked_add(n.checked_mul(mult)?)?;
+        s = &s[unit_end..];
+    }
+    (total > 0).then_some(total)
+}
+
+/// Build the K8s API server `/log` URL for one-shot pod logs through
+/// `list_gateway`. Returns `None` if an option cannot be represented directly
+/// so the caller falls back to `kubectl logs`.
+fn pod_log_gateway_path(ns: &str, pod: &str, q: &LogsQuery) -> Option<String> {
+    let mut params: Vec<String> = Vec::with_capacity(6);
+    if let Some(c) = q
+        .container
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        params.push(format!(
+            "container={}",
+            crate::list_gateway::encode_query(c)
+        ));
+    }
+    let tail = q.tail.unwrap_or(500).min(MAX_TAIL);
+    if tail >= 0 {
+        params.push(format!("tailLines={tail}"));
+    }
+    if let Some(s) = q.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if s.contains('T') && s.contains(':') {
+            params.push(format!(
+                "sinceTime={}",
+                crate::list_gateway::encode_query(s)
+            ));
+        } else {
+            let secs = parse_go_duration_secs(s)?;
+            params.push(format!("sinceSeconds={secs}"));
+        }
+    }
+    if q.previous == Some(true) {
+        params.push("previous=true".into());
+    }
+    if q.timestamps == Some(true) {
+        params.push("timestamps=true".into());
+    }
+    params.push(format!("limitBytes={LOGS_CAP}"));
+    Some(format!(
+        "/api/v1/namespaces/{ns}/pods/{pod}/log?{}",
+        params.join("&")
+    ))
+}
+
 /// One-shot logs (`follow` ignored): text, tail-capped.
 pub async fn fetch(k: &Kubectl, ns: &str, pod: &str, q: &LogsQuery) -> Result<String> {
-    fetch_target(k, ns, LogTarget::Pod(pod), q).await
+    fetch_via(k, None, ns, pod, q).await
+}
+
+/// One-shot pod logs routed through the console's `list_gateway` when available
+/// (with automatic `kubectl logs` fallback on non-200 / gateway failure).
+pub async fn fetch_via(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    ns: &str,
+    pod: &str,
+    q: &LogsQuery,
+) -> Result<String> {
+    let target = LogTarget::Pod(pod);
+    validate_target(ns, &target, q)?;
+    if let (Some(gw), Some(path)) = (gw, pod_log_gateway_path(ns, pod, q)) {
+        let deadline = tokio::time::Instant::now() + LOGS_TIMEOUT;
+        let _permits = acquire_log_permits_until(&k.cluster_key(), 1, deadline).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !remaining.is_zero() {
+            if let Ok(r) = gw
+                .request(hyper::Method::GET, &path, &[], None, remaining, LOGS_CAP)
+                .await
+            {
+                if r.status == 200 {
+                    let text = String::from_utf8_lossy(&r.body).into_owned();
+                    return Ok(if r.truncated {
+                        format!(
+                            "[otto: output truncated to the last {} bytes]\n{}",
+                            LOGS_CAP, text
+                        )
+                    } else {
+                        text
+                    });
+                }
+            }
+        }
+    }
+    fetch_target(k, ns, target, q).await
 }
 
 /// One-shot logs for either target.

@@ -545,6 +545,12 @@ impl SchemaRegistry {
             .map(str::to_lowercase);
         let matched: Vec<String> = if let Some(needle) = q {
             let mut matched = std::collections::HashSet::new();
+            // Confluent / Apicurio Schema Registry schemaType is only ever AVRO,
+            // JSON, or PROTOBUF. Skip fetching `/subjects/{s}/versions/latest`
+            // for every non-matching subject when `needle` cannot match any of them.
+            let may_match_schema_type = ["avro", "json", "protobuf"]
+                .iter()
+                .any(|t| t.contains(needle.as_str()));
             let mut misses = Vec::new();
             for name in &names {
                 if name.to_lowercase().contains(&needle) {
@@ -557,15 +563,17 @@ impl SchemaRegistry {
                     if meta.1.schema_type.to_lowercase().contains(&needle) {
                         matched.insert(name.clone());
                     }
-                } else {
+                } else if may_match_schema_type {
                     misses.push(name.clone());
                 }
             }
-            // Use the returned summaries for this request even when the bounded
-            // shared cache evicts entries during a large scan.
-            for subject in self.fetch_latest_subjects(misses, true).await {
-                if subject.schema_type.to_lowercase().contains(&needle) {
-                    matched.insert(subject.subject);
+            if !misses.is_empty() {
+                // Use the returned summaries for this request even when the bounded
+                // shared cache evicts entries during a large scan.
+                for subject in self.fetch_latest_subjects(misses, true).await {
+                    if subject.schema_type.to_lowercase().contains(&needle) {
+                        matched.insert(subject.subject);
+                    }
                 }
             }
             names
@@ -1151,5 +1159,96 @@ mod tests {
         );
         // Caller-deadline timeouts must not poison the negative cache for later full-budget callers.
         assert!(reg.negative_hit(1).is_none());
+    }
+
+    #[tokio::test]
+    async fn perf_guard_schema_search_skips_non_type_misses() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let detail_hits = Arc::new(AtomicUsize::new(0));
+        let non_match_hits = Arc::new(AtomicUsize::new(0));
+        let subjects: Vec<String> = (0..500)
+            .map(|i| {
+                if i < 5 {
+                    format!("orders-event-{i}-value")
+                } else {
+                    format!("billing-topic-{i:03}-value")
+                }
+            })
+            .collect();
+        let subjects_json = Arc::new(serde_json::to_string(&subjects).unwrap());
+        let dh = detail_hits.clone();
+        let nmh = non_match_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let (dh, nmh, subjects_json) = (dh.clone(), nmh.clone(), subjects_json.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = if req.starts_with("GET /subjects ") {
+                        ("200 OK", (*subjects_json).clone())
+                    } else if req.starts_with("GET /subjects/") {
+                        dh.fetch_add(1, Ordering::SeqCst);
+                        let subj = req
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|p| p.strip_prefix("/subjects/"))
+                            .and_then(|p| p.strip_suffix("/versions/latest"))
+                            .unwrap_or("unknown");
+                        if !subj.contains("orders") {
+                            nmh.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let stype = if subj == "billing-topic-010-value" {
+                            "PROTOBUF"
+                        } else {
+                            "AVRO"
+                        };
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"subject":"{subj}","version":1,"id":10,"schemaType":"{stype}","schema":"\"string\""}}"#
+                            ),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let reg = registry(&format!("http://{addr}"));
+        let t = std::time::Instant::now();
+        let page = reg
+            .subjects_page(0, 50, Some("orders"), true)
+            .await
+            .unwrap();
+        let elapsed = t.elapsed();
+        assert_eq!(page.total, 5);
+        assert_eq!(page.items.len(), 5);
+        // Zero wasted HTTP GETs for the 495 non-matching subjects; only the 5 matched subjects fetched.
+        assert_eq!(non_match_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 5);
+        eprintln!(
+            "[IC-1] 500 subjects query=\"orders\": non_match_gets={} (was 495), total_detail_gets={}, elapsed={:?}",
+            non_match_hits.load(Ordering::SeqCst),
+            detail_hits.load(Ordering::SeqCst),
+            elapsed
+        );
+
+        // Searching by schema type ("proto") still fetches misses and finds PROTOBUF subjects.
+        let proto_page = reg.subjects_page(0, 50, Some("proto"), true).await.unwrap();
+        assert_eq!(proto_page.total, 1);
+        assert_eq!(proto_page.items[0].subject, "billing-topic-010-value");
+        assert_eq!(proto_page.items[0].schema_type, "PROTOBUF");
     }
 }

@@ -2250,6 +2250,21 @@ async fn list_via_kubectl(
 /// list is MBs on a big cluster) is parsed on the blocking pool, not a
 /// runtime worker (perf R3).
 pub async fn pod_metrics(k: &Kubectl, ns: Option<&str>) -> Result<Vec<PodMetrics>> {
+    pod_metrics_via(k, None, ns).await
+}
+
+/// [`pod_metrics`] routed through the console's `list_gateway` when available
+/// (falling back to `kubectl` so error classification stays identical).
+pub async fn pod_metrics_via(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    ns: Option<&str>,
+) -> Result<Vec<PodMetrics>> {
+    if let Some(gw) = gw {
+        if let Ok(m) = pod_metrics_via_gateway(gw, ns, crate::cli::DEFAULT_TIMEOUT).await {
+            return Ok(m);
+        }
+    }
     pod_metrics_timeout(k, ns, crate::cli::DEFAULT_TIMEOUT).await
 }
 
@@ -2307,12 +2322,48 @@ fn is_metrics_unsupported(err: &Error) -> bool {
 /// tab, instead of the whole namespace every 10 s (perf R5). `Ok(None)` when
 /// metrics-server has no sample for it yet.
 pub async fn one_pod_metrics(k: &Kubectl, ns: &str, pod: &str) -> Result<Option<PodMetrics>> {
+    one_pod_metrics_via(k, None, ns, pod).await
+}
+
+/// [`one_pod_metrics`] routed through the console's `list_gateway` when available.
+pub async fn one_pod_metrics_via(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    ns: &str,
+    pod: &str,
+) -> Result<Option<PodMetrics>> {
     if !is_dns_name(ns) || !is_dns_name(pod) {
         return Err(Error::Invalid("invalid namespace or pod name".into()));
     }
-    let path = k.raw_path(&format!(
-        "/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods/{pod}"
-    ));
+    let rel = format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods/{pod}");
+    if let Some(gw) = gw {
+        if let Ok(r) = gw
+            .request(
+                hyper::Method::GET,
+                &rel,
+                &[("accept".into(), "application/json".into())],
+                None,
+                crate::cli::DEFAULT_TIMEOUT,
+                crate::list_gateway::MAX_PAGE_BYTES,
+            )
+            .await
+        {
+            if r.status == 200 && !r.truncated {
+                if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
+                    return Ok(parse_pod_metrics(&serde_json::json!({ "items": [v] }))
+                        .into_iter()
+                        .next());
+                }
+            } else if r.status == 404
+                && String::from_utf8_lossy(&r.body)
+                    .to_ascii_lowercase()
+                    .contains("podmetrics")
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let path = k.raw_path(&rel);
     match k.json(["get", "--raw", path.as_str()]).await {
         Ok(v) => Ok(parse_pod_metrics(&serde_json::json!({ "items": [v] }))
             .into_iter()
@@ -2330,14 +2381,24 @@ pub async fn metrics_detailed(
     ns: Option<&str>,
     pod: Option<&str>,
 ) -> Result<MetricsResult> {
+    metrics_detailed_via(k, None, ns, pod).await
+}
+
+/// [`metrics_detailed`] routed through the console's `list_gateway` when available.
+pub async fn metrics_detailed_via(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    ns: Option<&str>,
+    pod: Option<&str>,
+) -> Result<MetricsResult> {
     let ns_s = ns.map(str::trim).filter(|n| !n.is_empty());
     let pod_s = pod.map(str::trim).filter(|p| !p.is_empty());
     let res = match (ns_s, pod_s) {
-        (Some(n), Some(p)) => one_pod_metrics(k, n, p)
+        (Some(n), Some(p)) => one_pod_metrics_via(k, gw, n, p)
             .await
             .map(|m| m.into_iter().collect()),
         (None, Some(_)) => return Err(Error::Invalid("pod needs ns".into())),
-        _ => pod_metrics(k, ns).await,
+        _ => pod_metrics_via(k, gw, ns).await,
     };
     match res {
         Ok(pods) => Ok(MetricsResult {
@@ -2423,7 +2484,19 @@ pub async fn nodes(
 
 /// `GET /k8s/clusters/{id}/namespaces`.
 pub async fn namespaces(k: &Kubectl) -> Result<Vec<NamespaceRow>> {
-    let list = k.json(["get", "namespaces", "-o", "json"]).await?;
+    namespaces_via(k, None).await
+}
+
+/// [`namespaces`] routed through the console's `list_gateway` when available.
+pub async fn namespaces_via(k: &Kubectl, gw: Option<&KubeProxy>) -> Result<Vec<NamespaceRow>> {
+    let list = if let Some(gw) = gw {
+        match gateway_json(gw, "/api/v1/namespaces").await {
+            Ok(v) => v,
+            Err(_) => k.json(["get", "namespaces", "-o", "json"]).await?,
+        }
+    } else {
+        k.json(["get", "namespaces", "-o", "json"]).await?
+    };
     let now = Utc::now();
     Ok(arr(&list, "/items")
         .iter()
@@ -2479,12 +2552,39 @@ fn get_one_args(kind: Kind, ns: Option<&str>, name: &str) -> Result<Vec<String>>
 
 /// Fetch one object's JSON.
 pub async fn get_one(k: &Kubectl, kind: Kind, ns: Option<&str>, name: &str) -> Result<Value> {
+    get_one_via(k, None, kind, ns, name).await
+}
+
+/// [`get_one`] routed through the console's `list_gateway` when available.
+pub async fn get_one_via(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    kind: Kind,
+    ns: Option<&str>,
+    name: &str,
+) -> Result<Value> {
+    validate_name("object", name)?;
+    if let (Some(gw), Some(path)) = (gw, api_object_path(kind, ns, name)) {
+        if let Ok(v) = gateway_json(gw, &path).await {
+            return Ok(v);
+        }
+    }
     k.json(get_one_args(kind, ns, name)?).await
 }
 
 /// `GET /k8s/clusters/{id}/pods/{ns}/{name}/containers`.
 pub async fn containers(k: &Kubectl, ns: &str, name: &str) -> Result<Vec<ContainerRow>> {
-    let pod = get_one(k, Kind::Pods, Some(ns), name).await?;
+    containers_via(k, None, ns, name).await
+}
+
+/// [`containers`] routed through the console's `list_gateway` when available.
+pub async fn containers_via(
+    k: &Kubectl,
+    gw: Option<&KubeProxy>,
+    ns: &str,
+    name: &str,
+) -> Result<Vec<ContainerRow>> {
+    let pod = get_one_via(k, gw, Kind::Pods, Some(ns), name).await?;
     Ok(pod_containers(&pod))
 }
 

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use otto_core::domain::Environment;
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{new_id, Error, Id, Result};
 use otto_state::convert::{dberr, fmt, ts};
 use otto_state::DbPool;
@@ -241,57 +242,143 @@ pub async fn delete(ctx: &dyn ArgoCdCtx, id: &Id) -> Result<()> {
     Ok(())
 }
 
-/// How long a client (with its Keychain token) is reused: the page's
-/// visible-only polling then skips Keychain XPC. An edit or delete drops it.
-const CLIENT_TTL: Duration = Duration::from_secs(60);
+/// Zeroized API token stored in the in-memory token cache.
+struct CachedToken(Vec<u8>);
 
-type Cached = (DateTime<Utc>, Instant, ArgoClient);
-static CLIENTS: LazyLock<Mutex<HashMap<Id, Cached>>> = LazyLock::new(Mutex::default);
+impl CachedToken {
+    fn new(s: String) -> Self {
+        Self(s.into_bytes())
+    }
 
-fn forget(id: &Id) {
-    CLIENTS.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+    fn to_string_copy(&self) -> String {
+        String::from_utf8_lossy(&self.0).into_owned()
+    }
 }
 
-/// A ready client for `c` with its Keychain token (cached 60 s per version).
+impl Drop for CachedToken {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// TTL for cached Keychain API tokens (invalidated on `update`/`delete` and
+/// bypassed on 401 retry). Keeps the HTTP keep-alive pool warm independently.
+const TOKEN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// Persistent per-connection HTTP client pools (evicted only on `updated_at`
+/// change or `delete`, never on token TTL expiry).
+type VersionedHttp = (DateTime<Utc>, reqwest::Client);
+static HTTP: LazyLock<Mutex<HashMap<Id, VersionedHttp>>> = LazyLock::new(Mutex::default);
+
+/// Cached Keychain tokens (60 min TTL, invalidated on edit/delete/401).
+type TokenCacheEntry = (DateTime<Utc>, Instant, CachedToken);
+static TOKENS: LazyLock<Mutex<HashMap<Id, TokenCacheEntry>>> = LazyLock::new(Mutex::default);
+
+/// Per-connection single-flight lock: concurrent misses read Keychain and build
+/// the HTTP pool once; waiters reuse both.
+static TOKEN_LOCKS: KeyedLocks<Id> = KeyedLocks::new();
+
+fn cached_token(c: &ArgoCdConnection) -> Option<String> {
+    let mut tokens = TOKENS.lock().unwrap_or_else(|p| p.into_inner());
+    tokens.retain(|_, (_, at, _)| at.elapsed() < TOKEN_CACHE_TTL);
+    tokens
+        .get(&c.id)
+        .filter(|(ver, _, _)| *ver == c.updated_at)
+        .map(|(_, _, tok)| tok.to_string_copy())
+}
+
+fn cached_http(c: &ArgoCdConnection) -> Option<reqwest::Client> {
+    HTTP.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&c.id)
+        .filter(|(ver, _)| *ver == c.updated_at)
+        .map(|(_, h)| h.clone())
+}
+
+/// Drop only the cached token (e.g. after HTTP 401) while keeping the HTTP pool warm.
+pub fn forget_token(id: &Id) {
+    TOKENS.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+}
+
+fn forget(id: &Id) {
+    HTTP.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+    forget_token(id);
+}
+
+/// A ready client for `c` with its persistent HTTP pool and single-flight
+/// 60-minute Keychain token cache.
 pub async fn client_for(
     ctx: &dyn ArgoCdCtx,
     c: &ArgoCdConnection,
 ) -> std::result::Result<ArgoClient, ArgoError> {
-    {
-        let mut cache = CLIENTS.lock().unwrap_or_else(|p| p.into_inner());
-        cache.retain(|_, (_, at, _)| at.elapsed() < CLIENT_TTL);
-        if let Some((_, _, client)) = cache.get(&c.id).filter(|(v, _, _)| *v == c.updated_at) {
-            return Ok(client.clone());
+    client_for_inner(ctx, c, false)
+        .await
+        .map(|(client, _)| client)
+}
+
+async fn client_for_inner(
+    ctx: &dyn ArgoCdCtx,
+    c: &ArgoCdConnection,
+    force_fresh: bool,
+) -> std::result::Result<(ArgoClient, bool), ArgoError> {
+    if !force_fresh {
+        if let (Some(token), Some(http)) = (cached_token(c), cached_http(c)) {
+            let client = ArgoClient::new(
+                &Target {
+                    url: c.url.clone(),
+                    token,
+                    allow_private: c.allow_private,
+                },
+                Some(http),
+            )?;
+            return Ok((client, true));
         }
     }
-    let token = match &c.secret_ref {
-        Some(sref) => otto_core::secrets::get_async(ctx.secrets(), sref)
-            .await
-            .map_err(|e| {
-                ArgoError::Auth(format!(
-                    "Couldn't read the API token from the Keychain ({e})."
-                ))
-            })?,
-        None => None,
+
+    let _flight = TOKEN_LOCKS.lock(&c.id).await;
+    let (token, from_cache) = match (!force_fresh).then(|| cached_token(c)).flatten() {
+        Some(tok) => (tok, true),
+        None => {
+            let tok = match &c.secret_ref {
+                Some(sref) => otto_core::secrets::get_async(ctx.secrets(), sref)
+                    .await
+                    .map_err(|e| {
+                        ArgoError::Auth(format!(
+                            "Couldn't read the API token from the Keychain ({e})."
+                        ))
+                    })?,
+                None => None,
+            }
+            .ok_or_else(|| {
+                ArgoError::Auth(
+                    "No API token is stored for this connection. Edit it and paste a token.".into(),
+                )
+            })?;
+            let mut tokens = TOKENS.lock().unwrap_or_else(|p| p.into_inner());
+            tokens.retain(|_, (_, at, _)| at.elapsed() < TOKEN_CACHE_TTL);
+            tokens.insert(
+                c.id.clone(),
+                (c.updated_at, Instant::now(), CachedToken::new(tok.clone())),
+            );
+            (tok, false)
+        }
+    };
+
+    let target = Target {
+        url: c.url.clone(),
+        token,
+        allow_private: c.allow_private,
+    };
+    let kept = cached_http(c);
+    let fresh_http = kept.is_none();
+    let client = ArgoClient::new(&target, kept)?;
+    if fresh_http {
+        HTTP.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(c.id.clone(), (c.updated_at, client.http().clone()));
     }
-    .ok_or_else(|| {
-        ArgoError::Auth(
-            "No API token is stored for this connection. Edit it and paste a token.".into(),
-        )
-    })?;
-    let client = ArgoClient::new(
-        &Target {
-            url: c.url.clone(),
-            token,
-            allow_private: c.allow_private,
-        },
-        None,
-    )?;
-    CLIENTS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(c.id.clone(), (c.updated_at, Instant::now(), client.clone()));
-    Ok(client)
+    Ok((client, from_cache))
 }
 
 /// What the connection test could prove.
@@ -332,11 +419,11 @@ pub async fn test(ctx: &dyn ArgoCdCtx, c: &ArgoCdConnection) -> ArgoCdTestResp {
         username: None,
         can_sync: Proof::Unknown,
     };
-    let client = match client_for(ctx, c).await {
-        Ok(client) => client,
+    let (mut client, from_cache) = match client_for_inner(ctx, c, false).await {
+        Ok(pair) => pair,
         Err(e) => return failed(e),
     };
-    let (version, user, can) = tokio::join!(
+    let (mut version, mut user, mut can) = tokio::join!(
         client.get(&["api", "version"], &[]),
         client.get(&["api", "v1", "session", "userinfo"], &[]),
         client.get(
@@ -344,6 +431,21 @@ pub async fn test(ctx: &dyn ArgoCdCtx, c: &ArgoCdConnection) -> ArgoCdTestResp {
             &[]
         ),
     );
+    if from_cache && matches!(user, Err(ArgoError::Auth(_))) {
+        forget_token(&c.id);
+        client = match client_for_inner(ctx, c, true).await {
+            Ok((fresh, _)) => fresh,
+            Err(e) => return failed(e),
+        };
+        (version, user, can) = tokio::join!(
+            client.get(&["api", "version"], &[]),
+            client.get(&["api", "v1", "session", "userinfo"], &[]),
+            client.get(
+                &["api", "v1", "account", "can-i", "applications", "sync", "*"],
+                &[]
+            ),
+        );
+    }
     let user = match user {
         Ok(u) => u,
         Err(e) => return failed(e),
@@ -387,5 +489,125 @@ pub async fn test(ctx: &dyn ArgoCdCtx, c: &ArgoCdConnection) -> ArgoCdTestResp {
         version,
         username,
         can_sync,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use otto_core::secrets::SecretStore;
+
+    struct CountingSecrets {
+        gets: Arc<AtomicUsize>,
+    }
+
+    impl SecretStore for CountingSecrets {
+        fn put(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn get(&self, _: &str) -> Result<Option<String>> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            // Simulate Keychain XPC latency so 6 concurrent callers genuinely race.
+            std::thread::sleep(Duration::from_millis(25));
+            Ok(Some("argo-test-token".into()))
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TestCtx {
+        pool: DbPool,
+        secrets: Arc<dyn SecretStore>,
+    }
+
+    impl ArgoCdCtx for TestCtx {
+        fn pool(&self) -> DbPool {
+            self.pool.clone()
+        }
+        fn secrets(&self) -> &Arc<dyn SecretStore> {
+            &self.secrets
+        }
+    }
+
+    #[tokio::test]
+    async fn perf_guard_argocd_6_concurrent_callers_single_flight_and_persistent_http() {
+        let db_path = std::env::temp_dir().join(format!("otto-argocd-test-{}.db", new_id()));
+        let pool = otto_state::open(&db_path).await.unwrap();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let ctx = TestCtx {
+            pool,
+            secrets: Arc::new(CountingSecrets { gets: gets.clone() }),
+        };
+        let now = Utc::now();
+        let conn = ArgoCdConnection {
+            id: format!("argo-sf-{}", new_id()),
+            workspace_id: None,
+            name: "prod".into(),
+            url: "https://argocd.example.com/".into(),
+            has_token: true,
+            environment: Environment::Prod,
+            color: None,
+            allow_private: false,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+            secret_ref: Some("argocd-sf-ref".into()),
+        };
+
+        // 6 concurrent cold callers must coalesce into 1 Keychain read and 1 HTTP pool.
+        let started = Instant::now();
+        let (r1, r2, r3, r4, r5, r6) = tokio::join!(
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+        );
+        let cold_elapsed = started.elapsed();
+        assert!(r1.is_ok() && r2.is_ok() && r3.is_ok() && r4.is_ok() && r5.is_ok() && r6.is_ok());
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            1,
+            "6 concurrent callers must share 1 Keychain XPC read"
+        );
+        assert!(
+            cached_http(&conn).is_some(),
+            "persistent HTTP pool must be cached"
+        );
+
+        // Expiring only the token keeps the persistent HTTP pool intact and still coalesces 6 callers into 1 read.
+        forget_token(&conn.id);
+        assert!(
+            cached_http(&conn).is_some(),
+            "token expiry must NOT destroy the persistent HTTP keep-alive pool"
+        );
+        let (a1, a2, a3, a4, a5, a6) = tokio::join!(
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+            client_for(&ctx, &conn),
+        );
+        assert!(a1.is_ok() && a2.is_ok() && a3.is_ok() && a4.is_ok() && a5.is_ok() && a6.is_ok());
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            2,
+            "6 concurrent callers after token expiry must coalesce into 1 read"
+        );
+
+        forget(&conn.id);
+        assert!(cached_http(&conn).is_none());
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+        eprintln!(
+            "[IC-6] ArgoCD 6 concurrent cold callers: keychain_reads=1 (was 6), persistent_http_pool=true, elapsed={cold_elapsed:?}"
+        );
     }
 }

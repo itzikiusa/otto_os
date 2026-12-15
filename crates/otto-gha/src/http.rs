@@ -813,20 +813,28 @@ struct Form {
 }
 
 async fn form_of(gh: &Gh, repo: &str, wid: i64, git_ref: Option<&str>) -> Result<Form> {
-    let wf = runs::workflow(
-        &gh.get(&format!("repos/{repo}/actions/workflows/{wid}"), &[])
-            .await?,
-    );
-    let default_branch = gh
-        .get(&format!("repos/{repo}"), &[])
-        .await?
-        .get("default_branch")
-        .and_then(Value::as_str)
-        .unwrap_or("main")
-        .to_string();
-    let git_ref = git_ref
-        .filter(|r| !r.trim().is_empty())
-        .map_or_else(|| default_branch.clone(), |r| r.trim().to_string());
+    let explicit_ref = git_ref
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string);
+    let wf_path = format!("repos/{repo}/actions/workflows/{wid}");
+    let (wf_json, default_branch) = if let Some(ref r) = explicit_ref {
+        // Caller already supplied `ref`: skip `GET repos/{repo}` completely.
+        (gh.get(&wf_path, &[]).await?, r.clone())
+    } else {
+        // Overlap workflow metadata + default-branch lookup in 1 RTT instead of 2.
+        let repo_path = format!("repos/{repo}");
+        let (wf_json, repo_json) =
+            tokio::try_join!(gh.get(&wf_path, &[]), gh.get(&repo_path, &[]))?;
+        let def = repo_json
+            .get("default_branch")
+            .and_then(Value::as_str)
+            .unwrap_or("main")
+            .to_string();
+        (wf_json, def)
+    };
+    let wf = runs::workflow(&wf_json);
+    let git_ref = explicit_ref.unwrap_or_else(|| default_branch.clone());
     let parsed = match file_at(gh, repo, &wf.path, &git_ref).await {
         Ok(text) => runs::dispatch_inputs(&text),
         Err(e) => Err(e),
@@ -848,14 +856,14 @@ async fn dispatch_form(
 ) -> ApiResult<Json<Value>> {
     let (_, gh, repo) = open(ctx.as_ref(), &user, &id, &q).await?;
     let wid = Q::need(q.workflow_id, "workflow_id")?;
-    let f = form_of(&gh, &repo, wid, q.git_ref.as_deref()).await?;
-    let environments: Vec<Value> = match gh
-        .get(
-            &format!("repos/{repo}/environments"),
-            &[("per_page", "100".into())],
-        )
-        .await
-    {
+    let env_path = format!("repos/{repo}/environments");
+    let env_q = [("per_page", "100".to_string())];
+    let (form_res, env_res) = tokio::join!(
+        form_of(&gh, &repo, wid, q.git_ref.as_deref()),
+        gh.get(&env_path, &env_q),
+    );
+    let f = form_res?;
+    let environments: Vec<Value> = match env_res {
         Ok(v) => arr(&v, "environments")
             .iter()
             .filter_map(|e| e.get("name").cloned())

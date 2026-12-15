@@ -914,40 +914,51 @@ pub async fn get_metrics(
     let defs = catalog(ns, q.instance_type.as_deref());
     let queries = build_queries(ns, &defs, &q.dim_value, period);
 
-    // Scratch file at an Otto-owned location: <data_dir>/tmp/<fresh ULID>.json.
-    let tmp_dir = crate::paths::owned_dir(&svc.data_dir, "tmp")?;
-    let tmp = crate::paths::owned_file(&tmp_dir, &otto_core::new_id(), "json")?;
-    let tmp_s = tmp.to_string_lossy().into_owned();
-    if tmp_s.contains("..") {
-        return Err(Error::Internal("scratch path contains '..'".into()));
-    }
-    let tmp = std::path::PathBuf::from(&tmp_s);
-    tokio::fs::write(&tmp, serde_json::to_vec(&queries)?)
-        .await
-        .map_err(|e| Error::Internal(format!("write metric queries: {e}")))?;
-    let file_arg = format!("file://{tmp_s}");
-    let start_s = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let end_s = end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let res = svc
-        .run_json(
-            a,
-            region,
-            &[
-                "cloudwatch",
-                "get-metric-data",
-                "--metric-data-queries",
-                &file_arg,
-                "--start-time",
-                &start_s,
-                "--end-time",
-                &end_s,
-                "--scan-by",
-                "TimestampAscending",
-            ],
-        )
-        .await;
-    let _ = tokio::fs::remove_file(&tmp).await;
-    let v = res?;
+    let native = match svc.native_target(a, region).await? {
+        Some(t) => crate::native::fallback(
+            crate::native::cloudwatch_get_metric_data(&t, &queries, start, end).await,
+        )?,
+        None => None,
+    };
+    let v = match native {
+        Some(v) => v,
+        None => {
+            // CLI fallback: scratch file at an Otto-owned location: <data_dir>/tmp/<fresh ULID>.json.
+            let tmp_dir = crate::paths::owned_dir(&svc.data_dir, "tmp")?;
+            let tmp = crate::paths::owned_file(&tmp_dir, &otto_core::new_id(), "json")?;
+            let tmp_s = tmp.to_string_lossy().into_owned();
+            if tmp_s.contains("..") {
+                return Err(Error::Internal("scratch path contains '..'".into()));
+            }
+            let tmp = std::path::PathBuf::from(&tmp_s);
+            tokio::fs::write(&tmp, serde_json::to_vec(&queries)?)
+                .await
+                .map_err(|e| Error::Internal(format!("write metric queries: {e}")))?;
+            let file_arg = format!("file://{tmp_s}");
+            let start_s = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let end_s = end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let res = svc
+                .run_json(
+                    a,
+                    region,
+                    &[
+                        "cloudwatch",
+                        "get-metric-data",
+                        "--metric-data-queries",
+                        &file_arg,
+                        "--start-time",
+                        &start_s,
+                        "--end-time",
+                        &end_s,
+                        "--scan-by",
+                        "TimestampAscending",
+                    ],
+                )
+                .await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            res?
+        }
+    };
     let resp = Arc::new(MetricsResp {
         namespace: ns.as_str().to_string(),
         dim_name: ns.dimension().to_string(),

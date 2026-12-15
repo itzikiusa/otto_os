@@ -19,6 +19,8 @@ use otto_state::{capability_for_role, GrantsRepo, NewSavedQuery, NewWidget};
 use serde::Deserialize;
 use serde_json::Value;
 
+#[path = "access_batch.rs"]
+mod access_batch;
 mod multirun;
 
 use crate::export::ExportFormat as PathFormat;
@@ -417,7 +419,7 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
 /// A context that can't reach the grants table ([`DbViewerCtx::pool`] → `None`,
 /// only the crate's own check-only unit tests) keeps the old root-only
 /// behaviour: fail closed, never open.
-async fn check_conn_role(
+pub(crate) async fn check_conn_role(
     ctx: &dyn DbViewerCtx,
     user: &User,
     conn: &Connection,
@@ -2261,19 +2263,12 @@ async fn all_history(
         candidates = ctx.db().list_visible_connections(ws, &user.id).await?;
     }
 
+    let batch = access_batch::HistoryAccessBatch::load(&ctx, &user, &candidates).await?;
     let mut authorized = Vec::new();
     let mut names: HashMap<Id, String> = HashMap::new();
     let mut skipped = 0usize;
     for conn in candidates {
-        if check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer)
-            .await
-            .is_err()
-            || ctx
-                .db()
-                .authorize(&conn.id, &user.id, None, "db_query")
-                .await
-                .is_err()
-        {
+        if !batch.allows_history(&conn) {
             skipped += 1;
             continue;
         }

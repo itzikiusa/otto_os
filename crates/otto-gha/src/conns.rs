@@ -97,24 +97,24 @@ fn clean_repos(repos: Vec<String>) -> Result<Vec<String>> {
     Ok(out)
 }
 
-async fn from_row(pool: &DbPool, r: &sqlx::sqlite::SqliteRow) -> Result<GhaConnection> {
-    let account_id: String = r.get("account_id");
-    let acc = GitStore::new(pool.clone())
-        .get_account(&account_id)
-        .await
-        .ok();
-    Ok(GhaConnection {
+fn from_joined_row(r: &sqlx::sqlite::SqliteRow) -> GhaConnection {
+    let acc_id: Option<String> = r.get("acc_id");
+    GhaConnection {
         id: r.get("id"),
         name: r.get("name"),
-        account_label: acc.as_ref().map(|a| a.label.clone()).unwrap_or_default(),
-        account_login: acc.as_ref().map(|a| a.username.clone()).unwrap_or_default(),
-        account_missing: acc.is_none(),
-        account_id,
+        account_label: r
+            .get::<Option<String>, _>("account_label")
+            .unwrap_or_default(),
+        account_login: r
+            .get::<Option<String>, _>("account_login")
+            .unwrap_or_default(),
+        account_missing: acc_id.is_none(),
+        account_id: r.get("account_id"),
         repos: serde_json::from_str(r.get::<&str, _>("repos")).unwrap_or_default(),
         prod_pattern: r.get("prod_pattern"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
-    })
+    }
 }
 
 fn db(e: sqlx::Error) -> Error {
@@ -122,29 +122,36 @@ fn db(e: sqlx::Error) -> Error {
 }
 
 pub async fn list(pool: &DbPool, user: &Id) -> Result<Vec<GhaConnection>> {
-    let rows =
-        sqlx::query("SELECT * FROM gha_connections WHERE user_id = ? ORDER BY name COLLATE NOCASE")
-            .bind(user)
-            .fetch_all(pool)
-            .await
-            .map_err(db)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in &rows {
-        out.push(from_row(pool, r).await?);
-    }
-    Ok(out)
+    let rows = sqlx::query(concat!(
+        "SELECT g.id, g.name, g.account_id, g.repos, g.prod_pattern, g.created_at, g.updated_at, ",
+        "a.id AS acc_id, a.label AS account_label, a.username AS account_login ",
+        "FROM gha_connections g ",
+        "LEFT JOIN git_accounts a ON a.id = g.account_id ",
+        "WHERE g.user_id = ? ORDER BY g.name COLLATE NOCASE"
+    ))
+    .bind(user)
+    .fetch_all(pool)
+    .await
+    .map_err(db)?;
+    Ok(rows.iter().map(from_joined_row).collect())
 }
 
 /// The caller's connection `id` (another person's is 404).
 pub async fn get(pool: &DbPool, user: &Id, id: &Id) -> Result<GhaConnection> {
-    let r = sqlx::query("SELECT * FROM gha_connections WHERE id = ? AND user_id = ?")
-        .bind(id)
-        .bind(user)
-        .fetch_optional(pool)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| Error::NotFound(format!("No GitHub Actions connection {id}.")))?;
-    from_row(pool, &r).await
+    let r = sqlx::query(concat!(
+        "SELECT g.id, g.name, g.account_id, g.repos, g.prod_pattern, g.created_at, g.updated_at, ",
+        "a.id AS acc_id, a.label AS account_label, a.username AS account_login ",
+        "FROM gha_connections g ",
+        "LEFT JOIN git_accounts a ON a.id = g.account_id ",
+        "WHERE g.id = ? AND g.user_id = ?"
+    ))
+    .bind(id)
+    .bind(user)
+    .fetch_optional(pool)
+    .await
+    .map_err(db)?
+    .ok_or_else(|| Error::NotFound(format!("No GitHub Actions connection {id}.")))?;
+    Ok(from_joined_row(&r))
 }
 
 pub async fn create(pool: &DbPool, user: &Id, req: CreateConnectionReq) -> Result<GhaConnection> {
@@ -310,4 +317,56 @@ pub fn is_prod(pattern: &str, name: &str) -> bool {
         .split(',')
         .map(|w| w.trim().to_lowercase())
         .any(|w| !w.is_empty() && name.contains(&w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otto_state::git::NewGitAccount;
+
+    #[tokio::test]
+    async fn perf_guard_gha_conns_list_runs_in_1_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("otto.db")).await.unwrap();
+        let user = otto_state::UsersRepo::new(pool.clone())
+            .create("dev", "Dev", "hash", false)
+            .await
+            .unwrap();
+        let acc = GitStore::new(pool.clone())
+            .create_account(NewGitAccount {
+                user_id: user.id.clone(),
+                provider: GitProviderKind::Github,
+                label: "Work GH".into(),
+                username: "octocat".into(),
+                token_ref: "git-acc-1".into(),
+                api_base_url: None,
+                namespace: None,
+                token_expires_at: None,
+            })
+            .await
+            .unwrap();
+        for i in 0..20 {
+            create(
+                &pool,
+                &user.id,
+                CreateConnectionReq {
+                    account_id: acc.id.clone(),
+                    name: Some(format!("conn-{i:02}")),
+                    repos: vec![format!("acme/repo-{i:02}")],
+                    prod_pattern: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let ops_before = pool.op_count();
+        let conns = list(&pool, &user.id).await.unwrap();
+        let ops = pool.op_count() - ops_before;
+        assert_eq!(conns.len(), 20);
+        assert_eq!(ops, 1, "conns::list must run in 1 SQLite query, got {ops}");
+        assert_eq!(conns[0].account_label, "Work GH");
+        assert_eq!(conns[0].account_login, "octocat");
+        assert!(!conns[0].account_missing);
+        eprintln!("[IC-7a] gha conns::list 20 connections: sqlite_ops={ops} (was 21 queries)");
+    }
 }

@@ -957,39 +957,48 @@ pub fn discovery_files() -> Vec<PathBuf> {
 }
 
 /// `GET /k8s/discover` — contexts across every kubeconfig file.
-pub async fn discover(data_dir: &Path) -> Result<Vec<DiscoveredContext>> {
-    let program = kubectl_program(data_dir);
-    let mut out = Vec::new();
-    for file in discovery_files() {
-        let path = file.to_string_lossy().to_string();
-        let res = cli::run(
-            &program,
-            &[
-                "--kubeconfig".into(),
-                path.clone(),
-                "config".into(),
-                "view".into(),
-                "-o".into(),
-                "json".into(),
-            ],
-            &[],
-            Duration::from_secs(15),
-            None,
-        )
-        .await;
-        match res {
-            Ok(o) => {
-                if let Ok(v) = cli::parse_json(&o.stdout) {
-                    out.extend(parse_config_view(&v, &path));
+/// Parses kubeconfig YAML/JSON files directly in pure Rust on the blocking pool
+/// instead of spawning `kubectl config view -o json` serially per file.
+pub async fn discover(_data_dir: &Path) -> Result<Vec<DiscoveredContext>> {
+    let files = discovery_files();
+    discover_from_files(files).await
+}
+
+/// Pure-Rust YAML parser for an explicit list of kubeconfig files (no `kubectl`
+/// subprocesses; never reads or returns tokens/certificates).
+pub(crate) async fn discover_from_files(files: Vec<PathBuf>) -> Result<Vec<DiscoveredContext>> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut out = Vec::new();
+        for file in files {
+            let path = file.to_string_lossy().to_string();
+            let canonical = match readable_kubeconfig(&file) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("k8s discover: {path}: {e}");
+                    continue;
                 }
+            };
+            let mut text = String::new();
+            let read_res = std::fs::File::open(&canonical)
+                .and_then(|f| f.take(KUBECONFIG_MAX_BYTES + 1).read_to_string(&mut text));
+            if let Err(e) = read_res {
+                tracing::warn!("k8s discover: {path}: {e}");
+                continue;
             }
-            Err(Error::Invalid(m)) if m.contains("not installed") => {
-                return Err(Error::Invalid(m));
+            if text.len() as u64 > KUBECONFIG_MAX_BYTES {
+                tracing::warn!("k8s discover: {path}: exceeds kubeconfig size limit");
+                continue;
             }
-            Err(e) => tracing::warn!("k8s discover: {path}: {e}"),
+            match serde_yaml::from_str::<Value>(&text) {
+                Ok(v) => out.extend(parse_config_view(&v, &path)),
+                Err(e) => tracing::warn!("k8s discover: {path}: invalid YAML: {e}"),
+            }
         }
-    }
-    Ok(out)
+        out
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("k8s discover task: {e}")))
 }
 
 /// Pure parser for `kubectl config view -o json`: reads `contexts[]` and joins
@@ -1231,5 +1240,56 @@ mod tests {
         let v = serde_json::to_value(&c).unwrap();
         let back: K8sCapabilities = serde_json::from_value(v).unwrap();
         assert!(back.metrics_server && back.argocd && !back.argo_rollouts);
+    }
+
+    #[tokio::test]
+    async fn perf_guard_discover_14_kubeconfigs_pure_rust() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::with_capacity(14);
+        for i in 0..14 {
+            let p = dir.path().join(format!("cluster-{i:02}.yaml"));
+            let yaml = format!(
+                concat!(
+                    "apiVersion: v1\n",
+                    "kind: Config\n",
+                    "current-context: ctx-{i:02}\n",
+                    "clusters:\n",
+                    "- name: eks-{i:02}\n",
+                    "  cluster:\n",
+                    "    server: https://eks-{i:02}.example.internal:6443\n",
+                    "    certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t\n",
+                    "contexts:\n",
+                    "- name: ctx-{i:02}\n",
+                    "  context:\n",
+                    "    cluster: eks-{i:02}\n",
+                    "    user: user-{i:02}\n",
+                    "    namespace: ns-{i:02}\n",
+                    "users:\n",
+                    "- name: user-{i:02}\n",
+                    "  user:\n",
+                    "    token: secret-token-{i:02}\n",
+                ),
+                i = i
+            );
+            std::fs::write(&p, yaml).unwrap();
+            files.push(p);
+        }
+        let started = std::time::Instant::now();
+        let contexts = discover_from_files(files).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(contexts.len(), 14);
+        assert_eq!(contexts[0].name, "ctx-00");
+        assert_eq!(
+            contexts[0].server.as_deref(),
+            Some("https://eks-00.example.internal:6443")
+        );
+        assert_eq!(contexts[0].namespace.as_deref(), Some("ns-00"));
+        assert!(contexts[0].current);
+        assert_eq!(contexts[13].name, "ctx-13");
+        eprintln!(
+            "[IC-3] discover 14 kubeconfigs pure-Rust YAML: count={}, elapsed={:?} (was ~900ms via 14 serial kubectl spawns)",
+            contexts.len(),
+            elapsed
+        );
     }
 }

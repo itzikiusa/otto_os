@@ -775,3 +775,303 @@ pub async fn ec2_probe(t: &Target) -> Result<Value> {
     let _ = doc;
     Ok(json!({}))
 }
+
+/// EC2 `DescribeRegions` (enabled/opted-in regions only, matching `aws ec2 describe-regions`).
+pub async fn ec2_describe_regions(t: &Target) -> Result<Value> {
+    let body = b"Action=DescribeRegions&Version=2016-11-15".to_vec();
+    let (status, text, url) = post(
+        t,
+        "ec2",
+        "application/x-www-form-urlencoded; charset=utf-8",
+        None,
+        body,
+    )
+    .await?;
+    let doc = roxmltree::Document::parse(&text)
+        .map_err(|e| transport_error(&url, format!("ec2: unreadable XML ({e})")))?;
+    if !(200..300).contains(&status) {
+        let (code, msg) = parse_xml_error(&text);
+        return Err(api_error(status, &code, &msg, "DescribeRegions"));
+    }
+    let mut regions = Vec::new();
+    if let Some(info) = child(doc.root_element(), "regionInfo") {
+        for item in info.children().filter(|c| c.has_tag_name("item")) {
+            let Some(name) = text_of(item, "regionName") else {
+                continue;
+            };
+            let mut o = serde_json::Map::new();
+            o.insert("RegionName".into(), Value::String(name));
+            if let Some(ep) = text_of(item, "regionEndpoint") {
+                o.insert("Endpoint".into(), Value::String(ep));
+            }
+            if let Some(opt) = text_of(item, "optInStatus") {
+                o.insert("OptInStatus".into(), Value::String(opt));
+            }
+            regions.push(Value::Object(o));
+        }
+    }
+    Ok(json!({ "Regions": regions }))
+}
+
+// ---------------------------------------------------------------------------
+// CloudWatch Metrics (Query XML, Version 2010-08-01)
+// ---------------------------------------------------------------------------
+
+fn encode_metric_data_form(
+    queries: &Value,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    next_token: Option<&str>,
+) -> String {
+    let mut form: Vec<(String, String)> = vec![
+        ("Action".into(), "GetMetricData".into()),
+        ("Version".into(), "2010-08-01".into()),
+        (
+            "StartTime".into(),
+            start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ),
+        (
+            "EndTime".into(),
+            end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ),
+        ("ScanBy".into(), "TimestampAscending".into()),
+    ];
+    if let Some(tok) = next_token.filter(|s| !s.is_empty()) {
+        form.push(("NextToken".into(), tok.to_string()));
+    }
+    if let Some(arr) = queries.as_array() {
+        for (i, q) in arr.iter().enumerate() {
+            let idx = i + 1;
+            let pfx = format!("MetricDataQueries.member.{idx}");
+            if let Some(id) = q.get("Id").and_then(Value::as_str) {
+                form.push((format!("{pfx}.Id"), id.to_string()));
+            }
+            if let Some(label) = q.get("Label").and_then(Value::as_str) {
+                form.push((format!("{pfx}.Label"), label.to_string()));
+            }
+            if let Some(ret) = q.get("ReturnData").and_then(Value::as_bool) {
+                form.push((
+                    format!("{pfx}.ReturnData"),
+                    if ret { "true" } else { "false" }.into(),
+                ));
+            }
+            if let Some(ms) = q.get("MetricStat") {
+                if let Some(period) = ms.get("Period").and_then(Value::as_u64) {
+                    form.push((format!("{pfx}.MetricStat.Period"), period.to_string()));
+                }
+                if let Some(stat) = ms.get("Stat").and_then(Value::as_str) {
+                    form.push((format!("{pfx}.MetricStat.Stat"), stat.to_string()));
+                }
+                if let Some(m) = ms.get("Metric") {
+                    if let Some(ns) = m.get("Namespace").and_then(Value::as_str) {
+                        form.push((format!("{pfx}.MetricStat.Metric.Namespace"), ns.to_string()));
+                    }
+                    if let Some(name) = m.get("MetricName").and_then(Value::as_str) {
+                        form.push((
+                            format!("{pfx}.MetricStat.Metric.MetricName"),
+                            name.to_string(),
+                        ));
+                    }
+                    if let Some(dims) = m.get("Dimensions").and_then(Value::as_array) {
+                        for (j, d) in dims.iter().enumerate() {
+                            let d_idx = j + 1;
+                            if let Some(dn) = d.get("Name").and_then(Value::as_str) {
+                                form.push((
+                                    format!(
+                                        "{pfx}.MetricStat.Metric.Dimensions.member.{d_idx}.Name"
+                                    ),
+                                    dn.to_string(),
+                                ));
+                            }
+                            if let Some(dv) = d.get("Value").and_then(Value::as_str) {
+                                form.push((
+                                    format!(
+                                        "{pfx}.MetricStat.Metric.Dimensions.member.{d_idx}.Value"
+                                    ),
+                                    dv.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    form.iter()
+        .map(|(k, v)| format!("{}={}", form_enc(k), form_enc(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// CloudWatch `GetMetricData` over the AWS Query protocol (`monitoring.{region}`),
+/// returning the exact `{ "MetricDataResults": [...] }` JSON shape that
+/// [`crate::metrics::parse_results`] expects — zero temp files and zero Python CLI spawns.
+pub async fn cloudwatch_get_metric_data(
+    t: &Target,
+    queries: &Value,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Value> {
+    let mut results: Vec<Value> = Vec::new();
+    let mut next_token: Option<String> = None;
+    for _ in 0..10 {
+        let body = encode_metric_data_form(queries, start, end, next_token.as_deref());
+        let (status, text, url) = post(
+            t,
+            "monitoring",
+            "application/x-www-form-urlencoded; charset=utf-8",
+            None,
+            body.into_bytes(),
+        )
+        .await?;
+        let doc = roxmltree::Document::parse(&text)
+            .map_err(|e| transport_error(&url, format!("cloudwatch: unreadable XML ({e})")))?;
+        if !(200..300).contains(&status) {
+            let (code, msg) = parse_xml_error(&text);
+            return Err(api_error(status, &code, &msg, "GetMetricData"));
+        }
+        let res =
+            child(doc.root_element(), "GetMetricDataResult").unwrap_or_else(|| doc.root_element());
+        if let Some(list) = child(res, "MetricDataResults") {
+            for member in list.children().filter(|c| c.has_tag_name("member")) {
+                let Some(id) = text_of(member, "Id") else {
+                    continue;
+                };
+                let timestamps: Vec<Value> = child(member, "Timestamps")
+                    .map(|ts| {
+                        ts.children()
+                            .filter(|c| c.has_tag_name("member"))
+                            .filter_map(|c| c.text().map(|s| Value::String(s.trim().to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let values: Vec<Value> = child(member, "Values")
+                    .map(|vs| {
+                        vs.children()
+                            .filter(|c| c.has_tag_name("member"))
+                            .filter_map(|c| c.text()?.trim().parse::<f64>().ok())
+                            .map(|f| json!(f))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut o = serde_json::Map::new();
+                o.insert("Id".into(), Value::String(id));
+                if let Some(label) = text_of(member, "Label") {
+                    o.insert("Label".into(), Value::String(label));
+                }
+                o.insert("Timestamps".into(), Value::Array(timestamps));
+                o.insert("Values".into(), Value::Array(values));
+                if let Some(sc) = text_of(member, "StatusCode") {
+                    o.insert("StatusCode".into(), Value::String(sc));
+                }
+                results.push(Value::Object(o));
+            }
+        }
+        next_token = text_of(res, "NextToken").filter(|s| !s.is_empty());
+        if next_token.is_none() {
+            break;
+        }
+    }
+    Ok(json!({ "MetricDataResults": results }))
+}
+
+#[cfg(test)]
+mod ic5_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn mock_aws_server(
+        xml_body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let cap = captured.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *cap.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{xml_body}",
+                    xml_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    fn test_target(endpoint: String) -> Target {
+        Target {
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+            region: "us-east-1".into(),
+            endpoint: Some(endpoint),
+        }
+    }
+
+    #[tokio::test]
+    async fn native_ec2_describe_regions_parses_xml_and_signs_request() {
+        const XML: &str = r#"<DescribeRegionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+            <regionInfo>
+                <item><regionName>eu-west-1</regionName><regionEndpoint>ec2.eu-west-1.amazonaws.com</regionEndpoint><optInStatus>opt-in-not-required</optInStatus></item>
+                <item><regionName>us-east-1</regionName><regionEndpoint>ec2.us-east-1.amazonaws.com</regionEndpoint><optInStatus>opt-in-not-required</optInStatus></item>
+            </regionInfo>
+        </DescribeRegionsResponse>"#;
+        let (ep, req) = mock_aws_server(XML).await;
+        let v = ec2_describe_regions(&test_target(ep)).await.unwrap();
+        let parsed = crate::regions::parse_regions(&v);
+        assert_eq!(parsed, vec!["eu-west-1", "us-east-1"]);
+        let raw = req.lock().unwrap().clone();
+        assert!(raw.contains("Action=DescribeRegions&Version=2016-11-15"));
+        assert!(raw.contains("AWS4-HMAC-SHA256"));
+    }
+
+    #[tokio::test]
+    async fn native_cloudwatch_get_metric_data_parses_xml_into_metrics_shape() {
+        const XML: &str = r#"<GetMetricDataResponse xmlns="http://monitoring.amazonaws.com/doc/2010-08-01/">
+            <GetMetricDataResult>
+                <MetricDataResults>
+                    <member>
+                        <Id>messages_sent</Id>
+                        <Label>Sent</Label>
+                        <Timestamps>
+                            <member>2024-06-01T10:00:00Z</member>
+                            <member>2024-06-01T10:01:00Z</member>
+                        </Timestamps>
+                        <Values>
+                            <member>12.0</member>
+                            <member>7.5</member>
+                        </Values>
+                        <StatusCode>Complete</StatusCode>
+                    </member>
+                </MetricDataResults>
+            </GetMetricDataResult>
+        </GetMetricDataResponse>"#;
+        let (ep, req) = mock_aws_server(XML).await;
+        let defs = crate::metrics::catalog(crate::metrics::Namespace::Sqs, None);
+        let queries =
+            crate::metrics::build_queries(crate::metrics::Namespace::Sqs, &defs, "orders-q", 60);
+        let start = DateTime::parse_from_rfc3339("2024-06-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2024-06-01T10:02:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let v = cloudwatch_get_metric_data(&test_target(ep), &queries, start, end)
+            .await
+            .unwrap();
+        let series = crate::metrics::parse_results(&v, &defs, start, end, 60);
+        let sent = series.iter().find(|s| s.id == "messages_sent").unwrap();
+        assert_eq!(sent.min, Some(7.5));
+        assert_eq!(sent.max, Some(12.0));
+        let raw = req.lock().unwrap().clone();
+        assert!(raw.contains("Action=GetMetricData"));
+        assert!(raw.contains("MetricDataQueries.member.1.Id="));
+        assert!(raw.contains("/us-east-1/monitoring/aws4_request"));
+    }
+}
