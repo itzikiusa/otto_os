@@ -58,19 +58,27 @@ impl LocalGit {
         // to stage/discard — `add` then failed "did not match", and `clean`
         // exited 0 having deleted NOTHING while the UI said "Discarded".
         let mut base_args: Vec<&str> = Vec::new();
-        if self.large_index_accel().await {
-            base_args.extend([
-                "-c",
-                "core.untrackedCache=true",
-                "-c",
-                "core.fsmonitor=true",
-            ]);
+        let (use_untracked_cache, use_fsmonitor) = self.large_index_accel().await;
+        if use_untracked_cache {
+            base_args.extend(["-c", "core.untrackedCache=true"]);
+        }
+        if use_fsmonitor {
+            base_args.extend(["-c", "core.fsmonitor=true"]);
         }
         let broad_root = otto_core::paths::is_broad_non_project_root(self.path());
+        // Default UI/API status (`cap < usize::MAX`) uses `--untracked-files=normal`
+        // (3.5× faster on large repos like `platform_docs_okf` because git skips
+        // recursing deep untracked folders); `status_full()` (`cap == usize::MAX`,
+        // used by discard/path classifiers) and `OTTO_GIT_UNTRACKED_ALL=1` keep
+        // `--untracked-files=all`.
         let untracked_flag = if broad_root {
             "--untracked-files=no"
-        } else {
+        } else if cap == usize::MAX
+            || std::env::var("OTTO_GIT_UNTRACKED_ALL").ok().as_deref() == Some("1")
+        {
             "--untracked-files=all"
+        } else {
+            "--untracked-files=normal"
         };
         base_args.extend([
             "status",
@@ -105,40 +113,35 @@ impl LocalGit {
         Ok(st)
     }
 
-    /// Opt-in (`OTTO_GIT_FSMONITOR=1`) status acceleration for big repos:
-    /// `-c core.untrackedCache=true -c core.fsmonitor=true` on the status
-    /// argv when the index is over ~6 MB (≈50k entries). Never written to the
-    /// repo config (see the `core.fsmonitor` guard on `.git/config` writes).
-    ///
-    /// Not on by default: both caches live in the INDEX, and Otto's status
-    /// runs with `GIT_OPTIONAL_LOCKS=0` (it must never take `index.lock` from
-    /// under an agent's commit), so it can't persist the fsmonitor token or
-    /// the untracked cache — the gain only appears when the user's own git
-    /// writes the index with them. Skipped when the repo config already
-    /// names an fsmonitor (a watchman hook must not be overridden) and on a
-    /// git without the built-in daemon (< 2.37 would run `true` as a hook).
-    async fn large_index_accel(&self) -> bool {
-        if std::env::var("OTTO_GIT_FSMONITOR").ok().as_deref() != Some("1") {
-            return false;
-        }
+    /// Status acceleration for medium/large indexes:
+    /// - `core.untrackedCache=true` is enabled automatically when `.git/index`
+    ///   exceeds 256 KiB (safe, executes no external hooks).
+    /// - `core.fsmonitor=true` is enabled when `OTTO_GIT_FSMONITOR=1` and
+    ///   `.git/index` exceeds 512 KiB (lowered from 6 MiB), provided repo config
+    ///   does not already declare an `fsmonitor` and git >= 2.37.
+    async fn large_index_accel(&self) -> (bool, bool) {
         let Some(gd) = self.git_dir().await else {
-            return false;
+            return (false, false);
         };
-        let big = tokio::fs::metadata(gd.join("index"))
+        let index_len = tokio::fs::metadata(gd.join("index"))
             .await
-            .is_ok_and(|m| m.len() > 6 << 20);
-        if !big {
-            return false;
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let untracked_cache = index_len > (256 << 10);
+        if index_len <= (512 << 10)
+            || std::env::var("OTTO_GIT_FSMONITOR").ok().as_deref() != Some("1")
+        {
+            return (untracked_cache, false);
         }
         let cfg = tokio::fs::read_to_string(gd.join("config"))
             .await
             .unwrap_or_default();
         if cfg.to_ascii_lowercase().contains("fsmonitor") {
-            return false;
+            return (untracked_cache, false);
         }
         static BUILTIN: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
         let bin = self.git_bin.clone();
-        *BUILTIN
+        let has_builtin = *BUILTIN
             .get_or_init(|| async move {
                 let out = Command::new(bin).arg("--version").output().await;
                 out.ok()
@@ -150,7 +153,8 @@ impl LocalGit {
                     })
                     .is_some_and(|(maj, min)| (maj, min) >= (2, 37))
             })
-            .await
+            .await;
+        (untracked_cache, has_builtin)
     }
 }
 

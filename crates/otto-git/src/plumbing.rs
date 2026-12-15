@@ -926,8 +926,93 @@ pub(crate) async fn resolve_base_local(
     .unwrap_or_else(|_| BaseResolveOutcome::Failed(Vec::new()))
 }
 
-fn compute_merged_oids(
+fn try_incremental_merged_oids(
     repo: &Repository,
+    root: &Path,
+    base_oid: Oid,
+    all_candidates: &HashSet<Oid>,
+    remaining: &mut HashSet<Oid>,
+    merged_oids: &mut HashSet<Oid>,
+) -> bool {
+    const MERGED_WALK_CAP: usize = 50_000;
+    let snaps = crate::fast_cache::get_merged_snapshots(root);
+    if let Some(exact) = snaps.iter().find(|s| s.base_oid == base_oid) {
+        if all_candidates.is_subset(&exact.checked_oids) {
+            for &oid in remaining.iter() {
+                if exact.merged_oids.contains(&oid) {
+                    merged_oids.insert(oid);
+                }
+            }
+            remaining.clear();
+            return true;
+        }
+    }
+    let Some(prev) = snaps
+        .iter()
+        .find(|s| s.base_oid != base_oid && is_ancestor_oid(repo, s.base_oid, base_oid))
+    else {
+        return false;
+    };
+    let mut delta_check: HashSet<Oid> = HashSet::new();
+    let mut brand_new: HashSet<Oid> = HashSet::new();
+    for oid in remaining.drain() {
+        if prev.merged_oids.contains(&oid) {
+            merged_oids.insert(oid);
+        } else if prev.checked_oids.contains(&oid) {
+            delta_check.insert(oid);
+        } else {
+            brand_new.insert(oid);
+        }
+    }
+    if !delta_check.is_empty() {
+        let mut truncated = false;
+        let mut newly_merged: Vec<Oid> = Vec::new();
+        if let Ok(mut walk) = repo.revwalk() {
+            let _ = walk.set_sorting(Sort::NONE);
+            if walk.push(base_oid).is_ok() && walk.hide(prev.base_oid).is_ok() {
+                let mut steps = 0usize;
+                for oid in walk.flatten() {
+                    if delta_check.remove(&oid) {
+                        merged_oids.insert(oid);
+                        newly_merged.push(oid);
+                        if delta_check.is_empty() {
+                            break;
+                        }
+                    }
+                    steps += 1;
+                    if steps >= MERGED_WALK_CAP {
+                        truncated = true;
+                        break;
+                    }
+                }
+            } else {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+        if !newly_merged.is_empty() || (!truncated && !delta_check.is_empty()) {
+            let mut cache = ancestry_cache().lock().unwrap_or_else(|p| p.into_inner());
+            for oid in newly_merged {
+                cache.put((oid, base_oid), true);
+            }
+            if !truncated {
+                for &oid in &delta_check {
+                    cache.put((oid, base_oid), false);
+                }
+            }
+        }
+        if truncated {
+            brand_new.extend(delta_check);
+        }
+    }
+    *remaining = brand_new;
+    remaining.is_empty()
+}
+
+pub(crate) fn compute_merged_oids(
+    repo: &Repository,
+    root: &Path,
     base_oid: Oid,
     candidates: impl Iterator<Item = Oid>,
     cap: usize,
@@ -935,11 +1020,33 @@ fn compute_merged_oids(
     const MERGED_WALK_CAP: usize = 50_000;
     let mut remaining: HashSet<Oid> = HashSet::with_capacity(cap);
     remaining.extend(candidates);
+    let all_candidates = remaining.clone();
     let mut merged_oids: HashSet<Oid> = HashSet::new();
     if remaining.remove(&base_oid) {
         merged_oids.insert(base_oid);
     }
     let shallow = repo.is_shallow();
+    if !shallow
+        && !remaining.is_empty()
+        && try_incremental_merged_oids(
+            repo,
+            root,
+            base_oid,
+            &all_candidates,
+            &mut remaining,
+            &mut merged_oids,
+        )
+    {
+        crate::fast_cache::put_merged_snapshot(
+            root,
+            crate::fast_cache::MergedSnapshot {
+                base_oid,
+                checked_oids: all_candidates,
+                merged_oids: merged_oids.clone(),
+            },
+        );
+        return merged_oids;
+    }
     if !shallow && !remaining.is_empty() {
         let mut cache = ancestry_cache().lock().unwrap_or_else(|p| p.into_inner());
         remaining.retain(|&oid| match cache.get(&(oid, base_oid)) {
@@ -952,16 +1059,33 @@ fn compute_merged_oids(
         });
     }
     if remaining.is_empty() {
+        if !shallow {
+            crate::fast_cache::put_merged_snapshot(
+                root,
+                crate::fast_cache::MergedSnapshot {
+                    base_oid,
+                    checked_oids: all_candidates,
+                    merged_oids: merged_oids.clone(),
+                },
+            );
+        }
         return merged_oids;
     }
-    // When only a few candidate tips are uncached (e.g., 1 branch moved after a
-    // commit), direct generation-pruned ancestry checks avoid walking up to 50k
-    // commits of history for an unmerged branch.
     if remaining.len() <= 4 {
         for oid in remaining {
             if is_ancestor_oid(repo, oid, base_oid) {
                 merged_oids.insert(oid);
             }
+        }
+        if !shallow {
+            crate::fast_cache::put_merged_snapshot(
+                root,
+                crate::fast_cache::MergedSnapshot {
+                    base_oid,
+                    checked_oids: all_candidates,
+                    merged_oids: merged_oids.clone(),
+                },
+            );
         }
         return merged_oids;
     }
@@ -1009,6 +1133,16 @@ fn compute_merged_oids(
             }
         }
     }
+    if !shallow {
+        crate::fast_cache::put_merged_snapshot(
+            root,
+            crate::fast_cache::MergedSnapshot {
+                base_oid,
+                checked_oids: all_candidates,
+                merged_oids: merged_oids.clone(),
+            },
+        );
+    }
     merged_oids
 }
 
@@ -1022,6 +1156,10 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
     static MEMO_TICK: AtomicU64 = AtomicU64::new(0);
 
     off_runtime(usize::MAX, move || {
+        let stat_stamp = match crate::fast_cache::get_refs_cached(&root, base_override.as_deref()) {
+            Ok(hit) => return Ok(hit),
+            Err(stamp) => stamp,
+        };
         let repo =
             Repository::open(&root).map_err(|e| Error::Upstream(format!("open git repo: {e}")))?;
 
@@ -1262,6 +1400,7 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
             let mut mr = HashSet::new();
             let merged_oids = compute_merged_oids(
                 &repo,
+                &root,
                 base_oid,
                 locals
                     .iter()
@@ -1384,12 +1523,16 @@ pub(crate) async fn refs_summary(root: PathBuf, base_override: Option<String>) -
             })
             .collect();
 
-        Ok(RefsResp {
+        let resp = RefsResp {
             local,
             remote,
             tags,
             base_branch: base,
-        })
+        };
+        if let Some(stamp) = stat_stamp {
+            crate::fast_cache::put_refs_cached(root, base_override, stamp, resp.clone());
+        }
+        Ok(resp)
     })
     .await?
 }
@@ -1819,6 +1962,12 @@ pub(crate) async fn log_fast(
     until: Option<String>,
 ) -> Option<Result<Vec<CommitInfo>>> {
     off_runtime(usize::MAX, move || {
+        let stat_stamp =
+            match crate::fast_cache::get_log_fast_cached(&root, all, limit, skip, until.as_deref())
+            {
+                Ok(hit) => return Some(Ok(hit)),
+                Err(stamp) => stamp,
+            };
         let Ok(repo) = Repository::open(&root) else {
             return None;
         };
@@ -1954,6 +2103,17 @@ pub(crate) async fn log_fast(
                 for &oid in &cached_oids[start..end] {
                     out.push(commit_info_from(&repo, oid, &cached_decos)?);
                 }
+                if let Some(stamp) = stat_stamp {
+                    crate::fast_cache::put_log_fast_cached(
+                        root,
+                        all,
+                        limit,
+                        skip,
+                        until,
+                        stamp,
+                        out.clone(),
+                    );
+                }
                 return Some(Ok(out));
             }
         }
@@ -2031,6 +2191,17 @@ pub(crate) async fn log_fast(
                     complete,
                 });
             }
+            if let Some(stamp) = stat_stamp {
+                crate::fast_cache::put_log_fast_cached(
+                    root,
+                    all,
+                    limit,
+                    skip,
+                    until,
+                    stamp,
+                    out.clone(),
+                );
+            }
             return Some(Ok(out));
         }
 
@@ -2052,6 +2223,17 @@ pub(crate) async fn log_fast(
             if until.is_some() && seen_until && out.len() >= min_records {
                 break;
             }
+        }
+        if let Some(stamp) = stat_stamp {
+            crate::fast_cache::put_log_fast_cached(
+                root,
+                all,
+                limit,
+                skip,
+                until,
+                stamp,
+                out.clone(),
+            );
         }
         Some(Ok(out))
     })

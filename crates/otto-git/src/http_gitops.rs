@@ -55,7 +55,10 @@ pub(super) async fn repo_worktree_remove(
         .worktree_remove_safe(path, req.force.unwrap_or(false))
         .await?;
     drop(g);
-    Ok(Json(main_git.worktree_list_detailed().await?))
+    crate::worktree_cache::invalidate(&id);
+    Ok(Json(
+        crate::worktree_cache::get_fresh(&id, &main_git).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -90,6 +93,7 @@ pub(super) async fn repo_worktree_create(
     let info = git
         .worktree_create(&req.branch, req.base.as_deref())
         .await?;
+    crate::worktree_cache::invalidate(&id);
     // From the MAIN checkout (its real .env / node_modules), even when the
     // new worktree is made from another worktree's repo.
     let main = main_checkout(&git).await;

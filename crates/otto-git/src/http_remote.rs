@@ -120,9 +120,9 @@ pub(super) async fn repo_tag_create(
         let lock = remote_lock(&id);
         let _g = lock.lock().await;
         tag_push_to(&s, &user, &repo, &git, name, req.remote.as_deref(), false).await?;
-        return status_after_release(&git, _g).await;
+        return status_after_release(&id, &git, _g).await;
     }
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 /// Push (or, with `delete`, delete) tag `name` on `remote` — the remote
@@ -180,7 +180,7 @@ pub(super) async fn repo_tag_push(
     let lock = remote_lock(&id);
     let _g = lock.lock().await;
     tag_push_to(&s, &user, &repo, &git, name, req.remote.as_deref(), false).await?;
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 #[derive(Deserialize)]
@@ -227,7 +227,7 @@ pub(super) async fn repo_tag_delete(
             true,
         )
         .await?;
-        return status_after_release(&git, _g).await;
+        return status_after_release(&id, &git, _g).await;
     }
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }

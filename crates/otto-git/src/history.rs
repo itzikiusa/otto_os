@@ -29,7 +29,7 @@ fn log_pages_cache() -> &'static Mutex<ByteLru<Bytes>> {
             16 << 20,
             4 << 20,
             256,
-            Some(crate::status_cache::MEMO_TTL),
+            Some(std::time::Duration::from_secs(60)),
         ))
     })
 }

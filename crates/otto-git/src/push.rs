@@ -210,8 +210,18 @@ impl LocalGit {
     }
 
     /// Read the checked-out branch's single-ref push destination.
+    /// Served from an in-process `.git/config` + `HEAD` + ref stat-stamped
+    /// cache (~0.1 ms warm, 0 subprocesses) while push execution still
+    /// re-validates live via [`Self::push_target_with_url`].
     pub async fn push_target(&self) -> Result<PushTarget> {
-        Ok(self.push_target_with_url().await?.0)
+        if let Some((target, _, _, _)) =
+            crate::fast_cache::get_push_target_cached(self.path(), &self.git_bin)
+        {
+            return Ok(target);
+        }
+        let full = self.push_target_with_url().await?;
+        crate::fast_cache::put_push_target_cached(self.path(), &self.git_bin, &full);
+        Ok(full.0)
     }
 
     /// The target, its single push URL and the local tracking ref the

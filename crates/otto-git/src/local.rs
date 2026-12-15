@@ -799,7 +799,7 @@ pub struct LocalGit {
     pub(crate) repo_path: PathBuf,
     /// The git binary to spawn. Overridable so tests can point at a shim
     /// without touching the process `PATH`.
-    git_bin: PathBuf,
+    pub(crate) git_bin: PathBuf,
     /// Test-only override of BOTH spawn budgets.
     budget_override: Option<std::time::Duration>,
     /// A person asked for this git (the git routes' [`crate::http`] handle).
@@ -1964,7 +1964,7 @@ impl LocalGit {
             std::sync::OnceLock::new();
         static WARMING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
             std::sync::OnceLock::new();
-        const LINKED_COUNTS_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+        const LINKED_COUNTS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
         const LINKED_COUNTS_MAX: usize = 256;
 
         let admission = ADMISSION
