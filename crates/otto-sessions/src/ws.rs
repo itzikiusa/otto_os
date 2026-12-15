@@ -14,6 +14,7 @@
 //! `session_id` (else 403, no upgrade) — and its write capability is the share's
 //! capped role (`Editor` may input/resize; a `Viewer` share is read-only).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -263,6 +264,68 @@ impl AttachQuery {
 /// (shares) never do; view-only attaches wait for real input.
 fn resume_on_attach(can_input: bool, view_only: bool) -> bool {
     can_input && !view_only
+}
+
+/// Maximum early user input buffered while `ensure_live()` wakes a dormant
+/// session (S-1/S-2): guarantees 0 dropped first keystrokes while bounding RAM.
+const WAKE_INPUT_CAP: usize = 64 * 1024;
+
+struct WakeInputItem {
+    bytes: Vec<u8>,
+    user: bool,
+    size: Option<(u16, u16)>,
+}
+
+/// Bounded FIFO buffer for early keystrokes typed while `ensure_live()` is
+/// waking a dormant session, replayed in order once the PTY comes live.
+#[derive(Default)]
+struct WakeInputBuffer {
+    items: VecDeque<WakeInputItem>,
+    bytes: usize,
+}
+
+impl WakeInputBuffer {
+    fn push(&mut self, bytes: Vec<u8>, user: bool, size: Option<(u16, u16)>) -> bool {
+        if bytes.is_empty() || self.bytes.saturating_add(bytes.len()) > WAKE_INPUT_CAP {
+            return false;
+        }
+        self.bytes += bytes.len();
+        self.items.push_back(WakeInputItem { bytes, user, size });
+        true
+    }
+
+    fn drain(&mut self) -> Vec<WakeInputItem> {
+        self.bytes = 0;
+        self.items.drain(..).collect()
+    }
+
+    fn clear(&mut self) {
+        self.bytes = 0;
+        self.items.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Whether `ensure_live` can plausibly wake this non-live session on attach
+/// (deferred holder adoption or resumable agent CLI). Avoids flashing
+/// `status:"starting"` for archived sessions or already-exited plain shells.
+fn may_resume_on_attach(
+    session: &otto_core::domain::Session,
+    providers: &crate::ProviderRegistry,
+) -> bool {
+    if session.archived {
+        return false;
+    }
+    if session.status == otto_core::domain::SessionStatus::Reconnectable {
+        return true;
+    }
+    session.kind == otto_core::domain::SessionKind::Agent
+        && providers.supports_resume(&session.provider)
+        && (session.provider_session_id.is_some()
+            || providers.captures_session_id(&session.provider))
 }
 
 /// Should an `input` frame wake the session first? Only on a view-only socket,
@@ -611,6 +674,15 @@ struct BuiltSnapshot {
 async fn next_snapshot_task(
     task: &mut Option<tokio::task::JoinHandle<BuiltSnapshot>>,
 ) -> std::result::Result<BuiltSnapshot, tokio::task::JoinError> {
+    match task.as_mut() {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_wake(
+    task: &mut Option<tokio::task::JoinHandle<otto_core::Result<()>>>,
+) -> std::result::Result<otto_core::Result<()>, tokio::task::JoinError> {
     match task.as_mut() {
         Some(handle) => handle.await,
         None => std::future::pending().await,
@@ -2077,6 +2149,11 @@ struct TerminalConn {
     /// In-flight off-loop scrollback search (at most one per socket; superseded
     /// searches are aborted so typing in the find bar never stalls terminal I/O).
     search_task: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<String>)>,
+    /// In-flight non-blocking `ensure_live()` wake task (S-1/S-2).
+    wake_task: Option<tokio::task::JoinHandle<otto_core::Result<()>>>,
+    /// Early user keystrokes buffered while `wake_task` is running (`<= 64 KiB`),
+    /// replayed in order once the awakened PTY attaches.
+    wake_buf: WakeInputBuffer,
 }
 
 impl Drop for TerminalConn {
@@ -2431,26 +2508,39 @@ impl TerminalConn {
         if self.exit_rx.is_none() {
             self.revive();
         }
-        // A view-only viewer typed into a dormant session: this keystroke is
-        // the explicit "resume". Wake it and move onto the new process; the
-        // keystroke itself is NOT delivered (the CLI is still starting — a
-        // stray key or Enter would land in its startup, not in the prompt the
-        // user saw).
-        if wakes_on_input(self.view_only, user, self.exit_rx.is_some()) {
-            match self.ctx.manager().ensure_live(&self.session_id).await {
-                Ok(()) => {
-                    if self.revive() {
-                        self.warned_input = false;
-                        return Ok(());
-                    }
-                    // Not resumable: fall through, `input` fails and the
-                    // notice says so.
-                }
-                Err(e) => {
-                    tracing::warn!(session = %self.session_id, "ensure_live on view-only wake: {e}")
-                }
+        // S-1/S-2: while `ensure_live()` is waking this dormant session in the
+        // background, buffer early user keystrokes (<= 64 KiB) in order and
+        // replay them once the PTY attaches instead of dropping or failing.
+        if self.wake_task.is_some() && self.exit_rx.is_none() {
+            if user {
+                self.wake_buf.push(bytes, user, size);
             }
+            return Ok(());
         }
+        // A view-only viewer typed into a dormant session: buffer the first
+        // keystroke, announce `status:"starting"`, and wake asynchronously so
+        // the WS loop stays live and buffers any follow-up keystrokes too.
+        if wakes_on_input(self.view_only, user, self.exit_rx.is_some()) {
+            self.wake_buf.push(bytes, user, size);
+            self.send_text(r#"{"type":"status","status":"starting"}"#.to_string())
+                .await?;
+            self.start_wake();
+            return Ok(());
+        }
+        self.deliver_input(bytes, user, size).await;
+        Ok(())
+    }
+
+    fn start_wake(&mut self) {
+        if self.wake_task.is_some() {
+            return;
+        }
+        let mgr = Arc::clone(self.ctx.manager());
+        let sid = self.session_id.clone();
+        self.wake_task = Some(tokio::spawn(async move { mgr.ensure_live(&sid).await }));
+    }
+
+    async fn deliver_input(&mut self, bytes: Vec<u8>, user: bool, size: Option<(u16, u16)>) {
         // Typed while more than a window behind (^C mid-flood): the held
         // backlog becomes one snapshot.
         if let Some(c) = self.credit.as_mut() {
@@ -2482,7 +2572,63 @@ impl TerminalConn {
         // arrives behind one that did not) is deferred in order until the
         // writer frees room.
         self.deferred.push(&self.input_q, bytes, user, prev_owner);
-        Ok(())
+    }
+
+    async fn flush_wake_buf(&mut self) {
+        if !self.can_input {
+            self.wake_buf.clear();
+            return;
+        }
+        for item in self.wake_buf.drain() {
+            self.deliver_input(item.bytes, item.user, item.size).await;
+        }
+    }
+
+    async fn finish_wake(
+        &mut self,
+        res: std::result::Result<otto_core::Result<()>, tokio::task::JoinError>,
+    ) -> std::result::Result<(), ()> {
+        match res {
+            Ok(Ok(())) => {
+                if self.revive() || self.exit_rx.is_some() {
+                    self.warned_input = false;
+                    self.flush_wake_buf().await;
+                    return Ok(());
+                }
+                // Not resumable: settle status off `"starting"`, and surface
+                // normal `input_failed` if the user had typed keystrokes.
+                let status = self
+                    .ctx
+                    .manager()
+                    .get(&self.session_id)
+                    .await
+                    .map(|s| s.status)
+                    .unwrap_or(otto_core::domain::SessionStatus::Exited);
+                let frame = format!(r#"{{"type":"status","status":"{}"}}"#, status.as_str());
+                self.send_text(frame).await?;
+                if !self.wake_buf.is_empty() {
+                    self.flush_wake_buf().await;
+                }
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(session = %self.session_id, "ensure_live on ws wake: {e}");
+                self.wake_buf.clear();
+                let status = self
+                    .ctx
+                    .manager()
+                    .get(&self.session_id)
+                    .await
+                    .map(|s| s.status)
+                    .unwrap_or(otto_core::domain::SessionStatus::Exited);
+                let frame = format!(r#"{{"type":"status","status":"{}"}}"#, status.as_str());
+                self.send_text(frame).await
+            }
+            Err(_) => {
+                self.wake_buf.clear();
+                Ok(())
+            }
+        }
     }
 
     async fn on_resync(
@@ -2603,41 +2749,23 @@ async fn serve_terminal(
     let refund = Arc::new(CreditRefund::default());
     let writer = tokio::spawn(run_ws_writer(sink, ctrl_rx, out_rx_writer, refund.clone()));
 
-    // Auto-resume: if the session is an exited-but-resumable agent session,
-    // spawn it now so the reconnect yields a live terminal instead of a black
-    // screen.  Errors are logged and ignored — the WS stays open (no handle).
-    // Read-only viewers (shares) never trigger a resume: watching must not
-    // spawn a process on the host. (`ensure_live` itself also refuses archived
-    // sessions, so an archived row can no longer come back live via attach.)
-    // Neither do view-only attaches (`?view=1`, see [`AttachQuery`]): looking
-    // at a session must not spawn its CLI; the first real keystroke does.
-    // `ws_auth_gate` already loaded `session` and ran the full auth/authz check
-    // immediately before upgrade; ongoing revocation is handled by `shared_reauth`.
+    // Non-blocking auto-resume (S-1/S-2): for a dormant resumable session,
+    // emit `status:"starting"` + initial grid and enter the WS select loop
+    // IMMEDIATELY while `ensure_live()` runs in the background, buffering early
+    // user keystrokes (`<= 64 KiB`) and replaying them once the PTY attaches.
+    // Read-only shares and view-only (`?view=1`) attaches never resume on open.
     let was_live = ctx.manager().is_live(&session_id);
-    if resume_on_attach(can_input, view_only) {
-        if let Err(e) = ctx.manager().ensure_live(&session_id).await {
-            tracing::warn!(session = %session_id, "ensure_live on ws attach: {e}");
-        }
-    }
-
-    // Re-read the current status only if `ensure_live` may have resumed a
-    // dormant session (Exited/Reconnectable → Running); otherwise reuse the
-    // row loaded in `ws_auth_gate`.
-    let current_status = if !was_live && ctx.manager().is_live(&session_id) {
-        ctx.manager()
-            .get(&session_id)
-            .await
-            .map(|s| s.status)
-            .unwrap_or(otto_core::domain::SessionStatus::Running)
+    let needs_wake = !was_live
+        && resume_on_attach(can_input, view_only)
+        && may_resume_on_attach(&session, ctx.manager().providers());
+    let initial_status = if needs_wake {
+        "starting"
     } else {
-        session.status
+        session.status.as_str()
     };
 
     // On attach: current status first.
-    let status_frame = format!(
-        r#"{{"type":"status","status":"{}"}}"#,
-        current_status.as_str()
-    );
+    let status_frame = format!(r#"{{"type":"status","status":"{initial_status}"}}"#);
     if ctrl_tx
         .send(WriterItem::Frame(Message::Text(status_frame.into())))
         .await
@@ -2727,7 +2855,12 @@ async fn serve_terminal(
         input_q,
         deferred: DeferredInput::default(),
         search_task: None,
+        wake_task: None,
+        wake_buf: WakeInputBuffer::default(),
     };
+    if needs_wake {
+        conn.start_wake();
+    }
 
     loop {
         let writer_full = conn.out_tx.capacity() == 0;
@@ -2741,10 +2874,12 @@ async fn serve_terminal(
                         conn.can_input &= allowed;
                         if !conn.can_input {
                             conn.input_q.revoke();
+                            conn.wake_buf.clear();
                         }
                     }
                     None => {
                         conn.input_q.revoke();
+                        conn.wake_buf.clear();
                         let _ = conn.send_ctrl(WriterItem::Frame(Message::Close(None))).await;
                         break;
                     }
@@ -2901,7 +3036,16 @@ async fn serve_terminal(
             // Revival: woken by `spawn_watch` whenever a live process is
             // registered for this session (zero 1 s polling across dead tiles).
             _ = next_spawn(&mut spawn_rx), if conn.exit_rx.is_none() || conn.out_rx.is_none() => {
-                conn.revive();
+                if conn.revive() {
+                    conn.flush_wake_buf().await;
+                }
+            }
+            // Non-blocking `ensure_live()` wake finished → attach & replay buffered keystrokes.
+            wake_res = next_wake(&mut conn.wake_task), if conn.wake_task.is_some() => {
+                conn.wake_task = None;
+                if conn.finish_wake(wake_res).await.is_err() {
+                    break;
+                }
             }
             // Forced disconnect: the session was terminated (admin terminate or
             // share-link revoke). Tell the client and close cleanly. `Lagged`
@@ -4648,6 +4792,8 @@ mod tests {
             input_q,
             deferred: DeferredInput::default(),
             search_task: None,
+            wake_task: None,
+            wake_buf: WakeInputBuffer::default(),
         };
 
         conn.finish_snapshot(built).await.expect("finish snapshot");
@@ -4830,5 +4976,36 @@ mod lookup_status_tests {
             deferred.push(&q, Vec::new(), true, None);
         }
         assert_eq!(deferred.jobs.len(), initial_len);
+    }
+
+    #[test]
+    fn wake_input_buffer_preserves_order_and_enforces_64kib_cap() {
+        let mut buf = WakeInputBuffer::default();
+        assert!(buf.is_empty());
+        assert!(!buf.push(Vec::new(), true, None));
+        assert!(buf.push(b"hello ".to_vec(), true, Some((120, 40))));
+        assert!(buf.push(b"world\r".to_vec(), true, None));
+        assert!(!buf.is_empty());
+
+        // Pushing past the 64 KiB cap is rejected without corrupting buffered input.
+        assert!(!buf.push(vec![b'a'; WAKE_INPUT_CAP], true, None));
+        // Exact remaining space still fits.
+        let rem = WAKE_INPUT_CAP - b"hello world\r".len();
+        assert!(buf.push(vec![b'z'; rem], true, None));
+        assert!(!buf.push(vec![b'!'], true, None));
+
+        let drained = buf.drain();
+        assert!(buf.is_empty());
+        assert_eq!(drained.len(), 3);
+        assert_eq!(drained[0].bytes, b"hello ");
+        assert_eq!(drained[0].size, Some((120, 40)));
+        assert_eq!(drained[1].bytes, b"world\r");
+        assert_eq!(drained[2].bytes.len(), rem);
+
+        // Clear resets byte count so subsequent pushes work.
+        assert!(buf.push(vec![b'x'; WAKE_INPUT_CAP], true, None));
+        buf.clear();
+        assert!(buf.is_empty());
+        assert!(buf.push(b"after-clear".to_vec(), true, None));
     }
 }

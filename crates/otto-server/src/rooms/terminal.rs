@@ -78,9 +78,19 @@ async fn snapshot(
     let h = Arc::clone(handle);
     let lines = room_snapshot_lines(lines, is_guest);
     let (text, fresh) = tokio::task::spawn_blocking(move || {
-        let replay = h.snapshot_and_subscribe(lines);
-        let value = serde_json::json!({"type":"scrollback","data":STANDARD.encode(&replay.data),"cols":replay.cols,"rows":replay.rows,"epoch":h.spawn_seq()});
-        (value.to_string(), replay.output)
+        // ID-6: shallow attach/resume/resync reads ottod's in-memory Mirror
+        // with 0 `pty-holder` IPCs; deep history (`> SHALLOW_MIRROR_SCROLLBACK`)
+        // still uses `snapshot_and_subscribe`.
+        let (cols, rows, data, output) = if lines <= otto_pty::SHALLOW_MIRROR_SCROLLBACK {
+            let (screen, output) = h.capture_mirror_and_subscribe();
+            let (cols, rows) = screen.size();
+            (cols, rows, screen.into_formatted_bytes(lines), output)
+        } else {
+            let replay = h.snapshot_and_subscribe(lines);
+            (replay.cols, replay.rows, replay.data.into(), replay.output)
+        };
+        let value = serde_json::json!({"type":"scrollback","data":STANDARD.encode(&data),"cols":cols,"rows":rows,"epoch":h.spawn_seq()});
+        (value.to_string(), output)
     })
     .await
     .map_err(|e| Error::Internal(format!("terminal snapshot: {e}")))?;
@@ -103,7 +113,17 @@ async fn apply_credit(
     match step {
         CreditStep::Idle => Ok(()),
         CreditStep::Send(bytes) => send_frame(socket, Message::Binary(bytes)).await,
-        CreditStep::Resync => snapshot(socket, handle, 10_000, is_guest, output, credit).await,
+        CreditStep::Resync => {
+            snapshot(
+                socket,
+                handle,
+                otto_pty::SHALLOW_MIRROR_SCROLLBACK,
+                is_guest,
+                output,
+                credit,
+            )
+            .await
+        }
     }
 }
 async fn valid(shared: &SharedRoom, member: &str, generation: u64) -> bool {
@@ -196,7 +216,7 @@ async fn serve(
         || snapshot(
             &mut socket,
             &handle,
-            10_000,
+            otto_pty::SHALLOW_MIRROR_SCROLLBACK,
             is_guest,
             &mut output,
             &mut credit,
@@ -225,7 +245,7 @@ async fn serve(
             }
             _=flow_deadline(flow.paused_until), if flow.paused_until.is_some() && recovery.pending.is_none()=>{
                 if !valid(&shared,&member,generation).await{break;}
-                if flow.resume(&mut output) && snapshot(&mut socket,&handle,10_000,is_guest,&mut output,&mut credit).await.is_err(){break;}
+                if flow.resume(&mut output) && snapshot(&mut socket,&handle,otto_pty::SHALLOW_MIRROR_SCROLLBACK,is_guest,&mut output,&mut credit).await.is_err(){break;}
             }
             // Credit: no ack progress for 2 s while output waits (see
             // CreditGate::forgive — the window stays bounded, one snapshot is
@@ -243,9 +263,9 @@ async fn serve(
                             let step=match credit.as_mut(){Some(c)=>c.push(chunk,tokio::time::Instant::now()),None=>CreditStep::Send(chunk)};
                             if apply_credit(step,&mut socket,&handle,is_guest,&mut output,&mut credit).await.is_err(){break;}
                         },
-                        Err(_)=>{if snapshot(&mut socket,&handle,10_000,is_guest,&mut output,&mut credit).await.is_err(){break;}},
+                        Err(_)=>{if snapshot(&mut socket,&handle,otto_pty::SHALLOW_MIRROR_SCROLLBACK,is_guest,&mut output,&mut credit).await.is_err(){break;}},
                     },
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{if snapshot(&mut socket,&handle,10_000,is_guest,&mut output,&mut credit).await.is_err(){break;}},
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{if snapshot(&mut socket,&handle,otto_pty::SHALLOW_MIRROR_SCROLLBACK,is_guest,&mut output,&mut credit).await.is_err(){break;}},
                     Err(_)=>break,
                 }
             }
@@ -289,11 +309,11 @@ async fn serve(
                     Frame::Resync{lines}=>{
                         flow.paused_until=None;
                         let now=tokio::time::Instant::now();
-                        recovery.request(lines.unwrap_or(10_000),now);
+                        recovery.request(lines.unwrap_or(otto_pty::SHALLOW_MIRROR_SCROLLBACK),now);
                         if let Some(lines)=recovery.take_ready(now){snapshot(&mut socket,&handle,lines,is_guest,&mut output,&mut credit).await}else{Ok(())}
                     },
                     Frame::Pause=>{flow.pause();Ok(())},
-                    Frame::Resume=>{if flow.resume(&mut output) && recovery.pending.is_none(){snapshot(&mut socket,&handle,10_000,is_guest,&mut output,&mut credit).await}else{Ok(())}},
+                    Frame::Resume=>{if flow.resume(&mut output) && recovery.pending.is_none(){snapshot(&mut socket,&handle,otto_pty::SHALLOW_MIRROR_SCROLLBACK,is_guest,&mut output,&mut credit).await}else{Ok(())}},
                     Frame::Credit{window}=>{
                         let gate=CreditGate::new(window);
                         let sent=send_frame(&mut socket,Message::Text(gate.grant_frame().into())).await;

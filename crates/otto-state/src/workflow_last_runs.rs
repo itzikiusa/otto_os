@@ -22,13 +22,25 @@ pub struct LastRun {
 /// Per workflow of `workspace_id`: `(workflow_id, latest run, running_count)`.
 pub async fn last_runs(pool: &DbPool, workspace_id: &Id) -> Result<Vec<(Id, LastRun, u32)>> {
     let rows = sqlx::query(
-        "SELECT * FROM (SELECT workflow_id, id, status, started_at, finished_at,
-                CASE WHEN status = 'running' THEN attention ELSE 0 END AS attention,
-                CASE WHEN json_extract(overview_json, '$.rev') = rev
-                     THEN json_extract(overview_json, '$.state') END AS overview_state,
-                ROW_NUMBER() OVER (PARTITION BY workflow_id ORDER BY started_at DESC, id DESC) AS rn,
-                SUM(status IN ('pending', 'running')) OVER (PARTITION BY workflow_id) AS running
-             FROM workflow_runs WHERE workspace_id = ?) WHERE rn = 1",
+        "SELECT r.workflow_id, r.id, r.status, r.started_at, r.finished_at,
+                CASE WHEN r.status = 'running' THEN r.attention ELSE 0 END AS attention,
+                CASE WHEN json_extract(r.overview_json, '$.rev') = r.rev
+                     THEN json_extract(r.overview_json, '$.state') END AS overview_state,
+                (SELECT COUNT(*)
+                   FROM workflow_runs r2
+                  WHERE r2.workflow_id = w.id
+                    AND r2.status IN ('pending', 'running')) AS running
+         FROM workflows w
+         JOIN workflow_runs r
+           ON r.id = (
+                SELECT r1.id
+                  FROM workflow_runs r1
+                 WHERE r1.workflow_id = w.id
+                 ORDER BY r1.started_at DESC, r1.id DESC
+                 LIMIT 1
+              )
+         WHERE w.workspace_id = ?
+           AND r.workspace_id = w.workspace_id",
     )
     .bind(workspace_id)
     .fetch_all(pool)

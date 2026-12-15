@@ -100,10 +100,9 @@ pub(in crate::workflow_engine) async fn admit(
     // <run_id>/` holds the instruction brief, the live `repos.json` registry
     // and per-step handoff files. Best-effort — a failed dir create disables
     // the handle and the run proceeds on legacy inline context.
-    let files = std::sync::Arc::new(crate::workflow_context::RunContextFiles::create(
-        &ctx.data_dir,
-        run_id,
-    ));
+    let files = std::sync::Arc::new(
+        crate::workflow_context::RunContextFiles::create_async(&ctx.data_dir, run_id).await,
+    );
     let input = isolate_repos(
         ctx,
         repo,

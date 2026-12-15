@@ -113,6 +113,28 @@ impl ProviderModelsRepo {
         Ok(rows.iter().map(row_to_model).collect())
     }
 
+    /// Latest non-manual `fetched_at` RFC3339 timestamp per provider (used by
+    /// the background catalog refresher to skip fresh providers in 1 SQL query).
+    pub async fn max_fetched_at(&self) -> Result<std::collections::HashMap<String, String>> {
+        let rows = sqlx::query(
+            "SELECT provider, MAX(fetched_at) AS fetched_at
+             FROM provider_models
+             WHERE source != 'manual'
+             GROUP BY provider",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("max provider model fetched_at"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                let p: String = r.get("provider");
+                let f: Option<String> = r.get("fetched_at");
+                f.map(|ts| (p, ts))
+            })
+            .collect())
+    }
+
     /// One provider's rows, in order of appearance.
     pub async fn list_for(&self, provider: &str) -> Result<Vec<ProviderModel>> {
         let rows = sqlx::query("SELECT * FROM provider_models WHERE provider = ? ORDER BY rowid")

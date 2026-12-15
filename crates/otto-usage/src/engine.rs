@@ -1568,6 +1568,20 @@ impl UsageEngine {
         ch.query_rows(sql).await
     }
 
+    /// Non-waking `SELECT … FORMAT JSONEachRow`: returns `Ok(None)` when
+    /// ClickHouse has not started yet (boot deferral), is offline, or is
+    /// idle-parked, without calling `ensure_initial_start()` or resetting the
+    /// idle-stop clock.
+    pub async fn query_rows_if_running(&self, sql: &str) -> Result<Option<Vec<serde_json::Value>>> {
+        let Some(ch) = self.ch() else {
+            return Ok(None);
+        };
+        let Some(_lease) = ch.try_keep_awake_background() else {
+            return Ok(None);
+        };
+        ch.query_rows_background(sql, false).await
+    }
+
     // ── Config ───────────────────────────────────────────────────────────────
 
     /// Apply a new retention window live (updates in-memory config + alters the

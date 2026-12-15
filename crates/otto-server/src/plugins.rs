@@ -369,12 +369,13 @@ impl PluginManager {
                 return;
             }
         };
-        for p in enabled {
+        futures_util::future::join_all(enabled.into_iter().map(|p| async move {
             if let Err(e) = self.spawn(&p).await {
                 tracing::warn!(plugin = %p.slug, "plugins: spawn failed: {e}");
                 self.set_last_error(&p.slug, e);
             }
-        }
+        }))
+        .await;
     }
 
     /// Spawn one plugin's sidecar on a fresh loopback port. Replaces any existing.

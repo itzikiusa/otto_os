@@ -5,11 +5,13 @@
 //! to `otto-netguard`, [`ProviderModelsRepo`], and the `/providers/models` routes.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::extract::State;
 use axum::Json;
 use chrono::{DateTime, Utc};
+use futures_util::stream::{self, StreamExt};
 use otto_sessions::provider_models::{
     catalog_last_error, catalog_scrape_target, invalidate_provider_models_cache, probe_catalog_cli,
     set_catalog_fetch_status, CATALOG_STALE_AFTER_HOURS, KNOWN_CATALOG_PROVIDERS,
@@ -21,6 +23,7 @@ pub use otto_sessions::provider_models::{
 use otto_state::{ProviderModel, ProviderModelsRepo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -31,14 +34,27 @@ use crate::state::ServerCtx;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH_EVERY: Duration = Duration::from_secs(60 * 60);
 
+fn catalog_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            otto_netguard::guarded_client_builder()
+                .timeout(FETCH_TIMEOUT)
+                .user_agent("otto-model-catalog")
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 async fn guarded_fetch_text(url: &str) -> Result<String, String> {
     otto_netguard::check_url(url).await?;
-    let client = otto_netguard::guarded_client_builder()
-        .timeout(FETCH_TIMEOUT)
-        .user_agent("otto-model-catalog")
-        .build()
+    let resp = catalog_http_client()?
+        .get(url)
+        .send()
+        .await
         .map_err(|e| e.to_string())?;
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("{url}: HTTP {}", resp.status()));
     }
@@ -60,10 +76,19 @@ async fn docs_scrape(provider: &str) -> Option<Result<Vec<(String, String)>, Str
     })
 }
 
-async fn catalog_fallback(provider: &str) -> Result<Vec<(String, String)>, String> {
-    let body = guarded_fetch_text("https://models.dev/api.json").await?;
-    let json: Value = serde_json::from_str(&body).map_err(|e| format!("models.dev: {e}"))?;
-    let models = parse_models_dev(&json, provider);
+async fn catalog_fallback(
+    provider: &str,
+    models_dev: &OnceCell<Result<Value, String>>,
+) -> Result<Vec<(String, String)>, String> {
+    let json = models_dev
+        .get_or_init(|| async {
+            let body = guarded_fetch_text("https://models.dev/api.json").await?;
+            serde_json::from_str::<Value>(&body).map_err(|e| format!("models.dev: {e}"))
+        })
+        .await
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let models = parse_models_dev(json, provider);
     if models.is_empty() {
         Err(format!("models.dev: no '{provider}' family models"))
     } else {
@@ -83,6 +108,15 @@ fn enabled_catalog_keys(reg: &otto_sessions::ProviderRegistry) -> Vec<String> {
 
 /// Run the source chain for one provider and persist the first success.
 pub async fn refresh_provider(ctx: &ServerCtx, provider: &str) {
+    let models_dev = OnceCell::new();
+    refresh_provider_with(ctx, provider, &models_dev).await;
+}
+
+async fn refresh_provider_with(
+    ctx: &ServerCtx,
+    provider: &str,
+    models_dev: &OnceCell<Result<Value, String>>,
+) {
     let repo = ProviderModelsRepo::new(ctx.pool.clone());
     let mut errors: Vec<String> = Vec::new();
     let program = ctx
@@ -99,7 +133,7 @@ pub async fn refresh_provider(ctx: &ServerCtx, provider: &str) {
                 probe_catalog_cli(provider, &program, FETCH_TIMEOUT, &home).await
             }
             "scrape" => docs_scrape(provider).await,
-            _ => Some(catalog_fallback(provider).await),
+            _ => Some(catalog_fallback(provider, models_dev).await),
         };
         match attempt {
             None => continue,
@@ -129,14 +163,42 @@ pub async fn refresh_provider(ctx: &ServerCtx, provider: &str) {
     set_catalog_fetch_status(provider, Some(joined));
 }
 
-/// Refresh every enabled known provider sequentially.
+/// Refresh every enabled known provider concurrently (up to 4 in flight,
+/// sharing one `models.dev/api.json` download per pass).
 pub async fn refresh_all(ctx: &ServerCtx) {
+    refresh_all_inner(ctx, false).await;
+}
+
+async fn refresh_all_inner(ctx: &ServerCtx, skip_fresh: bool) {
     let enabled = enabled_catalog_keys(ctx.manager.providers());
-    for p in KNOWN_CATALOG_PROVIDERS {
-        if enabled.iter().any(|e| e == p) {
-            refresh_provider(ctx, p).await;
+    let mut targets: Vec<&'static str> = KNOWN_CATALOG_PROVIDERS
+        .iter()
+        .copied()
+        .filter(|p| enabled.iter().any(|e| e == p))
+        .collect();
+    if skip_fresh && !targets.is_empty() {
+        if let Ok(latest) = ProviderModelsRepo::new(ctx.pool.clone())
+            .max_fetched_at()
+            .await
+        {
+            let cutoff = Utc::now() - chrono::Duration::seconds(REFRESH_EVERY.as_secs() as i64);
+            targets.retain(|p| {
+                latest
+                    .get(*p)
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                    .is_none_or(|dt| dt.with_timezone(&Utc) <= cutoff)
+            });
         }
     }
+    let models_dev = OnceCell::new();
+    let futs: Vec<_> = targets
+        .into_iter()
+        .map(|p| refresh_provider_with(ctx, p, &models_dev))
+        .collect();
+    stream::iter(futs)
+        .buffer_unordered(4)
+        .collect::<Vec<()>>()
+        .await;
 }
 
 /// Hourly background refresher, started with the daemon.
@@ -144,7 +206,7 @@ pub fn spawn_refresher(ctx: ServerCtx) -> JoinHandle<()> {
     otto_core::supervise::spawn_boxed(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
-            refresh_all(&ctx).await;
+            refresh_all_inner(&ctx, true).await;
             tokio::time::sleep(REFRESH_EVERY).await;
         }
     })

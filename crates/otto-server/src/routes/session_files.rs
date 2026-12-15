@@ -220,31 +220,56 @@ fn browse_sync(
     }
     let read_dir = std::fs::read_dir(&dir)
         .map_err(|e| ApiError(Error::Invalid(format!("cannot list {rel}: {e}"))))?;
+    const MAX_BROWSE_ENTRIES: usize = 5_000;
     let mut dirs: Vec<FsEntry> = Vec::new();
     let mut files: Vec<FsEntry> = Vec::new();
     for entry in read_dir.flatten() {
         browse_canceled(cancel)?;
-        // Follow links like the OS does on open, but only to targets that stay
-        // inside the cwd; broken or escaping links are not listed.
-        let Ok(target) = entry.path().canonicalize() else {
+        if dirs.len() + files.len() >= MAX_BROWSE_ENTRIES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if !target.starts_with(&root) {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(&target) else {
-            continue;
+        let (is_dir, is_file, target) = if ft.is_symlink() {
+            // Follow links like the OS does on open, but only to targets that
+            // stay inside the cwd; broken or escaping links are not listed.
+            let Ok(target) = entry.path().canonicalize() else {
+                continue;
+            };
+            if !target.starts_with(&root) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&target) else {
+                continue;
+            };
+            (meta.is_dir(), meta.is_file(), target)
+        } else {
+            // Non-symlink direct child of canonical `dir` inside `root`:
+            // APFS `d_type` avoids per-entry `canonicalize()` + `stat()`.
+            (ft.is_dir(), ft.is_file(), entry.path())
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = rel_of(&root, &dir.join(&name));
-        if meta.is_dir() {
+        if is_dir {
+            let skip_git = matches!(
+                name.as_str(),
+                "node_modules"
+                    | "target"
+                    | ".git"
+                    | ".hg"
+                    | ".svn"
+                    | "dist"
+                    | "build"
+                    | "__pycache__"
+            );
             dirs.push(FsEntry {
                 name,
                 path,
                 is_dir: true,
-                is_git_repo: target.join(".git").is_dir(),
+                is_git_repo: !skip_git && target.join(".git").is_dir(),
             });
-        } else if meta.is_file() {
+        } else if is_file {
             files.push(FsEntry {
                 name,
                 path,

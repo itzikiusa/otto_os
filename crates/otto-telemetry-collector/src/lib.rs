@@ -48,6 +48,8 @@ const MAX_DEFER: Duration = Duration::from_secs(30 * 60);
 /// so a Telemetry page polling every 15 s must not pull one per ~45 s
 /// (S9-04): two minutes keeps the view reasonably fresh at a fraction of it.
 const READ_REFRESH_AFTER: Duration = Duration::from_secs(120);
+/// TTL for in-memory navigation rollups before lazily re-querying an already-awake ClickHouse.
+const NAV_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const FLUSH_BACKOFF: Duration = Duration::from_secs(60);
 /// A failed scheduled analysis is retried after this long.
 const ANALYSIS_BACKOFF: Duration = Duration::from_secs(15 * 60);
@@ -243,6 +245,21 @@ impl Runtime {
         self.next_start = None;
     }
 }
+#[derive(Clone)]
+struct NavCacheEntry {
+    counts: Vec<NavigationCount>,
+    refreshed_at: Option<Instant>,
+}
+#[derive(Default)]
+struct NavCacheState {
+    loaded_from_store: bool,
+    entries: BTreeMap<u32, NavCacheEntry>,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct PersistedNavCache {
+    #[serde(default)]
+    days: BTreeMap<u32, Vec<NavigationCount>>,
+}
 pub struct TelemetryService {
     usage: Arc<UsageEngine>,
     dir: PathBuf,
@@ -269,6 +286,7 @@ pub struct TelemetryService {
     exported: AtomicU64,
     ready: AtomicBool,
     nav_table_ready: AtomicBool,
+    nav_cache: RwLock<NavCacheState>,
     op_table_ready: AtomicBool,
     error: RwLock<Option<String>>,
     persisted: RwLock<Persisted>,
@@ -351,6 +369,7 @@ impl TelemetryService {
             exported: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             nav_table_ready: AtomicBool::new(false),
+            nav_cache: RwLock::new(NavCacheState::default()),
             op_table_ready: AtomicBool::new(false),
             error: RwLock::new(None),
             persisted: RwLock::new(persisted),
@@ -736,31 +755,135 @@ impl TelemetryService {
             status: self.status(),
         })
     }
+    /// Whether the navigation cache has already been hydrated from persisted
+    /// `settings` (`telemetry_nav_cache`) during this daemon lifetime.
+    pub fn nav_cache_loaded(&self) -> bool {
+        self.nav_cache.read().unwrap().loaded_from_store
+    }
     /// Navigations per module and device class over the last `days` (1–30),
-    /// from the daily roll-up; empty before telemetry ever ran.
+    /// served from RAM / `telemetry_nav_cache` without waking a deferred or
+    /// parked ClickHouse. Lazily refreshes only when ClickHouse is already
+    /// running and the cached entry is absent or past [`NAV_CACHE_TTL`].
     pub async fn navigation(&self, days: u32) -> Result<Vec<NavigationCount>> {
-        if !self.nav_table_ready.load(Ordering::Relaxed) {
-            let exists = self.usage.query_rows("SELECT count() n FROM system.tables WHERE database='otto_telemetry' AND name='navigation_days'").await;
-            if !exists.is_ok_and(|rows| rows.first().is_some_and(|row| number(row, "n") > 0.0)) {
-                return Ok(Vec::new());
+        self.navigation_inner(days, None, false)
+            .await
+            .map(|(v, _)| v)
+    }
+    /// Same as [`Self::navigation`], accepting a persisted `telemetry_nav_cache`
+    /// JSON value on cold start and returning an updated JSON value when a live
+    /// ClickHouse refresh changed the cached entries.
+    pub async fn navigation_cached(
+        &self,
+        days: u32,
+        persisted: Option<Value>,
+    ) -> Result<(Vec<NavigationCount>, Option<Value>)> {
+        self.navigation_inner(days, persisted, true).await
+    }
+    async fn navigation_inner(
+        &self,
+        days: u32,
+        persisted: Option<Value>,
+        mark_store_loaded: bool,
+    ) -> Result<(Vec<NavigationCount>, Option<Value>)> {
+        let days = days.clamp(1, 30);
+        let (cached_counts, fresh) = {
+            let mut state = self.nav_cache.write().unwrap();
+            if !state.loaded_from_store && (mark_store_loaded || persisted.is_some()) {
+                if let Some(raw) = persisted {
+                    if let Ok(disk) = serde_json::from_value::<PersistedNavCache>(raw) {
+                        for (d, counts) in disk.days {
+                            state
+                                .entries
+                                .entry(d.clamp(1, 30))
+                                .or_insert(NavCacheEntry {
+                                    counts,
+                                    refreshed_at: None,
+                                });
+                        }
+                    }
+                }
+                state.loaded_from_store = true;
             }
-            self.nav_table_ready.store(true, Ordering::Relaxed);
+            match state.entries.get(&days) {
+                Some(entry) => (
+                    Some(entry.counts.clone()),
+                    entry
+                        .refreshed_at
+                        .is_some_and(|at| at.elapsed() < NAV_CACHE_TTL),
+                ),
+                None => (None, false),
+            }
+        };
+        if fresh {
+            return Ok((cached_counts.unwrap_or_default(), None));
         }
-        let rows = match self.usage.query_rows(&schema::navigation(days)).await {
-            Ok(rows) => rows,
+        // Non-waking probe: never wake a deferred or idle-parked ClickHouse.
+        if !self.nav_table_ready.load(Ordering::Relaxed) {
+            let exists = self
+                .usage
+                .query_rows_if_running("SELECT count() n FROM system.tables WHERE database='otto_telemetry' AND name='navigation_days'")
+                .await;
+            match exists {
+                Ok(None) => return Ok((cached_counts.unwrap_or_default(), None)),
+                Ok(Some(rows)) if rows.first().is_some_and(|row| number(row, "n") > 0.0) => {
+                    self.nav_table_ready.store(true, Ordering::Relaxed);
+                }
+                Ok(Some(_)) | Err(_) => {
+                    return Ok((cached_counts.unwrap_or_default(), None));
+                }
+            }
+        }
+        let rows = match self
+            .usage
+            .query_rows_if_running(&schema::navigation(days))
+            .await
+        {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return Ok((cached_counts.unwrap_or_default(), None)),
             Err(err) => {
                 self.nav_table_ready.store(false, Ordering::Relaxed);
+                if let Some(counts) = cached_counts {
+                    return Ok((counts, None));
+                }
                 return Err(err.into());
             }
         };
-        Ok(rows
+        let counts: Vec<NavigationCount> = rows
             .into_iter()
             .map(|r| NavigationCount {
                 module: string(&r, "module"),
                 device: string(&r, "device"),
                 count: number(&r, "count") as u64,
             })
-            .collect())
+            .collect();
+        let dirty = {
+            let mut state = self.nav_cache.write().unwrap();
+            let changed = state
+                .entries
+                .get(&days)
+                .is_none_or(|prev| prev.counts != counts);
+            state.entries.insert(
+                days,
+                NavCacheEntry {
+                    counts: counts.clone(),
+                    refreshed_at: Some(Instant::now()),
+                },
+            );
+            state.loaded_from_store = true;
+            if changed {
+                let snapshot = PersistedNavCache {
+                    days: state
+                        .entries
+                        .iter()
+                        .map(|(&d, e)| (d, e.counts.clone()))
+                        .collect(),
+                };
+                serde_json::to_value(snapshot).ok()
+            } else {
+                None
+            }
+        };
+        Ok((counts, dirty))
     }
     async fn operation_rows(&self, hours: u32) -> Result<Vec<OperationSummary>> {
         self.operation_query(&schema::operations(hours)).await
@@ -1672,6 +1795,59 @@ mod s17_tests {
         .await;
         assert_eq!(std::fs::read(&analysis_path).unwrap(), raw_before);
         enabled.shutdown().await;
+        usage.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn navigation_cached_never_wakes_deferred_clickhouse_and_serves_cached_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = UsageEngine::start_for_boot(
+            otto_usage::UsageConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            dir.path().join("usage"),
+        )
+        .await;
+        // Deferred boot starts with no ClickHouse child spawned yet.
+        assert!(usage.clickhouse().is_none());
+        let svc = TelemetryService::start(
+            usage.clone(),
+            dir.path().to_path_buf(),
+            TelemetryConfig::default(),
+        )
+        .await;
+        let persisted = serde_json::json!({
+            "days": {
+                "30": [
+                    { "module": "agents", "device": "desktop", "count": 42 },
+                    { "module": "git", "device": "desktop", "count": 17 }
+                ]
+            }
+        });
+        assert!(!svc.nav_cache_loaded());
+        let t0 = Instant::now();
+        let (counts, dirty) = svc.navigation_cached(30, Some(persisted)).await.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(dirty.is_none());
+        assert!(svc.nav_cache_loaded());
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts[0].module, "agents");
+        assert_eq!(counts[0].count, 42);
+        // Must NOT have triggered `ensure_initial_start()` or spawned ClickHouse!
+        assert!(usage.clickhouse().is_none());
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "cached navigation must be instant, got {elapsed:?}"
+        );
+
+        // Subsequent call serves from RAM cache without touching persisted store.
+        let (again, dirty2) = svc.navigation_cached(30, None).await.unwrap();
+        assert!(dirty2.is_none());
+        assert_eq!(again, counts);
+        assert!(usage.clickhouse().is_none());
+
+        svc.shutdown().await;
         usage.shutdown().await;
     }
 }
