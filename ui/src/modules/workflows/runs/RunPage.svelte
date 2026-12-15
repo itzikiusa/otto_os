@@ -45,6 +45,7 @@
     workspaceId: string;
     workflowId: string;
     workflowLabel?: string;
+    inbox?: boolean;
     runId: string;
     nodeId?: string | null;
     childId?: string | null;
@@ -55,7 +56,7 @@
     /** "Run again…": the start form, pre-filled from this run's input. */
     onrunagain?: (run: WorkflowRun) => void;
   }
-  let { workspaceId, workflowLabel, runId, nodeId = null, childId = null, onselect, onback, onopenworkflow, onrunagain }: Props = $props();
+  let { workspaceId, inbox = false, workflowLabel, runId, nodeId = null, childId = null, onselect, onback, onopenworkflow, onrunagain }: Props = $props();
 
   const sync = new RunSync();
   sync.track();
@@ -76,6 +77,7 @@
   // live in the step list the moment they are created (before the step settles).
   let rtPort = $state<RuntimeSessionPort | null>(null);
   onMount(() => {
+    if (inbox) return;
     let active = true;
     let unmountRt: (() => void) | null = null;
     void loadIdeRuntimeSessionPort()
@@ -151,7 +153,7 @@
   $effect(() => {
     const id = currentRunId;
     void reload;
-    if (id) markRunOpened(id);
+    if (id && !inbox) markRunOpened(id);
     const seq = ++loadSeq;
     const ac = new AbortController();
     loading = true;
@@ -204,9 +206,9 @@
   const stale = $derived(!!run && live && events.state === 'connecting');
   // The agent UI port's "the run on screen" (lib/uiCommands/workflows.ts).
   $effect(() => {
-    workflowsUi.shownRun = run;
+    if (!inbox) workflowsUi.shownRun = run;
   });
-  $effect(() => () => (workflowsUi.shownRun = null));
+  $effect(() => { if (!inbox) return () => (workflowsUi.shownRun = null); });
   // Watch each step's thread family and load its linked sub-threads so StepList
   // stays live across ticks, retries failed loads, and survives reconnects.
   const stepThreadKey = $derived(
@@ -407,7 +409,7 @@
   // ⌘K while the run is on screen (ux.md §14.5). Approve stays on the card:
   // a publish gate needs its preview read first.
   $effect(() => {
-    if (!run) return;
+    if (inbox || !run) return;
     const r = run;
     const g = 'Workflows';
     return registry.register('workflows.run', [
@@ -450,6 +452,55 @@
   }
 </script>
 
+{#snippet runList(run: WorkflowRun)}
+  <div class="col">
+    {#if sync.checkpointsError}
+      <LoadState what="the loop history" variant="compact" error={sync.checkpointsError} empty onretry={() => sync.retryCheckpoints()} />
+    {/if}
+    <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} {defUnavailable} {defError} {defRetrying} onretrydef={() => void retryDefinition()} />
+    <StepList
+      {entries}
+      {runState}
+      clock={{ start: Date.parse(run.started_at), end: run.finished_at ? Date.parse(run.finished_at) : now }}
+      {now}
+      {selected}
+      result={run.status === 'success' || run.status === 'canceled'}
+      compact={viewport.navDrawer}
+      onselect={select}
+      runId={run.id}
+      {graph}
+      {checkpoints}
+      goal={run.overview?.goal}
+      limits={run.limits}
+    />
+  </div>
+{/snippet}
+
+{#if inbox}
+  {#if missing}
+    <EmptyState variant="panel" icon="workbench" title="This run no longer exists" actionLabel="Back to queue" onaction={onback} />
+  {:else if !run}
+    <LoadState what="the run" variant="panel" {loading} {error} empty onretry={() => reload++} />
+  {:else}
+    <div class="summary-head">
+      <StatusBadge status={{ key: runState, label: badgeWord.word, tone: badgeWord.tone || (live && !stale ? 'info' : 'neutral'), live: live && !stale }} />
+      <span>{metrics}</span>
+      <button type="button" class="btn small ghost full-run" onclick={() => onselect(null, null)}>Open run <Icon name="chevronRight" size={12} /></button>
+    </div>
+    <h2 class="summary-title" dir="auto">{title}</h2>
+    <div class="summary-actions">
+      {#if primary}
+        <button class="btn" data-testid="inbox-run-action" onclick={primary.go}><Icon name={primary.icon} size={13} />{primary.label}</button>
+      {:else if runState === 'queued'}
+        <button class="btn" onclick={() => void cancelQueued(run.id)}>Cancel run</button>
+      {:else if showStop}
+        <button class="btn danger" onclick={() => void stopRun(run.id)}><Icon name="stop" size={12} /> Stop run…</button>
+      {/if}
+      {#if onopenworkflow}<button class="btn ghost" onclick={onopenworkflow}>Open workflow</button>{/if}
+    </div>
+    {@render runList(run)}
+  {/if}
+{:else}
 <PageHeader title={pushed ? (openStep?.name ?? 'Result') : runLabel} subtitle={metrics} class="wf-run-header" {crumbs} {more}>
   {#snippet titleContent()}
     {#if pushed}{openStep?.name ?? 'Result'}{:else}<span title={run ? `${title} · ${run.id}` : undefined}>{runLabel}</span>{/if}
@@ -488,34 +539,11 @@
            Hide Run (⋯ / ⌘B, or the step's Maximize) gives the step the page. -->
       <ListDetail module="workflows" pane="run" name="Run" wide open={pushed} onback={() => onselect(null, null)}>
         {#snippet list()}
-          {#snippet runList()}
-            <div class="col">
-              {#if sync.checkpointsError}
-                <LoadState what="the loop history" variant="compact" error={sync.checkpointsError} empty onretry={() => sync.retryCheckpoints()} />
-              {/if}
-              <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} {defUnavailable} {defError} {defRetrying} onretrydef={() => void retryDefinition()} />
-              <StepList
-                {entries}
-                {runState}
-                clock={{ start: Date.parse(run.started_at), end: run.finished_at ? Date.parse(run.finished_at) : now }}
-                {now}
-                {selected}
-                result={run.status === 'success' || run.status === 'canceled'}
-                compact={viewport.navDrawer}
-                onselect={select}
-                runId={run.id}
-                {graph}
-                {checkpoints}
-                goal={run.overview?.goal}
-                limits={run.limits}
-              />
-            </div>
-          {/snippet}
           {#if viewport.navDrawer}
             <!-- The run owns the phone header so its badge and actions stay visible. -->
-            <aside class="run-list" aria-label="Run" data-testid="wf-run-column">{@render runList()}</aside>
+            <aside class="run-list" aria-label="Run" data-testid="wf-run-column">{@render runList(run)}</aside>
           {:else}
-            <ListPane testid="wf-run-column">{@render runList()}</ListPane>
+            <ListPane testid="wf-run-column">{@render runList(run)}</ListPane>
           {/if}
         {/snippet}
         <div class="pane-col">
@@ -532,8 +560,14 @@
     {/if}
   </div>
 </PageBody>
+{/if}
 
 <style>
+  .summary-head, .summary-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); color: var(--text-dim); font-size: var(--fs-s); }
+  .summary-title { margin-block: var(--sp-3); font-size: var(--fs-xl); overflow-wrap: anywhere; }
+  .summary-actions { margin-block-end: var(--sp-4); }
+  .full-run { margin-inline-start: auto; color: var(--accent-text); }
+
   :global(.wf-run-header .ph-title-text) { font-size: var(--fs-xl); font-weight: 600; }
   :global(.wf-run-header .ph-sub) { font-variant-numeric: tabular-nums; }
   .layout {

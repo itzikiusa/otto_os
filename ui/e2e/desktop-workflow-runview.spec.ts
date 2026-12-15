@@ -184,6 +184,7 @@ test('stop a running run from its page (R7)', async ({ page }) => {
   const row = running.locator(`[data-testid="wf-run-row"][data-run-id="${runId}"]`);
   await expect(row).toBeVisible({ timeout: 15_000 });
   await row.click();
+  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
 
   // The Stop affordance appears for an active run — one Stop, saying what it does.
   const stop = page.getByTestId('wf-run-stop');

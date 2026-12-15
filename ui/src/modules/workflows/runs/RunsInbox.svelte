@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import InboxFold from '../../../lib/components/InboxFold.svelte';
@@ -12,16 +12,21 @@
   import { now as clockNow, nowMinute } from '../../../lib/stores/now.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { ActiveWorkflowRun, RunListPage } from '../../../lib/api/types';
+  import LazyMount from '../../../lib/components/LazyMount.svelte';
+  import { RunPageLazy } from '../lazyViews';
+  import type { WorkflowRun } from '../../../lib/api/types';
   import RunRow from './RunRow.svelte';
   import { matchesRunFilter, mergeRecentPage, type RunQueuePosition, type RunStatusFilter } from './inboxFilter';
   import { fromActive, fromHistory, inboxFold, inboxFolds, type InboxRun } from './runWords';
-  import { markInboxSeen, seenRuns } from './seenRuns';
+  import { markRunOpened, markInboxSeen, seenRuns } from './seenRuns';
 
   interface Props {
     workspaceId: string;
     active: readonly ActiveWorkflowRun[];
     workflows: readonly { id: string; name: string }[];
-    onopen: (workflowId: string, runId: string, position: RunQueuePosition) => void;
+    onopen: (workflowId: string, runId: string, position: RunQueuePosition, node?: string | null, child?: string | null) => void;
+    onworkflow: (id: string) => void;
+    onagain: (run: WorkflowRun) => void;
     restore: RunQueuePosition | null;
     query: string;
     statusFilter: RunStatusFilter;
@@ -31,19 +36,34 @@
     workflowFilter?: string | null;
     refreshKey?: number;
   }
-  let { workspaceId, restore, query = $bindable(), statusFilter = $bindable(), active, workflows, onopen, menu, onrun, onnewworkflow, workflowFilter = $bindable(null), refreshKey = 0 }: Props = $props();
+  let { workspaceId, restore, query = $bindable(), statusFilter = $bindable(), active, workflows, onopen, onworkflow, onagain, menu, onrun, onnewworkflow, workflowFilter = $bindable(null), refreshKey = 0 }: Props = $props();
 
   const unread = seenRuns();
   onDestroy(markInboxSeen);
   const isUnread = (r: InboxRun) => unread(r.id, r.finishedAt);
   const saved = untrack(() => restore);
-  const openRow = (r: InboxRun) => onopen(r.workflowId, r.id, {
+  let width = $state(0);
+  let filtersOpen = $state(untrack(() => statusFilter !== 'all' || !!workflowFilter));
+  const split = $derived(viewport.isDesktop && width >= 820);
+  let selectedId = $state<string | null>(saved?.focusId ?? null);
+  function openRow(r: InboxRun) {
+    if (!split) return openDetail(r);
+    selectedId = r.id;
+    focusedRunId = null;
+    markRunOpened(r.id);
+  }
+  const openDetail = (r: InboxRun, node?: string | null, child?: string | null) => onopen(r.workflowId, r.id, {
     workspaceId, focusId: r.id,
     scrollTop: searchEl?.closest('.page-body')?.scrollTop ?? 0,
     recent, recentKey, next, loadedMore,
-  });
-  onMount(() => {
+  }, node, child);
+  onMount(async () => {
     if (!saved) return;
+    // Measure before restoring. The narrower queue wraps the filters, which
+    // changes the offset of every row below them.
+    width = searchEl?.closest('.inbox-layout')?.clientWidth ?? 0;
+    await tick();
+    if (!searchEl?.isConnected) return;
     const scroller = searchEl?.closest('.page-body');
     if (scroller) scroller.scrollTop = saved.scrollTop;
     focusRunRow(saved.focusId);
@@ -186,7 +206,10 @@
     );
     return inboxFolds([...live, ...filteredRecent], isUnread);
   });
-  const allRows = $derived([...folds.needs, ...folds.running, ...folds.recent]);
+  const failed = $derived(folds.recent.filter(r => r.state === 'failed'));
+  const finished = $derived(folds.recent.filter(r => r.state !== 'failed'));
+  const allRows = $derived([...folds.needs, ...folds.running, ...failed, ...finished]);
+  const selected = $derived(split ? allRows.find(r => r.id === selectedId) ?? allRows[0] : undefined);
   const focusedIdx = $derived(focusedRunId ? allRows.findIndex((r) => r.id === focusedRunId) : -1);
   const filtered = $derived(!!q || statusFilter !== 'all' || !!workflowFilter);
   const noMatches = $derived(filtered && allRows.length === 0);
@@ -224,6 +247,7 @@
 
   function focusRunRow(id: string): void {
     focusedRunId = id;
+    if (split) selectedId = id;
     const rowEl = document.querySelector<HTMLElement>(`[data-run-id="${CSS.escape(id)}"]`);
     const btn = rowEl?.querySelector<HTMLButtonElement>('button.tr-main') ?? rowEl;
     btn?.focus({ preventScroll: true });
@@ -267,12 +291,18 @@
         type="search"
         dir="auto"
         bind:value={query}
-        placeholder="Search runs… (/)"
+        placeholder={viewport.isMobile ? "Search runs" : "Search runs, workflows or repos  /"}
         aria-label="Search runs"
         data-testid="wf-runs-search"
         onkeydown={(e) => { if (e.key === 'Escape' && query) { e.preventDefault(); query = ''; q = ''; } }}
       />
     </span>
+    {#if viewport.isMobile}
+      <button class="btn ghost" aria-expanded={filtersOpen} onclick={() => filtersOpen = !filtersOpen}>
+        <Icon name="filter" size={14} /> Filters{statusFilter !== 'all' || workflowFilter ? ' •' : ''}
+      </button>
+    {/if}
+    {#if !viewport.isMobile || filtersOpen}
     <div class="status-chips" role="group" aria-label="Filter by run status">
       {#each STATUS_CHIPS as c (c.id)}
         <button
@@ -287,13 +317,15 @@
     <button type="button" class="chip wfchip" aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
       <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
     </button>
+    {/if}
     {#if filtered && (!noMatches || loading || error)}
       <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>
     {/if}
   </div>
 {/snippet}
 
-<div class="read-col runs-inbox">
+<div class="inbox-layout" class:split={!!selected} bind:clientWidth={width}>
+<div class="runs-inbox">
   {#if nothing}
     {#if workflows.length === 0}
       <EmptyState variant="page" icon="workbench" title="No workflows yet" body="A workflow chains agent steps, checks and messages into one run." actionLabel={onnewworkflow ? 'New workflow' : undefined} onaction={onnewworkflow} headingLevel={2} />
@@ -301,29 +333,36 @@
       <EmptyState variant="page" icon="play" title="No runs yet" body="Runs started from Slack, a schedule or Run… appear here." actionLabel={onrun ? 'Run…' : undefined} onaction={onrun} headingLevel={2} />
     {/if}
   {:else}
+    {@render tools()}
     {#if folds.needs.length}
       <div data-testid="wf-runs-needs">
         <InboxFold label="Needs you" count={folds.needs.length} actions={nothingMore}>
-          {#each folds.needs as run (run.id)}<RunRow {run} unread={false} now={calmNow} focused={focusedRunId === run.id} onopen={openRow} {menu} />{/each}
+          {#each folds.needs as run (run.id)}<RunRow {run} unread={false} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
         </InboxFold>
       </div>
     {/if}
     {#if folds.running.length}
       <div data-testid="wf-runs-running">
         <InboxFold label="Running" count={folds.running.length} actions={nothingMore}>
-          {#each folds.running as run (run.id)}<RunRow {run} unread={false} now={liveNow} focused={focusedRunId === run.id} onopen={openRow} {menu} />{/each}
+          {#each folds.running as run (run.id)}<RunRow {run} unread={false} now={liveNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
+        </InboxFold>
+      </div>
+    {/if}
+    {#if failed.length}
+      <div data-testid="wf-runs-failed">
+        <InboxFold label="Failed" count={failed.length}>
+          {#each failed as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
         </InboxFold>
       </div>
     {/if}
     <div data-testid="wf-runs-recent">
-      <InboxFold label="Recent" actions={viewport.isPhone ? undefined : tools}>
-        {#if viewport.isPhone}{@render tools()}{/if}
+      <InboxFold label="Completed" count={finished.length}>
         <LoadState what="runs" {loading} {error} empty={folds.recent.length === 0} onretry={() => reload++} rows={4}>
           {#snippet emptyView()}
             <EmptyState variant="panel" icon={filtered ? 'search' : 'play'} title={recentEmptyTitle}
               actionLabel={noMatches ? 'Clear filters' : undefined} actionKind="secondary" onaction={clearFilters} />
           {/snippet}
-          {#each folds.recent as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} onopen={openRow} {menu} />{/each}
+          {#each finished as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
         </LoadState>
         {#if moreError}
           <LoadState what="more runs" variant="compact" error={moreError} empty onretry={() => void more()} />
@@ -335,11 +374,32 @@
     </div>
   {/if}
 </div>
+{#if selected}
+  {#key selected.id}
+    {@const item = selected}
+    <section class="run-summary" aria-label="Run details" data-testid="wf-inbox-details">
+      <LazyMount lazy={RunPageLazy} what="the run" variant="panel" props={{
+        inbox: true, workspaceId, workflowId: item.workflowId, runId: item.id,
+        workflowLabel: workflows.find(w => w.id === item.workflowId)?.name,
+        onselect: (node: string | null, child: string | null) => openDetail(item, node, child),
+        onback: () => { selectedId = null; searchEl?.focus(); }, onopenworkflow: () => onworkflow(item.workflowId), onrunagain: onagain,
+      }} />
+    </section>
+  {/key}
+{/if}
+</div>
 
 <style>
+  .inbox-layout { min-inline-size: 0; }
+  .split { display: grid; grid-template-columns: clamp(340px, 36%, 520px) minmax(0, 1fr); align-items: start; }
+  .run-summary { position: sticky; inset-block-start: 0; max-block-size: calc(100dvh - 128px); overflow: auto; padding: var(--sp-6); min-inline-size: 0; }
+  .split .runs-inbox { margin: 0; min-block-size: calc(100dvh - 128px); border-inline-end: 1px solid var(--separator); }
+  .runs-inbox { max-inline-size: 760px; margin-inline: auto; min-inline-size: 0; padding-inline: var(--sp-4); }
+  .tools .search { flex: 1 1 100%; block-size: 36px; }
+
   .runs-inbox { display: flex; flex-direction: column; gap: var(--sp-4); padding-block: var(--sp-6); }
   .runs-inbox > div + div { border-block-start: 1px solid var(--separator); padding-block-start: var(--sp-4); }
-  .tools { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); min-inline-size: 0; }
+  .tools { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-start; gap: var(--sp-2); min-inline-size: 0; }
   .status-chips { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
   .search {
     display: flex; align-items: center; gap: var(--sp-3); inline-size: 200px; max-inline-size: 100%; block-size: 28px;
@@ -358,8 +418,9 @@
   }
   @media (max-width: 640px) {
     .runs-inbox { padding-inline: var(--sp-4); }
-    .tools { justify-content: flex-start; padding-block-end: var(--sp-4); }
+    .tools { padding-block-end: var(--sp-1); }
     .status-chips > button { padding-inline: var(--sp-3); }
-    .search { flex: 1 1 100%; inline-size: auto; block-size: 40px; }
+    .tools .search { flex: 1 1 140px; inline-size: auto; block-size: 44px; }
+    .search input { font-size: max(16px, var(--fs-l)); }
   }
 </style>

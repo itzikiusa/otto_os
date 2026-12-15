@@ -136,6 +136,7 @@ test('a running step shows its sub-agents; a finished one keeps the phase lines'
   const row = page.getByTestId('wf-runs-running').locator(`[data-testid="wf-run-row"][data-run-id="${runId}"]`);
   await expect(row).toBeVisible({ timeout: 15_000 });
   await row.click();
+  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
   await expect(runPage(page, runId)).toBeVisible({ timeout: 10_000 });
 
   // Wait on the API — not the DOM — for the synthetic sub-agents to exist, so the

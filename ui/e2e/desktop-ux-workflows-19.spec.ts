@@ -151,7 +151,11 @@ test('a missing run retains the filtered queue, second page, focus and reading p
   for (const method of ['link', 'back']) {
     await row.evaluate(el => el.scrollIntoView({ block: 'center' }));
     const y = (await row.boundingBox())!.y;
+    // A missing run in the split view can be opened by its deep link, too.
     await row.click();
+    await expect(page.getByTestId('wf-inbox-details')).toContainText('This run no longer exists');
+    await row.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Open', exact: true }).click();
     const goBack = page.getByRole('button', { name: 'Go to Runs' });
     await expect(goBack).toBeVisible();
     if (method === 'link') await goBack.click();

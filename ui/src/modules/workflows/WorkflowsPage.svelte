@@ -307,7 +307,8 @@
           bind:query={runsQuery} bind:statusFilter={runsStatus}
           bind:workflowFilter={() => workflowsUi.runsWorkspace === ws.currentId ? workflowsUi.runsFilter : null, v => workflowsUi.setRunsFilter(ws.currentId, v)}
           restore={returnTo?.workspaceId === ws.currentId ? returnTo : null}
-          onopen={(wf, run, position) => { returnTo = position; router.go(runRoutePath(wf, run)); }}
+          onopen={(wf, run, position, node, child) => { returnTo = position; router.go(runRoutePath(wf, run, node, child)); }}
+          onworkflow={(id) => router.go(`workflows/${id}`)} onagain={runAgain}
           menu={runMenu} onrun={() => startRun()} onnewworkflow={viewport.navDrawer ? undefined : () => (creating = 'new')} />
       {/key}
       <div class="read-col wf-older"><OlderLoopsLink workspaceId={ws.currentId} /></div>

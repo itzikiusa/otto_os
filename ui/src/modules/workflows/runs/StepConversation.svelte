@@ -178,6 +178,11 @@
 {/if}
 
 <style>
+  /* Keep the first screenfuls measured. Replacing 120px placeholders as
+     the reader scrolls back otherwise shifts a short, live conversation. */
+  .embed :global(:is(.rt-user, .rt-assistant, .rt-work, .rt-from):nth-child(-n+64)) {
+    content-visibility: visible;
+  }
   .embed {
     display: flex;
     flex-direction: column;
