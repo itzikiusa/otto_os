@@ -310,8 +310,8 @@ impl WakeInputBuffer {
 }
 
 /// Whether `ensure_live` can plausibly wake this non-live session on attach
-/// (deferred holder adoption or resumable agent CLI). Avoids flashing
-/// `status:"starting"` for archived sessions or already-exited plain shells.
+/// (deferred holder adoption, plain login shells, or resumable agent CLIs).
+/// Avoids flashing `status:"starting"` for archived or non-resumable sessions.
 fn may_resume_on_attach(
     session: &otto_core::domain::Session,
     providers: &crate::ProviderRegistry,
@@ -323,9 +323,10 @@ fn may_resume_on_attach(
         return true;
     }
     session.kind == otto_core::domain::SessionKind::Agent
-        && providers.supports_resume(&session.provider)
-        && (session.provider_session_id.is_some()
-            || providers.captures_session_id(&session.provider))
+        && (session.provider == "shell"
+            || (providers.supports_resume(&session.provider)
+                && (session.provider_session_id.is_some()
+                    || providers.captures_session_id(&session.provider))))
 }
 
 /// Should an `input` frame wake the session first? Only on a view-only socket,

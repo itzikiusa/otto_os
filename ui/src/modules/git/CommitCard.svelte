@@ -73,12 +73,11 @@
       prChecked: dirty || branchPrs.checked(repo, branch),
     }),
   );
-  // Re-read the branch's PR only when push state actually moves after mount.
+  // Re-read the branch's PR on mount and whenever push state moves (deduping identical re-runs).
   let prevPushKey: string | null = null;
   $effect(() => {
     const b = branch;
     const pushKey = `${repo.id}:${b ?? ''}:${status?.ahead ?? ''}:${status?.upstream ?? ''}`;
-    if (prevPushKey === null) { prevPushKey = pushKey; return; }
     if (prevPushKey === pushKey) return;
     prevPushKey = pushKey;
     untrack(() => branchPrs.forget(repo, b));

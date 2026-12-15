@@ -869,12 +869,12 @@
       resultCount: resultSets.length,
     });
   });
-  // Cache-only PK check on SELECT; defer POST /db/object until edit or FK intent.
+  // Resolve table PK/FK metadata once per result (hits client/server RAM cache; 1 pooled conn on cold miss).
   $effect(() => {
     void gridStatement; void connectionId; void ranNode; void result?.columns;
     if (ranNode === undefined) void database.activeDb;
     void database.capabilities?.sql;
-    void flow.resolveTarget(false);
+    void flow.resolveTarget(true);
   });
 
   // "Query by value" / "Add to query": write the rebuilt query into the editor

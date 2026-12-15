@@ -1410,6 +1410,6 @@
     font-weight: 600;
   }
   .content { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
-  .content > :global(.page-slot) { position: relative; z-index: 0; inline-size: 100%; block-size: 100%; min-inline-size: 0; min-block-size: 0; overflow: hidden; }
+  .content > :global(.page-slot) { position: relative; inline-size: 100%; block-size: 100%; min-inline-size: 0; min-block-size: 0; overflow: hidden; }
   .content > :global(.page-slot.inactive) { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: -1; contain: layout style; }
 </style>
