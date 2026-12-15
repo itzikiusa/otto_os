@@ -7,6 +7,10 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.0
 
+#### 0.8.0-rc.4
+
+- **Resume Bitbucket PR reviews.** Otto now recognizes Bitbucket’s 12-character commit IDs when checking out a PR, reading its discussion and posting review comments. A changed commit still blocks posting.
+
 #### 0.8.0-rc.3
 
 - **Review the current PR.** Otto keeps each review’s evidence separate, checks earlier decisions and reviews the full diff. Goals work without a message. Incomplete reviews identify the affected repository, withhold the score and skip automatic posting.
