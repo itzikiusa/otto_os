@@ -78,16 +78,24 @@ pub const SPA_CSP: &str = "default-src 'self'; \
     frame-ancestors 'self'";
 
 /// Stamp hardening headers on SPA responses; CSP applies only to HTML documents.
-fn harden(mut response: Response) -> Response {
+fn harden(mut response: Response, preview: bool) -> Response {
     let h = response.headers_mut();
     let is_html = h
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("text/html"));
     if is_html {
+        // Inline scripts run only inside the confirmed, opaque preview.
+        let policy = if preview {
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
+             style-src 'unsafe-inline'; img-src data:; font-src data:; \
+             base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        } else {
+            SPA_CSP
+        };
         h.insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(SPA_CSP),
+            HeaderValue::from_static(policy),
         );
     }
     h.insert(
@@ -113,33 +121,7 @@ fn cow_body(data: Cow<'static, [u8]>) -> Body {
 }
 
 fn serve_spa(path: &str, load: AssetLoader) -> Response {
-    // A srcdoc inherits the app CSP, which intentionally blocks inline JS.
-    // Only this static, opaque sandbox can run a confirmed HTML preview. Match
-    // the actual asset, never a deep link falling back to the SPA document.
-    if path == "/file-preview.html" {
-        let Some(data) = load("file-preview.html") else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let mut response = harden(
-            (
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                cow_body(data),
-            )
-                .into_response(),
-        );
-        let headers = response.headers_mut();
-        headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(
-                "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
-                 style-src 'unsafe-inline'; img-src data:; font-src data:; \
-                 base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
-            ),
-        );
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return response;
-    }
-    harden(serve_spa_inner(path, load))
+    harden(serve_spa_inner(path, load), path == "/file-preview.html")
 }
 
 fn serve_spa_inner(path: &str, load: AssetLoader) -> Response {
@@ -159,6 +141,8 @@ fn serve_spa_inner(path: &str, load: AssetLoader) -> Response {
             .into_response();
         let cache = if candidate == "index.html" {
             Some(REVALIDATE)
+        } else if candidate == "file-preview.html" {
+            Some("no-store")
         } else if is_hashed_asset(candidate) {
             Some(IMMUTABLE)
         } else {
@@ -174,7 +158,7 @@ fn serve_spa_inner(path: &str, load: AssetLoader) -> Response {
     // Build output is never a client route. A chunk missing after a deploy
     // must fail as a 404, not as index.html served under a script's URL
     // (a MIME error that hides the real cause).
-    if candidate.starts_with("assets/") {
+    if candidate.starts_with("assets/") || candidate == "file-preview.html" {
         return (StatusCode::NOT_FOUND, "asset not found").into_response();
     }
     // History-API fallback: unknown non-asset paths get index.html.
@@ -334,13 +318,12 @@ mod tests {
     #[test]
     fn only_the_dedicated_preview_asset_can_run_inline_scripts() {
         let preview = serve_spa("/file-preview.html", fixture);
-        let policy = preview.headers()[header::CONTENT_SECURITY_POLICY]
-            .to_str()
-            .unwrap();
+        let headers = preview.headers();
+        let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
         assert!(policy.starts_with("sandbox allow-scripts; default-src 'none';"));
         assert!(policy.contains("script-src 'unsafe-inline'"));
         assert!(!policy.contains("allow-same-origin"));
-        assert_eq!(preview.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(
             serve_spa("/file-preview.html", |_| None).status(),
             StatusCode::NOT_FOUND
