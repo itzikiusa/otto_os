@@ -12,8 +12,8 @@ const { shouldDeferLocalResize, resizeSendStep } = loadSource(
   { document: { visibilityState: 'visible' } },
 );
 
-test('connected TUIs and phone keyboards defer intermediate local grids', () => {
-  assert.equal(shouldDeferLocalResize({ preferDom: true, connected: true, phone: false }), true);
+test('connected phone keyboards defer intermediate local grids; desktop resizes immediately on rAF', () => {
+  assert.equal(shouldDeferLocalResize({ preferDom: true, connected: true, phone: false }), false, 'desktop agent pane resizes on rAF');
   assert.equal(shouldDeferLocalResize({ preferDom: false, connected: true, phone: false }), false, 'a shell resizes at once');
   assert.equal(shouldDeferLocalResize({ preferDom: true, connected: false, phone: false }), false, 'not before the socket is up');
   assert.equal(shouldDeferLocalResize({ preferDom: true, connected: true, phone: true }), true, 'do not reflow through transient keyboard heights');

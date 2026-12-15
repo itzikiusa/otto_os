@@ -6,4 +6,4 @@
   setPageActive(() => active);
 </script>
 
-<div class="page-slot" data-page-slot={pageKey} hidden={!active} inert={!active || undefined}><Page /></div>
+<div class="page-slot" class:inactive={!active} data-page-slot={pageKey} aria-hidden={!active || undefined} inert={!active || undefined}><Page /></div>

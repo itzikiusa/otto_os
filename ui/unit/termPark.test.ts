@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parkedTerminalBytes, RUNTIME_PARK_BUDGET_BYTES, RUNTIME_PARK_CELL_BYTES } from '../src/lib/components/termPark.ts';
+import { parkedTerminalBytes, RUNTIME_PARK_BUDGET_BYTES, RUNTIME_PARK_CAP, RUNTIME_PARK_CELL_BYTES } from '../src/lib/components/termPark.ts';
 import { PARK_BUDGET_BYTES, PARK_CAP, PARK_CELL_BYTES, PARK_SCROLLBACK, PARK_TTL_MS, TermPark } from '../src/lib/components/termPark.ts';
 import { TermFlow, WriteQueue } from '../src/lib/components/termFlow.ts';
 import type { WsTermFlowFrame } from '../src/lib/api/types.ts';
@@ -172,22 +172,33 @@ test('park: priorityOf keeps the most-recently-focused engine when a multi-pane 
 });
 
 
-test('runtime parking counts both screens, rejects an oversized pane and releases parked growth', () => {
+test('runtime parking holds 8-12 wide agent panes without evicting active panes and enforces strict budget', () => {
   const t = timers();
-  const terminal = (cols: number) => ({ cols, buffer: { normal: { length: 550 }, alternate: { length: 50 } } });
+  const terminal = (cols: number, normal = 550, alternate = 50) => ({ cols, buffer: { normal: { length: normal }, alternate: { length: alternate } } });
   const disposed: string[] = [];
   const park = new TermPark<ReturnType<typeof terminal>>((_, id) => disposed.push(id),
-    6, 1000, t.setT, t.clearT, parkedTerminalBytes, RUNTIME_PARK_BUDGET_BYTES, undefined, true);
-  const wide = terminal(300);
-  assert.equal(parkedTerminalBytes(wide), 300 * 600 * RUNTIME_PARK_CELL_BYTES);
-  park.put('one', terminal(300));
-  park.put('two', wide);
-  assert.deepEqual(disposed, ['one'], 'two alternate screens plus normal history exceed 16 MiB');
-  park.put('oversized', terminal(660));
-  assert.deepEqual(disposed, ['one', 'oversized']);
-  assert.ok(park.has('two'), 'a rejected pane does not evict another session');
-  wide.cols = 660;
-  park.enforceBudget('two');
+    RUNTIME_PARK_CAP, 1000, t.setT, t.clearT, parkedTerminalBytes, RUNTIME_PARK_BUDGET_BYTES, undefined, true);
+  const wide = terminal(200);
+  assert.equal(RUNTIME_PARK_CAP, 12);
+  assert.equal(RUNTIME_PARK_CELL_BYTES, 16);
+  assert.equal(RUNTIME_PARK_BUDGET_BYTES, 64 * 1024 * 1024);
+  assert.equal(parkedTerminalBytes(wide), 200 * 600 * RUNTIME_PARK_CELL_BYTES);
+  // 12 wide 200-col agent panes (~22 MiB total) all survive without eviction.
+  for (let i = 0; i < 12; i++) park.put(`a${i}`, terminal(200));
+  assert.equal(park.size, 12);
+  assert.deepEqual(disposed, [], '12 wide agent panes fit comfortably inside 64 MiB');
+  // An oversized single pane (>64 MiB) is rejected without evicting existing panes.
+  park.put('oversized', terminal(7000, 1000, 0));
+  assert.deepEqual(disposed, ['oversized']);
+  assert.equal(park.size, 12, 'a rejected pane does not evict another session');
+  // Parked growth past the budget drops the oversized entry.
+  const huge = terminal(100, 100, 0);
+  park.clear();
+  disposed.length = 0;
+  park.put('grow', huge);
+  huge.cols = 7000;
+  huge.buffer.normal.length = 1000;
+  park.enforceBudget('grow');
   assert.equal(park.size, 0);
   assert.equal(t.live(), 0);
 });

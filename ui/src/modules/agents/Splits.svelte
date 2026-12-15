@@ -4,6 +4,7 @@
   import { broadcastScope } from './viewFilters';
   import { toastError } from '../../lib/toastError';
   import { createPaneMountState } from './paneMountQueue.svelte';
+  import { isTermParked } from '../../lib/components/termPark';
   // Split layout host: renders the nested split TREE (`layout.tree`) through the
   // recursive SplitNode, and owns the layout-wide keyboard chords + ⌘K commands.
   // Pane membership, fractions and focus live in the layout store — this file
@@ -203,7 +204,13 @@
     if (focused && focused.ref.kind === 'session' && focused.ref.id !== DB_PANE_ID) return focused.key;
     return sessionLeafKeys[0] ?? null;
   });
-  const paneMounts = createPaneMountState(() => ws.currentId, () => sessionLeafKeys, () => priorityLeafKey);
+  const leafSessionByKey = $derived(new Map(layout.leaves.map((l) => [l.key, l.ref.id])));
+  const paneMounts = createPaneMountState(() => ws.currentId, () => sessionLeafKeys, () => priorityLeafKey, {
+    isFast: (key) => {
+      const sid = leafSessionByKey.get(key);
+      return !!sid && isTermParked(sid);
+    },
+  });
   const mountedKeys = $derived(paneMounts.mounted);
 
   function onBroadcastKeydown(e: KeyboardEvent): void {

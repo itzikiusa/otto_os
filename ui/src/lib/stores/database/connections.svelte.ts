@@ -78,6 +78,8 @@ export class DbConnectionsStore {
   /** Last `/history` fetch timestamp per connection (TTL guard on snapshot restore). */
   private historyLoadedAt = new Map<Id, number>();
 
+  markHistoryDirty(id: Id): void { this.historyLoadedAt.delete(id); }
+  ensureHistoryLoaded(id: Id): void { this.refreshHistoryIfStale(id); }
   private refreshHistoryIfStale(id: Id): void {
     const last = this.historyLoadedAt.get(id);
     if (last !== undefined && Date.now() - last < HISTORY_TTL_MS) return;
@@ -268,7 +270,7 @@ export class DbConnectionsStore {
     // Saved queries belong to the workspace, not this connection snapshot.
     this.db.history = snap.history;
     this.db.historyError = null;
-    this.refreshHistoryIfStale(id);
+    if (snap.sideTab === 'history') this.refreshHistoryIfStale(id);
     this.db.mainTab = snap.mainTab;
     this.db.sideTab = snap.sideTab;
     this.db.connView = snap.connView;
@@ -798,11 +800,13 @@ export class DbConnectionsStore {
           if (this.db.selectedConnId === id) this.db.schemaLoading = false;
         }
       };
-      this.historyLoadedAt.set(id, Date.now());
-      await Promise.all([promoteWarm(), this.db.loadHistory(id)]);
+      const tasks: Promise<unknown>[] = [promoteWarm()];
+      if (this.db.sideTab === 'history') { this.historyLoadedAt.set(id, Date.now()); tasks.push(this.db.loadHistory(id)); }
+      await Promise.all(tasks);
     } else {
-      this.historyLoadedAt.set(id, Date.now());
-      await Promise.all([this.loadCapabilities(id), this.db.tree.loadSchemaRoot(id), this.db.loadHistory(id)]);
+      const tasks: Promise<unknown>[] = [this.loadCapabilities(id), this.db.tree.loadSchemaRoot(id)];
+      if (this.db.sideTab === 'history') { this.historyLoadedAt.set(id, Date.now()); tasks.push(this.db.loadHistory(id)); }
+      await Promise.all(tasks);
     }
     // Closed (or superseded) while the loads were in flight — stop here: no
     // reattach polling, no health probe for a tab that no longer exists.

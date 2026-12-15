@@ -833,7 +833,7 @@
   const canModify = $derived(!!connectionId && resourceAccess.can('connection',connectionId,'db_data','database','edit',editAccessChild));
   const canExport = $derived(!!connectionId && resourceAccess.can('connection',connectionId,'db_export','database','view',accessChild));
   $effect(()=>{if(connectionId)void resourceAccess.load('connection',connectionId,accessChild);});
-  $effect(()=>{if(connectionId&&editAccessChild!==accessChild)void resourceAccess.load('connection',connectionId,editAccessChild);});
+  $effect(()=>{if(connectionId&&editAccessChild!==accessChild&&editAccessChild!==undefined)void resourceAccess.load('connection',connectionId,editAccessChild);});
 
   // `viewOrder` per view array (memoised like `unfilteredView`): a tab switch
   // back to an unchanged 100k-row view reuses it instead of re-mapping.
@@ -867,20 +867,12 @@
       resultCount: resultSets.length,
     });
   });
-  // Resolve the primary key whenever statement/connection/result changes. The
-  // store fields are read here too (the old inline effect read them mid-body
-  // and therefore tracked them) so the target re-resolves when the active DB or
-  // the capabilities change — `resolveTarget` reads its inputs synchronously
-  // before the first await, so they're tracked as well.
+  // Cache-only PK check on SELECT; defer POST /db/object until edit or FK intent.
   $effect(() => {
-    void gridStatement;
-    void connectionId;
-    void ranNode;
-    void result?.columns;
-    void database.activeDb;
+    void gridStatement; void connectionId; void ranNode; void result?.columns;
+    if (ranNode === undefined) void database.activeDb;
     void database.capabilities?.sql;
-    void database.schemaRoot;
-    void flow.resolveTarget();
+    void flow.resolveTarget(false);
   });
 
   // "Query by value" / "Add to query": write the rebuilt query into the editor
@@ -938,60 +930,34 @@
     const sql = fk && detailRow !== null && connectionId ? fkTargetSql(fk, detailRow) : null;
     return sql ? api.post<QueryResult>(`${database.connBase(connectionId!)}/query`, { statement: sql, node: flow.scopeNode() }) : null;
   }
-  function cellMenu(e: MouseEvent, ci: number, v: unknown, rowIdx: number): void {
-    if (mini) return;
+  function buildCellMenuItems(ci: number, v: unknown, rowIdx: number): MenuItem[] {
     const col = result?.columns[ci]?.name;
-    if (!col) return;
+    if (!col) return [];
     const short = shortLabel(gridValue(result, ci, v));
-    const binOff = binaryFilterOff(result?.columns[ci], v); // base64 text never matches the bytes
-    const items: import('../../lib/contextmenu.svelte').MenuItem[] = hosted
+    const binOff = binaryFilterOff(result?.columns[ci], v);
+    const items: MenuItem[] = hosted
       ? [
           { label: `Filter:  ${col} = ${short}`, icon: 'search', action: () => database.addQuickFilter(col, v, 'include'), ...binOff },
           { label: `Exclude:  ${col} ≠ ${short}`, icon: 'x', action: () => database.addQuickFilter(col, v, 'exclude'), ...binOff },
         ]
       : [];
-    // In-grid foreign-key navigation: offer ALL resolvable FK targets for this column.
     const fks = fksForColumn(col);
     for (const fk of fks) {
       const sql = fkTargetSql(fk, rowIdx);
       if (sql) {
         const refLabel = fk.ref_schema ? `${fk.ref_schema}.${fk.ref_table}` : fk.ref_table;
-        items.push({
-          label: `→ Go to ${refLabel}`,
-          icon: 'external',
-          action: () =>
-            void database.openInNewTab(sql, {
-              run: true,
-              name: fk.ref_table,
-              // The scope the SOURCE rows ran in, not the selector's value now.
-              node: flow.scopeNode() ?? undefined,
-            }),
-        });
+        items.push({ label: `→ Go to ${refLabel}`, icon: 'external', action: () => void database.openInNewTab(sql, { run: true, name: fk.ref_table, node: flow.scopeNode() ?? undefined }) });
       }
     }
-    // "Query by value" / "Add to query": rebuild the ACTIVE query filtered by this
-    // cell, into the editor + clipboard (never run). SQL engines + Mongo `find`
-    // only; both items are hidden when the active statement can't be safely
-    // filtered (e.g. non-SELECT, multi-statement, a Mongo aggregate).
-    const fe =
-      engine === 'mysql' || engine === 'clickhouse' || engine === 'mongodb' || engine === 'postgres'
-        ? engine
-        : null;
+    const fe = engine === 'mysql' || engine === 'clickhouse' || engine === 'mongodb' || engine === 'postgres' ? engine : null;
     if (fe) {
-      // The ACTIVE query is the editor's — what applyFilterQuery rewrites — not
-      // the ran `statement`: "Add to query" after an un-run "Query by value"
-      // must AND onto that WHERE. Read on right-click only (not reactive).
       const base = (connectionId ? database.tab?.statement : undefined) || statement || '';
       const setQ = buildFilteredQuery(fe, base, col, v, 'set');
       const andQ = buildFilteredQuery(fe, base, col, v, 'and');
       if (setQ || andQ) {
         items.push({ separator: true });
-        if (setQ) {
-          items.push({ label: `Query by value:  ${col} = ${short}`, icon: 'search', action: () => applyFilterQuery(setQ, 'set'), ...binOff });
-        }
-        if (andQ) {
-          items.push({ label: `Add to query:  AND ${col} = ${short}`, icon: 'plus', action: () => applyFilterQuery(andQ, 'and'), ...binOff });
-        }
+        if (setQ) items.push({ label: `Query by value:  ${col} = ${short}`, icon: 'search', action: () => applyFilterQuery(setQ, 'set'), ...binOff });
+        if (andQ) items.push({ label: `Add to query:  AND ${col} = ${short}`, icon: 'plus', action: () => applyFilterQuery(andQ, 'and'), ...binOff });
       }
     }
     if (items.length > 0) items.push({ separator: true });
@@ -1000,36 +966,33 @@
       { label: 'Copy value', icon: 'file', action: () => copyWithToast(v === null || v === undefined ? '' : gridText(v, ci)) },
       { label: flow.rawDocLabel, icon: 'eye', action: () => flow.openRawDoc(rowIdx) },
     );
-    if (flow.pendingValue(rowIdx, ci) !== undefined) {
-      items.push({ label: 'Revert cell edit', icon: 'undo', action: () => flow.revertCell(rowIdx, ci) });
-    }
+    if (flow.pendingValue(rowIdx, ci) !== undefined) items.push({ label: 'Revert cell edit', icon: 'undo', action: () => flow.revertCell(rowIdx, ci) });
     if (flow.isEditableCell(ci)) {
       items.push(
         { separator: true },
         { label: 'Set NULL', icon: 'x', disabled: v === null || v === undefined, action: () => flow.parkValue(rowIdx, ci, SET_NULL) },
         { label: 'Set empty string', icon: 'edit', action: () => flow.parkValue(rowIdx, ci, SET_EMPTY) },
-        { label: 'Fill selection', icon: 'edit', children: fillMenu((k) => flow.parkCells(planFill(k, gridView?.selCells({ rowIdx, colIdx: ci }) ?? [{ rowIdx, colIdx: ci }], (c) => flow.shownText(c)))) }, // C-283, C-289
+        { label: 'Fill selection', icon: 'edit', children: fillMenu((k) => flow.parkCells(planFill(k, gridView?.selCells({ rowIdx, colIdx: ci }) ?? [{ rowIdx, colIdx: ci }], (c) => flow.shownText(c)))) },
       );
     }
-    // Copy as INSERT — acts on the whole selection when this row is part of it,
-    // otherwise on just this row (so a single row needs no checkbox first).
     if (flow.copyTarget) {
       const rows = flow.selected.has(rowIdx) ? flow.selectedIndices() : [rowIdx];
       items.push(...insertItems(flow, filterStale, rows, rows.length > 1 ? `Copy ${rows.length} rows as INSERT` : 'Copy row as INSERT'));
     }
-    // Delete actions — only for editable results (single table/collection with a
-    // resolved key). Builds a statement and opens the review modal; never runs
-    // immediately.
     if (flow.editable) {
       items.push({ separator: true });
-      if (flow.selected.size > 0) {
-        items.push({ label: `Delete selected (${flow.selected.size})…`, icon: 'trash', danger: true, action: () => flow.deleteSelected() });
-      }
-      if (!flow.selected.has(rowIdx)) {
-        items.push({ label: 'Delete this row…', icon: 'trash', danger: true, action: () => flow.deleteRows([rowIdx]) });
-      }
+      if (flow.selected.size > 0) items.push({ label: `Delete selected (${flow.selected.size})…`, icon: 'trash', danger: true, action: () => flow.deleteSelected() });
+      if (!flow.selected.has(rowIdx)) items.push({ label: 'Delete this row…', icon: 'trash', danger: true, action: () => flow.deleteRows([rowIdx]) });
     }
-    showMenu(e, items);
+    return items;
+  }
+  function cellMenu(e: MouseEvent, ci: number, v: unknown, rowIdx: number): void {
+    if (mini || !result?.columns[ci]?.name) return;
+    showMenu(e, buildCellMenuItems(ci, v, rowIdx));
+    const seq = menuSeq;
+    if (flow.hasDeferredTarget) {
+      void flow.ensureTarget().then((ok) => { if (ok && ctxMenu.open && ctxMenu.seq === seq) ctxMenu.items = buildCellMenuItems(ci, v, rowIdx); });
+    }
   }
   function copyColumnAsIn(ci: number): void {
     const col = result?.columns[ci];
@@ -1991,6 +1954,10 @@
           >
             <Icon name="edit" size={12} />Editable{viewport.navDrawer ? '' : ' · double-click a cell'}
           </span>
+        {:else if flow.hasDeferredTarget && canModify}
+          <button type="button" class="gt-edit-hint" style="background:none;border:0;padding:0;cursor:pointer" onclick={() => void flow.ensureTarget()} title="Double-click a cell or click here to enable row editing">
+            <Icon name="edit" size={12} />Edit rows…
+          </button>
         {:else if result.message}
           <span class="msg" title={result.message}>{result.message}</span>
         {:else if statement && flow.editReason}

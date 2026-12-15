@@ -73,13 +73,14 @@
       prChecked: dirty || branchPrs.checked(repo, branch),
     }),
   );
-  // The branch's PR changes outside this card too (an agent or the forge
-  // opens it, someone merges it): re-read it when the card mounts and
-  // whenever the branch's push state moves.
+  // Re-read the branch's PR only when push state actually moves after mount.
+  let prevPushKey: string | null = null;
   $effect(() => {
-    void status?.ahead;
-    void status?.upstream;
     const b = branch;
+    const pushKey = `${repo.id}:${b ?? ''}:${status?.ahead ?? ''}:${status?.upstream ?? ''}`;
+    if (prevPushKey === null) { prevPushKey = pushKey; return; }
+    if (prevPushKey === pushKey) return;
+    prevPushKey = pushKey;
     untrack(() => branchPrs.forget(repo, b));
   });
   const checking = $derived(!dirty && next.kind === 'none' && !branchPrs.checked(repo, branch));

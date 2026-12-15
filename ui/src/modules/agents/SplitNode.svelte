@@ -388,6 +388,7 @@
     display: flex;
     min-width: 0;
     min-height: 0;
+    contain: style;
   }
   .leaf > :global(*) {
     flex: 1;
@@ -409,6 +410,7 @@
     background: var(--term-bg);
     color: var(--text);
     cursor: pointer;
+    contain: layout style;
   }
   .pane-pending-head {
     display: flex;

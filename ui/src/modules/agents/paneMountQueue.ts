@@ -10,12 +10,13 @@
 // the page or switching workspaces cancels pending mounts so hidden panes cost
 // nothing. Pure and rune-free so unit/paneMountQueue.test.ts drives every rule.
 
-/** Grace before the first background pane mounts, giving the focused terminal
- *  time to open its socket, apply its snapshot and paint uncontested. */
-export const INITIAL_MOUNT_DELAY_MS = 200;
-/** Spacing between subsequent background pane mounts so each paints in its own
- *  frame instead of stacking WebGL commits into one multi-second longtask. */
-export const STEP_MOUNT_DELAY_MS = 60;
+/** Grace before the first cold background pane mounts, giving the focused
+ *  terminal time to open its socket and paint uncontested. */
+export const INITIAL_MOUNT_DELAY_MS = 40;
+/** Spacing between subsequent cold background pane mounts. */
+export const STEP_MOUNT_DELAY_MS = 16;
+/** Single-frame batch delay for already-parked terminals (`isFast`). */
+export const FAST_BATCH_DELAY_MS = 16;
 
 type TimerId = ReturnType<typeof setTimeout>;
 
@@ -26,6 +27,9 @@ export interface PaneMountQueueOpts {
   clearT?: (id: TimerId) => void;
   /** Return false while the page is hidden to pause background hydration. */
   isVisible?: () => boolean;
+  /** True for panes that already hold a warm/parked engine and can adopt in
+   *  one fast rAF batch instead of waiting on cold mount pacing. */
+  isFast?: (id: string) => boolean;
 }
 
 /** Decide which tiles in a tiled grid qualify for a live terminal, in priority
@@ -92,6 +96,7 @@ export class PaneMountQueue {
   private readonly setT: (fn: () => void, ms: number) => TimerId;
   private readonly clearT: (id: TimerId) => void;
   private readonly isVisible: () => boolean;
+  private readonly isFast: (id: string) => boolean;
 
   constructor(onChange: (admitted: ReadonlySet<string>) => void, opts: PaneMountQueueOpts = {}) {
     this.onChange = onChange;
@@ -100,6 +105,7 @@ export class PaneMountQueue {
     this.setT = opts.setT ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearT = opts.clearT ?? ((id) => clearTimeout(id));
     this.isVisible = opts.isVisible ?? (() => typeof document === 'undefined' || document.visibilityState !== 'hidden');
+    this.isFast = opts.isFast ?? (() => false);
   }
 
   /** Sync the desired set of panes and the priority (focused) pane.
@@ -163,6 +169,14 @@ export class PaneMountQueue {
     }
   }
 
+  private nextFastBatch(): string[] {
+    const fast: string[] = [];
+    for (const id of this.wanted) {
+      if (!this.admitted.has(id) && this.isFast(id)) fast.push(id);
+    }
+    return fast;
+  }
+
   private scheduleNext(): void {
     const next = this.nextPending();
     if (!next) {
@@ -170,6 +184,22 @@ export class PaneMountQueue {
       return;
     }
     if (this.timer !== null || !this.isVisible()) return;
+    const fastBatch = this.nextFastBatch();
+    if (fastBatch.length > 0) {
+      this.timer = this.setT(() => {
+        this.timer = null;
+        if (!this.isVisible()) return;
+        const batch = this.nextFastBatch();
+        if (batch.length === 0) {
+          this.scheduleNext();
+          return;
+        }
+        for (const id of batch) this.admitted.add(id);
+        this.onChange(new Set(this.admitted));
+        this.scheduleNext();
+      }, FAST_BATCH_DELAY_MS);
+      return;
+    }
     const delay = this.admitted.size <= 1 ? this.initialDelayMs : this.stepDelayMs;
     this.timer = this.setT(() => {
       this.timer = null;

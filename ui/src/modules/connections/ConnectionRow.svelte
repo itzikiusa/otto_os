@@ -9,7 +9,7 @@
   import { rel } from '../../lib/stores/now.svelte';
   import { KIND_LABEL, type ListItem, type RowWord } from './connectionRows';
 
-  let { item, label, status, env, compact, pinned, section, selected, optionId, onactivate, ondetails, onwarm, onmenu, ontest }: {
+  let { item, label, status, env, compact, pinned, section, selected, optionId, onactivate, ondetails, onwarm, onprewarm, onmenu, ontest }: {
     item: ListItem;
     label: string;
     status: RowWord | null;
@@ -19,10 +19,11 @@
     section: string;
     selected: boolean;
     optionId?: string;
-    onactivate(e: MouseEvent): void;
-    ondetails(): void;
-    onwarm(): void;
-    onmenu(e: MouseEvent): void;
+    onactivate(e: MouseEvent, item: ListItem): void;
+    ondetails(item: ListItem): void;
+    onwarm(item: ListItem): void;
+    onprewarm?(item: ListItem): void;
+    onmenu(e: MouseEvent, item: ListItem): void;
     ontest(c: Connection): void;
   } = $props();
 
@@ -32,14 +33,15 @@
 </script>
 
 <div class="conn-row" class:compact data-connection-id={item.id}
-  id={optionId} role={optionId ? 'option' : undefined} aria-selected={optionId ? selected : undefined}>
+  id={optionId} role={optionId ? 'option' : undefined} aria-selected={optionId ? selected : undefined}
+  onpointerdown={() => onprewarm?.(item)}>
   <InboxRow
     twoLine onPage ownDensity {selected} strong={!compact}
     title={label}
     word={viewport.isMobile ? undefined : word}
     tone={viewport.isMobile ? '' : status?.tone ?? ''}
     tip={`Open ${label} · ${target} · ${status?.tip ?? word}`}
-    state={status?.word} onclick={onactivate} oncontextmenu={onmenu}
+    state={status?.word} onclick={(e) => onactivate(e, item)} oncontextmenu={(e) => onmenu(e, item)}
   >
     {#snippet titleEnd()}
       {#if pinned}<span class="pin" title="Pinned"><Icon name="pin" size={13} /><span class="sr-only">Pinned</span></span>{/if}
@@ -63,8 +65,8 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      <button type="button" class="icon-btn details" title="Show details" aria-label="Show details for {label}" aria-haspopup="dialog" onclick={ondetails}><Icon name="info" size={16} /></button>
-      <button class="icon-btn" aria-label="Actions for {label}" title="Actions" onpointerenter={onwarm} onfocus={onwarm} onclick={onmenu}><Icon name="more" size={14} /></button>
+      <button type="button" class="icon-btn details" title="Show details" aria-label="Show details for {label}" aria-haspopup="dialog" onclick={() => ondetails(item)}><Icon name="info" size={16} /></button>
+      <button class="icon-btn" aria-label="Actions for {label}" title="Actions" onpointerenter={() => onwarm(item)} onfocus={() => onwarm(item)} onclick={(e) => onmenu(e, item)}><Icon name="more" size={14} /></button>
     {/snippet}
   </InboxRow>
   {#if status && check && !check.ok && item.conn}

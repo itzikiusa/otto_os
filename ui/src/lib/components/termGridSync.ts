@@ -38,13 +38,20 @@ export interface GridSyncHost {
   foreign(): Grid | null;
 }
 
-/** Agent TUI panes measure while their box settles and resize xterm only
- *  once the grid is stability-confirmed (Terminal's `confirmResizeStep`): the
- *  passing sizes of a tab switch, a split animation or a window restore never
- *  touch the buffer. A phone keyboard animates through many heights. Keep
- *  its cursor visible locally until the same final fit is confirmed. */
+/** Trailing debounce before sending PTY `{type:'resize'}` on desktop.
+ *  Local xterm resizes on the next rAF (16 ms); the PTY gets one trailing
+ *  resize once the drag settles without a 2-stage 200+150 ms freeze. */
+export const DESKTOP_RESIZE_SETTLE_MS = 60;
+/** Phone software keyboards animate through transient heights; keep the
+ *  2-stage settle + confirmation cadence only for phone viewports. */
+export const PHONE_RESIZE_SETTLE_MS = 200;
+export const PHONE_RESIZE_CONFIRM_MS = 150;
+
+/** A phone keyboard animates through many heights: defer local xterm reflow
+ *  until the final fit is confirmed. On desktop (`!phone`), resize xterm
+ *  immediately on the next rAF so agent panes stay fluid during drags. */
 export function shouldDeferLocalResize(s: { preferDom: boolean; connected: boolean; phone: boolean }): boolean {
-  return s.connected && (s.preferDom || s.phone);
+  return s.connected && s.phone;
 }
 
 /** What one `sendResize` call does (architecture-2-01, the resize half):
@@ -82,7 +89,11 @@ export class TermGridSync {
    *  rebuild (the attach snapshot is taken after the attach resize). */
   snapshotAsked = false;
 
-  constructor(private readonly host: GridSyncHost) {}
+  private readonly host: GridSyncHost;
+
+  constructor(host: GridSyncHost) {
+    this.host = host;
+  }
 
   reset(): void {
     this.pty = null;

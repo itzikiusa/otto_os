@@ -826,7 +826,7 @@
     const v = entry.row[ci];
     if (e.key === 'Enter' || e.key === 'F2') {
       e.preventDefault();
-      if (flow.isEditableCell(ci) && !isComplex(v)) flow.beginEdit(entry.idx, ci, undefined, range && selCells()); // over a range: a bulk edit (C-279)
+      if ((flow.isEditableCell(ci) || (flow.hasDeferredTarget && flow.canModify)) && !isComplex(v)) flow.beginEdit(entry.idx, ci, undefined, range && selCells()); // over a range: a bulk edit (C-279)
       else flow.openCell(v, entry.idx, ci);
       return;
     }

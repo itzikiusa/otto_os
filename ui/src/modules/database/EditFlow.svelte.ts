@@ -97,15 +97,13 @@ export class EditFlow {
   editTable: string | null = $state(null);
   editPkCols: string[] = $state([]); // pk column name(s) (when editable)
   editByUniqueKey: boolean = $state(false); // editPkCols is a unique NOT NULL index, not the PK
-  editReason: string | null = $state(null); // why editing is unavailable
-  // Foreign keys of the resolved single-table result (0003a in-grid FK nav).
-  // Populated alongside the PK in resolveTarget; reused (no extra fetch).
+  editReason: string | null = $state(null);
   editFks: DbForeignKey[] = $state([]);
-  /** The edited table's schema columns (type, nullability, enum members) — SQL only. */
   editSchema: DbColumnDef[] = $state.raw([]);
-  /** Generation counter for `resolveTarget` — a stale `fetchObject` reply must
-   *  never overwrite a newer target. */
   private targetGen = 0;
+  private deferredTarget = $state(false);
+  private ensuring: Promise<boolean> | null = null;
+  get hasDeferredTarget(): boolean { return this.deferredTarget && this.editTable === null; }
 
   readonly editable: boolean = $derived(this.canModify && this.editPkCols.length > 0 && this.editTable !== null);
 
@@ -162,22 +160,12 @@ export class EditFlow {
     return pick(p.db) ?? pick(p.database);
   }
 
-  /** Resolve the primary key for the current statement/connection/result.
-   *  Called from a ResultsGrid `$effect` — the synchronous prefix reads every
-   *  dependency the old effect tracked (statement, connection, columns, the
-   *  active DB, capabilities, schema root). */
-  async resolveTarget(): Promise<void> {
+  async resolveTarget(allowFetch = true): Promise<void> {
     const gen = ++this.targetGen;
-    // dependencies
     const sql = this.statement;
     const conn = this.connectionId;
     const cols = this.result?.columns;
-    this.editDb = null;
-    this.editTable = null;
-    this.editPkCols = [];
-    this.editReason = null;
-    this.editFks = [];
-    this.editSchema = [];
+    this.editDb = null; this.editTable = null; this.editPkCols = []; this.editReason = null; this.editFks = []; this.editSchema = []; this.deferredTarget = false;
     if (!sql || !conn || !cols || cols.length === 0) return;
 
     // A multi-statement batch is never editable — the shown result set can't be
@@ -241,18 +229,19 @@ export class EditFlow {
       return;
     }
     const path = `db:${dbName}/table:${table}`;
-    const detail = database.objects?.peekObject?.(path, conn) ?? (await database.fetchObject(path));
+    const cached = database.objects?.peekObject?.(path, conn) ?? null;
+    if (!cached && !allowFetch) { this.deferredTarget = true; return; }
+    const detail = cached ?? (await database.fetchObject(path));
     if (gen !== this.targetGen || !detail) return;
-    // The row key (`editKey`): the primary key, else a unique NOT NULL index.
     const key = editKey(detail, cols, table);
     if ('reason' in key) return void (this.editReason = key.reason);
-    this.editDb = dbName;
-    this.editTable = table;
-    this.editPkCols = key.cols;
-    this.editByUniqueKey = key.unique;
-    this.editFks = detail.foreign_keys ?? [];
-    this.editSchema = detail.columns ?? [];
-    this.editReason = null;
+    this.editDb = dbName; this.editTable = table; this.editPkCols = key.cols; this.editByUniqueKey = key.unique;
+    this.editFks = detail.foreign_keys ?? []; this.editSchema = detail.columns ?? []; this.editReason = null;
+  }
+  ensureTarget(): Promise<boolean> {
+    if (this.editTable !== null) return Promise.resolve(true);
+    if (!this.deferredTarget) return Promise.resolve(false);
+    return (this.ensuring ??= this.resolveTarget(true).then(() => this.editTable !== null).finally(() => { this.ensuring = null; }));
   }
 
   /** Adapter context over the given target and the current columns/rows. */
@@ -361,15 +350,17 @@ export class EditFlow {
 
   beginEdit(rowIdx: number, colIdx: number, seed?: string, bulk: { rowIdx: number; colIdx: number }[] | null = null): void {
     this.bulk = null;
+    if (!this.editable && this.deferredTarget && this.canModify && !this.reviewSql) {
+      void this.ensureTarget().then((ok) => { if (ok) this.beginEdit(rowIdx, colIdx, seed, bulk); });
+      return;
+    }
     if (!this.isEditableCell(colIdx) || this.reviewSql) return;
-    // Re-editing a parked cell resumes its draft, not the stored value; the
-    // Set-NULL/empty sentinels resume as an empty input.
     const parked = this.pendingValue(rowIdx, colIdx);
     const draft = parked === SET_NULL || parked === SET_EMPTY ? '' : parked;
     const v = this.liveRows[rowIdx]?.[colIdx];
-    const value = seed ?? draft ?? (v === null || v === undefined ? '' : cellStr(v)); // seed: type-to-edit
+    const value = seed ?? draft ?? (v === null || v === undefined ? '' : cellStr(v));
     if (!/[\r\n]/.test(value)) return void ([this.editing, this.bulk] = [{ rowIdx, colIdx, value }, bulk]);
-    this.openCell(v, rowIdx, colIdx); // a one-line <input> strips line breaks: edit in the viewer
+    this.openCell(v, rowIdx, colIdx);
     this.startViewerEdit(value);
   }
   cancelEdit(): void { [this.editing, this.editError, this.bulk] = [null, null, null]; }
@@ -495,6 +486,10 @@ export class EditFlow {
   /** The Vertical view's inline editor — one open at a time, like `editing`. */
   pathEditing: { rowIdx: number; colIdx: number; path: string } | null = $state(null);
   beginPathEdit(rowIdx: number, colIdx: number, path: string): void {
+    if (!this.editable && this.deferredTarget && this.canModify && !this.reviewSql) {
+      void this.ensureTarget().then((ok) => { if (ok) this.beginPathEdit(rowIdx, colIdx, path); });
+      return;
+    }
     if (!this.canEditPath(rowIdx, colIdx, path)) return;
     this.pathEditing = { rowIdx, colIdx, path };
   }

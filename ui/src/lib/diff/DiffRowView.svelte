@@ -105,9 +105,10 @@
   lang: string | null,
   key: string,
   words: WordRange[] | null = null,
-)}{#if content.length > LINE_CUT && !expandedLines.has(key)}{@html hl.html(
+)}{@const scope = key.split(':')[0]}{#if content.length > LINE_CUT && !expandedLines.has(key)}{@html hl.html(
       content.slice(0, LINE_CUT),
       lang,
+      scope,
     )}<button
       type="button"
       class="line-cut-btn"
@@ -118,7 +119,7 @@
         expandedLines.add(key);
         void refocusRow(e.currentTarget, rootEl);
       }}>… expand line ({formatDiffBytes(content.length)})</button
-    >{:else}{@html markWords(hl.html(content, lang), words)}{/if}{/snippet}
+    >{:else}{@html markWords(hl.html(content, lang, scope), words)}{/if}{/snippet}
 
 {#if r.kind === 'file'}
   {@const stats = fileStat(r.file)}

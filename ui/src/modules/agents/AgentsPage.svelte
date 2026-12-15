@@ -40,14 +40,19 @@
   import { customizeViewItems, type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import { layout } from '../../lib/stores/splitLayout.svelte';
+  import { preloadTerminal } from '../../lib/components/LazyTerminal.svelte';
 
   const Remote = lazyComponent(() => import('../../lib/components/EmbeddedComputer.svelte'));
   const remote = $derived(computerPane.forMode('sessions'));
   $effect(() => computerPane.watch('sessions'));
   onMount(() => () => computerPane.release('sessions'));
-  // The empty coach, tiled mode and the phone inbox need no split renderer.
-  // Start a restored pane's import during workspace discovery.
+  // Start Splits + Terminal immediately when AgentsPage loads so restored
+  // panes render on Frame 0 instead of waiting on a second chunk round-trip.
   const Splits = lazyComponent(() => import('./Splits.svelte'));
+  if (!viewport.navDrawer) {
+    Splits.prefetch();
+    preloadTerminal();
+  }
   $effect(() => { if (ws.viewMode === 'tabs' && (ws.panes.length || router.parts[1])) Splits.prefetch(); });
   const TiledView = lazyComponent(() => import('./TiledView.svelte'));
   const FirstRunCoach = lazyComponent(() => import('./FirstRunCoach.svelte'));

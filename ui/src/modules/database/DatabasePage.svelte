@@ -336,18 +336,13 @@
     })();
     void brokers.ensure(wid);
   });
-  // Saved queries load when they are shown (the Saved tab) or needed (a tab
-  // opened from one: its Save updates it in place) — not with every open.
   let savedFor: string | null = null;
   $effect(() => {
     const wid = ws.currentId;
-    if (!wid || savedFor === wid) return;
-    if (database.sideTab !== 'saved' && !database.tabs[database.activeTab]?.savedQueryId) return;
+    if (!wid || savedFor === wid || (database.sideTab !== 'saved' && !database.tabs[database.activeTab]?.savedQueryId)) return;
     savedFor = wid;
     void database.loadSavedQueries();
   });
-  // Dashboards (and their widgets) load when the Dashboards view opens, not
-  // with every workbench visit.
   let dashboardsFor: string | null = null;
   $effect(() => {
     const wid = ws.currentId;
@@ -355,6 +350,7 @@
     dashboardsFor = wid;
     void database.loadDashboards();
   });
+  $effect(() => { if (database.selectedConnId && database.sideTab === 'history') database.conn.ensureHistoryLoaded(database.selectedConnId); });
 
   /** The first connection load + workbench restore has finished, so "no tab
    *  open" is real, not "not restored yet". */

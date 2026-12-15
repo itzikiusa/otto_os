@@ -222,6 +222,19 @@
     const position = savedPosition();
     if (position) { position.id = id; position.keyboard = keyboard; }
   }
+  const prewarmed = new Set<string>();
+  function handleRowActivate(e: MouseEvent, item: ListItem): void { if (e.detail < 2) open(item); }
+  function handleRowDetails(item: ListItem): void { selectRow(item.id); detailsId = item.id; }
+  function handleRowWarm(item: ListItem): void { warmRowAccess(item.conn); }
+  function handleRowPrewarm(item: ListItem): void {
+    if (!item.conn || item.kind === 'ssh' || item.kind === 'custom') return;
+    if (openDbSet.has(item.id) || prewarmed.has(item.id)) return;
+    prewarmed.add(item.id);
+    setTimeout(() => prewarmed.delete(item.id), 10_000);
+    const id = item.conn.id;
+    void import('../../shell/pages.svelte').then((m) => m.loadPage('database')).catch(() => {});
+    void import('../../lib/stores/database.svelte').then(({ database }) => database.warm(id)).catch(() => {});
+  }
   function opening(id: string): void {
     selectRow(id);
     // The user can open B, switch back to A in the workbench, then return.
@@ -714,8 +727,7 @@
     <ConnectionRow {item} label={labels.get(item.id) ?? item.name} status={rowStatus(item)} env={envWord(item)} compact={density.compact}
       pinned={pins.isPinned(item)} section={hasQuery || recent || pins.isPinned(item) ? pathOfSection(item.sectionId) : ''}
       selected={(activeSearchItem?.id ?? activeSearchId) === item.id} optionId={hasQuery ? searchOptionId(item.id) : undefined}
-      onactivate={(e) => { if (e.detail < 2) open(item); }}
-      ondetails={() => { selectRow(item.id); detailsId = item.id; }} onwarm={() => warmRowAccess(item.conn)} onmenu={(e) => itemMenu(e, item)} ontest={test} />
+      onactivate={handleRowActivate} ondetails={handleRowDetails} onwarm={handleRowWarm} onprewarm={handleRowPrewarm} onmenu={itemMenu} ontest={test} />
   {/snippet}</WindowedRows>
 {/snippet}
 

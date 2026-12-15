@@ -7,6 +7,7 @@ import { deferred, loadSource } from './sourceHarness.ts';
 import { agentRowKey, agentRowRetryAction, canStopReviewAgent } from '../src/modules/git/reviewAgentsRow.ts';
 import { pickDefaultBase } from '../src/modules/git/localReviewRefs.ts';
 import { freshPrs, prCandidateRepos, savePrs } from '../src/modules/git/focusPrHelpers.ts';
+import { fetchFocusPrs } from '../src/modules/git/focusPrLoader.ts';
 import { accountCause } from '../src/modules/git/pr-query.ts';
 import { lsGet, lsRemove, lsSet } from '../src/lib/storage.ts';
 import * as gitopsPlan from '../src/modules/git/gitopsPlan.ts';
@@ -364,8 +365,8 @@ test('ConflictResolverView.reconcile drops stale responses after repo switch or 
 });
 
 test('FocusView.loadPrs drops earlier overlapping run when a newer loadPrs starts', async () => {
-  const first = deferred<{ items: Array<{ number: number; updated_at: string; author: string }> }>();
-  const second = deferred<{ items: Array<{ number: number; updated_at: string; author: string }> }>();
+  const first = deferred<{ rows: Array<{ repo: unknown; pr: { number: number; updated_at: string; author: string } }>; errors: number; checked_repos: number; stale: boolean }>();
+  const second = deferred<{ rows: Array<{ repo: unknown; pr: { number: number; updated_at: string; author: string } }>; errors: number; checked_repos: number; stale: boolean }>();
   const firstStarted = deferred<void>();
   let call = 0;
   const repo = { id: 'r1', provider: 'github', forge: 'github', git_account_id: 'acc1' };
@@ -381,6 +382,7 @@ test('FocusView.loadPrs drops earlier overlapping run when a newer loadPrs start
     prCandidateRepos,
     freshPrs,
     savePrs,
+    fetchFocusPrs,
     api: {
       get: async () => [{ provider: 'github', username: 'alice' }],
       bg: {
@@ -393,15 +395,13 @@ test('FocusView.loadPrs drops earlier overlapping run when a newer loadPrs start
         },
       },
     },
-    mapLimit: async (items: unknown[], _limit: number, fn: (x: unknown) => Promise<unknown>) =>
-      Promise.all(items.map(fn)),
   });
-  const p1 = s.loadPrs();
+  const p1 = s.loadPrs(true);
   await firstStarted.promise;
-  const p2 = s.loadPrs();
-  second.resolve({ items: [{ number: 2, updated_at: '2026-01-02', author: 'alice' }] });
+  const p2 = s.loadPrs(true);
+  second.resolve({ rows: [{ repo, pr: { number: 2, updated_at: '2026-01-02', author: 'alice' } }], errors: 0, checked_repos: 1, stale: false });
   await p2;
-  first.resolve({ items: [{ number: 1, updated_at: '2026-01-01', author: 'alice' }] });
+  first.resolve({ rows: [{ repo, pr: { number: 1, updated_at: '2026-01-01', author: 'alice' } }], errors: 0, checked_repos: 1, stale: false });
   await p1;
   assert.deepEqual([...s.prRows.map((r: { pr: { number: number } }) => r.pr.number)], [2]);
   assert.equal(s.prsLoading, false);
@@ -571,8 +571,7 @@ test('GitToolbar.pullMenu refuses to open when noRemote is true', () => {
   assert.equal(shown, 1);
 });
 
-test('FocusView.loadPrs on 177 repos: only linked ones are asked, 2 at a time, and a revisit inside a minute asks none', async () => {
-  // Real-shaped: 177 registered repos (the owner's), 12 of them linked to a git account.
+test('FocusView.loadPrs on 177 repos: uses single /git/focus/prs aggregator, caches for 1 min, and falls back to linked repos on 404', async () => {
   const repos = Array.from({ length: 177 }, (_, i) => ({
     id: `r${i}`,
     provider: i % 3 === 0 ? 'bitbucket' : 'github',
@@ -581,7 +580,7 @@ test('FocusView.loadPrs on 177 repos: only linked ones are asked, 2 at a time, a
   }));
   const linked = repos.filter((r) => r.git_account_id).length;
   const asked: string[] = [];
-  const limits: number[] = [];
+  let failAggregator = false;
   const deps = {
     AbortController,
     prsRevision: 0,
@@ -594,26 +593,32 @@ test('FocusView.loadPrs on 177 repos: only linked ones are asked, 2 at a time, a
     prCandidateRepos,
     freshPrs,
     savePrs,
+    fetchFocusPrs,
     api: {
       get: async () => [{ provider: 'github', username: 'alice' }],
-      bg: { get: async (url: string) => (asked.push(url), { items: [] }) },
-    },
-    mapLimit: async (items: unknown[], limit: number, fn: (x: unknown) => Promise<unknown>) => {
-      limits.push(limit);
-      const out = [];
-      for (const x of items) out.push(await fn(x));
-      return out;
+      bg: {
+        get: async (url: string) => {
+          asked.push(url);
+          if (url.startsWith('/git/focus/prs')) {
+            if (failAggregator) throw Object.assign(new Error('not found'), { status: 404 });
+            return { rows: [], errors: 0, checked_repos: linked, stale: false };
+          }
+          return { items: [] };
+        },
+      },
     },
   };
   const s = componentFunctions(git('FocusView.svelte'), ['loadPrs'], deps);
-  await s.loadPrs(true); // (the module cache may hold an earlier test's read)
+  await s.loadPrs(true);
+  assert.deepEqual(asked, ['/git/focus/prs?fresh=true'], 'single backend aggregator call instead of 177');
+  await s.loadPrs(); // Focus opened again inside cache window
+  assert.equal(asked.length, 1, 'no refetch on a revisit inside the cache window');
+  // Older daemon returning 404 falls back cleanly to linked repos only.
+  asked.length = 0;
+  failAggregator = true;
+  await s.loadPrs(true);
   assert.equal(linked, 12);
-  assert.equal(asked.length, linked, 'one request per LINKED repo, not per registered repo');
-  assert.deepEqual(limits, [2]);
-  await s.loadPrs(); // Focus opened again
-  assert.equal(asked.length, linked, 'no refetch on a revisit inside the cache window');
-  await s.loadPrs(true); // Refresh
-  assert.equal(asked.length, 2 * linked);
+  assert.equal(asked.length, 1 + linked, '1 aggregator probe + 1 request per LINKED repo on 404 fallback');
 });
 
 test('accountCause: a missing account or token says what is wrong, never "unreachable"', () => {

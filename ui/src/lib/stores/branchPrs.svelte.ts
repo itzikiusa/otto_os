@@ -46,15 +46,22 @@ class BranchPrs {
   }
 
   forget(repo: Repo | null, branch: string | null): void {
-    this.accountProviders = null;
-    this.accountsFetchedAt = 0;
-    this.accountsInflight = null;
-    if (!repo || !branch) return;
+    if (!repo || !branch) {
+      this.accountProviders = null;
+      this.accountsFetchedAt = 0;
+      this.accountsInflight = null;
+      return;
+    }
+    const key = `${repo.id}:${branch}`;
     const next = { ...this.byKey };
-    delete next[`${repo.id}:${branch}`];
+    delete next[key];
     this.byKey = next;
-    if (this.unlinked[`${repo.id}:${branch}`]) {
-      const { [`${repo.id}:${branch}`]: _gone, ...rest } = this.unlinked;
+    if (this.unlinked[key]) {
+      // A previously unlinked repo may now have an account configured.
+      this.accountProviders = null;
+      this.accountsFetchedAt = 0;
+      this.accountsInflight = null;
+      const { [key]: _gone, ...rest } = this.unlinked;
       this.unlinked = rest;
     }
   }
