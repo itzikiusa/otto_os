@@ -135,7 +135,7 @@ test.beforeAll(async () => {
   const saved = await postJson<{ id: string }>(ctx, `${api}/requests`, {
     name: 'Alpha health',
     method: 'GET',
-    url: 'http://alpha.e2e-nowhere.invalid/healthz',
+    url: `http://alpha.${ws}.e2e-nowhere.invalid/healthz`,
   });
   requestId = saved.id;
 
@@ -157,7 +157,7 @@ test.beforeAll(async () => {
   await ctx.post(`${api}/execute`, {
     data: {
       method: 'GET',
-      url: 'http://beta.e2e-nowhere.invalid/x',
+      url: `http://beta.${ws}.e2e-nowhere.invalid/x`,
       timeout_ms: 2000,
     },
   });
@@ -181,10 +181,11 @@ test('saved-request execute records an agent-sourced history row', async () => {
       historyResponse.ok(),
       `agent history → ${historyResponse.status()} ${await historyResponse.text()}`,
     ).toBeTruthy();
-    const history = (await historyResponse.json()) as {
+    const allHistory = (await historyResponse.json()) as {
       id: string;
       request: { request_id?: string | null; source?: { kind?: string } };
     }[];
+    const history = allHistory.filter(row => row.request.request_id === requestId);
     expect(history).toHaveLength(1);
     expect(history[0]?.request.source?.kind).toBe('agent');
     expect(history[0]?.request.request_id).toBe(requestId);
@@ -229,7 +230,7 @@ test('inward mcp-tools advertises the API tools and lists the seeded request', a
       root_path: bridgeRoot,
     });
     const saved = await postJson<{ id: string }>(ctx, `${base}/api/v1/workspaces/${workspace.id}/api-client/requests`, {
-      name: 'Alpha health',
+      name: 'Bridge health',
       method: 'GET',
       url: upstreamUrl,
     });
@@ -278,20 +279,20 @@ test('inward mcp-tools advertises the API tools and lists the seeded request', a
 
       const listCall = await mcp.request('tools/call', {
         name: 'otto_api_list',
-        arguments: { q: 'alpha' },
+        arguments: { q: 'bridge' },
       });
       expect(
         McpStdio.isError(listCall),
         `otto_api_list errored: ${McpStdio.rawText(listCall)}`,
       ).toBeFalsy();
-      expect(McpStdio.rawText(listCall)).toContain('Alpha health');
+      expect(McpStdio.rawText(listCall)).toContain('Bridge health');
 
       // An approval-gated call from an interactive session HOLDS for the
       // person's decision (otto-mcp approval_wait.rs) and then runs — it no
       // longer answers `pending_approval` for the agent to resubmit.
       const executing = mcp.request('tools/call', {
         name: 'otto_api_execute',
-        arguments: { name: 'Alpha health', timeout_ms: 2000 },
+        arguments: { name: 'Bridge health', timeout_ms: 2000 },
       });
       let approvalId = '';
       await expect.poll(async () => {
@@ -303,7 +304,8 @@ test('inward mcp-tools advertises the API tools and lists the seeded request', a
       const historyUrl = `${base}/api/v1/workspaces/${workspace.id}/api-client/history?source=agent`;
       const before = await ctx.get(historyUrl);
       expect(before.ok()).toBeTruthy();
-      expect(await before.json()).toEqual([]);
+      const forRequest = (row: { request: { request_id?: string } }) => row.request.request_id === saved.id;
+      expect((await before.json()).filter(forRequest)).toEqual([]);
       const approved = await ctx.post(`${base}/api/v1/mcp/approvals/${approvalId}/decide`, { data: { approved: true } });
       expect(approved.ok()).toBeTruthy();
       const executeCall = await executing;
@@ -315,7 +317,7 @@ test('inward mcp-tools advertises the API tools and lists the seeded request', a
       expect(executeText).not.toContain('request_id or name');
       const historyResponse = await ctx.get(historyUrl);
       expect(historyResponse.ok()).toBeTruthy();
-      const history = await historyResponse.json();
+      const history = (await historyResponse.json()).filter(forRequest);
       expect(history).toHaveLength(1);
       expect(history[0].request.request_id).toBe(saved.id);
       expect(history[0].request.source.kind).toBe('agent');
@@ -364,6 +366,8 @@ test('outward catalog lists the API tools', async () => {
 test('history shows the agent chip and the agent filter', async ({ page }) => {
   await openPage(page, 'api');
   await page.getByRole('tab', { name: 'History' }).click();
+  // History combines all workspaces. Other workers and the bridge have their own rows.
+  await page.getByLabel('Search request history').fill(`${ws}.e2e-nowhere.invalid`);
   const rows = page.locator('.hist-row');
   await expect(rows).toHaveCount(2);
   await expect(page.locator('.hist-row .agent-chip')).toHaveCount(1);

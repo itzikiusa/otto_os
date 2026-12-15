@@ -6,6 +6,7 @@
   // first · Runs without asking) and its description's first sentence; the
   // full text and the per-tool auto-approve switch are behind Details. The
   // category's ⋯ turns it all on / off and carries its auto-approve rule.
+  import ToolSelection from './ToolSelection.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -16,7 +17,7 @@
   import { mcpCpExtraApi } from './cp-api';
   import { tick, type Snippet } from 'svelte';
   import SlackRuleCheck from './SlackRuleCheck.svelte';
-  import { catalogRows, firstSentence, toolApprovalApplies, toolState } from './toolCatalog';
+  import { matchingTools, catalogRows, firstSentence, toolApprovalApplies, toolState } from './toolCatalog';
   import { personalSlackTool, slackBotTool } from '../../lib/mcpApprovals';
 
   interface Props {
@@ -60,6 +61,10 @@
 
   const rows = $derived(catalogRows(tools, open, filter));
   const enabledNames = $derived(new Set(tools.filter((t) => t.enabled).map((t) => t.name)));
+  const scopeLabel = $derived(filter ? `Tools matching “${filter}”` : 'Entire catalog');
+  const matches = $derived(matchingTools(tools, filter));
+  const selected = $derived(matches.filter(t => t.enabled).length);
+  const pendingSearch = $derived(filterInput.trim() !== filter.trim());
   const changing = $derived(tools.filter((t) => t.enabled && t.mutating).length);
   const lw = new ListWindow('.tc-row', { min: 60, overscan: 10, rowH: 52 });
   const win = $derived(lw.range(rows.length));
@@ -80,13 +85,30 @@
     if (!(await patch({ tools: [...next] }))) input.checked = enabledNames.has(name);
   }
 
-  async function setCategory(list: McpOttoToolInfo[], enable: boolean): Promise<void> {
-    const next = new Set(enabledNames);
-    for (const t of list) {
-      if (enable) next.add(t.name);
-      else next.delete(t.name);
+  async function setSelection(list: readonly McpOttoToolInfo[], enable: boolean, scope: string): Promise<void> {
+    if (off || pendingSearch) return;
+    const changed = list.filter(t => t.enabled !== enable);
+    if (!changed.length) return;
+    const writes = changed.filter(t => t.mutating).length;
+    const action = enable ? 'Enable' : 'Disable';
+    const before = tools;
+    const message = enable
+      ? `${writes} can change things. Existing approval rules still apply. This does not turn on external access or grant auto-approval.`
+      : 'External clients lose access to these tools. Approval rules stay in place.';
+    busy = true;
+    try {
+      const confirmed = await confirmer.ask(`${scope} · Otto server for all workspaces. ${message}`,
+        { title: `${action} ${changed.length} ${changed.length === 1 ? 'tool' : 'tools'}?`, confirmLabel: action });
+      if (!confirmed || disabled || tools !== before) return;
+      const next = new Set(enabledNames);
+      for (const t of changed) {
+        if (enable) next.add(t.name);
+        else next.delete(t.name);
+      }
+      await patch({ tools: [...next] });
+    } finally {
+      busy = false;
     }
-    await patch({ tools: [...next] });
   }
 
   const globalToolRule = (t: McpOttoToolInfo): McpAutoApproveRef | undefined =>
@@ -144,13 +166,15 @@
   }
 
   function catMenu(e: MouseEvent, cat: string, list: McpOttoToolInfo[]): void {
+    const subset = matchingTools(list, filter);
+    const scope = filter ? `${cat} matching “${filter}”` : cat;
     const gated = list.some((t) => t.mutating && t.enabled);
     const rule = globalCategoryRule(cat, list);
     ctxMenu.showAt(
       e.currentTarget as Element,
       [
-        { label: 'Turn all on', icon: 'check', disabled: off, action: () => void setCategory(list, true) },
-        { label: 'Turn all off', icon: 'x', disabled: off, action: () => void setCategory(list, false) },
+        { label: filter ? 'Turn matching tools on' : 'Turn all on', icon: 'check', disabled: off || pendingSearch, action: () => void setSelection(subset, true, scope) },
+        { label: filter ? 'Turn matching tools off' : 'Turn all off', icon: 'x', disabled: off || pendingSearch, action: () => void setSelection(subset, false, scope) },
         ...(gated
           ? [
               { separator: true },
@@ -180,7 +204,7 @@
       <h3 id="mcp-tools-title">Otto tools</h3>
       <span class="dim small" data-testid="mcp-tool-counts">{enabledNames.size} of {tools.length} on · {changing} can change things</span>
     </div>
-    <input dir="ltr" class="input filter" type="search" placeholder="Search tools…" bind:value={filterInput} aria-label="Search tools" />
+    <progress class="coverage" value={enabledNames.size} max={Math.max(tools.length, 1)} aria-label="Enabled tools"></progress>
   </div>
   {@render settings()}
   <p class="dim small note">
@@ -191,16 +215,26 @@
       Default approvals are off. Sensitive actions and agent rules can still require confirmation.
     </p>
   {/if}
+  <div class="selection-bar">
+    <input dir="ltr" class="input filter" type="search" placeholder="Search tools…" bind:value={filterInput} aria-label="Search tools" />
+    <ToolSelection scope={scopeLabel} count={selected} total={matches.length} disabled={off || pendingSearch}
+      change={all => void setSelection(matches, all, scopeLabel)} />
+  </div>
   <div class="tc-list" {@attach lw.attach}>
     {#if win.top}<div style:height="{win.top}px" aria-hidden="true"></div>{/if}
     {#each rows.slice(win.start, win.end) as r (r.key)}
       {#if r.kind === 'cat'}
+        {@const subset = matchingTools(r.tools, filter)}
         <div class="tc-row tc-cat" data-testid="mcp-cat-{r.cat}">
           <button class="tc-fold" aria-expanded={r.open} disabled={!!filter.trim()} onclick={() => toggleOpen(r.cat)}>
             <Icon name={r.open ? 'chevronDown' : 'chevronRight'} size={12} />
             <span class="grp-name">{r.cat}</span>
             <span class="dim small">{r.on} of {r.total} on</span>
           </button>
+          {#if r.open}
+            <ToolSelection scope={r.cat} compact count={subset.filter(t => t.enabled).length} total={subset.length}
+              disabled={off || pendingSearch} change={all => void setSelection(subset, all, filter ? `${r.cat} matching “${filter}”` : r.cat)} />
+          {/if}
           <button class="icon-btn" aria-label="{r.cat}: turn on, off or auto-approve" title="{r.cat}: turn on, off or auto-approve" onclick={(e) => catMenu(e, r.cat, r.tools)}>
             <Icon name="more" size={14} />
           </button>
@@ -297,8 +331,17 @@
     font-size: var(--fs-l);
     font-weight: 600;
   }
+  .coverage { accent-color: var(--accent-solid); block-size: 8px; flex: 1; min-inline-size: 100px; }
+  .selection-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+  }
+  .selection-bar > :global(.selection) { flex: auto; }
   .filter {
-    flex: 0 1 240px;
+    flex: 2 1 240px;
+    min-inline-size: 0;
   }
   .note,
   .warn {
@@ -447,6 +490,9 @@
     font-size: var(--fs-s);
   }
   @media (max-width: 640px) {
+    .tc-fold { flex-wrap: wrap; gap: 2px; align-content: center; }
+    .tc-fold .grp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: calc(100% - 18px); }
+    .tc-fold .small { flex-basis: 100%; padding-inline-start: 14px; }
     .filter {
       flex-basis: 100%;
     }

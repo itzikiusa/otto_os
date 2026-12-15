@@ -131,6 +131,11 @@
     }
   }
 
+  const enabled = $derived(status?.tools.filter(t => t.enabled) ?? []);
+  const labels: Record<string, string> = {
+    'mcp-sum-servers': 'External servers', 'mcp-sum-tools': 'Otto tools',
+    'mcp-sum-rules': 'Approval rules', 'mcp-sum-denials': 'Activity',
+  };
   const sentences = $derived(
     summarySentences({
       servers: wsId && serversLoaded && !serversError ? servers : null,
@@ -197,7 +202,12 @@
         <span><Icon name="server" size={14} />{plural(servers.length, 'external server')}</span>
       {/if}
       {#if status}
-        <span><Icon name="server" size={14} />{plural(status.tools.length, 'Otto tool')}</span>
+        <button class="tool-summary" onclick={() => router.go('mcp/otto')}>
+          <strong>{enabled.length} of {plural(status.tools.length, 'Otto tool')} enabled</strong>
+          <progress aria-label="Enabled tools" value={enabled.length} max={Math.max(status.tools.length, 1)}></progress>
+          <span>{enabled.filter(t => t.mutating).length} can change things</span>
+          <Icon name="chevronRight" size={14} />
+        </button>
       {/if}
     </section>
   {/if}
@@ -214,10 +224,16 @@
     {:else if pendingTotal > pending.length}
       <button class="link" onclick={() => router.go('mcp/approvals')}>Review all pending approvals</button>
     {:else}
-      <section class="calm read-prose" aria-label="Summary" data-testid="mcp-summary">
+      <section class="calm" aria-label="Summary" data-testid="mcp-summary">
         <p class="lead"><Icon name="check" size={16} /> Nothing waits on you.</p>
         {#each sentences as s (s.testid)}
-          <p data-testid={s.testid}>{s.text} <button class="link" onclick={() => router.go(s.to)}>{s.link}</button></p>
+          <div data-testid={s.testid}>
+            <button class="destination" aria-label={s.link} onclick={() => router.go(s.to)}>
+              <strong>{labels[s.testid]}</strong>
+              <span>{s.text}</span>
+              <span class="next">{s.link} <Icon name="chevronRight" size={12} /></span>
+            </button>
+          </div>
         {/each}
       </section>
     {/if}
@@ -301,6 +317,7 @@
     gap: var(--sp-3) var(--sp-6);
     padding: var(--sp-4) var(--sp-5);
     background: var(--surface);
+    border-radius: var(--radius-m);
     border: 1px solid var(--separator);
     box-shadow: none;
     font-variant-numeric: tabular-nums;
@@ -338,7 +355,26 @@
   .mono {
     font-family: var(--font-mono);
   }
+  .tool-summary {
+    flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center;
+    border: 0; border-block-start: 1px solid var(--separator); color: inherit; background: transparent;
+    padding: 12px 0 4px; text-align: start; font: inherit; cursor: pointer;
+  }
+  .tool-summary strong, .next { color: var(--accent-text); }
+  .tool-summary progress { flex: 1; min-inline-size: 60px; block-size: 8px; accent-color: var(--accent-solid); }
+  .calm { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 264px), 1fr)); gap: 12px; }
+  .destination {
+    display: flex; flex-direction: column; gap: 8px; align-items: start;
+    inline-size: 100%; block-size: 100%; padding: 16px; text-align: start; cursor: pointer;
+    border-radius: var(--radius-m); background: var(--surface); border: 1px solid var(--border);
+    color: inherit; font: inherit;
+  }
+  .destination:hover { background: var(--hover); }
+  .destination strong { font-size: var(--fs-l); }
+  .destination span { line-height: 1.5; }
+  .destination .next { display: flex; align-items: center; gap: 4px; margin-block-start: auto; font-weight: 500; }
   .calm p {
+    grid-column: 1 / -1;
     margin: 0;
     padding-block: var(--sp-4);
     border-block-end: 1px solid var(--separator);

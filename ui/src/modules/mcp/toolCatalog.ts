@@ -34,13 +34,17 @@ export function byCategory<T extends CatalogTool>(tools: readonly T[]): { cat: s
   return order.map((cat) => ({ cat, tools: map.get(cat)! }));
 }
 
-/** Header rows for every category with a match; tool rows for the open ones
- *  (a search opens every category it matches). Counts are the category's. */
+/** A bulk action and the visible catalog must match exactly the same rows. */
+export function matchingTools<T extends CatalogTool>(tools: readonly T[], query: string): readonly T[] {
+  const q = query.trim().toLowerCase();
+  return q ? tools.filter(t => `${t.name} ${t.description}`.toLowerCase().includes(q)) : tools;
+}
+
 export function catalogRows<T extends CatalogTool>(tools: readonly T[], open: ReadonlySet<string>, query: string): CatalogRow<T>[] {
   const q = query.trim().toLowerCase();
   const rows: CatalogRow<T>[] = [];
   for (const g of byCategory(tools)) {
-    const shown = q ? g.tools.filter((t) => `${t.name} ${t.description}`.toLowerCase().includes(q)) : g.tools;
+    const shown = matchingTools(g.tools, q);
     if (shown.length === 0) continue;
     const isOpen = !!q || open.has(g.cat);
     rows.push({ kind: 'cat', key: `cat:${g.cat}`, cat: g.cat, on: g.tools.filter((t) => t.enabled).length, total: g.tools.length, open: isOpen, tools: g.tools });

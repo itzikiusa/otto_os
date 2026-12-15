@@ -13,6 +13,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { COPY_FAILED_BODY, copyTextOrThrow } from '../../lib/clipboard';
   import { mcpCpExtraApi } from './cp-api';
+  import ToolSelection from './ToolSelection.svelte';
   import type { McpOttoToolInfo, McpScope, McpTokenInfo, User } from '../../lib/api/types';
 
   interface Props {
@@ -72,6 +73,16 @@
 
   function bare(name: string): string {
     return name.replace(/^otto\./, '');
+  }
+
+  const tokenTools = $derived(groups.flatMap(group => group.tools.map(t => bare(t.name))));
+  function selectTokenTools(names: string[], all: boolean) {
+    const next = new Set(fTools);
+    for (const name of names) {
+      if (all) next.add(name);
+      else next.delete(name);
+    }
+    fTools = next;
   }
 
   function toggleFormTool(name: string): void {
@@ -254,10 +265,17 @@
         Restrict to specific tools — otherwise every enabled tool
       </label>
       {#if fRestrictTools}
+        <ToolSelection scope="Token tools" count={fTools.size} total={tokenTools.length} disabled={creating}
+          change={all => fTools = new Set(all ? tokenTools : [])} />
         <div class="tool-pick">
           {#each groups as group (group.cat)}
+            {@const names = group.tools.map(tool => bare(tool.name))}
             <div class="pick-grp">
-              <span class="grp-name">{group.cat}</span>
+              <div class="pick-head">
+                <span class="grp-name">{group.cat}</span>
+                <ToolSelection scope={group.cat} compact count={names.filter(name => fTools.has(name)).length}
+                  total={names.length} disabled={creating} change={all => selectTokenTools(names, all)} />
+              </div>
               {#each group.tools as tool (tool.name)}
                 <label class="ptool">
                   <input
@@ -375,6 +393,7 @@
     border-radius: var(--radius-s);
     padding: 10px;
   }
+  .pick-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .pick-grp {
     display: flex;
     flex-direction: column;

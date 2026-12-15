@@ -8,7 +8,6 @@
   import Badge from '../../lib/components/Badge.svelte';
   import { toastError } from '../../lib/toastError';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -156,11 +155,7 @@
 
   <LoadState what="auto-approve rules" {loading} error={loadError} empty={!!data && rules.length === 0} rows={2} onretry={() => void load()}>
     {#snippet emptyView()}
-      <EmptyState
-        icon="shield"
-        title="No auto-approve rules"
-        body="Calls follow the default approval settings."
-      />
+      <p class="rule-empty"><Icon name="shield" size={14} /> <strong>No auto-approve rules</strong> · Calls follow the default approval settings.</p>
     {/snippet}
     <ul class="rules">
       {#each rules as rule (rule.id)}
@@ -225,6 +220,7 @@
 {/if}
 
 <style>
+  .rule-empty { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0; color: var(--text-dim); font-size: var(--fs-s); }
   .panel {
     display: flex;
     flex-direction: column;
