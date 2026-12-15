@@ -13,6 +13,24 @@ code-review findings, product stories, usage, channels, skills, self-improvement
 scheduled tasks, …) — to other agents (Claude Code, Copilot, …) over a **restricted
 token**, itself governed by the same pipeline.
 
+## Select tools in bulk
+
+**Overview** shows enabled tools, how many can make changes and any
+approvals waiting for you. Open **Tools** to review access.
+
+- In the catalog, **All** and **None** apply to the current search, or to
+  the whole catalog when search is empty. Expand a category to change just
+  that group. Confirm the number of changes before applying them across
+  workspaces. Existing approval rules stay in place.
+- In a profile, **All** selects the listed tools. The separate **All tools**
+  switch covers future additions. **None** clears the profile selection,
+  including broader patterns.
+- When restricting a token to specific tools, **None** leaves an empty
+  selection. Select at least one tool to create it. Write permission stays
+  a separate choice.
+
+## Guide coverage
+
 This is the definitive end-user + operator guide. It documents what the code in
 `crates/otto-mcp/` (the engine, incl. `src/outward/` — the outward tool catalog,
 policy lists, `route_for` and the JSON-RPC transport), `crates/otto-server/src/mcp_outward.rs` +

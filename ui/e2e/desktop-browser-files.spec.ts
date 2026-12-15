@@ -1,4 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { taskEvidence, taskTheme } from './task-evidence';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectNoHorizontalOverflow } from './helpers';
 
@@ -119,4 +122,59 @@ test('desktop file URLs load via the local reader, reload changed content and re
   await expect(heading).toHaveText('Updated local report');
   expect(reads).toEqual([address, address, '/Users/demo/local report.html']);
   expect(requests).toEqual([]);
+});
+
+test('remote web opens an interactive design on the connected Mac only after script confirmation', async ({ page }) => {
+  await taskTheme(page);
+  // Vite serves the fixtures without ottod's HTML policies. Enforce the
+  // restrictions that matter here, including the inherited srcdoc policy.
+  await open(page);
+  await page.evaluate(() => {
+    const policy = document.createElement('meta');
+    policy.httpEquiv = 'Content-Security-Policy';
+    policy.content = "script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; frame-src 'self' blob: data: https: http:";
+    document.head.append(policy);
+  });
+  await page.route('**/file-preview.html*', async route => {
+    const response = await route.fetch();
+    const policy = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+    await route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': policy } });
+  });
+  await expect(page.getByRole('button', { name: /Connected Mac/ })).toBeVisible();
+  await taskEvidence(page, 'browser-start', true);
+  const file = resolve('../docs/design/browser-api-mcp.html');
+  const address = page.getByRole('textbox', { name: 'Address' });
+  await address.fill(pathToFileURL(file).href);
+  const read = page.waitForResponse(r => new URL(r.url()).searchParams.get('path') === file);
+  await address.press('Enter');
+  expect((await read).ok()).toBe(true);
+  const pane = page.getByRole('region', { name: 'Local file' });
+  const frame = pane.frameLocator('iframe');
+  await expect(frame.locator('header')).toContainText('Design review');
+  await expect(frame.locator('#modules button')).toHaveCount(0);
+  await pane.getByRole('button', { name: 'Run scripts…' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Run scripts', exact: true }).click();
+  await frame.getByRole('button', { name: 'API', exact: true }).click();
+  await frame.getByRole('button', { name: '03', exact: true }).click();
+  await frame.getByRole('button', { name: 'Send' }).click();
+  await expect(frame.locator('main')).toContainText('200 OK');
+  expect(await frame.locator('main').evaluate(() => window.origin)).toBe('null');
+  await taskEvidence(page, 'browser-preview', true);
+  await page.getByRole('button', { name: 'New tab', exact: true }).first().click();
+  await expect(pane).toHaveCount(0);
+  await page.getByRole('tab', { name: 'browser-api-mcp.html' }).click();
+  await expect(frame.locator('header')).toContainText('Design review');
+  await expect(pane.locator('iframe')).toHaveAttribute('sandbox', '');
+  await page.getByRole('button', { name: 'Close tab browser-api-mcp.html' }).click();
+  await expect(pane).toHaveCount(0);
+});
+
+test('a truncated host file cannot execute partial scripts', async ({ page }) => {
+  await open(page);
+  await page.route('**/fs/read?*', r => r.fulfill({ json: { content: '<script>', truncated: true } }));
+  const address = page.getByRole('textbox', { name: 'Address' });
+  await address.fill('/tmp/mock up.html');
+  await address.press('Enter');
+  await expect(page.getByRole('region', { name: 'Local file' })).toContainText('400 KiB');
+  await expect(page.getByRole('button', { name: /Run scripts/ })).toHaveCount(0);
 });

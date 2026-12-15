@@ -154,6 +154,19 @@ export function toggleTool(groups: McpToolGroup[], d: ProfileDraft, tool: string
   return base;
 }
 
+// Bulk selection only changes the named tools. Never grant a wildcard or
+// future additions to a group just because its visible tools were selected.
+export function selectProfileTools(groups: McpToolGroup[], draft: ProfileDraft, tools: string[], all: boolean): ProfileDraft {
+  const keys = new Set(tools.map(canonical));
+  const keep = (name: string) => !keys.has(canonical(name));
+  const base = { ...draft, include_tools: draft.include_tools.filter(keep), exclude_tools: draft.exclude_tools.filter(keep) };
+  for (const key of keys) {
+    const included = base.all_tools || base.groups.includes(groupOf(groups, key)?.id ?? '');
+    if (included !== all) (all ? base.include_tools : base.exclude_tools).push(key);
+  }
+  return base;
+}
+
 export function draftToReq(d: ProfileDraft): McpProfileReq {
   return {
     name: d.name.trim(),

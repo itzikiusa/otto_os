@@ -17,6 +17,7 @@ import {
   toggleGroup,
   toggleProfile,
   toggleTool,
+  selectProfileTools,
   validateDraft,
 } from '../src/lib/mcpProfiles.ts';
 
@@ -113,4 +114,16 @@ test('each profile gets its own outside connection; Full stays the plain one', (
   const plain = connectionConfigs(full, 'http://127.0.0.1:7700');
   assert.equal(plain.httpUrl, 'http://127.0.0.1:7700/api/v1/mcp/http');
   assert.deepEqual(JSON.parse(plain.stdioJson).mcpServers.otto.args, ['mcp-server']);
+});
+
+test('selecting listed tools never opts into future prefixes and preserves other exclusions', () => {
+  const d = { ...emptyDraft(), groups: ['git'], exclude_tools: ['create_pr'] };
+  const selected = selectProfileTools(groups, d, groups[0].tools, true);
+  assert.equal(profileAllows(groups, selected, 'list_connections'), true);
+  assert.equal(profileAllows(groups, selected, 'db_future'), false);
+  assert.equal(profileAllows(groups, selected, 'create_pr'), false);
+  const off = selectProfileTools(groups, selected, groups[1].tools, false);
+  assert.deepEqual(profileTools(groups, off), groups[0].tools);
+  assert.deepEqual(selectProfileTools(groups, off, groups[1].tools, true).exclude_tools, []);
+  assert.deepEqual(d.exclude_tools, ['create_pr']);
 });

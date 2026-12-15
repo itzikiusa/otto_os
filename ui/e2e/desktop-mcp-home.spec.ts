@@ -51,7 +51,7 @@ function apiCalls(page: Page): string[] {
 
 test('opening MCP asks for what waits and four sentences, nothing catalog-wide', async ({ page }) => {
   // Nothing pending here, whatever another spec left waiting on the shared daemon.
-  await page.route('**/api/v1/mcp/approvals?status=pending', (route) => route.fulfill({ json: [] }));
+  await page.route(/\/api\/v1\/mcp\/approvals\?.*status=pending/, (route) => route.fulfill({ json: [] }));
   await page.route('**/api/v1/mcp/approvals/count?status=pending', (route) => route.fulfill({ json: { count: 0 } }));
   const calls = apiCalls(page);
   await page.goto('/#/mcp');

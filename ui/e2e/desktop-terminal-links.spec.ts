@@ -20,14 +20,14 @@ async function fixture(page: Page, text: string | ((cols: number) => string) = '
       const frame = JSON.parse(String(message));
       if (frame.type === 'input') onInput?.(Buffer.from(frame.data, 'base64').toString());
       if (frame.type === 'resize') cols = frame.cols;
-      if (frame.type === 'scrollback') socket.send(JSON.stringify({ type: 'scrollback', data: Buffer.from(typeof text === 'string' ? text : text(cols)).toString('base64') }));
+      if (frame.type === 'scrollback') socket.send(JSON.stringify({ type: 'scrollback', epoch: 1, data: Buffer.from(typeof text === 'string' ? text : text(cols)).toString('base64') }));
     });
   });
   await page.goto(`/e2e/fixtures/terminal-links.html${query}`);
   if (anyRenderer) await expect.poll(() => page.evaluate(() => (window as unknown as ProbeWindow).__ottoTermProbe.some(p => !p.disposed && p.text().includes('Read')))).toBe(true);
   else await expect(page.locator('.xterm-rows')).toContainText('Read');
 }
-type ProbeWindow = Window & { __ottoTermProbe: { disposed: boolean; text(): string; renderer(): string }[]; __opened: string[] };
+type ProbeWindow = Window & { __ottoTermProbe: { disposed: boolean; text(): string; grid(): { cols: number }; renderer(): string }[]; __opened: string[] };
 async function clickText(page: Page, text: string) {
   const span = page.locator('.xterm-rows span').filter({ hasText: text }).first();
   let point = { x: NaN, y: NaN };
@@ -175,24 +175,32 @@ for (const renderer of ['dom', 'webgl'] as const) for (const mode of [0, 1000, 1
       w.__opened = [];
       window.open = (url?: string | URL) => { w.__opened.push(String(url)); return null; };
     }, renderer === 'dom');
-    let cols = 0;
-    await fixture(page, c => { cols = c; return (mode ? `\x1b[?${mode}h\x1b[?1006h` : '') + URL_TEXT; }, '', true);
+    await fixture(page, (mode ? `\x1b[?${mode}h\x1b[?1006h` : '') + URL_TEXT, '', true);
     const active = await page.evaluate(() => (window as unknown as ProbeWindow).__ottoTermProbe.find(p => !p.disposed)!.renderer());
     test.skip(active !== renderer, `${renderer} renderer unavailable in this engine (got ${active})`);
     // The TUI really owns the mouse: xterm hands clicks/drags to the app.
     if (mode) await expect(page.locator('.xterm')).toHaveClass(/enable-mouse-events/);
-    const box = (await page.locator('.xterm-screen').boundingBox())!;
     const clickCell = async (needle: string, modifier?: 'Meta' | 'Control') => {
-      const at = await page.evaluate((n) => {
-        const rows = (window as unknown as ProbeWindow).__ottoTermProbe.find(p => !p.disposed)!.text().split('\n');
-        const row = rows.findIndex(r => r.includes(n));
-        return { row, col: rows[row]?.indexOf(n) ?? -1, rows: rows.length };
-      }, needle);
-      expect(at.row, `${needle} on screen`).toBeGreaterThanOrEqual(0);
-      const x = box.x + (at.col + 1.5) * (box.width / cols), y = box.y + (at.row + 0.5) * (box.height / at.rows);
-      await page.mouse.move(x - 3, y);
-      await page.mouse.move(x, y);
-      await expect(page.locator('.xterm-screen')).toHaveClass(/xterm-cursor-pointer/); // the hover found the link
+      // WebKit can refit the grid on the first WebGL paint. Measure the live
+      // cells and repeat only the hover, never the click.
+      let x = 0, y = 0;
+      const screen = page.locator('.xterm-screen');
+      await expect.poll(async () => {
+        const at = await screen.evaluate((el, n) => {
+          const probe = (window as unknown as ProbeWindow).__ottoTermProbe.find(p => !p.disposed)!;
+          const rows = probe.text().split('\n');
+          const row = rows.findIndex(r => r.includes(n));
+          if (row < 0) return null;
+          const box = el.getBoundingClientRect();
+          return { x: box.x + (rows[row].indexOf(n) + 1.5) * box.width / probe.grid().cols,
+            y: box.y + (row + 0.5) * box.height / rows.length };
+        }, needle);
+        if (!at) return false;
+        ({ x, y } = at);
+        await page.mouse.move(x, y - 20);
+        await page.mouse.move(x, y);
+        return screen.evaluate(el => el.classList.contains('xterm-cursor-pointer'));
+      }, { message: `hover finds ${needle}` }).toBe(true);
       if (modifier) await page.keyboard.down(modifier);
       await page.mouse.click(x, y);
       if (modifier) await page.keyboard.up(modifier);
@@ -229,6 +237,32 @@ test('a link click belongs to Otto once, while ordinary clicks still reach a mou
   expect(await page.evaluate(() => (window as unknown as ProbeWindow).__opened)).toEqual([
     'https://example.invalid/plain?q=1', 'https://example.invalid/osc8',
   ]);
+  expect(input.join('').match(/\x1b\[<0;\d+;\d+[Mm]/g)).toEqual([
+    expect.stringMatching(/;1M$/), expect.stringMatching(/;1m$/),
+  ]);
+});
+
+test('Codex OSC links after returning to a live tab never send a second click to the CLI', async ({ page }) => {
+  const input: string[] = [];
+  await page.addInitScript(() => {
+    const w = window as unknown as ProbeWindow;
+    w.__opened = [];
+    window.open = url => { w.__opened.push(String(url)); return null; };
+  });
+  await fixture(page, '\x1b[?1002h\x1b[?1006h' + URL_TEXT, '?keepalive', false, bytes => input.push(bytes));
+  const toggle = page.getByRole('button', { name: 'Toggle terminal' });
+  await page.locator('.xterm-screen').evaluate(el => el.setAttribute('data-original', 'yes'));
+  await toggle.click();
+  await expect(page.locator('.terminal .xterm')).toHaveCount(0);
+  await toggle.click();
+  await expect(page.locator('.xterm-screen')).toHaveAttribute('data-original', 'yes');
+  await clickText(page, 'label');
+  await clickText(page, 'label');
+  await clickText(page, 'Read');
+  await expect.poll(() => input.join('')).toMatch(/;1m/);
+  expect(await page.evaluate(() => (window as unknown as ProbeWindow).__opened)).toEqual(
+    ['https://example.invalid/osc8', 'https://example.invalid/osc8'],
+  );
   expect(input.join('').match(/\x1b\[<0;\d+;\d+[Mm]/g)).toEqual([
     expect.stringMatching(/;1M$/), expect.stringMatching(/;1m$/),
   ]);

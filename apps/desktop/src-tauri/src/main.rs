@@ -52,7 +52,10 @@ fn main() {
     appkit_guard::disable_writing_tools_affordance();
     appkit_guard::install_exception_guard();
     appkit_guard::install_uncaught_exception_logger();
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .register_uri_scheme_protocol("otto-preview", |_, request| {
+            browser_file::preview(request.uri())
+        });
     // A crashed WebContent process leaves a blank window: log it and reload
     // (what Tauri does by default when no hook is set).
     #[cfg(target_os = "macos")]

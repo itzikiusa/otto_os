@@ -51,6 +51,7 @@ test.beforeEach(async ({ page }, info) => {
     localStorage.setItem('otto_workspace', id as string);
     localStorage.setItem('otto_firstrun_dismissed', '1');
     localStorage.setItem('otto_right_open', '1');
+    localStorage.setItem('otto.pagePrefs', JSON.stringify({ browser: { view: 'reader' } }));
   }, wsId);
 });
 
