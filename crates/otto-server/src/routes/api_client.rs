@@ -84,17 +84,26 @@ pub(crate) async fn reach(
     user: &User,
     min: WorkspaceRole,
 ) -> otto_core::Result<Vec<Id>> {
-    let mut out = Vec::new();
-    for ws in ctx.workspaces.list_all().await? {
-        // Never Scratch: every user is an implicit Editor there (see
-        // `scratch_guard`), so a row in it would be everyone's.
-        if ws.id != otto_core::domain::SCRATCH_WORKSPACE_ID
-            && ctx.roles.check(user, &ws.id, min).await.is_ok()
-        {
-            out.push(ws.id);
-        }
+    let scratch = otto_core::domain::SCRATCH_WORKSPACE_ID;
+    let rows: Vec<Id> = if user.is_root {
+        sqlx::query_scalar("SELECT id FROM workspaces WHERE id <> ? ORDER BY archived, created_at")
+            .bind(scratch)
+            .fetch_all(&ctx.pool)
+            .await
+    } else {
+        let sql = match min {
+            WorkspaceRole::Viewer => "SELECT w.id FROM workspaces w JOIN workspace_members m ON m.workspace_id = w.id WHERE m.user_id = ? AND w.id <> ? AND m.role IN ('viewer','editor','admin') ORDER BY w.archived, w.created_at",
+            WorkspaceRole::Editor => "SELECT w.id FROM workspaces w JOIN workspace_members m ON m.workspace_id = w.id WHERE m.user_id = ? AND w.id <> ? AND m.role IN ('editor','admin') ORDER BY w.archived, w.created_at",
+            WorkspaceRole::Admin => "SELECT w.id FROM workspaces w JOIN workspace_members m ON m.workspace_id = w.id WHERE m.user_id = ? AND w.id <> ? AND m.role = 'admin' ORDER BY w.archived, w.created_at",
+        };
+        sqlx::query_scalar(sql)
+            .bind(&user.id)
+            .bind(scratch)
+            .fetch_all(&ctx.pool)
+            .await
     }
-    Ok(out)
+    .map_err(|e| Error::Internal(format!("workspace reach: {e}")))?;
+    Ok(rows)
 }
 
 /// `/api/v1/workspaces/scratch/api-client/…` is served as the caller's API
@@ -858,6 +867,18 @@ pub async fn secure_all(
     })))
 }
 
+fn has_plaintext_auth_secret(auth: &Value) -> bool {
+    let Some(obj) = auth.as_object() else {
+        return false;
+    };
+    let auth_type = obj.get("type").and_then(Value::as_str).unwrap_or("none");
+    api_secrets::secret_members(auth_type).iter().any(|m| {
+        obj.get(*m)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    })
+}
+
 /// The sweep itself, separated from the HTTP handler so it is testable
 /// against a bare repo + secret store.
 async fn secure_all_sweep(
@@ -867,6 +888,9 @@ async fn secure_all_sweep(
 ) -> Result<(usize, usize), ApiError> {
     let mut requests_secured = 0usize;
     for request in repo.list_requests(wid, None).await? {
+        if !has_plaintext_auth_secret(&request.auth) {
+            continue;
+        }
         let _credential_guard = api_secrets::request_guard(&request.id).await;
         let request = repo.get_request(&request.id).await?;
         let own_ref = api_secrets::request_ref(&request.id);

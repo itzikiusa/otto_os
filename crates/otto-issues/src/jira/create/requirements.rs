@@ -15,10 +15,11 @@ pub(crate) struct CreateRequirements {
 }
 
 impl JiraClient {
-    pub(crate) async fn create_requirements(
+    pub(crate) async fn create_requirements_opts(
         &self,
         project: &str,
         issue_type: &str,
+        refresh: bool,
     ) -> Result<CreateRequirements> {
         let (project, issue_type) = (project.trim(), issue_type.trim());
         if project.is_empty() || issue_type.is_empty() {
@@ -26,7 +27,9 @@ impl JiraClient {
                 "A project and issue type are required".into(),
             ));
         }
-        let (kind, fields) = self.create_screen(project, issue_type).await?;
+        let (kind, fields) = self
+            .create_screen_opts(project, issue_type, refresh)
+            .await?;
         Ok(project_requirements(&fields, kind.subtask))
     }
 }

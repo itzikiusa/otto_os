@@ -74,6 +74,11 @@ pub fn validate_run(options: &StartApiAutomationRunReq, step_count: usize) -> Re
 /// The task that carries a started run to its end.
 pub type RunTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+fn auth_has_secret_marker(auth: &Value) -> bool {
+    auth.as_object()
+        .is_some_and(|o| o.values().any(|v| api_secrets::marker_ref(v).is_some()))
+}
+
 /// Start `automation` as `actor`: the run's first record (saved) and the task
 /// that runs it. `agent`: an agent started it, so every stored secret stays on
 /// its bound host. `flow_run`: a Thread Flow check's run (loopback allowed,
@@ -107,7 +112,24 @@ pub async fn start_run(
     if let Some(binding) = binding.as_mut() {
         binding.flow_check = flow_run.is_some();
     }
-    let mut req_cache: HashMap<String, ApiRequest> = HashMap::new();
+    let unique_rids: std::collections::HashSet<&str> = steps
+        .iter()
+        .filter_map(|s| s.get("request_id").and_then(Value::as_str))
+        .collect();
+    // Batch-load all reachable requests in 1 SQL query when multiple distinct
+    // steps are present; single-step runs keep the single PK lookup.
+    let mut req_cache: HashMap<String, ApiRequest> = if unique_rids.len() > 1 {
+        api.list_requests(&wid, None)
+            .await?
+            .into_iter()
+            .filter(|r| unique_rids.contains(r.id.as_str()))
+            .map(|r| (r.id.clone(), r))
+            .collect()
+    } else {
+        HashMap::with_capacity(1)
+    };
+    let mut secrets_loaded: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(unique_rids.len());
     let mut requests = Vec::with_capacity(steps.len());
     let mut snapshot = Vec::with_capacity(steps.len());
     for step in &steps {
@@ -115,19 +137,24 @@ pub async fn start_run(
         let request = match req_cache.get(rid) {
             Some(cached) => cached.clone(),
             None => {
+                if unique_rids.len() > 1 {
+                    return Err(EngineError::NotFound("request".into()));
+                }
                 let loaded = api.get_request(&rid.to_string()).await?;
                 if !api.reaches(&loaded.workspace_id, &wid) {
                     return Err(EngineError::NotFound("request".into()));
                 }
-                secret_values.extend(
-                    api_secrets::load_blob_async(ctx.secrets(), &api_secrets::request_ref(rid))
-                        .await
-                        .into_values(),
-                );
                 req_cache.insert(rid.to_string(), loaded.clone());
                 loaded
             }
         };
+        if auth_has_secret_marker(&request.auth) && secrets_loaded.insert(rid.to_string()) {
+            secret_values.extend(
+                api_secrets::load_blob_async(ctx.secrets(), &api_secrets::request_ref(rid))
+                    .await
+                    .into_values(),
+            );
+        }
         snapshot.push(json!({"request_id":rid,"name":request.name,"method":request.method,"url":request.url,"updated_at":request.updated_at,
             "assertions":step.get("assertions"),"extract":step.get("extract")}));
         requests.push(request);
@@ -770,5 +797,100 @@ mod tests {
         };
         assert!(validate_run(&options, 100).is_err());
         assert!(validate_run(&options, 90).is_ok());
+    }
+
+    #[tokio::test]
+    async fn perf_guard_start_run_batches_steps_and_skips_unmarked_keychain_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSecrets(AtomicUsize);
+        impl SecretStore for CountingSecrets {
+            fn put(&self, _: &str, _: &str) -> otto_core::Result<()> {
+                Ok(())
+            }
+            fn get(&self, _: &str) -> otto_core::Result<Option<String>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            fn delete(&self, _: &str) -> otto_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let pool = otto_state::DbPool::from(
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .in_memory(true)
+                        .foreign_keys(false),
+                )
+                .await
+                .unwrap(),
+        );
+        otto_state::migrator().run(&pool).await.unwrap();
+        let secrets = Arc::new(CountingSecrets(AtomicUsize::new(0)));
+        let repo = ApiClientRepo::new(pool.clone());
+        let ctx: Arc<dyn ApiClientCtx> = Arc::new(TestCtx(repo.clone(), secrets.clone()));
+
+        let mut steps = Vec::with_capacity(20);
+        for i in 0..20 {
+            let req = repo
+                .create_request(NewApiRequest {
+                    id: None,
+                    workspace_id: "w".into(),
+                    collection_id: None,
+                    name: format!("step-{i}"),
+                    method: "GET".into(),
+                    url: format!("https://example.test/{i}"),
+                    headers: json!([]),
+                    query: json!([]),
+                    body_mode: "none".into(),
+                    body: String::new(),
+                    auth: json!({"type": "none"}),
+                    ssh_connection_id: None,
+                    extras: None,
+                    position: i,
+                })
+                .await
+                .unwrap();
+            steps.push(json!({"request_id": req.id}));
+        }
+        let automation = repo
+            .create_automation(NewApiAutomation {
+                workspace_id: "w".into(),
+                name: "twenty-steps".into(),
+                steps: Value::Array(steps),
+            })
+            .await
+            .unwrap();
+
+        let ops_before = pool.op_count();
+        let (run, _task) = start_run(
+            ctx,
+            automation,
+            StartApiAutomationRunReq::default(),
+            &"u".into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let ops_after = pool.op_count() - ops_before;
+        cancel_run(&run.id);
+        let xpcs = secrets.0.load(Ordering::SeqCst);
+        assert_eq!(
+            xpcs, 0,
+            "20 non-secret steps must perform 0 Keychain reads during start_run"
+        );
+        // 1 batch list_requests + 1 save_header = 2 SQLite ops total (vs 20 get_request + 1 save_header = 21 before).
+        assert!(
+            ops_after <= 3,
+            "20-step start_run should batch request loads into 1 SQL query (used {ops_after} total DB ops)"
+        );
+        assert_eq!(run.snapshot.as_array().map(Vec::len), Some(20));
+        eprintln!(
+            "I4C-4 start_run (20 steps): BEFORE 20 XPCs + 21 DB ops -> AFTER {xpcs} XPCs + {ops_after} DB ops"
+        );
     }
 }

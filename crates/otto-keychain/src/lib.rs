@@ -15,10 +15,10 @@
 //!   hot request paths (MCP invoke, Jira/Confluence, webhooks) don't pay a
 //!   Keychain IPC round trip — or a file decrypt/re-parse — per call.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use otto_core::secrets::SecretStore;
@@ -108,26 +108,50 @@ pub fn from_env(data_dir: &Path) -> Arc<dyn SecretStore> {
 /// How long a cached read (value or "absent") is served before the backend is
 /// asked again. Writes through this store evict immediately; the TTL only
 /// bounds staleness for edits made OUTSIDE the daemon (Keychain Access, a
-/// second process) — the same window the auth cache accepts.
-pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(60);
+/// second process).
+pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Upper bound on cached keys — secrets are a few dozen items in practice; the
 /// cap only keeps a pathological caller (unique key per request) bounded.
 const CACHE_MAX_KEYS: usize = 1024;
 
 /// TTL read-through cache over any [`SecretStore`]. `get` hits are served from
-/// memory (including cached "absent"); `put`/`delete` write through and then
-/// evict the key, so the next read always sees the new value. Backend errors
-/// are never cached. Values stay in process memory only — the same place the
-/// callers hold them anyway.
+/// memory (including cached "absent"); concurrent cold/expired misses for the
+/// same key coalesce onto a single backend read; `put`/`delete` write through
+/// and then evict the key, so the next read always sees the new value. Backend
+/// errors are never cached. Values stay in process memory only — the same place
+/// the callers hold them anyway.
 pub struct CachingSecretStore {
     inner: Arc<dyn SecretStore>,
     ttl: Duration,
     entries: Mutex<HashMap<String, (Instant, Option<String>)>>,
+    /// Keys currently being fetched from `inner`. Followers wait on
+    /// `flight_done` and then read the cache entry populated by the leader,
+    /// avoiding parallel `SecItemCopyMatching` XPC stampedes on cold start or
+    /// TTL expiry.
+    inflight: Mutex<HashSet<String>>,
+    flight_done: Condvar,
     /// Bumped by every put/delete. A read that raced a write (started before
     /// it, finished after) must not cache the value it fetched — it may be the
     /// pre-write one.
     generation: AtomicU64,
+}
+
+struct FlightGuard<'a> {
+    store: &'a CachingSecretStore,
+    key: String,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut set = self
+            .store
+            .inflight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set.remove(&self.key);
+        self.store.flight_done.notify_all();
+    }
 }
 
 impl CachingSecretStore {
@@ -136,6 +160,8 @@ impl CachingSecretStore {
             inner,
             ttl,
             entries: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashSet::new()),
+            flight_done: Condvar::new(),
             generation: AtomicU64::new(0),
         }
     }
@@ -187,10 +213,40 @@ impl SecretStore for CachingSecretStore {
         if let Some(hit) = self.lookup(key) {
             return Ok(hit);
         }
-        let read_gen = self.generation.load(Ordering::SeqCst);
-        let v = self.inner.get(key)?;
-        self.remember(key, v.clone(), read_gen);
-        Ok(v)
+        loop {
+            let _flight = {
+                let mut set = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                let mut waited = false;
+                while set.contains(key) {
+                    waited = true;
+                    set = self
+                        .flight_done
+                        .wait(set)
+                        .unwrap_or_else(|p| p.into_inner());
+                }
+                if waited {
+                    drop(set);
+                    if let Some(hit) = self.lookup(key) {
+                        return Ok(hit);
+                    }
+                    continue;
+                }
+                set.insert(key.to_string());
+                FlightGuard {
+                    store: self,
+                    key: key.to_string(),
+                }
+            };
+            // Double-check after claiming the flight slot in case another
+            // leader finished right before we acquired `inflight`.
+            if let Some(hit) = self.lookup(key) {
+                return Ok(hit);
+            }
+            let read_gen = self.generation.load(Ordering::SeqCst);
+            let v = self.inner.get(key)?;
+            self.remember(key, v.clone(), read_gen);
+            return Ok(v);
+        }
     }
 
     fn delete(&self, key: &str) -> Result<()> {
@@ -430,6 +486,95 @@ mod tests {
             assert_eq!(b.as_deref(), Some("v"));
         });
         assert_eq!(inner.gets.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn default_cache_ttl_is_15_minutes() {
+        assert_eq!(DEFAULT_CACHE_TTL, Duration::from_secs(15 * 60));
+    }
+
+    #[test]
+    fn perf_guard_single_flight_coalesces_concurrent_misses() {
+        use std::sync::Barrier;
+
+        struct SlowCounting {
+            gets: AtomicUsize,
+            delay: Duration,
+        }
+        impl SecretStore for SlowCounting {
+            fn put(&self, _: &str, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn get(&self, key: &str) -> Result<Option<String>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(self.delay);
+                Ok(Some(format!("secret:{key}")))
+            }
+            fn delete(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let inner = Arc::new(SlowCounting {
+            gets: AtomicUsize::new(0),
+            delay: Duration::from_millis(30),
+        });
+        let cache = Arc::new(CachingSecretStore::new(inner.clone(), DEFAULT_CACHE_TTL));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let c = cache.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                c.get("shared-token").unwrap()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap().as_deref(), Some("secret:shared-token"));
+        }
+        assert_eq!(
+            inner.gets.load(Ordering::SeqCst),
+            1,
+            "8 concurrent misses must coalesce into 1 backend read"
+        );
+    }
+
+    #[test]
+    fn single_flight_distinct_keys_run_concurrently() {
+        use std::sync::Barrier;
+
+        struct PairedBarrier {
+            barrier: Barrier,
+            gets: AtomicUsize,
+        }
+        impl SecretStore for PairedBarrier {
+            fn put(&self, _: &str, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn get(&self, key: &str) -> Result<Option<String>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                // Both distinct keys must enter `get` concurrently to pass the barrier.
+                self.barrier.wait();
+                Ok(Some(key.to_string()))
+            }
+            fn delete(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let inner = Arc::new(PairedBarrier {
+            barrier: Barrier::new(2),
+            gets: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(CachingSecretStore::new(inner.clone(), DEFAULT_CACHE_TTL));
+        let c1 = cache.clone();
+        let c2 = cache.clone();
+        let t1 = std::thread::spawn(move || c1.get("k1").unwrap());
+        let t2 = std::thread::spawn(move || c2.get("k2").unwrap());
+        assert_eq!(t1.join().unwrap().as_deref(), Some("k1"));
+        assert_eq!(t2.join().unwrap().as_deref(), Some("k2"));
+        assert_eq!(inner.gets.load(Ordering::SeqCst), 2);
     }
 
     #[test]

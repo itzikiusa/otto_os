@@ -1,9 +1,58 @@
 //! Confluence Cloud REST API v1 client (storage-format XHTML ↔ Markdown helpers included).
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
 
 use crate::atlassian::AtlassianTransport;
 use crate::jira::CommentRef;
+
+const SPACES_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const SPACES_CACHE_MAX: usize = 64;
+
+type CachedSpaces = (Instant, (Vec<ConfluenceSpace>, bool));
+
+static SPACES_CACHE: OnceLock<Mutex<HashMap<u64, CachedSpaces>>> = OnceLock::new();
+static SPACES_LOCKS: KeyedLocks<u64> = KeyedLocks::new();
+
+fn spaces_cache_key(base_url: &str, auth_header: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    base_url.trim_end_matches('/').hash(&mut h);
+    auth_header.hash(&mut h);
+    h.finish()
+}
+
+fn spaces_cache_get(key: u64) -> Option<(Vec<ConfluenceSpace>, bool)> {
+    let map = SPACES_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match map.get(&key) {
+        Some((at, v)) if at.elapsed() < SPACES_CACHE_TTL => Some(v.clone()),
+        _ => None,
+    }
+}
+
+fn spaces_cache_put(key: u64, value: (Vec<ConfluenceSpace>, bool)) {
+    let mut map = SPACES_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= SPACES_CACHE_MAX && !map.contains_key(&key) {
+        map.retain(|_, (at, _)| at.elapsed() < SPACES_CACHE_TTL);
+        while map.len() >= SPACES_CACHE_MAX {
+            let Some(oldest) = map.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k) else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, (Instant::now(), value));
+}
 
 mod verify;
 pub use verify::{CommentWriteResp, PageExpect, PageWriteResp};
@@ -464,7 +513,28 @@ impl ConfluenceClient {
     /// [`Self::list_spaces`] plus whether the listing stopped at the page cap
     /// (`true` = later spaces exist but are not shown — the picker says so).
     pub async fn list_spaces_paged(&self) -> Result<(Vec<ConfluenceSpace>, bool)> {
+        self.list_spaces_paged_opts(false).await
+    }
+
+    /// Cached [`Self::list_spaces_paged`] with single-flight coalescing and an
+    /// optional `refresh` bypass (`?refresh=1`).
+    pub async fn list_spaces_paged_opts(
+        &self,
+        refresh: bool,
+    ) -> Result<(Vec<ConfluenceSpace>, bool)> {
         self.ensure_tls()?;
+        let cache_key = spaces_cache_key(&self.t.base, &self.t.auth_header);
+        if !refresh {
+            if let Some(hit) = spaces_cache_get(cache_key) {
+                return Ok(hit);
+            }
+        }
+        let _flight = SPACES_LOCKS.lock(&cache_key).await;
+        if !refresh {
+            if let Some(hit) = spaces_cache_get(cache_key) {
+                return Ok(hit);
+            }
+        }
         let url = self.api("/space");
         let (all, truncated) = self
             .get_all_pages(
@@ -494,7 +564,9 @@ impl ConfluenceClient {
             }
             spaces.push(ConfluenceSpace { key, name });
         }
-        Ok((spaces, truncated))
+        let result = (spaces, truncated);
+        spaces_cache_put(cache_key, result.clone());
+        Ok(result)
     }
 
     /// Search Confluence pages using CQL.
@@ -2458,5 +2530,57 @@ mod tests {
             .unwrap();
         assert!(truncated);
         assert_eq!(spaces.len(), 20, "one per page, at the 20-page cap");
+    }
+
+    #[tokio::test]
+    async fn perf_guard_list_spaces_cached_single_flight_and_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let router = axum::Router::new().route(
+            "/wiki/rest/api/space",
+            axum::routing::get(move || {
+                let h = Arc::clone(&h);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    axum::Json(serde_json::json!({
+                        "results": [{"key": "ENG", "name": "Engineering"}],
+                        "_links": {}
+                    }))
+                }
+            }),
+        );
+        let base = fixture(router).await;
+        // 4 concurrent cold callers coalesce into 1 upstream fetch.
+        let results = futures_util::future::join_all((0..4).map(|_| {
+            let b = base.clone();
+            async move {
+                ConfluenceClient::new(&b, "e", "t")
+                    .list_spaces_paged()
+                    .await
+                    .unwrap()
+            }
+        }))
+        .await;
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].0[0].key, "ENG");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Warm call hits cache (0 upstream calls).
+        let _ = ConfluenceClient::new(&base, "e", "t")
+            .list_spaces_paged()
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Explicit refresh bypasses cache.
+        let _ = ConfluenceClient::new(&base, "e", "t")
+            .list_spaces_paged_opts(true)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

@@ -413,6 +413,124 @@ impl ConnectionsService {
         Ok(crate::conn_export::ExportProfile { record, password })
     }
 
+    /// Explicit root-only batch portable export. Acquires `credentials_lock`
+    /// once, verifies active root once, loads all profiles in one SQL query,
+    /// and reads required Keychain credentials concurrently (`buffer_unordered(8)`),
+    /// preserving `ORDER BY name, id` order and enforcing the 10,000-profile and
+    /// 32 MiB response caps.
+    pub async fn export_profiles_batch(
+        &self,
+        actor_id: &Id,
+        scope_all: bool,
+        workspace_ids: &[Id],
+        connection_ids: &[Id],
+        include_passwords: bool,
+        password_kinds: &[&str],
+    ) -> Result<Vec<crate::conn_export::ExportProfile>> {
+        use futures_util::stream::{self, StreamExt};
+        use std::collections::HashSet;
+
+        const MAX_PROFILES: usize = 10_000;
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        const SECRET_CONCURRENCY: usize = 8;
+
+        let _guard = self.credentials_lock.lock().await;
+        let actor = otto_state::UsersRepo::new(self.repo.pool())
+            .get(actor_id)
+            .await?;
+        if actor.disabled || !actor.is_root {
+            return Err(Error::Forbidden(
+                "connection export requires an active root user".into(),
+            ));
+        }
+
+        let rows = self
+            .repo
+            .list_all_ordered((MAX_PROFILES + 1) as i64)
+            .await?;
+        if rows.len() > MAX_PROFILES {
+            return Err(Error::Invalid(
+                "Connection export exceeds 10,000 profiles".into(),
+            ));
+        }
+
+        let ws_set: HashSet<&str> = workspace_ids.iter().map(String::as_str).collect();
+        let conn_set: HashSet<&str> = connection_ids.iter().map(String::as_str).collect();
+        let all_kinds = password_kinds.contains(&"*");
+
+        let mut records: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
+        let mut secret_jobs: Vec<(usize, String)> = Vec::new();
+        for conn in rows {
+            if !conn_set.is_empty() && !conn_set.contains(conn.id.as_str()) {
+                continue;
+            }
+            if !scope_all
+                && conn
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(|w| !ws_set.contains(w))
+            {
+                continue;
+            }
+            let secret_ref = conn.secret_ref.clone();
+            let record = serde_json::to_value(conn)
+                .map_err(|_| Error::Internal("Could not serialize connection profile".into()))?;
+            let kind = record["kind"].as_str().unwrap_or("");
+            if include_passwords && (all_kinds || password_kinds.contains(&kind)) {
+                if let Some(reference) = secret_ref {
+                    secret_jobs.push((records.len(), reference));
+                }
+            }
+            records.push(record);
+        }
+
+        let mut passwords: Vec<Option<String>> = vec![None; records.len()];
+        if !secret_jobs.is_empty() {
+            let secrets = Arc::clone(&self.secrets);
+            let fetched: Vec<Result<(usize, String)>> = stream::iter(secret_jobs)
+                .map(move |(idx, reference)| {
+                    let secrets = Arc::clone(&secrets);
+                    async move {
+                        let secret = otto_core::secrets::get_async(&secrets, &reference)
+                            .await
+                            .map_err(|_| {
+                                Error::Internal(
+                                    "Could not read a saved connection credential; no export was produced"
+                                        .into(),
+                                )
+                            })?
+                            .ok_or_else(|| {
+                                Error::Conflict(
+                                    "A saved connection credential is missing; reconnect it or export without passwords"
+                                        .into(),
+                                )
+                            })?;
+                        Ok((idx, secret))
+                    }
+                })
+                .buffer_unordered(SECRET_CONCURRENCY)
+                .collect()
+                .await;
+            for item in fetched {
+                let (idx, secret) = item?;
+                passwords[idx] = Some(secret);
+            }
+        }
+
+        let mut profiles = Vec::with_capacity(records.len());
+        let mut bytes = 0usize;
+        for (record, password) in records.into_iter().zip(passwords) {
+            bytes += record.to_string().len() + password.as_ref().map_or(0, String::len);
+            if bytes > MAX_BYTES {
+                return Err(Error::Invalid(
+                    "Connection export exceeds 32 MiB; select fewer workspaces".into(),
+                ));
+            }
+            profiles.push(crate::conn_export::ExportProfile { record, password });
+        }
+        Ok(profiles)
+    }
+
     pub async fn is_enforced(&self, id: &Id) -> Result<bool> {
         crate::access::enforced(&self.repo.pool(), id).await
     }
@@ -1862,6 +1980,69 @@ mod tests {
             "T3-2 first_command readiness (30 ms SSH prompt): BEFORE 1500.0 ms fixed sleep -> AFTER {:.2} ms | {:.1}x",
             after_ms,
             1500.0 / after_ms.max(0.1)
+        );
+    }
+
+    #[tokio::test]
+    async fn perf_guard_export_profiles_batch_64_conns() {
+        let f = fixture().await;
+        let pool = f.repo.pool();
+        let mut ids = Vec::with_capacity(64);
+        for i in 0..64 {
+            let sref = format!("conn.export.secret.{i}");
+            f.svc.secrets.put(&sref, &format!("pw-{i}")).unwrap();
+            let conn = f
+                .repo
+                .create(NewConnection {
+                    workspace_id: None,
+                    name: format!("conn-{i:02}"),
+                    kind: ConnectionKind::Mysql,
+                    params: serde_json::json!({"host": format!("db-{i}.internal"), "user": "ops"}),
+                    secret_ref: Some(sref),
+                    first_command: None,
+                    section_id: None,
+                    environment: Environment::Dev,
+                    read_only: false,
+                    created_by: f.root.clone(),
+                })
+                .await
+                .unwrap();
+            ids.push(conn.id);
+        }
+
+        // Measure legacy double export_profile pattern (128 calls → ~256 SQLite ops).
+        let before_ops_start = pool.op_count();
+        for id in &ids {
+            let _ = f.svc.export_profile(id, &f.root, false).await.unwrap();
+            let _ = f.svc.export_profile(id, &f.root, true).await.unwrap();
+        }
+        let legacy_ops = pool.op_count() - before_ops_start;
+
+        // Measure new export_profiles_batch (1 root check + 1 SQL query = 2 SQLite ops).
+        let after_ops_start = pool.op_count();
+        let batch = f
+            .svc
+            .export_profiles_batch(&f.root, true, &[], &[], true, &["*"])
+            .await
+            .unwrap();
+        let batch_ops = pool.op_count() - after_ops_start;
+
+        assert_eq!(batch.len(), 64);
+        assert_eq!(batch[0].record["name"], "conn-00");
+        assert_eq!(batch[0].password.as_deref(), Some("pw-0"));
+        assert_eq!(batch[63].record["name"], "conn-63");
+        assert_eq!(batch[63].password.as_deref(), Some("pw-63"));
+        assert!(
+            legacy_ops >= 256,
+            "legacy double-export used {legacy_ops} ops"
+        );
+        assert_eq!(
+            batch_ops, 2,
+            "batch export of 64 connections must execute exactly 2 SQLite ops (1 root + 1 list)"
+        );
+        eprintln!(
+            "I4C-6 export 64 conns: BEFORE {legacy_ops} SQLite ops -> AFTER {batch_ops} SQLite ops ({:.1}x)",
+            legacy_ops as f64 / batch_ops as f64
         );
     }
 }
