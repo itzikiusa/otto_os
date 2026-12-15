@@ -25,29 +25,6 @@ use platform::run;
 #[cfg(target_os = "macos")]
 pub(crate) use platform::{run_with_network, run_with_network_lines};
 
-#[cfg(all(test, not(target_os = "macos")))]
-pub(crate) async fn run(
-    program: &Path,
-    args: &[String],
-    project: &Path,
-    cache: &Path,
-    output: &Path,
-    settings: &ScanSettings,
-    cancel: &CancellationToken,
-) -> Result<ScanMetrics> {
-    run_with_network(
-        program,
-        args,
-        project,
-        cache,
-        output,
-        settings,
-        NetworkScope::Offline,
-        cancel,
-    )
-    .await
-}
-
 #[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_with_network(
