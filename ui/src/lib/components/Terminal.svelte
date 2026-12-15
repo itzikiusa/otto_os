@@ -234,9 +234,9 @@
   import { canAutoFocus } from '../dialogFocus';
   import { viewport } from '../stores/viewport.svelte';
   import { ws } from '../stores/workspace.svelte';
-  import { claimUrlPress } from './terminalLinkMouse';
+  import { bindLinkOwner, claimUrlPress, textLinkHandlers, type VerifiedTerminalLink } from './terminalLinkMouse';
   import { openExternal } from '../external';
-  import { terminalLinksForRow, terminalLinkAt, oscTerminalLink, type TerminalLink } from './terminalLinks';
+  import { terminalLinksForRow, terminalLinkAt, type TerminalLink } from './terminalLinks';
   import { activatePathLink, getCachedPathLink, hoverPathLink, showPathLinkMenu, type PathLinkTarget } from '../pathLinks/open';
   import { confirmer } from '../confirm.svelte';
   import { keyContext, registerFindOwner } from '../keys';
@@ -1775,7 +1775,6 @@
     const session = ws.getSession(sessionId);
     return { target: { sessionId, cwd: session?.cwd, workspaceId: session?.workspace_id }, allowed: !shareToken && !socketFactory && session?.kind === 'agent' };
   }
-  type VerifiedTerminalLink = TerminalLink & { resolvedPath?: string; isDir?: boolean };
   const rowLinkCache = new RowLinkCache<(TerminalLink & { startX: number; endX: number })[]>(256);
   let hoveredLink: VerifiedTerminalLink | null = null; // the right-click target (onLinkMenu)
   let hoverProbeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1848,19 +1847,21 @@
     ctxMenu.show(e, items);
   }
 
-  function makeLinkProvider(): LinkProvider {
-    const toXtermLink = (hit: VerifiedTerminalLink & { range: { start: { x: number; y: number }; end: { x: number; y: number } } }, target: PathLinkTarget) => ({
+  function hoverTerminalLink(hit: VerifiedTerminalLink | null) {
+    if (!hit) { cancelHoverProbe(); hoveredLink = null; term?.element?.removeAttribute('title'); return; }
+    const { target } = localFileContext();
+    hoveredLink = hit; cancelHoverProbe();
+    if (hit.resolvedPath) term?.element?.setAttribute('title', `${hit.resolvedPath}${hit.isDir ? ' (folder)' : ''} — right-click for more`);
+    else if (hit.path) {
+      term?.element?.setAttribute('title', hit.path);
+      hoverProbeTimer = setTimeout(() => { hoverProbeTimer = null; if (hoveredLink === hit && writes.backlog === 0) hoverPathLink(hit, target, (title) => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); }); }, 200);
+    } else term?.element?.setAttribute('title', hit.text);
+  }
+
+  function makeLinkProvider(engine: Terminal): LinkProvider {
+    const toXtermLink = (hit: VerifiedTerminalLink & { range: { start: { x: number; y: number }; end: { x: number; y: number } } }) => ({
       text: hit.text, range: hit.range, decorations: { pointerCursor: true, underline: true },
-      activate: (event: MouseEvent) => activateLink(event, hit),
-      hover: () => {
-        hoveredLink = hit; cancelHoverProbe();
-        if (hit.resolvedPath) term?.element?.setAttribute('title', `${hit.resolvedPath}${hit.isDir ? ' (folder)' : ''} — right-click for more`);
-        else if (hit.path) {
-          term?.element?.setAttribute('title', hit.path);
-          hoverProbeTimer = setTimeout(() => { hoverProbeTimer = null; if (hoveredLink === hit && writes.backlog === 0) hoverPathLink(hit, target, (title) => { if (hoveredLink === hit) term?.element?.setAttribute('title', title); }); }, 200);
-        } else term?.element?.setAttribute('title', hit.text);
-      },
-      leave: () => { cancelHoverProbe(); hoveredLink = null; term?.element?.removeAttribute('title'); },
+      ...textLinkHandlers(engine, hit),
     });
     return {
       provideLinks(row, callback) {
@@ -1875,7 +1876,7 @@
           const known = hit.path && getCachedPathLink(hit.path, context.target);
           return toXtermLink(known && known.exists && known.path
             ? { ...hit, resolvedPath: known.path, isDir: known.is_dir }
-            : hit, context.target);
+            : hit);
         }) : undefined);
       },
     };
@@ -1906,14 +1907,6 @@
     lastAppliedThemeKey = initThemeKey;
     const t = new Terminal({ fontFamily: untrack(() => ui.termFontStack), fontSize: initFont,
       cursorStyle: 'bar', cursorWidth: 2, cursorBlink: true, allowProposedApi: true,
-      linkHandler: {
-        allowNonHttpProtocols: true,
-        activate(event, target) {
-          const link = oscTerminalLink(target, localFileContext().allowed);
-          if (link) activateLink(event, link);
-        },
-        hover: (_event, target) => { hoveredLink = oscTerminalLink(target, localFileContext().allowed); }, leave: () => { hoveredLink = null; },
-      },
       rescaleOverlappingGlyphs: true,
       lineHeight: 1.0,
       letterSpacing: 0,
@@ -2105,7 +2098,7 @@
   function bindTerm(): void {
     const t = term;
     if (!t) return;
-    const linkProvider = t.registerLinkProvider(makeLinkProvider());
+    const linkProvider = t.registerLinkProvider(makeLinkProvider(t));
     t.attachCustomKeyEventHandler(termKeyHandler);
     commands = claimOnAttach ? commandMarks(t, (value) => { hasMarks = value; }) : undefined;
     const subs = [
@@ -2115,6 +2108,7 @@
       t.onScroll(updateScrollState),
       t.onBell(triggerBellPulse),
       { dispose: guardSelection(t) },
+      bindLinkOwner(t, { allowFiles: () => localFileContext().allowed, activate: activateLink, hover: hoverTerminalLink }),
       { dispose: claimUrlPress(t, () => hoveredLink?.kind === 'url') },
     ];
     updateScrollState();
