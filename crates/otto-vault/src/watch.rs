@@ -313,11 +313,15 @@ impl VaultEngine {
             let mut removed_notes = Vec::new();
             let mut removed_files = Vec::new();
             let mut new_parents = Vec::new();
+            let mut existing_dirs = Vec::new();
+            let mut vanished_unindexed = Vec::new();
             for rel in &paths {
                 let indexed = sigs.get(rel);
                 let full = root_owned.join(rel);
                 match std::fs::symlink_metadata(&full) {
-                    Ok(meta) if meta.is_dir() => return None,
+                    Ok(meta) if meta.is_dir() => {
+                        existing_dirs.push(rel.clone());
+                    }
                     Ok(meta) if meta.is_file() => {
                         if filter_protected && otto_core::secret_paths::is_denied_file(&full) {
                             if indexed.is_some() {
@@ -354,7 +358,11 @@ impl VaultEngine {
                             removed_files.push(rel.clone());
                         }
                     }
-                    // Unindexed path disappeared: could be a deleted directory or rename.
+                    // Unindexed path disappeared: transient atomic-save temp file
+                    // (`.tmp`/`.swp`/`~`) unless it was a known directory in `disk_dirs`.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        vanished_unindexed.push(rel.clone());
+                    }
                     Err(_) => return None,
                 }
             }
@@ -364,18 +372,33 @@ impl VaultEngine {
                 removed_notes,
                 removed_files,
                 new_parents,
+                existing_dirs,
+                vanished_unindexed,
             ))
         })
         .await;
-        let Ok(Some((changed_notes, changed_files, removed_notes, removed_files, new_parents))) =
-            probe
+        let Ok(Some((
+            changed_notes,
+            changed_files,
+            removed_notes,
+            removed_files,
+            new_parents,
+            existing_dirs,
+            vanished_unindexed,
+        ))) = probe
         else {
             return TouchedAction::FullScan;
         };
-        if !new_parents.is_empty() {
+        if !new_parents.is_empty() || !existing_dirs.is_empty() || !vanished_unindexed.is_empty() {
             let state = self.index_state(id);
+            if !state.disk_dirs_scanned.load(Ordering::Acquire) {
+                return TouchedAction::FullScan;
+            }
             let indexed_dirs = state.disk_dirs.lock().unwrap();
-            if new_parents.iter().any(|p| !indexed_dirs.contains(p)) {
+            if new_parents.iter().any(|p| !indexed_dirs.contains(p))
+                || existing_dirs.iter().any(|d| !indexed_dirs.contains(d))
+                || vanished_unindexed.iter().any(|p| indexed_dirs.contains(p))
+            {
                 return TouchedAction::FullScan;
             }
         }
@@ -607,5 +630,262 @@ mod tests {
         assert_eq!(indexable_rel(root, Path::new("/v/node_modules/x.md")), None);
         assert_eq!(indexable_rel(root, Path::new("/elsewhere/a.md")), None);
         assert_eq!(indexable_rel(root, Path::new("/v")), None);
+    }
+
+    #[tokio::test]
+    async fn classify_touched_paths_avoids_full_scan_on_known_dir_and_atomic_save_tmp() {
+        let e = Arc::new(VaultEngine::new(otto_state::db::test_pool().await));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("notes")).unwrap();
+        std::fs::write(dir.path().join("notes/a.md"), "# A").unwrap();
+        let id = e
+            .store()
+            .create_vault("ws", "WatchSmart", dir.path().to_str().unwrap(), false)
+            .await
+            .unwrap();
+        e.scan(id).await.unwrap();
+
+        // Known existing dir + vanished atomic-save temp file -> Unchanged (NOT FullScan!).
+        let action = e
+            .classify_touched_paths(
+                id,
+                dir.path(),
+                HashSet::from(["notes".to_string(), "notes/a.md.tmp".to_string()]),
+            )
+            .await;
+        assert!(
+            matches!(action, TouchedAction::Unchanged),
+            "known dir + vanished .tmp must be Unchanged, not FullScan"
+        );
+
+        // Known dir + vanished .swp + edited note -> Targeted (NOT FullScan!).
+        std::fs::write(dir.path().join("notes/a.md"), "# A edited atomically").unwrap();
+        let action = e
+            .classify_touched_paths(
+                id,
+                dir.path(),
+                HashSet::from([
+                    "notes".to_string(),
+                    "notes/a.md.swp".to_string(),
+                    "notes/a.md".to_string(),
+                ]),
+            )
+            .await;
+        match action {
+            TouchedAction::Targeted { changed_notes, .. } => {
+                assert_eq!(changed_notes, vec!["notes/a.md".to_string()]);
+            }
+            other => panic!(
+                "expected Targeted for atomic edit + known dir, got {}",
+                match other {
+                    TouchedAction::Unchanged => "Unchanged",
+                    TouchedAction::FullScan => "FullScan",
+                    TouchedAction::Targeted { .. } => "Targeted",
+                }
+            ),
+        }
+
+        // Brand-new directory -> still FullScan.
+        std::fs::create_dir(dir.path().join("new_folder")).unwrap();
+        let action = e
+            .classify_touched_paths(id, dir.path(), HashSet::from(["new_folder".to_string()]))
+            .await;
+        assert!(
+            matches!(action, TouchedAction::FullScan),
+            "unknown new directory must trigger FullScan"
+        );
+        e.scan(id).await.unwrap();
+
+        // Deleted known directory -> still FullScan.
+        std::fs::remove_dir(dir.path().join("new_folder")).unwrap();
+        let action = e
+            .classify_touched_paths(id, dir.path(), HashSet::from(["new_folder".to_string()]))
+            .await;
+        assert!(
+            matches!(action, TouchedAction::FullScan),
+            "deleted known directory must trigger FullScan"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_cold_hydration_and_small_delta_avoid_full_link_scan() {
+        let pool = otto_state::db::test_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A\n[[b]] [[new-target]]").unwrap();
+        std::fs::write(dir.path().join("b.md"), "# B").unwrap();
+
+        let e1 = Arc::new(VaultEngine::new(pool.clone()));
+        let id = e1
+            .store()
+            .create_vault("ws", "DeltaReconcile", dir.path().to_str().unwrap(), false)
+            .await
+            .unwrap();
+        e1.scan(id).await.unwrap();
+
+        // Simulate daemon restart: brand-new VaultEngine against the clean SQLite DB.
+        let e2 = Arc::new(VaultEngine::new(pool.clone()));
+        let reads_before = e2.store().link_reads.load(Ordering::Relaxed);
+        e2.scan(id).await.unwrap();
+        assert_eq!(
+            e2.store().link_reads.load(Ordering::Relaxed),
+            reads_before,
+            "clean cold hydration with 0 changed files must not fetch all_links_full"
+        );
+
+        // External single-note addition: targeted delta reconcile, 0 all_links_full reads.
+        std::fs::write(dir.path().join("new-target.md"), "# New Target").unwrap();
+        e2.scan(id).await.unwrap();
+        assert_eq!(
+            e2.store().link_reads.load(Ordering::Relaxed),
+            reads_before,
+            "1-note external addition must use targeted link reconcile, not all_links_full"
+        );
+        let back = e2.store().backlinks(id, "new-target.md").await.unwrap();
+        assert_eq!(
+            back.len(),
+            1,
+            "[[new-target]] must resolve after targeted delta"
+        );
+
+        // External single-note removal: targeted delta reconcile, 0 all_links_full reads.
+        std::fs::remove_file(dir.path().join("new-target.md")).unwrap();
+        e2.scan(id).await.unwrap();
+        assert_eq!(
+            e2.store().link_reads.load(Ordering::Relaxed),
+            reads_before,
+            "1-note removal must use targeted link reconcile, not all_links_full"
+        );
+        let outgoing = e2.store().outgoing(id, "a.md").await.unwrap();
+        let target_link = outgoing
+            .iter()
+            .find(|l| l.raw_target == "new-target")
+            .unwrap();
+        assert!(
+            target_link.dst_path.is_none(),
+            "link to removed note must become unresolved"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "empirical before/after benchmark for IA-2 on /tmp copy of live otto.db"]
+    async fn bench_ia2_live_otto_db_copy() {
+        let db_path = std::env::var("OTTO_IA2_BENCH_DB")
+            .unwrap_or_else(|_| "/tmp/otto-ia2-bench.db".to_string());
+        assert!(
+            Path::new(&db_path).is_file(),
+            "copy live otto.db to {db_path} before running this bench"
+        );
+        let pool = otto_state::db::open(Path::new(&db_path)).await.unwrap();
+        let engine = Arc::new(VaultEngine::new(pool.clone()));
+        let row: (i64, String, i64, i64) = sqlx::query_as(
+            "SELECT v.id, v.root_path, \
+                    (SELECT COUNT(*) FROM vault_notes WHERE vault_id = v.id), \
+                    (SELECT COUNT(*) FROM vault_links WHERE vault_id = v.id) \
+             FROM vaults v ORDER BY 4 DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let (vid, root_path, note_count, link_count) = row;
+        let state = engine.index_state(vid);
+
+        // 1. Clean cold hydration: links_dirty stays false (0 link rows vs 113,968 before).
+        let t_hyd = std::time::Instant::now();
+        state.ensure(engine.store(), vid).await.unwrap();
+        let hyd_ms = t_hyd.elapsed().as_secs_f64() * 1000.0;
+        let dirty_after_cold = state.links_dirty.load(Ordering::Acquire);
+        assert!(
+            !dirty_after_cold,
+            "clean cold hydration must not unconditionally mark links_dirty=true"
+        );
+
+        // 2. BEFORE: full reconcile_links across all 113,968 rows.
+        let t_full = std::time::Instant::now();
+        engine.reconcile_links(vid, &state).await.unwrap();
+        let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. AFTER: targeted 1-note delta link reconcile on BOTH a typical leaf note
+        //    and a worst-case hub (`index.md`) from this real 113,968-link vault.
+        let typical_note: String = sqlx::query_scalar(
+            "SELECT path FROM vault_notes WHERE vault_id = ? \
+             AND lower(path) NOT LIKE '%/index.md' AND lower(path) != 'index.md' \
+             ORDER BY path LIMIT 1",
+        )
+        .bind(vid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let hub_note: Option<String> = sqlx::query_scalar(
+            "SELECT path FROM vault_notes WHERE vault_id = ? \
+             AND lower(path) LIKE '%/index.md' LIMIT 1",
+        )
+        .bind(vid)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        engine
+            .reconcile_links_delta(vid, &state, std::slice::from_ref(&typical_note), &[])
+            .await
+            .unwrap();
+        let reads_before = engine.store().link_reads.load(Ordering::Relaxed);
+        let mut typical_runs = Vec::new();
+        for _ in 0..5 {
+            let t_delta = std::time::Instant::now();
+            engine
+                .reconcile_links_delta(vid, &state, std::slice::from_ref(&typical_note), &[])
+                .await
+                .unwrap();
+            typical_runs.push(t_delta.elapsed().as_secs_f64() * 1000.0);
+        }
+        typical_runs.sort_by(|a, b| a.total_cmp(b));
+        let typical_ms = typical_runs[typical_runs.len() / 2];
+
+        let hub_ms = if let Some(ref hub) = hub_note {
+            engine
+                .reconcile_links_delta(vid, &state, std::slice::from_ref(hub), &[])
+                .await
+                .unwrap();
+            let mut runs = Vec::new();
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                engine
+                    .reconcile_links_delta(vid, &state, std::slice::from_ref(hub), &[])
+                    .await
+                    .unwrap();
+                runs.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            runs.sort_by(|a, b| a.total_cmp(b));
+            Some(runs[runs.len() / 2])
+        } else {
+            None
+        };
+        let full_reads_delta = engine.store().link_reads.load(Ordering::Relaxed) - reads_before;
+        assert_eq!(full_reads_delta, 0);
+
+        // 4. Atomic-save watcher classification (.tmp + known dir) -> Unchanged (0 ms vs FullScan).
+        let tmp_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp_root.path().join("known_dir")).unwrap();
+        state.disk_dirs.lock().unwrap().insert("known_dir".into());
+        state.disk_dirs_scanned.store(true, Ordering::Release);
+        let t_watch = std::time::Instant::now();
+        let act = engine
+            .classify_touched_paths(
+                vid,
+                tmp_root.path(),
+                HashSet::from(["known_dir".to_string(), "known_dir/note.md.tmp".to_string()]),
+            )
+            .await;
+        let watch_ms = t_watch.elapsed().as_secs_f64() * 1000.0;
+        assert!(matches!(act, TouchedAction::Unchanged));
+
+        eprintln!(
+            "IA-2 BENCH (live otto.db copy: {note_count} notes, {link_count} links, root={root_path}):\n\
+             Clean cold hydration:          {hyd_ms:.2} ms (links_dirty={dirty_after_cold}, 0 link rows vs {link_count})\n\
+             BEFORE full reconcile_links:   {full_ms:.2} ms ({link_count} rows)\n\
+             AFTER typical 1-note ({typical_note}): {typical_ms:.3} ms (median/5, 0 full reads, {:.1}x)\n\
+             AFTER worst-case hub ({hub_note:?}): {hub_ms:?} ms\n\
+             AFTER atomic-save .tmp+dir:    {watch_ms:.3} ms -> Unchanged (vs FullScan)",
+            full_ms / typical_ms.max(0.001)
+        );
     }
 }

@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use dashmap::DashMap;
@@ -57,13 +57,28 @@ use crate::environments::shell_env::ShellEnvResolver;
 use crate::target::{ResolvedTarget, TargetManager};
 use crate::toolchains_catalog::{CatalogClient, CatalogSdkEntry, EcosystemKind, TargetPlatform};
 use crate::types::{
-    IdeEcosystemKind, IdeInstallJob, IdeInstalledSdk, IdeProjectEnvironment,
+    IdeEcosystemKind, IdeInstallJob, IdeInstallJobStatus, IdeInstalledSdk, IdeProjectEnvironment,
     IdeRegisterLocalSdkReq, IdeSshSpec, IdeTargetKind, IdeTargetSpec, IdeToolchainEcosystem,
     IdeToolchainsResp,
 };
 
 pub(super) const MAX_JOB_LOGS: usize = 400;
 pub(super) const MAX_FINISHED_JOBS: usize = 16;
+const LOCAL_TOOLCHAINS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_LOCAL_TOOLCHAINS_CACHE_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LocalToolchainsCacheKey {
+    project_roots: Vec<PathBuf>,
+    active_env_sig: String,
+    include_catalog: bool,
+    local_sdks_gen: u64,
+    custom_sdks_sig: String,
+    shell_path: Option<String>,
+    done_jobs_sig: String,
+}
+
+type LocalToolchainsCacheMap = HashMap<LocalToolchainsCacheKey, (Instant, IdeToolchainsResp)>;
 
 /// Manages SDK/LSP/DAP discovery and background installation jobs across
 /// local and remote SSH targets.
@@ -77,6 +92,7 @@ pub struct ToolchainManager {
     allow_test_loopback: Arc<AtomicBool>,
     local_sdks_cache: Arc<RwLock<Option<Vec<IdeInstalledSdk>>>>,
     local_sdks_gen: Arc<AtomicU64>,
+    local_list_cache: Arc<RwLock<LocalToolchainsCacheMap>>,
 }
 
 impl ToolchainManager {
@@ -94,6 +110,7 @@ impl ToolchainManager {
             allow_test_loopback: Arc::new(AtomicBool::new(false)),
             local_sdks_cache: Arc::new(RwLock::new(None)),
             local_sdks_gen: Arc::new(AtomicU64::new(1)),
+            local_list_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -124,6 +141,7 @@ impl ToolchainManager {
 
     async fn invalidate_local_sdks_cache(&self) {
         *self.local_sdks_cache.write().await = None;
+        self.local_list_cache.write().await.clear();
         self.local_sdks_gen.fetch_add(1, Ordering::Release);
     }
 
@@ -147,6 +165,7 @@ impl ToolchainManager {
         self.allow_test_loopback.store(true, Ordering::Relaxed);
         self.catalog
             .seed_cached_entry(platform, EcosystemKind::from(ecosystem), entry);
+        self.local_sdks_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn toolchains_dir(&self) -> PathBuf {
@@ -357,6 +376,54 @@ impl ToolchainManager {
         Ok(())
     }
 
+    fn build_local_cache_key(
+        &self,
+        active_env: Option<&IdeProjectEnvironment>,
+        custom_sdks: &HashMap<EcosystemKind, Vec<IdeInstalledSdk>>,
+        project_roots: &[PathBuf],
+        include_catalog: bool,
+        shell_path: Option<String>,
+    ) -> LocalToolchainsCacheKey {
+        let active_env_sig = active_env
+            .map(|e| serde_json::to_string(e).unwrap_or_default())
+            .unwrap_or_default();
+        let mut custom_entries: Vec<String> = Vec::new();
+        for (eco, list) in custom_sdks {
+            for sdk in list {
+                custom_entries.push(format!(
+                    "{}:{}:{}:{}",
+                    eco.as_str(),
+                    sdk.id,
+                    sdk.version,
+                    sdk.path
+                ));
+            }
+        }
+        custom_entries.sort();
+        let mut done_jobs: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|e| e.value().status == IdeInstallJobStatus::Done)
+            .map(|e| {
+                format!(
+                    "{}:{}",
+                    e.value().id,
+                    e.value().installed_path.as_deref().unwrap_or("")
+                )
+            })
+            .collect();
+        done_jobs.sort();
+        LocalToolchainsCacheKey {
+            project_roots: project_roots.to_vec(),
+            active_env_sig,
+            include_catalog,
+            local_sdks_gen: self.local_sdks_gen.load(Ordering::Acquire),
+            custom_sdks_sig: custom_entries.join("|"),
+            shell_path,
+            done_jobs_sig: done_jobs.join("|"),
+        }
+    }
+
     async fn list_local(
         &self,
         active_env: Option<&IdeProjectEnvironment>,
@@ -364,6 +431,25 @@ impl ToolchainManager {
         project_roots: Vec<PathBuf>,
         include_catalog: bool,
     ) -> Result<IdeToolchainsResp> {
+        let shell_path = self.shell_path();
+        let cache_key = self.build_local_cache_key(
+            active_env,
+            &custom_sdks,
+            &project_roots,
+            include_catalog,
+            shell_path.clone(),
+        );
+        if let Some(mut cached) = {
+            let guard = self.local_list_cache.read().await;
+            guard
+                .get(&cache_key)
+                .filter(|(at, _)| at.elapsed() < LOCAL_TOOLCHAINS_CACHE_TTL)
+                .map(|(_, resp)| resp.clone())
+        } {
+            cached.jobs = self.list_jobs();
+            return Ok(cached);
+        }
+
         let platform = TargetPlatform::host();
         let catalogs = if include_catalog {
             self.catalog.fetch_all(platform).await
@@ -372,7 +458,6 @@ impl ToolchainManager {
         };
         let roots = self.local_toolchain_roots();
         let env_clone = active_env.cloned();
-        let shell_path = self.shell_path();
 
         let (ecosystems, detected) = tokio::task::spawn_blocking(move || {
             let search_dirs = system_search_dirs_with_shell(shell_path.as_deref());
@@ -544,13 +629,29 @@ impl ToolchainManager {
         .await
         .map_err(|e| Error::Internal(format!("toolchain discovery task: {e}")))?;
 
-        Ok(IdeToolchainsResp {
+        let resp = IdeToolchainsResp {
             target_os: platform.os.as_str().to_string(),
             target_arch: platform.arch.as_str().to_string(),
             ecosystems,
             detected,
             jobs: self.list_jobs(),
-        })
+        };
+        {
+            let mut guard = self.local_list_cache.write().await;
+            guard.retain(|_, (at, _)| at.elapsed() < LOCAL_TOOLCHAINS_CACHE_TTL);
+            if !guard.contains_key(&cache_key) && guard.len() >= MAX_LOCAL_TOOLCHAINS_CACHE_ENTRIES
+            {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+            guard.insert(cache_key, (Instant::now(), resp.clone()));
+        }
+        Ok(resp)
     }
 
     async fn list_ssh(
@@ -626,3 +727,75 @@ impl ToolchainManager {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod list_local_cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_local_caches_within_ttl_and_invalidates_on_sdk_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ToolchainManager::new(tmp.path().to_path_buf());
+
+        let first = mgr
+            .list_local(None, HashMap::new(), vec![tmp.path().to_path_buf()], false)
+            .await
+            .unwrap();
+        assert_eq!(mgr.local_list_cache.read().await.len(), 1);
+
+        let t0 = Instant::now();
+        let second = mgr
+            .list_local(None, HashMap::new(), vec![tmp.path().to_path_buf()], false)
+            .await
+            .unwrap();
+        let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(first.ecosystems.len(), second.ecosystems.len());
+        assert_eq!(first.target_os, second.target_os);
+        assert!(
+            warm_ms < 50.0,
+            "warm list_local should hit cache without spawning probes: {warm_ms:.2}ms"
+        );
+
+        mgr.invalidate_local_sdks_cache().await;
+        assert!(
+            mgr.local_list_cache.read().await.is_empty(),
+            "invalidate_local_sdks_cache must clear local_list_cache"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "empirical before/after benchmark for IA-5 toolchains"]
+    async fn bench_ia5_toolchains_cold_vs_warm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ToolchainManager::new(tmp.path().to_path_buf());
+        let roots = vec![tmp.path().to_path_buf()];
+
+        let t0 = Instant::now();
+        let cold = mgr
+            .list_local(None, HashMap::new(), roots.clone(), false)
+            .await
+            .unwrap();
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let iters = 10;
+        let mut warm_times = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            let warm = mgr
+                .list_local(None, HashMap::new(), roots.clone(), false)
+                .await
+                .unwrap();
+            warm_times.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(warm.ecosystems.len(), cold.ecosystems.len());
+        }
+        warm_times.sort_by(|a, b| a.total_cmp(b));
+        let warm_med = warm_times[iters / 2];
+        eprintln!(
+            "IA-5 TOOLCHAINS BENCH (list_local, {} ecosystems):\n\
+             BEFORE (cold uncached): {cold_ms:.2} ms\n\
+             AFTER  (warm cached):   {warm_med:.4} ms ({:.1}x)",
+            cold.ecosystems.len(),
+            cold_ms / warm_med.max(0.0001)
+        );
+    }
+}

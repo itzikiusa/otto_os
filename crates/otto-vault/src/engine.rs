@@ -94,7 +94,7 @@ impl Drop for IndexRepair<'_> {
     fn drop(&mut self) {
         if !self.complete {
             self.state.invalidate();
-            self.state.links_dirty.store(true, Ordering::Relaxed);
+            self.state.mark_links_dirty_full();
             self.last_scan.store(0, Ordering::Relaxed);
             self.graph.fetch_add(1, Ordering::Relaxed);
         }
@@ -475,7 +475,8 @@ impl VaultEngine {
             return Ok(false);
         }
         let mut records = Vec::with_capacity(notes.len());
-        let (mut added, mut graph_changed) = (false, false);
+        let mut added_paths = Vec::new();
+        let mut graph_changed = false;
         {
             let cached = state.cache.read().unwrap();
             let Some(index) = cached.as_ref() else {
@@ -487,15 +488,18 @@ impl VaultEngine {
                     link.dst_path = index.resolver.resolve(&note.row.path, &link.raw_target);
                 }
                 let sig = graph_sig(note);
-                added |= old.is_none();
+                if old.is_none() {
+                    added_paths.push(note.row.path.clone());
+                }
                 graph_changed |= old.and_then(|r| r.graph_sig) != Some(sig);
                 let mut record = crate::index::IndexRecord::from_prepared(note);
                 record.graph_sig = Some(sig);
                 records.push(record);
             }
         }
+        let added = !added_paths.is_empty();
         if added {
-            state.links_dirty.store(true, Ordering::Relaxed);
+            state.mark_links_added(added_paths);
         }
         // A failed batch transaction rolled back (DB not ahead of the
         // caches): publish note by note instead, so one bad file costs only
@@ -609,7 +613,7 @@ impl VaultEngine {
             }
         }
         if added && !reconcile_added {
-            state.links_dirty.store(true, Ordering::Relaxed);
+            state.mark_links_added(std::iter::once(note.row.path.clone()));
         }
         let sig = graph_sig(&note);
         let tl_sig = crate::graph_build::tags_links_sig(&note);
@@ -665,24 +669,36 @@ impl VaultEngine {
         id: i64,
         state: &crate::index::IndexState,
     ) -> Result<()> {
-        let rows = self.store.all_links_full(id).await?;
-        let changed = {
-            let cache = state.cache.read().unwrap();
-            let index = cache
-                .as_ref()
-                .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
-            rows.into_iter()
-                .filter_map(|(rowid, src, raw, dst)| {
-                    let next = index.resolver.resolve(&src, &raw);
-                    (next != dst).then_some((rowid, next))
-                })
-                .collect::<Vec<_>>()
-        };
-        if changed.is_empty() {
-            return Ok(());
+        if state.reconcile_full(&self.store, id).await? {
+            self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
         }
-        self.store.update_link_destinations(id, &changed).await?;
-        self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) async fn reconcile_dirty_links(
+        &self,
+        id: i64,
+        state: &crate::index::IndexState,
+    ) -> Result<()> {
+        if state.reconcile_dirty(&self.store, id).await? {
+            self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn reconcile_links_delta(
+        &self,
+        id: i64,
+        state: &crate::index::IndexState,
+        added: &[String],
+        removed: &[String],
+    ) -> Result<()> {
+        if state
+            .reconcile_delta(&self.store, id, added, removed)
+            .await?
+        {
+            self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -815,6 +831,9 @@ impl VaultEngine {
         let lock = self.scan_lock(id);
         let _guard = lock.lock().await;
         let v = self.store.get_vault(id).await?;
+        if v.scan_state != "idle" || v.last_scan_at.is_none() {
+            self.index_state(id).mark_links_dirty_full();
+        }
         let root = PathBuf::from(&v.root_path);
         if !root.is_dir() {
             self.quiet_scans.lock().unwrap().remove(&id);
@@ -1007,13 +1026,21 @@ impl VaultEngine {
             if verified.is_empty() {
                 continue;
             }
-            let added = state.cache.read().unwrap().as_ref().is_some_and(|cache| {
-                verified
-                    .iter()
-                    .any(|(rel, ..)| !cache.records.contains_key(rel))
-            });
-            if added {
-                state.links_dirty.store(true, Ordering::Relaxed);
+            let added_files: Vec<String> = state
+                .cache
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|cache| {
+                    verified
+                        .iter()
+                        .filter(|(rel, ..)| !cache.records.contains_key(rel))
+                        .map(|(rel, ..)| rel.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !added_files.is_empty() {
+                state.mark_links_added(added_files);
             }
             let mut repair = IndexRepair {
                 state: &state,
@@ -1071,7 +1098,7 @@ impl VaultEngine {
                 if notes.is_empty() && files.is_empty() {
                     continue;
                 }
-                state.links_dirty.store(true, Ordering::Relaxed);
+                state.mark_links_removed(notes.iter().chain(files.iter()).cloned());
                 let mut repair = IndexRepair {
                     state: &state,
                     last_scan: self.last_scan_cell(id),
@@ -1094,11 +1121,11 @@ impl VaultEngine {
                 repair.complete = true;
             }
         }
-        if state.links_dirty.load(Ordering::Relaxed) {
+        if state.links_dirty.load(Ordering::Acquire) {
             let _publication = state.publication.lock().await;
             state.check_active()?;
-            self.reconcile_links(id, &state).await?;
-            state.links_dirty.store(false, Ordering::Relaxed);
+            self.reconcile_dirty_links(id, &state).await?;
+            state.clear_links_dirty();
         }
         if incomplete {
             return Err(Error::Conflict(
@@ -1228,13 +1255,21 @@ impl VaultEngine {
                 state.check_active()?;
                 verified.retain(|(rel, ..)| !state.changed_since(rel, epoch));
                 if !verified.is_empty() {
-                    let added = state.cache.read().unwrap().as_ref().is_some_and(|cache| {
-                        verified
-                            .iter()
-                            .any(|(rel, ..)| !cache.records.contains_key(rel))
-                    });
-                    if added {
-                        state.links_dirty.store(true, Ordering::Relaxed);
+                    let added_files: Vec<String> = state
+                        .cache
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .map(|cache| {
+                            verified
+                                .iter()
+                                .filter(|(rel, ..)| !cache.records.contains_key(rel))
+                                .map(|(rel, ..)| rel.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !added_files.is_empty() {
+                        state.mark_links_added(added_files);
                     }
                     let mut repair = IndexRepair {
                         state: &state,
@@ -1282,7 +1317,7 @@ impl VaultEngine {
                 notes.retain(|rel| !state.changed_since(rel, epoch));
                 files.retain(|rel| !state.changed_since(rel, epoch));
                 if !notes.is_empty() || !files.is_empty() {
-                    state.links_dirty.store(true, Ordering::Relaxed);
+                    state.mark_links_removed(notes.iter().chain(files.iter()).cloned());
                     let mut repair = IndexRepair {
                         state: &state,
                         last_scan: self.last_scan_cell(id),
@@ -1305,11 +1340,11 @@ impl VaultEngine {
             }
         }
 
-        if state.links_dirty.load(Ordering::Relaxed) {
+        if state.links_dirty.load(Ordering::Acquire) {
             let _publication = state.publication.lock().await;
             state.check_active()?;
-            self.reconcile_links(id, &state).await?;
-            state.links_dirty.store(false, Ordering::Relaxed);
+            self.reconcile_dirty_links(id, &state).await?;
+            state.clear_links_dirty();
         }
 
         if incomplete {
@@ -2047,7 +2082,8 @@ impl VaultEngine {
             .expect("publication owns cache")
             .upsert(crate::index::IndexRecord::file(rel.clone()));
         if added {
-            self.reconcile_links(id, &state).await?;
+            self.reconcile_links_delta(id, &state, std::slice::from_ref(&rel), &[])
+                .await?;
         }
         self.generation(id).fetch_add(1, Ordering::Relaxed);
         repair.complete = true;
@@ -2157,9 +2193,17 @@ impl VaultEngine {
                     *state.disk_dir_children.lock().unwrap() = rebuild_disk_dir_children(&dirs);
                 }
             }
-            if !removed_notes.is_empty() {
-                self.reconcile_links(id, &state).await?;
-                self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+            if !removed_notes.is_empty() || !removed_files.is_empty() {
+                let removed_all: Vec<String> = removed_notes
+                    .iter()
+                    .chain(removed_files.iter())
+                    .cloned()
+                    .collect();
+                self.reconcile_links_delta(id, &state, &[], &removed_all)
+                    .await?;
+                if !removed_notes.is_empty() {
+                    self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+                }
             }
             self.generation(id).fetch_add(1, Ordering::Relaxed);
             Ok::<_, Error>(())
@@ -2319,7 +2363,7 @@ impl VaultEngine {
         // …and AFTER it: every rewritten raw is checked against this so a
         // shortened form can never land on a different note (a same-folder
         // or now-ambiguous basename wins over the moved target).
-        let mut ix_after = ix_before.clone();
+        let mut ix_after = (*ix_before).clone();
         for (old, new) in &moved {
             ix_after.remove(old);
             ix_after.insert(new.clone());

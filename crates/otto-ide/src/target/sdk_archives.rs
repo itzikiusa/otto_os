@@ -1,10 +1,12 @@
 //! Virtual Java archive (`jar:file://...!/...`, `src.zip!/...`, `jdt://...`)
 //! readers and JDK `src.zip` / Maven / Gradle source-jar discovery.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 use otto_core::{Error, Result};
 use tokio::process::Command;
@@ -140,11 +142,25 @@ async fn read_jdt_uri(
         let mod_entry = validate_archive_entry(&format!("{container}/{rel_java}"))?;
         let flat_entry = validate_archive_entry(&rel_java)?;
         for src_zip in discover_jdk_src_zips_with_env(readonly_roots, None) {
-            if let Ok(bytes) = extract_zip_entry(&src_zip, &mod_entry, is_root_user).await {
-                return build_java_virtual_resp(original_uri.to_string(), &bytes);
-            }
-            if let Ok(bytes) = extract_zip_entry(&src_zip, &flat_entry, is_root_user).await {
-                return build_java_virtual_resp(original_uri.to_string(), &bytes);
+            let src_zip_c = src_zip.clone();
+            let mod_c = mod_entry.clone();
+            let flat_c = flat_entry.clone();
+            let hit = tokio::task::spawn_blocking(move || {
+                if cached_zip_contains(&src_zip_c, &mod_c) {
+                    Some(mod_c)
+                } else if cached_zip_contains(&src_zip_c, &flat_c) {
+                    Some(flat_c)
+                } else {
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(entry) = hit {
+                if let Ok(bytes) = extract_zip_entry(&src_zip, &entry, is_root_user).await {
+                    return build_java_virtual_resp(original_uri.to_string(), &bytes);
+                }
             }
         }
     }
@@ -177,8 +193,15 @@ async fn read_archive_member_or_javap(
     is_root_user: bool,
 ) -> Result<IdeFileReadResp> {
     if entry.ends_with(".java") {
-        if let Ok(bytes) = extract_zip_entry(archive, entry, is_root_user).await {
-            return build_java_virtual_resp(display_path, &bytes);
+        let arch_c = archive.to_path_buf();
+        let entry_c = entry.to_string();
+        let has = tokio::task::spawn_blocking(move || cached_zip_contains(&arch_c, &entry_c))
+            .await
+            .unwrap_or(true);
+        if has {
+            if let Ok(bytes) = extract_zip_entry(archive, entry, is_root_user).await {
+                return build_java_virtual_resp(display_path, &bytes);
+            }
         }
     }
 
@@ -190,12 +213,28 @@ async fn read_archive_member_or_javap(
         })
         .unwrap_or_else(|| entry.to_string());
     if let Some(sources_jar) = locate_sibling_sources_jar(archive) {
-        if let Ok(bytes) = extract_zip_entry(&sources_jar, &java_entry, is_root_user).await {
-            return build_java_virtual_resp(display_path, &bytes);
+        let sj_c = sources_jar.clone();
+        let je_c = java_entry.clone();
+        let has = tokio::task::spawn_blocking(move || cached_zip_contains(&sj_c, &je_c))
+            .await
+            .unwrap_or(true);
+        if has {
+            if let Ok(bytes) = extract_zip_entry(&sources_jar, &java_entry, is_root_user).await {
+                return build_java_virtual_resp(display_path, &bytes);
+            }
         }
     }
-    if let Ok(bytes) = extract_zip_entry(archive, &java_entry, is_root_user).await {
-        return build_java_virtual_resp(display_path, &bytes);
+    {
+        let arch_c = archive.to_path_buf();
+        let je_c = java_entry.clone();
+        let has = tokio::task::spawn_blocking(move || cached_zip_contains(&arch_c, &je_c))
+            .await
+            .unwrap_or(true);
+        if has {
+            if let Ok(bytes) = extract_zip_entry(archive, &java_entry, is_root_user).await {
+                return build_java_virtual_resp(display_path, &bytes);
+            }
+        }
     }
 
     let fqcn = java_entry
@@ -413,6 +452,146 @@ pub(crate) fn discover_jdk_src_zips_with_env(
         push_if_file(PathBuf::from(fixed));
     }
     out
+}
+
+const MAX_ZIP_INDEX_CACHE_ENTRIES: usize = 1024;
+
+/// Pure-Rust mtime-cached ZIP/JAR central-directory index.
+///
+/// Built once per `(canonical_path, mtime_ns, len)` without decompressing payloads,
+/// eliminating O(jars * fqns) `/usr/bin/unzip -p` miss spawns during Java navigation
+/// and virtual archive reads.
+pub(crate) struct CachedZipIndex {
+    fingerprint: (u128, u64),
+    /// `false` when the archive could not be indexed completely (e.g. ZIP64 >4 GiB),
+    /// causing membership checks to fall back conservatively to extraction.
+    complete: bool,
+    pub(crate) entries: HashSet<String>,
+    pub(crate) classes: HashSet<String>,
+    /// Module-stripped `.java` relative path (`java/util/List.java`) -> full archive
+    /// entry path (`java.base/java/util/List.java`) for O(1) JDK `src.zip` lookup.
+    java_by_rel: HashMap<String, String>,
+}
+
+impl CachedZipIndex {
+    pub(crate) fn contains_entry(&self, entry: &str) -> bool {
+        !self.complete || self.entries.contains(entry)
+    }
+
+    pub(crate) fn resolve_jdk_java_entry(&self, rel_java: &str) -> Option<String> {
+        for prefix in ["java.base/", "java.logging/", "java.sql/", "java.net.http/"] {
+            let cand = format!("{prefix}{rel_java}");
+            if self.entries.contains(&cand) {
+                return Some(cand);
+            }
+        }
+        if self.entries.contains(rel_java) {
+            return Some(rel_java.to_string());
+        }
+        self.java_by_rel.get(rel_java).cloned()
+    }
+}
+
+type ZipIndexCacheMap = HashMap<PathBuf, (u64, Arc<CachedZipIndex>)>;
+
+static ZIP_INDEX_CACHE: OnceLock<RwLock<ZipIndexCacheMap>> = OnceLock::new();
+static ZIP_INDEX_TICK: AtomicU64 = AtomicU64::new(1);
+
+#[allow(clippy::disallowed_methods)]
+fn archive_fingerprint(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((mtime, meta.len()))
+}
+
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn cached_zip_index(archive: &Path) -> Option<Arc<CachedZipIndex>> {
+    let fp = archive_fingerprint(archive)?;
+    let key = archive.to_path_buf();
+    let cache = ZIP_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|(_, idx)| idx.fingerprint == fp)
+        .map(|(_, idx)| Arc::clone(idx))
+    {
+        return Some(hit);
+    }
+
+    let built = match crate::java_workspace::read_zip_central_dir_entries(archive) {
+        Ok(raw_entries) => {
+            let complete = !(raw_entries.is_empty() && fp.1 >= u32::MAX as u64);
+            let mut entries = HashSet::with_capacity(raw_entries.len());
+            let mut classes = HashSet::new();
+            let mut java_by_rel = HashMap::new();
+            for entry in raw_entries {
+                if let Some(no_ext) = entry.strip_suffix(".class") {
+                    let rel = no_ext
+                        .strip_prefix("META-INF/versions/")
+                        .and_then(|r| r.split_once('/').map(|(_, rest)| rest))
+                        .unwrap_or(no_ext);
+                    if rel != "module-info"
+                        && rel != "package-info"
+                        && !rel.starts_with("META-INF/")
+                    {
+                        classes.insert(rel.replace(['/', '$'], "."));
+                        if !rel.contains('$') {
+                            classes.insert(rel.replace('/', "."));
+                        }
+                    }
+                } else if entry.ends_with(".java") {
+                    if let Some((first, after)) = entry.split_once('/') {
+                        if first.contains('.') && !after.is_empty() {
+                            java_by_rel
+                                .entry(after.to_string())
+                                .or_insert_with(|| entry.clone());
+                        }
+                    }
+                }
+                entries.insert(entry);
+            }
+            Arc::new(CachedZipIndex {
+                fingerprint: fp,
+                complete,
+                entries,
+                classes,
+                java_by_rel,
+            })
+        }
+        Err(_) => Arc::new(CachedZipIndex {
+            fingerprint: fp,
+            complete: false,
+            entries: HashSet::new(),
+            classes: HashSet::new(),
+            java_by_rel: HashMap::new(),
+        }),
+    };
+
+    let tick = ZIP_INDEX_TICK.fetch_add(1, Ordering::Relaxed);
+    let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(&key) && map.len() >= MAX_ZIP_INDEX_CACHE_ENTRIES {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (t, _))| *t)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, (tick, Arc::clone(&built)));
+    Some(built)
+}
+
+pub(crate) fn cached_zip_contains(archive: &Path, entry: &str) -> bool {
+    cached_zip_index(archive).is_some_and(|idx| idx.contains_entry(entry))
 }
 
 fn find_jar_by_name(

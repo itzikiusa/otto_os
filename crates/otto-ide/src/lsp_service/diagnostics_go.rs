@@ -1,9 +1,10 @@
 //! Go syntax, unused-import, and unimported-qualifier diagnostics with Go module
 //! `/vN` major-version, `.vN`, hyphenated repo, and on-disk `package <name>` resolution.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -14,11 +15,57 @@ use tokio::process::Command;
 use crate::types::{IdeDiagnostic, IdeQuickFix, IdeTextEdit};
 
 use super::code_mask_for_line;
+use super::diagnostics_polyglot::{
+    begin_supersede, diag_cache_get, diag_cache_put, diag_content_hash, diag_env_fingerprint,
+    SubprocDiagKey,
+};
 use super::go_mod_nav::{
     candidate_go_import_identifiers, parse_go_imports, read_declared_go_package_name,
 };
 use super::go_mod_resolve::{resolve_go_package_dirs_with_ctx, GoResolveContext};
 use super::java_diag::make_delete_line_edit;
+
+#[cfg(test)]
+static GOFMT_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+const MAX_GO_DIAG_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GoFullDiagKey {
+    path: String,
+    content_hash: [u8; 32],
+    roots_sig: String,
+}
+
+#[derive(Clone)]
+struct GoFullDiagEntry {
+    tick: u64,
+    watch_gen: Option<u64>,
+    dir_stamp: Option<SystemTime>,
+    diags: Vec<IdeDiagnostic>,
+}
+
+static GO_FULL_DIAG_CACHE: OnceLock<Mutex<HashMap<GoFullDiagKey, GoFullDiagEntry>>> =
+    OnceLock::new();
+static GO_FULL_DIAG_TICK: AtomicU64 = AtomicU64::new(1);
+
+fn go_roots_sig(
+    project_roots: &[PathBuf],
+    readonly_roots: &[PathBuf],
+    env_map: &BTreeMap<String, String>,
+) -> String {
+    let mut s = diag_env_fingerprint(env_map);
+    for r in project_roots {
+        s.push('|');
+        s.push_str(&r.to_string_lossy());
+    }
+    s.push_str("||");
+    for r in readonly_roots {
+        s.push('|');
+        s.push_str(&r.to_string_lossy());
+    }
+    s
+}
 
 const COMMON_GO_STDLIB: &[(&str, &str)] = &[
     ("atomic", "sync/atomic"),
@@ -69,7 +116,36 @@ pub(crate) async fn analyze_go_diagnostics(
     readonly_roots: &[PathBuf],
     env_map: &BTreeMap<String, String>,
 ) -> Vec<IdeDiagnostic> {
-    let out = run_gofmt_syntax_check(content, env_map).await;
+    let content_hash = diag_content_hash(content);
+    let full_key = GoFullDiagKey {
+        path: path.to_string(),
+        content_hash,
+        roots_sig: go_roots_sig(project_roots, readonly_roots, env_map),
+    };
+    let current_watch_gen = (!project_roots.is_empty())
+        .then(|| crate::fs_watch::watched_roots_generation(project_roots))
+        .flatten();
+    let has_parent = Path::new(path)
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty());
+
+    let cached_entry = {
+        let cache = GO_FULL_DIAG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_mut(&full_key).map(|entry| {
+            entry.tick = GO_FULL_DIAG_TICK.fetch_add(1, Ordering::Relaxed);
+            entry.clone()
+        })
+    };
+    if let Some(ref hit) = cached_entry {
+        if !has_parent || (current_watch_gen.is_some() && hit.watch_gen == current_watch_gen) {
+            return hit.diags.clone();
+        }
+    }
+
+    let Some(out) = run_gofmt_syntax_check(path, content, content_hash, env_map).await else {
+        return Vec::new();
+    };
     if !out.is_empty() {
         return out;
     }
@@ -79,17 +155,53 @@ pub(crate) async fn analyze_go_diagnostics(
     let project_roots_owned = project_roots.to_vec();
     let readonly_roots_owned = readonly_roots.to_vec();
     let env_owned = env_map.clone();
-    tokio::task::spawn_blocking(move || {
-        analyze_go_diagnostics_sync(
+    let (diags, dir_stamp) = tokio::task::spawn_blocking(move || {
+        let dir_stamp = Path::new(&path_owned)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|p| {
+                let d = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                d.is_dir().then(|| compute_go_dir_stamp(&d)).flatten()
+            });
+        if let Some(ref hit) = cached_entry {
+            if hit.dir_stamp == dir_stamp {
+                return (hit.diags.clone(), dir_stamp);
+            }
+        }
+        let diags = analyze_go_diagnostics_sync(
             &path_owned,
             &content_owned,
             &project_roots_owned,
             &readonly_roots_owned,
             &env_owned,
-        )
+        );
+        (diags, dir_stamp)
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_default();
+
+    let tick = GO_FULL_DIAG_TICK.fetch_add(1, Ordering::Relaxed);
+    let cache = GO_FULL_DIAG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&full_key) && guard.len() >= MAX_GO_DIAG_CACHE_ENTRIES {
+        if let Some(oldest) = guard
+            .iter()
+            .min_by_key(|(_, e)| e.tick)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(
+        full_key,
+        GoFullDiagEntry {
+            tick,
+            watch_gen: current_watch_gen,
+            dir_stamp,
+            diags: diags.clone(),
+        },
+    );
+    diags
 }
 
 fn analyze_go_diagnostics_sync(
@@ -401,9 +513,22 @@ pub(crate) fn make_go_add_import_edit(path: &str, lines: &[&str], pkg_path: &str
 }
 
 async fn run_gofmt_syntax_check(
+    path: &str,
     content: &str,
+    content_hash: [u8; 32],
     env_map: &BTreeMap<String, String>,
-) -> Vec<IdeDiagnostic> {
+) -> Option<Vec<IdeDiagnostic>> {
+    let key = SubprocDiagKey {
+        kind: "gofmt",
+        path: path.to_string(),
+        content_hash,
+        extra: diag_env_fingerprint(env_map),
+    };
+    if let Some(cached) = diag_cache_get(&key, None) {
+        return Some(cached);
+    }
+
+    let token = begin_supersede("gofmt", path, content_hash);
     static GOFMT_BIN: OnceLock<PathBuf> = OnceLock::new();
     let gofmt_bin = GOFMT_BIN.get_or_init(|| {
         crate::toolchains::find_executable_in(&crate::toolchains::system_search_dirs(), &["gofmt"])
@@ -418,40 +543,50 @@ async fn run_gofmt_syntax_check(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let Ok(mut child) = cmd.spawn() else {
-        return Vec::new();
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(content.as_bytes()).await;
-    }
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(2), child.wait_with_output()).await
-    else {
-        return Vec::new();
-    };
-    if out.status.success() {
-        return Vec::new();
-    }
-    static RE_GOFMT: OnceLock<Regex> = OnceLock::new();
-    let re = RE_GOFMT.get_or_init(|| Regex::new(r":(\d+):(\d+):\s*(.+)$").unwrap());
-    let mut diags = Vec::new();
-    for line in String::from_utf8_lossy(&out.stderr).lines() {
-        if let Some(cap) = re.captures(line) {
-            let ln: u32 = cap[1].parse().unwrap_or(1);
-            let col: u32 = cap[2].parse().unwrap_or(1);
-            diags.push(IdeDiagnostic {
-                line: ln,
-                col,
-                end_line: ln,
-                end_col: col + 1,
-                severity: "error".into(),
-                code: "syntax_error".into(),
-                source: "gofmt".into(),
-                message: cap[3].trim().to_string(),
-                quick_fixes: Vec::new(),
-            });
-        }
-    }
-    diags
+    let content_bytes = content.as_bytes();
+    let diags = token
+        .run_cancellable(async move {
+            #[cfg(test)]
+            GOFMT_SPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
+            let Ok(mut child) = cmd.spawn() else {
+                return Vec::new();
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(content_bytes).await;
+            }
+            let Ok(Ok(out)) =
+                tokio::time::timeout(Duration::from_secs(2), child.wait_with_output()).await
+            else {
+                return Vec::new();
+            };
+            if out.status.success() {
+                return Vec::new();
+            }
+            static RE_GOFMT: OnceLock<Regex> = OnceLock::new();
+            let re = RE_GOFMT.get_or_init(|| Regex::new(r":(\d+):(\d+):\s*(.+)$").unwrap());
+            let mut diags = Vec::new();
+            for line in String::from_utf8_lossy(&out.stderr).lines() {
+                if let Some(cap) = re.captures(line) {
+                    let ln: u32 = cap[1].parse().unwrap_or(1);
+                    let col: u32 = cap[2].parse().unwrap_or(1);
+                    diags.push(IdeDiagnostic {
+                        line: ln,
+                        col,
+                        end_line: ln,
+                        end_col: col + 1,
+                        severity: "error".into(),
+                        code: "syntax_error".into(),
+                        source: "gofmt".into(),
+                        message: cap[3].trim().to_string(),
+                        quick_fixes: Vec::new(),
+                    });
+                }
+            }
+            diags
+        })
+        .await?;
+    diag_cache_put(key, diags.clone());
+    Some(diags)
 }
 
 const MAX_GO_SIBLING_CACHE_DIRS: usize = 128;
@@ -847,6 +982,49 @@ mod sibling_decl_tests {
                 .iter()
                 .any(|d| d.message.contains("undefined: client")),
             "unexpected diags: {diags:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_go_diagnostics_hits_cache_with_zero_gofmt_spawns() {
+        let path = "cached_repeat_test.go";
+        let src = "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"ok\") }\n";
+        let env = BTreeMap::new();
+
+        let d1 = analyze_go_diagnostics(path, src, &[], &[], &env).await;
+        let spawns_after_cold = GOFMT_SPAWN_COUNT.load(Ordering::Relaxed);
+        let d2 = analyze_go_diagnostics(path, src, &[], &[], &env).await;
+        let spawns_after_warm = GOFMT_SPAWN_COUNT.load(Ordering::Relaxed);
+        assert_eq!(d1.len(), d2.len());
+        assert_eq!(
+            spawns_after_cold, spawns_after_warm,
+            "repeat unchanged Go diagnostic must spawn 0 gofmt processes"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "empirical before/after benchmark for IA-5 Go diagnostics"]
+    async fn bench_ia5_go_diagnostics_cold_vs_cached() {
+        let path = "bench_ia5_go_file.go";
+        let src = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hello\")\n}\n";
+        let env = BTreeMap::new();
+
+        let t0 = std::time::Instant::now();
+        let d1 = analyze_go_diagnostics(path, src, &[], &[], &env).await;
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let spawns_before = GOFMT_SPAWN_COUNT.load(Ordering::Relaxed);
+        let t1 = std::time::Instant::now();
+        let d2 = analyze_go_diagnostics(path, src, &[], &[], &env).await;
+        let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let warm_spawns = GOFMT_SPAWN_COUNT.load(Ordering::Relaxed) - spawns_before;
+        assert_eq!(d1.len(), d2.len());
+        assert_eq!(warm_spawns, 0);
+        eprintln!(
+            "IA-5 GO DIAG BENCH:\n\
+             BEFORE (cold gofmt spawn): {cold_ms:.2} ms\n\
+             AFTER  (warm cached, 0 spawns): {warm_ms:.4} ms ({:.1}x)",
+            cold_ms / warm_ms.max(0.0001)
         );
     }
 }
