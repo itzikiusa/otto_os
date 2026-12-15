@@ -126,11 +126,34 @@ pub async fn search(
                     _ => vec![ws_id.clone()],
                 };
                 async move {
-                    let mut rows = Vec::new();
-                    for ws in &wss {
-                        let found = otto_state::search::search(&pool, source, ws, &q, CAP).await;
-                        rows.extend(found.unwrap_or_default());
-                    }
+                    let mut rows = if wss.len() <= 1 {
+                        if let Some(ws) = wss.first() {
+                            otto_state::search::search(&pool, source, ws, &q, CAP)
+                                .await
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        let per_ws = futures_util::future::join_all(wss.iter().map(|ws| {
+                            let (pool, q) = (pool.clone(), q.clone());
+                            async move {
+                                otto_state::search::search(&pool, source, ws, &q, CAP)
+                                    .await
+                                    .unwrap_or_default()
+                            }
+                        }))
+                        .await;
+                        let mut out = Vec::with_capacity(CAP);
+                        for found in per_ws {
+                            out.extend(found);
+                            if out.len() >= CAP {
+                                out.truncate(CAP);
+                                break;
+                            }
+                        }
+                        out
+                    };
                     rows.truncate(CAP);
                     let actions: &[&str] = match source {
                         otto_state::search::Source::Story => {
@@ -214,7 +237,14 @@ pub async fn search(
                     ..Default::default()
                 };
                 vault
-                    .search(ws.as_str(), v.id, &req)
+                    .search_with_opts(
+                        ws.as_str(),
+                        v.id,
+                        &req,
+                        otto_vault::types::SearchOpts {
+                            include_snippets: false,
+                        },
+                    )
                     .await
                     .unwrap_or_default()
                     .into_iter()

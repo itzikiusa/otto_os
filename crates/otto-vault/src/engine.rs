@@ -2506,7 +2506,23 @@ impl VaultEngine {
         id: i64,
         req: &SearchReq,
     ) -> Result<Vec<SearchHit>> {
-        Ok(self.search_page(ws, id, req).await?.hits)
+        self.search_with_opts(ws, id, req, SearchOpts::default())
+            .await
+    }
+
+    /// Like [`Self::search`], with caller-controlled options (e.g.
+    /// `include_snippets: false` to skip `.md` disk reads when the caller
+    /// discards snippets). Also skips the `search_index_status` query since
+    /// only hits are returned.
+    pub async fn search_with_opts(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+        opts: SearchOpts,
+    ) -> Result<Vec<SearchHit>> {
+        let (hits, _) = self.search_hits_inner(ws, id, req, opts).await?;
+        Ok(hits)
     }
 
     /// [`Self::search`] plus the index completeness the hits were drawn from.
@@ -2516,6 +2532,34 @@ impl VaultEngine {
         id: i64,
         req: &SearchReq,
     ) -> Result<SearchPage> {
+        self.search_page_with_opts(ws, id, req, SearchOpts::default())
+            .await
+    }
+
+    /// [`Self::search_page`] with caller-controlled [`SearchOpts`].
+    pub async fn search_page_with_opts(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+        opts: SearchOpts,
+    ) -> Result<SearchPage> {
+        let (hits, has_text) = self.search_hits_inner(ws, id, req, opts).await?;
+        let index = if !has_text {
+            None
+        } else {
+            self.search_index_status(id).await
+        };
+        Ok(SearchPage { hits, index })
+    }
+
+    async fn search_hits_inner(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+        opts: SearchOpts,
+    ) -> Result<(Vec<SearchHit>, bool)> {
         let v = self.get_scoped(ws, id).await?;
         self.ensure_fresh(id);
         let limit = if req.limit == 0 || req.limit > 200 {
@@ -2551,8 +2595,9 @@ impl VaultEngine {
             links_to: links_to.as_deref().filter(|l| !l.is_empty()),
         };
         use crate::store::SearchMode;
+        let has_text = !text.trim().is_empty();
         let mut fts_page = None;
-        let hits = if !text.trim().is_empty() && self.fts_ready().await {
+        let hits = if has_text && self.fts_ready().await {
             let expr = fts_expr(&text);
             let got = if expr.is_empty() {
                 Vec::new()
@@ -2572,7 +2617,7 @@ impl VaultEngine {
             } else {
                 got
             }
-        } else if !text.trim().is_empty() {
+        } else if has_text {
             self.store
                 .search_filtered(id, SearchMode::Like(&text), &filters, limit)
                 .await?
@@ -2591,15 +2636,12 @@ impl VaultEngine {
                 reserved,
             })
             .collect();
-        if let Some(expr) = fts_page {
-            self.fill_snippets(&v.root_path, &expr, &mut hits).await;
+        if opts.include_snippets {
+            if let Some(expr) = fts_page {
+                self.fill_snippets(&v.root_path, &expr, &mut hits).await;
+            }
         }
-        let index = if text.trim().is_empty() {
-            None
-        } else {
-            self.search_index_status(id).await
-        };
-        Ok(SearchPage { hits, index })
+        Ok((hits, has_text))
     }
 
     pub async fn switcher(self: &Arc<Self>, ws: &str, id: i64, q: &str) -> Result<Vec<SwitchHit>> {
@@ -3904,6 +3946,195 @@ mod asset_read_tests {
             .await
             .unwrap();
         assert_eq!(paths(links_to), vec!["ops/runbook.md"]);
+    }
+
+    #[tokio::test]
+    async fn search_links_to_variants_and_skip_snippets_parity() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        std::fs::create_dir_all(root.join("svc/sub")).unwrap();
+        std::fs::create_dir_all(root.join("other/sub")).unwrap();
+        std::fs::write(
+            root.join("svc/sub/api.md"),
+            "---\ntype: service\nstatus: stable\n---\n# Service API\n\nPrimary endpoint specification.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("other/sub/api.md"),
+            "---\ntype: service\nstatus: draft\n---\n# Other API\n\nSecondary endpoint specification.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("caller-svc.md"),
+            "# Caller Svc\n\nLinks to [[svc/sub/api.md]] and [[ghost-target]].\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("caller-other.md"),
+            "# Caller Other\n\nLinks to [other](other/sub/api.md).\n",
+        )
+        .unwrap();
+
+        let pool = otto_state::db::test_pool().await;
+        let eng = Arc::new(VaultEngine::new(pool));
+        let v = eng
+            .register(
+                "ws1",
+                "Vault",
+                Some(root.to_str().unwrap().to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        eng.scan(v.id).await.unwrap();
+        let paths = |hits: Vec<SearchHit>| -> Vec<String> {
+            let mut p: Vec<String> = hits.into_iter().map(|h| h.path).collect();
+            p.sort();
+            p
+        };
+
+        // 1. Exact path with slash + .md
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:svc/sub/api.md".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-svc.md"]
+        );
+        // 2. Suffix path with slash + .md matches both svc/sub/api.md and other/sub/api.md
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:sub/api.md".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-other.md", "caller-svc.md"]
+        );
+        // 3. Path with slash, without .md
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:other/sub/api".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-other.md"]
+        );
+        // 4. Bare filename with .md and without .md
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:api.md".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-other.md", "caller-svc.md"]
+        );
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:api".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-other.md", "caller-svc.md"]
+        );
+        // 5. Unresolved raw_target match
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:ghost-target".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-svc.md"]
+        );
+        // 6. Creating ghost-target.md reconciles the unresolved link via indexed links_mentioning
+        eng.write_note(
+            "ws1",
+            v.id,
+            "ghost-target.md",
+            "# Ghost\n\nNow exists.\n",
+            None,
+        )
+        .await
+        .unwrap();
+        let out = eng.store.outgoing(v.id, "caller-svc.md").await.unwrap();
+        assert!(
+            out.iter().any(|l| l.raw_target == "ghost-target"
+                && l.dst_path.as_deref() == Some("ghost-target.md")),
+            "newly created note should resolve existing link via links_mentioning: {out:?}"
+        );
+
+        // 7. include_snippets: false skips disk reads (leaves snippets empty & does not touch snippet_cache)
+        let req = SearchReq {
+            query: "endpoint".into(),
+            limit: 10,
+            ..Default::default()
+        };
+        let fast_hits = eng
+            .search_with_opts(
+                "ws1",
+                v.id,
+                &req,
+                SearchOpts {
+                    include_snippets: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fast_hits.len(), 2);
+        assert!(
+            fast_hits.iter().all(|h| h.snippet.is_empty()),
+            "include_snippets=false must not read snippets: {fast_hits:?}"
+        );
+        assert!(
+            eng.search_index.snippet_cache.lock().unwrap().is_empty(),
+            "include_snippets=false must not touch fill_snippets / snippet_cache"
+        );
+        // With snippets enabled, same hit paths & populated snippets
+        let full_hits = eng.search("ws1", v.id, &req).await.unwrap();
+        assert_eq!(paths(fast_hits), paths(full_hits.clone()));
+        assert!(full_hits.iter().any(|h| !h.snippet.is_empty()));
     }
 }
 
