@@ -7,6 +7,12 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.0
 
+- **Major end-to-end performance overhaul.** Faster across every core workflow:
+  - **Connections & Database Explorer:** Zero-round-trip MySQL/Postgres capabilities and folder expansion, pre-tunnel schema caching, enforced lazy autocomplete, deferred table-metadata loading on `SELECT` (eliminating connection-pool timeout toasts), 1-RTT unprepared MySQL catalogs, shared SSH/SFTP control sockets, and batched query history, watch-target, and saved-query loading.
+  - **Agents, Terminals & Startup:** Instant return and smooth resize with 8+ open agent terminals (enlarged terminal park, zero-IPC mirror shallow attach, coalesced `vt100` rewrap, and layout-preserving hidden slots), immediate post-launch agent connectivity without false-ready restarts or dropped first keystrokes, O(1) byte-offset live transcript tailing, zero-clone 31 Hz streaming overlays, native macOS process discovery without `ps`/`lsof` spawns, and an idle daemon cache janitor reclaiming 50–150+ MiB of inactive memory.
+  - **Navigation, Git, Vault & Platform Services:** 12-module Keep-Alive with automatic hidden-poller suspension (`0` background SQL, `kubectl`, or transcript polls while hidden), non-blocking Bitbucket PR aggregation and stat-cached Git status/worktrees, 110 MB `otto.db` index migrations and targeted Vault link reconciliation, global single-flight Keychain caching, cached Jira/Confluence/Simulator/Voice/Insights lookups, and a `<30s` deterministic performance regression guard suite running locally and in CI.
+- **Browser, API Client, MCP & Terminal links.** Open connected Mac and device files in isolated tabs, keep API request controls visible, add scoped MCP tool selection, and route terminal links once through the active pane.
+
 #### 0.8.0-rc.5
 
 - **Open connections in one click or tap.** Pinned and recent targets come first. Search by name, host, engine or environment, and use the info button to check a target before connecting.
@@ -27,15 +33,11 @@ from this file (`packaging/release-manifest.py notes`).
 - **Edit workflow prompts through MCP.** Preview each change and approve it in Otto, or turn on Auto-approve for the workflow editing tool. Saving creates a version without starting a run.
 - **Open paired computers sooner.** Otto can show the verified remote page while other resources load. Connection errors now tell you whether the certificate matched.
 
-This is a release candidate. Signed upgrades and pairing in the installed app still need confirmation.
-
 #### 0.8.0-rc.2
 
 - **Cut static security false alarms across IDE languages and 180+ frameworks.** Otto now runs a deterministic, zero-AI Tree-sitter verification pass with opt-in method-level soundness and declarative catalogs covering 20+ web, ORM, database, template, and HTTP frameworks per language across Java, Python, JavaScript/TypeScript/Angular/Svelte, Go, Rust, C#, C/C++, and Zig. Editing, adding, or removing `.java`, `.properties`, or `.gitignore` files runs a full Opengrep scan so cross-file Java verification stays consistent.
 - **Scan large npm projects without hitting report caps.** Raised the offline Trivy report file limit from 32 MiB to 256 MiB (while keeping Opengrep at 32 MiB) so large npm repositories with dev dependencies finish cleanly.
 - **Improve dependency accuracy and multi-module coverage.** Vulnerability parsing now uses structured advisory IDs instead of prose descriptions, and `gosec` scans nested Go modules at higher confidence while honoring per-root excludes (`govulncheck` reachability remains scoped to top-level Go modules).
-
-This is a release candidate. Signed upgrades, sleep and recovery on an installed Mac still need confirmation.
 
 #### 0.8.0-rc.1
 
@@ -47,8 +49,6 @@ This is a release candidate. Signed upgrades, sleep and recovery on an installed
 - **Keep saved reviews in context.** See report dates, filter findings and track dismissals or work already linked to a pull request. Coverage and reachability can still be incomplete. Check the underlying evidence before treating a report as complete.
 - **Recover interrupted work.** See the last reported MCP connection state during a retry. Closing a window waits for the editor’s decision. Some idle clients still need a manual refresh.
 - **Refresh Kubernetes access.** Update a saved kubeconfig or refresh an EKS context without recreating the connection.
-
-This is a release candidate. Signed upgrades, sleep and recovery on an installed Mac still need confirmation.
 
 ### What's new in 0.7.25
 
