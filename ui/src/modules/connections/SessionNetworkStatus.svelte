@@ -4,6 +4,8 @@
   import { api } from '../../lib/api/client';
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import type { SessionNetwork } from '../../lib/api/types';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -63,7 +65,8 @@
         return false;
       }
     }, { ms: 5000 });
-    return () => p.stop();
+    const stopSync = syncPollerWithPageActive(p, isPageActive);
+    return () => { stopSync(); p.stop(); };
   });
   async function choose(id: string) {
     if (!onchange) return;

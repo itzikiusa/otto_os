@@ -94,14 +94,14 @@ class ConnectionListStore {
     lsSet(CHECKS_KEY, JSON.stringify(next));
   }
 
-  rows: Connection[] = $state([]);
-  sections: ConnectionSection[] = $state([]);
+  rows: Connection[] = $state.raw([]);
+  sections: ConnectionSection[] = $state.raw([]);
   /** The first load for the current workspace has finished (ok or failed). */
   loaded = $state(false);
   loading = $state(false);
   loadIssue = $state.raw<ReadIssue | null>(null);
   get error(): string | null { return this.loadIssue?.detail ?? null; }
-  checks: Record<Id, ConnCheck> = $state(readJsonMap<ConnCheck>(CHECKS_KEY));
+  checks: Record<Id, ConnCheck> = $state.raw(readJsonMap<ConnCheck>(CHECKS_KEY));
 
   private openedAt: Record<Id, string> = readJsonMap<string>(OPENED_KEY);
 

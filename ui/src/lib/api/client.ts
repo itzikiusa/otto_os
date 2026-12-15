@@ -124,7 +124,7 @@ export const LONG_PATHS: readonly RegExp[] = [
   /(^|\/)k8s\//,
   /(^|\/)aws\//,
   /^\/brokers\/clusters\/[^/]+\/[^?]/,
-  /^\/connections\/[^/]+\/db\/(query|nl-to-sql|assist|explain|test|search-objects|schema|schema\/children|object|schema-graph|completion|query-status)([/?]|$)/,
+  /^\/connections\/[^/]+\/db\/(capabilities|query|nl-to-sql|assist|explain|test|search-objects|schema|schema\/children|object|schema-graph|completion|query-status)([/?]|$)/,
   /^\/connections\/[^/]+\/(open|test)([/?]|$)/,
   /^\/db\/widgets\/[^/]+\/run([/?]|$)/,
   /^\/workspaces\/[^/]+\/api-client\/execute([/?]|$)/,

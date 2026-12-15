@@ -17,6 +17,8 @@
   import { askIdentity } from '../../../lib/gitCommit';
   import { api } from '../../../lib/api/client';
   import { toasts } from '../../../lib/toast.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { copyText } from '../../../lib/clipboard';
   import { announce, announceShown } from '../../../lib/announce.svelte';
 
@@ -86,7 +88,7 @@
   }
   // Keep other notices clear of View report, Copy and Dismiss.
   $effect(() => {
-    if (!commitError || reportOpen || !composerHeight) return;
+    if (!isPageActive() || !commitError || reportOpen || !composerHeight) return;
     return viewport.isPhone ? toasts.setPhoneLift(composerHeight) : toasts.setPageLift(composerHeight);
   });
   const reportSummary = $derived(commitError?.trim().replace(/^git commit failed[^\n]*\n/i, '').split('\n', 1)[0]?.trim());

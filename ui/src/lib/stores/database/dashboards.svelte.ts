@@ -36,8 +36,8 @@ export class DbDashboardsStore {
     this.host = host;
   }
 
-  dashboards: DbDashboard[] = $state([]);
-  widgets: DbWidget[] = $state([]);
+  dashboards: DbDashboard[] = $state.raw([]);
+  widgets: DbWidget[] = $state.raw([]);
   /** First/any dashboards load in flight, and the cause of the last failure
    *  (inline in Dashboards.svelte with Retry — the previous list is kept). */
   dashboardsLoading = $state(false);
@@ -51,7 +51,7 @@ export class DbDashboardsStore {
   /** Column names of each widget's last successful run (WidgetCard records
    *  them). The edit sheet offers THESE for the axes — never the Query tab's
    *  result, which holds some other statement. Per session, not persisted. */
-  widgetColumns: Record<Id, string[]> = $state({});
+  widgetColumns: Record<Id, string[]> = $state.raw({});
 
   /** Record a widget's last-run column names (distinct, in result order). */
   noteWidgetColumns(id: Id, names: readonly string[]): void {

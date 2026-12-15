@@ -27,7 +27,7 @@ import { idleMs } from '../../userIdle';
 import { router } from '../../router.svelte';
 import { cancelInactiveGridCacheEvict, scheduleInactiveGridCacheEvict } from '../db-result-budget';
 
-const MAX_SNAPSHOT_SCHEMAS = 3;
+const MAX_SNAPSHOT_SCHEMAS = 24;
 const AWAY_KEEP_ALIVE_PAUSE_MS = 5 * 60_000;
 const HISTORY_TTL_MS = 30_000;
 
@@ -78,9 +78,9 @@ export class DbConnectionsStore {
   /** Last `/history` fetch timestamp per connection (TTL guard on snapshot restore). */
   private historyLoadedAt = new Map<Id, number>();
 
-  private refreshHistoryIfStale(id: Id, hasCached: boolean): void {
+  private refreshHistoryIfStale(id: Id): void {
     const last = this.historyLoadedAt.get(id);
-    if (hasCached && last !== undefined && Date.now() - last < HISTORY_TTL_MS) return;
+    if (last !== undefined && Date.now() - last < HISTORY_TTL_MS) return;
     this.historyLoadedAt.set(id, Date.now());
     void this.db.loadHistory(id);
   }
@@ -202,37 +202,30 @@ export class DbConnectionsStore {
   }
 
   /** Keep heavy schema caches for at most MAX_SNAPSHOT_SCHEMAS LRU connections;
-   *  older parked connections drop schema/object caches (re-fetched on restore)
-   *  while keeping unsaved query tab SQL intact. */
+   *  never evict schemaRoot/capabilities for currently open tabs (`openConnIds`),
+   *  only trimming deep childrenCache/objectDetail under pressure. */
   private trimOldSnapshotSchemas(): void {
-    const heavy: Id[] = [];
+    const openSet = new Set(this.db.openConnIds);
+    const closedHeavy: Id[] = [];
+    const openDeep: Id[] = [];
     for (const [cid, snap] of this.snapshots) {
       if (cid === this.db.selectedConnId) continue;
-      if (
-        snap.schemaRoot.length > 0 ||
-        snap.childrenCache.size > 0 ||
-        snap.builderTablesCache.size > 0 ||
-        snap.objectDetail !== null ||
-        snap.history.length > 0
-      ) {
-        heavy.push(cid);
+      if (!openSet.has(cid)) {
+        if (snap.schemaRoot.length > 0 || snap.childrenCache.size > 0 || snap.builderTablesCache.size > 0 || snap.objectDetail !== null || snap.history.length > 0) closedHeavy.push(cid);
+      } else if (snap.childrenCache.size > 0 || snap.builderTablesCache.size > 0 || snap.objectDetail !== null) {
+        openDeep.push(cid);
       }
     }
-    const excess = heavy.length - MAX_SNAPSHOT_SCHEMAS;
-    for (let i = 0; i < excess; i++) {
-      const cid = heavy[i];
-      const snap = this.snapshots.get(cid);
-      if (!snap) continue;
-      this.snapshots.set(cid, {
-        ...snap,
-        schemaRoot: [],
-        childrenCache: new Map(),
-        expanded: new Set(),
-        builderTablesCache: new Map(),
-        objectDetail: null,
-        objectSearchHits: null,
-        history: [],
-      });
+    for (let i = 0; i < closedHeavy.length - MAX_SNAPSHOT_SCHEMAS; i++) {
+      const cid = closedHeavy[i], snap = this.snapshots.get(cid);
+      if (snap) {
+        this.snapshots.set(cid, { ...snap, schemaRoot: [], childrenCache: new Map(), expanded: new Set(), builderTablesCache: new Map(), objectDetail: null, objectSearchHits: null, history: [] });
+        this.historyLoadedAt.delete(cid);
+      }
+    }
+    for (let i = 0; i < openDeep.length - MAX_SNAPSHOT_SCHEMAS; i++) {
+      const cid = openDeep[i], snap = this.snapshots.get(cid);
+      if (snap) this.snapshots.set(cid, { ...snap, childrenCache: new Map(), builderTablesCache: new Map(), objectDetail: null, objectSearchHits: null });
     }
   }
 
@@ -275,7 +268,7 @@ export class DbConnectionsStore {
     // Saved queries belong to the workspace, not this connection snapshot.
     this.db.history = snap.history;
     this.db.historyError = null;
-    this.refreshHistoryIfStale(id, snap.history.length > 0);
+    this.refreshHistoryIfStale(id);
     this.db.mainTab = snap.mainTab;
     this.db.sideTab = snap.sideTab;
     this.db.connView = snap.connView;

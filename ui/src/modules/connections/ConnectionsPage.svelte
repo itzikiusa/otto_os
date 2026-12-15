@@ -11,6 +11,7 @@
 <script lang="ts">
   import { connectionLabels } from '../../lib/connectionLabels';
   import { untrack } from 'svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -19,6 +20,7 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import { restoreSearchPreview, searchOptionId, scrollSearchRowIntoView } from './connectionSelection';
   import ConnectionRow from './ConnectionRow.svelte';
+  import WindowedRows from '../../lib/components/WindowedRows.svelte';
   import type { ConnectionPrompt } from './connectionPrompts';
   import { createListDensity } from '../../lib/stores/listDensity.svelte';
   import { createConnectionPins } from './connectionPins.svelte';
@@ -92,7 +94,7 @@
     if (!wid) return;
     untrack(() => {
       void connectionList.ensure();
-      void refreshClusters();
+      void brokers.ensure(wid);
     });
   });
   // Load per-row capabilities on interaction for non-root users.
@@ -192,9 +194,23 @@
     }, () => { if (active) toasts.info('Couldn’t load Recent', 'Open Home and try again.'); });
     return () => { active = false; };
   });
+  const isPageActive = usePageActive();
   const activeSearchItem = $derived(hasQuery ? resolveActiveSearchItem(shown, activeSearchId) : null);
+  let wasPageActive = untrack(() => isPageActive());
+  $effect(() => {
+    const active = isPageActive(), returning = active && !wasPageActive;
+    wasPageActive = active;
+    if (!returning) return;
+    return untrack(() => {
+      const wb = workbenchOpenState.focusedId(), saved = savedPosition();
+      if (saved && saved.workbench !== wb) { saved.workbench = wb; if (wb) { activeSearchId = wb; saved.id = wb; saved.keyboard = false; } }
+      const el = listEl, body = el?.closest<HTMLElement>('.page-body'), matchedId = activeSearchItem?.id ?? null;
+      if (!el || !body || !saved?.keyboard || saved.workbench !== wb || !matchedId || (saved.id !== null && saved.id !== matchedId)) return;
+      if ((router.canForward || router.remembered) && router.parts.length === 1) return restoreSearchPreview(el, body, () => savedPosition() === saved && saved.keyboard ? (saved.id ?? activeSearchItem?.id ?? null) : null);
+    });
+  });
   function focusSearch(e: KeyboardEvent) {
-    if (e.key !== '/' || e.isComposing || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey ||
+    if (!isPageActive() || e.key !== '/' || e.isComposing || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey ||
         document.querySelector('[aria-modal="true"], [role="menu"]') ||
         (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input,textarea,select')))) return;
     e.preventDefault();
@@ -244,7 +260,7 @@
       const nextId = stepSearchSelection(shown, activeSearchId, e.key === 'ArrowDown' ? 1 : -1);
       if (nextId) {
         selectRow(nextId, true);
-        void scrollSearchRowIntoView(listEl, nextId);
+        void scrollSearchRowIntoView(listEl, nextId, shown.findIndex((i) => i.id === nextId), density.compact ? 40 : 54);
       }
     } else if (e.key === 'Enter' && activeSearchItem) {
       e.preventDefault();
@@ -370,7 +386,7 @@
   }
 
   $effect(() =>
-    registry.register('connections', [
+    !isPageActive() ? undefined : registry.register('connections', [
       { id: 'conn.new', title: 'New connection…', group: 'Connections', keywords: 'database ssh mysql postgres mongo redis clickhouse kafka add', disabled: !auth.isRoot, run: () => newConnection() },
       { id: 'conn.import', title: 'Import connections…', group: 'Connections', keywords: 'workbench dbeaver datagrip nosqlbooster', disabled: !auth.isRoot, run: () => (importOpen = true) },
     ]),
@@ -694,13 +710,13 @@
 {/if}
 
 {#snippet rows(items: ListItem[], recent: boolean)}
-  {#each items as item (item.id)}
+  <WindowedRows {items} keyOf={(i) => i.id} rowSel=".conn-row" min={40} rowH={density.compact ? 40 : 54} overscan={8}>{#snippet render(item)}
     <ConnectionRow {item} label={labels.get(item.id) ?? item.name} status={rowStatus(item)} env={envWord(item)} compact={density.compact}
       pinned={pins.isPinned(item)} section={hasQuery || recent || pins.isPinned(item) ? pathOfSection(item.sectionId) : ''}
       selected={(activeSearchItem?.id ?? activeSearchId) === item.id} optionId={hasQuery ? searchOptionId(item.id) : undefined}
       onactivate={(e) => { if (e.detail < 2) open(item); }}
       ondetails={() => { selectRow(item.id); detailsId = item.id; }} onwarm={() => warmRowAccess(item.conn)} onmenu={(e) => itemMenu(e, item)} ontest={test} />
-  {/each}
+  {/snippet}</WindowedRows>
 {/snippet}
 
 {#if form}

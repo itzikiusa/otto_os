@@ -9,6 +9,7 @@
   // Opening the page asks for status, summary, budgets and limits only; the
   // forecast, attribution and system metrics load when their view opens.
   import { onMount, untrack } from 'svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { announceShown, focusAppContent } from '../../lib/announce.svelte';
   import PathField from '../../lib/components/PathField.svelte';
@@ -243,9 +244,10 @@
     ...(admin ? [{ label: 'Budgets…', icon: 'edit', disabled: !usage.budgets, action: () => (usageUi.budgetsOpen = true) }, { label: 'Storage and retention…', icon: 'gear', disabled: !usage.status, action: () => (usageUi.configOpen = true) }] : []),
   ];
 
+  const isPageActive = usePageActive();
   // ⌘K verbs while Usage is open.
   $effect(() =>
-    registry.register('usage', [
+    !isPageActive() ? undefined : registry.register('usage', [
       { id: 'usage.refresh', title: 'Refresh usage', group: 'Usage', keywords: 'reload tokens cost', run: refreshUsage },
       { id: 'usage.view-overview', title: 'Show usage overview', group: 'Usage', keywords: 'dashboard charts', run: () => void selectView('overview') },
       { id: 'usage.view-report', title: 'Show usage report tables', group: 'Usage', keywords: 'ccusage daily monthly table', run: () => void selectView('report') },
@@ -264,7 +266,7 @@
   });
   // Switching to Report only needs its tables. The summary and budgets
   // stay cached while the report loads and refreshes on its own cadence.
-  const watchDashboard = $derived(canView && view !== 'otto');
+  const watchDashboard = $derived(canView && view !== 'otto' && isPageActive());
   $effect(() => {
     usage.admin = admin;
     if (!watchDashboard) return;
@@ -273,7 +275,7 @@
       const release = usage.watchPage();
       if (report) {
         if (!usage.status) void usage.loadStatus();
-      } else void usage.loadAll();
+      } else void usage.loadAll({ force: false });
       return release;
     });
   });

@@ -12,6 +12,8 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { api, isAbortError } from '../../lib/api/client';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { widgetGate } from './widgetGate';
   import type { DbWidget, QueryResult } from '../../lib/api/types';
 
@@ -120,7 +122,8 @@
         immediate: !(fresh && Date.now() - okAt < secs * 1000),
       },
     );
-    return () => poller.stop();
+    const stopSync = syncPollerWithPageActive(poller, isPageActive);
+    return () => { stopSync(); poller.stop(); };
   });
 
   const canEdit = $derived(ws.myRole !== 'viewer');

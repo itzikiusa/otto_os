@@ -20,7 +20,7 @@
   import { plural } from '../../lib/plural';
   import { loadErrorText } from '../../lib/loadError';
   import { rel } from '../../lib/stores/now.svelte';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pollWhileVisible } from '../../lib/poll'; import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import DiffViewer from './DiffViewer.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { prCommitViewedKey, prFilesBridge, prFilesKey, publishPrFiles } from './prFilesBridge.svelte';
@@ -290,7 +290,7 @@
         return false;
       }
     }, { ms: POLL_MS });
-    return () => poller.stop();
+    const stopSync = syncPollerWithPageActive(poller, isPageActive); return () => { stopSync(); poller.stop(); };
   });
   async function applyPending(): Promise<boolean> {
     pending = null;

@@ -27,6 +27,7 @@
   const GitLandingLazy = lazyComponent(() => import('./GitLanding.svelte'));
   import { PHONE_MAX, TABLET_MAX, viewport } from '../../lib/stores/viewport.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -119,9 +120,11 @@
     if (id && router.parts[0] === 'git' && router.parts.length > 1) router.go('git');
   }
 
+  const isPageActive = usePageActive();
   // ⌘K: adding a repository and reopening closed repo tabs (the open repo's
   // verbs come from GitToolbar).
   $effect(() => {
+    if (!isPageActive()) return;
     const lastClosed = git.lastClosedRepoTab;
     const closedName = lastClosed ? git.allRepos.find((r) => r.id === lastClosed.repoId)?.name : null;
     return registry.register('git', [

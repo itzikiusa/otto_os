@@ -22,10 +22,10 @@ function applyLastPage(): void {
   ui.railOverride = active ? { folded: active.get(), set: (value) => active.set(value) } : null;
 }
 
-export function foldNavWhileMounted(pref: FoldPref): () => void {
+export function foldNavWhileMounted(pref: FoldPref, isActive: () => boolean = () => true): () => void {
   return $effect.root(() => {
     $effect(() => {
-      if (!viewport.isDesktop) return;
+      if (!viewport.isDesktop || !isActive()) return;
       pages.add(pref);
       applyLastPage();
       return () => {

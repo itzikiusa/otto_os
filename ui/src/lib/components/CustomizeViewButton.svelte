@@ -37,6 +37,12 @@
 
   const options: ViewCustomization = $props();
   let menuSequence = $state(-1);
+  const expanded = $derived(ctxMenu.open && menuSequence === ctxMenu.seq);
+  $effect(() => {
+    if (!expanded) return;
+    document.body.classList.add('customize-menu-open');
+    return () => document.body.classList.remove('customize-menu-open');
+  });
 
   function openMenu(event: MouseEvent): void {
     const items = customizeViewItems(options);
@@ -56,7 +62,7 @@
     aria-label="Customize view"
     title="Customize view"
     aria-haspopup="menu"
-    aria-expanded={ctxMenu.open && menuSequence === ctxMenu.seq}
+    aria-expanded={expanded}
     data-icon="sliders"
     data-customize-view
     data-label="Customize view"

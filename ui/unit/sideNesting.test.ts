@@ -42,6 +42,7 @@ Object.assign(map, {
   '../../stores/viewport.svelte': viewportUrl,
   '../../dialogFocus': at('focus.mjs', 'export function canAutoFocus() { return true; }'),
   './pageNav.svelte': at('pageNav.mjs', 'export const pageNav = { claim: () => () => {} };'),
+  '../../pageActive.svelte': at('pageActive.mjs', 'export const usePageActive = () => () => true;'),
   '../../contextmenu.svelte': at('ctx.mjs', 'export const ctxMenu = { showAt() {} };'),
   '../../pullToRefresh': new URL('../../pullToRefresh.ts', SIDE).href,
   './listNav': at('listNav.mjs', 'export function listNav() {}'),

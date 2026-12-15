@@ -73,7 +73,7 @@ function toActivityItem(ev: DbMcpActivityEvent): DbMcpActivityItem {
 export class DbMcpActivityStore {
   private readonly db: McpActivityHost;
   /** Newest-first bounded feed of MCP database calls (max 100). */
-  activities: DbMcpActivityItem[] = $state([]);
+  activities: DbMcpActivityItem[] = $state.raw([]);
   /** Maps an in-flight `activity_id` to the `QueryTab.id` it started on. */
   private readonly tabByActivity = new Map<string, number>();
 

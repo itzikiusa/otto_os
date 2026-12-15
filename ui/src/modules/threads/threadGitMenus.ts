@@ -33,7 +33,7 @@ export function middleEllipsis(text: string, max = 44): string {
 export async function openBranchMenu(anchor: Element, repo: Repo): Promise<void> {
   const [read, trees] = await Promise.all([
     gitApi.readRefs(repo.id),
-    api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`).catch(() => [] as WorktreeInfo[]),
+    worktreeProjects.fetchLight(repo.id).catch(() => [] as WorktreeInfo[]),
   ]);
   if (!read.refs) {
     toasts.error('Couldn’t load branches', loadErrorText(read.error));
@@ -117,7 +117,7 @@ export async function openCheckoutMenu(
 ): Promise<void> {
   let list: WorktreeInfo[] = [];
   try {
-    list = await api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`);
+    list = await worktreeProjects.fetchLight(repo.id);
   } catch (e) {
     toastError('Couldn’t load worktrees', e);
     return;
@@ -148,7 +148,7 @@ export async function openCheckoutMenu(
 
 /** The main checkout's branch: what a new worktree starts from. */
 export async function worktreeBase(repo: Repo): Promise<string | null> {
-  const list = await api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`).catch(() => [] as WorktreeInfo[]);
+  const list = await worktreeProjects.fetchLight(repo.id).catch(() => [] as WorktreeInfo[]);
   return list.find((w) => w.is_main)?.branch ?? git.statusById[repo.id]?.branch ?? null;
 }
 

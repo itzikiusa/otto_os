@@ -58,6 +58,7 @@
   import { FitGate, StyleWriter, WidthCache, nodeSig } from './headerFit';
   import HeaderChrome from './side/HeaderChrome.svelte';
   import { HEADER_HOST, listPageMenu, pageNav } from './side/pageNav.svelte';
+  import { usePageActive } from '../pageActive.svelte';
 
   interface Props {
     title: string;
@@ -121,14 +122,15 @@
   /** The controls currently collapsed into the "⋯" menu (DOM order). */
   let collapsed: HTMLElement[] = $state([]);
 
+  const isPageActive = usePageActive();
   // Inside the side-by-side pane the page's top row also carries the pane's
   // controls (Swap / Open in main pane / Close — lib/stores/embedChrome).
-  $effect(() => (rootEl ? embedChrome.claim(rootEl) : undefined));
+  $effect(() => (rootEl && isPageActive() ? embedChrome.claim(rootEl) : undefined));
   const hostsPrimaryPane = $derived(!isEmbedded && isTauri && sidePane.active && !!rootEl && embedChrome.owner === rootEl);
   const hostsPane = $derived(isEmbedded && !!rootEl && embedChrome.owner === rootEl);
   // Agent UI control: the page's top header hosts the "‹agent› is driving…"
   // strip under its row (lib/components/AgentDrivingBar.svelte).
-  $effect(() => (rootEl ? uiControl.claimBar(rootEl) : undefined));
+  $effect(() => (rootEl && isPageActive() ? uiControl.claimBar(rootEl) : undefined));
   const hostsBar = $derived(!!rootEl && uiControl.barOwner === rootEl);
   // The page's own top header (not one inside a panel or the side pane).
   const pageTop = $derived(hostsBar && !isEmbedded && !isPopout);
@@ -159,7 +161,7 @@
   // A page hosting this header at its top (Settings, design.md §7.16) draws the bar there.
   const host = getContext<PageHeaderHost | undefined>(HEADER_HOST);
   const hosted = $derived(!!host?.active);
-  $effect(() => (hosted ? host!.claim(bar) : undefined));
+  $effect(() => (hosted && isPageActive() ? host!.claim(bar) : undefined));
   const moreItems = $derived(listPage ? listPageMenu(listPage.menu, more) : hosted ? listPageMenu(more, host!.more) : more);
   // Desktop / tablet: a hidden list pane's "Show <name>" (design.md §7.3).
   const showPane = $derived(pageTop && !viewport.navDrawer ? pageNav.show : null);
@@ -386,7 +388,7 @@
   // Settings moves this header between its host and the section itself
   // at the drawer breakpoint. Observe the current nodes after each move.
   $effect(() => {
-    if (!rootEl || !wrapEl || !actionsEl) return;
+    if (!isPageActive() || !rootEl || !wrapEl || !actionsEl) return;
     gate.invalidate();
     schedule();
     const ro = new ResizeObserver((entries) => {
@@ -477,7 +479,7 @@
   class:has-below={tabsBelow}
   data-tauri-drag-region
   use:windowDrag
-  data-testid="page-header"
+  data-testid={isPageActive() ? 'page-header' : undefined}
 >
   {#if navigation && !listPage}
     <div class="ph-navigation section-divider">{@render navigation()}</div>

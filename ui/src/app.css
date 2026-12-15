@@ -624,7 +624,7 @@ textarea,
    focus an empty .side-search with no buttons of its own shows the ⌘F hint
    (ListPane: ⌘F focuses it). */
 .side-search,
-.side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
+.side-pane-search > :is(.input-group, .input, .search, .cv-search, .ct-search, .rail-search, .tag-search-row) {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -647,7 +647,7 @@ textarea,
   color: var(--text);
 }
 .side-search:focus-within,
-.side-pane-search > :is(.input-group, :has(> input[type='search'])):focus-within,
+.side-pane-search > :is(.input-group, .search, .cv-search, .ct-search, .rail-search, .tag-search-row):focus-within,
 .side-pane-search > .input:focus {
   color: var(--text);
   background: var(--surface);
@@ -657,7 +657,7 @@ textarea,
     0 0 0 4px var(--accent-soft);
 }
 .side-search input,
-.side-pane-search > :is(.input-group, :has(> input[type='search'])) input {
+.side-pane-search > :is(.input-group, .search, .cv-search, .ct-search, .rail-search, .tag-search-row) input {
   flex: 1;
   min-width: 0;
   block-size: 100%;
@@ -696,7 +696,7 @@ textarea,
 }
 @media (prefers-reduced-motion: reduce) {
   .side-search,
-  .side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
+  .side-pane-search > :is(.input-group, .input, .search, .cv-search, .ct-search, .rail-search, .tag-search-row) {
     transition: none;
   }
 }
@@ -737,7 +737,7 @@ textarea,
 }
 /* A footer says something or is not shown (decision 13): one with no element
    in it (a meter with no numbers yet) takes no row. */
-.side-list .side-pane-foot:not(:has(*)) {
+.side-list .side-pane-foot:empty {
   display: none;
 }
 .side-section + .side-section {
@@ -1023,7 +1023,7 @@ textarea,
     block-size: 36px;
   }
   .side-search,
-  .side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
+  .side-pane-search > :is(.input-group, .input, .search, .cv-search, .ct-search, .rail-search, .tag-search-row) {
     block-size: 36px;
     border-radius: var(--radius-l);
     padding-inline-end: 0;
@@ -1154,7 +1154,7 @@ textarea,
 /* Compact chrome shares one trailing menu position. Leave its trigger row
    visible and scroll long choices inside the space above the keyboard. */
 @media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
-  body:has([data-customize-view][aria-expanded='true']) .ctx-menu {
+  body.customize-menu-open .ctx-menu {
     inset-inline: auto calc(var(--safe-end) + 8px) !important;
     inset-block: calc(var(--safe-top) + var(--chrome-row-h) + 4px) auto !important;
     max-block-size: max(0px, calc(100dvh - var(--safe-top) - var(--safe-bottom) - var(--kb-h) - var(--chrome-row-h) - 12px)) !important;

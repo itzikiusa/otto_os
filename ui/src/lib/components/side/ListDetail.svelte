@@ -44,6 +44,7 @@
   import { LIST_PANE, WIDE_LIST_PANE, fitPaneMax, loadPaneHidden, loadPaneW, nestedPush, paneKey, paneStorage, savePaneHidden, type PaneLegacy } from './paneKeys';
   import ListHost from './ListHost.svelte';
   import { LIST_DETAIL, LIST_HOST, type ListDetailCtx, type PaneHeader } from './context';
+  import { usePageActive } from '../../pageActive.svelte';
 
   interface Props {
     /** Key scheme: otto.pane.<module>.<pane>.{w,hidden}. */
@@ -138,7 +139,8 @@
     savePaneHidden(store, module, pane, h);
   }
 
-  const visible = (): boolean => (parent ? parent.contentVisible() : true);
+  const isPageActive = usePageActive();
+  const visible = (): boolean => isPageActive() && (parent ? parent.contentVisible() : true);
   const depth = (parent?.depth ?? -1) + 1;
   const ctx: ListDetailCtx = {
     get name() {
@@ -165,16 +167,17 @@
   // the Detail pane is on its own.
   setContext(LIST_HOST, null);
 
-  $effect(() =>
-    pageNav.claim({
+  $effect(() => {
+    if (!isPageActive()) return;
+    return pageNav.claim({
       depth,
       active: () => visible() && (navVisible ?? rowW > 0),
       back: () => (phone && open && !empty ? { label: name, onclick: onback, title } : null),
       show: () => (!phone && (drawer || hidden) && !empty ? { label: name, onclick: () => setHidden(false) } : null),
       toggle: () => (!phone && !empty ? () => setHidden(drawer ? drawerOpen : !hidden) : null),
       listPage: () => (phoneList ? header : null),
-    }),
-  );
+    });
+  });
 </script>
 
 <div class="ld" class:phone use:observeRowWidth={(w) => rowW = Math.round(w)} data-testid={testid}>

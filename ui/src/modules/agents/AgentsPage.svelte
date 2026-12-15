@@ -12,6 +12,7 @@
   import AgentsInbox from './AgentsInbox.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import { foldNavWhileMounted } from '../../lib/foldNavWhileMounted.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { activity } from '../../lib/stores/activity.svelte';
   import { router } from '../../lib/router.svelte';
@@ -152,6 +153,7 @@
     { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(null, customizeViewItems(agentView), { align: 'end' }) },
   ];
 
+  const isPageActive = usePageActive();
   /** Phone: `#/agents` is the list, `#/agents/<id>` the session (pushed). */
   const sessionRouted = $derived(!!router.parts[1]);
   const routedTile = $derived(viewport.navDrawer && router.module === 'agents' ? router.parts[1] : undefined);
@@ -159,7 +161,7 @@
     foldNavWhileMounted({
       get: () => lsGet('otto_agents_fold_nav') !== '0',
       set: (on) => lsSet('otto_agents_fold_nav', on ? '1' : '0'),
-    }),
+    }, isPageActive),
   );
   // The per-session task roll-up (row tooltips, pane header); live from events after.
   // Skip when the workspace has no sessions yet (saves a cold-boot HTTP fetch).
@@ -279,7 +281,7 @@
     return true;
   }
   $effect(() =>
-    remote ? undefined : registry.register('agents-nav', [
+    remote || !isPageActive() ? undefined : registry.register('agents-nav', [
       { id: 'agents.next-needs-you', title: 'Next session that needs you', group: 'Sessions', shortcut: '⌥⌘N', keywords: 'waiting approval attention prompt', run: () => void openNextNeedsYou() },
     ]),
   );

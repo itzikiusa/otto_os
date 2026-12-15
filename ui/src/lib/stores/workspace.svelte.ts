@@ -787,9 +787,9 @@ class WorkspaceStore {
       if (released) return;
       released = true;
       for (const src of sources) {
+        if (src === 'thread_flow') continue;
         const n = (this.extraSources.get(src) ?? 1) - 1;
-        if (n <= 0) this.extraSources.delete(src);
-        else this.extraSources.set(src, n);
+        if (n <= 0) this.extraSources.delete(src); else this.extraSources.set(src, n);
       }
     };
   }

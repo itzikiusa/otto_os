@@ -177,6 +177,21 @@ export class RuntimeViews {
   private inFlightItems = new Map<string, Promise<TurnItem | null>>();
   private stopLive: (() => void) | null = null;
   private activeProbe: ((id: string) => boolean) | null = null;
+  private hiddenRefs = new Map<string, number>();
+  private isHidden(id: string, view: View | undefined = this.views.get(id)): boolean { return !!view && (this.hiddenRefs.get(id) ?? 0) >= view.refs; }
+  /** Pause liveness/retry HTTP polls while a viewer is parked in a hidden keep-alive slot. */
+  holdHidden(id: string): () => void {
+    this.hiddenRefs.set(id, (this.hiddenRefs.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (this.hiddenRefs.get(id) ?? 1) - 1;
+      if (next <= 0) this.hiddenRefs.delete(id); else this.hiddenRefs.set(id, next);
+      const view = this.views.get(id);
+      if (view && !this.isHidden(id, view) && !view.held && (view.dirty || view.failures > 0 || view.knownSequence > (this.projections[id]?.lastSequence ?? 0))) void this.replay(id, true);
+    };
+  }
 
   /** Independent reading positions for the same thread in different panes.
    *  Eviction follows the projection, including when a pane closes during IO. */
@@ -408,21 +423,19 @@ export class RuntimeViews {
     const offConn = appLive.onConnection((up) => { if (up) triggerReconnect(); });
     const onVisible = () => { if (typeof document === 'undefined' || !document.hidden) scheduleSoftWake(); };
     let lastInputWakeAt = 0;
-    const onFocus = () => scheduleSoftWake();
-    const onOnline = () => triggerReconnect();
+    const onFocus = () => scheduleSoftWake(), onOnline = () => triggerReconnect();
     const onInputWake = () => {
       if (appLive.connected?.()) return;
       const now = Date.now();
       if (now - lastInputWakeAt < ACTIVE_LIVENESS_MS) return;
       lastInputWakeAt = now;
       for (const [id, view] of this.views.entries()) {
-        if (!view.held && !view.failures && now - view.lastLiveAt >= ACTIVE_LIVENESS_MS) void this.replay(id, true);
+        if (!this.isHidden(id, view) && !view.held && !view.failures && now - view.lastLiveAt >= ACTIVE_LIVENESS_MS) void this.replay(id, true);
       }
     };
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
     if (typeof window !== 'undefined') {
-      window.addEventListener('focus', onFocus);
-      window.addEventListener('online', onOnline);
+      window.addEventListener('focus', onFocus); window.addEventListener('online', onOnline);
       window.addEventListener('pointerdown', onInputWake, { passive: true });
     }
     const liveness = pollWhileVisible(() => this.livenessTick(), { ms: ACTIVE_LIVENESS_MS, immediate: false, jitter: 0, lane: 'bg' });
@@ -431,9 +444,7 @@ export class RuntimeViews {
       offEvent(); offResync(); offConn(); liveness.stop();
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
       if (typeof window !== 'undefined') {
-        window.removeEventListener('focus', onFocus);
-        window.removeEventListener('online', onOnline);
-        window.removeEventListener('pointerdown', onInputWake);
+        window.removeEventListener('focus', onFocus); window.removeEventListener('online', onOnline); window.removeEventListener('pointerdown', onInputWake);
       }
     };
   }
@@ -441,6 +452,7 @@ export class RuntimeViews {
   private replayWake(force: boolean): void {
     const now = Date.now(), connected = Boolean(appLive.connected?.());
     for (const [id, view] of this.views.entries()) {
+      if (this.isHidden(id, view)) continue;
       if (!force && connected && view.failures === 0 && !view.dirty && now - view.lastLiveAt < LIVE_WS_FRESH_MS) continue;
       void this.replay(id, true);
     }
@@ -462,7 +474,7 @@ export class RuntimeViews {
     const activeMs = connected ? CONNECTED_ACTIVE_LIVENESS_MS : LIVE_WS_FRESH_MS;
     const idleMs = connected ? CONNECTED_IDLE_LIVENESS_MS : IDLE_LIVENESS_MS;
     for (const [id, view] of this.views.entries()) {
-      if (view.held || view.failures) continue; // a failed read retries on its own backoff
+      if (this.isHidden(id, view) || view.held || view.failures) continue; // a failed read retries on its own backoff
       if (this.isViewActive(id)) {
         const lastActivity = connected ? Math.max(view.lastWsEventAt, view.lastLiveAt) : view.lastWsEventAt;
         if (now - lastActivity >= activeMs) {
@@ -564,7 +576,7 @@ export class RuntimeViews {
     const delay = RETRY_STEPS_MS[Math.min(Math.max(view.failures - 1, 0), RETRY_STEPS_MS.length - 1)];
     view.retryTimer = setTimeout(() => {
       view.retryTimer = null;
-      if (this.views.get(id) === view) void this.replay(id, true);
+      if (this.views.get(id) === view && !this.isHidden(id, view)) void this.replay(id, true);
     }, delay);
   }
 
@@ -578,7 +590,7 @@ export class RuntimeViews {
     const delay = Math.min(CHASE_BASE_MS * 2 ** (n - 1), CHASE_MAX_MS);
     view.chaseTimer = setTimeout(() => {
       view.chaseTimer = null;
-      if (this.views.get(id) === view) void this.replay(id, true);
+      if (this.views.get(id) === view && !this.isHidden(id, view)) void this.replay(id, true);
     }, delay);
   }
 

@@ -212,9 +212,9 @@
 
 <script lang="ts">
   import { toastError } from '../toastError';
-  // xterm.js terminal bound to WS /ws/term/{id} per docs/contracts/ws.md.
-  // Binary frames → term.write; JSON control frames for status/exit/scrollback.
   import { untrack } from 'svelte';
+  import { usePageActive } from '../pageActive.svelte';
+  const isPageActive = usePageActive();
   import TermScreenControls from './TermScreenControls.svelte';
   import { exitState } from '../status';
   import { Terminal } from '@xterm/xterm';
@@ -1212,7 +1212,7 @@
     return true;
   }
   function syncAckHold(): void {
-    flow.hold(document.visibilityState === 'hidden' && !isFocusedPane());
+    flow.hold(!isPageActive() || (document.visibilityState === 'hidden' && !isFocusedPane()));
   }
 
   // ── Grid feed + claim negotiation (termGridSync.ts) ────────────────────────
@@ -2400,7 +2400,7 @@
       term?.selectAll();
       return true;
     });
-    if (autoFocus && !readOnly && !viewport.navDrawer && canAutoFocus(container)) {
+    if (autoFocus && !readOnly && !viewport.navDrawer && isPageActive() && canAutoFocus(container)) {
       gpuClient.lastFocus = performance.now(); term?.focus();
     }
     // Renderer selection: WebGL2 on desktop (up to MAX_WEBGL_TERMINALS), DOM on phone/RTL/screen-reader.
@@ -2409,18 +2409,8 @@
     if (webglWanted) gpuClients.add(gpuClient);
     if (gpuLimit() === 0 && liveWebgl) stealGpuSlotFor(gpuClient);
     attachWebgl();
-    const onGpuWake = (): void => {
-      if (document.visibilityState === 'visible') {
-        cancelWebglIdle();
-        if (onScreen) retryWebglNow();
-      } else if (webglAddon) {
-        disposeWebglAfterIdle();
-      }
-    };
-    const onPageVis = (): void => {
-      syncAckHold();
-      if (document.visibilityState === 'visible') onCompactWake();
-    };
+    const onGpuWake = (): void => { if (document.visibilityState === 'visible' && isPageActive()) { cancelWebglIdle(); if (onScreen) retryWebglNow(); } else if (webglAddon) disposeWebglAfterIdle(); };
+    const onPageVis = (): void => { syncAckHold(); if (document.visibilityState === 'visible' && isPageActive()) onCompactWake(); };
     document.addEventListener('visibilitychange', onPageVis);
     document.addEventListener('visibilitychange', onGpuWake);
     window.addEventListener('focus', onGpuWake);
@@ -2500,17 +2490,15 @@
     let refitRaf: number | null = null;
     const refit = () => {
       refitRaf = null;
+      if (!isPageActive()) return;
       const ok = safeFit(!deferLocalResize());
       if (!ok) return;
       sendResize();
-      if (!didFirstFit) {
-        didFirstFit = true;
-        termDidInit = true;
-        untrack(connect);
-      }
+      if (!didFirstFit) { didFirstFit = true; termDidInit = true; untrack(connect); }
     };
     // Coalesce ResizeObserver bursts via rAF and defer steady-state resize 60 ms + rAF.
     const ro = new ResizeObserver(() => {
+      if (!isPageActive()) return;
       if (didFirstFit) keepCursorVisible();
       if (!didFirstFit) { if (refitRaf === null) refitRaf = requestAnimationFrame(refit); return; }
       if (refitTimer !== null) clearTimeout(refitTimer);
@@ -2618,6 +2606,15 @@
     };
   }
 
+  $effect(() => {
+    const active = isPageActive();
+    if (!termDidInit || !term) return;
+    untrack(() => {
+      if (!active) { onTermBlur(); flow.hold(true); if (webglAddon) disposeWebglAfterIdle(); return; }
+      syncAckHold(); cancelWebglIdle(); if (onScreen && webglWanted && !webglAddon) retryWebglNow(); onCompactWake();
+      requestAnimationFrame(() => { if (!term || !isPageActive()) return; safeFit(!deferLocalResize()); sendResize(); forceViewportRefresh(); syncViewportScroll(term); wheelCtl?.syncScrollbar(); });
+    });
+  });
   // Effect 2: reactive session-switch — retarget the WS when sessionId changes.
   $effect(() => {
     const _id = sessionId;

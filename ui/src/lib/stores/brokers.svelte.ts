@@ -14,14 +14,14 @@ export const CLUSTER_VIEW_IDS = ['overview', 'topics', 'groups', 'schema', 'repl
 export type ClusterView = (typeof CLUSTER_VIEW_IDS)[number];
 
 class BrokersStore {
-  clusters: BrokerCluster[] = $state([]);
+  clusters: BrokerCluster[] = $state.raw([]);
   /** User-defined sidebar sections (folders), a nestable tree via parent_id.
    *  Shared with Connections + the DB Explorer — the ONE global connection-section
    *  tree; clusters carry `section_id` into it (see the unified Connections hub). */
-  sections: ConnectionSection[] = $state([]);
+  sections: ConnectionSection[] = $state.raw([]);
   selectedId: Id | null = $state(null);
   /** Clusters opened as tabs (Workbench-style), in tab order. */
-  openIds: Id[] = $state([]);
+  openIds: Id[] = $state.raw([]);
   loading = $state(false);
   /** Cause of the last failed cluster-list load (null = ok); rendered inline with Retry. */
   loadError: string | null = $state(null);

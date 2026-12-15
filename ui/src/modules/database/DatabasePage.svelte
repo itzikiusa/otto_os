@@ -14,7 +14,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
-  import { pageNav } from '../../lib/components/side/pageNav.svelte';
+  import { pageNav } from '../../lib/components/side/pageNav.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; import { hydrateEditorHistory } from '../../lib/editor-history';
   import { loadFlag } from '../../lib/stores/dbPrefs.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
@@ -249,8 +249,8 @@
     editingConn = c; connFormOpen = true;
   }
 
-  $effect(() =>
-    registry.register('connections', [
+  const isPageActive = usePageActive();
+  $effect(() => !isPageActive() ? undefined : registry.register('connections', [
       { id: 'conn.list', title: 'Show the connection list', group: 'Connections', keywords: 'picker sidebar profiles', run: showConnections },
       { id: 'conn.sidebar', title: 'Hide or show the tables', group: 'Connections', shortcut: '⌘B', keywords: 'toggle collapse tree schema sidebar', run: () => pageNav.toggle?.() },
       ...(!comparePin.value ? [{ id: 'db.compare-results', title: 'Compare results', group: 'Database', keywords: 'compare connection query results side by side', run: toggleCompare }] : []),
@@ -322,19 +322,19 @@
     }
   }
 
-  // Tabs survive workspace switches. Only the current load can restore them.
+  // Tabs survive workspace switches; parallelize editor-history hydration and priority openConnection.
   $effect(() => {
-    const wid = ws.currentId;
-    if (wid) {
-      const target = untrack(() => deepId) || undefined;
-      void (async () => {
-        await database.loadConnections();
-        if (wid !== ws.currentId) return;
-        await database.restoreWorkbench(target);
-        if (wid === ws.currentId) connsSettled = true;
-      })();
-      void brokers.ensure(wid); // Kafka tabs (the list page has usually read them)
-    }
+    const wid = ws.currentId; if (!wid) return;
+    const target = untrack(() => deepId) || undefined;
+    void hydrateEditorHistory();
+    void (async () => {
+      if (connectionList.loaded && connectionList.rows.length > 0 && database.connections.length === 0) database.conn.applyRows(connectionList.rows);
+      const connsP = database.loadConnections();
+      if (target && database.connections.some((c) => c.id === target)) await Promise.all([connsP, database.restoreWorkbench(target)]);
+      else { await connsP; if (wid !== ws.currentId) return; await database.restoreWorkbench(target); }
+      if (wid === ws.currentId) connsSettled = true;
+    })();
+    void brokers.ensure(wid);
   });
   // Saved queries load when they are shown (the Saved tab) or needed (a tab
   // opened from one: its Save updates it in place) — not with every open.
