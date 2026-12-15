@@ -23,9 +23,9 @@ use tree_sitter::{Node, Parser, Tree};
 
 use super::eval::{
     eval_binary, is_weak_hash_algorithm, AbstractValue, Env, ListState, MapState, MethodAnalysis,
-    SinkObservation, CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF,
-    CWE_MASK_DESER, CWE_MASK_LDAPI, CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI,
-    CWE_MASK_TRUST, CWE_MASK_XPATHI, CWE_MASK_XSS, CWE_MASK_XXE,
+    SinkObservation, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF, CWE_MASK_DESER, CWE_MASK_LDAPI,
+    CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI, CWE_MASK_TRUST, CWE_MASK_XPATHI, CWE_MASK_XSS,
+    CWE_MASK_XXE,
 };
 use super::FileMethodAnalyses;
 
@@ -946,10 +946,19 @@ impl<'a> PyEvaluator<'a> {
             return val;
         }
 
+        let rhs_txt = self.text(right);
+        let is_normalized_rhs = rhs_txt.contains("realpath(")
+            || rhs_txt.contains("normpath(")
+            || rhs_txt.contains(".resolve(");
         let val = self.eval_expr(right, env);
         if left.kind() == "identifier" {
             let name = self.text(left).to_owned();
             env.vars.insert(name.clone(), val.clone());
+            if is_normalized_rhs {
+                env.normalized_vars.insert(name.clone());
+            } else {
+                env.normalized_vars.remove(&name);
+            }
             env.lists.remove(&name);
             env.maps.remove(&name);
         }
@@ -1402,7 +1411,7 @@ impl<'a> PyEvaluator<'a> {
             }
             return;
         }
-        // `if var.startswith(base):` -> when holds == true, `var` is path-sanitized.
+        // `if normalized_var.startswith(base):` -> ONLY when normalized via `realpath`/`normpath`/`.resolve()`.
         if holds && cond.kind() == "call" {
             if let Some(f) = cond.child_by_field_name("function") {
                 if f.kind() == "attribute" {
@@ -1412,22 +1421,13 @@ impl<'a> PyEvaluator<'a> {
                         .unwrap_or("");
                     if m == "startswith" {
                         if let Some(o) = f.child_by_field_name("object") {
-                            if o.kind() == "identifier" {
-                                let var = self.text(o).to_owned();
-                                env.vars
-                                    .insert(var.clone(), AbstractValue::Sanitized(CWE_MASK_PATH));
-                                self.analysis.path_guarded_vars.insert(var);
-                            }
-                        }
-                    } else if m == "match" || m == "fullmatch" {
-                        if let Some(al) = cond.child_by_field_name("arguments") {
-                            if let Some(arg1) = al.named_child(1) {
-                                if arg1.kind() == "identifier" {
-                                    env.vars.insert(
-                                        self.text(arg1).to_owned(),
-                                        AbstractValue::Sanitized(CWE_MASK_ALL_INJECTION),
-                                    );
-                                }
+                            let otxt = self.text(o);
+                            if o.kind() == "identifier" && env.normalized_vars.contains(otxt) {
+                                env.vars.insert(
+                                    otxt.to_owned(),
+                                    AbstractValue::Sanitized(CWE_MASK_PATH),
+                                );
+                                self.analysis.path_guarded_vars.insert(otxt.to_owned());
                             }
                         }
                     }

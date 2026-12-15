@@ -243,6 +243,10 @@ pub(crate) struct Env {
     pub(crate) obj_concrete: HashMap<String, String>,
     pub(crate) obj_has_request: HashSet<String>,
     pub(crate) builders: HashMap<String, AbstractValue>,
+    /// Variables whose value was explicitly canonicalized/normalized (e.g. `getCanonicalPath()`,
+    /// `normalize()`, `realpath()`, `filepath.Clean()`), required before a `startsWith` prefix
+    /// check can prove path-traversal safety.
+    pub(crate) normalized_vars: HashSet<String>,
 }
 
 impl Env {
@@ -293,6 +297,11 @@ impl Env {
         out.obj_has_request = self
             .obj_has_request
             .union(&other.obj_has_request)
+            .cloned()
+            .collect();
+        out.normalized_vars = self
+            .normalized_vars
+            .intersection(&other.normalized_vars)
             .cloned()
             .collect();
         out
@@ -1071,8 +1080,17 @@ impl<'a> MethodEvaluator<'a> {
             }
         }
 
+        let rhs_txt = self.text(val_node);
+        let is_normalized_rhs = rhs_txt.contains(".getCanonicalPath(")
+            || rhs_txt.contains(".getCanonicalFile(")
+            || rhs_txt.contains(".normalize(");
         let val = self.eval_expr(val_node, env);
         env.vars.insert(name.to_owned(), val);
+        if is_normalized_rhs {
+            env.normalized_vars.insert(name.to_owned());
+        } else {
+            env.normalized_vars.remove(name);
+        }
         env.lists.remove(name);
         env.maps.remove(name);
     }
@@ -2247,12 +2265,23 @@ impl<'a> MethodEvaluator<'a> {
             .map(|n| self.text(n))
             .unwrap_or("");
 
-        // 1. Canonical/normalized path containment guard: `x.startsWith(base)` or
-        //    `x.toPath().normalize().startsWith(...)` when `holds == true`.
+        // 1. Canonical/normalized path containment guard: ONLY accept `startsWith` when the
+        //    receiver was explicitly canonicalized/normalized (`getCanonicalPath`,
+        //    `getCanonicalFile`, or `normalize()`). Unnormalized `"/data/../../etc/passwd"
+        //    .startsWith("/data")` is true and MUST NEVER be treated as safe.
         if holds && mname == "startsWith" {
-            if let Some(root_var) = obj.and_then(|o| self.root_identifier(o)) {
-                self.sanitize_var_for(root_var, CWE_MASK_PATH, env);
-                self.analysis.path_guarded_vars.insert(root_var.to_owned());
+            if let Some(o) = obj {
+                let otxt = self.text(o);
+                if let Some(root_var) = self.root_identifier(o) {
+                    let is_canonicalized = otxt.contains(".normalize(")
+                        || otxt.contains(".getCanonicalPath(")
+                        || otxt.contains(".getCanonicalFile(")
+                        || env.normalized_vars.contains(root_var);
+                    if is_canonicalized {
+                        self.sanitize_var_for(root_var, CWE_MASK_PATH, env);
+                        self.analysis.path_guarded_vars.insert(root_var.to_owned());
+                    }
+                }
             }
             return;
         }
@@ -2262,40 +2291,6 @@ impl<'a> MethodEvaluator<'a> {
             if let Some(root_var) = obj.and_then(|o| self.root_identifier(o)) {
                 self.sanitize_var_for(root_var, CWE_MASK_PATH, env);
                 self.analysis.path_guarded_vars.insert(root_var.to_owned());
-            }
-            return;
-        }
-
-        // 3. Regex allowlist guard: `x.matches(...)` or `Pattern.matches(..., x)` when `holds == true`.
-        if holds && mname == "matches" {
-            if let Some(o) = obj {
-                let otxt = self.text(o);
-                if otxt == "Pattern" || otxt.ends_with(".Pattern") {
-                    if let Some(al) = cur.child_by_field_name("arguments") {
-                        if let Some(second) = al.named_child(1) {
-                            if let Some(v) = self.root_identifier(second) {
-                                self.sanitize_var_for(v, CWE_MASK_ALL_INJECTION, env);
-                            }
-                        }
-                    }
-                } else if let Some(v) = self.root_identifier(o) {
-                    self.sanitize_var_for(v, CWE_MASK_ALL_INJECTION, env);
-                }
-            }
-            return;
-        }
-
-        // 4. Allowlist membership guard: `allowed.contains(x)` when `holds == true`.
-        if holds && mname == "contains" && !args_txt.contains("..") {
-            if let Some(al) = cur.child_by_field_name("arguments") {
-                if let Some(first) = al.named_child(0) {
-                    if first.kind() == "identifier" {
-                        let var = self.text(first);
-                        if env.vars.contains_key(var) {
-                            env.vars.insert(var.to_owned(), AbstractValue::Clean);
-                        }
-                    }
-                }
             }
         }
     }

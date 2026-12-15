@@ -747,6 +747,36 @@ impl<'a> PolyEvaluator<'a> {
         }
     }
 
+    fn is_path_normalizer_expr(rhs_text: &str) -> bool {
+        rhs_text.contains(".normalize(")
+            || rhs_text.contains(".resolve(")
+            || rhs_text.contains("filepath.Clean(")
+            || rhs_text.contains("path.Clean(")
+            || rhs_text.contains(".canonicalize(")
+            || rhs_text.contains("GetFullPath(")
+            || rhs_text.contains("realpath(")
+    }
+
+    fn bind_var(
+        &self,
+        env: &mut Env,
+        name: String,
+        val: AbstractValue,
+        rhs_node: Option<Node<'a>>,
+    ) {
+        let is_norm = rhs_node.is_some_and(|n| {
+            let txt = self.text(n);
+            Self::is_path_normalizer_expr(txt)
+                || (n.kind() == "identifier" && env.normalized_vars.contains(txt))
+        });
+        if is_norm {
+            env.normalized_vars.insert(name.clone());
+        } else {
+            env.normalized_vars.remove(&name);
+        }
+        env.vars.insert(name, val);
+    }
+
     fn exec_var_decl(&mut self, node: Node<'a>, env: &mut Env) {
         // Go short var declaration: `x, err := expr`
         if node.kind() == "short_var_declaration" {
@@ -759,12 +789,12 @@ impl<'a> PolyEvaluator<'a> {
                 .child_by_field_name("pattern")
                 .map(|n| self.text(n).trim_start_matches("mut ").to_owned())
                 .unwrap_or_default();
-            let val = node
-                .child_by_field_name("value")
+            let val_n = node.child_by_field_name("value");
+            let val = val_n
                 .map(|n| self.eval_expr(n, env))
                 .unwrap_or(AbstractValue::Unknown);
             if !name.is_empty() {
-                env.vars.insert(name, val);
+                self.bind_var(env, name, val, val_n);
             }
             return;
         }
@@ -788,7 +818,7 @@ impl<'a> PolyEvaluator<'a> {
                     .map(|n| self.eval_expr(n, env))
                     .unwrap_or(AbstractValue::Clean);
                 if !name.is_empty() {
-                    env.vars.insert(name, val);
+                    self.bind_var(env, name, val, val_n);
                 }
                 continue;
             }
@@ -815,7 +845,7 @@ impl<'a> PolyEvaluator<'a> {
             if let Some(first_l) = lnodes.first() {
                 let name = self.text(*first_l).to_owned();
                 if name != "_" {
-                    env.vars.insert(name, v);
+                    self.bind_var(env, name, v, Some(rnodes[0]));
                 }
             }
         } else {
@@ -823,7 +853,7 @@ impl<'a> PolyEvaluator<'a> {
                 let v = self.eval_expr(*r, env);
                 let name = self.text(*l).to_owned();
                 if name != "_" {
-                    env.vars.insert(name, v);
+                    self.bind_var(env, name, v, Some(*r));
                 }
             }
         }
@@ -970,10 +1000,11 @@ impl<'a> PolyEvaluator<'a> {
                         if node.kind() == "augmented_assignment_expression" {
                             let cur = env.get_var(&name);
                             let next = cur.join(&rhs);
+                            env.normalized_vars.remove(&name);
                             env.vars.insert(name, next.clone());
                             return next;
                         }
-                        env.vars.insert(name, rhs.clone());
+                        self.bind_var(env, name, rhs.clone(), Some(r));
                     }
                     return rhs;
                 }
@@ -1644,18 +1675,29 @@ impl<'a> PolyEvaluator<'a> {
             }
             return;
         }
-        // Generic containment guard across Go/JS/TS/Rust/C#:
-        // `startsWith` / `StartsWith` / `starts_with` / `HasPrefix`
+        // Generic canonical/normalized path containment guard across Go/JS/TS/Rust/C#:
+        // ONLY accept `startsWith`/`StartsWith`/`starts_with`/`HasPrefix` when the expression
+        // includes explicit canonicalization/normalization (`normalize`, `resolve`, `Clean`,
+        // `canonicalize`, `GetFullPath`, `realpath`).
         if holds
             && (txt.contains(".startsWith(")
                 || txt.contains(".StartsWith(")
                 || txt.contains(".starts_with(")
                 || txt.contains("strings.HasPrefix("))
         {
+            let has_inline_norm = txt.contains("normalize(")
+                || txt.contains("resolve(")
+                || txt.contains("filepath.Clean(")
+                || txt.contains("path.Clean(")
+                || txt.contains("canonicalize(")
+                || txt.contains("GetFullPath(")
+                || txt.contains("realpath(");
             if let Some(var) = extract_guarded_var(txt) {
-                env.vars
-                    .insert(var.clone(), AbstractValue::Sanitized(CWE_MASK_PATH));
-                self.analysis.path_guarded_vars.insert(var);
+                if has_inline_norm || env.normalized_vars.contains(&var) {
+                    env.vars
+                        .insert(var.clone(), AbstractValue::Sanitized(CWE_MASK_PATH));
+                    self.analysis.path_guarded_vars.insert(var);
+                }
             }
             return;
         }

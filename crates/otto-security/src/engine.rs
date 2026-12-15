@@ -350,7 +350,12 @@ impl Engine {
         let data = tokio::fs::read(&report).await.map_err(io_error)?;
         let kind = self.kind;
         let rules = rules.cloned();
-        let full_scan = !matches!(selection, crate::incremental::Selection::Files(_));
+        let verify_excludes = excludes.to_vec();
+        let selected_files = match selection {
+            crate::incremental::Selection::Full => None,
+            crate::incremental::Selection::Files(files) => Some(files.clone()),
+        };
+        let verify_cancel = cancel.clone();
         let findings = tokio::task::spawn_blocking(move || match kind {
             EngineKind::Trivy => crate::report::parse_report(&data, &path),
             EngineKind::Opengrep => {
@@ -359,7 +364,19 @@ impl Engine {
                     &path,
                     rules.as_ref().expect("prepared Opengrep rules"),
                 )?;
-                let stats = crate::verifier::verify_sast_findings(&path, &mut parsed, full_scan);
+                let stats = crate::verifier::verify_sast_findings_with_options(
+                    &path,
+                    &mut parsed,
+                    &crate::verifier::VerifyOptions {
+                        excludes: &verify_excludes,
+                        selected_files: selected_files.as_deref(),
+                        augment: true,
+                        cancel: Some(&verify_cancel),
+                    },
+                );
+                if verify_cancel.is_cancelled() {
+                    return Err(cancelled());
+                }
                 tracing::debug!(
                     root = %path.display(),
                     files_verified = stats.files_verified,

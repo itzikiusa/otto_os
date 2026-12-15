@@ -11,7 +11,7 @@ from this file (`packaging/release-manifest.py notes`).
 
 - **Cut static security false alarms across IDE languages.** Otto now runs a deterministic, zero-AI Tree-sitter verification pass over Java, Python, Go, JavaScript, TypeScript, Svelte, Rust, C#, C/C++, and Zig findings to eliminate provably dead branches, constant-folded safe values, guarded paths, and sanitized sinks while catching missed standard-library injection and crypto sinks.
 - **Scan large npm projects without hitting report caps.** Raised the offline scanner report file limit from 32 MiB to 256 MiB so large npm repositories with dev dependencies finish cleanly.
-- **Improve dependency accuracy and multi-module coverage.** Vulnerability parsing now uses structured advisory IDs instead of prose descriptions, `gosec` scans nested Go modules at higher confidence, and local `cargo-audit` / scoped Maven `osv-scanner` findings merge without duplicates.
+- **Improve dependency accuracy and multi-module coverage.** Vulnerability parsing now uses structured advisory IDs instead of prose descriptions, and `gosec` scans nested Go modules at higher confidence.
 
 This is a release candidate. Signed upgrades, sleep and recovery on an installed Mac still need confirmation.
 

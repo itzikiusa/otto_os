@@ -18,7 +18,9 @@ pub(crate) mod python;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use globset::GlobSet;
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::engine::BASE_EXCLUDED_DIRS;
 use crate::{Check, Finding, FindingRelevance, Severity};
@@ -50,6 +52,23 @@ pub struct VerificationStats {
     pub wall_ms: u64,
 }
 
+/// Options controlling Stage-2 static verification scope, exclusions, and cancellation.
+#[derive(Debug, Default, Clone)]
+pub struct VerifyOptions<'a> {
+    /// Glob exclusion patterns (typically `ScanSettings::effective_excludes_for_root`, which
+    /// already includes global excludes, per-root excludes, and `TEST_EXCLUDE_GLOBS` when
+    /// `include_tests` is `false`).
+    pub excludes: &'a [String],
+    /// When `Some`, restrict augmentation to these root-relative file paths (for incremental
+    /// partial scans) so partial and full scans emit identical findings for the same file.
+    pub selected_files: Option<&'a [String]>,
+    /// Whether to emit deterministic standard-library augmentation findings in addition to
+    /// refuting provable Stage-1 false positives.
+    pub augment: bool,
+    /// Optional scan cancellation token checked during traversal and parallel file analysis.
+    pub cancel: Option<&'a CancellationToken>,
+}
+
 /// Runs the deterministic Stage-2 static verifier over `findings` for `root` across all
 /// supported IDE languages (Java, Python, Go, JS/TS/TSX/Angular, Svelte, Rust, C#, C, C++, Zig).
 ///
@@ -61,25 +80,57 @@ pub fn verify_sast_findings(
     findings: &mut Vec<Finding>,
     augment: bool,
 ) -> VerificationStats {
+    verify_sast_findings_with_options(
+        root,
+        findings,
+        &VerifyOptions {
+            augment,
+            ..VerifyOptions::default()
+        },
+    )
+}
+
+/// Runs the deterministic Stage-2 static verifier with explicit scan exclusions, incremental
+/// file selection, and cancellation support.
+pub fn verify_sast_findings_with_options(
+    root: &Path,
+    findings: &mut Vec<Finding>,
+    opts: &VerifyOptions<'_>,
+) -> VerificationStats {
     let started = std::time::Instant::now();
     let mut stats = VerificationStats::default();
+    if is_cancelled(opts.cancel) {
+        stats.wall_ms = started.elapsed().as_millis() as u64;
+        return stats;
+    }
 
-    // Collect supported files once when augmenting, or only inspect flagged files when refuting.
-    let all_supported_files = if augment {
-        collect_supported_files(root)
+    let exclude_set = crate::incremental::exclude_globs_for_patterns(opts.excludes).ok();
+
+    // Collect supported files once when augmenting, honoring `.gitignore`, user excludes,
+    // `include_tests`, and incremental `selected_files`.
+    let all_supported_files = if opts.augment {
+        collect_target_files(root, opts.selected_files, exclude_set.as_ref(), opts.cancel)
     } else {
         Vec::new()
     };
+    if is_cancelled(opts.cancel) {
+        stats.wall_ms = started.elapsed().as_millis() as u64;
+        return stats;
+    }
 
     let has_java = findings.iter().any(|f| f.path.ends_with(".java"))
         || all_supported_files
             .iter()
             .any(|(rel, _)| rel.ends_with(".java"));
     let project = if has_java {
-        build_project_index(root)
+        build_project_index(root, exclude_set.as_ref(), opts.cancel)
     } else {
         ProjectIndex::new(HashMap::new(), HashMap::new(), HashMap::new())
     };
+    if is_cancelled(opts.cancel) {
+        stats.wall_ms = started.elapsed().as_millis() as u64;
+        return stats;
+    }
 
     // Cache analyzed methods per relative file path so Part A and Part B never parse twice.
     let mut file_analyses: HashMap<String, FileMethodAnalyses> = HashMap::new();
@@ -96,13 +147,23 @@ pub fn verify_sast_findings(
     let mut flagged_files: Vec<String> = flagged_lines_by_file.keys().cloned().collect();
     flagged_files.sort();
 
-    let lines_filter = if augment {
+    let lines_filter = if opts.augment {
         None
     } else {
         Some(&flagged_lines_by_file)
     };
-    let part_a_results =
-        analyze_files_parallel(root, &flagged_files, &project, false, lines_filter);
+    let part_a_results = analyze_files_parallel(
+        root,
+        &flagged_files,
+        &project,
+        false,
+        lines_filter,
+        opts.cancel,
+    );
+    if is_cancelled(opts.cancel) {
+        stats.wall_ms = started.elapsed().as_millis() as u64;
+        return stats;
+    }
     for (rel_path, methods) in part_a_results {
         stats.files_verified += 1;
         stats.methods_analyzed += methods.len();
@@ -185,13 +246,18 @@ pub fn verify_sast_findings(
     *findings = kept;
 
     // Part B: Deterministic recall augmentation on supported source files in `root` (parallelized).
-    if augment {
+    if opts.augment && !is_cancelled(opts.cancel) {
         let unanalyzed: Vec<String> = all_supported_files
             .iter()
             .filter(|(rel, _)| !file_analyses.contains_key(rel))
             .map(|(rel, _)| rel.clone())
             .collect();
-        let part_b_results = analyze_files_parallel(root, &unanalyzed, &project, true, None);
+        let part_b_results =
+            analyze_files_parallel(root, &unanalyzed, &project, true, None, opts.cancel);
+        if is_cancelled(opts.cancel) {
+            stats.wall_ms = started.elapsed().as_millis() as u64;
+            return stats;
+        }
         for (rel_path, methods) in part_b_results {
             stats.files_verified += 1;
             stats.methods_analyzed += methods.len();
@@ -358,14 +424,19 @@ fn might_contain_target_sink(src: &str) -> bool {
         || src.contains("getQueryString")
 }
 
+fn is_cancelled(cancel: Option<&CancellationToken>) -> bool {
+    cancel.is_some_and(CancellationToken::is_cancelled)
+}
+
 fn analyze_files_parallel(
     root: &Path,
     rel_paths: &[String],
     project: &ProjectIndex,
     prefilter: bool,
     flagged_lines: Option<&HashMap<String, HashSet<u64>>>,
+    cancel: Option<&CancellationToken>,
 ) -> Vec<(String, FileMethodAnalyses)> {
-    if rel_paths.is_empty() {
+    if rel_paths.is_empty() || is_cancelled(cancel) {
         return Vec::new();
     }
     let workers = std::thread::available_parallelism()
@@ -381,6 +452,9 @@ fn analyze_files_parallel(
                 scope.spawn(move || {
                     let mut local = Vec::new();
                     for rel in chunk {
+                        if is_cancelled(cancel) {
+                            break;
+                        }
                         let abs = root.join(rel);
                         let Ok(meta) = std::fs::metadata(&abs) else {
                             continue;
@@ -465,14 +539,20 @@ fn analyze_java_source(
     Some(results)
 }
 
-fn build_project_index(root: &Path) -> ProjectIndex {
+fn build_project_index(
+    root: &Path,
+    exclude_set: Option<&GlobSet>,
+    cancel: Option<&CancellationToken>,
+) -> ProjectIndex {
     let mut classes = HashMap::new();
     let mut interface_impls: HashMap<String, Vec<String>> = HashMap::new();
     let mut properties = HashMap::new();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
-        .git_ignore(false)
+        .git_ignore(true)
+        .require_git(false)
+        .parents(false)
         .git_global(false)
         .git_exclude(false)
         .filter_entry(|entry| {
@@ -483,10 +563,18 @@ fn build_project_index(root: &Path) -> ProjectIndex {
         });
 
     for entry in builder.build().flatten() {
+        if is_cancelled(cancel) {
+            break;
+        }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
         let path = entry.path();
+        if let (Some(excludes), Ok(rel)) = (exclude_set, path.strip_prefix(root)) {
+            if excludes.is_match(rel) {
+                continue;
+            }
+        }
         match path.extension().and_then(|e| e.to_str()) {
             Some("java") => {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -531,12 +619,48 @@ fn build_project_index(root: &Path) -> ProjectIndex {
     ProjectIndex::new(classes, interface_impls, properties)
 }
 
-fn collect_supported_files(root: &Path) -> Vec<(String, PathBuf)> {
+fn collect_target_files(
+    root: &Path,
+    selected_files: Option<&[String]>,
+    exclude_set: Option<&GlobSet>,
+    cancel: Option<&CancellationToken>,
+) -> Vec<(String, PathBuf)> {
+    if let Some(selected) = selected_files {
+        let mut files = Vec::new();
+        for raw in selected {
+            if is_cancelled(cancel) {
+                break;
+            }
+            let rel_str = raw.trim_start_matches('/').replace('\\', "/");
+            if !is_supported_source_path(&rel_str) {
+                continue;
+            }
+            let rel_path = Path::new(&rel_str);
+            if rel_path.components().any(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .is_some_and(|name| BASE_EXCLUDED_DIRS.contains(&name))
+            }) {
+                continue;
+            }
+            if exclude_set.is_some_and(|set| set.is_match(rel_path)) {
+                continue;
+            }
+            let abs = root.join(rel_path);
+            if abs.is_file() {
+                files.push((rel_str, abs));
+            }
+        }
+        return files;
+    }
+
     let mut files = Vec::new();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
-        .git_ignore(false)
+        .git_ignore(true)
+        .require_git(false)
+        .parents(false)
         .git_global(false)
         .git_exclude(false)
         .filter_entry(|entry| {
@@ -546,11 +670,17 @@ fn collect_supported_files(root: &Path) -> Vec<(String, PathBuf)> {
                 .is_none_or(|name| !BASE_EXCLUDED_DIRS.contains(&name))
         });
     for entry in builder.build().flatten() {
+        if is_cancelled(cancel) {
+            break;
+        }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
         let path = entry.path();
         if let Ok(rel) = path.strip_prefix(root) {
+            if exclude_set.is_some_and(|set| set.is_match(rel)) {
+                continue;
+            }
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if is_supported_source_path(&rel_str) {
                 files.push((rel_str, path.to_path_buf()));
@@ -974,5 +1104,144 @@ pub fn run() void {
         assert!(!findings
             .iter()
             .any(|f| f.path == "fast.zig" && f.cwe_ids.contains(&"CWE-78".into())));
+    }
+
+    #[test]
+    fn rejects_unsound_path_regex_and_contains_guards_and_accepts_canonicalized_path_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let java_code = r#"
+import javax.servlet.http.*;
+import java.io.*;
+import java.sql.*;
+import java.util.*;
+
+public class GuardChecks {
+    public void unnormalizedStartsWith(HttpServletRequest req) throws Exception {
+        String p = req.getParameter("path");
+        if (p.startsWith("/data")) {
+            new FileInputStream(p);
+        }
+    }
+
+    public void permissiveRegex(HttpServletRequest req, Statement st) throws Exception {
+        String q = req.getParameter("q");
+        if (q.matches(".*")) {
+            st.executeQuery("SELECT * FROM users WHERE name='" + q + "'");
+        }
+    }
+
+    public void blacklistContains(HttpServletRequest req, Statement st, List<String> denied) throws Exception {
+        String q = req.getParameter("q");
+        if (denied.contains(q)) {
+            st.executeQuery("SELECT * FROM users WHERE name='" + q + "'");
+        }
+    }
+
+    public void canonicalizedStartsWith(HttpServletRequest req) throws Exception {
+        String p = req.getParameter("path");
+        String canon = new File("/data", p).getCanonicalPath();
+        if (!canon.startsWith("/data/")) {
+            return;
+        }
+        new FileInputStream(canon);
+    }
+}
+"#;
+        std::fs::write(dir.path().join("GuardChecks.java"), java_code).unwrap();
+
+        let mut findings = vec![
+            dummy_finding(dir.path(), "GuardChecks.java", 11, "CWE-22"),
+            dummy_finding(dir.path(), "GuardChecks.java", 18, "CWE-89"),
+            dummy_finding(dir.path(), "GuardChecks.java", 25, "CWE-89"),
+            dummy_finding(dir.path(), "GuardChecks.java", 35, "CWE-22"),
+        ];
+        let stats = verify_sast_findings(dir.path(), &mut findings, false);
+
+        // Only the canonicalized startsWith guard (line 35) may be refuted!
+        assert_eq!(stats.refuted_safe_args, 1);
+        let kept_lines: Vec<Option<u64>> = findings.iter().map(|f| f.line).collect();
+        assert_eq!(kept_lines, vec![Some(11), Some(18), Some(25)]);
+    }
+
+    #[test]
+    fn respects_gitignore_user_excludes_partial_selection_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let vuln_py = r#"
+from flask import request
+def handler():
+    p = request.args.get("p")
+    return open(p).read()
+"#;
+        std::fs::write(dir.path().join(".gitignore"), "ignored_dir/\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor_custom")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("ignored_dir/a.py"), vuln_py).unwrap();
+        std::fs::write(dir.path().join("vendor_custom/b.py"), vuln_py).unwrap();
+        std::fs::write(dir.path().join("tests/test_c.py"), vuln_py).unwrap();
+        std::fs::write(dir.path().join("src/app.py"), vuln_py).unwrap();
+
+        // Excludes include user exclusion + test glob (mirroring include_tests = false).
+        let excludes = vec!["vendor_custom/**".to_owned(), "tests/**".to_owned()];
+
+        // Full scan: only src/app.py should be augmented (ignored_dir, vendor_custom, tests skipped).
+        let mut full_findings = Vec::new();
+        verify_sast_findings_with_options(
+            dir.path(),
+            &mut full_findings,
+            &VerifyOptions {
+                excludes: &excludes,
+                selected_files: None,
+                augment: true,
+                cancel: None,
+            },
+        );
+        assert!(!full_findings.is_empty());
+        assert!(
+            full_findings.iter().all(|f| f.path == "src/app.py"),
+            "unexpected findings from excluded/ignored paths: {:?}",
+            full_findings.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+
+        // Partial scan on src/app.py must emit identical findings to full scan!
+        let selected = vec!["src/app.py".to_owned()];
+        let mut partial_findings = Vec::new();
+        verify_sast_findings_with_options(
+            dir.path(),
+            &mut partial_findings,
+            &VerifyOptions {
+                excludes: &excludes,
+                selected_files: Some(&selected),
+                augment: true,
+                cancel: None,
+            },
+        );
+        let full_keys: Vec<_> = full_findings
+            .iter()
+            .map(|f| (&f.path, f.line, &f.rule, &f.cwe_ids))
+            .collect();
+        let partial_keys: Vec<_> = partial_findings
+            .iter()
+            .map(|f| (&f.path, f.line, &f.rule, &f.cwe_ids))
+            .collect();
+        assert_eq!(partial_keys, full_keys);
+
+        // Cancelled token aborts verification without augmenting findings.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut cancelled_findings = Vec::new();
+        let stats = verify_sast_findings_with_options(
+            dir.path(),
+            &mut cancelled_findings,
+            &VerifyOptions {
+                excludes: &excludes,
+                selected_files: None,
+                augment: true,
+                cancel: Some(&cancel),
+            },
+        );
+        assert!(cancelled_findings.is_empty());
+        assert_eq!(stats.files_verified, 0);
     }
 }
