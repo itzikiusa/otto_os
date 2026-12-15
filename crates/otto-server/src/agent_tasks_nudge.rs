@@ -127,9 +127,10 @@ pub async fn agent_running(ctx: &ServerCtx, session: &Session) -> bool {
     let Some(pid) = ctx.manager.live_handle(&session.id).and_then(|h| h.pid()) else {
         return false;
     };
-    let table = tokio::task::spawn_blocking(otto_sessions::nested::process_table)
-        .await
-        .unwrap_or_default();
+    let table =
+        tokio::task::spawn_blocking(move || otto_sessions::nested::process_table_for_roots(&[pid]))
+            .await
+            .unwrap_or_default();
     nested_agent_alive(session, Some(pid), &table)
 }
 

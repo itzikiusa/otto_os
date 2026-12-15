@@ -11,6 +11,7 @@ import { runSafety } from '../../lib/stores/database/runSafety.svelte';
 import type { QueryTab } from '../../lib/stores/database/model';
 import { toasts } from '../../lib/toast.svelte';
 import { pollWhileVisible, type Poller } from '../../lib/poll';
+import { router } from '../../lib/router.svelte';
 
 // The editor's run path imports its pre-run confirms from here, next to the
 // setting that turns the destructive-statement one off.
@@ -128,12 +129,25 @@ export function refreshStep(
   return 'run';
 }
 
-function refreshTick(): void {
+function stopRefreshIfUnused(): void {
+  if (refreshPoll && !database.tabs.some((x) => x.refreshEvery)) {
+    refreshPoll.stop();
+    refreshPoll = null;
+  }
+}
+
+export function refreshTick(): void {
+  if (!database.tabs.some((x) => x.refreshEvery)) {
+    stopRefreshIfUnused();
+    return;
+  }
   const t = database.tab;
-  const step = refreshStep(t, { hidden: document.hidden, pendingEdits: database.livePendingEdits, sinceMs: Date.now() - (lastRefresh.get(t) ?? 0) });
+  const hidden = document.hidden || router.module !== 'database';
+  const step = refreshStep(t, { hidden, pendingEdits: database.livePendingEdits, sinceMs: Date.now() - (lastRefresh.get(t) ?? 0) });
   if (step === 'stop' && t.refreshEvery) {
     t.refreshEvery = null;
     if (t.error) toasts.info('Auto-refresh stopped', 'The query failed.');
+    stopRefreshIfUnused();
   } else if (step === 'run' && t.ran_statement) {
     lastRefresh.set(t, Date.now());
     const maxRows = t.result?.auto_limited;
@@ -141,8 +155,9 @@ function refreshTick(): void {
   }
 }
 
-function setRefresh(sec: number): void {
+export function setRefresh(sec: number): void {
   database.tab.refreshEvery = sec || null;
   lastRefresh.set(database.tab, Date.now());
   if (sec && !refreshPoll) refreshPoll = pollWhileVisible(refreshTick, { ms: 1000, jitter: 0, immediate: false });
+  else if (!sec) stopRefreshIfUnused();
 }

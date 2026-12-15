@@ -15,6 +15,7 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { pollWhileVisible } from '../../../lib/poll';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { router } from '../../../lib/router.svelte';
   import type { IdeDbWatchItemDiff, IdeDbWatchSnapshotItem, IdeDbWatchTarget } from '../../../lib/api/types/ide-db-watch';
   import { ide, ideBasename } from '../ideStore.svelte';
@@ -83,12 +84,13 @@
     });
   });
 
+  const isPageActive = usePageActive();
   const panelVisible = $derived(
     isDbWatchPanelVisible({ stack: ideLayout.stack, stackPane: ideLayout.pane, bottomDockOpen: ide.bottomDockOpen, activeBottomTab: ide.activeBottomTab }),
   );
   // Optional 3 s poll (⋯), only while this panel shows and never on prod.
   $effect(() => {
-    if (!ideDbWatch.liveWatch || !panelVisible || prod || !w) return;
+    if (!isPageActive() || !ideDbWatch.liveWatch || !panelVisible || prod || !w) return;
     const poller = pollWhileVisible(async () => { if (!untrack(() => ideDbWatch.refreshing)) await ideDbWatch.snapshotNow(); }, { ms: 3000, floorMs: 2000, immediate: false });
     return () => poller.stop();
   });

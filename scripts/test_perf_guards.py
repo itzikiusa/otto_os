@@ -183,14 +183,60 @@ class PerfGuardsStaticRatchetTests(unittest.TestCase):
         self.assertTrue(mod.check_term_park(good.replace("= 12;", "= 6;")))
 
     def test_keep_alive_db_and_git_caps(self) -> None:
-        self.assertEqual(mod.check_keep_alive("export const KEEP_ALIVE_CAP = 6;"), [])
-        self.assertTrue(mod.check_keep_alive("export const KEEP_ALIVE_CAP = 3;"))
+        self.assertEqual(mod.check_keep_alive("export const KEEP_ALIVE_CAP = 12;"), [])
+        self.assertTrue(mod.check_keep_alive("export const KEEP_ALIVE_CAP = 8;"))
 
         self.assertEqual(mod.check_db_snapshot_schemas("const MAX_SNAPSHOT_SCHEMAS = 24;"), [])
         self.assertTrue(mod.check_db_snapshot_schemas("const MAX_SNAPSHOT_SCHEMAS = 3;"))
 
         self.assertEqual(mod.check_git_graph_cache("const MAX_REPOS = 12;"), [])
         self.assertTrue(mod.check_git_graph_cache("const MAX_REPOS = 2;"))
+
+    def test_wave4_and_wave5_ratchets(self) -> None:
+        kc_ok = """
+        pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+        pub struct CachingSecretStore { inflight: Mutex<HashSet<String>>, flight_done: Condvar }
+        """
+        self.assertEqual(mod.check_keychain_cache(kc_ok), [])
+        self.assertTrue(mod.check_keychain_cache(kc_ok.replace("15 * 60", "60")))
+        self.assertTrue(mod.check_keychain_cache(kc_ok.replace("Condvar", "AtomicBool")))
+
+        ins_ok = """
+        const SUMMARY_PREVIEW_CACHE_CAP: usize = 512;
+        const REPORT_PAGE_CACHE_CAP: usize = 32;
+        """
+        self.assertEqual(mod.check_insights_caches(ins_ok), [])
+        self.assertTrue(mod.check_insights_caches(ins_ok.replace("512", "64")))
+        self.assertTrue(mod.check_insights_caches(ins_ok.replace("32", "4")))
+
+        self.assertEqual(
+            mod.check_transcript_tail_cooldown("pub const OVERSIZE_COOLDOWN: Duration = Duration::from_secs(4);"),
+            [],
+        )
+        self.assertTrue(
+            mod.check_transcript_tail_cooldown("pub const OVERSIZE_COOLDOWN: Duration = Duration::from_secs(0);")
+        )
+
+        jan_ok = "bg.keep(AbortOnDrop(spawn_idle_cache_janitor(ctx)));\nfn spawn_idle_cache_janitor(ctx: &ServerCtx) {}"
+        self.assertEqual(mod.check_idle_cache_janitor(jan_ok), [])
+        self.assertTrue(mod.check_idle_cache_janitor("fn other() {}"))
+
+        self.assertEqual(mod.check_md_cache("const gfmCache = createMdCache(fn, opts);"), [])
+        self.assertTrue(mod.check_md_cache("export function renderMarkdownGfm(md: string) { return md; }"))
+
+        self.assertEqual(
+            mod.check_db_query_settings("const hidden = document.hidden || router.module !== 'database';"),
+            [],
+        )
+        self.assertTrue(mod.check_db_query_settings("const hidden = document.hidden;"))
+
+        pa_texts = {rel: "const isPageActive = usePageActive();" for rel in mod.PAGE_ACTIVE_REQUIRED_FILES}
+        self.assertEqual(mod.check_keep_alive_page_active_guards(pa_texts), [])
+        first_rel = mod.PAGE_ACTIVE_REQUIRED_FILES[0]
+        pa_texts[first_rel] = "const active = true;"
+        errs = mod.check_keep_alive_page_active_guards(pa_texts)
+        self.assertEqual(len(errs), 1)
+        self.assertIn(first_rel, errs[0])
 
     def test_page_slot_visibility_ratchet(self) -> None:
         slot_ok = '<div class="page-slot" class:inactive={!active} aria-hidden={!active || undefined} inert={!active || undefined}><Page /></div>'

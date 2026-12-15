@@ -3286,9 +3286,11 @@ impl SessionManager {
         if live.is_empty() {
             return 0;
         }
-        let table = tokio::task::spawn_blocking(crate::nested::process_table)
-            .await
-            .unwrap_or_default();
+        let roots: Vec<u32> = live.iter().filter_map(|(_, pid)| *pid).collect();
+        let table =
+            tokio::task::spawn_blocking(move || crate::nested::process_table_for_roots(&roots))
+                .await
+                .unwrap_or_default();
         let proc_index = crate::nested::ProcessIndex::new(&table);
         let mut captured = 0;
         for (id, pid) in live {

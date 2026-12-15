@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 #[path = "access_batch.rs"]
-mod access_batch;
+pub(crate) mod access_batch;
 mod multirun;
 
 use crate::export::ExportFormat as PathFormat;

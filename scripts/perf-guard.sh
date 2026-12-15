@@ -9,7 +9,7 @@
 #   * Tier B (<2.0s):  ui/unit/perfGuards.test.ts (deterministic UI eviction,
 #                      batch, lane, and network-call counter invariants)
 #   * Tier C (<18s):   leaf-crate `--lib` `perf_guard_*` operation-count unit
-#                      tests across vendor/vt100 + 8 Rust leaf crates
+#                      tests across vendor/vt100 + 19 pure-Rust leaf crates
 #
 # Usage: scripts/perf-guard.sh [options]
 #   --fast         Tier A + Tier B only (<3s, zero Cargo invocation)
@@ -39,6 +39,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# 19 pure-Rust leaf crates (keep `otto-brokers` out to stay CMake/librdkafka-free).
 LEAF_CRATES=(
   otto-pty
   otto-sessions
@@ -48,6 +49,17 @@ LEAF_CRATES=(
   otto-usage
   otto-vault
   otto-state
+  otto-keychain
+  otto-connections
+  otto-apiclient
+  otto-argocd
+  otto-channels
+  otto-gha
+  otto-insights
+  otto-issues
+  otto-jenkins
+  otto-k8s
+  otto-simulators
 )
 
 now_ms() {

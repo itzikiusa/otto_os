@@ -58,6 +58,264 @@ pub struct ProcInfo {
     pub args: String,
 }
 
+/// Snapshot only `roots`' descendant processes (zero subprocesses on macOS via
+/// `proc_listchildpids` + `proc_pidinfo(PROC_PIDTBSDINFO)` + `sysctl(KERN_PROCARGS2)`).
+/// Falls back to [`process_table`] on non-macOS platforms.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn process_table_for_roots(roots: &[u32]) -> Vec<ProcInfo> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: HashSet<u32> = roots.iter().copied().collect();
+    let mut pending: Vec<u32> = roots.to_vec();
+    let mut out = Vec::new();
+    let mut child_buf = [0 as libc::pid_t; 64];
+    let mut arg_buf = Vec::with_capacity(4096);
+
+    while let Some(parent) = pending.pop() {
+        let Ok(parent_pid) = libc::pid_t::try_from(parent) else {
+            continue;
+        };
+        let children = macos_child_pids(parent_pid, &mut child_buf);
+        for child_pid in children {
+            let Ok(child_u32) = u32::try_from(child_pid) else {
+                continue;
+            };
+            if child_u32 == 0 || !seen.insert(child_u32) {
+                continue;
+            }
+            if let Some(info) = macos_proc_info(child_pid, &mut arg_buf) {
+                out.push(info);
+                pending.push(child_u32);
+            }
+        }
+    }
+    out
+}
+
+/// Non-macOS fallback for [`process_table_for_roots`]: delegates to [`process_table`].
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::disallowed_methods)]
+pub fn process_table_for_roots(roots: &[u32]) -> Vec<ProcInfo> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    process_table()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_child_pids(ppid: libc::pid_t, stack_buf: &mut [libc::pid_t; 64]) -> Vec<libc::pid_t> {
+    // SAFETY: `stack_buf` is valid writable storage of `size_of_val(stack_buf)` bytes.
+    // On macOS, `proc_listchildpids` returns the number of PIDs written when a buffer is supplied.
+    let n = unsafe {
+        libc::proc_listchildpids(
+            ppid,
+            stack_buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(stack_buf) as libc::c_int,
+        )
+    };
+    if n <= 0 {
+        return Vec::new();
+    }
+    let count = (n as usize).min(stack_buf.len());
+    if count < stack_buf.len() {
+        return stack_buf[..count].to_vec();
+    }
+    // Rare case: >= 64 direct children — grow dynamically up to 4,096.
+    let mut cap = 256usize;
+    loop {
+        let mut heap = vec![0 as libc::pid_t; cap];
+        let bytes =
+            match libc::c_int::try_from(cap.saturating_mul(std::mem::size_of::<libc::pid_t>())) {
+                Ok(b) => b,
+                Err(_) => return stack_buf[..count].to_vec(),
+            };
+        // SAFETY: `heap` is valid writable storage of `bytes` bytes.
+        let got = unsafe { libc::proc_listchildpids(ppid, heap.as_mut_ptr().cast(), bytes) };
+        if got <= 0 {
+            return Vec::new();
+        }
+        let got = (got as usize).min(heap.len());
+        if got < cap || cap >= 4096 {
+            heap.truncate(got);
+            return heap;
+        }
+        cap *= 2;
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_proc_info(pid: libc::pid_t, arg_buf: &mut Vec<u8>) -> Option<ProcInfo> {
+    use std::ffi::{c_char, c_int, c_void};
+
+    const PROC_PIDTBSDINFO: c_int = 3;
+    const MAXCOMLEN: usize = 16;
+
+    #[repr(C)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        pbi_uid: u32,
+        pbi_gid: u32,
+        pbi_ruid: u32,
+        pbi_rgid: u32,
+        pbi_svuid: u32,
+        pbi_svgid: u32,
+        rfu_1: u32,
+        pbi_comm: [c_char; MAXCOMLEN],
+        pbi_name: [c_char; 2 * MAXCOMLEN],
+        pbi_nfiles: u32,
+        pbi_pgid: u32,
+        pbi_pjobc: u32,
+        e_tdev: u32,
+        e_tpgid: u32,
+        pbi_nice: i32,
+        pbi_start_tvsec: u64,
+        pbi_start_tvusec: u64,
+    }
+    const _: () = assert!(std::mem::size_of::<ProcBsdInfo>() == 136);
+
+    let mut info = std::mem::MaybeUninit::<ProcBsdInfo>::zeroed();
+    let info_size = std::mem::size_of::<ProcBsdInfo>() as c_int;
+    // SAFETY: `info` is aligned and sized for `PROC_PIDTBSDINFO`.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast::<c_void>(),
+            info_size,
+        )
+    };
+    if n != info_size {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` initialized the full `ProcBsdInfo`.
+    let bsd = unsafe { info.assume_init_ref() };
+    let started = SystemTime::UNIX_EPOCH
+        + Duration::new(
+            bsd.pbi_start_tvsec,
+            (bsd.pbi_start_tvusec as u32).saturating_mul(1_000),
+        );
+    let args = macos_proc_args(pid, arg_buf).unwrap_or_else(|| {
+        let name = c_char_slice_to_str(&bsd.pbi_name);
+        if !name.is_empty() {
+            name
+        } else {
+            c_char_slice_to_str(&bsd.pbi_comm)
+        }
+    });
+    Some(ProcInfo {
+        pid: bsd.pbi_pid,
+        ppid: bsd.pbi_ppid,
+        started,
+        args,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn c_char_slice_to_str(buf: &[libc::c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_proc_args(pid: libc::pid_t, buf: &mut Vec<u8>) -> Option<String> {
+    let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: querying required byte length with null output pointer.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size < 4
+    {
+        return None;
+    }
+    let cap = size.min(256 * 1024);
+    buf.resize(cap, 0);
+    let mut actual = cap;
+    // SAFETY: `buf` is valid writable storage of `actual` bytes.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut actual,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || actual < 4
+    {
+        return None;
+    }
+    parse_kern_procargs2(&buf[..actual])
+}
+
+/// Parse macOS `KERN_PROCARGS2` buffer (`argc: i32`, NUL-terminated `exec_path`,
+/// NUL padding, then `argc` NUL-terminated argv strings) into space-joined args.
+#[cfg(any(target_os = "macos", test))]
+fn parse_kern_procargs2(raw: &[u8]) -> Option<String> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if argc <= 0 {
+        return None;
+    }
+    let argc = (argc as usize).min(1024);
+    let mut i = 4usize;
+    // Skip `exec_path`.
+    while i < raw.len() && raw[i] != 0 {
+        i += 1;
+    }
+    // Skip NUL padding between `exec_path` and `argv[0]`.
+    while i < raw.len() && raw[i] == 0 {
+        i += 1;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(argc.min(16));
+    for _ in 0..argc {
+        if i >= raw.len() {
+            break;
+        }
+        let start = i;
+        while i < raw.len() && raw[i] != 0 {
+            i += 1;
+        }
+        let arg = String::from_utf8_lossy(&raw[start..i]);
+        if !arg.is_empty() {
+            parts.push(arg.into_owned());
+        }
+        // Advance past the terminating NUL.
+        if i < raw.len() {
+            i += 1;
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
 /// Snapshot the process table with elapsed time + full argv in one `ps` pass.
 /// A failed/absent `ps` yields an empty table (the scan then finds nothing,
 /// exactly as before this existed).
@@ -255,11 +513,40 @@ pub fn find_nested_agent(root: u32, table: &[ProcInfo]) -> Option<(ProcInfo, &'s
     ProcessIndex::new(table).find_nested_agent(root)
 }
 
-/// The working directory a live process is running in, via
-/// `lsof -a -p <pid> -d cwd -Fn` (macOS has no `/proc`).
+/// The working directory a live process is running in.
+///
+/// On macOS, uses `proc_pidinfo(pid, PROC_PIDVNODEPATHINFO)` (`0` subprocess
+/// spawns, `<0.03 ms` vs `~17 ms` `/usr/sbin/lsof`). On non-macOS, falls back
+/// to `lsof -a -p <pid> -d cwd -Fn`.
 ///
 /// This is the directory the agent CLI files its transcript under, which is NOT
 /// necessarily the session's cwd — `cd somewhere && claude` is normal.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn process_cwd(pid: u32) -> Option<String> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `info` is aligned and sized for `PROC_PIDVNODEPATHINFO`.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` initialized the full `proc_vnodepathinfo`.
+    let vpi = unsafe { info.assume_init_ref() };
+    let path = c_char_slice_to_str(vpi.pvi_cdir.vip_path.as_flattened());
+    (!path.is_empty()).then_some(path)
+}
+
+#[cfg(not(target_os = "macos"))]
 #[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — async callers offload it
 pub fn process_cwd(pid: u32) -> Option<String> {
     let out = std::process::Command::new("lsof")
@@ -690,5 +977,65 @@ mod tests {
         assert_eq!(found.pid, 40);
         assert_eq!(provider, "claude");
         assert!(idx.find_nested_agent(999).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test: spawns a controlled child to verify native libproc/sysctl tree + cwd
+    fn perf_guard_nested_macos_process_tree_and_cwd_zero_spawns() {
+        // Verify KERN_PROCARGS2 binary framing parser on all platforms.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&3i32.to_ne_bytes());
+        raw.extend_from_slice(b"/opt/homebrew/bin/claude\0\0\0");
+        raw.extend_from_slice(b"claude\0--resume\0abc-123\0HOME=/tmp\0");
+        assert_eq!(
+            parse_kern_procargs2(&raw).as_deref(),
+            Some("claude --resume abc-123")
+        );
+        assert_eq!(parse_kern_procargs2(&[0, 0]), None);
+
+        // Empty root set returns immediately with 0 rows.
+        assert!(process_table_for_roots(&[]).is_empty());
+
+        let td = tempfile::tempdir().unwrap();
+        let expected_cwd = std::fs::canonicalize(td.path()).unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .current_dir(&expected_cwd)
+            .spawn()
+            .expect("spawn sleep");
+        let child_pid = child.id();
+
+        let me = std::process::id();
+        let rows = process_table_for_roots(&[me]);
+        let found = rows
+            .iter()
+            .find(|r| r.pid == child_pid)
+            .expect("process_table_for_roots must include spawned child");
+        assert_eq!(found.ppid, me);
+        assert!(
+            found.args.contains("sleep") && found.args.contains("5"),
+            "expected sleep argv, got {:?}",
+            found.args
+        );
+        #[cfg(target_os = "macos")]
+        {
+            // Must walk only descendants of `roots`, never the whole 1,000-PID system table.
+            assert!(
+                !rows.iter().any(|r| r.pid == 1),
+                "process_table_for_roots must not include unrelated PID 1"
+            );
+            assert!(
+                rows.len() <= 32,
+                "expected only descendants of this test process, got {} rows",
+                rows.len()
+            );
+        }
+
+        let got_cwd = process_cwd(child_pid).expect("process_cwd for live child");
+        let got_canon = std::fs::canonicalize(&got_cwd).unwrap_or_else(|_| got_cwd.into());
+        assert_eq!(got_canon, expected_cwd);
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

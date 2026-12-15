@@ -24,6 +24,7 @@
   // Result view orchestrator (GridView / JsonView / VerticalView) with
   // toolbar search, copy/export, quick-filter chips, selection, pending edits and footer.
   import { onDestroy, untrack } from 'svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { stashGridState, takeGridState, type GridTabState } from '../../lib/database/grid-tab-state';
   import Icon from '../../lib/components/Icon.svelte';
   import { onTabKey } from '../../lib/tabKeys';
@@ -252,8 +253,9 @@
   // Ticks while the active tab's query is in flight so the overlay shows elapsed
   // seconds; stops + resets when the query settles or the component unmounts.
   let elapsed = $state(0);
+  const isPageActive = usePageActive();
   $effect(() => {
-    if (!running) return;
+    if (!running || !isPageActive()) return;
     const start = startedAt ?? Date.now();
     const tick = (): void => {
       elapsed = Math.max(0, Math.floor((Date.now() - start) / 1000));

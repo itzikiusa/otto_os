@@ -713,9 +713,119 @@ def check_keep_alive(text: str, rel: str = "ui/src/shell/keepAlive.svelte.ts") -
     if err:
         return [err]
     assert val is not None
-    if val < 5:
-        return [f"{rel}: `KEEP_ALIVE_CAP` = {val} (must be >= 5)"]
+    if val < 12:
+        return [f"{rel}: `KEEP_ALIVE_CAP` = {val} (must be >= 12)"]
     return []
+
+
+def check_keychain_cache(text: str, rel: str = "crates/otto-keychain/src/lib.rs") -> list[str]:
+    """Guard CachingSecretStore 15-min TTL (>= 900s) and single-flight coalescing."""
+    errors: list[str] = []
+    prod = text.split("#[cfg(test)]", 1)[0]
+    m = re.search(
+        r"const\s+DEFAULT_CACHE_TTL\s*:\s*Duration\s*=\s*Duration::from_secs\(([^)]+)\)\s*;",
+        prod,
+    )
+    if not m:
+        errors.append(f"{rel}: missing `DEFAULT_CACHE_TTL: Duration = Duration::from_secs(...)`")
+    else:
+        try:
+            secs = eval_int_expr(m.group(1))
+            if secs < 900:
+                errors.append(f"{rel}: `DEFAULT_CACHE_TTL` = {secs}s (must be >= 900s)")
+        except ValueError as exc:
+            errors.append(f"{rel}: could not parse `DEFAULT_CACHE_TTL` ({exc})")
+    if not re.search(r"\b(?:in_flight|inflight)\s*:", prod) or "Condvar" not in prod:
+        errors.append(f"{rel}: CachingSecretStore must retain single-flight `inflight` + `Condvar` coalescing")
+    return errors
+
+
+def check_insights_caches(text: str, rel: str = "crates/otto-insights/src/lib.rs") -> list[str]:
+    """Guard Insights LRU cap (>= 256) and report_page cache (>= 16) against Belady thrashing."""
+    errors: list[str] = []
+    summary_cap, err = _extract_const(text, "SUMMARY_PREVIEW_CACHE_CAP", rel)
+    if err:
+        errors.append(err)
+    elif summary_cap is not None and summary_cap < 256:
+        errors.append(f"{rel}: `SUMMARY_PREVIEW_CACHE_CAP` = {summary_cap} (must be >= 256)")
+
+    page_cap, err = _extract_const(text, "REPORT_PAGE_CACHE_CAP", rel)
+    if err:
+        errors.append(err)
+    elif page_cap is not None and page_cap < 16:
+        errors.append(f"{rel}: `REPORT_PAGE_CACHE_CAP` = {page_cap} (must be >= 16)")
+    return errors
+
+
+def check_transcript_tail_cooldown(
+    text: str, rel: str = "crates/otto-server/src/transcript_tail.rs"
+) -> list[str]:
+    """Guard oversize invalidation cooldown in transcript_tail.rs against 700ms refetch storms."""
+    prod = text.split("#[cfg(test)]", 1)[0]
+    m = re.search(
+        r"const\s+OVERSIZE_COOLDOWN\s*:\s*Duration\s*=\s*Duration::from_secs\(([^)]+)\)\s*;",
+        prod,
+    )
+    if not m:
+        return [f"{rel}: missing `OVERSIZE_COOLDOWN: Duration = Duration::from_secs(...)`"]
+    try:
+        secs = eval_int_expr(m.group(1))
+        if secs < 2:
+            return [f"{rel}: `OVERSIZE_COOLDOWN` = {secs}s (must be >= 2s)"]
+    except ValueError as exc:
+        return [f"{rel}: could not parse `OVERSIZE_COOLDOWN` ({exc})"]
+    return []
+
+
+def check_idle_cache_janitor(text: str, rel: str = "crates/otto-server/src/boot/tasks.rs") -> list[str]:
+    """Guard 5-min idle-cache RSS janitor spawn in daemon boot tasks."""
+    prod = text.split("#[cfg(test)]", 1)[0]
+    if "fn spawn_idle_cache_janitor" not in prod or "spawn_idle_cache_janitor(" not in prod:
+        return [f"{rel}: missing `spawn_idle_cache_janitor` definition or boot wiring"]
+    return []
+
+
+def check_md_cache(text: str, rel: str = "ui/src/lib/md.ts") -> list[str]:
+    """Guard bounded LRU createMdCache memoization in global lib/md.ts."""
+    if "createMdCache(" not in text:
+        return [f"{rel}: must memoize `renderMarkdownGfm`/`renderMarkdown` via `createMdCache(...)`"]
+    return []
+
+
+def check_db_query_settings(
+    text: str, rel: str = "ui/src/modules/database/query-settings.ts"
+) -> list[str]:
+    """Guard auto-refresh tick against firing SQL queries while database slot is hidden."""
+    if not re.search(r"router\.module\s*!==\s*['\"]database['\"]", text):
+        return [f"{rel}: `refreshTick` must gate auto-refresh when `router.module !== 'database'`"]
+    return []
+
+
+PAGE_ACTIVE_REQUIRED_FILES: tuple[str, ...] = (
+    "ui/src/modules/agents/conversation/ConversationView.svelte",
+    "ui/src/modules/kubernetes/MetricsView.svelte",
+    "ui/src/modules/kubernetes/WorkloadPods.svelte",
+    "ui/src/modules/ide/dbwatch/IdeDbWatchPanel.svelte",
+    "ui/src/modules/ide/editor/IdeDiskChangedBanner.svelte",
+    "ui/src/modules/workflows/runs/RunsInbox.svelte",
+    "ui/src/modules/ide/IdeProjectTree.svelte",
+    "ui/src/modules/ide/IdeRunPanel.svelte",
+    "ui/src/modules/database/ResultsGrid.svelte",
+    "ui/src/modules/home/ActionReceipts.svelte",
+)
+
+
+def check_keep_alive_page_active_guards(texts: dict[str, str]) -> list[str]:
+    """Ensure kept-alive module pollers/watchers pause via `usePageActive()` while hidden."""
+    errors: list[str] = []
+    for rel in PAGE_ACTIVE_REQUIRED_FILES:
+        text = texts.get(rel)
+        if text is None:
+            errors.append(f"{rel}: file missing for `usePageActive` guard")
+            continue
+        if "usePageActive(" not in text:
+            errors.append(f"{rel}: must pause background polling/timers via `usePageActive()` while hidden")
+    return errors
 
 
 def check_db_snapshot_schemas(
@@ -808,6 +918,12 @@ def check_static_ratchets(root: Path) -> tuple[int, list[str]]:
         ("ui/src/shell/keepAlive.svelte.ts", check_keep_alive),
         ("ui/src/lib/stores/database/connections.svelte.ts", check_db_snapshot_schemas),
         ("ui/src/modules/git/graph-cache.ts", check_git_graph_cache),
+        ("crates/otto-keychain/src/lib.rs", check_keychain_cache),
+        ("crates/otto-insights/src/lib.rs", check_insights_caches),
+        ("crates/otto-server/src/transcript_tail.rs", check_transcript_tail_cooldown),
+        ("crates/otto-server/src/boot/tasks.rs", check_idle_cache_janitor),
+        ("ui/src/lib/md.ts", check_md_cache),
+        ("ui/src/modules/database/query-settings.ts", check_db_query_settings),
     )
     for rel, fn in single_file_checks:
         checks_run += 1
@@ -834,6 +950,14 @@ def check_static_ratchets(root: Path) -> tuple[int, list[str]]:
         if txt is not None:
             store_texts[rel] = txt
     errors.extend(check_state_raw_stores(store_texts))
+
+    checks_run += 1
+    page_active_texts: dict[str, str] = {}
+    for rel in PAGE_ACTIVE_REQUIRED_FILES:
+        txt = _read(rel)
+        if txt is not None:
+            page_active_texts[rel] = txt
+    errors.extend(check_keep_alive_page_active_guards(page_active_texts))
 
     return checks_run, errors
 

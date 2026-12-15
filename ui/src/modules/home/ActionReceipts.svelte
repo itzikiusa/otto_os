@@ -6,6 +6,7 @@
   import { receiptScope } from '../../lib/receipts/send';
   import { changed, receipts, confirmResult } from '../../lib/receipts/store';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { today } from './today.svelte';
 
   let rows = $state.raw<Receipt[]>([]);
@@ -15,6 +16,7 @@
   let error = $state('');
   let revision = $state(0);
   const scope = $derived(receiptScope());
+  const isPageActive = usePageActive();
   function allowed(row: Receipt) {
     const kind = row.target.kind;
     const feature = kind === 'build' ? 'ci' : kind === 'jira' ? 'product' : kind === 'workflow' ? 'workflows' : 'git';
@@ -26,7 +28,7 @@
   $effect(() => { void scope; rows = []; error = busy = ''; unavailable = false; });
   $effect(() => {
     void revision;
-    if (!scope) return;
+    if (!scope || !isPageActive()) return;
     let stale = false;
     function refresh() {
       void receipts(scope).then(data => {

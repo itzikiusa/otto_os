@@ -12,6 +12,7 @@ const { refreshStep } = loadSource(new URL('../src/modules/database/query-settin
   '../../lib/toast.svelte': { toasts: {} },
   './destructive-gate': { confirmRun() {} },
   '../../lib/poll': { pollWhileVisible() {} },
+  '../../lib/router.svelte': { router: { module: 'database' } },
 });
 
 const tab = { refreshEvery: 5, running: false, error: null, ran_statement: 'SELECT 1' };

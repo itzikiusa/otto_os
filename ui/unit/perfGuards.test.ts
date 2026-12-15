@@ -860,3 +860,102 @@ test('31 Hz RuntimeViews reasoning & command_output.delta stream via zero-clone 
   assert.ok(rv.projections['s-stream'].output['c-1'].endsWith('line-50\n'));
   close();
 });
+
+test('database/query-settings pauses SQL auto-refresh while off database and stops poller when unused', () => {
+  let nowMs = 1_000_000;
+  const fakeDate = Object.assign(function (...a: unknown[]) { return new (Date as unknown as new (...x: unknown[]) => Date)(...a); }, {
+    now: () => nowMs,
+    parse: Date.parse,
+    UTC: Date.UTC,
+  });
+  let runQueryCalls = 0;
+  let pollerStops = 0;
+  let pollCb: (() => void) | null = null;
+  const router = { module: 'database' };
+  const tab = {
+    refreshEvery: null as number | null,
+    running: false,
+    error: null as string | null,
+    ran_statement: 'SELECT 1',
+    ran_node: null,
+    result: null,
+  };
+  const database = {
+    tab,
+    tabs: [tab],
+    livePendingEdits: 0,
+    runQuery: async () => { runQueryCalls++; },
+  };
+  const qs = loadSource(
+    new URL('../src/modules/database/query-settings.ts', import.meta.url),
+    {
+      '../../lib/confirm.svelte': { confirmer: {} },
+      '../../lib/editor-history': { unpersistEditorState() {} },
+      '../../lib/stores/database.svelte': { database, DEFAULT_ROW_LIMIT: 1000, ROW_LIMIT_ALL: 0, TAB_HISTORY_PREFIX: 'db:' },
+      '../../lib/stores/database/runSafety.svelte': { runSafety: {} },
+      '../../lib/toast.svelte': { toasts: { info() {} } },
+      './destructive-gate': { confirmRun() {} },
+      '../../lib/router.svelte': { router },
+      '../../lib/poll': {
+        pollWhileVisible(fn: () => void) {
+          pollCb = fn;
+          return { stop() { pollerStops++; pollCb = null; } };
+        },
+      },
+    },
+    { Date: fakeDate, document: { hidden: false } },
+  );
+
+  // Arm 5s auto-refresh while on database.
+  qs.setRefresh(5);
+  assert.notEqual(pollCb, null, 'setRefresh(5) must start refreshPoll');
+
+  // Navigate to threads (database kept alive in background): 0 SQL queries even after 10s!
+  router.module = 'threads';
+  nowMs += 10_000;
+  qs.refreshTick();
+  assert.equal(runQueryCalls, 0, 'hidden database Keep-Alive slot must fire 0 auto-refresh SQL queries');
+
+  // Return to database: next tick runs the due auto-refresh once.
+  router.module = 'database';
+  qs.refreshTick();
+  assert.equal(runQueryCalls, 1, 'returning to database resumes due auto-refresh');
+
+  // Turning off the last tab's refreshEvery stops and clears refreshPoll immediately.
+  qs.setRefresh(0);
+  assert.equal(pollerStops, 1, 'disabling auto-refresh on all tabs must stop refreshPoll');
+  assert.equal(pollCb, null);
+});
+
+test('syncPollerWithPageActive pauses kept-alive pollers while hidden and resumes on return', () => {
+  const pausedStates: boolean[] = [];
+  const fakePoller = {
+    stop() {},
+    now() {},
+    setPaused(p: boolean) { pausedStates.push(p); },
+  };
+  const hook: { rerun: (() => void) | null } = { rerun: null };
+  const reactiveEffect = Object.assign(
+    (fn: () => void) => {
+      hook.rerun = fn;
+      fn();
+    },
+    { root: (fn: () => void) => { fn(); return () => {}; } },
+  );
+  const { syncPollerWithPageActive } = loadSource(
+    new URL('../src/lib/pageActive.svelte.ts', import.meta.url),
+    { svelte: { getContext: () => undefined, setContext() {} } },
+    { $effect: reactiveEffect },
+  );
+
+  let active = true;
+  const dispose = syncPollerWithPageActive(fakePoller, () => active);
+  assert.deepEqual(pausedStates, [false]);
+  active = false;
+  hook.rerun?.();
+  assert.deepEqual(pausedStates, [false, true], 'hiding kept-alive page must pause poller');
+  active = true;
+  hook.rerun?.();
+  assert.deepEqual(pausedStates, [false, true, false], 'returning to kept-alive page must resume poller');
+  dispose();
+});

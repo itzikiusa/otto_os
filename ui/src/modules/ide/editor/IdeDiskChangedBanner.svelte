@@ -10,11 +10,13 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { git } from '../../../lib/stores/git.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { ide, type IdeOpenTab } from '../ideStore.svelte';
   import { subscribeIdeDiskConflict, subscribeIdeFileSaved } from '../store/ideBufferPerf';
   import { ideDiskChange, type ConflictSet } from '../store/ideDiskChange.svelte';
 
   let { tab, watch = true }: { tab: IdeOpenTab; watch?: boolean } = $props();
+  const isPageActive = usePageActive();
 
   // Autosave already waits on the buffer controller's conflict set; the banner joins it.
   // (The store keeps the controller private and is at its size cap, hence the cast.)
@@ -22,7 +24,7 @@
     (ide as unknown as { bufPerf?: { conflictedPaths?: Set<string> } }).bufPerf?.conflictedPaths ?? null;
 
   $effect(() => {
-    if (!watch) return;
+    if (!watch || !isPageActive()) return;
     const stop = ideDiskChange.start(ide, conflicts);
     const unsubSaved = subscribeIdeFileSaved((p) => ideDiskChange.forget(p, conflicts()));
     const unsubConflict = subscribeIdeDiskConflict(() => void ideDiskChange.check(ide, conflicts()));
@@ -32,7 +34,7 @@
   // A repo watcher bump (an agent or the CLI wrote files) re-checks dirty tabs soon after.
   let revTimer: ReturnType<typeof setTimeout> | null = null;
   $effect(() => {
-    if (!watch) return;
+    if (!watch || !isPageActive()) return;
     void JSON.stringify(git.liveRev);
     if (revTimer !== null) clearTimeout(revTimer);
     revTimer = setTimeout(() => { revTimer = null; void ideDiskChange.check(ide, conflicts()); }, 400);

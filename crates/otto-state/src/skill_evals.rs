@@ -651,16 +651,38 @@ impl SkillEvalsRepo {
     }
 
     /// All cell runs of a matrix (by matrix_id), oldest first.
+    /// Iterations come from ONE joined query for the whole matrix (matching
+    /// [`Self::list_for_workspace`], `1+N -> 2` queries).
     pub async fn list_for_matrix(&self, matrix_id: &str) -> Result<Vec<SkillEval>> {
         let rows = sqlx::query("SELECT * FROM skill_evals WHERE matrix_id = ? ORDER BY created_at")
             .bind(matrix_id)
             .fetch_all(&self.pool)
             .await
             .map_err(dberr("list matrix evals"))?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let iter_rows = sqlx::query(
+            "SELECT i.* FROM skill_eval_iterations i JOIN skill_evals e ON e.id = i.eval_id \
+             WHERE e.matrix_id = ? ORDER BY i.eval_id, i.iter",
+        )
+        .bind(matrix_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("matrix eval iterations"))?;
+        let mut by_eval: std::collections::HashMap<String, Vec<EvalIteration>> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for r in &iter_rows {
+            let eval_id: String = r.get("eval_id");
+            by_eval
+                .entry(eval_id)
+                .or_default()
+                .push(row_to_iteration(r)?);
+        }
         let mut evals = Vec::with_capacity(rows.len());
         for r in &rows {
             let id: String = r.get("id");
-            let iterations = self.iterations_for_eval(&id).await?;
+            let iterations = by_eval.remove(&id).unwrap_or_default();
             evals.push(row_to_eval(r, iterations)?);
         }
         Ok(evals)
@@ -1277,5 +1299,91 @@ mod tests {
         let cells = repo.list_for_matrix("mx1").await.unwrap();
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].id, eval.id);
+    }
+
+    #[tokio::test]
+    async fn perf_guard_skill_eval_matrix_and_mcp_scope_batched() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::open(&dir.path().join("otto.db")).await.unwrap();
+        let users = crate::UsersRepo::new(pool.clone());
+        let root = users.create("root", "hash", "Root", true).await.unwrap();
+        let ws_repo = crate::WorkspacesRepo::new(pool.clone());
+
+        let mut ws_ids = Vec::with_capacity(15);
+        for i in 0..15 {
+            let ws = ws_repo
+                .create(&format!("ws-{i}"), "/tmp", &root.id)
+                .await
+                .unwrap();
+            ws_ids.push(ws.id);
+        }
+
+        // 1. W5D-1: 20-cell matrix with 2 iterations each -> list_for_matrix executes <= 2 SQLite ops.
+        let evals = SkillEvalsRepo::new(pool.clone());
+        for i in 0..20 {
+            let cell = evals
+                .create_eval_ex(
+                    &ws_ids[0],
+                    &format!("skill-{i}"),
+                    "prompt",
+                    "claude",
+                    2,
+                    &serde_json::json!({}),
+                    "score_only",
+                    None,
+                    Some("mx-batch"),
+                    None,
+                )
+                .await
+                .unwrap();
+            for iter_no in 1..=2 {
+                evals
+                    .add_iteration(&cell.id, iter_no, None, "p", "body", "claude", &[])
+                    .await
+                    .unwrap();
+            }
+        }
+        let m_start = pool.op_count();
+        let loaded = evals.list_for_matrix("mx-batch").await.unwrap();
+        let m_ops = pool.op_count() - m_start;
+        assert_eq!(loaded.len(), 20);
+        assert!(loaded.iter().all(|e| e.iterations.len() == 2));
+        assert!(
+            m_ops <= 2,
+            "list_for_matrix(20 cells) must run in <= 2 SQLite ops (was 21), got {m_ops}"
+        );
+
+        // 2. W5D-2: check_scope(15 workspaces) executes 1 SQLite op; scratch rejects in 0 ops.
+        let mcp = crate::McpRegistryRepo::new(pool.clone());
+        let s_start = pool.op_count();
+        mcp.check_scope(&ws_ids).await.unwrap();
+        let s_ops = pool.op_count() - s_start;
+        assert!(
+            s_ops <= 1,
+            "check_scope(15 workspaces) must run in 1 SQLite op (was 15), got {s_ops}"
+        );
+
+        let scratch_start = pool.op_count();
+        let scratch_err = mcp
+            .check_scope(&[otto_core::domain::SCRATCH_WORKSPACE_ID.to_string()])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pool.op_count() - scratch_start,
+            0,
+            "scratch check_scope must reject in memory with 0 SQLite ops"
+        );
+        assert!(
+            matches!(scratch_err, Error::Invalid(ref msg) if msg.contains("unknown workspace")),
+            "unexpected error: {scratch_err:?}"
+        );
+
+        let mut with_missing = ws_ids.clone();
+        with_missing.push("does-not-exist".into());
+        let miss_err = mcp.check_scope(&with_missing).await.unwrap_err();
+        assert!(
+            matches!(miss_err, Error::Invalid(ref msg) if msg == "unknown workspace does-not-exist"),
+            "unexpected error: {miss_err:?}"
+        );
     }
 }

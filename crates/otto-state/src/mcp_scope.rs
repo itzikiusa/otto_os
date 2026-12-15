@@ -77,14 +77,33 @@ impl McpRegistryRepo {
     /// Refuse a scope [`Self::set_scope`] would refuse, without writing:
     /// every workspace must exist and none may be Scratch.
     pub async fn check_scope(&self, shared: &[Id]) -> Result<()> {
+        if shared.is_empty() {
+            return Ok(());
+        }
         for ws in shared {
-            let known: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?)")
-                    .bind(ws)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(dberr("mcp scope"))?;
-            if !known || ws == SCRATCH_WORKSPACE_ID {
+            if ws == SCRATCH_WORKSPACE_ID {
+                return Err(Error::Invalid(format!("unknown workspace {ws}")));
+            }
+        }
+        let mut found: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(shared.len());
+        for chunk in shared.chunks(500) {
+            let mut qb =
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id FROM workspaces WHERE id IN (");
+            let mut sep = qb.separated(", ");
+            for ws in chunk {
+                sep.push_bind(ws);
+            }
+            qb.push(")");
+            let rows: Vec<String> = qb
+                .build_query_scalar()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("mcp scope"))?;
+            found.extend(rows);
+        }
+        for ws in shared {
+            if !found.contains(ws.as_str()) {
                 return Err(Error::Invalid(format!("unknown workspace {ws}")));
             }
         }

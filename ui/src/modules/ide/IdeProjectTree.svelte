@@ -42,7 +42,7 @@
   import { ideTabRestore } from './shell/ideProjectHelpers';
   import { IdeTreeLive, LEASE_HEARTBEAT_MS } from './store/ideTreeLive';
   import { treeScroll } from './store/ideProjectSwitch';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pollWhileVisible } from '../../lib/poll'; import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { appLive } from '../../lib/live';
 
@@ -222,7 +222,7 @@
 
   // Live tree: the daemon watches the folders shown here and names the ones whose entries
   // changed on disk (ideTreeLive). The lease follows the project and its open folders.
-  const treeLive = new IdeTreeLive(ide);
+  const treeLive = new IdeTreeLive(ide); const isPageActive = usePageActive();
   let leaseTimer: ReturnType<typeof setTimeout> | null = null;
   $effect(() => {
     void ide.target.root;
@@ -238,18 +238,17 @@
   $effect(() => {
     // Back to the window (Remote SSH's only refresh), or events were lost.
     const catchUp = (): void => {
-      if (document.visibilityState === 'visible') treeLive.onFocus();
+      if (document.visibilityState === 'visible' && isPageActive()) treeLive.onFocus();
     };
     const offChanged = appLive.on(['ide_fs_changed'], (ev) => treeLive.apply(String(ev.client_id), (ev.dirs as string[] | undefined) ?? []));
     const offResync = appLive.onResync(() => treeLive.onResync());
     // Paused while hidden: the lease then lapses and the return to the window re-posts it.
     const beat = pollWhileVisible(() => treeLive.sync(true), { ms: LEASE_HEARTBEAT_MS, immediate: false });
+    const stopBeatSync = syncPollerWithPageActive(beat, isPageActive);
     window.addEventListener('focus', catchUp);
     document.addEventListener('visibilitychange', catchUp);
     return () => {
-      offChanged();
-      offResync();
-      beat.stop();
+      offChanged(); offResync(); stopBeatSync(); beat.stop();
       window.removeEventListener('focus', catchUp);
       document.removeEventListener('visibilitychange', catchUp);
       if (leaseTimer) clearTimeout(leaseTimer);
