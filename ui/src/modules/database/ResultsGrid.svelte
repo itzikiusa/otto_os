@@ -456,7 +456,7 @@
   // automatic resolution — i.e. a tab-owned grid with an explicit pick on it.
   const showAutoChip = $derived(!!onviewmode && tabPick !== null);
   // What clearing the pick would land on (same resolution minus the tab pick).
-  const VIEW_LABEL: Record<ViewMode, string> = { grid: 'Grid', vertical: 'Vertical', json: 'JSON' };
+  const VIEW_LABEL: Record<ViewMode, string> = { grid: 'Grid', vertical: 'Record', json: 'JSON' };
   const autoTitle = $derived(
     `Back to automatic: ${VIEW_LABEL[effectiveViewMode(autoInputs)]} (${viewModeReason(autoInputs)})`,
   );
@@ -1402,7 +1402,7 @@
   }
   function moreMenu(e: MouseEvent): void { // a phone keeps the view switch + filter in the toolbar, the rest here
     const btn = e.currentTarget as HTMLElement | null;
-    const items: MenuItem[] = viewport.isPhone ? [...(mode === 'grid' ? [{ label: 'Filter row', icon: 'filter', checked: filterRow, action: toggleFilterRow }, { label: 'Row detail', icon: 'info', checked: showDetail, action: toggleDetail }] : []), ...(flow.insert.target ? [{ label: engine === 'mongodb' ? 'Insert document' : 'Add row', icon: 'plus', action: () => void flow.insert.open() }] : []), { separator: true }, ...exportItems(), { separator: true }] : [];
+    const items: MenuItem[] = viewport.navDrawer ? [...(mode === 'grid' ? [{ label: 'Filter row', icon: 'filter', checked: filterRow, action: toggleFilterRow }, { label: 'Row detail', icon: 'info', checked: showDetail, action: toggleDetail }] : []), ...(flow.insert.target ? [{ label: engine === 'mongodb' ? 'Insert document' : 'Add row', icon: 'plus', action: () => void flow.insert.open() }] : []), { separator: true }, ...exportItems(), { separator: true }] : [];
     if (engine === 'mongodb' && connectionId) {
       items.push({ label: 'Aggregate pipeline…', icon: 'layers', action: () => (pipelineOpen = true) });
     }
@@ -1666,7 +1666,7 @@
           {/if}
         </div>
         <ResultViewPicker {mode} {modeReason} {showAutoChip} {autoTitle} {pickView} />
-        {#if mode === 'grid' && !viewport.isPhone}
+        {#if mode === 'grid' && !viewport.navDrawer}
           <button
             class="icon-btn tb-toggle"
             class:on={filterRow}
@@ -1687,7 +1687,7 @@
           ><Icon name="info" size={13} /></button>
         {/if}
         <span class="grow"></span>
-        {#if !viewport.isPhone}<AddRowButton {flow} variant="toolbar" />
+        {#if !viewport.navDrawer}<AddRowButton {flow} variant="toolbar" />
         <button class="btn small" class:export-nudge={result?.truncated} onclick={exportMenu} title="Copy, download, export all rows, or import a file" aria-haspopup="menu">
           <Icon name="download" size={12} /><span class="tb-label">Export</span><Icon name="chevronDown" size={12} />
         </button>{/if}
@@ -1700,7 +1700,7 @@
     {#if !mini && flow.selected.size > 0}
       <div class="sel-bar">
         <span class="sel-count">{flow.selected.size} selected</span>
-        {#if viewport.isPhone}
+        {#if viewport.navDrawer}
           {#if flow.copyTarget || flow.editable || flow.selected.size === 2}
             <button class="btn small ghost" aria-haspopup="menu" onclick={selectionMenu}>Actions <Icon name="chevronDown" size={12} /></button>
           {/if}
@@ -1989,7 +1989,7 @@
             class="gt-edit-hint"
             title={flow.engine === 'mongodb' ? 'Double-click a cell to edit (you review the statement before it runs). An _id change copies the document under the new _id, then deletes the old one.' : `Double-click a cell to edit (you review the SQL before it runs). Primary key ${flow.editPkCols.length > 1 ? 'columns' : 'column'} (${flow.editPkCols.join(', ')}) ${flow.editPkCols.length > 1 ? 'are' : 'is'} read-only.`}
           >
-            <Icon name="edit" size={12} />Editable{viewport.isPhone ? '' : ' · double-click a cell'}
+            <Icon name="edit" size={12} />Editable{viewport.navDrawer ? '' : ' · double-click a cell'}
           </span>
         {:else if result.message}
           <span class="msg" title={result.message}>{result.message}</span>
@@ -2730,7 +2730,7 @@
     .grid-foot .pager { flex-wrap: wrap; flex-shrink: 1; }
     .grid-foot .gt-edit-hint { white-space: normal; }
   }
-  @media (max-width: 640px) {
+  @media (max-width: 640px), (max-width: 1024px) and (max-height: 500px) and (pointer: coarse) {
     .grid-foot:has(.hidden-count) { min-height: 44px; }
     .foot-stats.hidden-count { min-height: 44px; }
     .grid-toolbar { flex-wrap: wrap; row-gap: 6px; height: auto; }

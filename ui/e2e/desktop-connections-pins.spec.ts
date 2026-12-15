@@ -45,13 +45,14 @@ test('preview without connecting, pin and unpin profiles and clusters, and remem
   const pinned = page.getByRole('region', { name: 'Pinned', exact: true });
   const more = page.getByRole('button', { name: 'More actions', exact: true });
   const density = page.getByRole('menuitemcheckbox', { name: 'Compact view' });
-  await row.locator('.tr-main').click();
+  await row.locator('.details').click();
   await expect(details.getByRole('heading', { name: 'Warehouse' })).toBeVisible();
   await expect(row.locator('.tr-main')).toHaveAttribute('aria-current', 'true');
   const compactHeight = (await row.boundingBox())!.height;
   expect(compactHeight).toBeGreaterThanOrEqual(40);
   expect(compactHeight).toBeLessThanOrEqual(48);
   await details.getByRole('button', { name: 'Pin Warehouse' }).click();
+  await page.keyboard.press('Escape');
   await expect(pinned.locator('.conn-row')).toContainText('Warehouse');
   await expect(row).toHaveCount(1);
   const cluster = page.locator('.conn-row', { hasText: 'Checkout events' });
@@ -77,9 +78,10 @@ test('preview without connecting, pin and unpin profiles and clusters, and remem
   await density.click();
   await page.setViewportSize({ width: 1025, height: 640 });
   await page.evaluate(() => document.documentElement.dir = 'rtl');
-  await row.click();
+  await row.locator('.details').click();
   await expectFullyInViewport(page, details.getByRole('button', { name: 'Open Warehouse in workbench' }), 'Open target');
   await details.getByRole('button', { name: 'Unpin Warehouse' }).click();
+  await page.keyboard.press('Escape');
   await expect(pinned.locator('.conn-row')).toHaveCount(1);
   await expect(row).toHaveCount(1);
   await cluster.click({ button: 'right' });

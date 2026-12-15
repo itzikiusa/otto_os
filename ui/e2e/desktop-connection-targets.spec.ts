@@ -144,7 +144,9 @@ test('phone test action and keyboard preview keep a full failure and retry', asy
   await setup(page, 320);
   const reason = 'Rejected connection to the requested schema because of unavailable routing through the primary bastion. Request 12899.';
   await page.route(`**/connections/${ids[0]}/db/test`, r => r.fulfill({ json: { ok: false, message: reason, latency_ms: 389 } }));
-  await row(page, 0).getByRole('button', { name: 'Test staging postgres' }).tap();
+  await row(page, 0).locator('.details').tap();
+  await page.getByRole('button', { name: 'Test staging postgres' }).tap();
+  await page.keyboard.press('Escape');
   await expect(row(page, 0)).toContainText(reason);
   await row(page, 0).getByRole('button', { name: 'Actions for staging postgres' }).tap();
   await page.getByRole('menuitem', { name: 'Show details' }).tap();
@@ -153,6 +155,7 @@ test('phone test action and keyboard preview keep a full failure and retry', asy
   await page.keyboard.press('Escape');
   await page.setViewportSize({width: 1400, height: 880});
   await page.getByRole('combobox', { name: 'Search connections' }).fill(names[1]);
+  await row(page, 1).locator('.details').press('Enter');
   const previewButton = details.getByRole('button', { name: 'Test staging mysql' });
   await previewButton.press('Enter');
   await expect(details).toContainText('Last check');
@@ -199,7 +202,7 @@ test('pull refresh reloads connections and schema without changing scope or runn
 
 test('expansion does not select a database, Run and variable prompts name and bind the active target', async ({ page }) => {
   await setup(page, 1400);
-  await row(page, 1).locator('.tr-main').dblclick();
+  await row(page, 1).locator('.tr-main').click();
   const run = page.getByTestId('page-header').locator('.btn.primary');
   const queries: {node: string|null}[] = [];
   page.on('request', r => { if (r.url().endsWith('/db/query')) queries.push(r.postDataJSON()); });
@@ -254,7 +257,7 @@ test('a filtered wide result keeps source rows 5 and 10, selection and scroll in
   for (const button of await page.locator('.sel-bar button').all()) await expectFullyInViewport(page, button, 'selection controls');
   const view = page.getByRole('button', { name: /^Result view:/ });
   await view.tap();
-  await page.getByRole('menuitemcheckbox', { name: /^Vertical/ }).tap();
+  await page.getByRole('menuitemcheckbox', { name: /^Record/ }).tap();
   await expect(page.locator('.vrec')).toHaveCount(2);
   await expect(page.locator('.vrec.selected .vrec-head')).toContainText('#10');
   await expect(page.locator('.vrec.selected .vrec-head')).toBeInViewport({ratio: 0.9});
@@ -307,7 +310,7 @@ for (const mode of ['pointer', 'keyboard', 'narrow']) test(`Back keeps the unope
   await taskTheme(page);
   await setup(page, 1400);
   if (mode === 'pointer') await page.emulateMedia({ colorScheme: 'light' });
-  await row(page, 0).locator('.tr-main').dblclick();
+  await row(page, 0).locator('.tr-main').click();
   await type(page, 'SELECT 91');
   await library(page).click();
   if (mode === 'narrow') await page.setViewportSize({ width: 820, height: 644 });
@@ -321,14 +324,16 @@ for (const mode of ['pointer', 'keyboard', 'narrow']) test(`Back keeps the unope
   });
   await search.fill('staging');
   await expect(target).toBeVisible();
-  if (mode === 'pointer') await target.locator('.tr-main').click();
+  if (mode === 'pointer') await target.locator('.details').click();
   else {
     for (let i = 0; i < names.length && await target.getAttribute('aria-selected') !== 'true'; i++) {
       await search.press('ArrowDown');
     }
   }
   await expect(target).toHaveAttribute('aria-selected', 'true');
-  if (mode !== 'narrow') await expect(detail).toContainText(names[4]);
+  if (mode !== 'pointer') await page.getByRole('button', { name: 'Details for ' + names[4], exact: true }).press('Enter');
+  await expect(detail).toContainText(names[4]);
+  await page.keyboard.press('Escape');
   await taskEvidence(page, 'selected');
   if (mode === 'pointer') await page.locator('[data-nav-id="home"]:visible').first().click();
   else {
@@ -353,9 +358,11 @@ for (const mode of ['pointer', 'keyboard', 'narrow']) test(`Back keeps the unope
       await expectFullyInViewport(page, profile.locator('.tr-main').getByText('Open', { exact: true }));
     }
   } else {
+    await page.getByRole('button', { name: 'Details for ' + names[4], exact: true }).press('Enter');
     const open = detail.getByRole('button', { name: 'Open ' + names[4] + ' in workbench' });
     await expect(open).toBeVisible();
     await expect(open).not.toHaveClass(/ghost|primary/);
+    await page.keyboard.press('Escape');
   }
   await expectDraftStripFits(page);
   await taskEvidence(page, 'returned');
@@ -366,22 +373,22 @@ for (const mode of ['pointer', 'keyboard', 'narrow']) test(`Back keeps the unope
     await page.keyboard.press('ArrowUp');
     await expect(target).toHaveAttribute('aria-selected', 'true');
   }
-  if (mode !== 'narrow') await expect(detail).toContainText(names[4]);
+  await expect(hint).toContainText(names[4]);
   expect(reads).toEqual([]);
   if (mode === 'narrow') await page.setViewportSize({ width: 1400, height: 844 });
-  await row(page, 0).locator('.tr-main').dblclick();
+  await row(page, 0).locator('.tr-main').click();
   await expect(editor(page)).toContainText('SELECT 91');
   expect(reads).toEqual([]);
 });
 
 test('switching workbench tabs takes priority over the library preview', async ({ page }) => {
   await setup(page, 1400);
-  await row(page, 0).locator('.tr-main').dblclick();
+  await row(page, 0).locator('.tr-main').click();
   await type(page, 'SELECT 92');
   await library(page).click();
   const search = page.getByRole('combobox', { name: 'Search connections' });
   await search.fill('staging');
-  await row(page, 1).locator('.tr-main').dblclick();
+  await row(page, 1).locator('.tr-main').click();
   const tabs = page.getByRole('tablist', { name: 'Open connections' });
   await expect(tabs.getByRole('tab', { name: names[1] })).toHaveAttribute('aria-selected', 'true');
   await tabs.getByRole('tab', { name: names[0] }).click();
@@ -389,7 +396,7 @@ test('switching workbench tabs takes priority over the library preview', async (
   await library(page).click();
   await expect(search).toHaveValue('staging');
   await expect(row(page, 0)).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('region', { name: 'Connection details' })).toContainText(names[0]);
+  await expect(page.locator('.conn-search-hint')).toContainText(names[0]);
 });
 
 test('connection details keeps Tab on its buttons and restores the actions trigger', async ({ page }) => {
@@ -441,7 +448,7 @@ for (const route of ['ready', 'resize', 'home', 'agents']) test('Back restores a
   const shrink = route === 'resize';
   await taskTheme(page);
   await setup(page, 1400);
-  await row(page, 0).locator('.tr-main').dblclick();
+  await row(page, 0).locator('.tr-main').click();
   const draft = 'SELECT 93';
   await type(page, draft);
   await library(page).click();
@@ -534,33 +541,16 @@ test('Escape from the palette restores normal text selection in Connections', as
   await expect(page).toHaveURL(/#\/connections$/);
 });
 
-test('Search opens one target when click counts restart across row contents', async ({ page }) => {
+for (const part of ['.tr-title', '.conn-meta']) test(`Search opens exactly the target clicked on ${part}`, async ({ page }) => {
   await setup(page, 1400);
   const search = page.getByRole('combobox', { name: 'Search connections' });
   await search.fill('warehouse');
-  const result = row(page, 4);
-  // Trackpad clicks can land on different descendants of the same button.
-  await result.evaluate(el => {
-    for (const selector of ['.tr-title', '.conn-meta']) {
-      el.querySelector(selector)!.dispatchEvent(new MouseEvent('click', {
-        bubbles: true, detail: 1, clientX: 270, clientY: 280,
-      }));
-    }
-  });
-  await expect(editor(page)).toBeVisible({ timeout: 4500 });
-  await expect(page).toHaveURL(new RegExp(ids[4]));
-});
-
-test('Search never opens an adjacent target on the second click', async ({ page }) => {
-  await setup(page, 1400);
-  const search = page.getByRole('combobox', { name: 'Search connections' });
-  await search.fill('warehouse');
-  await row(page, 4).locator('.tr-main').dispatchEvent('click', { detail: 1 });
-  await row(page, 5).locator('.tr-main').dispatchEvent('click', { detail: 2 });
-  expect(page.url()).toContain('#/connections');
-  await expect(row(page, 5)).toHaveAttribute('aria-selected', 'true', { timeout: 3500 });
-  await expect(page.locator('.conn-search-hint')).toContainText(names[5]);
-  await expect(editor(page)).toHaveCount(0);
+  await row(page, 4).locator('.details').click();
+  await expect(page).toHaveURL(/#\/connections$/);
+  await page.keyboard.press('Escape');
+  await row(page, 5).locator(part).click();
+  await expect(editor(page)).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(ids[5]));
 });
 
 for (const width of [1400, 390]) test(`Search shows the target and opens the named result at ${width}`, async ({ page }) => {
@@ -575,9 +565,11 @@ for (const width of [1400, 390]) test(`Search shows the target and opens the nam
   await expect(hint).toContainText('4 matches');
   await expect(hint).toContainText('127.0.0.1:9 · default');
   if (width === 1400) {
+    await results.first().locator('.details').click();
     const detail = page.getByRole('region', { name: 'Connection details' });
     await expect(detail.getByRole('heading', { name: names[0] })).toBeVisible();
     await expect(detail.getByText('default', { exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
   }
   const target = hint.getByRole('button');
   await expectFullyInViewport(page, target);
@@ -669,11 +661,11 @@ for (const width of [320, 390, 820]) test(`Selected connection details without o
   const trigger = target.getByRole('button', { name: 'Show details for ' + names[2] });
   const shortcut = page.getByRole('button', { name: 'Details for ' + names[2], exact: true });
   await expect(shortcut).toHaveCount(0);
-  await expect(trigger).toHaveCount(0);
+  await expect(trigger).toHaveCount(1);
   await search.fill('staging');
   await page.keyboard.press('ArrowUp');
   await expect(target).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('button', { name: /^Show details for / })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: /^Show details for / })).toHaveCount(names.length);
   await expect(target).toBeInViewport({ ratio: 0.98 });
   await expectFullyInViewport(page, trigger);
   const bounds = (await trigger.boundingBox())!;
@@ -723,5 +715,29 @@ for (const width of [320, 390, 820]) test(`Selected connection details without o
   expect(blocked).toEqual([]);
   await search.fill('');
   await expect(shortcut).toHaveCount(0);
-  await expect(trigger).toHaveCount(0);
+  await expect(trigger).toHaveCount(1);
+});
+
+for (const width of [390, 834, 1400]) test(`Query desk keeps drafts and switches between editor and rows at ${width}`, async ({ page }) => {
+  await setup(page, width);
+  const query = 'SELECT * FROM shop.orders LIMIT 10';
+  await row(page, 1).locator('.tr-main').click();
+  await type(page, query);
+  await page.getByTestId('page-header').locator('.btn.primary').click();
+  await expect(page.locator('.grid tbody tr').first()).toBeVisible();
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/query-' + width + '-' + colorScheme + '.png' });
+  }
+  if (width === 390) {
+    await page.getByRole('button', { name: 'Edit the query' }).click();
+    await expect(editor(page)).toContainText(query);
+    await page.locator('.desk-modes button', { hasText: 'Results' }).click();
+    await expect(page.locator('.qe-results')).toBeHidden();
+    await page.getByRole('button', { name: 'Fold the editor' }).click();
+    await expect(page.locator('.qe-results')).toBeVisible();
+  }
+  await page.getByRole('button', { name: 'New query tab', exact: true }).click();
+  await expect(editor(page)).toBeVisible();
+  await expect(editor(page)).not.toContainText(query);
 });

@@ -23,15 +23,16 @@ On a narrow screen, use **Choose connection** to see those tabs.
 
 ### Opening a connection
 
-On desktop, click a row to see the target, environment, last check and last
-opening time. Selecting a row does not connect or test it. Double-click, press
-Enter on a row or use **Open** in the details pane to connect. On phones and
-tablets without a details pane, tap to open or use **⋯ → Show details** first.
+Click or tap a row once to open it. Choose the info button or **⋯ → Show details**
+to inspect the target, environment and last check without starting a connection.
+Pinned targets stay first. The five most recently opened unpinned profiles
+follow. **Sort by name** returns them to their sections.
+
 A database opens in the workbench. SSH and custom profiles start a terminal,
 and Kafka clusters open the broker view.
 
-Type in **Search connections** and use ↑ or ↓ to highlight a match.
-On phones and tablets, choose **Details** on the highlighted search result
+Press **/** or type in **Search connections** and use ↑ or ↓ to highlight a match.
+Choose **Details** on the highlighted search result
 to inspect it without starting a session. Closing the sheet keeps the match selected.
 Check the target under the search field before pressing Enter to open it.
 Esc clears the text. Returning with Back can restore the highlighted preview

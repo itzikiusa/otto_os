@@ -17,7 +17,7 @@
   import { connectionView, filterLabel } from './connectionView';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
-  import { restoreSearchPreview, rowActivation, searchOptionId, scrollSearchRowIntoView } from './connectionSelection';
+  import { restoreSearchPreview, searchOptionId, scrollSearchRowIntoView } from './connectionSelection';
   import ConnectionRow from './ConnectionRow.svelte';
   import type { ConnectionPrompt } from './connectionPrompts';
   import { createListDensity } from '../../lib/stores/listDensity.svelte';
@@ -25,8 +25,8 @@
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import LazyMount from '../../lib/components/LazyMount.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
@@ -53,7 +53,7 @@
   import type { ConnectionPrefill } from './ConnectionForm.svelte';
   import type { BrokerCluster, Connection, ConnectionKind, ConnectionSection, DbTestResult, TestConnectionResp } from '../../lib/api/types';
   import {
-    DATABASE_KINDS as DB_KINDS, KIND_LABEL, KIND_ORDER, buildSectionIndex, fromCluster, fromConnection, groupItems, liveRowWord, rankItems,
+    DATABASE_KINDS as DB_KINDS, KIND_LABEL, KIND_ORDER, buildSectionIndex, fromCluster, fromConnection, groupItems, quickGroups, liveRowWord, rankItems,
     resolveActiveSearchItem, stepSearchSelection, type ListItem,
   } from './connectionRows';
   const WorkspaceLazy = lazyComponent(() => import('../../lib/components/ConnectionWorkspace.svelte'));
@@ -156,10 +156,13 @@
   const hasQuery = $derived(q.trim().length > 0);
   const narrowed = $derived(hasQuery || kind !== 'all' || section !== null);
   const shown = $derived(rankItems(allItems, { q, kind, section }, connectionList.sections, isConnectedItem));
+  let byName = $state(lsGet('otto_connections_by_name') === '1');
   const groups = $derived(
     hasQuery
       ? [{ key: 'search', label: null, items: shown, section: null }]
-      : groupItems(shown, connectionList.sections, narrowed, isConnectedItem, pins.isPinned),
+      : narrowed || byName
+        ? groupItems(shown, connectionList.sections, narrowed, undefined, pins.isPinned)
+        : quickGroups(shown, connectionList.sections, pins.isPinned, isConnectedItem),
   );
   let listEl = $state<HTMLDivElement | null>(null);
   // Previewing a profile does not open it. Keep that selection on Back unless
@@ -190,10 +193,15 @@
     return () => { active = false; };
   });
   const activeSearchItem = $derived(hasQuery ? resolveActiveSearchItem(shown, activeSearchId) : null);
-  const preview = $derived(viewport.isDesktop ? activeSearchItem ?? shown.find((item) => item.id === activeSearchId) ?? groups.find(g => g.items.length)?.items[0] : undefined);
-  const clicks = rowActivation(selectRow, open);
+  function focusSearch(e: KeyboardEvent) {
+    if (e.key !== '/' || e.isComposing || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey ||
+        document.querySelector('[aria-modal="true"], [role="menu"]') ||
+        (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input,textarea,select')))) return;
+    e.preventDefault();
+    searchInput?.focus();
+    searchInput?.select();
+  }
   function selectRow(id: string | null, keyboard = false): void {
-    clicks.reset();
     activeSearchId = id;
     const position = savedPosition();
     if (position) { position.id = id; position.keyboard = keyboard; }
@@ -225,7 +233,7 @@
   function previewAction(id: string): MenuItem {
     return { label: 'Show details', icon: 'eye', action: () => {
       selectRow(id);
-      if (!viewport.isDesktop) detailsId = id;
+      detailsId = id;
     } };
   }
   function onSearchKeydown(e: KeyboardEvent): void {
@@ -279,6 +287,9 @@
   }
 
   function open(item: ListItem): void {
+    // Stamping a recent target immediately reorders the list. Ignore the
+    // second pointer event while the workbench module is still mounting.
+    if (window.location.hash.startsWith('#/database/')) return;
     opening(item.id);
     connectionList.stampOpened(item.id);
     router.go(`database/${item.id}`);
@@ -524,7 +535,7 @@
   }
   const subtitle = $derived(ws.currentId && connectionList.loaded && allItems.length > 0 ? `${allItems.length} saved` : undefined);
 </script>
-<svelte:window onkeydown={clicks.reset} onpointerdown={clicks.clearOutsideRow} oncontextmenu={clicks.reset} />
+<svelte:window onkeydown={focusSearch} />
 <div class="conn-root">
 <PageHeader title="Connections" {subtitle} more={moreItems}>
   {#snippet actions()}
@@ -540,15 +551,19 @@
   {/snippet}
 </PageHeader>
 <PageBody onrefresh={refreshConnections}>
-  <div class="conn-layout" class:split={ws.currentId && preview}>
   <div class="list-col conn-page" tabindex="-1" bind:this={library}>
-    {#if openDbSet.size || openKafkaSet.size || workbenchOpenState.sshTabs.length}
-      <LazyMount lazy={SessionsLazy} what="open sessions" quiet props={{ selectRow: opening, labels }} />
-    {/if}
     {#if !ws.currentId && ws.listSettled}
       <LazyMount lazy={WorkspaceLazy} what="workspace options" />
     {:else}
       {#if !isEmpty}
+        <div class="quick-title">
+          <h2>Open a connection</h2>
+          {#if !narrowed}
+            <button class="btn small ghost" onclick={() => { byName = !byName; lsSet('otto_connections_by_name', byName ? '1' : '0'); }}>
+              {byName ? 'Show recent first' : 'Sort by name'}
+            </button>
+          {/if}
+        </div>
         <div class="conn-find" role="search">
           <div class="input-group conn-search-field">
             <Icon name="search" size={14} />
@@ -563,16 +578,18 @@
               bind:value={q}
               oninput={(e) => selectRow(null, e.currentTarget.value.trim().length > 0)}
               onkeydown={onSearchKeydown}
-              placeholder="Search connections"
+              placeholder={viewport.isPhone ? 'Name or host' : 'Name, host, engine or environment'}
+              enterkeyhint="go"
               aria-label="Search connections"
               spellcheck="false"
               dir="auto"
             />
+            {#if viewport.isDesktop && !q}<kbd>/</kbd>{/if}
           </div>
-          {#if activeSearchItem && !viewport.isDesktop}
+          {#if activeSearchItem}
             {@const item = activeSearchItem}
             <!-- Skip intervening rows. Return focus to Search before Modal captures its return target. -->
-            <button type="button" class="btn small inspect" aria-label="Details for {labels.get(item.id) ?? item.name}"
+            <button type="button" class="btn small ghost conn-filter" aria-label="Details for {labels.get(item.id) ?? item.name}"
               aria-haspopup="dialog" onclick={() => { searchInput?.focus(); detailsId = item.id; }}>Details</button>
           {/if}
           <button class="btn small ghost conn-filter" bind:this={filterButton} aria-haspopup="menu" onclick={filterMenu} data-testid="conn-filter">
@@ -584,7 +601,7 @@
           {@const activeEnv = envWord(activeSearchItem)}
           <div class="conn-search-hint">
             <span class="matches">{shown.length} {shown.length === 1 ? 'match' : 'matches'}</span>
-            {#if viewport.isDesktop}<span class="kbd-hint">↑↓</span><span class="kbd-hint">↵</span>{/if}
+            {#if viewport.isDesktop}<kbd>↑↓ ↵</kbd>{/if}
             <button type="button" class="btn ghost small ellipsis" onclick={() => activeSearchItem && open(activeSearchItem)}>
               Open <strong>{activeSearchItem.name}</strong>{#if activeEnv}{' · '}<span class:prod={activeSearchItem.environment === 'prod'}>{activeEnv}</span>{/if}{#if activeSearchItem.host}{' · '}<span class="mono">{activeSearchItem.host}</span>{/if}{#if activeSearchItem.database}{' · '}{activeSearchItem.database}{/if}
             </button>
@@ -604,6 +621,9 @@
         {/if}
       {/if}
 
+      {#if openDbSet.size || openKafkaSet.size || workbenchOpenState.sshTabs.length}
+        <LazyMount lazy={SessionsLazy} what="open sessions" quiet props={{ selectRow: opening, labels }} />
+      {/if}
       {#if brokers.loadError}
         <LoadState what="Kafka clusters" variant="compact" error={brokers.loadError} loading={brokers.loading} empty={brokers.clusters.length === 0}
           onretry={refreshClusters} />
@@ -650,7 +670,7 @@
           >
             {#each groups as g (g.key)}
               {#if g.label === null}
-                {@render rows(g.items)}
+                {@render rows(g.items, g.key === 'recent')}
               {:else if g.section}
                 {@const sec = g.section}
                 <InboxFold label={g.label} count={g.items.length}>
@@ -658,10 +678,10 @@
                     <button class="icon-btn" aria-label="Section actions for {sec.name}" title="Section actions" onclick={(e) => sectionMenu(e, sec)}><Icon name="more" size={14} /></button>
                   {/snippet}
                   {#if g.items.length === 0 && !connectionList.sections.some((s) => s.parent_id === sec.id)}<p class="conn-empty-sec">{g.allPinned ? 'All connections pinned above.' : 'No connections in this section.'}</p>{/if}
-                  {@render rows(g.items)}
+                  {@render rows(g.items, g.key === 'recent')}
                 </InboxFold>
               {:else}
-                <InboxFold label={g.label}>{@render rows(g.items)}</InboxFold>
+                <InboxFold label={g.label}>{@render rows(g.items, g.key === 'recent')}</InboxFold>
               {/if}
             {/each}
           </div>
@@ -669,35 +689,28 @@
       </LoadState>
     {/if}
   </div>
-  {#if ws.currentId && preview}
-    {@const item = preview}
-    {@render overview(item)}
-  {/if}
-  </div>
 </PageBody>
 </div>
 
-{#snippet overview(item: ListItem)}
-  <LazyMount lazy={OverviewLazy} what="connection details" variant="panel" props={{
-    item, label: labels.get(item.id) ?? item.name, pin: pins.action(item), pinned: pins.isPinned(item),
-    status: rowStatus(item), environment: envWord(item), onopen: () => open(item),
-    check: connectionList.checks[item.id], ontest: item.conn ? () => item.conn && void test(item.conn) : undefined,
-  }} />
-{/snippet}
-
 {#if details}
+  {@const item = details}
+  <!-- Capture focus and Escape immediately, including during a cold import. -->
   <Modal title="Connection details" width={480} onclose={() => (detailsId = null)}>
-    {@render overview(details)}
+    <LazyMount lazy={OverviewLazy} what="connection details" props={{
+      item, label: labels.get(item.id) ?? item.name, pin: pins.action(item), pinned: pins.isPinned(item),
+      status: rowStatus(item), environment: envWord(item), onopen: () => open(item),
+      check: connectionList.checks[item.id], ontest: item.conn ? () => item.conn && void test(item.conn) : undefined,
+    }} />
   </Modal>
 {/if}
 
-{#snippet rows(items: ListItem[])}
+{#snippet rows(items: ListItem[], recent: boolean)}
   {#each items as item (item.id)}
     <ConnectionRow {item} label={labels.get(item.id) ?? item.name} status={rowStatus(item)} env={envWord(item)} compact={density.compact}
-      pinned={pins.isPinned(item)} section={hasQuery || pins.isPinned(item) ? pathOfSection(item.sectionId) : ''}
-      selected={(preview ?? activeSearchItem)?.id === item.id} optionId={hasQuery ? searchOptionId(item.id) : undefined}
-      live={!!liveStateOf(item).live} onactivate={(e) => clicks.activateRow(item, e)}
-      ondetails={() => (detailsId = item.id)} onwarm={() => warmRowAccess(item.conn)} onmenu={(e) => itemMenu(e, item)} ontest={test} />
+      pinned={pins.isPinned(item)} section={hasQuery || recent || pins.isPinned(item) ? pathOfSection(item.sectionId) : ''}
+      selected={(activeSearchItem?.id ?? activeSearchId) === item.id} optionId={hasQuery ? searchOptionId(item.id) : undefined}
+      onactivate={(e) => { if (e.detail < 2) open(item); }}
+      ondetails={() => { selectRow(item.id); detailsId = item.id; }} onwarm={() => warmRowAccess(item.conn)} onmenu={(e) => itemMenu(e, item)} ontest={test} />
   {/each}
 {/snippet}
 
@@ -727,37 +740,36 @@
   /* The lazy sessions strip appears above the rows after the saved offset
      has been restored. Native anchoring must not add its height a second time. */
   .conn-root > :global(.page-body) { overflow-anchor: none; }
-  .conn-root > :global(.page-header-bar .ph-sub) { font-variant-numeric: tabular-nums; }
-  .conn-layout { min-inline-size: 0; } .conn-layout.split { display: grid; grid-template-columns: minmax(360px, 42%) minmax(0, 1fr); align-items: start; }
-  .conn-page { display: flex; flex-direction: column; gap: var(--sp-3); padding-block: var(--sp-4) var(--sp-8); min-inline-size: 0; }
-  .split .conn-page { inline-size: 100%; max-inline-size: 100%; margin-inline: 0; min-inline-size: 0; overflow-x: hidden; border-inline-end: 1px solid var(--separator); padding-inline: var(--sp-5) var(--sp-4); }
-  .conn-find, .conn-chips { display: flex; align-items: center; gap: var(--sp-2); min-inline-size: 0; }
-  .conn-search-field { flex: 1; min-inline-size: 0; }
-  .inspect:not(:focus) { position: absolute; clip-path: inset(50%); pointer-events: none; }
-  .conn-filter { flex: none; }
-  .conn-filter-chip { min-inline-size: 0; }
+  .conn-page { display: flex; flex-direction: column; gap: var(--sp-3); padding-block: var(--sp-6) var(--sp-8); min-inline-size: 0; max-inline-size: 748px; }
+  .quick-title { justify-content: space-between; }
+  .quick-title h2 { margin: 0; font-size: var(--fs-l); font-weight: 600; }
+  .quick-title button, .conn-search-hint button { color: var(--accent-text); }
+  .conn-find .conn-search-field { min-block-size: 46px; padding-inline: var(--sp-4); border-radius: var(--radius-l); }
+  .conn-search-field input { font-size: max(16px, var(--fs-l)); }
+  .conn-filter { min-block-size: 44px; flex: none; }
+  .quick-title, .conn-find, .conn-chips, .conn-search-hint { display: flex; align-items: center; gap: var(--sp-2); min-inline-size: 0; }
+  .conn-search-field { flex: 1; }
+  .conn-search-field, .conn-filter-chip { min-inline-size: 0; }
   .conn-filter-chip :global(svg) { flex: none; }
   .conn-list { display: flex; flex-direction: column; min-inline-size: 0; max-inline-size: 100%; }
+  .conn-list :global(.if-group) { margin-block-end: var(--sp-4); }
   .conn-search-hint {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    min-width: 0;
     padding-inline: var(--sp-2);
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
-  .conn-search-hint button { display: block; min-width: 0; color: var(--accent-text); text-align: start; }
-  @media (max-width: 1024px) { .conn-search-hint button { min-block-size: 44px; } }
+  .conn-search-hint button { min-width: 0; text-align: start; }
+  @media (max-width: 1024px) {
+    .conn-search-hint button { min-block-size: 44px; }
+    .conn-page { padding: 0; }
+  }
   .conn-search-hint .prod { color: var(--danger); font-weight: 600; }
-  .matches, .kbd-hint { flex-shrink: 0; }
-  .kbd-hint { padding: 0 var(--sp-1); border: 1px solid var(--border); border-radius: var(--radius-s); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
-  @media (max-width: 1024px) { .conn-page { padding: 0; } }
+  .matches, kbd { white-space: nowrap; }
   .conn-empty-sec { margin: 0; padding: var(--sp-2) var(--sp-5); font-size: var(--fs-s); color: var(--text-dim); }
   .empty-alt { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--sp-2); margin-block-start: var(--sp-3); }
   .empty-note { margin: var(--sp-3) 0 0; color: var(--text-dim); font-size: var(--fs-s); }
   @media (hover: none), (pointer: coarse) {
-    .conn-search-field { min-block-size: 46px; }
+    .quick-title button,
     .conn-filter,
     .conn-filter-chip,
     .conn-list :global(.if-head .icon-btn) {

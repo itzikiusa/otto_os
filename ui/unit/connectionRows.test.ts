@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  groupItems, hostOf, liveRowWord, matches, rankItems, resolveActiveSearchItem, rowWord, scoreMatch, sectionPath, shortReason, stepSearchSelection, fromConnection, fromCluster, CHECK_FRESH_MS,
+  groupItems, quickGroups, hostOf, liveRowWord, matches, rankItems, resolveActiveSearchItem, rowWord, scoreMatch, sectionPath, shortReason, stepSearchSelection, fromConnection, fromCluster, CHECK_FRESH_MS,
 } from '../src/modules/connections/connectionRows.ts';
 import type { BrokerCluster, Connection, ConnectionSection } from '../src/lib/api/types';
 
@@ -231,4 +231,19 @@ test('database names, engine abbreviations and environment can be combined', () 
   assert.ok(find({ db: 'ledger' }));
   assert.equal(find({ user: 'ledger' }), false);
   assert.equal(find({ db: ['ledger'] }), false);
+});
+
+test('stg matches staging but never the middle of PostgreSQL or unrelated production hosts', () => {
+  const items = ['dev', 'staging', 'prod'].map(environment => fromConnection(conn({
+    kind: 'postgres', environment: environment as Connection['environment'], params: { host: 'postgres.example' },
+  })));
+  assert.deepEqual(rankItems(items, { q: 'stg', kind: 'all', section: null }, []), [items[1]]);
+});
+
+test('quick open promotes recent targets once without duplicating pins', () => {
+  const items = Array.from({ length: 8 }, (_, n) => fromConnection(conn({
+    id: String(n), name: String(n), last_opened_at: `2026-01-0${n + 1}T10:00:00Z`,
+  })));
+  const groups = quickGroups(items, [], i => i.id === '7', () => false);
+  assert.deepEqual(groups.map(g => g.items.map(i => i.id)), [['7'], ['6', '5', '4', '3', '2'], ['0', '1']]);
 });

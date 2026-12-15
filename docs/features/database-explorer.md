@@ -37,13 +37,18 @@ tab is edited as **SQL** or **Visual** (the switch beside Run, §6).
 The workbench **restores itself on reload** (open connection tabs, the selected
 connection, each connection's active view, its open query tabs — pinned ones
 first — and the **result view** each tab was left in come back). The page
-header shows the active connection’s status and connection details. Results render in one of three views — **Grid**, **Vertical**
+header shows the active connection’s status and connection details. Results render in one of three views — **Grid**, **Record**
 (one record per block) or **JSON** — and the view is chosen for you unless you
-pick one: **MongoDB opens in Vertical**, the SQL engines and Redis in Grid, and
+pick one: **MongoDB opens in Record**, the SQL engines and Redis in Grid, and
 a MongoDB result **wider than N columns** (a per-engine user setting: MongoDB on
-at 10, the SQL engines and Redis off) switches to Vertical so a document is
+at 10, the SQL engines and Redis off) switches to Record so a document is
 readable without a horizontal scroll (§5). A wide SQL table stays a grid unless
 you opt that engine in.
+On a phone, a new tab gives the editor the available space. Running a query
+opens the results. Tap **Editor** to see the statement above the rows. Tap
+**Results** to hide the grid while editing. At least one pane stays open.
+On desktop, drag the Results divider or focus it and press ↑ or ↓ to resize.
+
 **Restore order.** Every restored connection tab appears at once, but only the
 **active** one connects in the foreground. The others show a hollow ring ("Not
 connected yet — opens on click") and connect **in the background, three at a
@@ -153,7 +158,7 @@ affordances appear) plus the introspection each driver actually performs.
 | Automatic read `LIMIT` | yes (1000) | yes (1000) | n/a (`SCAN` caps) | n/a (`.limit()`/cap) | yes (1000) |
 | Keyset pagination (Next = `_id > last`) | no (`OFFSET`) | no (`OFFSET`) | n/a | yes (`_id` sort only; Prev is offset-based) | no (`OFFSET`) |
 | Type fidelity (typed round-trip) | native | native | strings | ObjectId / Date / Decimal128 / Long > 2⁵³ / UUID / Binary / Timestamp | native |
-| Default result view | Grid | Grid | Grid | **Vertical** | Grid |
+| Default result view | Grid | Grid | Grid | **Record** | Grid |
 | Auto-Vertical past N columns (default) | off | off | off | **on, 10** | off |
 
 > **Honesty notes.** `transactions` is `false` for **every** engine: the explorer
@@ -518,9 +523,9 @@ the **×** (hidden when only one tab remains) or ⌥⌘W; **double-click** a tab
 rename; ⇧⌥⌘W reopens the last closed tab. A tab shows a pulsing dot while
 running and a red dot on error. Tab titles auto-derive (explicit name → the
 table after `FROM`/`UPDATE`/`INTO` → a verb snippet → "Query N"). Each tab also
-remembers its **result view** (Grid / Vertical / JSON — §5): the view is stored
+remembers its **result view** (Grid / Record / JSON — §5): the view is stored
 with the tab, so switching tabs never resets it, and **⇧⌘V** cycles
-Grid → Vertical → JSON on the active tab.
+Grid → Record → JSON on the active tab.
 
 **Right-click a tab** for **Pin tab / Unpin tab**, **Rename**, **Close others**
 and **Close all**. A **pinned** tab (📌 glyph, no ×) survives *Close others* /
@@ -948,7 +953,7 @@ over three interchangeable views of the same rows:
   `NULL`/`!NULL`, client-side over the loaded rows) and **Row detail** (a side
   panel with the record under the grid cursor, one field per line, with copy and
   ‹ › stepping).
-- **Vertical** (`VerticalView.svelte`) — **one record per block**, each field on
+- **Record** (`VerticalView.svelte`) — **one record per block**, each field on
   its own `field: value` row, nested documents rendered as nested rows (below).
   The Postgres `\x` / ClickHouse `FORMAT Vertical` way of reading a wide or
   ragged record.
@@ -957,7 +962,7 @@ over three interchangeable views of the same rows:
   boundaries are unmistakable.
 
 The server payload is identical in all three — only the rendering differs. The
-Vertical and JSON views are not virtualized (one document can be enormous on its
+Record and JSON views are not virtualized (one document can be enormous on its
 own), so they draw records in **batches** (a "Show N more" button grows the
 window; 500 is the hard ceiling per view). A **Search rows…** box filters the
 current view in every mode. The status bar under the result is one fixed-height
@@ -991,16 +996,16 @@ and no rows, with a note to run the tab again.
 
 ### View mode & auto-Vertical
 
-The **Grid · Vertical · JSON** switch in the results toolbar is a per-tab
+The **Grid · Record · JSON** switch in the results toolbar is a per-tab
 choice, and the view a result actually renders in is resolved by
 `effectiveViewMode` (`ui/src/lib/stores/database.svelte.ts`) with this
 precedence — first match wins:
 
 1. **Your explicit pick for this tab** (the switch, or **⇧⌘V** which cycles
-   Grid → Vertical → JSON → Grid) — stored on the tab, persisted with it, never
+   Grid → Record → JSON → Grid) — stored on the tab, persisted with it, never
    reset by switching tabs or reloading.
 2. **The auto-Vertical threshold, per engine** — a result with **more than N
-   columns** renders in Vertical, where N is set per engine in *Settings →
+   columns** renders in Record, where N is set per engine in *Settings →
    Appearance → Database Explorer*: **MongoDB on at 10**, **MySQL / PostgreSQL /
    ClickHouse / Redis off** (a wide SQL table is what the grid is for). It never
    overrides a pick made on the tab. The old single threshold (one number for
@@ -1010,7 +1015,7 @@ precedence — first match wins:
 3. **The view remembered for the connection** — the last explicit pick made on
    any tab of that connection (persisted in its `otto_db_view` entry next to its
    main/side pane), so the next tab you open there starts the same way.
-4. **The engine default** — **MongoDB → Vertical**; MySQL, PostgreSQL,
+4. **The engine default** — **MongoDB → Record**; MySQL, PostgreSQL,
    ClickHouse and Redis → Grid.
 
 The switch's tooltip names the rule in force ("your pick for this tab",
@@ -1023,9 +1028,9 @@ other Appearance preferences — they are not synced through `PUT /settings`. Da
 Athena view mount the same component without a query tab and keep a local
 Grid-first switch.
 
-### Vertical view: nested documents
+### Record view: nested documents
 
-In Vertical view a sub-document or array renders as **nested `field: value`
+In Record view a sub-document or array renders as **nested `field: value`
 rows** (indented under its parent), **expanded by default** — you read
 `meta.brand_id` where it sits instead of clicking into a `{…}` summary. Large
 documents stay responsive through a **node budget** (default 400 nodes per
@@ -1040,7 +1045,7 @@ screen (array indices are normalised, so a pick on the first element applies to
 its siblings). The JSON view uses the same plan and the same three buttons. The
 expansion state resets when the result's columns change.
 
-### Editing in Vertical view
+### Editing in Record view
 
 **Double-click any value** — top-level or nested — to edit it inline. The editor
 is **typed** (ObjectId · Date · number · long · decimal · bool · null · string ·
@@ -1067,9 +1072,9 @@ operation) above the editable statement for every change, including
 ### Compare two records
 
 Select **exactly two rows** (checkboxes in the grid, or **Compare with…** from
-two record ⋯ menus in Vertical/JSON) and press **Compare** in the **selection bar**
+two record ⋯ menus in Record/JSON) and press **Compare** in the **selection bar**
 — the grid's path, it appears as soon as rows are selected. The toolbar's
-**Compare…** button is the Vertical/JSON path: it is rendered only outside Grid
+**Compare…** button is the Record/JSON path: it is rendered only outside Grid
 and enabled at exactly two. Either opens a side-by-side **diff modal**: one row per
 leaf path, classed *same / changed / only-left / only-right*, an "only
 differences" toggle (on by default), and **Copy as JSON patch** (`set`/`unset`
@@ -1125,7 +1130,7 @@ too. Pure builder: `ui/src/modules/database/insert-form.ts`
 
 ### Single-document import/export
 
-From a record's **⋯** menu (Vertical/JSON): **Copy as JSON** copies the
+From a record's **⋯** menu (Record/JSON): **Copy as JSON** copies the
 pretty-printed document, **Export…** downloads it as `<collection>-<id>.json`.
 The ⋯ menu's **Insert row from JSON…** (and the record menu's **Insert
 document…**) opens the document editor in insert mode — paste or type a JSON
@@ -1220,8 +1225,8 @@ A result is editable only when Otto can target a row unambiguously:
 - **MongoDB** — a **single-collection** `find` (or translated `SELECT`) **that
   includes `_id`**; edits build an `updateOne` targeting `_id` whose `$set` /
   `$unset` / `$rename` carry **dotted paths** for nested fields (a cell edit in
-  the grid is a top-level `$set`; the Vertical view reaches any depth — see
-  *Editing in Vertical view*), duplicates an `insertOne`, deletes a
+  the grid is a top-level `$set`; the Record view reaches any depth — see
+  *Editing in Record view*), duplicates an `insertOne`, deletes a
   `deleteMany`. Typed values round-trip as EJSON (`{"$oid"}`, `{"$date"}`,
   `{"$numberDecimal"}`, `{"$numberLong"}` …).
 - **Redis** — the result of a single `GET`, `HGETALL`, `HGET`, `LRANGE`,
@@ -1252,7 +1257,7 @@ new tab, then Download CSV /
 JSON (browser downloads of the in-memory rows), **Export all rows…** (the
 streaming, uncapped local-file export — §10; flagged when the result is
 capped) and **Import file…** (§10b). **⋯**: Aggregate pipeline (Mongo),
-Compare two records (Vertical/JSON), Insert row from JSON (SQL; any result that
+Compare two records (Record/JSON), Insert row from JSON (SQL; any result that
 can take an insert),
 Expand JSON cells (Grid), *Send to running agent…* and *Examine with AI*.
 Above 20k rows, copies and downloads are built 5k rows at a time behind a
@@ -1969,8 +1974,8 @@ parses (and which read fine as plain text in history rows and MCP results):
   warning. Full **mongosh scripts** and **writes** are never tagged, so they can
   only be dropped client-side. Grant the privileges (or the `clusterMonitor` +
   `hostManager` roles) and re-run.
-- **My result opened in Vertical, I wanted the grid** — MongoDB defaults to
-  Vertical, and any engine switches to Vertical past the column threshold
+- **My result opened in Record, I wanted the grid** — MongoDB defaults to
+  Record, and any engine switches to Record past the column threshold
   (*Settings → Appearance → Database Explorer*, default 10; `0` disables it).
   Pick **Grid** on the tab (or ⇧⌘V) — the pick sticks to that tab and is
   remembered for the connection; the **Auto** chip returns to automatic.

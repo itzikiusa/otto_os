@@ -751,7 +751,7 @@
   .ph-actions > :global([data-ph-measuring]) { position: fixed !important; inset-block-start: -9999px !important; visibility: hidden !important; pointer-events: none !important; }
   .ph-more { flex-shrink: 0; }
   /* Phone: every header control takes a finger (44 px; design review 2, H8). */
-  @media (max-width: 640px) and (pointer: coarse) {
+  @media (max-width: 640px) and (pointer: coarse), (max-height: 500px) and (pointer: coarse) {
     .ph-actions :global(:is(.btn, .icon-btn)), .ph-more { min-block-size: 44px; min-inline-size: 44px; }
   }
   .compact-top .ph-row :global(.hc-btn:not(.desktop)) { inline-size: 38px; block-size: 44px; }

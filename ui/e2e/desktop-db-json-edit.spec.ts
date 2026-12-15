@@ -183,8 +183,8 @@ async function seedAndOpenVertical(page: Page): Promise<void> {
     `db.${COLL}.insertOne({ k: "doc1", items: [{ productId: 1, qty: 1 }], status: "pending" })`,
   );
   await runStatement(page, `db.${COLL}.find({})`);
-  await page.locator('.view-seg .vs', { hasText: 'Vertical' }).click();
-  await expect(page.locator('.view-seg .vs.on')).toHaveText('Vertical');
+  await page.locator('.view-seg .vs', { hasText: 'Record' }).click();
+  await expect(page.locator('.view-seg .vs.on')).toHaveText('Record');
   await expect(page.locator('.vrec').first()).toBeVisible({ timeout: 20_000 });
 }
 
@@ -230,7 +230,7 @@ test('Vertical: nested dbl-click → $set dotted path with diff', async ({ page 
   await runReviewModal(page, ['updateOne', '"$set"', '"items.0.qty": 7']);
 
   await runStatement(page, `db.${COLL}.find({})`);
-  await page.locator('.view-seg .vs', { hasText: 'Vertical' }).click();
+  await page.locator('.view-seg .vs', { hasText: 'Record' }).click();
   await expect(fieldRow(page, page.locator('.vrec').first(), 'qty').locator('.vv')).toHaveText('7', { timeout: 20_000 });
 
   // Cleanup the scratch collection.
@@ -262,7 +262,7 @@ test('Vertical: field menu → Delete field parks a $unset', async ({ page }) =>
   await runReviewModal(page, ['updateOne', '"$unset"', '"status": ""']);
 
   await runStatement(page, `db.${COLL}.find({})`);
-  await page.locator('.view-seg .vs', { hasText: 'Vertical' }).click();
+  await page.locator('.view-seg .vs', { hasText: 'Record' }).click();
   // The field is gone from the document — and, columns being inferred from
   // the returned documents, from the result's columns too.
   await expect(page.locator('.vrec').first()).toBeVisible({ timeout: 20_000 });
@@ -294,7 +294,7 @@ test('Vertical: record menu → Insert document… reviews an insertOne', async 
   await runReviewModal(page, ['insertOne', '"k": "doc2"']);
 
   await runStatement(page, `db.${COLL}.find({})`);
-  await page.locator('.view-seg .vs', { hasText: 'Vertical' }).click();
+  await page.locator('.view-seg .vs', { hasText: 'Record' }).click();
   await expect(page.locator('.vrec')).toHaveCount(2, { timeout: 20_000 });
 
   await runStatement(page, `db.${COLL}.deleteMany({})`);

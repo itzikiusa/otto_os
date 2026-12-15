@@ -50,8 +50,8 @@ Supported engines: **MySQL**, **PostgreSQL**, **MongoDB**, **Redis** and **Click
 - MongoDB accepts shell-style queries, JSON commands, a SQL subset (translated to find or aggregate), and full **mongosh scripts**. `db.collection.distinct("field")` runs natively and displays a `value` column. Unsupported shell expressions use the real `mongosh` CLI under the usual write policy; native execution errors are never retried through the shell. Scripts require `mongosh` to be installed.
 
 **Results**
-- Three views: **Grid** (virtualized, resizable and reorderable columns), **Vertical** (one record per block, nested documents expanded) and **JSON** (one object per row). **Auto** clears your pick for the tab.
-- Default view: Vertical for MongoDB, Grid for everything else. Results wider than a per-engine column count switch to Vertical automatically. Set the count in **Settings → Appearance → Database Explorer**: on at 10 columns for MongoDB, off for the other engines. A view you pick on a tab always wins.
+- Three views: **Grid** (virtualized, resizable and reorderable columns), **Record** (one record per block, nested documents expanded) and **JSON** (one object per row). **Auto** clears your pick for the tab.
+- Default view: Record for MongoDB, Grid for everything else. Results wider than a per-engine column count switch to Record automatically. Set the count in **Settings → Appearance → Database Explorer**: on at 10 columns for MongoDB, off for the other engines. A view you pick on a tab always wins.
 - Use **Filter rows…** above the results. In Grid, **Filter row** adds a filter under each header. Click a header to sort or open **Row detail** to inspect one record. On a phone, both **Filter row** and **Row detail** are in **⋯**.
 - Right-click a cell for **Filter** / **Exclude** by value, **Query by value** or **Add to query** (rewrites the query's `WHERE` or MongoDB filter but doesn't run it), **Go to** a foreign-key target, copy or expand the value.
 - **Export** (one menu): copy as TSV, CSV, JSON or column names, open rows as INSERT statements, download CSV or JSON, **Export all rows…**, or **Import file…**.
@@ -62,7 +62,7 @@ Supported engines: **MySQL**, **PostgreSQL**, **MongoDB**, **Redis** and **Click
 **Editing, always reviewed**
 - Double-click a BLOB or bytea cell containing UTF-8 text. For JSON, switch between **Pretty JSON** and **Source** to check the original text. **Hex** shows the bytes.
 - To change an editable value, choose **Edit** in the text view. In JSON mode you can use **Format JSON**. Choose **Stage change**, then **Review & apply** to inspect the proposed update before running it.
-- Double-click a cell to edit it (Vertical view reaches nested fields). Edits wait as pending changes. You can also duplicate, insert or delete rows.
+- Double-click a cell to edit it (Record view reaches nested fields). Edits wait as pending changes. You can also duplicate, insert or delete rows.
 - **Add row** (results toolbar, and in an empty result) opens a form with one field per column of the table, taken from its schema, so an empty table works too. Each field is a value, **NULL** or **Default** (left out so the database fills in its default or auto-increment value). Generated columns are skipped. MongoDB opens **Insert document** (a JSON editor). Adding rows needs edit access and a plain single-table `SELECT` or `find`, but no primary key, so it also works on ClickHouse.
 - **Review & apply** builds the statements (`UPDATE`, MongoDB `updateOne` with dotted paths, Redis `SET`/`HSET`/…, ClickHouse `ALTER … UPDATE`) and shows a before-and-after diff. Nothing runs until you press **Run** in the review.
 - Editing needs a result Otto can target exactly: a single-table SQL `SELECT` that includes the primary key, a single-collection MongoDB `find` that includes `_id`, or the result of one Redis `GET`, `HGETALL`, `HGET`, `LRANGE`, `SMEMBERS` or `ZRANGE`. The status bar says why when a result isn't editable.
@@ -102,7 +102,7 @@ These work while the Query view has focus. The ⌨ button in the query toolbar l
 | Esc | Cancel the running query |
 | ⌘S | Save the query |
 | ⇧⌘F | Format the query |
-| ⇧⌘V | Cycle the results view: Grid → Vertical → JSON |
+| ⇧⌘V | Cycle the results view: Grid → Record → JSON |
 | ⇧⌘E | Maximize the editor over the results, and back |
 | ⌘B | Hide or show the schema sidebar |
 | ⌥⌘T | New query tab |

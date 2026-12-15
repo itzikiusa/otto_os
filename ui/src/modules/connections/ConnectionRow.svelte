@@ -9,7 +9,7 @@
   import { rel } from '../../lib/stores/now.svelte';
   import { KIND_LABEL, type ListItem, type RowWord } from './connectionRows';
 
-  let { item, label, status, env, compact, pinned, section, selected, optionId, live, onactivate, ondetails, onwarm, onmenu, ontest }: {
+  let { item, label, status, env, compact, pinned, section, selected, optionId, onactivate, ondetails, onwarm, onmenu, ontest }: {
     item: ListItem;
     label: string;
     status: RowWord | null;
@@ -19,7 +19,6 @@
     section: string;
     selected: boolean;
     optionId?: string;
-    live: boolean;
     onactivate(e: MouseEvent): void;
     ondetails(): void;
     onwarm(): void;
@@ -39,13 +38,13 @@
     title={label}
     word={viewport.isMobile ? undefined : word}
     tone={viewport.isMobile ? '' : status?.tone ?? ''}
-    tip={viewport.isDesktop ? `${status?.tip ?? word} · Double-click to open` : status?.tip}
+    tip={`Open ${label} · ${target} · ${status?.tip ?? word}`}
     state={status?.word} onclick={onactivate} oncontextmenu={onmenu}
   >
     {#snippet titleEnd()}
       {#if pinned}<span class="pin" title="Pinned"><Icon name="pin" size={13} /><span class="sr-only">Pinned</span></span>{/if}
       {#if env && !viewport.isMobile}<EnvBadge env={item.environment} readOnly={item.readOnly} label={env} />{/if}
-      {#if viewport.isMobile}<span class="row-open">Open</span>{/if}
+      <span class="row-open">Open <Icon name="chevronRight" size={12} /></span>
     {/snippet}
     {#snippet line3()}
       {#if viewport.isMobile}
@@ -64,13 +63,7 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if !viewport.isDesktop && selected && optionId}
-        <button type="button" class="btn ghost small details" aria-label="Show details for {label}" aria-haspopup="dialog" onclick={ondetails}>Details</button>
-      {/if}
-      {#if viewport.isMobile && item.conn && !check && !live}
-        {@const target = item.conn}
-        <button class="btn ghost small row-test" disabled={!status} aria-label="Test {label}" onclick={() => ontest(target)}>Test</button>
-      {/if}
+      <button type="button" class="icon-btn details" title="Show details" aria-label="Show details for {label}" aria-haspopup="dialog" onclick={ondetails}><Icon name="info" size={16} /></button>
       <button class="icon-btn" aria-label="Actions for {label}" title="Actions" onpointerenter={onwarm} onfocus={onwarm} onclick={onmenu}><Icon name="more" size={14} /></button>
     {/snippet}
   </InboxRow>
@@ -85,7 +78,9 @@
 </div>
 
 <style>
-  .conn-row { border-block-end: 1px solid var(--separator); min-inline-size: 0; max-inline-size: 100%; }
+  .conn-row:not(.conn-row + .conn-row) { border-radius: var(--radius-m) var(--radius-m) 0 0; }
+  .conn-row:last-child { border-end-start-radius: var(--radius-m); border-end-end-radius: var(--radius-m); border-block-end: none; }
+  .conn-row { background: var(--surface); padding-inline: var(--sp-2); border-block-end: 1px solid var(--separator); min-inline-size: 0; max-inline-size: 100%; }
   .conn-row :global(.tr-row) { border-radius: 0; --tr-pad-block: var(--sp-2); }
   .conn-row :global(.tr-row.selected) { --tr-tint: var(--accent-soft); }
   .conn-row :global(.tr-row.selected)::before {
@@ -106,8 +101,12 @@
   .conn-check-msg { min-width: 0; flex: 1; overflow-wrap: anywhere; }
   .conn-target { flex-basis: 100%; overflow-wrap: anywhere; }
   .conn-compact-info { display: flex; flex-wrap: wrap; gap: 2px 6px; align-items: center; white-space: normal; }
-  .row-test, .details { margin-inline-start: var(--sp-1); min-inline-size: 44px; min-block-size: 44px; padding-inline: 4px; }
-  .row-open { position: absolute; inset-inline-end: 0; inset-block: 0; display: flex; align-items: center; padding-inline: var(--sp-2); font-size: var(--fs-s); color: var(--accent-text); }
+  .details { margin-inline-start: var(--sp-1); padding-inline: 4px; }
+  .conn-row:not(.compact) :global(.tr-main) { min-block-size: 62px; }
+  .conn-row :global(.tr-main) { position: relative; padding-inline-end: 5em; }
+  .conn-row :global(.tr-actions) { opacity: 1; }
+  @media (max-width: 1024px) { .conn-row :global(.tr-actions .icon-btn) { min-inline-size: 44px; min-block-size: 44px; } }
+  .row-open { gap: var(--sp-1); position: absolute; inset-inline-end: 0; inset-block: 0; display: flex; align-items: center; padding-inline: var(--sp-2); font-size: var(--fs-s); color: var(--accent-text); }
   @media (min-width: 1025px) {
     .compact :global(.tr-line) { gap: var(--sp-2); }
     .compact :global(.tr-l2) { block-size: 18px; }
@@ -118,7 +117,7 @@
     .conn-row :global(.tr-row.two-line .tr-line) { height: auto; overflow: visible; }
     .conn-row :global(.tr-title) { display: block; white-space: normal; text-wrap: balance; overflow-wrap: anywhere; }
     .conn-row :global(.tr-status) { display: none; }
-    .conn-row :global(.tr-main) { position: relative; padding-inline: var(--sp-2) 4em; }
+    .conn-row :global(.tr-main) { padding-inline: var(--sp-2) 4em; }
     .conn-check-err { display: grid; grid-template-columns: 1fr auto; }
     .conn-check-msg { grid-column: 1 / -1; }
     .conn-check-err button { min-block-size: 44px; }
@@ -126,8 +125,8 @@
   .conn-check-at { flex-shrink: 0; color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .conn-latency { flex-shrink: 0; margin-inline-start: auto; padding-inline: 6px; border-radius: 999px; background: var(--surface-2); font-variant-numeric: tabular-nums; }
   @media (max-width: 640px) {
-    .conn-row[aria-selected="true"] :global(.tr-actions) { display: grid; grid-template-columns: auto auto; }
-    .details { grid-column: 1 / -1; }
+    .conn-row :global(.tr-main) { padding-inline-end: 3em; }
+    .row-open :global(svg) { display: none; }
   }
   @media (hover: none), (pointer: coarse) {
     .conn-row :global(.tr-actions .icon-btn) { min-block-size: 44px; min-inline-size: 44px; }

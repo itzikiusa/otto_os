@@ -246,7 +246,7 @@ test('JSON view expands a collapsed branch on demand', async ({ page }) => {
 test('Vertical view stays bounded on fat documents', async ({ page }) => {
   await openMongo(page);
   await runQuery(page, `db.${COLL}.find({})`);
-  await page.locator('.vs', { hasText: 'Vertical' }).click();
+  await page.locator('.vs', { hasText: 'Record' }).click();
 
   const recs = page.locator('.vrec');
   await expect(recs.first()).toBeVisible({ timeout: 20_000 });
@@ -262,7 +262,7 @@ test('Vertical view stays bounded on fat documents', async ({ page }) => {
 test('nested fields render vertically by default and expansion is sticky', async ({ page }) => {
   await openMongo(page);
   await runQuery(page, `db.${COLL}.find({})`);
-  await page.locator('.vs', { hasText: 'Vertical' }).click();
+  await page.locator('.vs', { hasText: 'Record' }).click();
 
   const recs = page.locator('.vrec');
   await expect(recs.first()).toBeVisible({ timeout: 20_000 });
@@ -295,7 +295,7 @@ test('nested fields render vertically by default and expansion is sticky', async
 
   // Expand all on a small document shows every leaf.
   await runQuery(page, `db.${COLL}.find({}, { meta: 1 })`);
-  await page.locator('.vs', { hasText: 'Vertical' }).click();
+  await page.locator('.vs', { hasText: 'Record' }).click();
   await page.locator('.vv-tool', { hasText: 'Expand all' }).click();
   await expect(page.locator('.vrec').first().getByText('whenUpdated', { exact: true })).toBeVisible();
   await expect(page.locator('.vrec').first().locator('.vsum[aria-expanded="false"]')).toHaveCount(0);

@@ -75,7 +75,7 @@ test('mongo find defaults to Vertical', async ({ page }) => {
   test.skip(!conn.mongodb, 'mongodb docker not reachable');
   await openConn(page, 'e2e-mongodb');
   await runStatement(page, 'db.customers.find({})');
-  await expect(activeView(page)).toHaveText('Vertical');
+  await expect(activeView(page)).toHaveText('Record');
   await expect(page.locator('.vrec').first()).toBeVisible({ timeout: 10_000 });
   // Nothing was picked, so there is nothing to clear.
   await expect(autoChip(page)).toHaveCount(0);
@@ -85,7 +85,7 @@ test('⌘⇧V cycles and the pick survives reload', async ({ page }) => {
   test.skip(!conn.mongodb, 'mongodb docker not reachable');
   await openConn(page, 'e2e-mongodb');
   await runStatement(page, 'db.customers.find({})');
-  await expect(activeView(page)).toHaveText('Vertical');
+  await expect(activeView(page)).toHaveText('Record');
 
   // Focus is on the Run button (inside .query-editor) — the chord is DB-scoped.
   await page.keyboard.press('Meta+Shift+V');
@@ -126,7 +126,7 @@ test('threshold: wide result auto-verticals, explicit pick wins for that tab onl
   );
   await openConn(page, 'e2e-mysql');
   await runStatement(page, 'SELECT 1 AS a, 2 AS b, 3 AS c');
-  await expect(activeView(page)).toHaveText('Vertical');
+  await expect(activeView(page)).toHaveText('Record');
   await expect(page.locator('.view-seg')).toHaveAttribute('title', /auto: 3 columns > 2/);
 
   // Picking Grid overrides the threshold for THIS tab (and offers Auto).
@@ -140,7 +140,7 @@ test('threshold: wide result auto-verticals, explicit pick wins for that tab onl
   await page.locator('.qe-tab-new').click();
   await expect(page.locator('.qe-tabs .qe-tab')).toHaveCount(2);
   await runStatement(page, 'SELECT 1 AS a, 2 AS b, 3 AS c');
-  await expect(activeView(page)).toHaveText('Vertical');
+  await expect(activeView(page)).toHaveText('Record');
   await expect(autoChip(page)).toHaveCount(0);
 
   // A narrow result on that same tab falls through to the connection memory.

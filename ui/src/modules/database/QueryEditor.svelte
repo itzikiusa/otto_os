@@ -924,19 +924,39 @@
     };
   });
 
-  // ── Phone accordion ────────────────────────────────────────────────────────
-  // On a phone the editor and the results are each collapsible, independently
-  // scrolling blocks (tap a header to expand/minimise). Default: editor open,
-  // results auto-open once a query has produced something. Inert on desktop —
-  // the headers only render when isPhone.
-  let editorOpen = $state(true);
-  let resultsOpen = $state(true);
-  // Phone: once a query runs the rows take the screen — the editor folds to
-  // its one-line head (tap it to edit again).
-  $effect(() => {
-    if (viewport.isPhone && tab.running) untrack(() => { editorOpen = false; resultsOpen = true; });
-  });
+  // Keep both surfaces mounted so switching away preserves the cursor,
+  // undo history, filters and scroll. A fresh tab always opens for writing.
   const hasResult = $derived(!!tab.result || !!tab.error);
+  const output = $derived(hasResult || tab.running || planShown);
+  let editorOpen = $state(true);
+  let resultsOpen = $state(false);
+  let phoneTab = '';
+  $effect(() => {
+    const uid = String(tab.uid);
+    if (!viewport.navDrawer) { phoneTab = ''; return; }
+    if (phoneTab !== uid || tab.running || planShown || !output) {
+      phoneTab = uid;
+      editorOpen = !output;
+      resultsOpen = output;
+    }
+  });
+
+  // Scroll only the tab rail. scrollIntoView also moves outer panes when
+  // the keyboard is up and the selected tab sits outside the visual viewport.
+  $effect(() => {
+    const id = tab.uid;
+    const root = rootEl;
+    if (!root) return;
+    void tick().then(() => {
+      if (id !== tab.uid || !root.isConnected) return;
+      const rail = root.querySelector('.qe-tabs');
+      const current = rail?.querySelector('.qe-tab.active');
+      if (!rail || !current) return;
+      const box = rail.getBoundingClientRect(), item = current.getBoundingClientRect();
+      if (item.right > box.right) rail.scrollLeft += item.right - box.right;
+      else if (item.left < box.left) rail.scrollLeft -= box.left - item.left;
+    });
+  });
   // A first Explain is itself the output. The idle grid's empty-state sizing
   // must not compete with it; real rows/errors/loading still share the pane.
   const planOnly = $derived(planShown && !tab.result && !tab.error && !tab.running);
@@ -957,7 +977,7 @@
     { keys: '⌘S', label: 'Save query' },
     { keys: '⇧⌘S', label: 'Save query as new…' },
     { keys: '⇧⌘F', label: 'Format' },
-    { keys: '⇧⌘V', label: 'Cycle results view (Grid → Vertical → JSON)' },
+    { keys: '⇧⌘V', label: 'Cycle results view (Grid → Record → JSON)' },
     { keys: 'Esc', label: 'Cancel running query' },
     { keys: '⌥⌘→ / ⌥⌘←', label: 'Next / previous query tab' },
     { keys: '⌥⌘T', label: 'New query tab' },
@@ -1024,7 +1044,7 @@
       if (database.capabilities?.explain !== false && hasStatement && !tab.running) void database.runs.explainPlan({ statement: currentStatement() });
       return;
     }
-    // ⇧⌘V — cycle the results view Grid → Vertical → JSON (stored as the tab's
+    // ⇧⌘V — cycle the results view Grid → Record → JSON (stored as the tab's
     // explicit pick). Inside the SQL editor the chord stays the browser's
     // paste-and-match-style, so it's left alone there.
     if (cmd && e.shiftKey && !e.altKey && e.code === 'KeyV') {
@@ -1377,13 +1397,25 @@
     </div>
   {/if}
 
-  {#if viewport.isPhone}
-    <button class="qe-acc-head" onclick={() => (editorOpen = !editorOpen)} aria-expanded={editorOpen} aria-label={editorOpen ? 'Fold the editor' : 'Edit the query'}>
-      <Icon name={editorOpen ? 'chevronDown' : 'chevronRight'} size={14} />
-      <span class="qe-acc-title ellipsis">{editorOpen ? 'Editor' : (tab.statement.trim().split('\n')[0] || 'Editor')}</span>
-    </button>
+  {#if viewport.navDrawer && output}
+    <div class="desk-modes" role="group" aria-label="Query panes">
+      <button class="qe-acc-head" onclick={() => { editorOpen = !editorOpen; if (!editorOpen) resultsOpen = true; }}
+        aria-expanded={editorOpen} aria-label={editorOpen ? 'Fold the editor' : 'Edit the query'}>
+        <Icon name="edit" size={14} /> Editor
+      </button>
+      <button class="qe-acc-head" onclick={() => { resultsOpen = !resultsOpen; if (!resultsOpen) editorOpen = true; }}
+        aria-expanded={resultsOpen}>
+        {planOnly ? 'Plan' : 'Results'}
+        {@render resultSummary()}
+      </button>
+    </div>
   {/if}
-  <div class="qe-edit" class:visual class:qe-collapsed={viewport.isPhone && !editorOpen} style="height: {Math.max(editorH, minEditorH)}px" bind:this={editHostEl} onmousedowncapture={openTableAtPoint}>
+  {#snippet resultSummary()}
+    {#if tab.running}<span class="qe-acc-count">Running…</span>
+    {:else if tab.error}<span class="qe-acc-count err">Error</span>
+    {:else if tab.result}<span class="qe-acc-count">{plural(tab.result.stats.row_count, 'row')} · {tab.result.stats.duration_ms} ms</span>{/if}
+  {/snippet}
+  <div class="qe-edit" class:writing={viewport.navDrawer && !resultsOpen} class:visual class:qe-collapsed={viewport.navDrawer && !editorOpen} style="height: {Math.max(editorH, minEditorH)}px" bind:this={editHostEl} onmousedowncapture={openTableAtPoint}>
     {#if visual}{#key tab.uid}<LazyMount lazy={QueryBuilderLazy} what="the visual builder" variant="panel" props={{ tab, onsql: () => database.setTabMode('sql') }} />{/key}{/if}
     <!-- Kept mounted (hidden) in Visual mode, so ⌘Z in SQL mode reaches the builder's text. -->
     <div class="qe-cm" hidden={visual}>
@@ -1424,17 +1456,13 @@
     onpointerdown={startResize}
     ondblclick={toggleExpand}
     use:paneResizer={{ value: editorH, min: minEditorH, max: maxEditorH(), orientation: 'horizontal', onChange: setEditorH, onReset: toggleExpand, text: (v) => `Editor ${Math.round(v)} pixels tall` }}
-  ><span class="qe-grip"></span></div>
+  >
+    <span class="desk-label">{planOnly ? 'Plan' : 'Results'} {@render resultSummary()}</span>
+    <span class="qe-grip"></span>
+    <span class="resize-label">Resize</span>
+  </div>
 
-  {#if viewport.isPhone}
-    <button class="qe-acc-head" onclick={() => (resultsOpen = !resultsOpen)} aria-expanded={resultsOpen}>
-      <Icon name={resultsOpen ? 'chevronDown' : 'chevronRight'} size={14} />
-      <span class="qe-acc-title">Results</span>
-      {#if hasResult && tab.result}<span class="qe-acc-count">{plural(tab.result.stats.row_count, 'row')}</span>{/if}
-      {#if tab.error}<span class="qe-acc-count err">error</span>{/if}
-    </button>
-  {/if}
-  <div class="qe-results" class:qe-collapsed={viewport.isPhone && !resultsOpen}>
+  <div class="qe-results" class:qe-collapsed={viewport.navDrawer && !resultsOpen}>
     {#if planShown && database.queryPlan}
       <div class="qe-plan" class:standalone={planOnly}>
         <LazyMount lazy={PlanViewLazy} what="the query plan" variant="panel" props={{ plan: database.queryPlan, onclose: () => database.closePlan() }} />
@@ -1520,7 +1548,7 @@
     grid-template-columns: repeat(var(--columns), max-content) max-content;
     align-items: stretch;
     gap: 2px;
-    margin-bottom: 8px;
+    margin-bottom: 0;
     overflow-x: auto;
     padding-bottom: 1px;
     border-bottom: 1px solid var(--border);
@@ -1534,8 +1562,8 @@
     display: inline-flex;
     align-items: center;
     gap: 2px;
-    height: 26px;
-    max-width: 220px;
+    height: 36px;
+    max-width: 240px;
     padding-block: 0; padding-inline: 0 4px;
     border: 1px solid transparent;
     border-bottom: none;
@@ -1578,13 +1606,10 @@
     color: var(--text);
   }
   .qe-tab.active {
-    background: var(--surface-2);
-    border-color: var(--border);
-    color: var(--text);
+    background: var(--accent-soft);
+    box-shadow: inset 0 -2px var(--accent-solid);
+    color: var(--accent-text);
     font-weight: 600;
-    /* sit on top of the strip's bottom border */
-    margin-bottom: -1px;
-    padding-bottom: 1px;
   }
   .qe-tab-label {
     overflow: hidden;
@@ -1678,8 +1703,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 26px;
-    height: 26px;
+    width: 36px;
+    height: 36px;
     border: 1px solid transparent;
     border-radius: var(--radius-s);
     background: transparent;
@@ -1871,12 +1896,24 @@
   /* Draggable divider between editor and results. */
   .qe-splitter {
     flex: 0 0 auto;
-    height: 7px;
+    height: 32px;
+    padding-inline: var(--sp-3);
+    background: var(--surface-2);
+    border-block-end: 1px solid var(--separator);
+    font-size: var(--fs-s);
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: row-resize;
     touch-action: none;
+  }
+  .desk-label, .resize-label { flex: 1; min-inline-size: 0; white-space: nowrap; }
+  .desk-label { font-weight: 600; }
+  .resize-label { color: var(--text-dim); text-align: end; }
+  .qe-acc-count { margin-inline-start: var(--sp-2); color: var(--text-dim); font-weight: 400; font-size: var(--fs-s); font-variant-numeric: tabular-nums; }
+  .qe-acc-count.err { color: var(--danger); }
+  @container qe (max-width: 440px) {
+    .qe-splitter .qe-acc-count { display: none; }
   }
   .qe-grip {
     width: 40px;
@@ -1886,7 +1923,7 @@
     transition: background var(--dur-fast) ease-out;
   }
   .qe-splitter:focus-visible {
-    outline: none;
+    outline: 2px solid var(--accent-text); outline-offset: -2px;
   }
   .qe-splitter:hover .qe-grip,
   .qe-splitter:focus-visible .qe-grip,
@@ -1915,75 +1952,30 @@
     flex: 1;
   }
 
-  /* ───────────────── Phone (≤640px) ─────────────────
-     On desktop this is a fixed-height flex column (editor + flex:1 results)
-     living inside the page's clipped viewport. On a phone that height chain
-     is broken upstream (DatabasePage lets the page scroll) so here we make the
-     editor a modest fixed height, let the dense toolbar WRAP instead of
-     overflowing off-screen, and give the results their own bounded,
-     internally-scrolling block so a query's rows are always reachable. */
-  /* Phone accordion headers for the Editor / Results blocks. */
+  .desk-modes { display: flex; gap: var(--sp-1); border-block-end: 1px solid var(--separator); }
   .qe-acc-head {
-    display: none;
+    flex: 1 0 auto; display: inline-flex; justify-content: center; align-items: center;
+    min-block-size: 44px; padding-inline: var(--sp-2); gap: var(--sp-1);
+    color: var(--text-dim); background: transparent; border: none; font-size: var(--fs-m);
   }
-  /* Tablet (641–1200px): the side-by-side DB layout narrows the editor column,
-     so wrap the dense toolbar (Run/Save/Explain/Ask-AI + Limit/Timeout/Mask)
-     onto multiple rows instead of letting it overflow and get clipped — the same
-     wrap the phone layout uses, but WITHOUT forcing the compact editor height.
-     Upper bound covers iPad landscape (1194px); desktop (≥1280) keeps one row. */
-
-  @media (max-width: 640px) {
-    /* Editor: ignore the persisted desktop drag-height — keep it compact so the
-       results sit just below it (the inline style sets height, so override it). */
-    .qe-edit {
-      height: 200px !important;
-    }
-    .qe-edit.visual { height: 70vh !important; }
-    .qe-tab {
-      height: 44px;
-      font-size: var(--fs-m);
-      max-width: 60vw;
-    }
-    .qe-tab-new {
-      width: 44px;
-      height: 44px;
-    }
-    /* Collapsible Editor / Results accordion headers. */
-    .qe-acc-head {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      width: 100%;
-      min-height: 44px;
-      padding: 8px 4px;
-      border: none;
-      border-top: 1px solid var(--border);
-      background: transparent;
-      color: var(--text-dim);
-      cursor: pointer;
-      text-align: start;
-    }
-    .qe-acc-title {
-      min-width: 0;
-      font-size: var(--fs-m);
-      font-weight: 600;
-    }
-    .qe-acc-count {
-      font-size: var(--fs-s);
-      color: var(--text-dim);
-      background: var(--surface-2);
-      border-radius: 999px;
-      padding: 1px 8px;
-      font-variant-numeric: tabular-nums;
-    }
-    .qe-acc-count.err {
-      color: var(--danger);
-      background: color-mix(in srgb, var(--status-exited) 16%, transparent);
-    }
-    .qe-collapsed { display: none !important; }
-    .qe-splitter { display: none; }
-    .qe-results { min-height: 240px; }
+  .qe-acc-head[aria-expanded='true'] {
+    color: var(--accent-text); background: var(--accent-soft); font-weight: 600;
+  }
+  .qe-edit.writing { flex: 1; }
+  .qe-collapsed { display: none !important; }
+  @media (max-width: 1024px), (pointer: coarse) {
+    .qe-tab, .qe-tab-new, .qe-tab-close { height: 44px; min-width: 44px; font-size: var(--fs-m); }
+    .qe-tab { max-width: 60vw; }
+    .qe-tab.closable { padding-inline-end: 44px; }
+    .qe-tab-actions { margin-inline-end: 0; }
     .qe-tabs { scrollbar-width: none; }
     .qe-tabs::-webkit-scrollbar { display: none; }
+    .qe-edit :global(.cm-content) { font-size: max(16px, var(--fs-l)); }
+  }
+  @media (max-width: 640px), (max-width: 1024px) and (max-height: 500px) and (pointer: coarse) {
+    .qe-edit:not(.writing) { height: clamp(100px, 25dvh, 220px) !important; }
+    .qe-edit.visual { height: 70vh !important; }
+    .qe-splitter { display: none; }
+    .qe-results { min-height: 180px; }
   }
 </style>

@@ -50,7 +50,8 @@ For Kafka, choose **Add a Kafka cluster** on the empty page or **New connection 
 
 ### Opening things
 
-- On desktop, click once to inspect the target, environment and last check without connecting. Double-click, press `Enter`, or choose **Open** in the details pane to connect. On phones and tablets without a details pane, tap to open or choose **⋯ → Show details** first.
+- Click or tap a row once to open it. Use its info button to inspect the target and last check without connecting.
+- Pinned targets come first, followed by recent connections. Choose **Sort by name** to return recent items to their folders. Press `/` to search, ↑ or ↓ to select and Enter to open.
 - Use **All connections** to return from the workbench. Under **Open sessions**, choose a session to resume it. **Current** marks the active target. **Draft** means a query differs from its saved or last run text. The highlighted search result can be a different profile.
 - **Tabs.** Database connections, Kafka clusters and terminals share one tab
   strip. A tab shows its folder name, a spinner while connecting and a red dot
