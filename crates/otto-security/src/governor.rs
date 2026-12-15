@@ -373,7 +373,7 @@ mod tests {
                 opengrep_report.display()
             ),
         ];
-        let og_res = run_with_network(
+        let og_err = run_with_network(
             Path::new("/bin/sh"),
             &args_og,
             &project,
@@ -383,10 +383,21 @@ mod tests {
             NetworkScope::Offline,
             &token,
         )
-        .await;
+        .await
+        .expect_err(
+            "36 MiB report under NetworkScope::Offline must hit the 32 MiB RLIMIT_FSIZE cap",
+        );
+        let og_msg = format!("{og_err:?}");
         assert!(
-            og_res.is_err(),
-            "36 MiB report under NetworkScope::Offline must hit the 32 MiB RLIMIT_FSIZE cap"
+            og_msg.contains("file-size limit"),
+            "36 MiB report under NetworkScope::Offline must surface the file-size limit error, got: {og_msg}"
+        );
+        assert!(
+            std::fs::metadata(&opengrep_report)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                <= 32 * 1024 * 1024,
+            "NetworkScope::Offline must enforce the 32 MiB RLIMIT_FSIZE ceiling"
         );
     }
 }

@@ -560,54 +560,202 @@ pub(crate) fn is_py_safe_response_call(func_txt: &str) -> bool {
     )
 }
 
+/// Returns true when `obj` equals one of `prefixes` or is a submodule of one (`p.*`).
+fn is_module_prefix(obj: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| {
+        obj == *p || (obj.len() > p.len() && obj.starts_with(p) && obj.as_bytes()[p.len()] == b'.')
+    })
+}
+
+/// Returns true when `imports` binds bare symbol `sym` from one of `allowed_mods` (explicitly or
+/// via `from <mod> import *`), and no `from <other> import ...` explicitly binds `sym` to a
+/// non-allowed module (e.g. `from re import escape`).
+fn has_bare_import(imports: &HashSet<String>, sym: &str, allowed_mods: &[&str]) -> bool {
+    let mut matched = false;
+    for raw in imports {
+        let trimmed = raw.trim();
+        let Some(rest) = trimmed.strip_prefix("from ") else {
+            continue;
+        };
+        let Some((mod_part, names_part)) = rest.split_once(" import ") else {
+            continue;
+        };
+        let mod_name = mod_part.trim();
+        let allowed = is_module_prefix(mod_name, allowed_mods);
+        let names = names_part
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')');
+        for entry in names.split(',') {
+            let item = entry.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item == "*" {
+                if allowed {
+                    matched = true;
+                }
+                continue;
+            }
+            let (orig, local) = match item.split_once(" as ") {
+                Some((o, a)) => (o.trim(), a.trim()),
+                None => (item, item),
+            };
+            if local == sym {
+                if allowed && orig == sym {
+                    matched = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    matched
+}
+
 /// CWE-typed sanitizer mask for framework/library helpers (`None` when not a sanitizer).
-pub(crate) fn py_framework_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
-    const HTML_LIBS: &[&str] = &[
+///
+/// Qualified library calls (e.g. `html.escape`, `markupsafe.escape`, `shlex.quote`) match; bare
+/// names (e.g. `escape`, `url_for`, `secure_filename`) require a verified library import in
+/// `imports`. Escapers that do not protect the target sink context (`basename`, `escape_dn_chars`,
+/// `escape_rdn`, `escape_string`, `re.escape`) return `None`.
+pub(crate) fn py_framework_sanitizer_mask(
+    func_txt: &str,
+    mname: &str,
+    imports: &HashSet<String>,
+) -> Option<u16> {
+    const HTML_ESCAPE_MODS: &[&str] = &[
         "html",
         "markupsafe",
         "Markup",
         "flask",
         "jinja2",
-        "django",
-        "tornado",
+        "django.utils.html",
+        "tornado.escape",
+        "xml.sax.saxutils",
         "saxutils",
+        "bleach",
         "cgi",
         "bottle",
-        "werkzeug",
+        "werkzeug.utils",
     ];
+    let obj = func_txt.rsplit_once('.').map_or("", |(o, _)| o);
+    let bare = obj.is_empty();
+    let verified = |mods: &[&str]| {
+        if bare {
+            has_bare_import(imports, mname, mods)
+        } else {
+            is_module_prefix(obj, mods)
+        }
+    };
     match mname {
         "escape" => {
             let lower = func_txt.to_ascii_lowercase();
-            if func_txt.starts_with("re.") || lower.contains("regex") || lower.contains("ldap") {
-                None
-            } else if contains_any(&lower, &["conn", "cursor", "mysql"]) {
-                Some(CWE_MASK_SQLI)
-            } else if func_txt == "escape" || contains_any(func_txt, HTML_LIBS) {
-                Some(CWE_MASK_XSS)
+            if obj == "re"
+                || obj.starts_with("re.")
+                || lower.contains("regex")
+                || lower.contains("ldap")
+            {
+                return None;
+            }
+            verified(HTML_ESCAPE_MODS).then_some(CWE_MASK_XSS)
+        }
+        "conditional_escape" => {
+            verified(&["django.utils.html", "django.utils"]).then_some(CWE_MASK_XSS)
+        }
+        "xhtml_escape" => verified(&["tornado.escape", "tornado"]).then_some(CWE_MASK_XSS),
+        "escape_html" | "html_escape" => verified(&[
+            "html",
+            "markupsafe",
+            "bottle",
+            "mako.filters",
+            "django.utils.html",
+            "tornado.escape",
+        ])
+        .then_some(CWE_MASK_XSS),
+        "quoteattr" => verified(&["xml.sax.saxutils", "saxutils"]).then_some(CWE_MASK_XSS),
+        "escape_silent" => verified(&["markupsafe"]).then_some(CWE_MASK_XSS),
+        "clean" => verified(&["bleach", "nh3"]).then_some(CWE_MASK_XSS),
+        "quote" => {
+            if verified(&["shlex", "pipes"]) {
+                Some(CWE_MASK_CMDI)
+            } else if verified(&["urllib.parse"])
+                || (obj == "parse" && imports.iter().any(|i| i.contains("urllib")))
+            {
+                Some(CWE_MASK_CRLF | CWE_MASK_XSS)
             } else {
                 None
             }
         }
-        "conditional_escape" | "xhtml_escape" | "escape_html" | "html_escape" | "quoteattr"
-        | "escape_silent" => Some(CWE_MASK_XSS),
-        "clean" if func_txt.contains("bleach") || func_txt.contains("nh3") => Some(CWE_MASK_XSS),
-        "quote" if func_txt.contains("shlex") || func_txt.contains("pipes") => Some(CWE_MASK_CMDI),
-        "join" if func_txt == "shlex.join" => Some(CWE_MASK_CMDI),
-        "quote" | "quote_plus" if func_txt.contains("urllib") || func_txt.starts_with("parse.") => {
-            Some(CWE_MASK_CRLF | CWE_MASK_XSS)
+        "quote_plus" => (verified(&["urllib.parse"])
+            || (obj == "parse" && imports.iter().any(|i| i.contains("urllib"))))
+        .then_some(CWE_MASK_CRLF | CWE_MASK_XSS),
+        "join" if obj == "shlex" => Some(CWE_MASK_CMDI),
+        "secure_filename" => verified(&["werkzeug.utils", "werkzeug"]).then_some(CWE_MASK_PATH),
+        "sanitize_filename" => verified(&["pathvalidate"]).then_some(CWE_MASK_PATH),
+        "escape_filter_chars" => verified(&["ldap.filter", "ldap3.utils.conv", "ldap", "ldap3"])
+            .then_some(CWE_MASK_LDAPI),
+        "Identifier" | "Literal"
+            if obj == "sql" || is_module_prefix(obj, &["psycopg.sql", "psycopg2.sql"]) =>
+        {
+            Some(CWE_MASK_SQLI)
         }
-        "basename" if func_txt == "basename" || func_txt.contains("path") => Some(CWE_MASK_PATH),
-        "secure_filename" | "sanitize_filename" => Some(CWE_MASK_PATH),
-        "escape_filter_chars" | "escape_dn_chars" | "escape_rdn" => Some(CWE_MASK_LDAPI),
-        "Identifier" | "Literal" if func_txt.contains("sql") => Some(CWE_MASK_SQLI),
-        "escape_string" | "escape_literal" => Some(CWE_MASK_SQLI),
+        "escape_literal" => verified(&["psycopg", "psycopg2", "psycopg.sql", "psycopg2.sql"])
+            .then_some(CWE_MASK_SQLI),
         // Internal URL builders: the result always targets this application.
-        "url_for" => Some(CWE_MASK_REDIRECT),
-        "reverse" if func_txt == "reverse" || func_txt.ends_with("urls.reverse") => {
-            Some(CWE_MASK_REDIRECT)
+        "url_for" => {
+            verified(&["flask", "quart", "sanic", "werkzeug"]).then_some(CWE_MASK_REDIRECT)
         }
+        "reverse" => (verified(&["django.urls", "django.core.urlresolvers"])
+            || (obj == "urls" && imports.iter().any(|i| i.contains("django"))))
+        .then_some(CWE_MASK_REDIRECT),
         _ => None,
     }
+}
+
+/// Returns true when a raw Python expression starts with a constant `http(s)://host/` literal
+/// prefix whose authority is fixed before any interpolation or concatenation (so tainted suffix
+/// input can only vary the path/query, never the destination host).
+pub(crate) fn is_fixed_host_url_expr(raw: &str) -> bool {
+    let mut s = raw.trim();
+    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim();
+    }
+    let s = s.trim_start_matches(['f', 'F', 'r', 'R', 'u', 'U']);
+    let (quote, rest) = if let Some(r) = s.strip_prefix("\"\"\"") {
+        ("\"\"\"", r)
+    } else if let Some(r) = s.strip_prefix("'''") {
+        ("'''", r)
+    } else if let Some(r) = s.strip_prefix('"') {
+        ("\"", r)
+    } else if let Some(r) = s.strip_prefix('\'') {
+        ("'", r)
+    } else {
+        return false;
+    };
+    let end = rest.find(quote).unwrap_or(rest.len());
+    let lit = &rest[..end];
+    // Cut at the first dynamic interpolation marker (`{` for f-string/.format, `%` for printf).
+    let cut = lit.find(['{', '%']).unwrap_or(lit.len());
+    let prefix = &lit[..cut];
+    let after_scheme = if let Some(r) = prefix.strip_prefix("https://") {
+        r
+    } else if let Some(r) = prefix.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let Some(slash) = after_scheme.find('/') else {
+        return false;
+    };
+    let authority = &after_scheme[..slash];
+    !authority.is_empty()
+        && !authority.bytes().any(|b| {
+            matches!(
+                b,
+                b'@' | b'?' | b'#' | b'{' | b'}' | b'%' | b' ' | b'\t' | b'\\'
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -670,11 +818,36 @@ impl Call<'_> {
     }
 
     /// Same as `arg_or_kw` for multi-argument scopes (LDAP base + filter).
+    ///
+    /// Never refutes based solely on positional arguments when a relevant keyword argument (e.g.
+    /// `search_filter=unknown`) is present and not provably safe.
     fn first_n_or_kw(&self, sink: Sink, n: usize, kws: &[&str]) -> Option<FrameworkSinkHit> {
         if self.kw_tainted(kws, sink.mask) {
             return Some(sink.at(SinkArgScope::Unconditional));
         }
+        if kws.iter().any(|k| {
+            self.kw
+                .get(*k)
+                .is_some_and(|v| !v.is_provably_safe_for(sink.mask))
+        }) {
+            return None;
+        }
         (!self.pos.is_empty()).then(|| sink.at(SinkArgScope::FirstN(n)))
+    }
+
+    /// Checks ALL positional arguments plus any keyword aliases in `kws`.
+    fn all_or_kw(&self, sink: Sink, kws: &[&str]) -> Option<FrameworkSinkHit> {
+        if self.kw_tainted(kws, sink.mask) {
+            return Some(sink.at(SinkArgScope::Unconditional));
+        }
+        if kws.iter().any(|k| {
+            self.kw
+                .get(*k)
+                .is_some_and(|v| !v.is_provably_safe_for(sink.mask))
+        }) {
+            return None;
+        }
+        (!self.pos.is_empty()).then(|| sink.at(SinkArgScope::All))
     }
 }
 
@@ -760,10 +933,39 @@ fn match_sql_orm(c: &Call<'_>) -> Option<FrameworkSinkHit> {
             c.arg_or_kw(SQLI, 0, &["raw_query", "sql"])
         }
         "extra" if c.obj.contains("objects") || c.imported("django") => {
-            if c.kw_tainted(&["where", "select", "tables", "order_by"], CWE_MASK_SQLI) {
+            const KWS: &[&str] = &["where", "select", "tables", "order_by"];
+            if c.kw_tainted(KWS, CWE_MASK_SQLI) {
                 return Some(SQLI.at(SinkArgScope::Unconditional));
             }
-            (!c.pos.is_empty()).then(|| SQLI.at(SinkArgScope::Index(0)))
+            if KWS.iter().any(|k| {
+                c.kw.get(*k)
+                    .is_some_and(|v| !v.is_provably_safe_for(CWE_MASK_SQLI))
+            }) {
+                return None;
+            }
+            if c.pos.is_empty() {
+                return None;
+            }
+            if c.pos.len() <= 2 {
+                return Some(SQLI.at(SinkArgScope::All));
+            }
+            // Positional args: 0=select, 1=where, 2=params (bound), 3=tables, 4=order_by.
+            let sql_slots = [0usize, 1, 3, 4];
+            if sql_slots
+                .iter()
+                .filter_map(|&i| c.pos.get(i))
+                .any(|v| v.is_tainted_for(CWE_MASK_SQLI))
+            {
+                return Some(SQLI.at(SinkArgScope::Unconditional));
+            }
+            if sql_slots
+                .iter()
+                .filter_map(|&i| c.pos.get(i))
+                .any(|v| !v.is_provably_safe_for(CWE_MASK_SQLI))
+            {
+                return None;
+            }
+            Some(SQLI.at(SinkArgScope::Index(0)))
         }
         "execute_sql" | "execute_query" | "execute_query_dict" | "execute_script" => {
             c.arg_or_kw(SQLI, 0, &["sql", "query"])
@@ -806,8 +1008,12 @@ fn match_sql_driver(c: &Call<'_>) -> Option<FrameworkSinkHit> {
         }
     }
     match c.m {
-        "execute" | "executemany" | "exec_driver_sql" | "executescript"
-            if !c.obj.to_ascii_lowercase().ends_with("executor") =>
+        "exec_driver_sql" | "executescript" if !is_non_sql_execute_receiver(c.obj) => {
+            c.arg_or_kw(SQLI, 0, &["statement", "sql", "query", "operation"])
+        }
+        "execute" | "executemany"
+            if !is_non_sql_execute_receiver(c.obj)
+                && (is_sql_execute_receiver(c.obj) || has_sql_db_import(c)) =>
         {
             c.arg_or_kw(SQLI, 0, &["statement", "sql", "query", "operation"])
         }
@@ -869,6 +1075,61 @@ fn is_db_receiver(obj: &str) -> bool {
     contains_any(
         &lower,
         &["conn", "pool", "db", "database", "cur", "session", "engine"],
+    )
+}
+
+/// Receivers that own a non-SQL `.execute()` (GraphQL schemas, thread/process executors, pools,
+/// futures, HTTP/API/cloud clients).
+fn is_non_sql_execute_receiver(obj: &str) -> bool {
+    let lower = obj.to_ascii_lowercase();
+    contains_any(
+        &lower,
+        &[
+            "schema", "graphql", "gql", "executor", "pool", "thread", "future", "worker", "http",
+            "request", "api", "s3", "boto", "command", "cmd", "action", "task", "job", "workflow",
+            "pipeline",
+        ],
+    )
+}
+
+fn is_sql_execute_receiver(obj: &str) -> bool {
+    let lower = obj.to_ascii_lowercase();
+    let last = lower.rsplit('.').next().unwrap_or(&lower);
+    matches!(last, "cur" | "con" | "tx")
+        || last.ends_with("_cur")
+        || contains_any(
+            &lower,
+            &[
+                "conn", "db", "database", "cursor", "session", "engine", "sql", "cnx", "txn",
+            ],
+        )
+}
+
+fn has_sql_db_import(c: &Call<'_>) -> bool {
+    contains_any_import(
+        c,
+        &[
+            "sqlalchemy",
+            "sqlmodel",
+            "sqlite3",
+            "aiosqlite",
+            "psycopg",
+            "pymysql",
+            "MySQLdb",
+            "mysql",
+            "aiomysql",
+            "asyncpg",
+            "pyodbc",
+            "oracledb",
+            "cx_Oracle",
+            "django.db",
+            "peewee",
+            "tortoise",
+            "pony",
+            "databases",
+            "clickhouse",
+            "cassandra",
+        ],
     )
 }
 
@@ -1132,6 +1393,12 @@ fn match_path(c: &Call<'_>) -> Option<FrameworkSinkHit> {
             if c.kw_tainted(&["root"], CWE_MASK_PATH) {
                 return Some(PATH.at(SinkArgScope::Unconditional));
             }
+            if c.kw
+                .get("root")
+                .is_some_and(|v| !v.is_provably_safe_for(CWE_MASK_PATH))
+            {
+                return None;
+            }
             (c.pos.len() > 1).then(|| PATH.at(SinkArgScope::Index(1)))
         }
         "file" | "file_stream"
@@ -1146,6 +1413,39 @@ fn match_path(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     }
 }
 
+/// Outbound HTTP clients (CWE-918). Suppresses fixed-host URLs (`"https://api.x/users/" + id`)
+/// to avoid augmentation FPs (SSRF has mask 0, so suppression never refutes Stage-1 findings).
+fn ssrf_arg_or_kw(c: &Call<'_>, idx: usize, kws: &[&str]) -> Option<FrameworkSinkHit> {
+    if c.pos.len() > idx {
+        let (raw_key, fixed_key) = match idx {
+            0 => ("#0", "#fixed_host_0"),
+            1 => ("#1", "#fixed_host_1"),
+            _ => ("", ""),
+        };
+        if !fixed_key.is_empty() && c.kw_raw.contains_key(fixed_key) {
+            return None;
+        }
+        if !raw_key.is_empty()
+            && c.kw_raw
+                .get(raw_key)
+                .is_some_and(|r| is_fixed_host_url_expr(r))
+        {
+            return None;
+        }
+        return Some(SSRF.at(SinkArgScope::Index(idx)));
+    }
+    if c.kw_raw.contains_key("#fixed_host_url")
+        || kws
+            .iter()
+            .any(|k| c.kw_raw.get(*k).is_some_and(|r| is_fixed_host_url_expr(r)))
+    {
+        return None;
+    }
+    let v = kws.iter().find_map(|k| c.kw.get(*k))?;
+    v.is_tainted_for(SSRF.mask)
+        .then(|| SSRF.at(SinkArgScope::Unconditional))
+}
+
 /// Outbound HTTP clients (CWE-918).
 fn match_ssrf(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     let verb = matches!(
@@ -1155,26 +1455,26 @@ fn match_ssrf(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     let generic = matches!(c.m, "request" | "stream");
     if c.obj.contains("PoolManager") || (c.obj == "http" && c.imported("urllib3")) {
         return matches!(c.m, "request" | "urlopen" | "request_encode_url")
-            .then(|| c.arg_or_kw(SSRF, 1, &["url"]))
+            .then(|| ssrf_arg_or_kw(c, 1, &["url"]))
             .flatten();
     }
     if matches!(c.obj, "requests" | "httpx" | "aiohttp" | "requests.api") || is_http_client_obj(c) {
         if verb {
-            return c.arg_or_kw(SSRF, 0, &["url"]);
+            return ssrf_arg_or_kw(c, 0, &["url"]);
         }
         if generic {
-            return c.arg_or_kw(SSRF, 1, &["url"]);
+            return ssrf_arg_or_kw(c, 1, &["url"]);
         }
         return None;
     }
     if c.named("urlopen") {
-        return c.arg_or_kw(SSRF, 0, &["url"]);
+        return ssrf_arg_or_kw(c, 0, &["url"]);
     }
     if matches!(
         c.func,
         "urllib.request.Request" | "urllib2.Request" | "request.Request"
     ) {
-        return c.arg_or_kw(SSRF, 0, &["url"]);
+        return ssrf_arg_or_kw(c, 0, &["url"]);
     }
     None
 }
@@ -1216,9 +1516,7 @@ fn match_cmdi(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     }
     if matches!(
         c.func,
-        "asyncio.create_subprocess_shell"
-            | "create_subprocess_shell"
-            | "asyncio.create_subprocess_exec"
+        "asyncio.create_subprocess_exec"
             | "create_subprocess_exec"
             | "pexpect.spawn"
             | "pexpect.spawnu"
@@ -1226,11 +1524,21 @@ fn match_cmdi(c: &Call<'_>) -> Option<FrameworkSinkHit> {
             | "pexpect.runu"
             | "popen_spawn.PopenSpawn"
             | "pexpect.popen_spawn.PopenSpawn"
+    ) {
+        return c.all_or_kw(CMDI, &["program", "cmd", "command", "args"]);
+    }
+    if matches!(
+        c.func,
+        "asyncio.create_subprocess_shell"
+            | "create_subprocess_shell"
             | "subprocess.getstatusoutput"
             | "commands.getoutput"
             | "commands.getstatusoutput"
     ) {
-        return c.arg_or_kw(CMDI, 0, &["cmd", "program", "command"]);
+        return c.all_or_kw(CMDI, &["cmd", "command"]);
+    }
+    if c.m == "subprocess_exec" && !c.obj.is_empty() {
+        return c.all_or_kw(CMDI, &["program", "cmd", "args"]);
     }
     if c.m == "subprocess_shell" && !c.obj.is_empty() {
         return c.arg_or_kw(CMDI, 1, &["cmd"]);
@@ -1448,6 +1756,10 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn san(func_txt: &str, mname: &str) -> Option<u16> {
+        py_framework_sanitizer_mask(func_txt, mname, &HashSet::new())
+    }
 
     fn t() -> AbstractValue {
         AbstractValue::Tainted
@@ -1756,11 +2068,15 @@ mod tests {
         assert!(is_py_safe_response_call("JsonResponse"));
         assert!(!is_py_safe_response_call("HttpResponse"));
         assert_eq!(
-            py_framework_sanitizer_mask("django.utils.html.escape", "escape"),
+            san("django.utils.html.escape", "escape"),
             Some(CWE_MASK_XSS)
         );
+        assert_eq!(san("conditional_escape", "conditional_escape"), None);
+        let dj_imp: HashSet<String> = ["from django.utils.html import conditional_escape".into()]
+            .into_iter()
+            .collect();
         assert_eq!(
-            py_framework_sanitizer_mask("conditional_escape", "conditional_escape"),
+            py_framework_sanitizer_mask("conditional_escape", "conditional_escape", &dj_imp),
             Some(CWE_MASK_XSS)
         );
     }
@@ -1816,20 +2132,25 @@ mod tests {
         assert!(is_py_safe_response_call("flask.jsonify"));
         assert!(!is_py_safe_response_call("render_template_string"));
         assert!(!is_py_safe_response_call("make_response"));
+        assert_eq!(san("secure_filename", "secure_filename"), None);
+        let flask_imp: HashSet<String> = [
+            "from werkzeug.utils import secure_filename".into(),
+            "from flask import url_for".into(),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(
-            py_framework_sanitizer_mask("secure_filename", "secure_filename"),
+            py_framework_sanitizer_mask("secure_filename", "secure_filename", &flask_imp),
             Some(CWE_MASK_PATH)
         );
         assert_eq!(
-            py_framework_sanitizer_mask("werkzeug.utils.secure_filename", "secure_filename"),
+            san("werkzeug.utils.secure_filename", "secure_filename"),
             Some(CWE_MASK_PATH)
         );
+        assert_eq!(san("markupsafe.escape", "escape"), Some(CWE_MASK_XSS));
+        assert_eq!(san("url_for", "url_for"), None);
         assert_eq!(
-            py_framework_sanitizer_mask("markupsafe.escape", "escape"),
-            Some(CWE_MASK_XSS)
-        );
-        assert_eq!(
-            py_framework_sanitizer_mask("url_for", "url_for"),
+            py_framework_sanitizer_mask("url_for", "url_for", &flask_imp),
             Some(CWE_MASK_REDIRECT)
         );
     }
@@ -1908,10 +2229,7 @@ mod tests {
         assert!(sink("executor.execute", vec![t()]).is_none());
         // aiohttp `await request.text()` is a source, never `sqlalchemy.text`.
         assert!(sink("request.text", vec![]).is_none());
-        assert_eq!(
-            py_framework_sanitizer_mask("sql.Identifier", "Identifier"),
-            Some(CWE_MASK_SQLI)
-        );
+        assert_eq!(san("sql.Identifier", "Identifier"), Some(CWE_MASK_SQLI));
     }
 
     #[test]
@@ -1965,7 +2283,7 @@ mod tests {
         assert_eq!(cwe(sink("self.redirect", vec![t()])), Some("CWE-601"));
         assert!(is_py_safe_response_call("self.render"));
         assert_eq!(
-            py_framework_sanitizer_mask("tornado.escape.xhtml_escape", "xhtml_escape"),
+            san("tornado.escape.xhtml_escape", "xhtml_escape"),
             Some(CWE_MASK_XSS)
         );
     }
@@ -2259,14 +2577,8 @@ mod tests {
         );
         assert!(sink_full("asyncio.run", vec![t()], &[], &["import fabric"]).is_none());
         assert!(sink("c.run", vec![t()]).is_none());
-        assert_eq!(
-            py_framework_sanitizer_mask("shlex.quote", "quote"),
-            Some(CWE_MASK_CMDI)
-        );
-        assert_eq!(
-            py_framework_sanitizer_mask("shlex.join", "join"),
-            Some(CWE_MASK_CMDI)
-        );
+        assert_eq!(san("shlex.quote", "quote"), Some(CWE_MASK_CMDI));
+        assert_eq!(san("shlex.join", "join"), Some(CWE_MASK_CMDI));
         let quoted = AbstractValue::Sanitized(CWE_MASK_CMDI);
         assert!(!fires(
             sink("ssh.exec_command", vec![quoted.clone()]),
@@ -2383,7 +2695,7 @@ mod tests {
         let pl = sink("l.search_s", vec![c("dc=x"), c("2"), t()]);
         assert_eq!(pl.map(|h| h.scope), Some(SinkArgScope::FirstN(3)));
         assert_eq!(
-            py_framework_sanitizer_mask(
+            san(
                 "ldap3.utils.conv.escape_filter_chars",
                 "escape_filter_chars"
             ),
@@ -2400,35 +2712,23 @@ mod tests {
 
     #[test]
     fn sanitizers_are_cwe_typed() {
+        assert_eq!(san("bleach.clean", "clean"), Some(CWE_MASK_XSS));
+        assert_eq!(san("nh3.clean", "clean"), Some(CWE_MASK_XSS));
+        assert_eq!(san("html.escape", "escape"), Some(CWE_MASK_XSS));
+        // Bare names require a verified library import (`from re import escape` never qualifies!).
+        assert_eq!(san("escape", "escape"), None);
+        assert_eq!(san("re.escape", "escape"), None);
+        assert_eq!(san("my_html.escape", "escape"), None);
+        assert_eq!(san("form.clean", "clean"), None);
+        // `basename` returns `..` on `..`; `escape_string` doesn't add quotes.
+        assert_eq!(san("os.path.basename", "basename"), None);
         assert_eq!(
-            py_framework_sanitizer_mask("bleach.clean", "clean"),
-            Some(CWE_MASK_XSS)
+            san("pymysql.converters.escape_string", "escape_string"),
+            None
         );
+        assert_eq!(san("quote", "quote"), None);
         assert_eq!(
-            py_framework_sanitizer_mask("nh3.clean", "clean"),
-            Some(CWE_MASK_XSS)
-        );
-        assert_eq!(
-            py_framework_sanitizer_mask("html.escape", "escape"),
-            Some(CWE_MASK_XSS)
-        );
-        assert_eq!(
-            py_framework_sanitizer_mask("escape", "escape"),
-            Some(CWE_MASK_XSS)
-        );
-        assert_eq!(py_framework_sanitizer_mask("re.escape", "escape"), None);
-        assert_eq!(py_framework_sanitizer_mask("form.clean", "clean"), None);
-        assert_eq!(
-            py_framework_sanitizer_mask("os.path.basename", "basename"),
-            Some(CWE_MASK_PATH)
-        );
-        assert_eq!(
-            py_framework_sanitizer_mask("pymysql.converters.escape_string", "escape_string"),
-            Some(CWE_MASK_SQLI)
-        );
-        assert_eq!(py_framework_sanitizer_mask("quote", "quote"), None);
-        assert_eq!(
-            py_framework_sanitizer_mask("urllib.parse.quote", "quote"),
+            san("urllib.parse.quote", "quote"),
             Some(CWE_MASK_CRLF | CWE_MASK_XSS)
         );
 
@@ -2792,10 +3092,7 @@ mod tests {
     #[test]
     fn format_html_template_is_raw_and_safe_join_base_is_not_sanitized() {
         // Only the arguments of `format_html` are escaped; the format string is raw HTML.
-        assert_eq!(
-            py_framework_sanitizer_mask("format_html", "format_html"),
-            None
-        );
+        assert_eq!(san("format_html", "format_html"), None);
         let fh = sink("format_html", vec![t()]);
         assert_eq!(cwe(fh), Some("CWE-79"));
         let args = vec![c("<b>{}</b>"), t()];
@@ -2808,11 +3105,163 @@ mod tests {
         assert_eq!(fhj.map(|h| h.scope), Some(SinkArgScope::Index(1)));
         assert!(fires(fhj, &join));
         // `safe_join(directory, *paths)` never sanitizes its base directory (arg 0).
+        assert_eq!(san("werkzeug.security.safe_join", "safe_join"), None);
+        assert_eq!(san("safe_join", "safe_join"), None);
+    }
+
+    #[test]
+    fn round3_catalog_soundness_and_fp_fixes() {
+        // B2: `create_subprocess_exec` and `pexpect.spawn` check ALL args (non-zero tainted arg!).
+        let sub_args = vec![c("sh"), c("-c"), t()];
+        let sub_hit = sink("asyncio.create_subprocess_exec", sub_args.clone());
+        assert_eq!(sub_hit.map(|h| h.scope), Some(SinkArgScope::All));
+        assert!(fires(sub_hit, &sub_args));
+
+        let px_args = vec![c("bash"), t()];
+        let px_hit = sink("pexpect.spawn", px_args.clone());
+        assert_eq!(px_hit.map(|h| h.scope), Some(SinkArgScope::All));
+        assert!(fires(px_hit, &px_args));
+
+        // `first_n_or_kw`: never refute positional BASE when `search_filter` kwarg is Unknown.
+        let l3 = ["from ldap3 import Connection"];
+        let unknown_filter = sink_full(
+            "conn.search",
+            vec![c("dc=example,dc=com")],
+            &[("search_filter", AbstractValue::Unknown, "f")],
+            &l3,
+        );
+        assert!(unknown_filter.is_none());
+
+        // Django `extra`: never refute positional arg 0 when `where=` is Unknown or arg 1 is tainted.
+        let extra_unk = sink_full(
+            "User.objects.extra",
+            vec![c("a=1")],
+            &[("where", AbstractValue::Unknown, "[cond]")],
+            &[],
+        );
+        assert!(extra_unk.is_none());
+        let extra_pos = sink("User.objects.extra", vec![c("a=1"), t()]);
+        assert_eq!(extra_pos.map(|h| h.scope), Some(SinkArgScope::All));
+        assert!(fires(extra_pos, &[c("a=1"), t()]));
+
+        // Sanitizers: DN escapers, `escape_string`, `basename`, and bare unimported names -> None.
+        for (f, m) in [
+            ("ldap3.utils.conv.escape_dn_chars", "escape_dn_chars"),
+            ("ldap3.utils.dn.escape_rdn", "escape_rdn"),
+            ("escape_dn_chars", "escape_dn_chars"),
+            ("escape_rdn", "escape_rdn"),
+            ("escape_string", "escape_string"),
+            ("pymysql.escape_string", "escape_string"),
+            ("conn.escape", "escape"),
+            ("basename", "basename"),
+            ("os.path.basename", "basename"),
+            ("escape", "escape"),
+            ("escape_html", "escape_html"),
+            ("escape_literal", "escape_literal"),
+            ("sanitize_filename", "sanitize_filename"),
+            ("url_for", "url_for"),
+            ("reverse", "reverse"),
+        ] {
+            assert_eq!(san(f, m), None, "{f}");
+        }
+        // `from re import escape` never counts as HTML escaper (even alongside `from html import *`).
+        let re_and_html: HashSet<String> =
+            ["from html import *".into(), "from re import escape".into()]
+                .into_iter()
+                .collect();
         assert_eq!(
-            py_framework_sanitizer_mask("werkzeug.security.safe_join", "safe_join"),
+            py_framework_sanitizer_mask("escape", "escape", &re_and_html),
             None
         );
-        assert_eq!(py_framework_sanitizer_mask("safe_join", "safe_join"), None);
+        let html_imp: HashSet<String> = [
+            "from html import escape".into(),
+            "from pathvalidate import sanitize_filename".into(),
+            "from psycopg2.sql import escape_literal".into(),
+            "from bottle import html_escape".into(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            py_framework_sanitizer_mask("escape", "escape", &html_imp),
+            Some(CWE_MASK_XSS)
+        );
+        assert_eq!(
+            py_framework_sanitizer_mask("sanitize_filename", "sanitize_filename", &html_imp),
+            Some(CWE_MASK_PATH)
+        );
+        assert_eq!(
+            py_framework_sanitizer_mask("escape_literal", "escape_literal", &html_imp),
+            Some(CWE_MASK_SQLI)
+        );
+        assert_eq!(
+            py_framework_sanitizer_mask("html_escape", "html_escape", &html_imp),
+            Some(CWE_MASK_XSS)
+        );
+
+        // Non-SQL `.execute()` receivers excluded even when SQLAlchemy is imported.
+        let sa = ["from sqlalchemy import text"];
+        for non_sql in [
+            "schema.execute",
+            "graphql_schema.execute",
+            "executor.execute",
+            "pool.execute",
+            "thread_pool.execute",
+            "future.execute",
+        ] {
+            assert!(
+                sink_full(non_sql, vec![t()], &[], &sa).is_none(),
+                "{non_sql}"
+            );
+        }
+        assert!(sink("custom_obj.execute", vec![t()]).is_none());
+        assert_eq!(cwe(sink("cursor.execute", vec![t()])), Some("CWE-89"));
+
+        // Fixed-host URLs do not trigger SSRF augmentation; dynamic hosts still do.
+        for fixed in [
+            "\"https://api.x/users/\" + user_id",
+            "f\"https://api.x/users/{user_id}\"",
+            "\"https://api.x/users/%s\" % user_id",
+            "\"https://api.x/users/{}\".format(user_id)",
+            "('http://10.0.0.5:8080/items/' + item_id)",
+        ] {
+            assert!(
+                is_fixed_host_url_expr(fixed),
+                "expected fixed host: {fixed}"
+            );
+            assert!(
+                sink_full("requests.get", vec![t()], &[("#0", t(), fixed)], &[]).is_none(),
+                "fixed host should not augment SSRF: {fixed}"
+            );
+        }
+        assert!(sink_full(
+            "requests.request",
+            vec![c("GET"), t()],
+            &[("#1", t(), "\"https://api.x/users/\" + user_id")],
+            &[],
+        )
+        .is_none());
+        for dynamic in [
+            "\"https://\" + host + \"/users\"",
+            "f\"http://{h}/x\"",
+            "\"https://api.x\" + suffix",
+            "\"https://user@\" + host + \"/x\"",
+            "user_url",
+        ] {
+            assert!(
+                !is_fixed_host_url_expr(dynamic),
+                "expected dynamic host: {dynamic}"
+            );
+            assert_eq!(
+                cwe(sink_full(
+                    "requests.get",
+                    vec![t()],
+                    &[("#0", t(), dynamic)],
+                    &[]
+                )),
+                Some("CWE-918"),
+                "dynamic host must still fire SSRF: {dynamic}"
+            );
+        }
     }
 
     #[test]

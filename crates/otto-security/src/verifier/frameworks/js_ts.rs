@@ -27,14 +27,15 @@
 //! - Auto-escaping / JSON responders (`res.json`, `NextResponse.json`, `c.json`, `c.text`,
 //!   `res.render(view, data)` data, Fastify `reply.send` without an HTML content type) are never
 //!   XSS sinks.
-//! - Sanitizers are strictly CWE-typed: HTML escapers set only `CWE_MASK_XSS`, shell quoting only
-//!   `CWE_MASK_CMDI`, `path.basename` only `CWE_MASK_PATH`. Path normalizers
-//!   (`path.resolve`/`normalize`/`join`) are NOT sanitizers (see [`is_jsts_path_normalizer`]).
+//! - Sanitizers are strictly CWE-typed and import-checked for bare names: HTML escapers set only
+//!   `CWE_MASK_XSS`, shell quoting only `CWE_MASK_CMDI`. `path.basename` is NOT a path sanitizer
+//!   (`basename("..") == ".."`), and path normalizers (`path.resolve`/`normalize`) are NOT
+//!   sanitizers (see [`is_jsts_path_normalizer`]).
 //! - Unknown/unmodeled callees return `None`, never a clean verdict.
 //!
 //! Pure, deterministic string inspection: no regex, no I/O.
 
-// Until the polyglot evaluator wires these catalogs in; remove once they are called.
+use std::collections::HashSet;
 
 use super::super::eval::{
     is_weak_hash_algorithm, AbstractValue, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF,
@@ -616,7 +617,7 @@ const SNAPSHOT_FIELDS: &[&str] = &[
 /// Returns true when a member-access expression reads attacker-controlled request / URL data.
 pub(crate) fn is_jsts_source_member(txt: &str) -> bool {
     let c = Callee::parse(txt);
-    if c.root() == "process" || c.n() < 2 {
+    if c.root() == "process" || c.n() < 2 || matches!(c.method(), "length" | "byteLength") {
         return false;
     }
     let path = c.path();
@@ -777,9 +778,27 @@ fn is_request_accessor_call(c: &Callee, m: &str) -> bool {
 // Sanitizers
 // ---------------------------------------------------------------------------------------------
 
+/// True when any specifier in `imports` matches one of `pkgs` (exact or subpath `<pkg>/...`).
+fn has_import(imports: &HashSet<String>, pkgs: &[&str]) -> bool {
+    imports.iter().any(|imp| {
+        pkgs.iter().any(|pkg| {
+            imp == pkg
+                || imp
+                    .strip_prefix(pkg)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    })
+}
+
 /// CWE-typed sanitizer mask for a call, or `None` when the callee is not a modeled sanitizer.
-/// Path normalizers (`path.resolve`/`normalize`/`join`) are deliberately NOT sanitizers.
-pub(crate) fn jsts_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
+/// Bare sanitizer names require a matching library import/require in `imports` (so a local
+/// helper or unrelated function named `escapeHtml`/`sanitizeHtml` never refutes findings).
+/// `path.basename`, `mysql.escape`, `ldapEscape.dn`, and path normalizers are NOT sanitizers.
+pub(crate) fn jsts_sanitizer_mask(
+    func_txt: &str,
+    mname: &str,
+    imports: &HashSet<String>,
+) -> Option<u16> {
     let c = Callee::parse(func_txt);
     let m = method_or(&c, mname);
     let recv_l = c.recv().to_ascii_lowercase();
@@ -788,57 +807,128 @@ pub(crate) fn jsts_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
         // Only 1-arg DOMPurify-style sanitizers. Angular `DomSanitizer.sanitize(ctx, value)` is
         // deliberately absent: arg 0 is a `SecurityContext` (`NONE` does nothing, `URL` does not
         // HTML-escape) and the evaluator inspects arg 0.
-        "sanitize" => recv_l.contains("purify"),
-        "sanitizeHtml" | "escapeHtml" | "escapeHTML" | "htmlEscape" | "escape_html"
-        | "encodeHTML" | "encodeHtml" | "escapeXml" | "escapeXML" | "filterXSS"
-        | "escapeExpression" => true,
-        "xss" => c.bare(),
-        "encode" | "escape" | "encodeHTML5" => matches!(
-            c.recv(),
-            "he" | "entities" | "htmlEntities" | "validator" | "_" | "lodash" | "underscore"
-        ),
+        "sanitize" => !c.bare() && recv_l.contains("purify"),
+        "sanitizeHtml" => c.bare() && has_import(imports, &["sanitize-html"]),
+        "escapeHtml" | "escapeHTML" | "htmlEscape" | "escape_html" => {
+            (c.bare()
+                && has_import(
+                    imports,
+                    &[
+                        "escape-html",
+                        "html-escaper",
+                        "lodash",
+                        "underscore",
+                        "he",
+                        "entities",
+                        "html-entities",
+                        "validator",
+                    ],
+                ))
+                || (!c.bare()
+                    && matches!(
+                        c.recv(),
+                        "he" | "entities"
+                            | "htmlEntities"
+                            | "validator"
+                            | "_"
+                            | "lodash"
+                            | "underscore"
+                    ))
+        }
+        "encodeHTML" | "encodeHtml" | "escapeXml" | "escapeXML" => {
+            (c.bare()
+                && has_import(
+                    imports,
+                    &[
+                        "entities",
+                        "html-entities",
+                        "he",
+                        "xml-escape",
+                        "escape-html",
+                    ],
+                ))
+                || (!c.bare() && matches!(c.recv(), "he" | "entities" | "htmlEntities"))
+        }
+        "filterXSS" | "xss" => {
+            (c.bare() && has_import(imports, &["xss"]))
+                || (!c.bare() && matches!(c.recv(), "xss" | "xssModule"))
+        }
+        "escapeExpression" => {
+            (!c.bare() && matches!(c.recv(), "Handlebars" | "handlebars" | "hbs"))
+                || (c.bare() && has_import(imports, &["handlebars"]))
+        }
+        "encode" | "escape" | "encodeHTML5" => {
+            !c.bare()
+                && matches!(
+                    c.recv(),
+                    "he" | "entities"
+                        | "htmlEntities"
+                        | "validator"
+                        | "_"
+                        | "lodash"
+                        | "underscore"
+                )
+        }
         "inHTMLData" | "inHTMLComment" | "inSingleQuotedAttr" | "inDoubleQuotedAttr"
-        | "inUnQuotedAttr" => recv_l.contains("xssfilters"),
+        | "inUnQuotedAttr" => !c.bare() && recv_l.contains("xssfilters"),
         _ => false,
     };
     if xss {
         return Some(CWE_MASK_XSS);
     }
-    // --- SQL literal / identifier escapers -------------------------------------------------
-    if matches!(m, "escapeId" | "escapeIdentifier" | "escapeLiteral")
-        || (m == "escape"
-            && contains_any(
-                &recv_l,
-                &[
-                    "mysql",
-                    "connection",
-                    "conn",
-                    "pool",
-                    "sqlstring",
-                    "db",
-                    "client",
-                ],
-            ))
-        || (matches!(m, "literal" | "ident") && matches!(c.recv(), "format" | "pgFormat"))
-    {
+    // --- SQL identifier / pg literal escapers (NEVER mysqljs `conn.escape` object bypass!) ---
+    let sqli = match m {
+        "escapeId" => {
+            (c.bare() && has_import(imports, &["sqlstring", "mysql", "mysql2"]))
+                || (!c.bare()
+                    && matches!(
+                        recv_l.as_str(),
+                        "mysql" | "mysql2" | "sqlstring" | "connection" | "conn" | "pool"
+                    ))
+        }
+        "escapeIdentifier" | "escapeLiteral" => {
+            (c.bare() && has_import(imports, &["pg", "pg-format"]))
+                || (!c.bare() && is_db_receiver(&c))
+        }
+        "literal" | "ident" => {
+            !c.bare()
+                && (c.recv() == "pgFormat"
+                    || (c.recv() == "format" && has_import(imports, &["pg-format"])))
+        }
+        _ => false,
+    };
+    if sqli {
         return Some(CWE_MASK_SQLI);
     }
     // --- Shell argument quoting ----------------------------------------------------------
-    if matches!(
+    if (matches!(
         m,
         "shellEscape" | "shellescape" | "shellQuote" | "escapeShellArg" | "shellEscapeArg"
-    ) || (m == "quote" && (recv_l.contains("shell") || recv_l == "shq"))
+    ) && c.bare()
+        && has_import(
+            imports,
+            &[
+                "shell-escape",
+                "any-shell-escape",
+                "shell-quote",
+                "shescape",
+            ],
+        ))
+        || (!c.bare()
+            && m == "quote"
+            && (recv_l.contains("shell") || recv_l == "shq" || recv_l == "shescape"))
     {
         return Some(CWE_MASK_CMDI);
     }
-    // --- File-name reduction -------------------------------------------------------------
-    if (m == "basename" && (c.bare() || c.root() == "path"))
-        || matches!(m, "sanitizeFilename" | "sanitizeFileName")
+    // --- File-name sanitization (NEVER `path.basename`, since `basename("..") == ".."`) ---
+    if matches!(m, "sanitizeFilename" | "sanitizeFileName")
+        && c.bare()
+        && has_import(imports, &["sanitize-filename"])
     {
         return Some(CWE_MASK_PATH);
     }
-    // --- LDAP filter / DN escaping (ldap-escape) -----------------------------------------
-    if matches!(m, "filter" | "dn") && recv_l.contains("ldapescape") {
+    // --- LDAP filter escaping ONLY (NEVER `ldapEscape.dn`, which does not escape `*()`) ---
+    if m == "filter" && !c.bare() && recv_l.contains("ldapescape") {
         return Some(CWE_MASK_LDAPI);
     }
     // --- `encodeURIComponent` encodes CR/LF (header splitting) but NOT `'` (not XSS-safe) --
@@ -848,8 +938,6 @@ pub(crate) fn jsts_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
     None
 }
 
-/// Path normalizers: their output has `..` collapsed, so a subsequent `startsWith(base)` check is
-/// a valid containment guard, but they are NOT path-traversal sanitizers on their own.
 /// Path normalizers: their output has `..` collapsed, so a subsequent `startsWith(base)` check is
 /// a valid containment guard, but they are NOT path-traversal sanitizers on their own. Mirrors
 /// the evaluator's `is_path_normalizer_node` (no `path.join`).
@@ -876,7 +964,7 @@ pub(crate) fn match_jsts_sink(
 ) -> Option<FrameworkSinkHit> {
     let c = Callee::parse(func_txt);
     let m = method_or(&c, mname);
-    command_sink(&c, m, raw_call_txt)
+    command_sink(&c, m)
         .or_else(|| code_sink(&c, m, raw_call_txt))
         .or_else(|| sql_sink(&c, m, raw_call_txt))
         .or_else(|| nosql_sink(m, raw_call_txt))
@@ -897,14 +985,16 @@ const CHILD_PROCESS_ROOTS: &[&str] = &[
     "shelljs",
 ];
 
-/// CWE-78: child_process / execa / shelljs / Bun. Never `RegExp.exec`, `db.exec`, `qb.execute`.
-fn command_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
+/// CWE-78: child_process / execa / shelljs / Bun / ssh2. Never `RegExp.exec`, `db.exec`, `qb.execute`.
+fn command_sink(c: &Callee, m: &str) -> Option<FrameworkSinkHit> {
     const RULE: &str = "otto.verifier.js.command-injection";
     let cp_receiver = c.root_in(CHILD_PROCESS_ROOTS)
         || c.lower.starts_with("require('child_process')")
         || c.lower.starts_with("require(\"child_process\")")
         || c.lower.starts_with("require('node:child_process')");
-    let shell_opt = squash_ws(raw).contains("shell:true");
+    let recv_l = c.recv().to_ascii_lowercase();
+    let ssh_receiver =
+        !c.bare() && (recv_l.contains("ssh") || matches!(recv_l.as_str(), "conn" | "connection"));
     match m {
         "exec" | "execSync" if c.bare() || (cp_receiver && c.n() == 2) => hit(
             "CWE-78",
@@ -913,35 +1003,40 @@ fn command_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
             "Tainted input reaches child_process shell execution.",
             SinkArgScope::Index(0),
         ),
+        // `ssh2` `conn.exec(cmd, cb)` / `ssh.exec(cmd, cb)` executes remote shell commands.
+        "exec" if ssh_receiver => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted input reaches SSH remote command execution.",
+            SinkArgScope::Index(0),
+        ),
+        // Check ALL args (executable + arg vector) so `spawnSync("sh", ["-c", tainted])` is never
+        // refuted on its constant arg 0!
         "spawn" | "spawnSync" | "execFile" | "execFileSync" | "fork"
             if c.bare() || (cp_receiver && c.n() == 2) =>
         {
-            let scope = if shell_opt {
-                SinkArgScope::FirstN(2)
-            } else {
-                SinkArgScope::Index(0)
-            };
             hit(
                 "CWE-78",
                 CWE_MASK_CMDI,
                 RULE,
-                "Tainted executable or shell command reaches child_process spawn.",
-                scope,
+                "Tainted executable or command arguments reach child_process spawn.",
+                SinkArgScope::All,
             )
         }
         "execa" | "execaSync" | "execaCommand" | "execaCommandSync" if c.bare() => hit(
             "CWE-78",
             CWE_MASK_CMDI,
             RULE,
-            "Tainted command reaches execa.",
-            SinkArgScope::Index(0),
+            "Tainted command or arguments reach execa.",
+            SinkArgScope::All,
         ),
         "command" | "commandSync" if c.root() == "execa" => hit(
             "CWE-78",
             CWE_MASK_CMDI,
             RULE,
             "Tainted command string reaches execa.command.",
-            SinkArgScope::Index(0),
+            SinkArgScope::All,
         ),
         "spawn" | "spawnSync" if c.root() == "Bun" => hit(
             "CWE-78",
@@ -961,10 +1056,7 @@ fn code_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
     let global = c.bare() || (c.n() == 2 && c.root_in(&["window", "globalThis", "global", "self"]));
     let code = |msg: &'static str, scope| hit("CWE-94", CWE_MASK_CODE, RULE, msg, scope);
     match m {
-        "eval" if global => code(
-            "Tainted input reaches dynamic eval().",
-            SinkArgScope::Index(0),
-        ),
+        "eval" if global => code("Tainted input reaches dynamic eval().", SinkArgScope::All),
         "Function" if global => code(
             "Tainted input reaches dynamic Function() constructor.",
             SinkArgScope::All,
@@ -986,7 +1078,7 @@ fn code_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
             "Tainted module specifier reaches dynamic require/import.",
             SinkArgScope::Index(0),
         ),
-        "runInContext" | "runInNewContext" | "runInThisContext" | "compileFunction"
+        "runInContext" | "runInNewContext" | "runInThisContext"
             if c.bare() || c.root_in(&["vm", "vm2"]) =>
         {
             code(
@@ -994,6 +1086,10 @@ fn code_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
                 SinkArgScope::Index(0),
             )
         }
+        "compileFunction" if c.bare() || c.root_in(&["vm", "vm2"]) => code(
+            "Tainted code or parameter names reach vm.compileFunction.",
+            SinkArgScope::All,
+        ),
         "Script" | "SourceTextModule" | "run" if c.root_in(&["vm", "vm2"]) && c.n() == 2 => code(
             "Tainted code reaches Node.js vm execution.",
             SinkArgScope::Index(0),
@@ -1179,24 +1275,28 @@ fn sql_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
         }
         return sql("Tainted SQL condition reaches a TypeORM query builder.");
     }
-    let db_method = matches!(
-        m,
-        "query"
-            | "execute"
-            | "prepare"
-            | "exec"
-            | "run"
-            | "all"
-            | "each"
-            | "unsafe"
-            | "any"
-            | "one"
-            | "many"
-            | "none"
-            | "oneOrNone"
-            | "manyOrNone"
-            | "multi"
-    );
+    let recv_l = c.recv().to_ascii_lowercase();
+    let sqlite_exec = m == "exec"
+        && contains_any(&recv_l, &["db", "sqlite", "database", "sql"])
+        && !recv_l.contains("ssh");
+    let db_method = sqlite_exec
+        || matches!(
+            m,
+            "query"
+                | "execute"
+                | "prepare"
+                | "run"
+                | "all"
+                | "each"
+                | "unsafe"
+                | "any"
+                | "one"
+                | "many"
+                | "none"
+                | "oneOrNone"
+                | "manyOrNone"
+                | "multi"
+        );
     if db_method && c.n() >= 2 && c.root() != "Promise" && is_db_receiver(c) {
         return sql("Tainted SQL reaches database query execution.");
     }
@@ -1528,13 +1628,18 @@ fn dom_property_sink(args: &[AbstractValue]) -> Option<FrameworkSinkHit> {
     )
 }
 
-/// `redirect(302, url)` (SvelteKit, Fastify v4) checks arg 1; `redirect(url[, status])` (Next.js,
-/// Remix, Koa, Hono, Hapi, Fastify v5) checks arg 0.
+/// `redirect(302, url)` (SvelteKit, Fastify v4, Express) checks arg 1; `redirect(url, 302)`
+/// checks arg 0; single-arg `redirect(url)` checks arg 0; otherwise falls back to `All` so a
+/// non-constant status variable never refutes a tainted URL.
 fn status_first_scope(args: &[AbstractValue]) -> SinkArgScope {
-    if args.len() >= 2 && matches!(args[0], AbstractValue::ConstInt(_)) {
-        SinkArgScope::Index(1)
-    } else {
+    if args.len() <= 1 {
         SinkArgScope::Index(0)
+    } else if matches!(args[0], AbstractValue::ConstInt(_)) {
+        SinkArgScope::Index(1)
+    } else if matches!(args.get(1), Some(AbstractValue::ConstInt(_))) {
+        SinkArgScope::Index(0)
+    } else {
+        SinkArgScope::All
     }
 }
 
@@ -1551,9 +1656,10 @@ fn redirect_sink(
     let redir = |msg: &'static str, scope| hit("CWE-601", CWE_MASK_REDIRECT, RULE, msg, scope);
     let squashed = squash_ws(raw);
     match m {
-        "redirect" if c.root_in(RES_ROOTS) => {
-            redir("Tainted URL reaches HTTP redirect.", SinkArgScope::Last)
-        }
+        "redirect" if c.root_in(RES_ROOTS) => redir(
+            "Tainted URL reaches HTTP redirect.",
+            status_first_scope(args),
+        ),
         "redirect" | "permanentRedirect" => redir(
             "Tainted URL reaches framework redirect.",
             status_first_scope(args),
@@ -1626,6 +1732,46 @@ const HTTP_CLIENT_ROOTS: &[&str] = &[
     "wretch",
 ];
 
+/// Returns true when the URL argument begins with a hardcoded `http(s)://host/` origin literal
+/// (e.g. `"https://api.x/users/" + id` or `` `https://api.x/users/${id}` ``), so path-only
+/// suffix interpolation does not cause false-positive SSRF augmentations. Dynamic hosts
+/// (`"https://" + host`, `` `https://${host}/a` ``, `` `https://api.x${s}` ``) return false.
+fn is_fixed_host_url_expr(arg: &str) -> bool {
+    let t = arg.trim();
+    let Some(q) = t.chars().next().filter(|c| matches!(c, '\'' | '"' | '`')) else {
+        return false;
+    };
+    let rest = &t[q.len_utf8()..];
+    let end = if q == '`' {
+        let mut stop = rest.len();
+        if let Some(i) = rest.find('`') {
+            stop = stop.min(i);
+        }
+        if let Some(i) = rest.find("${") {
+            stop = stop.min(i);
+        }
+        stop
+    } else {
+        rest.find(q).unwrap_or(rest.len())
+    };
+    let lower = rest[..end].to_ascii_lowercase();
+    let after_scheme = if let Some(s) = lower.strip_prefix("https://") {
+        s
+    } else if let Some(s) = lower.strip_prefix("http://") {
+        s
+    } else {
+        return false;
+    };
+    let Some(slash) = after_scheme.find('/') else {
+        return false;
+    };
+    let host = &after_scheme[..slash];
+    !host.is_empty()
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '?' | '#' | '$'))
+}
+
 /// CWE-918: server-side HTTP clients. The URL is arg 0 (arg 1 for `needle(method, url)` and
 /// Meteor `HTTP.call(method, url)`); request bodies / options never are.
 /// Angular `this.http.get` (browser HttpClient) is not SSRF.
@@ -1667,8 +1813,11 @@ fn ssrf_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
         return None;
     }
     let url_idx = usize::from(method_first);
-    // `axios({ url, data })` / `http.request({ ... })` config objects: unmodeled, never flagged.
-    if arg_text(raw, url_idx).is_some_and(|a| is_object_or_array_literal(&a)) {
+    // `axios({ url, data })` / `http.request({ ... })` config objects and fixed-origin URLs
+    // (`"https://api.x/users/" + id`) are not flagged.
+    if arg_text(raw, url_idx)
+        .is_some_and(|a| is_object_or_array_literal(&a) || is_fixed_host_url_expr(&a))
+    {
         return None;
     }
     hit(
@@ -1768,8 +1917,22 @@ fn misc_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
     }
 }
 
+/// Returns true when an assigned expression contains an HTML tag fragment (e.g. `<p>`, `</div>`,
+/// `<!doctype`), distinguishing Koa HTML bodies from plain-text bodies like `` `Hi ${q}` ``.
+fn looks_like_html_rhs(rhs: &str) -> bool {
+    let bytes = rhs.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'<'
+            && (bytes[i + 1].is_ascii_alphabetic() || matches!(bytes[i + 1], b'/' | b'!'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Assignment sinks (`target = rhs`): DOM / Angular `nativeElement.innerHTML`, `outerHTML`,
-/// iframe `srcdoc`, Koa `ctx.body` string bodies (served as HTML when starting with `<`), and
+/// iframe `srcdoc`, Koa `ctx.body` HTML bodies (plain strings are served as `text/plain`), and
 /// `window.location[.href]` navigation. Scope `Index(0)` denotes the assigned right-hand value.
 pub(crate) fn match_jsts_assignment_sink(
     target_txt: &str,
@@ -1794,14 +1957,15 @@ pub(crate) fn match_jsts_assignment_sink(
         path.as_str(),
         "ctx.body" | "context.body" | "ctx.response.body"
     ) {
-        if is_object_or_array_literal(rhs_txt.trim()) {
+        let trimmed = rhs_txt.trim();
+        if is_object_or_array_literal(trimmed) || !looks_like_html_rhs(trimmed) {
             return None;
         }
         return hit(
             "CWE-79",
             CWE_MASK_XSS,
             "otto.verifier.js.xss",
-            "Tainted string assigned to Koa ctx.body (served as text/html).",
+            "Tainted HTML string assigned to Koa ctx.body (served as text/html).",
             SinkArgScope::Index(0),
         );
     }
@@ -2031,7 +2195,12 @@ mod tests {
     }
 
     fn san(func: &str) -> Option<u16> {
-        jsts_sanitizer_mask(func, mname(func))
+        jsts_sanitizer_mask(func, mname(func), &HashSet::new())
+    }
+
+    fn san_with(func: &str, imports: &[&str]) -> Option<u16> {
+        let set: HashSet<String> = imports.iter().map(|s| (*s).to_owned()).collect();
+        jsts_sanitizer_mask(func, mname(func), &set)
     }
 
     // ---------------- 1. Express ----------------
@@ -2082,8 +2251,17 @@ mod tests {
             Some("CWE-601")
         );
         assert_eq!(
-            fires("res.redirect", &[t(), s("/home")], "(x, '/home')"),
+            fires("res.redirect", &[n(301), s("/home")], "(301, '/home')"),
             None
+        );
+        assert_eq!(
+            fires("res.redirect", &[t(), n(302)], "(url, 302)"),
+            Some("CWE-601")
+        );
+        // Non-const status var + tainted URL falls back to `All` (never refutes!).
+        assert_eq!(
+            fires("res.redirect", &[AbstractValue::Clean, t()], "(code, url)"),
+            Some("CWE-601")
         );
         assert_eq!(fires("res.location", &[t()], "(u)"), Some("CWE-601"));
         assert_eq!(
@@ -2444,9 +2622,12 @@ mod tests {
             Some("CWE-601")
         );
         assert_eq!(
-            match_jsts_assignment_sink("ctx.body", "html").map(|h| h.cwe),
+            match_jsts_assignment_sink("ctx.body", "`<p>${q}</p>`").map(|h| h.cwe),
             Some("CWE-79")
         );
+        // Koa serves plain-text strings as `text/plain`, NOT `text/html`.
+        assert!(match_jsts_assignment_sink("ctx.body", "`Hi ${q}`").is_none());
+        assert!(match_jsts_assignment_sink("ctx.body", "plainText").is_none());
         assert!(match_jsts_assignment_sink("ctx.body", "{ q: ctx.query.q }").is_none());
     }
 
@@ -2591,7 +2772,22 @@ mod tests {
             fires("child_process.spawnSync", &[t()], "(bin, ['-a'])"),
             Some("CWE-78")
         );
-        assert_eq!(fires("spawn", &[s("ls"), t()], "('ls', [dir])"), None);
+        assert_eq!(
+            fires("spawn", &[s("ls"), t()], "('ls', [dir])"),
+            Some("CWE-78")
+        );
+        assert_eq!(
+            fires("spawnSync", &[s("sh"), t()], "('sh', ['-c', req.query.c])"),
+            Some("CWE-78")
+        );
+        assert_eq!(
+            fires("execFile", &[s("sh"), t()], "('sh', ['-c', req.query.c])"),
+            Some("CWE-78")
+        );
+        assert_eq!(
+            fires("execa", &[s("sh"), t()], "('sh', ['-c', req.query.c])"),
+            Some("CWE-78")
+        );
         assert_eq!(
             fires(
                 "spawn",
@@ -2600,6 +2796,9 @@ mod tests {
             ),
             Some("CWE-78")
         );
+        // ssh2 `conn.exec(cmd, cb)` is CWE-78 (Command Injection), NEVER CWE-89 (SQLi)!
+        assert_eq!(fires("conn.exec", &[t()], "(cmd, cb)"), Some("CWE-78"));
+        assert_eq!(fires("sshClient.exec", &[t()], "(cmd, cb)"), Some("CWE-78"));
         assert_eq!(
             fires("require('child_process').exec", &[t()], "(cmd)"),
             Some("CWE-78")
@@ -2719,6 +2918,31 @@ mod tests {
             fires("axios", &[t()], "({ url: CONST, data: req.body })"),
             None
         );
+        // Fixed-origin URLs with path suffix interpolation are NOT SSRF FPs, while dynamic
+        // hosts remain SSRF!
+        assert_eq!(
+            fires("fetch", &[t()], "(\"https://api.x/users/\" + id)"),
+            None
+        );
+        assert_eq!(
+            fires("axios.get", &[t()], "(`https://api.x/users/${id}`)"),
+            None
+        );
+        assert_eq!(
+            fires("fetch", &[t()], "(\"https://\" + req.query.host + \"/a\")"),
+            Some("CWE-918")
+        );
+        assert_eq!(
+            fires("fetch", &[t()], "(`https://${host}/a`)"),
+            Some("CWE-918")
+        );
+        assert_eq!(
+            fires("fetch", &[t()], "(`https://api.x${suffix}`)"),
+            Some("CWE-918")
+        );
+        // `.length` / `.byteLength` are never source members (`"LIMIT " + req.body.items.length`).
+        assert!(!is_jsts_source_member("req.body.items.length"));
+        assert!(!is_jsts_source_member("req.query.q.byteLength"));
         assert!(is_jsts_path_normalizer("path.resolve"));
         assert!(is_jsts_path_normalizer("path.normalize"));
         assert!(is_jsts_path_normalizer("fs.realpathSync"));
@@ -2795,39 +3019,86 @@ mod tests {
 
     #[test]
     fn sanitizers_are_cwe_typed() {
+        // Qualified known-library sanitizers work without needing bare-name import lookup.
         for f in [
             "DOMPurify.sanitize",
             "purify.sanitize",
-            "sanitizeHtml",
-            "escapeHtml",
             "he.encode",
             "he.escape",
-            "xss",
-            "filterXSS",
             "validator.escape",
             "_.escape",
             "Handlebars.escapeExpression",
         ] {
             assert_eq!(san(f), Some(CWE_MASK_XSS), "{f}");
         }
-        for f in ["shellEscape", "shellQuote", "shellQuote.quote"] {
-            assert_eq!(san(f), Some(CWE_MASK_CMDI), "{f}");
+        // B4: Bare sanitizer names MUST NOT match without a matching library import!
+        for bare in [
+            "sanitizeHtml",
+            "escapeHtml",
+            "xss",
+            "filterXSS",
+            "escapeId",
+            "escapeLiteral",
+            "shellEscape",
+            "shellQuote",
+            "escapeShellArg",
+            "sanitizeFilename",
+        ] {
+            assert_eq!(san(bare), None, "bare `{bare}` without import must be None");
         }
-        assert_eq!(san("path.basename"), Some(CWE_MASK_PATH));
-        assert_eq!(san("basename"), Some(CWE_MASK_PATH));
-        assert_eq!(san("mysql.escape"), Some(CWE_MASK_SQLI));
+        // With matching library imports, bare sanitizer names match their exact CWE mask.
+        assert_eq!(
+            san_with("sanitizeHtml", &["sanitize-html"]),
+            Some(CWE_MASK_XSS)
+        );
+        assert_eq!(san_with("escapeHtml", &["escape-html"]), Some(CWE_MASK_XSS));
+        assert_eq!(san_with("xss", &["xss"]), Some(CWE_MASK_XSS));
+        assert_eq!(san_with("filterXSS", &["xss"]), Some(CWE_MASK_XSS));
+        assert_eq!(san_with("escapeId", &["sqlstring"]), Some(CWE_MASK_SQLI));
+        assert_eq!(san_with("escapeLiteral", &["pg"]), Some(CWE_MASK_SQLI));
+        assert_eq!(
+            san_with("shellEscape", &["shell-escape"]),
+            Some(CWE_MASK_CMDI)
+        );
+        assert_eq!(
+            san_with("shellQuote", &["shell-quote"]),
+            Some(CWE_MASK_CMDI)
+        );
+        assert_eq!(
+            san_with("escapeShellArg", &["shescape"]),
+            Some(CWE_MASK_CMDI)
+        );
+        assert_eq!(
+            san_with("sanitizeFilename", &["sanitize-filename"]),
+            Some(CWE_MASK_PATH)
+        );
+        assert_eq!(san("shellQuote.quote"), Some(CWE_MASK_CMDI));
         assert_eq!(san("connection.escapeId"), Some(CWE_MASK_SQLI));
         assert_eq!(san("client.escapeLiteral"), Some(CWE_MASK_SQLI));
+        assert_eq!(san("ldapEscape.filter"), Some(CWE_MASK_LDAPI));
         assert_eq!(san("encodeURIComponent"), Some(CWE_MASK_CRLF));
+
+        // Removed unsound sanitizers:
+        // - `basename`/`path.basename` returns `".."` for `".."` -> NOT a PATH sanitizer!
+        assert_eq!(san("path.basename"), None);
+        assert_eq!(san("basename"), None);
+        // - mysqljs `conn.escape(obj)` object-bypass -> NOT a SQLI sanitizer!
+        assert_eq!(san("mysql.escape"), None);
+        assert_eq!(san("conn.escape"), None);
+        // - `ldapEscape.dn` does not escape `*()` -> NOT an LDAP-filter sanitizer!
+        assert_eq!(san("ldapEscape.dn"), None);
+
         // Unrelated / generic names are never sanitizers.
         assert_eq!(san("escape"), None);
         assert_eq!(san("obj.sanitize"), None);
+        assert_eq!(san("myHelper.escapeHtml"), None);
         assert_eq!(san("JSON.stringify"), None);
         assert_eq!(san("url.parse"), None);
         assert_eq!(san("String"), None);
 
         // An HTML escaper never refutes SQLi / CMDi / Path / Redirect sinks.
-        let html_escaped = AbstractValue::Sanitized(san("escapeHtml").unwrap());
+        let html_escaped =
+            AbstractValue::Sanitized(san_with("escapeHtml", &["escape-html"]).unwrap());
         assert_eq!(
             fires("res.send", std::slice::from_ref(&html_escaped), "(x)"),
             None
@@ -2849,16 +3120,17 @@ mod tests {
             Some("CWE-601")
         );
         // A path sanitizer never refutes XSS, and shell quoting never refutes SQLi.
-        let base = AbstractValue::Sanitized(san("path.basename").unwrap());
+        let safe_name =
+            AbstractValue::Sanitized(san_with("sanitizeFilename", &["sanitize-filename"]).unwrap());
         assert_eq!(
-            fires("fs.readFile", std::slice::from_ref(&base), "(x)"),
+            fires("fs.readFile", std::slice::from_ref(&safe_name), "(x)"),
             None
         );
         assert_eq!(
-            fires("res.send", std::slice::from_ref(&base), "(x)"),
+            fires("res.send", std::slice::from_ref(&safe_name), "(x)"),
             Some("CWE-79")
         );
-        let quoted = AbstractValue::Sanitized(san("shellEscape").unwrap());
+        let quoted = AbstractValue::Sanitized(san_with("shellEscape", &["shell-escape"]).unwrap());
         assert_eq!(fires("exec", std::slice::from_ref(&quoted), "(x)"), None);
         assert_eq!(
             fires("db.query", std::slice::from_ref(&quoted), "(x)"),

@@ -42,8 +42,7 @@
 //! the type as `func_txt`. CWE-120/918/327/328 hits carry `mask == 0` (never refutable).
 
 use super::super::eval::{
-    cwe_to_mask, AbstractValue, CWE_MASK_ALL_INJECTION, CWE_MASK_CRLF, CWE_MASK_PATH,
-    CWE_MASK_SQLI, CWE_MASK_XSS,
+    cwe_to_mask, AbstractValue, CWE_MASK_ALL_INJECTION, CWE_MASK_CRLF, CWE_MASK_SQLI, CWE_MASK_XSS,
 };
 use super::{contains_any, FrameworkSinkHit, SinkArgScope};
 
@@ -515,10 +514,90 @@ fn is_cgi_request_var(raw: &str) -> bool {
 // Sanitizers
 // ---------------------------------------------------------------------------------------------
 
+/// Extracts the top-level template argument from `foo<T>` (returns `None` when absent).
+fn extract_template_arg(s: &str) -> Option<&str> {
+    let t = s.trim();
+    if !t.ends_with('>') || t.ends_with("->") {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (i, ch) in t.char_indices().rev() {
+        match ch {
+            '>' => depth += 1,
+            '<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(t[i + 1..t.len() - 1].trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// True when `ty` is an explicitly numeric or boolean C/C++ scalar type (never `string`).
+fn is_numeric_cpp_type(ty: &str) -> bool {
+    let norm: String = ty
+        .split_whitespace()
+        .filter(|tok| !matches!(*tok, "const" | "volatile"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let base = norm.strip_prefix("std::").unwrap_or(&norm);
+    matches!(
+        base,
+        "int"
+            | "long"
+            | "long long"
+            | "short"
+            | "unsigned"
+            | "unsigned int"
+            | "unsigned long"
+            | "unsigned long long"
+            | "unsigned short"
+            | "signed"
+            | "signed int"
+            | "signed long"
+            | "signed long long"
+            | "signed short"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "float"
+            | "double"
+            | "long double"
+            | "bool"
+    )
+}
+
+/// True when `recv_seg` is a libpqxx transaction/work receiver (never `ctx` or `context`).
+fn is_pqxx_tx_receiver(recv_seg: &str) -> bool {
+    let l = recv_seg
+        .trim_start_matches(['*', '&', '_'])
+        .trim_end_matches('_')
+        .to_ascii_lowercase();
+    matches!(l.as_str(), "tx" | "txn" | "ntx" | "nontx" | "work")
+        || l.ends_with("_tx")
+        || l.ends_with("_txn")
+        || l.contains("txn")
+        || l.contains("transaction")
+        || l.contains("pqxx")
+        || l.contains("conn")
+}
+
 /// CWE-typed sanitizer mask, or `None` for unmodeled calls.
 ///
-/// Path normalizers (`realpath`, `boost::filesystem::canonical`, `canonicalFilePath`) are NOT
-/// standalone sanitizers and return `None` here; use [`is_c_path_normalizer`] instead.
+/// Path normalizers (`realpath`, `boost::filesystem::canonical`, `canonicalFilePath`) and
+/// basename strippers (`basename`, `filename()`) are NOT standalone sanitizers and return `None`
+/// here; use [`is_c_path_normalizer`] for normalizers.
 /// For handle-first 2-arg sanitizers (`PQescapeLiteral`, `curl_easy_escape`,
 /// `xmlEncodeSpecialChars`), callers MUST inspect argument [`c_sanitizer_input_index`].
 pub(crate) fn c_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
@@ -531,29 +610,47 @@ pub(crate) fn c_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
     let f = func_txt.trim();
     let recv_seg = last_seg(recv);
     match m {
-        "basename" | "PathFindFileNameA" | "PathFindFileNameW" if free_name(f).is_some() => {
-            Some(CWE_MASK_PATH)
+        // Qt `QString::toHtmlEscaped()` method (never bare).
+        "toHtmlEscaped" if !recv.is_empty() => Some(CWE_MASK_XSS),
+        // Known library HTML escapers only — never bare `htmlEscape` or arbitrary local helpers.
+        "htmlTranslate" if recv.contains("HttpViewData") || recv.contains("drogon") => {
+            Some(CWE_MASK_XSS)
         }
-        // Only path objects strip directory traversal — never multipart upload `part.filename()`.
-        "filename" | "fileName"
-            if lower_has(recv_seg, &["path", "fileinfo", "qfile", "entry"])
-                || recv.contains("filesystem") =>
+        "htmlEscape"
+            if matches!(
+                recv,
+                "drogon::HttpViewData"
+                    | "HttpViewData"
+                    | "Qt"
+                    | "QString"
+                    | "crow"
+                    | "Poco"
+                    | "Poco::HTML"
+                    | "Wt::Utils"
+            ) || recv.ends_with("::HttpViewData")
+                || recv.ends_with("::Utils") =>
         {
-            Some(CWE_MASK_PATH)
+            Some(CWE_MASK_XSS)
         }
-        "toHtmlEscaped"
-        | "htmlTranslate"
-        | "htmlEscape"
-        | "xmlEncodeEntitiesReentrant"
-        | "xmlEncodeSpecialChars" => Some(CWE_MASK_XSS),
         "escape" if recv == "Qt" => Some(CWE_MASK_XSS),
-        "curl_easy_escape" | "curl_escape" | "urlEncode" => Some(CWE_MASK_XSS | CWE_MASK_CRLF),
-        "PQescapeLiteral" | "PQescapeIdentifier" | "sqlite3_mprintf_q" => Some(CWE_MASK_SQLI),
-        "quote" | "esc" | "quote_name"
-            if lower_has(recv_seg, &["txn", "tx", "work", "conn", "trans"]) =>
-        {
-            Some(CWE_MASK_SQLI)
+        "xmlEncodeEntitiesReentrant" | "xmlEncodeSpecialChars" if free_name(f).is_some() => {
+            Some(CWE_MASK_XSS)
         }
+        "curl_easy_escape" | "curl_escape" if free_name(f).is_some() => {
+            Some(CWE_MASK_XSS | CWE_MASK_CRLF)
+        }
+        "urlEncode"
+            if recv.contains("drogon")
+                || recv.contains("Poco")
+                || recv.contains("crow")
+                || recv.contains("curl")
+                || recv == "QUrl" =>
+        {
+            Some(CWE_MASK_XSS | CWE_MASK_CRLF)
+        }
+        "PQescapeLiteral" | "PQescapeIdentifier" if free_name(f).is_some() => Some(CWE_MASK_SQLI),
+        // Only pqxx `quote`/`quote_name` add SQL quotes (`esc` does not, leaving numeric SQLi open).
+        "quote" | "quote_name" if is_pqxx_tx_receiver(recv_seg) => Some(CWE_MASK_SQLI),
         "atoi" | "atol" | "atoll" | "strtol" | "strtoul" | "strtoll" | "strtoull" | "strtod"
         | "strtof" | "stoi" | "stol" | "stoll" | "stoul" | "stoull" | "stod" | "stof"
             if free_name(f).is_some() =>
@@ -565,7 +662,10 @@ pub(crate) fn c_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
         {
             Some(CWE_MASK_ALL_INJECTION)
         }
-        "lexical_cast" if f.contains("boost") && !f.contains("std::string") => {
+        // Only numeric/bool target types neutralize injections (`boost::lexical_cast<string>` does NOT).
+        "lexical_cast"
+            if f.contains("boost") && extract_template_arg(f).is_some_and(is_numeric_cpp_type) =>
+        {
             Some(CWE_MASK_ALL_INJECTION)
         }
         _ => None,
@@ -825,7 +925,7 @@ fn match_cpp_nosql_misc(
             "CWE-918",
             "otto.verifier.cpp.ssrf",
             "Tainted host reaches Poco HTTPClientSession.",
-            SinkArgScope::Index(0),
+            SinkArgScope::All,
         );
     }
     None
@@ -1379,7 +1479,7 @@ fn match_cpp_db_net(
             "CWE-918",
             SSRF,
             "Tainted URL reaches cpr HTTP request.",
-            SinkArgScope::Index(0),
+            SinkArgScope::All,
         );
     }
     if matches!(f, "httplib::Client" | "httplib::SSLClient") {
@@ -1387,7 +1487,7 @@ fn match_cpp_db_net(
             "CWE-918",
             SSRF,
             "Tainted host reaches httplib::Client.",
-            SinkArgScope::Index(0),
+            SinkArgScope::All,
         );
     }
     if matches!(m, "resolve" | "async_resolve") && lower_has(seg, &["resolver"]) {
@@ -1395,7 +1495,7 @@ fn match_cpp_db_net(
             "CWE-918",
             SSRF,
             "Tainted host reaches Boost.Asio resolver.",
-            SinkArgScope::Index(0),
+            SinkArgScope::All,
         );
     }
     None
@@ -1485,12 +1585,24 @@ mod tests {
         assert_eq!(scope(sink("rename", &["a", "b"])), SinkArgScope::FirstN(2));
         assert_eq!(cwe(sink("std::ifstream", &["path"])), "CWE-22");
         assert_eq!(cwe(sink("ifs.open", &["path"])), "CWE-22");
-        // realpath is a path normalizer (NOT a standalone sanitizer)
+        // realpath is a path normalizer (NOT a standalone sanitizer), and basename/filename()
+        // return ".." for ".." so they are NOT CWE-22 sanitizers either.
         assert_eq!(c_sanitizer_mask("realpath", "realpath"), None);
         assert!(is_c_path_normalizer("realpath", "realpath"));
+        assert_eq!(c_sanitizer_mask("basename", "basename"), None);
+        assert_eq!(c_sanitizer_mask("upload.filename", "filename"), None);
+        assert_eq!(c_sanitizer_mask("fs_path.filename", "filename"), None);
+        // Bare htmlEscape/urlEncode must NEVER count as sanitizers without a known library receiver.
+        assert_eq!(c_sanitizer_mask("htmlEscape", "htmlEscape"), None);
+        assert_eq!(c_sanitizer_mask("urlEncode", "urlEncode"), None);
+        assert_eq!(c_sanitizer_mask("myHelper.htmlEscape", "htmlEscape"), None);
         assert_eq!(
-            c_sanitizer_mask("basename", "basename"),
-            Some(CWE_MASK_PATH)
+            c_sanitizer_mask("drogon::HttpViewData::htmlTranslate", "htmlTranslate"),
+            Some(CWE_MASK_XSS)
+        );
+        assert_eq!(
+            c_sanitizer_mask("drogon::utils::urlEncode", "urlEncode"),
+            Some(CWE_MASK_XSS | CWE_MASK_CRLF)
         );
         assert_eq!(
             c_sanitizer_mask("atoi", "atoi"),
@@ -1500,14 +1612,25 @@ mod tests {
             c_sanitizer_mask("std::stoi", "stoi"),
             Some(CWE_MASK_ALL_INJECTION)
         );
-        let m = c_sanitizer_mask("basename", "basename").unwrap();
-        assert!(AbstractValue::Sanitized(m).is_tainted_for(CWE_MASK_CMDI));
-        // Multipart upload fileName() must not be misclassified as a path sanitizer
-        assert_eq!(c_sanitizer_mask("upload.filename", "filename"), None);
+        // boost::lexical_cast is numeric-only (never `<string>` or `<std::string>`).
         assert_eq!(
-            c_sanitizer_mask("fs_path.filename", "filename"),
-            Some(CWE_MASK_PATH)
+            c_sanitizer_mask("boost::lexical_cast<int>", "lexical_cast"),
+            Some(CWE_MASK_ALL_INJECTION)
         );
+        assert_eq!(
+            c_sanitizer_mask("boost::lexical_cast<uint64_t>", "lexical_cast"),
+            Some(CWE_MASK_ALL_INJECTION)
+        );
+        assert_eq!(
+            c_sanitizer_mask("boost::lexical_cast<string>", "lexical_cast"),
+            None
+        );
+        assert_eq!(
+            c_sanitizer_mask("boost::lexical_cast<std::string>", "lexical_cast"),
+            None
+        );
+        let m = c_sanitizer_mask("s.toHtmlEscaped", "toHtmlEscaped").unwrap();
+        assert!(AbstractValue::Sanitized(m).is_tainted_for(CWE_MASK_CMDI));
         // Handle-first 2-arg sanitizers expose input index 1
         assert_eq!(
             c_sanitizer_input_index("curl_easy_escape", "curl_easy_escape"),
@@ -1754,6 +1877,11 @@ mod tests {
             Some(CWE_MASK_SQLI)
         );
         assert_eq!(c_sanitizer_mask("txn.quote", "quote"), Some(CWE_MASK_SQLI));
+        assert_eq!(c_sanitizer_mask("tx.quote", "quote"), Some(CWE_MASK_SQLI));
+        // pqxx `esc()` does not add SQL quotes; `ctx`/`context` must never match `"tx"`.
+        assert_eq!(c_sanitizer_mask("txn.esc", "esc"), None);
+        assert_eq!(c_sanitizer_mask("ctx.quote", "quote"), None);
+        assert_eq!(c_sanitizer_mask("context.quote", "quote"), None);
     }
 
     // 7. libcurl / cpr / httplib::Client
@@ -1766,8 +1894,14 @@ mod tests {
         );
         assert!(sink("curl_easy_setopt", &["curl", "CURLOPT_TIMEOUT", "t"]).is_none());
         assert!(sink("curl_easy_setopt", &["curl", "CURLOPT_POSTFIELDS", "body"]).is_none());
-        assert_eq!(cwe(sink("cpr::Get", &["cpr::Url{u}"])), "CWE-918");
-        assert_eq!(cwe(sink("httplib::Client", &["host"])), "CWE-918");
+        assert_eq!(
+            scope(sink("cpr::Get", &["cpr::Header{}", "cpr::Url{u}"])),
+            SinkArgScope::All
+        );
+        assert_eq!(
+            scope(sink("httplib::Client", &["host", "port"])),
+            SinkArgScope::All
+        );
         assert_eq!(
             c_sanitizer_mask("curl_easy_escape", "curl_easy_escape"),
             Some(CWE_MASK_XSS | CWE_MASK_CRLF)

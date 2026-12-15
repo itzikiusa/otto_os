@@ -45,7 +45,7 @@
 
 use super::super::eval::{
     cwe_to_mask, AbstractValue, CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CRLF,
-    CWE_MASK_LDAPI, CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI, CWE_MASK_XPATHI, CWE_MASK_XSS,
+    CWE_MASK_LDAPI, CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_XPATHI, CWE_MASK_XSS,
 };
 use super::{contains_any, FrameworkSinkHit, SinkArgScope};
 
@@ -246,13 +246,10 @@ const REQUEST_TYPES: &[&str] = &[
     "ServerRequest",
     "ServerWebExchange",
     "FilePart",
-    "RequestEntity",
     // Jakarta REST
     "UriInfo",
     "ContainerRequestContext",
-    // Micronaut / Netty
-    "HttpRequest",
-    "MutableHttpRequest",
+    // Netty
     "FullHttpRequest",
     "QueryStringDecoder",
     // Undertow / Vert.x / Play
@@ -407,10 +404,6 @@ const SOURCE_SPECS: &[SourceSpec] = &[
         methods: &["getFormData", "getMultipartData"],
     },
     SourceSpec {
-        classes: &["RequestEntity"],
-        methods: &["getBody", "getHeaders", "getUrl"],
-    },
-    SourceSpec {
         classes: &["HttpHeaders"],
         methods: &[
             "getFirst",
@@ -447,15 +440,9 @@ const SOURCE_SPECS: &[SourceSpec] = &[
         ],
     },
     SourceSpec {
+        // Micronaut inbound request accessors that do not collide with `java.net.http.HttpRequest`
         classes: &["HttpRequest", "MutableHttpRequest"],
-        methods: &[
-            "getParameters",
-            "getHeaders",
-            "getCookies",
-            "getBody",
-            "getUri",
-            "getPath",
-        ],
+        methods: &["getParameters", "getCookies"],
     },
     SourceSpec {
         classes: &["FullHttpRequest"],
@@ -536,8 +523,8 @@ const SOURCE_SPECS: &[SourceSpec] = &[
         ],
     },
     SourceSpec {
-        // Play `Http.Request` / `Http.RequestHeader` and SparkJava `spark.Request`
-        classes: &["Request", "RequestHeader"],
+        // Play `Http.RequestHeader` (never collides with outbound `okhttp3.Request`)
+        classes: &["RequestHeader"],
         methods: &[
             "queryString",
             "getQueryString",
@@ -546,11 +533,20 @@ const SOURCE_SPECS: &[SourceSpec] = &[
             "headers",
             "cookie",
             "cookies",
-            "body",
-            "bodyAsBytes",
             "uri",
-            "url",
             "path",
+        ],
+    },
+    SourceSpec {
+        // Play `Http.Request`, SparkJava `spark.Request`, Ratpack `ratpack.http.Request` —
+        // deliberately omits `okhttp3.Request` methods (`url`, `header`, `headers`, `body`).
+        classes: &["Request"],
+        methods: &[
+            "queryString",
+            "getQueryString",
+            "cookie",
+            "cookies",
+            "bodyAsBytes",
             "pathInfo",
             "queryParams",
             "queryParamsValues",
@@ -562,9 +558,6 @@ const SOURCE_SPECS: &[SourceSpec] = &[
             "getQuery",
             "getQueryParams",
             "getRawUri",
-            "getUri",
-            "getPath",
-            "getBody",
             "getCookies",
             "oneCookie",
         ],
@@ -681,16 +674,31 @@ fn is_chained_source_call(obj: &str, mname: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Sanitizers (strictly CWE-typed)
+// Sanitizers (strictly CWE-typed, exact known library receivers only)
 // ---------------------------------------------------------------------------------------------
 
-const URL_COMPONENT_MASK: u16 = CWE_MASK_XSS | CWE_MASK_CRLF | CWE_MASK_REDIRECT;
+/// URL-component encoders neutralize HTML markup and CR/LF, NEVER open redirects
+/// (`"https://" + UriUtils.encode(host, UTF_8)` leaves `evil.com` intact).
+const URL_COMPONENT_MASK: u16 = CWE_MASK_XSS | CWE_MASK_CRLF;
+
+/// Matches ONLY an exact simple class name (`HtmlUtils`) or dot-qualified class name
+/// (`org.springframework.web.util.HtmlUtils`), never an arbitrary identifier suffix such as
+/// `myHtmlUtils`.
+pub(crate) fn is_exact_class_receiver(obj: &str, class_name: &str) -> bool {
+    obj == class_name
+        || obj
+            .strip_suffix(class_name)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
 
 /// Returns the CWE mask a framework / library sanitizer call protects against, or `None` when
 /// the call is not a modelled sanitizer. The sanitized input is the argument at
 /// [`framework_sanitizer_input_index`].
 pub(crate) fn framework_sanitizer_mask(obj_txt: &str, mname: &str) -> Option<u16> {
     let obj = obj_txt.trim();
+    if obj.is_empty() {
+        return None;
+    }
     spring_sanitizer_mask(obj, mname)
         .or_else(|| owasp_encoder_mask(obj, mname))
         .or_else(|| esapi_mask(obj, mname))
@@ -703,8 +711,7 @@ pub(crate) fn framework_sanitizer_mask(obj_txt: &str, mname: &str) -> Option<u16
 /// codec or context argument).
 pub(crate) fn framework_sanitizer_input_index(mname: &str) -> usize {
     match mname {
-        "encodeForSQL"
-        | "encodeForOS"
+        "encodeForOS"
         | "getValidFileName"
         | "getValidDirectoryPath"
         | "getValidRedirectLocation"
@@ -714,17 +721,14 @@ pub(crate) fn framework_sanitizer_input_index(mname: &str) -> usize {
 }
 
 fn spring_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
-    if obj.ends_with("HtmlUtils")
+    if is_exact_class_receiver(obj, "HtmlUtils")
         && matches!(mname, "htmlEscape" | "htmlEscapeDecimal" | "htmlEscapeHex")
     {
         return Some(CWE_MASK_XSS);
     }
-    if obj.ends_with("JavaScriptUtils") && mname == "javaScriptEscape" {
-        return Some(CWE_MASK_XSS);
-    }
-    if obj.ends_with("UriUtils") {
-        // `encode` escapes every non-unreserved char; the component encoders keep `/`, `:` and
-        // `(` so they only neutralise CR/LF (`javascript:` and `//host` survive them).
+    if is_exact_class_receiver(obj, "UriUtils") {
+        // `encode` escapes every non-unreserved char (neutralizes HTML markup and CR/LF,
+        // NOT open redirect); component encoders keep `/` and `:` so they neutralize CR/LF only.
         return match mname {
             "encode" => Some(URL_COMPONENT_MASK),
             "encodePath" | "encodePathSegment" | "encodeQuery" | "encodeQueryParam"
@@ -732,7 +736,7 @@ fn spring_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
             _ => None,
         };
     }
-    if obj.ends_with("NumberUtils")
+    if is_exact_class_receiver(obj, "NumberUtils")
         && matches!(
             mname,
             "parseNumber"
@@ -753,32 +757,26 @@ fn spring_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
     {
         return Some(CWE_MASK_ALL_INJECTION);
     }
-    if obj.ends_with("StringUtils") && mname == "trimAllWhitespace" {
+    if is_exact_class_receiver(obj, "StringUtils") && mname == "trimAllWhitespace" {
         return Some(CWE_MASK_CRLF);
     }
     None
 }
 
 fn owasp_encoder_mask(obj: &str, mname: &str) -> Option<u16> {
-    if !obj.ends_with("Encode") {
+    if !is_exact_class_receiver(obj, "Encode") {
         return None;
     }
     match mname {
+        // HTML / XML text & attribute escapers only — never forCDATA, forXmlComment,
+        // forJavaScript*, or forCss* (none of which escape HTML `<`/`>`).
         "forHtml"
         | "forHtmlContent"
         | "forHtmlAttribute"
         | "forHtmlUnquotedAttribute"
         | "forXml"
         | "forXmlContent"
-        | "forXmlAttribute"
-        | "forXmlComment"
-        | "forCDATA"
-        | "forJavaScript"
-        | "forJavaScriptBlock"
-        | "forJavaScriptAttribute"
-        | "forJavaScriptSource"
-        | "forCssString"
-        | "forCssUrl" => Some(CWE_MASK_XSS),
+        | "forXmlAttribute" => Some(CWE_MASK_XSS),
         "forUriComponent" => Some(URL_COMPONENT_MASK),
         "forUri" => Some(CWE_MASK_CRLF),
         _ => None,
@@ -786,20 +784,21 @@ fn owasp_encoder_mask(obj: &str, mname: &str) -> Option<u16> {
 }
 
 fn esapi_mask(obj: &str, mname: &str) -> Option<u16> {
-    let low = obj.to_ascii_lowercase();
-    if obj.contains("ESAPI") || low.ends_with("encoder") || low.ends_with("encoder()") {
+    let is_esapi_encoder = is_exact_class_receiver(obj, "ESAPI")
+        || obj == "ESAPI.encoder()"
+        || obj.ends_with(".ESAPI.encoder()");
+    if is_esapi_encoder {
         let mask = match mname {
+            // HTML/XML encoders only; JS/CSS/VBScript do not escape HTML `<`/`>`,
+            // `encodeForSQL` does not add quotes (numeric SQLi bypass), and `encodeForDN`
+            // does not escape LDAP filter `*()`.
             "encodeForHTML"
             | "encodeForHTMLAttribute"
-            | "encodeForJavaScript"
-            | "encodeForVBScript"
-            | "encodeForCSS"
             | "encodeForXML"
             | "encodeForXMLAttribute" => Some(CWE_MASK_XSS),
             "encodeForURL" => Some(URL_COMPONENT_MASK),
-            "encodeForSQL" => Some(CWE_MASK_SQLI),
             "encodeForOS" => Some(CWE_MASK_CMDI),
-            "encodeForLDAP" | "encodeForDN" => Some(CWE_MASK_LDAPI),
+            "encodeForLDAP" => Some(CWE_MASK_LDAPI),
             "encodeForXPath" => Some(CWE_MASK_XPATHI),
             _ => None,
         };
@@ -807,7 +806,10 @@ fn esapi_mask(obj: &str, mname: &str) -> Option<u16> {
             return mask;
         }
     }
-    if obj.contains("ESAPI") || low.contains("validator") {
+    let is_esapi_validator = is_exact_class_receiver(obj, "ESAPI")
+        || obj == "ESAPI.validator()"
+        || obj.ends_with(".ESAPI.validator()");
+    if is_esapi_validator {
         return match mname {
             "getValidFileName" | "getValidDirectoryPath" => Some(CWE_MASK_PATH),
             "getValidRedirectLocation" => Some(CWE_MASK_REDIRECT),
@@ -819,7 +821,7 @@ fn esapi_mask(obj: &str, mname: &str) -> Option<u16> {
 }
 
 fn commons_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
-    if obj.ends_with("StringEscapeUtils")
+    if is_exact_class_receiver(obj, "StringEscapeUtils")
         && matches!(
             mname,
             "escapeHtml4"
@@ -828,19 +830,16 @@ fn commons_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
                 | "escapeXml"
                 | "escapeXml10"
                 | "escapeXml11"
-                | "escapeEcmaScript"
-                | "escapeJavaScript"
         )
     {
         return Some(CWE_MASK_XSS);
     }
-    if obj.ends_with("FilenameUtils") && matches!(mname, "getName" | "getBaseName") {
-        return Some(CWE_MASK_PATH);
-    }
-    if obj.ends_with("StringUtils") && matches!(mname, "normalizeSpace" | "deleteWhitespace") {
+    if is_exact_class_receiver(obj, "StringUtils")
+        && matches!(mname, "normalizeSpace" | "deleteWhitespace")
+    {
         return Some(CWE_MASK_CRLF);
     }
-    if obj.ends_with("TextUtils") && mname == "htmlEncode" {
+    if is_exact_class_receiver(obj, "TextUtils") && mname == "htmlEncode" {
         // Struts 2 `org.apache.struts2.util.TextUtils`
         return Some(CWE_MASK_XSS);
     }
@@ -849,51 +848,530 @@ fn commons_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
 
 fn guava_jsoup_mask(obj: &str, mname: &str) -> Option<u16> {
     if mname == "escape" {
-        if contains_any(
-            obj,
-            &[
-                "htmlEscaper()",
-                "xmlContentEscaper()",
-                "xmlAttributeEscaper()",
-            ],
-        ) || obj.ends_with("Entities")
+        if obj == "HtmlEscapers.htmlEscaper()"
+            || obj.ends_with(".HtmlEscapers.htmlEscaper()")
+            || obj == "XmlEscapers.xmlContentEscaper()"
+            || obj.ends_with(".XmlEscapers.xmlContentEscaper()")
+            || obj == "XmlEscapers.xmlAttributeEscaper()"
+            || obj.ends_with(".XmlEscapers.xmlAttributeEscaper()")
+            || is_exact_class_receiver(obj, "Entities")
         {
             return Some(CWE_MASK_XSS);
         }
-        if obj.contains("urlFormParameterEscaper()") {
+        if obj == "UrlEscapers.urlFormParameterEscaper()"
+            || obj.ends_with(".UrlEscapers.urlFormParameterEscaper()")
+        {
             return Some(URL_COMPONENT_MASK);
         }
-        if contains_any(obj, &["urlPathSegmentEscaper()", "urlFragmentEscaper()"]) {
+        if obj == "UrlEscapers.urlPathSegmentEscaper()"
+            || obj.ends_with(".UrlEscapers.urlPathSegmentEscaper()")
+            || obj == "UrlEscapers.urlFragmentEscaper()"
+            || obj.ends_with(".UrlEscapers.urlFragmentEscaper()")
+        {
             return Some(CWE_MASK_CRLF);
         }
     }
-    if mname == "tryParse" && contains_any(obj, &["Ints", "Longs", "Doubles", "Floats"]) {
+    if mname == "tryParse"
+        && (is_exact_class_receiver(obj, "Ints")
+            || is_exact_class_receiver(obj, "Longs")
+            || is_exact_class_receiver(obj, "Doubles")
+            || is_exact_class_receiver(obj, "Floats"))
+    {
         return Some(CWE_MASK_ALL_INJECTION);
     }
-    if mname == "clean" && obj.ends_with("Jsoup") {
+    if mname == "clean" && is_exact_class_receiver(obj, "Jsoup") {
         return Some(CWE_MASK_XSS);
     }
-    // OWASP Java HTML Sanitizer `PolicyFactory.sanitize(html)`
-    if mname == "sanitize"
-        && (obj.to_ascii_lowercase().contains("policy") || obj.contains("Sanitizers."))
-    {
+    // OWASP Java HTML Sanitizer `Sanitizers.*.sanitize(html)`
+    if mname == "sanitize" && (obj.starts_with("Sanitizers.") || obj.contains(".Sanitizers.")) {
         return Some(CWE_MASK_XSS);
     }
     None
 }
 
 fn unbescape_mask(obj: &str, mname: &str) -> Option<u16> {
-    let xss = (obj.ends_with("HtmlEscape") && mname.starts_with("escapeHtml"))
-        || (obj.ends_with("JavaScriptEscape") && mname.starts_with("escapeJavaScript"))
-        || (obj.ends_with("XmlEscape") && mname.starts_with("escapeXml"))
-        || (obj.ends_with("CssEscape") && mname.starts_with("escapeCss"));
+    let xss = (is_exact_class_receiver(obj, "HtmlEscape") && mname.starts_with("escapeHtml"))
+        || (is_exact_class_receiver(obj, "XmlEscape") && mname.starts_with("escapeXml"));
     if xss {
         return Some(CWE_MASK_XSS);
     }
-    if obj.ends_with("UriEscape") && mname.starts_with("escapeUri") {
+    if is_exact_class_receiver(obj, "UriEscape") && mname.starts_with("escapeUri") {
         return Some(CWE_MASK_CRLF);
     }
     None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Safe framework builders & URL prefix helper (prevents augmentation false positives)
+// ---------------------------------------------------------------------------------------------
+
+const SPRING_LDAP_VALUE_FILTERS: &[&str] = &[
+    "EqualsFilter",
+    "LikeFilter",
+    "WhitespaceWildcardsFilter",
+    "GreaterThanOrEqualsFilter",
+    "LessThanOrEqualsFilter",
+    "PresentFilter",
+];
+
+const SPRING_LDAP_COMPOSITE_FILTERS: &[&str] = &["AndFilter", "OrFilter", "NotFilter"];
+
+/// Evaluates known safe framework constructors (such as Spring LDAP `EqualsFilter`) whose
+/// value arguments are automatically escaped for their target domain.
+pub(crate) fn eval_safe_builder_ctor(
+    ctor_ty: &str,
+    args: &[AbstractValue],
+) -> Option<AbstractValue> {
+    if SPRING_LDAP_VALUE_FILTERS.contains(&ctor_ty) {
+        // Arg 0 is the LDAP attribute name (not escaped); arg 1+ is the auto-escaped value.
+        if args
+            .first()
+            .is_some_and(|a| a.is_tainted_for(CWE_MASK_LDAPI))
+        {
+            return Some(AbstractValue::Tainted);
+        }
+        let val = args
+            .iter()
+            .skip(1)
+            .fold(AbstractValue::Clean, |acc, v| acc.join(v));
+        return Some(val.with_sanitized(CWE_MASK_LDAPI));
+    }
+    if SPRING_LDAP_COMPOSITE_FILTERS.contains(&ctor_ty) {
+        let joined = args.iter().fold(AbstractValue::Clean, |acc, v| acc.join(v));
+        return Some(if joined.is_tainted_for(CWE_MASK_LDAPI) {
+            AbstractValue::Tainted
+        } else {
+            joined.with_sanitized(CWE_MASK_LDAPI)
+        });
+    }
+    None
+}
+
+/// Evaluates known safe framework builder method calls (Spring LDAP `Filter.encode()`,
+/// `LdapQueryBuilder.query().where("uid").is(user)`).
+pub(crate) fn eval_safe_builder_call(
+    obj_txt: &str,
+    recv_class: Option<&str>,
+    recv_val: &AbstractValue,
+    mname: &str,
+    args: &[AbstractValue],
+) -> Option<AbstractValue> {
+    let is_ldap_filter = recv_class.is_some_and(|c| {
+        SPRING_LDAP_VALUE_FILTERS.contains(&c)
+            || SPRING_LDAP_COMPOSITE_FILTERS.contains(&c)
+            || matches!(c, "Filter" | "AbstractFilter" | "BinaryLogicalFilter")
+    });
+    if is_ldap_filter {
+        if mname == "encode" && args.is_empty() {
+            return Some(recv_val.clone());
+        }
+        if matches!(mname, "and" | "or") {
+            let joined = args.iter().fold(recv_val.clone(), |acc, v| acc.join(v));
+            return Some(if joined.is_tainted_for(CWE_MASK_LDAPI) {
+                AbstractValue::Tainted
+            } else {
+                joined.with_sanitized(CWE_MASK_LDAPI)
+            });
+        }
+    }
+    // Spring LDAP `LdapQueryBuilder.query().where("uid").is(val)`
+    if is_exact_class_receiver(obj_txt, "LdapQueryBuilder") && mname == "query" {
+        return Some(AbstractValue::SafeFor(CWE_MASK_LDAPI));
+    }
+    let is_ldap_query_chain = recv_class.is_some_and(|c| {
+        matches!(
+            c,
+            "LdapQueryBuilder" | "ContainerCriteria" | "ConditionCriteria"
+        )
+    }) || obj_txt.contains("LdapQueryBuilder")
+        || obj_txt.ends_with("query()")
+        || obj_txt.contains(".where(");
+    if is_ldap_query_chain {
+        if matches!(mname, "where" | "and" | "or") {
+            if recv_val.is_tainted_for(CWE_MASK_LDAPI)
+                || args
+                    .first()
+                    .is_some_and(|a| a.is_tainted_for(CWE_MASK_LDAPI))
+            {
+                return Some(AbstractValue::Tainted);
+            }
+            return Some(AbstractValue::SafeFor(CWE_MASK_LDAPI));
+        }
+        if matches!(
+            mname,
+            "is" | "like" | "gte" | "lte" | "whitespaceWildcardsLike" | "isPresent"
+        ) {
+            if recv_val.is_tainted_for(CWE_MASK_LDAPI) {
+                return Some(AbstractValue::Tainted);
+            }
+            return Some(
+                args.first()
+                    .map(|a| a.with_sanitized(CWE_MASK_LDAPI))
+                    .unwrap_or(AbstractValue::SafeFor(CWE_MASK_LDAPI)),
+            );
+        }
+    }
+    None
+}
+
+/// Returns true when `prefix` starts with `http://` or `https://` followed by a non-empty
+/// constant host/authority (no URI-template `{`/`}`, userinfo `@`, query `?`, fragment `#`,
+/// or whitespace) terminated by `/`, so appending untrusted text after it cannot control the
+/// scheme or target host.
+pub(crate) fn is_fixed_host_url_prefix(prefix: &str) -> bool {
+    let Some(rest) = prefix
+        .strip_prefix("https://")
+        .or_else(|| prefix.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let Some(slash) = rest.find('/') else {
+        return false;
+    };
+    let host = &rest[..slash];
+    !host.is_empty()
+        && !host.bytes().any(|b| {
+            matches!(
+                b,
+                b'{' | b'}' | b'@' | b'?' | b'#' | b'\\' | b' ' | b'\t' | b'\r' | b'\n'
+            )
+        })
+}
+
+/// Joins all-`ConstStr` path constructor/factory arguments (`new File("/srv", "data")`,
+/// `Paths.get("/srv", "data")`) into a single `ConstStr` path.
+pub(crate) fn join_const_path_args(args: &[AbstractValue]) -> Option<AbstractValue> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(args.len());
+    for a in args {
+        match a {
+            AbstractValue::ConstStr(s) => parts.push(s.as_str()),
+            _ => return None,
+        }
+    }
+    let mut out = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 && !out.ends_with(['/', '\\']) && !p.starts_with(['/', '\\']) {
+            out.push('/');
+        }
+        out.push_str(p);
+    }
+    Some(AbstractValue::ConstStr(out))
+}
+
+/// Returns true when a constant `Path` string represents a non-trivial base directory
+/// (rejecting empty strings, `/`, `\`, `.`, `..`, and bare Windows drive roots like `C:\`).
+pub(crate) fn is_nontrivial_const_path_dir(s: &str) -> bool {
+    let trimmed = s.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return false;
+    }
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return false;
+    }
+    true
+}
+
+/// Extracts a leading package qualifier from a Java type or static class receiver
+/// (`com.other.QueryText` -> `Some("com.other")`, `QueryText` -> `None`).
+pub(crate) fn extract_type_package(raw: &str) -> Option<String> {
+    let no_generics = raw.split('<').next().unwrap_or(raw).trim();
+    let no_arr = no_generics.trim_end_matches("[]").trim();
+    let (pkg, cls) = no_arr.rsplit_once('.')?;
+    let pkg = pkg.trim();
+    let cls = cls.trim();
+    if !pkg.is_empty()
+        && cls.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && pkg.split('.').all(|seg| {
+            !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    {
+        Some(pkg.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Standard Servlet / JDK external input sources (HTTP servlet requests, readers, scanners,
+/// JDBC `ResultSet`, raw sockets/URL connections).
+pub(crate) fn is_external_source_call(
+    recv_class: Option<&str>,
+    obj_txt: &str,
+    mname: &str,
+) -> bool {
+    let low = obj_txt.to_ascii_lowercase();
+    let looks_req = recv_class.is_some_and(is_framework_request_type)
+        || low.contains("request")
+        || low.contains("req")
+        || low.contains("cookie");
+    if looks_req
+        && matches!(
+            mname,
+            "getParameter"
+                | "getParameterValues"
+                | "getParameterMap"
+                | "getParameterNames"
+                | "getHeader"
+                | "getHeaders"
+                | "getHeaderNames"
+                | "getCookies"
+                | "getQueryString"
+                | "getRequestURI"
+                | "getRequestURL"
+                | "getPathInfo"
+                | "getInputStream"
+                | "getReader"
+                | "getValue"
+                | "getName"
+        )
+    {
+        return true;
+    }
+    (mname == "readLine"
+        && matches!(
+            recv_class,
+            Some("BufferedReader" | "Console" | "DataInputStream")
+        ))
+        || (matches!(mname, "nextLine" | "next") && recv_class == Some("Scanner"))
+        || (mname == "getString" && (recv_class == Some("ResultSet") || low.contains("resultset")))
+        || (mname == "getInputStream"
+            && matches!(
+                recv_class,
+                Some("Socket" | "URLConnection" | "HttpURLConnection")
+            ))
+}
+
+pub(crate) fn is_trusted_jvm_property(prop: &str) -> bool {
+    matches!(
+        prop,
+        "os.name"
+            | "os.arch"
+            | "os.version"
+            | "user.dir"
+            | "user.home"
+            | "user.name"
+            | "java.io.tmpdir"
+            | "java.home"
+            | "java.version"
+            | "file.separator"
+            | "path.separator"
+            | "line.separator"
+    )
+}
+
+/// Pure JDK static/instance method evaluation (`String`, `Integer.parseInt`, `Base64`,
+/// `Paths.get`/`Path.of`, `String` instance transforms, and `Path` value-preserving getters).
+pub(crate) fn eval_jdk_pure_method(
+    obj_txt: &str,
+    is_instance_receiver: bool,
+    recv_class: Option<&str>,
+    recv: &AbstractValue,
+    mname: &str,
+    args: &[AbstractValue],
+) -> Option<AbstractValue> {
+    if obj_txt == "String" {
+        return match mname {
+            "valueOf" => Some(args.first().cloned().unwrap_or(AbstractValue::Unknown)),
+            "format" => Some(args.iter().fold(AbstractValue::Clean, |acc, v| acc.join(v))),
+            _ => None,
+        };
+    }
+    if matches!(
+        mname,
+        "parseInt" | "parseLong" | "parseDouble" | "parseFloat" | "parseBoolean"
+    ) && matches!(
+        obj_txt,
+        "Integer" | "Long" | "Double" | "Float" | "Boolean" | "Short" | "Byte"
+    ) {
+        return Some(AbstractValue::Clean);
+    }
+    if matches!(mname, "get" | "of")
+        && (is_exact_class_receiver(obj_txt, "Paths") || is_exact_class_receiver(obj_txt, "Path"))
+    {
+        if let Some(const_path) = join_const_path_args(args) {
+            return Some(const_path);
+        }
+        return Some(
+            if args.iter().any(|a| matches!(a, AbstractValue::Tainted)) {
+                AbstractValue::Tainted
+            } else {
+                AbstractValue::Unknown
+            },
+        );
+    }
+    if matches!(
+        mname,
+        "decode" | "decodeBase64" | "encodeBase64" | "encodeToString"
+    ) && (obj_txt.contains("Base64")
+        || obj_txt.contains("Decoder")
+        || obj_txt.contains("Encoder"))
+    {
+        let input = args.first().unwrap_or(recv);
+        return Some(if input.is_always_safe() {
+            AbstractValue::Clean
+        } else if matches!(input, AbstractValue::Tainted) {
+            AbstractValue::Tainted
+        } else {
+            AbstractValue::Unknown
+        });
+    }
+    // Instance-only JDK methods: never apply to static utility classes, unqualified calls, or
+    // receivers whose known class is outside standard JDK value types (so user-defined overrides
+    // like `SafeBox.toString()` or non-JDK `foo.length()` are never intercepted).
+    if !is_instance_receiver {
+        return None;
+    }
+    if let Some(cls) = recv_class {
+        if !matches!(
+            cls,
+            "String"
+                | "CharSequence"
+                | "StringBuilder"
+                | "StringBuffer"
+                | "File"
+                | "Path"
+                | "URI"
+                | "URL"
+                | "StringTokenizer"
+                | "Class"
+                | "Integer"
+                | "Long"
+                | "Short"
+                | "Byte"
+                | "Double"
+                | "Float"
+                | "Boolean"
+                | "Character"
+                | "UUID"
+                | "BigInteger"
+                | "BigDecimal"
+        ) {
+            return None;
+        }
+    }
+    match mname {
+        "charAt" => {
+            if let (AbstractValue::ConstStr(s), Some(i)) =
+                (recv, args.first().and_then(AbstractValue::as_const_int))
+            {
+                if i >= 0 {
+                    if let Some(ch) = s.chars().nth(i as usize) {
+                        return Some(AbstractValue::ConstChar(ch));
+                    }
+                }
+            }
+            Some(if recv.is_always_safe() {
+                AbstractValue::Clean
+            } else {
+                recv.clone()
+            })
+        }
+        "length" => {
+            if let AbstractValue::ConstStr(s) = recv {
+                return Some(AbstractValue::ConstInt(s.chars().count() as i64));
+            }
+            Some(AbstractValue::Clean)
+        }
+        "substring" => {
+            if let AbstractValue::ConstStr(s) = recv {
+                let chars: Vec<char> = s.chars().collect();
+                if let Some(start) = args.first().and_then(AbstractValue::as_const_int) {
+                    let st = start.max(0) as usize;
+                    let end = args
+                        .get(1)
+                        .and_then(AbstractValue::as_const_int)
+                        .map(|e| e.max(0) as usize)
+                        .unwrap_or(chars.len());
+                    if st <= end && end <= chars.len() {
+                        return Some(AbstractValue::ConstStr(chars[st..end].iter().collect()));
+                    }
+                }
+            }
+            Some(recv.clone())
+        }
+        "toLowerCase" => Some(match recv {
+            AbstractValue::ConstStr(s) => AbstractValue::ConstStr(s.to_lowercase()),
+            _ => recv.clone(),
+        }),
+        "toUpperCase" => Some(match recv {
+            AbstractValue::ConstStr(s) => AbstractValue::ConstStr(s.to_uppercase()),
+            _ => recv.clone(),
+        }),
+        "trim" | "strip" => Some(match recv {
+            AbstractValue::ConstStr(s) => AbstractValue::ConstStr(s.trim().to_owned()),
+            _ => recv.clone(),
+        }),
+        "concat" => {
+            let rhs = args.first().unwrap_or(&AbstractValue::Unknown);
+            Some(match (recv.as_const_str(), rhs.as_const_str()) {
+                (Some(a), Some(b)) => AbstractValue::ConstStr(format!("{a}{b}")),
+                _ => recv.join(rhs),
+            })
+        }
+        "split" => Some(if recv.is_always_safe() {
+            AbstractValue::Clean
+        } else {
+            recv.clone()
+        }),
+        "equals" => {
+            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
+                (recv, args.first())
+            {
+                return Some(AbstractValue::ConstBool(a == b));
+            }
+            Some(AbstractValue::Unknown)
+        }
+        "equalsIgnoreCase" => {
+            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
+                (recv, args.first())
+            {
+                return Some(AbstractValue::ConstBool(a.eq_ignore_ascii_case(b)));
+            }
+            Some(AbstractValue::Unknown)
+        }
+        "startsWith" => {
+            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
+                (recv, args.first())
+            {
+                return Some(AbstractValue::ConstBool(a.starts_with(b.as_str())));
+            }
+            Some(AbstractValue::Unknown)
+        }
+        "endsWith" => {
+            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
+                (recv, args.first())
+            {
+                return Some(AbstractValue::ConstBool(a.ends_with(b.as_str())));
+            }
+            Some(AbstractValue::Unknown)
+        }
+        "indexOf" => {
+            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
+                (recv, args.first())
+            {
+                let idx = a.find(b.as_str()).map(|i| i as i64).unwrap_or(-1);
+                return Some(AbstractValue::ConstInt(idx));
+            }
+            Some(AbstractValue::Clean)
+        }
+        "toCharArray" | "getBytes" | "toString" | "getAbsolutePath" | "getCanonicalPath"
+        | "getPath" | "getFile" | "getFD" | "toPath" | "toFile" | "toURI" | "toURL"
+        | "nextToken" | "normalize" | "toAbsolutePath" | "getFileName"
+            if args.is_empty() =>
+        {
+            Some(recv.clone())
+        }
+        "getResource" | "getResourceAsStream" => {
+            if args.iter().all(AbstractValue::is_always_safe) {
+                Some(AbstractValue::Clean)
+            } else {
+                Some(AbstractValue::Unknown)
+            }
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1007,7 +1485,7 @@ pub(crate) fn match_framework_constructor_sink(
             "CWE-918",
             "otto.verifier.java.spring-urlresource-ssrf",
             "Tainted URL reaches a Spring UrlResource.",
-            SinkArgScope::Index(0),
+            SinkArgScope::All,
         ),
         "RedirectView" => hit(
             "CWE-601",
@@ -1025,13 +1503,13 @@ pub(crate) fn match_framework_constructor_sink(
             "CWE-943",
             "otto.verifier.java.spring-data-mongo-nosqli",
             "Tainted JSON query text reaches a Spring Data MongoDB BasicQuery.",
-            SinkArgScope::Index(0),
+            SinkArgScope::All,
         ),
         "Template" => hit(
             "CWE-94",
             "otto.verifier.java.freemarker-ssti",
             "Tainted template source reaches a FreeMarker Template constructor.",
-            SinkArgScope::Index(1),
+            SinkArgScope::All,
         ),
         "CommandLine" => hit(
             "CWE-78",
@@ -1091,12 +1569,13 @@ fn match_datastore_constructor_sink(
 const DESER_MSG: &str = "Tainted data reaches an unsafe deserializer.";
 
 fn match_deser_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
-    if c.m_in(&[
-        "enableDefaultTyping",
-        "enableDefaultTypingAsProperty",
-        "activateDefaultTyping",
-        "activateDefaultTypingAsProperty",
-    ]) {
+    // Legacy `enableDefaultTyping*` is unconditionally unsafe; `activateDefaultTyping*`
+    // accepts a `PolymorphicTypeValidator` at arg 0, so do NOT raise unconditional High when
+    // a validator argument is present.
+    if c.m_in(&["enableDefaultTyping", "enableDefaultTypingAsProperty"])
+        || (c.m_in(&["activateDefaultTyping", "activateDefaultTypingAsProperty"])
+            && c.args.is_empty())
+    {
         return hit(
             "CWE-502",
             "otto.verifier.java.jackson-default-typing",
@@ -1189,7 +1668,7 @@ fn match_expression_language_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
             Index(0),
         );
     }
-    if c.m_in(&["createValueExpression", "createMethodExpression"]) {
+    if c.m == "createMethodExpression" || (c.m == "createValueExpression" && c.args.len() != 2) {
         return hit(
             "CWE-94",
             "otto.verifier.java.jakarta-el",
@@ -1249,7 +1728,12 @@ fn match_expression_language_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     if (c.recv_has("Jexl") || c.low.contains("jexl"))
         && c.m_in(&["createExpression", "createScript", "createTemplate"])
     {
-        return hit("CWE-94", "otto.verifier.java.jexl", CODE_MSG, Index(0));
+        return hit(
+            "CWE-94",
+            "otto.verifier.java.jexl",
+            CODE_MSG,
+            SinkArgScope::All,
+        );
     }
     None
 }
@@ -1293,8 +1777,13 @@ fn match_script_engine_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     if (c.obj == "Eval" || c.obj.ends_with(".Eval")) && c.m_in(&["me", "x", "xy", "xyz"]) {
         return hit("CWE-94", "otto.verifier.java.groovy", CODE_MSG, Last);
     }
-    if c.m_in(&["evaluateString", "compileString"]) {
+    // Rhino: `evaluateString(scope, source, ...)` takes source at arg 1;
+    // `compileString(source, sourceName, lineno, sd)` takes source at arg 0.
+    if c.m == "evaluateString" {
         return hit("CWE-94", "otto.verifier.java.rhino", CODE_MSG, Index(1));
+    }
+    if c.m == "compileString" {
+        return hit("CWE-94", "otto.verifier.java.rhino", CODE_MSG, Index(0));
     }
     None
 }
@@ -1374,9 +1863,10 @@ const HTTP_VERB_FACTORIES: &[&str] = &[
 ];
 
 fn match_ssrf_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
-    use SinkArgScope::{Index, Last, Receiver};
+    use SinkArgScope::{All, Index, Last, Receiver};
     const RULE: &str = "otto.verifier.java.ssrf";
-    // Spring RestTemplate (its `execute` is HTTP, never SQL)
+    // Spring RestTemplate (its `execute` is HTTP, never SQL). Use `All` so URI template
+    // variable arguments (`rest.getForObject("http://{h}/x", String.class, h)`) are checked.
     if (c.recv_is(&["RestTemplate", "RestOperations", "TestRestTemplate"])
         || c.low.contains("resttemplate"))
         && c.m_in(REST_TEMPLATE_METHODS)
@@ -1385,23 +1875,23 @@ fn match_ssrf_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
             "CWE-918",
             "otto.verifier.java.spring-resttemplate-ssrf",
             SSRF_MSG,
-            Index(0),
+            All,
         );
     }
-    // Spring WebClient / RestClient, java.net.http builders: `.uri(url)`
+    // Spring WebClient / RestClient, java.net.http builders: `.uri(template, vars...)`
     if c.m == "uri"
         && (c.low_has(&["webclient", "restclient", "httprequest", "client"])
             || c.recv.is_some_and(|r| r.ends_with("UriSpec")))
     {
-        return hit("CWE-918", RULE, SSRF_MSG, Index(0));
+        return hit("CWE-918", RULE, SSRF_MSG, All);
     }
     if c.m == "create" && matches!(c.obj, "WebClient" | "RestClient" | "HttpClient") {
-        return hit("CWE-918", RULE, SSRF_MSG, Index(0));
+        return hit("CWE-918", RULE, SSRF_MSG, All);
     }
     if c.m_in(&["baseUrl", "baseUri"])
         && (c.low.contains("builder") || c.recv.is_some_and(|r| r.ends_with("Builder")))
     {
-        return hit("CWE-918", RULE, SSRF_MSG, Index(0));
+        return hit("CWE-918", RULE, SSRF_MSG, All);
     }
     // java.net.http `HttpRequest.newBuilder(uri)`, Micronaut `HttpRequest.GET(uri)`
     if c.obj == "HttpRequest" && (c.m == "newBuilder" || c.m_in(HTTP_VERB_FACTORIES)) {
@@ -1539,13 +2029,21 @@ const SPRING_JDBC_METHODS: &[&str] = &[
     "queryForLong",
     "queryForInt",
     "update",
-    "batchUpdate",
     "execute",
 ];
 
 fn match_spring_sql_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     use SinkArgScope::{All, Index};
     let jdbc = c.low.contains("jdbc") || c.recv_has("Jdbc") || c.recv_has("JDBC");
+    // `batchUpdate(String... sql)` accepts multiple SQL statements across positional args.
+    if jdbc && !c.low.contains(".sql(") && c.m == "batchUpdate" {
+        return hit(
+            "CWE-89",
+            "otto.verifier.java.spring-jdbc-sqli",
+            SQL_MSG,
+            All,
+        );
+    }
     if jdbc && !c.low.contains(".sql(") && c.m_in(SPRING_JDBC_METHODS) {
         return hit(
             "CWE-89",
@@ -1675,22 +2173,28 @@ fn match_orm_sql_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
         return hit("CWE-89", "otto.verifier.java.mybatis-sqli", SQL_MSG, All);
     }
     if c.recv_has("Wrapper") || c.low.contains("wrapper") {
-        if c.m_in(&["apply", "last", "exists", "notExists", "having", "setSql"]) {
-            return hit(
-                "CWE-89",
-                "otto.verifier.java.mybatis-plus-sqli",
-                SQL_MSG,
-                Index(0),
-            );
-        }
+        // Every MyBatis-Plus raw-SQL wrapper method has a `(boolean condition, ...)` overload
+        // that shifts all arguments by 1; use `All` so shifted SQL arguments are never refuted.
         if c.m_in(&[
-            "inSql", "notInSql", "eqSql", "gtSql", "geSql", "ltSql", "leSql",
+            "apply",
+            "last",
+            "exists",
+            "notExists",
+            "having",
+            "setSql",
+            "inSql",
+            "notInSql",
+            "eqSql",
+            "gtSql",
+            "geSql",
+            "ltSql",
+            "leSql",
         ]) {
             return hit(
                 "CWE-89",
                 "otto.verifier.java.mybatis-plus-sqli",
                 SQL_MSG,
-                Index(1),
+                All,
             );
         }
     }
@@ -2448,7 +2952,7 @@ fn match_misc_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
             "CWE-78",
             "otto.verifier.java.commons-exec-cmdi",
             "Tainted command line reaches Apache Commons Exec.",
-            SinkArgScope::Index(0),
+            SinkArgScope::All,
         );
     }
     None
@@ -2671,8 +3175,9 @@ pub(crate) fn might_contain_framework_sink(src: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::eval::CWE_MASK_SQLI;
     use super::*;
-    use AbstractValue::{Clean, ConstBool, ConstStr, Tainted, Unknown};
+    use AbstractValue::{Clean, ConstBool, ConstStr, SafeFor, Tainted, Unknown};
 
     fn s(v: &str) -> AbstractValue {
         ConstStr(v.to_owned())
@@ -2802,7 +3307,6 @@ mod tests {
             "queryForObject",
             "queryForList",
             "update",
-            "batchUpdate",
             "execute",
         ] {
             assert_eq!(
@@ -2821,6 +3325,20 @@ mod tests {
                 "{m} with bound parameter"
             );
         }
+        // `batchUpdate(String... sql)` accepts multiple SQL statements -> `All` scope.
+        assert_eq!(
+            scope_of("jdbcTemplate", Some("JdbcTemplate"), "batchUpdate"),
+            Some(SinkArgScope::All)
+        );
+        assert_eq!(
+            fires(
+                "jdbcTemplate",
+                Some("JdbcTemplate"),
+                "batchUpdate",
+                &[s("DELETE FROM a"), Tainted]
+            ),
+            Some("CWE-89")
+        );
         assert_eq!(
             fires(
                 "namedJdbc",
@@ -2870,6 +3388,25 @@ mod tests {
                 Some("RestTemplate"),
                 "getForObject",
                 &[Tainted, Clean]
+            ),
+            Some("CWE-918")
+        );
+        // URI template variable in trailing arg (`"http://{h}/x"`, String.class, h) must fire!
+        assert_eq!(
+            fires(
+                "restTemplate",
+                Some("RestTemplate"),
+                "getForObject",
+                &[s("http://{h}/x"), Clean, Tainted]
+            ),
+            Some("CWE-918")
+        );
+        assert_eq!(
+            fires(
+                "webClient.get()",
+                None,
+                "uri",
+                &[s("http://{h}/x"), Tainted]
             ),
             Some("CWE-918")
         );
@@ -2928,12 +3465,21 @@ mod tests {
         assert_eq!(html, CWE_MASK_XSS);
         assert!(Sanitized(html).is_provably_safe_for(CWE_MASK_XSS));
         assert!(Sanitized(html).is_tainted_for(CWE_MASK_SQLI));
+        // Loose receiver suffix must NOT match Spring `HtmlUtils`.
+        assert_eq!(framework_sanitizer_mask("myHtmlUtils", "htmlEscape"), None);
         assert_eq!(
-            framework_sanitizer_mask("JavaScriptUtils", "javaScriptEscape"),
+            framework_sanitizer_mask("org.springframework.web.util.HtmlUtils", "htmlEscape"),
             Some(CWE_MASK_XSS)
         );
+        // JS escaping does NOT neutralize HTML tags (`<`/`>`).
+        assert_eq!(
+            framework_sanitizer_mask("JavaScriptUtils", "javaScriptEscape"),
+            None
+        );
+        // URL-component encoding neutralizes XSS + CRLF, NEVER open redirect.
         let full = framework_sanitizer_mask("UriUtils", "encode").unwrap();
-        assert_ne!(full & CWE_MASK_REDIRECT, 0);
+        assert_eq!(full, CWE_MASK_XSS | CWE_MASK_CRLF);
+        assert_eq!(full & CWE_MASK_REDIRECT, 0);
         let path = framework_sanitizer_mask("UriUtils", "encodePath").unwrap();
         assert_eq!(path, CWE_MASK_CRLF);
         assert_eq!(framework_sanitizer_mask("UriUtils", "decode"), None);
@@ -3116,9 +3662,23 @@ mod tests {
             fires("wrapper", None, "inSql", &[s("id"), Tainted]),
             Some("CWE-89")
         );
+        // MyBatis-Plus boolean-condition overloads shift all args by 1; `All` scope catches both.
+        assert_eq!(
+            fires(
+                "wrapper",
+                None,
+                "inSql",
+                &[ConstBool(true), s("id"), Tainted]
+            ),
+            Some("CWE-89")
+        );
+        assert_eq!(
+            fires("wrapper", None, "apply", &[ConstBool(true), Tainted]),
+            Some("CWE-89")
+        );
         assert_eq!(
             fires("wrapper", None, "inSql", &[Tainted, s("select id from t")]),
-            None
+            Some("CWE-89")
         );
     }
 
@@ -3192,11 +3752,23 @@ mod tests {
         ] {
             assert!(is_annotated_source_param(p), "{p}");
         }
-        assert!(is_framework_request_type("HttpRequest"));
+        // Outbound `HttpRequest` / `RequestEntity` must NOT be treated as inbound request types.
+        assert!(!is_framework_request_type("HttpRequest"));
+        assert!(!is_framework_request_type("RequestEntity"));
         assert!(is_framework_source_call(
             Some("HttpRequest"),
             "request",
             "getParameters"
+        ));
+        assert!(!is_framework_source_call(
+            Some("HttpRequest"),
+            "request",
+            "getUri"
+        ));
+        assert!(!is_framework_source_call(
+            Some("RequestEntity"),
+            "entity",
+            "getBody"
         ));
         assert_eq!(
             fires("httpClient.toBlocking()", None, "retrieve", &[Tainted]),
@@ -3347,10 +3919,17 @@ mod tests {
             "getQueryString"
         ));
         assert!(is_framework_source_call(
-            Some("Request"),
-            "request",
+            Some("RequestHeader"),
+            "rh",
             "header"
         ));
+        // Outbound `okhttp3.Request` methods (`url`, `header`, `headers`, `body`) must NOT be sources.
+        for m in ["url", "header", "headers", "body"] {
+            assert!(
+                !is_framework_source_call(Some("Request"), "request", m),
+                "okhttp3.Request.{m} must not be treated as inbound source"
+            );
+        }
         assert!(is_framework_source_call(
             Some("RequestHeader"),
             "rh",
@@ -3478,7 +4057,7 @@ mod tests {
             Some("CWE-79")
         );
         assert_eq!(fires("ctx", None, "redirect", &[Tainted]), Some("CWE-601"));
-        for m in ["queryParams", "params", "headers", "splat", "queryMap"] {
+        for m in ["queryParams", "params", "splat", "queryMap"] {
             assert!(is_framework_source_call(Some("Request"), "req", m), "{m}");
         }
         assert_eq!(fires("res", None, "redirect", &[Tainted]), Some("CWE-601"));
@@ -3493,13 +4072,16 @@ mod tests {
             fires("mapper", Some("ObjectMapper"), "enableDefaultTyping", &[]),
             Some("CWE-502")
         );
+        // `activateDefaultTyping` with a `PolymorphicTypeValidator` arg must NOT fire unconditional High.
+        assert!(match_framework_sink(
+            "mapper",
+            Some("ObjectMapper"),
+            "activateDefaultTyping",
+            &[Unknown]
+        )
+        .is_none());
         assert_eq!(
-            fires(
-                "mapper",
-                Some("ObjectMapper"),
-                "activateDefaultTyping",
-                &[Unknown]
-            ),
+            fires("mapper", Some("ObjectMapper"), "activateDefaultTyping", &[]),
             Some("CWE-502")
         );
         assert_eq!(
@@ -3601,7 +4183,35 @@ mod tests {
             Some("CWE-94")
         );
         let ctor = match_framework_constructor_sink("freemarker.template.Template", &[]).unwrap();
-        assert_eq!(ctor.scope, SinkArgScope::Index(1));
+        assert_eq!(ctor.scope, SinkArgScope::All);
+        // Rhino: `compileString` takes source at arg 0; `evaluateString` takes source at arg 1.
+        assert_eq!(
+            fires(
+                "cx",
+                None,
+                "compileString",
+                &[Tainted, s("x"), Clean, Clean]
+            ),
+            Some("CWE-94")
+        );
+        assert_eq!(
+            fires(
+                "cx",
+                None,
+                "compileString",
+                &[s("1+1"), Tainted, Clean, Clean]
+            ),
+            None
+        );
+        assert_eq!(
+            fires(
+                "cx",
+                None,
+                "evaluateString",
+                &[Unknown, Tainted, s("x"), Clean, Clean]
+            ),
+            Some("CWE-94")
+        );
     }
 
     #[test]
@@ -3658,17 +4268,38 @@ mod tests {
             framework_sanitizer_mask("Encode", "forHtml"),
             Some(CWE_MASK_XSS)
         );
-        assert_eq!(
-            framework_sanitizer_mask("Encode", "forJavaScript"),
-            Some(CWE_MASK_XSS)
-        );
+        // JS/CDATA/XML-comment/CSS encoders do NOT neutralize HTML `<`/`>` in HTML body context.
+        for (obj, m) in [
+            ("Encode", "forJavaScript"),
+            ("Encode", "forJavaScriptBlock"),
+            ("Encode", "forCDATA"),
+            ("Encode", "forXmlComment"),
+            ("Encode", "forCssString"),
+            ("StringEscapeUtils", "escapeEcmaScript"),
+            ("StringEscapeUtils", "escapeJavaScript"),
+            ("JavaScriptEscape", "escapeJavaScript"),
+            ("ESAPI.encoder()", "encodeForJavaScript"),
+        ] {
+            assert_eq!(framework_sanitizer_mask(obj, m), None, "{obj}.{m}");
+        }
+        // URL-component encoding neutralizes XSS + CRLF, NEVER open redirect.
         assert_eq!(
             framework_sanitizer_mask("Encode", "forUriComponent"),
-            Some(URL_COMPONENT_MASK)
+            Some(CWE_MASK_XSS | CWE_MASK_CRLF)
         );
         assert_eq!(
+            framework_sanitizer_mask("ESAPI.encoder()", "encodeForURL"),
+            Some(CWE_MASK_XSS | CWE_MASK_CRLF)
+        );
+        // `encodeForSQL` (no quotes -> numeric SQLi bypass) and `encodeForDN` (no `*()` filter
+        // escaping) must NOT be credited as SQLi / LDAP-filter sanitizers.
+        assert_eq!(
             framework_sanitizer_mask("ESAPI.encoder()", "encodeForSQL"),
-            Some(CWE_MASK_SQLI)
+            None
+        );
+        assert_eq!(
+            framework_sanitizer_mask("ESAPI.encoder()", "encodeForDN"),
+            None
         );
         assert_eq!(
             framework_sanitizer_mask("ESAPI.encoder()", "encodeForOS"),
@@ -3686,16 +4317,18 @@ mod tests {
             framework_sanitizer_mask("ESAPI.validator()", "getValidFileName"),
             Some(CWE_MASK_PATH)
         );
-        assert_eq!(framework_sanitizer_input_index("encodeForSQL"), 1);
+        assert_eq!(framework_sanitizer_input_index("encodeForOS"), 1);
         assert_eq!(framework_sanitizer_input_index("getValidFileName"), 1);
         assert_eq!(framework_sanitizer_input_index("forHtml"), 0);
         assert_eq!(
             framework_sanitizer_mask("StringEscapeUtils", "escapeHtml4"),
             Some(CWE_MASK_XSS)
         );
+        // Basename-style path helpers return `".."` for `".."` and must NOT carry CWE_MASK_PATH.
+        assert_eq!(framework_sanitizer_mask("FilenameUtils", "getName"), None);
         assert_eq!(
-            framework_sanitizer_mask("FilenameUtils", "getName"),
-            Some(CWE_MASK_PATH)
+            framework_sanitizer_mask("FilenameUtils", "getBaseName"),
+            None
         );
         assert_eq!(
             framework_sanitizer_mask("StringUtils", "normalizeSpace"),
@@ -3714,9 +4347,10 @@ mod tests {
             Some(CWE_MASK_XSS)
         );
         assert_eq!(
-            framework_sanitizer_mask("POLICY", "sanitize"),
+            framework_sanitizer_mask("Sanitizers.FORMATTING", "sanitize"),
             Some(CWE_MASK_XSS)
         );
+        assert_eq!(framework_sanitizer_mask("myPolicy", "sanitize"), None);
         assert_eq!(
             framework_sanitizer_mask("HtmlEscape", "escapeHtml5"),
             Some(CWE_MASK_XSS)
@@ -3725,7 +4359,20 @@ mod tests {
             framework_sanitizer_mask("Ints", "tryParse"),
             Some(CWE_MASK_ALL_INJECTION)
         );
-        // An HTML escaper never refutes SQLi / command / path findings.
+        // Loose receiver suffixes & bare calls must never match library sanitizers.
+        for (obj, m) in [
+            ("", "htmlEscape"),
+            ("myEncode", "forHtml"),
+            ("customEncoder", "encodeForHTML"),
+            ("myStringEscapeUtils", "escapeHtml4"),
+            ("myJsoup", "clean"),
+            ("text", "escape"),
+            ("Encode", "toString"),
+            ("list", "sanitize"),
+        ] {
+            assert_eq!(framework_sanitizer_mask(obj, m), None, "{obj}.{m}");
+        }
+        // An HTML escaper never refutes SQLi / command / path / redirect findings.
         for (obj, m) in [
             ("Encode", "forHtml"),
             ("Jsoup", "clean"),
@@ -3741,10 +4388,44 @@ mod tests {
                 assert!(v.is_tainted_for(mask), "{obj}.{m} vs {mask}");
             }
         }
-        // Unrelated methods are not sanitizers.
-        assert_eq!(framework_sanitizer_mask("text", "escape"), None);
-        assert_eq!(framework_sanitizer_mask("Encode", "toString"), None);
-        assert_eq!(framework_sanitizer_mask("list", "sanitize"), None);
+    }
+
+    #[test]
+    fn spring_ldap_safe_builders_and_fixed_host_ssrf_prefix() {
+        // Safe Spring LDAP `EqualsFilter("uid", tainted).encode()` -> LDAP-sanitized, SQLi-tainted.
+        let f = eval_safe_builder_ctor("EqualsFilter", &[s("uid"), Tainted]).unwrap();
+        assert!(!f.is_tainted_for(CWE_MASK_LDAPI));
+        assert!(f.is_tainted_for(CWE_MASK_SQLI));
+        let enc = eval_safe_builder_call("ef", Some("EqualsFilter"), &f, "encode", &[]).unwrap();
+        assert!(!enc.is_tainted_for(CWE_MASK_LDAPI));
+        // Tainted attribute name in `EqualsFilter(taintedAttr, "x")` stays Tainted!
+        let bad = eval_safe_builder_ctor("EqualsFilter", &[Tainted, s("x")]).unwrap();
+        assert!(bad.is_tainted_for(CWE_MASK_LDAPI));
+        // `LdapQueryBuilder.query().where("uid").is(tainted)` -> LDAP-sanitized.
+        let q = eval_safe_builder_call("LdapQueryBuilder", None, &Unknown, "query", &[]).unwrap();
+        assert_eq!(q, SafeFor(CWE_MASK_LDAPI));
+        let w = eval_safe_builder_call("LdapQueryBuilder.query()", None, &q, "where", &[s("uid")])
+            .unwrap();
+        let pred = eval_safe_builder_call(
+            "LdapQueryBuilder.query().where(\"uid\")",
+            None,
+            &w,
+            "is",
+            &[Tainted],
+        )
+        .unwrap();
+        assert!(!pred.is_tainted_for(CWE_MASK_LDAPI));
+        assert!(pred.is_tainted_for(CWE_MASK_SQLI));
+
+        // Fixed-host SSRF prefix checks.
+        assert!(is_fixed_host_url_prefix("https://api.x/users/"));
+        assert!(is_fixed_host_url_prefix("http://internal.svc:8080/v1/"));
+        assert!(is_fixed_host_url_prefix("https://api.x/users/{id}"));
+        assert!(!is_fixed_host_url_prefix("http://{h}/x"));
+        assert!(!is_fixed_host_url_prefix("https://api.x"));
+        assert!(!is_fixed_host_url_prefix("https://"));
+        assert!(!is_fixed_host_url_prefix("https://user@api.x/"));
+        assert!(!is_fixed_host_url_prefix("/relative/path/"));
     }
 
     // ---- 12-13. Extra SQL / CQL data access libraries ----------------------------------------

@@ -350,11 +350,7 @@ impl Engine {
             tokio::fs::write(&config, "{}\n").await.map_err(io_error)?;
             trivy_args(root, cache, &report, &config, settings, excludes)
         };
-        let scope = if self.kind == EngineKind::Trivy {
-            governor::NetworkScope::OfflineLargeReport
-        } else {
-            governor::NetworkScope::Offline
-        };
+        let scope = scan_network_scope(self.kind);
         let metrics = governor::run_with_network(
             program, &args, root, cache, &output, settings, scope, cancel,
         )
@@ -797,6 +793,14 @@ async fn unpack_zip(
     })
     .await
     .map_err(|_| Error::Internal("security download worker stopped".into()))?
+}
+
+fn scan_network_scope(kind: EngineKind) -> governor::NetworkScope {
+    if kind == EngineKind::Trivy {
+        governor::NetworkScope::OfflineLargeReport
+    } else {
+        governor::NetworkScope::Offline
+    }
 }
 
 fn trivy_args(
@@ -1260,6 +1264,18 @@ mod tests {
                 );
             })
             .await;
+    }
+
+    #[test]
+    fn scan_network_scope_gives_large_report_cap_only_to_trivy() {
+        assert_eq!(
+            scan_network_scope(EngineKind::Trivy),
+            governor::NetworkScope::OfflineLargeReport
+        );
+        assert_eq!(
+            scan_network_scope(EngineKind::Opengrep),
+            governor::NetworkScope::Offline
+        );
     }
 
     fn print_metrics(run: &crate::EngineRun, start: std::time::Instant) {

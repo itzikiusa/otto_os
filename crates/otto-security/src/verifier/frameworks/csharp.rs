@@ -46,8 +46,7 @@
 //!   a zero mask, so these can only ever be confirmed, never silently dropped.
 
 use super::super::eval::{
-    cwe_to_mask, AbstractValue, CWE_MASK_ALL_INJECTION, CWE_MASK_CRLF, CWE_MASK_LDAPI,
-    CWE_MASK_PATH, CWE_MASK_XSS,
+    cwe_to_mask, AbstractValue, CWE_MASK_ALL_INJECTION, CWE_MASK_CRLF, CWE_MASK_LDAPI, CWE_MASK_XSS,
 };
 use super::{contains_any, FrameworkSinkHit, SinkArgScope};
 
@@ -86,13 +85,6 @@ const SAFE_PARAM_TYPES: &[&str] = &[
     "TimeOnly",
     "TimeSpan",
     "CancellationToken",
-];
-
-/// Non-HTTP clients that must not be treated as outbound SSRF HTTP clients.
-const NON_HTTP_CLIENTS: &[&str] = &[
-    "redis", "cache", "memcache", "mongo", "db", "sql", "s3", "blob", "queue", "cosmos", "dynamo",
-    "grpc", "ldap", "smtp", "ftp", "ssh", "mqtt", "kafka", "rabbit", "elastic", "etcd", "storage",
-    "signalr",
 ];
 
 /// Non-SQL connections/sessions that must not be treated as Dapper/ADO/ORM SQL connections.
@@ -519,6 +511,60 @@ fn is_interpolated_literal(raw: Option<&&str>) -> bool {
     })
 }
 
+/// True when the raw URL expression starts with a fixed `http://host/` or `https://host/`
+/// prefix (dynamic path/query segments on a compile-time-constant host are not SSRF).
+fn is_fixed_host_url(raw: Option<&&str>) -> bool {
+    let Some(r) = raw else {
+        return false;
+    };
+    let t = r.trim().trim_start_matches(['$', '@']);
+    let Some(after_quote) = t.strip_prefix('"') else {
+        return false;
+    };
+    let rest = after_quote
+        .strip_prefix("https://")
+        .or_else(|| after_quote.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some(slash) = rest.find('/') else {
+        return false;
+    };
+    let host = &rest[..slash];
+    !host.is_empty() && !host.contains(['{', '}', '"', '+', '@', ' ', '\t'])
+}
+
+/// True when receiver/type is an actual .NET HTTP client (`HttpClient`, `WebClient`, `RestClient`),
+/// never an arbitrary typed API client such as `orderClient` or `userClient`.
+fn is_http_client_receiver(recv_type: Option<&str>, recv: &str) -> bool {
+    if type_or_recv_is(
+        recv_type,
+        recv,
+        &[
+            "HttpClient",
+            "WebClient",
+            "RestClient",
+            "IHttpClientFactory",
+        ],
+    ) {
+        return true;
+    }
+    let seg_l = last_segment(recv)
+        .trim_start_matches('_')
+        .to_ascii_lowercase();
+    matches!(
+        seg_l.as_str(),
+        "http"
+            | "httpclient"
+            | "http_client"
+            | "webclient"
+            | "web_client"
+            | "restclient"
+            | "rest_client"
+            | "wc"
+    )
+}
+
 fn hit(
     cwe: &'static str,
     rule_id: &'static str,
@@ -730,7 +776,6 @@ pub(crate) fn cs_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
     match m {
         "HtmlEncode"
         | "HtmlAttributeEncode"
-        | "JavaScriptStringEncode"
         | "XmlEncode"
         | "XmlAttributeEncode"
         | "HtmlFormUrlEncode"
@@ -738,10 +783,10 @@ pub(crate) fn cs_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
         {
             Some(CWE_MASK_XSS)
         }
-        "UrlEncode" | "UrlPathEncode" if encoder_owner => Some(CWE_MASK_XSS | CWE_MASK_CRLF),
-        "Encode" if recv.contains("HtmlEncoder") || recv.contains("JavaScriptEncoder") => {
-            Some(CWE_MASK_XSS)
-        }
+        "UrlEncode" if encoder_owner => Some(CWE_MASK_XSS | CWE_MASK_CRLF),
+        // UrlPathEncode encodes only spaces and non-ASCII bytes — `<script>` passes through!
+        "UrlPathEncode" if encoder_owner => Some(CWE_MASK_CRLF),
+        "Encode" if recv.contains("HtmlEncoder") => Some(CWE_MASK_XSS),
         "Encode" if recv.contains("UrlEncoder") => Some(CWE_MASK_XSS | CWE_MASK_CRLF),
         "EscapeDataString" if seg == "Uri" => Some(CWE_MASK_XSS | CWE_MASK_CRLF),
         "Escape" if seg == "SecurityElement" => Some(CWE_MASK_XSS),
@@ -750,8 +795,8 @@ pub(crate) fn cs_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
         {
             Some(CWE_MASK_XSS)
         }
-        "LdapFilterEncode" | "LdapDistinguishedNameEncode" => Some(CWE_MASK_LDAPI),
-        "GetFileName" if seg == "Path" => Some(CWE_MASK_PATH),
+        // Only LDAP filter encoding escapes `*()` (DN encoders do not).
+        "LdapFilterEncode" => Some(CWE_MASK_LDAPI),
         "Parse"
             if matches!(
                 seg,
@@ -815,7 +860,7 @@ pub(crate) fn match_cs_sink(
     match_cs_orm_nosql(func_txt, m, recv, args, raw_args)
         .or_else(|| match_cs_sql(func_txt, m, recv, recv_type, raw_args))
         .or_else(|| match_cs_web(func_txt, m, recv, recv_type, args, raw_args))
-        .or_else(|| match_cs_io(func_txt, m, recv, recv_type))
+        .or_else(|| match_cs_io(func_txt, m, recv, recv_type, raw_args))
         .or_else(|| match_cs_deser_xml(func_txt, m, recv, recv_type, raw_args))
         .or_else(|| match_cs_ldap_crypto(func_txt, m, recv, recv_type, raw_args))
 }
@@ -950,7 +995,7 @@ fn match_cs_orm_nosql(
                 SinkArgScope::Index(0),
             );
         }
-        "For" if seg == "RestService" => {
+        "For" if seg == "RestService" && !is_fixed_host_url(raw_args.first()) => {
             return hit(
                 "CWE-918",
                 SSRF,
@@ -976,7 +1021,10 @@ fn match_cs_orm_nosql(
             SinkArgScope::Index(0),
         );
     }
-    if is_ctor_of(func_txt, m, &["RestClient", "RestRequest"]) && has_args {
+    if is_ctor_of(func_txt, m, &["RestClient", "RestRequest"])
+        && has_args
+        && !is_fixed_host_url(raw_args.first())
+    {
         return hit(
             "CWE-918",
             SSRF,
@@ -1157,7 +1205,7 @@ fn match_cs_web(
                 "CWE-79",
                 XSS,
                 "Tainted value written raw to the HTTP response.",
-                SinkArgScope::Index(0),
+                SinkArgScope::All,
             )
         }
         "WriteFile" | "TransmitFile" | "SendFileAsync" if is_response_receiver(recv) => hit(
@@ -1214,6 +1262,7 @@ fn match_cs_io(
     m: &str,
     recv: &str,
     recv_type: Option<&str>,
+    raw_args: &[&str],
 ) -> Option<FrameworkSinkHit> {
     const CMD: &str = "otto.verifier.csharp.command-injection";
     const PATH: &str = "otto.verifier.csharp.path-traversal";
@@ -1236,23 +1285,19 @@ fn match_cs_io(
         );
     }
     if seg == "File" || seg == "Directory" {
-        let two_paths = matches!(m, "Copy" | "Move" | "Replace");
-        let dir_op = seg == "Directory"
+        let multi_path = matches!(m, "Copy" | "Move" | "Replace");
+        let dir_search = seg == "Directory"
             && matches!(
                 m,
-                "Delete"
-                    | "CreateDirectory"
-                    | "GetFiles"
-                    | "GetDirectories"
-                    | "EnumerateFiles"
-                    | "EnumerateDirectories"
+                "GetFiles" | "GetDirectories" | "EnumerateFiles" | "EnumerateDirectories"
             );
-        if two_paths {
+        let dir_op = seg == "Directory" && matches!(m, "Delete" | "CreateDirectory");
+        if multi_path || dir_search {
             return hit(
                 "CWE-22",
                 PATH,
-                "Tainted path reaches System.IO copy/move.",
-                SinkArgScope::FirstN(2),
+                "Tainted path reaches System.IO copy/move/search.",
+                SinkArgScope::All,
             );
         }
         if dir_op || (seg == "File" && FILE_PATH_METHODS.contains(&m)) {
@@ -1273,10 +1318,10 @@ fn match_cs_io(
             SinkArgScope::Index(0),
         );
     }
-    let is_client = type_or_recv_is(recv_type, recv, &["HttpClient", "WebClient"])
-        || (lower_contains_any(seg, &["client", "http", "wc"])
-            && !lower_contains_any(seg, NON_HTTP_CLIENTS));
-    if is_client && (HTTP_CLIENT_METHODS.contains(&m) || WEB_CLIENT_METHODS.contains(&m)) {
+    if is_http_client_receiver(recv_type, recv)
+        && (HTTP_CLIENT_METHODS.contains(&m) || WEB_CLIENT_METHODS.contains(&m))
+        && !is_fixed_host_url(raw_args.first())
+    {
         return hit(
             "CWE-918",
             SSRF,
@@ -1284,7 +1329,10 @@ fn match_cs_io(
             SinkArgScope::Index(0),
         );
     }
-    if matches!(m, "Create" | "CreateHttp") && matches!(seg, "WebRequest" | "HttpWebRequest") {
+    if matches!(m, "Create" | "CreateHttp")
+        && matches!(seg, "WebRequest" | "HttpWebRequest")
+        && !is_fixed_host_url(raw_args.first())
+    {
         return hit(
             "CWE-918",
             SSRF,
@@ -1292,12 +1340,12 @@ fn match_cs_io(
             SinkArgScope::Index(0),
         );
     }
-    if is_ctor_of(func_txt, m, &["HttpRequestMessage"]) {
+    if is_ctor_of(func_txt, m, &["HttpRequestMessage"]) && !is_fixed_host_url(raw_args.get(1)) {
         return hit(
             "CWE-918",
             SSRF,
             "Tainted URL reaches HttpRequestMessage.",
-            SinkArgScope::Index(1),
+            SinkArgScope::All,
         );
     }
     None
@@ -1357,20 +1405,9 @@ fn match_cs_deser_xml(
             SinkArgScope::Unconditional,
         );
     }
+    // XmlDocument.XmlResolver defaults to null on .NET Framework 4.5.2+ and all .NET Core/.NET
+    // versions, so Load/LoadXml is safe by default; only explicit DtdProcessing.Parse is XXE.
     let seg = last_segment(recv);
-    let is_xml_doc = recv_type
-        .is_some_and(|t| t.ends_with("XmlDocument") || t.ends_with("XmlDataDocument"))
-        || (lower_contains_any(seg, &["xml"])
-            && !lower_contains_any(seg, &["xdoc", "xelement", "reader"]))
-        || matches!(seg, "doc" | "_doc" | "document" | "xmlDoc");
-    if matches!(m, "LoadXml" | "Load") && is_xml_doc {
-        return hit(
-            "CWE-611",
-            XXE,
-            "Tainted XML parsed by System.Xml.XmlDocument (external entity resolution).",
-            SinkArgScope::Index(0),
-        );
-    }
     if m == "Create" && seg == "XmlReader" && raw_any_contains(raw_args, &["DtdProcessing.Parse"]) {
         return hit(
             "CWE-611",
@@ -1434,7 +1471,7 @@ fn match_cs_ldap_crypto(
             "CWE-90",
             LDAP,
             "Tainted LDAP base/filter reaches SearchRequest.",
-            SinkArgScope::FirstN(2),
+            SinkArgScope::All,
         );
     }
     if matches!(m, "FindOne" | "FindAll")
@@ -1625,6 +1662,10 @@ mod tests {
         assert!(is_cs_source_call("Request.Form.GetValues", "GetValues"));
         assert_eq!(cwe(sink("Response.Write", "Write")), "CWE-79");
         assert_eq!(
+            sink("Response.Write", "Write").unwrap().scope,
+            SinkArgScope::All
+        );
+        assert_eq!(
             cwe(sink("HttpContext.Current.Response.Write", "Write")),
             "CWE-79"
         );
@@ -1634,6 +1675,18 @@ mod tests {
         assert_eq!(
             cs_sanitizer_mask("HttpUtility.HtmlEncode", "HtmlEncode"),
             Some(CWE_MASK_XSS)
+        );
+        // UrlPathEncode encodes only spaces & non-ASCII (`<script>` passes through) -> CRLF only!
+        assert_eq!(
+            cs_sanitizer_mask("HttpUtility.UrlPathEncode", "UrlPathEncode"),
+            Some(CWE_MASK_CRLF)
+        );
+        assert_eq!(
+            cs_sanitizer_mask(
+                "HttpUtility.JavaScriptStringEncode",
+                "JavaScriptStringEncode"
+            ),
+            None
         );
         assert_eq!(
             cs_sanitizer_mask("AntiXssEncoder.HtmlEncode", "HtmlEncode"),
@@ -1826,32 +1879,65 @@ mod tests {
             cwe(sink("System.Diagnostics.Process.Start", "Start")),
             "CWE-78"
         );
-        assert_eq!(
-            cwe(sink("new ProcessStartInfo", "ProcessStartInfo")),
-            "CWE-78"
-        );
+        let psi = sink("new ProcessStartInfo", "ProcessStartInfo").unwrap();
+        assert_eq!((psi.cwe, psi.scope), ("CWE-78", SinkArgScope::All));
         assert!(sink("timer.Start", "Start").is_none());
         for m in ["ReadAllText", "WriteAllText", "Open", "OpenRead", "Delete"] {
             assert_eq!(cwe(sink(&format!("File.{m}"), m)), "CWE-22", "{m}");
         }
+        assert_eq!(sink("File.Copy", "Copy").unwrap().scope, SinkArgScope::All);
         assert_eq!(
-            sink("File.Copy", "Copy").unwrap().scope,
-            SinkArgScope::FirstN(2)
+            sink("File.Replace", "Replace").unwrap().scope,
+            SinkArgScope::All
         );
         assert_eq!(
             cwe(sink("System.IO.File.ReadAllBytes", "ReadAllBytes")),
             "CWE-22"
         );
         assert_eq!(cwe(sink("new FileStream", "FileStream")), "CWE-22");
-        assert_eq!(cwe(sink("Directory.GetFiles", "GetFiles")), "CWE-22");
+        assert_eq!(
+            sink("Directory.GetFiles", "GetFiles").unwrap().scope,
+            SinkArgScope::All
+        );
         assert!(sink("File.Exists", "Exists").is_none());
         let h = sink("_httpClient.GetAsync", "GetAsync").unwrap();
         assert_eq!((h.cwe, h.mask), ("CWE-918", 0));
         assert!(
             h.mask == 0 && AbstractValue::Sanitized(CWE_MASK_ALL_INJECTION).is_tainted_for(h.mask)
         );
+        // Arbitrary typed API clients must NOT fire SSRF; only actual HttpClient/WebClient/RestClient.
+        assert!(sink("orderClient.GetAsync", "GetAsync").is_none());
+        assert!(sink("userApiClient.GetAsync", "GetAsync").is_none());
+        assert!(sink("client.GetStringAsync", "GetStringAsync").is_none());
         assert_eq!(
-            cwe(sink("client.GetStringAsync", "GetStringAsync")),
+            cwe(match_cs_sink(
+                "client.GetStringAsync",
+                "GetStringAsync",
+                Some("HttpClient"),
+                &[AbstractValue::Tainted],
+                &["url"],
+            )),
+            "CWE-918"
+        );
+        // Fixed-host URL prefixes (only path/query dynamic) must NOT fire SSRF.
+        assert!(sink_raw(
+            "_httpClient.GetAsync",
+            "GetAsync",
+            &["\"https://api.example.com/users/\" + id"]
+        )
+        .is_none());
+        assert!(sink_raw(
+            "_httpClient.GetAsync",
+            "GetAsync",
+            &["$\"https://api.example.com/users/{id}\""]
+        )
+        .is_none());
+        assert_eq!(
+            cwe(sink_raw(
+                "_httpClient.GetAsync",
+                "GetAsync",
+                &["\"https://\" + host + \"/x\""]
+            )),
             "CWE-918"
         );
         assert_eq!(
@@ -1861,10 +1947,8 @@ mod tests {
         assert_eq!(cwe(sink("wc.DownloadString", "DownloadString")), "CWE-918");
         assert_eq!(cwe(sink("WebRequest.Create", "Create")), "CWE-918");
         assert!(sink("cache.GetAsync", "GetAsync").is_none());
-        assert_eq!(
-            cs_sanitizer_mask("Path.GetFileName", "GetFileName"),
-            Some(CWE_MASK_PATH)
-        );
+        // Path.GetFileName("..") returns ".." -> NOT a CWE-22 sanitizer!
+        assert_eq!(cs_sanitizer_mask("Path.GetFileName", "GetFileName"), None);
         assert_eq!(
             cs_sanitizer_mask("int.Parse", "Parse"),
             Some(CWE_MASK_ALL_INJECTION)
@@ -1941,19 +2025,10 @@ mod tests {
     // 10. System.Xml
     #[test]
     fn system_xml() {
-        let h = sink("xmlDoc.LoadXml", "LoadXml").unwrap();
-        assert_eq!((h.cwe, h.mask), ("CWE-611", CWE_MASK_XXE));
-        assert_eq!(cwe(sink("doc.Load", "Load")), "CWE-611");
-        assert_eq!(
-            cwe(match_cs_sink(
-                "d.Load",
-                "Load",
-                Some("XmlDocument"),
-                &[],
-                &[]
-            )),
-            "CWE-611"
-        );
+        // XmlDocument.XmlResolver defaults to null on .NET Core / .NET 5+ -> NOT flagged as XXE.
+        assert!(sink("xmlDoc.LoadXml", "LoadXml").is_none());
+        assert!(sink("doc.Load", "Load").is_none());
+        assert!(match_cs_sink("d.Load", "Load", Some("XmlDocument"), &[], &[]).is_none());
         assert!(sink("Assembly.Load", "Load").is_none());
         assert!(sink("XDocument.Load", "Load").is_none());
         let h = sink("root.SelectNodes", "SelectNodes").unwrap();
@@ -1965,17 +2040,16 @@ mod tests {
             sink("users.Select", "Select").is_none(),
             "LINQ Select is never XPath"
         );
-        assert_eq!(
-            cwe(sink_raw(
-                "XmlReader.Create",
-                "Create",
-                &[
-                    "s",
-                    "new XmlReaderSettings { DtdProcessing = DtdProcessing.Parse }"
-                ]
-            )),
-            "CWE-611"
-        );
+        let xxe = sink_raw(
+            "XmlReader.Create",
+            "Create",
+            &[
+                "s",
+                "new XmlReaderSettings { DtdProcessing = DtdProcessing.Parse }",
+            ],
+        )
+        .unwrap();
+        assert_eq!((xxe.cwe, xxe.mask), ("CWE-611", CWE_MASK_XXE));
         assert!(sink_raw("XmlReader.Create", "Create", &["s"]).is_none());
     }
 
@@ -1992,6 +2066,17 @@ mod tests {
         assert_eq!(
             cs_sanitizer_mask("Encoder.LdapFilterEncode", "LdapFilterEncode"),
             Some(CWE_MASK_LDAPI)
+        );
+        assert_eq!(
+            cs_sanitizer_mask(
+                "Encoder.LdapDistinguishedNameEncode",
+                "LdapDistinguishedNameEncode"
+            ),
+            None
+        );
+        assert_eq!(
+            sink("new SearchRequest", "SearchRequest").unwrap().scope,
+            SinkArgScope::All
         );
         for (f, m) in [
             ("MD5.Create", "Create"),

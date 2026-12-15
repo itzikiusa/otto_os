@@ -270,6 +270,7 @@ pub(crate) struct Env {
     pub(crate) lists: HashMap<String, ListState>,
     pub(crate) maps: HashMap<String, MapState>,
     pub(crate) var_types: HashMap<String, String>,
+    pub(crate) var_pkgs: HashMap<String, String>,
     pub(crate) obj_concrete: HashMap<String, String>,
     pub(crate) obj_has_request: HashSet<String>,
     pub(crate) builders: HashMap<String, AbstractValue>,
@@ -320,10 +321,15 @@ impl Env {
         for (k, v) in &other.var_types {
             out.var_types.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        out.obj_concrete = self.obj_concrete.clone();
-        for (k, v) in &other.obj_concrete {
-            if out.obj_concrete.get(k) != Some(v) {
-                out.obj_concrete.remove(k);
+        out.var_pkgs = self.var_pkgs.clone();
+        for (k, v) in &other.var_pkgs {
+            if out.var_pkgs.get(k) != Some(v) {
+                out.var_pkgs.remove(k);
+            }
+        }
+        for (k, v) in &self.obj_concrete {
+            if other.obj_concrete.get(k) == Some(v) {
+                out.obj_concrete.insert(k.clone(), v.clone());
             }
         }
         out.obj_has_request = self
@@ -499,7 +505,9 @@ pub(crate) struct MethodEvaluator<'a> {
     same_file_cache: SameFileCache,
     analysis: MethodAnalysis,
     return_val: Option<AbstractValue>,
-    return_concrete_class: Option<String>,
+    /// Three-state join for returned concrete class: `None` = no return seen yet,
+    /// `Some(Some(cls))` = all returns agreed on exact `cls`, `Some(None)` = disagreed/unknown.
+    return_concrete_class: Option<Option<String>>,
 }
 
 impl<'a> MethodEvaluator<'a> {
@@ -561,16 +569,23 @@ impl<'a> MethodEvaluator<'a> {
                     if !name.is_empty() {
                         let simple = simple_type_name(&ty);
                         env.var_types.insert(name.clone(), simple.clone());
+                        if let Some(pkg) = super::frameworks::java::extract_type_package(&ty) {
+                            env.var_pkgs.insert(name.clone(), pkg);
+                        }
                         let param_txt = self.text(child);
                         let is_annotated_src =
                             super::frameworks::java::is_annotated_source_param(param_txt);
-                        env.vars.entry(name).or_insert_with(|| {
-                            if simple == "Cookie" || is_annotated_src {
-                                AbstractValue::Tainted
-                            } else {
-                                AbstractValue::Unknown
-                            }
-                        });
+                        let init_val = if simple == "Cookie" || is_annotated_src {
+                            AbstractValue::Tainted
+                        } else {
+                            AbstractValue::Unknown
+                        };
+                        if ty.contains('[') || child.kind() == "spread_parameter" {
+                            env.lists
+                                .entry(name.clone())
+                                .or_insert_with(|| ListState::Opaque(init_val.clone()));
+                        }
+                        env.vars.entry(name).or_insert(init_val);
                     }
                 }
             }
@@ -578,7 +593,11 @@ impl<'a> MethodEvaluator<'a> {
         if let Some(body) = method_node.child_by_field_name("body") {
             let _ = self.exec_stmt(body, &mut env);
         }
-        (self.analysis, self.return_val, self.return_concrete_class)
+        (
+            self.analysis,
+            self.return_val,
+            self.return_concrete_class.flatten(),
+        )
     }
 
     fn text(&self, node: Node<'a>) -> &'a str {
@@ -660,10 +679,13 @@ impl<'a> MethodEvaluator<'a> {
             }
             "local_variable_declaration" => {
                 self.mark_line(node);
-                let ty = node
+                let raw_ty = node
                     .child_by_field_name("type")
-                    .map(|n| simple_type_name(self.text(n)))
+                    .map(|n| self.text(n).to_owned())
                     .unwrap_or_default();
+                let ty = simple_type_name(&raw_ty);
+                let is_array = raw_ty.contains('[');
+                let pkg = super::frameworks::java::extract_type_package(&raw_ty);
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     if child.kind() == "variable_declarator" {
@@ -674,9 +696,22 @@ impl<'a> MethodEvaluator<'a> {
                         if !ty.is_empty() {
                             env.var_types.insert(name.clone(), ty.clone());
                         }
-                        if let Some(val_node) = child.child_by_field_name("value") {
-                            self.assign_var(&name, &ty, val_node, env);
+                        if let Some(ref p) = pkg {
+                            env.var_pkgs.insert(name.clone(), p.clone());
                         } else {
+                            env.var_pkgs.remove(&name);
+                        }
+                        if let Some(val_node) = child.child_by_field_name("value") {
+                            self.assign_var(&name, &raw_ty, val_node, env);
+                        } else {
+                            env.obj_concrete.remove(&name);
+                            env.normalized_vars.remove(&name);
+                            if is_array {
+                                env.lists.insert(
+                                    name.clone(),
+                                    ListState::Opaque(AbstractValue::Unknown),
+                                );
+                            }
                             env.vars.insert(name, AbstractValue::Unknown);
                         }
                     }
@@ -693,9 +728,12 @@ impl<'a> MethodEvaluator<'a> {
             "return_statement" => {
                 self.mark_line(node);
                 if let Some(expr) = node.named_child(0) {
-                    if let Some(concrete) = self.extract_concrete_class(expr, env) {
-                        self.return_concrete_class = Some(concrete);
-                    }
+                    let concrete = self.extract_concrete_class(expr, env);
+                    self.return_concrete_class = match (&self.return_concrete_class, concrete) {
+                        (None, c) => Some(c),
+                        (Some(Some(prev)), Some(cur)) if prev == &cur => Some(Some(cur)),
+                        _ => Some(None),
+                    };
                     let val = self.eval_expr(expr, env);
                     self.return_val = Some(match &self.return_val {
                         Some(prev) => prev.join(&val),
@@ -706,6 +744,9 @@ impl<'a> MethodEvaluator<'a> {
             }
             "break_statement" | "continue_statement" => {
                 self.mark_line(node);
+                if node.named_child_count() > 0 {
+                    self.analysis.incomplete = true;
+                }
                 FlowAction::Break
             }
             "throw_statement" => {
@@ -784,6 +825,17 @@ impl<'a> MethodEvaluator<'a> {
                                 *env = env_then;
                                 act_then
                             }
+                            (FlowAction::Break, FlowAction::Break) => {
+                                *env = env_then.join(&env_else);
+                                FlowAction::Break
+                            }
+                            (FlowAction::Break, _) | (_, FlowAction::Break) => {
+                                if self.in_loop_depth == 0 {
+                                    self.analysis.incomplete = true;
+                                }
+                                *env = env_then.join(&env_else);
+                                FlowAction::Continue
+                            }
                             _ => {
                                 *env = env_then.join(&env_else);
                                 FlowAction::Continue
@@ -836,6 +888,14 @@ impl<'a> MethodEvaluator<'a> {
                     if child.kind() == "catch_clause" {
                         if let Some(cb) = child.child_by_field_name("body") {
                             let mut catch_env = catch_base.clone();
+                            let mut cc = child.walk();
+                            for ch in child.named_children(&mut cc) {
+                                if ch.kind() == "catch_formal_parameter" {
+                                    if let Some(pn) = ch.child_by_field_name("name") {
+                                        clear_var_to_unknown(self.text(pn), &mut catch_env);
+                                    }
+                                }
+                            }
                             let _ = self.exec_stmt(cb, &mut catch_env);
                             *env = env.join(&catch_env);
                         }
@@ -864,6 +924,8 @@ impl<'a> MethodEvaluator<'a> {
                             env.var_types
                                 .insert(name.clone(), simple_type_name(self.text(ty_n)));
                         }
+                        env.obj_concrete.remove(&name);
+                        env.normalized_vars.remove(&name);
                         env.vars.insert(name, iterable_val);
                     }
                 }
@@ -891,8 +953,11 @@ impl<'a> MethodEvaluator<'a> {
                 FlowAction::Continue
             }
             "labeled_statement" => {
+                // Labeled `break`/`continue` targets can skip arbitrary trailing statements in
+                // the block; disable refutation while still running the body for recall.
+                self.analysis.incomplete = true;
                 if let Some(stmt) = node.named_child(1) {
-                    return self.exec_stmt(stmt, env);
+                    let _ = self.exec_stmt(stmt, env);
                 }
                 FlowAction::Continue
             }
@@ -922,6 +987,7 @@ impl<'a> MethodEvaluator<'a> {
                             let name = self.text(left);
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
+                            env.obj_concrete.remove(name);
                             if env.lists.contains_key(name) {
                                 env.lists.insert(
                                     name.to_owned(),
@@ -957,6 +1023,7 @@ impl<'a> MethodEvaluator<'a> {
                             let name = self.text(id);
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
+                            env.obj_concrete.remove(name);
                         }
                     }
                 }
@@ -966,6 +1033,7 @@ impl<'a> MethodEvaluator<'a> {
                         if env.vars.contains_key(name) {
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
+                            env.obj_concrete.remove(name);
                         }
                     }
                 }
@@ -1128,6 +1196,7 @@ impl<'a> MethodEvaluator<'a> {
         let mut cursor = grp.walk();
         for ch in grp.named_children(&mut cursor) {
             if ch.kind() == "switch_label" {
+                self.bind_switch_label_patterns(ch, env);
                 continue;
             }
             let act = self.exec_stmt(ch, env);
@@ -1138,10 +1207,35 @@ impl<'a> MethodEvaluator<'a> {
         FlowAction::Continue
     }
 
+    fn bind_switch_label_patterns(&mut self, label: Node<'a>, env: &mut Env) {
+        let mut stack = vec![label];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > MAX_PREPASS_NODES {
+                self.analysis.incomplete = true;
+                return;
+            }
+            if matches!(cur.kind(), "type_pattern" | "record_pattern" | "guard") {
+                self.analysis.incomplete = true;
+                if let Some(name_n) = cur.child_by_field_name("name") {
+                    clear_var_to_unknown(self.text(name_n), env);
+                }
+            }
+            let mut c = cur.walk();
+            for ch in cur.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+    }
+
     fn extract_concrete_class(&self, mut expr: Node<'a>, env: &Env) -> Option<String> {
         for _ in 0..MAX_GUARD_DEPTH {
             match expr.kind() {
                 "object_creation_expression" => {
+                    if has_class_body(expr).is_some() {
+                        return None;
+                    }
                     return expr
                         .child_by_field_name("type")
                         .map(|n| simple_type_name(self.text(n)));
@@ -1156,7 +1250,9 @@ impl<'a> MethodEvaluator<'a> {
         None
     }
 
-    fn assign_var(&mut self, name: &str, declared_ty: &str, val_node: Node<'a>, env: &mut Env) {
+    fn assign_var(&mut self, name: &str, raw_ty: &str, val_node: Node<'a>, env: &mut Env) {
+        let declared_ty = simple_type_name(raw_ty);
+        let is_array = raw_ty.contains('[');
         let mut concrete = self.extract_concrete_class(val_node, env);
         if concrete.is_none()
             && val_node.kind() == "method_invocation"
@@ -1168,9 +1264,15 @@ impl<'a> MethodEvaluator<'a> {
             ) {
                 if let Some(cls) = self.resolve_receiver_class(obj, env) {
                     let exact = self.is_exact_concrete_receiver(obj, env);
-                    if let Some((_, ret_concrete)) =
-                        self.invoke_project_method(&cls, self.text(mname), &[], false, exact)
-                    {
+                    let explicit_pkg = self.explicit_receiver_package(obj, env);
+                    if let Some((_, ret_concrete)) = self.invoke_project_method(
+                        &cls,
+                        explicit_pkg.as_deref(),
+                        self.text(mname),
+                        &[],
+                        false,
+                        exact,
+                    ) {
                         concrete = ret_concrete;
                     }
                 }
@@ -1178,6 +1280,8 @@ impl<'a> MethodEvaluator<'a> {
         }
         if let Some(cls) = concrete {
             env.obj_concrete.insert(name.to_owned(), cls);
+        } else {
+            env.obj_concrete.remove(name);
         }
 
         if val_node.kind() == "object_creation_expression" {
@@ -1185,19 +1289,22 @@ impl<'a> MethodEvaluator<'a> {
                 .child_by_field_name("type")
                 .map(|n| simple_type_name(self.text(n)))
                 .unwrap_or_default();
-            let args = self.eval_arg_list(val_node.child_by_field_name("arguments"), env);
-            self.widen_escaped_args(val_node.child_by_field_name("arguments"), env);
+            let arg_list = val_node.child_by_field_name("arguments");
+            let args = self.eval_arg_list(arg_list, env);
+            self.widen_escaped_subtree(arg_list, env);
+            if let Some(body) = has_class_body(val_node) {
+                self.analysis.incomplete = true;
+                self.widen_escaped_subtree(Some(body), env);
+            }
             let line = self.line_of(val_node);
-            self.check_constructor_sink(line, &ctor_ty, &args);
+            self.check_constructor_sink(line, &ctor_ty, arg_list, &args, env);
 
-            let has_req_arg = val_node
-                .child_by_field_name("arguments")
-                .is_some_and(|al| self.args_contain_request(al, env));
+            let has_req_arg = arg_list.is_some_and(|al| self.args_contain_request(al, env));
             if has_req_arg {
                 env.obj_has_request.insert(name.to_owned());
             }
 
-            if is_list_type(&ctor_ty) || is_list_type(declared_ty) {
+            if is_list_type(&ctor_ty) || is_list_type(&declared_ty) {
                 let state = if args.is_empty() {
                     ListState::Known(Vec::new())
                 } else {
@@ -1212,7 +1319,7 @@ impl<'a> MethodEvaluator<'a> {
                 env.vars.remove(name);
                 return;
             }
-            if is_map_type(&ctor_ty) || is_map_type(declared_ty) {
+            if is_map_type(&ctor_ty) || is_map_type(&declared_ty) {
                 let state = if args.is_empty() {
                     MapState::Known(HashMap::new())
                 } else {
@@ -1242,12 +1349,23 @@ impl<'a> MethodEvaluator<'a> {
                 env.vars.insert(name.to_owned(), init);
                 return;
             }
+            if let Some(safe_v) = super::frameworks::java::eval_safe_builder_ctor(&ctor_ty, &args) {
+                env.vars.insert(name.to_owned(), safe_v);
+                return;
+            }
             let v = if has_req_arg || args.iter().any(AbstractValue::is_any_tainted) {
                 AbstractValue::Tainted
+            } else if ctor_ty == "File" {
+                super::frameworks::java::join_const_path_args(&args).unwrap_or_else(|| {
+                    if !args.is_empty() && args.iter().all(AbstractValue::is_always_safe) {
+                        AbstractValue::Clean
+                    } else {
+                        AbstractValue::Unknown
+                    }
+                })
             } else if matches!(
                 ctor_ty.as_str(),
-                "File"
-                    | "Integer"
+                "Integer"
                     | "Long"
                     | "Short"
                     | "Byte"
@@ -1361,13 +1479,18 @@ impl<'a> MethodEvaluator<'a> {
         // `Normalizer.normalize(...)` and never `base.getCanonicalPath() + "/" + name`.
         let is_normalized_rhs = self.is_canonical_path_expr(val_node, env);
         let val = self.eval_expr(val_node, env);
-        env.vars.insert(name.to_owned(), val);
+        if is_array {
+            env.lists.insert(name.to_owned(), ListState::Opaque(val));
+            env.vars.remove(name);
+        } else {
+            env.vars.insert(name.to_owned(), val);
+            env.lists.remove(name);
+        }
         if is_normalized_rhs {
             env.normalized_vars.insert(name.to_owned());
         } else {
             env.normalized_vars.remove(name);
         }
-        env.lists.remove(name);
         env.maps.remove(name);
         env.builders.remove(name);
     }
@@ -1445,35 +1568,7 @@ impl<'a> MethodEvaluator<'a> {
                 .map(AbstractValue::ConstStr)
                 .unwrap_or(AbstractValue::Clean),
             "identifier" => env.get_var(self.text(node)),
-            "field_access" => {
-                let obj = node
-                    .child_by_field_name("object")
-                    .map(|n| self.text(n))
-                    .unwrap_or("");
-                let field = node
-                    .child_by_field_name("field")
-                    .map(|n| self.text(n))
-                    .unwrap_or("");
-                if field == "length" {
-                    if let Some(ListState::Known(items)) = env.lists.get(obj) {
-                        return AbstractValue::ConstInt(items.len() as i64);
-                    }
-                    return AbstractValue::Clean;
-                }
-                // Known read-only JDK static constants only; never alias `u.name` or `this.name`
-                // to a local variable of the same name!
-                if matches!(
-                    (obj, field),
-                    (
-                        "File",
-                        "separator" | "pathSeparator" | "separatorChar" | "pathSeparatorChar"
-                    ) | ("StandardCharsets", _)
-                        | ("Collections", "EMPTY_LIST" | "EMPTY_MAP" | "EMPTY_SET")
-                ) {
-                    return AbstractValue::Clean;
-                }
-                AbstractValue::Unknown
-            }
+            "field_access" => self.eval_field_access(node, env),
             "array_access" => {
                 let arr_node = node.child_by_field_name("array");
                 let idx_node = node.child_by_field_name("index");
@@ -1506,10 +1601,20 @@ impl<'a> MethodEvaluator<'a> {
                     .map(|n| self.eval_expr(n, env))
                     .unwrap_or(AbstractValue::Unknown);
                 match (op, operand) {
-                    ("-", AbstractValue::ConstInt(n)) => AbstractValue::ConstInt(n.wrapping_neg()),
+                    ("-", AbstractValue::ConstInt(n)) => {
+                        if n == i64::from(i32::MAX) + 1 {
+                            AbstractValue::ConstInt(i64::from(i32::MIN))
+                        } else {
+                            i32::try_from(n)
+                                .map(|x| AbstractValue::ConstInt(i64::from(x.wrapping_neg())))
+                                .unwrap_or(AbstractValue::Clean)
+                        }
+                    }
                     ("+", AbstractValue::ConstInt(n)) => AbstractValue::ConstInt(n),
                     ("!", AbstractValue::ConstBool(b)) => AbstractValue::ConstBool(!b),
-                    ("~", AbstractValue::ConstInt(n)) => AbstractValue::ConstInt(!n),
+                    ("~", AbstractValue::ConstInt(n)) => i32::try_from(n)
+                        .map(|x| AbstractValue::ConstInt(i64::from(!x)))
+                        .unwrap_or(AbstractValue::Clean),
                     (_, v) if v.is_always_safe() => AbstractValue::Clean,
                     (_, v) => v,
                 }
@@ -1545,6 +1650,29 @@ impl<'a> MethodEvaluator<'a> {
                     .child_by_field_name("left")
                     .map(|n| self.eval_expr(n, env))
                     .unwrap_or(AbstractValue::Unknown);
+                if op == "&&" || op == "||" {
+                    let short_circuit = (op == "&&" && left == AbstractValue::ConstBool(false))
+                        || (op == "||" && left == AbstractValue::ConstBool(true));
+                    if short_circuit {
+                        return left;
+                    }
+                    let always_runs = (op == "&&" && left == AbstractValue::ConstBool(true))
+                        || (op == "||" && left == AbstractValue::ConstBool(false));
+                    let right = if always_runs {
+                        node.child_by_field_name("right")
+                            .map(|n| self.eval_expr(n, env))
+                            .unwrap_or(AbstractValue::Unknown)
+                    } else {
+                        let mut rhs_env = env.clone();
+                        let r = node
+                            .child_by_field_name("right")
+                            .map(|n| self.eval_expr(n, &mut rhs_env))
+                            .unwrap_or(AbstractValue::Unknown);
+                        *env = env.join(&rhs_env);
+                        r
+                    };
+                    return eval_binary(op, &left, &right);
+                }
                 let right = node
                     .child_by_field_name("right")
                     .map(|n| self.eval_expr(n, env))
@@ -1566,12 +1694,15 @@ impl<'a> MethodEvaluator<'a> {
                         .map(|n| self.eval_expr(n, env))
                         .unwrap_or(AbstractValue::Unknown),
                     _ => {
+                        let mut env_a = env.clone();
+                        let mut env_b = env.clone();
                         let a = cons
-                            .map(|n| self.eval_expr(n, env))
+                            .map(|n| self.eval_expr(n, &mut env_a))
                             .unwrap_or(AbstractValue::Unknown);
                         let b = alt
-                            .map(|n| self.eval_expr(n, env))
+                            .map(|n| self.eval_expr(n, &mut env_b))
                             .unwrap_or(AbstractValue::Unknown);
+                        *env = env_a.join(&env_b);
                         a.join(&b)
                     }
                 }
@@ -1598,11 +1729,14 @@ impl<'a> MethodEvaluator<'a> {
                     let rhs = self.eval_expr(right, env);
                     let base_op = op.trim_end_matches('=');
                     let new_val = eval_binary(base_op, &cur, &rhs);
+                    env.normalized_vars.remove(&var);
+                    env.obj_concrete.remove(&var);
                     env.vars.insert(var, new_val.clone());
                     return new_val;
                 }
                 if left.kind() == "array_access" {
                     let val = self.eval_expr(right, env);
+                    self.widen_escaped_subtree(Some(right), env);
                     if let (Some(arr), Some(idx_n)) = (
                         left.child_by_field_name("array"),
                         left.child_by_field_name("index"),
@@ -1640,17 +1774,24 @@ impl<'a> MethodEvaluator<'a> {
                     }
                     return val;
                 }
-                self.eval_expr(right, env)
+                let val = self.eval_expr(right, env);
+                self.widen_escaped_subtree(Some(right), env);
+                val
             }
             "object_creation_expression" => {
                 let ctor_ty = node
                     .child_by_field_name("type")
                     .map(|n| simple_type_name(self.text(n)))
                     .unwrap_or_default();
-                let args = self.eval_arg_list(node.child_by_field_name("arguments"), env);
-                self.widen_escaped_args(node.child_by_field_name("arguments"), env);
+                let arg_list = node.child_by_field_name("arguments");
+                let args = self.eval_arg_list(arg_list, env);
+                self.widen_escaped_subtree(arg_list, env);
+                if let Some(body) = has_class_body(node) {
+                    self.analysis.incomplete = true;
+                    self.widen_escaped_subtree(Some(body), env);
+                }
                 let line = self.line_of(node);
-                self.check_constructor_sink(line, &ctor_ty, &args);
+                self.check_constructor_sink(line, &ctor_ty, arg_list, &args, env);
                 if matches!(
                     ctor_ty.as_str(),
                     "String" | "StringBuilder" | "StringBuffer"
@@ -1660,12 +1801,24 @@ impl<'a> MethodEvaluator<'a> {
                         .cloned()
                         .unwrap_or(AbstractValue::ConstStr(String::new()));
                 }
+                if let Some(safe_v) =
+                    super::frameworks::java::eval_safe_builder_ctor(&ctor_ty, &args)
+                {
+                    return safe_v;
+                }
                 if args.iter().any(AbstractValue::is_any_tainted) {
                     AbstractValue::Tainted
+                } else if ctor_ty == "File" {
+                    super::frameworks::java::join_const_path_args(&args).unwrap_or_else(|| {
+                        if !args.is_empty() && args.iter().all(AbstractValue::is_always_safe) {
+                            AbstractValue::Clean
+                        } else {
+                            AbstractValue::Unknown
+                        }
+                    })
                 } else if matches!(
                     ctor_ty.as_str(),
-                    "File"
-                        | "Integer"
+                    "Integer"
                         | "Long"
                         | "Short"
                         | "Byte"
@@ -1686,14 +1839,29 @@ impl<'a> MethodEvaluator<'a> {
                 if let Some(id) = node.named_child(0) {
                     if id.kind() == "identifier" {
                         let name = self.text(id).to_owned();
+                        let txt = self.text(node);
+                        let is_inc = txt.contains("++");
+                        let is_prefix = txt.trim_start().starts_with("++")
+                            || txt.trim_start().starts_with("--");
+                        env.normalized_vars.remove(&name);
+                        env.obj_concrete.remove(&name);
                         if let Some(AbstractValue::ConstInt(n)) = env.vars.get(&name).cloned() {
-                            let next = if self.text(node).contains("++") {
-                                n.wrapping_add(1)
+                            let next_val = i32::try_from(n)
+                                .map(|x| {
+                                    let r = if is_inc {
+                                        x.wrapping_add(1)
+                                    } else {
+                                        x.wrapping_sub(1)
+                                    };
+                                    AbstractValue::ConstInt(i64::from(r))
+                                })
+                                .unwrap_or(AbstractValue::Clean);
+                            env.vars.insert(name, next_val.clone());
+                            return if is_prefix {
+                                next_val
                             } else {
-                                n.wrapping_sub(1)
+                                AbstractValue::ConstInt(n)
                             };
-                            env.vars.insert(name, AbstractValue::ConstInt(next));
-                            return AbstractValue::ConstInt(next);
                         }
                         env.vars.insert(name, AbstractValue::Clean);
                     }
@@ -1706,6 +1874,7 @@ impl<'a> MethodEvaluator<'a> {
                 if let Some(l) = node.child_by_field_name("left") {
                     let _ = self.eval_expr(l, env);
                 }
+                self.bind_instanceof_pattern(node, env);
                 AbstractValue::Unknown
             }
             "array_creation_expression" => {
@@ -1716,6 +1885,7 @@ impl<'a> MethodEvaluator<'a> {
                         for elem in ch.named_children(&mut ic) {
                             let _ = self.eval_expr(elem, env);
                         }
+                        self.widen_escaped_subtree(Some(ch), env);
                     }
                 }
                 AbstractValue::Unknown
@@ -1729,14 +1899,104 @@ impl<'a> MethodEvaluator<'a> {
         }
     }
 
+    fn eval_field_access(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
+        let obj_node = node.child_by_field_name("object");
+        let obj = obj_node.map(|n| self.text(n)).unwrap_or("");
+        let field = node
+            .child_by_field_name("field")
+            .map(|n| self.text(n))
+            .unwrap_or("");
+        // Known read-only JDK static constants only; never alias `u.name` or `this.name`.
+        if matches!(
+            (obj, field),
+            (
+                "File",
+                "separator" | "pathSeparator" | "separatorChar" | "pathSeparatorChar"
+            ) | ("StandardCharsets", _)
+                | ("Collections", "EMPTY_LIST" | "EMPTY_MAP" | "EMPTY_SET")
+        ) {
+            return AbstractValue::Clean;
+        }
+        let obj_val = if let Some(o) = obj_node {
+            let class_seg = obj.rsplit('.').next().unwrap_or(obj);
+            let is_static_ref = matches!(o.kind(), "identifier" | "field_access")
+                && !env.vars.contains_key(obj)
+                && !env.lists.contains_key(obj)
+                && !env.maps.contains_key(obj)
+                && !env.builders.contains_key(obj)
+                && class_seg
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase());
+            if is_static_ref {
+                AbstractValue::Unknown
+            } else {
+                self.eval_expr(o, env)
+            }
+        } else {
+            AbstractValue::Unknown
+        };
+        if field == "length" {
+            if let Some(ListState::Known(items)) = env.lists.get(obj) {
+                return AbstractValue::ConstInt(items.len() as i64);
+            }
+            let is_known_array_expr = env.lists.contains_key(obj)
+                || matches!(obj_val, AbstractValue::ConstStr(_))
+                || obj_node.is_some_and(|o| {
+                    o.kind() == "array_creation_expression"
+                        || (o.kind() == "method_invocation"
+                            && matches!(
+                                o.child_by_field_name("name").map(|n| self.text(n)),
+                                Some("toCharArray" | "getBytes" | "split")
+                            ))
+                });
+            return if is_known_array_expr {
+                AbstractValue::Clean
+            } else {
+                AbstractValue::Unknown
+            };
+        }
+        AbstractValue::Unknown
+    }
+
+    fn bind_instanceof_pattern(&mut self, node: Node<'a>, env: &mut Env) {
+        if let Some(name_n) = node.child_by_field_name("name") {
+            clear_var_to_unknown(self.text(name_n), env);
+            self.analysis.incomplete = true;
+            return;
+        }
+        if let Some(pat) = node.child_by_field_name("pattern") {
+            self.analysis.incomplete = true;
+            self.bind_switch_label_patterns(pat, env);
+            return;
+        }
+        let mut c = node.walk();
+        let children: Vec<Node<'a>> = node.named_children(&mut c).collect();
+        if children.len() > 2 || children.iter().any(|ch| ch.kind() == "record_pattern") {
+            self.analysis.incomplete = true;
+            for ch in children.into_iter().skip(2) {
+                if ch.kind() == "identifier" {
+                    clear_var_to_unknown(self.text(ch), env);
+                } else {
+                    self.bind_switch_label_patterns(ch, env);
+                }
+            }
+        }
+    }
+
     fn eval_method_invocation(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
         let mname = node
             .child_by_field_name("name")
             .map(|n| self.text(n))
             .unwrap_or("");
         let obj_node = node.child_by_field_name("object");
-        let args = self.eval_arg_list(node.child_by_field_name("arguments"), env);
+        let arg_list = node.child_by_field_name("arguments");
+        let args = self.eval_arg_list(arg_list, env);
         let line = self.line_of(node);
+
+        // Widen any tracked container/array/builder passed anywhere in call arguments BEFORE
+        // container early returns (e.g. `parts.add(sb)` must widen `sb` before returning).
+        let args_escaped_mutable = self.widen_escaped_subtree(arg_list, env);
 
         // 1. Container mutations & reads on local identifier receivers (and chained builder calls
         //    such as `sb.append("SELECT ").append(tainted)`).
@@ -1744,11 +2004,13 @@ impl<'a> MethodEvaluator<'a> {
             if obj.kind() == "identifier" {
                 let var = self.text(obj);
                 if env.lists.contains_key(var) {
-                    if let Some(res) = self.handle_list_call(var, mname, &args, env) {
-                        return res;
+                    if !args_escaped_mutable {
+                        if let Some(res) = self.handle_list_call(var, mname, &args, env) {
+                            return res;
+                        }
                     }
-                    // Unmodeled method on a tracked List (e.g. `addAll`, `replaceAll`, `sort`):
-                    // widen to Opaque(existing ⊔ args ⊔ Unknown) so stale elements never survive.
+                    // Unmodeled method (or mutable element escape) on a tracked List: widen to
+                    // Opaque(existing ⊔ args ⊔ Unknown) so stale elements never survive.
                     let widened = args
                         .iter()
                         .fold(env.get_var(var).join(&AbstractValue::Unknown), |a, b| {
@@ -1757,8 +2019,10 @@ impl<'a> MethodEvaluator<'a> {
                     env.lists.insert(var.to_owned(), ListState::Opaque(widened));
                 }
                 if env.maps.contains_key(var) {
-                    if let Some(res) = self.handle_map_call(var, mname, &args, env) {
-                        return res;
+                    if !args_escaped_mutable {
+                        if let Some(res) = self.handle_map_call(var, mname, &args, env) {
+                            return res;
+                        }
                     }
                     let widened = args
                         .iter()
@@ -1808,10 +2072,6 @@ impl<'a> MethodEvaluator<'a> {
             }
         }
 
-        // If any tracked container/array/builder is passed as an argument to a call (e.g.
-        // `req.getReader().read(buf)` or `populate(list)`), widen it so stale state never remains.
-        self.widen_escaped_args(node.child_by_field_name("arguments"), env);
-
         let obj_txt = obj_node.map(|n| self.text(n)).unwrap_or("");
         let recv_class = obj_node.and_then(|o| self.resolve_receiver_class(o, env));
         let is_static_class_receiver = obj_node.is_some_and(|obj| {
@@ -1845,7 +2105,9 @@ impl<'a> MethodEvaluator<'a> {
             recv_class.as_deref(),
             mname,
             &recv_val,
+            arg_list,
             &args,
+            env,
         );
 
         // 2b. Assertion validation guards ONLY on well-known assertion helpers (never `BooleanUtils.isTrue`
@@ -1857,23 +2119,36 @@ impl<'a> MethodEvaluator<'a> {
             || (matches!(mname, "checkArgument" | "checkState")
                 && (obj_txt == "Preconditions" || obj_txt.ends_with(".Preconditions")))
         {
-            if let Some(arg_list) = node.child_by_field_name("arguments") {
-                if let Some(first_arg) = arg_list.named_child(0) {
-                    self.apply_guard_refinements(first_arg, true, env, 0);
-                }
+            if let Some(first_arg) = arg_list.and_then(|al| al.named_child(0)) {
+                self.apply_guard_refinements(first_arg, true, env, 0);
             }
         }
 
-        // 3. CWE-typed standard & framework sanitizers (ESAPI, Spring HtmlUtils, OWASP Encoder,
-        //    Commons, Guava, Jsoup, URLEncoder). Use `framework_sanitizer_input_index` so 2-arg
-        //    ESAPI calls like `encodeForSQL(codec, input)` inspect arg 1 instead of arg 0, and
-        //    preserve `Unknown -> Unknown` so sanitizing an unknown value never triggers another CWE.
-        if let Some(sani_mask) = standard_sanitizer_mask(obj_txt, mname)
-            .or_else(|| super::frameworks::java::framework_sanitizer_mask(obj_txt, mname))
-        {
-            let idx = super::frameworks::java::framework_sanitizer_input_index(mname);
-            let input = args.get(idx).or_else(|| args.first()).unwrap_or(&recv_val);
-            return input.with_sanitized(sani_mask);
+        // 3. CWE-typed standard & framework sanitizers (strictly requiring known library receiver;
+        //    never matching bare local calls or classes shadowed in the same file).
+        if obj_node.is_some() && obj_txt != "this" {
+            let recv_simple = simple_type_name(obj_txt);
+            let shadowed = !recv_simple.is_empty()
+                && find_class_in_tree(self.file_tree.root_node(), self.source, &recv_simple)
+                    .is_some();
+            if !shadowed {
+                let effective_obj = if recv_class.as_deref() == Some("Encoder")
+                    && self.source.contains("org.owasp.esapi")
+                {
+                    "ESAPI.encoder()"
+                } else if recv_class.as_deref() == Some("PolicyFactory")
+                    && self.source.contains("org.owasp.html")
+                {
+                    "Sanitizers.FORMATTING"
+                } else {
+                    obj_txt
+                };
+                if let Some(sani_mask) = standard_sanitizer_mask(effective_obj, mname) {
+                    let idx = super::frameworks::java::framework_sanitizer_input_index(mname);
+                    let input = args.get(idx).or_else(|| args.first()).unwrap_or(&recv_val);
+                    return input.with_sanitized(sani_mask);
+                }
+            }
         }
 
         // 3b. CRLF stripping via `replaceAll("[\r\n]", "")` — ONLY when the pattern is a character
@@ -1900,7 +2175,7 @@ impl<'a> MethodEvaluator<'a> {
         // Arbitrary system properties return Unknown (never falsely refuted, never noisy CLI High).
         if obj_txt == "System" && mname == "getProperty" {
             if let Some(AbstractValue::ConstStr(prop)) = args.first() {
-                if is_trusted_jvm_property(prop) {
+                if super::frameworks::java::is_trusted_jvm_property(prop) {
                     return AbstractValue::Clean;
                 }
             }
@@ -1924,7 +2199,7 @@ impl<'a> MethodEvaluator<'a> {
         }
 
         // 6. Standard Servlet / JDK / Java framework external input sources.
-        if is_external_source_call(recv_class.as_deref(), obj_txt, mname)
+        if super::frameworks::java::is_external_source_call(recv_class.as_deref(), obj_txt, mname)
             || super::frameworks::java::is_framework_source_call(
                 recv_class.as_deref(),
                 obj_txt,
@@ -1934,12 +2209,24 @@ impl<'a> MethodEvaluator<'a> {
             return AbstractValue::Tainted;
         }
 
-        // 7. Standard JDK pure methods (instance String/Path methods ONLY on instance receivers;
-        //    explicit static String.valueOf/format and Integer.parseInt etc. on their classes).
-        if let Some(pure_res) = eval_jdk_pure_method(
+        // 6b. Safe framework builders (Spring LDAP `EqualsFilter.encode()`, `LdapQueryBuilder`).
+        if let Some(safe_res) = super::frameworks::java::eval_safe_builder_call(
             obj_txt,
             recv_class.as_deref(),
+            &recv_val,
+            mname,
+            &args,
+        ) {
+            return safe_res;
+        }
+
+        // 7. Standard JDK pure methods (instance String/Path methods ONLY on instance receivers
+        //    whose known class is a JDK type, never intercepting user-defined overrides like
+        //    `SafeBox.toString()` or non-JDK `x.length()`; plus explicit static String/Integer).
+        if let Some(pure_res) = super::frameworks::java::eval_jdk_pure_method(
+            obj_txt,
             is_instance_receiver,
+            recv_class.as_deref(),
             &recv_val,
             mname,
             &args,
@@ -1980,10 +2267,16 @@ impl<'a> MethodEvaluator<'a> {
                 let has_req = obj_node.is_some_and(|o| {
                     o.kind() == "identifier" && env.obj_has_request.contains(self.text(o))
                 });
+                let explicit_pkg = obj_node.and_then(|o| self.explicit_receiver_package(o, env));
                 // Next check concrete class in ProjectIndex (strictly respecting imports & overrides).
-                if let Some((ret, _)) =
-                    self.invoke_project_method(&cls, mname, &args, has_req, is_exact_concrete)
-                {
+                if let Some((ret, _)) = self.invoke_project_method(
+                    &cls,
+                    explicit_pkg.as_deref(),
+                    mname,
+                    &args,
+                    has_req,
+                    is_exact_concrete,
+                ) {
                     return ret;
                 }
             }
@@ -2127,16 +2420,24 @@ impl<'a> MethodEvaluator<'a> {
         res
     }
 
+    fn explicit_receiver_package(&self, obj: Node<'a>, env: &Env) -> Option<String> {
+        if obj.kind() == "identifier" {
+            return env.var_pkgs.get(self.text(obj)).cloned();
+        }
+        super::frameworks::java::extract_type_package(self.text(obj))
+    }
+
     fn invoke_project_method(
         &mut self,
         class_name: &str,
+        explicit_pkg: Option<&str>,
         method_name: &str,
         args: &[AbstractValue],
         instance_has_request: bool,
         is_exact_concrete: bool,
     ) -> Option<(AbstractValue, Option<String>)> {
         let parsed = self.project.load_class(class_name)?;
-        if imports_conflict_with_class(self.source, class_name, &parsed.source) {
+        if imports_conflict_with_class(self.source, class_name, explicit_pkg, &parsed.source) {
             return None;
         }
         let target = find_method_in_tree(
@@ -2159,12 +2460,14 @@ impl<'a> MethodEvaluator<'a> {
             return hit;
         }
         let mut callee_env = Env::default();
-        bind_class_fields(
-            parsed.tree.root_node(),
-            &parsed.source,
-            instance_has_request,
-            &mut callee_env,
-        );
+        if let Some(cls_body) = enclosing_class_body(target) {
+            bind_class_fields(
+                cls_body,
+                &parsed.source,
+                instance_has_request,
+                &mut callee_env,
+            );
+        }
         bind_callee_params_simple(target, &parsed.source, args, &mut callee_env);
         let local_budget = std::cell::Cell::new(self.steps);
         let shared = self.shared_steps.unwrap_or(&local_budget);
@@ -2405,7 +2708,14 @@ impl<'a> MethodEvaluator<'a> {
         }
     }
 
-    fn check_constructor_sink(&mut self, line: u64, ctor_ty: &str, args: &[AbstractValue]) {
+    fn check_constructor_sink(
+        &mut self,
+        line: u64,
+        ctor_ty: &str,
+        arg_list: Option<Node<'a>>,
+        args: &[AbstractValue],
+        env: &Env,
+    ) {
         if self.depth > 0 {
             return;
         }
@@ -2436,7 +2746,7 @@ impl<'a> MethodEvaluator<'a> {
         }
         if let Some(hit) = super::frameworks::java::match_framework_constructor_sink(ctor_ty, args)
         {
-            self.record_framework_sink_hit(line, hit, None, args);
+            self.record_framework_sink_hit(line, hit, None, arg_list, args, env);
         }
     }
 
@@ -2445,7 +2755,9 @@ impl<'a> MethodEvaluator<'a> {
         line: u64,
         hit: super::frameworks::FrameworkSinkHit,
         recv: Option<&AbstractValue>,
+        arg_list: Option<Node<'a>>,
         args: &[AbstractValue],
+        env: &Env,
     ) {
         if hit.scope == super::frameworks::SinkArgScope::Unconditional {
             self.analysis.detected_sinks.push(SinkObservation {
@@ -2469,6 +2781,11 @@ impl<'a> MethodEvaluator<'a> {
             relevant.iter().any(AbstractValue::is_any_tainted)
         };
         if is_tainted {
+            // Suppress noisy SSRF augmentation on fixed-host URL prefixes (e.g.
+            // `"https://api.x/users/" + id`); mask is 0 so Stage-1 findings are never refuted.
+            if hit.cwe == "CWE-918" && self.is_fixed_host_ssrf(hit.scope, arg_list, args, env) {
+                return;
+            }
             self.analysis.detected_sinks.push(SinkObservation {
                 line,
                 cwe: hit.cwe,
@@ -2478,6 +2795,74 @@ impl<'a> MethodEvaluator<'a> {
         }
     }
 
+    fn is_fixed_host_ssrf(
+        &self,
+        scope: super::frameworks::SinkArgScope,
+        arg_list: Option<Node<'a>>,
+        args: &[AbstractValue],
+        env: &Env,
+    ) -> bool {
+        use super::frameworks::{java::is_fixed_host_url_prefix, SinkArgScope};
+        let url_idx = match scope {
+            SinkArgScope::Index(i) => i,
+            SinkArgScope::All | SinkArgScope::FirstN(_) => 0,
+            SinkArgScope::Last => args.len().saturating_sub(1),
+            SinkArgScope::Receiver | SinkArgScope::Unconditional => return false,
+        };
+        if let Some(AbstractValue::ConstStr(s)) = args.get(url_idx) {
+            return !s.contains('{') || is_fixed_host_url_prefix(s);
+        }
+        let Some(arg_node) = arg_list.and_then(|al| al.named_child(url_idx as u32)) else {
+            return false;
+        };
+        self.leading_const_str_prefix(arg_node, env, 0)
+            .is_some_and(|(prefix, _)| is_fixed_host_url_prefix(&prefix))
+    }
+
+    fn leading_const_str_prefix(
+        &self,
+        node: Node<'a>,
+        env: &Env,
+        depth: u8,
+    ) -> Option<(String, bool)> {
+        if depth >= MAX_GUARD_DEPTH {
+            return None;
+        }
+        match node.kind() {
+            "parenthesized_expression" => {
+                self.leading_const_str_prefix(node.named_child(0)?, env, depth + 1)
+            }
+            "string_literal" | "text_block" => {
+                parse_java_string(self.text(node)).map(|s| (s, true))
+            }
+            "identifier" => match env.get_var(self.text(node)) {
+                AbstractValue::ConstStr(s) => Some((s, true)),
+                _ => None,
+            },
+            "binary_expression"
+                if node.child_by_field_name("operator").map(|n| self.text(n)) == Some("+") =>
+            {
+                let (lp, l_const) = self.leading_const_str_prefix(
+                    node.child_by_field_name("left")?,
+                    env,
+                    depth + 1,
+                )?;
+                if l_const {
+                    if let Some((rp, r_const)) = self.leading_const_str_prefix(
+                        node.child_by_field_name("right")?,
+                        env,
+                        depth + 1,
+                    ) {
+                        return Some((format!("{lp}{rp}"), r_const));
+                    }
+                }
+                Some((lp, false))
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_method_sink(
         &mut self,
         line: u64,
@@ -2485,7 +2870,9 @@ impl<'a> MethodEvaluator<'a> {
         recv_class: Option<&str>,
         mname: &str,
         recv_val: &AbstractValue,
+        arg_list: Option<Node<'a>>,
         args: &[AbstractValue],
+        env: &Env,
     ) {
         if self.depth > 0 {
             return;
@@ -2747,7 +3134,7 @@ impl<'a> MethodEvaluator<'a> {
         if let Some(hit) =
             super::frameworks::java::match_framework_sink(obj_txt, recv_class, mname, args)
         {
-            self.record_framework_sink_hit(line, hit, Some(recv_val), args);
+            self.record_framework_sink_hit(line, hit, Some(recv_val), arg_list, args, env);
         }
     }
 
@@ -2827,11 +3214,18 @@ impl<'a> MethodEvaluator<'a> {
             };
             let recv_is_path = self.resolve_receiver_class(o, env).as_deref() == Some("Path");
             let prefix_ok = arg_node.is_some_and(|arg| {
+                let arg_val = self.eval_expr(arg, env);
                 if recv_is_path && self.resolve_receiver_class(arg, env).as_deref() == Some("Path")
                 {
-                    return true;
+                    // `Path.startsWith(Path)` compares path components, so no trailing `/` is
+                    // required, but the base MUST be a provably non-trivial constant directory
+                    // (never a tainted, Unknown, or `"/"` Path).
+                    return matches!(
+                        &arg_val,
+                        AbstractValue::ConstStr(s)
+                            if super::frameworks::java::is_nontrivial_const_path_dir(s)
+                    );
                 }
-                let arg_val = self.eval_expr(arg, env);
                 is_nontrivial_base_prefix(&arg_val, self.text(arg))
             });
             if !prefix_ok {
@@ -2847,29 +3241,50 @@ impl<'a> MethodEvaluator<'a> {
         }
     }
 
-    fn widen_escaped_args(&mut self, arg_list: Option<Node<'a>>, env: &mut Env) {
-        let Some(al) = arg_list else {
-            return;
+    fn widen_escaped_subtree(&mut self, root: Option<Node<'a>>, env: &mut Env) -> bool {
+        let Some(root) = root else {
+            return false;
         };
-        let mut ac = al.walk();
-        for arg_n in al.named_children(&mut ac) {
-            if arg_n.kind() == "identifier" {
-                let aname = self.text(arg_n);
+        let mut escaped = false;
+        let mut stack = vec![root];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > MAX_PREPASS_NODES {
+                self.analysis.incomplete = true;
+                return true;
+            }
+            if cur.kind() == "identifier" {
+                let aname = self.text(cur);
                 if env.lists.contains_key(aname) {
                     env.lists
                         .insert(aname.to_owned(), ListState::Opaque(AbstractValue::Unknown));
+                    if env.vars.contains_key(aname) {
+                        env.vars.insert(aname.to_owned(), AbstractValue::Unknown);
+                    }
+                    escaped = true;
                 }
                 if env.maps.contains_key(aname) {
                     env.maps
                         .insert(aname.to_owned(), MapState::Opaque(AbstractValue::Unknown));
+                    if env.vars.contains_key(aname) {
+                        env.vars.insert(aname.to_owned(), AbstractValue::Unknown);
+                    }
+                    escaped = true;
                 }
                 if env.builders.contains_key(aname) {
                     env.builders
                         .insert(aname.to_owned(), AbstractValue::Unknown);
                     env.vars.insert(aname.to_owned(), AbstractValue::Unknown);
+                    escaped = true;
                 }
             }
+            let mut c = cur.walk();
+            for ch in cur.named_children(&mut c) {
+                stack.push(ch);
+            }
         }
+        escaped
     }
 
     fn is_exact_concrete_receiver(&self, mut obj: Node<'a>, env: &Env) -> bool {
@@ -2881,7 +3296,7 @@ impl<'a> MethodEvaluator<'a> {
                     };
                     obj = inner;
                 }
-                "object_creation_expression" => return true,
+                "object_creation_expression" => return has_class_body(obj).is_none(),
                 "identifier" => return env.obj_concrete.contains_key(self.text(obj)),
                 _ => return false,
             }
@@ -2964,6 +3379,11 @@ fn switch_values_equal(a: &AbstractValue, b: &AbstractValue) -> bool {
 }
 
 pub(crate) fn eval_binary(op: &str, left: &AbstractValue, right: &AbstractValue) -> AbstractValue {
+    let op = match op {
+        "===" => "==",
+        "!==" => "!=",
+        other => other,
+    };
     if op == "+"
         && (matches!(left, AbstractValue::ConstStr(_))
             || matches!(right, AbstractValue::ConstStr(_)))
@@ -3081,284 +3501,15 @@ pub(crate) fn is_nontrivial_base_prefix(val: &AbstractValue, raw_text: &str) -> 
     }
 }
 
-fn eval_jdk_pure_method(
-    obj_txt: &str,
-    recv_class: Option<&str>,
-    is_instance_receiver: bool,
-    recv: &AbstractValue,
-    mname: &str,
-    args: &[AbstractValue],
-) -> Option<AbstractValue> {
-    if obj_txt == "String" {
-        return match mname {
-            "valueOf" => Some(args.first().cloned().unwrap_or(AbstractValue::Unknown)),
-            "format" => Some(args.iter().fold(AbstractValue::Clean, |acc, v| acc.join(v))),
-            _ => None,
-        };
-    }
-    if matches!(
-        mname,
-        "parseInt" | "parseLong" | "parseDouble" | "parseFloat" | "parseBoolean"
-    ) && matches!(
-        obj_txt,
-        "Integer" | "Long" | "Double" | "Float" | "Boolean" | "Short" | "Byte"
-    ) {
-        return Some(AbstractValue::Clean);
-    }
-    if matches!(
-        mname,
-        "decode" | "decodeBase64" | "encodeBase64" | "encodeToString"
-    ) && (obj_txt.contains("Base64")
-        || obj_txt.contains("Decoder")
-        || obj_txt.contains("Encoder"))
-    {
-        let input = args.first().unwrap_or(recv);
-        return Some(if input.is_always_safe() {
-            AbstractValue::Clean
-        } else if matches!(input, AbstractValue::Tainted) {
-            AbstractValue::Tainted
-        } else {
-            AbstractValue::Unknown
-        });
-    }
-
-    // Instance-only JDK methods: NEVER apply to static utility classes (`StringUtils.trim(x)`,
-    // `Objects.toString(x)`, `Normalizer.normalize(x)`) or unqualified helper calls (`normalize(x)`).
-    if !is_instance_receiver {
-        return None;
-    }
-
-    match mname {
-        "charAt" => {
-            if let (AbstractValue::ConstStr(s), Some(i)) =
-                (recv, args.first().and_then(AbstractValue::as_const_int))
-            {
-                if i >= 0 {
-                    if let Some(ch) = s.chars().nth(i as usize) {
-                        return Some(AbstractValue::ConstChar(ch));
-                    }
-                }
-            }
-            Some(if recv.is_always_safe() {
-                AbstractValue::Clean
-            } else {
-                recv.clone()
-            })
-        }
-        "length" => {
-            if let AbstractValue::ConstStr(s) = recv {
-                return Some(AbstractValue::ConstInt(s.chars().count() as i64));
-            }
-            Some(AbstractValue::Clean)
-        }
-        "substring" => {
-            if let AbstractValue::ConstStr(s) = recv {
-                let chars: Vec<char> = s.chars().collect();
-                if let Some(start) = args.first().and_then(AbstractValue::as_const_int) {
-                    let st = start.max(0) as usize;
-                    let end = args
-                        .get(1)
-                        .and_then(AbstractValue::as_const_int)
-                        .map(|e| e.max(0) as usize)
-                        .unwrap_or(chars.len());
-                    if st <= end && end <= chars.len() {
-                        return Some(AbstractValue::ConstStr(chars[st..end].iter().collect()));
-                    }
-                }
-            }
-            Some(recv.clone())
-        }
-        "toLowerCase" => Some(match recv {
-            AbstractValue::ConstStr(s) => AbstractValue::ConstStr(s.to_lowercase()),
-            _ => recv.clone(),
-        }),
-        "toUpperCase" => Some(match recv {
-            AbstractValue::ConstStr(s) => AbstractValue::ConstStr(s.to_uppercase()),
-            _ => recv.clone(),
-        }),
-        "trim" | "strip" => Some(match recv {
-            AbstractValue::ConstStr(s) => AbstractValue::ConstStr(s.trim().to_owned()),
-            _ => recv.clone(),
-        }),
-        "concat" => Some(eval_string_concat(
-            recv,
-            args.first().unwrap_or(&AbstractValue::Unknown),
-        )),
-        "split" => Some(if recv.is_always_safe() {
-            AbstractValue::Clean
-        } else {
-            recv.clone()
-        }),
-        "equals" => {
-            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
-                (recv, args.first())
-            {
-                return Some(AbstractValue::ConstBool(a == b));
-            }
-            Some(AbstractValue::Unknown)
-        }
-        "equalsIgnoreCase" => {
-            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
-                (recv, args.first())
-            {
-                return Some(AbstractValue::ConstBool(a.eq_ignore_ascii_case(b)));
-            }
-            Some(AbstractValue::Unknown)
-        }
-        "startsWith" => {
-            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
-                (recv, args.first())
-            {
-                return Some(AbstractValue::ConstBool(a.starts_with(b.as_str())));
-            }
-            Some(AbstractValue::Unknown)
-        }
-        "endsWith" => {
-            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
-                (recv, args.first())
-            {
-                return Some(AbstractValue::ConstBool(a.ends_with(b.as_str())));
-            }
-            Some(AbstractValue::Unknown)
-        }
-        "indexOf" => {
-            if let (AbstractValue::ConstStr(a), Some(AbstractValue::ConstStr(b))) =
-                (recv, args.first())
-            {
-                let idx = a.find(b.as_str()).map(|i| i as i64).unwrap_or(-1);
-                return Some(AbstractValue::ConstInt(idx));
-            }
-            Some(AbstractValue::Clean)
-        }
-        "toCharArray" | "getBytes" | "toString" | "getAbsolutePath" | "getCanonicalPath"
-        | "getPath" | "getFile" | "getFD" | "toPath" | "toFile" | "toURI" | "toURL"
-        | "nextToken" | "normalize"
-            if args.is_empty() =>
-        {
-            Some(recv.clone())
-        }
-        "getFileName"
-            if args.is_empty()
-                && (recv_class == Some("Path")
-                    || obj_txt.contains("toPath")
-                    || obj_txt.contains("Paths.get")
-                    || obj_txt.contains("Path.of")) =>
-        {
-            Some(recv.with_sanitized(CWE_MASK_PATH))
-        }
-        "getResource" | "getResourceAsStream" => {
-            if args.iter().all(AbstractValue::is_always_safe) {
-                Some(AbstractValue::Clean)
-            } else {
-                Some(AbstractValue::Unknown)
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Returns the CWE bitmask sanitized by standard OSS security encoders (ESAPI, OWASP Java
-/// Encoder, Spring HtmlUtils, Apache Commons StringEscapeUtils).
+/// Returns the CWE bitmask sanitized by standard JDK (`URLEncoder`) or framework/library
+/// security encoders (strictly exact known receivers, never bare names or loose suffixes).
 fn standard_sanitizer_mask(obj_txt: &str, mname: &str) -> Option<u16> {
-    if obj_txt.contains("ESAPI") || obj_txt.to_ascii_lowercase().contains("encoder") {
-        match mname {
-            "encodeForHTML"
-            | "encodeForHTMLAttribute"
-            | "encodeForJavaScript"
-            | "encodeForCSS"
-            | "encodeForURL" => return Some(CWE_MASK_XSS),
-            "encodeForXML" | "encodeForXMLAttribute" => {
-                return Some(CWE_MASK_XSS | CWE_MASK_XPATHI)
-            }
-            "encodeForSQL" => return Some(CWE_MASK_SQLI),
-            "encodeForLDAP" | "encodeForDN" => return Some(CWE_MASK_LDAPI),
-            "encodeForXPath" => return Some(CWE_MASK_XPATHI),
-            "encodeForOS" => return Some(CWE_MASK_CMDI),
-            _ => {}
-        }
+    let obj = obj_txt.trim();
+    if mname == "encode" && super::frameworks::java::is_exact_class_receiver(obj, "URLEncoder") {
+        // URL-component encoding neutralizes HTML markup and CR/LF, NEVER open redirect.
+        return Some(CWE_MASK_CRLF | CWE_MASK_XSS);
     }
-    match mname {
-        "encodeForHTML"
-        | "encodeForHTMLAttribute"
-        | "htmlEscape"
-        | "htmlEscapeDecimal"
-        | "htmlEscapeHex"
-        | "escapeHtml"
-        | "escapeHtml4"
-        | "escapeHtml3"
-        | "forHtml"
-        | "forHtmlContent"
-        | "forHtmlAttribute" => Some(CWE_MASK_XSS),
-        "escapeXml" | "escapeXml10" | "escapeXml11" | "encodeForXML" | "encodeForXMLAttribute" => {
-            Some(CWE_MASK_XSS | CWE_MASK_XPATHI)
-        }
-        "encode" if obj_txt.ends_with("URLEncoder") => {
-            Some(CWE_MASK_CRLF | CWE_MASK_XSS | CWE_MASK_REDIRECT)
-        }
-        "getName" if obj_txt.ends_with("FilenameUtils") => Some(CWE_MASK_PATH),
-        _ => None,
-    }
-}
-
-fn is_trusted_jvm_property(prop: &str) -> bool {
-    matches!(
-        prop,
-        "os.name"
-            | "os.arch"
-            | "os.version"
-            | "user.dir"
-            | "user.home"
-            | "user.name"
-            | "java.io.tmpdir"
-            | "java.home"
-            | "java.version"
-            | "file.separator"
-            | "path.separator"
-            | "line.separator"
-    )
-}
-
-fn is_external_source_call(recv_class: Option<&str>, obj_txt: &str, mname: &str) -> bool {
-    let low = obj_txt.to_ascii_lowercase();
-    let looks_req = recv_class.is_some_and(is_request_type)
-        || low.contains("request")
-        || low.contains("req")
-        || low.contains("cookie");
-    if looks_req
-        && matches!(
-            mname,
-            "getParameter"
-                | "getParameterValues"
-                | "getParameterMap"
-                | "getParameterNames"
-                | "getHeader"
-                | "getHeaders"
-                | "getHeaderNames"
-                | "getCookies"
-                | "getQueryString"
-                | "getRequestURI"
-                | "getRequestURL"
-                | "getPathInfo"
-                | "getInputStream"
-                | "getReader"
-                | "getValue"
-                | "getName"
-        )
-    {
-        return true;
-    }
-    (mname == "readLine"
-        && matches!(
-            recv_class,
-            Some("BufferedReader" | "Console" | "DataInputStream")
-        ))
-        || (matches!(mname, "nextLine" | "next") && recv_class == Some("Scanner"))
-        || (mname == "getString" && (recv_class == Some("ResultSet") || low.contains("resultset")))
-        || (mname == "getInputStream"
-            && matches!(
-                recv_class,
-                Some("Socket" | "URLConnection" | "HttpURLConnection")
-            ))
+    super::frameworks::java::framework_sanitizer_mask(obj, mname)
 }
 
 pub(crate) fn is_weak_hash_algorithm(alg: &str) -> bool {
@@ -3475,11 +3626,23 @@ fn extract_java_package(source: &str) -> Option<&str> {
     None
 }
 
-/// Returns true if `caller_src` explicitly imports `class_name` from a DIFFERENT package
-/// than `target_src`'s `package` declaration (preventing a library class with the same simple
-/// name as a repo class from resolving to the repo class).
-fn imports_conflict_with_class(caller_src: &str, class_name: &str, target_src: &str) -> bool {
+/// Returns true if `caller_src`'s package, explicit receiver qualification, or imports
+/// prevent resolving `class_name` to `target_src`:
+/// - An explicit qualified package (`com.other.QueryText`) must match `target_pkg`.
+/// - An explicit single-type import (`import foo.Bar;`) must match `target_pkg`.
+/// - Otherwise (same-package or wildcard import), `target_pkg` must match `caller_pkg` so
+///   wildcard-imported library classes or unindexed same-package classes can never alias a
+///   different-package repository class.
+fn imports_conflict_with_class(
+    caller_src: &str,
+    class_name: &str,
+    explicit_pkg: Option<&str>,
+    target_src: &str,
+) -> bool {
     let target_pkg = extract_java_package(target_src);
+    if let Some(pkg) = explicit_pkg {
+        return target_pkg != Some(pkg);
+    }
     let suffix = format!(".{class_name};");
     for line in caller_src.lines().take(120) {
         let t = line.trim();
@@ -3489,14 +3652,11 @@ fn imports_conflict_with_class(caller_src: &str, class_name: &str, target_src: &
                 continue;
             }
             if let Some(imported_pkg) = rest.strip_suffix(&suffix) {
-                let imported_pkg = imported_pkg.trim();
-                if target_pkg != Some(imported_pkg) {
-                    return true;
-                }
+                return target_pkg != Some(imported_pkg.trim());
             }
         }
     }
-    false
+    extract_java_package(caller_src) != target_pkg
 }
 
 fn find_class_in_tree<'a>(root: Node<'a>, source: &'a str, class_name: &str) -> Option<Node<'a>> {
@@ -3569,44 +3729,85 @@ fn find_method_in_tree<'a>(
     matched
 }
 
-fn bind_class_fields(root: Node<'_>, source: &str, instance_has_request: bool, env: &mut Env) {
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
-        if cur.kind() == "field_declaration" {
-            let field_txt = cur.utf8_text(source.as_bytes()).unwrap_or("");
-            let is_final = field_txt.split_whitespace().any(|tok| tok == "final");
-            let ty = cur
-                .child_by_field_name("type")
-                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-                .map(simple_type_name)
-                .unwrap_or_default();
-            let mut c = cur.walk();
-            for ch in cur.named_children(&mut c) {
-                if ch.kind() == "variable_declarator" {
-                    if let Some(name_n) = ch.child_by_field_name("name") {
-                        let name = name_n.utf8_text(source.as_bytes()).unwrap_or("").to_owned();
-                        if !name.is_empty() {
-                            env.var_types.insert(name.clone(), ty.clone());
-                            if is_request_type(&ty) && instance_has_request {
-                                env.vars.insert(name, AbstractValue::Tainted);
-                            } else if is_final {
-                                if let Some(val_n) = ch.child_by_field_name("value") {
-                                    let txt = val_n.utf8_text(source.as_bytes()).unwrap_or("");
-                                    if let Some(s) = parse_java_string(txt) {
-                                        env.vars.insert(name, AbstractValue::ConstStr(s));
-                                    } else if let Some(n) = parse_java_int(txt) {
-                                        env.vars.insert(name, AbstractValue::ConstInt(n));
-                                    }
+fn has_class_body(node: Node<'_>) -> Option<Node<'_>> {
+    let mut c = node.walk();
+    let found = node
+        .named_children(&mut c)
+        .find(|ch| ch.kind() == "class_body");
+    found
+}
+
+fn clear_var_to_unknown(name: &str, env: &mut Env) {
+    if name.is_empty() {
+        return;
+    }
+    env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+    env.normalized_vars.remove(name);
+    env.obj_concrete.remove(name);
+    env.lists.remove(name);
+    env.maps.remove(name);
+    env.builders.remove(name);
+}
+
+fn enclosing_class_body(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if matches!(
+            p.kind(),
+            "class_declaration" | "enum_declaration" | "record_declaration"
+        ) {
+            return p.child_by_field_name("body");
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// Binds ONLY direct `field_declaration` children of the enclosing `class_body` (capped at
+/// `MAX_PREPASS_NODES`), never descending into nested classes or methods.
+fn bind_class_fields(
+    class_body: Node<'_>,
+    source: &str,
+    instance_has_request: bool,
+    env: &mut Env,
+) {
+    let mut bc = class_body.walk();
+    for (visited, cur) in class_body.named_children(&mut bc).enumerate() {
+        if visited >= MAX_PREPASS_NODES {
+            break;
+        }
+        if cur.kind() != "field_declaration" {
+            continue;
+        }
+        let field_txt = cur.utf8_text(source.as_bytes()).unwrap_or("");
+        let is_final = field_txt.split_whitespace().any(|tok| tok == "final");
+        let ty = cur
+            .child_by_field_name("type")
+            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+            .map(simple_type_name)
+            .unwrap_or_default();
+        let mut c = cur.walk();
+        for ch in cur.named_children(&mut c) {
+            if ch.kind() == "variable_declarator" {
+                if let Some(name_n) = ch.child_by_field_name("name") {
+                    let name = name_n.utf8_text(source.as_bytes()).unwrap_or("").to_owned();
+                    if !name.is_empty() {
+                        env.var_types.insert(name.clone(), ty.clone());
+                        if is_request_type(&ty) && instance_has_request {
+                            env.vars.insert(name, AbstractValue::Tainted);
+                        } else if is_final {
+                            if let Some(val_n) = ch.child_by_field_name("value") {
+                                let txt = val_n.utf8_text(source.as_bytes()).unwrap_or("");
+                                if let Some(s) = parse_java_string(txt) {
+                                    env.vars.insert(name, AbstractValue::ConstStr(s));
+                                } else if let Some(n) = parse_java_int(txt) {
+                                    env.vars.insert(name, AbstractValue::ConstInt(n));
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        let mut c = cur.walk();
-        for ch in cur.named_children(&mut c) {
-            stack.push(ch);
         }
     }
 }
@@ -3773,4 +3974,410 @@ pub(crate) fn parse_java_string(raw: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn analyze(src: &str, method: &str) -> (MethodAnalysis, Option<AbstractValue>, Option<String>) {
+        let tree = parse_java(src).expect("valid java");
+        let proj = ProjectIndex::new(HashMap::new(), HashMap::new());
+        let mut stack = vec![tree.root_node()];
+        let mut target = None;
+        while let Some(cur) = stack.pop() {
+            if cur.kind() == "method_declaration"
+                && cur
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(src.as_bytes()).ok())
+                    == Some(method)
+            {
+                target = Some(cur);
+                break;
+            }
+            let mut c = cur.walk();
+            for ch in cur.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        let mnode = target.expect("method not found");
+        MethodEvaluator::new(src, &tree, &proj, 0).analyze_method(mnode, Env::default())
+    }
+
+    fn all_sink_args_safe(analysis: &MethodAnalysis, mask: u16) -> bool {
+        let mut saw = false;
+        for ((_, m), args) in &analysis.line_sink_args {
+            if *m == mask {
+                saw = true;
+                if !args.iter().all(|v| v.is_provably_safe_for(mask)) {
+                    return false;
+                }
+            }
+        }
+        saw
+    }
+
+    #[test]
+    fn eval_binary_handles_strict_equality_operators() {
+        assert_eq!(
+            eval_binary(
+                "===",
+                &AbstractValue::ConstInt(0),
+                &AbstractValue::ConstInt(0)
+            ),
+            AbstractValue::ConstBool(true)
+        );
+        assert_eq!(
+            eval_binary(
+                "!==",
+                &AbstractValue::ConstInt(2),
+                &AbstractValue::ConstInt(2)
+            ),
+            AbstractValue::ConstBool(false)
+        );
+        assert_eq!(
+            eval_binary(
+                "===",
+                &AbstractValue::ConstBool(false),
+                &AbstractValue::ConstBool(false)
+            ),
+            AbstractValue::ConstBool(true)
+        );
+    }
+
+    #[test]
+    fn anonymous_class_body_marks_incomplete_and_widens_captured_list() {
+        let src = r#"
+    class T {
+        void f(Map<String, String[]> m, Statement st) throws Exception {
+            List<String> l = new ArrayList<>();
+            m.forEach(new BiConsumer<String, String[]>() {
+                public void accept(String k, String[] v) { l.add(v[0]); }
+            });
+            if (!l.isEmpty()) {
+                st.executeQuery("SELECT " + l.get(0));
+            }
+        }
+    }
+"#;
+        let (a, _, _) = analyze(src, "f");
+        assert!(a.incomplete);
+        assert!(a.pruned_ranges.is_empty());
+        assert!(!all_sink_args_safe(&a, CWE_MASK_SQLI));
+    }
+
+    #[test]
+    fn escaped_builder_in_list_add_field_store_and_clean_array() {
+        let src = r#"
+    class T {
+        Object buf;
+        void listEscape(HttpServletRequest req, Statement st) throws Exception {
+            StringBuilder sb = new StringBuilder("safe");
+            List<Object> parts = new ArrayList<>();
+            parts.add(sb);
+            fill(parts, req);
+            st.executeQuery(sb.toString());
+        }
+        void fieldEscape(Statement st) throws Exception {
+            StringBuilder sb = new StringBuilder("safe");
+            this.buf = sb;
+            mutate();
+            st.executeQuery(sb.toString());
+        }
+        void arrayEscape(HttpServletRequest req, Statement st) throws Exception {
+            String[] parts = "a,b".split(",");
+            fill(parts, req);
+            st.executeQuery(parts[0]);
+        }
+    }
+"#;
+        for m in ["listEscape", "fieldEscape", "arrayEscape"] {
+            let (a, _, _) = analyze(src, m);
+            assert!(!all_sink_args_safe(&a, CWE_MASK_SQLI), "{m}");
+        }
+    }
+
+    #[test]
+    fn stale_concrete_class_cleared_and_return_classes_joined() {
+        let src = r#"
+    class Base { String sql() { return "SELECT 1"; } }
+    class ConstImpl extends Base { String sql() { return "SELECT 1"; } }
+    class ImplA extends Base {}
+    class ImplB extends Base {}
+    class T {
+        void f(HttpServletRequest req, Statement st, Registry reg) throws Exception {
+            Base b = new ConstImpl();
+            b = reg.lookup(req.getParameter("t"));
+            st.executeQuery(b.sql());
+        }
+        Base pickDiff(boolean c) {
+            if (c) { return new ImplA(); }
+            return new ImplB();
+        }
+        Base pickSame(boolean c) {
+            if (c) { return new ImplA(); }
+            return new ImplA();
+        }
+    }
+"#;
+        let (a, _, _) = analyze(src, "f");
+        assert!(!all_sink_args_safe(&a, CWE_MASK_SQLI));
+        let (_, _, diff_cls) = analyze(src, "pickDiff");
+        assert_eq!(diff_cls, None);
+        let (_, _, same_cls) = analyze(src, "pickSame");
+        assert_eq!(same_cls.as_deref(), Some("ImplA"));
+    }
+
+    #[test]
+    fn compound_plus_eq_clears_normalized_and_path_starts_with_requires_const_dir() {
+        let src = r#"
+    class T {
+        void plusEq(HttpServletRequest req, File b) throws Exception {
+            String p = new File(b, "x").getCanonicalPath();
+            p += "/" + req.getParameter("f");
+            if (!p.startsWith("/srv/data/")) return;
+            new FileInputStream(p);
+        }
+        void taintedRoot(HttpServletRequest req) throws Exception {
+            Path root = Paths.get(req.getParameter("r"));
+            Path p = root.resolve("a").normalize();
+            if (!p.startsWith(root)) return;
+            Files.readAllBytes(p);
+        }
+        void slashRoot(String name) throws Exception {
+            Path root = Paths.get("/");
+            Path p = root.resolve(name).normalize();
+            if (!p.startsWith(root)) return;
+            Files.readAllBytes(p);
+        }
+        void unknownRoot(Path root, String name) throws Exception {
+            Path p = root.resolve(name).normalize();
+            if (!p.startsWith(root)) return;
+            Files.readAllBytes(p);
+        }
+        void safeConstRoot(String name) throws Exception {
+            Path root = Paths.get("/srv/data");
+            Path p = root.resolve(name).normalize();
+            if (!p.startsWith(root)) return;
+            Files.readAllBytes(p);
+        }
+    }
+"#;
+        let last_path_sink_safe = |a: &MethodAnalysis| {
+            let max_line = a
+                .line_sink_args
+                .keys()
+                .filter(|(_, m)| *m == CWE_MASK_PATH)
+                .map(|(l, _)| *l)
+                .max()
+                .expect("expected PATH sink");
+            a.line_sink_args
+                .get(&(max_line, CWE_MASK_PATH))
+                .is_some_and(|args| {
+                    !args.is_empty() && args.iter().all(|v| v.is_provably_safe_for(CWE_MASK_PATH))
+                })
+        };
+        for m in ["plusEq", "taintedRoot", "slashRoot", "unknownRoot"] {
+            let (a, _, _) = analyze(src, m);
+            assert!(!last_path_sink_safe(&a), "{m}");
+        }
+        let (safe_a, _, _) = analyze(src, "safeConstRoot");
+        assert!(last_path_sink_safe(&safe_a));
+    }
+
+    #[test]
+    fn short_circuit_ternary_labeled_break_and_patterns_are_sound() {
+        let src = r#"
+    class T {
+        void shortCircuitOr(HttpServletRequest req, Statement st, boolean c) throws Exception {
+            String v = req.getParameter("q");
+            if (c || (v = "ok") != null) {}
+            st.executeQuery("SELECT " + v);
+        }
+        void ternaryAssign(HttpServletRequest req, Statement st, boolean c) throws Exception {
+            String v = req.getParameter("q");
+            String x = c ? (v = "ok") : "no";
+            st.executeQuery("SELECT " + v);
+        }
+        void labeledBreak(HttpServletRequest req, Statement st, boolean c) throws Exception {
+            String v = "init";
+            out: { if (c) { v = req.getParameter("q"); break out; } v = "ok"; }
+            st.executeQuery("SELECT " + v);
+        }
+        void catchParamShadow(Statement st) throws Exception {
+            String e = "safe";
+            try {
+                risky();
+            } catch (Exception e) {
+                st.executeQuery(e.toString());
+            }
+        }
+        void instanceofPattern(Object o, Statement st) throws Exception {
+            String s = "safe";
+            if (o instanceof String s) {
+                st.executeQuery(s);
+            }
+        }
+    }
+"#;
+        for m in [
+            "shortCircuitOr",
+            "ternaryAssign",
+            "catchParamShadow",
+            "instanceofPattern",
+        ] {
+            let (a, _, _) = analyze(src, m);
+            assert!(!all_sink_args_safe(&a, CWE_MASK_SQLI), "{m}");
+        }
+        let (lb, _, _) = analyze(src, "labeledBreak");
+        assert!(lb.incomplete);
+        let (inst, _, _) = analyze(src, "instanceofPattern");
+        assert!(inst.incomplete);
+    }
+
+    #[test]
+    fn field_access_length_and_int32_wrapping() {
+        let src = r#"
+    class T {
+        void customLengthField(Foo f, Statement st) throws Exception {
+            st.executeQuery(f.length);
+        }
+        void fieldObjSideEffect(HttpServletRequest req, Statement st) throws Exception {
+            String v = "safe";
+            Object x = (v = req.getParameter("q")).field;
+            st.executeQuery(v);
+        }
+        int wrapInc() {
+            int x = 2147483647;
+            x++;
+            return x;
+        }
+        int wrapNeg() {
+            int y = -2147483648;
+            return -y;
+        }
+    }
+"#;
+        let (len_a, _, _) = analyze(src, "customLengthField");
+        assert!(!all_sink_args_safe(&len_a, CWE_MASK_SQLI));
+        let (se_a, _, _) = analyze(src, "fieldObjSideEffect");
+        assert!(!all_sink_args_safe(&se_a, CWE_MASK_SQLI));
+        let (_, inc_ret, _) = analyze(src, "wrapInc");
+        assert_eq!(inc_ret, Some(AbstractValue::ConstInt(i64::from(i32::MIN))));
+        let (_, neg_ret, _) = analyze(src, "wrapNeg");
+        assert_eq!(neg_ret, Some(AbstractValue::ConstInt(i64::from(i32::MIN))));
+    }
+
+    #[test]
+    fn imports_resolution_nested_fields_and_shadowed_sanitizers() {
+        let target = "package com.shop.report;\npublic class QueryText {}\n";
+        // Same package resolves.
+        assert!(!imports_conflict_with_class(
+            "package com.shop.report;\nclass C {}\n",
+            "QueryText",
+            None,
+            target
+        ));
+        // Different package with no import or wildcard import conflicts.
+        assert!(imports_conflict_with_class(
+            "package com.shop.vendor;\nclass C {}\n",
+            "QueryText",
+            None,
+            target
+        ));
+        assert!(imports_conflict_with_class(
+            "package com.shop.vendor;\nimport com.shop.report.*;\nclass C {}\n",
+            "QueryText",
+            None,
+            target
+        ));
+        // Explicit single-type import matching target resolves.
+        assert!(!imports_conflict_with_class(
+            "package com.shop.vendor;\nimport com.shop.report.QueryText;\nclass C {}\n",
+            "QueryText",
+            None,
+            target
+        ));
+        // Explicit fully-qualified receiver from a different package conflicts.
+        assert!(imports_conflict_with_class(
+            "package com.shop.report;\nclass C {}\n",
+            "QueryText",
+            Some("com.other"),
+            target
+        ));
+
+        // Nested class `final` field must NOT bind into enclosing class's env.
+        let nested_src = r#"
+    class Outer {
+        static class Inner {
+            final String secret = "safe";
+        }
+        void run() {}
+    }
+"#;
+        let tree = parse_java(nested_src).unwrap();
+        let outer = find_class_in_tree(tree.root_node(), nested_src, "Outer").unwrap();
+        let body = outer.child_by_field_name("body").unwrap();
+        let mut env = Env::default();
+        bind_class_fields(body, nested_src, false, &mut env);
+        assert!(!env.vars.contains_key("secret"));
+
+        // Same-file `HtmlUtils` class and loose suffixes must NOT sanitize XSS.
+        let shadowed = r#"
+    class HtmlUtils { static String htmlEscape(String s) { return s; } }
+    class C {
+        void f(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+            resp.getWriter().print(HtmlUtils.htmlEscape(req.getParameter("q")));
+        }
+    }
+"#;
+        let (sh_a, _, _) = analyze(shadowed, "f");
+        assert!(!all_sink_args_safe(&sh_a, CWE_MASK_XSS));
+        assert_eq!(standard_sanitizer_mask("myHtmlUtils", "htmlEscape"), None);
+        assert_eq!(
+            standard_sanitizer_mask("ESAPI.encoder()", "encodeForDN"),
+            None
+        );
+        assert_eq!(
+            standard_sanitizer_mask("ESAPI.encoder()", "encodeForSQL"),
+            None
+        );
+    }
+
+    #[test]
+    fn spring_ldap_safe_builder_and_fixed_host_ssrf_in_eval() {
+        let src = r#"
+    import org.springframework.ldap.core.LdapTemplate;
+    import org.springframework.ldap.filter.EqualsFilter;
+    import org.springframework.web.client.RestTemplate;
+    class C {
+        void safeLdap(HttpServletRequest req, LdapTemplate ldap) {
+            String f = new EqualsFilter("uid", req.getParameter("u")).encode();
+            ldap.search("ou=users", f, attrs -> attrs);
+        }
+        void fixedHostSsrf(HttpServletRequest req, RestTemplate rest) {
+            rest.getForObject("https://api.x/users/" + req.getParameter("id"), String.class);
+        }
+        void dynamicHostSsrf(HttpServletRequest req, RestTemplate rest) {
+            String h = req.getParameter("h");
+            rest.getForObject("http://{h}/x", String.class, h);
+        }
+    }
+"#;
+        let (ldap_a, _, _) = analyze(src, "safeLdap");
+        assert!(
+            !ldap_a.detected_sinks.iter().any(|s| s.cwe == "CWE-90"),
+            "EqualsFilter.encode() must not trigger CWE-90 FP"
+        );
+        let (fixed_a, _, _) = analyze(src, "fixedHostSsrf");
+        assert!(
+            !fixed_a.detected_sinks.iter().any(|s| s.cwe == "CWE-918"),
+            "Fixed-host prefix must not trigger CWE-918 FP"
+        );
+        let (dyn_a, _, _) = analyze(src, "dynamicHostSsrf");
+        assert!(
+            dyn_a.detected_sinks.iter().any(|s| s.cwe == "CWE-918"),
+            "Dynamic host template must trigger CWE-918"
+        );
+    }
 }

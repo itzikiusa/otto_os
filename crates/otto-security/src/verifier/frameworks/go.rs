@@ -1,17 +1,36 @@
 //! Go framework knowledge catalog for the Stage-2 polyglot verifier.
 //!
-//! Frameworks (most used -> niche):
-//! 1. `net/http` + `database/sql` + `os/exec` + `os` + `html/template` (stdlib)
+//! Frameworks & libraries (28+, ordered most used -> niche):
+//! 1. `net/http` + `database/sql` + `os/exec` + `os` + `html/template` + `text/template` (stdlib)
 //! 2. Gin (`gin-gonic/gin`)
 //! 3. Echo (`labstack/echo`)
 //! 4. Fiber (`gofiber/fiber`)
 //! 5. Chi (`go-chi/chi`)
-//! 6. Gorilla Mux (`gorilla/mux`) + `julienschmidt/httprouter`
-//! 7. GORM (`gorm.io/gorm`) + Squirrel (`Masterminds/squirrel`)
-//! 8. sqlx (`jmoiron/sqlx`)
-//! 9. pgx (`jackc/pgx`)
-//! 10. Beego / Iris / Revel / Buffalo
-//! 11. `crypto/md5|sha1|des|rc4`, `text/template`, `go-ldap/ldap`, `antchfx/xmlquery`
+//! 6. Gorilla Mux (`gorilla/mux`)
+//! 7. HttpRouter (`julienschmidt/httprouter`)
+//! 8. fasthttp (`valyala/fasthttp`)
+//! 9. Beego (`beego/beego`)
+//! 10. Iris (`kataras/iris`)
+//! 11. Revel (`revel/revel`)
+//! 12. Buffalo (`gobuffalo/buffalo`)
+//! 13. Hertz (`cloudwego/hertz`)
+//! 14. Kratos (`go-kratos/kratos`)
+//! 15. gRPC-Go / Go-Kit / Go-Micro (`google.golang.org/grpc`, `go-kit/kit`, `go-micro`)
+//! 16. GORM (`gorm.io/gorm`)
+//! 17. sqlx (`jmoiron/sqlx`)
+//! 18. pgx (`jackc/pgx`)
+//! 19. Ent (`entgo.io/ent`)
+//! 20. Bun (`uptrace/bun`)
+//! 21. SQLBoiler (`volatiletech/sqlboiler`)
+//! 22. Jet (`go-jet/jet`)
+//! 23. Squirrel (`Masterminds/squirrel`)
+//! 24. go-pg (`go-pg/pg`)
+//! 25. ClickHouse-go (`ClickHouse/clickhouse-go`) + `database/sql` drivers (`go-sqlite3`,
+//!     `go-sql-driver/mysql`, `lib/pq`)
+//! 26. mongo-go-driver (`go.mongodb.org/mongo-driver`)
+//! 27. go-redis (`redis/go-redis`)
+//! 28. Resty (`go-resty/resty`)
+//! 29. `crypto/md5|sha1|des|rc4`, `go-ldap/ldap`, `antchfx/xmlquery`, `bluemonday`
 //!
 //! Inputs are call/selector source texts as produced by tree-sitter-go (`func_txt` is the
 //! callee text such as `db.Model(&User{}).Where`, `mname` its final selector, `args_txt` the
@@ -95,12 +114,14 @@ const CTX_SOURCE_METHODS: &[&str] = &[
     "FormParams",
     "ParamValues",
     "Cookies",
-    // Fiber
+    // Fiber (Note: bare `c.Get` is intentionally excluded because Gin's `c.Get(key)` reads
+    // server-side middleware context storage, not attacker HTTP input.)
     "Params",
     "AllParams",
+    "Queries",
+    "GetReqHeaders",
     "Body",
     "BodyRaw",
-    "Get",
     "OriginalURL",
     // Iris
     "URLParam",
@@ -123,7 +144,6 @@ const CTX_SOURCE_METHODS: &[&str] = &[
     // fasthttp `*fasthttp.RequestCtx`
     "QueryArgs",
     "PostArgs",
-    "UserValue",
     "PostBody",
     "RequestURI",
     "Referer",
@@ -423,31 +443,34 @@ pub(crate) fn is_go_source_call(func_txt: &str, mname: &str) -> bool {
     mname == "ByName" && matches!(root, "ps" | "params" | "p")
 }
 
-/// CWE-typed Go sanitizers. An HTML escaper never sets SQLI/CMDI/PATH bits; `url.Parse` and
-/// `filepath.Clean` are NOT sanitizers (a cleaned relative path may still start with `..`).
+/// CWE-typed Go sanitizers.
+///
+/// Soundness invariants:
+/// - An HTML escaper never sets SQLI/CMDI/PATH bits.
+/// - `url.PathEscape` leaves `:` unescaped (`javascript:alert%281%29`), so it is CRLF-only.
+/// - `filepath.Base` / `path.Base` return `".."` for `".."`, so they are NOT path sanitizers.
+/// - `ldap.EscapeDN` does not escape `*()`, so only `ldap.EscapeFilter` sets `CWE_MASK_LDAPI`.
+/// - `template.JSEscapeString` does not HTML-entity-encode quotes for HTML attribute contexts.
+/// - `url.Parse` and `filepath.Clean` are NOT sanitizers.
 pub(crate) fn go_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
     let f = func_txt.trim();
     let mname = mname_or_split(f, mname);
     match f {
-        "html.EscapeString"
-        | "template.HTMLEscapeString"
-        | "template.HTMLEscaper"
-        | "template.JSEscapeString"
-        | "template.JSEscaper" => Some(CWE_MASK_XSS),
-        "url.QueryEscape" | "url.PathEscape" => Some(CWE_MASK_CRLF | CWE_MASK_XSS),
-        "filepath.Base" | "path.Base" => Some(CWE_MASK_PATH),
+        "html.EscapeString" | "template.HTMLEscapeString" | "template.HTMLEscaper" => {
+            Some(CWE_MASK_XSS)
+        }
+        "url.QueryEscape" => Some(CWE_MASK_CRLF | CWE_MASK_XSS),
+        "url.PathEscape" => Some(CWE_MASK_CRLF),
         "pq.QuoteIdentifier" | "pq.QuoteLiteral" => Some(CWE_MASK_SQLI),
-        "ldap.EscapeFilter" | "ldap.EscapeDN" => Some(CWE_MASK_LDAPI),
+        "ldap.EscapeFilter" => Some(CWE_MASK_LDAPI),
         "shellescape.Quote" | "shellquote.Join" => Some(CWE_MASK_CMDI),
         _ => {
-            // bluemonday `p.Sanitize(x)` / `bluemonday.UGCPolicy().Sanitize(x)`.
-            if matches!(mname, "Sanitize" | "SanitizeBytes")
-                && (f.contains("bluemonday") || f.contains("Policy"))
-            {
+            // bluemonday `bluemonday.UGCPolicy().Sanitize(x)` (require explicit library token).
+            if matches!(mname, "Sanitize" | "SanitizeBytes") && f.contains("bluemonday") {
                 return Some(CWE_MASK_XSS);
             }
             // pgx `pgx.Identifier{"t"}.Sanitize()` quotes SQL identifiers.
-            if mname == "Sanitize" && f.contains("Identifier") {
+            if mname == "Sanitize" && f.contains("pgx.Identifier") {
                 return Some(CWE_MASK_SQLI);
             }
             None
@@ -592,7 +615,7 @@ fn match_go_nosql_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framew
 }
 
 fn match_go_stdlib_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
-    use SinkArgScope::{All, FirstN, Index, Unconditional};
+    use SinkArgScope::{All, Index, Unconditional};
     let h = match f {
         "md5.New" | "md5.Sum" | "sha1.New" | "sha1.Sum" => hit(
             "CWE-328",
@@ -608,14 +631,10 @@ fn match_go_stdlib_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Frame
             "Broken cipher (DES/3DES/RC4) used in Go.",
             Unconditional,
         ),
-        "exec.Command" | "syscall.Exec" | "syscall.ForkExec" => {
+        "exec.Command" | "exec.CommandContext" | "syscall.Exec" | "syscall.ForkExec" => {
             cmdi(All, "Tainted argument reaches os/exec process execution.")
         }
-        "exec.CommandContext" => cmdi(
-            dynamic_scope(args_txt, 1),
-            "Tainted argument reaches os/exec process execution.",
-        ),
-        "os.StartProcess" => cmdi(FirstN(2), "Tainted argument reaches os.StartProcess."),
+        "os.StartProcess" => cmdi(All, "Tainted argument reaches os.StartProcess."),
         "http.Get" | "http.Head" | "http.Post" | "http.PostForm" => ssrf(Index(0)),
         "http.NewRequest" => ssrf(Index(1)),
         "http.NewRequestWithContext" => ssrf(Index(2)),
@@ -627,7 +646,7 @@ fn match_go_stdlib_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Frame
             path(Index(0), "Tainted path reaches Go filesystem API.")
         }
         "os.Rename" | "os.Symlink" | "os.Link" => {
-            path(FirstN(2), "Tainted path reaches Go filesystem API.")
+            path(All, "Tainted path reaches Go filesystem API.")
         }
         "template.HTML" | "template.JS" | "template.HTMLAttr" | "template.CSS"
         | "template.JSStr" | "template.Srcset" | "template.URL" => xss(
@@ -639,7 +658,7 @@ fn match_go_stdlib_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Frame
             CWE_MASK_LDAPI,
             "otto.verifier.go.ldap-injection",
             "Tainted base DN or filter reaches ldap.NewSearchRequest.",
-            ldap_scope(args_txt),
+            All,
         ),
         "xmlquery.Find" | "xmlquery.FindOne" | "xmlquery.Query" | "xmlquery.QueryAll"
         | "htmlquery.Find" | "htmlquery.FindOne" | "htmlquery.Query" | "htmlquery.QueryAll" => {
@@ -651,39 +670,70 @@ fn match_go_stdlib_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Frame
     Some(h)
 }
 
-/// Literal argument text (string/raw string/number/`nil`/bool/`http.Status*`).
+/// True when `inner` is the interior of a single Go double-quoted string literal (no unescaped
+/// closing quote anywhere inside, so `"a" + "b"` and `"ls " + x` are rejected).
+fn is_single_double_quoted_body(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return false;
+                }
+                i += 2;
+            }
+            b'"' => return false,
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+/// True when `a` is an entire integer literal (decimal/hex with optional `_` separators).
+fn is_int_literal(a: &str) -> bool {
+    if let Some(hex) = a.strip_prefix("0x").or_else(|| a.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
+    } else {
+        !a.is_empty()
+            && a.as_bytes()[0].is_ascii_digit()
+            && a.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    }
+}
+
+/// True when `a` is a single Go HTTP status constant (`http.StatusFound`, `fiber.StatusOK`, ...),
+/// with no trailing operators or concatenation.
+fn is_status_const(a: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "http.Status",
+        "fiber.Status",
+        "iris.Status",
+        "consts.Status",
+        "fasthttp.Status",
+        "StatusCode",
+    ];
+    PREFIXES.iter().any(|p| {
+        a.strip_prefix(p).is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    })
+}
+
+/// True ONLY when the ENTIRE trimmed argument is a single closed Go literal (double-quoted or
+/// raw backtick string, integer, `nil`/`true`/`false`, or status constant) with no concatenation,
+/// function calls, or binary operators.
 fn is_literal_arg(arg: &str) -> bool {
     let a = arg.trim();
-    a.starts_with(['"', '`'])
-        || a.starts_with(|c: char| c.is_ascii_digit())
-        || matches!(a, "nil" | "true" | "false")
-        || a.starts_with("http.Status")
-}
-
-/// Narrows a variadic writer/format sink to its single dynamic argument at or after `from`
-/// (`fmt.Fprintf(w, "<p>%s</p>", name)` -> `Index(2)`), so the writer handle itself is never
-/// part of the refutation set. Several dynamic arguments (or none known) fall back to `All`.
-fn dynamic_scope(args_txt: &[&str], from: usize) -> SinkArgScope {
-    if args_txt.len() <= from {
-        return SinkArgScope::All;
+    if a.is_empty() {
+        return false;
     }
-    let mut dynamic = (from..args_txt.len()).filter(|&i| !is_literal_arg(args_txt[i]));
-    match (dynamic.next(), dynamic.next()) {
-        (None, _) => SinkArgScope::Index(from),
-        (Some(i), None) => SinkArgScope::Index(i),
-        (Some(_), Some(_)) => SinkArgScope::All,
+    if let Some(inner) = a.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return is_single_double_quoted_body(inner);
     }
-}
-
-/// `ldap.NewSearchRequest(baseDN, scope, deref, size, time, typesOnly, filter, attrs, ctrls)`:
-/// only the base DN (arg 0) and filter (arg 6) are injection points.
-fn ldap_scope(args_txt: &[&str]) -> SinkArgScope {
-    let lit = |i: usize| args_txt.get(i).is_some_and(|a| is_literal_arg(a));
-    match (args_txt.len() >= 7, lit(0), lit(6)) {
-        (true, true, _) => SinkArgScope::Index(6),
-        (true, false, true) => SinkArgScope::Index(0),
-        _ => SinkArgScope::All,
+    if let Some(inner) = a.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        return !inner.contains('`');
     }
+    is_int_literal(a) || matches!(a, "nil" | "true" | "false") || is_status_const(a)
 }
 
 const fn xpath(scope: SinkArgScope) -> FrameworkSinkHit {
@@ -727,16 +777,16 @@ pub(crate) fn match_go_text_template_exec(
     if !imports_text_template {
         return None;
     }
-    let data_idx = match mname {
-        "Execute" => 1,
-        "ExecuteTemplate" => 2,
+    let scope = match mname {
+        "Execute" => SinkArgScope::Index(1),
+        "ExecuteTemplate" => SinkArgScope::All,
         _ => return None,
     };
     if !args_txt.first().is_some_and(|w| is_response_writer(w)) {
         return None;
     }
     Some(xss(
-        SinkArgScope::Index(data_idx),
+        scope,
         "Tainted data rendered by text/template (no HTML auto-escaping) to HTTP output.",
     ))
 }
@@ -755,16 +805,17 @@ fn is_response_writer(txt: &str) -> bool {
 
 /// `fmt.Fprint*` / `io.WriteString` / `w.Write` ONLY on HTTP response writers.
 fn match_go_output_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
-    use SinkArgScope::Index;
+    use SinkArgScope::{All, Index};
     let to_http = args_txt.first().is_some_and(|w| is_response_writer(w));
-    if to_http
-        && matches!(
-            f,
-            "fmt.Fprintf" | "fmt.Fprint" | "fmt.Fprintln" | "io.WriteString"
-        )
-    {
+    if to_http && matches!(f, "fmt.Fprintf" | "fmt.Fprint" | "fmt.Fprintln") {
         return Some(xss(
-            dynamic_scope(args_txt, 1),
+            All,
+            "Tainted data written unescaped to the HTTP response writer.",
+        ));
+    }
+    if to_http && f == "io.WriteString" {
+        return Some(xss(
+            Index(1),
             "Tainted data written unescaped to the HTTP response writer.",
         ));
     }
@@ -778,17 +829,11 @@ fn match_go_output_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Frame
     None
 }
 
-/// Gin `c.Redirect(302, url)` / Echo / Buffalo put the status first; Fiber / Beego / Iris /
-/// Revel take the URL first. Choosing the wrong index would refute on the constant status.
+/// True ONLY when `arg` is a pure HTTP status literal or status constant (`200`, `http.StatusOK`),
+/// never a concatenated or arithmetic expression.
 fn looks_like_status(arg: &str) -> bool {
     let a = arg.trim();
-    a.starts_with(|c: char| c.is_ascii_digit())
-        || a.starts_with("http.Status")
-        || a.starts_with("fiber.Status")
-        || a.starts_with("iris.Status")
-        || a.starts_with("consts.Status")
-        || a.starts_with("fasthttp.Status")
-        || a.starts_with("StatusCode")
+    is_int_literal(a) || is_status_const(a)
 }
 
 /// Context-bound response sinks for Gin, Echo, Fiber, Beego, Iris, Revel, and Buffalo.
@@ -824,11 +869,7 @@ fn match_go_ctx_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framewor
         if !(f.contains("text/html") || f.contains("Type(\"html\")")) {
             return None;
         }
-        let scope = if mname == "String" {
-            dynamic_scope(args_txt, 1)
-        } else {
-            Index(0)
-        };
+        let scope = if mname == "String" { All } else { Index(0) };
         return Some(xss(
             scope,
             "Tainted data written to an HTML-typed framework response.",
@@ -839,30 +880,22 @@ fn match_go_ctx_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framewor
     }
     let status_first = args_txt.first().is_some_and(|a| looks_like_status(a));
     let h = match mname {
-        // Without argument texts the URL position is unknown: check every argument.
-        "Redirect" if args_txt.is_empty() => {
-            redirect(All, "Tainted URL reaches framework context Redirect.")
-        }
-        "Redirect" => redirect(
-            Index(usize::from(status_first)),
-            "Tainted URL reaches framework context Redirect.",
-        ),
+        // Gin/Echo/Buffalo/Hertz `(code, url)` and Fiber/Beego/Iris/Revel `(url, code)`:
+        // default to `All` so a constant status variable at arg 0 can never refute a tainted URL.
+        "Redirect" => redirect(All, "Tainted URL reaches framework context Redirect."),
         // Echo `c.HTML(code, html)` raw HTML. Gin `c.HTML(code, name, data)` arg 1 is the template
         // NAME; data at arg 2 is rendered by auto-escaping html/template and is never checked.
         "HTML" | "HTMLBlob" if status_first => xss(Index(1), "Tainted HTML reaches Echo c.HTML."),
-        // Iris `ctx.HTML(format, args...)` / `ctx.Writef`.
-        "HTML" | "Writef" => xss(
-            dynamic_scope(args_txt, 0),
-            "Tainted HTML reaches Iris context writer.",
-        ),
+        // Iris `ctx.HTML(format, args...)` / `ctx.Writef` (variadic -> `All`).
+        "HTML" | "Writef" => xss(All, "Tainted HTML reaches Iris context writer."),
         "Data" => {
-            let ct = args_txt
-                .get(1)
-                .map_or(String::new(), |s| s.to_ascii_lowercase());
-            if contains_any(
-                &ct,
-                &["json", "octet-stream", "image/", "protobuf", "plain"],
-            ) {
+            if args_txt.get(1).is_some_and(|a| {
+                is_literal_arg(a)
+                    && contains_any(
+                        &a.to_ascii_lowercase(),
+                        &["json", "octet-stream", "image/", "protobuf", "plain"],
+                    )
+            }) {
                 return None;
             }
             xss(Index(2), "Tainted bytes written raw via Gin c.Data.")
@@ -886,28 +919,41 @@ fn is_prepared_stmt(root: &str) -> bool {
     l == "ps" || l.contains("stmt") || l.contains("prepared")
 }
 
+fn is_plain_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// `ctx`, `r.Context()`, `context.Background()`, `c.Request.Context()`, `reqCtx`.
+/// Rejects binary expressions such as `"SELECT " + reqCtx`.
 fn looks_like_context(arg: &str) -> bool {
     let a = arg.trim();
+    if a.contains(['+', '"', '`', ' ']) {
+        return false;
+    }
     a == "ctx"
         || a == "context"
         || a.starts_with("context.")
         || a.ends_with(".Context()")
-        || a.ends_with("Ctx")
-        || a.ends_with("ctx")
+        || (is_plain_ident(a) && (a.ends_with("Ctx") || a.ends_with("ctx")))
 }
 
 /// Query-builder receivers for GORM / Bun / go-pg / Squirrel string-condition methods
 /// (`db.Where`, `s.db.Model(&u).Order`, `db.NewSelect().Model(&u).OrderExpr`).
+/// Uses segment boundaries for `tx` so `ctx`/`context` never match.
 fn is_query_builder(recv: &str) -> bool {
+    if recv.contains(".Model(") || recv.contains(".Table(") {
+        return true;
+    }
     let chain = recv.to_ascii_lowercase();
-    contains_any(
-        &chain,
-        &[
-            "db", "tx", "gorm", "orm", "conn", "query", "session", "sq", "builder",
-        ],
-    ) || recv.contains(".Model(")
-        || recv.contains(".Table(")
+    let matched = segments(&chain).any(|seg| {
+        matches!(seg, "db" | "tx" | "sq" | "orm")
+            || seg.ends_with("db")
+            || seg.starts_with("db")
+            || seg.ends_with("_tx")
+            || seg.starts_with("tx_")
+            || contains_any(seg, &["gorm", "conn", "query", "session", "builder"])
+    });
+    matched
 }
 
 /// database/sql, pgx, sqlx, GORM, Squirrel: ONLY the SQL template argument is checked.
@@ -1037,9 +1083,17 @@ mod tests {
             idx(match_go_sink(
                 "exec.CommandContext",
                 "",
-                &["ctx", "\"sh\"", "\"-c\"", "x"]
+                &["ctx", "\"sh\"", "\"-c\"", "\"ls \" + r.FormValue(\"d\")"]
             )),
-            Some(("CWE-78", SinkArgScope::Index(3)))
+            Some(("CWE-78", SinkArgScope::All))
+        );
+        assert_eq!(
+            idx(match_go_sink(
+                "os.StartProcess",
+                "",
+                &["bin", "argv", "attr"]
+            )),
+            Some(("CWE-78", SinkArgScope::All))
         );
         assert_eq!(
             idx(match_go_sink(
@@ -1080,9 +1134,9 @@ mod tests {
             idx(match_go_sink(
                 "fmt.Fprintf",
                 "Fprintf",
-                &["w", "\"%s\"", "name"]
+                &["w", "\"<p>%s</p>\"", "\"Hi \" + name"]
             )),
-            Some(("CWE-79", SinkArgScope::Index(2)))
+            Some(("CWE-79", SinkArgScope::All))
         );
         assert_eq!(
             idx(match_go_sink(
@@ -1107,17 +1161,49 @@ mod tests {
     }
 
     #[test]
+    fn is_literal_arg_rejects_concat_and_ops() {
+        assert!(is_literal_arg("\"sh\""));
+        assert!(is_literal_arg("\"a\\\"b\""));
+        assert!(is_literal_arg("\"a\\\\\""));
+        assert!(is_literal_arg("`raw`"));
+        assert!(is_literal_arg("302"));
+        assert!(is_literal_arg("nil"));
+        assert!(is_literal_arg("true"));
+        assert!(is_literal_arg("http.StatusFound"));
+        assert!(!is_literal_arg("\"ls \" + r.FormValue(\"d\")"));
+        assert!(!is_literal_arg("\"a\" + \"b\""));
+        assert!(!is_literal_arg("\"a\\\\\" + \"b\""));
+        assert!(!is_literal_arg("`a` + `b`"));
+        assert!(!is_literal_arg("302 + x"));
+        assert!(!is_literal_arg("http.StatusFound + x"));
+        assert!(!is_literal_arg(""));
+    }
+
+    #[test]
     fn stdlib_sanitizers_are_cwe_typed() {
         assert_eq!(
             go_sanitizer_mask("html.EscapeString", ""),
             Some(CWE_MASK_XSS)
         );
         assert_eq!(
-            go_sanitizer_mask("filepath.Base", "Base"),
-            Some(CWE_MASK_PATH)
+            go_sanitizer_mask("template.HTMLEscapeString", ""),
+            Some(CWE_MASK_XSS)
         );
+        // JS escapers do not HTML-entity-encode quotes for HTML attributes.
+        assert_eq!(go_sanitizer_mask("template.JSEscapeString", ""), None);
+        assert_eq!(go_sanitizer_mask("template.JSEscaper", ""), None);
+        // Basename returns ".." for "..": never a CWE-22 path sanitizer.
+        assert_eq!(go_sanitizer_mask("filepath.Base", "Base"), None);
+        assert_eq!(go_sanitizer_mask("path.Base", "Base"), None);
+        // url.PathEscape leaves ':' unescaped (javascript: URI): CRLF bit ONLY.
+        assert_eq!(go_sanitizer_mask("url.PathEscape", ""), Some(CWE_MASK_CRLF));
+        let p = go_sanitizer_mask("url.PathEscape", "").unwrap();
+        assert_eq!(p & (CWE_MASK_XSS | CWE_MASK_REDIRECT), 0);
         let q = go_sanitizer_mask("url.QueryEscape", "").unwrap();
-        assert_eq!(q & (CWE_MASK_SQLI | CWE_MASK_CMDI | CWE_MASK_PATH), 0);
+        assert_eq!(
+            q & (CWE_MASK_SQLI | CWE_MASK_CMDI | CWE_MASK_PATH | CWE_MASK_REDIRECT),
+            0
+        );
         let h = go_sanitizer_mask("html.EscapeString", "").unwrap();
         assert_eq!(h & (CWE_MASK_SQLI | CWE_MASK_CMDI | CWE_MASK_PATH), 0);
         assert_eq!(go_sanitizer_mask("filepath.Clean", "Clean"), None);
@@ -1139,6 +1225,9 @@ mod tests {
         ] {
             assert!(is_go_source_call(&format!("c.{m}"), m), "{m}");
         }
+        // Gin `c.Get(key)` reads server-side middleware context storage, never attacker input.
+        assert!(!is_go_source_call("c.Get", "Get"));
+        assert!(!is_go_source_call("ctx.UserValue", "UserValue"));
         assert!(is_go_source_call("c.Cookie", "Cookie"));
         assert!(is_go_source_call("c.Request.URL.Query().Get", "Get"));
         assert!(is_go_source_member("c.Request.Header"));
@@ -1148,11 +1237,15 @@ mod tests {
                 "Redirect",
                 &["http.StatusFound", "u"]
             )),
-            Some(("CWE-601", SinkArgScope::Index(1)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert_eq!(
             idx(match_go_sink("c.Redirect", "Redirect", &["302", "u"])),
-            Some(("CWE-601", SinkArgScope::Index(1)))
+            Some(("CWE-601", SinkArgScope::All))
+        );
+        assert_eq!(
+            idx(match_go_sink("c.Redirect", "Redirect", &["code", "u"])),
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert_eq!(
             idx(match_go_sink(
@@ -1163,6 +1256,10 @@ mod tests {
             Some(("CWE-79", SinkArgScope::Index(2)))
         );
         assert!(match_go_sink("c.Data", "Data", &["200", "\"application/json\"", "b"]).is_none());
+        // Concatenated content type must not be exempted as a safe JSON literal.
+        assert!(
+            match_go_sink("c.Data", "Data", &["200", "\"application/json\" + ct", "b"]).is_some()
+        );
         assert!(match_go_sink("c.String", "String", &["200", "\"%s\"", "x"]).is_none());
         assert_eq!(
             idx(match_go_sink("c.File", "File", &["p"])),
@@ -1226,7 +1323,7 @@ mod tests {
                 "Redirect",
                 &["http.StatusMovedPermanently", "u"]
             )),
-            Some(("CWE-601", SinkArgScope::Index(1)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert_eq!(
             idx(match_go_sink("c.Attachment", "Attachment", &["p", "n"])),
@@ -1240,9 +1337,18 @@ mod tests {
 
     #[test]
     fn fiber_sources_and_sinks() {
-        for m in ["Query", "Params", "FormValue", "Get", "Cookies", "Body"] {
+        for m in [
+            "Query",
+            "Params",
+            "Queries",
+            "GetReqHeaders",
+            "FormValue",
+            "Cookies",
+            "Body",
+        ] {
             assert!(is_go_source_call(&format!("c.{m}"), m), "{m}");
         }
+        assert!(!is_go_source_call("c.Get", "Get"));
         // Fiber `SendString` defaults to text/plain: XSS only with an HTML content type.
         assert!(match_go_sink("c.SendString", "SendString", &["s"]).is_none());
         assert!(match_go_sink("c.Send", "Send", &["b"]).is_none());
@@ -1256,7 +1362,7 @@ mod tests {
         );
         assert_eq!(
             idx(match_go_sink("c.Redirect", "Redirect", &["u"])),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert_eq!(
             idx(match_go_sink(
@@ -1264,7 +1370,7 @@ mod tests {
                 "Redirect",
                 &["u", "fiber.StatusFound"]
             )),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert_eq!(
             idx(match_go_sink("c.SendFile", "SendFile", &["p"])),
@@ -1307,6 +1413,17 @@ mod tests {
         assert!(match_go_sink("tx.Order", "Order", &["sort"]).is_some());
         assert!(match_go_sink("list.Order", "Order", &["x"]).is_none());
         assert!(match_go_sink("userRepo.Select", "Select", &["filter"]).is_none());
+        assert!(match_go_sink("myCtx.Where", "Where", &["x"]).is_none());
+        assert!(match_go_sink("appContext.Select", "Select", &["x"]).is_none());
+        // Concatenated SQL ending with a `*Ctx` identifier must not be mistaken for a context arg.
+        assert_eq!(
+            idx(match_go_sink(
+                "db.Query",
+                "Query",
+                &["\"SELECT * FROM t WHERE c = \" + reqCtx"]
+            )),
+            Some(("CWE-89", SinkArgScope::Index(0)))
+        );
         assert_eq!(
             idx(match_go_sink("sq.Expr", "Expr", &["s"])),
             Some(("CWE-89", SinkArgScope::Index(0)))
@@ -1396,18 +1513,21 @@ mod tests {
             Some(("CWE-79", SinkArgScope::All))
         );
         assert_eq!(
-            idx(match_go_sink("ctx.HTML", "HTML", &["\"<b>%s</b>\"", "n"])),
-            Some(("CWE-79", SinkArgScope::Index(1)))
+            idx(match_go_sink(
+                "ctx.HTML",
+                "HTML",
+                &["\"<b>%s</b>\"", "\"x\" + v"]
+            )),
+            Some(("CWE-79", SinkArgScope::All))
         );
-        // Beego / Iris / Revel: URL first.
+        // Beego / Iris / Revel / Buffalo redirects all use `All`.
         assert_eq!(
             idx(match_go_sink("c.Redirect", "Redirect", &["u", "302"])),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
-        // Buffalo: status first.
         assert_eq!(
             idx(match_go_sink("c.Redirect", "Redirect", &["302", "u"])),
-            Some(("CWE-601", SinkArgScope::Index(1)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert!(match_go_sink("c.RenderHTML", "RenderHTML", &["s"]).is_some());
         assert!(!is_go_source_call("c.Ctx.Input.IsAjax", "IsAjax"));
@@ -1452,22 +1572,24 @@ mod tests {
         let l = match_go_sink("ldap.NewSearchRequest", "", &["base"]).unwrap();
         assert_eq!((l.cwe, l.mask), ("CWE-90", CWE_MASK_LDAPI));
         let args = [
-            "\"dc=x\"",
+            "\"ou=\" + x",
             "ldap.ScopeWholeSubtree",
             "ldap.NeverDerefAliases",
             "0",
             "0",
             "false",
-            "filter",
+            "\"(cn=admin)\"",
             "nil",
             "nil",
         ];
         let l = match_go_sink("ldap.NewSearchRequest", "", &args).unwrap();
-        assert_eq!(l.scope, SinkArgScope::Index(6));
+        assert_eq!(l.scope, SinkArgScope::All);
         assert_eq!(
             go_sanitizer_mask("ldap.EscapeFilter", ""),
             Some(CWE_MASK_LDAPI)
         );
+        // DN escaper does not escape `*()` for LDAP filter context.
+        assert_eq!(go_sanitizer_mask("ldap.EscapeDN", ""), None);
         assert_eq!(
             idx(match_go_sink("xmlquery.Find", "Find", &["doc", "expr"])),
             Some(("CWE-643", SinkArgScope::Index(1)))
@@ -1480,6 +1602,12 @@ mod tests {
             go_sanitizer_mask("bluemonday.UGCPolicy().Sanitize", "Sanitize"),
             Some(CWE_MASK_XSS)
         );
+        assert_eq!(go_sanitizer_mask("myPolicy.Sanitize", "Sanitize"), None);
+        assert_eq!(
+            go_sanitizer_mask("pgx.Identifier{\"t\"}.Sanitize", "Sanitize"),
+            Some(CWE_MASK_SQLI)
+        );
+        assert_eq!(go_sanitizer_mask("myIdentifier.Sanitize", "Sanitize"), None);
         assert_eq!(
             go_sanitizer_mask("pq.QuoteIdentifier", ""),
             Some(CWE_MASK_SQLI)
@@ -1620,7 +1748,7 @@ mod tests {
                 "Redirect",
                 &["u", "fasthttp.StatusFound"]
             )),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
     }
 
@@ -1642,7 +1770,7 @@ mod tests {
                 "",
                 &["consts.StatusFound", "[]byte(u)"]
             )),
-            Some(("CWE-601", SinkArgScope::Index(1)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         // Kratos `ctx.Vars()`.
         assert!(is_go_source_call("ctx.Vars", "Vars"));

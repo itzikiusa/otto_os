@@ -1,7 +1,7 @@
 //! Declarative, zero-AI framework knowledge catalogs for Otto's Stage-2 static verifier.
 //!
-//! Each language module models at least 10 widely used frameworks (ordered from most popular to
-//! niche) with:
+//! Each language module models 20+ widely used frameworks, ORMs, database drivers, template
+//! engines, and HTTP clients (ordered from most popular to niche) with:
 //! - Untrusted input sources (annotated parameters, request accessors, extractors)
 //! - Security sinks (with exact CWE bitmask, checked argument subset, and safe/parameterized
 //!   exemptions so safe APIs are never falsely flagged)

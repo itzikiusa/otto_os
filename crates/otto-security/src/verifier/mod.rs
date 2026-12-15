@@ -35,7 +35,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-4";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-5";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -489,7 +489,6 @@ fn analyze_files_parallel(
     let chunk_size = rel_paths.len().div_ceil(workers);
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        let mut inline_results = Vec::new();
         for (idx, chunk) in rel_paths.chunks(chunk_size).enumerate() {
             match std::thread::Builder::new()
                 .name(format!("otto-sec-verify-{idx}"))
@@ -497,28 +496,30 @@ fn analyze_files_parallel(
                 .spawn_scoped(scope, move || {
                     analyze_chunk(root, chunk, project, prefilter, flagged_lines, cancel)
                 }) {
-                Ok(handle) => handles.push(handle),
+                Ok(handle) => handles.push((idx, chunk.len(), handle)),
                 Err(err) => {
+                    // Fail safe: skip this chunk rather than running AST recursion on tokio's
+                    // smaller blocking-thread stack (2 MiB default), keeping all Stage-1 findings.
                     tracing::warn!(
                         error = %err,
+                        chunk_idx = idx,
                         chunk_len = chunk.len(),
-                        "verifier worker spawn failed; running chunk inline"
+                        "verifier worker spawn failed; skipping chunk to preserve stack safety"
                     );
-                    inline_results.extend(analyze_chunk(
-                        root,
-                        chunk,
-                        project,
-                        prefilter,
-                        flagged_lines,
-                        cancel,
-                    ));
                 }
             }
         }
-        let mut all = inline_results;
-        for handle in handles {
-            if let Ok(mut part) = handle.join() {
-                all.append(&mut part);
+        let mut all = Vec::new();
+        for (idx, chunk_len, handle) in handles {
+            match handle.join() {
+                Ok(mut part) => all.append(&mut part),
+                Err(_) => {
+                    tracing::warn!(
+                        chunk_idx = idx,
+                        chunk_len,
+                        "verifier worker thread panicked; keeping Stage-1 findings for chunk"
+                    );
+                }
             }
         }
         all
@@ -567,18 +568,18 @@ fn build_project_index(
     let mut classes: HashMap<String, PathBuf> = HashMap::new();
     let mut ambiguous_classes: HashSet<String> = HashSet::new();
     let mut properties = HashMap::new();
+    // Walk with Opengrep's exclusions (`--no-git-ignore` + `BASE_EXCLUDED_DIRS` only) so
+    // duplicate class names in gitignored or vendored/build folders remain visible to the
+    // ambiguity guard and cannot silently resolve to an unrelated class in another package.
     let mut builder = ignore::WalkBuilder::new(root);
     builder
-        .hidden(false)
-        .git_ignore(true)
-        .require_git(false)
-        .parents(false)
-        .git_global(false)
-        .git_exclude(false)
+        .standard_filters(false)
+        .follow_links(false)
         .filter_entry(|entry| {
-            entry.file_name().to_str().is_none_or(|name| {
-                !BASE_EXCLUDED_DIRS.contains(&name) && !EXTRA_PRUNED_BUILD_DIRS.contains(&name)
-            })
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !BASE_EXCLUDED_DIRS.contains(&name))
         });
 
     for entry in builder.build().flatten() {
@@ -920,7 +921,8 @@ import java.io.*;
 import java.net.URLEncoder;
 import javax.servlet.http.*;
 public class GuardCase {
-    public void guardedPath(File baseDir, String name) throws Exception {
+    public void guardedPath(String name) throws Exception {
+        File baseDir = new File("/srv/data");
         File f = new File(baseDir, name);
         if (!f.toPath().normalize().toAbsolutePath().startsWith(baseDir.toPath().normalize())) {
             return;
@@ -940,17 +942,17 @@ public class GuardCase {
         )
         .unwrap();
         let mut findings = vec![
-            dummy_finding(dir.path(), "GuardCase.java", 11, "CWE-22"),
-            dummy_finding(dir.path(), "GuardCase.java", 15, "CWE-113"),
+            dummy_finding(dir.path(), "GuardCase.java", 12, "CWE-22"),
+            dummy_finding(dir.path(), "GuardCase.java", 16, "CWE-113"),
         ];
         let stats = verify_sast_findings(dir.path(), &mut findings, true);
         assert_eq!(stats.refuted_safe_args, 2);
         assert!(findings
             .iter()
-            .any(|f| f.cwe_ids.contains(&"CWE-113".into()) && f.line == Some(19)));
+            .any(|f| f.cwe_ids.contains(&"CWE-113".into()) && f.line == Some(20)));
         assert!(!findings
             .iter()
-            .any(|f| f.line == Some(11) || f.line == Some(15)));
+            .any(|f| f.line == Some(12) || f.line == Some(16)));
     }
 
     #[test]
@@ -1759,11 +1761,8 @@ fn f(u: String, field: MultipartField) {
     fn round2_soundness_and_opt_in_refutation_regressions() {
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Java Round 2 soundness regressions:
-        //    Formatter(sb), List alias, forEach lambda, switch nested if-break,
-        //    base.getCanonicalPath()+"/"+name, loop StringBuilder flush, same-file helper cache
-        //    with concrete class arg, untracked array write, subclass override, org.junit.Assert,
-        //    Java try/catch, duplicate class name, conflicting import, and Medium severity on CWE-328.
+        // 1. Java Round 2 soundness regressions (each case isolated in its own minimal method so
+        //    reverting any single fix causes its assertion to fail):
         let java_r2 = r#"
 import javax.servlet.http.*;
 import java.io.*;
@@ -1772,15 +1771,17 @@ import java.util.*;
 import java.security.MessageDigest;
 import org.external.lib.UniqueHelper;
 
-class ConstSrc { String read() { return "const"; } }
-class ParamSrc { String read(HttpServletRequest r) { return r.getParameter("q"); } }
 class Base { String build() { return "safe"; } }
 class Sub extends Base { String build() { return System.console().readLine(); } }
+final class SafeBox { public String toString() { return "ok"; } }
+final class TaintBox {
+    HttpServletRequest r;
+    public String toString() { return r.getParameter("q"); }
+}
 
 class JavaR2 {
-    private String readFrom(Object src, HttpServletRequest r) {
-        if (src instanceof ConstSrc) { return ((ConstSrc) src).read(); }
-        return ((ParamSrc) src).read(r);
+    private String readBox(Object box) {
+        return box.toString();
     }
     void formatterEscape(HttpServletRequest req, Statement st) throws Exception {
         StringBuilder sb = new StringBuilder();
@@ -1790,14 +1791,17 @@ class JavaR2 {
     }
     void listAlias(HttpServletRequest req, Statement st) throws Exception {
         List<String> l = new ArrayList<>();
+        l.add("safe");
         List<String> a = l;
-        a.add(req.getParameter("q"));
+        a.set(0, req.getParameter("q"));
         st.executeQuery("SELECT " + l.get(0));
     }
     void lambdaEscape(Map<String, String[]> m, Statement st) throws Exception {
         List<String> l = new ArrayList<>();
         m.forEach((k, v) -> l.add(v[0]));
-        st.executeQuery("SELECT " + l.get(0));
+        if (!l.isEmpty()) {
+            st.executeQuery("SELECT " + l.get(0));
+        }
     }
     void switchNestedBreak(HttpServletRequest req, Statement st, String m) throws Exception {
         String v = "init";
@@ -1826,9 +1830,9 @@ class JavaR2 {
             sb.append(v);
         }
     }
-    void helperCacheByConcreteArg(HttpServletRequest req, Statement st) throws Exception {
-        String a = readFrom(new ConstSrc(), req);
-        String b = readFrom(new ParamSrc(), req);
+    void helperCacheByConcreteArg(Statement st) throws Exception {
+        String a = readBox(new SafeBox());
+        String b = readBox(new TaintBox());
         st.executeQuery("SELECT " + b);
     }
     void untrackedArraySlot(HttpServletRequest req, Statement st) throws Exception {
@@ -1854,8 +1858,11 @@ class JavaR2 {
         }
         st.executeQuery(q);
     }
-    void importConflictAndDup(UniqueHelper u, DupClass d, Statement st) throws Exception {
-        st.executeQuery("SELECT " + u.safe() + d.safe());
+    void importConflictOnly(UniqueHelper u, Statement st) throws Exception {
+        st.executeQuery("SELECT " + u.safe());
+    }
+    void dupClassOnly(DupClass d, Statement st) throws Exception {
+        st.executeQuery("SELECT " + d.safe());
     }
     void weakHashSeverity() throws Exception {
         MessageDigest.getInstance("MD5");
@@ -1873,18 +1880,19 @@ class JavaR2 {
         std::fs::write(dir.path().join("p2/DupClass.java"), dup2).unwrap();
 
         let java_vuln_lines = [
-            (23u64, "CWE-89"),
-            (29, "CWE-89"),
-            (34, "CWE-89"),
-            (45, "CWE-89"),
-            (50, "CWE-22"),
-            (57, "CWE-89"),
-            (66, "CWE-89"),
+            (25u64, "CWE-89"),
+            (32, "CWE-89"),
+            (38, "CWE-89"),
+            (50, "CWE-89"),
+            (55, "CWE-22"),
+            (62, "CWE-89"),
             (71, "CWE-89"),
-            (74, "CWE-89"),
-            (79, "CWE-22"),
-            (89, "CWE-89"),
-            (92, "CWE-89"),
+            (76, "CWE-89"),
+            (79, "CWE-89"),
+            (84, "CWE-22"),
+            (94, "CWE-89"),
+            (97, "CWE-89"),
+            (100, "CWE-89"),
         ];
         let mut java_findings: Vec<Finding> = java_vuln_lines
             .iter()
@@ -1907,11 +1915,7 @@ class JavaR2 {
             .expect("MD5 augmented finding expected");
         assert_eq!(md5_finding.severity, Severity::Medium);
 
-        // 2. Python Round 2 soundness regressions:
-        //    except ValueError body, p += "/"+tainted, cmd += ["-l"]; append(t), add_args escape,
-        //    set literal + add, loop parts.append, elif walrus, (Path("/srv")/t).read_text(),
-        //    d.get(k, tainted), ~x, tainted or True, with open(t) as f, Django middleware not XSS,
-        //    stdlib xml.etree not XXE, true float division 7/2 != 3.
+        // 2. Python Round 2 soundness regressions (each isolated in its own function):
         let py_r2 = r#"
 import os
 import subprocess
@@ -1927,51 +1931,69 @@ def except_body_vuln(cursor):
         q = "SELECT " + request.args["n"]
     cursor.execute(q)
 
-def plus_eq_path_and_list():
+def plus_eq_path():
     p = os.path.realpath("/srv/data")
     p += "/" + request.args["f"]
     if not p.startswith("/srv/data/"):
         return
     open(p)
+
+def plus_eq_list():
     cmd = ["ls"]
     cmd += ["-l"]
     cmd.append(request.args["d"])
     subprocess.call(cmd)
 
-def escapes_and_sets(cursor, xs, add_args):
+def escape_call(add_args):
     cmd = ["ls"]
     add_args(cmd, request)
     subprocess.run(cmd)
+
+def set_escape(cursor):
     cols = {"id"}
     cols.add(request.args["s"])
     cursor.execute("SELECT " + ",".join(cols))
+
+def loop_append(xs):
     parts = ["safe"]
     for p in xs:
         os.system(parts[-1])
         parts.append(p)
 
-def elif_walrus_and_pathlib(a, cursor, k):
+def elif_walrus(a):
     cmd = "ls"
     if a:
         pass
     elif (cmd := request.args.get("c")):
         os.system(cmd)
+
+def pathlib_sink():
     (Path("/srv") / request.args["n"]).read_text()
+
+def dict_get_default(cursor, k):
     d = {"a": "safe"}
     cursor.execute("SELECT " + d.get(k, request.args["d"]))
+
+def bitnot_check(cursor):
     if ~0 == 0:
         pass
     else:
         cursor.execute("SELECT " + request.args["b"])
+
+def or_true_check(cursor):
     q = request.args["q"] or True
     cursor.execute("SELECT " + str(q))
+
+def with_open_check():
     with open(request.args["w"]) as f:
         pass
+
+def float_div_check(cursor):
     if 7 / 2 != 3:
         cursor.execute("SELECT " + request.args["div"])
 
 def django_middleware(self, request):
-    return self.get_response(request)
+    return request.GET["x"]
 
 def stdlib_xml_safe():
     ET.fromstring(request.args["xml"])
@@ -1980,17 +2002,17 @@ def stdlib_xml_safe():
         let py_vuln_lines = [
             (14u64, "CWE-89"),
             (21, "CWE-22"),
-            (25, "CWE-78"),
-            (30, "CWE-78"),
-            (33, "CWE-89"),
-            (36, "CWE-78"),
-            (44, "CWE-78"),
-            (45, "CWE-22"),
-            (47, "CWE-89"),
-            (51, "CWE-89"),
-            (53, "CWE-89"),
-            (54, "CWE-22"),
+            (27, "CWE-78"),
+            (32, "CWE-78"),
+            (37, "CWE-89"),
+            (42, "CWE-78"),
+            (50, "CWE-78"),
+            (53, "CWE-22"),
             (57, "CWE-89"),
+            (63, "CWE-89"),
+            (67, "CWE-89"),
+            (70, "CWE-22"),
+            (75, "CWE-89"),
         ];
         let mut py_findings: Vec<Finding> = py_vuln_lines
             .iter()
@@ -2007,27 +2029,37 @@ def stdlib_xml_safe():
                 "Python R2 vuln on line {l} was wrongly refuted!"
             );
         }
-        // Django middleware and stdlib xml.etree must NOT trigger augmented findings!
+        // Prove `except ValueError:` body actually executed (not just incomplete fallback):
+        let mut py_aug_only = Vec::new();
+        verify_sast_findings(dir.path(), &mut py_aug_only, true);
+        assert!(
+            py_aug_only.iter().any(|f| f.path == "py_r2.py"
+                && f.line == Some(14)
+                && f.cwe_ids.contains(&"CWE-89".into())),
+            "except ValueError body must execute and propagate taint to cursor.execute(q)"
+        );
+        // Django middleware (even returning tainted `request.GET["x"]`) and stdlib xml.etree must NOT fire!
         assert!(!py_findings
             .iter()
-            .any(|f| f.path == "py_r2.py" && matches!(f.line, Some(60) | Some(63))));
+            .any(|f| f.path == "py_r2.py" && matches!(f.line, Some(78) | Some(81))));
 
-        // 3. Polyglot Round 2 soundness regressions:
-        //    JS switch strong-update, JS closure strong-update, JS n++, C scanf(&mode),
-        //    Go flag.BoolVar(&debug) + if-init shadow, C# TryParse(out mode), Rust for-loop &
-        //    Command::args, Svelte let+async function & `{@html escapeHtml(a) + raw(b)}`.
+        // 3. Polyglot Round 2 soundness regressions (each isolated in its own minimal function):
         let js_r2 = r#"
-function r2(req, m, check) {
+function r2Switch(req, m) {
     let cmd = req.query.c;
     switch (m) {
         case "a": cmd = "ls"; break;
         case "b": exec(cmd); break;
     }
+}
+function r2Closure(req, check) {
     let ok = false;
     check(() => { ok = true; });
     if (!ok) {
         exec(req.query.c2);
     }
+}
+function r2PlusPlus(req) {
     let n = 0;
     n++;
     if (n > 0) {
@@ -2049,12 +2081,14 @@ void run(char *cmd) {
         let go_r2 = r#"
 package main
 import ("flag"; "net/http"; "os/exec")
-func run(r *http.Request, x bool) {
+func runFlag(r *http.Request) {
     debug := false
     flag.BoolVar(&debug, "d", false, "")
     if debug {
         exec.Command("sh", "-c", r.FormValue("c"))
     }
+}
+func runIfInit(r *http.Request, x bool) {
     cmd := r.FormValue("cmd")
     if cmd := "ls"; x {}
     exec.Command("sh", "-c", cmd)
@@ -2064,7 +2098,7 @@ func run(r *http.Request, x bool) {
 class R2 {
     void Run(string s) {
         int mode = 0;
-        int.TryParse(s, out mode);
+        Parser.TryParse(s, out mode);
         if (mode == 1) {
             Process.Start(Request.Query["c"]);
         }
@@ -2073,12 +2107,14 @@ class R2 {
 "#;
         let rs_r2 = r#"
 use std::process::Command;
-fn run(body: &str, url: &str) {
+fn runLoop(body: &str) {
     let mut c = "true";
     for l in body.lines() {
         Command::new("sh").arg("-c").arg(c);
         c = l;
     }
+}
+fn runArgs(url: &str) {
     Command::new("git").args(["clone", url]);
 }
 "#;
@@ -2099,14 +2135,14 @@ fn run(body: &str, url: &str) {
 
         let poly_r2_cases = [
             ("r2.js", 6u64, "CWE-78"),
-            ("r2.js", 11, "CWE-78"),
-            ("r2.js", 16, "CWE-78"),
+            ("r2.js", 13, "CWE-78"),
+            ("r2.js", 20, "CWE-78"),
             ("r2.c", 8, "CWE-78"),
             ("r2.go", 8, "CWE-78"),
-            ("r2.go", 12, "CWE-78"),
+            ("r2.go", 14, "CWE-78"),
             ("R2.cs", 7, "CWE-78"),
             ("r2.rs", 6, "CWE-78"),
-            ("r2.rs", 9, "CWE-78"),
+            ("r2.rs", 11, "CWE-78"),
             ("R2.svelte", 6, "CWE-79"),
             ("R2.svelte", 7, "CWE-79"),
         ];
@@ -2125,6 +2161,373 @@ fn run(body: &str, url: &str) {
                 "Polyglot R2 vuln at {p}:{l} was wrongly refuted!"
             );
         }
+    }
+
+    #[test]
+    fn round3_soundness_catalog_and_fp_regressions() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // B1: Go literal-arg prefix bug + fmt.Fprintf + ldap baseDN
+        std::fs::write(
+            dir.path().join("b1.go"),
+            r#"package main
+import ("context"; "fmt"; "net/http"; "os/exec"; "github.com/go-ldap/ldap/v3")
+func cmdCtx(ctx context.Context, r *http.Request) {
+    exec.CommandContext(ctx, "sh", "-c", "ls " + r.FormValue("d"))
+}
+func fprintfXss(w http.ResponseWriter, r *http.Request) {
+    name := r.FormValue("n")
+    fmt.Fprintf(w, "<p>%s</p>", "Hi " + name)
+}
+func ldapBase(r *http.Request) {
+    ldap.NewSearchRequest("ou=" + r.FormValue("ou"), 2, 0, 0, 0, false, "(uid=1)", nil, nil)
+}
+func bareBlock(r *http.Request) {
+    cmd := r.FormValue("c")
+    { cmd := "ls"; _ = cmd }
+    exec.Command("sh", "-c", cmd)
+}
+func iifeGo(r *http.Request) {
+    cmd := "ls"
+    func() { cmd = r.FormValue("c") }()
+    exec.Command("sh", "-c", cmd)
+}
+func goPathEscape(r *http.Request, w http.ResponseWriter) {
+    u := url.PathEscape(r.FormValue("u"))
+    fmt.Fprint(w, "<a href='" + u + "'>x</a>")
+}
+func goBasePath(r *http.Request) {
+    os.RemoveAll(filepath.Join("/up", filepath.Base(r.FormValue("d"))))
+}
+"#,
+        )
+        .unwrap();
+
+        // B2 + B4 + Polyglot engine holes in JS/TS/Svelte
+        std::fs::write(
+            dir.path().join("r3.js"),
+            r#"const { spawnSync } = require("child_process");
+function escapeHtml(s) { return s; }
+function b2Spawn(req) {
+    spawnSync("sh", ["-c", req.query.c]);
+}
+function b4LocalSanitizer(req, res) {
+    res.send("<a href='" + escapeHtml(req.query.u) + "'>");
+}
+function strictEq(req) {
+    const mode = 0;
+    if (mode === 0) {
+        exec(req.query.c);
+    }
+}
+function condAssign(req, c) {
+    let cmd = req.query.c;
+    c && (cmd = "ls");
+    exec(cmd);
+}
+function hoistedFn(req) {
+    let cmd = "ls";
+    function pick() { cmd = req.query.c; }
+    if (req.query.x) pick();
+    exec(cmd);
+}
+function destructure(req) {
+    let cmd = "ls";
+    ({ cmd } = req.query);
+    exec(cmd);
+}
+function forOf(req) {
+    let f = "a";
+    for (f of req.body.fs) fs.readFileSync(f);
+}
+function lengthNotSqli(req, db) {
+    db.query("SELECT * FROM t LIMIT " + req.body.items.length);
+}
+"#,
+        )
+        .unwrap();
+
+        // B2 + B4 + Python engine holes + DRF/FastAPI/Graphene FPs
+        std::fs::write(
+            dir.path().join("r3.py"),
+            r#"import asyncio
+import contextlib
+import subprocess
+from re import escape
+from flask import request
+from fastapi import FastAPI, Query
+from rest_framework.response import Response
+from rest_framework.decorators import api_view
+
+async def b2_subproc():
+    await asyncio.create_subprocess_exec("sh", "-c", request.args["c"])
+
+@app.route("/b4")
+def b4_re_escape():
+    return escape(request.args["x"])
+
+def closure_mut():
+    cmd = ["ls"]
+    def add(x):
+        cmd.append(x)
+    add(request.args["d"])
+    subprocess.run(cmd)
+
+def split_slot():
+    cmd = "ffmpeg -i X".split()
+    cmd[2] = request.args["f"]
+    subprocess.run(cmd)
+
+def with_suppress(cursor, ALLOWED):
+    order = request.args.get("o")
+    with contextlib.suppress(KeyError):
+        order = ALLOWED[order]
+    cursor.execute("SELECT * FROM t ORDER BY " + order)
+
+def walrus_or(cursor):
+    name = request.args["n"]
+    name or (name := "anon")
+    cursor.execute("SELECT * FROM t WHERE n = '" + name + "'")
+
+@api_view(["GET"])
+def drf_safe(request):
+    return Response({"q": request.query_params.get("q")})
+
+@app.get("/json")
+def fastapi_dict(q: str = Query(None)):
+    return {"q": q}
+
+def graphql_exec(schema):
+    return schema.execute(request.json["query"])
+"#,
+        )
+        .unwrap();
+
+        // B2 + Java engine holes + sanitizer wrong-CWE + Spring LDAP safe builder + vendor dup
+        std::fs::write(
+            dir.path().join("R3.java"),
+            r#"package com.shop.report;
+import javax.servlet.http.*;
+import java.io.*;
+import java.nio.file.*;
+import java.sql.*;
+import java.util.*;
+import java.util.function.BiConsumer;
+import org.apache.commons.text.StringEscapeUtils;
+import org.springframework.ldap.core.LdapTemplate;
+import org.springframework.ldap.filter.EqualsFilter;
+import org.springframework.web.client.RestTemplate;
+
+class R3 {
+    void anonClass(Map<String, String[]> m, Statement st) throws Exception {
+        List<String> l = new ArrayList<>();
+        m.forEach(new BiConsumer<String, String[]>() {
+            public void accept(String k, String[] v) { l.add(v[0]); }
+        });
+        if (!l.isEmpty()) { st.executeQuery("SELECT " + l.get(0)); }
+    }
+    void staleConcrete(HttpServletRequest req, Statement st, Registry reg) throws Exception {
+        Base b = new ConstImpl();
+        b = reg.lookup(req.getParameter("t"));
+        st.executeQuery(b.sql());
+    }
+    void plusEqNormalized(HttpServletRequest req, File B) throws Exception {
+        String p = new File(B, "x").getCanonicalPath();
+        p += "/" + req.getParameter("f");
+        if (!p.startsWith("/srv/data/")) return;
+        new FileInputStream(p);
+    }
+    void taintedPathRoot(HttpServletRequest req) throws Exception {
+        Path root = Paths.get(req.getParameter("r"));
+        Path p = root.resolve("a").normalize();
+        if (!p.startsWith(root)) return;
+        Files.readAllBytes(p);
+    }
+    void restTemplateArg(HttpServletRequest req, RestTemplate rest) {
+        String h = req.getParameter("h");
+        rest.getForObject("http://{h}/x", String.class, h);
+    }
+    void escapeJsInHtml(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        resp.getWriter().print("<p>" + StringEscapeUtils.escapeEcmaScript(req.getParameter("q")));
+    }
+    void condOrAssign(HttpServletRequest req, Statement st, boolean c) throws Exception {
+        String v = req.getParameter("q");
+        if (c || (v = "ok") != null) {}
+        st.executeQuery("SELECT " + v);
+    }
+    void labeledBreak(HttpServletRequest req, Statement st, boolean c) throws Exception {
+        String v = "init";
+        out: { if (c) { v = req.getParameter("q"); break out; } v = "ok"; }
+        st.executeQuery("SELECT " + v);
+    }
+    void springLdapSafe(HttpServletRequest req, LdapTemplate ldap) {
+        String f = new EqualsFilter("uid", req.getParameter("u")).encode();
+        ldap.search("ou=users", f, attrs -> attrs);
+    }
+    void vendorDupClass(Statement st, String id) throws Exception {
+        st.executeQuery(QueryText.forId(id));
+    }
+}
+class Base { String sql() { return "SELECT 1"; } }
+class ConstImpl extends Base { String sql() { return "SELECT 1"; } }
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("com/shop/report")).unwrap();
+        std::fs::create_dir_all(dir.path().join("com/shop/vendor")).unwrap();
+        std::fs::write(
+            dir.path().join("com/shop/report/QueryText.java"),
+            "package com.shop.report;\npublic class QueryText { public static String forId(String id) { return \"SELECT 1\"; } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("com/shop/vendor/QueryText.java"),
+            "package com.shop.vendor;\npublic class QueryText { public static String forId(String id) { return \"SELECT \" + id; } }\n",
+        )
+        .unwrap();
+
+        // B2 + B3 + CatalogB: C#, Rust, C++, Zig, Svelte
+        std::fs::write(
+            dir.path().join("R3.cs"),
+            r#"class R3 {
+    void StartInit(HttpRequest Request) {
+        var psi = new ProcessStartInfo("/bin/sh") { Arguments = "-c " + Request.Query["c"] };
+    }
+    void UrlPathXss(HttpRequest Request, HttpResponse Response) {
+        Response.Write(HttpUtility.UrlPathEncode(Request.QueryString["u"]));
+    }
+    void DapperGeneric(IDbConnection conn, [FromQuery] string q) {
+        conn.Query<User>("SELECT * FROM u WHERE n = '" + q + "'");
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("r3.rs"),
+            r#"use std::process::Command;
+fn actix_redirect(user_url: String) {
+    actix_web::web::Redirect::new("/old", user_url);
+}
+fn arr_mut(user: &str) {
+    let mut a = ["log", ""];
+    a[1] = user;
+    Command::new("git").args(a);
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("r3.cpp"),
+            r#"#include <iostream>
+#include <string>
+using namespace std;
+void ref_out() {
+    string cmd = "ls";
+    getline(cin, cmd);
+    system(cmd.c_str());
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("r3.zig"),
+            r#"pub fn run(r: zap.Request, a: std.mem.Allocator) void {
+    var cmd: [*:0]const u8 = "uptime";
+    if (r.getParamStr(a, "c", false) catch null) |c| cmd = c;
+    _ = std.c.system(cmd);
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Balanced.svelte"),
+            r#"<script>
+  export let x;
+</script>
+<div>{@html DOMPurify.sanitize(x, {ADD_ATTR:['target']})}</div>
+"#,
+        )
+        .unwrap();
+
+        let must_keep = [
+            ("b1.go", 4u64, "CWE-78"),
+            ("b1.go", 8, "CWE-79"),
+            ("b1.go", 11, "CWE-90"),
+            ("b1.go", 16, "CWE-78"),
+            ("b1.go", 21, "CWE-78"),
+            ("b1.go", 25, "CWE-79"),
+            ("b1.go", 28, "CWE-22"),
+            ("r3.js", 4, "CWE-78"),
+            ("r3.js", 7, "CWE-79"),
+            ("r3.js", 12, "CWE-78"),
+            ("r3.js", 18, "CWE-78"),
+            ("r3.js", 24, "CWE-78"),
+            ("r3.js", 29, "CWE-78"),
+            ("r3.js", 33, "CWE-22"),
+            ("r3.py", 11, "CWE-78"),
+            ("r3.py", 15, "CWE-79"),
+            ("r3.py", 22, "CWE-78"),
+            ("r3.py", 27, "CWE-78"),
+            ("r3.py", 33, "CWE-89"),
+            ("r3.py", 38, "CWE-89"),
+            ("R3.java", 19, "CWE-89"),
+            ("R3.java", 24, "CWE-89"),
+            ("R3.java", 30, "CWE-22"),
+            ("R3.java", 36, "CWE-22"),
+            ("R3.java", 40, "CWE-918"),
+            ("R3.java", 43, "CWE-79"),
+            ("R3.java", 48, "CWE-89"),
+            ("R3.java", 53, "CWE-89"),
+            ("R3.java", 60, "CWE-89"),
+            ("R3.cs", 3, "CWE-78"),
+            ("R3.cs", 6, "CWE-79"),
+            ("r3.rs", 3, "CWE-601"),
+            ("r3.rs", 8, "CWE-78"),
+            ("r3.cpp", 7, "CWE-78"),
+            ("r3.zig", 4, "CWE-78"),
+        ];
+        let mut findings: Vec<Finding> = must_keep
+            .iter()
+            .map(|&(p, l, cwe)| dummy_finding(dir.path(), p, l, cwe))
+            .collect();
+        let stats = verify_sast_findings(dir.path(), &mut findings, true);
+        assert_eq!(stats.refuted_dead_branch, 0);
+        assert_eq!(stats.refuted_safe_args, 0);
+        for &(p, l, _) in &must_keep {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.engine == "opengrep" && f.path == p && f.line == Some(l)),
+                "Round-3 vuln at {p}:{l} was wrongly refuted!"
+            );
+        }
+
+        // Augmentation FP fixes:
+        // - DRF Response (r3.py:42), FastAPI dict return (r3.py:46), Graphene schema.execute (r3.py:49)
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "r3.py" && matches!(f.line, Some(42) | Some(46) | Some(49))));
+        // - Spring LDAP EqualsFilter safe builder (R3.java:57)
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "R3.java" && f.line == Some(57)));
+        // - JS .length property not SQLi (r3.js:36)
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "r3.js" && f.line == Some(36)));
+        // - Svelte balanced `{@html DOMPurify.sanitize(x, {ADD_ATTR:['target']})}` (Balanced.svelte:4)
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "Balanced.svelte" && f.line == Some(4)));
+
+        // Recall fix: C# generic `conn.Query<User>(sql)` MUST fire CWE-89 on R3.cs:9!
+        assert!(
+            findings.iter().any(|f| f.path == "R3.cs"
+                && f.line == Some(9)
+                && f.cwe_ids.contains(&"CWE-89".into())),
+            "C# generic Dapper conn.Query<User>(sql) must be detected as CWE-89"
+        );
     }
 
     #[test]

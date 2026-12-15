@@ -754,30 +754,61 @@ mod tests {
             ScanMode::Cached
         );
 
-        // Editing a `.java` or `.properties` file promotes Opengrep to Full scan so cross-file
-        // Java helper/config verification cannot leave stale verdicts on unmodified callers.
+        // Editing or removing a `.java`, `.properties`, or `.gitignore` file promotes Opengrep
+        // to Full scan so cross-file Java helper/config verification cannot leave stale verdicts.
         let java_before = Snapshot::from([
             ("A.java".into(), "1".into()),
             ("Util.java".into(), "1".into()),
+            ("app.properties".into(), "1".into()),
+            (".gitignore".into(), "1".into()),
         ]);
-        let java_after = Snapshot::from([
-            ("A.java".into(), "1".into()),
-            ("Util.java".into(), "2".into()),
-        ]);
-        let java_cache = Cache {
-            key: "k".into(),
-            files: java_before,
-            findings: vec![],
-        };
-        assert_eq!(
-            plan(
-                Some(java_cache),
-                Some(java_after),
-                "k",
-                EngineKind::Opengrep
-            )
-            .mode,
-            ScanMode::Full
-        );
+        for (label, after) in [
+            (
+                "edit .java",
+                Snapshot::from([
+                    ("A.java".into(), "1".into()),
+                    ("Util.java".into(), "2".into()),
+                    ("app.properties".into(), "1".into()),
+                    (".gitignore".into(), "1".into()),
+                ]),
+            ),
+            (
+                "remove .java",
+                Snapshot::from([
+                    ("A.java".into(), "1".into()),
+                    ("app.properties".into(), "1".into()),
+                    (".gitignore".into(), "1".into()),
+                ]),
+            ),
+            (
+                "edit .properties",
+                Snapshot::from([
+                    ("A.java".into(), "1".into()),
+                    ("Util.java".into(), "1".into()),
+                    ("app.properties".into(), "2".into()),
+                    (".gitignore".into(), "1".into()),
+                ]),
+            ),
+            (
+                "edit .gitignore",
+                Snapshot::from([
+                    ("A.java".into(), "1".into()),
+                    ("Util.java".into(), "1".into()),
+                    ("app.properties".into(), "1".into()),
+                    (".gitignore".into(), "2".into()),
+                ]),
+            ),
+        ] {
+            let java_cache = Cache {
+                key: "k".into(),
+                files: java_before.clone(),
+                findings: vec![],
+            };
+            assert_eq!(
+                plan(Some(java_cache), Some(after), "k", EngineKind::Opengrep).mode,
+                ScanMode::Full,
+                "case `{label}` must promote Opengrep to Full scan"
+            );
+        }
     }
 }

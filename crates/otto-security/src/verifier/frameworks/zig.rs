@@ -49,11 +49,32 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::eval::{
     cwe_to_mask, AbstractValue, MethodAnalysis, SinkObservation, CWE_MASK_ALL_INJECTION,
-    CWE_MASK_CRLF, CWE_MASK_PATH, CWE_MASK_XSS,
+    CWE_MASK_CRLF, CWE_MASK_XSS,
 };
 use super::contains_any;
 
 type SpanAnalysis = ((u64, u64), MethodAnalysis);
+
+/// Control-flow, error-handling, comptime, and async keywords that always mark a Zig function
+/// `incomplete = true` so Stage-2 never refutes findings in non-straight-line code.
+const NON_STRAIGHT_LINE_KEYWORDS: &[&str] = &[
+    "if",
+    "else",
+    "while",
+    "for",
+    "switch",
+    "defer",
+    "errdefer",
+    "catch",
+    "orelse",
+    "try",
+    "comptime",
+    "inline",
+    "async",
+    "suspend",
+    "resume",
+    "nosuspend",
+];
 
 /// Request receivers whose accessor members return attacker-controlled data.
 const REQ_RECVS: &[&str] = &[
@@ -851,22 +872,92 @@ fn zig_sanitizer_mask(callee: &str) -> Option<u16> {
         | "std.fmt.parseFloat"
         | "std.fmt.parseIntSizeSuffix"
         | "std.fmt.charToDigit" => Some(CWE_MASK_ALL_INJECTION),
-        "std.fs.path.basename" | "std.fs.path.basenamePosix" | "std.fs.path.basenameWindows" => {
-            Some(CWE_MASK_PATH)
-        }
+        // URL-component/path encoders leave `javascript:` / HTML contexts unsafe -> CRLF only.
         "std.Uri.escapeString"
         | "std.Uri.escapeQuery"
         | "std.Uri.escapePath"
-        | "std.Uri.Component.percentEncode" => Some(CWE_MASK_XSS | CWE_MASK_CRLF),
+        | "std.Uri.Component.percentEncode" => Some(CWE_MASK_CRLF),
         _ if matches!(
             last,
             "escapeHtml" | "htmlEscape" | "escapeHTML" | "escapeHtmlAlloc"
-        ) =>
+        ) && callee.rsplit_once('.').is_some_and(|(prefix, _)| {
+            matches!(
+                prefix,
+                "html"
+                    | "std.html"
+                    | "jetzig"
+                    | "jetzig.html"
+                    | "zzz"
+                    | "zap"
+                    | "httpz"
+                    | "mustache"
+            )
+        }) =>
         {
             Some(CWE_MASK_XSS)
         }
         _ => None,
     }
+}
+
+/// True when `masked` contains a payload capture `|ident|` / `|*a, b|`.
+fn has_payload_capture(masked: &str) -> bool {
+    let bytes = masked.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'|' {
+            if let Some(rel_end) = masked[i + 1..].find('|') {
+                let inner = &masked[i + 1..i + 1 + rel_end];
+                if !inner.is_empty()
+                    && inner
+                        .chars()
+                        .all(|c| is_ident_char(c) || matches!(c, '*' | ',' | ' ' | '\t'))
+                    && inner.chars().any(|c| c.is_ascii_alphabetic() || c == '_')
+                {
+                    return true;
+                }
+                i += rel_end + 2;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when `masked` contains any control-flow, error-handling, comptime, async, switch-prong,
+/// or payload-capture syntax.
+fn has_non_straight_line_syntax(masked: &str) -> bool {
+    masked.contains("=>")
+        || has_payload_capture(masked)
+        || NON_STRAIGHT_LINE_KEYWORDS
+            .iter()
+            .any(|kw| !find_token(masked, kw).is_empty())
+}
+
+/// Collects every non-keyword identifier token in a literal-masked slice.
+fn collect_idents(masked: &str) -> Vec<&str> {
+    let bytes = masked.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_char(bytes[i] as char) {
+                i += 1;
+            }
+            let ident = &masked[start..i];
+            if ident != "_" && !ZIG_KEYWORDS.contains(&ident) {
+                out.push(ident);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// True when the expression reads attacker-controlled request data.
@@ -1065,6 +1156,8 @@ impl Analyzer {
             });
         } else {
             let ctx = self.ctx();
+            // Any nested block (if/else/while/for/switch/labeled/bare) is non-straight-line -> incomplete.
+            ctx.analysis.incomplete = true;
             ctx.block_depth += 1;
             if is_loop {
                 ctx.loop_depth += 1;
@@ -1114,13 +1207,98 @@ impl Analyzer {
             return;
         }
         if header_if_const(text) == Some(false) {
+            self.ctx().analysis.incomplete = true;
             self.mark_reachable_first_line(stmt);
             self.mark_pruned(stmt);
             return;
         }
         self.mark_reachable(stmt);
-        self.process_statement(stmt);
-        self.apply_assignment(text);
+        let masked = mask_literals(text);
+        if has_non_straight_line_syntax(&masked) {
+            self.ctx().analysis.incomplete = true;
+        }
+        self.check_and_havoc_aliases(&masked);
+        let recognized_sink = self.process_statement(stmt);
+        let is_simple = self.apply_assignment(text, recognized_sink);
+        if !is_simple {
+            self.ctx().analysis.incomplete = true;
+        }
+    }
+
+    fn havoc_var(&mut self, name: &str) {
+        if let Some(old) = self.ctx_ref().env.get(name).cloned() {
+            let widened = old.join(&AbstractValue::Unknown);
+            self.ctx().env.insert(name.to_string(), widened);
+        }
+    }
+
+    fn havoc_all_idents_in(&mut self, masked: &str) {
+        for ident in collect_idents(masked) {
+            self.havoc_var(ident);
+        }
+    }
+
+    /// Marks `incomplete = true` and havocs the target on any pointer (`&var`), writer/reader
+    /// alias (`.writer()` / `.reader()`), or slice/index expression (`buf[..]`).
+    fn check_and_havoc_aliases(&mut self, masked: &str) {
+        let bytes = masked.as_bytes();
+        // 1. `&var` pointer aliases (excluding `&.{ ... }` and `&[_]...` slice literals).
+        for (i, &b) in bytes.iter().enumerate() {
+            if b != b'&' {
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len()
+                && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_')
+                && bytes[j] != b'.'
+            {
+                let start = j;
+                while j < bytes.len() && is_ident_char(bytes[j] as char) {
+                    j += 1;
+                }
+                let ident = &masked[start..j];
+                if ident != "_" && !ZIG_KEYWORDS.contains(&ident) {
+                    self.ctx().analysis.incomplete = true;
+                    self.havoc_var(ident);
+                }
+            }
+        }
+        // 2. `.writer()` / `.reader()` aliases.
+        for suffix in [".writer()", ".reader()"] {
+            for (pos, _) in masked.match_indices(suffix) {
+                self.ctx().analysis.incomplete = true;
+                let prefix = masked[..pos].trim_end();
+                let mut start = prefix.len();
+                while start > 0 {
+                    let c = prefix.as_bytes()[start - 1] as char;
+                    if is_ident_char(c) || c == '.' {
+                        start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                for ident in collect_idents(&prefix[start..]) {
+                    self.havoc_var(ident);
+                }
+            }
+        }
+        // 3. Slice/index expressions `ident[...]` (type annotations like `: [256]u8` have no ident before `[`).
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'[' && i > 0 && is_ident_char(bytes[i - 1] as char) {
+                let mut start = i;
+                while start > 0 && is_ident_char(bytes[start - 1] as char) {
+                    start -= 1;
+                }
+                let ident = &masked[start..i];
+                if ident != "_" && !ZIG_KEYWORDS.contains(&ident) {
+                    self.ctx().analysis.incomplete = true;
+                    self.havoc_var(ident);
+                }
+            }
+        }
     }
 
     fn mark_reachable_first_line(&mut self, stmt: &Stmt) {
@@ -1132,33 +1310,56 @@ impl Analyzer {
     }
 
     /// Updates the environment for declarations, assignments and in-place mutations.
-    fn apply_assignment(&mut self, text: &str) {
+    /// Returns `true` ONLY when `text` is a simple straight-line `const`/`var` declaration,
+    /// a simple bare-identifier assignment, or a recognized sink call.
+    fn apply_assignment(&mut self, text: &str, recognized_sink: bool) -> bool {
         let decl = ["pub const ", "pub var ", "const ", "var "]
             .iter()
             .find_map(|p| text.strip_prefix(p).map(|r| (p.ends_with("var "), r)));
-        if let Some((is_var, rest)) = decl {
+        let simple_shape = if let Some((is_var, rest)) = decl {
             if let Some((lhs, rhs, _)) = split_assign(rest) {
                 let name = lhs.split(':').next().unwrap_or(lhs).trim().to_string();
-                if name.chars().all(is_ident_char) && !name.is_empty() {
+                if name.chars().all(is_ident_char) && !name.is_empty() && name != "_" {
                     let v = self.eval(rhs);
                     let ctx = self.ctx();
                     if is_var {
                         ctx.mutable.insert(name.clone());
                     }
                     ctx.env.insert(name, v);
+                    true
+                } else {
+                    let masked_lhs = mask_literals(lhs);
+                    self.havoc_all_idents_in(&masked_lhs);
+                    false
                 }
+            } else {
+                false
             }
         } else if let Some((lhs, rhs, compound)) = split_assign(text) {
-            let lhs = lhs.trim();
-            if lhs.chars().all(is_ident_char) && lhs != "_" && !lhs.is_empty() {
-                let mut v = self.eval(rhs);
-                if compound {
-                    v = v.join(&self.lookup(lhs));
+            let lhs_trim = lhs.trim();
+            if lhs_trim.chars().all(is_ident_char) && !lhs_trim.is_empty() {
+                if lhs_trim == "_" {
+                    recognized_sink
+                } else {
+                    let mut v = self.eval(rhs);
+                    if compound {
+                        v = v.join(&self.lookup(lhs_trim));
+                    }
+                    self.assign(lhs_trim, v);
+                    true
                 }
-                self.assign(lhs, v);
+            } else {
+                // Non-bare-identifier LHS (e.g. `if (c) cmd = x`, `.a => cmd = x`, `a.b = x`,
+                // `arr[0] = x`): havoc EVERY identifier on the LHS and mark incomplete!
+                let masked_lhs = mask_literals(lhs);
+                self.havoc_all_idents_in(&masked_lhs);
+                false
             }
-        }
+        } else {
+            recognized_sink
+        };
         self.apply_mutations(text);
+        simple_shape
     }
 
     fn assign(&mut self, name: &str, v: AbstractValue) {
@@ -1744,21 +1945,27 @@ impl Analyzer {
     }
 
     /// Scans one reachable statement (or block header) for every modeled sink.
-    fn process_statement(&mut self, stmt: &Stmt) {
+    fn process_statement(&mut self, stmt: &Stmt) -> bool {
         let text = stmt.text.as_str();
+        let mut matched = false;
         for site in call_sites(text) {
             if let Some(sink) = self.match_sink(&site, text) {
                 let line = line_of(stmt, site.offset);
                 self.record(line, sink);
+                matched = true;
             }
         }
-        self.statement_level_sinks(stmt);
+        if self.statement_level_sinks(stmt) {
+            matched = true;
+        }
+        matched
     }
 
     /// Assignment sinks (`res.body = x`), std.http Location headers, weak hashes, runtime safety.
-    fn statement_level_sinks(&mut self, stmt: &Stmt) {
+    fn statement_level_sinks(&mut self, stmt: &Stmt) -> bool {
         let text = stmt.text.as_str();
         let masked = mask_literals(text);
+        let mut matched = false;
         if let Some((lhs, rhs, _)) = split_assign(text) {
             let lhs = lhs.trim();
             if let Some(base) = lhs.strip_suffix(".content_type") {
@@ -1792,6 +1999,7 @@ impl Analyzer {
                             detect,
                         },
                     );
+                    matched = true;
                 }
             }
         }
@@ -1811,6 +2019,7 @@ impl Analyzer {
                         detect: true,
                     },
                 );
+                matched = true;
             }
         }
         let fixed: [(&str, &str, &str, &str); 3] = [
@@ -1837,8 +2046,10 @@ impl Analyzer {
             for (at, _) in masked.match_indices(needle) {
                 let line = line_of(stmt, at);
                 push_unique(&mut self.ctx().analysis, line, cwe, rule, msg);
+                matched = true;
             }
         }
+        matched
     }
 }
 
@@ -2040,7 +2251,8 @@ fn files(req: *http.Request, dir: std.fs.Dir, alloc: std.mem.Allocator) !void {
             ]
         );
 
-        // Constant sub_path with tainted data is NOT path traversal; basename sanitizes CWE-22 only.
+        // Constant sub_path with tainted data is NOT path traversal; std.fs.path.basename("..")
+        // returns ".." so it is NOT a CWE-22 sanitizer!
         let safe_and_typed = r#"
 fn safe_files(req: *http.Request, dir: std.fs.Dir) !void {
     const raw = req.param("file") orelse "";
@@ -2050,13 +2262,14 @@ fn safe_files(req: *http.Request, dir: std.fs.Dir) !void {
     _ = std.c.system(base);
 }
 "#;
-        assert_eq!(detected(safe_and_typed), vec![(7, "CWE-78")]);
+        assert_eq!(detected(safe_and_typed), vec![(6, "CWE-22"), (7, "CWE-78")]);
         assert!(line_args(safe_and_typed, 4, CWE_MASK_PATH)
             .iter()
             .all(|v| v.is_provably_safe_for(CWE_MASK_PATH)));
-        assert!(line_args(safe_and_typed, 6, CWE_MASK_PATH)
-            .iter()
-            .all(|v| v.is_provably_safe_for(CWE_MASK_PATH)));
+        assert_eq!(
+            line_args(safe_and_typed, 6, CWE_MASK_PATH),
+            vec![AbstractValue::Tainted]
+        );
     }
 
     // 5. std.crypto.hash & @setRuntimeSafety(false) + dead-branch pruning
@@ -2282,8 +2495,10 @@ fn extras(req: *httpz.Request, redis: *okredis.Client, easy: *curl.Easy, alloc: 
     _ = try mustache.renderText(raw, .{ .a = 1 }, writer);
     _ = try mustache.renderText("<b>{{x}}</b>", .{ .x = raw }, writer);
     _ = try mustache.allocRenderText(alloc, raw, .{ .a = 1 });
-    const escaped = try escapeHtml(alloc, raw);
+    const escaped = try html.escapeHtml(alloc, raw);
     _ = try mustache.allocRenderText(alloc, escaped, .{});
+    const local_fake = try escapeHtml(alloc, raw);
+    _ = try mustache.allocRenderText(alloc, local_fake, .{});
 }
 "#;
         assert_eq!(
@@ -2295,6 +2510,7 @@ fn extras(req: *httpz.Request, redis: *okredis.Client, easy: *curl.Easy, alloc: 
                 (8, "CWE-94"),
                 (10, "CWE-94"),
                 (12, "CWE-94"), // HTML escaper does NOT sanitize CWE-94 template injection!
+                (14, "CWE-94"),
             ]
         );
         // Line 5 (`GET` with tainted key) and line 9 (constant template with tainted data) are safe.
@@ -2302,6 +2518,11 @@ fn extras(req: *httpz.Request, redis: *okredis.Client, easy: *curl.Easy, alloc: 
         assert_eq!(
             line_args(src, 12, CWE_MASK_CODE),
             vec![AbstractValue::Sanitized(CWE_MASK_XSS)]
+        );
+        // Bare `escapeHtml(alloc, raw)` without a known library module prefix must NOT sanitize XSS!
+        assert_eq!(
+            line_args(src, 14, CWE_MASK_CODE),
+            vec![AbstractValue::Tainted]
         );
 
         // Non-HTTP client must NOT fire SSRF.
@@ -2362,6 +2583,95 @@ fn external_sources() !void {
         assert_eq!(
             line_args(src, 9, CWE_MASK_CMDI),
             vec![AbstractValue::Unknown]
+        );
+    }
+
+    #[test]
+    fn default_deny_incomplete_and_havoc_repros() {
+        let fn_analysis = |src: &str, start_line: u64| {
+            analyze_zig_framework_source(src)
+                .into_iter()
+                .find(|((s, _), _)| *s == start_line)
+                .map(|(_, a)| a)
+                .expect("expected function analysis")
+        };
+
+        // Repro 1: single-line `if (...) |c| cmd = c;` payload capture + non-bare LHS.
+        let r1 = r#"
+fn repro_capture(r: zap.Request, a: std.mem.Allocator) void {
+    var cmd: [*:0]const u8 = "uptime";
+    if (r.getParamStr(a, "c", false) catch null) |c| cmd = c;
+    _ = std.c.system(cmd);
+}
+"#;
+        let a1 = fn_analysis(r1, 2);
+        assert!(a1.incomplete);
+        assert_eq!(
+            a1.line_sink_args.get(&(5, CWE_MASK_CMDI)),
+            Some(&vec![AbstractValue::Unknown])
+        );
+
+        // Repro 2: writer alias `const w = list.writer(); w.print(...)`.
+        let r2 = r#"
+fn repro_writer(r: zap.Request, alloc: std.mem.Allocator) void {
+    var list = std.ArrayList(u8).init(alloc);
+    const w = list.writer();
+    w.print("ls {s}", .{r.query}) catch {};
+    _ = std.c.system(list.items);
+}
+"#;
+        let a2 = fn_analysis(r2, 2);
+        assert!(a2.incomplete);
+        assert_eq!(
+            a2.line_sink_args.get(&(6, CWE_MASK_CMDI)),
+            Some(&vec![AbstractValue::Unknown])
+        );
+
+        // Repro 3: brace-less `if (c) cmd = x;`.
+        let r3 = r#"
+fn repro_braceless_if(req: *std.http.Server.Request) void {
+    var cmd: [*:0]const u8 = "ls";
+    if (req.head.target.len > 1) cmd = req.head.target;
+    _ = std.c.system(cmd);
+}
+"#;
+        let a3 = fn_analysis(r3, 2);
+        assert!(a3.incomplete);
+        assert_eq!(
+            a3.line_sink_args.get(&(5, CWE_MASK_CMDI)),
+            Some(&vec![AbstractValue::Unknown])
+        );
+
+        // Repro 4: switch prong `.a => cmd = x,`.
+        let r4 = r#"
+fn repro_switch_prong(k: u8, x: [*:0]const u8) void {
+    var cmd: [*:0]const u8 = "ls";
+    switch (k) {
+        .a => cmd = x,
+        else => {},
+    }
+    _ = std.c.system(cmd);
+}
+"#;
+        let a4 = fn_analysis(r4, 2);
+        assert!(a4.incomplete);
+        assert_eq!(
+            a4.line_sink_args.get(&(8, CWE_MASK_CMDI)),
+            Some(&vec![AbstractValue::Unknown])
+        );
+
+        // Pure straight-line function stays complete (`incomplete == false`) and records Clean.
+        let straight = r#"
+fn straight_line_safe() void {
+    const cmd = "echo ok";
+    _ = std.c.system(cmd);
+}
+"#;
+        let a_ok = fn_analysis(straight, 2);
+        assert!(!a_ok.incomplete);
+        assert_eq!(
+            a_ok.line_sink_args.get(&(4, CWE_MASK_CMDI)),
+            Some(&vec![AbstractValue::Clean])
         );
     }
 }

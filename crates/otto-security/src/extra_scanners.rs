@@ -439,6 +439,10 @@ fn root_has_go_mod(root: &Path) -> bool {
     root.join("go.mod").is_file()
 }
 
+fn select_govulncheck_roots(roots: &[PathBuf]) -> Vec<&PathBuf> {
+    roots.iter().filter(|r| root_has_go_mod(r)).collect()
+}
+
 /// Discovers Go module directories under `roots` (top-level `go.mod` plus nested
 /// monorepo modules up to depth 4, skipping excluded/vendored directories).
 fn discover_go_module_roots(roots: &[PathBuf], settings: &ScanSettings) -> Vec<(PathBuf, PathBuf)> {
@@ -821,7 +825,7 @@ pub(crate) async fn run_extra_scanners(
     // govulncheck reachability applies only to top-level `go.mod`/`go.sum` roots (see
     // `reachability::go`: never infer absence from a nested module). `gosec` still scans
     // every discovered Go module including nested monorepo modules.
-    let govulncheck_roots: Vec<&PathBuf> = roots.iter().filter(|r| root_has_go_mod(r)).collect();
+    let govulncheck_roots = select_govulncheck_roots(roots);
     let want_govulncheck =
         settings.checks.contains(&Check::Vulnerability) && !govulncheck_roots.is_empty();
     let want_gosec = settings.checks.contains(&Check::Sast) && !go_mod_dirs.is_empty();
@@ -1543,5 +1547,30 @@ mod tests {
         assert!(gitleaks.dir().ends_with("security-gitleaks"));
         assert_eq!(crate::engine::EngineKind::Gosec.name(), "gosec");
         assert_eq!(crate::engine::EngineKind::Gitleaks.name(), "gitleaks");
+    }
+
+    #[test]
+    fn select_govulncheck_roots_includes_only_top_level_go_mod_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        let nested_only = dir.path().join("monorepo");
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::create_dir_all(nested_only.join("services/api")).unwrap();
+        std::fs::write(top.join("go.mod"), "module example.com/top\n").unwrap();
+        std::fs::write(
+            nested_only.join("services/api/go.mod"),
+            "module example.com/api\n",
+        )
+        .unwrap();
+
+        let roots = vec![top.clone(), nested_only.clone()];
+        let selected = select_govulncheck_roots(&roots);
+        assert_eq!(selected, vec![&top]);
+
+        // Meanwhile `discover_go_module_roots` (for gosec) still finds nested modules.
+        let discovered = discover_go_module_roots(&roots, &ScanSettings::default());
+        assert!(discovered
+            .iter()
+            .any(|(r, m)| r == &nested_only && m == &nested_only.join("services/api")));
     }
 }

@@ -370,6 +370,9 @@ pub(crate) fn is_rust_source_param(param_type: &str) -> bool {
         None => (t, None),
     };
     let name = head.rsplit("::").next().unwrap_or(head);
+    if head.contains("reqwest::") || head.contains("ureq::") {
+        return false;
+    }
     if EXTRACTOR_WRAPPERS.contains(&name) {
         return inner.is_some_and(is_rust_source_param);
     }
@@ -440,8 +443,16 @@ pub(crate) fn is_rust_source_call(func_txt: &str, mname: &str) -> bool {
         )
 }
 
-/// CWE-typed Rust sanitizers. HTML escapers set ONLY the XSS bit; `Url::parse`,
-/// `regex::escape`, and `Path::canonicalize` are NOT sanitizers.
+/// CWE-typed Rust sanitizers.
+///
+/// Soundness invariants:
+/// - All sanitizers require a qualified crate/type path (never bare names like `encode_text` or
+///   `ldap_escape` that could shadow a local helper).
+/// - HTML escapers set ONLY `CWE_MASK_XSS`; `urlencoding::encode` sets ONLY `CWE_MASK_CRLF`.
+/// - `ldap3::dn_escape` does not escape `*()`, so only `ldap3::ldap_escape` sets `CWE_MASK_LDAPI`.
+/// - Basename/filename strippers (`Path::file_name`, `sanitize_filename::sanitize`) are NOT
+///   path sanitizers (`sanitize("..") == ""` can still target the base dir).
+/// - `Url::parse`, `regex::escape`, and `Path::canonicalize` are NOT sanitizers.
 pub(crate) fn rust_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
     let raw = func_txt;
     let f = normalize(func_txt);
@@ -451,8 +462,6 @@ pub(crate) fn rust_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
         "ammonia::clean_text",
         "html_escape::encode_text",
         "html_escape::encode_safe",
-        "html_escape::encode_double_quoted_attribute",
-        "html_escape::encode_single_quoted_attribute",
         "html_escape::encode_quoted_attribute",
         "html_escape::encode_unquoted_attribute",
         "htmlescape::encode_minimal",
@@ -461,29 +470,12 @@ pub(crate) fn rust_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
         "askama_escape::escape",
         "tera::escape_html",
         "v_htmlescape::escape",
-        "maud::Escaper::new",
     ];
-    if xss_fns.contains(&f.as_str())
-        || (mname == "clean" && f.contains("ammonia"))
-        || matches!(f.as_str(), "encode_text" | "encode_safe")
-    {
+    if xss_fns.contains(&f.as_str()) || (mname == "clean" && f.contains("ammonia")) {
         return Some(CWE_MASK_XSS);
     }
     if f == "urlencoding::encode" {
-        return Some(CWE_MASK_XSS | CWE_MASK_CRLF);
-    }
-    if matches!(
-        f.as_str(),
-        "sanitize_filename::sanitize" | "sanitize_filename::sanitize_with_options"
-    ) {
-        return Some(CWE_MASK_PATH);
-    }
-    // Only `Path::file_name` / `PathBuf::file_name` — never multipart `Field::file_name()`.
-    if mname == "file_name"
-        && (f.contains("Path::") || f.contains("path.") || f.contains("PathBuf"))
-        && !f.contains("field")
-    {
-        return Some(CWE_MASK_PATH);
+        return Some(CWE_MASK_CRLF);
     }
     if matches!(
         f.as_str(),
@@ -491,14 +483,13 @@ pub(crate) fn rust_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
     ) {
         return Some(CWE_MASK_CMDI);
     }
-    if matches!(
-        f.as_str(),
-        "ldap3::ldap_escape" | "ldap3::dn_escape" | "ldap_escape" | "dn_escape"
-    ) {
+    if f == "ldap3::ldap_escape" {
         return Some(CWE_MASK_LDAPI);
     }
     // Typed numeric / UUID parsing yields a value safe for every injection class.
-    if f.ends_with("Uuid::parse_str") || is_numeric_parse(raw, mname) {
+    if matches!(f.as_str(), "Uuid::parse_str" | "uuid::Uuid::parse_str")
+        || is_numeric_parse(raw, mname)
+    {
         return Some(CWE_MASK_ALL_INJECTION);
     }
     None
@@ -512,9 +503,11 @@ fn is_numeric_parse(raw: &str, mname: &str) -> bool {
     let Some((_, ty)) = raw.rsplit_once("parse::<") else {
         return false;
     };
-    let ty = ty.trim_end_matches('>').trim();
+    let Some(ty) = ty.trim().strip_suffix('>') else {
+        return false;
+    };
     matches!(
-        ty,
+        ty.trim(),
         "i8" | "i16"
             | "i32"
             | "i64"
@@ -564,7 +557,7 @@ pub(crate) fn match_rust_sink(
 /// `std::process::Command`, `std::fs` / `tokio::fs` / `async_std::fs`, RustCrypto & OpenSSL
 /// weak primitives.
 fn match_rust_std_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> {
-    use SinkArgScope::{FirstN, Index, Unconditional};
+    use SinkArgScope::{All, Index, Unconditional};
     let (recv, _) = split_callee(f);
     let tail = tail_segment(recv);
     let weak_hash = matches!(
@@ -613,7 +606,7 @@ fn match_rust_std_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> {
             CWE_MASK_CMDI,
             "otto.verifier.rust.command-injection",
             cmd_msg,
-            Index(0),
+            All,
         ));
     }
     let cmd_chain = f.contains("Command::new(") || matches!(root_ident(f), "cmd" | "command");
@@ -623,7 +616,7 @@ fn match_rust_std_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> {
             CWE_MASK_CMDI,
             "otto.verifier.rust.command-injection",
             cmd_msg,
-            Index(0),
+            All,
         ));
     }
     let fs_msg = "Tainted path reaches Rust filesystem API.";
@@ -637,7 +630,7 @@ fn match_rust_std_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> {
         | ("File", "open" | "create" | "create_new")
         | ("NamedFile", "open" | "open_async")
         | ("ServeFile", "new") => path(Index(0), fs_msg),
-        ("fs", "copy" | "rename" | "hard_link") => path(FirstN(2), fs_msg),
+        ("fs", "copy" | "rename" | "hard_link") => path(All, fs_msg),
         (_, "open") if f.contains("OpenOptions") => path(Index(0), fs_msg),
         _ => return None,
     };
@@ -646,7 +639,7 @@ fn match_rust_std_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> {
 
 /// Axum, Actix-web / Ntex, Rocket, Warp, Poem, Salvo, Tide, Rouille, Gotham, Maud, Yew sinks.
 fn match_rust_web_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
-    use SinkArgScope::Index;
+    use SinkArgScope::{All, Index};
     let (recv, _) = split_callee(f);
     let tail = tail_segment(recv);
     let html_msg = "Tainted data rendered as raw HTML response.";
@@ -691,34 +684,33 @@ fn match_rust_web_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framew
         || (tail == "redirect"
             && matches!(mname, "found" | "see_other" | "temporary" | "permanent"))
         || (tail == "Response" && mname.starts_with("redirect_30"));
+    // Use `All` so 2-arg Actix `web::Redirect::new(from, to)` checks `to` (arg 1) and never
+    // refutes on a constant `from` path at arg 0.
     if redirect_ctor {
-        return Some(redirect(Index(0), redir_msg));
+        return Some(redirect(All, redir_msg));
     }
-    // Actix `.append_header((header::LOCATION, url))` / `.insert_header(("Location", url))`.
+    // Actix `.append_header((header::LOCATION, url))` / `.insert_header(("Location", url))`
+    // / `.header("Location", url)`.
     if matches!(mname, "append_header" | "insert_header" | "header")
         && args_txt
             .first()
             .is_some_and(|a| a.to_ascii_lowercase().contains("location"))
     {
-        let idx = usize::from(mname == "header" && args_txt.len() >= 2);
-        return Some(redirect(Index(idx), redir_msg));
+        return Some(redirect(All, redir_msg));
     }
     None
 }
 
 /// Tera / Handlebars / MiniJinja template injection & autoescape disabling; rhai / mlua eval.
 fn match_rust_template_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
-    use SinkArgScope::{FirstN, Index, Unconditional};
+    use SinkArgScope::{All, Index, Unconditional};
     let (recv, _) = split_callee(f);
     let tail = tail_segment(recv);
     let root = root_ident(f).to_ascii_lowercase();
     let ssti = "Tainted template source compiled by a Rust template engine.";
     if tail == "Tera" && mname == "one_off" {
         if args_txt.get(2).is_some_and(|a| a.trim() == "false") {
-            return Some(xss(
-                FirstN(2),
-                "Tera::one_off renders with autoescape disabled.",
-            ));
+            return Some(xss(All, "Tera::one_off renders with autoescape disabled."));
         }
         return Some(code(Index(0), ssti));
     }
@@ -736,10 +728,10 @@ fn match_rust_template_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<F
         return Some(xss(Unconditional, "Template HTML auto-escaping disabled."));
     }
     let h = match mname {
-        "render_str" | "render_template" | "template_from_str" | "render_named_str" => {
-            code(Index(0), ssti)
+        "render_str" | "render_template" | "template_from_str" => code(Index(0), ssti),
+        "add_raw_template" | "register_template_string" | "add_template" | "render_named_str" => {
+            code(Index(1), ssti)
         }
-        "add_raw_template" | "register_template_string" | "add_template" => code(Index(1), ssti),
         "eval" | "eval_expression" | "run" | "eval_with_scope" if root.contains("engine") => code(
             Index(usize::from(mname == "eval_with_scope")),
             "Tainted script evaluated by rhai Engine.",
@@ -796,7 +788,7 @@ fn match_rust_client_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> {
 /// mongodb `$where` server-side JavaScript and redis-rs Lua scripts / command names (CWE-94),
 /// ldap3 search (CWE-90).
 fn match_rust_nosql_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
-    use SinkArgScope::{FirstN, Index};
+    use SinkArgScope::{All, Index};
     let mongo_op = matches!(
         mname,
         "find"
@@ -839,7 +831,7 @@ fn match_rust_nosql_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Fram
             CWE_MASK_LDAPI,
             "otto.verifier.rust.ldap-injection",
             "Tainted base DN or filter reaches ldap3 search.",
-            FirstN(3),
+            All,
         ));
     }
     None
@@ -993,6 +985,8 @@ mod tests {
             "PathBuf",
             "String",
             "ConnectInfo<SocketAddr>",
+            "reqwest::Request",
+            "ureq::Request",
         ] {
             assert!(!is_rust_source_param(t), "{t}");
         }
@@ -1007,7 +1001,7 @@ mod tests {
         for m in ["to", "permanent", "temporary"] {
             assert_eq!(
                 sink(&format!("Redirect::{m}"), &["u"]),
-                Some(("CWE-601", SinkArgScope::Index(0)))
+                Some(("CWE-601", SinkArgScope::All))
             );
         }
         assert!(sink("Json", &["data"]).is_none());
@@ -1061,12 +1055,21 @@ mod tests {
             sink("actix_files::NamedFile::open_async", &["p"]),
             Some(("CWE-22", SinkArgScope::Index(0)))
         );
+        // Actix `web::Redirect::new(from, to)` takes target at arg 1: MUST use `All`.
+        assert_eq!(
+            sink("web::Redirect::new", &["\"/old\"", "next_url"]),
+            Some(("CWE-601", SinkArgScope::All))
+        );
         assert_eq!(
             sink(
                 "HttpResponse::Found().append_header",
                 &["(header::LOCATION, url)"]
             ),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
+        );
+        assert_eq!(
+            sink("HttpResponse::Found().header", &["\"Location\"", "url"]),
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert!(sink("HttpResponse::Ok().insert_header", &["(\"X-Id\", id)"]).is_none());
     }
@@ -1090,7 +1093,7 @@ mod tests {
         );
         assert_eq!(
             sink("Redirect::to", &["uri"]),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert_eq!(
             sink("rocket::fs::NamedFile::open", &["p"]),
@@ -1117,11 +1120,11 @@ mod tests {
         );
         assert_eq!(
             sink("warp::redirect", &["uri"]),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert_eq!(
             sink("warp::redirect::see_other", &["uri"]),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert!(sink("warp::reply::json", &["v"]).is_none());
     }
@@ -1149,7 +1152,7 @@ mod tests {
         );
         assert_eq!(
             sink("Redirect::found", &["u"]),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert!(is_rust_source_call("req.query::<String>", ""));
         assert!(is_rust_source_call("req.param::<i64>", ""));
@@ -1157,7 +1160,7 @@ mod tests {
         assert!(is_rust_source_call("req.body_string", "body_string"));
         assert_eq!(
             sink("tide::Redirect::new", &["u"]),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert!(is_rust_source_call("req.uri().query", "query"));
         assert!(is_rust_source_call("req.into_body", "into_body"));
@@ -1172,7 +1175,7 @@ mod tests {
         );
         assert_eq!(
             sink("Response::redirect_302", &["u"]),
-            Some(("CWE-601", SinkArgScope::Index(0)))
+            Some(("CWE-601", SinkArgScope::All))
         );
         assert!(is_rust_source_call(
             "QueryStringExtractor::take_from",
@@ -1404,11 +1407,13 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!((l.cwe, l.scope), ("CWE-90", SinkArgScope::FirstN(3)));
+        assert_eq!((l.cwe, l.scope), ("CWE-90", SinkArgScope::All));
         assert_eq!(
             rust_sanitizer_mask("ldap3::ldap_escape", ""),
             Some(CWE_MASK_LDAPI)
         );
+        assert_eq!(rust_sanitizer_mask("ldap3::dn_escape", ""), None);
+        assert_eq!(rust_sanitizer_mask("ldap_escape", ""), None);
     }
 
     // ---- 21. Reqwest / Ureq / Surf / isahc ----
@@ -1460,23 +1465,23 @@ mod tests {
     fn std_process_fs() {
         assert_eq!(
             sink("Command::new", &["bin"]),
-            Some(("CWE-78", SinkArgScope::Index(0)))
+            Some(("CWE-78", SinkArgScope::All))
         );
         assert_eq!(
             sink("std::process::Command::new", &["b"]),
-            Some(("CWE-78", SinkArgScope::Index(0)))
+            Some(("CWE-78", SinkArgScope::All))
         );
         assert_eq!(
             sink("tokio::process::Command::new", &["b"]),
-            Some(("CWE-78", SinkArgScope::Index(0)))
+            Some(("CWE-78", SinkArgScope::All))
         );
         assert_eq!(
             sink("Command::new(\"sh\").arg(\"-c\").arg", &["c"]),
-            Some(("CWE-78", SinkArgScope::Index(0)))
+            Some(("CWE-78", SinkArgScope::All))
         );
         assert_eq!(
             sink("cmd.args", &["v"]),
-            Some(("CWE-78", SinkArgScope::Index(0)))
+            Some(("CWE-78", SinkArgScope::All))
         );
         assert!(sink("parser.arg", &["x"]).is_none());
         for f in [
@@ -1495,7 +1500,7 @@ mod tests {
         }
         assert_eq!(
             sink("fs::copy", &["a", "b"]),
-            Some(("CWE-22", SinkArgScope::FirstN(2)))
+            Some(("CWE-22", SinkArgScope::All))
         );
         assert_eq!(
             sink("OpenOptions::new().write(true).open", &["p"]),
@@ -1536,7 +1541,7 @@ mod tests {
         );
         assert_eq!(
             sink("Tera::one_off", &["tpl", "&ctx", "false"]),
-            Some(("CWE-79", SinkArgScope::FirstN(2)))
+            Some(("CWE-79", SinkArgScope::All))
         );
         assert_eq!(
             sink("tera.render_str", &["tpl", "&ctx"]),
@@ -1561,6 +1566,11 @@ mod tests {
         );
         assert_eq!(
             sink("env.add_template", &["\"n\"", "src"]),
+            Some(("CWE-94", SinkArgScope::Index(1)))
+        );
+        // MiniJinja `render_named_str(name, source, ctx)` takes source at arg 1, not arg 0.
+        assert_eq!(
+            sink("env.render_named_str", &["\"page.html\"", "src", "&ctx"]),
             Some(("CWE-94", SinkArgScope::Index(1)))
         );
         assert_eq!(
@@ -1593,19 +1603,35 @@ mod tests {
         }
         let h = rust_sanitizer_mask("ammonia::clean", "clean").unwrap();
         assert_eq!(h & (CWE_MASK_SQLI | CWE_MASK_CMDI | CWE_MASK_PATH), 0);
+        // Bare names, single-quote-only escapers, and buffer wrappers are NOT sanitizers.
+        assert_eq!(rust_sanitizer_mask("encode_text", ""), None);
+        assert_eq!(rust_sanitizer_mask("encode_safe", ""), None);
+        assert_eq!(rust_sanitizer_mask("maud::Escaper::new", ""), None);
+        assert_eq!(
+            rust_sanitizer_mask("html_escape::encode_double_quoted_attribute", ""),
+            None
+        );
+        // urlencoding::encode is CRLF-only (no XSS or Redirect bit).
+        assert_eq!(
+            rust_sanitizer_mask("urlencoding::encode", ""),
+            Some(CWE_MASK_CRLF)
+        );
+        // Basename/filename strippers are NOT CWE-22 path sanitizers.
         assert_eq!(
             rust_sanitizer_mask("Path::new(p).file_name", "file_name"),
-            Some(CWE_MASK_PATH)
+            None
         );
         assert_eq!(rust_sanitizer_mask("field.file_name", "file_name"), None);
-        assert_eq!(
-            rust_sanitizer_mask("sanitize_filename::sanitize", ""),
-            Some(CWE_MASK_PATH)
-        );
+        assert_eq!(rust_sanitizer_mask("sanitize_filename::sanitize", ""), None);
         assert_eq!(
             rust_sanitizer_mask("shlex::try_quote", ""),
             Some(CWE_MASK_CMDI)
         );
+        assert_eq!(
+            rust_sanitizer_mask("uuid::Uuid::parse_str", ""),
+            Some(CWE_MASK_ALL_INJECTION)
+        );
+        assert_eq!(rust_sanitizer_mask("MyUuid::parse_str", ""), None);
         assert_eq!(
             rust_sanitizer_mask("id.parse::<i64>", ""),
             Some(CWE_MASK_ALL_INJECTION)
