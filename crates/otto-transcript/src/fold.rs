@@ -123,9 +123,31 @@ pub struct Folded {
     /// A window's first whole turn (`window::Window::base`): pages start
     /// here and `has_earlier` holds. 0 for a whole-file fold.
     pub base: usize,
+    /// When `Some(b)`, this fold was produced by O(1) byte-offset windowing
+    /// (`window::fold_window_cursor`), `b` is the byte offset of the first
+    /// whole turn (0 when the window reaches byte 0), and `byte_offsets` maps
+    /// `record_idx - byte_offset_base` to each record's exact byte offset so
+    /// `page()` emits `b:<offset>` cursors with zero full-file line scan.
+    pub base_byte: Option<u64>,
+    pub byte_offset_base: usize,
+    pub byte_offsets: Vec<u64>,
 }
 
 impl Folded {
+    /// Format the paging cursor for a byte-windowed fold (`b:<offset>` when
+    /// `byte_off > 0`, `"0"` at byte 0).
+    fn format_byte_cursor(&self, record_idx: Option<usize>, base_byte: u64) -> String {
+        let byte_off = record_idx
+            .and_then(|idx| idx.checked_sub(self.byte_offset_base))
+            .and_then(|rel| self.byte_offsets.get(rel).copied())
+            .unwrap_or(base_byte);
+        if byte_off == 0 {
+            "0".into()
+        } else {
+            format!("b:{byte_off}")
+        }
+    }
+
     /// The API page: the last `limit` turns whose first record index is
     /// `< before` (all turns when `before` is `None`). `has_earlier` says
     /// whether another page exists.
@@ -156,14 +178,22 @@ impl Folded {
             kept += 1;
         }
         start = eligible.len() - kept;
-        let has_earlier = start > 0 || self.base > 0;
         let page = &eligible[start..];
-        let cursor = page
-            .first()
-            .map(|t| t.first)
-            .or((self.base > 0).then_some(self.base))
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| before.map(|b| b.to_string()).unwrap_or_else(|| "0".into()));
+        let (has_earlier, cursor) = if let Some(base_byte) = self.base_byte {
+            let first_rec = page.first().map(|t| t.first);
+            let cursor = self.format_byte_cursor(first_rec, base_byte);
+            let has_earlier = start > 0 || base_byte > 0;
+            (has_earlier, cursor)
+        } else {
+            let has_earlier = start > 0 || self.base > 0;
+            let cursor = page
+                .first()
+                .map(|t| t.first)
+                .or((self.base > 0).then_some(self.base))
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| before.map(|b| b.to_string()).unwrap_or_else(|| "0".into()));
+            (has_earlier, cursor)
+        };
         Transcript {
             session_id: self.session_id.clone(),
             provider: self.provider,
@@ -257,6 +287,10 @@ pub(crate) struct Fold<'a> {
     pub tool_calls: HashMap<String, BlockRef>,
     /// Pages start at this record (a window's first whole turn).
     pub base: usize,
+    /// Byte-window cursor state (set only by O(1) byte-offset windows).
+    pub base_byte: Option<u64>,
+    pub byte_offset_base: usize,
+    pub byte_offsets: Vec<u64>,
     /// `Agent` tool call id → the `agentId` its result reported (Claude), so a
     /// spawned agent with no `.meta.json` sidecar still gets a `subagent` block.
     pub agent_ids: HashMap<String, String>,
@@ -317,6 +351,9 @@ impl<'a> Fold<'a> {
             cost_fallback: None,
             pending_usage: None,
             base: 0,
+            base_byte: None,
+            byte_offset_base: 0,
+            byte_offsets: Vec::new(),
             out_of_order_max_last: 0,
             out_of_order_turns: HashMap::new(),
         }
@@ -758,6 +795,9 @@ impl<'a> Fold<'a> {
         meta.first_ts = self.first_ts.clone();
         meta.last_ts = self.last_ts.clone();
         meta.base = self.base;
+        meta.base_byte = self.base_byte;
+        meta.byte_offset_base = self.byte_offset_base;
+        meta.byte_offsets = self.byte_offsets.clone();
         let mut out = meta.finish(record_count);
         out.turns = turns;
         out
@@ -778,16 +818,28 @@ impl<'a> Fold<'a> {
         }
         let window = self.window(record_count, before, limit, PAGE_BYTES_BUDGET);
         let first_idx = window.turns.first().map(|t| t.first);
-        let has_earlier = self.base > 0
-            || first_idx.is_some_and(|first| {
-                self.turns
-                    .first()
-                    .is_some_and(|oldest| oldest.first < first)
-            });
-        let cursor = first_idx
-            .or((self.base > 0).then_some(self.base))
-            .map(|f| f.to_string())
-            .unwrap_or_else(|| before.map(|b| b.to_string()).unwrap_or_else(|| "0".into()));
+        let (has_earlier, cursor) = if let Some(base_byte) = self.base_byte {
+            let has_earlier = base_byte > 0
+                || first_idx.is_some_and(|first| {
+                    self.turns
+                        .first()
+                        .is_some_and(|oldest| oldest.first < first)
+                });
+            let cursor = window.format_byte_cursor(first_idx, base_byte);
+            (has_earlier, cursor)
+        } else {
+            let has_earlier = self.base > 0
+                || first_idx.is_some_and(|first| {
+                    self.turns
+                        .first()
+                        .is_some_and(|oldest| oldest.first < first)
+                });
+            let cursor = first_idx
+                .or((self.base > 0).then_some(self.base))
+                .map(|f| f.to_string())
+                .unwrap_or_else(|| before.map(|b| b.to_string()).unwrap_or_else(|| "0".into()));
+            (has_earlier, cursor)
+        };
         Transcript {
             session_id: window.session_id,
             provider: window.provider,
@@ -862,6 +914,75 @@ impl<'a> Fold<'a> {
         out.into_values().collect()
     }
 
+    /// Like [`Self::turns_since`], but pre-computes tool-result elision caps on
+    /// borrowed turns BEFORE cloning so oversized tool results (up to 64 KiB
+    /// `text` + `patch` × dozens of blocks) are truncated *during* clone instead
+    /// of allocating and immediately discarding multi-MB strings. Returns
+    /// `(turns, estimated_json_bytes)`.
+    pub fn turns_since_trimmed(
+        &self,
+        since: usize,
+        event_cap: usize,
+        trim_text: usize,
+    ) -> (Vec<Turn>, usize) {
+        let Some(last) = self.last_turn() else {
+            let mut turns = self.clone().finish(0).turns_since(since);
+            let size = trim_turns_in_place(&mut turns, event_cap, trim_text);
+            return (turns, size);
+        };
+        let mut touched: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for (i, t) in self.turns.iter().enumerate().rev() {
+            if t.last < since {
+                break;
+            }
+            touched.insert(i);
+        }
+        if since <= self.out_of_order_max_last {
+            for (&i, &last_idx) in &self.out_of_order_turns {
+                if last_idx >= since && i < self.turns.len() {
+                    touched.insert(i);
+                }
+            }
+        }
+        if touched.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let borrowed: Vec<&Turn> = touched.iter().map(|&i| &self.turns[i].turn).collect();
+        let initial_size: usize = borrowed.iter().map(|t| t.estimated_json_bytes()).sum();
+        let (text_cap, patch_cap, _) = plan_trim(&borrowed, initial_size, event_cap, trim_text);
+
+        let mut out: std::collections::BTreeMap<usize, Turn> = std::collections::BTreeMap::new();
+        for &i in &touched {
+            out.insert(
+                i,
+                clone_turn_trimmed(&self.turns[i].turn, text_cap, patch_cap),
+            );
+        }
+        let mut had_extra = false;
+        if let Some(t) = out.get_mut(&last) {
+            if !self.pending_notes.is_empty() || !self.pending_blocks.is_empty() {
+                had_extra = true;
+                t.system.extend(self.pending_notes.iter().cloned());
+                t.blocks
+                    .extend(self.pending_blocks.iter().cloned().map(cap_block));
+            }
+        }
+        for (r, block) in self.subagent_placements(|turn| out.contains_key(&turn)) {
+            if let Some(t) = out.get_mut(&r.turn) {
+                had_extra = true;
+                let at = (r.block + 1).min(t.blocks.len());
+                t.blocks.insert(at, block);
+            }
+        }
+        let mut turns: Vec<Turn> = out.into_values().collect();
+        let size = if had_extra {
+            trim_turns_in_place(&mut turns, event_cap, trim_text)
+        } else {
+            turns.iter().map(Turn::estimated_json_bytes).sum()
+        };
+        (turns, size)
+    }
+
     pub fn tool_block(&self, tool_id: &str) -> Option<Block> {
         let r = self.tool_calls.get(tool_id)?;
         self.turns.get(r.turn)?.turn.blocks.get(r.block).cloned()
@@ -908,7 +1029,7 @@ impl<'a> Fold<'a> {
         } else {
             self.cost_fallback
         };
-        if self.base > 0 {
+        if self.base > 0 || self.base_byte.is_some_and(|b| b > 0) {
             // A window's totals would read as the conversation's: say none.
             let s = &mut self.stats;
             (s.cost_usd, s.input_tokens, s.output_tokens, s.duration_ms) = (None, None, None, None);
@@ -929,6 +1050,9 @@ impl<'a> Fold<'a> {
             first_ts: self.first_ts,
             last_ts: self.last_ts,
             base: self.base,
+            base_byte: self.base_byte,
+            byte_offset_base: self.byte_offset_base,
+            byte_offsets: self.byte_offsets,
         }
     }
 
@@ -1024,6 +1148,210 @@ impl<'a> Fold<'a> {
             }),
             _ => None,
         }
+    }
+}
+
+/// Default per-result byte retention during the first live-delta elision pass
+/// (matching `transcript_tail::TRIM_TEXT`).
+pub const DEFAULT_TRIM_TEXT: usize = 4 * 1024;
+
+#[inline]
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if s.len() <= max {
+        return s.len();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn plan_trim(
+    turns: &[&Turn],
+    initial_size: usize,
+    event_cap: usize,
+    trim_text: usize,
+) -> (Option<usize>, Option<usize>, usize) {
+    let mut size = initial_size;
+    let mut text_cap: Option<usize> = None;
+    let mut patch_cap: Option<usize> = None;
+    if size <= event_cap {
+        return (None, None, size);
+    }
+    for keep in [trim_text, 1024, 256, 0] {
+        for is_patch in [false, true] {
+            if size <= event_cap {
+                return (text_cap, patch_cap, size);
+            }
+            let prev_cap = if is_patch { patch_cap } else { text_cap };
+            let mut saved = 0usize;
+            for turn in turns {
+                for block in &turn.blocks {
+                    let Block::ToolCall {
+                        result: Some(r), ..
+                    } = block
+                    else {
+                        continue;
+                    };
+                    let field = if is_patch { &r.patch } else { &r.text };
+                    if let Some(s) = field.as_deref() {
+                        let cur_len = prev_cap.map_or(s.len(), |c| floor_char_boundary(s, c));
+                        let new_len = floor_char_boundary(s, keep);
+                        saved = saved.saturating_add(cur_len.saturating_sub(new_len));
+                    }
+                }
+            }
+            size = size.saturating_sub(saved);
+            if is_patch {
+                patch_cap = Some(keep);
+            } else {
+                text_cap = Some(keep);
+            }
+        }
+    }
+    (text_cap, patch_cap, size)
+}
+
+fn clone_str_capped(s: &str, cap: Option<usize>) -> (String, bool) {
+    match cap {
+        Some(max) if s.len() > max => {
+            let end = floor_char_boundary(s, max);
+            (s[..end].to_string(), true)
+        }
+        _ => (s.to_string(), false),
+    }
+}
+
+fn clone_turn_trimmed(turn: &Turn, text_cap: Option<usize>, patch_cap: Option<usize>) -> Turn {
+    if text_cap.is_none() && patch_cap.is_none() {
+        return turn.clone();
+    }
+    let mut blocks = Vec::with_capacity(turn.blocks.len());
+    for block in &turn.blocks {
+        match block {
+            Block::ToolCall {
+                id,
+                name,
+                tool,
+                title,
+                input,
+                result: Some(r),
+            } => {
+                let (text, cut_text) = match r.text.as_deref() {
+                    Some(s) => {
+                        let (out, cut) = clone_str_capped(s, text_cap);
+                        (Some(out), cut)
+                    }
+                    None => (None, false),
+                };
+                let (patch, cut_patch) = match r.patch.as_deref() {
+                    Some(s) => {
+                        let (out, cut) = clone_str_capped(s, patch_cap);
+                        (Some(out), cut)
+                    }
+                    None => (None, false),
+                };
+                blocks.push(Block::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    tool: *tool,
+                    title: title.clone(),
+                    input: input.clone(),
+                    result: Some(ToolResult {
+                        ok: r.ok,
+                        text,
+                        truncated: r.truncated,
+                        bytes: r.bytes,
+                        image_ids: r.image_ids.clone(),
+                        patch,
+                        file_path: r.file_path.clone(),
+                        elided: r.elided || cut_text || cut_patch,
+                    }),
+                });
+            }
+            other => blocks.push(other.clone()),
+        }
+    }
+    Turn {
+        id: turn.id.clone(),
+        role: turn.role,
+        ts: turn.ts.clone(),
+        blocks,
+        duration_ms: turn.duration_ms,
+        model: turn.model.clone(),
+        system: turn.system.clone(),
+        reasoning_steps: turn.reasoning_steps,
+        usage: turn.usage,
+    }
+}
+
+fn trim_turns_in_place(turns: &mut [Turn], event_cap: usize, trim_text: usize) -> usize {
+    let mut size: usize = turns.iter().map(Turn::estimated_json_bytes).sum();
+    for keep in [trim_text, 1024, 256, 0] {
+        for is_patch in [false, true] {
+            if size <= event_cap {
+                return size;
+            }
+            let mut saved = 0usize;
+            for turn in turns.iter_mut() {
+                for block in &mut turn.blocks {
+                    let Block::ToolCall {
+                        result: Some(r), ..
+                    } = block
+                    else {
+                        continue;
+                    };
+                    let field = if is_patch { &mut r.patch } else { &mut r.text };
+                    if let Some(s) = field.as_mut() {
+                        if s.len() > keep {
+                            let before = s.len();
+                            let end = floor_char_boundary(s, keep);
+                            s.truncate(end);
+                            saved = saved.saturating_add(before - s.len());
+                            r.elided = true;
+                        }
+                    }
+                }
+            }
+            size = size.saturating_sub(saved);
+        }
+    }
+    size
+}
+
+fn folder_parts<'a, 'b>(folder: &'b mut crate::Folder<'a>) -> (&'b mut Fold<'a>, &'b mut usize) {
+    match folder {
+        crate::Folder::Claude(c) => c.parts(),
+        crate::Folder::Codex(c) => c.parts(),
+        crate::Folder::Agy(a) => a.parts(),
+    }
+}
+
+impl<'a> crate::Folder<'a> {
+    /// Push one trimmed raw JSONL line at its exact `byte_offset` in the file.
+    /// Uses each provider's fast-header pre-skip (zero `Value` DOM allocation on
+    /// skipped sidecars/checkpoints/Codex `response_item`) and records
+    /// `byte_offset` in `byte_offsets` when byte-windowed so `page()` continues
+    /// emitting exact `b:<offset>` cursors for newly appended turns.
+    pub fn push_raw_line_at(&mut self, byte_offset: u64, line: &[u8]) -> bool {
+        {
+            let (fold, count) = folder_parts(self);
+            if fold.base_byte.is_some()
+                && *count >= fold.byte_offset_base
+                && fold.byte_offsets.len() == *count - fold.byte_offset_base
+            {
+                fold.byte_offsets.push(byte_offset);
+            }
+        }
+        self.push_raw_line(line)
+    }
+
+    /// Live-tail delta that elides oversized tool results *during* clone when
+    /// the touched turns exceed `event_cap`. Returns `(turns, estimated_bytes)`.
+    pub fn turns_since_trimmed(&mut self, since: usize, event_cap: usize) -> (Vec<Turn>, usize) {
+        let (fold, _) = folder_parts(self);
+        fold.turns_since_trimmed(since, event_cap, DEFAULT_TRIM_TEXT)
     }
 }
 
@@ -1267,5 +1595,55 @@ mod tests {
             latest.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["t49"]
         );
+    }
+
+    #[test]
+    fn turns_since_trimmed_elides_tool_results_during_clone() {
+        let mut f = Fold::new(Provider::Claude, FoldOpts::default());
+        let t = f.new_turn("t0".into(), Role::Assistant, None, None, 0);
+        for i in 0..8 {
+            f.push_tool_call(
+                t,
+                format!("call_{i}"),
+                "Bash".into(),
+                ToolKind::Shell,
+                "cmd".into(),
+                serde_json::json!({}),
+                Some(ToolResult {
+                    ok: true,
+                    text: Some("é".repeat(12 * 1024)),
+                    truncated: false,
+                    bytes: 24 * 1024,
+                    image_ids: vec![],
+                    patch: Some("p".repeat(12 * 1024)),
+                    file_path: None,
+                    elided: false,
+                }),
+                i + 1,
+            );
+        }
+        let (trimmed, size) = f.turns_since_trimmed(0, 64 * 1024, DEFAULT_TRIM_TEXT);
+        assert!(size <= 64 * 1024, "trimmed size {size} must fit cap");
+        assert_eq!(trimmed.len(), 1);
+        for b in &trimmed[0].blocks {
+            if let Block::ToolCall {
+                result: Some(r), ..
+            } = b
+            {
+                assert!(r.elided);
+                assert!(r.text.as_deref().unwrap().len() <= DEFAULT_TRIM_TEXT);
+            }
+        }
+        // Stored full result inside Fold must remain untouched for lazy tool fetches.
+        let full = f.tool_block("call_0").unwrap();
+        if let Block::ToolCall {
+            result: Some(r), ..
+        } = full
+        {
+            assert!(!r.elided);
+            assert_eq!(r.text.as_deref().unwrap().len(), 24 * 1024);
+        } else {
+            panic!("expected tool call");
+        }
     }
 }

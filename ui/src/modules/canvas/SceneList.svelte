@@ -210,7 +210,7 @@
 
 {#snippet row(s: CanvasSceneSummary)}
   <!-- The shared row look (app.css .side-row), drawn here for F2 / double-click rename. -->
-  <div class="side-row two-line" class:selected={canvas.currentId === s.id} data-testid="canvas-scene-row">
+  <div class="side-row has-acts two-line" class:selected={canvas.currentId === s.id} data-testid="canvas-scene-row">
     <button
       type="button"
       class="side-row-main"

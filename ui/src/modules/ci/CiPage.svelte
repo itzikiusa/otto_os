@@ -1,3 +1,9 @@
+<script module lang="ts">
+  import { listConnections } from './providers';
+  type CiData = Awaited<ReturnType<typeof listConnections>>;
+  let cache: { d: CiData; t: number } | null = null;
+</script>
+
 <script lang="ts">
   // CI page shell (docs/features/ci.md). Providers share one connection
   // switcher. Each console and dialog loads as a separate chunk.
@@ -10,7 +16,7 @@
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
   import { winKey } from '../../lib/win';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { chooseProvider, ciProviders, listConnections, pickEntry, type CiDialog, type CiProvider } from './providers';
+  import { chooseProvider, ciProviders, pickEntry, type CiDialog, type CiProvider } from './providers';
 
   const consoles = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.console)]));
   const Dialog = lazyComponent(() => import('./CiConnections.svelte'));
@@ -19,10 +25,11 @@
   const EnvBadge = lazyComponent(() => import('../../lib/components/EnvBadge.svelte'));
 
   // Raw: replaced whole on every load, and a proxy would break the provider identity.
-  let data = $state.raw<Awaited<ReturnType<typeof listConnections>>>();
+  const warm = cache && Date.now() - cache.t < 30_000 ? cache.d : undefined;
+  let data = $state.raw<CiData | undefined>(warm);
   const entries = $derived(data?.entries ?? []);
-  let loading = $state(true);
-  let error = $state('');
+  let loading = $state(!warm);
+  let error = $state(warm?.error ?? '');
   // 0.7.1-rc.1 remembered the Jenkins page's controller under its own key.
   // Per window (the main window keeps the 0.7 key).
   const initialSelectedId = recallSelection(winKey('ci.connection')) ?? recallSelection('ci.connection') ?? recallSelection('jenkins.controller');
@@ -44,15 +51,17 @@
   // A retry must not switch the build under the reader or let an earlier
   // dialog refresh overwrite a later save.
   let request = 0;
-  async function load(): Promise<void> {
+  async function load(force = false): Promise<void> {
+    if (!force && cache && !cache.d.error && Date.now() - cache.t < 30_000) {
+      data = cache.d; error = ''; loading = false; return;
+    }
     const mine = ++request;
     loading = true;
     try {
       const next = await listConnections();
       if (mine !== request) return;
       selectedId = sel?.connection.id ?? selectedId;
-      data = next;
-      error = next.error;
+      data = next; error = next.error; cache = { d: next, t: Date.now() };
       if (sel) rememberSelection('ci.provider', sel.provider.id);
     } catch (e) {
       if (mine === request) error = loadErrorText(e);
@@ -95,7 +104,7 @@
   {#if sel && Console?.component}
     <Console.component connections={mine(sel.provider)} selected={sel.connection.id} onselect={select} onmanage={manage} onedit={menu?.editCurrent} phoneItems={menu?.phoneItems}>
       {#snippet connectionNotice()}
-        {#if error}<LoadState variant="compact" what="some CI connections" {loading} {error} empty onretry={load} />{/if}
+        {#if error}<LoadState variant="compact" what="some CI connections" {loading} {error} empty onretry={() => load(true)} />{/if}
       {/snippet}
       {#snippet switcher()}
         <!-- An admin always gets the menu: its "Add connection…" is the one way to add the other provider's kind. -->
@@ -123,10 +132,10 @@
       {/snippet}
     </PageHeader>
     {#if !sel && (loading || (error && !entries.length))}
-      <LoadState variant="page" what="CI connections" {loading} {error} empty onretry={load} />
+      <LoadState variant="page" what="CI connections" {loading} {error} empty onretry={() => load(true)} />
     {:else if !sel}
       {#if EmptyState.component}
-        <EmptyState.component available={entries.length} {canAdmin} {add} {pick} {error} retry={load} />
+        <EmptyState.component available={entries.length} {canAdmin} {add} {pick} {error} retry={() => load(true)} />
       {:else}
         <LoadState variant="page" what="CI/CD" empty loading={!EmptyState.error} error={EmptyState.error ?? ''} onretry={EmptyState.retry} />
       {/if}
@@ -137,7 +146,7 @@
 </div>
 
 {#if dialog && Dialog.component}
-  <Dialog.component request={dialog} {entries} editable={menu?.editable ?? []} onchange={() => void load()} onclose={() => (dialog = null)} />
+  <Dialog.component request={dialog} {entries} editable={menu?.editable ?? []} onchange={() => void load(true)} onclose={() => (dialog = null)} />
 {/if}
 
 <style>

@@ -7,11 +7,41 @@ use crate::{
 };
 use otto_core::{Error, Result};
 use sqlx::Row;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Mutex, RwLock,
+    Arc, Mutex, RwLock,
 };
+
+/// Max added/removed paths in a single structural delta that qualify for
+/// targeted indexed link reconciliation (`links_mentioning` + `dst_path IN`)
+/// before falling back to a full `all_links_full` pass.
+pub(crate) const TARGETED_RECONCILE_MAX_PATHS: usize = 50;
+
+/// ASCII plain stem eligible for indexed `links_mentioning` lookup.
+/// Non-ASCII or special characters that markdown links might percent-encode
+/// return `None` so callers safely fall back to full link reconciliation.
+pub(crate) fn plain_mention_stem(path: &str) -> Option<String> {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let lower = file.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".md").unwrap_or(&lower);
+    let plain = !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    plain.then(|| stem.to_string())
+}
+
+#[derive(Default, Clone)]
+pub(crate) enum DirtyLinkScope {
+    #[default]
+    Clean,
+    Targeted {
+        added: HashSet<String>,
+        removed: HashSet<String>,
+    },
+    Full,
+}
 
 #[derive(Clone)]
 pub(crate) struct IndexRecord {
@@ -105,7 +135,7 @@ impl IndexRecord {
 #[derive(Default)]
 pub(crate) struct VaultIndexes {
     pub records: BTreeMap<String, IndexRecord>,
-    pub resolver: ResolveIndex,
+    pub resolver: Arc<ResolveIndex>,
     directories: HashMap<String, BTreeMap<String, DirEntry>>,
 }
 impl VaultIndexes {
@@ -117,7 +147,7 @@ impl VaultIndexes {
             .or_default()
             .insert(record.path.clone(), record.entry());
         if added {
-            self.resolver.insert(record.path.clone());
+            Arc::make_mut(&mut self.resolver).insert(record.path.clone());
             for (i, _) in record.path.match_indices('/') {
                 let path = &record.path[..i];
                 let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -144,7 +174,7 @@ impl VaultIndexes {
         if self.records.remove(path).is_none() {
             return;
         }
-        self.resolver.remove(path);
+        Arc::make_mut(&mut self.resolver).remove(path);
         let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if let Some(entries) = self.directories.get_mut(parent) {
             entries.remove(path);
@@ -182,8 +212,12 @@ pub(crate) struct IndexState {
     pub publication: tokio::sync::Mutex<()>,
     pub cache: RwLock<Option<VaultIndexes>>,
     epoch: AtomicU64,
+    /// Monotonic milliseconds since process epoch of the last vault index use
+    /// (`0` = never touched); drives idle [`VaultIndexes`] eviction.
+    last_used_ms: AtomicU64,
     retired: AtomicBool,
     pub links_dirty: AtomicBool,
+    dirty_link_scope: Mutex<DirtyLinkScope>,
     /// Physical directories from the last complete scan, including empty
     /// ones. Watchers compare existence here rather than inferring folders
     /// from file descendants, and `/dir` serves child dirs directly from here
@@ -213,6 +247,7 @@ impl IndexState {
     /// The caller must not already hold publication: hydration owns that gate
     /// through its consistent DB snapshot and cache publication.
     pub async fn ensure(&self, store: &Store, vault: i64) -> Result<()> {
+        self.touch();
         self.check_active()?;
         if self.cache.read().unwrap().is_some() {
             return Ok(());
@@ -273,10 +308,218 @@ impl IndexState {
         })
         .await
         .map_err(|e| Error::Internal(format!("Vault index hydration: {e}")))?;
-        // A cold rebuild also repairs an interrupted previous process scan.
-        self.links_dirty.store(true, Ordering::Relaxed);
+        // Clean cold hydration preserves `links_dirty` as-is (interrupted scans
+        // are flagged by `scan()` when `scan_state != "idle"` or by `IndexRepair`).
         *self.cache.write().unwrap() = Some(cache);
         Ok(())
+    }
+    pub fn mark_links_dirty_full(&self) {
+        *self.dirty_link_scope.lock().unwrap() = DirtyLinkScope::Full;
+        self.links_dirty.store(true, Ordering::Release);
+    }
+    pub fn mark_links_added(&self, paths: impl IntoIterator<Item = String>) {
+        self.mark_links_delta(paths, std::iter::empty());
+    }
+    pub fn mark_links_removed(&self, paths: impl IntoIterator<Item = String>) {
+        self.mark_links_delta(std::iter::empty(), paths);
+    }
+    fn mark_links_delta(
+        &self,
+        added_iter: impl IntoIterator<Item = String>,
+        removed_iter: impl IntoIterator<Item = String>,
+    ) {
+        let mut scope = self.dirty_link_scope.lock().unwrap();
+        let mut any = false;
+        if matches!(*scope, DirtyLinkScope::Clean) {
+            *scope = DirtyLinkScope::Targeted {
+                added: HashSet::new(),
+                removed: HashSet::new(),
+            };
+        }
+        if let DirtyLinkScope::Targeted { added, removed } = &mut *scope {
+            let mut promote = false;
+            for p in added_iter {
+                any = true;
+                if plain_mention_stem(&p).is_none() {
+                    promote = true;
+                }
+                added.insert(p);
+            }
+            for p in removed_iter {
+                any = true;
+                if plain_mention_stem(&p).is_none() {
+                    promote = true;
+                }
+                removed.insert(p);
+            }
+            if promote || added.len() + removed.len() > TARGETED_RECONCILE_MAX_PATHS {
+                *scope = DirtyLinkScope::Full;
+            }
+        } else {
+            any = true;
+        }
+        if any {
+            self.links_dirty.store(true, Ordering::Release);
+        }
+    }
+    pub fn dirty_link_scope(&self) -> DirtyLinkScope {
+        let scope = self.dirty_link_scope.lock().unwrap().clone();
+        if matches!(scope, DirtyLinkScope::Clean) && self.links_dirty.load(Ordering::Acquire) {
+            DirtyLinkScope::Full
+        } else {
+            scope
+        }
+    }
+    pub fn clear_links_dirty(&self) {
+        *self.dirty_link_scope.lock().unwrap() = DirtyLinkScope::Clean;
+        self.links_dirty.store(false, Ordering::Release);
+    }
+
+    /// Full link re-resolution offloaded to `spawn_blocking` on an `Arc<ResolveIndex>`
+    /// so `cache.read()` is never held across resolution and Tokio workers never stall.
+    /// Returns `true` when at least one link destination changed in SQLite.
+    pub async fn reconcile_full(&self, store: &Store, id: i64) -> Result<bool> {
+        let rows = store.all_links_full(id).await?;
+        let resolver = {
+            let cache = self.cache.read().unwrap();
+            let index = cache
+                .as_ref()
+                .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
+            Arc::clone(&index.resolver)
+        };
+        let changed = tokio::task::spawn_blocking(move || {
+            rows.into_iter()
+                .filter_map(|(rowid, src, raw, dst)| {
+                    let next = resolver.resolve(&src, &raw);
+                    (next != dst).then_some((rowid, next))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("reconcile links join: {e}")))?;
+        if changed.is_empty() {
+            return Ok(false);
+        }
+        store.update_link_destinations(id, &changed).await?;
+        Ok(true)
+    }
+
+    /// Reconcile links according to `dirty_link_scope()`: targeted indexed
+    /// lookups for small deltas (`<= 50` plain-stem paths), full `reconcile_full`
+    /// otherwise. Returns `true` when at least one link destination changed.
+    pub async fn reconcile_dirty(&self, store: &Store, id: i64) -> Result<bool> {
+        match self.dirty_link_scope() {
+            DirtyLinkScope::Clean => Ok(false),
+            DirtyLinkScope::Full => self.reconcile_full(store, id).await,
+            DirtyLinkScope::Targeted { added, removed } => {
+                let added_vec: Vec<String> = added.into_iter().collect();
+                let removed_vec: Vec<String> = removed.into_iter().collect();
+                self.reconcile_delta(store, id, &added_vec, &removed_vec)
+                    .await
+            }
+        }
+    }
+
+    /// Targeted indexed link reconciliation for a small set of added/removed paths:
+    /// queries only `links_mentioning(stem)` (indexed by `idx_vault_links_raw_base_lc`)
+    /// plus `dst_path IN (removed)` (indexed by `idx_vault_links_dst`), falling back
+    /// to full `reconcile_full` if `added + removed > 50` or any stem is non-plain.
+    pub async fn reconcile_delta(
+        &self,
+        store: &Store,
+        id: i64,
+        added: &[String],
+        removed: &[String],
+    ) -> Result<bool> {
+        if added.is_empty() && removed.is_empty() {
+            return Ok(false);
+        }
+        if added.len() + removed.len() > TARGETED_RECONCILE_MAX_PATHS {
+            return self.reconcile_full(store, id).await;
+        }
+        let mut stems = HashSet::new();
+        for p in added.iter().chain(removed.iter()) {
+            let Some(stem) = plain_mention_stem(p) else {
+                return self.reconcile_full(store, id).await;
+            };
+            stems.insert(stem);
+        }
+
+        let mut seen_rowids = HashSet::new();
+        let mut candidates: Vec<(i64, String, String, Option<String>)> = Vec::new();
+        for stem in stems {
+            for row in store.links_mentioning(id, &stem).await? {
+                if seen_rowids.insert(row.0) {
+                    candidates.push(row);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            for chunk in removed.chunks(400) {
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "SELECT rowid, src_path, raw_target, dst_path FROM vault_links WHERE vault_id = ",
+                );
+                qb.push_bind(id).push(" AND dst_path IN (");
+                let mut sep = qb.separated(", ");
+                for p in chunk {
+                    sep.push_bind(p);
+                }
+                qb.push(")");
+                let rows = qb
+                    .build()
+                    .fetch_all(store.pool())
+                    .await
+                    .map_err(|e| Error::Internal(format!("vault.links_by_dst: {e}")))?;
+                for r in rows {
+                    let rowid: i64 = r.get("rowid");
+                    if seen_rowids.insert(rowid) {
+                        candidates.push((
+                            rowid,
+                            r.get("src_path"),
+                            r.get("raw_target"),
+                            r.get("dst_path"),
+                        ));
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+
+        let resolver = {
+            let cache = self.cache.read().unwrap();
+            let index = cache
+                .as_ref()
+                .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
+            Arc::clone(&index.resolver)
+        };
+        let changed = if candidates.len() >= 256 {
+            tokio::task::spawn_blocking(move || {
+                candidates
+                    .into_iter()
+                    .filter_map(|(rowid, src, raw, dst)| {
+                        let next = resolver.resolve(&src, &raw);
+                        (next != dst).then_some((rowid, next))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("reconcile links delta join: {e}")))?
+        } else {
+            candidates
+                .into_iter()
+                .filter_map(|(rowid, src, raw, dst)| {
+                    let next = resolver.resolve(&src, &raw);
+                    (next != dst).then_some((rowid, next))
+                })
+                .collect::<Vec<_>>()
+        };
+        if changed.is_empty() {
+            return Ok(false);
+        }
+        store.update_link_destinations(id, &changed).await?;
+        Ok(true)
     }
     pub fn start_scan(&self) -> u64 {
         let mut fence = self.fence.lock().unwrap();
@@ -359,6 +602,41 @@ impl IndexState {
     pub fn invalidate(&self) {
         *self.cache.write().unwrap() = None;
     }
+
+    pub fn touch(&self) {
+        self.last_used_ms.store(monotonic_ms(), Ordering::Relaxed);
+    }
+
+    /// Drop the derived in-memory `VaultIndexes` when this vault has been idle
+    /// for at least `ttl` and no scan/hydration holds `publication`. Next
+    /// access re-hydrates transparently from SQLite in `<10 ms`.
+    pub fn try_evict_idle(&self, ttl: std::time::Duration) -> bool {
+        let last = self.last_used_ms.load(Ordering::Relaxed);
+        let ttl_ms = ttl.as_millis() as u64;
+        if last == 0 || monotonic_ms().saturating_sub(last) < ttl_ms {
+            return false;
+        }
+        let Ok(_pub_guard) = self.publication.try_lock() else {
+            return false;
+        };
+        let last_now = self.last_used_ms.load(Ordering::Relaxed);
+        if last_now == 0 || monotonic_ms().saturating_sub(last_now) < ttl_ms {
+            return false;
+        }
+        let mut cache = self.cache.write().unwrap();
+        if cache.is_some() {
+            *cache = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    (start.elapsed().as_millis() as u64).max(1)
 }
 fn db_error(e: sqlx::Error) -> Error {
     Error::Internal(format!("Vault index: {e}"))

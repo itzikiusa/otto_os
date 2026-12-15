@@ -44,6 +44,8 @@
   import { openExternal } from '../../../lib/external';
   import { toastError } from '../../../lib/toastError';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { ghaApi } from '../../../lib/api/gha';
   import type { GhaActionResult, GhaConnection } from '../../../lib/api/types';
@@ -251,10 +253,17 @@
       viewError = '';
     });
     runPoller = untrack(() => pollWhileVisible((signal) => loadRun(id, repo, rid, attempt, k, signal), { ms: 5000 }));
+    runPoller.setPaused?.(!untrack(isPageActive));
     return () => {
       runPoller?.stop();
       runPoller = null;
     };
+  });
+
+  $effect(() => {
+    const paused = !isPageActive();
+    statusPoller?.setPaused?.(paused);
+    runPoller?.setPaused?.(paused);
   });
   async function loadRun(id: string, repo: string, rid: number, attempt: number | null, k: string, signal: AbortSignal): Promise<boolean> {
     try {

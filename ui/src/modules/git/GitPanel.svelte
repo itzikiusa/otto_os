@@ -30,6 +30,11 @@
     if (cwd && wsId) void git.detectFor(wsId, cwd);
   });
 
+  $effect(() => {
+    const id = git.primary?.id;
+    if (id) return git.subscribeRepo(id);
+  });
+
   const status = $derived(git.primary ? (git.statusById[git.primary.id] ?? git.primaryStatus) : null);
 
   async function refresh(): Promise<void> {

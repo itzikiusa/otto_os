@@ -8,8 +8,9 @@
   //   #/design/story/<id>     designs for a story #/design/brand       Brand Kit
   //   #/design/learned[/<tab>] Team design rules (`#/design/spatial` → lobby)
   //   #/design/create[/…]     Create, the plain-words front door (Product's first tab)
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { router } from '../../lib/router.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { toastError } from '../../lib/toastError';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -39,8 +40,15 @@
   const BrandKitLazy = lazyComponent(() => import('./BrandKitPage.svelte'));
   const LearnedLazy = lazyComponent(() => import('./LearnedPage.svelte'));
   const NewDesignLazy = lazyComponent(() => import('./NewDesignModal.svelte'));
-  const route = $derived(parseDesignRoute(router.parts));
-  const inCreate = $derived(router.parts[1] === 'create');
+  const isPageActive = usePageActive();
+  // Keep the last `#/design/...` route while hidden in the keep-alive pool so
+  // switching away to another module never unmounts an open studio or canvas.
+  let designParts = $state.raw<string[]>(untrack(() => (router.parts[0] === 'design' ? router.parts : ['design'])));
+  $effect.pre(() => {
+    if (router.parts[0] === 'design') designParts = router.parts;
+  });
+  const route = $derived(parseDesignRoute(designParts));
+  const inCreate = $derived(designParts[1] === 'create');
   // Leaving the Design Hall: hand back the cached 3D model blobs (each pins
   // its bytes until revoked; the ones a live scene still holds go on release).
   onDestroy(releaseModelCache);
@@ -152,6 +160,7 @@
 
   // ── ⌘K verbs for the module ──────────────────────────────────────────────
   $effect(() => {
+    if (!isPageActive()) return;
     if (!canView) return registry.register('design-hall', []);
     return registry.register('design-hall', [
       { id: 'design.new', title: 'New design…', group: 'Design Hall', keywords: 'create frame graphic 3d whiteboard mockup', run: () => openNew({}) },

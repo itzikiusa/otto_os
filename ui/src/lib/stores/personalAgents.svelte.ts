@@ -46,7 +46,7 @@ const ROOM_KEEP = 500;
 const ROOM_WINDOW = 1000;
 
 class PersonalAgentsStore {
-  agents: PersonalAgent[] = $state([]);
+  agents: PersonalAgent[] = $state.raw([]);
   loadingAgents = $state(false);
   /** Why the last agents / rooms list load failed (null = it didn't). A
    *  failed load keeps what was on screen and says so inline (LoadState),
@@ -54,21 +54,21 @@ class PersonalAgentsStore {
   agentsError: string | null = $state(null);
   roomsError: string | null = $state(null);
   /** agent_id → its schedules (loaded with the list so cards can show next-run). */
-  schedulesByAgent: Record<string, PersonalAgentSchedule[]> = $state({});
+  schedulesByAgent: Record<string, PersonalAgentSchedule[]> = $state.raw({});
   schedulesError: Record<string, string> = $state({});
   schedulesLoading: Record<string, boolean> = $state({});
   /** agent_id → its recent runs (loaded on demand when the Runs tab opens). */
-  runsByAgent: Record<string, PersonalAgentRun[]> = $state({});
+  runsByAgent: Record<string, PersonalAgentRun[]> = $state.raw({});
   /** agent_id → its last runs-load failure (human text); cleared on success. A
    *  failed load keeps the last known runs, so it never reads as "no runs yet". */
   runsError: Record<string, string> = $state({});
   /** agent_id → its autonomy (main agent / proactive), loaded with the list. */
-  autonomyById: Record<string, PersonalAgentAutonomy> = $state({});
+  autonomyById: Record<string, PersonalAgentAutonomy> = $state.raw({});
   /** agent_id → the hand-offs it led or worked (newest first). */
-  delegationsByAgent: Record<string, PersonalAgentDelegation[]> = $state({});
+  delegationsByAgent: Record<string, PersonalAgentDelegation[]> = $state.raw({});
   /** The workspace's personal-agent threads (chats, runs, delegated work),
    *  status kept live from `agent_runtime_event` while a page watches. */
-  threads: RuntimeSession[] = $state([]);
+  threads: RuntimeSession[] = $state.raw([]);
   /** agent_id → a run of it is `running` (from run events). */
   runningByAgent: Record<string, boolean> = $state({});
   /** Set to an agent id to open its "Add routine" form (the side panel takes it). */
@@ -76,7 +76,7 @@ class PersonalAgentsStore {
   /** A suggested first routine for a just-created agent (its "Watch my PRs"
    *  idea): prefills the routine form until one is saved. */
   routineDrafts: Record<string, { name: string; instruction: string }> = $state({});
-  rooms: AgentRoomWithMembers[] = $state([]);
+  rooms: AgentRoomWithMembers[] = $state.raw([]);
   /** room_id → its messages, oldest first (appended via `after` paging).
    *  Raw (replaced wholesale) and capped at ROOM_KEEP on live appends — a busy
    *  room used to load up to 5,000 messages into deep state (backlog B6 /

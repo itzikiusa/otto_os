@@ -1,8 +1,10 @@
 //! Transactional source checkpoints and replayable usage outbox.
 //!
-//! SQLite FULL synchronous commits on sqlx's dedicated worker thread precede
-//! source advancement and ClickHouse visibility. Never delete/recreate a corrupt
-//! journal: a failure must stop ingestion, preserving evidence for recovery.
+//! SQLite WAL + NORMAL synchronous commits on sqlx's dedicated worker thread
+//! precede source advancement and ClickHouse visibility (WAL mode guarantees
+//! atomic crash-safe transactions without an extra APFS full-sync barrier per
+//! commit). Never delete/recreate a corrupt journal: a failure must stop
+//! ingestion, preserving evidence for recovery.
 
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -39,9 +41,26 @@ const BATCH_ROWS: usize = 50;
 /// Paths retain the old journal encoding, so previous builds read these rows.
 #[derive(Default)]
 pub(crate) struct CheckpointEdits {
+    /// Leaf upserts (`Some(val)`) or deletions (`None`). Paths with `len() > 2`
+    /// under `native` also clear legacy flattened descendants automatically.
     pub entries: Vec<(Vec<String>, Option<Value>)>,
+    /// Exact row deletions (e.g. clearing an empty-map marker `["cursors"]` or
+    /// removing obsolete monolithic rows like `["folder","order"]`).
+    pub exact_deletes: Vec<Vec<String>>,
+    /// Subtree prefix deletions (`path >= prefix AND path < prefix~`, e.g.
+    /// replacing legacy flattened `["codex","counters","<sid>",*]` or
+    /// `["codex_meta","<path>",*]` subtrees with compact single-row leaves).
+    pub subtree_deletes: Vec<Vec<String>>,
     pub native_sources_removed: Vec<String>,
     pub ensure_native_totals: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompactionStats {
+    pub pruned_conversations: usize,
+    pub pruned_rows: u64,
+    pub folded_legacy_keys: usize,
+    pub folded_legacy_rows: u64,
 }
 
 pub(crate) struct IngestionJournal {
@@ -57,48 +76,119 @@ impl IngestionJournal {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Full);
+            .synchronous(SqliteSynchronous::Normal);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .test_before_acquire(false)
             .connect_with(options)
             .await?;
-        // Additive schema in its own DB. Check physical integrity before
-        // accepting source state. A temporary mapping avoids copying the
-        // whole journal through SQLite's page cache during this linear scan.
-        // Release it before normal reads so those cannot build up mapped RSS.
+        // Additive schema in its own DB. Use a lightweight O(1) schema + root
+        // page probe on open (<1 ms even on 70+ MB journals) instead of a
+        // full-file `PRAGMA quick_check` (~3.4 s cold). If any SQLite
+        // corruption error is encountered during open, run `PRAGMA quick_check`
+        // on demand to surface the full integrity diagnostic without ever
+        // deleting or resetting a corrupt journal.
         sqlx::query("CREATE TABLE IF NOT EXISTS checkpoint_parts (path TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             .execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS outbox (sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)")
             .execute(&pool).await?;
-        let check: String = {
-            let mut conn = pool.acquire().await?;
-            sqlx::query("PRAGMA mmap_size = 268435456")
-                .execute(&mut *conn)
-                .await?;
-            let check = sqlx::query_scalar("PRAGMA quick_check")
-                .fetch_one(&mut *conn)
-                .await?;
-            sqlx::query("PRAGMA mmap_size = 0")
-                .execute(&mut *conn)
-                .await?;
-            check
+        if let Err(err) = Self::lightweight_health_probe(&pool).await {
+            return Err(Self::diagnose_if_corrupt(&pool, err).await);
+        }
+        let rows: Vec<(String, String)> = match sqlx::query_as(
+            "SELECT path,payload FROM checkpoint_parts WHERE path < ? OR path >= ?",
+        )
+        .bind(top_prefix("native"))
+        .bind(format!("{}~", top_prefix("native")))
+        .fetch_all(&pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(Self::diagnose_if_corrupt(&pool, err).await),
         };
+        Ok(Self {
+            pool,
+            parts: tokio::sync::Mutex::new(rows.into_iter().collect()),
+        })
+    }
+
+    /// O(1) schema and root-page probe verifying both journal tables exist and
+    /// their primary B-tree root/first-leaf pages are readable without scanning
+    /// the entire database file.
+    async fn lightweight_health_probe(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('checkpoint_parts', 'outbox')",
+        )
+        .fetch_one(pool)
+        .await?;
+        if tables != 2 {
+            return Err(sqlx::Error::Protocol(format!(
+                "usage journal schema incomplete: expected 2 tables, found {tables}"
+            )));
+        }
+        let _: Option<String> = sqlx::query_scalar("SELECT path FROM checkpoint_parts LIMIT 1")
+            .fetch_optional(pool)
+            .await?;
+        let _: Option<i64> = sqlx::query_scalar("SELECT sequence FROM outbox LIMIT 1")
+            .fetch_optional(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// True when `err` indicates physical SQLite corruption (`SQLITE_CORRUPT`
+    /// = 11 or `SQLITE_NOTADB` = 26) worth diagnosing with `PRAGMA quick_check`.
+    fn is_corruption_error(err: &sqlx::Error) -> bool {
+        if let sqlx::Error::Database(db_err) = err {
+            if matches!(db_err.code().as_deref(), Some("11") | Some("26")) {
+                return true;
+            }
+            let msg = db_err.message().to_ascii_lowercase();
+            return msg.contains("malformed")
+                || msg.contains("corrupt")
+                || msg.contains("not a database");
+        }
+        false
+    }
+
+    /// When a SQLite corruption error surfaces, run full `PRAGMA quick_check`
+    /// to return a clear integrity error (never deleting or resetting the DB).
+    async fn diagnose_if_corrupt(pool: &SqlitePool, err: sqlx::Error) -> sqlx::Error {
+        if !Self::is_corruption_error(&err) {
+            return err;
+        }
+        match Self::run_quick_check(pool).await {
+            Ok(check) if check != "ok" => {
+                sqlx::Error::Protocol(format!("usage journal integrity: {check}"))
+            }
+            _ => err,
+        }
+    }
+
+    /// Full physical integrity check (`PRAGMA quick_check`). Used only on
+    /// demand when corruption is detected — never on the healthy startup path.
+    async fn run_quick_check(pool: &SqlitePool) -> Result<String, sqlx::Error> {
+        let mut conn = pool.acquire().await?;
+        sqlx::query("PRAGMA mmap_size = 268435456")
+            .execute(&mut *conn)
+            .await?;
+        let check: Result<String, sqlx::Error> = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_one(&mut *conn)
+            .await;
+        let _ = sqlx::query("PRAGMA mmap_size = 0")
+            .execute(&mut *conn)
+            .await;
+        check
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn verify_integrity(&self) -> Result<(), sqlx::Error> {
+        let check = Self::run_quick_check(&self.pool).await?;
         if check != "ok" {
             return Err(sqlx::Error::Protocol(format!(
                 "usage journal integrity: {check}"
             )));
         }
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT path,payload FROM checkpoint_parts WHERE path < ? OR path >= ?")
-                .bind(top_prefix("native"))
-                .bind(format!("{}~", top_prefix("native")))
-                .fetch_all(&pool)
-                .await?;
-        Ok(Self {
-            pool,
-            parts: tokio::sync::Mutex::new(rows.into_iter().collect()),
-        })
+        Ok(())
     }
 
     pub async fn checkpoint(&self) -> Result<Option<Value>, sqlx::Error> {
@@ -219,45 +309,59 @@ impl IngestionJournal {
         // runs on a blocking pool, not on a Tokio worker; idle scans skip commit.
         let CheckpointEdits {
             entries,
+            exact_deletes,
+            subtree_deletes,
             native_sources_removed,
             ensure_native_totals,
         } = edits;
-        let (tops, next, deletes, native_rows) = tokio::task::spawn_blocking(move || {
-            let mut deletes = Vec::new();
-            let mut native_rows = std::collections::BTreeMap::new();
-            if let Some(native) = checkpoint.as_object_mut().and_then(|m| m.remove("native")) {
-                deletes.push(top_prefix("native"));
-                native_rows = flatten(&serde_json::json!({"native": native}));
-            }
-            for (path, value) in entries {
-                let mut key = serde_json::to_string(&path).expect("string path");
-                // An exact deletion clears an empty map marker before its
-                // first child arrives. A subtree deletion also clears old
-                // releases' individual fields under an updated record.
-                if path.len() > 2 {
-                    key.pop();
-                    deletes.push(key.clone());
-                    key.push(']');
+        let (tops, next, deletes, exact_delete_keys, edit_rows) =
+            tokio::task::spawn_blocking(move || {
+                let mut deletes = Vec::new();
+                let mut exact_delete_keys = Vec::new();
+                let mut edit_rows = std::collections::BTreeMap::new();
+                if let Some(native) = checkpoint.as_object_mut().and_then(|m| m.remove("native")) {
+                    deletes.push(top_prefix("native"));
+                    edit_rows = flatten(&serde_json::json!({"native": native}));
                 }
-                if let Some(value) = value {
-                    native_rows.insert(key, value.to_string());
-                } else if path.len() <= 2 {
-                    deletes.push(key);
+                for path in exact_deletes {
+                    exact_delete_keys.push(serde_json::to_string(&path).expect("string path"));
                 }
-            }
-            let tops: Vec<String> = checkpoint
-                .as_object()
-                .map(|m| m.keys().map(|k| top_prefix(k)).collect())
-                .unwrap_or_default();
-            let next = if tops.is_empty() {
-                Default::default()
-            } else {
-                flatten(&checkpoint)
-            };
-            (tops, next, deletes, native_rows)
-        })
-        .await
-        .map_err(|e| sqlx::Error::Protocol(format!("checkpoint worker: {e}")))?;
+                for path in subtree_deletes {
+                    let mut prefix = serde_json::to_string(&path).expect("string path");
+                    prefix.pop();
+                    deletes.push(prefix);
+                }
+                for (path, value) in entries {
+                    let mut key = serde_json::to_string(&path).expect("string path");
+                    // An exact deletion clears an empty map marker before its
+                    // first child arrives. A subtree deletion under `native`
+                    // also clears old releases' individual fields under an
+                    // updated record.
+                    let is_native = path.first().map(String::as_str) == Some("native");
+                    if is_native && path.len() > 2 {
+                        key.pop();
+                        deletes.push(key.clone());
+                        key.push(']');
+                    }
+                    if let Some(value) = value {
+                        edit_rows.insert(key, value.to_string());
+                    } else if !(is_native && path.len() > 2) {
+                        exact_delete_keys.push(key);
+                    }
+                }
+                let tops: Vec<String> = checkpoint
+                    .as_object()
+                    .map(|m| m.keys().map(|k| top_prefix(k)).collect())
+                    .unwrap_or_default();
+                let next = if tops.is_empty() {
+                    Default::default()
+                } else {
+                    flatten(&checkpoint)
+                };
+                (tops, next, deletes, exact_delete_keys, edit_rows)
+            })
+            .await
+            .map_err(|e| sqlx::Error::Protocol(format!("checkpoint worker: {e}")))?;
         let mut previous = self.parts.lock().await;
         // Stored rows of the parts being rewritten that the new state lacks.
         let stale: Vec<String> = tops
@@ -279,7 +383,8 @@ impl IngestionJournal {
         if stale.is_empty()
             && changed.is_empty()
             && deletes.is_empty()
-            && native_rows.is_empty()
+            && exact_delete_keys.is_empty()
+            && edit_rows.is_empty()
             && native_sources_removed.is_empty()
             && !ensure_native_totals
             && serialized_events.is_empty()
@@ -299,7 +404,10 @@ impl IngestionJournal {
                 ));
             }
         }
-        for chunk in stale.chunks(BATCH_ROWS) {
+        for chunk in [&stale[..], &exact_delete_keys[..]]
+            .into_iter()
+            .flat_map(|keys| keys.chunks(BATCH_ROWS))
+        {
             let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
                 sqlx::QueryBuilder::new("DELETE FROM checkpoint_parts WHERE path IN (");
             let mut sep = qb.separated(", ");
@@ -341,11 +449,11 @@ impl IngestionJournal {
                     .await?;
             }
         }
-        let native_rows: Vec<_> = native_rows
+        let edit_row_refs: Vec<_> = edit_rows
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        for chunk in [&changed[..], &native_rows[..]]
+        for chunk in [&changed[..], &edit_row_refs[..]]
             .into_iter()
             .flat_map(|rows| rows.chunks(BATCH_ROWS))
         {
@@ -381,11 +489,263 @@ impl IngestionJournal {
             qb.build().execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        let native_prefix = top_prefix("native");
         for key in &stale {
             previous.remove(key);
         }
+        for key in &exact_delete_keys {
+            if !key.starts_with(&native_prefix) {
+                previous.remove(key);
+            }
+        }
+        for prefix in &deletes {
+            if !prefix.starts_with(&native_prefix) {
+                let to_remove: Vec<String> = previous
+                    .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+                    .map(|(k, _)| k)
+                    .take_while(|k| k.starts_with(prefix.as_str()))
+                    .cloned()
+                    .collect();
+                for k in to_remove {
+                    previous.remove(&k);
+                }
+            }
+        }
         previous.extend(next);
+        for (k, v) in edit_rows {
+            if !k.starts_with(&native_prefix) {
+                previous.insert(k, v);
+            }
+        }
         Ok(())
+    }
+
+    /// Idempotent compaction of `checkpoint_parts` native ledger rows:
+    /// 1. Prunes per-call `["native","totals","agy:<conv>:*"]` and
+    ///    `["native","aliases","agy:<conv>:*"]` detail rows for Antigravity
+    ///    conversations whose `.db` fingerprint mtime is strictly older than
+    ///    `agy_stale_before_ms` while preserving their `agy_files` entry
+    ///    (fingerprint + high-water mark with `compacted = true`) so untouched
+    ///    historical DBs are never re-ingested and resumed ones only read steps
+    ///    strictly past their high-water mark.
+    /// 2. Folds any remaining legacy flattened depth>=4 `["native","totals",...]`
+    ///    leaf rows into single compact depth-3 JSON rows.
+    /// 3. Reclaims freed SQLite pages via `VACUUM` + `wal_checkpoint(TRUNCATE)`
+    ///    only when rows were actually deleted.
+    pub async fn compact_native_ledger(
+        &self,
+        agy_stale_before_ms: i64,
+    ) -> Result<CompactionStats, sqlx::Error> {
+        let mut stats = CompactionStats::default();
+
+        // Step 1: inspect `agy_files` entries (supporting both compact depth-3
+        // rows and legacy flattened depth>=4 rows) to find old untouched DBs.
+        let agy_prefix = path_prefix(&["native", "agy_files"]);
+        let agy_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT path, payload FROM checkpoint_parts WHERE path >= ? AND path < ? ORDER BY path",
+        )
+        .bind(format!("{agy_prefix},"))
+        .bind(format!("{agy_prefix},~"))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut agy_by_file: std::collections::BTreeMap<String, Value> =
+            std::collections::BTreeMap::new();
+        for (row_path, payload) in agy_rows {
+            let Ok(parts) = decode::<Vec<String>>(&row_path) else {
+                continue;
+            };
+            let Some(file_path) = parts.get(2).cloned() else {
+                continue;
+            };
+            let Ok(val) = decode::<Value>(&payload) else {
+                continue;
+            };
+            insert_value(
+                agy_by_file.entry(file_path).or_insert(Value::Null),
+                parts.into_iter().skip(3),
+                val,
+            );
+        }
+
+        let mut stem_max_mtime: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        let mut parsed_agy: Vec<(String, String, Value, i64, bool, bool)> = Vec::new();
+        for (file_path, val) in agy_by_file {
+            let Some(stem) = Path::new(&file_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let fp = val.get("fp").and_then(Value::as_str).unwrap_or_default();
+            let mtime_ms = agy_fp_latest_mtime_ms(fp).unwrap_or(0);
+            let mark = val.get("mark");
+            let has_mark = mark.is_some_and(|m| {
+                m.get("steps").and_then(Value::as_i64).is_some()
+                    || m.get("gens").and_then(Value::as_i64).is_some()
+            });
+            let already_compacted = mark
+                .and_then(|m| m.get("compacted"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let entry = stem_max_mtime.entry(stem.clone()).or_insert(mtime_ms);
+            if mtime_ms > *entry {
+                *entry = mtime_ms;
+            }
+            parsed_agy.push((file_path, stem, val, mtime_ms, has_mark, already_compacted));
+        }
+
+        let mut stale_stems: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut updated_agy_rows: Vec<(String, String, String)> = Vec::new();
+        for (file_path, stem, mut val, mtime_ms, has_mark, already_compacted) in parsed_agy {
+            let max_stem_mtime = stem_max_mtime.get(&stem).copied().unwrap_or(mtime_ms);
+            if !already_compacted
+                && has_mark
+                && max_stem_mtime > 0
+                && max_stem_mtime < agy_stale_before_ms
+            {
+                stale_stems.insert(stem);
+                if let Some(mark) = val.get_mut("mark").and_then(Value::as_object_mut) {
+                    mark.insert("compacted".into(), Value::Bool(true));
+                }
+                let prefix = path_prefix(&["native", "agy_files", &file_path]);
+                let row_path = format!("{prefix}]");
+                updated_agy_rows.push((prefix, row_path, val.to_string()));
+            }
+        }
+
+        // Step 2: check if any legacy flattened depth>=4 rows remain under `native/totals`.
+        let totals_prefix = path_prefix(&["native", "totals"]);
+        let legacy_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT path, payload FROM checkpoint_parts
+             WHERE path >= ? AND path < ? AND json_array_length(path) > 3
+             ORDER BY path",
+        )
+        .bind(format!("{totals_prefix},"))
+        .bind(format!("{totals_prefix},~"))
+        .fetch_all(&self.pool)
+        .await?;
+
+        if stale_stems.is_empty() && legacy_rows.is_empty() {
+            return Ok(stats);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        for stem in &stale_stems {
+            let source = format!("agy:{stem}:");
+            let mut deleted_for_stem = 0u64;
+            for part in ["totals", "aliases"] {
+                let mut start = path_prefix(&["native", part, &source]);
+                start.truncate(start.len() - 1);
+                let mut end = start.clone();
+                end.pop();
+                end.push(';');
+                let res = sqlx::query("DELETE FROM checkpoint_parts WHERE path >= ? AND path < ?")
+                    .bind(start)
+                    .bind(end)
+                    .execute(&mut *tx)
+                    .await?;
+                deleted_for_stem += res.rows_affected();
+            }
+            stats.pruned_conversations += 1;
+            stats.pruned_rows += deleted_for_stem;
+        }
+        for (prefix, _, _) in &updated_agy_rows {
+            sqlx::query("DELETE FROM checkpoint_parts WHERE path >= ? AND path < ?")
+                .bind(prefix)
+                .bind(format!("{prefix}~"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        for chunk in updated_agy_rows.chunks(BATCH_ROWS) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("INSERT INTO checkpoint_parts(path, payload) ");
+            qb.push_values(chunk, |mut b, (_, key, value)| {
+                b.push_bind(key).push_bind(value);
+            });
+            qb.push(" ON CONFLICT(path) DO UPDATE SET payload = excluded.payload");
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        // Fold remaining legacy depth>=4 `native/totals` leaves (excluding already-pruned stems).
+        if !legacy_rows.is_empty() {
+            let mut grouped: std::collections::BTreeMap<String, Value> =
+                std::collections::BTreeMap::new();
+            let mut legacy_paths: Vec<String> = Vec::new();
+            for (row_path, payload) in legacy_rows {
+                let Ok(parts) = decode::<Vec<String>>(&row_path) else {
+                    continue;
+                };
+                let Some(key) = parts.get(2).cloned() else {
+                    continue;
+                };
+                // Skip keys belonging to conversations already deleted above.
+                if let Some(rest) = key.strip_prefix("agy:") {
+                    if let Some(stem) = rest.split(':').next() {
+                        if stale_stems.contains(stem) {
+                            continue;
+                        }
+                    }
+                }
+                let Ok(val) = decode::<Value>(&payload) else {
+                    continue;
+                };
+                insert_value(
+                    grouped.entry(key).or_insert(Value::Null),
+                    parts.into_iter().skip(3),
+                    val,
+                );
+                legacy_paths.push(row_path);
+            }
+            if !legacy_paths.is_empty() {
+                let compact_rows: Vec<(String, String)> = grouped
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let p =
+                            serde_json::to_string(&["native", "totals", &k]).expect("string path");
+                        (p, v.to_string())
+                    })
+                    .collect();
+                stats.folded_legacy_keys = compact_rows.len();
+                for chunk in compact_rows.chunks(BATCH_ROWS) {
+                    let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                        "INSERT OR IGNORE INTO checkpoint_parts(path, payload) ",
+                    );
+                    qb.push_values(chunk, |mut b, (key, value)| {
+                        b.push_bind(key).push_bind(value);
+                    });
+                    qb.build().execute(&mut *tx).await?;
+                }
+                for chunk in legacy_paths.chunks(BATCH_ROWS) {
+                    let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                        sqlx::QueryBuilder::new("DELETE FROM checkpoint_parts WHERE path IN (");
+                    let mut sep = qb.separated(", ");
+                    for key in chunk {
+                        sep.push_bind(key);
+                    }
+                    qb.push(")");
+                    let res = qb.build().execute(&mut *tx).await?;
+                    stats.folded_legacy_rows += res.rows_affected();
+                }
+            }
+        }
+
+        tx.commit().await?;
+
+        if stats.pruned_rows > 0 || stats.folded_legacy_rows > 0 {
+            let mut conn = self.pool.acquire().await?;
+            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&mut *conn)
+                .await;
+            sqlx::query("VACUUM").execute(&mut *conn).await?;
+            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&mut *conn)
+                .await;
+        }
+        Ok(stats)
     }
 
     /// Queue one event under a caller-chosen, deterministic id, with no source
@@ -486,6 +846,21 @@ impl IngestionJournal {
         }
         tx.commit().await
     }
+}
+
+/// Extract the latest mtime in milliseconds from an Antigravity fingerprint
+/// string (`"<db_len>@<db_mtime_ns>|<wal_len>@<wal_mtime_ns>"`).
+fn agy_fp_latest_mtime_ms(fp: &str) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    for part in fp.split('|') {
+        if let Some((_, ns_str)) = part.split_once('@') {
+            if let Ok(ns) = ns_str.parse::<u128>() {
+                let ms = (ns / 1_000_000) as i64;
+                best = Some(best.map_or(ms, |cur| cur.max(ms)));
+            }
+        }
+    }
+    best
 }
 
 /// The stored-path prefix of every row under top-level key `key`: `["key"`
@@ -842,6 +1217,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_skips_full_quick_check_and_verify_integrity_passes_on_valid_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let journal = IngestionJournal::open(&path).await.unwrap();
+        journal
+            .commit(json!({"cursors": {"/a": 1}}), &[event()])
+            .await
+            .unwrap();
+        journal.verify_integrity().await.unwrap();
+        journal.pool.close().await;
+
+        let reopened = IngestionJournal::open(&path).await.unwrap();
+        assert_eq!(reopened.pending_count().await.unwrap(), 1);
+        reopened.verify_integrity().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn batched_commit_handles_multi_chunk_checkpoints_and_outbox_events() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal.sqlite3");
@@ -886,5 +1278,138 @@ mod tests {
             Some(json!({"cursors": shrunk}))
         );
         assert_eq!(reopened.pending_count().await.unwrap(), 125);
+    }
+
+    #[tokio::test]
+    async fn compact_native_ledger_prunes_stale_agy_and_folds_legacy_rows_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compact.sqlite3");
+        let journal = IngestionJournal::open(&path).await.unwrap();
+        let old_ns: u128 = 1_700_000_000_000_000_000;
+        let fresh_ns: u128 = 1_797_000_000_000_000_000;
+        let cutoff_ms: i64 = 1_790_000_000_000;
+        // Seed legacy flattened depth-4/5 rows for an old AGY conv, a fresh AGY conv, and Grok.
+        journal
+            .commit(
+                json!({
+                    "version": 1,
+                    "native": {
+                        "agy_files": {
+                            "/tmp/conversations/old-conv.db": {
+                                "fp": format!("1000@{old_ns}|-"),
+                                "mark": {"steps": 40, "gens": 10}
+                            },
+                            "/tmp/conversations/fresh-conv.db": {
+                                "fp": format!("2000@{fresh_ns}|-"),
+                                "mark": {"steps": 12, "gens": 4}
+                            }
+                        },
+                        "totals": {
+                            "agy:old-conv:step:1": {"usage": {"model":"m","input":10,"output":2,"cache_read":0,"cache_write":0}, "cost_ticks": 100, "seq": 1},
+                            "agy:fresh-conv:step:1": {"usage": {"model":"m","input":20,"output":4,"cache_read":0,"cache_write":0}, "cost_ticks": 200, "seq": 2},
+                            "grok:/g/u.jsonl:t1": {"usage": {"model":"g","input":30,"output":6,"cache_read":0,"cache_write":0}, "cost_ticks": 300, "seq": 3}
+                        },
+                        "aliases": {
+                            "agy:old-conv:resp:r1": "agy:old-conv:step:1",
+                            "agy:fresh-conv:resp:r2": "agy:fresh-conv:step:1"
+                        }
+                    }
+                }),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let stats = journal.compact_native_ledger(cutoff_ms).await.unwrap();
+        assert_eq!(stats.pruned_conversations, 1);
+        assert!(stats.pruned_rows >= 2);
+        assert_eq!(stats.folded_legacy_keys, 2);
+        assert!(stats.folded_legacy_rows >= 10);
+
+        // Old conversation's totals & aliases are gone, but its `agy_files`
+        // watermark stays with `compacted = true`.
+        assert!(journal
+            .native_record::<Value>("totals", "agy:old-conv:step:1")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(journal
+            .native_record::<String>("aliases", "agy:old-conv:resp:r1")
+            .await
+            .unwrap()
+            .is_none());
+        let old_file: Value = journal
+            .native_record("agy_files", "/tmp/conversations/old-conv.db")
+            .await
+            .unwrap()
+            .expect("agy_files watermark retained");
+        assert_eq!(old_file["mark"]["compacted"], json!(true));
+        assert_eq!(old_file["mark"]["steps"], json!(40));
+
+        // Fresh AGY & Grok totals remain readable and compacted to depth-3 rows.
+        let fresh: Value = journal
+            .native_record("totals", "agy:fresh-conv:step:1")
+            .await
+            .unwrap()
+            .expect("fresh total preserved");
+        assert_eq!(fresh["usage"]["input"], json!(20));
+        let grok: Value = journal
+            .native_record("totals", "grok:/g/u.jsonl:t1")
+            .await
+            .unwrap()
+            .expect("grok total preserved");
+        assert_eq!(grok["usage"]["input"], json!(30));
+
+        // Second compaction is a pure idempotent no-op.
+        let second = journal.compact_native_ledger(cutoff_ms).await.unwrap();
+        assert_eq!(second, CompactionStats::default());
+    }
+
+    #[tokio::test]
+    async fn perf_guard_incremental_checkpoint_persist_bounded_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perf-guard-journal.sqlite3");
+        let journal = IngestionJournal::open(&path).await.unwrap();
+
+        // Seed 1,000 existing checkpoint_parts rows.
+        let mut cursors = serde_json::Map::new();
+        for i in 0..1_000usize {
+            cursors.insert(format!("/logs/session-{i:04}.jsonl"), json!(i * 1024));
+        }
+        journal
+            .commit(json!({"cursors": cursors}), &[])
+            .await
+            .unwrap();
+
+        // Measure total SQLite row changes across a 1-key incremental edit:
+        // must touch <= 3 rows and serialize <= 32 KiB.
+        let mut edits = CheckpointEdits::default();
+        edits.entries.push((
+            vec!["cursors".into(), "/logs/session-0001.jsonl".into()],
+            Some(json!(999_999)),
+        ));
+        let edit_bytes = serde_json::to_vec(&edits.entries).unwrap().len();
+        assert!(
+            edit_bytes <= 32 * 1024,
+            "1-key incremental edit payload {edit_bytes} B > 32 KiB"
+        );
+        let before_changes: i64 = sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(&journal.pool)
+            .await
+            .unwrap();
+        journal
+            .commit_with_edits(json!({}), edits, &[])
+            .await
+            .unwrap();
+        let after_changes: i64 = sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(&journal.pool)
+            .await
+            .unwrap();
+        let delta = after_changes - before_changes;
+        assert!(
+            delta <= 3,
+            "1-key incremental checkpoint commit mutated {delta} SQLite rows (must be <= 3)"
+        );
+        journal.close().await;
     }
 }

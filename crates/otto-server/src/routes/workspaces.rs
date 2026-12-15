@@ -108,7 +108,8 @@ pub async fn create(
     let root = root_dir(&req.root_path)?;
     refuse_broad_root(&user, &root)?;
     let root_path = root.to_string_lossy().into_owned();
-    std::fs::create_dir_all(&root_path)
+    tokio::fs::create_dir_all(&root_path)
+        .await
         .map_err(|e| Error::Invalid(format!("cannot create workspace directory: {e}")))?;
     let ws = repo(&ctx)
         .create(req.name.trim(), &root_path, &user.id)
@@ -136,10 +137,10 @@ pub async fn update(
         WorkspacesRepo::validate_settings_patch(patch)?;
     }
     let root = req.root_path.as_deref().map(root_dir).transpose()?;
-    if let Some(p) = root.as_ref().filter(|p| !p.is_dir()) {
-        return Err(Error::Invalid(format!("{} does not exist", p.display())).into());
-    }
     if let Some(p) = &root {
+        if !tokio::fs::metadata(p).await.is_ok_and(|m| m.is_dir()) {
+            return Err(Error::Invalid(format!("{} does not exist", p.display())).into());
+        }
         refuse_broad_root(&user, p)?;
     }
     let ws = repo(&ctx)

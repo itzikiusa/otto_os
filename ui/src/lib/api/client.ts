@@ -115,23 +115,18 @@ export type { Lane } from './lane';
 
 /** Paths that hold a socket for seconds (matched against the `/api/v1`-relative path). */
 export const LONG_PATHS: readonly RegExp[] = [
-  /^\/repos\/[^/]+\/(fetch|pull|push)([/?]|$)/,
-  /^\/repos\/[^/]+\/(prs|collaborators)([/?]|$)/,
-  // Local git walks/hooks (NOT `/diff`, which is interactive and avoids cross-origin preflights).
-  /^\/repos\/[^/]+\/(log|refs|status|commit|merge|checkout|stash|blame|rebase-preview|rebase|bisect|reflog|submodules|worktrees)([/?]|$)/,
+  /^\/repos\/[^/]+\/(fetch|pull|push|prs|collaborators|overview|stashes|push-target|pull-mode|push-outlook|commits|log|refs|status|commit|merge|checkout|stash|blame|rebase-preview|rebase|bisect|reflog|submodules|worktrees)([/?]|$)/,
+  /^\/git\/focus\/prs([/?]|$)/,
   /^\/auth\/provider-accounts\/[^/]+\/status([/?]|$)/,
   /^\/sessions\/[^/]+\/wait([/?]|$)/,
-  /(^|\/)k8s\//,
-  /(^|\/)aws\//,
+  /(^|\/)(k8s|aws)\//,
   /^\/brokers\/clusters\/[^/]+\/[^?]/,
-  /^\/connections\/[^/]+\/db\/(query|nl-to-sql|assist|explain|test|search-objects|schema|schema\/children|object|schema-graph|completion|query-status)([/?]|$)/,
-  /^\/connections\/[^/]+\/(open|test)([/?]|$)/,
+  /^\/connections\/[^/]+\/db\/(capabilities|query|nl-to-sql|assist|explain|test|search-objects|schema|schema\/children|schema\/counts|object|schema-graph|completion|query-status|processes|export|import|multirun)([/?]|$)/,
+  /^\/connections\/[^/]+\/(open|test|sftp)([/?]|$)/,
   /^\/db\/widgets\/[^/]+\/run([/?]|$)/,
-  /^\/workspaces\/[^/]+\/api-client\/execute([/?]|$)/,
-  /^\/issue\//,
-  /^\/usage\//,
-  /^\/workspaces\/[^/]+\/search([/?]|$)/,
-  /^\/workspaces\/[^/]+\/vault\/vaults\/[^/]+\/search([/?]|$)/,
+  /^\/workspaces\/[^/]+\/(api-client\/execute|search|vault\/vaults\/[^/]+\/search)([/?]|$)/,
+  /^\/(issue|usage)\//,
+  /^\/(telemetry\/navigation|mcp\/approvals|admin\/secrets\/status|plugins|security-posture)([/?]|$)/,
 ];
 
 export function isLongPath(path: string): boolean {

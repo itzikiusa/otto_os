@@ -5,6 +5,8 @@
   import { onMount, untrack } from 'svelte';
   import { sentenceCase, runStateLabel } from '../../lib/labels';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { databaseChangesApi as changesApi, type DatabaseChange, type ChangeDetail, type ChangeInput, type ChangeTarget } from '../../lib/api/database-changes';
   import { database } from '../../lib/stores/database.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -144,7 +146,8 @@
   // Hidden-paused, jittered, backed-off polling (lib/poll.ts) instead of a raw 5 s interval.
   onMount(()=>{
     const poller=pollWhileVisible(async()=>{if(!busy&&!editing)await refresh();},{ms:5000,immediate:false,maxBackoff:8});
-    return()=>{generation++;poller.stop();};
+    const stopSync=syncPollerWithPageActive(poller,isPageActive);
+    return()=>{generation++;stopSync();poller.stop();};
   });
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).

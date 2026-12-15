@@ -11,21 +11,23 @@ use otto_core::keyed_lock::KeyedLocks;
 use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::android;
-use crate::detect::{detect_all, HostDiscovery};
+use crate::detect::HostDiscovery;
 use crate::exec::{
     CommandRunner, HostProbe, LogStreamHandle, SystemCommandRunner, SystemHostProbe,
 };
 use crate::install::{BeforePublishFn, InstallManager};
 use crate::ios;
 use crate::types::{
-    ActionOkResp, Appearance, BootSimDeviceReq, ClipboardResp, CreateSimDeviceReq, DeviceId,
-    DeviceState, InputAction, OpenSimUrlResp, Orientation, Platform, PortForward, ScreenshotData,
-    ScreenshotFormat, SimCatalogResp, SimDevice, SimDevicesResp, SimInstallReq, SimInstallStatus,
+    ActionOkResp, AndroidDeviceProfile, AndroidSystemImage, Appearance, BootSimDeviceReq,
+    ClipboardResp, CreateSimDeviceReq, DeviceId, DeviceState, InputAction, OpenSimUrlResp,
+    Orientation, Platform, PortForward, ScreenshotData, ScreenshotFormat, SimCatalogResp,
+    SimDevice, SimDeviceType, SimDevicesResp, SimInstallReq, SimInstallStatus, SimRuntime,
     SimulatorsStatus, StatusBarReq,
 };
 
-const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(10);
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(120);
 const DEVICE_CACHE_TTL: Duration = Duration::from_secs(3);
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(120);
 
 struct CachedDiscovery {
     at: Instant,
@@ -36,6 +38,20 @@ struct CachedDeviceList {
     at: Instant,
     gen: u64,
     devices: Vec<SimDevice>,
+}
+
+struct CachedIosCatalog {
+    at: Instant,
+    gen: u64,
+    runtimes: Vec<SimRuntime>,
+    device_types: Vec<SimDeviceType>,
+}
+
+struct CachedAndroidCatalog {
+    at: Instant,
+    gen: u64,
+    system_images: Vec<AndroidSystemImage>,
+    device_profiles: Vec<AndroidDeviceProfile>,
 }
 
 /// Validated booted device handle centralizing UDID/serial resolution.
@@ -60,6 +76,13 @@ pub struct SimulatorsService {
     cache: Arc<RwLock<Option<CachedDiscovery>>>,
     /// Short-TTL per-platform device listing cache invalidated on lifecycle mutations and errors.
     device_cache: Arc<RwLock<HashMap<Platform, CachedDeviceList>>>,
+    /// 120 s single-flight catalog caches (iOS runtimes/device types + Android system images/profiles).
+    /// iOS catalog is seeded directly from discovery's `simctl list -j` payload.
+    ios_catalog_cache: Arc<RwLock<Option<CachedIosCatalog>>>,
+    android_catalog_cache: Arc<RwLock<Option<CachedAndroidCatalog>>>,
+    ios_catalog_lock: Arc<Mutex<()>>,
+    android_catalog_lock: Arc<Mutex<()>>,
+    catalog_cache_gen: Arc<AtomicU64>,
     /// Per-UDID iOS orientation tracked across `set_orientation` calls and screenshot frame dimensions.
     ios_orientations: Arc<RwLock<HashMap<String, Orientation>>>,
     /// Single-flight lock around `detect_all` so older probes never overwrite newer snapshots
@@ -121,6 +144,11 @@ impl SimulatorsService {
             probe,
             cache: Arc::new(RwLock::new(None)),
             device_cache: Arc::new(RwLock::new(HashMap::new())),
+            ios_catalog_cache: Arc::new(RwLock::new(None)),
+            android_catalog_cache: Arc::new(RwLock::new(None)),
+            ios_catalog_lock: Arc::new(Mutex::new(())),
+            android_catalog_lock: Arc::new(Mutex::new(())),
+            catalog_cache_gen: Arc::new(AtomicU64::new(0)),
             ios_orientations: Arc::new(RwLock::new(HashMap::new())),
             discovery_lock: Arc::new(Mutex::new(())),
             ios_device_lock: Arc::new(Mutex::new(())),
@@ -157,10 +185,14 @@ impl SimulatorsService {
     }
 
     async fn discovery(&self, refresh: bool) -> HostDiscovery {
+        self.discovery_with_seed(refresh).await.0
+    }
+
+    async fn discovery_with_seed(&self, refresh: bool) -> (HostDiscovery, bool) {
         if !refresh {
             if let Some(cached) = self.cache.read().await.as_ref() {
                 if cached.at.elapsed() < DISCOVERY_CACHE_TTL {
-                    return cached.snapshot.clone();
+                    return (cached.snapshot.clone(), false);
                 }
             }
         }
@@ -168,23 +200,66 @@ impl SimulatorsService {
         if !refresh {
             if let Some(cached) = self.cache.read().await.as_ref() {
                 if cached.at.elapsed() < DISCOVERY_CACHE_TTL {
-                    return cached.snapshot.clone();
+                    return (cached.snapshot.clone(), false);
                 }
             }
         }
+        let dev_start_gen = self.device_cache_gen.load(Ordering::Acquire);
+        let cat_start_gen = self.catalog_cache_gen.load(Ordering::Acquire);
         let managed = self.installer.managed_sdk_dir();
-        let fresh = detect_all(
-            self.runner.as_ref(),
-            self.probe.as_ref(),
-            self.adb_start_lock.as_ref(),
-            Some(&managed),
-        )
-        .await;
+        let ((ios_tools, ios, simctl_payload), (android_tools, android)) = tokio::join!(
+            crate::detect::ios::detect_ios_with_payload(self.runner.as_ref(), self.probe.as_ref()),
+            crate::detect::android::detect_android(
+                self.runner.as_ref(),
+                self.probe.as_ref(),
+                self.adb_start_lock.as_ref(),
+                Some(&managed),
+            ),
+        );
+        let fresh = HostDiscovery {
+            ios_tools,
+            android_tools,
+            status: SimulatorsStatus {
+                ios,
+                android,
+                checked_at: chrono::Utc::now().to_rfc3339(),
+            },
+        };
+        let now = Instant::now();
+        let mut ios_seeded = false;
+        if let Some(payload) = simctl_payload {
+            let orientations = self.ios_orientations.read().await.clone();
+            let devices =
+                ios::devices_from_payload(&payload, fresh.ios_tools.idb.is_some(), &orientations);
+            if self.device_cache_gen.load(Ordering::Acquire) == dev_start_gen {
+                self.device_cache.write().await.insert(
+                    Platform::Ios,
+                    CachedDeviceList {
+                        at: now,
+                        gen: dev_start_gen,
+                        devices,
+                    },
+                );
+                ios_seeded = true;
+            }
+            let (runtimes, device_types) = ios::catalog_from_payload(&payload);
+            if self.catalog_cache_gen.load(Ordering::Acquire) == cat_start_gen {
+                *self.ios_catalog_cache.write().await = Some(CachedIosCatalog {
+                    at: now,
+                    gen: cat_start_gen,
+                    runtimes,
+                    device_types,
+                });
+            }
+        }
+        if refresh {
+            *self.android_catalog_cache.write().await = None;
+        }
         *self.cache.write().await = Some(CachedDiscovery {
-            at: Instant::now(),
+            at: now,
             snapshot: fresh.clone(),
         });
-        fresh
+        (fresh, ios_seeded)
     }
 
     async fn invalidate_cache(&self) {
@@ -192,6 +267,9 @@ impl SimulatorsService {
         *self.cache.write().await = None;
         self.device_cache_gen.fetch_add(1, Ordering::AcqRel);
         self.device_cache.write().await.clear();
+        self.catalog_cache_gen.fetch_add(1, Ordering::AcqRel);
+        *self.ios_catalog_cache.write().await = None;
+        *self.android_catalog_cache.write().await = None;
     }
 
     pub(crate) async fn invalidate_device_cache(&self) {
@@ -244,17 +322,26 @@ impl SimulatorsService {
         let cache = self.cache.clone();
         let device_cache = self.device_cache.clone();
         let device_cache_gen = self.device_cache_gen.clone();
+        let ios_catalog_cache = self.ios_catalog_cache.clone();
+        let android_catalog_cache = self.android_catalog_cache.clone();
+        let catalog_cache_gen = self.catalog_cache_gen.clone();
         let discovery_lock = self.discovery_lock.clone();
         let before_publish: BeforePublishFn = Arc::new(move || {
             let cache = cache.clone();
             let device_cache = device_cache.clone();
             let device_cache_gen = device_cache_gen.clone();
+            let ios_catalog_cache = ios_catalog_cache.clone();
+            let android_catalog_cache = android_catalog_cache.clone();
+            let catalog_cache_gen = catalog_cache_gen.clone();
             let discovery_lock = discovery_lock.clone();
             Box::pin(async move {
                 let _flight = discovery_lock.lock().await;
                 *cache.write().await = None;
                 device_cache_gen.fetch_add(1, Ordering::AcqRel);
                 device_cache.write().await.clear();
+                catalog_cache_gen.fetch_add(1, Ordering::AcqRel);
+                *ios_catalog_cache.write().await = None;
+                *android_catalog_cache.write().await = None;
             })
         });
         self.installer
@@ -310,8 +397,25 @@ impl SimulatorsService {
         }
         let fresh = match platform {
             Platform::Ios => {
+                let cat_gen = self.catalog_cache_gen.load(Ordering::Acquire);
                 let orientations = self.ios_orientations.read().await.clone();
-                ios::list_devices(self.runner.as_ref(), &disc.ios_tools, &orientations).await?
+                let (devices, (runtimes, device_types)) = ios::list_devices_and_catalog(
+                    self.runner.as_ref(),
+                    &disc.ios_tools,
+                    &orientations,
+                )
+                .await?;
+                if disc.ios_tools.simctl_ok
+                    && self.catalog_cache_gen.load(Ordering::Acquire) == cat_gen
+                {
+                    *self.ios_catalog_cache.write().await = Some(CachedIosCatalog {
+                        at: Instant::now(),
+                        gen: cat_gen,
+                        runtimes,
+                        device_types,
+                    });
+                }
+                devices
             }
             Platform::Android => {
                 android::list_devices(
@@ -342,14 +446,15 @@ impl SimulatorsService {
         state: Option<DeviceState>,
         refresh: bool,
     ) -> otto_core::Result<SimDevicesResp> {
-        let disc = self.discovery(refresh).await;
+        let (disc, ios_seeded) = self.discovery_with_seed(refresh).await;
+        let ios_refresh = refresh && !ios_seeded;
         let mut devices = Vec::new();
         let mut ios_error = None;
         let mut android_error = None;
         match platform {
             None => {
                 let (ios_res, and_res) = tokio::join!(
-                    self.list_platform_devices(Platform::Ios, &disc, refresh),
+                    self.list_platform_devices(Platform::Ios, &disc, ios_refresh),
                     self.list_platform_devices(Platform::Android, &disc, refresh),
                 );
                 match ios_res {
@@ -369,7 +474,7 @@ impl SimulatorsService {
             }
             Some(Platform::Ios) => {
                 devices.extend(
-                    self.list_platform_devices(Platform::Ios, &disc, refresh)
+                    self.list_platform_devices(Platform::Ios, &disc, ios_refresh)
                         .await?,
                 );
             }
@@ -391,18 +496,76 @@ impl SimulatorsService {
         })
     }
 
+    async fn cached_ios_catalog(
+        &self,
+        disc: &HostDiscovery,
+    ) -> otto_core::Result<(Vec<SimRuntime>, Vec<SimDeviceType>)> {
+        if let Some(cached) = self.ios_catalog_cache.read().await.as_ref() {
+            if cached.at.elapsed() < CATALOG_CACHE_TTL {
+                return Ok((cached.runtimes.clone(), cached.device_types.clone()));
+            }
+        }
+        let _flight = self.ios_catalog_lock.lock().await;
+        let start_gen = self.catalog_cache_gen.load(Ordering::Acquire);
+        if let Some(cached) = self.ios_catalog_cache.read().await.as_ref() {
+            if cached.gen == start_gen && cached.at.elapsed() < CATALOG_CACHE_TTL {
+                return Ok((cached.runtimes.clone(), cached.device_types.clone()));
+            }
+        }
+        let (runtimes, device_types) =
+            ios::list_catalog(self.runner.as_ref(), &disc.ios_tools).await?;
+        if self.catalog_cache_gen.load(Ordering::Acquire) == start_gen {
+            *self.ios_catalog_cache.write().await = Some(CachedIosCatalog {
+                at: Instant::now(),
+                gen: start_gen,
+                runtimes: runtimes.clone(),
+                device_types: device_types.clone(),
+            });
+        }
+        Ok((runtimes, device_types))
+    }
+
+    async fn cached_android_catalog(
+        &self,
+        disc: &HostDiscovery,
+    ) -> otto_core::Result<(Vec<AndroidSystemImage>, Vec<AndroidDeviceProfile>)> {
+        if let Some(cached) = self.android_catalog_cache.read().await.as_ref() {
+            if cached.at.elapsed() < CATALOG_CACHE_TTL {
+                return Ok((cached.system_images.clone(), cached.device_profiles.clone()));
+            }
+        }
+        let _flight = self.android_catalog_lock.lock().await;
+        let start_gen = self.catalog_cache_gen.load(Ordering::Acquire);
+        if let Some(cached) = self.android_catalog_cache.read().await.as_ref() {
+            if cached.gen == start_gen && cached.at.elapsed() < CATALOG_CACHE_TTL {
+                return Ok((cached.system_images.clone(), cached.device_profiles.clone()));
+            }
+        }
+        let (system_images, device_profiles) = android::list_catalog(
+            self.runner.as_ref(),
+            self.probe.as_ref(),
+            &disc.android_tools,
+        )
+        .await?;
+        if self.catalog_cache_gen.load(Ordering::Acquire) == start_gen {
+            *self.android_catalog_cache.write().await = Some(CachedAndroidCatalog {
+                at: Instant::now(),
+                gen: start_gen,
+                system_images: system_images.clone(),
+                device_profiles: device_profiles.clone(),
+            });
+        }
+        Ok((system_images, device_profiles))
+    }
+
     pub async fn catalog(&self, platform: Option<Platform>) -> otto_core::Result<SimCatalogResp> {
         let disc = self.discovery(false).await;
         let mut resp = SimCatalogResp::default();
         match platform {
             None => {
                 let (ios_res, and_res) = tokio::join!(
-                    ios::list_catalog(self.runner.as_ref(), &disc.ios_tools),
-                    android::list_catalog(
-                        self.runner.as_ref(),
-                        self.probe.as_ref(),
-                        &disc.android_tools,
-                    ),
+                    self.cached_ios_catalog(&disc),
+                    self.cached_android_catalog(&disc),
                 );
                 match ios_res {
                     Ok((runtimes, types)) => {
@@ -424,18 +587,12 @@ impl SimulatorsService {
                 }
             }
             Some(Platform::Ios) => {
-                let (runtimes, types) =
-                    ios::list_catalog(self.runner.as_ref(), &disc.ios_tools).await?;
+                let (runtimes, types) = self.cached_ios_catalog(&disc).await?;
                 resp.ios_runtimes = runtimes;
                 resp.ios_device_types = types;
             }
             Some(Platform::Android) => {
-                let (imgs, profs) = android::list_catalog(
-                    self.runner.as_ref(),
-                    self.probe.as_ref(),
-                    &disc.android_tools,
-                )
-                .await?;
+                let (imgs, profs) = self.cached_android_catalog(&disc).await?;
                 resp.android_system_images = imgs;
                 resp.android_device_profiles = profs;
             }
@@ -1203,5 +1360,58 @@ mod tests {
             list_calls, 0,
             "10 screencast frames must not re-enumerate devices per frame"
         );
+    }
+
+    #[tokio::test]
+    async fn perf_guard_single_wave_discovery_seeds_devices_and_catalog() {
+        let (runner, svc) = setup_ios_service(1179, 2556);
+        assert_eq!(DISCOVERY_CACHE_TTL, Duration::from_secs(120));
+        assert_eq!(CATALOG_CACHE_TTL, Duration::from_secs(120));
+
+        // Cold list_devices: 1 single `simctl list -j` (vs 3 before: runtimes, devices, list).
+        let resp = svc
+            .list_devices(Some(Platform::Ios), None, false)
+            .await
+            .unwrap();
+        assert_eq!(resp.devices.len(), 1);
+        let simctl_calls = runner
+            .recorded()
+            .iter()
+            .filter(|(_, args)| args.first().map(String::as_str) == Some("simctl"))
+            .count();
+        assert_eq!(
+            simctl_calls, 1,
+            "cold list_devices must spawn simctl list -j exactly once"
+        );
+
+        // Warm list_devices + catalog() hit seeded caches with 0 spawns!
+        runner.clear_recorded();
+        let warm = svc
+            .list_devices(Some(Platform::Ios), None, false)
+            .await
+            .unwrap();
+        assert_eq!(warm.devices.len(), 1);
+        let cat = svc.catalog(Some(Platform::Ios)).await.unwrap();
+        assert_eq!(cat.ios_runtimes.len(), 1);
+        let cat2 = svc.catalog(Some(Platform::Ios)).await.unwrap();
+        assert_eq!(cat2.ios_runtimes.len(), 1);
+        assert!(
+            runner.recorded().is_empty(),
+            "warm list_devices + catalog must spawn 0 subprocesses, got {:?}",
+            runner.recorded()
+        );
+
+        // Explicit refresh=true spawns 1 single simctl list -j (still seeded, not doubled).
+        let refreshed = svc
+            .list_devices(Some(Platform::Ios), None, true)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.devices.len(), 1);
+        let refresh_simctl = runner
+            .recorded()
+            .iter()
+            .filter(|(_, args)| args.first().map(String::as_str) == Some("simctl"))
+            .count();
+        assert_eq!(refresh_simctl, 1);
     }
 }

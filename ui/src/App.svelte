@@ -23,6 +23,7 @@
   import { isEmbedded, isTauri, ottoPane } from './lib/desktop';
   import type * as DaemonStateMod from './modules/desktop/daemonState';
   import { loadPage, preloadRoute } from './shell/pages.svelte';
+  import { prefetchWorkspaceBoot } from './lib/stores/workspaceBootPrefetch';
 
   ui.applyTheme();
 
@@ -93,7 +94,13 @@
   // history panel never talks to the daemon at all (its privacy boundary).
   const needsAuth = $derived(!['room', 'pair', 'clipboard'].includes(router.module) && !ideCollabGuest);
   $effect(() => {
-    if (needsAuth) untrack(() => void auth.boot());
+    if (needsAuth) {
+      untrack(() => {
+        const tok = getToken();
+        if (tok && !['bar', 'tray', 's', 'room-host'].includes(router.module)) prefetchWorkspaceBoot(tok);
+        void auth.boot();
+      });
+    }
   });
 
   // Device telemetry is administrator opt-in. Capture no guest/member activity.
@@ -105,9 +112,11 @@
     void import('./lib/telemetryBoot').then(({ bootTelemetry }) => {
       if (!disposed) stop = bootTelemetry(module);
     });
-    // The sidebar's "used lately" list (one read per load; lib/sidebarMore.ts).
-    void import('./lib/stores/navUsage.svelte').then(({ navUsage }) => navUsage.load());
-    return () => { disposed = true; stop?.(); };
+    // Defer sidebar usage telemetry until after first paint / interactive boot.
+    const navTimer = setTimeout(() => {
+      if (!disposed) void import('./lib/stores/navUsage.svelte').then(({ navUsage }) => navUsage.load());
+    }, 1200);
+    return () => { disposed = true; clearTimeout(navTimer); stop?.(); };
   });
 
   // First launch installs + starts the daemon in the background; retry with

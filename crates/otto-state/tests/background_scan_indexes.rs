@@ -79,3 +79,121 @@ async fn timer_and_list_queries_use_their_indexes() {
     uses(&d, "idx_swarm_runs_task_enqueued");
     assert!(!d.iter().any(|s| s.contains("TEMP B-TREE")), "{d:?}");
 }
+
+#[tokio::test]
+async fn perf_indexes_0300_are_used_and_duplicates_are_dropped() {
+    let pool = pool().await;
+
+    // Vault okf_type filter uses idx_vault_notes_type.
+    let d = plan(
+        &pool,
+        "SELECT n.path, n.title FROM vault_notes n \
+         WHERE n.vault_id = 1 AND n.okf_type = 'runbook' COLLATE NOCASE \
+         ORDER BY n.path LIMIT 50",
+    )
+    .await;
+    uses(&d, "idx_vault_notes_type");
+
+    // Vault status filter uses idx_vault_notes_fm_status.
+    let d = plan(
+        &pool,
+        "SELECT n.path, n.title FROM vault_notes n \
+         WHERE n.vault_id = 1 \
+           AND json_extract(n.frontmatter_json, '$.status') IS NOT NULL \
+           AND json_extract(n.frontmatter_json, '$.status') != '' \
+           AND lower(json_extract(n.frontmatter_json, '$.status')) = lower('draft') \
+         ORDER BY n.path LIMIT 50",
+    )
+    .await;
+    uses(&d, "idx_vault_notes_fm_status");
+
+    // Vault stale=true filter uses partial index idx_vault_notes_stale_flag.
+    let d = plan(
+        &pool,
+        "SELECT n.path, n.title FROM vault_notes n \
+         WHERE n.vault_id = 1 \
+           AND (lower(COALESCE(json_extract(n.frontmatter_json, '$.status'), '')) = 'stale' \
+                OR lower(CAST(COALESCE(json_extract(n.frontmatter_json, '$.stale'), '') AS TEXT)) IN ('1', 'true') \
+                OR (json_extract(n.frontmatter_json, '$.review_at') IS NOT NULL \
+                    AND trim(CAST(json_extract(n.frontmatter_json, '$.review_at') AS TEXT)) != '')) \
+         ORDER BY n.path LIMIT 50",
+    )
+    .await;
+    uses(&d, "idx_vault_notes_stale_flag");
+
+    // Vault links_to: uses idx_vault_links_dst_base_lc and idx_vault_links_raw_base_lc.
+    let d = plan(
+        &pool,
+        "SELECT n.path FROM vault_notes n WHERE n.vault_id = 1 AND n.path IN (\
+            SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_dst_base_lc \
+            WHERE l.vault_id = 1 AND l.dst_path IS NOT NULL \
+              AND substr(lower(l.dst_path), length(rtrim(lower(l.dst_path), replace(lower(l.dst_path), '/', ''))) + 1) IN ('target', 'target.md') \
+            UNION ALL \
+            SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_raw_base_lc \
+            WHERE l.vault_id = 1 \
+              AND substr(lower(trim(l.raw_target)), length(rtrim(lower(trim(l.raw_target)), replace(lower(trim(l.raw_target)), '/', ''))) + 1) = 'target' \
+              AND lower(l.raw_target) = 'target'\
+         ) ORDER BY n.path LIMIT 50",
+    )
+    .await;
+    uses(&d, "idx_vault_links_dst_base_lc");
+    uses(&d, "idx_vault_links_raw_base_lc");
+
+    // Vault links_mentioning uses idx_vault_links_raw_base_lc.
+    let d = plan(
+        &pool,
+        "SELECT rowid, src_path, raw_target, dst_path \
+         FROM vault_links INDEXED BY idx_vault_links_raw_base_lc \
+         WHERE vault_id = 1 \
+           AND substr(lower(trim(raw_target)), length(rtrim(lower(trim(raw_target)), replace(lower(trim(raw_target)), '/', ''))) + 1) \
+               IN ('target', 'target.md', '', '.', '..') \
+           AND instr(lower(raw_target), 'target') > 0",
+    )
+    .await;
+    uses(&d, "idx_vault_links_raw_base_lc");
+
+    // Active workflow_runs per workflow_id uses partial index idx_workflow_runs_wf_active
+    // once the table has completed runs (checked with ANALYZE stats).
+    sqlx::query("INSERT INTO users(id,username,password_hash,is_root,created_at) VALUES('u','u','unused',1,'2026-01-01T00:00:00Z')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO workspaces(id,name,root_path,created_at) VALUES('w','W','/tmp','2026-01-01T00:00:00Z')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO workflows(id,workspace_id,name,description,graph_json,created_by,created_at,updated_at) VALUES('wf','w','WF','','{}','u','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
+        .execute(&pool).await.unwrap();
+    for i in 0..50 {
+        sqlx::query("INSERT INTO workflow_runs(id,workflow_id,workspace_id,status,started_at) VALUES(?,'wf','w','success','2026-01-01T00:00:00Z')")
+            .bind(format!("r{i}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+    let d = plan(
+        &pool,
+        "SELECT 1 FROM workflow_runs WHERE workflow_id = 'wf' AND status IN ('pending','running')",
+    )
+    .await;
+    uses(&d, "idx_workflow_runs_wf_active");
+
+    // All 24 dropped strict-prefix duplicate indexes are gone.
+    let dropped: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (\
+            'idx_vault_links_src','idx_vault_tags_path','idx_audit_log_action',\
+            'idx_audit_log_user','idx_work_artifacts_item','idx_api_requests_ws',\
+            'idx_auth_sessions_user','idx_connection_sections_ws','idx_goal_loop_iters',\
+            'idx_ide_local_sdks_host','idx_mcp_allowlist_ws','idx_mcp_servers_ws',\
+            'idx_mcp_tools_server','idx_memories_ws','idx_notifications_user',\
+            'idx_product_versions_story','idx_product_transcripts_story_created_id',\
+            'idx_product_transcripts_story','idx_provider_accounts_owner',\
+            'idx_scheduled_tasks_enabled','idx_swarm_runs_task','idx_swarm_tasks_swarm',\
+            'idx_work_edges_from','idx_workflow_runs_wf'\
+        )",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        dropped.is_empty(),
+        "duplicate indexes still present: {dropped:?}"
+    );
+}

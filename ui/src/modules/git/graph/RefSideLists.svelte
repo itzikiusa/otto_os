@@ -51,7 +51,7 @@
     <div role="tree" aria-label="Stashes">
       {#each stashes as s (s.ref)}
         {@const key = `stash:${s.ref}`}
-        <div class="side-row ref-action-row" class:selected={picked === key}>
+        <div class="side-row has-acts ref-action-row" class:selected={picked === key}>
           <button use:rowMenu
             class="side-row-main ref-row stash-row"
             data-side-row
@@ -89,7 +89,7 @@
       {#each worktrees as w (w.path)}
         {@const isHere = currentRepoPath !== '' && normPath(w.path) === currentRepoPath}
         {@const f = worktreeFacts(w)}
-        <div class="side-row ref-action-row">
+        <div class="side-row has-acts ref-action-row">
           <button use:rowMenu
             type="button"
             class="side-row-main ref-row is-worktree"
@@ -167,7 +167,7 @@
       {#each submodules as sub (sub.path)}
         {@const shortSha = sub.sha.slice(0, 8)}
         {@const revSummary = sub.describe && sub.describe !== shortSha ? `${shortSha} (${sub.describe})` : shortSha}
-        <div class="side-row ref-action-row">
+        <div class="side-row has-acts ref-action-row">
           <button use:rowMenu
             type="button"
             class="side-row-main ref-row stash-row"

@@ -17,6 +17,7 @@ struct SimctlProbeResult {
     detail: Option<String>,
     available_ios_runtimes: usize,
     total_devices: usize,
+    payload: Option<crate::ios::SimctlListPayload>,
 }
 
 /// Count available iOS runtimes in `xcrun simctl list runtimes -j` JSON output.
@@ -46,6 +47,21 @@ pub async fn detect_ios(
     runner: &dyn CommandRunner,
     probe: &dyn HostProbe,
 ) -> (ResolvedIosTools, PlatformReadiness) {
+    let (resolved, readiness, _) = detect_ios_with_payload(runner, probe).await;
+    (resolved, readiness)
+}
+
+/// Probe iOS Simulator / Xcode state in a single parallel wave, returning the
+/// parsed `xcrun simctl list -j` payload so [`crate::service::SimulatorsService`]
+/// can seed both its iOS device cache and catalog cache with zero extra spawns.
+pub(crate) async fn detect_ios_with_payload(
+    runner: &dyn CommandRunner,
+    probe: &dyn HostProbe,
+) -> (
+    ResolvedIosTools,
+    PlatformReadiness,
+    Option<crate::ios::SimctlListPayload>,
+) {
     let apps_entries = probe.list_dir(Path::new("/Applications"));
     let xcode_app = find_xcode_app(probe, &apps_entries);
     let xcode_downloading = find_xcode_downloading(probe, &apps_entries);
@@ -55,10 +71,13 @@ pub async fn detect_ios(
     });
     let idb = find_idb(probe);
 
-    let developer_dir = probe_developer_dir(runner).await;
-    let xcode_version = probe_xcode_version(runner).await;
-    let sim = probe_simctl(runner, xcrun.as_deref()).await;
+    let (developer_dir, xcode_version, mut sim) = tokio::join!(
+        probe_developer_dir(runner),
+        probe_xcode_version(runner),
+        probe_simctl(runner, xcrun.as_deref()),
+    );
 
+    let payload = sim.payload.take();
     let tools = build_ios_tools(
         &xcode_app,
         &xcode_downloading,
@@ -92,7 +111,7 @@ pub async fn detect_ios(
         setup_steps,
     };
 
-    (resolved, readiness)
+    (resolved, readiness, payload)
 }
 
 /// Locate `idb` on PATH or in standard macOS Homebrew / pipx / user bin directories
@@ -146,6 +165,7 @@ async fn probe_simctl(runner: &dyn CommandRunner, xcrun: Option<&Path>) -> Simct
         detail: None,
         available_ios_runtimes: 0,
         total_devices: 0,
+        payload: None,
     };
     let Some(xcrun_path) = xcrun else {
         return res;
@@ -153,37 +173,17 @@ async fn probe_simctl(runner: &dyn CommandRunner, xcrun: Option<&Path>) -> Simct
     let xcrun_str = xcrun_path.to_string_lossy().into_owned();
     match runner
         .run(
-            CmdSpec::new(&xcrun_str, ["simctl", "list", "runtimes", "-j"])
-                .with_timeout(Duration::from_secs(10)),
+            CmdSpec::new(&xcrun_str, ["simctl", "list", "-j"])
+                .with_timeout(Duration::from_secs(15)),
         )
         .await
     {
         Ok(out) if out.success() => {
             res.simctl_ok = true;
             res.available_ios_runtimes = count_available_ios_runtimes(&out.stdout);
-            if let Ok(dev_out) = runner
-                .run(
-                    CmdSpec::new(&xcrun_str, ["simctl", "list", "devices", "-j"])
-                        .with_timeout(Duration::from_secs(10)),
-                )
-                .await
-            {
-                if dev_out.success() {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&dev_out.stdout) {
-                        if let Some(map) = v.get("devices").and_then(|d| d.as_object()) {
-                            for arr in map.values().filter_map(|v| v.as_array()) {
-                                res.total_devices += arr
-                                    .iter()
-                                    .filter(|d| {
-                                        d.get("isAvailable")
-                                            .and_then(|b| b.as_bool())
-                                            .unwrap_or(false)
-                                    })
-                                    .count();
-                            }
-                        }
-                    }
-                }
+            if let Ok(payload) = crate::ios::parse_simctl_list(&out.stdout) {
+                res.total_devices = crate::ios::count_available_devices(&payload);
+                res.payload = Some(payload);
             }
         }
         Ok(out) => {
@@ -474,13 +474,8 @@ mod tests {
         );
         runner.on_exact(
             "xcrun",
-            &["simctl", "list", "runtimes", "-j"],
-            ok_out(br#"{"runtimes":[]}"#),
-        );
-        runner.on_exact(
-            "xcrun",
-            &["simctl", "list", "devices", "-j"],
-            ok_out(br#"{"devices":{}}"#),
+            &["simctl", "list", "-j"],
+            ok_out(br#"{"runtimes":[],"devicetypes":[],"devices":{}}"#),
         );
 
         let (_, ios) = detect_ios(&runner, &probe).await;
@@ -490,6 +485,12 @@ mod tests {
             .setup_steps
             .iter()
             .any(|s| s.command.as_deref() == Some("xcodebuild -downloadPlatform iOS")));
+        let simctl_calls = runner
+            .recorded()
+            .iter()
+            .filter(|(_, args)| args.first().map(String::as_str) == Some("simctl"))
+            .count();
+        assert_eq!(simctl_calls, 1, "detect_ios must spawn simctl list -j once");
     }
 
     #[tokio::test]
@@ -500,7 +501,7 @@ mod tests {
         probe.add_which("xcrun", "/usr/bin/xcrun");
         runner.on_exact(
             "xcrun",
-            &["simctl", "list", "runtimes", "-j"],
+            &["simctl", "list", "-j"],
             err_out(b"You have not agreed to the Xcode license agreements. Run sudo xcodebuild -license"),
         );
 

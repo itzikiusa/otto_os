@@ -170,6 +170,10 @@ impl CanvasRepo {
         Self { pool }
     }
 
+    pub fn pool(&self) -> &DbPool {
+        &self.pool
+    }
+
     /// Create a scene. Inline Excalidraw images in `doc_json` are moved into
     /// the content-addressed `canvas_files` table first (the stored doc keeps
     /// `otto-canvas-file:<sha>` refs; see [`Self::apply_update`]).

@@ -22,10 +22,33 @@ function load(): Record<string, Linked> {
   }
 }
 
+const WORKTREE_TTL_MS = 15_000;
+
 class WorktreeProjects {
   /** canonical linked-worktree path → its main checkout and branch. */
-  private linked = $state<Record<string, Linked>>(load());
+  private linked = $state.raw<Record<string, Linked>>(load());
   private asked = new Set<string>();
+  private inFlight = new Map<string, Promise<WorktreeInfo[]>>();
+  private cached = new Map<string, { list: WorktreeInfo[]; at: number }>();
+
+  /** Deduplicated in-flight + short-TTL fetch of `/repos/{id}/worktrees?light=true`. */
+  fetchLight(repoId: string, opts?: { force?: boolean }): Promise<WorktreeInfo[]> {
+    const hit = this.cached.get(repoId);
+    if (!opts?.force && hit && Date.now() - hit.at < WORKTREE_TTL_MS) return Promise.resolve(hit.list);
+    const pending = this.inFlight.get(repoId);
+    if (pending) return pending;
+    const p = api
+      .get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repoId)}/worktrees?light=true`)
+      .then((list) => {
+        this.cached.set(repoId, { list, at: Date.now() });
+        return list;
+      })
+      .finally(() => {
+        if (this.inFlight.get(repoId) === p) this.inFlight.delete(repoId);
+      });
+    this.inFlight.set(repoId, p);
+    return p;
+  }
 
   /** The linked worktree `cwd` is in (its main checkout, branch), else null. */
   of(cwd: string | null | undefined): Linked | null {
@@ -48,8 +71,7 @@ class WorktreeProjects {
   ensure(repo: Repo): void {
     if (this.asked.has(repo.id)) return;
     this.asked.add(repo.id);
-    void api
-      .get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`)
+    void this.fetchLight(repo.id)
       .then((list) => {
         const main = list.find((w) => w.is_main);
         if (!main) return;
@@ -67,6 +89,7 @@ class WorktreeProjects {
     this.linked = { ...this.linked, [canon(norm(wt.path))]: { main: repo.path, branch: wt.branch } };
     lsSet(KEY, JSON.stringify(this.linked));
     this.asked.delete(repo.id);
+    this.cached.delete(repo.id);
   }
 }
 

@@ -128,7 +128,7 @@
   let describeError = $state('');
   let describeAbort: AbortController | null = null;
 
-  let eventsList = $state<K8sEvent[]>([]);
+  let eventsList = $state.raw<K8sEvent[]>([]);
   let eventsLoaded = $state(false);
   let eventsLoading = $state(false);
   let eventsError = $state('');

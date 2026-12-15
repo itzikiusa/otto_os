@@ -8,6 +8,7 @@
 //! (pure simulation) → execute → **guaranteed** audit (fail-closed) → stats.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -94,6 +95,10 @@ pub struct CallerAccess {
 
 struct PooledClient {
     config_hash: String,
+    plaintext_hash: String,
+    updated_at: String,
+    secret_epoch: u64,
+    oauth_refresh_at: Option<i64>,
     client: Arc<McpClient>,
     last_used: Instant,
 }
@@ -103,6 +108,9 @@ pub struct McpService {
     pool: DbPool,
     secrets: Arc<dyn SecretStore>,
     clients: Arc<Mutex<HashMap<String, PooledClient>>>,
+    /// Monotonic counter bumped whenever secrets/OAuth/clients are mutated or
+    /// evicted so warm pool hits skip Keychain XPCs safely (ID-5).
+    secret_epoch: Arc<AtomicU64>,
     /// server id → last time a governed op checked out its client. Outlives
     /// the pool entry (reaped after 5 min idle); decides which stdio servers
     /// the sweep still probes (stdio and HTTP alike).
@@ -174,6 +182,7 @@ impl McpService {
             pool,
             secrets,
             clients: Arc::new(Mutex::new(HashMap::new())),
+            secret_epoch: Arc::new(AtomicU64::new(0)),
             last_use: Arc::new(Mutex::new(HashMap::new())),
             secret_locks: Arc::new(otto_core::keyed_lock::KeyedLocks::new()),
             previews: Arc::new(Mutex::new(HashMap::new())),
@@ -184,7 +193,9 @@ impl McpService {
     /// reading the stored blob and keeps it until the row's secret metadata is
     /// written (see the `secret_locks` field).
     pub async fn lock_secrets(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.secret_locks.lock(id).await
+        let guard = self.secret_locks.lock(id).await;
+        self.secret_epoch.fetch_add(1, Ordering::Release);
+        guard
     }
 
     /// Number of pooled clients (diagnostics / tests).
@@ -194,6 +205,7 @@ impl McpService {
 
     /// Drop a server's pooled client now (config edit, disable, delete).
     pub fn evict_client(&self, server_id: &str) {
+        self.secret_epoch.fetch_add(1, Ordering::Release);
         if let Ok(mut m) = self.clients.lock() {
             m.remove(server_id);
         }
@@ -532,22 +544,63 @@ impl McpService {
                 m.insert(server.id.clone(), Instant::now());
             }
         }
+        let epoch = self.secret_epoch.load(Ordering::Acquire);
+        let pt_hash = client_plaintext_hash(server);
+        let needs_sign_in = server
+            .health_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(oauth_state::NEEDS_SIGN_IN));
+        // ID-5 warm fast-path: check `self.clients` BEFORE calling Keychain
+        // (`resolve_secrets` / `oauth_bearer`). Eviction/secret writes bump
+        // `secret_epoch` and config edits change `updated_at` / `pt_hash`.
+        if !needs_sign_in {
+            let now_ts = chrono::Utc::now().timestamp();
+            if let Ok(mut m) = self.clients.lock() {
+                m.retain(|_, c| {
+                    Arc::strong_count(&c.client) > 1 || c.last_used.elapsed() < CLIENT_IDLE_TTL
+                });
+                if let Some(entry) = m.get_mut(&server.id) {
+                    let oauth_fresh = entry
+                        .oauth_refresh_at
+                        .is_none_or(|refresh_at| now_ts < refresh_at);
+                    if entry.updated_at == server.updated_at
+                        && entry.secret_epoch == epoch
+                        && entry.plaintext_hash == pt_hash
+                        && oauth_fresh
+                    {
+                        entry.last_used = Instant::now();
+                        return Ok(entry.client.clone());
+                    }
+                }
+            }
+        }
         let (secret_env, mut secret_headers) = self.resolve_secrets(server).await?;
         let has_auth = |h: &BTreeMap<String, String>| {
             h.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
         };
+        let mut oauth_refresh_at: Option<i64> = None;
         if !has_auth(&server.headers) && !has_auth(&secret_headers) {
             if let Some(bearer) = self.oauth_bearer(server, false).await {
                 secret_headers.insert("Authorization".into(), bearer);
+                oauth_refresh_at = self
+                    .oauth_tokens(&server.id)
+                    .await
+                    .and_then(|t| t.expires_at)
+                    .map(|exp| exp.saturating_sub(60));
             }
         }
         let hash = client_config_hash(server, &secret_env, &secret_headers);
+        let post_epoch = self.secret_epoch.load(Ordering::Acquire);
         if let Ok(mut m) = self.clients.lock() {
             m.retain(|_, c| {
                 Arc::strong_count(&c.client) > 1 || c.last_used.elapsed() < CLIENT_IDLE_TTL
             });
             if let Some(entry) = m.get_mut(&server.id) {
                 if entry.config_hash == hash {
+                    entry.updated_at = server.updated_at.clone();
+                    entry.secret_epoch = post_epoch;
+                    entry.plaintext_hash = pt_hash;
+                    entry.oauth_refresh_at = oauth_refresh_at;
                     entry.last_used = Instant::now();
                     return Ok(entry.client.clone());
                 }
@@ -559,6 +612,10 @@ impl McpService {
             // were resolved. Share its admission slots instead of a second pool.
             if let Some(entry) = m.get_mut(&server.id) {
                 if entry.config_hash == hash {
+                    entry.updated_at = server.updated_at.clone();
+                    entry.secret_epoch = post_epoch;
+                    entry.plaintext_hash = pt_hash;
+                    entry.oauth_refresh_at = oauth_refresh_at;
                     entry.last_used = Instant::now();
                     return Ok(entry.client.clone());
                 }
@@ -578,6 +635,10 @@ impl McpService {
                 server.id.clone(),
                 PooledClient {
                     config_hash: hash,
+                    plaintext_hash: pt_hash,
+                    updated_at: server.updated_at.clone(),
+                    secret_epoch: post_epoch,
+                    oauth_refresh_at,
                     client: client.clone(),
                     last_used: Instant::now(),
                 },
@@ -812,7 +873,36 @@ impl McpService {
         args: &Value,
         ctx: &InvokeCtx,
     ) -> Result<InvokeOutcome> {
-        let server = self.registry().get(&server_id.to_string()).await?;
+        let sid = server_id.to_string();
+        // Overlap independent SQLite reads on the split reader pool (ID-5).
+        let reg = self.registry();
+        let access_repo = otto_state::ResourceAccessRepo::new(self.pool.clone());
+        let (server, tool, access_policy, allowlist_mode, caller_user) = tokio::try_join!(
+            reg.get(&sid),
+            async { Ok::<_, Error>(self.tools().get_by_name(&sid, tool_name).await.ok()) },
+            access_repo.get_live_policy(otto_core::access::ResourceKind::McpServer, &sid),
+            async {
+                match ctx.workspace_id.as_deref() {
+                    Some(ws) => {
+                        self.allowlist()
+                            .resolve(&ws.to_string(), &sid, tool_name)
+                            .await
+                    }
+                    None => Ok(None),
+                }
+            },
+            async {
+                match ctx.caller_user_id.as_ref() {
+                    Some(uid) => match otto_state::UsersRepo::new(self.pool.clone()).get(uid).await
+                    {
+                        Ok(u) => Ok(Some(u)),
+                        Err(otto_core::Error::NotFound(_)) => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                    None => Ok(None),
+                }
+            }
+        )?;
         // Called for a workspace the server doesn't (or no longer) reach —
         // e.g. narrowed while an approval was pending: refused, every time.
         if let Some(ws) = ctx
@@ -826,8 +916,6 @@ impl McpService {
                 ));
             }
         }
-        // Tool metadata (must be discovered to be governed).
-        let tool = self.tools().get_by_name(&server.id, tool_name).await.ok();
         let (risk_label, injection_risk, mutating, tool_enabled, tool_require_approval) =
             match &tool {
                 Some(t) => (
@@ -843,26 +931,17 @@ impl McpService {
                 None => ("dangerous".into(), "high".into(), true, false, true),
             };
 
-        // Live: proves the server still exists and loads its policy in one
-        // reader statement; the Enforced check below reuses it.
-        let access_policy = otto_state::ResourceAccessRepo::new(self.pool.clone())
-            .get_live_policy(otto_core::access::ResourceKind::McpServer, &server.id)
-            .await?;
         if access_policy.mode == otto_core::access::AccessMode::Enforced {
-            let permitted = match &ctx.caller_user_id {
-                Some(uid) => match otto_state::UsersRepo::new(self.pool.clone()).get(uid).await {
-                    Ok(user) => {
-                        self.resource_allowed_under(
-                            &access_policy,
-                            &server,
-                            &user,
-                            &[("invoke", Some(tool_name))],
-                        )
-                        .await?[0]
-                    }
-                    Err(otto_core::Error::NotFound(_)) => false,
-                    Err(e) => return Err(e),
-                },
+            let permitted = match caller_user.as_ref() {
+                Some(user) => {
+                    self.resource_allowed_under(
+                        &access_policy,
+                        &server,
+                        user,
+                        &[("invoke", Some(tool_name))],
+                    )
+                    .await?[0]
+                }
                 None => false,
             };
             if !permitted {
@@ -896,12 +975,8 @@ impl McpService {
                 .await;
         }
         // 1. allowlist (per workspace), deny wins.
-        if let Some(ws) = ctx.workspace_id.as_deref() {
-            match self
-                .allowlist()
-                .resolve(&ws.to_string(), &server.id, tool_name)
-                .await?
-            {
+        if ctx.workspace_id.is_some() {
+            match allowlist_mode {
                 Some(mode) if mode == "deny" => {
                     return self
                         .terminal_deny(
@@ -1546,6 +1621,39 @@ fn cap_rows(v: Value, max_seen: &mut usize) -> Value {
 /// Hash of everything that shapes an outbound client: transport, command,
 /// args, plaintext env/url/headers and the resolved secrets. Secrets are
 /// hashed (never stored) so a rotated key replaces the pooled client.
+/// Plaintext-only config fingerprint (no Keychain I/O) used for the warm
+/// pool fast-path alongside `(updated_at, secret_epoch)`.
+fn client_plaintext_hash(server: &McpServerDetail) -> String {
+    let mut h = Sha256::new();
+    let mut put = |tag: &str, v: &str| {
+        h.update(tag.as_bytes());
+        h.update((v.len() as u64).to_le_bytes());
+        h.update(v.as_bytes());
+    };
+    put("transport", &server.transport);
+    put("command", &server.command);
+    for a in &server.args {
+        put("arg", a);
+    }
+    put("url", server.url.as_deref().unwrap_or(""));
+    for (k, v) in &server.env {
+        put("env.k", k);
+        put("env.v", v);
+    }
+    for (k, v) in &server.headers {
+        put("hdr.k", k);
+        put("hdr.v", v);
+    }
+    put("has_secret", if server.has_secret { "1" } else { "0" });
+    for k in &server.secret_env_keys {
+        put("sek", k);
+    }
+    for k in &server.secret_header_keys {
+        put("shk", k);
+    }
+    hex::encode(h.finalize())
+}
+
 fn client_config_hash(
     server: &McpServerDetail,
     secret_env: &BTreeMap<String, String>,
@@ -2407,5 +2515,116 @@ done
         assert_eq!(trace[3].outcome, "skip");
         assert_eq!(trace[4].stage, "final");
         assert_eq!(trace[4].outcome, "deny");
+    }
+
+    #[tokio::test]
+    async fn warm_client_for_bypasses_keychain_until_evicted_or_updated() {
+        struct CountingSecrets {
+            gets: AtomicU64,
+            data: Mutex<HashMap<String, String>>,
+        }
+        impl SecretStore for CountingSecrets {
+            fn get(&self, key: &str) -> Result<Option<String>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                Ok(self.data.lock().unwrap().get(key).cloned())
+            }
+            fn put(&self, key: &str, value: &str) -> Result<()> {
+                self.data
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), value.to_string());
+                Ok(())
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.data.lock().unwrap().remove(key);
+                Ok(())
+            }
+        }
+
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO users (id, username, password_hash, display_name, is_root, created_at) VALUES ('root', 'root', 'x', 'Root', 1, ?)")
+            .bind(&now).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO workspaces (id, name, root_path, created_at) VALUES ('w', 'W', '/tmp', ?)",
+        )
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let counting = Arc::new(CountingSecrets {
+            gets: AtomicU64::new(0),
+            data: Mutex::new(HashMap::new()),
+        });
+        let svc = McpService::new(pool.clone(), counting.clone());
+        let server = svc
+            .registry()
+            .create(otto_state::NewServerRow {
+                workspace_id: "w".into(),
+                name: "s-warm".into(),
+                transport: "http".into(),
+                command: String::new(),
+                args: vec![],
+                env: Default::default(),
+                url: Some("https://example.invalid/mcp".into()),
+                description: None,
+                headers: Default::default(),
+                secret_ref: None,
+                secret_env_keys: vec![],
+                secret_header_keys: vec![],
+                injection_risk: "low".into(),
+                default_tool_access: "allow".into(),
+                enabled: true,
+                created_by: "root".into(),
+            })
+            .await
+            .unwrap();
+        let key = McpService::secret_ref(&server.id);
+        let store: Arc<dyn SecretStore> = counting.clone();
+        otto_core::secrets::put_async(
+            &store,
+            &key,
+            r#"{"env":{},"headers":{"X-Api-Key":"secret-1"}}"#,
+        )
+        .await
+        .unwrap();
+        svc.registry()
+            .set_secret_meta(&server.id, Some(&key), &[], &["X-Api-Key".into()])
+            .await
+            .unwrap();
+        let server = svc.registry().get(&server.id).await.unwrap();
+
+        // Cold call resolves secrets + checks OAuth once.
+        let c1 = svc.client_for(&server).await.unwrap();
+        let cold_gets = counting.gets.load(Ordering::SeqCst);
+        assert!(cold_gets >= 1, "cold checkout must read Keychain");
+
+        // 50 warm calls must perform ZERO Keychain lookups!
+        for _ in 0..50 {
+            let c2 = svc.client_for(&server).await.unwrap();
+            assert!(Arc::ptr_eq(&c1, &c2));
+        }
+        assert_eq!(
+            counting.gets.load(Ordering::SeqCst),
+            cold_gets,
+            "warm client_for calls must execute 0 Keychain gets"
+        );
+
+        // Eviction bumps secret_epoch and forces fresh Keychain read on next call.
+        svc.evict_client(&server.id);
+        let _c3 = svc.client_for(&server).await.unwrap();
+        assert!(
+            counting.gets.load(Ordering::SeqCst) > cold_gets,
+            "evict_client must invalidate warm cache"
+        );
     }
 }

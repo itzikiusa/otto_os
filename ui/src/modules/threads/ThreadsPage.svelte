@@ -23,6 +23,7 @@
   import { threadFileKey } from './threadsStoreTypes';
   import { useThreadPanels } from './threadPanels.svelte';
   import { foldNavWhileMounted } from '../../lib/foldNavWhileMounted.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { keyboard } from '../../lib/stores/keyboard.svelte';
@@ -72,8 +73,9 @@
   const compact = $derived(viewport.isPhone || viewport.isTablet);
   // Until the inspector's chunk decides (DetailPane: inline or a sheet), the
   // old guess picks which open flag its toggle drives.
+  const isPageActive = usePageActive();
   onMount(() => untrack(() => threads.setInspectorCompact(compact)));
-  $effect(() => threads.newDraftMode ? undefined : toasts.setPageLift(150));
+  $effect(() => (!isPageActive() || threads.newDraftMode) ? undefined : toasts.setPageLift(150));
 
   // Typing with the on-screen keyboard up: what folds away (threadsTyping.ts).
   // `focusIn` is where the caret is — the composer, the attention dock above
@@ -146,11 +148,9 @@
   const listWorkspaces = $derived([ws.currentId, ws.scratch ? SCRATCH_WORKSPACE_ID : null]);
   $effect(() => {
     const workspaces = listWorkspaces;
-    untrack(() => runtimeThreads.loadAll({ workspaces })).catch(() => {});
+    untrack(() => runtimeThreads.loadAll({ workspaces, ttlMs: 15_000 })).catch(() => {});
   });
-
-  // One sidebar, like T3: Otto's navigator folds to its icon rail while Threads is open.
-  onMount(() => foldNavWhileMounted({ get: () => threads.collapseNav, set: (on) => threads.setCollapseNav(on) }));
+  onMount(() => foldNavWhileMounted({ get: () => threads.collapseNav, set: (on) => threads.setCollapseNav(on) }, isPageActive));
 
   // Seed recent cross-session messages from workspace trail.
   $effect(() => {
@@ -332,7 +332,7 @@
 
   // Register ⌘K commands while Threads is open.
   $effect(() =>
-    remote ? undefined : registry.register('threads', [
+    remote || !isPageActive() ? undefined : registry.register('threads', [
       {
         id: 'threads.new',
         title: 'New thread',

@@ -102,6 +102,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
     }
+    crate::bump_context_revision();
     Ok(())
 }
 
@@ -507,6 +508,7 @@ impl Library {
             fs::remove_dir_all(&dir)?;
         }
         self.evict(name);
+        crate::bump_context_revision();
         prune_skill_backups(&self.root, name, SKILL_BACKUPS_KEPT);
         Ok(Some(dest))
     }
@@ -622,6 +624,7 @@ impl Library {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsafe path"))?;
         fs::remove_file(target)?;
         self.evict(name);
+        crate::bump_context_revision();
         Ok(Ok(()))
     }
 
@@ -677,6 +680,7 @@ impl Library {
             .open(&target)?;
         f.write_all(content.as_bytes())?;
         self.evict(name);
+        crate::bump_context_revision();
         Ok(())
     }
 
@@ -702,6 +706,7 @@ impl Library {
             Err(e) => return Err(e),
         }
         self.evict(name);
+        crate::bump_context_revision();
         Ok(())
     }
 
@@ -950,6 +955,33 @@ impl Library {
         self.root.join("default-soul.txt")
     }
 
+    /// Lightweight top-level mtime fingerprint of the library directories
+    /// (`skills/`, `souls/`, `context/`, `default-soul.txt`) — 4 `stat`s (~20 µs)
+    /// to detect external on-disk changes without walking every skill tree.
+    pub(crate) fn dir_mtime_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for p in [
+            self.root.join("skills"),
+            self.root.join("souls"),
+            self.root.join("context"),
+            self.root.join("default-soul.txt"),
+        ] {
+            if let Ok(m) = fs::metadata(&p) {
+                true.hash(&mut h);
+                m.len().hash(&mut h);
+                if let Ok(t) = m.modified() {
+                    if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                        d.as_nanos().hash(&mut h);
+                    }
+                }
+            } else {
+                false.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
     /// The configured global default soul name, or `None` when unset/empty.
     pub fn default_soul(&self) -> Option<String> {
         let raw = fs::read_to_string(self.default_soul_path()).ok()?;
@@ -1012,7 +1044,10 @@ fn delete_md_entry(dir: &std::path::Path, name: &str) -> io::Result<()> {
     let path = md_entry_path(dir, name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsafe entry name"))?;
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            crate::bump_context_revision();
+            Ok(())
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }

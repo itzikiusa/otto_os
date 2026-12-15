@@ -4,8 +4,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
+
+use otto_core::Result;
 
 use super::Conn;
+use crate::tls::TlsFiles;
+use crate::types::{self, ResolvedConfig};
 
 impl Conn {
     /// The ClickHouse settings a request carries (all optional; a profile
@@ -77,4 +82,88 @@ pub(super) fn memo(
 ) -> Arc<AtomicBool> {
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
     Arc::clone(map.entry(key.to_string()).or_default())
+}
+
+/// ClickHouse 23.1+ ships both `output_format_json_map_as_array_of_tuples` and
+/// `output_format_json_named_tuples_as_objects`, so once `schema_root` or
+/// `test` observes `version()`, we can seed `map_arrays = true` without paying
+/// a separate `SELECT count() FROM system.settings` RTT on the first user query.
+/// Older or unparseable versions fall back to the live settings probe.
+pub(super) fn version_supports_map_arrays(version: &str) -> bool {
+    let mut parts = version.trim().split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    (major, minor) >= (23, 1)
+}
+
+/// Key for the ClickHouse native (`klickhouse`) client cache. Batch runs set
+/// `__ch_session` and need a batch-isolated native TCP connection even though
+/// `ResolvedConfig::cache_key()` strips `__ch_session*` for HTTP reuse.
+pub(super) fn native_session_key(cfg: &crate::types::ResolvedConfig) -> String {
+    let base = cfg.cache_key();
+    match cfg.param_str("__ch_session") {
+        Some(sid) => format!("{base}\0session:{sid}"),
+        None => base,
+    }
+}
+
+/// True when `key` is either the base native key or a batch session sub-key
+/// belonging to `cache_key`.
+pub(super) fn matches_native_key(key: &str, cache_key: &str) -> bool {
+    key == cache_key
+        || key
+            .strip_prefix(cache_key)
+            .is_some_and(|rest| rest.starts_with("\0session:"))
+}
+
+/// IPv6 literals need brackets in both HTTP URLs and native socket addresses.
+pub(super) fn host_port(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn shared_default_client() -> Result<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(types::upstream)?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
+/// Build a fresh `reqwest::Client` from the resolved config, materializing any
+/// inline CA for custom-CA TLS. Never called directly by the driver methods —
+/// they go through [`super::ClickhouseDriver::client`] for caching.
+pub(super) fn build_client(cfg: &ResolvedConfig) -> Result<reqwest::Client> {
+    let uses_default_tls = !cfg.tls.enabled() || (cfg.tls.verify && cfg.tls.ca_cert.is_none());
+    if cfg.param_str("__tunnel_host").is_none() && uses_default_tls {
+        return shared_default_client();
+    }
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    if let Some(tunnel_host) = cfg.param_str("__tunnel_host") {
+        let local = std::net::SocketAddr::from(([127, 0, 0, 1], cfg.port));
+        builder = builder.resolve(&tunnel_host, local);
+    }
+    if cfg.tls.enabled() {
+        let files = TlsFiles::materialize(&cfg.tls)?;
+        if let Some(ca_path) = files.ca {
+            let ca_bytes = std::fs::read(&ca_path).map_err(types::upstream)?;
+            let cert = reqwest::Certificate::from_pem(&ca_bytes).map_err(types::upstream)?;
+            builder = builder.add_root_certificate(cert);
+        }
+        if !cfg.tls.verify {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+    }
+    builder.build().map_err(types::upstream)
 }

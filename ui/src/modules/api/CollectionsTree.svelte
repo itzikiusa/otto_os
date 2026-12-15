@@ -527,7 +527,7 @@
 
 {#snippet collectionNode(node: TreeNode, depth: number, isOpen: boolean)}
   <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, node.col.id)} ondragleave={(e) => onDropZoneLeave(e, node.col.id)} ondrop={(e) => onDropZoneDrop(e, node.col.id)}>
-    <div class="side-row col-head" role="treeitem" tabindex="-1" aria-level={depth + 1} aria-selected="false"
+    <div class="side-row has-acts col-head" role="treeitem" tabindex="-1" aria-level={depth + 1} aria-selected="false"
       aria-labelledby={`${treeId}-col-${node.col.id}`} aria-expanded={isOpen} class:drop-target={dropTarget === node.col.id} style:--side-depth={depth}>
       <button use:rowMenu class="side-row-main col-toggle" id={`${treeId}-col-${node.col.id}`} data-side-row data-side-toggle aria-expanded={isOpen} onclick={() => toggle(node.col.id)} oncontextmenu={(e) => collectionMenu(e, node.col)}>
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
@@ -545,7 +545,7 @@
 
 {#snippet requestRow(r: ApiRequest, depth: number)}
   <div class="vrow" role="none">
-    <div class="side-row req-row" role="treeitem" tabindex="-1" aria-level={depth + 1}
+    <div class="side-row has-acts req-row" role="treeitem" tabindex="-1" aria-level={depth + 1}
       aria-labelledby={`${treeId}-req-${r.id}`} aria-selected={activeRequestId === r.id}
       class:selected={activeRequestId === r.id} class:dragging={draggedReqId === r.id} style:--side-depth={depth + 1}>
       <button

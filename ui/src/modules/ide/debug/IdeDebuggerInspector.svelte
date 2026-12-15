@@ -356,7 +356,7 @@
                 </form>
               {/if}
               {#each ide.watches as w (w.id)}
-                <div class="side-row reveal-host">
+                <div class="side-row has-acts reveal-host">
                   {#if editingWatchId === w.id}
                     <form class="dbg-inline-form dbg-watch-edit-form" onsubmit={(e) => { e.preventDefault(); commitEditWatch(w); }}>
                       <input

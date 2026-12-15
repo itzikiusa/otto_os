@@ -101,7 +101,7 @@ pub(crate) struct SearchIndexes {
     /// state database (no writer contention, no read-only reader issue).
     snip: tokio::sync::Mutex<Option<sqlx::SqliteConnection>>,
     /// Revision-validated snippet cache `(root, path, expr) -> (rev, snippet)`.
-    snippet_cache: Mutex<HashMap<SnippetCacheKey, (FileRev, String)>>,
+    pub(crate) snippet_cache: Mutex<HashMap<SnippetCacheKey, (FileRev, String)>>,
     /// Per-vault immutable snapshot of switcher note candidates, keyed by
     /// `(graph_gen, index_ptr, record_count)` so body-only edits reuse strings.
     switcher_cache: Mutex<HashMap<i64, SwitcherCacheEntry>>,

@@ -320,39 +320,65 @@ pub(crate) fn from_row(r: &sqlx::sqlite::SqliteRow) -> BuildFacts {
     }
 }
 
+const UPSERT_SQL: &str =
+    "INSERT INTO jenkins_build_facts (controller_id, job, number, result, building, timestamp, duration_ms, \
+     display_name, description, version, branch, commit_sha, parameters, started_by, fetched_at) \
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+     ON CONFLICT(controller_id, job, number) DO UPDATE SET result = excluded.result, \
+     building = excluded.building, timestamp = excluded.timestamp, duration_ms = excluded.duration_ms, \
+     display_name = excluded.display_name, description = excluded.description, version = excluded.version, \
+     branch = excluded.branch, commit_sha = excluded.commit_sha, parameters = excluded.parameters, \
+     started_by = excluded.started_by, fetched_at = excluded.fetched_at, \
+     stages = CASE WHEN jenkins_build_facts.building = 1 AND excluded.building = 0 THEN NULL \
+     ELSE jenkins_build_facts.stages END";
+
+async fn upsert_with<'e, E>(exec: E, f: &BuildFacts, fetched_at: &str) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query(UPSERT_SQL)
+        .bind(&f.controller_id)
+        .bind(&f.job)
+        .bind(f.number as i64)
+        .bind(&f.result)
+        .bind(f.building as i64)
+        .bind(f.timestamp)
+        .bind(f.duration_ms)
+        .bind(&f.display_name)
+        .bind(&f.description)
+        .bind(&f.version)
+        .bind(&f.branch)
+        .bind(&f.commit)
+        .bind(serde_json::to_string(&f.parameters).unwrap_or_else(|_| "[]".into()))
+        .bind(&f.started_by)
+        .bind(fetched_at)
+        .execute(exec)
+        .await
+        .map_err(dberr("store jenkins build facts"))?;
+    Ok(())
+}
+
 /// Insert or replace a build's facts; stored stage ticks are kept, but for
 /// a build that just finished (they are read once more).
 pub async fn upsert(pool: &DbPool, f: &BuildFacts) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO jenkins_build_facts (controller_id, job, number, result, building, timestamp, duration_ms, \
-         display_name, description, version, branch, commit_sha, parameters, started_by, fetched_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
-         ON CONFLICT(controller_id, job, number) DO UPDATE SET result = excluded.result, \
-         building = excluded.building, timestamp = excluded.timestamp, duration_ms = excluded.duration_ms, \
-         display_name = excluded.display_name, description = excluded.description, version = excluded.version, \
-         branch = excluded.branch, commit_sha = excluded.commit_sha, parameters = excluded.parameters, \
-         started_by = excluded.started_by, fetched_at = excluded.fetched_at, \
-         stages = CASE WHEN jenkins_build_facts.building = 1 AND excluded.building = 0 THEN NULL \
-         ELSE jenkins_build_facts.stages END",
-    )
-    .bind(&f.controller_id)
-    .bind(&f.job)
-    .bind(f.number as i64)
-    .bind(&f.result)
-    .bind(f.building as i64)
-    .bind(f.timestamp)
-    .bind(f.duration_ms)
-    .bind(&f.display_name)
-    .bind(&f.description)
-    .bind(&f.version)
-    .bind(&f.branch)
-    .bind(&f.commit)
-    .bind(serde_json::to_string(&f.parameters).unwrap_or_else(|_| "[]".into()))
-    .bind(&f.started_by)
-    .bind(fmt(Utc::now()))
-    .execute(pool)
-    .await
-    .map_err(dberr("store jenkins build facts"))?;
+    let fetched_at = fmt(Utc::now());
+    upsert_with(pool, f, &fetched_at).await
+}
+
+/// Insert or replace many builds' facts in a single SQLite transaction
+/// (eliminating N autocommit WAL flushes during `refresh` / `fetch_older`).
+pub async fn upsert_batch(pool: &DbPool, rows: &[BuildFacts]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await.map_err(dberr("begin"))?;
+    let fetched_at = fmt(Utc::now());
+    for f in rows {
+        upsert_with(&mut *tx, f, &fetched_at).await?;
+    }
+    tx.commit()
+        .await
+        .map_err(dberr("store jenkins build facts"))?;
     Ok(())
 }
 
@@ -537,11 +563,12 @@ pub async fn refresh(
     if max_cached == 0 {
         if first_read || newest.is_some() {
             let page = fetch_page(c, job, 0, FIRST).await.map_err(Error::from)?;
-            for v in &page {
-                let f = parse(controller_id, job, v, pattern);
-                upsert(pool, &f).await?;
-                written.insert(f.number);
-            }
+            let parsed: Vec<BuildFacts> = page
+                .iter()
+                .map(|v| parse(controller_id, job, v, pattern))
+                .collect();
+            upsert_batch(pool, &parsed).await?;
+            written.extend(parsed.iter().map(|f| f.number));
             oldest_reached = Some(page.len() < FIRST);
         }
     } else {
@@ -568,10 +595,8 @@ pub async fn refresh(
                         .collect()
                 }
             };
-            for f in &page {
-                upsert(pool, f).await?;
-                written.insert(f.number);
-            }
+            upsert_batch(pool, &page).await?;
+            written.extend(page.iter().map(|f| f.number));
             // A running build the page passed over is gone from Jenkins.
             let gone: Vec<u64> = running
                 .iter()
@@ -596,16 +621,48 @@ pub async fn refresh(
         .into_iter()
         .filter(|n| !written.contains(n))
         .collect();
-    for n in left {
-        match c
-            .get_json::<Value>(&format!("{}{n}/api/json?tree={FIELDS}", job_path(job)))
-            .await
-        {
-            Ok(v) => upsert(pool, &parse(controller_id, job, &v, pattern)).await?,
-            Err(JenkinsError::NotFound(_)) => delete_build(pool, controller_id, job, n).await?,
-            Err(e) => return Err(e.into()),
+    if !left.is_empty() {
+        let fetched: Vec<(u64, JResult<Value>)> = stream::iter(left)
+            .map(|n| async move {
+                let res = c
+                    .get_json::<Value>(&format!("{}{n}/api/json?tree={FIELDS}", job_path(job)))
+                    .await;
+                (n, res)
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        let mut to_upsert = Vec::new();
+        let mut to_delete = Vec::new();
+        for (n, res) in fetched {
+            match res {
+                Ok(v) => to_upsert.push(parse(controller_id, job, &v, pattern)),
+                Err(JenkinsError::NotFound(_)) => to_delete.push(n),
+                Err(e) => return Err(e.into()),
+            }
+            written.insert(n);
         }
-        written.insert(n);
+        if !to_upsert.is_empty() || !to_delete.is_empty() {
+            let mut tx = pool.begin().await.map_err(dberr("begin"))?;
+            let fetched_at = fmt(Utc::now());
+            for f in &to_upsert {
+                upsert_with(&mut *tx, f, &fetched_at).await?;
+            }
+            for n in to_delete {
+                sqlx::query(
+                    "DELETE FROM jenkins_build_facts WHERE controller_id = ? AND job = ? AND number = ?",
+                )
+                .bind(controller_id)
+                .bind(job)
+                .bind(n as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("delete jenkins build facts"))?;
+            }
+            tx.commit()
+                .await
+                .map_err(dberr("store jenkins build facts"))?;
+        }
     }
     set_job_state(pool, controller_id, job, true, oldest_reached, Some(&me)).await?;
     Ok(Refreshed {
@@ -629,9 +686,11 @@ pub async fn fetch_older(
     let page = fetch_page(c, job, cached, cached + want)
         .await
         .map_err(Error::from)?;
-    for v in &page {
-        upsert(pool, &parse(controller_id, job, v, pattern)).await?;
-    }
+    let parsed: Vec<BuildFacts> = page
+        .iter()
+        .map(|v| parse(controller_id, job, v, pattern))
+        .collect();
+    upsert_batch(pool, &parsed).await?;
     if page.len() < want {
         set_job_state(pool, controller_id, job, false, Some(true), None).await?;
     }
@@ -939,5 +998,78 @@ mod tests {
         assert_eq!(bracketed_sha("#1 [abc12]"), None);
         assert_eq!(bracketed_sha("#1 [release]"), None);
         assert_eq!(bracketed_sha("#1 [abc1234"), None);
+    }
+
+    #[tokio::test]
+    async fn perf_guard_upsert_batch_100_builds_uses_single_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("otto.db")).await.unwrap();
+        let now = fmt(Utc::now());
+        sqlx::query(
+            "INSERT INTO jenkins_controllers (id, name, url, username, secret_ref, environment, \
+             allow_private, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        )
+        .bind("ctl-1")
+        .bind("ci")
+        .bind("https://ci.example.com/")
+        .bind("bot")
+        .bind("jenkins-ctl-1")
+        .bind("staging")
+        .bind(0i64)
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let make_builds = |job: &str| -> Vec<BuildFacts> {
+            (1..=100u64)
+                .map(|n| BuildFacts {
+                    controller_id: "ctl-1".into(),
+                    job: job.into(),
+                    number: n,
+                    result: Some("SUCCESS".into()),
+                    building: false,
+                    timestamp: 1_700_000_000_000 + n as i64 * 1000,
+                    duration_ms: 42_000,
+                    display_name: format!("#{n} - 1.0.{n}"),
+                    description: None,
+                    version: Some(format!("1.0.{n}")),
+                    branch: Some("main".into()),
+                    commit: Some(format!("deadbee{n:03}")),
+                    parameters: vec![],
+                    started_by: Some("ci".into()),
+                    stages: None,
+                })
+                .collect()
+        };
+
+        let serial_rows = make_builds("shop/serial");
+        let t_serial = std::time::Instant::now();
+        for f in &serial_rows {
+            upsert(&pool, f).await.unwrap();
+        }
+        let serial_ms = t_serial.elapsed().as_secs_f64() * 1000.0;
+
+        let batch_rows = make_builds("shop/batch");
+        let ops_before = pool.op_count();
+        let t_batch = std::time::Instant::now();
+        upsert_batch(&pool, &batch_rows).await.unwrap();
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+        let ops_after = pool.op_count() - ops_before;
+
+        // `DbPool::op_count` counts `begin()` as 1 op (the 100 statements run inside the single tx).
+        assert_eq!(ops_after, 1, "upsert_batch must open exactly 1 transaction");
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM jenkins_build_facts WHERE controller_id = 'ctl-1' AND job = 'shop/batch'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 100);
+        eprintln!(
+            "[IC-4a] 100 Jenkins builds upsert: serial_100_tx={serial_ms:.2}ms -> batch_1_tx={batch_ms:.2}ms ({:.1}x faster, tx_ops=1)",
+            serial_ms / batch_ms.max(0.01)
+        );
     }
 }

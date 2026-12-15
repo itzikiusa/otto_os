@@ -296,5 +296,8 @@ export function liveQuery(opts: LiveQueryOptions, source: LiveSource | null = ap
     reschedule: () => {
       if (!stopped) poller.reschedule?.();
     },
+    setPaused: (paused: boolean) => {
+      if (!stopped) poller.setPaused?.(paused);
+    },
   };
 }

@@ -102,7 +102,17 @@ pub async fn enabled_regions(
             }
         }
     }
-    let result = svc.run_json(a, None, &["ec2", "describe-regions"]).await;
+    let result = match svc.native_target(a, None).await {
+        Ok(Some(t)) => {
+            match crate::native::fallback(crate::native::ec2_describe_regions(&t).await) {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => svc.run_json(a, None, &["ec2", "describe-regions"]).await,
+                Err(e) => Err(e),
+            }
+        }
+        Ok(None) => svc.run_json(a, None, &["ec2", "describe-regions"]).await,
+        Err(e) => Err(e),
+    };
     let (list, note) = resolve_regions(result, &a.region)?;
     if note.is_none() {
         cache()

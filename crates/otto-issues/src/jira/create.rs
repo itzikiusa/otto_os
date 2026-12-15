@@ -13,10 +13,15 @@
 
 mod requirements;
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
 use serde_json::{json, Map, Value};
 
-use super::{path_seg, JiraClient};
+use super::{meta_cache_key, path_seg, ttl_cache_get, ttl_cache_put, JiraClient};
 use crate::adf_check::{adf_outline, adf_plain_text};
 use crate::atlassian::{rate_limit_wait, status_error};
 use crate::issue_create::{
@@ -37,13 +42,26 @@ const RESERVED: &[&str] = &[
 ];
 /// Page cap for a createmeta walk (100 per page).
 const META_PAGES_MAX: usize = 10;
+const CREATEMETA_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const CREATEMETA_TYPES_MAX: usize = 128;
+const CREATEMETA_FIELDS_MAX: usize = 256;
 
+type CachedTypes = (Instant, Vec<TypeMeta>);
+type CachedFields = (Instant, Vec<FieldMeta>);
+
+static CREATEMETA_TYPES_CACHE: OnceLock<Mutex<HashMap<u64, CachedTypes>>> = OnceLock::new();
+static CREATEMETA_TYPES_LOCKS: KeyedLocks<u64> = KeyedLocks::new();
+static CREATEMETA_FIELDS_CACHE: OnceLock<Mutex<HashMap<u64, CachedFields>>> = OnceLock::new();
+static CREATEMETA_FIELDS_LOCKS: KeyedLocks<u64> = KeyedLocks::new();
+
+#[derive(Clone)]
 struct TypeMeta {
     id: String,
     name: String,
     subtask: bool,
 }
 
+#[derive(Clone)]
 struct FieldMeta {
     id: String,
     name: String,
@@ -175,12 +193,33 @@ impl JiraClient {
         Ok(items)
     }
 
-    async fn create_meta_types(&self, project: &str) -> Result<Vec<TypeMeta>> {
+    async fn create_meta_types(&self, project: &str, refresh: bool) -> Result<Vec<TypeMeta>> {
+        self.t.http()?;
+        let cache_key = meta_cache_key(
+            &self.t.base,
+            &self.t.auth_header,
+            &["createmeta-types", project],
+        );
+        if !refresh {
+            if let Some(hit) =
+                ttl_cache_get(&CREATEMETA_TYPES_CACHE, cache_key, CREATEMETA_CACHE_TTL)
+            {
+                return Ok(hit);
+            }
+        }
+        let _flight = CREATEMETA_TYPES_LOCKS.lock(&cache_key).await;
+        if !refresh {
+            if let Some(hit) =
+                ttl_cache_get(&CREATEMETA_TYPES_CACHE, cache_key, CREATEMETA_CACHE_TTL)
+            {
+                return Ok(hit);
+            }
+        }
         let path = format!("{}/issuetypes", path_seg(project));
         let items = self
             .createmeta_pages(&path, project, &["issueTypes", "values"])
             .await?;
-        Ok(items
+        let types: Vec<TypeMeta> = items
             .iter()
             .filter_map(|t| {
                 Some(TypeMeta {
@@ -189,15 +228,49 @@ impl JiraClient {
                     subtask: t["subtask"].as_bool().unwrap_or(false),
                 })
             })
-            .collect())
+            .collect();
+        ttl_cache_put(
+            &CREATEMETA_TYPES_CACHE,
+            cache_key,
+            types.clone(),
+            CREATEMETA_CACHE_TTL,
+            CREATEMETA_TYPES_MAX,
+        );
+        Ok(types)
     }
 
-    async fn create_meta_fields(&self, project: &str, type_id: &str) -> Result<Vec<FieldMeta>> {
+    async fn create_meta_fields(
+        &self,
+        project: &str,
+        type_id: &str,
+        refresh: bool,
+    ) -> Result<Vec<FieldMeta>> {
+        self.t.http()?;
+        let cache_key = meta_cache_key(
+            &self.t.base,
+            &self.t.auth_header,
+            &["createmeta-fields", project, type_id],
+        );
+        if !refresh {
+            if let Some(hit) =
+                ttl_cache_get(&CREATEMETA_FIELDS_CACHE, cache_key, CREATEMETA_CACHE_TTL)
+            {
+                return Ok(hit);
+            }
+        }
+        let _flight = CREATEMETA_FIELDS_LOCKS.lock(&cache_key).await;
+        if !refresh {
+            if let Some(hit) =
+                ttl_cache_get(&CREATEMETA_FIELDS_CACHE, cache_key, CREATEMETA_CACHE_TTL)
+            {
+                return Ok(hit);
+            }
+        }
         let path = format!("{}/issuetypes/{}", path_seg(project), path_seg(type_id));
         let items = self
             .createmeta_pages(&path, project, &["fields", "values", "results"])
             .await?;
-        Ok(items
+        let fields: Vec<FieldMeta> = items
             .iter()
             .filter_map(|f| {
                 let id = f["fieldId"].as_str().or_else(|| f["key"].as_str())?;
@@ -222,7 +295,15 @@ impl JiraClient {
                         .unwrap_or_default(),
                 })
             })
-            .collect())
+            .collect();
+        ttl_cache_put(
+            &CREATEMETA_FIELDS_CACHE,
+            cache_key,
+            fields.clone(),
+            CREATEMETA_CACHE_TTL,
+            CREATEMETA_FIELDS_MAX,
+        );
+        Ok(fields)
     }
 
     /// `(type name, hierarchy level)` of an existing issue, or None if it is
@@ -256,7 +337,16 @@ impl JiraClient {
         project: &str,
         wanted_type: &str,
     ) -> Result<(TypeMeta, Vec<FieldMeta>)> {
-        let mut types = self.create_meta_types(project).await?;
+        self.create_screen_opts(project, wanted_type, false).await
+    }
+
+    async fn create_screen_opts(
+        &self,
+        project: &str,
+        wanted_type: &str,
+        refresh: bool,
+    ) -> Result<(TypeMeta, Vec<FieldMeta>)> {
+        let mut types = self.create_meta_types(project, refresh).await?;
         let Some(index) = types
             .iter()
             .position(|t| t.id == wanted_type || t.name.eq_ignore_ascii_case(wanted_type))
@@ -272,7 +362,7 @@ impl JiraClient {
             )));
         };
         let it = types.swap_remove(index);
-        let meta = self.create_meta_fields(project, &it.id).await?;
+        let meta = self.create_meta_fields(project, &it.id, refresh).await?;
         Ok((it, meta))
     }
 
@@ -764,5 +854,35 @@ mod tests {
             "429 + one retry"
         );
         assert!(matches!(&err, Error::Forbidden(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn perf_guard_createmeta_cached_and_refreshable() {
+        let types_reply =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\
+            {\"issueTypes\":[{\"id\":\"10001\",\"name\":\"Task\",\"subtask\":false}],\"total\":1}";
+        let fields_reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\
+            {\"fields\":[{\"fieldId\":\"summary\",\"name\":\"Summary\",\"required\":true,\"hasDefaultValue\":false}],\"total\":1}";
+        let (base, hits) =
+            scripted(vec![types_reply, fields_reply, types_reply, fields_reply]).await;
+        let client = JiraClient::new(&base, "e", "t");
+
+        // Cold call fetches types + fields (2 upstream hits).
+        let (it, fields) = client.create_screen("PRJ", "Task").await.unwrap();
+        assert_eq!(it.id, "10001");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Warm call hits cache (0 upstream hits).
+        let (it2, _) = client.create_screen("PRJ", "Task").await.unwrap();
+        assert_eq!(it2.id, "10001");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Explicit refresh bypasses both caches (+2 upstream hits).
+        let _ = client
+            .create_screen_opts("PRJ", "Task", true)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

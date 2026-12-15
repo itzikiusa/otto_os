@@ -136,69 +136,72 @@ impl DbViewerService {
             return Ok(Vec::new());
         }
 
-        let owner_private = SettingsRepo::new(pool.clone())
-            .get("connections.owner_private")
-            .await?
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let ws_repo = WorkspacesRepo::new(pool);
-        let mut ws_ids: Vec<Id> = if user.is_root {
-            ws_repo
-                .list_all()
-                .await?
-                .into_iter()
-                .map(|w| w.id)
-                .collect()
-        } else {
-            ws_repo
-                .list_for_user(&user.id)
-                .await?
-                .into_iter()
-                .map(|(w, _)| w.id)
-                .collect()
+        let owner_private_fut = async {
+            Ok::<bool, Error>(
+                SettingsRepo::new(pool.clone())
+                    .get("connections.owner_private")
+                    .await?
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            )
         };
-        if ws_ids.is_empty() {
-            // Still surface global (`workspace_id IS NULL`) connections.
-            ws_ids.push(Id::default());
+        let ws_repo = WorkspacesRepo::new(pool.clone());
+        let (owner_private, ws_ids, all_conns) = tokio::try_join!(
+            owner_private_fut,
+            ws_repo.ids_for_role(user, WorkspaceRole::Viewer),
+            self.connections.list_all_ordered(10_000),
+        )?;
+        let ws_set: HashSet<Id> = ws_ids.into_iter().collect();
+
+        // Filter once in memory to queryable DB connections in caller's workspaces or global.
+        let candidates: Vec<Connection> = all_conns
+            .into_iter()
+            .filter(|conn| {
+                Engine::from_kind(conn.kind).is_some()
+                    && conn
+                        .workspace_id
+                        .as_ref()
+                        .is_none_or(|ws| ws_set.contains(ws))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
         }
 
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for ws_id in ws_ids {
-            for conn in self.connections.list_visible(&ws_id).await? {
-                if !seen.insert(conn.id.clone()) {
-                    continue;
-                }
-                let Some(engine) = Engine::from_kind(conn.kind) else {
-                    continue;
-                };
-                if self
-                    .check_watch_conn_access(roles, user, &conn, owner_private)
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
-                let Ok(parsed) = crate::config::parse(&conn, None) else {
-                    continue;
-                };
-                let host = if parsed.config.host.is_empty() {
-                    "127.0.0.1".to_string()
-                } else {
-                    parsed.config.host
-                };
-                out.push(SavedWatchTarget {
-                    connection_id: conn.id.to_string(),
-                    name: conn.name,
-                    engine,
-                    local: parsed.ssh.is_none() && is_loopback(&host),
-                    host,
-                    port: parsed.config.port,
-                    database: parsed.config.database,
-                    environment: conn.environment.as_str().to_string(),
-                });
+        let batch = crate::http::access_batch::HistoryAccessBatch::load_with_pool(
+            &pool,
+            roles,
+            user,
+            &candidates,
+        )
+        .await?;
+
+        let mut out = Vec::with_capacity(candidates.len());
+        for conn in candidates {
+            let Some(engine) = Engine::from_kind(conn.kind) else {
+                continue;
+            };
+            if !batch.allows_watch(&conn, user, owner_private) {
+                continue;
             }
+            let Ok(parsed) = crate::config::parse(&conn, None) else {
+                continue;
+            };
+            let host = if parsed.config.host.is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                parsed.config.host
+            };
+            out.push(SavedWatchTarget {
+                connection_id: conn.id.to_string(),
+                name: conn.name,
+                engine,
+                local: parsed.ssh.is_none() && is_loopback(&host),
+                host,
+                port: parsed.config.port,
+                database: parsed.config.database,
+                environment: conn.environment.as_str().to_string(),
+            });
         }
         Ok(out)
     }

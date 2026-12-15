@@ -31,8 +31,7 @@ use otto_core::event::Event;
 use otto_core::{Error, Id};
 use otto_state::NewTrail;
 use otto_transcript::{
-    fold_file_limited, read_subagents_limited, subagent_path_for, window, Artifact, FoldOpts,
-    Folded, Provider, Transcript,
+    fold_file_limited, subagent_path_for, window, Artifact, FoldOpts, Folded, Provider, Transcript,
 };
 use serde::Deserialize;
 
@@ -61,17 +60,19 @@ use crate::transcript::resolve::{effective_provider, resolve_transcript_sync, tr
 /// Fold a transcript file with the server's knobs: images written to the
 /// store, cost priced exactly like the Usage module, subagent tree attached
 /// (and returned, so the caller does not read the sidecars a second time).
-/// A long top-level transcript folds only its window before `before`.
+/// Any long transcript (parent OR subagent) folds only its window before `before`.
 pub(crate) fn fold_with(
     ctx: &ServerCtx,
     provider: Provider,
     path: &Path,
     sub: Option<&str>,
-    before: Option<usize>,
+    before: Option<window::WindowCursor>,
 ) -> Result<(Folded, Vec<otto_transcript::SubagentMeta>), Error> {
     let store = image_store(ctx, &store_key(provider, path));
     let subagents = if sub.is_none() && provider == Provider::Claude {
-        read_subagents_limited(path).map_err(|e| read_error(e, "subagent metadata"))?
+        ctx.transcript_cache
+            .read_subagents_cached(path)
+            .map_err(|e| read_error(e, "subagent metadata"))?
     } else {
         Vec::new()
     };
@@ -92,8 +93,8 @@ pub(crate) fn fold_with(
         price: Some(price),
         subagents: subagents.clone(),
     };
-    let folded = if sub.is_none() && window::is_long(&target) {
-        window::fold_window(provider, &target, opts, before, window::WINDOW_BYTES)
+    let folded = if window::is_long(&target) {
+        window::fold_window_cursor(provider, &target, opts, before, window::WINDOW_BYTES)
             .map(|w| w.folder.into_folded())
     } else {
         fold_file_limited(provider, &target, opts, Default::default())
@@ -125,27 +126,29 @@ async fn is_long_async(path: &Path) -> bool {
 }
 
 /// Authorization/resolution have already completed before entering the cache.
-/// A long transcript's newest window is cached like a whole fold; an older
-/// window (`before`) is folded fresh — a few MB — under the fold permits.
+/// A long transcript's newest window (parent OR subagent) is cached like a
+/// whole fold; an older window (`before`) is folded fresh — a few MB — under
+/// the fold permits.
 async fn cached_fold(
     ctx: &ServerCtx,
     provider: Provider,
     path: &Path,
     sub: Option<&str>,
-    before: Option<usize>,
+    before: Option<window::WindowCursor>,
 ) -> ApiResult<std::sync::Arc<crate::transcript_cache::Snapshot>> {
-    if let Some(sub) = sub {
-        if subagent_path_for(provider, path, sub).is_none() {
-            return Err(ApiError(Error::Invalid("bad subagent id".into())));
-        }
-    } else if before.is_some() && is_long_async(path).await {
-        let (cx, path) = (ctx.clone(), path.to_path_buf());
+    let target = match sub {
+        Some(sub_id) => subagent_path_for(provider, path, sub_id)
+            .ok_or_else(|| ApiError(Error::Invalid("bad subagent id".into())))?,
+        None => path.to_path_buf(),
+    };
+    if before.is_some() && is_long_async(&target).await {
+        let (cx, path, sub_owned) = (ctx.clone(), path.to_path_buf(), sub.map(str::to_string));
         let permit = crate::transcript_cache::fold_workers()
             .acquire_owned()
             .await;
         let built = crate::offload::blocking(move || {
             let _permit = permit;
-            fold_with(&cx, provider, &path, None, before)
+            fold_with(&cx, provider, &path, sub_owned.as_deref(), before)
         });
         let (folded, subagents) = built.await?;
         return Ok(std::sync::Arc::new(crate::transcript_cache::Snapshot {
@@ -177,7 +180,7 @@ async fn cached_fold(
 /// page already carried it (283 sidecars ≈ 55 KB per "Load earlier").
 fn page(
     folded: &Folded,
-    before: Option<usize>,
+    before: Option<window::WindowCursor>,
     limit: usize,
     sub: Option<&str>,
     subagents: Vec<otto_transcript::SubagentMeta>,
@@ -187,7 +190,11 @@ fn page(
     } else {
         subagents
     };
-    let mut t = folded.page(before, limit.clamp(1, MAX_LIMIT), subagents);
+    let before_record = match before {
+        Some(window::WindowCursor::Record(r)) => Some(r),
+        _ => None,
+    };
+    let mut t = folded.page(before_record, limit.clamp(1, MAX_LIMIT), subagents);
     if sub.is_some() {
         t.title = None;
         t.stats.cost_usd = None;
@@ -199,13 +206,12 @@ fn page(
     t
 }
 
-fn parse_before(s: Option<&str>) -> Result<Option<usize>, ApiError> {
+fn parse_before(s: Option<&str>) -> Result<Option<window::WindowCursor>, ApiError> {
     match s.filter(|s| !s.is_empty()) {
         None => Ok(None),
-        Some(s) => s
-            .parse::<usize>()
+        Some(s) => window::WindowCursor::parse(s)
             .map(Some)
-            .map_err(|_| ApiError(Error::Invalid("bad `before` cursor".into()))),
+            .ok_or_else(|| ApiError(Error::Invalid("bad `before` cursor".into()))),
     }
 }
 
@@ -309,15 +315,20 @@ pub(crate) async fn transcript_page(
     if is_live {
         crate::transcript_tail::touch(&ctx, &session, provider, &resolved.path);
     }
-    let live = match sub {
-        None if is_live => {
-            crate::transcript_tail::live_page_settled(&id, provider, &resolved.path, before, limit)
-                .await
+    let live = match (sub, before) {
+        (None, Some(window::WindowCursor::Byte(_))) | (Some(_), _) => None,
+        (None, b) => {
+            let r = match b {
+                Some(window::WindowCursor::Record(r)) => Some(r),
+                _ => None,
+            };
+            if is_live {
+                crate::transcript_tail::live_page_settled(&id, provider, &resolved.path, r, limit)
+                    .await
+            } else {
+                crate::transcript_tail::live_page(&id, provider, &resolved.path, r, limit).await
+            }
         }
-        None => {
-            crate::transcript_tail::live_page(&id, provider, &resolved.path, before, limit).await
-        }
-        Some(_) => None,
     };
     // Paging sizes (serializes) up to a 2 MB page of turns — off the runtime.
     let sub_owned = sub.map(str::to_string);

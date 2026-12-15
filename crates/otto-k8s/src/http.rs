@@ -388,7 +388,8 @@ async fn namespaces(
     // list succeeds but is partial.
     // `partial`: the cluster-scope list was refused, so the answer is only the
     // known namespaces — the picker must say so, not pass it off as complete.
-    let (mut listed, partial) = match resources::namespaces(&k).await {
+    let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
+    let (mut listed, partial) = match resources::namespaces_via(&k, gw.as_deref()).await {
         Ok(l) => (l, false),
         Err(e) if !c.known_namespaces.is_empty() => {
             tracing::debug!("k8s namespaces: list failed ({e}); using known namespaces");
@@ -1124,7 +1125,8 @@ async fn pod_containers(
     }
     let c = Clusters::new(&ctx).get(&id).await?;
     let k = clusters::kubectl_for(&ctx, &c).await?;
-    let containers = resources::containers(&k, &ns, &name).await?;
+    let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
+    let containers = resources::containers_via(&k, gw.as_deref(), &ns, &name).await?;
     Ok(Json(json!({ "containers": containers })))
 }
 
@@ -1148,7 +1150,8 @@ async fn pod_logs(
         let body = crate::access::guard_body(body, ctx.pool(), user, id, ns.to_string());
         return Ok((headers, body).into_response());
     }
-    let text = logs::fetch(&k, &ns, &name, &q).await?;
+    let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
+    let text = logs::fetch_via(&k, gw.as_deref(), &ns, &name, &q).await?;
     Ok((headers, Body::from(text)).into_response())
 }
 
@@ -1193,7 +1196,9 @@ async fn metrics(
     crate::access::check(&ctx.pool(), &user, &id, "metrics", q.ns.as_deref()).await?;
     let c = Clusters::new(&ctx).get(&id).await?;
     let k = clusters::kubectl_for(&ctx, &c).await?;
-    let res = resources::metrics_detailed(&k, q.ns.as_deref(), q.pod.as_deref()).await?;
+    let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
+    let res = resources::metrics_detailed_via(&k, gw.as_deref(), q.ns.as_deref(), q.pod.as_deref())
+        .await?;
     Ok(Json(serde_json::to_value(res).map_err(|e| {
         Error::Internal(format!("k8s metrics json: {e}"))
     })?))

@@ -83,6 +83,10 @@ class ResourceAccessStore {
     const pending = this.loading.get(key);
     if (pending) return pending;
     if (!force && untrack(() => this.entries[key]?.expires) > Date.now()) return;
+    if (!force && child !== undefined) {
+      const top = untrack(() => this.entries[this.key(kind, id)]);
+      if (top?.value?.mode === 'legacy' && top.expires > Date.now()) return;
+    }
     const generation = this.generation;
     let task!: Promise<void>;
     task = (async () => {
@@ -281,7 +285,11 @@ class ResourceAccessStore {
     legacyCapability: Capability,
     child?: string,
   ): boolean {
-    const entry = this.entries[this.key(kind, id, child)];
+    let entry = this.entries[this.key(kind, id, child)];
+    if ((!entry?.value || entry.expires <= Date.now()) && child !== undefined) {
+      const top = this.entries[this.key(kind, id)];
+      if (top?.value?.mode === 'legacy' && top.expires > Date.now()) entry = top;
+    }
     if (!entry?.value || entry.expires <= Date.now()) return false;
     if (entry.value.mode === 'legacy') return auth.can(legacyFeature, legacyCapability);
     return auth.can(legacyFeature, 'view') && entry.value.operations[operation]?.allowed === true;

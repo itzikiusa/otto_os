@@ -168,7 +168,7 @@ export function buildTree(stories: ProductStory[]): TreeNode[] {
 
 class ProductStore {
   // ── Story list ─────────────────────────────────────────────────────────────
-  stories: ProductStory[] = $state([]);
+  stories: ProductStory[] = $state.raw([]);
   selectedId: string | null = $state(null);
 
   /** The epic tree (design §3.2): `stories` stays FLAT; this groups children by
@@ -189,22 +189,22 @@ class ProductStore {
   }
 
   // ── Story detail + sub-collections ────────────────────────────────────────
-  detail: ProductStoryDetail | null = $state(null);
-  versions: ProductStoryVersion[] = $state([]);
-  analyses: ProductAnalysis[] = $state([]);
-  questions: ProductQuestion[] = $state([]);
-  notes: ProductNote[] = $state([]);
-  events: ProductEvent[] = $state([]);
-  testcaseRuns: ProductTestcaseRunDetail[] = $state([]);
-  learnings: ProductLearning[] = $state([]);
-  transcripts: ProductTranscriptSummary[] = $state([]);
+  detail: ProductStoryDetail | null = $state.raw(null);
+  versions: ProductStoryVersion[] = $state.raw([]);
+  analyses: ProductAnalysis[] = $state.raw([]);
+  questions: ProductQuestion[] = $state.raw([]);
+  notes: ProductNote[] = $state.raw([]);
+  events: ProductEvent[] = $state.raw([]);
+  testcaseRuns: ProductTestcaseRunDetail[] = $state.raw([]);
+  learnings: ProductLearning[] = $state.raw([]);
+  transcripts: ProductTranscriptSummary[] = $state.raw([]);
   transcriptNextCursor: string | null = $state(null);
-  transcriptPreviousCursors: (string | null)[] = $state([]);
+  transcriptPreviousCursors: (string | null)[] = $state.raw([]);
   transcriptsError = $state('');
-  transcriptBodies: Record<string, string> = $state({});
-  transcriptBodyErrors: Record<string, string> = $state({});
-  transcriptBodyLoading: Record<string, boolean> = $state({});
-  transcriptSearchRows: ProductTranscriptSummary[] = $state([]);
+  transcriptBodies: Record<string, string> = $state.raw({});
+  transcriptBodyErrors: Record<string, string> = $state.raw({});
+  transcriptBodyLoading: Record<string, boolean> = $state.raw({});
+  transcriptSearchRows: ProductTranscriptSummary[] = $state.raw([]);
   private transcriptCursor: string | null = null;
   /** Search may temporarily pin an off-page hit; ordinary paging keeps its
    * complete boundary row and matching cursor until search is released. */

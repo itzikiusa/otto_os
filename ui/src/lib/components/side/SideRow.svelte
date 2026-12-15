@@ -64,7 +64,7 @@
   }
 </script>
 
-<div class="side-row" class:two-line={!!meta} class:selected={selected || checked} class:tree={tree || expanded !== undefined} class:disabled class:drag-over={dragover} style:--side-depth={depth} data-testid={testid}>
+<div class="side-row" class:two-line={!!meta} class:selected={selected || checked} class:tree={tree || expanded !== undefined} class:has-twisty={expanded !== undefined} class:has-acts={Boolean(actions || menu)} class:disabled class:is-disabled={disabled} class:drag-over={dragover} style:--side-depth={depth} data-testid={testid}>
   {#if expanded !== undefined}
     <button type="button" class="side-twisty" tabindex="-1" aria-label="{expanded ? 'Collapse' : 'Expand'} {title}" title="{expanded ? 'Collapse' : 'Expand'} {title}" data-side-toggle onclick={() => ontoggle?.()}>
       <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />

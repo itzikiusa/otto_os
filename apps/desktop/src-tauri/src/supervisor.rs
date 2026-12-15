@@ -447,20 +447,40 @@ mod recovery_tests {
 
     #[test]
     fn adaptive_backoff_schedules_ramp_and_cap() {
-        let healthy: Vec<u64> = (0..10)
+        let healthy: Vec<u64> = (0..9)
             .map(|i| backoff_delay(WAIT_HEALTHY_STEPS_MS, i).as_millis() as u64)
             .collect();
-        assert_eq!(healthy, vec![10, 15, 25, 40, 60, 100, 150, 200, 200, 200]);
+        assert_eq!(healthy, vec![10, 15, 25, 35, 50, 75, 100, 100, 100]);
 
         let gone: Vec<u64> = (0..7)
             .map(|i| backoff_delay(WAIT_GONE_STEPS_MS, i).as_millis() as u64)
             .collect();
-        assert_eq!(gone, vec![10, 15, 25, 40, 60, 60, 60]);
+        assert_eq!(gone, vec![10, 15, 25, 35, 50, 50, 50]);
 
         let boot: Vec<u64> = (0..5)
             .map(|i| backoff_delay(BOOTSTRAP_RETRY_STEPS_MS, i).as_millis() as u64)
             .collect();
-        assert_eq!(boot, vec![50, 100, 200, 200, 200]);
+        assert_eq!(boot, vec![25, 50, 100, 100, 100]);
+    }
+
+    #[test]
+    fn early_healthy_requires_verified_matching_binary() {
+        assert!(can_fast_return_healthy(true, Some(false)));
+        assert!(!can_fast_return_healthy(true, Some(true)));
+        assert!(!can_fast_return_healthy(true, None));
+        assert!(!can_fast_return_healthy(false, Some(false)));
+        assert!(!can_fast_return_healthy(false, Some(true)));
+        assert!(!can_fast_return_healthy(false, None));
+    }
+
+    #[test]
+    fn upgrade_guard_marks_swap_in_progress_and_clears_on_drop() {
+        assert!(!is_swap_in_progress());
+        {
+            let _guard = SwapInProgressGuard::enter();
+            assert!(is_swap_in_progress());
+        }
+        assert!(!is_swap_in_progress());
     }
 
     #[test]
@@ -813,12 +833,14 @@ fn install_daemon() -> Result<String, String> {
     // THE FIX: don't race the teardown — WAIT for the label to actually disappear,
     // then bootstrap with a budget far past the worst observed shutdown, and verify
     // the service is really loaded rather than trusting a single exit code.
-    let _ = std::process::Command::new("launchctl")
+    let bootout = std::process::Command::new("launchctl")
         .args(["bootout", &target])
         .output();
     // Best-effort: if it somehow never unloads we still try to bootstrap below —
     // "already bootstrapped" is treated as success there.
-    wait_service_gone(&target, Duration::from_secs(20));
+    if bootout.as_ref().is_ok_and(|o| o.status.success()) || service_loaded(&target) {
+        wait_service_gone(&target, Duration::from_secs(20));
+    }
 
     let mut last_err = String::new();
     let mut bootstrapped = false;
@@ -906,9 +928,9 @@ fn service_loaded(target: &str) -> bool {
 
 /// Adaptive polling schedules (ms) — fast detection on the first few polls
 /// without burning CPU during long waits.
-const WAIT_HEALTHY_STEPS_MS: &[u64] = &[10, 15, 25, 40, 60, 100, 150, 200];
-const WAIT_GONE_STEPS_MS: &[u64] = &[10, 15, 25, 40, 60];
-const BOOTSTRAP_RETRY_STEPS_MS: &[u64] = &[50, 100, 200];
+const WAIT_HEALTHY_STEPS_MS: &[u64] = &[10, 15, 25, 35, 50, 75, 100];
+const WAIT_GONE_STEPS_MS: &[u64] = &[10, 15, 25, 35, 50];
+const BOOTSTRAP_RETRY_STEPS_MS: &[u64] = &[25, 50, 100];
 
 fn backoff_delay(steps_ms: &[u64], attempt: usize) -> Duration {
     let ms = steps_ms
@@ -1033,6 +1055,37 @@ static SUPERVISOR_OP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 /// queuing behind up to 40 s of boot waiting.
 static RESTART_PREEMPT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RESTART_PREEMPT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Set while an upgrade or explicit restart is swapping the daemon binary /
+/// bouncing launchd. Prevents `daemon_status()` from reporting a false
+/// `healthy: true` against the about-to-be-killed old `ottod` during
+/// `prewarm_binary()` + `bootout`.
+static SWAP_IN_PROGRESS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct SwapInProgressGuard;
+
+impl SwapInProgressGuard {
+    fn enter() -> Self {
+        SWAP_IN_PROGRESS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for SwapInProgressGuard {
+    fn drop(&mut self) {
+        SWAP_IN_PROGRESS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn is_swap_in_progress() -> bool {
+    SWAP_IN_PROGRESS.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+/// Only report immediate `healthy: true` when the running daemon is verified
+/// identical to the bundled binary (`fast_check == Some(false)`). Never publish
+/// a false `healthy: true` when an upgrade swap is pending or undetermined.
+fn can_fast_return_healthy(healthy: bool, fast_check: Option<bool>) -> bool {
+    healthy && fast_check == Some(false)
+}
 
 fn signal_restart_preempt() {
     RESTART_PREEMPT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -1110,13 +1163,14 @@ pub async fn ensure_and_publish(app: &tauri::AppHandle) -> DaemonReport {
 /// Health-check; install + start when the daemon is down. Called at app start
 /// and by the "Start daemon" command. `progress` receives an interim report
 /// before a long wait (up to [`BOOT_WAIT`] + 10 s for a booting daemon) or
-/// before an out-of-stamp binary inspection on an already-healthy daemon, so
-/// the UI connects immediately without blocking on a full binary compare.
+/// before an upgrade swap. Never emits a false `healthy: true` when
+/// `daemon_needs_install_fast() != Some(false)`, preventing the UI from opening
+/// agent connections against an old daemon that is about to be `bootout`'d.
 async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> DaemonReport {
     let app_version = env!("CARGO_PKG_VERSION").to_string();
     let (healthy, daemon_version) = probe_health().await;
     let fast_check = daemon_needs_install_fast();
-    if healthy && fast_check == Some(false) {
+    if can_fast_return_healthy(healthy, fast_check) {
         return DaemonReport {
             healthy: true,
             installed: installed_bin().exists(),
@@ -1124,17 +1178,6 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
             app_version,
             detail: "daemon healthy".into(),
         };
-    }
-    if healthy {
-        // Decouple healthy-daemon publication from binary byte-comparison:
-        // let the UI paint immediately while upgrade inspection finishes.
-        progress(&DaemonReport {
-            healthy: true,
-            installed: installed_bin().exists(),
-            daemon_version: daemon_version.clone(),
-            app_version: app_version.clone(),
-            detail: "daemon healthy".into(),
-        });
     }
     let target = format!("gui/{}/{LAUNCHD_LABEL}", libc_getuid());
     let (needs_install, loaded) = tokio::join!(
@@ -1224,9 +1267,22 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
         Recovery::Install => {}
     }
 
-    // spawn_blocking: install_daemon() waits out the old daemon's shutdown and
-    // retries bootstrap, so it can block for tens of seconds — never on a runtime
-    // worker thread.
+    let _swap_guard = SwapInProgressGuard::enter();
+    progress(&DaemonReport {
+        healthy: false,
+        installed: installed_bin().exists(),
+        daemon_version: None,
+        app_version: app_version.clone(),
+        detail: if healthy {
+            "updating daemon…".into()
+        } else {
+            "starting daemon…".into()
+        },
+    });
+
+    // spawn_blocking: install_daemon() prewarms the cloned binary BEFORE
+    // bootout (keeping the old daemon alive during AMFI verification), then
+    // waits out shutdown and retries bootstrap — never on a runtime worker.
     let detail = match tokio::task::spawn_blocking(install_daemon).await {
         Ok(Ok(d)) => d,
         Ok(Err(e)) => format!("install failed: {e}"),
@@ -1268,6 +1324,20 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
 /// diagnosis (a window opened after the boot event still shows it).
 #[tauri::command]
 pub async fn daemon_status() -> DaemonReport {
+    if is_swap_in_progress() {
+        let detail = last_unhealthy_detail();
+        return DaemonReport {
+            healthy: false,
+            installed: installed_bin().exists(),
+            daemon_version: None,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            detail: if detail.is_empty() {
+                "updating daemon…".into()
+            } else {
+                detail
+            },
+        };
+    }
     let (healthy, mut daemon_version) = probe_health().await;
     if healthy && daemon_version.is_none() {
         daemon_version = LAST_REPORT
@@ -1302,6 +1372,17 @@ pub async fn daemon_restart(app: tauri::AppHandle) -> Result<String, String> {
     // an explicit user restart never blocks behind up to 40 s of boot waiting.
     signal_restart_preempt();
     let _guard = SUPERVISOR_OP.lock().await;
+    let swap_guard = SwapInProgressGuard::enter();
+    publish(
+        &app,
+        &DaemonReport {
+            healthy: false,
+            installed: installed_bin().exists(),
+            daemon_version: None,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            detail: "restarting daemon…".into(),
+        },
+    );
     let uid = libc_getuid();
     let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
     let (loaded, old_pid) = service_state_async(&target).await;
@@ -1355,6 +1436,7 @@ pub async fn daemon_restart(app: tauri::AppHandle) -> Result<String, String> {
             not_answering_detail(POST_INSTALL_WAIT)
         },
     };
+    drop(swap_guard);
     publish(&app, &report);
     if !report.healthy {
         return Err(report.detail);
@@ -1376,6 +1458,7 @@ pub async fn daemon_restart(app: tauri::AppHandle) -> Result<String, String> {
 #[tauri::command]
 pub async fn daemon_install() -> Result<String, String> {
     let _guard = SUPERVISOR_OP.lock().await;
+    let _swap_guard = SwapInProgressGuard::enter();
     tokio::task::spawn_blocking(install_daemon)
         .await
         .map_err(|e| format!("install panicked: {e}"))?

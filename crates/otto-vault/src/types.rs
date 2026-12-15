@@ -226,6 +226,24 @@ pub struct SearchReq {
     pub with_index: bool,
 }
 
+/// Caller-side options for [`crate::VaultEngine::search_with_opts`] and
+/// [`crate::VaultEngine::search_page_with_opts`].
+#[derive(Clone, Copy, Debug)]
+pub struct SearchOpts {
+    /// When `false`, skip reading matched `.md` files from disk to build FTS
+    /// snippets (`hit.snippet` stays empty). Useful for callers like global ⌘K
+    /// search that display only title + path.
+    pub include_snippets: bool,
+}
+
+impl Default for SearchOpts {
+    fn default() -> Self {
+        Self {
+            include_snippets: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchHit {
     pub path: String,

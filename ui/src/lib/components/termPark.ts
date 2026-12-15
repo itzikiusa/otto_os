@@ -9,8 +9,9 @@
 // cheap; the renderer is paused while detached/offscreen), and the next
 // Terminal mounted for the same session adopts them — no snapshot, no replay.
 //
-// Production uses RUNTIME_PARK_* limits: up to six entries, at most 500
-// scrollback lines each, and 16 MiB of estimated cells across all buffers.
+// Production uses RUNTIME_PARK_* limits: up to 12 entries, at most 500
+// scrollback lines each, and 64 MiB of estimated cells (~16 B/cell) across all
+// buffers so >3 wide agent panes never hit an artificial eviction cliff.
 // A parked socket counts as attached, so the five-minute TTL caps how long
 // parking can defer idle suspend. The caller releases WebGL before parking.
 // The generic defaults below preserve the original count and byte policy.
@@ -26,13 +27,27 @@ export const PARK_SCROLLBACK = 4000;
 export const PARK_CELL_BYTES = 12;
 /** Estimated heap the whole lot may hold (legacy default for unit tests). */
 export const PARK_BUDGET_BYTES = 48 * 1024 * 1024;
-/** Production runtime parking bounds used by Terminal.svelte: tighter count,
- *  realistic ~48 B/cell xterm heap accounting, 500-line parked scrollback,
- *  and a 16 MiB total budget. A fresh attach replays the daemon snapshot. */
-export const RUNTIME_PARK_CAP = 6;
+/** Production runtime parking bounds used by Terminal.svelte: 12 entries,
+ *  realistic ~16 B/cell xterm Uint32Array accounting, 500-line parked
+ *  scrollback, and a 64 MiB total budget so 8–12 wide agent panes survive
+ *  switches without evicting active sessions. */
+export const RUNTIME_PARK_CAP = 12;
 export const RUNTIME_PARK_SCROLLBACK = 500;
-export const RUNTIME_PARK_CELL_BYTES = 48;
-export const RUNTIME_PARK_BUDGET_BYTES = 16 * 1024 * 1024;
+export const RUNTIME_PARK_CELL_BYTES = 16;
+export const RUNTIME_PARK_BUDGET_BYTES = 64 * 1024 * 1024;
+
+let parkedChecker: ((key: string) => boolean) | null = null;
+
+/** Register Terminal.svelte's runtime park lookup so agents views can query
+ *  `isTermParked` without statically pulling xterm into their chunk. */
+export function registerTermParkChecker(fn: (key: string) => boolean): void {
+  parkedChecker = fn;
+}
+
+/** True when `sessionId` currently has a live parked xterm engine in RAM. */
+export function isTermParked(sessionId: string): boolean {
+  return parkedChecker ? parkedChecker(sessionId) : false;
+}
 
 interface ParkedTerminal {
   cols: number;

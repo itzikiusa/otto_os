@@ -24,10 +24,11 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type { IconName } from '../../../lib/components/Icon.svelte';
   import { FAMILIES, itemDef, searchBlocks, sectionLabel, type SectionDef } from './engine/catalog';
-  import { renderSection, str } from './engine/render';
+  import { str } from './engine/render';
   import { themeStyle, type Theme } from './engine/theme';
   import type { SiteBlock, SiteDoc, SiteSection } from './engine/types';
   import { BLOCK_MIME } from './SiteCanvas.svelte';
+  import { createTilePreviewMemo } from './tilePreviewMemo';
 
   interface Props {
     doc: SiteDoc;
@@ -102,14 +103,15 @@
     return FAMILY_ICON[block.split('/')[0]] ?? 'layout';
   }
 
-  // Mini renders (live, themed) for the library tiles.
+  // Mini renders (live, themed) memoized by section def/object + tileCtx (I4U-5).
   const tileCtx = $derived({ theme, editable: false });
   const style = $derived(themeStyle(theme));
+  const tileMemo = createTilePreviewMemo();
   function preview(def: SectionDef): string {
-    return renderSection(
-      { id: `tile-${def.block.replace('/', '-')}`, block: def.block, props: def.props, style: def.style, blocks: def.blocks.map((b, i) => ({ ...b, id: `t${i}` })) },
-      tileCtx,
-    );
+    return tileMemo.catalog(def, tileCtx);
+  }
+  function libraryPreview(section: SiteSection): string {
+    return tileMemo.library(section, tileCtx);
   }
 
   // ── Layers drag to reorder ─────────────────────────────────────────────────
@@ -292,7 +294,7 @@
                 data-testid="site-library-tile"
               >
                 <span class="thumb" aria-hidden="true" style:background={theme.surface}>
-                  <span class="mini os-site os-still" {style}>{@html renderSection(l.section, tileCtx)}</span>
+                  <span class="mini os-site os-still" {style}>{@html libraryPreview(l.section)}</span>
                 </span>
                 <span class="tile-label">{sectionLabel(l.section)}</span>
                 <span class="prov"><Icon name="link" size={12} /> {l.siteTitle} v{l.seq}</span>

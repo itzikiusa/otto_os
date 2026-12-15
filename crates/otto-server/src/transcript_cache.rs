@@ -41,17 +41,14 @@ pub struct CacheKey {
 type Identity = (PathBuf, PathBuf, &'static str, Option<String>);
 
 /// The files one fold depends on: the transcript itself plus (parent
-/// Claude view) every subagent sidecar, sorted by path.
+/// Claude view) the subagents directory stamp `(dir_mtime, file_count)`.
 #[derive(Clone, PartialEq, Eq)]
 struct Stamp {
     target: FileStamp,
-    sidecars: Vec<(PathBuf, FileStamp)>,
+    sidecars: Option<otto_transcript::SidecarsStamp>,
 }
 
 impl Stamp {
-    /// `self` is `old` plus appended bytes (same file, not shorter). Sidecar
-    /// changes are ignored: a fold with a slightly older subagent tree is
-    /// still a correct answer, just not one to cache as current.
     fn appended_to(&self, old: &Stamp) -> bool {
         self.target.same_file(&old.target) && self.target.bytes >= old.target.bytes
     }
@@ -74,31 +71,15 @@ impl CacheKey {
             None => self.path.clone(),
         };
         let target = FileStamp::read(&target)?;
-        let mut stamps = Vec::new();
-        if self.sub.is_none() && self.provider == Provider::Claude {
-            if let Some(dir) = otto_transcript::subagents_dir(&self.path) {
-                match std::fs::read_dir(dir) {
-                    Ok(entries) => {
-                        for entry in entries {
-                            let path = entry.map_err(io_error)?.path();
-                            if path
-                                .file_name()
-                                .is_some_and(|n| n.to_string_lossy().ends_with(".meta.json"))
-                            {
-                                stamps.push((path.clone(), FileStamp::read(&path)?));
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_error(e)),
-                }
-            }
-        }
-        stamps.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Stamp {
-            target,
-            sidecars: stamps,
-        })
+        let sidecars = if self.sub.is_none() && self.provider == Provider::Claude {
+            otto_transcript::subagents_dir(&self.path)
+                .map(|dir| otto_transcript::read_sidecars_stamp(&dir).map_err(io_error))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        Ok(Stamp { target, sidecars })
     }
 }
 
@@ -211,12 +192,11 @@ enum Entry {
 }
 struct Inner {
     entries: Mutex<HashMap<Identity, Entry>>,
+    sidecars: otto_transcript::SubagentMetaCache,
     permits: Arc<Semaphore>,
-    /// Armed on the first `get` (inside the runtime); see [`TranscriptCache::sweep`].
     janitor: std::sync::OnceLock<()>,
 }
 
-/// How often the janitor releases idle folds.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct TranscriptCache {
@@ -227,6 +207,7 @@ impl Default for TranscriptCache {
         Self {
             inner: Arc::new(Inner {
                 entries: Mutex::new(HashMap::new()),
+                sidecars: otto_transcript::SubagentMetaCache::default(),
                 permits: fold_workers(),
                 janitor: std::sync::OnceLock::new(),
             }),
@@ -234,6 +215,10 @@ impl Default for TranscriptCache {
     }
 }
 impl TranscriptCache {
+    #[allow(clippy::disallowed_methods)] // sync helper: callers run it via spawn_blocking
+    pub fn read_subagents_cached(&self, parent_path: &Path) -> std::io::Result<Vec<SubagentMeta>> {
+        self.inner.sidecars.read_cached(parent_path)
+    }
     /// Release folds idle for [`IDLE`]. The idle rule used to run only inside
     /// `get`, so after a burst of big transcripts up to 48 MiB of folds stayed
     /// resident until the NEXT transcript read — possibly days (r3-05-04).
@@ -757,5 +742,32 @@ mod tests {
             snapshot.charge() >= 128 * 1024,
             "owned metadata must count toward the byte budget"
         );
+    }
+
+    #[test]
+    fn read_subagents_cached_reuses_parsed_tree_and_invalidates_on_addition() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("sess-1.jsonl");
+        std::fs::write(&parent, "{}\n").unwrap();
+        let side = otto_transcript::subagents_dir(&parent).unwrap();
+        std::fs::create_dir_all(&side).unwrap();
+        std::fs::write(
+            side.join("agent-a1.meta.json"),
+            r#"{"agentType":"Explore","description":"first"}"#,
+        )
+        .unwrap();
+        let cache = TranscriptCache::default();
+        let first = cache.read_subagents_cached(&parent).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].agent_id, "a1");
+        let second = cache.read_subagents_cached(&parent).unwrap();
+        assert_eq!(second.len(), 1);
+        std::fs::write(
+            side.join("agent-a2.meta.json"),
+            r#"{"agentType":"Explore","description":"second"}"#,
+        )
+        .unwrap();
+        let third = cache.read_subagents_cached(&parent).unwrap();
+        assert_eq!(third.len(), 2);
     }
 }

@@ -624,7 +624,7 @@ textarea,
    focus an empty .side-search with no buttons of its own shows the ⌘F hint
    (ListPane: ⌘F focuses it). */
 .side-search,
-.side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
+.side-pane-search > :is(.input-group, .input, .search, .cv-search, .ct-search, .rail-search, .tag-search-row) {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -647,7 +647,7 @@ textarea,
   color: var(--text);
 }
 .side-search:focus-within,
-.side-pane-search > :is(.input-group, :has(> input[type='search'])):focus-within,
+.side-pane-search > :is(.input-group, .search, .cv-search, .ct-search, .rail-search, .tag-search-row):focus-within,
 .side-pane-search > .input:focus {
   color: var(--text);
   background: var(--surface);
@@ -657,7 +657,7 @@ textarea,
     0 0 0 4px var(--accent-soft);
 }
 .side-search input,
-.side-pane-search > :is(.input-group, :has(> input[type='search'])) input {
+.side-pane-search > :is(.input-group, .search, .cv-search, .ct-search, .rail-search, .tag-search-row) input {
   flex: 1;
   min-width: 0;
   block-size: 100%;
@@ -696,7 +696,7 @@ textarea,
 }
 @media (prefers-reduced-motion: reduce) {
   .side-search,
-  .side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
+  .side-pane-search > :is(.input-group, .input, .search, .cv-search, .ct-search, .rail-search, .tag-search-row) {
     transition: none;
   }
 }
@@ -737,7 +737,7 @@ textarea,
 }
 /* A footer says something or is not shown (decision 13): one with no element
    in it (a meter with no numbers yet) takes no row. */
-.side-list .side-pane-foot:not(:has(*)) {
+.side-list .side-pane-foot:empty {
   display: none;
 }
 .side-section + .side-section {
@@ -827,11 +827,11 @@ textarea,
   box-shadow: inset 0 0 0 2px var(--accent-text);
 }
 .side-row.disabled,
-.side-row:has(> .side-row-main:disabled) {
+.side-row.is-disabled {
   opacity: var(--disabled-opacity);
 }
 .side-row.disabled:hover,
-.side-row:has(> .side-row-main:disabled):hover {
+.side-row.is-disabled:hover {
   background: none;
 }
 .side-row-main {
@@ -867,11 +867,9 @@ textarea,
 }
 .side-row > .side-row-main:focus-visible {
   outline: none;
-}
-.side-row:has(> .side-row-main:focus-visible) {
   box-shadow: inset 0 0 0 2px var(--accent-text);
 }
-.side-row.selected:has(> .side-row-main:focus-visible) {
+.side-row.selected > .side-row-main:focus-visible {
   box-shadow:
     inset 0 0 0 2px var(--accent-text),
     var(--sel-edge);
@@ -922,7 +920,7 @@ textarea,
   color: var(--text);
 }
 .side-row.tree .side-row-main,
-.side-row:has(.side-twisty) .side-row-main {
+.side-row.has-twisty .side-row-main {
   padding-inline-start: calc(20px + var(--side-depth, 0) * 16px);
 }
 .side-row-text {
@@ -987,7 +985,7 @@ textarea,
   opacity: 1;
   margin-inline-end: 4px;
 }
-.side-row:is(:hover, :focus-within, .selected):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
+.side-row.has-acts:is(:hover, :focus-within, .selected) .side-row-trailing {
   display: none;
 }
 /* Touch (no hover): only the selected row shows them; the long-press menu
@@ -999,7 +997,7 @@ textarea,
     opacity: 0;
     margin-inline-end: 0;
   }
-  .side-row:not(.selected):has(> .side-row-acts, > .side-row-more) .side-row-trailing {
+  .side-row.has-acts:not(.selected) .side-row-trailing {
     display: inline-flex;
   }
 }
@@ -1023,7 +1021,7 @@ textarea,
     block-size: 36px;
   }
   .side-search,
-  .side-pane-search > :is(.input-group, .input, :has(> input[type='search'])) {
+  .side-pane-search > :is(.input-group, .input, .search, .cv-search, .ct-search, .rail-search, .tag-search-row) {
     block-size: 36px;
     border-radius: var(--radius-l);
     padding-inline-end: 0;
@@ -1154,7 +1152,7 @@ textarea,
 /* Compact chrome shares one trailing menu position. Leave its trigger row
    visible and scroll long choices inside the space above the keyboard. */
 @media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
-  body:has([data-customize-view][aria-expanded='true']) .ctx-menu {
+  body.customize-menu-open .ctx-menu {
     inset-inline: auto calc(var(--safe-end) + 8px) !important;
     inset-block: calc(var(--safe-top) + var(--chrome-row-h) + 4px) auto !important;
     max-block-size: max(0px, calc(100dvh - var(--safe-top) - var(--safe-bottom) - var(--kb-h) - var(--chrome-row-h) - 12px)) !important;
@@ -1891,4 +1889,11 @@ kbd {
   html .th-page.kb-tight .rt-foot :is([data-testid='runtime-context-meter'], .draft-status:not(:has(.attach-error))) {
     display: none;
   }
+}
+
+/* Pause infinite CSS animations inside hidden keep-alive page slots (IU-4c). */
+.page-slot.inactive *,
+.page-slot.inactive *::before,
+.page-slot.inactive *::after {
+  animation-play-state: paused !important;
 }

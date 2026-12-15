@@ -363,13 +363,72 @@ async fn list_accounts(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<AwsAccount>>> {
-    let mut visible = Vec::new();
+    let pool = ctx.pool();
+    let aws_cap = GrantsRepo::new(pool.clone())
+        .capability_of(&user, Feature::Aws)
+        .await?;
+    if aws_cap < Capability::View {
+        return Ok(Json(Vec::new()));
+    }
+    let accounts = AwsService::from_ctx(&ctx).list().await?;
+    if accounts.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    // Load every enforced AWS account policy once (1 SQLite query instead of 2×N).
+    let ra = otto_state::resource_access::ResourceAccessRepo::new(pool);
+    let enforced = ra
+        .enforced_policies(otto_core::access::ResourceKind::AwsAccount)
+        .await?;
+    let groups = if !user.disabled && !user.is_root && !enforced.is_empty() {
+        ra.groups_for_user(&user.id).await?
+    } else {
+        Vec::new()
+    };
+    let mut visible = Vec::with_capacity(accounts.len());
     // One off-worker read of the ini files + SSO cache for the whole list.
     let index = crate::creds::SsoIndex::load_async().await;
-    for mut account in AwsService::from_ctx(&ctx).list().await? {
-        if crate::access::allowed(&ctx.pool(), &user, &account.id, "discover", None).await? {
+    for mut account in accounts {
+        let legacy;
+        let policy = match enforced.get(&account.id) {
+            Some(p) => p,
+            None => {
+                legacy = otto_core::access::AccessPolicy::legacy(
+                    otto_core::access::ResourceKind::AwsAccount,
+                    account.id.clone(),
+                );
+                &legacy
+            }
+        };
+        let resource = otto_core::access::ResourceRef {
+            kind: otto_core::access::ResourceKind::AwsAccount,
+            id: account.id.clone(),
+            child: None,
+        };
+        let can_discover = otto_rbac::resource_access::ResourceAccess::evaluate_policy(
+            &user.id,
+            user.is_root,
+            user.disabled,
+            &groups,
+            policy,
+            &resource,
+            "discover",
+        )?
+        .allowed;
+        if can_discover {
             attach_session(&index, &mut account);
-            if !crate::access::can_configure(&ctx.pool(), &user, &account.id).await? {
+            let can_cfg = otto_rbac::resource_access::ResourceAccess::evaluate_policy(
+                &user.id,
+                user.is_root,
+                user.disabled,
+                &groups,
+                policy,
+                &resource,
+                "configure",
+            )?
+            .allowed
+                && (policy.mode != otto_core::access::AccessMode::Legacy
+                    || aws_cap >= Capability::Admin);
+            if !can_cfg {
                 account.redact_configuration();
             }
             visible.push(account);

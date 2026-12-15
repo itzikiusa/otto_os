@@ -123,8 +123,10 @@ jobs:
             python3 -B -m unittest discover -s scripts -p 'test_ci_cargo_cache.py'
             python3 -B -m unittest discover -s scripts -p 'test_ci_speed_scripts.py'
             python3 -B -m unittest discover -s scripts -p 'test_repo_guards.py'
+            python3 -B -m unittest discover -s scripts -p 'test_perf_guards.py'
             python3 -B -m unittest discover -s scripts -p 'test_scrub_workflow_export.py'
             python3 scripts/repo-guards.py --ui
+            python3 scripts/perf-guards.py
             python3 scripts/macos-ci-crates.py --check
             python3 scripts/loc-ratchet.py
           ) &
@@ -733,10 +735,18 @@ jobs:
             fi
           fi
 
-      - name: Run ottod unit & lock tests
+      - name: Run ottod unit, lock & Tier C leaf-crate perf_guard tests
         run: |
           mkdir -p target/tmp
-          cargo nextest run -p ottod --profile ci --no-fail-fast
+          cargo nextest run \
+            -p ottod -p otto-pty -p otto-sessions -p otto-dbviewer \
+            -p otto-git -p otto-transcript -p otto-usage -p otto-vault -p otto-state \
+            -p otto-keychain -p otto-connections -p otto-apiclient -p otto-argocd \
+            -p otto-channels -p otto-gha -p otto-insights -p otto-issues \
+            -p otto-jenkins -p otto-k8s -p otto-simulators \
+            --bins --lib \
+            -E 'package(ottod) | (kind(lib) & test(/perf_guard_/))' \
+            --profile ci --no-fail-fast
 
   e2e:
     name: E2E critical smoke (${{ matrix.shard }}/${{ matrix.total }})

@@ -223,6 +223,10 @@ impl LocalGit {
     /// branch's) nor `pull.ff` is set — git's own "divergent branches, specify
     /// how to reconcile" case, where the UI asks once (G-197).
     pub async fn pull_mode_config(&self) -> Option<PullMode> {
+        let stamp = match crate::fast_cache::get_pull_mode_cached(self.path(), &self.git_bin) {
+            Ok(hit) => return hit,
+            Err(s) => s,
+        };
         // The three keys in ONE config read, beside the branch lookup (it was
         // four spawns in a row). `--get-regexp` prints `key value`; the
         // last value wins, as with `--get`.
@@ -254,19 +258,25 @@ impl LocalGit {
             _ => None,
         };
         let rebase = branch_rebase.or_else(|| get("pull.rebase"));
-        if rebase.as_deref().is_some_and(is_rebase_value) {
+        let mode = if rebase.as_deref().is_some_and(is_rebase_value) {
             let merges = matches!(rebase.as_deref().map(str::trim), Some("merges" | "m"));
-            return Some(if merges {
+            Some(if merges {
                 PullMode::RebaseMerges
             } else {
                 PullMode::Rebase
-            });
+            })
+        } else {
+            let ff = get("pull.ff");
+            if ff.as_deref() == Some("only") {
+                Some(PullMode::FfOnly)
+            } else {
+                (rebase.is_some() || ff.is_some()).then_some(PullMode::Merge)
+            }
+        };
+        if let Some(s) = stamp {
+            crate::fast_cache::put_pull_mode_cached(self.path(), &self.git_bin, s, mode);
         }
-        let ff = get("pull.ff");
-        if ff.as_deref() == Some("only") {
-            return Some(PullMode::FfOnly);
-        }
-        (rebase.is_some() || ff.is_some()).then_some(PullMode::Merge)
+        mode
     }
 
     /// [`LocalGit::pull_outcome`] with an explicit mode. A conflicting
@@ -612,7 +622,7 @@ async fn repo_rebase(
     git.rebase(&req.onto, req.auto_stash).await?;
     // A conflicting rebase is a normal 200 — the status carries
     // `op_in_progress:"rebase"` + the unmerged paths for the resolver.
-    crate::http::status_after_release(&git, _g).await
+    crate::http::status_after_release(&id, &git, _g).await
 }
 
 #[derive(Deserialize)]

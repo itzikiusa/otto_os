@@ -282,7 +282,7 @@
             {#each filteredDevices as dev (dev.id)}
               {@const isSel = selected?.id === dev.id}
               {@const busy = ideDevices.busyById[dev.id]}
-              <div class="side-row two-line" class:selected={isSel} data-testid="ide-sim-device-row">
+              <div class="side-row has-acts two-line" class:selected={isSel} data-testid="ide-sim-device-row">
                 <button
                   type="button"
                   class="side-row-main"

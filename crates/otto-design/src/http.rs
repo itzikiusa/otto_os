@@ -52,6 +52,23 @@ pub trait DesignCtx: Send + Sync + 'static {
     fn validate_content(&self, _format: &str, _bytes: &[u8]) -> otto_core::Result<()> {
         Ok(())
     }
+    /// Batch-resolve every workspace ID the non-root caller may view in 1 SQL
+    /// query (`WorkspacesRepo::ids_for_role`), replacing per-workspace serial
+    /// `roles().check(...)` loops on lobby/search requests. Hosts with custom
+    /// non-DB `RoleChecker` stubs may return `Ok(None)` to fall back to
+    /// per-workspace checks.
+    fn visible_workspaces<'a>(
+        &'a self,
+        user: &'a User,
+        svc: &'a DesignService,
+    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<Option<Vec<Id>>>> {
+        Box::pin(async move {
+            let ids = otto_state::WorkspacesRepo::new(svc.store().pool().clone())
+                .ids_for_role(user, WorkspaceRole::Viewer)
+                .await?;
+            Ok(Some(ids))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +334,9 @@ async fn visible(
     }
     if user.is_root {
         return Ok(None);
+    }
+    if let Some(ids) = ctx.visible_workspaces(user, svc).await? {
+        return Ok(Some(ids));
     }
     let mut out = Vec::new();
     for ws in svc.store().known_workspaces().await? {
@@ -1470,6 +1490,14 @@ mod tests {
             }
             Ok(())
         }
+        fn visible_workspaces<'a>(
+            &'a self,
+            _user: &'a User,
+            _svc: &'a DesignService,
+        ) -> BoxFuture<'a, otto_core::Result<Option<Vec<Id>>>> {
+            // Stub `Roles` does not seed `workspace_members`; exercise its fallback.
+            Box::pin(async { Ok(None) })
+        }
     }
 
     async fn app() -> (Router, TestCtx) {
@@ -2586,5 +2614,74 @@ mod tests {
         let (st, b, _) = call(&app, Method::PATCH, &uri, Some(ship)).await;
         assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         assert_eq!(json_of(&b)["status"], "shipped");
+    }
+
+    #[tokio::test]
+    async fn default_visible_workspaces_filters_via_batch_membership_query() {
+        struct DbCtx {
+            pool: otto_state::DbPool,
+            dir: Arc<tempfile::TempDir>,
+            roles: Arc<dyn RoleChecker>,
+        }
+        impl DesignCtx for DbCtx {
+            fn design(&self) -> DesignService {
+                DesignService::new(self.pool.clone(), self.dir.path(), None)
+            }
+            fn roles(&self) -> &Arc<dyn RoleChecker> {
+                &self.roles
+            }
+        }
+        let pool = otto_state::db::test_pool().await;
+        let users = otto_state::UsersRepo::new(pool.clone());
+        let workspaces = otto_state::WorkspacesRepo::new(pool.clone());
+        let root = users.create("root", "h", "Root", true).await.unwrap();
+        let member = users.create("member", "h", "Member", false).await.unwrap();
+        let ws_ok = workspaces
+            .create("Allowed", "/tmp/a", &root.id)
+            .await
+            .unwrap();
+        let ws_no = workspaces
+            .create("Denied", "/tmp/b", &root.id)
+            .await
+            .unwrap();
+        workspaces
+            .set_member(&ws_ok.id, &member.id, WorkspaceRole::Viewer)
+            .await
+            .unwrap();
+
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let ctx = Arc::new(DbCtx {
+            pool: pool.clone(),
+            dir,
+            roles: Arc::new(Roles),
+        });
+        let root_app = router(ctx.clone()).layer(Extension(AuthUser(root)));
+        for (ws, title) in [(&ws_ok.id, "Visible"), (&ws_no.id, "Hidden")] {
+            let (st, b, _) = call(
+                &root_app,
+                Method::POST,
+                "/design/artifacts",
+                Some(serde_json::json!({
+                    "workspace_id": ws,
+                    "format": "html",
+                    "title": title,
+                    "content": "<p>ok</p>"
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&b));
+        }
+
+        let app = router(ctx).layer(Extension(AuthUser(member)));
+        let (st, body, _) = call(&app, Method::GET, "/design/artifacts", None).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let parsed = json_of(&body);
+        let titles: Vec<&str> = parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, vec!["Visible"]);
     }
 }

@@ -842,9 +842,9 @@ async fn repo_stage_hunk(
     // Release `repo_lock` immediately after mutation so concurrent reads and
     // our own status+diff refresh run lock-free.
     drop(g);
-    Ok(Json(
-        refresh_after_hunk_op(&git, &target, &req.path, backup_stash).await?,
-    ))
+    let resp = refresh_after_hunk_op(&git, &target, &req.path, backup_stash).await?;
+    crate::status_cache::seed_existing(&id, git.path(), &resp.status).await;
+    Ok(Json(resp))
 }
 
 // ---------------------------------------------------------------------------

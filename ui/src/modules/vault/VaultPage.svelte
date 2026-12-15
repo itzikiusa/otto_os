@@ -34,6 +34,7 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import FileTree from './FileTree.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -169,8 +170,11 @@
     return () => { if (keyContext.pageChords === claim) keyContext.pageChords = null; };
   });
 
+  const isPageActive = usePageActive();
+
   // ⌘K: the page's verbs (the same ones the toolbar and ⌘O / ⌘N offer).
   $effect(() => {
+    if (!isPageActive()) return;
     const hasVault = !!vault.current;
     return registry.register('vault', hasVault
       ? [
@@ -352,15 +356,17 @@
     );
   }
 
-  // The first load comes from the workspace effect below (it runs on mount
-  // too) — loading here as well fetched every vault request twice.
-  onMount(() => {
+  // Pause vault polling while the kept-alive page is off-screen (IU-3).
+  $effect(() => {
+    if (!isPageActive()) { vault.stopPolling(); return; }
     vault.startPolling();
-    return () => {
-      landing = null;
-      vault.stopPolling();
-      clearVaultAssetCache();
-    };
+    return () => vault.stopPolling();
+  });
+
+  onMount(() => () => {
+    landing = null;
+    vault.stopPolling();
+    clearVaultAssetCache();
   });
 
   function openDetailSection(section: 'backlinks' | 'okf'): void {
@@ -389,7 +395,7 @@
   });
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={(e) => { if (isPageActive()) onKeydown(e); }} />
 
 <div class="vault-page">
   <!-- Unified header: vault switcher as the title, status chips as badges,

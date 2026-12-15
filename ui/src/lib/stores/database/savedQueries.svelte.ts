@@ -51,7 +51,7 @@ export class DbSavedQueriesStore {
     this.host = host;
   }
 
-  savedQueries: DbSavedQuery[] = $state([]);
+  savedQueries: DbSavedQuery[] = $state.raw([]);
   savedQueriesLoading = $state(false);
   savedQueriesIssue = $state.raw<ReadIssue | null>(null);
   get savedQueriesError(): string | null { return this.savedQueriesIssue?.detail ?? null; }

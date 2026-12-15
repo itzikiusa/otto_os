@@ -32,6 +32,7 @@
   import { tick, untrack } from 'svelte';
   import { detailRoom } from './detailRoom.svelte';
   import { pageNav } from './pageNav.svelte';
+  import { usePageActive } from '../../pageActive.svelte';
   import { observeRowWidth } from './observeRowWidth';
   import type { DetailOpen } from './detailOpen.svelte';
   import { DETAIL_PANE, MIN_CONTENT, detailFit, fitPaneMax, loadPaneW, paneKey, paneStorage, type PaneLegacy, type PaneRange } from './paneKeys';
@@ -160,7 +161,8 @@
   const onclose = (): void => (control ? control.set(false) : oncloseProp?.());
   const ontoggle = $derived(ontoggleProp ?? (control ? () => control.toggle() : undefined));
 
-  $effect(() => (ontoggle ? pageNav.claimDetail(ontoggle) : undefined));
+  const isPageActive = usePageActive();
+  $effect(() => (ontoggle && isPageActive() ? pageNav.claimDetail(ontoggle) : undefined));
 
   // Inline focus return (the sheet's Drawer owns its own): closing unmounts
   // the focused control; hand focus back to what opened the pane.

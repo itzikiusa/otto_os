@@ -20,6 +20,8 @@
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import { recentOverview } from '../../lib/api/gitOverview';
   import { registry } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
@@ -222,7 +224,7 @@
 
   // ⌘K: the open repo's verbs (gitCommands.ts); Git's chords run them too.
   $effect(() => {
-    if (variant === 'sync') return;
+    if (variant === 'sync' || !isPageActive()) return;
     const s = {
       branch: status.branch, upstream: status.upstream, clean, noStash: nothingToPop,
       fetchWhy: noRemote ? NO_REMOTE : undefined, pullWhy: syncWhy, pushWhy: syncWhy ?? (nothingToPush ? pushTitle : undefined),

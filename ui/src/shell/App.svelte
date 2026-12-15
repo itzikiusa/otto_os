@@ -12,6 +12,8 @@
   import Rail from './Rail.svelte';
   import { isTopNavigation } from '../lib/workspaceLooks';
   import Navigator from './Navigator.svelte';
+  import PageSlot from './PageSlot.svelte';
+  import { KEEP_ALIVE_PAGES, KeepAlivePool } from './keepAlive.svelte';
   import TabBar from './TabBar.svelte';
   import BottomNav from './BottomNav.svelte';
   import Drawer from './Drawer.svelte';
@@ -107,8 +109,10 @@
   });
   // Old bookmarks lead to the workspace's existing context editor.
   $effect(() => { if (router.module === 'projects') router.go('settings/context-soul'); });
-  // Transcript cache identity: daemon + signed-in user.
-  $effect(() => { const identity = JSON.stringify([baseUrl(), auth.me?.id ?? '']); transcriptStore.setIdentity(identity); runtimeDrafts.setIdentity(identity); });
+  // Transcript cache + keep-alive identity: daemon + signed-in user.
+  const keepAlive = new KeepAlivePool();
+  let lastKeepIdentity = '';
+  $effect(() => { const identity = JSON.stringify([baseUrl(), auth.me?.id ?? '']); transcriptStore.setIdentity(identity); runtimeDrafts.setIdentity(identity); if (lastKeepIdentity && lastKeepIdentity !== identity) keepAlive.clear(); lastKeepIdentity = identity; });
 
   const moduleName = $derived(router.module === '' ? 'agents' : router.module);
 
@@ -128,6 +132,8 @@
   const pageKey = $derived(pageKeyOf(router.parts) ?? 'agents');
   const Page = $derived(loadedPage(pageKey));
   const pageFailed = $derived(Page ? undefined : pageError(pageKey));
+  const useKeepAlive = $derived(!focused && KEEP_ALIVE_PAGES.has(pageKey));
+  $effect.pre(() => { if (!focused && Page && KEEP_ALIVE_PAGES.has(pageKey)) keepAlive.touch(pageKey, Page); });
   $effect(() => {
     router.setPrepare(timedRoute(prepareRoute));
     return () => router.setPrepare(null);
@@ -176,6 +182,7 @@
   const compactShell = $derived(!viewport.isDesktop && !focused);
   // A tablet shows the Rail unless the person expanded the Navigator (persisted, viewport.tabletNavFolded).
   const navFolded = $derived(compactShell && viewport.isTablet && viewport.tabletNavFolded);
+  const showNav = $derived(compactShell ? !navFolded : ui.railExpanded);
   // Never a class the compact layout toggles in the same update (`.mcenter`):
   // read before the DOM catches up, it stayed false after a resize to a phone
   // and the shell bar sat above the page's own header (two rows).
@@ -225,7 +232,7 @@
     if (!isTextEntry(document.activeElement)) window.getSelection()?.removeAllRanges();
     if (untrack(() => findInPage.open)) findInPage.hide();
   });
-  $effect(() => { void [router.parts.join('/'), viewport.mode, viewport.isShort, lightMode.active]; resyncViewportFit(); const raf = requestAnimationFrame(() => resyncViewportFit()); return () => cancelAnimationFrame(raf); });
+  $effect(() => { void [router.parts.join('/'), viewport.mode, viewport.isShort, lightMode.active]; const raf = requestAnimationFrame(() => resyncViewportFit()); return () => cancelAnimationFrame(raf); });
 
   // The Side panel (Git/Files/Notes/…, plus a page's own tabs) is on every
   // page, pop-out windows included (a popped-out page keeps its tools; e2e
@@ -995,21 +1002,12 @@
     </div>
   {/if}
   <div class="content" id="app-content" tabindex="-1">
-    <!-- #app-content: focusAppContent() target. The page for the current route (shell/pages.svelte.ts). A component swap is
-         the only remount on navigation: connections ↔ database share one
-         page and stay mounted, and so does any page across its own sub-routes.
-         Rooms and plugins key their inner view by id (RoomsRoute /
-         PluginRoute) because that state belongs to one room / plugin. -->
-    {#if Page}
+    <!-- #app-content: focusAppContent() target. Hot pages stay mounted in the bounded LRU keep-alive pool; other pages swap normally. -->
+    {#if !focused}{#each keepAlive.slots as slot (slot.key)}<PageSlot component={slot.component} pageKey={slot.key} active={slot.key === pageKey} />{/each}{/if}
+    {#if Page && !useKeepAlive}
       <Page />
-    {:else if pageFailed}
-      <LoadState
-        variant="page"
-        what="this page"
-        error="Otto may have been updated in the background. Retry, or reload Otto to pick up the new version."
-        empty
-        onretry={() => void loadPage(pageKey).catch(() => {})}
-      >
+    {:else if !Page && pageFailed}
+      <LoadState variant="page" what="this page" error="Otto may have been updated in the background. Retry, or reload Otto to pick up the new version." empty onretry={() => void loadPage(pageKey).catch(() => {})}>
         {#snippet errorActions()}<button class="btn" onclick={() => location.reload()}>Reload Otto</button>{/snippet}
       </LoadState>
     {/if}
@@ -1081,11 +1079,8 @@
       {#if isTauri && !compactShell}
         <div class="titlebar-drag" role="presentation" data-tauri-drag-region onmousedown={startWindowDrag}></div>
       {/if}
-      {#if compactShell ? !navFolded : ui.railExpanded}
-        <Navigator />
-      {:else}
-        <Rail />
-      {/if}
+      <div class="sidebar-slot" hidden={!showNav} inert={!showNav || undefined}><Navigator /></div>
+      <div class="sidebar-slot" hidden={showNav} inert={showNav || undefined}><Rail /></div>
     </div>
     {/if}
 
@@ -1186,12 +1181,9 @@
     min-width: 0;
     min-height: 0;
   }
-  .sidebar {
-    height: 100%;
-    flex-shrink: 0;
-    display: flex;
-    position: relative;
-  }
+  .sidebar { height: 100%; flex-shrink: 0; display: flex; position: relative; }
+  .sidebar-slot { display: flex; flex: 1; block-size: 100%; min-inline-size: 0; min-block-size: 0; }
+  .sidebar-slot[hidden] { display: none; }
   .sidebar.tauri-top {
     /* room for overlaid traffic lights in the Tauri window */
     padding-top: 24px;
@@ -1417,10 +1409,7 @@
     color: var(--danger);
     font-weight: 600;
   }
-  .content {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-  }
+  .content { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+  .content > :global(.page-slot) { position: relative; inline-size: 100%; block-size: 100%; min-inline-size: 0; min-block-size: 0; overflow: hidden; }
+  .content > :global(.page-slot.inactive) { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: -1; contain: layout style; }
 </style>

@@ -46,6 +46,7 @@ const LOADERS: Record<string, Loader> = {
   // Drawer shows a placeholder until `loadedRightPanel()` lands.
   agents: () => {
     void ensureRightPanel();
+    preloadAgentsSubchunks();
     return import('../modules/agents/AgentsPage.svelte');
   },
   threads: () => import('../modules/threads/ThreadsPage.svelte'),
@@ -91,6 +92,17 @@ const LOADERS: Record<string, Loader> = {
 
 /** The page an unknown or locked route shows. */
 export const ROUTE_GATE = 'route-gate';
+
+let agentsSubchunksWarmed = false;
+/** Fetch Splits + Terminal chunks in parallel with AgentsPage.svelte so boot
+ *  never pays a serial AgentsPage -> Splits -> LazyTerminal chunk waterfall. */
+function preloadAgentsSubchunks(): void {
+  if (agentsSubchunksWarmed) return;
+  agentsSubchunksWarmed = true;
+  void import('../modules/agents/Splits.svelte').catch(() => {});
+  void import('../lib/components/Terminal.svelte').catch(() => {});
+  void import('../lib/components/LazyTerminal.svelte').then((m) => m.preloadTerminal()).catch(() => {});
+}
 
 let rightPanel = $state<PageComponent | null>(null);
 let rightPanelErr = $state<string | null>(null);

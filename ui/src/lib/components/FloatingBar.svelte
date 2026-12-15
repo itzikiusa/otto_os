@@ -114,8 +114,8 @@
   const provider = $derived(space.provider || defaultAgentProvider());
 
   const spaceWorkspace = $derived(space.workspaceId ?? askHost.currentWorkspace());
-  const popout = new FloatingWorkspaceCommands(() => spaceWorkspace);
-  const workspaceList = $derived(inApp ? ws.workspaces : popout.workspaces);
+  const popout = inApp ? null : new FloatingWorkspaceCommands(() => spaceWorkspace);
+  const workspaceList = $derived(inApp ? ws.workspaces : (popout?.workspaces ?? []));
   const spaceWorkspaceName = $derived(
     workspaceList.find((w) => w.id === spaceWorkspace)?.name ?? null,
   );
@@ -139,7 +139,7 @@
   $effect(() => void (open && untrack(() => threadPick.freeze())));
   let rawHits = $state.raw<SearchHit[]>([]);
   const results = new ArtifactResults({
-    input: () => query, commands: () => inApp ? registry.all : popout.commands, threads: () => threadPick.commands,
+    input: () => query, commands: () => inApp ? registry.all : (popout?.commands ?? []), threads: () => threadPick.commands,
     hits: () => rawHits, get pageSize() { return query.trim() ? CMD_LIMIT : 6; }, inApp,
   });
   const hits = $derived(results.hits);
@@ -171,10 +171,10 @@
     buildRows(query, [...results.rows.map(r => r.cmd), ...(results.scoped ? [] : threadPick.tail)], showAll ? hits : hits.slice(0, HIT_LIMIT)).filter(row => !results.scoped || row.kind !== 'ask'),
   );
 
-  // A new query restores row 0 and scrolls it into view. Late search hits
-  // only append. Preserve selection and scroll when those arrive.
+  // A new query restores row 0 and scrolls into view; skip while closed (IU-6).
   $effect(() => {
     void query;
+    if (!open) return;
     untrack(() => (selected = rows.length > 0 ? 0 : -1));
     untrack(() => listOpen && (inApp ? panelInner?.querySelector('.list') : panelInner?.parentElement)?.scrollTo({ top: 0 }));
   });
@@ -505,7 +505,7 @@
       let offShown: (() => void) | null = null;
       let offHidden: (() => void) | null = null;
       void onDesktopEvent('otto://bar-shown', () => {
-        void popout.load();
+        void popout?.load();
         void openBar();
       }).then((fn) => (offShown = fn));
       void onDesktopEvent('otto://bar-hidden', () => {
@@ -514,7 +514,7 @@
       }).then((fn) => (offHidden = fn));
       void openBar();
       return () => {
-        popout.cancel();
+        popout?.cancel();
         offShown?.();
         offHidden?.();
       };
@@ -560,7 +560,7 @@
 
   // Reload the ⌥Space command set once sign-in completes / the space moves.
   $effect(() => {
-    if (inApp) return;
+    if (inApp || !popout) return;
     void popout.scope;
     untrack(() => void popout.load());
   });
@@ -798,11 +798,11 @@
                    Keep the combobox focused on mouse press, as with its options. -->
               <div class="search-status" role="status">
                 <ArtifactMore {results} input={inputEl} />
-                {#if !inApp && popout.failed}
+                {#if !inApp && popout?.failed}
                   Couldn’t load {popout.failed}.
-                  <button class="btn small" onmousedown={(e) => e.preventDefault()} onclick={() => { inputEl?.focus(); void popout.load(true); }}>Retry sources</button>
+                  <button class="btn small" onmousedown={(e) => e.preventDefault()} onclick={() => { inputEl?.focus(); void popout?.load(true); }}>Retry sources</button>
                 {/if}
-                {#if searching || (!inApp && popout.loading)}
+                {#if searching || (!inApp && popout?.loading)}
                   Searching…
                 {:else if failed}
                   Workspace search failed.

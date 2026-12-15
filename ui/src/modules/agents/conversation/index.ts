@@ -7,4 +7,4 @@ export type { ConversationViewProps } from './ConversationView.svelte';
 // set `ConvContext.imageUrl`).
 export { default as TurnItem } from './TurnItem.svelte';
 export { CONV_CTX, type ConvContext } from './context';
-export { groupTurns, type RenderItem } from './format';
+export { groupTurns, stableGroupTurns, type RenderItem } from './format';

@@ -19,6 +19,8 @@ use otto_state::{capability_for_role, GrantsRepo, NewSavedQuery, NewWidget};
 use serde::Deserialize;
 use serde_json::Value;
 
+#[path = "access_batch.rs"]
+pub(crate) mod access_batch;
 mod multirun;
 
 use crate::export::ExportFormat as PathFormat;
@@ -38,6 +40,12 @@ pub trait DbViewerCtx: Send + Sync + 'static {
     /// state DB — makes that branch root-only, as it was before grants answered
     /// for it. `ServerCtx` overrides it with the real pool.
     fn pool(&self) -> Option<otto_state::DbPool> {
+        None
+    }
+
+    /// Optional shared feature-grant cache (`AuthCache::grant_cache`) so
+    /// global-connection checks avoid redundant SQLite `user_grants` reads.
+    fn grant_cache(&self) -> Option<otto_state::GrantCache> {
         None
     }
 
@@ -79,6 +87,9 @@ impl DbViewerCtx for Arc<dyn DbViewerCtx> {
     }
     fn pool(&self) -> Option<otto_state::DbPool> {
         (**self).pool()
+    }
+    fn grant_cache(&self) -> Option<otto_state::GrantCache> {
+        (**self).grant_cache()
     }
     fn on_confirmed_write(&self, user: &User, conn: &Connection, statement: &str) {
         (**self).on_confirmed_write(user, conn, statement)
@@ -408,7 +419,7 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
 /// A context that can't reach the grants table ([`DbViewerCtx::pool`] → `None`,
 /// only the crate's own check-only unit tests) keeps the old root-only
 /// behaviour: fail closed, never open.
-async fn check_conn_role(
+pub(crate) async fn check_conn_role(
     ctx: &dyn DbViewerCtx,
     user: &User,
     conn: &Connection,
@@ -425,7 +436,13 @@ async fn check_conn_role(
         let pool = ctx
             .pool()
             .ok_or_else(|| Error::Forbidden("resource authorization unavailable".into()))?;
-        let current = crate::access::current_user(&pool, conn, &user.id).await?;
+        let current = crate::access::current_user_with_cache(
+            &pool,
+            conn,
+            &user.id,
+            ctx.grant_cache().as_ref(),
+        )
+        .await?;
         if !otto_rbac::resource_access::ResourceAccess::new(pool)
             .evaluate(&current, &crate::access::target(&conn.id, None), "discover")
             .await?
@@ -434,22 +451,73 @@ async fn check_conn_role(
             return Err(Error::NotFound("connection".into()));
         }
     }
+    check_workspace_or_global_role(ctx, user, conn, min, false).await
+}
+
+/// [`check_conn_role`] against an already-loaded request [`crate::service::AccessSnapshot`]:
+/// zero extra SQLite reads on enforced global connections.
+async fn check_conn_role_snap(
+    ctx: &dyn DbViewerCtx,
+    user: &User,
+    snap: &crate::service::AccessSnapshot,
+    min: WorkspaceRole,
+) -> Result<(), Error> {
+    let enforced = snap.enforced();
+    let min = if enforced { WorkspaceRole::Viewer } else { min };
+    let mut verified_db_view = false;
+    if enforced {
+        let caller = snap
+            .caller_for(&user.id)
+            .ok_or_else(|| Error::Forbidden("resource authorization unavailable".into()))?;
+        if !otto_rbac::resource_access::ResourceAccess::evaluate_policy(
+            &caller.user.id,
+            caller.user.is_root,
+            caller.user.disabled,
+            &caller.groups,
+            &snap.policy,
+            &crate::access::target(&snap.conn.id, None),
+            "discover",
+        )?
+        .allowed
+        {
+            return Err(Error::NotFound("connection".into()));
+        }
+        verified_db_view = true;
+    }
+    check_workspace_or_global_role(ctx, user, &snap.conn, min, verified_db_view).await
+}
+
+async fn check_workspace_or_global_role(
+    ctx: &dyn DbViewerCtx,
+    user: &User,
+    conn: &Connection,
+    min: WorkspaceRole,
+    verified_db_view: bool,
+) -> Result<(), Error> {
     match &conn.workspace_id {
         Some(ws) => ctx.roles().check(user, ws, min).await,
         None => match ctx.pool() {
             Some(pool) => {
                 let need = capability_for_role(min);
-                GrantsRepo::new(pool)
-                    .check_global(
-                        user,
-                        Feature::Database,
-                        need,
-                        &format!(
-                            "global connections need the Database '{}' grant",
-                            need.as_str()
-                        ),
-                    )
-                    .await
+                // `load_request_snapshot` already verified `Database::View`
+                // via `current_user_with_cache`; don't re-query SQLite.
+                if verified_db_view && need == otto_core::domain::Capability::View {
+                    return Ok(());
+                }
+                let repo = match ctx.grant_cache() {
+                    Some(cache) => GrantsRepo::new(pool).with_cache(cache),
+                    None => GrantsRepo::new(pool),
+                };
+                repo.check_global(
+                    user,
+                    Feature::Database,
+                    need,
+                    &format!(
+                        "global connections need the Database '{}' grant",
+                        need.as_str()
+                    ),
+                )
+                .await
             }
             None if user.is_root => Ok(()),
             None => Err(Error::Forbidden(
@@ -552,9 +620,12 @@ async fn capabilities(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
 ) -> ApiResult<Response> {
-    let conn = ctx.db().get_connection(&id).await?;
-    check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer).await?;
-    Ok(Json(ctx.db().capabilities(&id, &user.id).await?).into_response())
+    let snap = ctx
+        .db()
+        .load_request_snapshot(&id, &user.id, ctx.grant_cache().as_ref())
+        .await?;
+    check_conn_role_snap(&ctx, &user, &snap, WorkspaceRole::Viewer).await?;
+    Ok(Json(ctx.db().capabilities_with_snapshot(&snap, &user.id).await?).into_response())
 }
 
 /// Response header emitted on `GET /connections/{id}/db/schema` whenever the
@@ -949,8 +1020,12 @@ async fn run_query(
     Path(id): Path<Id>,
     Json(req): Json<QueryRequest>,
 ) -> ApiResult<Response> {
-    let conn = ctx.db().get_connection(&id).await?;
-    check_conn_role(&ctx, &user, &conn, WorkspaceRole::Editor).await?;
+    let snap = ctx
+        .db()
+        .load_request_snapshot(&id, &user.id, ctx.grant_cache().as_ref())
+        .await?;
+    check_conn_role_snap(&ctx, &user, &snap, WorkspaceRole::Editor).await?;
+    let conn = snap.connection().clone();
     let auth_ctx = auth.as_ref().map(|Extension(a)| a);
     let track = is_agent_auth(auth_ctx);
     let sql_preview: Option<String> = if track {
@@ -982,7 +1057,7 @@ async fn run_query(
     } else {
         None
     };
-    let result = match ctx.db().run(&id, &user.id, &req).await {
+    let result = match ctx.db().run_with_snapshot(&snap, &user.id, &req).await {
         Ok(res) => {
             if let Some((aid, _)) = activity_id {
                 let (row_count, duration_ms, columns, rows_preview) = query_result_preview(&res);
@@ -2188,19 +2263,12 @@ async fn all_history(
         candidates = ctx.db().list_visible_connections(ws, &user.id).await?;
     }
 
+    let batch = access_batch::HistoryAccessBatch::load(&ctx, &user, &candidates).await?;
     let mut authorized = Vec::new();
     let mut names: HashMap<Id, String> = HashMap::new();
     let mut skipped = 0usize;
     for conn in candidates {
-        if check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer)
-            .await
-            .is_err()
-            || ctx
-                .db()
-                .authorize(&conn.id, &user.id, None, "db_query")
-                .await
-                .is_err()
-        {
+        if !batch.allows_history(&conn) {
             skipped += 1;
             continue;
         }

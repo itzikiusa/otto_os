@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 
 use otto_core::domain::{IssueDetail, IssueProject, IssueSummary, MyWorkIssue};
+use otto_core::keyed_lock::KeyedLocks;
 use otto_core::{Error, Result};
 
 use crate::adf::adf_to_markdown;
@@ -78,6 +79,76 @@ impl JqlWalk {
 }
 
 static JQL_WALKS: OnceLock<Mutex<HashMap<u64, JqlWalk>>> = OnceLock::new();
+
+/// TTL & capacity for bounded Jira metadata caches.
+const PROJECTS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const PROJECTS_CACHE_MAX: usize = 64;
+const ISSUE_TYPES_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const ISSUE_TYPES_CACHE_MAX: usize = 128;
+const DEV_STATUS_APPS_TTL: Duration = Duration::from_secs(15 * 60);
+const DEV_STATUS_APPS_MAX: usize = 64;
+
+type CachedProjects = (Instant, (Vec<IssueProject>, bool));
+type CachedIssueTypes = (Instant, Vec<String>);
+type CachedDevApps = (Instant, Vec<String>);
+
+static PROJECTS_CACHE: OnceLock<Mutex<HashMap<u64, CachedProjects>>> = OnceLock::new();
+static PROJECTS_LOCKS: KeyedLocks<u64> = KeyedLocks::new();
+static ISSUE_TYPES_CACHE: OnceLock<Mutex<HashMap<u64, CachedIssueTypes>>> = OnceLock::new();
+static ISSUE_TYPES_LOCKS: KeyedLocks<u64> = KeyedLocks::new();
+static DEV_STATUS_ACTIVE_APPS: OnceLock<Mutex<HashMap<u64, CachedDevApps>>> = OnceLock::new();
+
+/// Hash `(base_url, auth_header, extras...)` into a `u64` cache key so no raw
+/// credential ever lives in an in-memory cache map.
+pub(super) fn meta_cache_key(base_url: &str, auth_header: &str, parts: &[&str]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    base_url.trim_end_matches('/').hash(&mut h);
+    auth_header.hash(&mut h);
+    for p in parts {
+        0u8.hash(&mut h);
+        p.hash(&mut h);
+    }
+    h.finish()
+}
+
+pub(super) fn ttl_cache_get<V: Clone>(
+    cell: &OnceLock<Mutex<HashMap<u64, (Instant, V)>>>,
+    key: u64,
+    ttl: Duration,
+) -> Option<V> {
+    let map = cell
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match map.get(&key) {
+        Some((at, v)) if at.elapsed() < ttl => Some(v.clone()),
+        _ => None,
+    }
+}
+
+pub(super) fn ttl_cache_put<V>(
+    cell: &OnceLock<Mutex<HashMap<u64, (Instant, V)>>>,
+    key: u64,
+    value: V,
+    ttl: Duration,
+    max_entries: usize,
+) {
+    let mut map = cell
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= max_entries && !map.contains_key(&key) {
+        map.retain(|_, (at, _)| at.elapsed() < ttl);
+        while map.len() >= max_entries {
+            let Some(oldest) = map.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k) else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, (Instant::now(), value));
+}
 
 /// Walk-cache key: the account (auth header — never stored, only hashed) and
 /// the exact JQL.
@@ -361,6 +432,41 @@ impl JiraClient {
     /// [`PROJECT_PAGES_MAX`] (`true` = later projects exist but are not
     /// shown — the picker says so).
     pub async fn list_projects_paged(&self) -> Result<(Vec<IssueProject>, bool)> {
+        self.list_projects_paged_opts(false).await
+    }
+
+    /// Cached [`Self::list_projects_paged`] with single-flight coalescing and
+    /// an optional `refresh` bypass (`?refresh=1`).
+    pub async fn list_projects_paged_opts(
+        &self,
+        refresh: bool,
+    ) -> Result<(Vec<IssueProject>, bool)> {
+        // Validate TLS / SSRF before touching the cache.
+        self.t.http()?;
+        let cache_key = meta_cache_key(&self.t.base, &self.t.auth_header, &["projects"]);
+        if !refresh {
+            if let Some(hit) = ttl_cache_get(&PROJECTS_CACHE, cache_key, PROJECTS_CACHE_TTL) {
+                return Ok(hit);
+            }
+        }
+        let _flight = PROJECTS_LOCKS.lock(&cache_key).await;
+        if !refresh {
+            if let Some(hit) = ttl_cache_get(&PROJECTS_CACHE, cache_key, PROJECTS_CACHE_TTL) {
+                return Ok(hit);
+            }
+        }
+        let fetched = self.fetch_projects_paged().await?;
+        ttl_cache_put(
+            &PROJECTS_CACHE,
+            cache_key,
+            fetched.clone(),
+            PROJECTS_CACHE_TTL,
+            PROJECTS_CACHE_MAX,
+        );
+        Ok(fetched)
+    }
+
+    async fn fetch_projects_paged(&self) -> Result<(Vec<IssueProject>, bool)> {
         const PAGE: usize = 100;
         let search_url = format!("{}/rest/api/3/project/search", self.t.base);
         let mut all: Vec<serde_json::Value> = Vec::new();
@@ -1108,33 +1214,109 @@ impl JiraClient {
 
     /// Aggregate branches / commits / PRs linked to an issue across every dev tool.
     ///
-    /// Jira's dev-status panel is fed by `GET /rest/dev-status/latest/issue/detail`,
-    /// which must be queried per `(applicationType, dataType)` combination. Many
-    /// combos return empty or 404 — that is normal; per-combo errors are swallowed
-    /// and we return whatever aggregates (an empty [`DevStatus`] if nothing is
-    /// connected). This method never hard-errors on a missing dev tool.
+    /// First queries `GET /rest/dev-status/latest/issue/summary?issueId=...` so
+    /// issues with no linked dev items return immediately in **1 HTTP call**,
+    /// and linked issues fetch only the active `(applicationType, dataType)`
+    /// detail endpoints (**1–3 calls** instead of 12).
+    ///
+    /// If `/summary` is unsupported (e.g. older Jira Server / fixture mocks),
+    /// falls back to probing `/detail` and caches the site's active
+    /// `applicationType`s for 15 minutes so subsequent issues only query active
+    /// SCM integrations. Per-combo errors are swallowed and this method never
+    /// hard-errors on a missing dev tool.
     pub async fn dev_status(&self, issue_id: &str) -> Result<DevStatus> {
-        // The application/data-type matrix Jira exposes for dev-status detail.
         const APP_TYPES: [&str; 4] = ["github", "bitbucket", "gitlab", "stash"];
         const DATA_TYPES: [&str; 3] = ["pullrequest", "branch", "repository"];
 
-        let url = format!("{}/rest/dev-status/latest/issue/detail", self.t.base);
-
-        // Fire all 12 (app_type × data_type) requests concurrently rather than
-        // sequentially. Per-combo errors (transport or non-2xx) are swallowed so a
-        // missing/disconnected dev tool never hard-errors the whole call.
-        let combos: Vec<(&str, &str)> = APP_TYPES
-            .iter()
-            .flat_map(|&a| DATA_TYPES.iter().map(move |&d| (a, d)))
-            .collect();
-
         let client = self.t.http()?;
+        let site_key = meta_cache_key(&self.t.base, &self.t.auth_header, &["dev-status-apps"]);
+
+        // 1. Ask `/issue/summary` which (applicationType, dataType) pairs have
+        //    non-zero counts for this issue.
+        let summary_url = format!("{}/rest/dev-status/latest/issue/summary", self.t.base);
+        let summary_resp = client
+            .get(&summary_url)
+            .header("Authorization", &self.t.auth_header)
+            .header("Accept", "application/json")
+            .query(&[("issueId", issue_id)])
+            .send()
+            .await
+            .ok();
+        let summary_body = match summary_resp {
+            Some(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+            _ => None,
+        };
+
+        let mut combos: Vec<(String, &'static str)> = Vec::new();
+        let mut learned_from_probe = false;
+        if let Some(summary) = summary_body
+            .as_ref()
+            .and_then(|b| b.get("summary"))
+            .and_then(|s| s.as_object())
+        {
+            for &dt in &DATA_TYPES {
+                let Some(dt_obj) = summary.get(dt) else {
+                    continue;
+                };
+                let mut added_for_dt = false;
+                if let Some(by_inst) = dt_obj.get("byInstanceType").and_then(|v| v.as_object()) {
+                    for (app, info) in by_inst {
+                        let count = info.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if count > 0 {
+                            combos.push((app.clone(), dt));
+                            added_for_dt = true;
+                        }
+                    }
+                }
+                if !added_for_dt {
+                    let overall = dt_obj
+                        .get("overall")
+                        .and_then(|o| o.get("count"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if overall > 0 {
+                        let apps =
+                            ttl_cache_get(&DEV_STATUS_ACTIVE_APPS, site_key, DEV_STATUS_APPS_TTL)
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or_else(|| {
+                                    APP_TYPES.iter().map(|s| (*s).to_string()).collect()
+                                });
+                        for app in apps {
+                            combos.push((app, dt));
+                        }
+                    }
+                }
+            }
+            if combos.is_empty() {
+                return Ok(DevStatus::default());
+            }
+        } else if let Some(active_apps) =
+            ttl_cache_get(&DEV_STATUS_ACTIVE_APPS, site_key, DEV_STATUS_APPS_TTL)
+        {
+            if active_apps.is_empty() {
+                return Ok(DevStatus::default());
+            }
+            for app in active_apps {
+                for &dt in &DATA_TYPES {
+                    combos.push((app.clone(), dt));
+                }
+            }
+        } else {
+            learned_from_probe = true;
+            for &app in &APP_TYPES {
+                for &dt in &DATA_TYPES {
+                    combos.push((app.to_string(), dt));
+                }
+            }
+        }
+
+        let detail_url = format!("{}/rest/dev-status/latest/issue/detail", self.t.base);
         let futures = combos.iter().map(|(app_type, data_type)| {
-            let url = url.clone();
+            let url = detail_url.clone();
             let auth = self.t.auth_header.clone();
             let http = client.clone();
             let issue_id = issue_id.to_string();
-            let app_type = *app_type;
+            let app_type = app_type.clone();
             let data_type = *data_type;
             async move {
                 let resp = match http
@@ -1143,27 +1325,43 @@ impl JiraClient {
                     .header("Accept", "application/json")
                     .query(&[
                         ("issueId", issue_id.as_str()),
-                        ("applicationType", app_type),
+                        ("applicationType", app_type.as_str()),
                         ("dataType", data_type),
                     ])
                     .send()
                     .await
                 {
                     Ok(r) => r,
-                    Err(_) => return None,
+                    Err(_) => return (app_type, false, None),
                 };
                 if !resp.status().is_success() {
-                    return None;
+                    return (app_type, false, None);
                 }
-                resp.json::<serde_json::Value>().await.ok()
+                let body = resp.json::<serde_json::Value>().await.ok();
+                (app_type, true, body)
             }
         });
 
         let results = join_all(futures).await;
 
+        let mut active_apps: Vec<String> = Vec::new();
         let mut out = DevStatus::default();
-        for body in results.into_iter().flatten() {
-            merge_dev_detail(&mut out, &body);
+        for (app_type, ok, body) in results {
+            if learned_from_probe && ok && !active_apps.contains(&app_type) {
+                active_apps.push(app_type);
+            }
+            if let Some(body) = body {
+                merge_dev_detail(&mut out, &body);
+            }
+        }
+        if learned_from_probe {
+            ttl_cache_put(
+                &DEV_STATUS_ACTIVE_APPS,
+                site_key,
+                active_apps,
+                DEV_STATUS_APPS_TTL,
+                DEV_STATUS_APPS_MAX,
+            );
         }
 
         // The same item can surface under multiple combos — dedupe before returning.
@@ -1565,6 +1763,33 @@ impl JiraClient {
     /// `subtask == true`) are excluded so callers only see top-level types
     /// such as "Story", "Task", "Bug", and "Epic".
     pub async fn list_issue_types(&self, project_key: &str) -> Result<Vec<String>> {
+        self.list_issue_types_opts(project_key, false).await
+    }
+
+    /// Cached [`Self::list_issue_types`] with single-flight coalescing and an
+    /// optional `refresh` bypass (`?refresh=1`).
+    pub async fn list_issue_types_opts(
+        &self,
+        project_key: &str,
+        refresh: bool,
+    ) -> Result<Vec<String>> {
+        self.t.http()?;
+        let cache_key = meta_cache_key(
+            &self.t.base,
+            &self.t.auth_header,
+            &["issue-types", project_key],
+        );
+        if !refresh {
+            if let Some(hit) = ttl_cache_get(&ISSUE_TYPES_CACHE, cache_key, ISSUE_TYPES_CACHE_TTL) {
+                return Ok(hit);
+            }
+        }
+        let _flight = ISSUE_TYPES_LOCKS.lock(&cache_key).await;
+        if !refresh {
+            if let Some(hit) = ttl_cache_get(&ISSUE_TYPES_CACHE, cache_key, ISSUE_TYPES_CACHE_TTL) {
+                return Ok(hit);
+            }
+        }
         let url = format!(
             "{}/rest/api/3/project/{}",
             self.t.base,
@@ -1586,7 +1811,7 @@ impl JiraClient {
             .await
             .map_err(|e| Error::Upstream(format!("jira list_issue_types parse: {e}")))?;
 
-        let types = body
+        let types: Vec<String> = body
             .get("issueTypes")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -1605,6 +1830,13 @@ impl JiraClient {
             })
             .unwrap_or_default();
 
+        ttl_cache_put(
+            &ISSUE_TYPES_CACHE,
+            cache_key,
+            types.clone(),
+            ISSUE_TYPES_CACHE_TTL,
+            ISSUE_TYPES_CACHE_MAX,
+        );
         Ok(types)
     }
 }
@@ -3740,5 +3972,181 @@ mod tests {
             None,
             "Authorization header must not be sent to cross-host CDN"
         );
+    }
+
+    #[tokio::test]
+    async fn perf_guard_dev_status_summary_prunes_detail_fanout() {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&calls);
+        let c2 = Arc::clone(&calls);
+        let router = axum::Router::new()
+            .route(
+                "/rest/dev-status/latest/issue/summary",
+                axum::routing::get(move |Query(q): Query<HashMap<String, String>>| {
+                    let calls = Arc::clone(&c1);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if q.get("issueId").map(String::as_str) == Some("empty-1") {
+                            axum::Json(serde_json::json!({
+                                "summary": {
+                                    "branch": { "overall": { "count": 0 }, "byInstanceType": {} },
+                                    "pullrequest": { "overall": { "count": 0 }, "byInstanceType": {} },
+                                    "repository": { "overall": { "count": 0 }, "byInstanceType": {} }
+                                }
+                            }))
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "summary": {
+                                    "branch": {
+                                        "overall": { "count": 1 },
+                                        "byInstanceType": { "bitbucket": { "count": 1 } }
+                                    },
+                                    "pullrequest": {
+                                        "overall": { "count": 1 },
+                                        "byInstanceType": { "bitbucket": { "count": 1 } }
+                                    },
+                                    "repository": { "overall": { "count": 0 }, "byInstanceType": {} }
+                                }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/rest/dev-status/latest/issue/detail",
+                axum::routing::get(move |Query(q): Query<HashMap<String, String>>| {
+                    let calls = Arc::clone(&c2);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        match q.get("dataType").map(String::as_str) {
+                            Some("branch") => axum::Json(serde_json::json!({
+                                "detail": [{
+                                    "branches": [{ "name": "feat/x", "url": "https://bb/x", "repository": { "name": "app" } }]
+                                }]
+                            })),
+                            Some("pullrequest") => axum::Json(serde_json::json!({
+                                "detail": [{
+                                    "pullRequests": [{ "id": "9", "name": "PR 9", "status": "OPEN", "url": "https://bb/pr/9", "source": { "repository": { "name": "app" } } }]
+                                }]
+                            })),
+                            _ => axum::Json(serde_json::json!({ "detail": [] })),
+                        }
+                    }
+                }),
+            );
+        let base = fixture(router).await;
+        let client = JiraClient::new(&base, "e", "t");
+
+        // Empty issue: 1 call (summary only, vs 12 before).
+        let empty = client.dev_status("empty-1").await.unwrap();
+        assert!(empty.branches.is_empty() && empty.pull_requests.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Linked issue: 1 summary + 2 active detail calls = 3 total (vs 12 before).
+        calls.store(0, Ordering::SeqCst);
+        let linked = client.dev_status("linked-2").await.unwrap();
+        assert_eq!(linked.branches.len(), 1);
+        assert_eq!(linked.pull_requests.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn perf_guard_dev_status_fallback_caches_active_scms() {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let detail_calls = Arc::new(AtomicUsize::new(0));
+        let dc = Arc::clone(&detail_calls);
+        let router = axum::Router::new()
+            .route(
+                "/rest/dev-status/latest/issue/summary",
+                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/rest/dev-status/latest/issue/detail",
+                axum::routing::get(move |Query(q): Query<HashMap<String, String>>| {
+                    let dc = Arc::clone(&dc);
+                    async move {
+                        dc.fetch_add(1, Ordering::SeqCst);
+                        if q.get("applicationType").map(String::as_str) == Some("github") {
+                            axum::Json(serde_json::json!({ "detail": [] })).into_response()
+                        } else {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                    }
+                }),
+            );
+        let base = fixture(router).await;
+        let client = JiraClient::new(&base, "e", "t");
+
+        // Cold probe discovers only github is active (12 detail calls).
+        let _ = client.dev_status("101").await.unwrap();
+        assert_eq!(detail_calls.load(Ordering::SeqCst), 12);
+
+        // Warm call queries only active SCM (github × 3 dataTypes = 3 detail calls).
+        detail_calls.store(0, Ordering::SeqCst);
+        let _ = client.dev_status("102").await.unwrap();
+        assert_eq!(detail_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn perf_guard_list_projects_cached_single_flight_and_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let router = axum::Router::new().route(
+            "/rest/api/3/project/search",
+            axum::routing::get(move || {
+                let h = Arc::clone(&h);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    axum::Json(serde_json::json!({
+                        "values": [{"key": "ENG", "name": "Engineering"}],
+                        "startAt": 0, "total": 1, "isLast": true
+                    }))
+                }
+            }),
+        );
+        let base = fixture(router).await;
+        // 4 concurrent cold callers coalesce into 1 upstream fetch.
+        let results = futures_util::future::join_all((0..4).map(|_| {
+            let b = base.clone();
+            async move {
+                JiraClient::new(&b, "e", "t")
+                    .list_projects_paged()
+                    .await
+                    .unwrap()
+            }
+        }))
+        .await;
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].0[0].key, "ENG");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Warm hit makes 0 upstream calls.
+        let _ = JiraClient::new(&base, "e", "t")
+            .list_projects_paged()
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Explicit refresh bypasses cache.
+        let _ = JiraClient::new(&base, "e", "t")
+            .list_projects_paged_opts(true)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

@@ -35,9 +35,12 @@ test('a guest stops after the retry window (a revoked link is not hammered forev
   assert.ok(r.attempts < 8 + GUEST_RETRY_WINDOW_MS / GUEST_SLOW_RETRY_MS + 2, `bounded: ${r.attempts} attempts`);
 });
 
-test('owners keep the fast ladder forever', () => {
+test('owners keep the fast ladder forever; localhost uses 100 ms initial / 1 s cap', () => {
   assert.equal(reconnectDelay({ guest: false, attempts: 50, refusals: 50, firstRefusalAt: 0, now: 3_600_000 }), 5000);
   assert.equal(reconnectDelay({ guest: true, attempts: 0, refusals: 1, firstRefusalAt: 0, now: 0 }), 500);
+  assert.equal(reconnectDelay({ guest: false, local: true, attempts: 0, refusals: 0, firstRefusalAt: null, now: 0 }), 100);
+  assert.equal(reconnectDelay({ guest: false, local: true, attempts: 1, refusals: 0, firstRefusalAt: null, now: 0 }), 200);
+  assert.equal(reconnectDelay({ guest: false, local: true, attempts: 5, refusals: 0, firstRefusalAt: null, now: 0 }), 1000);
 });
 
 test('the share page re-arms the terminal when its access re-check succeeds', () => {

@@ -215,28 +215,32 @@ pub(in crate::workflow_engine) async fn recover_final_output(
     run_id: &Id,
     nodes: &[NodeRunState],
 ) -> Option<Vec<u8>> {
-    let files = crate::workflow_context::RunContextFiles::create(&ctx.data_dir, run_id);
-    for node in nodes
+    let files = crate::workflow_context::RunContextFiles::create_async(&ctx.data_dir, run_id).await;
+    let adopted: Vec<(String, String)> = nodes
         .iter()
         .filter(|node| node.status == NodeStatus::Success)
-    {
-        if let Some(definition) = workflow.graph.nodes.iter().find(|n| n.id == node.node_id) {
+        .filter_map(|node| {
+            let def = workflow.graph.nodes.iter().find(|n| n.id == node.node_id)?;
             let base = node.step_file.clone().or_else(|| {
                 node.step_no.map(|step| {
                     crate::workflow_context::step_base_name(
                         step as usize,
-                        node_display_name(definition),
+                        node_display_name(def),
                         None,
                         None,
                     )
                 })
-            });
-            if let Some(base) = base {
-                files.adopt_step(&base, &definition.kind);
-            }
+            })?;
+            Some((base, def.kind.clone()))
+        })
+        .collect();
+    crate::offload::blocking(move || {
+        for (base, kind) in &adopted {
+            files.adopt_step(base, kind);
         }
-    }
-    crate::offload::blocking(move || files.write_final_output()).await
+        files.write_final_output()
+    })
+    .await
 }
 
 /// A terminal write cleared the overview: store the settled run's (CAS on

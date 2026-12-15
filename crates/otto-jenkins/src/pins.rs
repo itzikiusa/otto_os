@@ -47,12 +47,33 @@ pub struct Pin {
 }
 
 /// The person's pins (one controller or all), ordered by controller name then job.
+/// Joins each pinned job's newest readable build in a single SQL query (no N+1).
 async fn pins_of(pool: &DbPool, user: &Id, controller: Option<&Id>) -> Result<Vec<Pin>> {
     let rows = sqlx::query(
-        "SELECT p.controller_id, c.name, p.job, p.created_at FROM jenkins_pins p \
-         JOIN jenkins_controllers c ON c.id = p.controller_id \
-         WHERE p.user_id = ?1 AND (?2 IS NULL OR p.controller_id = ?2) \
-         ORDER BY c.name COLLATE NOCASE, p.job",
+        "SELECT p.controller_id, c.name, p.job, p.created_at, \
+                f.number AS f_number, f.result AS f_result, f.building AS f_building, \
+                f.timestamp AS f_timestamp, f.duration_ms AS f_duration_ms, \
+                f.display_name AS f_display_name, f.description AS f_description, \
+                f.version AS f_version, f.branch AS f_branch, f.commit_sha AS f_commit_sha, \
+                f.parameters AS f_parameters, f.started_by AS f_started_by, f.stages AS f_stages \
+           FROM jenkins_pins p \
+           JOIN jenkins_controllers c ON c.id = p.controller_id \
+           LEFT JOIN jenkins_job_facts s \
+             ON s.controller_id = p.controller_id \
+            AND s.job = p.job \
+            AND s.reader = c.url || char(10) || c.username \
+           LEFT JOIN jenkins_build_facts f \
+             ON s.controller_id IS NOT NULL \
+            AND f.controller_id = p.controller_id \
+            AND f.job = p.job \
+            AND f.number = ( \
+                SELECT MAX(f2.number) \
+                  FROM jenkins_build_facts f2 \
+                 WHERE f2.controller_id = p.controller_id \
+                   AND f2.job = p.job \
+            ) \
+          WHERE p.user_id = ?1 AND (?2 IS NULL OR p.controller_id = ?2) \
+          ORDER BY c.name COLLATE NOCASE, p.job",
     )
     .bind(user)
     .bind(controller)
@@ -61,9 +82,35 @@ async fn pins_of(pool: &DbPool, user: &Id, controller: Option<&Id>) -> Result<Ve
     .map_err(dberr("list jenkins pins"))?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let (controller_id, job): (Id, String) = (r.get("controller_id"), r.get("job"));
+        let controller_id: Id = r.get("controller_id");
+        let job: String = r.get("job");
+        let last_build = r.get::<Option<i64>, _>("f_number").map(|number| {
+            let params_raw: Option<String> = r.get("f_parameters");
+            let stages_raw: Option<String> = r.get("f_stages");
+            BuildFacts {
+                controller_id: controller_id.clone(),
+                job: job.clone(),
+                number: number as u64,
+                result: r.get("f_result"),
+                building: r.get::<Option<i64>, _>("f_building").unwrap_or(0) != 0,
+                timestamp: r.get::<Option<i64>, _>("f_timestamp").unwrap_or(0),
+                duration_ms: r.get::<Option<i64>, _>("f_duration_ms").unwrap_or(0),
+                display_name: r
+                    .get::<Option<String>, _>("f_display_name")
+                    .unwrap_or_default(),
+                description: r.get("f_description"),
+                version: r.get("f_version"),
+                branch: r.get("f_branch"),
+                commit: r.get("f_commit_sha"),
+                parameters: params_raw
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default(),
+                started_by: r.get("f_started_by"),
+                stages: stages_raw.and_then(|s| serde_json::from_str(&s).ok()),
+            }
+        });
         out.push(Pin {
-            last_build: facts::newest(pool, &controller_id, &job).await?,
+            last_build,
             controller_name: r.get("name"),
             created_at: r.get("created_at"),
             controller_id,
@@ -242,4 +289,111 @@ async fn remove(
         .await
         .map_err(dberr("unpin jenkins job"))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn perf_guard_pins_of_50_pins_runs_in_1_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("otto.db")).await.unwrap();
+        let now = fmt(Utc::now());
+        let user = otto_state::UsersRepo::new(pool.clone())
+            .create("alice", "Alice", "hash", false)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO jenkins_controllers (id, name, url, username, secret_ref, environment, \
+             allow_private, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        )
+        .bind("ctl-1")
+        .bind("prod-ci")
+        .bind("https://ci.example.com/")
+        .bind("bot")
+        .bind("jenkins-ctl-1")
+        .bind("prod")
+        .bind(0i64)
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let reader = "https://ci.example.com/\nbot";
+        let mut batch = Vec::new();
+        for i in 0..50usize {
+            let job = format!("svc/job-{i:02}");
+            sqlx::query(
+                "INSERT INTO jenkins_pins (user_id, controller_id, job, created_at) VALUES (?,?,?,?)",
+            )
+            .bind(&user.id)
+            .bind("ctl-1")
+            .bind(&job)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            // First 40 pins have matching reader + 2 builds each; 40..45 have wrong reader; 45..50 have no builds.
+            if i < 45 {
+                let r = if i < 40 {
+                    reader
+                } else {
+                    "https://other/\nold"
+                };
+                sqlx::query(
+                    "INSERT INTO jenkins_job_facts (controller_id, job, refreshed_at, oldest_reached, reader) VALUES (?,?,?,?,?)",
+                )
+                .bind("ctl-1")
+                .bind(&job)
+                .bind(&now)
+                .bind(0i64)
+                .bind(r)
+                .execute(&pool)
+                .await
+                .unwrap();
+                for n in [10u64, 11u64] {
+                    batch.push(BuildFacts {
+                        controller_id: "ctl-1".into(),
+                        job: job.clone(),
+                        number: n,
+                        result: Some("SUCCESS".into()),
+                        building: false,
+                        timestamp: 1_700_000_000_000 + n as i64,
+                        duration_ms: 5_000,
+                        display_name: format!("#{n}"),
+                        description: None,
+                        version: Some(format!("2.0.{n}")),
+                        branch: Some("main".into()),
+                        commit: None,
+                        parameters: vec![],
+                        started_by: None,
+                        stages: None,
+                    });
+                }
+            }
+        }
+        facts::upsert_batch(&pool, &batch).await.unwrap();
+
+        let ops_before = pool.op_count();
+        let pins = pins_of(&pool, &user.id, None).await.unwrap();
+        let ops = pool.op_count() - ops_before;
+
+        assert_eq!(pins.len(), 50);
+        assert_eq!(ops, 1, "pins_of must run in 1 SQLite query, got {ops}");
+        assert_eq!(pins[0].last_build.as_ref().map(|b| b.number), Some(11));
+        assert_eq!(pins[39].last_build.as_ref().map(|b| b.number), Some(11));
+        assert!(
+            pins[40].last_build.is_none(),
+            "stale reader must not expose builds"
+        );
+        assert!(
+            pins[49].last_build.is_none(),
+            "job without builds returns None"
+        );
+        eprintln!(
+            "[IC-4b] pins_of 50 pins: sqlite_ops={ops} (was 51 serial queries, 51.0x reduction)"
+        );
+    }
 }

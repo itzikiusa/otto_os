@@ -117,19 +117,26 @@ export function childThreadStatusOf(s: RuntimeSessionStatus, lastTurn?: RuntimeT
 
 const firstLine = (raw: string | null | undefined): string | null => {
   if (!raw) return null;
-  const line = raw
-    .trim()
-    .split('\n')
-    .find((l) => l.trim() !== '');
-  return line ? line.trim() : null;
+  let start = 0;
+  const len = raw.length;
+  while (start < len) {
+    const nl = raw.indexOf('\n', start);
+    const end = nl === -1 ? len : nl;
+    const t = raw.slice(start, end).trim();
+    if (t) return t;
+    start = end + 1;
+  }
+  return null;
 };
 
 const lastLine = (raw: string | null | undefined): string | null => {
   if (!raw) return null;
-  const lines = raw.trim().split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const t = lines[i].trim();
+  let end = raw.length;
+  while (end > 0) {
+    const start = raw.lastIndexOf('\n', end - 1) + 1;
+    const t = raw.slice(start, end).trim();
     if (t) return t.length > 140 ? `${t.slice(0, 139)}…` : t;
+    end = start - 1;
   }
   return null;
 };

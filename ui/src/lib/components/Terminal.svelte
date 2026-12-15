@@ -54,7 +54,7 @@
   import type { SessionStatus as ParkedStatus } from '../api/types';
   import { type TermFlow as FlowT, type WriteQueue as QueueT } from './termFlow';
   import { applySnapshot, decodeTermFrame, type SnapshotTarget } from './termProtocol';
-  import { RUNTIME_PARK_BUDGET_BYTES, RUNTIME_PARK_CAP, RUNTIME_PARK_SCROLLBACK, parkedTerminalBytes, TermPark } from './termPark';
+  import { RUNTIME_PARK_BUDGET_BYTES, RUNTIME_PARK_CAP, RUNTIME_PARK_SCROLLBACK, parkedTerminalBytes, registerTermParkChecker, TermPark } from './termPark';
   import { clearFindMemos } from './termFindMemo';
   import { CompactQueue } from './termCompactQueue';
 
@@ -119,6 +119,7 @@
 
   const termPark = new TermPark<ParkedEngine>(disposeParked, RUNTIME_PARK_CAP, undefined, undefined, undefined,
     e => parkedTerminalBytes(e.term), RUNTIME_PARK_BUDGET_BYTES, e => e.lastFocus, true);
+  registerTermParkChecker((sid) => termPark.has(sid));
   let parkIdentity = 0;
   if (typeof window !== 'undefined') window.addEventListener('otto:auth-changed', () => {
     parkIdentity++;
@@ -202,9 +203,9 @@
 
 <script lang="ts">
   import { toastError } from '../toastError';
-  // xterm.js terminal bound to WS /ws/term/{id} per docs/contracts/ws.md.
-  // Binary frames → term.write; JSON control frames for status/exit/scrollback.
   import { untrack } from 'svelte';
+  import { usePageActive } from '../pageActive.svelte';
+  const isPageActive = usePageActive();
   import TermScreenControls from './TermScreenControls.svelte';
   import { exitState } from '../status';
   import { Terminal } from '@xterm/xterm';
@@ -219,9 +220,10 @@
   import type { SessionStatus, TermSearchMatch, WsSearchResultFrame, WsTermFlowFrame, WsTermProbeFrame, WsTermResyncFrame, WsTermScrollbackRequestFrame } from '../api/types';
   import type { CompactClient } from './termCompactQueue';
   import { createTerminalTouch } from './termTouch';
-  import { TermGridSync, resizeSendStep, shouldDeferLocalResize } from './termGridSync';
+  import { TermGridSync, DESKTOP_RESIZE_SETTLE_MS, PHONE_RESIZE_CONFIRM_MS, PHONE_RESIZE_SETTLE_MS, resizeSendStep, shouldDeferLocalResize } from './termGridSync';
   import { EMBED_SCROLLBACK, QuietRepaint, RowLinkCache, TermFlow, WEBGL_HIDE_GRACE_MS, WriteQueue, hasCursorOrErase, inspectPasteSafety, resizeDecision } from './termFlow';
-  import { reconnectDelay } from './guestReconnect';
+  import { isLoopbackOrigin, reconnectDelay } from './guestReconnect';
+  import { cancelFitBatch, scheduleFitBatch, stabilizeAutoFontSize } from './termFitBatch';
   import { KeyLatency, ProbeClock, fmtMs, fmtPair, loopMonitor, termLatencyEnabled, type EchoStats } from './termLatency';
   import { textToBase64, bytesToBase64 } from '../b64';
   import { endedLine, inputFrames, toPngBlob, toPngBytes } from './termRoom';
@@ -509,6 +511,7 @@
     if (exitCode !== null && !afterExit) return;
     const delay = reconnectDelay({
       guest: !!shareToken,
+      local: !shareToken && isLoopbackOrigin(),
       attempts: reconnectAttempts,
       refusals: guestRefusals,
       firstRefusalAt: guestFirstRefusalAt,
@@ -525,7 +528,7 @@
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       stopReconnectCountdown();
-      connect({ view: true });
+      connect({ view: !resumeOnOpen });
     }, delay);
   }
 
@@ -1012,25 +1015,15 @@
     };
   }
 
-  // Stability-confirmed PTY resize (trailing settle + confirmation step).
-  const RESIZE_SETTLE_MS = 200;
-  const RESIZE_CONFIRM_MS = 150;
+  // Desktop uses a single 60 ms trailing PTY resize debounce (local xterm fits on rAF);
+  // phone keyboards keep the 2-stage settle + confirmation cadence.
   let resizeSendTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Set while a forced (connect/focus) sync is pending confirmation. */
   let resizeForcePending = false;
-  /** Grid captured at settle, awaiting the identical re-measure. */
   let confirmGrid: { cols: number; rows: number } | null = null;
-  // Last grid actually SENT to the PTY (not the local xterm grid, which may be
-  // ahead of it while a trailing send is pending).
   let lastCols = 0;
   let lastRows = 0;
-  /** The LOCAL xterm grid changed since the last resize decision — xterm
-   *  reflowed its own buffer. With the PTY back at the same grid nothing
-   *  repaints the TUI, so the decision asks for a snapshot (G1). */
   let localReflowed = false;
 
-  /** TUI panes resize only once the grid is confirmed (termGridSync.ts
-   *  `shouldDeferLocalResize`). */
   function deferLocalResize(): boolean {
     return shouldDeferLocalResize({ preferDom, connected, phone: viewport.navDrawer });
   }
@@ -1043,8 +1036,6 @@
     confirmGrid = null;
   }
 
-  /** Stability step: re-measure; commit only when two consecutive
-   *  measurements RESIZE_CONFIRM_MS apart agree. */
   function confirmResizeStep(): void {
     resizeSendTimer = null;
     if (!term || !connected) {
@@ -1052,37 +1043,22 @@
       resizeForcePending = false;
       return;
     }
-    // Re-measure the CURRENT box (no-op when unchanged/not laid out). A TUI
-    // pane only measures here; the grid is applied once it is confirmed.
     const defer = deferLocalResize();
     const measured = safeFit(!defer) ? measuredGrid : null;
     const cols = measured?.cols ?? term.cols;
     const rows = measured?.rows ?? term.rows;
-    if (confirmGrid && confirmGrid.cols === cols && confirmGrid.rows === rows) {
+    if (!viewport.navDrawer || (confirmGrid && confirmGrid.cols === cols && confirmGrid.rows === rows)) {
       confirmGrid = null;
       const force = resizeForcePending;
       resizeForcePending = false;
       if (defer && measured) applyGrid(measured, 'confirmed');
-      if (mirroring()) {
-        // A local refit only adjusts how the foreign canvas fits here.
-        gridSync.settle();
-        return;
-      }
+      if (mirroring()) { gridSync.settle(); return; }
       const sentChanged = term.cols !== lastCols || term.rows !== lastRows;
-      const prev = { cols: lastCols, rows: lastRows };
-      const next = { cols: term.cols, rows: term.rows };
-      // Forced path pushes even when unchanged: the server may hold a
-      // different grid (daemon restart / another viewer) and drops same-size
-      // resizes before the ioctl, so this is free when nothing changed. A
-      // local reflow with an unchanged PTY grid sends nothing but still
-      // compacts (resizeDecision).
-      const d = resizeDecision({ sentChanged, localReflowed, force, preferDom, prev, next });
+      const d = resizeDecision({ sentChanged, localReflowed, force, preferDom, prev: { cols: lastCols, rows: lastRows }, next: { cols: term.cols, rows: term.rows } });
       localReflowed = false;
       if (d.send) {
         lastCols = term.cols;
         lastRows = term.rows;
-        // Send PTY resize only — never trigger a 4,000-line scrollback reset on
-        // sidebar toggle or window resize; the live PTY reflows in place.
         compactGrid = null;
         sendJson({ type: 'resize', cols: lastCols, rows: lastRows });
       }
@@ -1090,11 +1066,10 @@
       return;
     }
     confirmGrid = { cols, rows };
-    resizeSendTimer = setTimeout(confirmResizeStep, RESIZE_CONFIRM_MS);
+    resizeSendTimer = setTimeout(confirmResizeStep, PHONE_RESIZE_CONFIRM_MS);
   }
 
-  // Optional one-shot compact for A→B→A local reflows without a PTY resize.
-  const RESIZE_COMPACT_MS = 900;
+  const RESIZE_COMPACT_MS = 300;
   let compactPending = false;
   let snapshotEpoch: number | null = null;
   let resizeCompactTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1172,7 +1147,7 @@
         return false;
       }
       compactPending = true;
-      const req: WsTermScrollbackRequestFrame = { type: 'scrollback', lines: term.options.scrollback ?? scrollback };
+      const req: WsTermScrollbackRequestFrame = { type: 'scrollback', lines: Math.min(64, term.options.scrollback ?? scrollback) };
       if (compactGrid) {
         req.cols = compactGrid.cols;
         req.rows = compactGrid.rows;
@@ -1202,7 +1177,7 @@
     return true;
   }
   function syncAckHold(): void {
-    flow.hold(document.visibilityState === 'hidden' && !isFocusedPane());
+    flow.hold(!isPageActive() || (document.visibilityState === 'hidden' && !isFocusedPane()));
   }
 
   // ── Grid feed + claim negotiation (termGridSync.ts) ────────────────────────
@@ -1249,7 +1224,7 @@
       confirmResizeStep();
       return;
     }
-    resizeSendTimer = setTimeout(confirmResizeStep, RESIZE_SETTLE_MS);
+    resizeSendTimer = setTimeout(confirmResizeStep, viewport.navDrawer ? PHONE_RESIZE_SETTLE_MS : DESKTOP_RESIZE_SETTLE_MS);
   }
 
   // Belt-and-suspenders for PLAIN SHELLS: re-fit a couple of times shortly after
@@ -1293,8 +1268,10 @@
   }
 
   $effect(() => {
-    void localView;
+    const lv = localView;
     untrack(() => {
+      if (lv && webglAddon) dropWebgl();
+      else if (!lv && term && onScreen && webglWanted && !webglAddon) retryWebglNow();
       if (term && container && measuredGrid && mirroring() && gridSync.pty) displayGrid(gridSync.pty);
     });
   });
@@ -1376,11 +1353,7 @@
       return false;
     }
     const cur = term.options.fontSize ?? effFontSize;
-    // Fit the default 13px grid, then apply the user's zoom offset. Fitting
-    // the requested size itself used to undo every Zoom in on narrow panes.
-    const automatic = Math.max(11, Math.min(13, Math.floor(cur * dims.cols / MIN_FIT_COLS)));
-    const target = viewport.navDrawer ? effFontSize
-      : Math.max(11, automatic + ui.termFontSize - 13);
+    const target = stabilizeAutoFontSize({ curFont: cur, proposedCols: dims.cols, minFitCols: MIN_FIT_COLS, userFontSize: ui.termFontSize, effFontSize, phone: viewport.navDrawer });
     fittedFontSize = target;
     onfontfit?.(target);
     if (target !== cur) {
@@ -1487,7 +1460,7 @@
   /** Load the WebGL renderer when this terminal wants it and the window's GPU
    *  budget allows; otherwise xterm keeps its DOM renderer. */
   function attachWebgl(): void {
-    if (!term || webglAddon || !webglWanted) return;
+    if (!term || webglAddon || !webglWanted || localView) return;
     if (liveWebgl >= gpuLimit()) return;
     try {
       const webgl = new WebglAddon();
@@ -2211,7 +2184,7 @@
       lastCols,
       lastRows,
       needsCompact: needsCompact && preferDom,
-      grid: gridSync.pty ? { ...gridSync.pty, owner: gridSync.owner } : null, gridDirty: gridSync.owed, lastFocus: gpuClient.lastFocus,
+      grid: gridSync.pty ? { ...gridSync.pty, owner: gridSync.owner } : null, gridDirty: gridSync.owed, lastFocus: autoFocus ? Math.max(gpuClient.lastFocus, performance.now()) : gpuClient.lastFocus,
     };
     wireParked(key, e);
     termPark.put(key, e);
@@ -2307,10 +2280,10 @@
           /* private API moved — worst case is uneven glyph spacing until a font change */
         }
       }
-      // A TUI pane keeps the PTY's grid until this host's box confirms
-      // (settle-then-apply); a reflow on the way compacts from a snapshot.
       safeFit(!deferLocalResize());
-      sendResize(true);
+      const sameGrid = !!measuredGrid && measuredGrid.cols === lastCols && measuredGrid.rows === lastRows && !localReflowed && !gridSync.differs();
+      if (!sameGrid) sendResize(true);
+      else { container?.setAttribute('data-cols', String(term.cols)); container?.setAttribute('data-rows', String(term.rows)); }
       verifyFitSoon();
       forceViewportRefresh();
       syncViewportScroll(term);
@@ -2395,7 +2368,7 @@
       term?.selectAll();
       return true;
     });
-    if (autoFocus && !readOnly && !viewport.navDrawer && canAutoFocus(container)) {
+    if (autoFocus && !readOnly && !viewport.navDrawer && isPageActive() && canAutoFocus(container)) {
       gpuClient.lastFocus = performance.now(); term?.focus();
     }
     // Renderer selection: WebGL2 on desktop (up to MAX_WEBGL_TERMINALS), DOM on phone/RTL/screen-reader.
@@ -2404,18 +2377,8 @@
     if (webglWanted) gpuClients.add(gpuClient);
     if (gpuLimit() === 0 && liveWebgl) stealGpuSlotFor(gpuClient);
     attachWebgl();
-    const onGpuWake = (): void => {
-      if (document.visibilityState === 'visible') {
-        cancelWebglIdle();
-        if (onScreen) retryWebglNow();
-      } else if (webglAddon) {
-        disposeWebglAfterIdle();
-      }
-    };
-    const onPageVis = (): void => {
-      syncAckHold();
-      if (document.visibilityState === 'visible') onCompactWake();
-    };
+    const onGpuWake = (): void => { if (document.visibilityState === 'visible' && isPageActive()) { cancelWebglIdle(); if (onScreen) retryWebglNow(); } else if (webglAddon) disposeWebglAfterIdle(); };
+    const onPageVis = (): void => { syncAckHold(); if (document.visibilityState === 'visible' && isPageActive()) onCompactWake(); };
     document.addEventListener('visibilitychange', onPageVis);
     document.addEventListener('visibilitychange', onGpuWake);
     window.addEventListener('focus', onGpuWake);
@@ -2492,25 +2455,30 @@
 
     let didFirstFit = adopted;
     let refitTimer: ReturnType<typeof setTimeout> | null = null;
-    let refitRaf: number | null = null;
-    const refit = () => {
-      refitRaf = null;
-      const ok = safeFit(!deferLocalResize());
-      if (!ok) return;
-      sendResize();
-      if (!didFirstFit) {
-        didFirstFit = true;
-        termDidInit = true;
-        untrack(connect);
-      }
+    const fitEntry = {
+      read: () => {
+        if (!isPageActive() || !term || !container) return false;
+        const w = container.clientWidth, h = container.clientHeight;
+        if (w < 1 || h < 1) return false;
+        const curFont = term.options.fontSize ?? effFontSize;
+        return !(didFirstFit && measuredGrid && w === lastFitBoxW && h === lastFitBoxH && curFont === lastFitFont && ui.termFontSize === lastFitZoom && viewport.navDrawer === lastFitPhone);
+      },
+      write: () => {
+        if (!isPageActive()) return;
+        const ok = safeFit(!deferLocalResize());
+        if (!ok) return;
+        sendResize();
+        if (!didFirstFit) { didFirstFit = true; termDidInit = true; untrack(connect); }
+      },
     };
-    // Coalesce ResizeObserver bursts via rAF and defer steady-state resize 60 ms + rAF.
+    const refit = () => { fitEntry.write(); };
+    // Desktop fits on next rAF (batched read->write across panes); phone keeps 60 ms settle.
     const ro = new ResizeObserver(() => {
+      if (!isPageActive()) return;
       if (didFirstFit) keepCursorVisible();
-      if (!didFirstFit) { if (refitRaf === null) refitRaf = requestAnimationFrame(refit); return; }
+      if (!didFirstFit || !viewport.navDrawer) { scheduleFitBatch(fitEntry); return; }
       if (refitTimer !== null) clearTimeout(refitTimer);
-      if (refitRaf !== null) { cancelAnimationFrame(refitRaf); refitRaf = null; }
-      refitTimer = setTimeout(() => { refitTimer = null; refitRaf = requestAnimationFrame(refit); }, 60);
+      refitTimer = setTimeout(() => { refitTimer = null; scheduleFitBatch(fitEntry); }, 60);
     });
     ro.observe(container);
     // Belt-and-suspenders for environments where the box is already sized at
@@ -2561,7 +2529,7 @@
       ro.disconnect();
       for (const t of verifyTimers) clearTimeout(t);
       if (refitTimer) clearTimeout(refitTimer);
-      if (refitRaf !== null) cancelAnimationFrame(refitRaf);
+      cancelFitBatch(fitEntry);
       cancelResizeTimer();
       resizeForcePending = false;
       if (resizeCompactTimer !== null) {
@@ -2613,6 +2581,15 @@
     };
   }
 
+  $effect(() => {
+    const active = isPageActive();
+    if (!termDidInit || !term) return;
+    untrack(() => {
+      if (!active) { onTermBlur(); flow.hold(true); if (webglAddon) disposeWebglAfterIdle(); return; }
+      syncAckHold(); cancelWebglIdle(); if (onScreen && webglWanted && !webglAddon) retryWebglNow(); onCompactWake();
+      requestAnimationFrame(() => { if (!term || !isPageActive()) return; safeFit(!deferLocalResize()); sendResize(); forceViewportRefresh(); syncViewportScroll(term); wheelCtl?.syncScrollbar(); });
+    });
+  });
   // Effect 2: reactive session-switch — retarget the WS when sessionId changes.
   $effect(() => {
     const _id = sessionId;
@@ -2658,7 +2635,7 @@
         reconnectTimer = null;
       }
       reconnectAttempts = 0;
-      connect({ view: true });
+      connect({ view: !resumeOnOpen });
     };
     const onVis = (): void => {
       if (document.visibilityState === 'visible') retryNow();

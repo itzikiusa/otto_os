@@ -131,7 +131,8 @@
     {@const children = ide.expandedVariables[v.variables_reference] ?? []}
     {@const isChanged = Boolean(changed?.(path, v.value))}
     <div
-      class="side-row dbg-var-row reveal-host"
+      class="side-row has-acts dbg-var-row reveal-host"
+      class:has-twisty={expandable}
       class:is-changed={isChanged}
       style:--side-depth={level}
       role="listitem"

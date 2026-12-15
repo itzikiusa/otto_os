@@ -43,6 +43,11 @@ pub trait ConnectionsCtx: Send + Sync + 'static {
     fn db_tester(&self) -> Option<Arc<dyn DbTester>> {
         None
     }
+    /// Optional shared feature-grant cache (`AuthCache::grant_cache`) so
+    /// global-connection checks avoid redundant SQLite `user_grants` reads.
+    fn grant_cache(&self) -> Option<otto_state::GrantCache> {
+        None
+    }
 }
 
 impl ConnectionsCtx for Arc<dyn ConnectionsCtx> {
@@ -60,6 +65,9 @@ impl ConnectionsCtx for Arc<dyn ConnectionsCtx> {
     }
     fn db_tester(&self) -> Option<Arc<dyn DbTester>> {
         (**self).db_tester()
+    }
+    fn grant_cache(&self) -> Option<otto_state::GrantCache> {
+        (**self).grant_cache()
     }
 }
 
@@ -268,17 +276,20 @@ async fn check_conn_access(
     match &conn.workspace_id {
         Some(ws) => ctx.roles().check(user, ws, min).await,
         None => {
-            GrantsRepo::new(ctx.pool())
-                .check_global(
-                    user,
-                    Feature::Connections,
-                    global_cap,
-                    &format!(
-                        "global connections need the Connections '{}' grant",
-                        global_cap.as_str()
-                    ),
-                )
-                .await
+            let repo = match ctx.grant_cache() {
+                Some(cache) => GrantsRepo::new(ctx.pool()).with_cache(cache),
+                None => GrantsRepo::new(ctx.pool()),
+            };
+            repo.check_global(
+                user,
+                Feature::Connections,
+                global_cap,
+                &format!(
+                    "global connections need the Connections '{}' grant",
+                    global_cap.as_str()
+                ),
+            )
+            .await
         }
     }
 }
@@ -819,26 +830,29 @@ pub struct SftpPathQuery {
     pub path: Option<String>,
 }
 
-/// GET /connections/{id}/sftp/list?path= — Connections:View. Empty path → pwd().
+/// GET /connections/{id}/sftp/list?path= — Connections:View. Empty path → pwd + ls in 1 spawn.
 async fn sftp_list(
     State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<SftpPathQuery>,
 ) -> ApiResult<Json<SftpListResp>> {
+    // `open_sftp` already enforces workspace/global RBAC and `sftp_read`.
     let sftp = open_sftp(&ctx, &user, &id, WorkspaceRole::Viewer, "sftp_read").await?;
-    let path = match q.path.as_deref().filter(|p| !p.is_empty()) {
-        Some(p) => p.to_string(),
-        None => sftp.pwd().await.map_err(ApiErr)?,
-    };
     // Capped daemon-side (SC-04): a 100k-entry directory ships 20k + a flag.
-    let (entries, truncated) = sftp
-        .list_capped(&path, otto_ssh::sftp::MAX_LIST_ENTRIES)
-        .await
-        .map_err(ApiErr)?;
-    ctx.connections()
-        .authorize(&id, &user.id, "sftp_read")
-        .await?;
+    let (path, entries, truncated) = match q.path.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let (entries, truncated) = sftp
+                .list_capped(p, otto_ssh::sftp::MAX_LIST_ENTRIES)
+                .await
+                .map_err(ApiErr)?;
+            (p.to_string(), entries, truncated)
+        }
+        None => sftp
+            .pwd_and_list_capped(otto_ssh::sftp::MAX_LIST_ENTRIES)
+            .await
+            .map_err(ApiErr)?,
+    };
     Ok(Json(SftpListResp {
         path,
         entries: entries

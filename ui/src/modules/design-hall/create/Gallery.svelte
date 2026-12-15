@@ -11,6 +11,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { getProduction, listCreations } from '../../../lib/api/productions';
   import { pollWhileVisible } from '../../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../../lib/pageActive.svelte';
   import type { DesignArtifact, Production, ProductionSummary, TtsClip } from '../../../lib/api/types';
   import { loadErrorText } from '../../../lib/loadError';
   import { router } from '../../../lib/router.svelte';
@@ -44,12 +45,17 @@
   const projectOf = (e: Entry): ProjectChoice | null => (e.type === 'scene' ? (projects.find((x) => x.id === (e.p.project_id ?? e.p.id)) ?? null) : null);
   const rows = $derived(groupByProject(shown, projectOf));
 
+  const isPageActive = usePageActive();
   $effect(() => {
     void ws.currentId;
     untrack(() => void load());
     // New and changing creations show up while the page is open (quietly: no loading state again).
     const poll = pollWhileVisible(() => load(true), { ms: 10_000, immediate: false });
-    return () => poll.stop();
+    const stopSync = syncPollerWithPageActive(poll, isPageActive);
+    return () => {
+      stopSync();
+      poll.stop();
+    };
   });
 
   /** Only the latest load's answer is used (an older one that lands last is dropped). */

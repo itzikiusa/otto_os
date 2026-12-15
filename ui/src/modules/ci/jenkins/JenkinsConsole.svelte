@@ -22,6 +22,8 @@
   import { openExternal } from '../../../lib/external';
   import { announce, announceShown } from '../../../lib/announce.svelte';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { jenkinsApi } from '../../../lib/api/jenkins';
   import type { JenkinsController, JenkinsJobViewExt } from '../../../lib/api/types';
@@ -364,12 +366,10 @@
 
   // Strip every 15 s while visible (counts; details with the popover open); pinned facts every 4th tick.
   $effect(() => {
+    if (!isPageActive()) return;
     const id = ctrlKey;
     let tick = 0;
-    const p = pollWhileVisible((signal) => Promise.all([statusStore.load(id, !!popAnchor, isCtrl(id), signal), pane.pins.length && ++tick % 4 === 0 ? pane.loadPins(true) : null]).then(() => true), {
-      ms: 15_000,
-      immediate: false,
-    });
+    const p = pollWhileVisible((signal) => Promise.all([statusStore.load(id, !!popAnchor, isCtrl(id), signal), pane.pins.length && ++tick % 4 === 0 ? pane.loadPins(true) : null]).then(() => true), { ms: 15_000, immediate: false });
     return () => p.stop();
   });
 

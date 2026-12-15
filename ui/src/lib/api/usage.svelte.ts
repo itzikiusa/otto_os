@@ -89,6 +89,8 @@ class UsageStore {
   private autoRefreshPoll: Poller | null = null;
   /** Default auto-refresh cadence in ms (mirrors the Brokers panel pattern). */
   static readonly AUTO_REFRESH_MS = 60_000;
+  /** Warm-return SWR TTL for normal page opens (clear only on explicit Refresh). */
+  static readonly SUMMARY_SWR_MS = 30_000;
 
   /** Request token for summary fetches: clicking 90d then 7d must never let
    *  the slower 90-day response land last under the "7d" label (or into a
@@ -176,18 +178,30 @@ class UsageStore {
 
   /** Load status + (when available) the summary for the current window. The
    *  root-only system metrics load when the page shows System load
-   *  (`loadMetrics`), never on open. */
-  async loadAll(): Promise<void> {
+   *  (`loadMetrics`), never on open. Pass `{ force: false }` on normal mounts
+   *  to serve a fresh (<30 s) cached summary without wiping or waking ClickHouse. */
+  async loadAll(opts: { force?: boolean } = {}): Promise<void> {
+    const force = opts.force ?? true;
+    const key = this.summaryQuery();
+    if (!force) {
+      const cached = this.summaries.get(key);
+      const summaryFresh = !!cached && Date.now() - cached.at < UsageStore.SUMMARY_SWR_MS;
+      const budgetsFresh = !this.admin || (this.budgetsAt !== null && Date.now() - this.budgetsAt < UsageStore.SUMMARY_SWR_MS);
+      if (this.status?.available && summaryFresh && budgetsFresh) {
+        if (this.summary !== cached.value) this.acceptSummary(key, cached.value, cached.at);
+        this.loading = false;
+        return;
+      }
+    }
     const load = ++this.loadSeq;
     const mine = ++this.summarySeq;
-    this.summaries.clear();
+    if (force) this.summaries.clear();
     this.loading = true;
     const budgets = this.admin ? this.loadBudgets(false) : Promise.resolve();
     // Keep status + summary concurrent. An early scope click while status
     // is unknown cannot issue its own read, so re-check the query afterwards.
-    const key = this.summaryQuery();
     const pending = this.status?.available !== false
-      ? api.get<UsageSummary>(`/usage/summary?${key}`, undefined, { noDedupe: true })
+      ? api.get<UsageSummary>(`/usage/summary?${key}`, undefined, { noDedupe: force })
           .then((value) => ({ ok: true as const, value }), (err: unknown) => ({ ok: false as const, err }))
       : null;
     try {

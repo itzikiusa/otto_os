@@ -222,6 +222,11 @@ else
   run python3 scripts/repo-guards.py --only c0-bytes
 fi
 
+# Tier A deterministic performance regression guards (SQLite migration query
+# plans + cross-stack constant/AST ratchets, ~0.4s, zero compilation).
+step "perf regression guards (Tier A: SQLite plans + static ratchets)"
+run python3 scripts/perf-guards.py
+
 # Intra-doc links that point at renamed or deleted items (maintainability-3-11)
 # — only in --all (a full doc build is not cheap).
 if [ "$ALL" = 1 ]; then

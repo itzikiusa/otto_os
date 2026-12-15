@@ -267,6 +267,15 @@ pub fn fallback_dedupe_key(path: Option<&str>, line: Option<u32>, body: &str) ->
 // Repository
 // ---------------------------------------------------------------------------
 
+/// Aggregate readiness counts for a review (computed in 1 SQL query without
+/// decoding multi-KB `Finding` bodies/evidence).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReviewReadinessCounts {
+    pub total: u64,
+    pub unresolved: u64,
+    pub blockers: u64,
+}
+
 #[derive(Clone)]
 pub struct ReviewFindingsRepo {
     pool: DbPool,
@@ -799,6 +808,73 @@ impl ReviewFindingsRepo {
             .await
             .map_err(dberr("get full finding"))?;
         Self::row_to_full(&row)
+    }
+
+    /// Fetch multiple full workflow [`Finding`] rows by id in 1 batched SQLite
+    /// query (`json_each`), keyed by finding id.
+    pub async fn get_many_full(
+        &self,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Finding>> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let ids_json = serde_json::to_string(ids).map_err(|e| Error::Internal(e.to_string()))?;
+        let rows = sqlx::query(
+            "SELECT r.* FROM json_each(?1) ids JOIN review_findings r ON r.id = ids.value",
+        )
+        .bind(&ids_json)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("get many full findings"))?;
+        for row in &rows {
+            let f = Self::row_to_full(row)?;
+            out.insert(f.id.clone(), f);
+        }
+        Ok(out)
+    }
+
+    /// Compute `(total, unresolved, blockers)` for `review_id` in 1 SQL query
+    /// without transferring finding bodies/evidence, matching
+    /// [`Self::list_full_for_review`] for both occurrence-snapshot and legacy
+    /// reviews.
+    pub async fn readiness_counts(&self, review_id: &str) -> Result<ReviewReadinessCounts> {
+        let row: (i64, i64, i64) = sqlx::query_as(
+            "WITH has_occ AS (
+                 SELECT EXISTS(SELECT 1 FROM review_occurrences WHERE review_id = ?1 AND active = 1)
+                     OR EXISTS(SELECT 1 FROM review_prior_evidence WHERE review_id = ?1) AS snap
+             ),
+             src AS (
+                 SELECT r.status AS status,
+                        COALESCE(json_extract(o.observation, '$.severity'), r.severity) AS severity
+                   FROM review_occurrences o
+                   JOIN review_findings r ON r.id = o.finding_id
+                  WHERE (SELECT snap FROM has_occ) = 1
+                    AND o.review_id = ?1 AND o.active = 1
+                 UNION ALL
+                 SELECT r.status AS status, r.severity AS severity
+                   FROM review_findings r
+                  WHERE (SELECT snap FROM has_occ) = 0
+                    AND r.review_id = ?1
+             )
+             SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN COALESCE(status, 'open') NOT IN ('false_positive', 'verified', 'waived')
+                                      THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN COALESCE(status, 'open') NOT IN ('false_positive', 'verified', 'waived')
+                                       AND lower(trim(COALESCE(severity, 'info'))) IN ('critical', 'blocker', 'bug', 'high', 'error', 'major')
+                                      THEN 1 ELSE 0 END), 0)
+               FROM src",
+        )
+        .bind(review_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("review readiness counts"))?;
+        Ok(ReviewReadinessCounts {
+            total: row.0.max(0) as u64,
+            unresolved: row.1.max(0) as u64,
+            blockers: row.2.max(0) as u64,
+        })
     }
 
     /// List the full workflow findings for a review run (the board data).
@@ -1505,6 +1581,152 @@ mod tests {
         assert_eq!(
             compute_finding_fingerprint("r", 0, Some("./a.rs"), None, "k"),
             compute_finding_fingerprint("r", 0, Some("a.rs"), None, "k"),
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_counts_and_get_many_full_match_list_full_for_review() {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(false);
+        let pool: DbPool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap()
+            .into();
+        crate::migrator().run(pool.writer()).await.unwrap();
+        let repo = ReviewFindingsRepo::new(pool.clone());
+
+        // 1. Occurrence-backed review with mixed statuses & severities.
+        let mut ids = Vec::new();
+        for (idx, (sev, target_status)) in [
+            ("critical", FindingStatus::Open),
+            ("bug", FindingStatus::Accepted),
+            ("high", FindingStatus::Fixed),
+            ("high", FindingStatus::Verified),
+            ("medium", FindingStatus::Open),
+            ("low", FindingStatus::FalsePositive),
+            ("info", FindingStatus::Waived),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fp = format!("fp-{idx}");
+            let (f, _) = repo
+                .upsert(&NewFinding {
+                    review_id: "rev-occ",
+                    workspace_id: "ws1",
+                    repo_id: "r1",
+                    pr_number: Some(9),
+                    path: Some("a.rs"),
+                    line: Some(idx as i64 + 1),
+                    line_end: None,
+                    severity: sev,
+                    category: None,
+                    title: "T",
+                    body: "B",
+                    evidence: "E",
+                    agent_reasoning_summary: "R",
+                    suggested_fix: None,
+                    produced_by_agent: None,
+                    reviewer: "bot",
+                    fingerprint: &fp,
+                    run_id: "rev-occ",
+                })
+                .await
+                .unwrap();
+            if target_status != FindingStatus::Open {
+                match target_status {
+                    FindingStatus::Accepted => {
+                        repo.set_status(&f.id, FindingStatus::Accepted, "u")
+                            .await
+                            .unwrap();
+                    }
+                    FindingStatus::Fixed => {
+                        repo.set_status(&f.id, FindingStatus::Accepted, "u")
+                            .await
+                            .unwrap();
+                        repo.set_status(&f.id, FindingStatus::Fixed, "u")
+                            .await
+                            .unwrap();
+                    }
+                    FindingStatus::Verified => {
+                        repo.set_status(&f.id, FindingStatus::Accepted, "u")
+                            .await
+                            .unwrap();
+                        repo.set_status(&f.id, FindingStatus::Verified, "u")
+                            .await
+                            .unwrap();
+                    }
+                    other => {
+                        repo.set_status(&f.id, other, "u").await.unwrap();
+                    }
+                }
+            }
+            ids.push(f.id);
+        }
+
+        let counts = repo.readiness_counts("rev-occ").await.unwrap();
+        let full = repo.list_full_for_review("rev-occ").await.unwrap();
+        let is_unres = |s: FindingStatus| {
+            matches!(
+                s,
+                FindingStatus::Open | FindingStatus::Accepted | FindingStatus::Fixed
+            )
+        };
+        assert_eq!(counts.total, full.len() as u64);
+        assert_eq!(
+            counts.unresolved,
+            full.iter().filter(|f| is_unres(f.status)).count() as u64
+        );
+        assert_eq!(
+            counts.blockers,
+            full.iter()
+                .filter(|f| is_unres(f.status)
+                    && matches!(
+                        f.severity,
+                        FindingSeverity::Critical | FindingSeverity::High
+                    ))
+                .count() as u64
+        );
+        assert_eq!(
+            counts,
+            ReviewReadinessCounts {
+                total: 7,
+                unresolved: 4,
+                blockers: 3,
+            }
+        );
+
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let many = repo.get_many_full(&id_refs).await.unwrap();
+        assert_eq!(many.len(), ids.len());
+        for id in &ids {
+            assert!(many.contains_key(id));
+        }
+
+        // 2. Legacy review (rows in review_findings with no review_occurrences).
+        sqlx::query(
+            "INSERT INTO review_findings
+             (id, workspace_id, repo_id, pr_number, review_id, fingerprint,
+              severity, status, state, body, created_at, updated_at)
+             VALUES
+             ('leg-1', 'ws1', 'r1', 10, 'rev-leg', 'l1', 'blocker', 'open', 'open', 'b', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+             ('leg-2', 'ws1', 'r1', 10, 'rev-leg', 'l2', 'major', 'waived', 'open', 'b', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+             ('leg-3', 'ws1', 'r1', 10, 'rev-leg', 'l3', 'warn', 'fixed', 'open', 'b', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let leg = repo.readiness_counts("rev-leg").await.unwrap();
+        assert_eq!(
+            leg,
+            ReviewReadinessCounts {
+                total: 3,
+                unresolved: 2,
+                blockers: 1,
+            }
         );
     }
 }

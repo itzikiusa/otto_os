@@ -439,3 +439,49 @@ async fn cleaning_build_logs_forgets_the_builds_held_in_memory() {
     assert!(!std::sync::Arc::ptr_eq(&held, &again));
     assert!(log.exists());
 }
+
+#[test]
+fn single_pass_files_measure_matches_independent_walks_for_nested_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    put(&d.join("browser/chromium/bin/chrome"), &"a".repeat(8192), 1);
+    put(
+        &d.join("browser/ephemeral-udd/cache/blob"),
+        &"b".repeat(4096),
+        1,
+    );
+    put(&d.join("browser/profile/cookies"), &"c".repeat(2048), 1);
+    put(
+        &d.join("otto-runs/thread-flow-evidence/r1/log.txt"),
+        &"d".repeat(4096),
+        1,
+    );
+    put(&d.join("backups/snap.db"), &"e".repeat(16384), 1);
+
+    let claimed = [
+        "browser/chromium",
+        "browser/ephemeral-udd",
+        "otto-runs/thread-flow-evidence",
+        "backups",
+        "does-not-exist/nested",
+    ];
+    let measured = files::measure(d, &claimed);
+    for p in claimed {
+        assert_eq!(
+            measured.paths.get(p).copied().unwrap_or(0),
+            files::walk(&d.join(p)).bytes,
+            "claimed path {p} bytes must match independent walk"
+        );
+    }
+    let browser_top = measured
+        .top
+        .iter()
+        .find(|(n, _)| n == "browser")
+        .map(|(_, b)| *b)
+        .unwrap();
+    assert_eq!(browser_top, files::walk(&d.join("browser")).bytes);
+    assert!(
+        browser_top > measured.paths["browser/chromium"] + measured.paths["browser/ephemeral-udd"],
+        "browser top-level total includes unclaimed profile/"
+    );
+}

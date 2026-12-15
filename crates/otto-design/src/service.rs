@@ -1892,16 +1892,22 @@ impl DesignService {
         if ids.is_empty() {
             return Ok(report);
         }
-        // Publish pinned sets and artifact rows are fetched in batches once per
-        // pass, not per artifact.
+        // Publish pinned sets, artifact rows, version infos, and protected
+        // version sets are all fetched in batches once per pass (`2N -> 2`
+        // queries for version/protection checks, not per artifact).
         let (pins, artifacts) = tokio::try_join!(
             self.store.publish_pinned_index(),
             self.store.artifacts_by_ids(&ids),
         )?;
+        let artifact_ids: Vec<Id> = artifacts.iter().map(|a| a.id.clone()).collect();
+        let (mut infos_by_artifact, mut protected_by_artifact) = tokio::try_join!(
+            self.store.version_infos_batch(&artifact_ids),
+            self.store.protected_versions_batch(&artifacts, &pins),
+        )?;
         let mut all_doomed = Vec::new();
         for a in artifacts {
-            let infos = self.store.version_infos(&a.id).await?;
-            let protected = self.store.protected_versions_with(&a, &pins).await?;
+            let infos = infos_by_artifact.remove(&a.id).unwrap_or_default();
+            let protected = protected_by_artifact.remove(&a.id).unwrap_or_default();
             let mut doomed = retention::plan(&infos, &protected, window_secs);
             if let Some(cut) = older_than {
                 let old: HashSet<&str> = infos

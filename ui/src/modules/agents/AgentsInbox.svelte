@@ -29,7 +29,8 @@
   import { git } from '../../lib/stores/git.svelte';
   import { sessionOrder, applyOrder, applyTokenOrder } from '../../lib/stores/sessionOrder.svelte';
   import { sessionUsage } from '../../lib/stores/sessionUsage.svelte';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pollWhileVisible } from '../../lib/poll'; import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  import WindowedRows from '../../lib/components/WindowedRows.svelte'; const isPageActive = usePageActive();
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
@@ -124,12 +125,7 @@
   const manualSort = $derived(!multiWorkspace && sessionOrder.mode === 'manual');
   const tokensSort = $derived(!multiWorkspace && sessionOrder.mode === 'tokens' && canUsage && sessionUsage.available);
   // The 30-day rollup feeds the Tokens sort only; polled while it is on.
-  $effect(() => {
-    if (!tokensSort) return;
-    const wid = usageWs;
-    const p = pollWhileVisible(() => sessionUsage.loadWorkspace(wid), { ms: 60_000 });
-    return () => p.stop();
-  });
+  $effect(() => { if (!tokensSort) return; const wid = usageWs; const p = pollWhileVisible(() => sessionUsage.loadWorkspace(wid), { ms: 60_000 }); const stopSync = syncPollerWithPageActive(p, isPageActive); return () => { stopSync(); p.stop(); }; });
 
   const stale = $derived(events.state !== 'connected');
   const workspaceNames = $derived(new Map(ws.workspaces.map((w) => [w.id, w.name])));
@@ -673,23 +669,17 @@
             >
               {#snippet leading()}<ProjectBadge {name} />{/snippet}
               {#if expanded}
-                {#each group.rows as { session: s, child } (s.id)}<div data-session-id={s.id}>{@render row(s, false, child)}</div>{/each}
+                <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child })}<div data-session-id={s.id}>{@render row(s, false, child)}</div>{/snippet}</WindowedRows>
               {/if}
             </InboxFold>
-            <button
-              type="button"
-              class="icon-btn ai-ws-new reveal-on-hover"
-              aria-label="New session in {name}"
-              title="New session in {name}"
-              onclick={() => (group.key === SCRATCH_WORKSPACE_ID ? newScratchSession() : void newSessionIn(group.key))}
-            ><Icon name="plus" size={12} /></button>
+            <button type="button" class="icon-btn ai-ws-new reveal-on-hover" aria-label="New session in {name}" title="New session in {name}" onclick={() => (group.key === SCRATCH_WORKSPACE_ID ? newScratchSession() : void newSessionIn(group.key))}><Icon name="plus" size={12} /></button>
           </div>
         {:else if group.kind === 'status'}
           <InboxFold label={SESSION_LIST_STATUS_LABELS[group.key]} count={group.sessions.length} sticky>
-            {#each group.rows as { session: s, child } (s.id)}<div data-session-id={s.id}>{@render row(s, true, child)}</div>{/each}
+            <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child })}<div data-session-id={s.id}>{@render row(s, true, child)}</div>{/snippet}</WindowedRows>
           </InboxFold>
         {:else}
-          {#each group.rows as { session: s, child } (s.id)}<div data-session-id={s.id}>{@render row(s, true, child)}</div>{/each}
+          <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child })}<div data-session-id={s.id}>{@render row(s, true, child)}</div>{/snippet}</WindowedRows>
         {/if}
       {:else}
         {#if isFiltering()}

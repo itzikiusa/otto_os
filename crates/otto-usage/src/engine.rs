@@ -365,12 +365,29 @@ pub struct UsageEngine {
     /// No-keepalive HTTP client for background rollup refreshes over a
     /// [`crate::ClickHouseLease`] (never resets ClickHouse's idle clock).
     bg_http: reqwest::Client,
+    /// Wakes a deferred initial ClickHouse boot (`UsageEngine::start_deferred`)
+    /// early when an explicit foreground Usage/ClickHouse query arrives.
+    deferred_init_wake: Arc<tokio::sync::Notify>,
+    /// Becomes `true` once the initial ClickHouse bring-up attempt finishes
+    /// (or is cancelled on shutdown).
+    initial_init_done: Arc<AtomicBool>,
+    /// Broadcasts completion of the initial ClickHouse bring-up to on-demand
+    /// foreground callers waiting in [`Self::ensure_initial_start`].
+    initial_init_notify: Arc<tokio::sync::Notify>,
 }
 
 type SessionUsageMemo = HashMap<String, (u64, Option<SessionTotals>)>;
 const SESSION_USAGE_CACHE_MAX: usize = 256;
 
-type SidebarTotalsMemo = HashMap<u32, (std::time::Instant, Arc<Vec<SessionTotals>>)>;
+type SidebarTotalsMemo = HashMap<
+    u32,
+    (
+        std::time::Instant,
+        u64,
+        (chrono::NaiveDate, chrono::NaiveDate),
+        Arc<Vec<SessionTotals>>,
+    ),
+>;
 const SIDEBAR_TOTALS_TTL: Duration = Duration::from_secs(60);
 const SIDEBAR_TOTALS_MAX_STALE: Duration = Duration::from_secs(24 * 3600);
 
@@ -531,7 +548,34 @@ impl UsageEngine {
     /// Never fails — on any problem it stays a degraded (no-op) engine that can be
     /// revived later via [`Self::reinit`].
     pub async fn start(config: UsageConfig, data_dir: PathBuf) -> Arc<Self> {
+        Self::start_deferred(config, data_dir, Duration::ZERO).await
+    }
+
+    /// Daemon-boot constructor: defers embedded ClickHouse bring-up by 8 s
+    /// (unless `OTTO_E2E_FAST_TIMERS` or isolated E2E mode is active), waking
+    /// immediately on demand on the first foreground Usage/ClickHouse query.
+    pub async fn start_for_boot(config: UsageConfig, data_dir: PathBuf) -> Arc<Self> {
+        let delay = if std::env::var("OTTO_E2E_FAST_TIMERS").is_ok() || otto_core::e2e::isolated() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(8)
+        };
+        Self::start_deferred(config, data_dir, delay).await
+    }
+
+    /// Like [`Self::start`], but defers spawning embedded ClickHouse by
+    /// `initial_delay` so daemon boot dedicates 100% of CPU and disk I/O to
+    /// immediate user agent connections. Any explicit foreground ClickHouse
+    /// query cancels the delay and wakes startup immediately on demand;
+    /// shutting down before the delay elapses exits in ~0 ms without spawning
+    /// ClickHouse.
+    pub async fn start_deferred(
+        config: UsageConfig,
+        data_dir: PathBuf,
+        initial_delay: Duration,
+    ) -> Arc<Self> {
         let dirty_rollup_dates = Arc::new(std::sync::Mutex::new(RollupDirtyState::load(&data_dir)));
+        let is_deferred = !initial_delay.is_zero() && config.enabled;
         let engine = Arc::new(Self {
             inner: RwLock::new(Inner::default()),
             config: RwLock::new(config.clone()),
@@ -567,10 +611,30 @@ impl UsageEngine {
             rollup_backfilled: Arc::new(AtomicBool::new(false)),
             rollup_refresh_lock: tokio::sync::RwLock::new(()),
             bg_http: bg_http_client(),
+            deferred_init_wake: Arc::new(tokio::sync::Notify::new()),
+            initial_init_done: Arc::new(AtomicBool::new(!is_deferred)),
+            initial_init_notify: Arc::new(tokio::sync::Notify::new()),
         });
         let bg = Arc::clone(&engine);
         tokio::spawn(async move {
-            bg.reinit(config).await;
+            if is_deferred {
+                let notified = bg.deferred_init_wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !bg.recovery.shut_down.load(Ordering::SeqCst) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(initial_delay) => {}
+                        _ = notified => {}
+                    }
+                }
+            }
+            if !bg.recovery.shut_down.load(Ordering::SeqCst) {
+                bg.reinit(config).await;
+            }
+            if is_deferred {
+                bg.initial_init_done.store(true, Ordering::Release);
+                bg.initial_init_notify.notify_waiters();
+            }
         });
         recovery::spawn(Arc::downgrade(&engine), Arc::clone(&engine.recovery));
         // Self-heal watcher: when an insert path flags the server child as dead
@@ -817,6 +881,7 @@ impl UsageEngine {
     pub async fn shutdown(&self) {
         // No background retry may start a server after this.
         self.recovery.shut_down.store(true, Ordering::SeqCst);
+        self.deferred_init_wake.notify_waiters();
         let ch_opt = self.ch();
         let ch_running = ch_opt.as_ref().is_some_and(|ch| !ch.is_parked());
         if ch_running {
@@ -900,12 +965,33 @@ impl UsageEngine {
         self.inner.read().expect("usage inner lock").ch.clone()
     }
 
+    /// Wake a deferred initial ClickHouse startup on demand (e.g. when a user
+    /// opens the Usage dashboard or runs an explicit ClickHouse query during
+    /// the post-boot settle window) and wait briefly for bring-up to finish.
+    pub async fn ensure_initial_start(&self) {
+        if self.initial_init_done.load(Ordering::Acquire)
+            || !self.recording_enabled()
+            || self.recovery.shut_down.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let notified = self.initial_init_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        self.deferred_init_wake.notify_one();
+        if self.initial_init_done.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(15), notified).await;
+    }
+
     /// [`Self::ch`] for a foreground READ of `usage_events`: first has the
     /// writer flush what it buffered and waits (≤ READ_FLUSH_WAIT) for that,
     /// so the read sees the rows recorded before it (S9-303 — it used to only
     /// poke, and raced the flush it asked for). The read wakes a parked server
     /// anyway, so its flush may wake it too.
     async fn ch_read(&self) -> Option<Arc<ClickHouse>> {
+        self.ensure_initial_start().await;
         if let Err(e) = self.flush_ingestion().await {
             tracing::warn!("usage: pending journal rows: {e}");
         }
@@ -919,6 +1005,7 @@ impl UsageEngine {
     /// Dashboard totals must not acknowledge an update after a failed write.
     /// The background/best-effort readers can still use ch_read.
     async fn dashboard_read(&self) -> Result<Option<Arc<ClickHouse>>> {
+        self.ensure_initial_start().await;
         let pending = || {
             otto_core::Error::Upstream("Recent usage is still pending. Retry in a moment.".into())
         };
@@ -1439,6 +1526,7 @@ impl UsageEngine {
     /// Raw DDL/DML for sibling stores. Errors (instead of no-op) when the
     /// engine is degraded so callers can surface "usage engine offline".
     pub async fn exec_sql(&self, sql: &str) -> Result<()> {
+        self.ensure_initial_start().await;
         let Some(ch) = self.ch() else {
             return Err(otto_core::Error::Upstream("usage engine offline".into()));
         };
@@ -1473,10 +1561,25 @@ impl UsageEngine {
 
     /// Raw `SELECT … FORMAT JSONEachRow` passthrough.
     pub async fn query_rows(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
+        self.ensure_initial_start().await;
         let Some(ch) = self.ch() else {
             return Err(otto_core::Error::Upstream("usage engine offline".into()));
         };
         ch.query_rows(sql).await
+    }
+
+    /// Non-waking `SELECT … FORMAT JSONEachRow`: returns `Ok(None)` when
+    /// ClickHouse has not started yet (boot deferral), is offline, or is
+    /// idle-parked, without calling `ensure_initial_start()` or resetting the
+    /// idle-stop clock.
+    pub async fn query_rows_if_running(&self, sql: &str) -> Result<Option<Vec<serde_json::Value>>> {
+        let Some(ch) = self.ch() else {
+            return Ok(None);
+        };
+        let Some(_lease) = ch.try_keep_awake_background() else {
+            return Ok(None);
+        };
+        ch.query_rows_background(sql, false).await
     }
 
     // ── Config ───────────────────────────────────────────────────────────────
@@ -1669,7 +1772,13 @@ impl UsageEngine {
         self.totals_cache.lock().await.clear();
     }
 
-    fn store_sidebar_totals(&self, days: u32, rows: Arc<Vec<SessionTotals>>) {
+    fn store_sidebar_totals(
+        &self,
+        days: u32,
+        gen: u64,
+        day: (chrono::NaiveDate, chrono::NaiveDate),
+        rows: Arc<Vec<SessionTotals>>,
+    ) {
         let mut map = self
             .sidebar_totals_cache
             .lock()
@@ -1677,35 +1786,101 @@ impl UsageEngine {
         if map.len() >= LAST_TOTAL_WINDOWS && !map.contains_key(&days) {
             map.clear();
         }
-        map.insert(days, (std::time::Instant::now(), rows));
+        map.insert(days, (std::time::Instant::now(), gen, day, rows));
+    }
+
+    /// Non-waking per-session totals read (`wake: false`) for background/sidebar
+    /// surfaces. When ClickHouse is parked, returns the last cached rollup (if
+    /// any) without spawning ClickHouse or resetting its foreground idle clock.
+    async fn session_totals_non_waking(
+        &self,
+        days: u32,
+        otto_only: bool,
+    ) -> Result<Option<Arc<Vec<SessionTotals>>>> {
+        let Some(ch) = self.ch() else {
+            return Ok(None);
+        };
+        let key = (days, otto_only);
+        let last = || {
+            self.last_totals
+                .lock()
+                .expect("last totals lock")
+                .get(&key)
+                .filter(|value| value.day == totals_window_day())
+                .map(|value| Arc::clone(&value.rows))
+        };
+        if ch.is_parked() {
+            return Ok(last());
+        }
+        if let Err(e) = self.flush_ingestion_with(false).await {
+            tracing::debug!("usage: non-waking sidebar journal flush skipped: {e}");
+        }
+        if self.pending_legacy.load(Ordering::SeqCst) > 0 {
+            self.flush_sync.flush_and_wait(false, READ_FLUSH_WAIT).await;
+        }
+        let gen = self.usage_generation();
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
+            return Ok(Some(rows));
+        }
+        let _flight = self.totals_inflight.lock(&key).await;
+        let gen = self.usage_generation();
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
+            return Ok(Some(rows));
+        }
+        let _rollup_guard = match self.ensure_rollup_fresh_background(&ch, false).await? {
+            Some(g) => g,
+            None => return Ok(last()),
+        };
+        let raw = match ch
+            .query_rows_background(&session_totals_sql(days, otto_only), false)
+            .await?
+        {
+            Some(raw) => raw,
+            None => return Ok(last()),
+        };
+        drop(_rollup_guard);
+        let rows = Arc::new(decode_rows::<SessionTotals>(raw)?);
+        let mut memo = self.totals_cache.lock().await;
+        self.remember_totals(&mut memo, key, gen, &rows);
+        Ok(Some(rows))
     }
 
     /// Pre-warm the default 30-day sidebar rollup once ClickHouse comes up so
-    /// the first Agents sidebar query returns from memory.
+    /// the first Agents sidebar query returns from memory without waking a
+    /// parked server or resetting its foreground idle clock.
     pub async fn warm_sidebar_session_totals(self: &Arc<Self>) {
         if !self.available() {
             return;
         }
-        if let Ok(rows) = self.session_totals_shared(30, false).await {
-            self.store_sidebar_totals(30, rows);
+        let gen = self.usage_generation();
+        let day = totals_window_day();
+        if let Ok(Some(rows)) = self.session_totals_non_waking(30, false).await {
+            self.store_sidebar_totals(30, gen, day, rows);
         }
     }
 
     /// Daemon-wide `session_totals(days, false)` rollup owned by this engine,
-    /// cached for 60 s and served stale-while-revalidate up to 24 h while one
-    /// background task refreshes ClickHouse. Errors are not cached.
+    /// cached for 60 s and served stale-while-revalidate up to 24 h without
+    /// ever waking a parked ClickHouse server. When `usage_gen` has not moved
+    /// or ClickHouse is parked, serves cached totals directly. Explicit Usage
+    /// dashboard reads still wake ClickHouse via [`Self::session_totals_shared`].
     pub async fn sidebar_session_totals(
         self: &Arc<Self>,
         days: u32,
     ) -> Result<Arc<Vec<SessionTotals>>> {
+        let gen = self.usage_generation();
+        let today = totals_window_day();
         let cached = self
             .sidebar_totals_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&days)
-            .map(|(at, rows)| (at.elapsed(), Arc::clone(rows)));
-        if let Some((age, rows)) = cached {
-            if age < SIDEBAR_TOTALS_TTL {
+            .map(|(at, cgen, cday, rows)| (at.elapsed(), *cgen, *cday, Arc::clone(rows)));
+        if let Some((age, cached_gen, cached_day, rows)) = cached {
+            if age < SIDEBAR_TOTALS_TTL || (cached_gen == gen && cached_day == today) {
+                return Ok(rows);
+            }
+            if self.ch().is_none_or(|ch| ch.is_parked()) {
                 return Ok(rows);
             }
             if age < SIDEBAR_TOTALS_MAX_STALE {
@@ -1717,8 +1892,11 @@ impl UsageEngine {
                 if should_spawn {
                     let engine = Arc::clone(self);
                     tokio::spawn(async move {
-                        if let Ok(fresh) = engine.session_totals_shared(days, false).await {
-                            engine.store_sidebar_totals(days, fresh);
+                        let refresh_gen = engine.usage_generation();
+                        let refresh_day = totals_window_day();
+                        if let Ok(Some(fresh)) = engine.session_totals_non_waking(days, false).await
+                        {
+                            engine.store_sidebar_totals(days, refresh_gen, refresh_day, fresh);
                         }
                         engine
                             .sidebar_totals_refreshing
@@ -1730,9 +1908,13 @@ impl UsageEngine {
                 return Ok(rows);
             }
         }
-        let rows = self.session_totals_shared(days, false).await?;
-        self.store_sidebar_totals(days, Arc::clone(&rows));
-        Ok(rows)
+        match self.session_totals_non_waking(days, false).await? {
+            Some(rows) => {
+                self.store_sidebar_totals(days, gen, today, Arc::clone(&rows));
+                Ok(rows)
+            }
+            None => Ok(Arc::new(Vec::new())),
+        }
     }
 
     /// [`Self::session_totals`] without the copy: memoised for
@@ -4424,6 +4606,9 @@ mod writer_policy_tests {
             rollup_backfilled: Arc::new(AtomicBool::new(false)),
             rollup_refresh_lock: tokio::sync::RwLock::new(()),
             bg_http: bg_http_client(),
+            deferred_init_wake: Arc::new(tokio::sync::Notify::new()),
+            initial_init_done: Arc::new(AtomicBool::new(true)),
+            initial_init_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -4697,6 +4882,73 @@ mod writer_policy_tests {
         .unwrap();
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].session_id, "s-cached");
+    }
+
+    #[tokio::test]
+    async fn deferred_start_stays_idle_until_woken_or_shut_down() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = UsageConfig {
+            enabled: true,
+            retention_days: 30,
+            clickhouse_path: Some("/nonexistent/clickhouse-deferred-test".into()),
+            ..UsageConfig::default()
+        };
+        let engine = UsageEngine::start_deferred(
+            cfg.clone(),
+            tmp.path().to_path_buf(),
+            Duration::from_secs(60),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !engine.initial_init_done.load(Ordering::Acquire),
+            "deferred ClickHouse init must stay parked during settle window"
+        );
+        let t0 = std::time::Instant::now();
+        engine.ensure_initial_start().await;
+        assert!(
+            engine.initial_init_done.load(Ordering::Acquire),
+            "ensure_initial_start must wake deferred init immediately"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "on-demand wake must not wait for the 60 s defer timer"
+        );
+        engine.shutdown().await;
+
+        let engine2 =
+            UsageEngine::start_deferred(cfg, tmp.path().to_path_buf(), Duration::from_secs(60))
+                .await;
+        let t1 = std::time::Instant::now();
+        engine2.shutdown().await;
+        assert!(
+            t1.elapsed() < Duration::from_millis(200),
+            "shutdown during deferred ClickHouse window must return immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn perf_guard_query_rows_if_running_zero_clickhouse_boot_wakes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = UsageConfig {
+            enabled: true,
+            retention_days: 30,
+            clickhouse_path: Some("/nonexistent/clickhouse-perf-guard".into()),
+            ..UsageConfig::default()
+        };
+        let engine =
+            UsageEngine::start_deferred(cfg, tmp.path().to_path_buf(), Duration::from_secs(60))
+                .await;
+        let res = engine.query_rows_if_running("SELECT 1").await.unwrap();
+        assert!(
+            res.is_none(),
+            "query_rows_if_running must return None while ClickHouse is deferred/parked"
+        );
+        assert!(
+            !engine.initial_init_done.load(Ordering::Acquire),
+            "query_rows_if_running must trigger 0 ClickHouse boot wakes"
+        );
+        engine.shutdown().await;
     }
 }
 

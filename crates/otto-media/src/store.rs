@@ -391,22 +391,64 @@ impl MediaStore {
         limit: i64,
     ) -> Result<Vec<Media3dJob>> {
         let limit = limit.clamp(1, 200);
-        let rows = sqlx::query(
-            "SELECT * FROM media_3d_jobs
-             WHERE (? IS NULL OR workspace_id = ?)
-               AND (? IS NULL OR artifact_id = ? OR target_artifact_id = ? OR source_artifact_id = ?)
-             ORDER BY created_at DESC, id DESC
-             LIMIT ?",
-        )
-        .bind(workspace_id)
-        .bind(workspace_id)
-        .bind(artifact_id)
-        .bind(artifact_id)
-        .bind(artifact_id)
-        .bind(artifact_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
+        // Split optional filters into static SQL branches so SQLite hits
+        // `idx_media_3d_jobs_ws_created(workspace_id, created_at DESC, id DESC)`
+        // or `idx_media_3d_jobs_created(created_at DESC, id DESC)` without a
+        // full-table scan or temp B-tree sort.
+        let rows = match (workspace_id, artifact_id) {
+            (Some(ws), None) => {
+                sqlx::query(
+                    "SELECT * FROM media_3d_jobs
+                      WHERE workspace_id = ?
+                      ORDER BY created_at DESC, id DESC
+                      LIMIT ?",
+                )
+                .bind(ws)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+            }
+            (None, None) => {
+                sqlx::query(
+                    "SELECT * FROM media_3d_jobs
+                      ORDER BY created_at DESC, id DESC
+                      LIMIT ?",
+                )
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+            }
+            (Some(ws), Some(aid)) => {
+                sqlx::query(
+                    "SELECT * FROM media_3d_jobs
+                      WHERE workspace_id = ?
+                        AND (artifact_id = ? OR target_artifact_id = ? OR source_artifact_id = ?)
+                      ORDER BY created_at DESC, id DESC
+                      LIMIT ?",
+                )
+                .bind(ws)
+                .bind(aid)
+                .bind(aid)
+                .bind(aid)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+            }
+            (None, Some(aid)) => {
+                sqlx::query(
+                    "SELECT * FROM media_3d_jobs
+                      WHERE artifact_id = ? OR target_artifact_id = ? OR source_artifact_id = ?
+                      ORDER BY created_at DESC, id DESC
+                      LIMIT ?",
+                )
+                .bind(aid)
+                .bind(aid)
+                .bind(aid)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+            }
+        }
         .map_err(dberr("media.3d_jobs.list"))?;
         rows.iter().map(row_3d_job).collect()
     }

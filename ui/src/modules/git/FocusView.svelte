@@ -10,8 +10,7 @@
   import { untrack } from 'svelte';
   import { api } from '../../lib/api/client';
   import { getIssue, listIssueAccounts, myWork } from '../../lib/api/issues';
-  import { mapLimit } from '../../lib/poll';
-  import type { GitAccount, IssueAccount, IssueDetail, MyWorkIssue, PrListResp, PrSummary, Repo } from '../../lib/api/types';
+  import type { GitAccount, IssueAccount, IssueDetail, MyWorkIssue, PrSummary, Repo } from '../../lib/api/types';
   import { git } from '../../lib/stores/git.svelte';
   import { router } from '../../lib/router.svelte';
   import { openExternal } from '../../lib/external';
@@ -23,6 +22,7 @@
   import IssueHandoff from './IssueHandoff.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { emptyPrList, freshPrs, groupPrRowsByForge, minePrRows, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
+  import { fetchFocusPrs } from './focusPrLoader';
 
   let prRows = $state<PrRow[]>([]);
   let prsLoading = $state(true);
@@ -49,25 +49,23 @@
       const accs = await api.get<GitAccount[]>('/git/accounts', ctl.signal).catch(() => null);
       if (stale()) return;
       if (accs) myHandles = new Set(accs.map((a) => a.username.toLowerCase()).filter(Boolean));
-      const candidates = prCandidateRepos(git.allRepos); // linked repos only: 177 registered ≠ 177 requests
-      // At most 2 provider calls at a time on the background lane (r3-04-05).
-      const settled = await mapLimit(candidates, 2, async (repo): Promise<PromiseSettledResult<PrRow[]>> => {
-        if (stale()) return { status: 'fulfilled', value: [] };
-        try {
-          const page = await api.bg.get<PrListResp>(`/repos/${repo.id}/prs?state=open`, ctl.signal);
-          return { status: 'fulfilled', value: page.items.map((pr) => ({ repo, pr })) };
-        } catch (reason) {
-          return { status: 'rejected', reason };
-        }
+      const candidates = prCandidateRepos(git.allRepos);
+      const res = await fetchFocusPrs({
+        candidates,
+        force,
+        signal: ctl.signal,
+        isStale: stale,
+        bgGet: (path, sig) => api.bg.get(path, sig),
+        onIncremental: (rows, errors) => {
+          prRows = rows;
+          prErrors = errors;
+          if (rows.length > 0) prsLoading = false;
+        },
       });
-      if (stale()) return;
-      const rows: PrRow[] = [];
-      let errors = 0;
-      for (const s of settled) s.status === 'fulfilled' ? rows.push(...s.value) : errors++;
-      rows.sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
-      prErrors = errors;
-      prRows = rows;
-      savePrs(candidates, rows, errors, myHandles);
+      if (!res || stale()) return;
+      prErrors = res.errors;
+      prRows = res.rows;
+      savePrs(candidates, res.rows, res.errors, myHandles);
     } finally {
       if (prsAbort === ctl) prsAbort = null;
       if (!stale()) prsLoading = false;

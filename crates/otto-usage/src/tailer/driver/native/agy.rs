@@ -32,6 +32,10 @@ pub(super) struct FileState {
     pub mark: Mark,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Incremental read position: the highest `steps.idx` / `gen_metadata.idx`
 /// already parsed, plus the parse seed the rows below it established.
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -44,6 +48,11 @@ pub(super) struct Mark {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ts: Option<i64>,
+    /// True after journal compaction pruned historical `totals`/`aliases` for
+    /// this conversation. A resumed read then starts strictly past `steps`/`gens`
+    /// (`idx > hw`) rather than re-reading `REVISABLE_ROWS` below the mark.
+    #[serde(default, skip_serializing_if = "is_false")]
+    compacted: bool,
 }
 
 #[allow(clippy::disallowed_methods)] // Called only from spawn_blocking.
@@ -72,6 +81,42 @@ pub(super) fn discover(dirs: Vec<PathBuf>) -> Vec<(PathBuf, Fingerprint)> {
                 .map_or_else(|_| "-".to_owned(), |m| stamp(&m));
             files.push((path, format!("{}|{wal}", stamp(&meta))));
         }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+/// Stat ONLY the specific `.db` (or `.db-wal` → parent `.db`) paths reported
+/// by FSEvents instead of walking and stat-ing every conversation DB on disk.
+#[allow(clippy::disallowed_methods)] // Called only from spawn_blocking.
+pub(in super::super) fn stat_paths(paths: Vec<PathBuf>) -> Vec<(PathBuf, Fingerprint)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    for raw in paths {
+        let db_path = if raw.extension().is_some_and(|ext| ext == "db") {
+            raw
+        } else if raw
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".db-wal"))
+        {
+            let s = raw.to_string_lossy();
+            PathBuf::from(s.trim_end_matches("-wal"))
+        } else {
+            continue;
+        };
+        if !seen.insert(db_path.clone()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&db_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() < 100 {
+            continue;
+        }
+        let wal = std::fs::metadata(format!("{}-wal", db_path.display()))
+            .map_or_else(|_| "-".to_owned(), |m| stamp(&m));
+        files.push((db_path, format!("{}|{wal}", stamp(&meta))));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files
@@ -118,7 +163,15 @@ pub(super) async fn read(path: &Path, mark: &Mark) -> Result<Snapshot, sqlx::Err
         } else {
             mark.clone()
         };
-        let floor = |hw: Option<i64>| hw.map_or(i64::MIN, |h| h.saturating_sub(REVISABLE_ROWS));
+        let floor = |hw: Option<i64>| {
+            hw.map_or(i64::MIN, |h| {
+                if mark.compacted {
+                    h
+                } else {
+                    h.saturating_sub(REVISABLE_ROWS)
+                }
+            })
+        };
         let generations =
             sqlx::query("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx")
                 .bind(floor(mark.gens))
@@ -166,6 +219,7 @@ pub(super) async fn read(path: &Path, mark: &Mark) -> Result<Snapshot, sqlx::Err
                 gens: high(mark.gens, &generations),
                 model: seed.fallback_model,
                 ts: seed.first_step_ts_ms,
+                compacted: mark.compacted && steps.is_empty() && generations.is_empty(),
             },
         })
     }
@@ -560,5 +614,33 @@ mod tests {
         pool.close().await;
         writer.close().await.unwrap();
         let _ = tokio::fs::remove_dir_all(temp).await;
+    }
+
+    #[test]
+    fn perf_guard_agy_stat_paths_touches_only_dirty_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        // Create 60 conversation .db files on disk, but report only 1 dirty .db-wal event.
+        let mut all_dbs = Vec::with_capacity(60);
+        for i in 0..60usize {
+            let p = dir.path().join(format!("conv-{i:03}.db"));
+            std::fs::write(&p, vec![b'x'; 256]).unwrap();
+            all_dbs.push(p);
+        }
+        let dirty_wal = PathBuf::from(format!("{}-wal", all_dbs[7].display()));
+        std::fs::write(&dirty_wal, b"wal-bytes").unwrap();
+
+        // Passing duplicate dirty paths (.db + .db-wal + unrelated file) deduplicates to 1 DB
+        // (<= 2 metadata stats, <= 4 total, never O(N=60) directory walk).
+        let got = stat_paths(vec![
+            all_dbs[7].clone(),
+            dirty_wal,
+            dir.path().join("ignored.tmp"),
+        ]);
+        assert_eq!(
+            got.len(),
+            1,
+            "stat_paths must deduplicate and scope to dirty DB only"
+        );
+        assert_eq!(got[0].0, all_dbs[7]);
     }
 }

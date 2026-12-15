@@ -75,7 +75,7 @@ function openDb(): Promise<IDBDatabase | null> {
 }
 
 class ClipHistoryStore {
-  entries: ClipEntry[] = $state([]);
+  entries: ClipEntry[] = $state.raw([]);
   enabled = $state(loadEnabled());
   private loaded: Promise<void> | null = null;
   private guard: (() => boolean) | null = null;

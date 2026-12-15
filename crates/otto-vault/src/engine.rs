@@ -94,7 +94,7 @@ impl Drop for IndexRepair<'_> {
     fn drop(&mut self) {
         if !self.complete {
             self.state.invalidate();
-            self.state.links_dirty.store(true, Ordering::Relaxed);
+            self.state.mark_links_dirty_full();
             self.last_scan.store(0, Ordering::Relaxed);
             self.graph.fetch_add(1, Ordering::Relaxed);
         }
@@ -440,7 +440,39 @@ impl VaultEngine {
     }
 
     pub(crate) fn index_state(&self, id: i64) -> Arc<crate::index::IndexState> {
-        self.indexes.lock().unwrap().entry(id).or_default().clone()
+        let state = self.indexes.lock().unwrap().entry(id).or_default().clone();
+        state.touch();
+        state
+    }
+
+    /// Drop in-memory `VaultIndexes` (plus derived graph & switcher caches) for
+    /// vaults idle for at least 30 minutes. Re-hydrates on demand from SQLite
+    /// in `<10 ms`.
+    pub fn sweep_idle(&self) -> usize {
+        self.sweep_idle_with_ttl(std::time::Duration::from_secs(30 * 60))
+    }
+
+    pub fn sweep_idle_with_ttl(&self, ttl: std::time::Duration) -> usize {
+        let entries: Vec<(i64, Arc<crate::index::IndexState>)> = self
+            .indexes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&id, st)| (id, Arc::clone(st)))
+            .collect();
+        let mut evicted = 0usize;
+        for (id, state) in entries {
+            if state.try_evict_idle(ttl) {
+                evicted += 1;
+                let mut gc = self.graph_cache.lock().unwrap();
+                gc.remove(&id);
+                if gc.is_empty() {
+                    gc.shrink_to_fit();
+                }
+                self.search_index.evict_switcher(id);
+            }
+        }
+        evicted
     }
 
     /// Caller owns publication. Ordinary note updates never load global links.
@@ -475,7 +507,8 @@ impl VaultEngine {
             return Ok(false);
         }
         let mut records = Vec::with_capacity(notes.len());
-        let (mut added, mut graph_changed) = (false, false);
+        let mut added_paths = Vec::new();
+        let mut graph_changed = false;
         {
             let cached = state.cache.read().unwrap();
             let Some(index) = cached.as_ref() else {
@@ -487,15 +520,18 @@ impl VaultEngine {
                     link.dst_path = index.resolver.resolve(&note.row.path, &link.raw_target);
                 }
                 let sig = graph_sig(note);
-                added |= old.is_none();
+                if old.is_none() {
+                    added_paths.push(note.row.path.clone());
+                }
                 graph_changed |= old.and_then(|r| r.graph_sig) != Some(sig);
                 let mut record = crate::index::IndexRecord::from_prepared(note);
                 record.graph_sig = Some(sig);
                 records.push(record);
             }
         }
+        let added = !added_paths.is_empty();
         if added {
-            state.links_dirty.store(true, Ordering::Relaxed);
+            state.mark_links_added(added_paths);
         }
         // A failed batch transaction rolled back (DB not ahead of the
         // caches): publish note by note instead, so one bad file costs only
@@ -609,7 +645,7 @@ impl VaultEngine {
             }
         }
         if added && !reconcile_added {
-            state.links_dirty.store(true, Ordering::Relaxed);
+            state.mark_links_added(std::iter::once(note.row.path.clone()));
         }
         let sig = graph_sig(&note);
         let tl_sig = crate::graph_build::tags_links_sig(&note);
@@ -665,24 +701,36 @@ impl VaultEngine {
         id: i64,
         state: &crate::index::IndexState,
     ) -> Result<()> {
-        let rows = self.store.all_links_full(id).await?;
-        let changed = {
-            let cache = state.cache.read().unwrap();
-            let index = cache
-                .as_ref()
-                .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
-            rows.into_iter()
-                .filter_map(|(rowid, src, raw, dst)| {
-                    let next = index.resolver.resolve(&src, &raw);
-                    (next != dst).then_some((rowid, next))
-                })
-                .collect::<Vec<_>>()
-        };
-        if changed.is_empty() {
-            return Ok(());
+        if state.reconcile_full(&self.store, id).await? {
+            self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
         }
-        self.store.update_link_destinations(id, &changed).await?;
-        self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) async fn reconcile_dirty_links(
+        &self,
+        id: i64,
+        state: &crate::index::IndexState,
+    ) -> Result<()> {
+        if state.reconcile_dirty(&self.store, id).await? {
+            self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn reconcile_links_delta(
+        &self,
+        id: i64,
+        state: &crate::index::IndexState,
+        added: &[String],
+        removed: &[String],
+    ) -> Result<()> {
+        if state
+            .reconcile_delta(&self.store, id, added, removed)
+            .await?
+        {
+            self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -815,6 +863,9 @@ impl VaultEngine {
         let lock = self.scan_lock(id);
         let _guard = lock.lock().await;
         let v = self.store.get_vault(id).await?;
+        if v.scan_state != "idle" || v.last_scan_at.is_none() {
+            self.index_state(id).mark_links_dirty_full();
+        }
         let root = PathBuf::from(&v.root_path);
         if !root.is_dir() {
             self.quiet_scans.lock().unwrap().remove(&id);
@@ -1007,13 +1058,21 @@ impl VaultEngine {
             if verified.is_empty() {
                 continue;
             }
-            let added = state.cache.read().unwrap().as_ref().is_some_and(|cache| {
-                verified
-                    .iter()
-                    .any(|(rel, ..)| !cache.records.contains_key(rel))
-            });
-            if added {
-                state.links_dirty.store(true, Ordering::Relaxed);
+            let added_files: Vec<String> = state
+                .cache
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|cache| {
+                    verified
+                        .iter()
+                        .filter(|(rel, ..)| !cache.records.contains_key(rel))
+                        .map(|(rel, ..)| rel.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !added_files.is_empty() {
+                state.mark_links_added(added_files);
             }
             let mut repair = IndexRepair {
                 state: &state,
@@ -1071,7 +1130,7 @@ impl VaultEngine {
                 if notes.is_empty() && files.is_empty() {
                     continue;
                 }
-                state.links_dirty.store(true, Ordering::Relaxed);
+                state.mark_links_removed(notes.iter().chain(files.iter()).cloned());
                 let mut repair = IndexRepair {
                     state: &state,
                     last_scan: self.last_scan_cell(id),
@@ -1094,11 +1153,11 @@ impl VaultEngine {
                 repair.complete = true;
             }
         }
-        if state.links_dirty.load(Ordering::Relaxed) {
+        if state.links_dirty.load(Ordering::Acquire) {
             let _publication = state.publication.lock().await;
             state.check_active()?;
-            self.reconcile_links(id, &state).await?;
-            state.links_dirty.store(false, Ordering::Relaxed);
+            self.reconcile_dirty_links(id, &state).await?;
+            state.clear_links_dirty();
         }
         if incomplete {
             return Err(Error::Conflict(
@@ -1228,13 +1287,21 @@ impl VaultEngine {
                 state.check_active()?;
                 verified.retain(|(rel, ..)| !state.changed_since(rel, epoch));
                 if !verified.is_empty() {
-                    let added = state.cache.read().unwrap().as_ref().is_some_and(|cache| {
-                        verified
-                            .iter()
-                            .any(|(rel, ..)| !cache.records.contains_key(rel))
-                    });
-                    if added {
-                        state.links_dirty.store(true, Ordering::Relaxed);
+                    let added_files: Vec<String> = state
+                        .cache
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .map(|cache| {
+                            verified
+                                .iter()
+                                .filter(|(rel, ..)| !cache.records.contains_key(rel))
+                                .map(|(rel, ..)| rel.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !added_files.is_empty() {
+                        state.mark_links_added(added_files);
                     }
                     let mut repair = IndexRepair {
                         state: &state,
@@ -1282,7 +1349,7 @@ impl VaultEngine {
                 notes.retain(|rel| !state.changed_since(rel, epoch));
                 files.retain(|rel| !state.changed_since(rel, epoch));
                 if !notes.is_empty() || !files.is_empty() {
-                    state.links_dirty.store(true, Ordering::Relaxed);
+                    state.mark_links_removed(notes.iter().chain(files.iter()).cloned());
                     let mut repair = IndexRepair {
                         state: &state,
                         last_scan: self.last_scan_cell(id),
@@ -1305,11 +1372,11 @@ impl VaultEngine {
             }
         }
 
-        if state.links_dirty.load(Ordering::Relaxed) {
+        if state.links_dirty.load(Ordering::Acquire) {
             let _publication = state.publication.lock().await;
             state.check_active()?;
-            self.reconcile_links(id, &state).await?;
-            state.links_dirty.store(false, Ordering::Relaxed);
+            self.reconcile_dirty_links(id, &state).await?;
+            state.clear_links_dirty();
         }
 
         if incomplete {
@@ -2047,7 +2114,8 @@ impl VaultEngine {
             .expect("publication owns cache")
             .upsert(crate::index::IndexRecord::file(rel.clone()));
         if added {
-            self.reconcile_links(id, &state).await?;
+            self.reconcile_links_delta(id, &state, std::slice::from_ref(&rel), &[])
+                .await?;
         }
         self.generation(id).fetch_add(1, Ordering::Relaxed);
         repair.complete = true;
@@ -2157,9 +2225,17 @@ impl VaultEngine {
                     *state.disk_dir_children.lock().unwrap() = rebuild_disk_dir_children(&dirs);
                 }
             }
-            if !removed_notes.is_empty() {
-                self.reconcile_links(id, &state).await?;
-                self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+            if !removed_notes.is_empty() || !removed_files.is_empty() {
+                let removed_all: Vec<String> = removed_notes
+                    .iter()
+                    .chain(removed_files.iter())
+                    .cloned()
+                    .collect();
+                self.reconcile_links_delta(id, &state, &[], &removed_all)
+                    .await?;
+                if !removed_notes.is_empty() {
+                    self.graph_generation(id).fetch_add(1, Ordering::Relaxed);
+                }
             }
             self.generation(id).fetch_add(1, Ordering::Relaxed);
             Ok::<_, Error>(())
@@ -2319,7 +2395,7 @@ impl VaultEngine {
         // …and AFTER it: every rewritten raw is checked against this so a
         // shortened form can never land on a different note (a same-folder
         // or now-ambiguous basename wins over the moved target).
-        let mut ix_after = ix_before.clone();
+        let mut ix_after = (*ix_before).clone();
         for (old, new) in &moved {
             ix_after.remove(old);
             ix_after.insert(new.clone());
@@ -2506,7 +2582,23 @@ impl VaultEngine {
         id: i64,
         req: &SearchReq,
     ) -> Result<Vec<SearchHit>> {
-        Ok(self.search_page(ws, id, req).await?.hits)
+        self.search_with_opts(ws, id, req, SearchOpts::default())
+            .await
+    }
+
+    /// Like [`Self::search`], with caller-controlled options (e.g.
+    /// `include_snippets: false` to skip `.md` disk reads when the caller
+    /// discards snippets). Also skips the `search_index_status` query since
+    /// only hits are returned.
+    pub async fn search_with_opts(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+        opts: SearchOpts,
+    ) -> Result<Vec<SearchHit>> {
+        let (hits, _) = self.search_hits_inner(ws, id, req, opts).await?;
+        Ok(hits)
     }
 
     /// [`Self::search`] plus the index completeness the hits were drawn from.
@@ -2516,6 +2608,34 @@ impl VaultEngine {
         id: i64,
         req: &SearchReq,
     ) -> Result<SearchPage> {
+        self.search_page_with_opts(ws, id, req, SearchOpts::default())
+            .await
+    }
+
+    /// [`Self::search_page`] with caller-controlled [`SearchOpts`].
+    pub async fn search_page_with_opts(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+        opts: SearchOpts,
+    ) -> Result<SearchPage> {
+        let (hits, has_text) = self.search_hits_inner(ws, id, req, opts).await?;
+        let index = if !has_text {
+            None
+        } else {
+            self.search_index_status(id).await
+        };
+        Ok(SearchPage { hits, index })
+    }
+
+    async fn search_hits_inner(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+        opts: SearchOpts,
+    ) -> Result<(Vec<SearchHit>, bool)> {
         let v = self.get_scoped(ws, id).await?;
         self.ensure_fresh(id);
         let limit = if req.limit == 0 || req.limit > 200 {
@@ -2551,8 +2671,9 @@ impl VaultEngine {
             links_to: links_to.as_deref().filter(|l| !l.is_empty()),
         };
         use crate::store::SearchMode;
+        let has_text = !text.trim().is_empty();
         let mut fts_page = None;
-        let hits = if !text.trim().is_empty() && self.fts_ready().await {
+        let hits = if has_text && self.fts_ready().await {
             let expr = fts_expr(&text);
             let got = if expr.is_empty() {
                 Vec::new()
@@ -2572,7 +2693,7 @@ impl VaultEngine {
             } else {
                 got
             }
-        } else if !text.trim().is_empty() {
+        } else if has_text {
             self.store
                 .search_filtered(id, SearchMode::Like(&text), &filters, limit)
                 .await?
@@ -2591,15 +2712,12 @@ impl VaultEngine {
                 reserved,
             })
             .collect();
-        if let Some(expr) = fts_page {
-            self.fill_snippets(&v.root_path, &expr, &mut hits).await;
+        if opts.include_snippets {
+            if let Some(expr) = fts_page {
+                self.fill_snippets(&v.root_path, &expr, &mut hits).await;
+            }
         }
-        let index = if text.trim().is_empty() {
-            None
-        } else {
-            self.search_index_status(id).await
-        };
-        Ok(SearchPage { hits, index })
+        Ok((hits, has_text))
     }
 
     pub async fn switcher(self: &Arc<Self>, ws: &str, id: i64, q: &str) -> Result<Vec<SwitchHit>> {
@@ -3905,6 +4023,195 @@ mod asset_read_tests {
             .unwrap();
         assert_eq!(paths(links_to), vec!["ops/runbook.md"]);
     }
+
+    #[tokio::test]
+    async fn search_links_to_variants_and_skip_snippets_parity() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        std::fs::create_dir_all(root.join("svc/sub")).unwrap();
+        std::fs::create_dir_all(root.join("other/sub")).unwrap();
+        std::fs::write(
+            root.join("svc/sub/api.md"),
+            "---\ntype: service\nstatus: stable\n---\n# Service API\n\nPrimary endpoint specification.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("other/sub/api.md"),
+            "---\ntype: service\nstatus: draft\n---\n# Other API\n\nSecondary endpoint specification.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("caller-svc.md"),
+            "# Caller Svc\n\nLinks to [[svc/sub/api.md]] and [[ghost-target]].\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("caller-other.md"),
+            "# Caller Other\n\nLinks to [other](other/sub/api.md).\n",
+        )
+        .unwrap();
+
+        let pool = otto_state::db::test_pool().await;
+        let eng = Arc::new(VaultEngine::new(pool));
+        let v = eng
+            .register(
+                "ws1",
+                "Vault",
+                Some(root.to_str().unwrap().to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        eng.scan(v.id).await.unwrap();
+        let paths = |hits: Vec<SearchHit>| -> Vec<String> {
+            let mut p: Vec<String> = hits.into_iter().map(|h| h.path).collect();
+            p.sort();
+            p
+        };
+
+        // 1. Exact path with slash + .md
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:svc/sub/api.md".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-svc.md"]
+        );
+        // 2. Suffix path with slash + .md matches both svc/sub/api.md and other/sub/api.md
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:sub/api.md".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-other.md", "caller-svc.md"]
+        );
+        // 3. Path with slash, without .md
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:other/sub/api".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-other.md"]
+        );
+        // 4. Bare filename with .md and without .md
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:api.md".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-other.md", "caller-svc.md"]
+        );
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:api".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-other.md", "caller-svc.md"]
+        );
+        // 5. Unresolved raw_target match
+        assert_eq!(
+            paths(
+                eng.search(
+                    "ws1",
+                    v.id,
+                    &SearchReq {
+                        query: "links-to:ghost-target".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            ),
+            vec!["caller-svc.md"]
+        );
+        // 6. Creating ghost-target.md reconciles the unresolved link via indexed links_mentioning
+        eng.write_note(
+            "ws1",
+            v.id,
+            "ghost-target.md",
+            "# Ghost\n\nNow exists.\n",
+            None,
+        )
+        .await
+        .unwrap();
+        let out = eng.store.outgoing(v.id, "caller-svc.md").await.unwrap();
+        assert!(
+            out.iter().any(|l| l.raw_target == "ghost-target"
+                && l.dst_path.as_deref() == Some("ghost-target.md")),
+            "newly created note should resolve existing link via links_mentioning: {out:?}"
+        );
+
+        // 7. include_snippets: false skips disk reads (leaves snippets empty & does not touch snippet_cache)
+        let req = SearchReq {
+            query: "endpoint".into(),
+            limit: 10,
+            ..Default::default()
+        };
+        let fast_hits = eng
+            .search_with_opts(
+                "ws1",
+                v.id,
+                &req,
+                SearchOpts {
+                    include_snippets: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fast_hits.len(), 2);
+        assert!(
+            fast_hits.iter().all(|h| h.snippet.is_empty()),
+            "include_snippets=false must not read snippets: {fast_hits:?}"
+        );
+        assert!(
+            eng.search_index.snippet_cache.lock().unwrap().is_empty(),
+            "include_snippets=false must not touch fill_snippets / snippet_cache"
+        );
+        // With snippets enabled, same hit paths & populated snippets
+        let full_hits = eng.search("ws1", v.id, &req).await.unwrap();
+        assert_eq!(paths(fast_hits), paths(full_hits.clone()));
+        assert!(full_hits.iter().any(|h| !h.snippet.is_empty()));
+    }
 }
 
 #[derive(Debug, Default)]
@@ -4065,5 +4372,34 @@ mod graph_json_tests {
         assert!(results
             .iter()
             .all(|b| b.as_ptr() == first_ptr && !b.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn sweep_idle_drops_vault_indexes_and_rehydrates_on_demand() {
+        let engine = VaultEngine::new(otto_state::db::test_pool().await);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.md"), "# Idle Evict\nhello").unwrap();
+        let id = engine
+            .store
+            .create_vault("ws", "Idle", dir.path().to_str().unwrap(), false)
+            .await
+            .unwrap();
+        engine.scan(id).await.unwrap();
+        // Hydrate index cache.
+        let state = engine.index_state(id);
+        state.ensure(&engine.store, id).await.unwrap();
+        assert!(state.cache.read().unwrap().is_some());
+        // With large TTL, active vault stays resident.
+        assert_eq!(
+            engine.sweep_idle_with_ttl(std::time::Duration::from_secs(3600)),
+            0
+        );
+        assert!(state.cache.read().unwrap().is_some());
+        // With zero TTL, derived VaultIndexes are dropped to reclaim RSS.
+        assert_eq!(engine.sweep_idle_with_ttl(std::time::Duration::ZERO), 1);
+        assert!(state.cache.read().unwrap().is_none());
+        // Next read transparently re-hydrates from SQLite.
+        state.ensure(&engine.store, id).await.unwrap();
+        assert!(state.cache.read().unwrap().is_some());
     }
 }

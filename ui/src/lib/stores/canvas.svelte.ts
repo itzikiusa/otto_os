@@ -34,7 +34,7 @@ export interface CanvasTurn {
 
 
 class CanvasStore {
-  scenes = $state<CanvasSceneSummary[]>([]);
+  scenes = $state.raw<CanvasSceneSummary[]>([]);
   listLoading = $state(false);
   listError = $state<string | null>(null);
 
@@ -56,7 +56,7 @@ class CanvasStore {
   provider = $state<string>(defaultAgentProvider());
   /** Lightweight inline conversation with the canvas agent (client-side; the
    *  diagram is the durable artifact, persisted server-side). */
-  convo = $state<CanvasTurn[]>([]);
+  convo = $state.raw<CanvasTurn[]>([]);
   /** A scene id to auto-open once the Canvas module mounts (deep-link from e.g.
    *  the Discovery-Chat "Open in Canvas" action). CanvasPage consumes + clears it. */
   pendingOpenId = $state<string | null>(null);

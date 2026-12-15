@@ -96,33 +96,33 @@ class AwsStore {
   statusLoaded = $state(false);
   installBusy = $state(false);
 
-  accounts: AwsAccount[] = $state([]);
+  accounts: AwsAccount[] = $state.raw([]);
   readonly accountLabels = $derived(connectionLabels(this.accounts, a => a.region || a.environment));
   accountsLoading = $state(false);
   accountsLoaded = $state(false);
   accountsError = $state('');
 
-  regions: AwsRegion[] = $state([]);
+  regions: AwsRegion[] = $state.raw([]);
 
   /** account id → last permission probe (seeded from the account row). */
-  permissions: Record<Id, AwsPermissions> = $state({});
+  permissions: Record<Id, AwsPermissions> = $state.raw({});
   permLoading: Record<Id, boolean> = $state({});
 
   /** The open "Sign in" sheet — the `aws sso login` PTY session for an account. */
   login: { accountId: Id; sessionId: Id } | null = $state(null);
 
   // --- per-service caches (keyed by account id, or `${account}:${region}`) ---
-  s3Buckets: Record<Id, S3Bucket[]> = $state({});
-  sqsQueues: Record<Id, SqsQueue[]> = $state({});
+  s3Buckets: Record<Id, S3Bucket[]> = $state.raw({});
+  sqsQueues: Record<Id, SqsQueue[]> = $state.raw({});
   /** queue url → attributes (approx counts). */
-  sqsAttrs: Record<string, SqsQueueAttributesResp> = $state({});
-  ec2: Record<string, Ec2Instance[]> = $state({});
-  eks: Record<string, EksClusterSummary[]> = $state({});
-  rds: Record<string, RdsInstance[]> = $state({});
+  sqsAttrs: Record<string, SqsQueueAttributesResp> = $state.raw({});
+  ec2: Record<string, Ec2Instance[]> = $state.raw({});
+  eks: Record<string, EksClusterSummary[]> = $state.raw({});
+  rds: Record<string, RdsInstance[]> = $state.raw({});
   /** `${account}:all` fan-outs → the regions that failed (shown inline). */
-  regionErrors: Record<string, AwsRegionError[]> = $state({});
+  regionErrors: Record<string, AwsRegionError[]> = $state.raw({});
   /** Keyed `${account}:${region}` (A-1: workgroups/catalogs are per region). */
-  athena: Record<string, AthenaCatalog> = $state({});
+  athena: Record<string, AthenaCatalog> = $state.raw({});
 
   private installTimer: ReturnType<typeof setTimeout> | null = null;
 

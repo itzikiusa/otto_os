@@ -71,12 +71,6 @@ fn validate_scope(req: &ExportRequest) -> ApiResult<()> {
         )),
     }
 }
-fn in_scope(req: &ExportRequest, id: &str, workspace: Option<&str>) -> bool {
-    (req.connection_ids.is_empty() || req.connection_ids.iter().any(|c| c == id))
-        && (req.scope == "all"
-            || workspace.is_none()
-            || workspace.is_some_and(|id| req.workspace_ids.iter().any(|w| w == id)))
-}
 
 pub async fn export_connections(
     State(ctx): State<ServerCtx>,
@@ -97,43 +91,18 @@ pub async fn export_connections(
             .get(wid)
             .await?;
     }
-    let rows: Vec<(Id, Option<Id>)> =
-        sqlx::query_as("SELECT id,workspace_id FROM connections ORDER BY name,id LIMIT 10001")
-            .fetch_all(&ctx.pool)
-            .await
-            .map_err(|_| {
-                ApiError(Error::Internal(
-                    "Could not enumerate connection profiles".into(),
-                ))
-            })?;
-    if rows.len() > 10000 {
-        return Err(invalid("Connection export exceeds 10,000 profiles"));
-    }
-    let mut profiles = Vec::new();
-    let mut bytes = 0;
-    for (id, workspace) in rows {
-        if !in_scope(&req, &id, workspace.as_deref()) {
-            continue;
-        }
-        let mut profile = ctx.connections.export_profile(&id, &user.id, false).await?;
-        let kind = profile.record["kind"].as_str().unwrap_or("");
-        if req.include_passwords && (format.kinds.contains(&"*") || format.kinds.contains(&kind)) {
-            profile = ctx.connections.export_profile(&id, &user.id, true).await?;
-        }
-        if !in_scope(&req, &id, profile.record["workspace_id"].as_str()) {
-            continue;
-        }
-        bytes +=
-            profile.record.to_string().len() + profile.password.as_ref().map_or(0, String::len);
-        if bytes > 32 * 1024 * 1024 {
-            return Err(invalid(
-                "Connection export exceeds 32 MiB; select fewer workspaces",
-            ));
-        }
-        profiles.push(profile);
-    }
+    let profiles = ctx
+        .connections
+        .export_profiles_batch(
+            &user.id,
+            req.scope == "all",
+            &req.workspace_ids,
+            &req.connection_ids,
+            req.include_passwords,
+            &format.kinds,
+        )
+        .await?;
     let result = conn_export::render(&req.format, profiles, req.include_passwords)?;
-    fresh_root(&ctx, &user.id).await?;
     // Only counts and explicit options enter audit; never profile parameters,
     // generated content, credential references, or passwords.
     super::backup::record_action(&ctx,&user.id,"connections.export",None,Some(serde_json::json!({
@@ -150,6 +119,12 @@ pub async fn export_connections(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn in_scope(req: &ExportRequest, id: &str, workspace: Option<&str>) -> bool {
+        (req.connection_ids.is_empty() || req.connection_ids.iter().any(|c| c == id))
+            && (req.scope == "all"
+                || workspace.is_none()
+                || workspace.is_some_and(|id| req.workspace_ids.iter().any(|w| w == id)))
+    }
     #[test]
     fn selected_workspaces_include_globals_but_never_other_workspaces() {
         let req = ExportRequest {

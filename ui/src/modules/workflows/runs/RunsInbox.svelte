@@ -8,6 +8,7 @@
   import { api } from '../../../lib/api/client';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { liveQuery, type LiveEvent } from '../../../lib/live';
+  import { syncPollerWithPageActive, usePageActive } from '../../../lib/pageActive.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { now as clockNow, nowMinute } from '../../../lib/stores/now.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
@@ -37,6 +38,7 @@
     refreshKey?: number;
   }
   let { workspaceId, restore, query = $bindable(), statusFilter = $bindable(), active, workflows, onopen, onworkflow, onagain, menu, onrun, onnewworkflow, workflowFilter = $bindable(null), refreshKey = 0 }: Props = $props();
+  const isPageActive = usePageActive();
 
   const unread = seenRuns();
   onDestroy(markInboxSeen);
@@ -163,7 +165,11 @@
         }
       },
     });
-    return () => poller.stop();
+    const stopSync = syncPollerWithPageActive(poller, isPageActive);
+    return () => {
+      stopSync();
+      poller.stop();
+    };
   });
 
   async function more(): Promise<void> {

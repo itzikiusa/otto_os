@@ -29,7 +29,8 @@ use crate::{forward_host, free_local_port, jump_args, ssh_target, SshTunnelConfi
 
 /// How long an unused bastion ControlMaster (zero active forwards) stays warm
 /// before the idle reaper shuts it down cleanly with `ssh -O exit`.
-const MUX_IDLE_TTL: Duration = Duration::from_secs(600);
+/// Aligned with `TUNNEL_IDLE_TTL` (1,800 s) so idle bastions aren't reaped early.
+const MUX_IDLE_TTL: Duration = Duration::from_secs(1800);
 /// Startup timeout for a new bastion ControlMaster.
 const MASTER_START_TIMEOUT: Duration = Duration::from_secs(12);
 /// Timeout for a control command (`-O forward`, `-O cancel`, `-O exit`).
@@ -462,8 +463,23 @@ impl Drop for MuxForward {
 }
 
 /// Build `ssh` arguments for a private bastion ControlMaster.
-pub(crate) fn master_args(cfg: &SshTunnelConfig, ctl_path: &Path) -> Vec<String> {
+///
+/// Uses `-v` (OpenSSH `DEBUG1`) rather than `LogLevel=ERROR` so `StderrTap`
+/// receives the readiness lines (`setting up multiplex master socket`,
+/// `Entering interactive session.`, `Local forwarding listening on ...`)
+/// immediately instead of polling `try_exists` every 15 ms; `StderrTap` drops
+/// `debug*` lines from user-facing error buffers.
+///
+/// When `initial_forward` is `Some((flag, spec))`, the initial `-L`/`-D`
+/// forward is opened directly on the master process, eliminating the second
+/// `ssh -S <ctl> -O forward` spawn on cold bastions.
+pub(crate) fn master_args(
+    cfg: &SshTunnelConfig,
+    ctl_path: &Path,
+    initial_forward: Option<(&str, &str)>,
+) -> Vec<String> {
     let mut args = vec![
+        "-v".into(),
         "-N".into(),
         "-M".into(),
         "-S".into(),
@@ -484,8 +500,6 @@ pub(crate) fn master_args(cfg: &SshTunnelConfig, ctl_path: &Path) -> Vec<String>
         "ServerAliveInterval=15".into(),
         "-o".into(),
         "ServerAliveCountMax=2".into(),
-        "-o".into(),
-        "LogLevel=ERROR".into(),
         "-p".into(),
         cfg.port.to_string(),
     ];
@@ -499,6 +513,10 @@ pub(crate) fn master_args(cfg: &SshTunnelConfig, ctl_path: &Path) -> Vec<String>
     }
     if let Some(jump) = cfg.jump() {
         args.extend(jump_args(jump, identity));
+    }
+    if let Some((flag, spec)) = initial_forward {
+        args.push(flag.into());
+        args.push(spec.into());
     }
     args.push("--".into());
     args.push(ssh_target(cfg));
@@ -598,9 +616,24 @@ impl MuxPool {
         count
     }
 
+    /// Return the live ControlMaster socket path for `cfg` if one is already
+    /// warm in this pool (zero spawns, `<1 µs`). Touches `last_used` so the
+    /// idle reaper keeps it warm for the attaching terminal/SFTP client.
+    pub(crate) fn existing_control_path(&self, cfg: &SshTunnelConfig) -> Option<PathBuf> {
+        let key = BastionKey::from_config(cfg);
+        let masters = self.masters.lock().unwrap_or_else(|e| e.into_inner());
+        let master = masters.get(&key)?;
+        if master.is_alive() {
+            master.touch();
+            Some(master.ctl_path.clone())
+        } else {
+            None
+        }
+    }
+
     /// Acquire a refcounted lease on a live ControlMaster for `cfg`, starting
     /// one with single-flight coordination per [`BastionKey`] if needed.
-    async fn lease_master(
+    pub(crate) async fn lease_master(
         &self,
         cfg: &SshTunnelConfig,
     ) -> std::result::Result<MuxLease, MuxOpenError> {
@@ -628,7 +661,7 @@ impl MuxPool {
             old.shutdown().await;
         }
 
-        let master = Arc::new(self.start_master(cfg, &key).await?);
+        let master = Arc::new(self.start_master(cfg, &key, None).await?);
         let lease = master.acquire_lease();
         self.masters
             .lock()
@@ -658,6 +691,7 @@ impl MuxPool {
         &self,
         cfg: &SshTunnelConfig,
         key: &BastionKey,
+        initial_forward: Option<(&str, &str)>,
     ) -> std::result::Result<MuxMaster, MuxOpenError> {
         let dir_override = self.dir_override.clone();
         let dir = tokio::task::spawn_blocking(move || ensure_mux_dir(dir_override.as_deref()))
@@ -666,7 +700,7 @@ impl MuxPool {
             .map_err(MuxOpenError::Fallback)?;
         let ctl_path = next_socket_path(&dir, key);
         let target = ssh_target(cfg);
-        let args = master_args(cfg, &ctl_path);
+        let args = master_args(cfg, &ctl_path, initial_forward);
 
         let mut cmd = Command::new(&self.program);
         cmd.args(&args)
@@ -780,8 +814,50 @@ impl MuxPool {
         forward_flag: &'static str,
         build_spec: impl Fn(u16) -> String,
     ) -> std::result::Result<(MuxForward, u16), MuxOpenError> {
-        let lease = self.lease_master(cfg).await?;
+        let key = BastionKey::from_config(cfg);
         let target = ssh_target(cfg);
+
+        // Fast path: warm master already exists → attach `-L`/`-D` via `-O forward`.
+        let lease = if let Some(lease) = self.try_lease_existing(&key) {
+            lease
+        } else {
+            // Single-flight cold startup: pass the initial `-L`/`-D` forward
+            // directly on `start_master` so cold bastions pay 1 `ssh` spawn
+            // instead of 2 (`-M` + `-O forward`).
+            let _guard = self.gates.lock(&key).await;
+            if let Some(lease) = self.try_lease_existing(&key) {
+                lease
+            } else {
+                let old = self
+                    .masters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                if let Some(old) = old {
+                    old.shutdown().await;
+                }
+                let local_port = free_local_port().await.map_err(MuxOpenError::Fatal)?;
+                let forward_spec = build_spec(local_port);
+                let master = Arc::new(
+                    self.start_master(cfg, &key, Some((forward_flag, forward_spec.as_str())))
+                        .await?,
+                );
+                let lease = master.acquire_lease();
+                self.masters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, master);
+                return Ok((
+                    MuxForward {
+                        lease,
+                        forward_flag,
+                        forward_spec,
+                        target,
+                    },
+                    local_port,
+                ));
+            }
+        };
 
         const ATTEMPTS: usize = 3;
         let mut last_err = None;

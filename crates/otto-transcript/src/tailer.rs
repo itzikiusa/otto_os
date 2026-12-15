@@ -7,12 +7,13 @@
 //! this every 700 ms per live session.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::Value;
 
-use crate::records::parse_line;
+use crate::records::{parse_line_bytes, trim_ascii_whitespace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -47,6 +48,35 @@ pub struct Tailer {
     /// next poll.
     pub partial_line: Vec<u8>,
     last_stamp: Option<FileStamp>,
+}
+
+/// Outcome of one raw-line poll: carries complete non-blank trimmed line
+/// slices alongside their exact file byte offsets without constructing
+/// `serde_json::Value` DOMs (allowing callers to fast-skip sidecars and record
+/// exact byte offsets for O(1) `b:<offset>` paging).
+#[derive(Debug, Default)]
+pub struct RawTailDelta {
+    buf: Vec<u8>,
+    spans: Vec<(u64, Range<usize>)>,
+    /// The file got shorter (replaced/truncated) — the caller must throw away
+    /// everything it folded and start over.
+    pub restarted: bool,
+}
+
+impl RawTailDelta {
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        self.spans
+            .iter()
+            .map(|(off, range)| (*off, &self.buf[range.clone()]))
+    }
 }
 
 /// Outcome of one poll.
@@ -108,13 +138,50 @@ impl Tailer {
         self.poll_prefix(end as usize, max_records, Some(end))
     }
 
+    /// Raw-line counterpart of [`Self::poll_up_to`]: yields `(byte_offset, &[u8])`
+    /// slices without eager `serde_json::Value` DOM parsing.
+    pub fn poll_raw_up_to(
+        &mut self,
+        end: u64,
+        max_records: usize,
+    ) -> std::io::Result<RawTailDelta> {
+        self.poll_raw_prefix(end as usize, max_records, Some(end))
+    }
+
+    /// Raw-line counterpart of [`Self::poll_limited`].
+    pub fn poll_raw_limited(
+        &mut self,
+        max_bytes: usize,
+        max_records: usize,
+    ) -> std::io::Result<RawTailDelta> {
+        self.poll_raw_prefix(max_bytes, max_records, None)
+    }
+
+    /// Raw-line counterpart of [`Self::poll`].
+    pub fn poll_raw(&mut self) -> std::io::Result<RawTailDelta> {
+        self.poll_raw_limited(usize::MAX, usize::MAX)
+    }
+
     fn poll_prefix(
         &mut self,
         max_bytes: usize,
         max_records: usize,
         end: Option<u64>,
     ) -> std::io::Result<TailDelta> {
-        let mut out = TailDelta::default();
+        let raw = self.poll_raw_prefix(max_bytes, max_records, end)?;
+        Ok(TailDelta {
+            records: raw.iter().map(|(_, line)| parse_line_bytes(line)).collect(),
+            restarted: raw.restarted,
+        })
+    }
+
+    fn poll_raw_prefix(
+        &mut self,
+        max_bytes: usize,
+        max_records: usize,
+        end: Option<u64>,
+    ) -> std::io::Result<RawTailDelta> {
+        let mut out = RawTailDelta::default();
         if self.last_stamp.is_some() {
             match std::fs::metadata(&self.path) {
                 Ok(meta) if self.is_unchanged(&meta) => return Ok(out),
@@ -165,27 +232,49 @@ impl Tailer {
         let mut fresh = Vec::new();
         f.take((len - self.offset).min(remaining.saturating_add(1) as u64))
             .read_to_end(&mut fresh)?;
-        if fresh.len() > remaining || fresh.iter().filter(|b| **b == b'\n').count() > max_records {
+        if fresh.len() > remaining || memchr::memchr_iter(b'\n', &fresh).count() > max_records {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::OutOfMemory,
                 "transcript tail record budget",
             ));
         }
+        // Exact file offset of `buf[0]` (the start of the carried partial line,
+        // or the first newly read byte when no partial line was buffered).
+        let buf_base = self.offset.saturating_sub(self.partial_line.len() as u64);
         // The offset tracks every byte READ; the partial line is carried in
         // memory, not re-read.
         self.offset += fresh.len() as u64;
         self.last_stamp = (self.offset == stamp.len).then_some(stamp);
         let mut buf = std::mem::take(&mut self.partial_line);
         buf.extend_from_slice(&fresh);
-        match buf.iter().rposition(|b| *b == b'\n') {
-            Some(nl) => {
-                let text = String::from_utf8_lossy(&buf[..=nl]);
-                out.records = text
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .map(parse_line)
-                    .collect();
-                self.partial_line = buf[nl + 1..].to_vec();
+        match memchr::memrchr(b'\n', &buf) {
+            Some(last_nl) => {
+                self.partial_line = buf[last_nl + 1..].to_vec();
+                buf.truncate(last_nl + 1);
+                let mut pos = 0usize;
+                for nl in memchr::memchr_iter(b'\n', &buf) {
+                    let line_start = pos;
+                    let mut line = &buf[pos..nl];
+                    pos = nl + 1;
+                    if line.last() == Some(&b'\r') {
+                        line = &line[..line.len() - 1];
+                    }
+                    let trimmed = trim_ascii_whitespace(line);
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if !trimmed[0].is_ascii()
+                        && std::str::from_utf8(trimmed).is_ok_and(|s| s.trim().is_empty())
+                    {
+                        continue;
+                    }
+                    let trim_start = trimmed.as_ptr() as usize - buf.as_ptr() as usize;
+                    out.spans.push((
+                        buf_base + line_start as u64,
+                        trim_start..trim_start + trimmed.len(),
+                    ));
+                }
+                out.buf = buf;
             }
             None => self.partial_line = buf,
         }
@@ -299,5 +388,36 @@ mod tests {
         let delta = t.poll().unwrap();
         assert!(delta.restarted);
         assert_eq!(delta.records.len(), 2);
+    }
+
+    #[test]
+    fn poll_raw_reports_exact_byte_offsets_across_partial_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("raw.jsonl");
+        let l0 = b"{\"type\":\"a\"}\n";
+        let l1_part1 = b"{\"type\":\"b\"";
+        let l1_part2 = b",\"n\":2}\n";
+        let l2 = b"   \n{\"type\":\"c\"}\n";
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(l0).unwrap();
+        f.write_all(l1_part1).unwrap();
+        let mut t = Tailer::new(&p);
+        let d1 = t.poll_raw().unwrap();
+        let items1: Vec<(u64, &[u8])> = d1.iter().collect();
+        assert_eq!(items1, vec![(0, &b"{\"type\":\"a\"}"[..])]);
+
+        f.write_all(l1_part2).unwrap();
+        f.write_all(l2).unwrap();
+        let d2 = t.poll_raw().unwrap();
+        let items2: Vec<(u64, &[u8])> = d2.iter().collect();
+        let off1 = l0.len() as u64;
+        let off2 = off1 + (l1_part1.len() + l1_part2.len() + 4) as u64;
+        assert_eq!(
+            items2,
+            vec![
+                (off1, &b"{\"type\":\"b\",\"n\":2}"[..]),
+                (off2, &b"{\"type\":\"c\"}"[..]),
+            ]
+        );
     }
 }

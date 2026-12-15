@@ -6,6 +6,8 @@ pub mod mongo_parse;
 pub mod mongo_sql;
 pub mod mongodb;
 pub mod mysql;
+#[cfg(test)]
+mod perf_r2_bench_tests;
 pub mod postgres;
 pub mod redis;
 pub(crate) mod sql_common;

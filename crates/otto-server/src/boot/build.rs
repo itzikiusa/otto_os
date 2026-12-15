@@ -170,7 +170,7 @@ async fn start_usage_and_telemetry(
     let (usage_val, telemetry_val) =
         tokio::try_join!(settings.get("usage"), settings.get("application_telemetry"))
             .map_err(|e| format!("read usage/telemetry settings: {e}"))?;
-    let usage = otto_usage::UsageEngine::start(
+    let usage = otto_usage::UsageEngine::start_for_boot(
         otto_usage::UsageConfig::from_json(usage_val.as_ref()),
         cfg.data_dir.clone(),
     )

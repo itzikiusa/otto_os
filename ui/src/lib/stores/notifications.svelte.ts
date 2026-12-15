@@ -290,7 +290,7 @@ class NotificationStore {
     this.prefsLoading = true;
     this.prefsLoadError = null;
     try {
-      const fetched = await api.get<NotificationSettings>('/notifications/settings');
+      const fetched = await (api.bg?.get ?? api.get)<NotificationSettings>('/notifications/settings');
       if (epoch !== this.identityEpoch || seq !== this.prefsSeq) return;
       this.confirmedSettings = { ...fetched };
       this.settings = { ...fetched };
@@ -326,7 +326,7 @@ class NotificationStore {
     const epoch = this.identityEpoch;
     try {
       const [notices] = await Promise.all([
-        api.get<Notice[]>('/notifications'),
+        (api.bg?.get ?? api.get)<Notice[]>('/notifications'),
         this.loadSettings({ force: untrack(() => this.prefsLoaded) }),
       ]);
       if (epoch !== this.identityEpoch) throw STALE;

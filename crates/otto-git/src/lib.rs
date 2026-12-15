@@ -14,6 +14,8 @@ mod diff_cache;
 #[cfg(test)]
 mod diff_tests;
 pub mod draft_prompt;
+mod fast_cache;
+pub(crate) mod focus_prs;
 #[cfg(test)]
 mod git_relay;
 pub mod gitops;
@@ -25,6 +27,8 @@ pub mod ops;
 mod output_noise;
 pub mod parse;
 pub mod patch;
+#[cfg(test)]
+mod perf_wave2_tests;
 pub mod plumbing;
 pub mod pr_branch_update;
 pub mod pr_checks;
@@ -46,6 +50,7 @@ pub mod types;
 mod untracked;
 pub mod watch;
 mod working_diff;
+mod worktree_cache;
 mod worktree_changes;
 mod worktree_probe;
 pub mod worktree_ready;

@@ -440,6 +440,160 @@ impl<V: Clone> TtlCache<V> {
     }
 }
 
+/// Async off-critical-path query history writer. Enqueues history rows on a
+/// background task so `POST /db/query` returns with 0 synchronous SQLite writer
+/// operations, prunes (`OFFSET 5000`) every 64 inserts instead of every query,
+/// and provides a fast [`HistoryWriter::flush`] hook for `list_history*` so
+/// immediate read-after-write callers and tests stay 100% consistent.
+pub(super) struct HistoryWriter {
+    repo: otto_state::DbExplorerRepo,
+    pool: otto_state::DbPool,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<HistoryMsg>>>,
+}
+
+pub(super) struct HistoryRecord {
+    pub(super) conn_id: Id,
+    pub(super) user_id: Id,
+    pub(super) statement: String,
+    pub(super) ok: bool,
+    pub(super) duration_ms: i64,
+    pub(super) row_count: i64,
+    pub(super) error: Option<String>,
+    pub(super) origin: Option<&'static str>,
+}
+
+enum HistoryMsg {
+    Write(HistoryRecord),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Conservative prefilter for statements that `DbExplorerRepo::add_history`
+/// may redact (`IDENTIFIED`, `PASSWORD`, `AUTH`, `requirepass`, `masterauth`).
+fn may_need_credential_redaction(statement: &str) -> bool {
+    contains_ascii_ci(statement, b"identified")
+        || contains_ascii_ci(statement, b"password")
+        || contains_ascii_ci(statement, b"auth")
+        || contains_ascii_ci(statement, b"requirepass")
+        || contains_ascii_ci(statement, b"masterauth")
+}
+
+impl HistoryWriter {
+    pub(super) fn new(repo: otto_state::DbExplorerRepo, pool: otto_state::DbPool) -> Self {
+        Self {
+            repo,
+            pool,
+            pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tx: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn ensure_sender(&self) -> Option<tokio::sync::mpsc::UnboundedSender<HistoryMsg>> {
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            if !tx.is_closed() {
+                return Some(tx.clone());
+            }
+        }
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HistoryMsg>();
+        let repo = self.repo.clone();
+        let pool = self.pool.clone();
+        let pending = Arc::clone(&self.pending);
+        handle.spawn(async move {
+            let mut inserts: u64 = 0;
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    HistoryMsg::Write(rec) => {
+                        inserts = inserts.wrapping_add(1);
+                        let run_full = inserts.is_multiple_of(64)
+                            || may_need_credential_redaction(&rec.statement);
+                        if run_full {
+                            let _ = repo
+                                .add_history(
+                                    &rec.conn_id,
+                                    &rec.user_id,
+                                    &rec.statement,
+                                    rec.ok,
+                                    rec.duration_ms,
+                                    rec.row_count,
+                                    rec.error.as_deref(),
+                                    rec.origin,
+                                )
+                                .await;
+                        } else {
+                            let id = otto_core::new_id();
+                            let now = chrono::Utc::now().to_rfc3339();
+                            let _ = sqlx::query(
+                                "INSERT INTO db_query_history (id, connection_id, user_id, statement, ok, duration_ms,
+                                                               row_count, error, origin, created_at)
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            )
+                            .bind(&id)
+                            .bind(&rec.conn_id)
+                            .bind(&rec.user_id)
+                            .bind(&rec.statement)
+                            .bind(i64::from(rec.ok))
+                            .bind(rec.duration_ms)
+                            .bind(rec.row_count)
+                            .bind(rec.error.as_deref())
+                            .bind(rec.origin)
+                            .bind(&now)
+                            .execute(&pool)
+                            .await;
+                        }
+                        pending.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                    }
+                    HistoryMsg::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        *guard = Some(tx.clone());
+        Some(tx)
+    }
+
+    pub(super) fn enqueue(&self, rec: HistoryRecord) {
+        if let Some(tx) = self.ensure_sender() {
+            self.pending
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if tx.send(HistoryMsg::Write(rec)).is_err() {
+                self.pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    /// Wait for any in-flight background history writes to finish. Returns
+    /// immediately (no channel hop) when nothing is pending.
+    pub(super) async fn flush(&self) {
+        if self.pending.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
+        let tx = {
+            self.tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+        };
+        if let Some(tx) = tx {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            if tx.send(HistoryMsg::Flush(done_tx)).is_ok() {
+                let _ = done_rx.await;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

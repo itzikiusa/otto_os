@@ -115,6 +115,7 @@ class TodayStore {
     'recent designs': false,
     'scheduled tasks': false,
   };
+  private loadedAt = { approvals: 0, designs: 0, scheduled: 0 };
   private workspace: string | null | undefined;
   private viewer: string | undefined;
 
@@ -142,6 +143,7 @@ class TodayStore {
     this.designsReady = false;
     this.scheduledReady = false;
     this.sourceFailed = { approvals: false, 'recent designs': false, 'scheduled tasks': false };
+    this.loadedAt = { approvals: 0, designs: 0, scheduled: 0 };
     this.failedSources = [];
     this.failed = false;
   }
@@ -385,6 +387,7 @@ class TodayStore {
       this.approvals = rows.filter((a) => !a.workspace_id || !wsId || a.workspace_id === wsId);
       this.approvalsReady = true;
       this.sourceFailed.approvals = false;
+      this.loadedAt.approvals = Date.now();
       this.syncFailed();
       for (const a of this.approvals) {
         if (a.server_id) void resourceAccess.load('mcp_server', a.server_id, a.tool ?? undefined);
@@ -418,6 +421,7 @@ class TodayStore {
       this.designs = rows;
       this.designsReady = true;
       this.sourceFailed['recent designs'] = false;
+      this.loadedAt.designs = Date.now();
       this.syncFailed();
       return true;
     } catch {
@@ -445,6 +449,7 @@ class TodayStore {
       this.scheduled = rows;
       this.scheduledReady = true;
       this.sourceFailed['scheduled tasks'] = false;
+      this.loadedAt.scheduled = Date.now();
       this.syncFailed();
       return true;
     } catch {
@@ -470,6 +475,9 @@ class TodayStore {
     this.syncWorkspace();
     this.users += 1;
     if (this.users > 1) return;
+    const settled = untrack(() => ws.listSettled);
+    const now = Date.now();
+    const fresh = (at: number) => at > 0 && now - at < POLL_MS;
     const opts = {
       match: (ev: LiveEvent) => {
         const wid = 'workspace_id' in ev ? ev.workspace_id : undefined;
@@ -478,12 +486,11 @@ class TodayStore {
       debounceMs: 3000,
       maxWaitMs: 15_000,
       minIntervalMs: 15_000,
-      immediate: untrack(() => ws.listSettled),
     };
     this.pollers = [
-      livePoll((signal) => this.loadApprovals(signal), POLL_MS, ['mcp_approval_changed'], opts),
-      livePoll((signal) => this.loadDesigns(signal), POLL_MS, ['design_artifact_updated'], opts),
-      livePoll((signal) => this.loadScheduled(signal), POLL_MS, ['scheduled_task_run_updated'], opts),
+      livePoll((signal) => this.loadApprovals(signal), POLL_MS, ['mcp_approval_changed'], { ...opts, immediate: settled && !fresh(this.loadedAt.approvals) }),
+      livePoll((signal) => this.loadDesigns(signal), POLL_MS, ['design_artifact_updated'], { ...opts, immediate: settled && !fresh(this.loadedAt.designs) }),
+      livePoll((signal) => this.loadScheduled(signal), POLL_MS, ['scheduled_task_run_updated'], { ...opts, immediate: settled && !fresh(this.loadedAt.scheduled) }),
     ];
   }
 

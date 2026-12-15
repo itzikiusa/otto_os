@@ -104,9 +104,9 @@ export class DatabaseStore {
 
   // ── Connections ────────────────────────────────────────────────────────────
   /** All workspace connections, filtered to the DB engines (workbench-openable). */
-  connections: Connection[] = $state([]);
+  connections: Connection[] = $state.raw([]);
   /** Non-DB profiles (ssh/custom) rendered in the unified sidebar tree. */
-  otherConnections: Connection[] = $state([]);
+  otherConnections: Connection[] = $state.raw([]);
   connectionsLoading = $state(false);
   connectionsError: string | null = $state(null);
   get selectedConnId(): Id | null { return this.openState.selectedConnId; }
@@ -148,7 +148,7 @@ export class DatabaseStore {
    */
   get connStatus(): Map<Id, ConnStatus> { return this.openState.connStatus; }
   set connStatus(v: Map<Id, ConnStatus>) { this.openState.connStatus = v; }
-  capabilities: DbCapabilities | null = $state(null);
+  capabilities: DbCapabilities | null = $state.raw(null);
   /**
    * The result view remembered for the selected connection — the last explicit
    * pick made on any of its tabs (`setViewMode`). Fills in for tabs without a
@@ -157,7 +157,7 @@ export class DatabaseStore {
    * `otto_db_view:` entry next to its main/side pane.
    */
   connView: ViewMode | null = $state(null);
-  testResult: DbTestResult | null = $state(null);
+  testResult: DbTestResult | null = $state.raw(null);
   testing = $state(false);
   /** Default row cap for statements without an explicit LIMIT (persisted). */
   rowLimit = $state(loadRowLimit());

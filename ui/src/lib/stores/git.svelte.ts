@@ -9,7 +9,8 @@ import { latestOnly } from '../latest';
 import { readOpenTabs, writeOpenTabs } from './gitOpenTabs';
 import { wipEnded } from '../wipEnd';
 import { loadErrorText } from '../loadError';
-import { mergeTouched, touches, type TouchedPaths } from '../gitLivePaths';
+import { touches } from '../gitLivePaths';
+import { GitLiveController } from './gitLive';
 import {
   ACTIVE_AUTO_FETCH_SEC, RECENT_USE_MS, autoFetchAllowed, readAutoFetchConfig, writeAutoFetchConfig,
 } from '../gitAutoFetchConfig';
@@ -467,64 +468,30 @@ class GitStore {
   liveRev: Record<string, number> = $state({});
   /** Repo-relative paths covered by the latest `liveRev` bump (`null` = unknown). */
   liveChanged: Record<string, string[] | null> = $state({});
-  private livePending = new Map<string, TouchedPaths>();
-  private liveRefs = new Set<string>(); // repos whose pending burst moved refs (G-072)
-  private liveInFlight = new Set<string>();
-  private liveDirty = new Set<string>();
-  private liveSubs = new Map<string, number>();
-  private liveHiddenWait = false;
-
-  /** Subscribe a mounted view (outside Git tabs / primary) to live status updates. */
-  subscribeRepo(repoId: string): () => void {
-    this.liveSubs.set(repoId, (this.liveSubs.get(repoId) ?? 0) + 1);
-    let active = true;
-    return () => {
-      if (!active) return;
-      active = false;
-      const next = (this.liveSubs.get(repoId) ?? 1) - 1;
-      if (next <= 0) this.liveSubs.delete(repoId); else this.liveSubs.set(repoId, next);
-    };
-  }
-
-  /** A watched repo changed on disk: re-read its local status if we show it. */
-  applyRepoChanged(repoId: string, paths?: string[] | null, refs?: boolean): void {
-    if (!(this.openRepoIds.includes(repoId) || this.primary?.id === repoId || (this.liveSubs.get(repoId) ?? 0) > 0)) return;
-    this.livePending.set(repoId, mergeTouched(this.livePending.get(repoId), paths)); if (refs ?? !paths?.length) this.liveRefs.add(repoId);
-    if (typeof document !== 'undefined' && document.hidden) {
-      this.liveDirty.add(repoId);
-      if (!this.liveHiddenWait) {
-        this.liveHiddenWait = true;
-        const onVisible = (): void => {
-          if (document.hidden) return;
-          document.removeEventListener('visibilitychange', onVisible);
-          this.liveHiddenWait = false;
-          for (const id of [...this.liveDirty]) { this.liveDirty.delete(id); void this.liveRefresh(id); }
-        };
-        document.addEventListener('visibilitychange', onVisible);
-      }
-      return;
-    }
-    void this.liveRefresh(repoId);
-  }
-
-  /** One status read per repo at a time; a burst queues at most one follow-up. */
-  private async liveRefresh(repoId: string): Promise<void> {
-    if (this.liveInFlight.has(repoId)) { this.liveDirty.add(repoId); return; }
-    this.liveInFlight.add(repoId);
-    const had = this.livePending.has(repoId);
-    const taken = had ? this.livePending.get(repoId) : new Set<string>();
-    this.livePending.delete(repoId);
-    try {
+  private readonly liveCtrl = new GitLiveController({
+    isTracked: (repoId) => this.openRepoIds.includes(repoId) || this.primary?.id === repoId,
+    runRefresh: async (repoId, had, taken, movedRefs) => {
       // Remote-ref-only change right after our own fetch already has fresh status.
       const skipGet = had && taken != null && taken.size === 0 && this.freshFetchStatus(repoId) != null;
       if (!skipGet) await this.refreshStatus(repoId);
-      if (this.liveRefs.delete(repoId) && had && !skipGet) this.bumpRefs(repoId);
+      if (movedRefs && had && !skipGet) this.bumpRefs(repoId);
       this.liveChanged = { ...this.liveChanged, [repoId]: taken == null ? null : [...taken] };
       this.liveRev = { ...this.liveRev, [repoId]: (this.liveRev[repoId] ?? 0) + 1 };
-    } finally {
-      this.liveInFlight.delete(repoId);
-      if (this.liveDirty.delete(repoId)) void this.liveRefresh(repoId);
-    }
+    },
+  });
+
+  /** Register an active Git page surface; flushes deferred dirty repos immediately. */
+  enterLiveSurface(): () => void { return this.liveCtrl.enterSurface(); }
+
+  /** Subscribe a mounted view (IDE / RightPanel Git / Thread) to live status updates. */
+  subscribeRepo(repoId: string): () => void { return this.liveCtrl.subscribe(repoId); }
+
+  /** True when `repoId` has deferred changes queued while hidden or off-page. */
+  isLiveDirty(repoId: string): boolean { return this.liveCtrl.isDirty(repoId); }
+
+  /** A watched repo changed on disk: trailing-debounce if active, else defer to `liveDirty`. */
+  applyRepoChanged(repoId: string, paths?: string[] | null, refs?: boolean): void {
+    this.liveCtrl.applyChanged(repoId, paths, refs);
   }
 
   /** Did the latest live change of `repoId` touch `path`? (Unknown → yes.) */

@@ -178,8 +178,11 @@ export class ListWindow {
     this.#raf = 0;
     const list = this.#list;
     if (!list?.isConnected) return;
-    const top = list.getBoundingClientRect().top;
     const sc = this.#scroller;
+    // Hidden inside a kept-alive slot (`display: none`): keep the last valid
+    // window intact so hiding/showing causes zero DOM teardown or rebuild.
+    if (sc ? sc.clientHeight === 0 : list.getClientRects().length === 0) return;
+    const top = list.getBoundingClientRect().top;
     if (sc) {
       this.rel = sc.getBoundingClientRect().top - top;
       this.viewH = sc.clientHeight;

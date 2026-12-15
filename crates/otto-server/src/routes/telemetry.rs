@@ -98,6 +98,7 @@ pub async fn overview(
 pub struct Days {
     pub days: Option<u32>,
 }
+const NAV_CACHE_KEY: &str = "telemetry_nav_cache";
 /// Navigations per module and device class (the sidebar's "used lately").
 pub async fn navigation(
     State(ctx): State<ServerCtx>,
@@ -105,12 +106,27 @@ pub async fn navigation(
     Query(q): Query<Days>,
 ) -> ApiResult<Json<Vec<NavigationCount>>> {
     require_root(&user)?;
-    Ok(Json(
-        service(&ctx)?
-            .navigation(q.days.unwrap_or(30))
+    let svc = service(&ctx)?;
+    let cached = if svc.nav_cache_loaded() {
+        None
+    } else {
+        SettingsRepo::new(ctx.pool.clone())
+            .get(NAV_CACHE_KEY)
             .await
-            .map_err(upstream)?,
-    ))
+            .ok()
+            .flatten()
+    };
+    let (counts, updated) = svc
+        .navigation_cached(q.days.unwrap_or(30), cached)
+        .await
+        .map_err(upstream)?;
+    if let Some(val) = updated {
+        let pool = ctx.pool.clone();
+        tokio::spawn(async move {
+            let _ = SettingsRepo::new(pool).put(NAV_CACHE_KEY, &val).await;
+        });
+    }
+    Ok(Json(counts))
 }
 pub async fn suggestions(
     State(ctx): State<ServerCtx>,

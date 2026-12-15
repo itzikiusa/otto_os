@@ -11,17 +11,31 @@ pub async fn prior_claims(
     findings: &otto_state::ReviewFindingsRepo,
 ) -> Result<Vec<otto_core::domain::ReviewFinding>> {
     let frozen = findings.frozen_prior(review_id).await?;
-    let mut claims = Vec::new();
+    let fetched = if frozen.is_none() {
+        let ids: Vec<&str> = plan
+            .prior_findings
+            .iter()
+            .map(|p| p.finding_id.as_str())
+            .collect();
+        Some(findings.get_many_full(&ids).await?)
+    } else {
+        None
+    };
+    let mut claims = Vec::with_capacity(plan.prior_findings.len());
     for prior in &plan.prior_findings {
-        let original = match &frozen {
-            Some(items) => items
+        let original = match (&frozen, &fetched) {
+            (Some(items), _) => items
                 .iter()
                 .find(|f| f.id == prior.finding_id)
                 .cloned()
                 .ok_or_else(|| {
                     Error::Internal("prior evidence missing from review snapshot".into())
                 })?,
-            None => findings.get_full(&prior.finding_id).await?,
+            (None, Some(map)) => map
+                .get(&prior.finding_id)
+                .cloned()
+                .ok_or_else(|| Error::NotFound(format!("finding {}", prior.finding_id)))?,
+            (None, None) => unreachable!(),
         };
         claims.push(otto_core::domain::ReviewFinding {
             path: original.path,
@@ -56,86 +70,102 @@ pub async fn load_prior_review(
     branches: Option<&ReviewBranches>,
     explicit: Option<&Id>,
 ) -> Result<Option<PriorReviewSnapshot>> {
-    let previous = if let Some(id) = explicit {
-        let prior = reviews.get_review(id).await?;
+    let review = if let Some(id) = explicit {
+        let prior = reviews.get_prior_candidate(id).await?;
         let legacy = pr != 0
             && prior.pr_number == 0
             && branches.is_some_and(|b| !b.source.is_empty())
-            && reviews
-                .get_run_context(id)
-                .await?
-                .and_then(|c| c.source_branch)
-                == branches.map(|b| b.source.clone());
+            && prior
+                .run_context
+                .as_ref()
+                .and_then(|c| c.source_branch.as_deref())
+                == branches.map(|b| b.source.as_str());
         if prior.repo_id != *repo_id || (prior.pr_number != pr && !legacy) || prior.id == *current {
             return Err(Error::Invalid(
                 "Previous review must belong to the same repository and PR".into(),
             ));
         }
-        vec![prior]
-    } else {
-        reviews.list_for_pr(repo_id, pr as i64).await?
-    };
-    for review in previous {
-        if review.id == *current || review.status != ReviewStatus::Done {
-            continue;
+        if prior.status != ReviewStatus::Done {
+            return Ok(None);
         }
-        let recorded = reviews.get_run_context(&review.id).await?;
-        if pr == 0 && explicit.is_none() {
-            let branch = branches
-                .map(|b| b.source.as_str())
-                .filter(|s| !s.is_empty());
-            if branch.is_none()
-                || recorded.as_ref().and_then(|c| c.source_branch.as_deref()) != branch
-            {
+        prior
+    } else {
+        let source_branch = branches.map(|b| b.source.as_str());
+        let Some(prior) = reviews
+            .find_prior_done_for_pr(repo_id, pr, current, source_branch)
+            .await?
+        else {
+            return Ok(None);
+        };
+        prior
+    };
+
+    let prev_head_sha = review
+        .run_context
+        .and_then(|c| c.head_sha)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            review
+                .scope_plan
+                .as_ref()
+                .map(|p| p.head_sha.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let (mut findings, inherited) = tokio::try_join!(
+        findings_store.list_seen_for_review(&review.id),
+        findings_store.frozen_prior(&review.id),
+    )?;
+    let inherited = inherited.unwrap_or_default();
+    if let Some(plan) = &review.scope_plan {
+        let mut seen_ids: std::collections::HashSet<String> =
+            findings.iter().map(|f| f.id.clone()).collect();
+        let mut missing_ids: Vec<&str> = Vec::new();
+        for prior in &plan.prior_findings {
+            let pid = prior.finding_id.as_str();
+            if !seen_ids.contains(pid) && !inherited.iter().any(|f| f.id == pid) {
+                missing_ids.push(pid);
+            }
+        }
+        let fetched = if missing_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            findings_store.get_many_full(&missing_ids).await?
+        };
+        for prior in &plan.prior_findings {
+            let pid = prior.finding_id.as_str();
+            if !seen_ids.insert(pid.to_string()) {
                 continue;
             }
+            let found = match inherited.iter().find(|f| f.id == pid) {
+                Some(f) => f.clone(),
+                None => fetched
+                    .get(pid)
+                    .cloned()
+                    .ok_or_else(|| Error::NotFound(format!("finding {pid}")))?,
+            };
+            findings.push(found);
         }
-        let prev_head_sha = recorded
-            .and_then(|c| c.head_sha)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                review
-                    .scope_plan
-                    .as_ref()
-                    .map(|p| p.head_sha.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-        let mut findings = findings_store.list_seen_for_review(&review.id).await?;
-        let inherited = findings_store
-            .frozen_prior(&review.id)
-            .await?
-            .unwrap_or_default();
-        if let Some(plan) = &review.scope_plan {
-            for prior in &plan.prior_findings {
-                if !findings.iter().any(|f| f.id == prior.finding_id) {
-                    findings.push(match inherited.iter().find(|f| f.id == prior.finding_id) {
-                        Some(f) => f.clone(),
-                        None => findings_store.get_full(&prior.finding_id).await?,
-                    });
-                }
-            }
-        }
-        findings_store.freeze_prior(current, &findings).await?;
-        let finding_ids = findings.iter().map(|f| f.id.clone()).collect();
-        let prior_decisions = review
-            .scope_plan
-            .as_ref()
-            .map(|plan| (&plan.prior_findings, &plan.verification_notes));
-        let context = format!(
-            "\n## Prior review {} — verify before fresh review\nFor EACH prior finding, cite its ID and record fixed + concrete current-code/check evidence, still_open + trigger/evidence, or not_relevant + causal-scope reason. Missing from fresh output is NOT proof of a fix. Do not inherit earlier claims without rechecking. Then perform an additional fresh review of the current causal diff.\n{}\n",
-            review.id,
-            serde_json::to_string(&(findings.as_slice(),prior_decisions)).map_err(|e| Error::Internal(e.to_string()))?
-        );
-        return Ok(Some(PriorReviewSnapshot {
-            review_id: review.id,
-            prev_head_sha,
-            findings,
-            context,
-            finding_ids,
-        }));
     }
-    Ok(None)
+    findings_store.freeze_prior(current, &findings).await?;
+    let finding_ids = findings.iter().map(|f| f.id.clone()).collect();
+    let prior_decisions = review
+        .scope_plan
+        .as_ref()
+        .map(|plan| (&plan.prior_findings, &plan.verification_notes));
+    let context = format!(
+        "\n## Prior review {} — verify before fresh review\nFor EACH prior finding, cite its ID and record fixed + concrete current-code/check evidence, still_open + trigger/evidence, or not_relevant + causal-scope reason. Missing from fresh output is NOT proof of a fix. Do not inherit earlier claims without rechecking. Then perform an additional fresh review of the current causal diff.\n{}\n",
+        review.id,
+        serde_json::to_string(&(findings.as_slice(), prior_decisions))
+            .map_err(|e| Error::Internal(e.to_string()))?
+    );
+    Ok(Some(PriorReviewSnapshot {
+        review_id: review.id,
+        prev_head_sha,
+        findings,
+        context,
+        finding_ids,
+    }))
 }
 
 pub async fn prior_review_context(

@@ -34,7 +34,7 @@
 
 <script lang="ts">
   import { conversationWindow } from './conversationWindow.svelte';
-  import { toastError } from '../../../lib/toastError';
+  import { toastError } from '../../../lib/toastError'; import { usePageActive } from '../../../lib/pageActive.svelte';
   // The agent session as a Claude/Codex-app-style conversation, rebuilt from
   // the provider's transcript on disk (docs/design/conversation-view.md §5.2).
   // Newest page first + "Load earlier" (scroll-anchored), auto-follow at the
@@ -358,25 +358,23 @@
     wasWorking = w;
   });
 
-  // ---- liveness: this VIEW keeps the server tail armed -----------------------
-  // The tail stops a few minutes after the last touch, so an open chat pings
-  // once a minute (only while mounted and the session is alive — closing the
-  // view lets it die; nothing else in the app arms tails).
+  // Liveness: keep the server tail armed only while mounted, active, and alive.
   const TOUCH_EVERY_MS = 60_000;
+  const isPageActive = usePageActive();
+  let hadHiddenTouchPause = false;
   $effect(() => {
+    if (!isPageActive()) { hadHiddenTouchPause = true; return; }
     if (!alive) return;
     const c = conv;
+    if (hadHiddenTouchPause) { hadHiddenTouchPause = false; void c.touch(); }
     const id = setInterval(() => void c.touch(), TOUCH_EVERY_MS);
-    // Visibility recovery is owned once per window by TranscriptLifecycle.
     return () => clearInterval(id);
   });
-  // No transcript yet (first prompt not sent, provider id not captured, Codex
-  // rollout not matched): nothing will push an event, so retry the read every
-  // few seconds while the session is alive instead of leaving a dead page.
+  // Retry empty/unavailable transcript reads only while alive and active.
   const RETRY_EVERY_MS = 5_000;
   const FAST_RETRY_EVERY_MS = 1_200;
   $effect(() => {
-    if (!alive || !t?.unavailable_reason || conv.loading) return;
+    if (!isPageActive() || !alive || !t?.unavailable_reason || conv.loading) return;
     const c = conv;
     const delay = optPrompt || working ? FAST_RETRY_EVERY_MS : RETRY_EVERY_MS;
     const id = setTimeout(() => c.requestRefresh(), delay);

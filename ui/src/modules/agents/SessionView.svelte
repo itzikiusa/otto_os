@@ -38,13 +38,8 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
   import { tick, untrack } from 'svelte';
-  import {
-    cwdLabel,
-    paneDetails,
-    paneTier,
-    tierAtMost,
-    type PaneTier,
-  } from '../../lib/paneHeader';
+  import { cwdLabel, paneDetails, paneTier, tierAtMost } from '../../lib/paneHeader';
+  import { observePaneTier } from './paneTierObserver';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const AttachIssueView = lazyComponent(() => import('./AttachIssue.svelte'));
@@ -181,15 +176,10 @@
     ((session?.meta?.name_full as string | undefined) ?? '').trim(),
   );
 
-  // Pane-header width tier (lib/paneHeader.ts). The header's CONTENT adapts to
-  // the pane with CSS container queries on `.pane` (see the style block); this
-  // script-side twin of the same breakpoints only decides which of the controls
-  // the CSS hid come back as rows in the ⋯ menu, so nothing is unreachable.
-  let headW = $state(0), headEl = $state<HTMLElement | null>(null);
-  const tier = $derived<PaneTier>(paneTier(headW));
-  /** Zoom, ✕ and the details chip are hidden inline (CSS `minimal`). */
-  const foldedMinimal = $derived(tierAtMost(tier, 'minimal'));
-  /** The drag grip is a mouse affordance — phones keep keyboard/palette moves. */
+  // Pane-header width tier (lib/paneHeader.ts). CSS container queries handle
+  // visual responsiveness; `observePaneTier` updates `data-tier` lazily without
+  // per-frame Svelte state churn, and `openPaneMenu` reads `clientWidth` on demand.
+  let headEl = $state<HTMLElement | null>(null);
   const gripOn = $derived(showGrip && dragKey != null && !viewport.isPhone);
 
   function onGripDragStart(e: DragEvent): void {
@@ -504,6 +494,7 @@
   /** Keep frequent actions and the controls folded out of a narrow header
    *  within one click. The shared menu supports exactly one submenu level. */
   function sessionMenuItems(): MenuItem[] {
+    const foldedMinimal = tierAtMost(paneTier(headEl?.clientWidth ?? 0), 'minimal');
     const items: MenuItem[] = [];
     const settings: MenuItem[] = [];
     const share: MenuItem[] = [];
@@ -594,7 +585,7 @@
   use:attendPane
 >
   <!-- Container queries move secondary controls into the pane menu as width shrinks. -->
-  <header style:height={!viewport.isDesktop ? 'var(--mobile-topbar-h)' : undefined} class="pane-head" class:touch={!viewport.isDesktop} class:grip-on={gripOn} data-tier={tier} bind:clientWidth={headW} bind:this={headEl}>
+  <header style:height={!viewport.isDesktop ? 'var(--mobile-topbar-h)' : undefined} class="pane-head" class:touch={!viewport.isDesktop} class:grip-on={gripOn} use:observePaneTier bind:this={headEl}>
     {#if gripOn}
       <!-- C3a: drag this pane onto another to swap (centre) or move (edge). It
            sits in the header's leading padding and only shows on hover/focus;
@@ -839,6 +830,7 @@
        no intrinsic width — hosts that shrink-wrap it must make it fill
        (SwarmPage `.session-panel > .pane`). */
     container: pane / inline-size;
+    contain: layout style;
   }
   .pane.focused { border-color: var(--border-strong); }
   .pane-head {
@@ -1009,6 +1001,7 @@
     flex: 1;
     min-height: 0;
     min-width: 0;
+    contain: layout style;
   }
   /* Additional directories editor (mirrors New Session). */
 

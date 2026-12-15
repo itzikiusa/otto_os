@@ -1391,6 +1391,38 @@ impl Store {
             .collect()
     }
 
+    /// Batched [`Self::version_infos`] across many artifacts in 1 SQLite query
+    /// (`json_each` join against `UNIQUE(artifact_id, seq)`).
+    pub async fn version_infos_batch(
+        &self,
+        artifact_ids: &[Id],
+    ) -> Result<HashMap<Id, Vec<VersionInfo>>> {
+        let mut out: HashMap<Id, Vec<VersionInfo>> = HashMap::with_capacity(artifact_ids.len());
+        if artifact_ids.is_empty() {
+            return Ok(out);
+        }
+        let ids_json = serde_json::to_string(artifact_ids)?;
+        let rows = sqlx::query(
+            "SELECT v.artifact_id, v.id, v.seq, v.kind, v.created_at
+               FROM json_each(?1) ids
+               JOIN design_versions v ON v.artifact_id = ids.value",
+        )
+        .bind(&ids_json)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("design.version.infos.batch"))?;
+        for r in &rows {
+            let aid: Id = r.get("artifact_id");
+            out.entry(aid).or_default().push(VersionInfo {
+                id: r.get("id"),
+                seq: r.get("seq"),
+                kind: r.get("kind"),
+                created_at: ts(&r.get::<String, _>("created_at"))?,
+            });
+        }
+        Ok(out)
+    }
+
     /// Versions of `a` that retention must never touch: head, approved, any
     /// version a link pins or was extracted from, published / publish-pinned
     /// versions, and versions a learning signal cites.
@@ -1450,6 +1482,60 @@ impl Store {
         out.extend(ids);
         if let Some(p) = pins.get(&a.id) {
             out.extend(p.iter().cloned());
+        }
+        Ok(out)
+    }
+
+    /// Batched [`Self::protected_versions_with`] across many artifacts in 1
+    /// `UNION ALL` SQLite query (`json_each`), avoiding `N` 4-way `UNION`
+    /// queries and temp B-trees during `prune_retention`.
+    pub async fn protected_versions_batch(
+        &self,
+        artifacts: &[DesignArtifact],
+        pins: &HashMap<String, HashSet<String>>,
+    ) -> Result<HashMap<Id, HashSet<String>>> {
+        let mut out: HashMap<Id, HashSet<String>> = HashMap::with_capacity(artifacts.len());
+        if artifacts.is_empty() {
+            return Ok(out);
+        }
+        let mut ids: Vec<&str> = Vec::with_capacity(artifacts.len());
+        for a in artifacts {
+            ids.push(a.id.as_str());
+            let entry = out.entry(a.id.clone()).or_default();
+            entry.extend(a.head_version_id.clone());
+            entry.extend(a.approved_version_id.clone());
+            if let Some(p) = pins.get(&a.id) {
+                entry.extend(p.iter().cloned());
+            }
+        }
+        let ids_json = serde_json::to_string(&ids)?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT v.artifact_id AS artifact_id, l.pinned_version_id AS version_id
+               FROM json_each(?1) ids
+               JOIN design_versions v ON v.artifact_id = ids.value
+               JOIN design_links l ON l.pinned_version_id = v.id
+              WHERE l.pinned_version_id IS NOT NULL
+             UNION ALL
+             SELECT l.src_artifact_id, l.src_version_id
+               FROM json_each(?1) ids
+               JOIN design_links l ON l.src_artifact_id = ids.value
+              WHERE l.src_version_id IS NOT NULL
+             UNION ALL
+             SELECT p.artifact_id, p.version_id
+               FROM json_each(?1) ids
+               JOIN design_publishes p ON p.artifact_id = ids.value
+             UNION ALL
+             SELECT s.artifact_id, s.version_id
+               FROM json_each(?1) ids
+               JOIN design_signals s ON s.artifact_id = ids.value
+              WHERE s.version_id IS NOT NULL",
+        )
+        .bind(&ids_json)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("design.version.protected.batch"))?;
+        for (aid, vid) in rows {
+            out.entry(aid).or_default().insert(vid);
         }
         Ok(out)
     }
@@ -3297,6 +3383,85 @@ mod tests {
             } else {
                 assert_eq!(removed.ids, candidates);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_version_infos_and_protected_versions_match_single_artifact_queries() {
+        let s = store().await;
+        s.insert_artifact(&art("A", "w1")).await.unwrap();
+        s.insert_artifact(&art("B", "w1")).await.unwrap();
+        let a1 = s.commit_version(ver("A", "a1"), None).await.unwrap();
+        let a2 = s.commit_version(ver("A", "a2"), None).await.unwrap();
+        let a3 = s.commit_version(ver("A", "a3"), None).await.unwrap();
+        let b1 = s.commit_version(ver("B", "b1"), None).await.unwrap();
+        let b2 = s.commit_version(ver("B", "b2"), None).await.unwrap();
+        s.set_approved("A", &a1.id, "approved").await.unwrap();
+        s.insert_link(&NewLink {
+            src_artifact_id: "B".into(),
+            src_version_id: Some(b1.id.clone()),
+            src_node: String::new(),
+            dst_kind: "artifact".into(),
+            dst_id: "A".into(),
+            dst_node: String::new(),
+            rel: "embeds".into(),
+            policy: "pinned".into(),
+            pinned_version_id: Some(a2.id.clone()),
+            origin: "explicit".into(),
+            broken: false,
+            meta: serde_json::json!({}),
+            created_by: "u1".into(),
+        })
+        .await
+        .unwrap();
+        s.insert_publish(NewPublish {
+            artifact_id: "A".into(),
+            version_id: a3.id.clone(),
+            target: "local".into(),
+            url: None,
+            created_by: "u1".into(),
+            pinned_set: serde_json::json!([{"artifact_id": "B", "version_id": b2.id}]),
+        })
+        .await
+        .unwrap();
+        s.insert_signal(NewSignal {
+            workspace_id: "w1".into(),
+            artifact_id: "B".into(),
+            version_id: Some(b1.id.clone()),
+            kind: "variant_chosen".into(),
+            actor_kind: "user".into(),
+            actor_id: "u1".into(),
+            session_id: None,
+            payload: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+
+        let ids = vec!["A".to_string(), "B".to_string()];
+        let pins = s.publish_pinned_index().await.unwrap();
+        let arts = s.artifacts_by_ids(&ids).await.unwrap();
+        let infos_batch = s.version_infos_batch(&ids).await.unwrap();
+        let prot_batch = s.protected_versions_batch(&arts, &pins).await.unwrap();
+
+        for a in &arts {
+            let mut single_infos = s.version_infos(&a.id).await.unwrap();
+            let mut batch_infos = infos_batch.get(&a.id).cloned().unwrap_or_default();
+            single_infos.sort_by_key(|v| v.seq);
+            batch_infos.sort_by_key(|v| v.seq);
+            assert_eq!(
+                single_infos
+                    .iter()
+                    .map(|v| (&v.id, v.seq, &v.kind))
+                    .collect::<Vec<_>>(),
+                batch_infos
+                    .iter()
+                    .map(|v| (&v.id, v.seq, &v.kind))
+                    .collect::<Vec<_>>()
+            );
+
+            let single_prot = s.protected_versions_with(a, &pins).await.unwrap();
+            let batch_prot = prot_batch.get(&a.id).cloned().unwrap_or_default();
+            assert_eq!(single_prot, batch_prot, "artifact {}", a.id);
         }
     }
 }

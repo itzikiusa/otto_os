@@ -30,6 +30,8 @@
   import { CLEARED_FILTERS, DEFAULT_PREFS, activeFilters, authorItems, filterItems, listToken, prListUrl, readPrefs, sortItems, writePrefs, type PrListPrefs } from './pr-list-prefs';
   import { untrack } from 'svelte';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
 
   interface Props {
     repoId: string;
@@ -230,11 +232,13 @@
     const poller = pollWhileVisible(async () => {
       if (due()) await refresh(false);
     }, { ms: REFRESH_MS, immediate: false });
+    const stopSync = syncPollerWithPageActive(poller, isPageActive);
     const onFocus = () => {
-      if (due()) void refresh(false);
+      if (isPageActive() && due()) void refresh(false);
     };
     window.addEventListener('focus', onFocus);
     return () => {
+      stopSync();
       poller.stop();
       window.removeEventListener('focus', onFocus);
     };

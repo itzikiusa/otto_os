@@ -746,7 +746,7 @@ pub struct ScreenCapture {
 
 enum ScreenCaptureInner {
     Screen(Box<vt100::Screen>),
-    Preformatted { data: Vec<u8>, cols: u16, rows: u16 },
+    Preformatted { data: Bytes, cols: u16, rows: u16 },
 }
 
 impl ScreenCapture {
@@ -757,7 +757,7 @@ impl ScreenCapture {
         }
     }
 
-    pub(crate) fn preformatted(data: Vec<u8>, cols: u16, rows: u16) -> Self {
+    pub(crate) fn preformatted(data: Bytes, cols: u16, rows: u16) -> Self {
         Self {
             inner: ScreenCaptureInner::Preformatted { data, cols, rows },
             pending: Vec::new(),
@@ -781,10 +781,30 @@ impl ScreenCapture {
     pub fn format(&self, lines: usize) -> Vec<u8> {
         let mut output = match &self.inner {
             ScreenCaptureInner::Screen(screen) => PtyHandle::format_snapshot(screen, lines),
-            ScreenCaptureInner::Preformatted { data, .. } => data.clone(),
+            ScreenCaptureInner::Preformatted { data, .. } => data.to_vec(),
         };
         output.extend_from_slice(&self.pending);
         output
+    }
+
+    /// Consuming zero-copy variant of [`Self::format`]: returns preformatted
+    /// holder replies directly as [`Bytes`] without copying the multi-MB ANSI
+    /// buffer when no unfinished escape prefix is pending.
+    pub fn into_formatted_bytes(self, lines: usize) -> Bytes {
+        match self.inner {
+            ScreenCaptureInner::Preformatted { data, .. } if self.pending.is_empty() => data,
+            ScreenCaptureInner::Preformatted { data, .. } => {
+                let mut out = Vec::with_capacity(data.len() + self.pending.len());
+                out.extend_from_slice(&data);
+                out.extend_from_slice(&self.pending);
+                Bytes::from(out)
+            }
+            ScreenCaptureInner::Screen(screen) => {
+                let mut out = PtyHandle::format_snapshot(&screen, lines);
+                out.extend_from_slice(&self.pending);
+                Bytes::from(out)
+            }
+        }
     }
 }
 
@@ -1391,7 +1411,7 @@ impl PtyHandle {
         if lines > self.mirror.scrollback_cap {
             if let Backend::Held(conn) = &self.backend {
                 if let Some((_, _, data, _)) = conn.request_snapshot(lines) {
-                    return data;
+                    return data.to_vec();
                 }
             }
         }
@@ -1428,6 +1448,13 @@ impl PtyHandle {
                 }
             }
         }
+        self.mirror.capture_and_subscribe()
+    }
+
+    /// Fast-path mirror-only capture + subscription: always reads the daemon's
+    /// in-memory `Mirror` (`<= SHALLOW_MIRROR_SCROLLBACK` rows) with zero
+    /// `pty-holder` IPC, even on a held PTY.
+    pub fn capture_mirror_and_subscribe(&self) -> (ScreenCapture, broadcast::Receiver<Bytes>) {
         self.mirror.capture_and_subscribe()
     }
 
@@ -2827,6 +2854,42 @@ mod tests {
         assert_eq!(cell(1), " ", "cursor detached from prompt row");
     }
 
+    #[test]
+    fn vt100_bounded_rewrap_preserves_deep_scrollback_and_height_growth() {
+        let mut p = vt100::Parser::new(nz(40), nz(160), EMULATOR_SCROLLBACK_LINES);
+        let seg: String = (0..18).map(|k| format!("s{k:02}_xxxx")).collect();
+        for i in 0..EMULATOR_SCROLLBACK_LINES {
+            p.process(format!("L{i:04} {seg}\r\n").as_bytes());
+        }
+        p.process(b"$ prompt");
+        // Narrow 160 -> 80, widen 80 -> 160, narrow 160 -> 120:
+        // deep scrollback outside the recent 200-row tail stays intact and
+        // `scrollback_rows_formatted` joins soft-wrapped rows cleanly.
+        p.screen_mut().set_size(nz(40), nz(80));
+        p.screen_mut().set_size(nz(40), nz(160));
+        p.screen_mut().set_size(nz(40), nz(120));
+        let hist = p
+            .screen()
+            .scrollback_rows_formatted(EMULATOR_SCROLLBACK_LINES);
+        assert!(
+            hist.contains("L0250 "),
+            "deep scrollback row past the 200-row tail lost"
+        );
+        assert!(hist.contains("L2000 "), "middle deep scrollback row lost");
+        assert!(hist.contains("L3950 "), "recent scrollback row lost");
+        assert!(
+            p.screen().contents().contains("$ prompt"),
+            "live prompt lost"
+        );
+
+        // Height-only growth pulling >200 rows from deep 160-col scrollback
+        // into a 120-col viewport must reflow the pulled suffix cleanly.
+        p.screen_mut().set_size(nz(260), nz(120));
+        assert_eq!(p.screen().size(), (nz(260), nz(120)));
+        p.process(b"\x1b[1;120HX");
+        assert!(p.screen().contents().contains('X'));
+    }
+
     #[tokio::test]
     async fn history_replay_survives_narrowing_without_truncation() {
         // Emit a 60-char marker at the spawn width (80 cols), scroll it into
@@ -3019,5 +3082,70 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn perf_guard_shallow_mirror_attach_zero_holder_ipc() {
+        // Mirror with shallow scrollback serves 8 concurrent attaches in RAM
+        // with 0 holder IPCs and bounded formatted payload (<= 16 KiB each).
+        const { assert!(SHALLOW_MIRROR_SCROLLBACK <= 128) };
+        let mirror = Mirror::new(120, 36, RingBuffer::new(200, 8192));
+        {
+            let mut parser = lock_unpoisoned(&mirror.parser);
+            for i in 0..200 {
+                parser.process(format!("agent-line-{i:04}: ok\r\n").as_bytes());
+            }
+        }
+        for _ in 0..8 {
+            let (capture, _rx) = mirror.capture_and_subscribe();
+            let payload = capture.format(SHALLOW_MIRROR_SCROLLBACK);
+            assert!(
+                payload.len() <= 16 * 1024,
+                "shallow mirror payload too large: {} bytes",
+                payload.len()
+            );
+            assert!(String::from_utf8_lossy(&payload).contains("agent-line-0199"));
+        }
+    }
+
+    #[test]
+    fn perf_guard_vt100_rewrap_bounded_scrollback_rows() {
+        // 4,000-line scrollback resized across 15 width-changing steps must keep
+        // deep scrollback rows intact (bounded tail rewrap, <= 200 scrollback rows)
+        // and reflow cleanly on subsequent height growth.
+        let mut p = vt100::Parser::new(nz(40), nz(160), EMULATOR_SCROLLBACK_LINES);
+        let seg: String = (0..16).map(|k| format!("s{k:02}_xxxx")).collect();
+        for i in 0..EMULATOR_SCROLLBACK_LINES {
+            p.process(format!("L{i:04} {seg}\r\n").as_bytes());
+        }
+        p.process(b"$ ready");
+        for step in 0..15usize {
+            let cols = match step % 3 {
+                0 => 100,
+                1 => 140,
+                _ => 120,
+            };
+            p.screen_mut().set_size(nz(40), nz(cols));
+        }
+        let hist = p
+            .screen()
+            .scrollback_rows_formatted(EMULATOR_SCROLLBACK_LINES);
+        assert!(
+            hist.contains("L0250 "),
+            "deep scrollback lost across 15 resizes"
+        );
+        assert!(
+            hist.contains("L2000 "),
+            "middle scrollback lost across 15 resizes"
+        );
+        assert!(
+            hist.contains("L3950 "),
+            "recent scrollback lost across 15 resizes"
+        );
+        assert!(p.screen().contents().contains("$ ready"));
+
+        // Height-only growth pulls deep rows cleanly without panicking or truncating.
+        p.screen_mut().set_size(nz(240), nz(120));
+        assert_eq!(p.screen().size(), (nz(240), nz(120)));
     }
 }

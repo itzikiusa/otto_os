@@ -17,7 +17,6 @@
 //! toast fires on completion/failure.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -514,45 +513,16 @@ async fn generate_brief(
     }
 }
 
-/// The instruction we give the summarizer.
-fn summary_prompt(context: &str, focus: &str) -> String {
-    let mut prompt = String::from(
-        "You are writing a concise handover brief so a DIFFERENT coding agent can take over an \
-         in-progress task with full context. Below is a digest of the previous agent's work in \
-         this workspace, plus the repo's git state.\n\n\
-         Write a tight, skimmable brief using short markdown sections:\n\
-         - **Goal**: what we are ultimately trying to achieve\n\
-         - **Done**: what has already been completed or decided\n\
-         - **Next**: what remains, with the immediate next step first\n\
-         - **Key files & commands**: paths, functions, and commands that matter\n\
-         - **Gotchas**: pitfalls, constraints, and approaches that did not work\n\n\
-         Be specific (name real files/identifiers). Output ONLY the brief — no preamble, no \
-         sign-off.\n",
-    );
-    if !focus.trim().is_empty() {
-        prompt.push_str(&format!(
-            "\nThe user said the next agent should prioritize: {}\nWeight the brief toward that.\n",
-            focus.trim()
-        ));
-    }
-    prompt.push_str("\n=== PREVIOUS AGENT WORK (digest) ===\n");
-    prompt.push_str(context);
-    prompt
-}
-
-/// When summarization is unavailable, hand over the raw recent context instead
-/// of nothing — labeled so the receiving agent knows it is unsummarized.
-fn fallback_brief(context: &str) -> String {
-    format!(
-        "(Automatic summary was unavailable — raw recent context from the previous agent \
-         follows.)\n\n{}",
-        tail_cap(context, 8_000)
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Context gathering: agent transcript / scrollback
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+use otto_transcript::handover::transcript_digest;
+use otto_transcript::handover::{
+    compose_handover_prompt, fallback_brief, find_claude_transcript, summary_prompt, tail_cap,
+    transcript_digest_file,
+};
 
 /// A readable digest of what the source agent has been doing, or `None` when we
 /// can't recover anything. Prefers the claude transcript (richer, survives an
@@ -560,13 +530,12 @@ fn fallback_brief(context: &str) -> String {
 async fn gather_source_context(ctx: &ServerCtx, source: &Session) -> Option<String> {
     if ctx.manager.cli_family(&source.provider) == "claude" {
         if let Some(sid) = source.provider_session_id.as_deref() {
-            // The project-dir scan and the whole-transcript digest are sync
-            // fs + CPU work: run them on the blocking pool, not a worker.
+            // The project-dir scan and tail-seek digest are sync fs + CPU work:
+            // run them on the blocking pool, not a worker.
             let (cwd, sid) = (source.cwd.clone(), sid.to_string());
             let digest = tokio::task::spawn_blocking(move || {
                 let path = find_claude_transcript(&cwd, &sid)?;
-                let content = std::fs::read_to_string(&path).ok()?;
-                Some(transcript_digest(&content, CONTEXT_CAP))
+                transcript_digest_file(&path, CONTEXT_CAP)
             })
             .await
             .ok()
@@ -577,107 +546,6 @@ async fn gather_source_context(ctx: &ServerCtx, source: &Session) -> Option<Stri
         }
     }
     live_scrollback_digest(&ctx.manager, &source.id)
-}
-
-/// Locate a claude session transcript: `~/.claude/projects/<enc(cwd)>/<sid>.jsonl`.
-/// The exact encoding (every non-alphanumeric → `-`) is tried first; if that
-/// misses we scan every project dir for `<sid>.jsonl`, which makes a positive
-/// hit reliable even when the stored cwd doesn't encode 1:1 to the dir name.
-#[allow(clippy::disallowed_methods)] // sync helper: gather_source_context calls it inside spawn_blocking
-fn find_claude_transcript(cwd: &str, sid: &str) -> Option<PathBuf> {
-    let home = std::env::var("HOME")
-        .ok()
-        .or_else(|| std::env::var("USERPROFILE").ok())?;
-    let projects = PathBuf::from(home).join(".claude").join("projects");
-
-    let enc: String = cwd
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let exact = projects.join(&enc).join(format!("{sid}.jsonl"));
-    if exact.is_file() {
-        return Some(exact);
-    }
-
-    let target = format!("{sid}.jsonl");
-    let entries = std::fs::read_dir(&projects).ok()?;
-    for entry in entries.flatten() {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            let candidate = entry.path().join(&target);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// Condense a claude JSONL transcript into `USER:/ASSISTANT:` lines with a brief
-/// note of which tools each assistant turn used. Keeps the last `cap` chars.
-fn transcript_digest(jsonl: &str, cap: usize) -> String {
-    let mut out = String::new();
-    for line in jsonl.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue; // metadata / partially-written lines
-        };
-        let Some(msg) = v.get("message") else {
-            continue;
-        };
-        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        if role != "user" && role != "assistant" {
-            continue;
-        }
-
-        let mut text = String::new();
-        let mut tools: Vec<String> = Vec::new();
-        match msg.get("content") {
-            Some(serde_json::Value::String(s)) => text.push_str(s),
-            Some(serde_json::Value::Array(blocks)) => {
-                for block in blocks {
-                    match block.get("type").and_then(|t| t.as_str()) {
-                        Some("text") => {
-                            if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
-                                if !t.is_empty() {
-                                    if !text.is_empty() {
-                                        text.push('\n');
-                                    }
-                                    text.push_str(t);
-                                }
-                            }
-                        }
-                        Some("tool_use") => {
-                            if let Some(n) = block.get("name").and_then(|t| t.as_str()) {
-                                tools.push(n.to_string());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        let text = text.trim();
-        if !text.is_empty() {
-            out.push_str(if role == "user" {
-                "USER: "
-            } else {
-                "ASSISTANT: "
-            });
-            out.push_str(text);
-            out.push('\n');
-        }
-        if !tools.is_empty() {
-            out.push_str("  [tools: ");
-            out.push_str(&tools.join(", "));
-            out.push_str("]\n");
-        }
-    }
-    tail_cap(&out, cap)
 }
 
 /// Best-effort plain text of the source agent's live terminal scrollback.
@@ -755,29 +623,6 @@ async fn git_digest(ctx: &ServerCtx, workspace_id: &Id, cwd: &str) -> Option<Str
 // Prompt assembly + injection
 // ---------------------------------------------------------------------------
 
-/// The first message typed into the receiving agent.
-fn compose_handover_prompt(source_provider: &str, brief: &str, focus: &str) -> String {
-    let mut p = format!(
-        "You are taking over an in-progress task from another agent ({source_provider}) working \
-         in this same workspace. Read the handover brief below, then continue the work.\n\n"
-    );
-    if !brief.trim().is_empty() {
-        p.push_str("=== HANDOVER BRIEF ===\n");
-        p.push_str(brief.trim());
-        p.push_str("\n\n");
-    }
-    if !focus.trim().is_empty() {
-        p.push_str("=== WHAT TO FOCUS ON (from the user — prioritize this) ===\n");
-        p.push_str(focus.trim());
-        p.push_str("\n\n");
-    }
-    p.push_str(
-        "Begin by briefly confirming your understanding of the current state and your plan, then \
-         proceed.",
-    );
-    p
-}
-
 /// Wait for a freshly spawned agent's TUI to draw and go quiet before typing.
 /// Mirrors the planner's settle logic; bails after a cap so we still try to
 /// inject even if the CLI never produces the expected idle window.
@@ -818,19 +663,6 @@ pub async fn inject_handover_prompt(manager: &SessionManager, id: &Id, prompt: &
 // ---------------------------------------------------------------------------
 // Text helpers
 // ---------------------------------------------------------------------------
-
-/// Keep the last `cap` chars of `s`, prefixing a marker when truncated. Splits
-/// on a char boundary so multi-byte text is never cut mid-codepoint.
-fn tail_cap(s: &str, cap: usize) -> String {
-    if s.len() <= cap {
-        return s.to_string();
-    }
-    let mut start = s.len() - cap;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("…(earlier context trimmed)\n{}", &s[start..])
-}
 
 /// Strip ANSI/VT control sequences from terminal scrollback, leaving readable
 /// text. Handles CSI (`ESC[…`), OSC (`ESC]…` ended by BEL or ST) and lone
@@ -935,6 +767,65 @@ mod tests {
     fn transcript_digest_handles_string_content() {
         let jsonl = r#"{"message":{"role":"user","content":"plain string"}}"#;
         assert!(transcript_digest(jsonl, 1000).contains("USER: plain string"));
+    }
+
+    #[test]
+    fn transcript_digest_file_matches_full_parse_across_tail_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.jsonl");
+        let mut full = String::new();
+        // > 1 MiB prefix with multi-byte UTF-8 so the 512 KiB seek lands mid-line/UTF-8.
+        for i in 0..1200 {
+            full.push_str(&format!(
+                r#"{{"message":{{"role":"user","content":"turn {i} — αβγδ {} "}}}}"#,
+                "x".repeat(900)
+            ));
+            full.push('\n');
+        }
+        // Append trailing metadata noise + real turns.
+        for i in 0..40 {
+            full.push_str(&format!(
+                r#"{{"type":"progress","payload":"{}"}}"#,
+                "p".repeat(500)
+            ));
+            full.push('\n');
+            full.push_str(&format!(
+                r#"{{"message":{{"role":"assistant","content":[{{"type":"text","text":"reply {i} with details"}},{{"type":"tool_use","name":"Read"}}]}}}}"#
+            ));
+            full.push('\n');
+        }
+        std::fs::write(&path, &full).unwrap();
+        let expected = transcript_digest(&full, CONTEXT_CAP);
+        let actual = transcript_digest_file(&path, CONTEXT_CAP).unwrap();
+        assert_eq!(
+            actual, expected,
+            "tail-seek digest must match full digest byte-for-byte"
+        );
+
+        // Also verify window expansion when the final 512 KiB is mostly metadata.
+        let path2 = dir.path().join("sparse_tail.jsonl");
+        let mut sparse = String::new();
+        for i in 0..60 {
+            sparse.push_str(&format!(
+                r#"{{"message":{{"role":"user","content":"earlier turn {i} {}"}}}}"#,
+                "y".repeat(600)
+            ));
+            sparse.push('\n');
+        }
+        for _ in 0..600 {
+            sparse.push_str(&format!(
+                r#"{{"type":"progress","blob":"{}"}}"#,
+                "z".repeat(1000)
+            ));
+            sparse.push('\n');
+        }
+        sparse.push_str(r#"{"message":{"role":"assistant","content":"final answer"}}"#);
+        sparse.push('\n');
+        std::fs::write(&path2, &sparse).unwrap();
+        assert_eq!(
+            transcript_digest_file(&path2, CONTEXT_CAP).unwrap(),
+            transcript_digest(&sparse, CONTEXT_CAP)
+        );
     }
 
     #[test]

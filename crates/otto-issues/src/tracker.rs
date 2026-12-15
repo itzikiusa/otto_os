@@ -82,8 +82,15 @@ impl Tracker {
 
     /// Projects (Jira) or teams (Linear), plus whether the listing was capped.
     pub async fn list_projects_paged(&self) -> Result<(Vec<IssueProject>, bool)> {
+        self.list_projects_paged_opts(false).await
+    }
+
+    pub async fn list_projects_paged_opts(
+        &self,
+        refresh: bool,
+    ) -> Result<(Vec<IssueProject>, bool)> {
         match self {
-            Self::Jira(c) => c.list_projects_paged().await,
+            Self::Jira(c) => c.list_projects_paged_opts(refresh).await,
             Self::Linear(c) => c.list_projects_paged().await,
         }
     }
@@ -284,8 +291,16 @@ impl Tracker {
     }
 
     pub async fn list_issue_types(&self, project_key: &str) -> Result<Vec<String>> {
+        self.list_issue_types_opts(project_key, false).await
+    }
+
+    pub async fn list_issue_types_opts(
+        &self,
+        project_key: &str,
+        refresh: bool,
+    ) -> Result<Vec<String>> {
         match self {
-            Self::Jira(c) => c.list_issue_types(project_key).await,
+            Self::Jira(c) => c.list_issue_types_opts(project_key, refresh).await,
             Self::Linear(c) => c.list_issue_types(project_key).await,
         }
     }

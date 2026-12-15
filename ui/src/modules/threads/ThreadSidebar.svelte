@@ -21,6 +21,7 @@
   import type { Session } from '../../lib/api/types';
   import { personalAgentName } from '../../lib/personalAgentBadges';
   import ThreadRowSlot from './ThreadRowSlot.svelte';
+  import WindowedRows from '../../lib/components/WindowedRows.svelte';
   import ThreadHistoryBrowser from './ThreadHistoryBrowser.svelte';
   import ThreadSidebarRow from './ThreadSidebarRow.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
@@ -39,6 +40,8 @@
   import { filterFolded, inboxClass, inboxScore, inboxSections, observeThreadRows, splitPinnedFamilies, threadInboxClass } from './threadInbox';
   import { flowRunState } from './flows/flowRunState.svelte';
   import { setContext, untrack } from 'svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { mapLimit } from '../../lib/poll';
   import { inboxLive } from './threadInbox.svelte';
   import { threadMeta } from './threadMeta.svelte';
@@ -329,7 +332,7 @@
     }
   });
   $effect(() =>
-    registry.register('threads-nav', [
+    !isPageActive() ? undefined : registry.register('threads-nav', [
       { id: 'threads.next-needs-you', title: 'Next thread that needs you', group: 'Threads', shortcut: THREAD_KEYS.needsYou, keywords: 'waiting approval question attention', run: () => void openNextNeedsYou({ notify: true }) },
       { id: 'threads.next', title: 'Next thread', group: 'Threads', shortcut: THREAD_KEYS.next, run: () => void openAdjacentThread(1) },
       { id: 'threads.previous', title: 'Previous thread', group: 'Threads', shortcut: THREAD_KEYS.previous, run: () => void openAdjacentThread(-1) },
@@ -494,20 +497,22 @@
 </script>
 
 {#snippet familyRows(rows: readonly FamilyRow[], pinned = false)}
-  {#each rows as item, i (item.session.id)}
-    <ThreadRowSlot session={item.session} eager={i < 12 || item.child || item.kids.length > 0 || item.session.id === threads.focusedSessionId || foldedFamilies[item.session.id] === false}>
-    <ThreadSidebarRow
-      session={item.session}
-      variant={pinned && threads.isPinned(item.session.id) ? 'pinned' : 'active'}
-      child={item.child}
-      family={{ kids: item.kids, detached: item.detached, folded: isFolded(item.session.id), ontoggle: () => toggleFamily(item.session.id) }}
-      onrowclick={handleRowClick}
-      onreopen={(sess, beside) => readHistory(sess, beside)}
-      onmenu={showThreadMenu}
-      {onselect}
-    />
-    </ThreadRowSlot>
-  {/each}
+  <WindowedRows items={rows} keyOf={(r) => r.session.id} rowSel=".tsr-wrap" min={40} rowH={50} overscan={8}>
+    {#snippet render(item, i)}
+      <ThreadRowSlot session={item.session} eager={i < 12 || item.child || item.kids.length > 0 || item.session.id === threads.focusedSessionId || foldedFamilies[item.session.id] === false}>
+      <ThreadSidebarRow
+        session={item.session}
+        variant={pinned && threads.isPinned(item.session.id) ? 'pinned' : 'active'}
+        child={item.child}
+        family={{ kids: item.kids, detached: item.detached, folded: isFolded(item.session.id), ontoggle: () => toggleFamily(item.session.id) }}
+        onrowclick={handleRowClick}
+        onreopen={(sess, beside) => readHistory(sess, beside)}
+        onmenu={showThreadMenu}
+        {onselect}
+      />
+      </ThreadRowSlot>
+    {/snippet}
+  </WindowedRows>
 {/snippet}
 
 {#snippet noMainThreads()}
@@ -542,7 +547,7 @@
     </div>
 {/snippet}
 
-<svelte:window onkeydown={selection.onKey} />
+<svelte:window onkeydown={(e) => { if (isPageActive()) selection.onKey(e); }} />
 
 <ListPane
   name="Threads"

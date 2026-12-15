@@ -12,6 +12,8 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { buildKcatSnippet } from './cliSnippet';
   import { collectCleanupOptions, filterAndSortTopics, topicPolicyOf, type TopicSortCol as SortCol } from './topicsUtil';
   import TopicDetail from './TopicDetail.svelte';
@@ -38,7 +40,7 @@
   const STATS_CONCURRENCY = 4;
   const POLICY_BATCH_SIZE = 200;
 
-  let topics = $state<TopicSummary[]>([]);
+  let topics = $state.raw<TopicSummary[]>([]);
   // Lazily-filled per-topic stats (count + cleanup policy), keyed by name.
   // null = in-flight, 'err' = failed (retry available), TopicStats = loaded.
   let stats = $state<Record<string, TopicStats | null | 'err'>>({});
@@ -333,6 +335,7 @@
   // on leave. 10 s: each tick is a stats fan-out over every visible topic, and
   // a rate column doesn't need sub-10 s freshness.
   $effect(() => {
+    if (!isPageActive()) return;
     void cluster.id;
     const poller = pollWhileVisible((signal) => refreshRates(signal), {
       ms: 10_000,

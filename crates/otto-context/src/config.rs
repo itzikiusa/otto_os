@@ -26,6 +26,7 @@ pub fn write_into_settings(settings: &Value, cfg: &WorkspaceContextConfig) -> Va
         "context".to_string(),
         serde_json::to_value(cfg).unwrap_or(Value::Null),
     );
+    crate::bump_context_revision();
     Value::Object(obj)
 }
 

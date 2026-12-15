@@ -19,28 +19,76 @@ pub struct FsSizes {
 }
 
 pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
-    let top: Vec<(String, u64)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| {
-            (
-                e.file_name().to_string_lossy().into_owned(),
-                walk(&e.path()).bytes,
-            )
-        })
-        .collect();
+    // Group claimed paths into top-level direct claims and nested claims keyed
+    // by their first path component so every nested subtree is walked once.
+    let mut nested_by_top: HashMap<&str, Vec<(PathBuf, usize)>> = HashMap::new();
+    let mut direct_by_top: HashMap<&str, usize> = HashMap::new();
+    let mut totals = vec![0u64; claimed.len()];
+
+    for (idx, p) in claimed.iter().enumerate() {
+        match p.split_once('/') {
+            Some((first, _)) => {
+                nested_by_top
+                    .entry(first)
+                    .or_default()
+                    .push((dir.join(p), idx));
+            }
+            None => {
+                direct_by_top.insert(*p, idx);
+            }
+        }
+    }
+
+    let mut top: Vec<(String, u64)> = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let entry_path = entry.path();
+        let bytes = if let Some(nested) = nested_by_top.remove(name.as_str()) {
+            let targets: HashMap<PathBuf, usize> = nested.into_iter().collect();
+            walk_claiming(&entry_path, &targets, &mut totals)
+        } else {
+            walk(&entry_path).bytes
+        };
+        if let Some(&idx) = direct_by_top.get(name.as_str()) {
+            totals[idx] = bytes;
+        }
+        top.push((name, bytes));
+    }
+
     let paths = claimed
         .iter()
-        .map(|p| {
-            let bytes = match top.iter().find(|(n, _)| n == p) {
-                Some((_, b)) => *b,
-                None => walk(&dir.join(p)).bytes,
-            };
-            (p.to_string(), bytes)
-        })
+        .enumerate()
+        .map(|(idx, p)| ((*p).to_string(), totals[idx]))
         .collect();
     FsSizes { top, paths }
+}
+
+/// Walk `root` once, accumulating both its total allocated bytes and the exact
+/// bytes of any disjoint claimed descendant paths in `targets`.
+fn walk_claiming(root: &Path, targets: &HashMap<PathBuf, usize>, totals: &mut [u64]) -> u64 {
+    let mut total = 0u64;
+    let mut stack: Vec<(PathBuf, Option<usize>)> = vec![(root.to_path_buf(), None)];
+    while let Some((p, active)) = stack.pop() {
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let bytes = m.blocks() * 512;
+        total += bytes;
+        let bucket = active.or_else(|| targets.get(&p).copied());
+        if let Some(idx) = bucket {
+            totals[idx] += bytes;
+        }
+        if m.is_dir() {
+            stack.extend(
+                std::fs::read_dir(&p)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| (e.path(), bucket)),
+            );
+        }
+    }
+    total
 }
 
 #[derive(Default)]

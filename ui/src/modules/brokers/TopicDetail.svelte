@@ -18,6 +18,8 @@
   import { formatBytes } from '../../lib/metric-format';
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { adaptiveCadence } from '../../lib/pollBackoff';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import { copySelectedAsJson, exportPeek } from './messageExport';
@@ -618,21 +620,14 @@
     // Seed on enable, then chained ticks (paused while hidden, stopped on leave).
     untrack(() => void consumeWithTail(false));
     const cadence = adaptiveCadence({ min: TAIL_MIN_MS, max: TAIL_MAX_MS });
-    const poller = pollWhileVisible(
-      async () => {
-        if (consuming) return;
-        const before = tailSeq;
-        await untrack(() => consumeWithTail(true));
-        cadence.record(tailSeq !== before);
-      },
-      {
-        get ms() {
-          return cadence.ms;
-        },
-        immediate: false,
-      },
-    );
-    return () => poller.stop();
+    const poller = pollWhileVisible(async () => {
+      if (consuming) return;
+      const before = tailSeq;
+      await untrack(() => consumeWithTail(true));
+      cadence.record(tailSeq !== before);
+    }, { get ms() { return cadence.ms; }, immediate: false });
+    const stopPauseSync = syncPollerWithPageActive(poller, isPageActive);
+    return () => { stopPauseSync(); poller.stop(); };
   });
 
   function fmtTs(ms: number | null): string {

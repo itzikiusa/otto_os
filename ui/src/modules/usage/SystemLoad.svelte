@@ -3,18 +3,23 @@
   // Mounted only while expanded in Usage details or Diagnostics.
   // It fetches the last 180 minutes once and follows the
   // `usage_metrics_tick` event (throttled) — never on page open.
-  import { onMount } from 'svelte';
+  import { untrack } from 'svelte';
   import { formatBytes, formatCount, formatMetric } from '../../lib/metric-format';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { pluralNoun } from '../../lib/plural';
   import { usage } from '../../lib/api/usage.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
 
   let { intervalSecs }: { intervalSecs: number } = $props();
+  const isPageActive = usePageActive();
 
-  onMount(() => {
-    const unwatch = usage.watchMetrics();
-    void usage.loadMetrics();
-    return unwatch;
+  $effect(() => {
+    if (!isPageActive()) return;
+    return untrack(() => {
+      const unwatch = usage.watchMetrics();
+      if (usage.metrics.length === 0) void usage.loadMetrics();
+      return unwatch;
+    });
   });
 
   const latest = $derived(usage.metrics.at(-1) ?? null);

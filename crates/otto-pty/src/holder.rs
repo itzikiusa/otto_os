@@ -1084,14 +1084,59 @@ async fn wait_exit(rx: &mut watch::Receiver<Option<i32>>) -> i32 {
     }
 }
 
+/// Maximum post-capture live output buffered while an on-demand snapshot is
+/// formatting on the blocking pool. Draining `out` continuously prevents the
+/// 256-slot broadcast ring from overflowing during snapshot formatting.
+const POST_SNAP_BUFFER_MAX: usize = 2 * 1024 * 1024;
+
 enum ClientSnapshot {
     Requested {
         seq: u32,
         grid: [u8; 4],
         data: Vec<u8>,
-        pending: usize,
+    },
+    RequestedResync {
+        seq: u32,
+        grid: [u8; 4],
+        mirror_data: Vec<u8>,
+        resp_data: Vec<u8>,
+        output: tokio::sync::broadcast::Receiver<Bytes>,
     },
     Resync(crate::OutputSnapshot),
+}
+
+struct PostSnapQueue {
+    chunks: std::collections::VecDeque<Bytes>,
+    bytes: usize,
+    lagged: bool,
+}
+
+impl PostSnapQueue {
+    fn new() -> Self {
+        Self {
+            chunks: std::collections::VecDeque::new(),
+            bytes: 0,
+            lagged: false,
+        }
+    }
+
+    fn push(&mut self, chunk: Bytes) {
+        if self.lagged {
+            return;
+        }
+        if self.bytes.saturating_add(chunk.len()) > POST_SNAP_BUFFER_MAX {
+            self.mark_lagged();
+            return;
+        }
+        self.bytes += chunk.len();
+        self.chunks.push_back(chunk);
+    }
+
+    fn mark_lagged(&mut self) {
+        self.chunks.clear();
+        self.bytes = 0;
+        self.lagged = true;
+    }
 }
 
 async fn capture_resync(
@@ -1099,6 +1144,63 @@ async fn capture_resync(
 ) -> std::result::Result<crate::OutputSnapshot, tokio::task::JoinError> {
     tokio::task::spawn_blocking(move || handle.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES))
         .await
+}
+
+fn spawn_requested_resync(
+    handle: Arc<PtyHandle>,
+    seq: u32,
+    lines: usize,
+    mirror_lines: usize,
+) -> tokio::task::JoinHandle<ClientSnapshot> {
+    tokio::task::spawn_blocking(move || {
+        let (capture, output) = handle.capture_and_subscribe_lines(lines.max(mirror_lines));
+        let (cols, rows) = capture.size();
+        let mirror_data = capture.format(mirror_lines);
+        let resp_data = if lines == mirror_lines {
+            mirror_data.clone()
+        } else {
+            capture.format(lines)
+        };
+        ClientSnapshot::RequestedResync {
+            seq,
+            grid: frame::grid(cols, rows),
+            mirror_data,
+            resp_data,
+            output,
+        }
+    })
+}
+
+/// Pull the next control operation from `ctrl_rx`, coalescing any back-to-back
+/// queued `ControlOp::Resize` frames so a rapid drag/layout burst runs ONE
+/// `vt100::Grid::rewrap()` + ONE `TIOCSWINSZ`/`SIGWINCH` at the latest
+/// `(cols, rows)` instead of N. Non-Resize ops (`HistoryCap`, `Snapshot`) act
+/// as strict ordering barriers and are stashed in `carry` for the next call.
+fn recv_coalesced_control_op(
+    ctrl_rx: &std::sync::mpsc::Receiver<ControlOp>,
+    carry: &mut Option<ControlOp>,
+) -> Option<ControlOp> {
+    let first = match carry.take() {
+        Some(op) => op,
+        None => ctrl_rx.recv().ok()?,
+    };
+    let ControlOp::Resize(mut cols, mut rows) = first else {
+        return Some(first);
+    };
+    loop {
+        match ctrl_rx.try_recv() {
+            Ok(ControlOp::Resize(next_cols, next_rows)) => {
+                cols = next_cols;
+                rows = next_rows;
+            }
+            Ok(other) => {
+                *carry = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    Some(ControlOp::Resize(cols, rows))
 }
 
 async fn forward_snapshot_prefix(
@@ -1121,9 +1223,9 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
         Ok(Ok((frame::HELLO, payload))) => payload,
         _ => return,
     };
-    let client_major = serde_json::from_slice::<Hello>(&hello)
-        .map(|h| h.proto_major)
-        .unwrap_or(0);
+    let (client_major, client_minor) = serde_json::from_slice::<Hello>(&hello)
+        .map(|h| (h.proto_major, h.proto_minor))
+        .unwrap_or((0, 0));
     let gen = sh.claim();
     let mut kick = sh.kick.subscribe();
     let info = serde_json::to_vec(&sh.info()).unwrap_or_default();
@@ -1137,6 +1239,15 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
         sh.release_claim(gen);
         return;
     }
+    // Minor >= 3 daemons keep a shallow live mirror (`SHALLOW_MIRROR_SCROLLBACK`)
+    // and request deeper history on demand via `SNAPSHOT_REQ`, so live lag
+    // resyncs only need to repair the shallow mirror instead of shipping 4,000
+    // rows that the daemon immediately drops.
+    let mirror_resync_lines = if client_minor >= 3 {
+        crate::SHALLOW_MIRROR_SCROLLBACK
+    } else {
+        EMULATOR_SCROLLBACK_LINES
+    };
 
     // Read this client's frames BEFORE the (possibly large, slow) SNAPSHOT
     // write: a terminate()-style client sends KILL right after HELLO_ACK,
@@ -1152,7 +1263,8 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
     let ctrl_handle = Arc::clone(&sh.handle);
     let ctrl_snap_tx = snap_req_tx.clone();
     std::thread::spawn(move || {
-        while let Ok(op) = ctrl_rx.recv() {
+        let mut carry = None;
+        while let Some(op) = recv_coalesced_control_op(&ctrl_rx, &mut carry) {
             match op {
                 ControlOp::Resize(cols, rows) => {
                     let _ = ctrl_handle.resize(cols, rows);
@@ -1192,6 +1304,7 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
     let mut exit_rx = sh.handle.on_exit();
     let mut exit_sent = false;
     let mut snap_pending: Option<tokio::task::JoinHandle<ClientSnapshot>> = None;
+    let mut post_snap: Option<PostSnapQueue> = None;
 
     if snapshot_sent {
         loop {
@@ -1206,15 +1319,36 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                         _ = &mut eof_rx => break,
                         Some((seq, lines)) = snap_req_rx.recv(), if snap_pending.is_none() => {
                             let (capture, pending) = sh.handle.capture_with_pending_output(&out);
-                            snap_pending = Some(tokio::task::spawn_blocking(move || {
+                            let task = tokio::task::spawn_blocking(move || {
                                 let (cols, rows) = capture.size();
                                 ClientSnapshot::Requested {
                                     seq,
                                     grid: frame::grid(cols, rows),
                                     data: capture.format(lines),
-                                    pending,
                                 }
-                            }));
+                            });
+                            // Forward pre-capture chunks NOW so `out` sits at the
+                            // exact capture boundary and can keep draining while
+                            // `capture.format(lines)` runs on the blocking pool.
+                            match forward_snapshot_prefix(&mut wr, &mut out, pending).await {
+                                Ok(true) => {
+                                    snap_pending = Some(task);
+                                    post_snap = Some(PostSnapQueue::new());
+                                }
+                                Err(_) => {
+                                    task.abort();
+                                    break;
+                                }
+                                Ok(false) => {
+                                    task.abort();
+                                    snap_pending = Some(spawn_requested_resync(
+                                        Arc::clone(&sh.handle),
+                                        seq,
+                                        lines,
+                                        mirror_resync_lines,
+                                    ));
+                                }
+                            }
                         }
                         res = async {
                             match snap_pending.as_mut() {
@@ -1223,29 +1357,41 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                             }
                         }, if snap_pending.is_some() => {
                             snap_pending = None;
+                            let queued = post_snap.take();
                             let Ok(snap) = res else {
                                 break;
                             };
                             match snap {
-                                ClientSnapshot::Requested { seq, mut grid, mut data, pending } => {
-                                    match forward_snapshot_prefix(&mut wr, &mut out, pending).await {
-                                        Ok(true) => {}
-                                        Err(_) => break,
-                                        Ok(false) => {
-                                            // The broadcast actually lagged. Repair the shared mirror
-                                            // before returning a snapshot at that same new boundary.
-                                            let Ok(fresh) = capture_resync(Arc::clone(&sh.handle)).await else {
-                                                break;
-                                            };
-                                            out = fresh.output;
-                                            grid = frame::grid(fresh.cols, fresh.rows);
-                                            data = fresh.data;
-                                            if frame::write_parts_async(&mut wr, frame::SNAPSHOT, &[&grid, &data]).await.is_err() {
+                                ClientSnapshot::Requested { seq, grid, data } => {
+                                    if frame::write_parts_async(&mut wr, frame::SNAPSHOT_RESP, &[&seq.to_be_bytes(), &grid, &data]).await.is_err() {
+                                        break;
+                                    }
+                                    if let Some(queue) = queued {
+                                        if queue.lagged {
+                                            let h = Arc::clone(&sh.handle);
+                                            snap_pending = Some(tokio::task::spawn_blocking(move || {
+                                                ClientSnapshot::Resync(h.snapshot_and_subscribe(mirror_resync_lines))
+                                            }));
+                                        } else {
+                                            let mut failed = false;
+                                            for chunk in queue.chunks {
+                                                if write_frame(&mut wr, frame::OUTPUT, &chunk).await.is_err() {
+                                                    failed = true;
+                                                    break;
+                                                }
+                                            }
+                                            if failed {
                                                 break;
                                             }
                                         }
                                     }
-                                    if frame::write_parts_async(&mut wr, frame::SNAPSHOT_RESP, &[&seq.to_be_bytes(), &grid, &data]).await.is_err() {
+                                }
+                                ClientSnapshot::RequestedResync { seq, grid, mirror_data, resp_data, output } => {
+                                    out = output;
+                                    if frame::write_parts_async(&mut wr, frame::SNAPSHOT, &[&grid, &mirror_data]).await.is_err() {
+                                        break;
+                                    }
+                                    if frame::write_parts_async(&mut wr, frame::SNAPSHOT_RESP, &[&seq.to_be_bytes(), &grid, &resp_data]).await.is_err() {
                                         break;
                                     }
                                 }
@@ -1258,22 +1404,26 @@ async fn serve_client(stream: tokio::net::UnixStream, sh: Arc<Shared>) {
                                 }
                             }
                         }
-                        chunk = out.recv(), if snap_pending.is_none() => {
-                            match chunk {
-                                Ok(bytes) => {
+                        chunk = out.recv(), if snap_pending.is_none() || post_snap.is_some() => {
+                            match (chunk, post_snap.as_mut()) {
+                                (Ok(bytes), Some(queue)) => queue.push(bytes),
+                                (Err(tokio::sync::broadcast::error::RecvError::Lagged(_)), Some(queue)) => {
+                                    queue.mark_lagged();
+                                }
+                                (Ok(bytes), None) => {
                                     if write_frame(&mut wr, frame::OUTPUT, &bytes).await.is_err() {
                                         break;
                                     }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    // This client fell behind: replace the lost chunks
-                                    // with one fresh snapshot off the executor.
+                                (Err(tokio::sync::broadcast::error::RecvError::Lagged(_)), None) => {
+                                    // This client fell behind: repair its mirror
+                                    // with a shallow resync off the executor.
                                     let h = Arc::clone(&sh.handle);
                                     snap_pending = Some(tokio::task::spawn_blocking(move || {
-                                        ClientSnapshot::Resync(h.snapshot_and_subscribe(EMULATOR_SCROLLBACK_LINES))
+                                        ClientSnapshot::Resync(h.snapshot_and_subscribe(mirror_resync_lines))
                                     }));
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                (Err(tokio::sync::broadcast::error::RecvError::Closed), _) => break,
                             }
                         }
                         Some(ack) = ack_rx.recv() => {
@@ -1734,5 +1884,170 @@ mod tests {
         assert_eq!(info.child_pid, None);
         assert_eq!(info.exited, None);
         assert!(info.meta.is_null());
+    }
+
+    #[test]
+    fn control_op_coalesces_consecutive_resizes_and_preserves_barriers() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(ControlOp::Resize(150, 40)).unwrap();
+        tx.send(ControlOp::Resize(140, 40)).unwrap();
+        tx.send(ControlOp::Resize(120, 40)).unwrap();
+        tx.send(ControlOp::Snapshot {
+            seq: 1,
+            lines: 4000,
+        })
+        .unwrap();
+        tx.send(ControlOp::Resize(110, 40)).unwrap();
+        tx.send(ControlOp::Resize(100, 40)).unwrap();
+        tx.send(ControlOp::HistoryCap(1000)).unwrap();
+        tx.send(ControlOp::Resize(90, 30)).unwrap();
+        drop(tx);
+
+        let mut carry = None;
+        let mut drained = Vec::new();
+        while let Some(op) = recv_coalesced_control_op(&rx, &mut carry) {
+            drained.push(op);
+        }
+        assert_eq!(drained.len(), 5);
+        assert!(matches!(drained[0], ControlOp::Resize(120, 40)));
+        assert!(matches!(
+            drained[1],
+            ControlOp::Snapshot {
+                seq: 1,
+                lines: 4000
+            }
+        ));
+        assert!(matches!(drained[2], ControlOp::Resize(100, 40)));
+        assert!(matches!(drained[3], ControlOp::HistoryCap(1000)));
+        assert!(matches!(drained[4], ControlOp::Resize(90, 30)));
+    }
+
+    #[test]
+    fn perf_guard_coalesced_resize_15_to_1() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..15u16 {
+            tx.send(ControlOp::Resize(80 + i * 4, 24 + (i % 5)))
+                .unwrap();
+        }
+        drop(tx);
+
+        let mut carry = None;
+        let mut applied = Vec::new();
+        while let Some(op) = recv_coalesced_control_op(&rx, &mut carry) {
+            applied.push(op);
+        }
+        assert_eq!(
+            applied.len(),
+            1,
+            "15 back-to-back resizes must coalesce into 1 applied resize"
+        );
+        assert!(matches!(applied[0], ControlOp::Resize(136, 28)));
+    }
+
+    #[tokio::test]
+    async fn snapshot_request_drains_live_output_without_duplicating_snapshot() {
+        let handle = PtyHandle::spawn(&CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "i=1; while [ $i -le 30 ]; do printf 'PRE_%02d\\n' $i; i=$((i+1)); done; \
+                 printf 'READY\\n'; read x; \
+                 j=1; while [ $j -le 400 ]; do printf 'BURST_%04d\\n' $j; j=$((j+1)); done; \
+                 printf 'AFTER_DONE\\n'; sleep 2"
+                    .into(),
+            ],
+            cwd: Some("/tmp".into()),
+            env: vec![],
+        })
+        .unwrap();
+        let sh = Arc::new(Shared {
+            handle: Arc::new(handle),
+            socket: PathBuf::new(),
+            holder_pid: std::process::id(),
+            started_at_ms: 0,
+            meta: serde_json::Value::Null,
+            released: AtomicBool::new(false),
+            gen: AtomicU64::new(0),
+            kick: watch::channel(0).0,
+            active: Mutex::new(None),
+            last_client: Mutex::new(Instant::now()),
+            exited_at: Mutex::new(None),
+            wake: Notify::new(),
+            orphan_ttl: DEFAULT_ORPHAN_TTL,
+            exit_linger: DEFAULT_EXIT_LINGER,
+        });
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let task = tokio::spawn(serve_client(server, Arc::clone(&sh)));
+        write_frame(
+            &mut client,
+            frame::HELLO,
+            &serde_json::to_vec(&Hello::ours()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            frame::read_async(&mut client).await.unwrap().0,
+            frame::HELLO_ACK
+        );
+        assert_eq!(
+            frame::read_async(&mut client).await.unwrap().0,
+            frame::SNAPSHOT
+        );
+
+        // Wait until READY is on screen.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sh.handle.screen_rows().iter().any(|r| r.contains("READY")) {
+            assert!(Instant::now() < deadline, "READY never arrived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Trigger burst AND request a deep snapshot concurrently.
+        let mut input = 1u64.to_be_bytes().to_vec();
+        input.extend_from_slice(b"go\n");
+        write_frame(&mut client, frame::INPUT, &input)
+            .await
+            .unwrap();
+        let mut req = [0u8; 8];
+        req[..4].copy_from_slice(&42u32.to_be_bytes());
+        req[4..].copy_from_slice(&(EMULATOR_SCROLLBACK_LINES as u32).to_be_bytes());
+        write_frame(&mut client, frame::SNAPSHOT_REQ, &req)
+            .await
+            .unwrap();
+
+        let mut got_resp = false;
+        let mut extra_snapshots = 0usize;
+        let mut combined = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(got_resp && combined.contains("AFTER_DONE")) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for resp+burst"
+            );
+            let (kind, payload) =
+                tokio::time::timeout(Duration::from_secs(2), frame::read_async(&mut client))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            match kind {
+                frame::SNAPSHOT => extra_snapshots += 1,
+                frame::SNAPSHOT_RESP => {
+                    let seq = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    assert_eq!(seq, 42);
+                    got_resp = true;
+                    combined.push_str(&String::from_utf8_lossy(&payload[8..]));
+                }
+                frame::OUTPUT => combined.push_str(&String::from_utf8_lossy(&payload)),
+                _ => {}
+            }
+        }
+        assert!(got_resp);
+        assert_eq!(
+            extra_snapshots, 0,
+            "requested snapshot under burst must not emit a duplicate SNAPSHOT frame"
+        );
+        assert!(combined.contains("PRE_01"));
+        assert!(combined.contains("AFTER_DONE"));
+        let _ = sh.handle.kill();
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }

@@ -167,7 +167,7 @@ pub(crate) async fn local_branch_facts(
     .await
 }
 
-/// Shared body of both readiness routes. `review` is `Some` only when a review
+/// Shared body of both readiness routes. `review_id` is `Some` only when a review
 /// run exists for the PR; the provider and local-checkout blocks are
 /// best-effort and degrade to "unknown" rather than failing the request.
 pub(crate) async fn compute_readiness(
@@ -175,41 +175,22 @@ pub(crate) async fn compute_readiness(
     user: &User,
     repo: &otto_core::domain::Repo,
     pr_number: u64,
-    review: Option<&Review>,
+    review_id: Option<&Id>,
 ) -> ApiResult<PrReadiness> {
-    use otto_core::finding::{FindingSeverity, FindingStatus};
     let review_fut = async {
-        match review {
+        match review_id {
             None => Ok::<_, ApiError>(None),
-            Some(rev) => {
-                let all_findings = ctx
+            Some(rev_id) => {
+                let counts = ctx
                     .findings_store
-                    .list_full_for_review(&rev.id)
+                    .readiness_counts(rev_id)
                     .await
                     .map_err(ApiError)?;
-                let is_unresolved = |s: FindingStatus| {
-                    matches!(
-                        s,
-                        FindingStatus::Open | FindingStatus::Accepted | FindingStatus::Fixed
-                    )
-                };
                 Ok(Some(ReadinessReview {
-                    review_id: rev.id.clone(),
-                    unresolved_total: all_findings
-                        .iter()
-                        .filter(|f| is_unresolved(f.status))
-                        .count() as u64,
-                    unresolved_blocker_count: all_findings
-                        .iter()
-                        .filter(|f| {
-                            is_unresolved(f.status)
-                                && matches!(
-                                    f.severity,
-                                    FindingSeverity::Critical | FindingSeverity::High
-                                )
-                        })
-                        .count() as u64,
-                    total_findings: all_findings.len() as u64,
+                    review_id: rev_id.clone(),
+                    unresolved_total: counts.unresolved,
+                    unresolved_blocker_count: counts.blockers,
+                    total_findings: counts.total,
                 }))
             }
         }
@@ -263,19 +244,15 @@ pub(crate) async fn get_merge_readiness(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let review = ctx
+    let (repo_id, pr_number) = ctx
         .reviews_store
-        .get_review(&review_id)
+        .review_repo_pr(&review_id)
         .await
         .map_err(ApiError)?;
-    let repo = ctx
-        .git_store
-        .get_repo(&review.repo_id)
-        .await
-        .map_err(ApiError)?;
+    let repo = ctx.git_store.get_repo(&repo_id).await.map_err(ApiError)?;
     crate::auth::require_ws_role(&ctx, &user, &repo.workspace_id, WorkspaceRole::Viewer).await?;
 
-    let r = compute_readiness(&ctx, &user, &repo, review.pr_number, Some(&review)).await?;
+    let r = compute_readiness(&ctx, &user, &repo, pr_number, Some(&review_id)).await?;
     // `review` is Some by construction here, so the findings numbers are real;
     // the fallbacks only keep the JSON shape total.
     let (unresolved_total, blocker_count, total_findings) = r
@@ -314,13 +291,13 @@ pub(crate) async fn get_pr_readiness(
 ) -> ApiResult<Json<PrReadiness>> {
     let repo = ctx.git_store.get_repo(&id).await.map_err(ApiError)?;
     crate::auth::require_ws_role(&ctx, &user, &repo.workspace_id, WorkspaceRole::Viewer).await?;
-    let review = ctx
+    let review_id = ctx
         .reviews_store
-        .latest_for_pr(&repo.id, number)
+        .latest_id_for_pr(&repo.id, number)
         .await
         .map_err(ApiError)?;
     Ok(Json(
-        compute_readiness(&ctx, &user, &repo, number, review.as_ref()).await?,
+        compute_readiness(&ctx, &user, &repo, number, review_id.as_ref()).await?,
     ))
 }
 

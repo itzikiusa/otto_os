@@ -172,7 +172,7 @@
      {/if}
      {#if isOpen(g.folder)}
      {#each g.items as { q, leaf } (q.id)}
-      <div class="side-row saved-row" class:in-folder={!!g.folder} role="presentation" oncontextmenu={(e) => { e.preventDefault(); savedMenu(e, q); }}>
+      <div class="side-row has-acts saved-row" class:in-folder={!!g.folder} role="presentation" oncontextmenu={(e) => { e.preventDefault(); savedMenu(e, q); }}>
         {#if renamingId === q.id}
           <input
             dir="auto"

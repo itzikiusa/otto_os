@@ -344,6 +344,13 @@ fn listing<T: serde::Serialize>(items: Vec<T>, truncated: bool, meta: bool) -> s
     }
 }
 
+fn wants_refresh(params: &HashMap<String, String>) -> bool {
+    matches!(
+        params.get("refresh").map(|s| s.trim()),
+        Some("1" | "true" | "yes")
+    )
+}
+
 async fn list_projects(
     State(s): State<Arc<dyn IssuesCtx>>,
     Extension(user): Extension<AuthUser>,
@@ -358,7 +365,9 @@ async fn list_projects(
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
     let client = Tracker::for_account(&account, &token);
-    let (projects, truncated) = client.list_projects_paged().await?;
+    let (projects, truncated) = client
+        .list_projects_paged_opts(wants_refresh(&params))
+        .await?;
     Ok(Json(listing(projects, truncated, wants_meta(&params))))
 }
 
@@ -466,7 +475,9 @@ async fn list_spaces_cf(
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
     let client = ConfluenceClient::for_account(&account, &token)?;
-    let (spaces, truncated) = client.list_spaces_paged().await?;
+    let (spaces, truncated) = client
+        .list_spaces_paged_opts(wants_refresh(&params))
+        .await?;
     Ok(Json(listing(spaces, truncated, wants_meta(&params))))
 }
 
@@ -1042,13 +1053,18 @@ async fn list_issue_types_handler(
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
     let client = Tracker::for_account(&account, &token);
+    let refresh = wants_refresh(&params);
     if let Some(issue_type) = params.get("requirements_for") {
         let jira = client.as_jira().ok_or_else(|| {
             Error::Invalid("Issue type requirements are not available for Linear accounts".into())
         })?;
-        return Ok(Json(jira.create_requirements(&project_key, issue_type).await?).into_response());
+        return Ok(Json(
+            jira.create_requirements_opts(&project_key, issue_type, refresh)
+                .await?,
+        )
+        .into_response());
     }
-    let types = client.list_issue_types(&project_key).await?;
+    let types = client.list_issue_types_opts(&project_key, refresh).await?;
     Ok(Json(types).into_response())
 }
 

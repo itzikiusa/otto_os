@@ -16,6 +16,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { pollWhileVisible } from '../../lib/poll';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { router } from '../../lib/router.svelte';
   import { formatSeconds } from '../../lib/metric-format';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -93,11 +94,12 @@
     }
   });
 
-  // Live elapsed timer ticker while a run is executing.
+  // Live elapsed timer ticker while a run is executing and page is active.
   let runStartById = new Map<string, number>();
+  const isPageActive = usePageActive();
   $effect(() => {
     const run = shownRun;
-    if (!run || run.status !== 'running') return;
+    if (!isPageActive() || !run || run.status !== 'running') return;
     if (!runStartById.has(run.id)) {
       const parsedStart = run.started_at ? Date.parse(run.started_at) : NaN;
       runStartById.set(run.id, Number.isFinite(parsedStart) ? parsedStart : Date.now());

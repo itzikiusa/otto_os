@@ -14,14 +14,14 @@
 //! costs nothing.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::Live;
 use crate::process::signal_group;
 
 /// How often a busy session's process tree is recorded.
-const POLL: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Row {
@@ -39,6 +39,7 @@ impl Row {
 }
 
 /// `ps -A -o pid=,ppid=,pgid=,lstart=` → rows (unparseable lines skipped).
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn parse(table: &str) -> Vec<Row> {
     table
         .lines()
@@ -78,7 +79,103 @@ pub(super) fn descendants(rows: &[Row], roots: &[u32]) -> Vec<Row> {
     found
 }
 
-async fn read_table() -> Vec<Row> {
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn read_table_macos() -> Vec<Row> {
+    use std::ffi::{c_char, c_int, c_void};
+
+    const PROC_PIDTBSDINFO: c_int = 3;
+    const MAXCOMLEN: usize = 16;
+
+    #[repr(C)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        pbi_uid: u32,
+        pbi_gid: u32,
+        pbi_ruid: u32,
+        pbi_rgid: u32,
+        pbi_svuid: u32,
+        pbi_svgid: u32,
+        rfu_1: u32,
+        pbi_comm: [c_char; MAXCOMLEN],
+        pbi_name: [c_char; 2 * MAXCOMLEN],
+        pbi_nfiles: u32,
+        pbi_pgid: u32,
+        pbi_pjobc: u32,
+        e_tdev: u32,
+        e_tpgid: u32,
+        pbi_nice: i32,
+        pbi_start_tvsec: u64,
+        pbi_start_tvusec: u64,
+    }
+    const _: () = assert!(std::mem::size_of::<ProcBsdInfo>() == 136);
+
+    extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+    }
+
+    // SAFETY: Passing null + 0 queries the current PID count without writing memory.
+    let est = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if est <= 0 {
+        return Vec::new();
+    }
+    let cap = (est as usize).saturating_add(64);
+    let mut pids: Vec<c_int> = vec![0; cap];
+    let buf_bytes = match c_int::try_from(pids.len().saturating_mul(std::mem::size_of::<c_int>())) {
+        Ok(b) => b,
+        Err(_) => return Vec::new(),
+    };
+    // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
+    let count = unsafe { proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), buf_bytes) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let count = (count as usize).min(pids.len());
+
+    let info_size = std::mem::size_of::<ProcBsdInfo>() as c_int;
+    let mut rows = Vec::with_capacity(count);
+    let mut info = std::mem::MaybeUninit::<ProcBsdInfo>::zeroed();
+    for &pid in &pids[..count] {
+        if pid <= 0 {
+            continue;
+        }
+        // SAFETY: `info` is validly aligned and sized for `PROC_PIDTBSDINFO`.
+        let n = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast::<c_void>(),
+                info_size,
+            )
+        };
+        if n == info_size {
+            // SAFETY: `proc_pidinfo` initialized the full `ProcBsdInfo` struct.
+            let bsd = unsafe { info.assume_init_ref() };
+            rows.push(Row {
+                pid: bsd.pbi_pid,
+                ppid: bsd.pbi_ppid,
+                pgid: bsd.pbi_pgid,
+                started: format!("{}.{:06}", bsd.pbi_start_tvsec, bsd.pbi_start_tvusec),
+            });
+        }
+    }
+    rows
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+async fn read_table_ps() -> Vec<Row> {
     let mut ps = tokio::process::Command::new("ps");
     ps.args(["-A", "-o", "pid=,ppid=,pgid=,lstart="])
         .kill_on_drop(true);
@@ -88,19 +185,35 @@ async fn read_table() -> Vec<Row> {
     }
 }
 
-/// [`read_table`] for a poll, shared by every busy session: each ran its own
-/// `ps -A` every second (~20 ms, ~10 ms CPU over ~1,100 processes), so four
-/// busy threads ran four a second. A table younger than [`POLL`] is reused;
-/// the read before a kill is always fresh.
+async fn read_table() -> Vec<Row> {
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(read_table_macos)
+            .await
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        read_table_ps().await
+    }
+}
+
+/// [`read_table`] for a poll, shared by every busy session behind a
+/// singleflight async mutex: concurrent busy threads that miss together wait
+/// on one refresh instead of racing N parallel reads. A table younger than
+/// [`POLL`] is reused; the read before a kill is always fresh.
 async fn polled_table() -> Arc<Vec<Row>> {
-    type Last = std::sync::Mutex<Option<(std::time::Instant, Arc<Vec<Row>>)>>;
-    static LAST: Last = std::sync::Mutex::new(None);
-    let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, rows)) = last().as_ref().filter(|(at, _)| at.elapsed() < POLL) {
+    type Last = tokio::sync::Mutex<Option<(Instant, Arc<Vec<Row>>)>>;
+    static LAST: OnceLock<Last> = OnceLock::new();
+    let mut guard = LAST
+        .get_or_init(|| tokio::sync::Mutex::new(None))
+        .lock()
+        .await;
+    if let Some((_, rows)) = guard.as_ref().filter(|(at, _)| at.elapsed() < POLL) {
         return Arc::clone(rows);
     }
     let rows = Arc::new(read_table().await);
-    *last() = Some((std::time::Instant::now(), Arc::clone(&rows)));
+    *guard = Some((Instant::now(), Arc::clone(&rows)));
     rows
 }
 
@@ -278,5 +391,87 @@ garbage line
         let pids: Vec<u32> = t.survivors(&running).iter().map(|r| r.pid).collect();
         // 101 is a new process on a reused pid; the new 100 is not the CLI.
         assert_eq!(pids, [102, 103, 104]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_polled_table_calls_share_singleflight_result() {
+        let futs: Vec<_> = (0..8).map(|_| polled_table()).collect();
+        let results = futures_util::future::join_all(futs).await;
+        for other in &results[1..] {
+            assert!(
+                Arc::ptr_eq(&results[0], other),
+                "concurrent polled_table callers must coalesce onto one Arc<Vec<Row>>"
+            );
+        }
+        let me = std::process::id();
+        let mine = results[0]
+            .iter()
+            .find(|r| r.pid == me)
+            .expect("current test process must appear in process table");
+        assert!(mine.ppid > 0);
+        assert!(!mine.started.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_libproc_matches_ps_identity_for_self_and_child() {
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("5")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep child");
+        let child_pid = child.id().expect("child pid");
+        let lp_rows = read_table().await;
+        let ps_rows = read_table_ps().await;
+
+        let me = std::process::id();
+        let lp_me = lp_rows.iter().find(|r| r.pid == me).expect("libproc self");
+        let ps_me = ps_rows.iter().find(|r| r.pid == me).expect("ps self");
+        assert_eq!(lp_me.ppid, ps_me.ppid);
+        assert_eq!(lp_me.pgid, ps_me.pgid);
+
+        let desc = descendants(&lp_rows, &[me]);
+        assert!(
+            desc.iter().any(|r| r.pid == child_pid),
+            "libproc table must include spawned child {child_pid}"
+        );
+        let _ = child.kill().await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "empirical before/after benchmark for IA-3"]
+    async fn bench_ia3_libproc_vs_ps() {
+        // Warm up once.
+        let _ = read_table_ps().await;
+        let _ = read_table().await;
+
+        let iters = 10;
+        let mut ps_times = Vec::with_capacity(iters);
+        let mut ps_count = 0usize;
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let rows = read_table_ps().await;
+            ps_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            ps_count = rows.len();
+        }
+        let mut lp_times = Vec::with_capacity(iters);
+        let mut lp_count = 0usize;
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let rows = read_table().await;
+            lp_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            lp_count = rows.len();
+        }
+        ps_times.sort_by(|a, b| a.total_cmp(b));
+        lp_times.sort_by(|a, b| a.total_cmp(b));
+        let ps_med = ps_times[iters / 2];
+        let lp_med = lp_times[iters / 2];
+        eprintln!(
+            "IA-3 BENCH (macOS process table, {iters} runs):\n\
+             BEFORE ps -A ({ps_count} rows):   median {ps_med:.3} ms\n\
+             AFTER libproc ({lp_count} rows):  median {lp_med:.3} ms ({:.1}x, 0 spawns)",
+            ps_med / lp_med.max(0.001)
+        );
     }
 }

@@ -3,7 +3,7 @@
   import { conversationScope } from '../../../lib/conversationPosition';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { backgroundTasks } from './backgroundTasks';
-  import { setContext, tick, untrack, type Snippet } from 'svelte';
+  import { setContext, tick, untrack, type Snippet } from 'svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { CONV_CTX } from '../../agents/conversation/context'; // ui-guards: allow — shared conversation link context
   import { githubRepoUrl } from '../../agents/conversation/chatMarkdown'; // ui-guards: allow — shared conversation link resolver
   import { flowRunState } from '../flows/flowRunState.svelte';
@@ -139,10 +139,8 @@
   const draft = untrack(() => runtimeDrafts.for(ownerId));
   const agentChatId = $derived(personalAgentOf(runtimeThreads.get(sessionId)?.meta));
 
-  $effect(() => {
-    const id = sessionId;
-    return untrack(() => runtimeViews.open(id, { measure: true }));
-  });
+  $effect(() => { const id = sessionId; return untrack(() => runtimeViews.open(id, { measure: true })); });
+  $effect(() => { const id = sessionId; if (!isPageActive()) return untrack(() => runtimeViews.holdHidden(id)); });
 
   const session = $derived(runtimeThreads.get(sessionId));
   const effectiveCwd = $derived(session?.cwd ?? fallbackCwd ?? null);
@@ -492,7 +490,7 @@
   /** ⌘. stops the turn; ⌘↓ jumps to the latest message from anywhere in this pane. */
   function onWindowKey(e: KeyboardEvent): void {
     const pane = paneEl;
-    const here = !!pane && (pane.contains(document.activeElement) || (focused && document.activeElement === document.body));
+    const here = isPageActive() && !!pane && (pane.contains(document.activeElement) || (focused && document.activeElement === document.body));
     if (!here || ui.overlayOpen || e.isComposing || e.keyCode === 229) return;
     if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       const id = inferMinimapKeyTarget(pane, e.key, p?.items ?? [], p?.turns ?? []);
@@ -534,7 +532,7 @@
 
   $effect(() => {
     const el = composerEl;
-    if (focused && el) untrack(() => {
+    if (isPageActive() && focused && el) untrack(() => {
       if (ctxMenu.open || ui.overlayOpen) return;
       // A phone returning to a saved paragraph should not raise the keyboard.
       if (isTouchFirst() && runtimeViews.getSavedScrollState(sessionId, positionScope)?.anchor) return;

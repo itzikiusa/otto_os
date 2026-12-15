@@ -15,15 +15,26 @@ impl DbViewerService {
     }
 
     /// Saved queries for a workspace scoped to a single user — non-admin view.
+    /// Memoizes `authorize(conn, user_id, None, "db_query")` per distinct
+    /// `connection_id` so 50 queries on 2 connections authorize twice, not 50×.
     pub async fn list_saved_for_user(&self, ws: &Id, user_id: &Id) -> Result<Vec<SavedQuery>> {
-        let mut visible = Vec::new();
-        for query in self.repo.list_saved_for_user(ws, user_id).await? {
+        let queries = self.repo.list_saved_for_user(ws, user_id).await?;
+        let mut auth_cache: std::collections::HashMap<Id, bool> = std::collections::HashMap::new();
+        let mut visible = Vec::with_capacity(queries.len());
+        for query in queries {
             if let Some(conn) = &query.connection_id {
-                if self
-                    .authorize(conn, user_id, None, "db_query")
-                    .await
-                    .is_err()
-                {
+                let allowed = match auth_cache.get(conn) {
+                    Some(&ok) => ok,
+                    None => {
+                        let ok = self
+                            .authorize(conn, user_id, None, "db_query")
+                            .await
+                            .is_ok();
+                        auth_cache.insert(conn.clone(), ok);
+                        ok
+                    }
+                };
+                if !allowed {
                     continue;
                 }
             }
@@ -60,6 +71,7 @@ impl DbViewerService {
 
     /// All history for a connection — root / ws-Admin view.
     pub async fn list_history(&self, conn_id: &Id, limit: i64) -> Result<Vec<HistoryEntry>> {
+        self.history_writer.flush().await;
         self.repo.list_history(conn_id, limit).await
     }
 
@@ -73,6 +85,7 @@ impl DbViewerService {
         is_root: bool,
     ) -> Result<HistoryEntry> {
         self.authorize(conn_id, user_id, None, "db_query").await?;
+        self.history_writer.flush().await;
         let entry = self.repo.get_history(entry_id).await?;
         let visible =
             &entry.connection_id == conn_id && (is_root || entry.user_id.as_ref() == Some(user_id));
@@ -99,6 +112,7 @@ impl DbViewerService {
         limit: i64,
     ) -> Result<Vec<HistoryEntry>> {
         self.authorize(conn_id, user_id, None, "db_query").await?;
+        self.history_writer.flush().await;
         self.repo
             .list_history_for_user(conn_id, user_id, limit)
             .await
@@ -121,6 +135,7 @@ impl DbViewerService {
         if conn_ids.is_empty() {
             return Ok((Vec::new(), false));
         }
+        self.history_writer.flush().await;
         let limit = limit.clamp(1, 200);
         let placeholders = vec!["?"; conn_ids.len()].join(", ");
         let mut sql = format!(
@@ -256,14 +271,25 @@ impl DbViewerService {
     }
 
     /// Widgets for a workspace scoped to a single user — non-admin view (#L13).
+    /// Memoizes `authorize(conn, user_id, None, "db_query")` per distinct
+    /// `connection_id` so N widgets on K connections authorize K times, not N×.
     pub async fn list_widgets_for_user(&self, ws: &Id, user_id: &Id) -> Result<Vec<Widget>> {
-        let mut visible = Vec::new();
-        for widget in self.repo.list_widgets_for_user(ws, user_id).await? {
-            if self
-                .authorize(&widget.connection_id, user_id, None, "db_query")
-                .await
-                .is_ok()
-            {
+        let widgets = self.repo.list_widgets_for_user(ws, user_id).await?;
+        let mut auth_cache: std::collections::HashMap<Id, bool> = std::collections::HashMap::new();
+        let mut visible = Vec::with_capacity(widgets.len());
+        for widget in widgets {
+            let allowed = match auth_cache.get(&widget.connection_id) {
+                Some(&ok) => ok,
+                None => {
+                    let ok = self
+                        .authorize(&widget.connection_id, user_id, None, "db_query")
+                        .await
+                        .is_ok();
+                    auth_cache.insert(widget.connection_id.clone(), ok);
+                    ok
+                }
+            };
+            if allowed {
                 visible.push(widget);
             }
         }

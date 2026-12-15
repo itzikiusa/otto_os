@@ -308,6 +308,94 @@ impl SubagentScanner {
     }
 }
 
+/// Directory stamp for `subagents/*.meta.json`: `(dir_mtime, meta_file_count)`.
+/// Replaces per-file `stat`s on every cache check with 1 dir `stat` + name count.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SidecarsStamp {
+    dir_modified: SystemTime,
+    #[cfg(unix)]
+    dir_identity: (u64, u64),
+    file_count: usize,
+}
+
+/// Read `(dir_mtime, meta_file_count)` for `dir` without `stat`-ing each sidecar.
+pub fn read_sidecars_stamp(dir: &Path) -> std::io::Result<Option<SidecarsStamp>> {
+    let meta = match std::fs::metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let dir_modified = meta.modified()?;
+    #[cfg(unix)]
+    let dir_identity = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    let mut file_count = 0usize;
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().ends_with(".meta.json") {
+                    file_count += 1;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    Ok(Some(SidecarsStamp {
+        dir_modified,
+        #[cfg(unix)]
+        dir_identity,
+        file_count,
+    }))
+}
+
+/// Bounded in-memory cache of parsed `Vec<SubagentMeta>` keyed by
+/// `(subagents_dir_mtime, file_count)` so repeated folds and `"Load earlier"`
+/// opens skip re-reading and re-parsing dozens of `.meta.json` sidecars.
+#[derive(Default)]
+pub struct SubagentMetaCache {
+    entries: std::sync::Mutex<HashMap<PathBuf, (SidecarsStamp, Vec<SubagentMeta>)>>,
+}
+
+impl SubagentMetaCache {
+    const MAX_DIRS: usize = 64;
+
+    pub fn read_cached(&self, parent_path: &Path) -> std::io::Result<Vec<SubagentMeta>> {
+        let Some(dir) = subagents_dir(parent_path) else {
+            return Ok(Vec::new());
+        };
+        let Some(stamp) = read_sidecars_stamp(&dir)? else {
+            self.entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&dir);
+            return Ok(Vec::new());
+        };
+        if let Some((cached_stamp, metas)) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&dir)
+        {
+            if *cached_stamp == stamp {
+                return Ok(metas.clone());
+            }
+        }
+        let parsed = read_subagents_limited(parent_path)?;
+        let mut cache = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= Self::MAX_DIRS && !cache.contains_key(&dir) {
+            if let Some(old) = cache.keys().next().cloned() {
+                cache.remove(&old);
+            }
+        }
+        cache.insert(dir, (stamp, parsed.clone()));
+        Ok(parsed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -110,7 +110,7 @@
             {#if a.type === 'assistant_message'}
               <div class="sa-text" dir="auto"><Markdown md={a.text} /></div>
             {:else}
-              <RuntimeWorkRow {sessionId} item={a} output={output[a.id]} />
+              <RuntimeWorkRow {sessionId} item={a} output={runtimeViews.liveOutput.get(sessionId)?.[a.id] ?? output[a.id]} />
             {/if}
           {/each}
         </div>

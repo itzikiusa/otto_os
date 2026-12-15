@@ -31,8 +31,16 @@ use otto_core::{Error, Result};
 use crate::diff_cache::SingleFlight;
 use crate::local::LocalGit;
 
-/// How long a status body may be reused while no change was signalled.
+/// How long a status body may be reused while no change was signalled on an
+/// unwatched repo.
 pub(crate) const MEMO_TTL: Duration = Duration::from_secs(3);
+/// How long a status body may be reused when an active FSEvents/inotify
+/// watcher is armed on the repo (the watcher invalidates live on edits).
+pub(crate) const WATCHED_MEMO_TTL: Duration = Duration::from_secs(60);
+/// Window after an Otto write's `status_after_write` during which a delayed
+/// `.git/index`-only FSEvents tick with an identical `(index, HEAD)` stat
+/// stamp is suppressed as our own self-echo.
+const SELF_ECHO_WINDOW: Duration = Duration::from_secs(2);
 /// Repos tracked at once; past this, idle slots are dropped.
 const MAX_SLOTS: usize = 256;
 
@@ -40,13 +48,26 @@ const MAX_SLOTS: usize = 256;
 struct Slot {
     gen: u64,
     ref_gen: u64,
+    seed_seq: u64,
+    watched: bool,
     memo: Option<(u64, Instant, Bytes)>,
     /// Cached `(tracked_changes, untracked_files)` for the repo's worktree
     /// path, reused by `worktree_list_detailed` to skip re-probing the main
     /// worktree when status was just computed.
     counts: Option<(u64, Instant, PathBuf, (u32, u32))>,
+    seeded_echo: Option<(Instant, crate::fast_cache::IndexHeadStamp)>,
     last_status: Option<Duration>,
     touched: Option<Instant>,
+}
+
+impl Slot {
+    fn ttl(&self) -> Duration {
+        if self.watched {
+            WATCHED_MEMO_TTL
+        } else {
+            MEMO_TTL
+        }
+    }
 }
 
 fn slots() -> &'static Mutex<HashMap<String, Slot>> {
@@ -84,13 +105,114 @@ pub(crate) fn bump(key: &str) {
     });
 }
 
-/// After a write route ran: a stage-like write keeps the ref caches.
-pub(crate) fn bump_after_write(key: &str, worktree_only: bool) {
-    if worktree_only {
-        bump_worktree(key)
-    } else {
-        bump(key)
+/// After a write route ran: if the handler already seeded fresh post-write
+/// status (via [`seed_after_write`]), preserve the seeded memo (still bumping
+/// `ref_gen` when `!worktree_only`); otherwise invalidate normally.
+pub(crate) fn bump_after_write_if_unseeded(key: &str, pre_seed_seq: u64, worktree_only: bool) {
+    with_slot(key, |s| {
+        if s.seed_seq != pre_seed_seq {
+            if !worktree_only {
+                s.ref_gen = s.ref_gen.wrapping_add(1);
+            }
+            return;
+        }
+        s.gen = s.gen.wrapping_add(1);
+        if !worktree_only {
+            s.ref_gen = s.ref_gen.wrapping_add(1);
+        }
+        s.memo = None;
+        s.counts = None;
+    });
+}
+
+/// Record whether `key` currently has an active OS file watcher armed.
+pub(crate) fn set_watched(key: &str, watched: bool) {
+    with_slot(key, |s| s.watched = watched);
+}
+
+/// Effective TTL for `key` (60 s while watched, 3 s otherwise).
+pub(crate) fn effective_ttl(key: &str) -> Duration {
+    slots()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .map_or(MEMO_TTL, Slot::ttl)
+}
+
+/// Monotonic count of `seed_after_write` commits for `key`.
+pub(crate) fn seed_seq(key: &str) -> u64 {
+    slots()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .map_or(0, |s| s.seed_seq)
+}
+
+/// True when `git_dir`'s `(index, HEAD)` stamp still matches the post-write
+/// status Otto itself just seeded within [`SELF_ECHO_WINDOW`].
+pub(crate) fn is_self_echo(key: &str, git_dir: &Path) -> bool {
+    let expected = {
+        let m = slots().lock().unwrap_or_else(|p| p.into_inner());
+        let Some(slot) = m.get(key) else {
+            return false;
+        };
+        match &slot.seeded_echo {
+            Some((at, stamp)) if at.elapsed() <= SELF_ECHO_WINDOW => stamp.clone(),
+            _ => return false,
+        }
+    };
+    crate::fast_cache::index_head_stamp(git_dir) == expected
+}
+
+/// Seed `status_cache` from an already-computed post-write `RepoStatusResp`
+/// (used by hunk staging, which computes status + diff in parallel).
+pub(crate) async fn seed_existing(
+    repo_id: &str,
+    repo_path: &Path,
+    st: &otto_core::api::RepoStatusResp,
+) {
+    if st.status_error.is_some() {
+        return;
     }
+    let tracked = st.changes.iter().filter(|c| c.kind != "untracked").count() as u32;
+    let untracked = st
+        .untracked_total
+        .unwrap_or_else(|| st.changes.iter().filter(|c| c.kind == "untracked").count() as u32);
+    let st_clone = st.clone();
+    let est = st.changes.len() * 96;
+    let serialized = crate::local::off_runtime(est, move || serde_json::to_vec(&st_clone)).await;
+    if let Ok(Ok(vec)) = serialized {
+        let body = Bytes::from(vec);
+        let stamp = crate::fast_cache::resolve_git_dirs(repo_path)
+            .map(|(gd, _)| crate::fast_cache::index_head_stamp(&gd));
+        let now = Instant::now();
+        let path_owned = repo_path.to_path_buf();
+        with_slot(repo_id, |s| {
+            s.gen = s.gen.wrapping_add(1);
+            s.seed_seq = s.seed_seq.wrapping_add(1);
+            let g = s.gen;
+            s.memo = Some((g, now, body));
+            s.counts = Some((g, now, path_owned, (tracked, untracked)));
+            s.seeded_echo = stamp.map(|st| (now, st));
+        });
+    }
+}
+
+/// Compute `git.status_after_write()` and seed `status_cache` directly with
+/// the fresh post-write status + `(index, HEAD)` stat stamp so the immediate
+/// follow-up `GET /status` and delayed FSEvents `.git/index` self-echo never
+/// run a redundant second `git status`.
+pub(crate) async fn seed_after_write(
+    repo_id: &str,
+    git: &LocalGit,
+) -> otto_core::api::RepoStatusResp {
+    let t0 = Instant::now();
+    let st = git.status_after_write().await;
+    if st.status_error.is_none() {
+        record_status_time(repo_id, t0.elapsed());
+        seed_existing(repo_id, git.path(), &st).await;
+    }
+    st
 }
 
 /// Invalidate only `key`'s worktree status memo (file edit, stage/unstage, index change)
@@ -109,7 +231,7 @@ pub(crate) fn fresh_counts_for_path(worktree_path: &Path) -> Option<(u32, u32)> 
     let m = slots().lock().unwrap_or_else(|p| p.into_inner());
     for s in m.values() {
         if let Some((g, at, ref path, counts)) = s.counts {
-            if g == s.gen && at.elapsed() < MEMO_TTL && path == worktree_path {
+            if g == s.gen && at.elapsed() < s.ttl() && path == worktree_path {
                 return Some(counts);
             }
         }
@@ -155,7 +277,7 @@ pub(crate) fn record_status_time(key: &str, took: Duration) {
 pub(crate) async fn status_body(repo_id: &str, git: &LocalGit) -> Result<(Bytes, &'static str)> {
     let key = repo_id.to_string();
     let gen = match with_slot(&key, |s| match &s.memo {
-        Some((g, at, body)) if *g == s.gen && at.elapsed() < MEMO_TTL => Err(body.clone()),
+        Some((g, at, body)) if *g == s.gen && at.elapsed() < s.ttl() => Err(body.clone()),
         _ => Ok(s.gen),
     }) {
         Err(hit) => return Ok((hit, "hit")),

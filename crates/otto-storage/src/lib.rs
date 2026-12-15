@@ -407,14 +407,29 @@ pub struct Gone {
 }
 
 /// Measure everything (on demand only — see the module docs).
+/// Leaves a parked ClickHouse server asleep; explicit `?refresh=true` passes
+/// `wake_ch = true` via [`measure_with_wake`].
 pub async fn measure(ctx: &dyn StorageCtx) -> Result<StorageReport> {
-    let tables = otto_state::storage::table_bytes(ctx.pool()).await?;
-    let stats = otto_state::maintenance::stats(ctx.pool()).await?;
-    let (ch_tables, usage_store_note) = ch::table_bytes(ctx).await;
+    measure_with_wake(ctx, false).await
+}
+
+pub(crate) async fn measure_with_wake(
+    ctx: &dyn StorageCtx,
+    wake_ch: bool,
+) -> Result<StorageReport> {
     let dir = ctx.data_dir().to_path_buf();
-    let fs = tokio::task::spawn_blocking(move || files::measure(&dir, &claimed_paths()))
-        .await
-        .map_err(|e| Error::Internal(format!("storage measure task: {e}")))?;
+    let db_fut = async {
+        tokio::try_join!(
+            otto_state::storage::table_bytes(ctx.pool()),
+            otto_state::maintenance::stats(ctx.pool()),
+        )
+    };
+    let ch_fut = ch::table_bytes(ctx, wake_ch);
+    let fs_fut = tokio::task::spawn_blocking(move || files::measure(&dir, &claimed_paths()));
+
+    let (db_res, (ch_tables, usage_store_note), fs_res) = tokio::join!(db_fut, ch_fut, fs_fut);
+    let (tables, stats) = db_res?;
+    let fs = fs_res.map_err(|e| Error::Internal(format!("storage measure task: {e}")))?;
     let tables: Vec<(String, u64)> = tables
         .into_iter()
         .map(|t| (t.table, t.bytes.max(0) as u64))

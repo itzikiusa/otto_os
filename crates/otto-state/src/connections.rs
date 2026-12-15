@@ -142,6 +142,16 @@ impl ConnectionsRepo {
         Ok(rows_to_connections(&rows))
     }
 
+    /// All connections ordered by `name, id`, capped at `limit` rows (for batch export).
+    pub async fn list_all_ordered(&self, limit: i64) -> Result<Vec<Connection>> {
+        let rows = sqlx::query("SELECT * FROM connections ORDER BY name, id LIMIT ?")
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("connections"))?;
+        Ok(rows_to_connections(&rows))
+    }
+
     /// Record that a connection was opened right now (best-effort; ignores
     /// errors so a missing column on a not-yet-migrated DB doesn't break opens).
     pub async fn stamp_opened(&self, id: &Id) {

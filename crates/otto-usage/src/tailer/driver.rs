@@ -36,6 +36,7 @@ use crate::{
 };
 use otto_state::{DbPool, SessionsRepo};
 use otto_transcript::roots::{RootKind, RootsEnv, TranscriptRoots};
+use otto_transcript::usage::{parse_codex_model_line, parse_codex_record};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -48,7 +49,11 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(20);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Coalesce a burst of FSEvents (an agent writing many lines) into one pass.
-const FS_DEBOUNCE: Duration = Duration::from_secs(2);
+const FS_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// Age after which untouched Antigravity `.db` per-call ledger rows are
+/// compacted away (retaining their `agy_files` fingerprint + high-water mark).
+const AGY_COMPACT_AFTER_MS: i64 = 14 * 86_400 * 1_000;
 
 /// Safety net only: the attribution index is rebuilt when the sessions write
 /// generation moves (insert, provider-session id, delete — see
@@ -133,6 +138,8 @@ pub struct UsageTailer {
     /// at rollout creation and never changes, so it is read at most once per
     /// file per daemon lifetime (and only once the file has new bytes).
     codex_meta: HashMap<PathBuf, crate::CodexMeta>,
+    codex_meta_dirty: HashSet<PathBuf>,
+    codex_meta_removed: HashSet<PathBuf>,
     /// Derived from cached rollout headers. Never use a shared cwd for ownership.
     codex_parents: HashMap<String, String>,
     /// Response-level dedup for claude lines (see module docs).
@@ -145,6 +152,7 @@ pub struct UsageTailer {
     held_attr: HashMap<PathBuf, (String, String)>,
     // Additive checkpoint field: old held responses default to Claude.
     held_providers: HashMap<PathBuf, String>,
+    held_dirty: bool,
     /// When each held response's file last grew; released after HOLD_IDLE.
     held_grew: HashMap<PathBuf, Instant>,
     /// Session-wide cumulative-token baselines for Codex rollout snapshots.
@@ -245,12 +253,15 @@ impl UsageTailer {
             cursors,
             last_size: HashMap::new(),
             codex_meta: HashMap::new(),
+            codex_meta_dirty: HashSet::new(),
+            codex_meta_removed: HashSet::new(),
             codex_parents: HashMap::new(),
             seen,
             folder: ResponseFolder::new(RECENT_RESPONSES_CAP),
             held: HashMap::new(),
             held_attr: HashMap::new(),
             held_providers: HashMap::new(),
+            held_dirty: false,
             held_grew: HashMap::new(),
             codex_counters,
             codex_counters_dirty: false,
@@ -345,6 +356,10 @@ impl UsageTailer {
                 if cancel_task.load(Ordering::Relaxed) {
                     return;
                 }
+                // One-time / idempotent compaction of legacy flattened native
+                // leaves and >14d untouched AGY per-call detail rows before
+                // restoring the checkpoint so `agy_files` marks load updated.
+                self.compact_journal_on_startup().await;
                 // Adopt legacy source checkpoints without rewriting historical rows.
                 let failure = match self.read_tailer_checkpoint().await {
                     Ok(Some(state)) => {
@@ -619,9 +634,11 @@ impl UsageTailer {
         let grok_dirty = paths.iter().any(|p| p.starts_with(&grok_root));
         let muse_root = self.muse_sessions_root();
         let muse_dirty = paths.iter().any(|p| p.starts_with(&muse_root));
-        let agy_dirty = paths
+        let agy_paths: Vec<PathBuf> = paths
             .iter()
-            .any(|p| agy_roots.iter().any(|root| p.starts_with(root)));
+            .filter(|p| agy_roots.iter().any(|root| p.starts_with(root)))
+            .cloned()
+            .collect();
         let roots = self.roots.clone();
         let (claude, codex) = tokio::task::spawn_blocking(move || {
             let mut claude = Vec::new();
@@ -648,7 +665,7 @@ impl UsageTailer {
         .await
         .unwrap_or_default();
         self.tail_listed(&claude, &codex).await;
-        self.scan_native_parts(grok_dirty, agy_dirty, muse_dirty)
+        self.scan_native_parts(grok_dirty, Some(agy_paths), muse_dirty)
             .await?;
         self.persist().await
     }
@@ -728,24 +745,174 @@ impl UsageTailer {
     /// responses and correction baselines, so cursors can safely point past a
     /// held response and late corrections remain exact after restart.
     ///
-    /// Once initialized, native records go in by dirty key, while other
-    /// changed parts are diffed by the journal.
+    /// Initial commit writes the full baseline; every subsequent commit writes
+    /// ONLY dirty cursor paths, dirty 256-key `SeenKeys` chunks, dirty
+    /// `ResponseFolder`/`CodexCounterStore`/`CodexMeta` entries, and dirty
+    /// native records via [`crate::ingestion::CheckpointEdits`].
     fn checkpoint(&self) -> serde_json::Value {
-        let all = !self.checkpoint_initialized;
         let mut state = serde_json::json!({
             "version": 1, "folder": self.folder, "held": self.held, "held_attr": self.held_attr,
             "codex_meta": self.codex_meta, "held_providers": self.held_providers,
         });
-        if all || self.cursors.is_dirty() {
-            state["cursors"] = self.cursors.checkpoint();
-        }
-        if all || self.seen.has_pending() {
-            state["seen"] = self.seen.checkpoint();
-        }
-        if all || self.codex_counters_dirty {
-            state["codex"] = self.codex_counters.checkpoint();
-        }
+        state["cursors"] = self.cursors.checkpoint();
+        state["seen"] = self.seen.checkpoint();
+        state["codex"] = self.codex_counters.checkpoint();
         state
+    }
+
+    fn build_commit_payload(&self) -> (serde_json::Value, crate::ingestion::CheckpointEdits) {
+        if !self.checkpoint_initialized {
+            return (self.checkpoint(), self.native.checkpoint_edits());
+        }
+        let mut cp = serde_json::Map::new();
+        if self.held_dirty {
+            cp.insert("held".into(), serde_json::json!(&self.held));
+            cp.insert("held_attr".into(), serde_json::json!(&self.held_attr));
+            cp.insert(
+                "held_providers".into(),
+                serde_json::json!(&self.held_providers),
+            );
+        }
+        let mut edits = if self.native.dirty {
+            self.native.checkpoint_edits()
+        } else {
+            crate::ingestion::CheckpointEdits::default()
+        };
+        if self.cursors.is_dirty() {
+            let dirty = self.cursors.dirty_checkpoint_entries();
+            if dirty.iter().any(|(_, v)| v.is_some()) {
+                edits.exact_deletes.push(vec!["cursors".into()]);
+            }
+            for (k, off) in dirty {
+                edits.entries.push((
+                    vec!["cursors".into(), k.to_owned()],
+                    off.map(|v| serde_json::json!(v)),
+                ));
+            }
+            if self.cursors.is_empty() {
+                edits
+                    .entries
+                    .push((vec!["cursors".into()], Some(serde_json::json!({}))));
+            }
+        }
+        if self.seen.has_pending() {
+            let (offset_opt, chunks) = self.seen.dirty_checkpoint_chunks();
+            if let Some(off) = offset_opt {
+                edits.entries.push((
+                    vec!["seen".into(), "offset".into()],
+                    Some(serde_json::json!(off)),
+                ));
+            }
+            if chunks.iter().any(|(_, v)| v.is_some()) {
+                edits
+                    .exact_deletes
+                    .push(vec!["seen".into(), "chunks".into()]);
+            }
+            for (chunk_id, keys_opt) in chunks {
+                edits.entries.push((
+                    vec!["seen".into(), "chunks".into(), chunk_id.to_string()],
+                    keys_opt.map(|k| serde_json::json!(k)),
+                ));
+            }
+            if self.seen.is_empty() {
+                edits.entries.push((
+                    vec!["seen".into(), "chunks".into()],
+                    Some(serde_json::json!({})),
+                ));
+            }
+        }
+        if self.folder.is_dirty() {
+            let (clear_legacy_order, dirty) = self.folder.dirty_checkpoint_entries();
+            if clear_legacy_order {
+                edits
+                    .exact_deletes
+                    .push(vec!["folder".into(), "order".into()]);
+            }
+            if dirty.iter().any(|(_, v)| v.is_some()) {
+                edits
+                    .exact_deletes
+                    .push(vec!["folder".into(), "recent".into()]);
+            }
+            for (k, val_opt) in dirty {
+                edits.entries.push((
+                    vec!["folder".into(), "recent".into(), k.to_owned()],
+                    val_opt,
+                ));
+            }
+        }
+        if self.codex_counters.is_dirty() || self.codex_counters_dirty {
+            let (clear_legacy_order, dirty) = self.codex_counters.dirty_checkpoint_entries();
+            if clear_legacy_order {
+                edits
+                    .exact_deletes
+                    .push(vec!["codex".into(), "order".into()]);
+            }
+            if dirty.iter().any(|(_, v)| v.is_some()) {
+                edits
+                    .exact_deletes
+                    .push(vec!["codex".into(), "counters".into()]);
+            }
+            for (k, val_opt) in dirty {
+                let path = vec!["codex".into(), "counters".into(), k.to_owned()];
+                edits.subtree_deletes.push(path.clone());
+                if let Some(val) = val_opt {
+                    edits.entries.push((path, Some(val)));
+                }
+            }
+            if self.codex_counters.is_empty() {
+                edits.entries.push((
+                    vec!["codex".into(), "counters".into()],
+                    Some(serde_json::json!({})),
+                ));
+            }
+        }
+        if !self.codex_meta_dirty.is_empty() || !self.codex_meta_removed.is_empty() {
+            if !self.codex_meta_dirty.is_empty() {
+                edits.exact_deletes.push(vec!["codex_meta".into()]);
+            }
+            for p in &self.codex_meta_dirty {
+                let ks = p.to_string_lossy().into_owned();
+                let path = vec!["codex_meta".into(), ks];
+                edits.subtree_deletes.push(path.clone());
+                if let Some(meta) = self.codex_meta.get(p) {
+                    edits.entries.push((path, Some(serde_json::json!(meta))));
+                }
+            }
+            for p in &self.codex_meta_removed {
+                edits
+                    .subtree_deletes
+                    .push(vec!["codex_meta".into(), p.to_string_lossy().into_owned()]);
+            }
+            if self.codex_meta.is_empty() {
+                edits
+                    .entries
+                    .push((vec!["codex_meta".into()], Some(serde_json::json!({}))));
+            }
+        }
+        (serde_json::Value::Object(cp), edits)
+    }
+
+    async fn compact_journal_on_startup(&self) {
+        let Ok(journal) = self.usage.ingestion().await else {
+            return;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cutoff_ms = now_ms.saturating_sub(AGY_COMPACT_AFTER_MS);
+        match journal.compact_native_ledger(cutoff_ms).await {
+            Ok(stats) if stats.pruned_rows > 0 || stats.folded_legacy_rows > 0 => {
+                tracing::info!(
+                    pruned_conversations = stats.pruned_conversations,
+                    pruned_rows = stats.pruned_rows,
+                    folded_legacy_keys = stats.folded_legacy_keys,
+                    folded_legacy_rows = stats.folded_legacy_rows,
+                    "usage tailer: compacted native ingestion journal"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("usage tailer: native journal compaction skipped: {e}");
+            }
+        }
     }
 
     async fn read_tailer_checkpoint(&self) -> Result<Option<serde_json::Value>, String> {
@@ -786,6 +953,10 @@ impl UsageTailer {
             Some(value) => serde_json::from_value(value.take()).map_err(|e| e.to_string())?,
             None => native::NativeState::default(),
         };
+        self.held_dirty = false;
+        self.codex_meta_dirty.clear();
+        self.codex_meta_removed.clear();
+        self.codex_counters_dirty = false;
         self.checkpoint_initialized = true;
         self.held_grew = self
             .held
@@ -800,21 +971,19 @@ impl UsageTailer {
             && !self.commit_failed
             && !self.cursors.is_dirty()
             && !self.seen.has_pending()
+            && !self.folder.is_dirty()
+            && !self.held_dirty
+            && !self.codex_counters.is_dirty()
             && !self.codex_counters_dirty
+            && self.codex_meta_dirty.is_empty()
+            && self.codex_meta_removed.is_empty()
             && !self.native.dirty
             && self.pending_events.is_empty()
         {
             return Ok(());
         }
-        // Serialization of the bounded state runs off the runtime worker too.
-        let (checkpoint, edits) = blocking_io(|| {
-            let edits = if self.native.dirty || !self.checkpoint_initialized {
-                self.native.checkpoint_edits()
-            } else {
-                Default::default()
-            };
-            (self.checkpoint(), edits)
-        });
+        // Serialization of the dirty state runs off the runtime worker too.
+        let (checkpoint, edits) = blocking_io(|| self.build_commit_payload());
         self.commit_failed = true;
         self.usage
             .commit_ingestion_with_edits(checkpoint, edits, &self.pending_events)
@@ -823,7 +992,12 @@ impl UsageTailer {
         self.pending_events.clear();
         self.cursors.checkpoint_committed();
         self.seen.checkpoint_committed();
+        self.folder.checkpoint_committed();
+        self.codex_counters.checkpoint_committed();
         self.codex_counters_dirty = false;
+        self.held_dirty = false;
+        self.codex_meta_dirty.clear();
+        self.codex_meta_removed.clear();
         if self.native.dirty || !self.checkpoint_initialized {
             self.native.checkpoint_committed();
         }
@@ -869,7 +1043,19 @@ impl UsageTailer {
         }
         if self.codex_meta.len() > codex.len() {
             let live: HashSet<&PathBuf> = codex.iter().map(|(f, _)| f).collect();
-            self.codex_meta.retain(|f, _| live.contains(f));
+            let mut dropped = Vec::new();
+            self.codex_meta.retain(|f, _| {
+                if live.contains(f) {
+                    true
+                } else {
+                    dropped.push(f.clone());
+                    false
+                }
+            });
+            for p in dropped {
+                self.codex_meta_dirty.remove(&p);
+                self.codex_meta_removed.insert(p);
+            }
             self.index_codex_parents();
         }
         if self.last_size.len() > claude.len() + codex.len() {
@@ -1016,7 +1202,10 @@ impl UsageTailer {
         if let (Some(child), Some(parent)) = (&m.session_id, &m.parent_thread_id) {
             self.codex_parents.insert(child.clone(), parent.clone());
         }
-        self.codex_meta.insert(file.to_path_buf(), m);
+        let pb = file.to_path_buf();
+        self.codex_meta_removed.remove(&pb);
+        self.codex_meta_dirty.insert(pb.clone());
+        self.codex_meta.insert(pb, m);
     }
 
     fn index_codex_parents(&mut self) {
@@ -1127,6 +1316,7 @@ impl UsageTailer {
             // One API response = many lines (content blocks, streamed
             // partials, resume replays), billed once — the folder counts each
             // response once with its FINAL usage (see `ResponseFolder`).
+            let had_held = self.held.contains_key(file);
             let mut held = self.held.remove(file);
             let mut out: Vec<ClaudeLine> = Vec::new();
             for (line_start, parsed) in lines {
@@ -1138,7 +1328,11 @@ impl UsageTailer {
                 self.held_attr.insert(file.to_path_buf(), ids.clone());
                 self.held_providers
                     .insert(file.to_path_buf(), provider.clone());
+                self.held_dirty = true;
             } else {
+                if had_held {
+                    self.held_dirty = true;
+                }
                 self.held_attr.remove(file);
                 self.held_providers.remove(file);
             }
@@ -1158,6 +1352,7 @@ impl UsageTailer {
         let files: Vec<PathBuf> = self.held.keys().filter(|f| which(f)).cloned().collect();
         for f in files {
             let mut held = self.held.remove(&f);
+            self.held_dirty = true;
             let ids = self
                 .held_attr
                 .remove(&f)
@@ -1307,7 +1502,13 @@ impl UsageTailer {
                     ..Default::default()
                 });
             }
-            self.codex_meta.entry(file.to_path_buf()).or_default().model = Some(model.clone());
+            let entry = self.codex_meta.entry(file.to_path_buf()).or_default();
+            if entry.model.as_deref() != Some(model.as_str()) {
+                entry.model = Some(model.clone());
+                let pb = file.to_path_buf();
+                self.codex_meta_removed.remove(&pb);
+                self.codex_meta_dirty.insert(pb);
+            }
             self.set_cursor(file, new_offset);
             consumed = true;
             if !more {
@@ -1361,10 +1562,8 @@ async fn read_codex_model(file: &Path, before: u64) -> Option<String> {
         let mut model = None;
         for line in BufReader::new(file.take(before)).lines() {
             let Ok(line) = line else { break };
-            if let Some(record) = parse_codex_record(&line) {
-                if record.model.is_some() {
-                    model = record.model;
-                }
+            if let Some(m) = parse_codex_model_line(&line) {
+                model = Some(m);
             }
         }
         model
@@ -1372,36 +1571,6 @@ async fn read_codex_model(file: &Path, before: u64) -> Option<String> {
     .await
     .ok()
     .flatten()
-}
-
-struct CodexRecord {
-    model: Option<String>,
-    timestamp: Option<String>,
-    usage: Option<crate::ParsedUsage>,
-}
-
-fn parse_codex_record(line: &str) -> Option<CodexRecord> {
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    let kind = value.get("type")?.as_str()?;
-    let model = if matches!(kind, "turn_context" | "session_meta") {
-        value
-            .pointer("/payload/model")
-            .and_then(crate::codex_model_name)
-    } else {
-        None
-    };
-    let usage = parse_codex_line(line, "codex");
-    if model.is_none() && usage.is_none() {
-        return None;
-    }
-    Some(CodexRecord {
-        model,
-        usage,
-        timestamp: value
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-    })
 }
 
 /// FSEvents (notify) watcher over the transcript roots, feeding a dirty set.
@@ -2666,7 +2835,10 @@ mod accounting_tests {
         .await;
         let mut tailer = UsageTailer::new(usage, pool.clone(), root.join("data"), home);
         tailer.owner_grace = Duration::ZERO;
-        tailer.scan_native_parts(false, false, true).await.unwrap();
+        tailer
+            .scan_native_parts(false, Some(Vec::new()), true)
+            .await
+            .unwrap();
 
         let mut got: Vec<_> = tailer
             .pending_events
@@ -2700,7 +2872,10 @@ mod accounting_tests {
         );
         // A second pass reads nothing new.
         let before = tailer.pending_events.len();
-        tailer.scan_native_parts(false, false, true).await.unwrap();
+        tailer
+            .scan_native_parts(false, Some(Vec::new()), true)
+            .await
+            .unwrap();
         assert_eq!(tailer.pending_events.len(), before);
         pool.close().await;
         let _ = tokio::fs::remove_dir_all(root).await;

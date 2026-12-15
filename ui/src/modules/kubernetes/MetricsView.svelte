@@ -11,6 +11,7 @@
   import Sparkline from './monitor/Sparkline.svelte';
   import { monitorPath } from '../../lib/k8s/viewState';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText, providerErrorText } from '../../lib/loadError';
   import { isAbortError } from '../../lib/api/client';
@@ -111,6 +112,7 @@
     }
   }
 
+  const isPageActive = usePageActive();
   $effect(() => {
     // Re-arm when the pod changes; the fetches themselves are untracked.
     void clusterId;
@@ -119,8 +121,10 @@
     loading = true;
     metrics = null;
     const t = untrack(() => pollWhileVisible((signal) => load(signal), { ms: 10_000 }));
+    const stopSync = syncPollerWithPageActive(t, isPageActive);
     poller = t;
     return () => {
+      stopSync();
       t.stop();
       metricsSeq++;
       poller = null;

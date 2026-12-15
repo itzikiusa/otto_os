@@ -160,7 +160,7 @@ pub async fn spawn_background(
         bg.keep(evolver);
     }
 
-    start_notices(ctx);
+    start_notices(ctx, Arc::clone(&listen_ready));
     bg.keep(start_conversation_view(ctx));
     start_design_hall(ctx, Arc::clone(&listen_ready));
     bg.keep(start_insights_scheduler(ctx));
@@ -168,22 +168,28 @@ pub async fn spawn_background(
         bg.keep(h);
     }
     bg.keep(start_workflow_event_triggers(ctx));
-    bg.keep(start_workflow_schedule_triggers(ctx));
-    bg.keep(start_k8s_monitor(ctx));
+    bg.keep(keep_cancel(
+        "workflow schedule-trigger scheduler",
+        crate::workflow_trigger_scheduler::start(ctx.clone()),
+    ));
+    bg.keep(keep_cancel(
+        "k8s monitor scheduler",
+        crate::k8s_monitor_scheduler::start(ctx.clone()),
+    ));
     bg.keep(sched_handle);
-    bg.keep(start_personal_agents(ctx));
+    bg.keep(keep_cancel(
+        "personal agents scheduler",
+        crate::personal_agents_scheduler::start(ctx.clone()),
+    ));
     start_model_catalog(ctx);
     bg.keep(AbortOnDrop(start_usage_tracking(
         ctx,
         Arc::clone(&listen_ready),
     )));
     bg.keep(AbortOnDrop(spawn_mcp_health_sweep(ctx)));
-    spawn_ide_shutdown_watcher(ctx, &mut bg);
-    bg
-}
-
-fn spawn_ide_shutdown_watcher(ctx: &ServerCtx, bg: &mut Background) {
+    bg.keep(AbortOnDrop(spawn_idle_cache_janitor(ctx)));
     bg.keep(IdeShutdownOnDrop(Arc::clone(&ctx.ide)));
+    bg
 }
 
 fn arm_ready(
@@ -194,28 +200,50 @@ fn arm_ready(
     ready
 }
 
-/// Reconcile the memory FTS index off the request path once `:7700` is serving.
+async fn settle_after_listen(
+    ready: std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>,
+    secs: u64,
+) -> bool {
+    ready.await;
+    if std::env::var("OTTO_E2E_FAST_TIMERS").is_err() && secs > 0 {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
+    !crate::shutdown::is_shutting_down()
+}
+
+fn spawn_after_listen(
+    listen_ready: Arc<tokio::sync::Notify>,
+    secs: u64,
+    f: impl FnOnce() + Send + 'static,
+) {
+    let ready = arm_ready(listen_ready);
+    otto_core::supervise::spawn_boxed(async move {
+        if settle_after_listen(ready, secs).await {
+            f();
+        }
+    });
+}
+
 fn spawn_memory_fts_warmup(
     ctx: &ServerCtx,
     listen_ready: Arc<tokio::sync::Notify>,
 ) -> tokio::task::JoinHandle<()> {
-    let memory = ctx.memory.clone();
-    let ready = arm_ready(listen_ready);
+    let (memory, ready) = (ctx.memory.clone(), arm_ready(listen_ready));
     otto_core::supervise::spawn_boxed(async move {
-        ready.await;
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let t = std::time::Instant::now();
-        let ok = memory.warm_fts().await;
-        tracing::debug!(
-            fts = ok,
-            ms = t.elapsed().as_millis() as u64,
-            "memory: FTS warmed"
-        );
+        if settle_after_listen(ready, 4).await {
+            let t = std::time::Instant::now();
+            let ok = memory.warm_fts().await;
+            tracing::debug!(
+                fts = ok,
+                ms = t.elapsed().as_millis() as u64,
+                "memory: FTS warmed"
+            );
+        }
     })
 }
 
-/// Cold CLI probes (`/meta`, `/usage/limits`) off the request path once `:7700`
-/// is accepting requests, so initial `/health` + `/meta` get full CPU priority.
+/// Cold CLI probes (`/meta`, `/usage/limits`) deferred past the initial
+/// interactive connect window so user agent connections get 100% CPU priority.
 fn spawn_boot_warmups(
     ctx: &ServerCtx,
     listen_ready: Arc<tokio::sync::Notify>,
@@ -223,18 +251,21 @@ fn spawn_boot_warmups(
     if std::env::var("OTTO_E2E_FAST_TIMERS").is_ok() {
         return Vec::new();
     }
-    let manager = Arc::clone(&ctx.manager);
-    let limits_manager = Arc::clone(&manager);
-    let limits_ready = arm_ready(Arc::clone(&listen_ready));
-    let ready = arm_ready(listen_ready);
+    let (manager, limits_manager) = (Arc::clone(&ctx.manager), Arc::clone(&ctx.manager));
+    let (limits_ready, ready) = (
+        arm_ready(Arc::clone(&listen_ready)),
+        arm_ready(listen_ready),
+    );
     vec![
         tokio::spawn(async move {
-            ready.await;
-            let providers = manager.providers().names();
+            if !settle_after_listen(ready, 4).await {
+                return;
+            }
+            let names = manager.providers().names();
             let specs = otto_sessions::tool_probe::tool_specs(
-                providers
+                names
                     .iter()
-                    .map(|name| (name.as_str(), manager.providers().program_for(name))),
+                    .map(|n| (n.as_str(), manager.providers().program_for(n))),
             );
             let probe =
                 otto_sessions::provider_models::ModelProbe::for_registry(manager.providers());
@@ -244,8 +275,9 @@ fn spawn_boot_warmups(
             );
         }),
         tokio::spawn(async move {
-            limits_ready.await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            if !settle_after_listen(limits_ready, 5).await {
+                return;
+            }
             let home = otto_transcript::roots::home_dir();
             let _ = otto_usage::limits::refresh_cli_limits(&home, |p| {
                 limits_manager.providers().resolved_family_program(p)
@@ -724,45 +756,31 @@ fn start_story_watcher(ctx: &ServerCtx) -> impl Send + 'static {
 /// Credential monitor + session-event notices (wave 2). Background loop:
 /// token-expiry + agent-CLI health checks (startup, then every ~6h).
 /// Event-bus listener: session-progress notices.
-fn start_notices(ctx: &ServerCtx) {
-    CredentialMonitor::new(ctx.clone()).spawn();
+fn start_notices(ctx: &ServerCtx, listen_ready: Arc<tokio::sync::Notify>) {
+    let mon_ctx = ctx.clone();
+    spawn_after_listen(listen_ready, 5, move || {
+        CredentialMonitor::new(mon_ctx).spawn()
+    });
     spawn_session_event_listener(ctx.clone());
-    // Agent UI control: a removed session's in-flight UI commands end.
     crate::ui_bridge::spawn_session_watch(ctx.clone());
     tracing::info!("credential monitor + session-event notices started");
 }
 
-/// Conversation view (docs/design/conversation-view.md). Board→agent nudge
-/// sweep: hands `POST /sessions/{id}/tasks` rows to the agent's PTY once the
-/// session is idle (SessionStatus events + a 15 s tick).
 fn start_conversation_view(ctx: &ServerCtx) -> impl Send + 'static {
-    let nudge = crate::agent_tasks_nudge::spawn(ctx.clone());
     tracing::info!("conversation view: nudge sweep started");
-    AbortOnDrop(nudge)
+    AbortOnDrop(crate::agent_tasks_nudge::spawn(ctx.clone()))
 }
 
-/// Design Hall: FTS index + idempotent legacy import, deferred until `:7700`
-/// enters its accept loop.
 fn start_design_hall(ctx: &ServerCtx, listen_ready: Arc<tokio::sync::Notify>) {
     let ctx = ctx.clone();
-    let ready = arm_ready(listen_ready);
-    otto_core::supervise::spawn_boxed(async move {
-        ready.await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        crate::design_hall::spawn_startup_import(&ctx);
+    spawn_after_listen(listen_ready, 5, move || {
+        crate::design_hall::spawn_startup_import(&ctx)
     });
 }
 
-// -- Schedulers -----------------------------------------------------------
-
-/// Insights scheduler: opt-in, catch-up usage reports. Ticks ~hourly and, for
-/// each ENABLED cadence (daily/weekly/monthly — all default OFF), runs the
-/// `insights` skill for the most-recent missed period iff it has no report
-/// yet. Runs the due-check on startup (catch-up after the app was closed).
 fn start_insights_scheduler(ctx: &ServerCtx) -> impl Send + 'static {
-    let h = otto_insights::InsightsScheduler::new(ctx.clone()).start();
     tracing::info!("insights scheduler started");
-    h
+    otto_insights::InsightsScheduler::new(ctx.clone()).start()
 }
 
 /// Daily CLI auto-update: updates the agent CLIs (claude/codex/…) at a
@@ -796,22 +814,8 @@ fn start_workflow_event_triggers(ctx: &ServerCtx) -> impl Send + 'static {
     StopFlagOnDrop(h)
 }
 
-/// Workflow schedule-trigger scheduler: 60 s tick that fires
-/// `schedule`-kind triggers on their cadence (interval / daily / weekly /
-/// cron, timezone-aware via the shared cadence engine) and starts a workflow
-/// run. Mirrors the swarm / scheduled-tasks supervisors.
-fn start_workflow_schedule_triggers(ctx: &ServerCtx) -> impl Send + 'static {
-    let h = crate::workflow_trigger_scheduler::start(ctx.clone());
-    tracing::info!("workflow schedule-trigger scheduler started");
-    CancelOnDrop(h)
-}
-
-/// Kubernetes monitor supervisor: one collector loop per cluster with
-/// monitoring enabled; reconciles every 15 s against `k8s_monitor_configs`
-/// and restarts a loop on config change.
-fn start_k8s_monitor(ctx: &ServerCtx) -> impl Send + 'static {
-    let h = crate::k8s_monitor_scheduler::start(ctx.clone());
-    tracing::info!("k8s monitor scheduler started");
+fn keep_cancel(name: &str, h: crate::cancel_signal::CancelSignal) -> CancelOnDrop {
+    tracing::info!("{name} started");
     CancelOnDrop(h)
 }
 
@@ -821,18 +825,10 @@ fn start_k8s_monitor(ctx: &ServerCtx) -> impl Send + 'static {
 /// the workflow recovery, this is awaited). Then fire due recurring
 /// jobs (interval/daily/weekly/cron) with bounded concurrency.
 async fn start_scheduled_tasks(ctx: &ServerCtx) -> impl Send + 'static {
-    let h = crate::scheduled_tasks_scheduler::start(ctx.clone());
-    tracing::info!("scheduled tasks scheduler started");
-    CancelOnDrop(h)
-}
-
-/// Personal Agents: fires every enabled schedule of every enabled personal
-/// agent (per-schedule cursor), after awaited startup recovery, and bounds
-/// concurrency.
-fn start_personal_agents(ctx: &ServerCtx) -> impl Send + 'static {
-    let h = crate::personal_agents_scheduler::start(ctx.clone());
-    tracing::info!("personal agents scheduler started");
-    CancelOnDrop(h)
+    keep_cancel(
+        "scheduled tasks scheduler",
+        crate::scheduled_tasks_scheduler::start(ctx.clone()),
+    )
 }
 
 /// Dynamic model catalog: hourly per-provider model discovery (CLI probe /
@@ -910,6 +906,33 @@ fn spawn_mcp_health_sweep(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
             mcp.health_sweep().await;
         }
     })
+}
+
+/// 5-min idle-cache RSS janitor across IDE, Jenkins, transcript, Vault, refine & UI bridge.
+fn spawn_idle_cache_janitor(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
+    let args = (
+        Arc::clone(&ctx.vault),
+        Arc::clone(&ctx.vault_docs_refine),
+        Arc::clone(&ctx.ui_bridge),
+    );
+    supervise::spawn(
+        "idle-cache-janitor",
+        args,
+        |(vault, refine, ui)| async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                let n = otto_ide::target::TargetManager::sweep_idle_search_cache()
+                    + otto_jenkins::joblog::cache::sweep_idle()
+                    + otto_transcript::window::sweep_idle()
+                    + vault.sweep_idle()
+                    + crate::vault_docs_agent::sweep_idle_refine(&refine)
+                    + ui.sweep_idle();
+                if n > 0 {
+                    tracing::debug!(evicted = n, "idle-cache janitor evicted entries");
+                }
+            }
+        },
+    )
 }
 
 #[cfg(test)]

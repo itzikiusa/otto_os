@@ -54,9 +54,11 @@ pub async fn detect_android(
         "sdkmanager",
     );
 
-    let adb_version = probe_adb_version(runner, adb.as_deref()).await;
-    let avd_count = probe_avd_count(runner, emulator.as_deref()).await;
-    let connected_count = probe_connected_count(runner, adb_lock, adb.as_deref()).await;
+    let (adb_version, avd_count, connected_count) = tokio::join!(
+        probe_adb_version(runner, adb.as_deref()),
+        probe_avd_count(runner, emulator.as_deref()),
+        probe_connected_count(runner, adb_lock, adb.as_deref()),
+    );
 
     let tools = build_android_tools(
         &studio_app,

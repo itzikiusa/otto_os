@@ -56,6 +56,7 @@ export type QueryRunsHost = Pick<
   | 'rowLimit'
   | 'selectedConn'
   | 'selectedConnId'
+  | 'sideTab'
   | 'tab'
   | 'tabByUid'
   | 'tabs'
@@ -340,7 +341,8 @@ export class DbQueryRunsStore {
       t.ran_node = scopeNode;
       t.err_statement = null;
       this.clearPending(t);
-      void this.db.loadHistory(id);
+      if (this.db.sideTab === 'history') void this.db.loadHistory(id);
+      else this.db.conn.markHistoryDirty(id);
       // DDL run from here changed the schema: re-read the (cached) tree.
       if (isDdl(sql) && this.db.selectedConnId === id) void this.db.refreshSchema();
       if (outcome) outcome.status = 'ok';

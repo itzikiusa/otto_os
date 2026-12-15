@@ -20,7 +20,7 @@ use crate::types::{
 };
 
 #[derive(Debug, Deserialize)]
-struct SimctlListPayload {
+pub(crate) struct SimctlListPayload {
     #[serde(default)]
     runtimes: Vec<SimctlRuntime>,
     #[serde(default)]
@@ -92,39 +92,30 @@ pub(crate) fn classify_simctl_err(action: &str, detail: String) -> otto_core::Er
     }
 }
 
-async fn simctl_list(
-    runner: &dyn CommandRunner,
-    tools: &ResolvedIosTools,
-) -> otto_core::Result<SimctlListPayload> {
-    let xcrun = require_xcrun(tools)?;
-    let out = runner
-        .run(CmdSpec::new(xcrun, ["simctl", "list", "-j"]).with_timeout(Duration::from_secs(15)))
-        .await?;
-    if !out.success() {
-        return Err(otto_core::Error::Upstream(format!(
-            "xcrun simctl list failed: {}",
-            out.combined_err()
-        )));
-    }
-    serde_json::from_slice(&out.stdout)
+pub(crate) fn parse_simctl_list(stdout: &[u8]) -> otto_core::Result<SimctlListPayload> {
+    serde_json::from_slice(stdout)
         .map_err(|e| otto_core::Error::Internal(format!("failed to parse simctl list JSON: {e}")))
 }
 
-pub async fn list_devices(
-    runner: &dyn CommandRunner,
-    tools: &ResolvedIosTools,
+pub(crate) fn count_available_devices(payload: &SimctlListPayload) -> usize {
+    payload
+        .devices
+        .values()
+        .flat_map(|devs| devs.iter())
+        .filter(|d| d.is_available)
+        .count()
+}
+
+pub(crate) fn devices_from_payload(
+    payload: &SimctlListPayload,
+    has_idb: bool,
     tracked_orientations: &HashMap<String, Orientation>,
-) -> otto_core::Result<Vec<SimDevice>> {
-    if !tools.simctl_ok {
-        return Ok(Vec::new());
-    }
-    let payload = simctl_list(runner, tools).await?;
+) -> Vec<SimDevice> {
     let runtime_map: HashMap<&str, &SimctlRuntime> = payload
         .runtimes
         .iter()
         .map(|r| (r.identifier.as_str(), r))
         .collect();
-    let has_idb = tools.idb.is_some();
 
     let mut out = Vec::new();
     for (runtime_id, devs) in &payload.devices {
@@ -172,7 +163,83 @@ pub async fn list_devices(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.os_version.cmp(&b.os_version))
     });
-    Ok(out)
+    out
+}
+
+pub(crate) fn catalog_from_payload(
+    payload: &SimctlListPayload,
+) -> (Vec<SimRuntime>, Vec<SimDeviceType>) {
+    let runtimes = payload
+        .runtimes
+        .iter()
+        .map(|r| SimRuntime {
+            id: r.identifier.clone(),
+            name: r.name.clone(),
+            version: r.version.clone(),
+            platform: Platform::Ios,
+            available: r.is_available,
+        })
+        .collect();
+    let device_types = payload
+        .devicetypes
+        .iter()
+        .map(|dt| {
+            let ff = infer_ios_form_factor(&dt.name, &dt.identifier);
+            SimDeviceType {
+                id: dt.identifier.clone(),
+                name: dt.name.clone(),
+                form_factor: ff,
+            }
+        })
+        .collect();
+    (runtimes, device_types)
+}
+
+async fn simctl_list(
+    runner: &dyn CommandRunner,
+    tools: &ResolvedIosTools,
+) -> otto_core::Result<SimctlListPayload> {
+    let xcrun = require_xcrun(tools)?;
+    let out = runner
+        .run(CmdSpec::new(xcrun, ["simctl", "list", "-j"]).with_timeout(Duration::from_secs(15)))
+        .await?;
+    if !out.success() {
+        return Err(otto_core::Error::Upstream(format!(
+            "xcrun simctl list failed: {}",
+            out.combined_err()
+        )));
+    }
+    parse_simctl_list(&out.stdout)
+}
+
+pub(crate) async fn list_devices_and_catalog(
+    runner: &dyn CommandRunner,
+    tools: &ResolvedIosTools,
+    tracked_orientations: &HashMap<String, Orientation>,
+) -> otto_core::Result<(Vec<SimDevice>, (Vec<SimRuntime>, Vec<SimDeviceType>))> {
+    if !tools.simctl_ok {
+        return Ok((Vec::new(), (Vec::new(), Vec::new())));
+    }
+    let payload = simctl_list(runner, tools).await?;
+    let devices = devices_from_payload(&payload, tools.idb.is_some(), tracked_orientations);
+    let catalog = catalog_from_payload(&payload);
+    Ok((devices, catalog))
+}
+
+pub async fn list_devices(
+    runner: &dyn CommandRunner,
+    tools: &ResolvedIosTools,
+    tracked_orientations: &HashMap<String, Orientation>,
+) -> otto_core::Result<Vec<SimDevice>> {
+    if !tools.simctl_ok {
+        return Ok(Vec::new());
+    }
+    let payload = simctl_list(runner, tools).await?;
+    Ok(devices_from_payload(
+        &payload,
+        tools.idb.is_some(),
+        tracked_orientations,
+    ))
 }
 
 pub async fn list_catalog(
@@ -183,30 +250,7 @@ pub async fn list_catalog(
         return Ok((Vec::new(), Vec::new()));
     }
     let payload = simctl_list(runner, tools).await?;
-    let runtimes = payload
-        .runtimes
-        .into_iter()
-        .map(|r| SimRuntime {
-            id: r.identifier,
-            name: r.name,
-            version: r.version,
-            platform: Platform::Ios,
-            available: r.is_available,
-        })
-        .collect();
-    let device_types = payload
-        .devicetypes
-        .into_iter()
-        .map(|dt| {
-            let ff = infer_ios_form_factor(&dt.name, &dt.identifier);
-            SimDeviceType {
-                id: dt.identifier,
-                name: dt.name,
-                form_factor: ff,
-            }
-        })
-        .collect();
-    Ok((runtimes, device_types))
+    Ok(catalog_from_payload(&payload))
 }
 
 pub async fn create_device(

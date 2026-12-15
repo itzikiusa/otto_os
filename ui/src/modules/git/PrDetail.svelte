@@ -20,7 +20,7 @@
   import { plural } from '../../lib/plural';
   import { loadErrorText } from '../../lib/loadError';
   import { rel } from '../../lib/stores/now.svelte';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pollWhileVisible } from '../../lib/poll'; import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import DiffViewer from './DiffViewer.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { prCommitViewedKey, prFilesBridge, prFilesKey, publishPrFiles } from './prFilesBridge.svelte';
@@ -33,6 +33,7 @@
   import { notePrHead, onPrWhitespaceChange, prDiffFileLoader, prDiffHead, prDiffSummary, prIgnoreWhitespace, repoDiffFileLoader } from '../../lib/diff/diff-load';
   import PrConversation from './PrConversation.svelte';
   import { providePrCommentActions } from './pr-comment-ctx';
+  import { EMPTY_CHECKS, getCachedPrChecks, setCachedPrChecks } from './prChecksCache';
   import { createCommentOps } from './pr-comment-ops';
   import { withdrawMyReview } from './pr-review-ops';
   import ReviewPanel from './ReviewPanel.svelte';
@@ -237,21 +238,18 @@
     } finally { if (commitsAbort === ctl) commitsAbort = null; }
   }
 
-  // CI checks: loaded per (PR, head_sha) so a pushed head refreshes checks automatically, with inline Retry.
-  let checksForKey = '';
-  let checksLoading = $state(false);
-  let checksError = $state<string | null>(null);
-  let checksSeq = 0;
-  const forRow = (p: PrDetail): PrDetail => ({ ...p, ci_status: checks?.ci.state ?? null });
+  let checksForKey = '', checksLoading = $state(false), checksError = $state<string | null>(null), checksSeq = 0;
+  const forRow = (p: PrDetail): PrDetail => ({ ...p, ci_status: checks?.ci.state ?? p.ci_status ?? null });
   async function loadChecks(rid: string, num: number, fresh = false): Promise<void> {
+    const key = `${rid}#${num}@${pr?.head_sha ?? ''}`, hit = !fresh ? getCachedPrChecks(key) : null;
+    if (hit || (!fresh && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksError = null; return; }
     const seq = ++checksSeq; checksLoading = true; checksError = null;
     try {
-      const c = await api.get<PrChecksResp>(`/repos/${rid}/prs/${num}/checks${fresh ? '?fresh=true' : ''}`);
+      const c = await api.bg.get<PrChecksResp>(`/repos/${rid}/prs/${num}/checks${fresh ? '?fresh=true' : ''}`);
       if (disposed || seq !== checksSeq || rid !== repoId || num !== number) return;
-      checks = c; checksError = null; if (pr) onloaded?.(forRow(pr));
-    } catch (e) {
-      if (!disposed && seq === checksSeq && rid === repoId && num === number) checksError = loadErrorText(e);
-    } finally { if (!disposed && seq === checksSeq) checksLoading = false; }
+      setCachedPrChecks(key, c); checks = c; checksError = null; if (pr) onloaded?.(forRow(pr));
+    } catch (e) { if (!disposed && seq === checksSeq && rid === repoId && num === number) checksError = loadErrorText(e); }
+    finally { if (!disposed && seq === checksSeq) checksLoading = false; }
   }
   $effect(() => {
     if (!pr) return;
@@ -290,7 +288,7 @@
         return false;
       }
     }, { ms: POLL_MS });
-    return () => poller.stop();
+    const stopSync = syncPollerWithPageActive(poller, isPageActive); return () => { stopSync(); poller.stop(); };
   });
   async function applyPending(): Promise<boolean> {
     pending = null;

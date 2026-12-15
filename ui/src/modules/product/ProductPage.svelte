@@ -10,7 +10,7 @@
   import { tick, untrack } from 'svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
-  import { router } from '../../lib/router.svelte';
+  import { router } from '../../lib/router.svelte'; import { usePageActive } from '../../lib/pageActive.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { product, buildTree, type TreeNode } from '../../lib/stores/product.svelte';
@@ -59,10 +59,9 @@
   const MockupsTabLazy = lazyComponent(() => import('./MockupsTab.svelte'));
   const ChatTabLazy = lazyComponent(() => import('./ChatTab.svelte'));
 
-  let importOpen = $state(false);
+  let importOpen = $state(false); const isPageActive = usePageActive();
   let draftCreating = $state(false);
-  /** A failed story-list load (the store's `error`) — shown inline with Retry,
-   *  never as "No stories yet". */
+  /** A failed story-list load (the store's `error`) — shown inline with Retry. */
   const storiesError = $derived(product.error);
   /** A failed open of the selected story (the store's `detailError`) — inline
    *  in the content pane with Retry. */
@@ -338,6 +337,7 @@
 
   // ⌘K: the page's verbs.
   $effect(() => {
+    if (!isPageActive()) return;
     if (!canProduct) return registry.register('product', []);
     return registry.register('product', [
       { id: 'product.new-draft', title: 'New draft story', group: 'Product', keywords: 'create story blank', run: () => void createDraft() },
@@ -457,7 +457,7 @@
   <!-- One tree row: an epic (▾/▸ + 🗂 + count), a top-level story (unchanged
        look) or an indented child (depth 1 = unfiled, 2 = inside a folder). -->
   <div use:rowMenu
-    class="story-row-wrap side-row"
+    class="story-row-wrap side-row has-acts" class:has-twisty={Boolean(node?.isEpic)}
     class:selected={product.selectedId === s.id}
     class:active={product.selectedId === s.id}
     class:child={depth > 0}

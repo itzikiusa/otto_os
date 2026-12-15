@@ -18,7 +18,19 @@ export function restoreSearchPreview(list: HTMLElement, body: HTMLElement, selec
   return () => cancelAnimationFrame(frame);
 }
 
-export async function scrollSearchRowIntoView(listEl: HTMLElement | null, id: string): Promise<void> {
+export async function scrollSearchRowIntoView(listEl: HTMLElement | null, id: string, index = -1, rowH = 54): Promise<void> {
   await tick();
-  listEl?.querySelector<HTMLElement>(`.conn-row[data-connection-id="${CSS.escape(id)}"]`)?.scrollIntoView?.({ block: 'nearest' });
+  const hit = listEl?.querySelector<HTMLElement>(`.conn-row[data-connection-id="${CSS.escape(id)}"]`);
+  if (hit) {
+    hit.scrollIntoView?.({ block: 'nearest' });
+    return;
+  }
+  if (!listEl || index < 0) return;
+  const body = listEl.closest<HTMLElement>('.page-body');
+  if (!body) return;
+  const rowTop = listEl.getBoundingClientRect().top + index * rowH;
+  const br = body.getBoundingClientRect();
+  if (rowTop < br.top || rowTop + rowH > br.bottom) {
+    body.scrollTop += rowTop - br.top - body.clientHeight / 2;
+  }
 }

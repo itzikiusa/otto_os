@@ -153,29 +153,58 @@ impl SftpSession {
         })
     }
 
-    /// The common `sftp` args every op uses: batch/non-interactive auth, the
+    fn tunnel_config(&self) -> crate::SshTunnelConfig {
+        crate::SshTunnelConfig {
+            host: self.params.host.clone(),
+            port: self.params.port.unwrap_or(22),
+            user: self.params.user.clone().unwrap_or_default(),
+            identity_file: self.params.identity_file.clone(),
+            proxy_jump: self.params.jump.clone(),
+        }
+    }
+
+    /// The common `sftp` args every op uses: batch/non-interactive auth,
+    /// `GSSAPIAuthentication=no` (eliminates VPN/Kerberos stalls), the
     /// same trust-on-first-use host-key policy [`crate::SshTunnel`] uses
     /// (`StrictHostKeyChecking=accept-new` — under `BatchMode` a first-time host
     /// would otherwise fail with "Host key verification failed"), a bounded
-    /// connect, and a per-session ControlMaster socket. The target (`user@host`)
-    /// is appended by the caller via [`Self::target`].
+    /// connect, and either a warm shared `MuxPool` control socket or a
+    /// per-session ControlMaster socket. The target (`user@host`) is appended
+    /// by the caller via [`Self::target`].
     fn base_args(&self) -> Vec<String> {
         let p = &self.params;
+        // Reuse a warm bastion ControlMaster from Otto's shared MuxPool when
+        // running the real system `sftp` client so SFTP opens in ~15–40 ms
+        // over an already-authenticated bastion (no cold TCP+KEX+auth).
+        let shared_mux_ctl = (self.program == std::path::Path::new("sftp"))
+            .then(|| crate::existing_mux_control_path(&self.tunnel_config()))
+            .flatten();
         let mut args = vec![
             "-b".into(),
             "-".into(),
             "-o".into(),
             "BatchMode=yes".into(),
             "-o".into(),
+            "GSSAPIAuthentication=no".into(),
+            "-o".into(),
             "StrictHostKeyChecking=accept-new".into(),
             "-o".into(),
             format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
             "-o".into(),
             "ControlMaster=auto".into(),
-            "-o".into(),
-            format!("ControlPath={}", self.ctl_path),
-            "-o".into(),
-            "ControlPersist=60s".into(),
+        ];
+        if let Some(mux_ctl) = shared_mux_ctl {
+            args.push("-o".into());
+            args.push(format!("ControlPath={}", mux_ctl.display()));
+        } else {
+            args.extend([
+                "-o".into(),
+                format!("ControlPath={}", self.ctl_path),
+                "-o".into(),
+                "ControlPersist=60s".into(),
+            ]);
+        }
+        args.extend([
             // The ControlMaster outlives a single op, so it must notice a dead
             // path itself: without keep-alives a master whose network vanished
             // (sleep, Wi-Fi/VPN switch) stays "up" for TCP's ~2h timeout and
@@ -185,7 +214,7 @@ impl SftpSession {
             "ServerAliveInterval=15".into(),
             "-o".into(),
             "ServerAliveCountMax=2".into(),
-        ];
+        ]);
         if let Some(port) = p.port {
             args.extend(["-P".into(), port.to_string()]);
         }
@@ -313,18 +342,12 @@ impl SftpSession {
         Ok(self.list_capped(path, usize::MAX).await?.0)
     }
 
-    /// [`Self::list`] keeping at most `max` entries; the flag is `true` when
-    /// the directory held more (a 100k-entry spool/maildir/`/tmp` would
-    /// otherwise ship a multi-MB JSON array the UI can't lay out).
-    ///
-    /// Streams stdout incrementally and stops reading / terminates the `sftp`
-    /// child as soon as `max + 1` entries are observed so oversized directories
-    /// do not allocate full stdout buffers before capping.
-    pub async fn list_capped(&self, path: &str, max: usize) -> Result<(Vec<SftpEntry>, bool)> {
-        // Listing an explicit directory makes OpenSSH prefix every filename
-        // with that path. Enter it first so returned identities are basenames.
-        let batch = format!("cd {}\nls -la", quote_path_checked(path)?);
-        match tokio::time::timeout(META_TIMEOUT, self.list_capped_inner(&batch, max)).await {
+    /// Resolve the remote working directory AND list it (capped at `max`
+    /// entries) in a SINGLE `sftp -b -` spawn (`pwd\nls -la`), eliminating the
+    /// cold double-spawn on initial SFTP browse.
+    pub async fn pwd_and_list_capped(&self, max: usize) -> Result<(String, Vec<SftpEntry>, bool)> {
+        let batch = "pwd\nls -la";
+        match tokio::time::timeout(META_TIMEOUT, self.pwd_and_list_capped_inner(batch, max)).await {
             Ok(result) => result,
             Err(_) => {
                 self.reset_master().await;
@@ -337,7 +360,50 @@ impl SftpSession {
         }
     }
 
-    async fn list_capped_inner(&self, batch: &str, max: usize) -> Result<(Vec<SftpEntry>, bool)> {
+    async fn pwd_and_list_capped_inner(
+        &self,
+        batch: &str,
+        max: usize,
+    ) -> Result<(String, Vec<SftpEntry>, bool)> {
+        let (pwd, entries, truncated) = self.stream_listing_batch(batch, max, true).await?;
+        let path = pwd
+            .ok_or_else(|| Error::Upstream("could not resolve remote working directory".into()))?;
+        Ok((path, entries, truncated))
+    }
+
+    /// [`Self::list`] keeping at most `max` entries; the flag is `true` when
+    /// the directory held more (a 100k-entry spool/maildir/`/tmp` would
+    /// otherwise ship a multi-MB JSON array the UI can't lay out).
+    ///
+    /// Streams stdout incrementally and stops reading / terminates the `sftp`
+    /// child as soon as `max + 1` entries are observed so oversized directories
+    /// do not allocate full stdout buffers before capping.
+    pub async fn list_capped(&self, path: &str, max: usize) -> Result<(Vec<SftpEntry>, bool)> {
+        // Listing an explicit directory makes OpenSSH prefix every filename
+        // with that path. Enter it first so returned identities are basenames.
+        let batch = format!("cd {}\nls -la", quote_path_checked(path)?);
+        match tokio::time::timeout(META_TIMEOUT, self.stream_listing_batch(&batch, max, false))
+            .await
+        {
+            Ok(Ok((_, entries, truncated))) => Ok((entries, truncated)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                self.reset_master().await;
+                Err(Error::Upstream(format!(
+                    "SFTP operation timed out after {}s — the connection may have dropped \
+                     (sleep or network change); Otto reset it, so retry",
+                    META_TIMEOUT.as_secs()
+                )))
+            }
+        }
+    }
+
+    async fn stream_listing_batch(
+        &self,
+        batch: &str,
+        max: usize,
+        capture_pwd: bool,
+    ) -> Result<(Option<String>, Vec<SftpEntry>, bool)> {
         let mut cmd = Command::new(&self.program);
         cmd.args(self.base_args())
             .stdin(Stdio::piped())
@@ -361,14 +427,15 @@ impl SftpSession {
             drop(stdin);
             Ok::<(), std::io::Error>(())
         };
-        let read_stdout = stream_listing_stdout(stdout, max);
+        let read_stdout = stream_listing_stdout(stdout, max, capture_pwd);
         let read_stderr = bounded_stderr_drain(stderr);
         tokio::pin!(write_stdin);
         tokio::pin!(read_stdout);
         tokio::pin!(read_stderr);
 
         let mut stdin_done = false;
-        let mut stdout_res: Option<std::io::Result<(Vec<SftpEntry>, bool)>> = None;
+        type ListingOut = (Option<String>, Vec<SftpEntry>, bool);
+        let mut stdout_res: Option<std::io::Result<ListingOut>> = None;
         let mut stderr_res: Option<std::io::Result<Vec<u8>>> = None;
 
         while stdout_res.is_none() || stderr_res.is_none() || !stdin_done {
@@ -385,11 +452,11 @@ impl SftpSession {
                 }
                 res = &mut read_stdout, if stdout_res.is_none() => {
                     match res {
-                        Ok((entries, true)) => {
+                        Ok((pwd, entries, true)) => {
                             let mut child = child_guard.0.take().expect("sftp child");
                             let _ = child.start_kill();
                             let _ = child.wait().await;
-                            return Ok((entries, true));
+                            return Ok((pwd, entries, true));
                         }
                         other => stdout_res = Some(other),
                     }
@@ -400,7 +467,7 @@ impl SftpSession {
             }
         }
 
-        let (entries, truncated) = stdout_res
+        let (pwd, entries, truncated) = stdout_res
             .expect("stdout result")
             .map_err(|e| Error::Upstream(format!("sftp stdout read: {e}")))?;
         let stderr_bytes = stderr_res
@@ -412,7 +479,7 @@ impl SftpSession {
             .await
             .map_err(|e| Error::Upstream(format!("sftp wait: {e}")))?;
         if status.success() {
-            Ok((entries, truncated))
+            Ok((pwd, entries, truncated))
         } else {
             let diagnosis = crate::diagnose::diagnose(&String::from_utf8_lossy(&stderr_bytes));
             let msg = if diagnosis.is_empty() {
@@ -785,13 +852,16 @@ async fn bounded_stderr_drain(
     }
 }
 
-/// Incrementally parse `ls -la` stdout lines, stopping as soon as an entry past
-/// `max` is observed so oversized directories never buffer all stdout.
+/// Incrementally parse `ls -la` stdout lines (and optionally capture `pwd`'s
+/// `Remote working directory:` line), stopping as soon as an entry past `max`
+/// is observed so oversized directories never buffer all stdout.
 async fn stream_listing_stdout(
     mut stream: impl tokio::io::AsyncRead + Unpin,
     max: usize,
-) -> std::io::Result<(Vec<SftpEntry>, bool)> {
+    capture_pwd: bool,
+) -> std::io::Result<(Option<String>, Vec<SftpEntry>, bool)> {
     const MAX_LINE_BYTES: usize = 64 * 1024;
+    let mut pwd: Option<String> = None;
     let mut entries = Vec::new();
     let mut line_buf = Vec::new();
     let mut oversized_line = false;
@@ -803,14 +873,19 @@ async fn stream_listing_stdout(
             if !oversized_line && !line_buf.is_empty() {
                 let raw = String::from_utf8_lossy(&line_buf);
                 let line = raw.strip_suffix('\r').unwrap_or(&raw);
+                if capture_pwd && pwd.is_none() {
+                    if let Some(p) = parse_pwd(line) {
+                        pwd = Some(p);
+                    }
+                }
                 if let Some(entry) = parse_longname_line(line) {
                     if entries.len() >= max {
-                        return Ok((entries, true));
+                        return Ok((pwd, entries, true));
                     }
                     entries.push(entry);
                 }
             }
-            return Ok((entries, false));
+            return Ok((pwd, entries, false));
         }
 
         let mut chunk = &read_buf[..count];
@@ -820,9 +895,14 @@ async fn stream_listing_stdout(
                     line_buf.extend_from_slice(&chunk[..pos]);
                     let raw = String::from_utf8_lossy(&line_buf);
                     let line = raw.strip_suffix('\r').unwrap_or(&raw);
+                    if capture_pwd && pwd.is_none() {
+                        if let Some(p) = parse_pwd(line) {
+                            pwd = Some(p);
+                        }
+                    }
                     if let Some(entry) = parse_longname_line(line) {
                         if entries.len() >= max {
-                            return Ok((entries, true));
+                            return Ok((pwd, entries, true));
                         }
                         entries.push(entry);
                     }
@@ -1790,5 +1870,95 @@ mod file_size_tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn bench_t3_2_sftp_single_spawn_and_gssapi() {
+        let dir = std::env::temp_dir().join(format!(
+            "otto-sftp-t32-bench-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("mock-sftp");
+        let spawn_log = dir.join("spawns.log");
+        // Simulates 40 ms SSH connect/channel overhead per sftp process spawn.
+        let script = format!(
+            r#"#!/bin/sh
+echo "SPAWN $*" >> "{}"
+sleep 0.04
+while IFS= read -r line; do
+  case "$line" in
+    pwd)
+      echo "sftp> pwd"
+      echo "Remote working directory: /home/deploy"
+      ;;
+    "ls -la")
+      echo "sftp> ls -la"
+      echo "drwxr-xr-x    2 deploy   deploy       4096 Dec 15 10:00 app"
+      echo "-rw-r--r--    1 deploy   deploy       1024 Dec 15 10:00 config.toml"
+      ;;
+  esac
+done
+"#,
+            spawn_log.display()
+        );
+        std::fs::write(&prog, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let session = SftpSession::with_program(
+            SftpParams {
+                host: "bastion.example.com".into(),
+                port: Some(22),
+                user: Some("deploy".into()),
+                identity_file: None,
+                jump: None,
+            },
+            prog,
+        )
+        .unwrap();
+        let args = session.base_args();
+        assert!(
+            args.iter().any(|a| a == "GSSAPIAuthentication=no"),
+            "T3-2 SFTP must pass GSSAPIAuthentication=no: {args:?}"
+        );
+
+        // BEFORE: 2 serial spawns (`pwd()` then `list_capped()`).
+        let t0 = std::time::Instant::now();
+        let old_pwd = session.pwd().await.unwrap();
+        let (old_entries, old_trunc) = session.list_capped(&old_pwd, 100).await.unwrap();
+        let before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let before_spawns = std::fs::read_to_string(&spawn_log).unwrap().lines().count();
+        assert_eq!(old_pwd, "/home/deploy");
+        assert_eq!(old_entries.len(), 2);
+        assert!(!old_trunc);
+        assert_eq!(before_spawns, 2);
+
+        // AFTER: 1 batched spawn (`pwd_and_list_capped()`).
+        std::fs::write(&spawn_log, "").unwrap();
+        let t0 = std::time::Instant::now();
+        let (new_pwd, new_entries, new_trunc) = session.pwd_and_list_capped(100).await.unwrap();
+        let after_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let after_spawns = std::fs::read_to_string(&spawn_log).unwrap().lines().count();
+        assert_eq!(new_pwd, "/home/deploy");
+        assert_eq!(new_entries.len(), 2);
+        assert!(!new_trunc);
+        assert_eq!(after_spawns, 1);
+
+        eprintln!(
+            "T3-2 SFTP initial browse (40 ms RTT mock): BEFORE {:.2} ms ({} spawns) -> AFTER {:.2} ms ({} spawn) | {:.2}x",
+            before_ms,
+            before_spawns,
+            after_ms,
+            after_spawns,
+            before_ms / after_ms.max(0.001)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

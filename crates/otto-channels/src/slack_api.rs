@@ -279,7 +279,14 @@ impl Names {
     }
 }
 
-type NamesCacheEntry = (Instant, Arc<Vec<DirUser>>, Arc<Names>);
+struct NamesCacheEntry {
+    at: Instant,
+    users: Arc<Vec<DirUser>>,
+    names: Arc<Names>,
+    /// `true` iff `users.list` reached the final page (`next_cursor` empty).
+    /// Only a complete snapshot can prove a `@handle` is unambiguous.
+    complete: bool,
+}
 type NamesCache = Mutex<HashMap<String, NamesCacheEntry>>;
 
 fn names_cache() -> &'static NamesCache {
@@ -287,8 +294,69 @@ fn names_cache() -> &'static NamesCache {
     C.get_or_init(Default::default)
 }
 
+static NAMES_LOCKS: otto_core::keyed_lock::KeyedLocks<u64> =
+    otto_core::keyed_lock::KeyedLocks::new();
+
 fn names_cache_key(base: &str, token: &str) -> String {
     format!("{base}\n{}", otto_core::text::content_sha256(token))
+}
+
+fn names_lock_key(cache_key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cache_key.hash(&mut h);
+    h.finish()
+}
+
+fn lookup_names_cache(key: &str) -> Option<(Arc<Vec<DirUser>>, Arc<Names>, bool)> {
+    names_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .filter(|e| e.at.elapsed() < NAMES_TTL)
+        .map(|e| (e.users.clone(), e.names.clone(), e.complete))
+}
+
+fn store_names_cache(key: String, users: Arc<Vec<DirUser>>, names: Arc<Names>, complete: bool) {
+    let mut c = names_cache().lock().unwrap_or_else(|p| p.into_inner());
+    c.retain(|_, e| e.at.elapsed() < NAMES_TTL);
+    c.insert(
+        key,
+        NamesCacheEntry {
+            at: Instant::now(),
+            users,
+            names,
+            complete,
+        },
+    );
+}
+
+fn resolve_unique_from_users(users: &[DirUser], handle: &str) -> SlackResult<DirUser> {
+    let needle = handle.trim().to_lowercase();
+    let mut matches = std::collections::BTreeMap::new();
+    for person in users {
+        if !needle.is_empty()
+            && (person.handle.to_lowercase() == needle || person.name.to_lowercase() == needle)
+        {
+            matches.insert(person.id.clone(), person.clone());
+        }
+    }
+    if matches.len() > 1 {
+        let choices = matches
+            .keys()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SlackError::new(
+            "users.list",
+            format!("Ambiguous Slack recipient. Choose a member ID from {choices}."),
+        ));
+    }
+    matches
+        .into_values()
+        .next()
+        .ok_or_else(|| SlackError::new("users.list", "user_not_found"))
 }
 
 impl SlackApi {
@@ -389,17 +457,17 @@ impl SlackApi {
 
     async fn users_and_names(&self) -> (Arc<Vec<DirUser>>, Arc<Names>) {
         let key = names_cache_key(&self.base, &self.token);
-        let hit = names_cache()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&key)
-            .filter(|(at, _, _)| at.elapsed() < NAMES_TTL)
-            .map(|(_, u, n)| (u.clone(), n.clone()));
-        if let Some(pair) = hit {
-            return pair;
+        if let Some((u, n, _)) = lookup_names_cache(&key) {
+            return (u, n);
+        }
+        let lock_key = names_lock_key(&key);
+        let _flight = NAMES_LOCKS.lock(&lock_key).await;
+        if let Some((u, n, _)) = lookup_names_cache(&key) {
+            return (u, n);
         }
         let mut out = Vec::new();
         let mut cursor = String::new();
+        let mut complete = false;
         for _ in 0..MAX_PAGES {
             let mut p = vec![("limit", "200".to_string())];
             if !cursor.is_empty() {
@@ -409,17 +477,17 @@ impl SlackApi {
                 let names = Arc::new(Names::from_users(&out));
                 return (Arc::new(out), names);
             };
+            let has_members = v["members"].is_array();
             out.extend(crate::slack_directory::parse_users(&v));
             cursor = next_cursor(&v).unwrap_or_default();
             if cursor.is_empty() {
+                complete = has_members;
                 break;
             }
         }
         let names = Arc::new(Names::from_users(&out));
         let users = Arc::new(out);
-        let mut c = names_cache().lock().unwrap_or_else(|p| p.into_inner());
-        c.retain(|_, (at, _, _)| at.elapsed() < NAMES_TTL);
-        c.insert(key, (Instant::now(), users.clone(), names.clone()));
+        store_names_cache(key, users.clone(), names.clone(), complete);
         (users, names)
     }
 
@@ -667,12 +735,23 @@ impl SlackApi {
             .ok_or_else(|| SlackError::new("conversations.open", "no channel in response"))
     }
 
-    /// A partial or cached directory cannot establish that a display name
-    /// belongs to just one person. Walk fresh pages, without opening any DM.
+    /// A partial directory cannot establish that a display name belongs to just
+    /// one person. Reuses a fresh `complete == true` snapshot from `names_cache`
+    /// when available; otherwise walks `users.list` under single-flight and
+    /// populates `names_cache`.
     pub(crate) async fn unique_member(&self, handle: &str) -> SlackResult<DirUser> {
-        let needle = handle.trim().to_lowercase();
+        let key = names_cache_key(&self.base, &self.token);
+        if let Some((users, _, true)) = lookup_names_cache(&key) {
+            return resolve_unique_from_users(&users, handle);
+        }
+        let lock_key = names_lock_key(&key);
+        let _flight = NAMES_LOCKS.lock(&lock_key).await;
+        if let Some((users, _, true)) = lookup_names_cache(&key) {
+            return resolve_unique_from_users(&users, handle);
+        }
         let mut cursor = None;
-        let mut matches = std::collections::BTreeMap::new();
+        let mut all_users = Vec::new();
+        let mut complete = false;
         for _ in 0..MAX_PAGES {
             let mut params = vec![("limit", "200".to_owned())];
             if let Some(c) = cursor {
@@ -682,38 +761,24 @@ impl SlackApi {
             if !page["members"].is_array() {
                 break;
             }
-            for person in crate::slack_directory::parse_users(&page) {
-                if !needle.is_empty()
-                    && (person.handle.to_lowercase() == needle
-                        || person.name.to_lowercase() == needle)
-                {
-                    matches.insert(person.id.clone(), person);
-                }
-            }
+            all_users.extend(crate::slack_directory::parse_users(&page));
             cursor = next_cursor(&page);
             if cursor.is_none() {
-                if matches.len() > 1 {
-                    let choices = matches
-                        .keys()
-                        .take(8)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Err(SlackError::new(
-                        "users.list",
-                        format!("Ambiguous Slack recipient. Choose a member ID from {choices}."),
-                    ));
-                }
-                return matches
-                    .into_values()
-                    .next()
-                    .ok_or_else(|| SlackError::new("users.list", "user_not_found"));
+                complete = true;
+                break;
             }
         }
-        Err(SlackError::new(
-            "users.list",
-            "Incomplete Slack directory. Use the recipient’s member ID.",
-        ))
+        let names = Arc::new(Names::from_users(&all_users));
+        let users = Arc::new(all_users);
+        store_names_cache(key, users.clone(), names, complete);
+        if complete {
+            resolve_unique_from_users(&users, handle)
+        } else {
+            Err(SlackError::new(
+                "users.list",
+                "Incomplete Slack directory. Use the recipient’s member ID.",
+            ))
+        }
     }
 
     /// A channel / DM argument → a conversation id: an id passes through,
@@ -1071,3 +1136,65 @@ pub fn parse_hit(h: &Value, names: &Names) -> Option<Hit> {
 #[cfg(test)]
 #[path = "slack_api_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn perf_guard_users_list_single_flight_and_unique_member_cache_reuse() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/users.list",
+            post(move || {
+                let h = Arc::clone(&h);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Json(json!({
+                        "ok": true,
+                        "members": [
+                            {"id": "U00000011", "name": "alice", "profile": {"display_name": "Alice"}},
+                            {"id": "U00000012", "name": "bob", "profile": {"display_name": "Bob"}}
+                        ]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api = SlackApi::with_base("xoxb-perf-guard", &base);
+        // 4 concurrent cold callers coalesce into 1 users.list call (vs 4 before).
+        let (a, b, c, d) = tokio::join!(api.users(), api.users(), api.names(), api.names());
+        assert_eq!(a.len(), 2);
+        assert_eq!(b.len(), 2);
+        assert_eq!(c.get("U00000011"), Some("Alice"));
+        assert_eq!(d.get("U00000012"), Some("Bob"));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "4 concurrent users_and_names callers must coalesce into 1 users.list call"
+        );
+
+        // unique_member reuses the complete cached snapshot (0 extra users.list calls).
+        let alice = api.unique_member("alice").await.unwrap();
+        let bob = api.unique_member("Bob").await.unwrap();
+        assert_eq!(alice.id, "U00000011");
+        assert_eq!(bob.id, "U00000012");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "unique_member must make 0 HTTP calls when complete snapshot is cached"
+        );
+    }
+}

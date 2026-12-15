@@ -30,7 +30,6 @@ use serde_json::Value;
 use crate::driver::Driver;
 use crate::export::{ExportCounts, ExportFormat, ExportSink};
 use crate::split::{split_statements, SqlDialect, StatementSpan};
-use crate::tls::TlsFiles;
 use crate::types::{
     self, CancelToken, Capabilities, Column, ColumnDef, CompletionContext, CompletionResponse,
     DbQueryPlan, Engine, GraphColumn, GraphTable, NodeKind, NodePath, ObjectDetail, ObjectHit,
@@ -79,10 +78,14 @@ impl ClickhouseDriver {
         if v.is_empty() {
             return;
         }
+        let key = cfg.cache_key();
         self.server_versions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(cfg.cache_key(), v.to_string());
+            .insert(key.clone(), v.to_string());
+        if settings::version_supports_map_arrays(v) {
+            self.map_arrays.insert_ready(key, true);
+        }
     }
 }
 
@@ -510,7 +513,7 @@ impl ClickhouseDriver {
     async fn client(&self, cfg: &ResolvedConfig) -> Result<reqwest::Client> {
         self.clients
             .get_or_try_init(cfg.cache_key(), cfg.lifecycle.as_ref(), |_| true, async {
-                build_client(cfg)
+                settings::build_client(cfg)
             })
             .await
     }
@@ -578,7 +581,7 @@ impl ClickhouseDriver {
         let url_host = cfg
             .param_str("__tunnel_host")
             .unwrap_or_else(|| cfg.host.clone());
-        let base = format!("{scheme}://{}/", host_port(&url_host, cfg.port));
+        let base = format!("{scheme}://{}/", settings::host_port(&url_host, cfg.port));
 
         let user = cfg.user.clone().unwrap_or_else(|| "default".to_string());
         let key = cfg.password.clone().unwrap_or_default();
@@ -650,7 +653,7 @@ impl ClickhouseDriver {
     async fn native_client(&self, cfg: &ResolvedConfig) -> Result<Arc<klickhouse::Client>> {
         self.native
             .get_or_try_init(
-                cfg.cache_key(),
+                settings::native_session_key(cfg),
                 cfg.lifecycle.as_ref(),
                 |client| !client.is_closed(),
                 async { Ok(Arc::new(native_connect(cfg).await?)) },
@@ -1084,12 +1087,14 @@ impl ClickhouseDriver {
         // HTTP uses query_id; native uses the same id in a query marker.
         let http = transport_for(cfg) == Transport::Http;
         let mut batch_cfg = cfg.clone();
-        batch_cfg.database = active_db
-            .map(str::to_string)
-            .or_else(|| cfg.database.clone());
+        if !http {
+            batch_cfg.database = active_db
+                .map(str::to_string)
+                .or_else(|| cfg.database.clone());
+        }
         batch_cfg.params["__ch_session"] = Value::String(new_query_id());
         batch_cfg.params["__ch_session_continued"] = Value::Bool(false);
-        let batch_key = batch_cfg.cache_key();
+        let native_batch_key = (!http).then(|| settings::native_session_key(&batch_cfg));
         let mut results: Vec<QueryResult> = Vec::with_capacity(spans.len());
         for (index, span) in spans.iter().enumerate() {
             // Native already has a dedicated session connection. HTTP must not
@@ -1101,11 +1106,12 @@ impl ClickhouseDriver {
             let stmt = span.text.as_str();
             let query_id = new_query_id();
             token.set(QueryHandle::ClickhouseQueryId(query_id.clone()));
+            let stmt_db = http.then_some(active_db).flatten();
             let outcome = if returns_rows(stmt) {
                 self.exec_ch_read(
                     cfg,
                     stmt,
-                    None,
+                    stmt_db,
                     Some(query_id),
                     timeout_secs,
                     max_rows,
@@ -1113,7 +1119,7 @@ impl ClickhouseDriver {
                 )
                 .await
             } else {
-                self.exec_ch_write(cfg, stmt, None, Some(query_id), timeout_secs)
+                self.exec_ch_write(cfg, stmt, stmt_db, Some(query_id), timeout_secs)
                     .await
             };
             match outcome {
@@ -1132,75 +1138,14 @@ impl ClickhouseDriver {
                 }
             }
         }
-        drop(self.native.remove(&batch_key));
-        drop(self.clients.remove(&batch_key));
-        self.map_arrays.remove(&batch_key);
-        self.map_arrays.remove(&batch_cfg.cache_key());
-        // HTTP continued requests have a distinct client cache key.
-        drop(self.clients.remove(&batch_cfg.cache_key()));
+        if let Some(key) = native_batch_key {
+            drop(self.native.remove(&key));
+        }
         Ok(types::fold_batch_results(results))
     }
 }
 
-/// Build a fresh `reqwest::Client` from the resolved config, materializing any
-/// inline CA for custom-CA TLS. Never called directly by the driver methods —
-/// they go through [`ClickhouseDriver::client`] for caching.
-/// IPv6 literals need brackets in both HTTP URLs and native socket addresses.
-fn host_port(host: &str, port: u16) -> String {
-    if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-fn shared_default_client() -> Result<reqwest::Client> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(c) = CLIENT.get() {
-        return Ok(c.clone());
-    }
-    let built = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(types::upstream)?;
-    Ok(CLIENT.get_or_init(|| built).clone())
-}
-
-fn build_client(cfg: &ResolvedConfig) -> Result<reqwest::Client> {
-    // Share a single pooled reqwest::Client for standard HTTP / verified-system-TLS
-    // connections so opening multiple ClickHouse connections doesn't reload root CAs
-    // or spawn redundant connection pools.
-    let uses_default_tls = !cfg.tls.enabled() || (cfg.tls.verify && cfg.tls.ca_cert.is_none());
-    if cfg.param_str("__tunnel_host").is_none() && uses_default_tls {
-        return shared_default_client();
-    }
-    // Bound connection establishment (TCP+TLS) so a misconfigured endpoint (e.g.
-    // HTTPS against a plain-HTTP port, or the native 9000/9440 port) fails fast
-    // with a clear error instead of hanging forever. The per-request wall-clock
-    // timeout is set on each `post`/`post_stream` call instead of a blanket
-    // client-wide cap: the old 60s ceiling truncated long queries the user
-    // explicitly allowed via `timeout_ms`, and killed >60s streaming exports (§2.4).
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
-    // Tunnel case: the URL host is the real hostname (for SNI/cert), but the TCP
-    // must go to the local forward — map it there. (reqwest uses the URL port
-    // with the overridden IP, so the forward's local port is honoured.)
-    if let Some(tunnel_host) = cfg.param_str("__tunnel_host") {
-        let local = std::net::SocketAddr::from(([127, 0, 0, 1], cfg.port));
-        builder = builder.resolve(&tunnel_host, local);
-    }
-    if cfg.tls.enabled() {
-        let files = TlsFiles::materialize(&cfg.tls)?;
-        if let Some(ca_path) = files.ca {
-            let ca_bytes = std::fs::read(&ca_path).map_err(types::upstream)?;
-            let cert = reqwest::Certificate::from_pem(&ca_bytes).map_err(types::upstream)?;
-            builder = builder.add_root_certificate(cert);
-        }
-        if !cfg.tls.verify {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-    }
-    builder.build().map_err(types::upstream)
-}
+use settings::host_port;
 
 impl Conn {
     /// Run a statement that returns rows, asking for `FORMAT JSONCompact`, and
@@ -3044,7 +2989,10 @@ impl Driver for ClickhouseDriver {
         for (key, value) in self.clients.take_where(|key| key == cache_key) {
             captured.clients.insert_ready(key, value);
         }
-        for (key, value) in self.native.take_where(|key| key == cache_key) {
+        for (key, value) in self
+            .native
+            .take_where(|key| settings::matches_native_key(key, cache_key))
+        {
             captured.native.insert_ready(key, value);
         }
         self.drop_idle_native(cache_key);
@@ -3056,7 +3004,10 @@ impl Driver for ClickhouseDriver {
     async fn close(&self, cache_key: &str) {
         self.clients.remove(cache_key);
         self.map_arrays.remove(cache_key);
-        self.native.remove(cache_key);
+        drop(
+            self.native
+                .take_where(|key| settings::matches_native_key(key, cache_key)),
+        );
         self.drop_idle_native(cache_key);
         self.completions.invalidate(cache_key);
         for map in [&self.readonly_refused, &self.settings_refused] {

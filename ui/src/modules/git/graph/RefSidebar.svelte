@@ -228,7 +228,7 @@
   {@const tracking = branchTracking(b, status)}
   {@const wtElsewhere = index.worktreeByBranch.get(b.name)}
   {@const key = `local:${b.name}`}
-  <div class="side-row ref-action-row" class:selected={picked === key} style:--side-depth={nested ? 1 : 0}>
+  <div class="side-row has-acts ref-action-row" class:selected={picked === key} style:--side-depth={nested ? 1 : 0}>
   <button use:rowMenu
     class="side-row-main ref-row"
     data-side-row
@@ -306,7 +306,7 @@
   {@const b = leaf.b}
   {@const into = index.landedIn(b)}
   {@const key = `remote:${b.name}`}
-  <div class="side-row ref-action-row" class:selected={picked === key} style:--side-depth={nested ? 1 : 0}>
+  <div class="side-row has-acts ref-action-row" class:selected={picked === key} style:--side-depth={nested ? 1 : 0}>
   <button use:rowMenu
     class="side-row-main ref-row remote"
     data-side-row
@@ -436,7 +436,7 @@
           <div role="tree" aria-label="Tags">
             {#each visibleTags as t (t.name)}
               {@const key = `tag:${t.name}`}
-              <div class="side-row ref-action-row" class:selected={picked === key}>
+              <div class="side-row has-acts ref-action-row" class:selected={picked === key}>
                 <button use:rowMenu
                   class="side-row-main ref-row tag"
                   data-side-row

@@ -5,6 +5,12 @@
   // is fetched the first time any embed renders, then every later mount draws
   // in the same frame (lazy-component.svelte.ts).
   const TerminalLazy = lazyComponent(() => import('./Terminal.svelte'));
+
+  /** Warm the xterm chunk in parallel with AgentsPage so Frame 0 renders
+   *  Terminal immediately without a skeleton hop. */
+  export function preloadTerminal(): void {
+    TerminalLazy.prefetch();
+  }
 </script>
 
 <script lang="ts">

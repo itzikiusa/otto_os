@@ -14,6 +14,8 @@
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import type { Connection, QueryResult } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -63,7 +65,8 @@
     const poller = pollWhileVisible(async () => {
       await load();
     }, { ms: 5000, immediate: false });
-    return () => poller.stop();
+    const stopSync = syncPollerWithPageActive(poller, isPageActive);
+    return () => { stopSync(); poller.stop(); };
   });
 
   async function load(): Promise<void> {

@@ -13,7 +13,7 @@
   // attached. Off-screen / over-budget tiles render a lightweight placeholder
   // ("click to attach") and open no socket. Demoting a tile unmounts its
   // SessionView → Terminal's cleanup closes the WS → memory is reclaimed.
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import SessionView from './SessionView.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -38,6 +38,7 @@
   import { layout } from '../../lib/stores/splitLayout.svelte';
   import { liveTracks, type Tracks } from './tileTracks';
   import { createTiledMountState } from './paneMountQueue.svelte';
+  import { isTermParked } from '../../lib/components/termPark';
   import { buildRepoPathMap, sessionMatcher, sessionBranch } from './agentsInbox';
   import { agentsInboxState } from './agentsInboxState.svelte';
   import { startThreadFeeds } from './threadFeeds.svelte';
@@ -338,8 +339,9 @@
 
   // ── Live-tile bookkeeping ─────────────────────────────────────────────────
   // Set of session ids currently scrolled into the viewport (driven by the
-  // IntersectionObserver below).
-  let visible = $state(new Set<string>());
+  // IntersectionObserver below). Pre-seed with already-parked ids so returning
+  // to a warm tiled view never waits an extra IntersectionObserver pass.
+  let visible = $state(new Set<string>(untrack(() => ordered.filter((s) => !('thread' in s) && isTermParked(s.id)).map((s) => s.id))));
   // Tiles the user explicitly attached via "click to attach" — pinned live even
   // if scrolled off-screen, so a deliberate attach is never silently dropped.
   // Persisted per workspace so deliberate attaches survive view switches/reloads.
@@ -436,6 +438,7 @@
     isThread: (s) => 'thread' in s,
     isInactive: (s) => !('thread' in s) && tileState(s).inactive,
     maxLive: MAX_LIVE_TILES,
+    queueOpts: { isFast: isTermParked },
   });
   const liveIds = $derived(tileMounts.liveIds);
   const mountedIds = $derived(tileMounts.mountedIds);
@@ -680,10 +683,10 @@
   .tile-slot:hover .tile-corner::after, .tile-corner:hover::after { opacity: 1; border-color: var(--accent); }
   .tiled.single { display: block; height: 100%; overflow: hidden; }
   .tiled-empty { height: 100%; }
-  .tile-slot { position: relative; min-width: 0; min-height: 0; display: flex; border-radius: var(--radius-m); }
+  .tile-slot { position: relative; min-width: 0; min-height: 0; display: flex; border-radius: var(--radius-m); contain: style; }
   .tile-slot.drag-over { box-shadow: inset 0 0 0 2px var(--accent); }
   .tile-slot > :global(*) { flex: 1; min-width: 0; min-height: 0; }
-  .tile-placeholder { display: flex; flex-direction: column; min-width: 0; min-height: 0; width: 100%; padding: 0; text-align: start; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; background: var(--term-bg); color: var(--text); cursor: pointer; transition: border-color var(--dur-fast) ease-out; }
+  .tile-placeholder { display: flex; flex-direction: column; min-width: 0; min-height: 0; width: 100%; padding: 0; text-align: start; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; background: var(--term-bg); color: var(--text); cursor: pointer; transition: border-color var(--dur-fast) ease-out; contain: layout style; }
   .tile-placeholder:hover { border-color: var(--accent-line-strong); }
   .ph-head { display: flex; align-items: center; gap: 8px; block-size: 30px; inline-size: 100%; padding-block: 0; padding-inline: 10px 8px; background: var(--surface); border-block-end: 1px solid var(--separator); flex-shrink: 0; }
   .ph-title { flex: 1; min-width: 0; font-size: var(--fs-s); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

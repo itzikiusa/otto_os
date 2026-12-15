@@ -123,11 +123,12 @@ export function resetShellScroll(win?: Win): void {
   const sy = w.scrollY ?? 0;
   const ox = vv?.offsetLeft ?? 0;
   const oy = vv?.offsetTop ?? 0;
+  // Fast no-op on desktop when neither window nor visualViewport has drifted:
+  // avoids 6 forced synchronous layout reads on every route switch.
+  if (sx === 0 && sy === 0 && ox === 0 && oy === 0) return;
   const moved: string[] = [];
-  if (sx !== 0 || sy !== 0 || ox !== 0 || oy !== 0) {
-    w.scrollTo(0, 0);
-    moved.push(`window ${sx},${sy} vv ${ox},${oy}`);
-  }
+  w.scrollTo(0, 0);
+  moved.push(`window ${sx},${sy} vv ${ox},${oy}`);
   const doc = w.document;
   const boxes: [string, ScrollBox | null | undefined][] = doc
     ? [
@@ -150,16 +151,23 @@ export function resetShellScroll(win?: Win): void {
 
 /** Re-run viewport fit immediately (called after route navigation / mode switches). */
 export function resyncViewportFit(): void {
-  resetShellScroll();
-  activeSync?.();
+  if (activeSync) activeSync();
+  else resetShellScroll();
 }
 
 export function fitToVisualViewport(win: Win, root: Root): void {
   const vv = win.visualViewport;
   if (!vv) return;
   let base: Baseline | null = null;
+  let lastKbH = '';
+  let lastAppH = '';
+  let lastAppTop = '';
   const emit = (next: KeyboardState): void => {
-    root.style.setProperty('--kb-h', `${next.inset}px`);
+    const kbH = `${next.inset}px`;
+    if (kbH !== lastKbH) {
+      lastKbH = kbH;
+      root.style.setProperty('--kb-h', kbH);
+    }
     if (root.dataset) {
       if (next.open) root.dataset.kb = 'open';
       else delete root.dataset.kb;
@@ -191,7 +199,11 @@ export function fitToVisualViewport(win: Win, root: Root): void {
       }
       return;
     }
-    root.style.setProperty('--app-h', `${Math.round(vv.height)}px`);
+    const appH = `${Math.round(vv.height)}px`;
+    if (appH !== lastAppH) {
+      lastAppH = appH;
+      root.style.setProperty('--app-h', appH);
+    }
     resetShellScroll(win);
     // Android Chrome (resizes-visual) reveals a focused field by panning the VISUAL viewport
     // inside the taller layout one, and scrollTo can't undo that pan: the app then sat above a
@@ -199,7 +211,11 @@ export function fitToVisualViewport(win: Win, root: Root): void {
     const top = Math.max(0, Math.round(vv.offsetTop));
     trace('fit', { h: vv.height, top: vv.offsetTop, appTop: `${appTop}→${top}` });
     appTop = top;
-    root.style.setProperty('--app-top', `${top}px`);
+    const topVal = `${top}px`;
+    if (topVal !== lastAppTop) {
+      lastAppTop = topVal;
+      root.style.setProperty('--app-top', topVal);
+    }
     // Same-width window/split-screen resizes can shorten *both* viewports.
     // Rebase while unfocused, except during a keyboard transition (tapping
     // Send or moving focus to a different field can briefly blur the editor).

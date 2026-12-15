@@ -478,35 +478,27 @@
   let rootEl: HTMLDivElement | undefined = $state();
   let bodyEl: HTMLDivElement | undefined = $state();
   let clippers: HTMLElement[] = [];
+  let clipBounds = { top: 0, bottom: 0, valid: false };
+  function refreshClipBounds(): void {
+    let top = 0, bottom = window.innerHeight;
+    for (const c of clippers) { const r = c.getBoundingClientRect(); if (r.top > top) top = r.top; if (r.bottom < bottom) bottom = r.bottom; }
+    const tb = prMode ? rootEl?.querySelector('.pr-toolbar')?.getBoundingClientRect() : undefined;
+    if (tb && tb.bottom > top && tb.height > 0) top = tb.bottom;
+    clipBounds = { top, bottom, valid: true };
+  }
   let viewFrame = 0;
   function readView(): void {
     viewFrame = 0;
     const b = bodyEl;
     if (!b) return;
+    if (!clipBounds.valid) refreshClipBounds();
     const br = b.getBoundingClientRect();
-    let top = 0;
-    let bottom = window.innerHeight;
-    for (const c of clippers) {
-      const r = c.getBoundingClientRect();
-      if (r.top > top) top = r.top;
-      if (r.bottom < bottom) bottom = r.bottom;
-    }
-    // The pinned PR toolbar covers the top of the band (it wraps to 2–3 rows on a phone).
-    const tb = prMode ? rootEl?.querySelector('.pr-toolbar')?.getBoundingClientRect() : undefined;
-    if (tb && tb.bottom > top && tb.height > 0) top = tb.bottom;
+    const { top, bottom } = clipBounds;
     const next = { top: Math.round(top - br.top), h: Math.max(0, Math.round(bottom - top)) };
     if (next.top !== view.top || next.h !== view.h) view = next;
     captureAnchor(next.top);
   }
-
-  // ── Scroll anchoring across row-model changes ────────────────────────────
-  // The row at the top of the view, and how far into it the view starts —
-  // recaptured on every view read. A row-model change ABOVE it (a file above
-  // loading its hunks, a chunked Expand all, a comment arriving) re-derives
-  // the layout, and without compensation the content under the user slides
-  // away: a nav jump to a far file lost its target as the files above it
-  // loaded, so the target never re-entered the window and never loaded.
-  // (Measured-height changes are compensated separately, in `onMeasure`.)
+  // Scroll anchoring across row-model changes.
   let scrollAnchor: { key: string; i: number; delta: number } | null = null;
   function captureAnchor(top: number): void {
     if (layout.n === 0) { scrollAnchor = null; return; }
@@ -535,7 +527,7 @@
     if (!viewFrame) viewFrame = requestAnimationFrame(readView);
   }
   $effect(() => {
-    void isMobile;
+    void isMobile; void prMode;
     const b = bodyEl;
     if (!b) return;
     const list: HTMLElement[] = [];
@@ -544,17 +536,19 @@
       if (oy !== 'visible') list.push(p);
     }
     clippers = list;
+    clipBounds.valid = false;
+    const onResize = () => { clipBounds.valid = false; scheduleView(); };
     for (const c of list) c.addEventListener('scroll', scheduleView, { passive: true });
     window.addEventListener('scroll', scheduleView, { passive: true });
-    window.addEventListener('resize', scheduleView);
-    const ro = new ResizeObserver(scheduleView);
+    window.addEventListener('resize', onResize);
+    const ro = new ResizeObserver(onResize);
     ro.observe(b);
     for (const c of list) ro.observe(c);
     scheduleView();
     return () => {
       for (const c of list) c.removeEventListener('scroll', scheduleView);
       window.removeEventListener('scroll', scheduleView);
-      window.removeEventListener('resize', scheduleView);
+      window.removeEventListener('resize', onResize);
       ro.disconnect();
       if (viewFrame) cancelAnimationFrame(viewFrame);
       viewFrame = 0;
@@ -622,16 +616,20 @@
     if (measureFrame) cancelAnimationFrame(measureFrame);
     measureFrame = 0;
   });
+  const observedRows = new Set<HTMLElement>();
+  $effect(() => {
+    const observe = wrapLines || isMobile;
+    if (!rowRO) return;
+    if (observe) { for (const node of observedRows) rowRO.observe(node); }
+    else rowRO.disconnect();
+  });
   function measure(node: HTMLElement, p: [string, number]) {
     rowMeta.set(node, { key: p[0], i: p[1] });
-    rowRO?.observe(node);
+    observedRows.add(node);
+    if (wrapLines || isMobile) rowRO?.observe(node);
     return {
-      update(q: [string, number]) {
-        rowMeta.set(node, { key: q[0], i: q[1] });
-      },
-      destroy() {
-        rowRO?.unobserve(node);
-      },
+      update(q: [string, number]) { rowMeta.set(node, { key: q[0], i: q[1] }); },
+      destroy() { observedRows.delete(node); rowRO?.unobserve(node); },
     };
   }
 
@@ -1136,14 +1134,14 @@
 
   <!-- One row of the flattened diff. Every row root carries `use:measure`. -->
   <!-- No whitespace around the {#if}: it would render inside the code cell. -->
-  {#snippet codeText(content: string, lang: string | null, key: string, words: WordRange[] | null = null)}{#if content.length > LINE_CUT && !expandedLines.has(key)}{@html hl.html(content.slice(0, LINE_CUT), lang)}<button
+  {#snippet codeText(content: string, lang: string | null, key: string, words: WordRange[] | null = null)}{@const scope = key.split(':')[0]}{#if content.length > LINE_CUT && !expandedLines.has(key)}{@html hl.html(content.slice(0, LINE_CUT), lang, scope)}<button
         type="button"
         class="line-cut-btn"
         data-find-skip
         aria-label={`Expand line (${kb(content.length)})`}
         title={`Show the full line (${kb(content.length)})`}
         onclick={(e) => { expandedLines.add(key); void refocusRow(e.currentTarget, rootEl); }}>… expand line ({kb(content.length)})</button
-      >{:else}{@html markWords(hl.html(content, lang), words)}{/if}{/snippet}
+      >{:else}{@html markWords(hl.html(content, lang, scope), words)}{/if}{/snippet}
 
   {#snippet aiCards(items: readonly AiOverlayItem[])}
     <div class="ai-overlay-slot" data-find-skip>

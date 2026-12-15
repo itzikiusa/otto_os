@@ -406,6 +406,35 @@ pub fn new_refine_registry() -> RefineRegistry {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
+/// Evict idle non-running refine entries and stale reset tombstones.
+pub fn sweep_idle_refine(registry: &RefineRegistry) -> usize {
+    static IDLE: std::sync::OnceLock<Mutex<HashMap<RefineKey, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let now = std::time::Instant::now();
+    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let mut idle = IDLE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let before = reg.len();
+    reg.retain(|k, e| {
+        if e.running {
+            idle.remove(k);
+            return true;
+        }
+        let ttl = if e.session_id.is_some() { 1800 } else { 86_400 };
+        now.duration_since(*idle.entry(k.clone()).or_insert(now))
+            .as_secs()
+            < ttl
+    });
+    idle.retain(|k, _| reg.contains_key(k));
+    if reg.is_empty() {
+        reg.shrink_to_fit();
+        idle.shrink_to_fit();
+    }
+    before - reg.len()
+}
+
 fn update_refine_entry(
     registry: &RefineRegistry,
     key: &RefineKey,

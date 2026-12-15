@@ -36,7 +36,7 @@ export interface GraphSnapshot extends GraphUiState {
 }
 
 /** Repos kept in LRU memory. */
-const MAX_REPOS = 2;
+const MAX_REPOS = 12;
 /** Commits kept per active snapshot (~4 MB). */
 export const MAX_COMMITS = 20_000;
 /** Keep a small first page plus enough rows to restore a deep selection and

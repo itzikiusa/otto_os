@@ -30,7 +30,9 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { untrack } from 'svelte';
+  const isPageActive = usePageActive();
 
   type Tab = ClusterView;
   let tab = $state<Tab>(untrack(() => (brokers.selectedId ? brokers.tabFor(brokers.selectedId) : 'overview')));
@@ -67,26 +69,27 @@
   const labels = $derived(connectionLabels(brokers.clusters, c => c.environment));
   const label = (c: BrokerCluster) => labels.get(c.id) ?? c.name;
   // ⌘K verbs.
-  $effect(() =>
-    registry.register('brokers', [
+  $effect(() => {
+    if (!isPageActive()) return;
+    return registry.register('brokers', [
       { id: 'brokers.add', title: 'Add a Kafka cluster…', group: 'Message Brokers', keywords: 'kafka broker new', run: openAdd },
       { id: 'brokers.refresh', title: 'Refresh Kafka clusters', group: 'Message Brokers', keywords: 'kafka reload', run: refreshClusters },
       ...brokers.clusters.map((c) => ({
         id: `brokers.open.${c.id}`, title: `Open cluster ${label(c)}`, group: 'Message Brokers', detail: c.environment, keywords: 'kafka broker topics groups',
         run: () => pick(c.id),
       })),
-    ]),
-  );
+    ]);
+  });
 
   // An empty list is conclusive only after this workspace's clusters AND
-  // sections have arrived. The Connections cache may hold just the clusters.
+  // sections have arrived. Use 30 s warm SWR (`brokers.ensure`) on revisit (IU-3).
   let loadedFor = $state<string | null>(null);
   $effect(() => {
     const id = ws.currentId;
     loadedFor = null;
     if (!id) return;
     let active = true;
-    void brokers.load(id).then(() => { if (active) loadedFor = id; });
+    void brokers.ensure(id, { withSections: true }).then(() => { if (active) loadedFor = id; });
     return () => { active = false; };
   });
 
@@ -442,7 +445,7 @@
        clusters dropped on it; ⋯ / right-click / long-press hold its menu. -->
   <div
     role="presentation"
-    class="side-row sec-head"
+    class="side-row has-twisty has-acts sec-head"
     class:drop={(draggedSectionId && draggedSectionId !== node.sec.id) || draggedClusterId}
     style:--side-depth={depth}
     draggable="true"
@@ -499,7 +502,7 @@
        long-press hold its menu. -->
   <div
     role="presentation"
-    class="side-row cluster"
+    class="side-row has-acts cluster"
     class:selected={sel}
     style:--side-depth={depth}
     draggable="true"

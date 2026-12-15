@@ -460,19 +460,32 @@ pub struct DbViewerService {
     /// Short-TTL cache for raw `schema_root_with_version` results (filtered per
     /// caller on every read; invalidated on refresh and connection close).
     schema_roots: Arc<TtlCache<(Vec<SchemaNode>, Option<String>)>>,
+    /// Short-TTL cache for `schema_children_with_counts` results (checked
+    /// pre-tunnel via `prepare_resolve`; invalidated on refresh, DDL, and close).
+    schema_children: Arc<TtlCache<Vec<SchemaNode>>>,
     /// Short-TTL cache for raw `object_detail` results (filtered per caller on
     /// every read; invalidated on refresh and connection close).
     object_details: Arc<TtlCache<ObjectDetail>>,
+    /// Cached MySQL `NO_BACKSLASH_ESCAPES` session mode per `(conn_id, user_id)`
+    /// (populated from driver wire status / `schema_root` with 0 extra RTTs).
+    mysql_no_backslash_escapes: Arc<std::sync::Mutex<HashMap<String, bool>>>,
+    /// RAM cache of immutable parsed `AccessPolicy` versions by `(kind, id, revision)`.
+    policy_cache: Arc<crate::access::PolicyCache>,
+    /// 60 s cache of inspected native credential ceilings per
+    /// `(conn_id, config_cache_key, policy_revision, profile_id)`.
+    native_grants_cache: Arc<TtlCache<Vec<crate::native_access::NativeGrant>>>,
+    /// Off-critical-path query history writer with batched 64-insert pruning.
+    history_writer: Arc<meta_cache::HistoryWriter>,
 }
 
-/// How long an enforced connection's completion snapshot is reused. Short: it
-/// reflects one user's grants, which can narrow at any time.
-const ENFORCED_COMPLETION_TTL: Duration = Duration::from_secs(60);
-/// Tables introspected for an enforced connection's completion snapshot.
-const ENFORCED_COMPLETION_MAX_TABLES: usize = 300;
+/// How long an enforced connection's completion snapshot is reused. Policy
+/// revision bumps re-key field caches, and refresh/DDL clear it immediately.
+const ENFORCED_COMPLETION_TTL: Duration = Duration::from_secs(300);
 /// Short TTL for server-side metadata caches (`schema_root_with_version`,
 /// `object_detail`). Refresh and connection close clear them immediately.
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(90);
+/// TTL for inspected native credential ceilings (`SHOW GRANTS` / catalog check).
+const NATIVE_GRANTS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Cadence of the eligibility re-check while a query runs (revocation, policy
 /// switch, credential change). Each tick is one access snapshot (2 indexed
@@ -487,18 +500,28 @@ const HANDLE_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 /// source) is reused per (connection, credentials, schema). Refresh clears it.
 const SCHEMA_GRAPH_TTL: Duration = Duration::from_secs(120);
 
-/// The access state one request needs — the connection row and its access
-/// policy — read ONCE and passed down, instead of every helper re-reading
-/// them (a legacy Run used to make ~13 state reads; see perf DB-06).
+/// The access state one request needs — the connection row, its access policy
+/// (RAM-cached by immutable `(kind, id, revision)`), and optionally the
+/// request-scoped caller identity + group memberships — read ONCE and passed
+/// down from `http.rs` → `service.rs` so every check evaluates purely in memory.
 #[derive(Clone)]
-struct AccessSnapshot {
-    conn: Connection,
-    policy: otto_core::access::AccessPolicy,
+pub struct AccessSnapshot {
+    pub(crate) conn: Connection,
+    pub(crate) policy: Arc<otto_core::access::AccessPolicy>,
+    pub(crate) caller: Option<crate::access::LoadedCaller>,
 }
 
 impl AccessSnapshot {
-    fn enforced(&self) -> bool {
+    pub(crate) fn enforced(&self) -> bool {
         self.policy.mode == otto_core::access::AccessMode::Enforced
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn caller_for(&self, user_id: &Id) -> Option<&crate::access::LoadedCaller> {
+        self.caller.as_ref().filter(|c| &c.user.id == user_id)
     }
 }
 
@@ -666,6 +689,10 @@ impl DbViewerService {
         secrets: Arc<dyn SecretStore>,
         repo: DbExplorerRepo,
     ) -> Self {
+        let history_writer = Arc::new(meta_cache::HistoryWriter::new(
+            repo.clone(),
+            connections.pool(),
+        ));
         Self {
             connections,
             secrets,
@@ -688,7 +715,12 @@ impl DbViewerService {
             multi_runs: Arc::new(std::sync::Mutex::new(multirun::MultiRunStore::default())),
             graphs: Arc::new(GraphCache::default()),
             schema_roots: Arc::new(TtlCache::new(METADATA_CACHE_TTL, 128)),
+            schema_children: Arc::new(TtlCache::new(METADATA_CACHE_TTL, 512)),
             object_details: Arc::new(TtlCache::new(METADATA_CACHE_TTL, 512)),
+            mysql_no_backslash_escapes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            policy_cache: Arc::new(crate::access::PolicyCache::default()),
+            native_grants_cache: Arc::new(TtlCache::new(NATIVE_GRANTS_CACHE_TTL, 128)),
+            history_writer,
         }
     }
 
@@ -737,19 +769,69 @@ impl DbViewerService {
     }
 
     /// Load the request-scoped [`AccessSnapshot`]: two indexed state reads
-    /// executed concurrently over the reader pool.
+    /// executed concurrently over the reader pool (with parsed `AccessPolicy`
+    /// cached in RAM by immutable revision).
     async fn access_snapshot(&self, conn_id: &Id) -> Result<AccessSnapshot> {
         crate::access::count_read();
         let pool = self.connections.pool();
         let (conn, policy) = tokio::try_join!(
             self.connections.get(conn_id),
-            crate::access::policy(&pool, conn_id),
+            self.policy_cache.get_for_connection(&pool, conn_id),
         )?;
-        Ok(AccessSnapshot { conn, policy })
+        Ok(AccessSnapshot {
+            conn,
+            policy,
+            caller: None,
+        })
+    }
+
+    /// Load an [`AccessSnapshot`] including the caller's identity + group
+    /// memberships ONCE for an entire HTTP/service request so `http.rs` and
+    /// `service.rs` evaluate all access checks purely in memory.
+    pub async fn load_request_snapshot(
+        &self,
+        conn_id: &Id,
+        user_id: &Id,
+        grant_cache: Option<&otto_state::GrantCache>,
+    ) -> Result<AccessSnapshot> {
+        let mut snap = self.access_snapshot(conn_id).await?;
+        if snap.enforced() {
+            let caller = crate::access::load_caller(
+                &self.connections.pool(),
+                &snap.conn,
+                &snap.policy,
+                user_id,
+                grant_cache,
+            )
+            .await?;
+            snap.caller = Some(caller);
+        }
+        Ok(snap)
+    }
+
+    /// Ensure `snap` carries a [`crate::access::LoadedCaller`] for `user_id`
+    /// when enforced so subsequent checks in the same phase do 0 SQLite reads.
+    async fn with_loaded_caller(
+        &self,
+        mut snap: AccessSnapshot,
+        user_id: &Id,
+    ) -> Result<AccessSnapshot> {
+        if snap.enforced() && snap.caller_for(user_id).is_none() {
+            let caller = crate::access::load_caller(
+                &self.connections.pool(),
+                &snap.conn,
+                &snap.policy,
+                user_id,
+                None,
+            )
+            .await?;
+            snap.caller = Some(caller);
+        }
+        Ok(snap)
     }
 
     /// [`Self::authorize`] against an already-loaded snapshot: zero state
-    /// reads on a legacy connection.
+    /// reads on a legacy connection OR when `snap.caller` is already loaded.
     async fn authorize_snap(
         &self,
         snap: &AccessSnapshot,
@@ -758,6 +840,15 @@ impl DbViewerService {
         operation: &str,
     ) -> Result<()> {
         let child = crate::access::child(node);
+        if let Some(caller) = snap.caller_for(user_id) {
+            return crate::access::check_loaded(
+                &snap.conn,
+                &snap.policy,
+                caller,
+                child.as_deref(),
+                operation,
+            );
+        }
         crate::access::check_with(
             &self.connections.pool(),
             &snap.conn,
@@ -770,8 +861,8 @@ impl DbViewerService {
     }
 
     /// One allow flag per node (tree roots, search hits, ERD edge targets),
-    /// with the caller's membership/discover state loaded once — not two state
-    /// reads per node as a per-node [`Self::authorize`] loop cost.
+    /// with the caller's membership/discover state loaded once — zero SQLite
+    /// reads when `snap.caller` is already populated.
     async fn authorize_nodes(
         &self,
         snap: &AccessSnapshot,
@@ -783,6 +874,15 @@ impl DbViewerService {
             .iter()
             .map(|n| crate::access::child(Some(n)))
             .collect();
+        if let Some(caller) = snap.caller_for(user_id) {
+            return crate::access::check_many_loaded(
+                &snap.conn,
+                &snap.policy,
+                caller,
+                &children,
+                operation,
+            );
+        }
         crate::access::check_many(
             &self.connections.pool(),
             &snap.conn,
@@ -795,7 +895,9 @@ impl DbViewerService {
     }
 
     pub async fn is_enforced(&self, conn_id: &Id) -> Result<bool> {
-        Ok(crate::access::policy(&self.connections.pool(), conn_id)
+        Ok(self
+            .policy_cache
+            .get_for_connection(&self.connections.pool(), conn_id)
             .await?
             .mode
             == otto_core::access::AccessMode::Enforced)
@@ -805,8 +907,10 @@ impl DbViewerService {
         if !self.is_enforced(conn_id).await? {
             return Ok(());
         }
-        let snap = self.access_snapshot(conn_id).await?;
-        self.execution_access_snap(&snap, user_id, req).await
+        let snap = self.load_request_snapshot(conn_id, user_id, None).await?;
+        self.execution_access_snap_ops(&snap, user_id, req, None)
+            .await
+            .map(|_| ())
     }
 
     /// [`Self::execution_access`] against a loaded snapshot.
@@ -816,24 +920,41 @@ impl DbViewerService {
         user_id: &Id,
         req: &QueryRequest,
     ) -> Result<()> {
+        self.execution_access_snap_ops(snap, user_id, req, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::execution_access`] against a loaded snapshot, returning the
+    /// classified SQL operations so callers don't re-parse the statement 3×.
+    async fn execution_access_snap_ops(
+        &self,
+        snap: &AccessSnapshot,
+        user_id: &Id,
+        req: &QueryRequest,
+        preparsed: Option<&[&'static str]>,
+    ) -> Result<Vec<&'static str>> {
         if !snap.enforced() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let conn = &snap.conn;
         let engine =
             Engine::from_kind(conn.kind).ok_or_else(|| Error::Invalid("not a database".into()))?;
-        let operations = match crate::access::operations(engine, &req.statement) {
-            // A form restricted SQL can't prove (SHOW PROCESSLIST, KILL, a cast
-            // it doesn't list…) bounds nothing for a caller whose native rights
-            // are already unrestricted: fall back to the lexer classification.
-            // The read-only and production checks below still apply.
-            Err(Error::Forbidden(reason)) => {
-                if !self.executes_unrestricted(snap, user_id, req).await? {
-                    return Err(Error::Forbidden(reason));
+        let operations = match preparsed {
+            Some(ops) => ops.to_vec(),
+            None => match crate::access::operations(engine, &req.statement) {
+                // A form restricted SQL can't prove (SHOW PROCESSLIST, KILL, a cast
+                // it doesn't list…) bounds nothing for a caller whose native rights
+                // are already unrestricted: fall back to the lexer classification.
+                // The read-only and production checks below still apply.
+                Err(Error::Forbidden(reason)) => {
+                    if !self.executes_unrestricted(snap, user_id, req).await? {
+                        return Err(Error::Forbidden(reason));
+                    }
+                    crate::access::lexer_operations(engine, &req.statement)?
                 }
-                crate::access::lexer_operations(engine, &req.statement)?
-            }
-            other => other?,
+                other => other?,
+            },
         };
         for operation in &operations {
             let (op, node) = crate::access::authorized_as(operation, req.node.as_deref());
@@ -866,7 +987,7 @@ impl DbViewerService {
                 conn.name
             )));
         }
-        Ok(())
+        Ok(operations)
     }
 
     /// Root, or the owner executing as the connection's own account: the
@@ -877,6 +998,23 @@ impl DbViewerService {
         user_id: &Id,
         req: &QueryRequest,
     ) -> Result<bool> {
+        if let Some(caller) = snap.caller_for(user_id) {
+            if caller.user.is_root {
+                return Ok(true);
+            }
+            if caller.user.id != snap.conn.created_by {
+                return Ok(false);
+            }
+            let child = crate::access::child(req.node.as_deref());
+            let (profile, _) = crate::access::credential_profile_loaded(
+                &snap.conn,
+                &snap.policy,
+                caller,
+                child.as_deref(),
+                "db_query",
+            )?;
+            return Ok(profile == snap.conn.id);
+        }
         let pool = self.connections.pool();
         let user = crate::access::current_user(&pool, &snap.conn, user_id).await?;
         if user.is_root {
@@ -902,7 +1040,7 @@ impl DbViewerService {
         if !self.is_enforced(conn_id).await? {
             return Ok(());
         }
-        let snap = self.access_snapshot(conn_id).await?;
+        let snap = self.load_request_snapshot(conn_id, user_id, None).await?;
         self.verify_native_snap(&snap, conn_id, user_id, r).await
     }
 
@@ -917,8 +1055,20 @@ impl DbViewerService {
             return Ok(());
         }
         let conn = &snap.conn;
-        let user = crate::access::current_user(&self.connections.pool(), conn, user_id).await?;
-        if user.is_root {
+        let caller = match snap.caller_for(user_id) {
+            Some(c) => std::borrow::Cow::Borrowed(c),
+            None => std::borrow::Cow::Owned(
+                crate::access::load_caller(
+                    &self.connections.pool(),
+                    conn,
+                    &snap.policy,
+                    user_id,
+                    None,
+                )
+                .await?,
+            ),
+        };
+        if caller.user.is_root {
             return Ok(());
         }
         // The owner executing as this connection's own account is ordinary
@@ -927,17 +1077,28 @@ impl DbViewerService {
         // whose allow rule leaves `credential_connection_id` empty still uses
         // the shared account and must fail closed on engines that cannot
         // prove a restricted ceiling. `__read_only_execution` is untouched.
-        if user.id == conn.created_by && r.profile_id == conn.id {
+        if caller.user.id == conn.created_by && r.profile_id == conn.id {
             return Ok(());
         }
-        let grants = r.with_lifecycle(r.driver.native_grants(&r.config)).await?;
+        let ng_key = format!(
+            "{conn_id}\0{}\0{}\0{}",
+            r.config.cache_key(),
+            snap.policy.revision,
+            r.profile_id
+        );
+        let grants = match self.native_grants_cache.get(&ng_key) {
+            Some(cached) => cached,
+            None => {
+                let fresh = r.with_lifecycle(r.driver.native_grants(&r.config)).await?;
+                self.native_grants_cache.put(ng_key, fresh.clone());
+                fresh
+            }
+        };
         if grants.is_empty() {
             return Ok(());
         }
         let pairs = grants.iter().map(|g| (g.child.as_str(), g.operation));
-        if !crate::access::verify_native_grants(&self.connections.pool(), &user, conn_id, pairs)
-            .await?
-        {
+        if !crate::access::verify_native_grants_loaded(conn_id, &snap.policy, &caller, pairs)? {
             return Err(crate::native_access::setup_error(
                 "credential privileges exceed the caller's current database/operation scope",
             ));
@@ -1131,15 +1292,26 @@ impl DbViewerService {
         operation: &str,
     ) -> Result<Option<String>> {
         let logical = &snap.conn;
-        let (profile_id, scope) = crate::access::credential_profile_with(
-            &self.connections.pool(),
-            logical,
-            &snap.policy,
-            user_id,
-            child,
-            operation,
-        )
-        .await?;
+        let (profile_id, scope) = match snap.caller_for(user_id) {
+            Some(caller) => crate::access::credential_profile_loaded(
+                logical,
+                &snap.policy,
+                caller,
+                child,
+                operation,
+            )?,
+            None => {
+                crate::access::credential_profile_with(
+                    &self.connections.pool(),
+                    logical,
+                    &snap.policy,
+                    user_id,
+                    child,
+                    operation,
+                )
+                .await?
+            }
+        };
         let Some(scope) = scope else {
             return Ok(None);
         };
@@ -1201,17 +1373,48 @@ impl DbViewerService {
         req: &QueryRequest,
         r: &Resolved,
     ) -> Result<()> {
-        let snap = self.access_snapshot(conn_id).await?;
-        self.query_eligible_snap(&snap, user_id, req, r).await
+        let snap = self.load_request_snapshot(conn_id, user_id, None).await?;
+        self.query_eligible_snap_ops(&snap, user_id, req, r, None)
+            .await
+    }
+
+    async fn query_eligible_post(
+        &self,
+        pre_snap: &AccessSnapshot,
+        conn_id: &Id,
+        user_id: &Id,
+        req: &QueryRequest,
+        r: &Resolved,
+        operations: &[&'static str],
+    ) -> Result<()> {
+        if crate::access::snapshot_unchanged_fast(
+            &self.connections.pool(),
+            &pre_snap.conn,
+            &pre_snap.policy,
+            pre_snap.caller_for(user_id),
+        )
+        .await?
+        {
+            if !pre_snap.enforced() && r.config.params.get("__access_scope").is_some() {
+                return Err(Error::Forbidden(
+                    "connection authorization or credentials changed during execution".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let fresh = self.load_request_snapshot(conn_id, user_id, None).await?;
+        self.query_eligible_snap_ops(&fresh, user_id, req, r, Some(operations))
+            .await
     }
 
     /// [`Self::query_eligible`] against an already-loaded snapshot.
-    async fn query_eligible_snap(
+    async fn query_eligible_snap_ops(
         &self,
         snap: &AccessSnapshot,
         user_id: &Id,
         req: &QueryRequest,
         r: &Resolved,
+        preparsed: Option<&[&'static str]>,
     ) -> Result<()> {
         if !snap.enforced() {
             if r.config.params.get("__access_scope").is_some() {
@@ -1221,7 +1424,8 @@ impl DbViewerService {
             }
             return Ok(());
         }
-        self.execution_access_snap(snap, user_id, req).await?;
+        self.execution_access_snap_ops(snap, user_id, req, preparsed)
+            .await?;
         self.check_resolved_scope_snap(snap, user_id, req.node.as_deref(), "db_query", r)
             .await
     }
@@ -1264,43 +1468,74 @@ impl DbViewerService {
 
     /// Static capabilities for the engine behind a connection.
     pub async fn capabilities(&self, conn_id: &Id, user_id: &Id) -> Result<Capabilities> {
-        self.authorize(conn_id, user_id, None, "discover").await?;
-        let conn = self.connections.get(conn_id).await?;
-        let engine = Engine::from_kind(conn.kind).ok_or_else(|| {
+        let snap = self.load_request_snapshot(conn_id, user_id, None).await?;
+        self.capabilities_with_snapshot(&snap, user_id).await
+    }
+
+    /// [`Self::capabilities`] reusing a request-scoped [`AccessSnapshot`].
+    pub async fn capabilities_with_snapshot(
+        &self,
+        snap: &AccessSnapshot,
+        user_id: &Id,
+    ) -> Result<Capabilities> {
+        self.authorize_snap(snap, user_id, None, "discover").await?;
+        let engine = Engine::from_kind(snap.conn.kind).ok_or_else(|| {
             otto_core::Error::Invalid(format!(
                 "connection kind '{}' is not a browsable database",
-                conn.kind.as_str()
+                snap.conn.kind.as_str()
             ))
         })?;
         let mut caps = self.registry.get(engine).capabilities();
         if engine == Engine::Mysql {
-            caps.no_backslash_escapes = self.mysql_no_backslash_escapes(conn_id, user_id).await;
+            caps.no_backslash_escapes =
+                self.cached_mysql_no_backslash_escapes(&snap.conn.id, user_id);
         }
         Ok(caps)
     }
 
-    /// Whether the MySQL session runs with `NO_BACKSLASH_ESCAPES` (C-269), so
-    /// the UI's literals stop doubling `\`. Best effort: None when the server
-    /// cannot be asked within 3 s.
-    async fn mysql_no_backslash_escapes(&self, conn_id: &Id, user_id: &Id) -> Option<bool> {
-        let child = crate::access::child(None);
-        let r = self
-            .resolve(conn_id, user_id, child.as_deref(), "discover")
-            .await
-            .ok()?;
-        let req = crate::types::QueryRequest {
-            statement: "SELECT @@SESSION.sql_mode".into(),
-            ..Default::default()
+    /// Pure-RAM lookup of `NO_BACKSLASH_ESCAPES` for a MySQL connection (C-269).
+    /// Populated with 0 extra RTTs from `MysqlDriver::schema_root` (piggybacked
+    /// on `VERSION()`) and `after_connect` (MySQL wire status flags). Never
+    /// opens an SSH tunnel or issues a live DB query from `GET /db/capabilities`,
+    /// avoiding a 2nd parallel cold handshake and eliminating 300–3,000 ms warm
+    /// open stalls.
+    fn cached_mysql_no_backslash_escapes(&self, conn_id: &Id, user_id: &Id) -> Option<bool> {
+        let user_key = format!("{conn_id}\0{user_id}");
+        if let Some(flag) = self
+            .mysql_no_backslash_escapes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&user_key)
+            .copied()
+        {
+            return Some(flag);
+        }
+        let driver = self.registry.get(Engine::Mysql);
+        let prefix = format!("{conn_id}\0{user_id}\0");
+        let active_key = {
+            let keys = self.active_keys.lock().unwrap_or_else(|e| e.into_inner());
+            keys.get(conn_id)
+                .filter(|(e, _)| *e == Engine::Mysql)
+                .map(|(_, k)| k.clone())
+                .or_else(|| {
+                    keys.iter()
+                        .find(|(k, (e, _))| *e == Engine::Mysql && k.starts_with(&prefix))
+                        .map(|(_, (_, ck))| ck.clone())
+                })
         };
-        let run = r.with_lifecycle(r.driver.run(&r.config, &req));
-        let result = tokio::time::timeout(Duration::from_secs(3), run)
-            .await
-            .ok()?
-            .ok()?;
-        let mode = result.rows.first()?.first()?.as_str()?;
-        Some(crate::drivers::mysql::sql_mode_has_no_backslash_escapes(
-            mode,
-        ))
+        active_key.and_then(|k| driver.cached_no_backslash_escapes_by_key(&k))
+    }
+
+    fn record_mysql_no_backslash_escapes(&self, conn_id: &Id, user_id: &Id, r: &Resolved) {
+        if r.config.engine != Engine::Mysql {
+            return;
+        }
+        if let Some(flag) = r.driver.cached_no_backslash_escapes(&r.config) {
+            self.mysql_no_backslash_escapes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(format!("{conn_id}\0{user_id}"), flag);
+        }
     }
 
     async fn resolve(
@@ -1362,15 +1597,26 @@ impl DbViewerService {
             state.token.clone()
         };
         let logical = &snap.conn;
-        let (profile_id, scope) = crate::access::credential_profile_with(
-            &self.connections.pool(),
-            logical,
-            &snap.policy,
-            user_id,
-            child,
-            operation,
-        )
-        .await?;
+        let (profile_id, scope) = match snap.caller_for(user_id) {
+            Some(caller) => crate::access::credential_profile_loaded(
+                logical,
+                &snap.policy,
+                caller,
+                child,
+                operation,
+            )?,
+            None => {
+                crate::access::credential_profile_with(
+                    &self.connections.pool(),
+                    logical,
+                    &snap.policy,
+                    user_id,
+                    child,
+                    operation,
+                )
+                .await?
+            }
+        };
         let conn = if profile_id == *conn_id {
             logical.clone()
         } else {
@@ -1460,7 +1706,7 @@ impl DbViewerService {
             let mut states = self.lifecycles.lock().unwrap_or_else(|e| e.into_inner());
             states.entry(conn_id.clone()).or_default().token.check()?;
         }
-        let snap = self.access_snapshot(conn_id).await?;
+        let snap = self.load_request_snapshot(conn_id, user_id, None).await?;
         self.prepare_resolve_snap(&snap, conn_id, user_id, child, operation, secret_read)
             .await
     }
@@ -1655,9 +1901,15 @@ impl DbViewerService {
                     None => Vec::new(),
                 };
                 self.schema_roots.invalidate_prefix(&prefix);
+                self.schema_children.invalidate_prefix(&prefix);
                 self.object_details.invalidate_prefix(&prefix);
                 self.graphs.invalidate_prefix(&prefix);
                 self.enforced_completions.invalidate(conn_id.as_str());
+                self.native_grants_cache.invalidate_prefix(&prefix);
+                self.mysql_no_backslash_escapes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|k, _| !k.starts_with(&prefix));
                 let phase_timeout = self.close_phase_timeout;
                 tokio::spawn(async move {
                     let _completion = completion;
@@ -1744,8 +1996,10 @@ impl DbViewerService {
         // `evict_idle`).
         self.graphs.sweep();
         self.schema_roots.sweep();
+        self.schema_children.sweep();
         self.object_details.sweep();
         self.enforced_completions.sweep();
+        self.native_grants_cache.sweep();
         self.sweep_expired_secrets();
         let mut evicted = 0;
         for engine in [
@@ -1982,6 +2236,7 @@ impl DbViewerService {
                     )
                     .await?;
                 let server_version = r.driver.cached_server_version(&r.config);
+                self.record_mysql_no_backslash_escapes(conn_id, user_id, &r);
                 self.schema_roots.put(
                     r.meta_cache_key.clone(),
                     (nodes.clone(), server_version.clone()),
@@ -2031,13 +2286,31 @@ impl DbViewerService {
         counts: bool,
     ) -> Result<Vec<SchemaNode>> {
         let child = crate::access::child(Some(path));
-        let mut r = self
-            .resolve(conn_id, user_id, child.as_deref(), "db_browse")
-            .await?;
-        let node = NodePath::parse(path);
-        let node_ref = &node;
         // An empty/whitespace filter is treated as "no filter".
         let filter = filter.map(str::trim).filter(|s| !s.is_empty());
+        let prep = self
+            .prepare_resolve(
+                conn_id,
+                user_id,
+                child.as_deref(),
+                "db_browse",
+                SecretRead::CompletionCached,
+            )
+            .await?;
+        let cache_key = format!(
+            "{}\0{}\0{}\0{}\0{}",
+            prep.meta_cache_key,
+            prep.snap.policy.revision,
+            path,
+            filter.unwrap_or(""),
+            u8::from(counts),
+        );
+        if let Some(nodes) = self.schema_children.get(&cache_key) {
+            return Ok(nodes);
+        }
+        let mut r = self.finish_resolve(prep).await?;
+        let node = NodePath::parse(path);
+        let node_ref = &node;
         let result = self
             .read_with_auth_retry(
                 conn_id,
@@ -2056,6 +2329,15 @@ impl DbViewerService {
             self.authorize_snap(&r.snap, user_id, Some(path), "db_browse")
                 .await?;
         }
+        let final_key = format!(
+            "{}\0{}\0{}\0{}\0{}",
+            r.meta_cache_key,
+            r.snap.policy.revision,
+            path,
+            filter.unwrap_or(""),
+            u8::from(counts),
+        );
+        self.schema_children.put(final_key, result.clone());
         Ok(result)
     }
 
@@ -2485,6 +2767,14 @@ impl DbViewerService {
             match node.kind {
                 NodeKind::Folder => {
                     let child = NodePath::parse(&node.id);
+                    // Only table-like folders belong on the ERD — skip routine
+                    // and trigger folders before issuing catalog reads.
+                    if matches!(
+                        child.get("folder"),
+                        Some("procedures" | "functions" | "triggers")
+                    ) {
+                        continue;
+                    }
                     for inner in r
                         .with_lifecycle(driver.schema_children(&cfg, &child, None))
                         .await?
@@ -2622,18 +2912,39 @@ impl DbViewerService {
     /// ahead of the write-guard, so `confirm_write` cannot lift it. Unlike
     /// [`Self::run_read_only`] the caller's `mask` / `max_rows` / paging are kept.
     pub async fn run(&self, conn_id: &Id, user_id: &Id, req: &QueryRequest) -> Result<QueryResult> {
+        let snap = self.load_request_snapshot(conn_id, user_id, None).await?;
+        self.run_with_snapshot(&snap, user_id, req).await
+    }
+
+    /// [`Self::run`] reusing a request-scoped [`AccessSnapshot`] loaded by the
+    /// HTTP layer (eliminates duplicate connection/policy/user/grant reads).
+    pub async fn run_with_snapshot(
+        &self,
+        snap: &AccessSnapshot,
+        user_id: &Id,
+        req: &QueryRequest,
+    ) -> Result<QueryResult> {
         if req.read_only {
-            let conn = self.connections.get(conn_id).await?;
-            let engine = Engine::from_kind(conn.kind).ok_or_else(|| {
+            let engine = Engine::from_kind(snap.conn.kind).ok_or_else(|| {
                 Error::Invalid(format!(
                     "connection '{}' is not a queryable database (kind {:?})",
-                    conn.name, conn.kind
+                    snap.conn.name, snap.conn.kind
                 ))
             })?;
             ensure_read_only_request(engine, &req.statement)?;
-            return self.run_inner(conn_id, user_id, req, true).await;
+            return self
+                .run_with_snap(
+                    snap.clone(),
+                    user_id,
+                    req,
+                    true,
+                    process_list::records_history(req.read_only, &req.statement),
+                )
+                .await;
         }
-        self.run_inner(conn_id, user_id, req, false).await
+        let record = process_list::records_history(req.read_only, &req.statement);
+        self.run_with_snap(snap.clone(), user_id, req, false, record)
+            .await
     }
 
     /// [`Self::run`], optionally forcing the engine's NATIVE read-only mode
@@ -2665,6 +2976,20 @@ impl DbViewerService {
         read_only: bool,
         record: bool,
     ) -> Result<QueryResult> {
+        let snap = self.load_request_snapshot(conn_id, user_id, None).await?;
+        self.run_with_snap(snap, user_id, req, read_only, record)
+            .await
+    }
+
+    async fn run_with_snap(
+        &self,
+        snap: AccessSnapshot,
+        user_id: &Id,
+        req: &QueryRequest,
+        read_only: bool,
+        record: bool,
+    ) -> Result<QueryResult> {
+        let conn_id = &snap.conn.id.clone();
         // Normalize the scope ONCE: drivers get the canonical node (`kdb:<n>`
         // for a Redis keyspace, the plain name otherwise); authorization and
         // resolution use the bare access child derived from it below.
@@ -2672,12 +2997,11 @@ impl DbViewerService {
             node: crate::access::canonical_node(req.node.as_deref()),
             ..req.clone()
         };
-        // One access snapshot for the whole pre-execution phase (access gate,
-        // write guard, resolution, native verification) — see DB-06 — and,
-        // while still fresh, the pre-execution eligibility check (DB2-06).
-        let snap = self.access_snapshot(conn_id).await?;
+        let snap = self.with_loaded_caller(snap, user_id).await?;
         let snap_at = Instant::now();
-        self.execution_access_snap(&snap, user_id, req).await?;
+        let operations = self
+            .execution_access_snap_ops(&snap, user_id, req, None)
+            .await?;
         Self::guard_write_conn(&snap.conn, req)?;
         let child = crate::access::child(req.node.as_deref());
         let mut r = self
@@ -2690,15 +3014,8 @@ impl DbViewerService {
                 SecretRead::CompletionCached,
             )
             .await?;
-        // A form restricted SQL can't prove got here only for an unrestricted
-        // caller (`execution_access_snap`), on the lexer's classification.
-        if snap.enforced()
-            && !crate::access::only_reads(
-                &crate::access::operations(r.config.engine, &req.statement).or_else(|_| {
-                    crate::access::lexer_operations(r.config.engine, &req.statement)
-                })?,
-            )
-        {
+        // Reuse the operations parsed once above (no 2nd SQL AST parse).
+        if snap.enforced() && !crate::access::only_reads(&operations) {
             // Direct nonproduction mutations passed their separate resource gate.
             // Approved changes use another resolver operation entirely.
             r.config
@@ -2726,7 +3043,7 @@ impl DbViewerService {
         // request-scoped execution (agents over MCP, widgets) stays inline.
         let Some(qid) = req.query_id.clone().filter(|s| !s.is_empty()) else {
             return self
-                .execute_recorded(r, conn_id, user_id, req, &token, record, pre)
+                .execute_recorded(r, conn_id, user_id, req, &token, record, pre, operations)
                 .await;
         };
 
@@ -2763,7 +3080,7 @@ impl DbViewerService {
         if governed {
             let _guard = guard;
             return self
-                .execute_recorded(r, conn_id, user_id, req, &token, record, pre)
+                .execute_recorded(r, conn_id, user_id, req, &token, record, pre, operations)
                 .await;
         }
         // Detached execution: the query runs in its own task, so a dropped HTTP
@@ -2781,7 +3098,7 @@ impl DbViewerService {
         let task = tokio::spawn(otto_core::auth::carry_request_credential(async move {
             let _guard = guard;
             let result = svc
-                .execute_recorded(r, &cid, &uid, &req_owned, &token, record, pre)
+                .execute_recorded(r, &cid, &uid, &req_owned, &token, record, pre, operations)
                 .await;
             if let Err(result) = out_tx.send(result) {
                 let outcome: std::result::Result<Arc<QueryResult>, String> =
@@ -2865,16 +3182,20 @@ impl DbViewerService {
         token: &CancelToken,
         record: bool,
         pre: Option<(AccessSnapshot, Instant)>,
+        operations: Vec<&'static str>,
     ) -> Result<QueryResult> {
         let started = Instant::now();
         match pre.filter(|(_, at)| at.elapsed() < PRE_SNAPSHOT_REUSE) {
-            Some((snap, _)) => self.query_eligible_snap(&snap, user_id, req, &r).await?,
+            Some((snap, _)) => {
+                self.query_eligible_snap_ops(&snap, user_id, req, &r, Some(&operations))
+                    .await?;
+            }
             None => {
                 otto_telemetry::context::measure_result(
                     "db.access.check",
                     self.query_eligible(conn_id, user_id, req, &r),
                 )
-                .await?
+                .await?;
             }
         }
         self.prepare_local_infile(conn_id, user_id, &req.statement, &mut r.config)
@@ -2926,10 +3247,13 @@ impl DbViewerService {
         }
         otto_telemetry::context::measure_result(
             "db.access.check",
-            self.query_eligible(conn_id, user_id, req, &r),
+            self.query_eligible_post(&r.snap, conn_id, user_id, req, &r, &operations),
         )
         .await?;
         let elapsed = started.elapsed().as_millis() as i64;
+        if result.is_ok() {
+            self.record_mysql_no_backslash_escapes(conn_id, user_id, &r);
+        }
 
         // Apply server-side PII masking when the request opts in. Raw cell values
         // are passed through `otto_core::redact::redact_json` before leaving the
@@ -2946,37 +3270,32 @@ impl DbViewerService {
             })
             .map_err(|e| self.with_name_suggestions(&r, conn_id, user_id, req, e));
 
+        let origin = HISTORY_ORIGIN.try_with(|o| *o).ok();
         match &result {
             _ if !record => {}
             Ok(res) => {
-                let _ = self
-                    .repo
-                    .add_history(
-                        conn_id,
-                        user_id,
-                        &req.statement,
-                        true,
-                        elapsed,
-                        res.stats.row_count as i64,
-                        None,
-                        HISTORY_ORIGIN.try_with(|o| *o).ok(),
-                    )
-                    .await;
+                self.history_writer.enqueue(meta_cache::HistoryRecord {
+                    conn_id: conn_id.clone(),
+                    user_id: user_id.clone(),
+                    statement: req.statement.clone(),
+                    ok: true,
+                    duration_ms: elapsed,
+                    row_count: res.stats.row_count as i64,
+                    error: None,
+                    origin,
+                });
             }
             Err(e) => {
-                let _ = self
-                    .repo
-                    .add_history(
-                        conn_id,
-                        user_id,
-                        &req.statement,
-                        false,
-                        elapsed,
-                        0,
-                        Some(&e.to_string()),
-                        HISTORY_ORIGIN.try_with(|o| *o).ok(),
-                    )
-                    .await;
+                self.history_writer.enqueue(meta_cache::HistoryRecord {
+                    conn_id: conn_id.clone(),
+                    user_id: user_id.clone(),
+                    statement: req.statement.clone(),
+                    ok: false,
+                    duration_ms: elapsed,
+                    row_count: 0,
+                    error: Some(e.to_string()),
+                    origin,
+                });
             }
         }
         // Whoever ran it (agent, multi-run, workflow, another tab), and even
@@ -4057,6 +4376,8 @@ mod lifecycle_tests;
 mod native_owner_tests;
 #[cfg(test)]
 mod perf_budget_tests;
+#[cfg(test)]
+mod perf_overhaul_bench;
 #[cfg(test)]
 mod read_only_execution_tests;
 #[cfg(test)]

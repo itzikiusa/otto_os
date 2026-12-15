@@ -162,6 +162,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/git/accounts/test", post(test_account_draft))
         // global repo list (workspace-independent Git page)
         .route("/git/repos", get(list_all_repos))
+        .merge(crate::focus_prs::router())
         // repos (#34–36)
         .route("/workspaces/{id}/repos", get(list_repos).post(add_repo))
         .route("/workspaces/{id}/repos/detect", post(detect_repo))
@@ -305,12 +306,13 @@ async fn invalidate_status_after_write(
     let Some(id) = write.then(|| repo_id_of(path)).flatten() else {
         return next.run(req).await;
     };
+    let pre_seed = crate::status_cache::seed_seq(&id);
     // Keep the handler detached for cancellation safety, but carry the
     // authenticated caller into it. In particular, a person's worktree
     // setup and an agent's withheld root authority both depend on this.
     let run = tokio::spawn(otto_core::auth::carry_request_credential(async move {
         let resp = next.run(req).await;
-        crate::status_cache::bump_after_write(&id, worktree_only);
+        crate::status_cache::bump_after_write_if_unseeded(&id, pre_seed, worktree_only);
         resp
     }));
     run.await
@@ -375,7 +377,7 @@ pub(crate) type ApiResult<T> = std::result::Result<T, ApiError>;
 /// Populate `Repo::forge` live from the remote URL (otto-state leaves it None
 /// — it has no detection logic). "unrecognized" drives the UI's honest
 /// unsupported-forge empty state; None = repo has no remote at all.
-fn fill_forge(repo: &mut Repo) {
+pub(crate) fn fill_forge(repo: &mut Repo) {
     repo.forge = repo
         .remote_url
         .as_deref()
@@ -422,7 +424,7 @@ async fn secret(store: &Arc<dyn SecretStore>, key: &str) -> Result<Option<String
 
 /// Resolve the push/pull token for a repo's bound account (None when no
 /// account is bound — ssh remotes work through the user's agent).
-async fn account_token(s: &dyn GitCtx, account: &GitAccount) -> Result<String> {
+pub(crate) async fn account_token(s: &dyn GitCtx, account: &GitAccount) -> Result<String> {
     secret(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for git account {}", account.id)))
@@ -708,10 +710,7 @@ fn forget_repo_locks(id: &Id) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(id.as_str());
-    worktrees_cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(id.as_str());
+    crate::worktree_cache::invalidate(id.as_str());
     overview_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -729,11 +728,14 @@ fn forget_repo_locks(id: &Id) {
 /// runs instead of waiting for it; the read may already include that next
 /// write, which only makes it fresher.
 pub(crate) async fn status_after_release(
+    repo_id: &str,
     git: &LocalGit,
     guard: tokio::sync::MutexGuard<'_, ()>,
 ) -> ApiResult<Json<RepoStatusResp>> {
     drop(guard);
-    Ok(Json(git.status_after_write().await))
+    Ok(Json(
+        crate::status_cache::seed_after_write(repo_id, git).await,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,7 +1133,7 @@ async fn path_exists_cached(path: &str) -> bool {
     ok
 }
 
-async fn retain_on_disk(repos: &mut Vec<Repo>) {
+pub(crate) async fn retain_on_disk(repos: &mut Vec<Repo>) {
     use futures_util::StreamExt;
     let keep: Vec<Repo> = futures_util::stream::iter(
         repos
@@ -1824,14 +1826,10 @@ async fn compute_overview_parts(
     id_owned: &str,
     git_owned: &LocalGit,
     base_owned: Option<&str>,
-    gen: u64,
+    _gen: u64,
 ) -> Result<OverviewParts> {
-    let wt_cached = worktrees_cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(id_owned)
-        .filter(|(g, at, _)| *g == gen && at.elapsed() < WORKTREES_CACHE_TTL)
-        .map(|(_, _, rows)| rows.clone());
+    let wt_cached = crate::worktree_cache::get_cached(id_owned, git_owned.path());
+    let ref_gen = crate::status_cache::ref_generation(id_owned);
     let (status, refs, stashes, worktrees, submodules) = tokio::join!(
         crate::status_cache::status_body(id_owned, git_owned),
         git_owned.refs_with_base(base_owned),
@@ -1852,25 +1850,10 @@ async fn compute_overview_parts(
     let worktrees = match worktrees {
         Ok((mut rows, was_cached)) => {
             if !was_cached {
-                if let Some((changes, untracked)) =
-                    crate::status_cache::fresh_counts_for_path(git_owned.path())
-                {
-                    for w in &mut rows {
-                        if w.is_main && !w.prunable {
-                            w.changes = changes;
-                            w.untracked = untracked;
-                            w.dirty = changes + untracked > 0;
-                            w.dirty_known = true;
-                            w.risks = crate::gitops::removal_risks(w);
-                        }
-                    }
-                }
-                // Only cache in the shared worktrees cache when every live
-                // worktree has authoritative counts; unprobed linked worktrees
-                // stay uncached so `GET /worktrees` still gets exact counts.
+                crate::worktree_cache::refresh_main_from_status_cache(&mut rows, git_owned.path());
                 let all_known = rows.iter().all(|w| w.prunable || w.dirty_known);
-                if all_known && crate::status_cache::generation(id_owned) == gen {
-                    insert_worktrees_cache(id_owned.to_string(), gen, rows.clone());
+                if all_known && crate::status_cache::ref_generation(id_owned) == ref_gen {
+                    crate::worktree_cache::insert(id_owned.to_string(), ref_gen, rows.clone());
                 }
             }
             Some(rows)
@@ -1900,13 +1883,12 @@ async fn repo_overview_http(
     watch_repo(&s, &repo, &git);
     let base = s.cleanup_base_branch(&id).await;
     let gen = crate::status_cache::generation(&id);
+    let ttl = crate::status_cache::effective_ttl(&id);
     if let Some(hit) = overview_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(id.as_str())
-        .filter(|(g, b, at, _)| {
-            *g == gen && *b == base && at.elapsed() < crate::status_cache::MEMO_TTL
-        })
+        .filter(|(g, b, at, _)| *g == gen && *b == base && at.elapsed() < ttl)
         .map(|(_, _, _, bytes)| bytes.clone())
     {
         return Ok(json_tagged(hit, "x-otto-overview-cache", "hit"));
@@ -1927,9 +1909,11 @@ async fn repo_overview_http(
                 .map_err(|e| Error::Internal(format!("overview json: {e}")))?;
             if crate::status_cache::generation(&id_owned) == gen {
                 let mut m = overview_cache().lock().unwrap_or_else(|p| p.into_inner());
-                if m.len() >= WORKTREES_CACHE_MAX && !m.contains_key(&id_owned) {
+                if m.len() >= crate::worktree_cache::WORKTREES_CACHE_MAX
+                    && !m.contains_key(&id_owned)
+                {
                     m.retain(|_, (_, _, at, _)| at.elapsed() < crate::status_cache::MEMO_TTL);
-                    if m.len() >= WORKTREES_CACHE_MAX {
+                    if m.len() >= crate::worktree_cache::WORKTREES_CACHE_MAX {
                         if let Some(oldest) = m
                             .iter()
                             .min_by_key(|(_, (_, _, at, _))| *at)
@@ -2087,7 +2071,7 @@ async fn repo_fetch(
     let _bg = q.background.then(|| BackgroundFetch::new(&id, git.path()));
     let (_g, _ran) =
         fetch_coalesced(&id, &lock, || async { git.fetch(token).await.map(drop) }).await?;
-    Ok(status_after_release(&git, _g).await?.into_response())
+    Ok(status_after_release(&id, &git, _g).await?.into_response())
 }
 
 #[derive(Deserialize)]
@@ -2461,7 +2445,7 @@ async fn repo_stage(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     git.stage(&req.paths).await?;
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 async fn repo_unstage(
@@ -2474,7 +2458,7 @@ async fn repo_unstage(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     git.unstage(&req.paths).await?;
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 /// `POST /repos/{id}/discard` body: [`StagePathsReq`] plus `keep_staged`,
@@ -2497,7 +2481,7 @@ async fn repo_discard(
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let backup = git.discard_backup(&req.paths).await?;
     git.discard_with(&req.paths, req.keep_staged).await?;
-    let mut st = status_after_release(&git, _g).await?;
+    let mut st = status_after_release(&id, &git, _g).await?;
     st.0.backup_stash = backup;
     Ok(st)
 }
@@ -2523,7 +2507,7 @@ async fn repo_restore_file(
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let backup = git.discard_backup(std::slice::from_ref(&req.path)).await?;
     git.restore_file(&req.path, req.rev.as_deref()).await?;
-    let mut st = status_after_release(&git, _g).await?;
+    let mut st = status_after_release(&id, &git, _g).await?;
     st.0.backup_stash = backup;
     Ok(st)
 }
@@ -2637,7 +2621,7 @@ async fn repo_push(
             .inspect_err(|e| tracing::warn!(repo = %id, error = %e, "push failed"))?;
     }
     // Return the FRESH status so the UI's ahead/behind chip updates after push.
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 /// Optional pull body: `auto_stash` wraps the pull in stash → pull → pop when
@@ -2706,7 +2690,7 @@ async fn repo_pull(
         bg_s.worktree_files_changed(changed);
     });
     Ok(Json(serde_json::json!({
-        "status": git.status_after_write().await,
+        "status": crate::status_cache::seed_after_write(&id, &git).await,
         "note": note,
     })))
 }
@@ -2847,7 +2831,7 @@ async fn repo_checkout(
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(git.status_after_write().await))
+    Ok(Json(crate::status_cache::seed_after_write(&id, &git).await))
 }
 
 // ---------------------------------------------------------------------------
@@ -2892,7 +2876,7 @@ async fn repo_cherry_pick(
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     refuse_moved_head(&git, req.expected_head.as_deref()).await?;
     git.cherry_pick(req.sha.trim(), req.mainline).await?;
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 #[derive(Deserialize)]
@@ -2920,7 +2904,7 @@ async fn repo_revert(
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     refuse_moved_head(&git, req.expected_head.as_deref()).await?;
     git.revert(req.sha.trim(), req.mainline).await?;
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 #[derive(Deserialize)]
@@ -2955,7 +2939,7 @@ async fn repo_branch_create(
         req.checkout.unwrap_or(false),
     )
     .await?;
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 #[derive(Deserialize)]
@@ -2977,7 +2961,7 @@ async fn repo_branch_rename(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     git.rename_branch(req.from.trim(), req.to.trim()).await?;
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 #[derive(Deserialize)]
@@ -3053,9 +3037,9 @@ async fn repo_branch_delete(
             None
         };
         git.delete_remote_branch_on(remote, name, token).await?;
-        return status_after_release(&git, _g).await;
+        return status_after_release(&id, &git, _g).await;
     }
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 /// True when `remote`'s push URL has the same host as origin's — the only
@@ -3117,63 +3101,9 @@ struct WorktreesQuery {
     /// probes or rev-list counts).
     #[serde(default)]
     light: bool,
-}
-
-const WORKTREES_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-const WORKTREES_CACHE_MAX: usize = 64;
-
-type WorktreesMemo = HashMap<String, (u64, std::time::Instant, Vec<WorktreeInfo>)>;
-
-fn worktrees_cache() -> &'static StdMutex<WorktreesMemo> {
-    static C: OnceLock<StdMutex<WorktreesMemo>> = OnceLock::new();
-    C.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn worktrees_flights() -> &'static crate::diff_cache::SingleFlight<Vec<WorktreeInfo>> {
-    static F: OnceLock<crate::diff_cache::SingleFlight<Vec<WorktreeInfo>>> = OnceLock::new();
-    F.get_or_init(crate::diff_cache::SingleFlight::new)
-}
-
-fn insert_worktrees_cache(repo_id: String, gen: u64, rows: Vec<WorktreeInfo>) {
-    let mut m = worktrees_cache().lock().unwrap_or_else(|p| p.into_inner());
-    if m.len() >= WORKTREES_CACHE_MAX && !m.contains_key(&repo_id) {
-        m.retain(|_, (_, at, _)| at.elapsed() < WORKTREES_CACHE_TTL);
-        if m.len() >= WORKTREES_CACHE_MAX {
-            if let Some(oldest) = m
-                .iter()
-                .min_by_key(|(_, (_, at, _))| *at)
-                .map(|(k, _)| k.clone())
-            {
-                m.remove(&oldest);
-            }
-        }
-    }
-    m.insert(repo_id, (gen, std::time::Instant::now(), rows));
-}
-
-async fn worktrees_detailed_cached(repo_id: &str, git: &LocalGit) -> Result<Vec<WorktreeInfo>> {
-    let gen = crate::status_cache::generation(repo_id);
-    if let Some(hit) = worktrees_cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(repo_id)
-        .filter(|(g, at, _)| *g == gen && at.elapsed() < WORKTREES_CACHE_TTL)
-        .map(|(_, _, rows)| rows.clone())
-    {
-        return Ok(hit);
-    }
-    let flight_key = format!("{repo_id}\0{gen}");
-    let git = git.clone();
-    let repo_id_owned = repo_id.to_string();
-    worktrees_flights()
-        .run(&flight_key, move || async move {
-            let rows = git.worktree_list_detailed().await?;
-            if crate::status_cache::generation(&repo_id_owned) == gen {
-                insert_worktrees_cache(repo_id_owned, gen, rows.clone());
-            }
-            Ok(rows)
-        })
-        .await
+    /// Bypass the 60 s cache and run blocking per-worktree status probes.
+    #[serde(default)]
+    fresh: bool,
 }
 
 async fn repo_worktrees(
@@ -3186,7 +3116,12 @@ async fn repo_worktrees(
     if q.light {
         return Ok(Json(git.worktree_list_light().await?));
     }
-    Ok(Json(worktrees_detailed_cached(&id, &git).await?))
+    let rows = if q.fresh {
+        crate::worktree_cache::get_fresh(&id, &git).await?
+    } else {
+        crate::worktree_cache::get_nonblocking(&id, &git).await?
+    };
+    Ok(Json(rows))
 }
 
 async fn repo_worktree_prune(
@@ -3198,7 +3133,8 @@ async fn repo_worktree_prune(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     git.worktree_prune().await?;
-    Ok(Json(git.worktree_list_detailed().await?))
+    crate::worktree_cache::invalidate(&id);
+    Ok(Json(crate::worktree_cache::get_fresh(&id, &git).await?))
 }
 
 async fn repo_submodules(
@@ -3310,7 +3246,7 @@ async fn repo_stash(
         let changed = crate::worktree_changes::changed_since(&bg_git, before).await;
         bg_s.worktree_files_changed(changed);
     });
-    Ok(Json(git.status_after_write().await))
+    Ok(Json(crate::status_cache::seed_after_write(&id, &git).await))
 }
 
 // ---------------------------------------------------------------------------
@@ -3445,7 +3381,7 @@ async fn repo_conflict_resolve(
             .await?
         }
     }
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 // ---------------------------------------------------------------------------
@@ -3512,6 +3448,7 @@ async fn pr_create(
     let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
     let summary = provider.create_pr(&remote, &req).await?;
+    crate::focus_prs::invalidate_all();
     Ok(Json(summary))
 }
 
@@ -3579,6 +3516,7 @@ async fn pr_update(
     let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
     provider.update_pr(&remote, number, &req).await?;
+    crate::focus_prs::invalidate_all();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3939,6 +3877,7 @@ async fn pr_merge(
     provider
         .merge_pinned(&remote, number, req.strategy, req.delete_source_branch, pin)
         .await?;
+    crate::focus_prs::invalidate_all();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3950,6 +3889,7 @@ async fn pr_decline(
     let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
     provider.decline(&remote, number).await?;
+    crate::focus_prs::invalidate_all();
     Ok(StatusCode::NO_CONTENT)
 }
 

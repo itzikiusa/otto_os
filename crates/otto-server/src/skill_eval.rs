@@ -2308,85 +2308,26 @@ async fn list_sources(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<SkillSourcesResp>> {
     require_ws_role(&ctx, &user, &ws_id, WorkspaceRole::Viewer).await?;
-    let mut sources: Vec<SkillSourceInfo> = Vec::new();
-
-    // Otto library skills.
-    for s in ctx.context_library.list_skills() {
-        sources.push(SkillSourceInfo {
+    let library = ctx.context_library.clone();
+    let sources = crate::offload::blocking(move || {
+        let lib = library.list_skills().into_iter().map(|s| SkillSourceInfo {
             kind: "library".into(),
             name: s.name,
             description: s.description,
             provider: None,
         });
-    }
-    // Per-provider on-disk skills — a directory walk + SKILL.md reads, so it
-    // runs on the blocking pool.
-    sources.extend(crate::offload::blocking(provider_skill_sources).await);
-    Ok(Json(SkillSourcesResp { sources }))
-}
-
-/// Per-provider on-disk skills — the same dirs the Skills Lab lists
-/// (~/.claude/skills, $CODEX_HOME/skills, ~/.gemini/skills for agy,
-/// ~/.config/muse/skills for Muse).
-#[allow(clippy::disallowed_methods)] // sync helper: list_sources runs it via offload::blocking
-fn provider_skill_sources() -> Vec<SkillSourceInfo> {
-    let mut out = Vec::new();
-    for provider in otto_context::provider_skills::PROVIDERS {
-        let Some(dir) = otto_context::provider_skills::provider_root(provider) else {
-            continue;
-        };
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            if !e.path().is_dir() {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !is_safe_name(&name) {
-                continue;
-            }
-            let skill_md = e.path().join("SKILL.md");
-            if !skill_md.exists() {
-                continue;
-            }
-            let description = std::fs::read_to_string(&skill_md)
-                .ok()
-                .map(|b| parse_frontmatter_description(&b))
-                .unwrap_or_default();
-            out.push(SkillSourceInfo {
+        let prov = otto_context::provider_skills::list()
+            .into_iter()
+            .map(|s| SkillSourceInfo {
                 kind: "provider".into(),
-                name,
-                description,
-                provider: Some(provider.to_string()),
+                name: s.name,
+                description: s.description.chars().take(200).collect(),
+                provider: Some(s.provider),
             });
-        }
-    }
-    out
-}
-
-/// Extract the `description:` from a skill's YAML frontmatter (best-effort).
-fn parse_frontmatter_description(body: &str) -> String {
-    let mut lines = body.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return String::new();
-    }
-    for line in lines {
-        let t = line.trim();
-        if t == "---" {
-            break;
-        }
-        if let Some(rest) = t.strip_prefix("description:") {
-            let v = rest.trim();
-            let v = v
-                .strip_prefix('"')
-                .and_then(|x| x.strip_suffix('"'))
-                .or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
-                .unwrap_or(v);
-            return v.chars().take(200).collect();
-        }
-    }
-    String::new()
+        lib.chain(prov).collect()
+    })
+    .await;
+    Ok(Json(SkillSourcesResp { sources }))
 }
 
 async fn get_config(

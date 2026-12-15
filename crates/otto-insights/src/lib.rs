@@ -583,9 +583,22 @@ struct ArchivePeriodIndex {
 #[cfg(test)]
 thread_local! { static ARCHIVE_DIR_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+const SUMMARY_PREVIEW_CACHE_CAP: usize = 512;
+const REPORT_PAGE_CACHE_CAP: usize = 32;
+
+#[allow(clippy::disallowed_methods)] // called only by blocking archive readers
+fn archive_dir_sigs(dir: &Path) -> [Option<DirSig>; 3] {
+    [
+        dir_signature(&dir.join(Kind::Day.word())),
+        dir_signature(&dir.join(Kind::Week.word())),
+        dir_signature(&dir.join(Kind::Month.word())),
+    ]
+}
+
 #[allow(clippy::disallowed_methods)] // synchronous archive work runs on the blocking pool
-fn reconciled_periods(
+fn reconciled_periods_with_sigs(
     dir: &Path,
+    current_sigs: [Option<DirSig>; 3],
     latest: bool,
     offset: usize,
     limit: usize,
@@ -594,12 +607,6 @@ fn reconciled_periods(
     use std::sync::{Mutex as StdMutex, OnceLock};
 
     static PERIOD_INDEX: OnceLock<StdMutex<HashMap<PathBuf, ArchivePeriodIndex>>> = OnceLock::new();
-
-    let current_sigs = [
-        dir_signature(&dir.join(Kind::Day.word())),
-        dir_signature(&dir.join(Kind::Week.word())),
-        dir_signature(&dir.join(Kind::Month.word())),
-    ];
 
     let cache = PERIOD_INDEX.get_or_init(Default::default);
     {
@@ -692,20 +699,57 @@ fn reconciled_periods(
 
 #[allow(clippy::disallowed_methods)] // synchronous archive work runs on the blocking pool
 fn report_page(dir: &Path, q: &ReportsQuery) -> Vec<ReportView> {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex as StdMutex, OnceLock};
+
+    type PageKey = (PathBuf, [Option<DirSig>; 3], bool, bool, usize, usize);
+    type PageCacheEntry = (PageKey, Vec<ReportView>);
+    static PAGE_CACHE: OnceLock<StdMutex<VecDeque<PageCacheEntry>>> = OnceLock::new();
+
     let offset = if q.latest { 0 } else { q.offset.unwrap_or(0) };
     let limit = if q.latest {
         3
     } else {
         q.limit.unwrap_or(200).clamp(1, 200)
     };
-    reconciled_periods(dir, q.latest, offset, limit)
-        .into_iter()
-        .filter_map(|(end, start, kind)| {
-            report_status(dir, &format!("{kind}:{start}_{end}"), q.summaries)
-                .ok()?
-                .report
-        })
-        .collect()
+    let current_sigs = archive_dir_sigs(dir);
+    let key: PageKey = (
+        dir.to_path_buf(),
+        current_sigs,
+        q.summaries,
+        q.latest,
+        offset,
+        limit,
+    );
+    let cache = PAGE_CACHE.get_or_init(Default::default);
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            let entry = guard.remove(pos).unwrap();
+            let out = entry.1.clone();
+            guard.push_back(entry);
+            return out;
+        }
+    }
+
+    let out: Vec<ReportView> =
+        reconciled_periods_with_sigs(dir, current_sigs, q.latest, offset, limit)
+            .into_iter()
+            .filter_map(|(end, start, kind)| {
+                report_status(dir, &format!("{kind}:{start}_{end}"), q.summaries)
+                    .ok()?
+                    .report
+            })
+            .collect();
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // Drop stale pages for the same archive directory once any kind-dir signature changes.
+    guard.retain(|(k, _)| k.0 != dir || (k.1 == current_sigs && k != &key));
+    guard.push_back((key, out.clone()));
+    while guard.len() > REPORT_PAGE_CACHE_CAP {
+        guard.pop_front();
+    }
+    out
 }
 
 #[derive(Debug, Serialize)]
@@ -860,7 +904,7 @@ fn summary_preview(path: &Path, revision: Option<String>) -> String {
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|(p, _, _)| p != path);
     guard.push_back((path.to_owned(), revision, text.clone()));
-    while guard.len() > 64 {
+    while guard.len() > SUMMARY_PREVIEW_CACHE_CAP {
         guard.pop_front();
     }
     text
@@ -2548,6 +2592,74 @@ mod tests {
             "external change"
         );
         assert!(report_status(tmp.path(), "daily:../../outside", false).is_err());
+    }
+
+    #[test]
+    fn perf_guard_insights_page_cache_and_512_lru_avoid_belady_thrashing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daily = tmp.path().join("daily");
+        std::fs::create_dir(&daily).unwrap();
+        let first = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        for i in 0..132u64 {
+            let day = first
+                .checked_add_days(Days::new(i))
+                .unwrap()
+                .format("%Y%m%d")
+                .to_string();
+            std::fs::write(
+                daily.join(format!("report-daily-{day}_{day}.html")),
+                "<html/>",
+            )
+            .unwrap();
+            std::fs::write(
+                daily.join(format!("summary-daily-{day}_{day}.md")),
+                format!("# Day {i}\nsummary"),
+            )
+            .unwrap();
+        }
+        let q = ReportsQuery {
+            summaries: true,
+            limit: Some(200),
+            ..Default::default()
+        };
+        REPORT_IO.with(|c| c.set((0, 0)));
+        let page1 = report_page(tmp.path(), &q);
+        assert_eq!(page1.len(), 132);
+        assert_eq!(REPORT_IO.with(|c| c.get()).1, 132);
+
+        // Warm poll with unchanged dir signatures: 0 per-report stats, 0 reads, 0 dir scans.
+        REPORT_IO.with(|c| c.set((0, 0)));
+        ARCHIVE_DIR_SCANS.with(|c| c.set(0));
+        let page2 = report_page(tmp.path(), &q);
+        assert_eq!(page2.len(), 132);
+        assert_eq!(REPORT_IO.with(|c| c.get()), (0, 0));
+        assert_eq!(ARCHIVE_DIR_SCANS.with(|c| c.get()), 0);
+
+        // A 133rd period lands: page cache invalidates, but all 132 older summaries hit the
+        // 512-entry LRU instead of thrashing at 64 (only 1 summary read from disk!).
+        let day132 = first
+            .checked_add_days(Days::new(132))
+            .unwrap()
+            .format("%Y%m%d")
+            .to_string();
+        std::fs::write(
+            daily.join(format!("report-daily-{day132}_{day132}.html")),
+            "<html/>",
+        )
+        .unwrap();
+        std::fs::write(
+            daily.join(format!("summary-daily-{day132}_{day132}.md")),
+            "# Day 132\nnew",
+        )
+        .unwrap();
+        REPORT_IO.with(|c| c.set((0, 0)));
+        let page3 = report_page(tmp.path(), &q);
+        assert_eq!(page3.len(), 133);
+        assert_eq!(
+            REPORT_IO.with(|c| c.get()).1,
+            1,
+            "132 existing summaries must hit the 512-entry LRU; only the 1 new summary is read"
+        );
     }
     use chrono::TimeZone;
 

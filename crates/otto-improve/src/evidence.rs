@@ -172,14 +172,19 @@ pub(crate) async fn collect(
         let s = session.clone();
         let dir = data_dir.to_owned();
         let prev = checkpoint.clone();
-        let source = tokio::task::spawn_blocking(move || {
-            resolve_path(&s, persisted, &dir).and_then(|p| read_delta(&p, &prev).ok())
+        let sid = session.id.clone();
+        let title = digest.title.clone();
+        let computed = tokio::task::spawn_blocking(move || {
+            let (body, next) =
+                resolve_path(&s, persisted, &dir).and_then(|p| read_delta(&p, &prev).ok())?;
+            let digest = digest_for_provider(&sid, &title, provider, &body);
+            Some((digest, next))
         })
         .await
         .map_err(|e| otto_core::Error::Internal(format!("read learning evidence: {e}")))?;
-        if let Some((body, next)) = source {
-            checkpoint = next;
-            digest = digest_for_provider(&session.id, &digest.title, provider, &body);
+        if let Some((next_digest, next_cp)) = computed {
+            checkpoint = next_cp;
+            digest = next_digest;
         }
     }
     let since =

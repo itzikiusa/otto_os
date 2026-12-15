@@ -138,7 +138,7 @@
 
 {#snippet row(kind: 'thread' | 'earlier', id: string, title: string, status: string | null, updated: string, t: RefinementThread | null)}
   <!-- The shared row look (app.css .side-row): title + status word · when. -->
-  <div class="side-row two-line chat-item" class:selected={isOpen(kind, id)} class:active={isOpen(kind, id)} class:archived={status === 'Archived'}>
+  <div class="side-row has-acts two-line chat-item" class:selected={isOpen(kind, id)} class:active={isOpen(kind, id)} class:archived={status === 'Archived'}>
     <button
       type="button"
       class="side-row-main chat-btn"

@@ -434,6 +434,51 @@ impl Bitbucket {
         }
     }
 
+    /// Workspace-wide open pull requests for the authenticated user via
+    /// `GET /2.0/workspaces/{workspace}/pullrequests/{selected_user}` (paginated
+    /// through the ETag/TTL cache). Turns N per-repo calls (e.g. 168 repos in
+    /// one Bitbucket workspace) into 1–2 HTTP requests. Returns
+    /// `(repo_slug_lowercase, PrSummary)` pairs.
+    pub(crate) async fn list_workspace_open_prs(
+        &self,
+        workspace: &str,
+    ) -> Result<Vec<(String, PrSummary)>> {
+        let me = self.me().await.ok_or_else(|| {
+            Error::Conflict(
+                "bitbucket workspace PR aggregation requires caller identity (GET /user)".into(),
+            )
+        })?;
+        let selected_user = me
+            .value("uuid")
+            .or_else(|| me.value("account_id"))
+            .ok_or_else(|| Error::Conflict("bitbucket caller identity has no user id".into()))?;
+        let path = format!(
+            "/workspaces/{}/pullrequests/{}?state=OPEN&pagelen=50&fields=%2Bvalues.participants,%2Bvalues.destination.repository.slug,%2Bvalues.destination.repository.full_name",
+            urlencoding::encode(workspace),
+            urlencoding::encode(selected_user),
+        );
+        let values = self.paginate_values_with(&path, true).await?;
+        let mut out = Vec::with_capacity(values.len());
+        for pr in &values {
+            let summary = summary_for(pr, Some(&me));
+            if summary.state != PrState::Open {
+                continue;
+            }
+            let slug = vstr_opt(pr, &["destination", "repository", "slug"])
+                .or_else(|| {
+                    vstr_opt(pr, &["destination", "repository", "full_name"])
+                        .and_then(|f| f.rsplit_once('/').map(|(_, s)| s.to_string()))
+                })
+                .or_else(|| vstr_opt(pr, &["destination", "repository", "name"]))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !slug.is_empty() {
+                out.push((slug, summary));
+            }
+        }
+        Ok(out)
+    }
+
     /// Workspace members — Bitbucket's reviewer pool. Cached process-wide per
     /// workspace for 10 minutes (membership changes rarely; PR creation may
     /// resolve several names against the same list).
@@ -1119,7 +1164,7 @@ impl super::GitProvider for Bitbucket {
         // `next` is fetched with the account's credentials: same origin only
         // (the rule `paginate_values` applies).
         let origin = reqwest::Url::parse(&self.url(&first)).ok();
-        let mut page = self.send_json(reqwest::Method::GET, &first, None).await?;
+        let mut page = self.get_json_cached(&first).await?;
         let mut files = Vec::new();
         let mut fetched = 1usize;
         let truncated = loop {
@@ -1584,7 +1629,7 @@ impl super::GitProvider for Bitbucket {
             "{}?pagelen=100",
             Self::pr_path(r, &format!("/{number}/statuses"))
         );
-        let values = self.paginate_values_with(&path, false).await?;
+        let values = self.paginate_values_with(&path, true).await?;
         Ok(checks_from_statuses(
             &serde_json::json!({ "values": values }),
         ))

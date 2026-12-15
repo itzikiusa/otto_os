@@ -37,6 +37,8 @@ export interface Poller {
   /** Re-arm the pending tick at the CURRENT cadence without running (the
    *  cadence inputs changed — e.g. liveQuery's event socket came up). */
   reschedule?(): void;
+  /** Pause/resume polling for a kept-alive page slot toggled off-screen. */
+  setPaused?(paused: boolean): void;
 }
 
 export interface PollOptions {
@@ -112,6 +114,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
   const jitter = Math.max(0, Math.min(0.5, opts.jitter ?? 0.1));
   const hiddenMode = opts.hidden ?? 'pause';
   let stopped = false;
+  let paused = false;
   let failures = 0;
   let handle: ReturnType<typeof setTimeout> | undefined;
   let deadline = Infinity;
@@ -121,6 +124,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
   let rerunBg = true;
   /** A tick came due while hidden (pause mode) — run it on visibility. */
   let owed = false;
+  const isHidden = (): boolean => paused || docHidden();
 
   const delay = (): number => {
     // `ms` / a numeric `hidden` are re-read per schedule: liveQuery (lib/live.ts)
@@ -129,7 +133,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
     // the effect to reactive state read by a dynamic cadence getter.
     const base = Math.max(untrack(() => opts.ms), floor);
     const hiddenNow = untrack(() => opts.hidden) ?? 'pause';
-    const hidden = docHidden();
+    const hidden = isHidden();
     const hiddenBase = typeof hiddenNow === 'number' && hidden ? Math.max(hiddenNow, floor) : base;
     const focusMult = !hidden && isUnfocusedSlow() ? UNFOCUSED_MULT : 1;
     const backoff = Math.min(2 ** failures, maxBackoff);
@@ -145,7 +149,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
   const arm = (wait: number): void => {
     // Keep the absolute deadline across short hides. Discarding it would
     // either fetch on every tab switch or postpone a due read indefinitely.
-    if (hiddenMode === 'pause' && docHidden()) return;
+    if (hiddenMode === 'pause' && isHidden()) return;
     handle = setTimeout(() => {
       disarm();
       deadline = Infinity;
@@ -170,7 +174,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
       rerun = true;
       return;
     }
-    if (hiddenMode === 'pause' && docHidden()) {
+    if (hiddenMode === 'pause' && isHidden()) {
       // No timer while hidden: the visibilitychange listener pays the debt.
       owed = true;
       return;
@@ -199,7 +203,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
 
   const onVisibility = (): void => {
     if (stopped) return;
-    if (docHidden()) {
+    if (isHidden()) {
       if (hiddenMode === 'pause') disarm();
       return;
     }
@@ -223,7 +227,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
   };
 
   const onFocusSnap = (): void => {
-    if (stopped || docHidden() || inFlight || owed) return;
+    if (stopped || isHidden() || inFlight || owed) return;
     schedule(true);
   };
 
@@ -253,7 +257,7 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
   return {
     stop,
     now(o) {
-      if (stopped || (o?.ifIdle && inFlight) || (owed && docHidden())) return;
+      if (stopped || (o?.ifIdle && inFlight) || (owed && isHidden())) return;
       disarm();
       deadline = Infinity;
       failures = 0;
@@ -263,6 +267,11 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
       // In flight → it reschedules on settle; owed → the visibility return runs it.
       if (stopped || inFlight || owed) return;
       schedule();
+    },
+    setPaused(next: boolean) {
+      if (stopped || next === paused) return;
+      paused = next;
+      onVisibility();
     },
   };
 }

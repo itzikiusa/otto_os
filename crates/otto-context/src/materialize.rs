@@ -235,7 +235,7 @@ fn write_cwd_marker(dir: &Path, cwd: &str) {
 /// `<ctx_root>/<provider>/<encode_cwd(cwd)>` (Claude's per-project encoding).
 /// Deterministic, so the launch injection can be reconstructed on resume
 /// without re-materializing.
-fn bundle_dir(ctx_root: &Path, provider: &str, cwd: &str) -> PathBuf {
+pub(crate) fn bundle_dir(ctx_root: &Path, provider: &str, cwd: &str) -> PathBuf {
     ctx_root.join(provider).join(roots::encode_cwd(cwd))
 }
 

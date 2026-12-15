@@ -112,6 +112,9 @@ struct RepoState {
     pending: AtomicBool,
     /// True if the burst touched refs/HEAD or triggered a kernel rescan.
     refs_dirty: AtomicBool,
+    /// True if the burst touched any relevant path other than `.git/index`
+    /// (or the `.git` directory itself), or triggered a kernel rescan.
+    non_index_touched: AtomicBool,
     /// The burst's changed paths ([`Touched`]), taken when its event is sent.
     touched: Mutex<Touched>,
     last_emit: Mutex<Option<Instant>>,
@@ -153,6 +156,13 @@ impl Touched {
             Touched::Paths(v) => Some(v),
             Touched::Any => None,
         }
+    }
+}
+
+fn is_index_only_path(git_dir: &Path, path: &Path) -> bool {
+    match path.strip_prefix(git_dir) {
+        Ok(rel) => rel.as_os_str().is_empty() || rel == Path::new("index"),
+        Err(_) => false,
     }
 }
 
@@ -285,6 +295,13 @@ fn spawn_dispatcher() -> mpsc::UnboundedSender<Arc<RepoState>> {
                 // of the change, so no reader is served the old tree.
                 // Worktree/index-only bursts preserve ref-keyed commit history caches.
                 let refs = state.refs_dirty.swap(false, Ordering::SeqCst);
+                let non_index = state.non_index_touched.swap(false, Ordering::SeqCst);
+                if !refs
+                    && !non_index
+                    && crate::status_cache::is_self_echo(&state.repo_id, &state.git_dir)
+                {
+                    return;
+                }
                 if refs {
                     crate::status_cache::bump(&state.repo_id);
                 } else {
@@ -328,12 +345,19 @@ impl RepoWatchers {
             .clone();
         {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries.retain(|_, e| now.duration_since(e.last_touch) < IDLE_TTL);
+            entries.retain(|id, e| {
+                let keep = now.duration_since(e.last_touch) < IDLE_TTL;
+                if !keep {
+                    crate::status_cache::set_watched(id, false);
+                }
+                keep
+            });
             let replaced = entries
                 .get(repo_id)
                 .is_some_and(|e| e.root_id.is_some() && e.root_id != dir_identity(root));
             if replaced {
                 entries.remove(repo_id);
+                crate::status_cache::set_watched(repo_id, false);
             }
             if let Some(e) = entries.get_mut(repo_id) {
                 e.last_touch = now;
@@ -357,9 +381,11 @@ impl RepoWatchers {
                 .map(|(k, _)| k.clone())
             {
                 entries.remove(&oldest);
+                crate::status_cache::set_watched(&oldest, false);
             }
         }
         entries.insert(repo_id.clone(), entry);
+        crate::status_cache::set_watched(repo_id, true);
     }
 
     /// Stop watching (repo removed).
@@ -368,6 +394,7 @@ impl RepoWatchers {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(repo_id);
+        crate::status_cache::set_watched(repo_id, false);
     }
 
     #[cfg(test)]
@@ -418,6 +445,7 @@ impl RepoWatchers {
             common_dir: common_dir.clone(),
             pending: AtomicBool::new(false),
             refs_dirty: AtomicBool::new(false),
+            non_index_touched: AtomicBool::new(false),
             touched: Mutex::new(Touched::default()),
             last_emit: Mutex::new(None),
         });
@@ -434,6 +462,7 @@ impl RepoWatchers {
             }
             let mut hit = false;
             let mut refs_hit = false;
+            let mut non_index_hit = false;
             for p in &ev.paths {
                 if p.file_name().is_some_and(|n| n == ".gitignore")
                     && !cb_state.rebuilding_ignore.swap(true, Ordering::SeqCst)
@@ -458,6 +487,9 @@ impl RepoWatchers {
                     if common_hit || is_ref_metadata_path(&cb_state.git_dir, p) {
                         refs_hit = true;
                     }
+                    if common_hit || !is_index_only_path(&cb_state.git_dir, p) {
+                        non_index_hit = true;
+                    }
                     let git_dir = common
                         .filter(|_| common_hit)
                         .unwrap_or(cb_state.git_dir.as_path());
@@ -468,10 +500,14 @@ impl RepoWatchers {
             // A rescan request (dropped kernel events) may hide anything.
             if ev.need_rescan() {
                 refs_hit = true;
+                non_index_hit = true;
                 *cb_state.touched.lock().unwrap_or_else(|e| e.into_inner()) = Touched::Any;
             }
             if refs_hit {
                 cb_state.refs_dirty.store(true, Ordering::SeqCst);
+            }
+            if non_index_hit {
+                cb_state.non_index_touched.store(true, Ordering::SeqCst);
             }
             // Recorded BEFORE `pending` is set, so the dispatcher that wakes
             // for this burst always sees the path.

@@ -9,6 +9,8 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { quietCadence } from '../../lib/pollBackoff';
   import type { ClusterMetrics, ClusterOverview, Id } from '../../lib/api/types';
   import { metricsUnreachable, rateText, totalText } from './brokerFigures';
@@ -90,6 +92,7 @@
         },
       },
     );
+    const stopPauseSync = syncPollerWithPageActive(poller, isPageActive);
     // An unreachable broker can hang the first metadata call for a long time;
     // say so instead of an open-ended "Connecting…".
     slow = false;
@@ -97,6 +100,7 @@
 
     return () => {
       alive = false;
+      stopPauseSync();
       poller.stop();
       clearTimeout(slowTimer);
     };

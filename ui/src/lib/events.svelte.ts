@@ -26,6 +26,7 @@ import {
   resyncAutomation,
   type EventRoutes,
 } from './events/routes';
+import { EventBurstCoalescer } from './events/coalesce';
 import {
   handleUiFrame,
   helloFrame,
@@ -368,9 +369,31 @@ class EventsClient {
   // A hidden document can owe a full resync or just its delayed second batch.
   private pendingHiddenResync: (() => void) | null = null;
   // Per-animation-frame coalescing buffer for bursty state-overwrite events
-  // (status / canvas bursts) so rapid frames trigger one reactive pass.
-  private burstQueue = new Map<string, { parsed: OttoEvent; rawBytes: number }>();
-  private burstRaf: number | null = null;
+  // (status / canvas) and high-frequency `trail_appended` tool-call batches.
+  private coalescer = new EventBurstCoalescer({
+    onOverwrite: ({ parsed, rawBytes }) => {
+      try {
+        liveEvents.dispatch(parsed as unknown as LiveEvent);
+        dispatchEvent(parsed, rawBytes);
+      } catch (e) {
+        reportHandlerError((parsed as { type?: unknown } | null)?.type, e);
+      }
+    },
+    onTrailBatch: (entries) => {
+      for (let i = 0; i < entries.length; i++) {
+        try {
+          liveEvents.dispatch(entries[i].parsed as unknown as LiveEvent);
+        } catch (e) {
+          reportHandlerError('trail_appended', e);
+        }
+      }
+      try {
+        activity.applyTrailBatch(entries.map((e) => e.parsed));
+      } catch (e) {
+        reportHandlerError('trail_appended', e);
+      }
+    },
+  });
   // The bearer the open socket authenticated with. The daemon binds the
   // identity at upgrade, so after impersonate / stop-impersonating / a
   // re-login the socket kept streaming the OLD user's events until it
@@ -390,41 +413,8 @@ class EventsClient {
     return `${hash}|${focused}|${visible}`;
   }
 
-  /** Coalescing key for bursty overwrite-style events, or null for ordered stream events. */
-  private burstKey(ev: OttoEvent): string | null {
-    switch (ev.type) {
-      case 'session_status':
-        return `ss:${ev.session_id}`;
-      case 'canvas_updated':
-        return `cv:${ev.scene_id}`;
-      case 'session_meta_updated':
-        return `sm:${ev.session_id}`;
-      default:
-        return null;
-    }
-  }
-
-  private flushBurstQueue = (): void => {
-    this.burstRaf = null;
-    if (this.burstQueue.size === 0) return;
-    const entries = [...this.burstQueue.values()];
-    this.burstQueue.clear();
-    for (const { parsed, rawBytes } of entries) {
-      try {
-        liveEvents.dispatch(parsed as unknown as LiveEvent);
-        dispatchEvent(parsed, rawBytes);
-      } catch (e) {
-        reportHandlerError((parsed as { type?: unknown } | null)?.type, e);
-      }
-    }
-  };
-
   private clearBurstQueue(): void {
-    if (this.burstRaf !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.burstRaf);
-    }
-    this.burstRaf = null;
-    this.burstQueue.clear();
+    this.coalescer.clear();
   }
 
   /** Send a client frame on the open socket (dropped while disconnected —
@@ -695,24 +685,11 @@ class EventsClient {
         // ui_command_cancel) never reach the event stores.
         if (handleUiFrame(data)) return;
         const parsed = data as OttoEvent;
-        // Coalesce bursty status/canvas events to once per animation frame when
-        // visible; ordered stream/transcript events flush any pending burst
+        // Coalesce bursty status/canvas and `trail_appended` events to once per
+        // animation frame when visible; other ordered events flush pending frames
         // first so causal ordering is preserved.
-        const bKey = this.burstKey(parsed);
-        if (bKey && typeof requestAnimationFrame === 'function' && (typeof document === 'undefined' || !document.hidden)) {
-          this.burstQueue.set(bKey, { parsed, rawBytes: ev.data.length });
-          if (this.burstRaf === null) {
-            this.burstRaf = requestAnimationFrame(this.flushBurstQueue);
-          }
-          return;
-        }
-        if (this.burstQueue.size > 0) {
-          if (this.burstRaf !== null && typeof cancelAnimationFrame === 'function') {
-            cancelAnimationFrame(this.burstRaf);
-            this.burstRaf = null;
-          }
-          this.flushBurstQueue();
-        }
+        if (this.coalescer.enqueue(parsed, ev.data.length)) return;
+        if (this.coalescer.hasPending) this.coalescer.flush();
         // Generic subscribers first (liveQuery views), then the store route.
         liveEvents.dispatch(parsed as unknown as LiveEvent);
         dispatchEvent(parsed, ev.data.length);

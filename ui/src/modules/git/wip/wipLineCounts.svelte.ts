@@ -54,7 +54,7 @@ export function wipLineCounts(
       }
       const ctl = new AbortController();
       const t = setTimeout(() => {
-        void api
+        void api.bg
           .get<DiffResp>(`/repos/${id}/diff?target=${target}&summary=true`, ctl.signal)
           .then((d) => {
             if (!ctl.signal.aborted) set(countsOf(d));

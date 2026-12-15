@@ -92,48 +92,76 @@ pub async fn search_runs(pool: &DbPool, s: &RunSearch) -> Result<RunListPage> {
     }
     let limit = s.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let cursor = s.cursor.as_deref().map(parse_cursor).transpose()?;
+    let unfiltered = terms.is_empty() && s.statuses.is_empty();
     let mut sql = String::from(
         "SELECT r.id, r.workflow_id, w.name AS workflow_name, r.status, r.started_at,
                 r.finished_at, r.error, r.input_json, r.overview_json, r.rev, r.created_by,
-                COALESCE(r.progress_json, r.nodes_json) AS nodes_json, COALESCE(v.graph_json, w.graph_json) AS graph_json
-         FROM (SELECT * FROM workflow_runs WHERE workspace_id = ?",
+                COALESCE(r.progress_json, r.nodes_json) AS nodes_json, COALESCE(v.graph_json, w.graph_json) AS graph_json",
     );
-    if s.attention {
-        // Repeats the partial index's predicate, so the scan uses
-        // `idx_workflow_runs_ws_attention` (running or held rows only).
+    if unfiltered {
+        // Direct index walk over `idx_workflow_runs_ws_started_id` (or
+        // `idx_workflow_runs_wf_started_id` / `idx_workflow_runs_ws_attention`),
+        // pushing keyset cursor + `LIMIT (limit + 1)` without materializing 5,000 rows.
         sql.push_str(
-            " AND (status = 'running' OR hold_json IS NOT NULL)
-              AND ((status = 'running' AND (attention > 0 OR waiting_approval = 1))
-                   OR (status = 'error'
-                       AND json_extract(hold_json, '$.kind') IN ('blocked', 'exhausted')))",
+            " FROM workflow_runs r
+              JOIN workflows w ON w.id = r.workflow_id
+              LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.workflow_version
+              WHERE r.workspace_id = ?",
         );
-    }
-    if s.workflow_id.is_some() {
-        sql.push_str(" AND workflow_id = ?");
-    }
-    sql.push_str(
-        " ORDER BY started_at DESC, id DESC LIMIT ?) r
-         JOIN workflows w ON w.id = r.workflow_id
-         LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.workflow_version
-         WHERE 1 = 1",
-    );
-    if !s.statuses.is_empty() {
-        sql.push_str(" AND r.status IN (");
-        sql.push_str(&vec!["?"; s.statuses.len()].join(","));
-        sql.push(')');
-    }
-    for _ in &terms {
+        if s.attention {
+            sql.push_str(
+                " AND (r.status = 'running' OR r.hold_json IS NOT NULL)
+                  AND ((r.status = 'running' AND (r.attention > 0 OR r.waiting_approval = 1))
+                       OR (r.status = 'error'
+                           AND json_extract(r.hold_json, '$.kind') IN ('blocked', 'exhausted')))",
+            );
+        }
+        if s.workflow_id.is_some() {
+            sql.push_str(" AND r.workflow_id = ?");
+        }
+        if cursor.is_some() {
+            sql.push_str(" AND (r.started_at, r.id) < (?, ?)");
+        }
+        sql.push_str(" ORDER BY r.started_at DESC, r.id DESC LIMIT ?");
+    } else {
+        sql.push_str(" FROM (SELECT * FROM workflow_runs WHERE workspace_id = ?");
+        if s.attention {
+            // Repeats the partial index's predicate, so the scan uses
+            // `idx_workflow_runs_ws_attention` (running or held rows only).
+            sql.push_str(
+                " AND (status = 'running' OR hold_json IS NOT NULL)
+                  AND ((status = 'running' AND (attention > 0 OR waiting_approval = 1))
+                       OR (status = 'error'
+                           AND json_extract(hold_json, '$.kind') IN ('blocked', 'exhausted')))",
+            );
+        }
+        if s.workflow_id.is_some() {
+            sql.push_str(" AND workflow_id = ?");
+        }
         sql.push_str(
-            " AND (w.name LIKE ?1x ESCAPE '\\' OR r.input_json LIKE ?1x ESCAPE '\\'
-                   OR COALESCE(r.error, '') LIKE ?1x ESCAPE '\\'
-                   OR COALESCE(v.graph_json, w.graph_json) LIKE ?1x ESCAPE '\\'
-                   OR COALESCE(r.progress_json, '') LIKE ?1x ESCAPE '\\')",
+            " ORDER BY started_at DESC, id DESC LIMIT ?) r
+             JOIN workflows w ON w.id = r.workflow_id
+             LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.workflow_version
+             WHERE 1 = 1",
         );
+        if !s.statuses.is_empty() {
+            sql.push_str(" AND r.status IN (");
+            sql.push_str(&vec!["?"; s.statuses.len()].join(","));
+            sql.push(')');
+        }
+        for _ in &terms {
+            sql.push_str(
+                " AND (w.name LIKE ?1x ESCAPE '\\' OR r.input_json LIKE ?1x ESCAPE '\\'
+                       OR COALESCE(r.error, '') LIKE ?1x ESCAPE '\\'
+                       OR COALESCE(v.graph_json, w.graph_json) LIKE ?1x ESCAPE '\\'
+                       OR COALESCE(r.progress_json, '') LIKE ?1x ESCAPE '\\')",
+            );
+        }
+        if cursor.is_some() {
+            sql.push_str(" AND (r.started_at < ? OR (r.started_at = ? AND r.id < ?))");
+        }
+        sql.push_str(" ORDER BY r.started_at DESC, r.id DESC LIMIT ?");
     }
-    if cursor.is_some() {
-        sql.push_str(" AND (r.started_at < ? OR (r.started_at = ? AND r.id < ?))");
-    }
-    sql.push_str(" ORDER BY r.started_at DESC, r.id DESC LIMIT ?");
     // One `?` per occurrence (sqlx binds positionally).
     let sql = sql.replace("?1x", "?");
     // Only fixed fragments and `?` placeholders are spliced; every value binds.
@@ -141,20 +169,27 @@ pub async fn search_runs(pool: &DbPool, s: &RunSearch) -> Result<RunListPage> {
     if let Some(w) = &s.workflow_id {
         q = q.bind(w);
     }
-    q = q.bind(SEARCH_WINDOW);
-    for st in &s.statuses {
-        q = q.bind(st);
-    }
-    for t in &terms {
-        let p = like_pattern(t);
-        for _ in 0..5 {
-            q = q.bind(p.clone());
+    if unfiltered {
+        if let Some((at, id)) = &cursor {
+            q = q.bind(at).bind(id);
         }
+        q = q.bind(i64::from(limit) + 1);
+    } else {
+        q = q.bind(SEARCH_WINDOW);
+        for st in &s.statuses {
+            q = q.bind(st);
+        }
+        for t in &terms {
+            let p = like_pattern(t);
+            for _ in 0..5 {
+                q = q.bind(p.clone());
+            }
+        }
+        if let Some((at, id)) = &cursor {
+            q = q.bind(at).bind(at).bind(id);
+        }
+        q = q.bind(i64::from(limit) + 1);
     }
-    if let Some((at, id)) = &cursor {
-        q = q.bind(at).bind(at).bind(id);
-    }
-    q = q.bind(i64::from(limit) + 1);
     let rows = q.fetch_all(pool).await.map_err(dberr("search runs"))?;
     let more = rows.len() > limit as usize;
     let mut items = Vec::with_capacity(rows.len().min(limit as usize));

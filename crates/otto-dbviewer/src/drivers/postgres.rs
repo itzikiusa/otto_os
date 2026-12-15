@@ -44,7 +44,9 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// A pooled connection used this recently is handed out as is; one idle longer
 /// is pinged first (sqlx's default pings EVERY acquire: one extra round trip
 /// in front of each query, keep-alive and tree read on a remote server).
-const PING_IF_IDLE_FOR: Duration = Duration::from_secs(30);
+/// SSH `ServerAliveInterval=15s×2` already detects dead bastions; 180 s avoids
+/// an extra synchronous ping RTT after reading results for >30 s.
+const PING_IF_IDLE_FOR: Duration = Duration::from_secs(180);
 /// How long a request waits for a pooled session before failing with a clear
 /// "connection busy" error instead of sqlx's silent 30 s default.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,6 +84,23 @@ impl PostgresDriver {
             .unwrap_or_else(|e| e.into_inner())
             .insert(cfg.cache_key(), v.to_string());
     }
+}
+
+/// Static folder nodes under Postgres `db:<schema>` returned in 0 DB RTTs when
+/// `counts` is false. Avoids blocking `Tables` & `Views` behind `pg_matviews` +
+/// `pg_proc` catalog count queries.
+fn postgres_static_db_folders(parent: &NodePath) -> Vec<SchemaNode> {
+    [
+        ("tables", "Tables"),
+        ("views", "Views"),
+        ("matviews", "Materialized Views"),
+        ("functions", "Functions"),
+    ]
+    .into_iter()
+    .map(|(seg, label)| {
+        SchemaNode::new(parent.child("folder", seg).to_id(), label, NodeKind::Folder).expandable()
+    })
+    .collect()
 }
 
 #[async_trait]
@@ -406,6 +425,17 @@ impl Driver for PostgresDriver {
         parent: &NodePath,
         filter: Option<&str>,
     ) -> Result<Vec<SchemaNode>> {
+        self.schema_children_with_counts(cfg, parent, filter, false)
+            .await
+    }
+
+    async fn schema_children_with_counts(
+        &self,
+        cfg: &ResolvedConfig,
+        parent: &NodePath,
+        filter: Option<&str>,
+        counts: bool,
+    ) -> Result<Vec<SchemaNode>> {
         let schema = parent
             .get("db")
             .ok_or_else(|| types::invalid("schema_children: parent has no schema segment"))?
@@ -430,8 +460,13 @@ impl Driver for PostgresDriver {
             return self.objects_in_folder(cfg, &schema, folder, filter).await;
         }
 
-        // db:<schema> → the object folders. Tables & Views always; Materialized
-        // Views & Functions only when the schema actually has some (dimmed count).
+        // db:<schema> → static object folders in 0 DB RTTs when counts are not
+        // requested, avoiding 2 catalog queries (`pg_matviews` + `pg_proc`)
+        // before the user can even see `Tables` / `Views`.
+        if !counts {
+            return Ok(postgres_static_db_folders(parent));
+        }
+
         let mut folders = vec![
             SchemaNode::new(
                 parent.child("folder", "tables").to_id(),
@@ -447,20 +482,17 @@ impl Driver for PostgresDriver {
             .expandable(),
         ];
         if let Ok(pool) = self.pool(cfg).await {
-            let matviews_q = sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM pg_catalog.pg_matviews WHERE schemaname = $1",
+            let (matviews, functions): (i64, i64) = sqlx::query_as(
+                "SELECT \
+                    (SELECT count(*) FROM pg_catalog.pg_matviews WHERE schemaname = $1), \
+                    (SELECT count(*) FROM pg_catalog.pg_proc p \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = $1)",
             )
             .bind(&schema)
-            .fetch_one(&pool);
-            let functions_q = sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM pg_catalog.pg_proc p \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE n.nspname = $1",
-            )
-            .bind(&schema)
-            .fetch_one(&pool);
-            let (matviews, functions) = tokio::join!(matviews_q, functions_q);
-            let matviews = matviews.unwrap_or(0);
+            .fetch_one(&pool)
+            .await
+            .unwrap_or((0, 0));
             if matviews > 0 {
                 folders.push(
                     SchemaNode::new(
@@ -472,7 +504,6 @@ impl Driver for PostgresDriver {
                     .expandable(),
                 );
             }
-            let functions = functions.unwrap_or(0);
             if functions > 0 {
                 folders.push(
                     SchemaNode::new(
@@ -1814,19 +1845,6 @@ fn set_search_path_sql(schema: &str) -> String {
     )
 }
 
-/// Capture the backend PID (`pg_backend_pid()`) so a concurrent cancel can
-/// `pg_cancel_backend(pid)` this exact connection. Best-effort. Only the
-/// governed (read-only transaction) path still pays this as its own round
-/// trip; ad-hoc runs fold it into [`session_setup_sql`].
-async fn capture_backend_pid(conn: &mut sqlx::PgConnection, token: &CancelToken) {
-    if let Ok(pid) = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
-        .fetch_one(&mut *conn)
-        .await
-    {
-        token.set(QueryHandle::PostgresBackendPid(pid));
-    }
-}
-
 /// Acquire a pooled session, mapping sqlx's pool timeout to a clear message.
 async fn acquire(pool: &sqlx::PgPool) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
     pool.acquire()
@@ -1868,6 +1886,16 @@ fn governed_begin_sql(schema: Option<&str>, timeout_ms: Option<u64>) -> String {
         sql.push_str(&format!("; SET LOCAL statement_timeout = {ms}"));
     }
     sql
+}
+
+/// Single-RTT governed-read setup: opens `BEGIN READ ONLY`, sets `search_path`
+/// and optional `statement_timeout`, AND returns `pg_backend_pid()` in one
+/// simple-protocol round trip.
+fn governed_begin_with_pid_sql(schema: Option<&str>, timeout_ms: Option<u64>) -> String {
+    format!(
+        "{}; SELECT pg_backend_pid()",
+        governed_begin_sql(schema, timeout_ms)
+    )
 }
 
 /// Acquire a pooled session with this request's context set EXPLICITLY (see
@@ -2975,6 +3003,36 @@ const FUNCTIONS: &[(&str, &str)] = &[
 
 // --- Unit tests -------------------------------------------------------------
 
+/// RAII guard for a Postgres connection inside a raw `BEGIN READ ONLY`
+/// transaction: closes the connection on drop unless [`Self::keep_on_drop`] is
+/// called after `ROLLBACK` succeeds, so cancel/error/unread paths always roll
+/// back on disconnect and never return a dirty session to the pool.
+struct PgGovernedGuard {
+    conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    close_on_drop: bool,
+}
+
+impl PgGovernedGuard {
+    fn new(conn: sqlx::pool::PoolConnection<sqlx::Postgres>) -> Self {
+        Self {
+            conn,
+            close_on_drop: true,
+        }
+    }
+
+    fn keep_on_drop(&mut self) {
+        self.close_on_drop = false;
+    }
+}
+
+impl Drop for PgGovernedGuard {
+    fn drop(&mut self) {
+        if self.close_on_drop {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
 /// Native read-only transaction is the authority for effects hidden behind
 /// overload resolution, operators, casts, views and routines, including root.
 /// This path is selected only by a server-derived resolved-config flag.
@@ -2983,22 +3041,21 @@ async fn governed_read(
     req: &QueryRequest,
     token: &CancelToken,
 ) -> Result<QueryResult> {
-    let mut conn = acquire(pool).await?;
-    // Always explicit (reverted with the transaction): the selected schema,
-    // else the session default rather than a pooled leftover — set in the
-    // same round trip as the BEGIN.
-    let schema = req.scope_database();
-    let mut tx = conn
-        .begin_with(sqlx::AssertSqlSafe(governed_begin_sql(
-            schema.as_deref(),
-            req.timeout_ms,
-        )))
-        .await
-        .map_err(types::upstream)?;
-    capture_backend_pid(&mut tx, token).await;
     let spans = split_statements(req.statement.trim(), SqlDialect::Postgres);
     if spans.is_empty() {
         return Err(types::invalid("empty statement"));
+    }
+    let mut conn = PgGovernedGuard::new(acquire(pool).await?);
+    // Always explicit (reverted with the transaction): BEGIN READ ONLY +
+    // search_path + optional statement_timeout + pg_backend_pid() in 1 RTT.
+    let schema = req.scope_database();
+    let setup = governed_begin_with_pid_sql(schema.as_deref(), req.timeout_ms);
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(setup.as_str()))
+        .fetch_all(&mut *conn.conn)
+        .await
+        .map_err(types::upstream)?;
+    if let Some(pid) = rows.last().and_then(|r| r.try_get::<i32, _>(0).ok()) {
+        token.set(QueryHandle::PostgresBackendPid(pid));
     }
     let max_rows = req.max_rows.unwrap_or(DEFAULT_MAX_ROWS);
     let single = spans.len() == 1;
@@ -3012,7 +3069,8 @@ async fn governed_read(
             max_rows.saturating_add(1),
             if single { req.offset } else { None },
         );
-        let out = exec_read_conn(&mut tx, &sql.sql, max_rows, sql.limited, &mut budget).await?;
+        let out =
+            exec_read_conn(&mut conn.conn, &sql.sql, max_rows, sql.limited, &mut budget).await?;
         unread |= out.unread;
         let mut result = out.result;
         result.stats.duration_ms = started.elapsed().as_millis() as u64;
@@ -3024,14 +3082,21 @@ async fn governed_read(
         }
         results.push(result);
     }
-    if unread {
-        // A ROLLBACK would first drain the unread rows: drop the transaction
-        // and discard the session (the server rolls back on disconnect).
-        drop(tx);
-        conn.close_on_drop();
-    } else {
-        tx.rollback().await.map_err(types::upstream)?;
+    if !unread {
+        // Roll back asynchronously off the response path; `PgGovernedGuard`
+        // holds ownership until `ROLLBACK` succeeds and closes on failure.
+        tokio::spawn(async move {
+            if sqlx::raw_sql("ROLLBACK")
+                .execute(&mut *conn.conn)
+                .await
+                .is_ok()
+            {
+                conn.keep_on_drop();
+            }
+        });
     }
+    // Otherwise `PgGovernedGuard` drops with `close_on_drop = true` (server
+    // rolls back on disconnect without draining unread rows).
     Ok(types::fold_batch_results(results))
 }
 

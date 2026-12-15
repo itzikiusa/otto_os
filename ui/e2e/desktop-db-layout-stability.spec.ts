@@ -91,9 +91,10 @@ test('opening a table: grid frame and first row stay put from loading to settled
   // First data row sits right under the 40px header band.
   expect(Math.abs(cellLoaded.y - (loaded.y + 1 + 40)), 'first row under the header').toBeLessThanOrEqual(2);
 
-  // 3) The editability probe lands (PK badge + checkboxes) — nothing moves.
+  // 3) Explicit edit intent resolves the PK (PK badge + checkboxes) — nothing moves.
   await expect(page.locator('.gt-edit-hint')).toBeVisible({ timeout: 10_000 });
-  await expect(page.locator('.grid thead .th-pk')).toBeVisible();
+  await page.locator('.gt-edit-hint').click();
+  await expect(page.locator('.grid thead .th-pk')).toBeVisible({ timeout: 10_000 });
   const settled = await box(frame);
   const cellSettled = await box(firstCell);
   expectSameBox(loaded, settled, 'grid frame (rows → editable)');

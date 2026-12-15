@@ -360,6 +360,86 @@ fn the_line_index_skips_a_partial_last_line_and_rescans_a_replaced_or_shorter_fi
     assert_eq!(line_index(&path).unwrap().starts, vec![0, 8, 17]);
 }
 
+/// Page `path` via O(1) byte-offset cursors (`fold_window_cursor` with
+/// `WindowCursor::Byte`, zero `0..start` linear scan) and verify every turn
+/// matches `fold_file` with zero duplicates and zero gaps.
+fn byte_windows_match_whole_file(provider: Provider, path: &Path) {
+    use otto_transcript::window::{fold_window_cursor, WindowCursor};
+    let whole = fold_file(provider, path, FoldOpts::default()).unwrap();
+    let want: Vec<Value> = whole
+        .turns
+        .iter()
+        .map(|t| serde_json::to_value(&t.turn).unwrap())
+        .collect();
+    let mut collected: Vec<Value> = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut before: Option<WindowCursor> = None;
+    let mut pages = 0usize;
+    loop {
+        let w =
+            fold_window_cursor(provider, path, FoldOpts::default(), before, WINDOW_BYTES).unwrap();
+        let page = w.folder.page(None, 60, vec![]);
+        pages += 1;
+        for t in page.turns.iter().rev() {
+            assert!(seen_ids.insert(t.id.clone()), "duplicate turn {}", t.id);
+            collected.push(serde_json::to_value(t).unwrap());
+        }
+        if !page.has_earlier {
+            break;
+        }
+        let next = WindowCursor::parse(&page.cursor).expect("valid byte cursor");
+        assert!(
+            matches!(next, WindowCursor::Byte(off) if off > 0),
+            "expected positive byte cursor, got {}",
+            page.cursor
+        );
+        assert_ne!(before, Some(next), "cursor must strictly decrease");
+        before = Some(next);
+    }
+    collected.reverse();
+    assert!(pages > 2, "expected multiple pages for {}", path.display());
+    assert_eq!(collected.len(), want.len(), "every turn paged once");
+    for (i, (got, exp)) in collected.iter().zip(want.iter()).enumerate() {
+        // Turn contents/blocks/role/usage must match identically (Codex
+        // fallback `r{idx}` ids use byte-based monotonic indices in byte mode).
+        let mut g = got.clone();
+        let mut e = exp.clone();
+        if provider == Provider::Codex {
+            g.as_object_mut().unwrap().remove("id");
+            e.as_object_mut().unwrap().remove("id");
+        }
+        assert_eq!(g, e, "turn #{i} mismatch");
+    }
+}
+
+#[test]
+fn byte_cursor_windows_page_claude_and_agy_identically_to_whole_file() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir
+        .path()
+        .join("5e55e55e-0000-4000-8000-000000000009.jsonl");
+    long_session::write_long_claude_session(&claude, 12 << 20, 3_500);
+    byte_windows_match_whole_file(Provider::Claude, &claude);
+
+    let agy = dir.path().join("agy-byte").join("transcript_full.jsonl");
+    std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
+    let pad = "y".repeat(30 * 1024);
+    let mut s = String::new();
+    for n in 0..900 {
+        let ts = format!("2026-11-24T11:{:02}:{:02}Z", n / 60 % 60, n % 60);
+        s.push_str(&format!(
+            r#"{{"type":"USER_INPUT","step_index":{},"created_at":"{ts}","content":"prompt {n}"}}"#,
+            2 * n
+        ));
+        s.push('\n');
+        s.push_str(&format!(r#"{{"type":"PLANNER_RESPONSE","step_index":{},"created_at":"{ts}","model":"gemini-3-pro","content":"answer {n} {pad}"}}"#, 2 * n + 1));
+        s.push('\n');
+    }
+    std::fs::write(&agy, s).unwrap();
+    byte_windows_match_whole_file(Provider::Agy, &agy);
+}
+
 trait AppendAll {
     fn write_all_at_end(self, bytes: &[u8]);
 }

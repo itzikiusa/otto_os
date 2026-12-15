@@ -13,10 +13,20 @@
 export const GUEST_FAST_REFUSALS = 8;
 export const GUEST_SLOW_RETRY_MS = 30_000;
 export const GUEST_RETRY_WINDOW_MS = 10 * 60_000;
+export const LOCAL_RECONNECT_INITIAL_MS = 100;
+export const LOCAL_RECONNECT_CAP_MS = 1_000;
+
+export function isLoopbackOrigin(): boolean {
+  if (typeof location === 'undefined') return false;
+  const h = location.hostname;
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+}
 
 /** Delay before the next reconnect attempt, or null to stop retrying. */
 export function reconnectDelay(opts: {
   guest: boolean;
+  /** True for loopback daemon connections (100 ms initial, 1 s cap). */
+  local?: boolean;
   /** Attempts scheduled so far in this outage (drives the fast ladder). */
   attempts: number;
   /** Guest upgrades refused in a row (never opened). */
@@ -25,7 +35,9 @@ export function reconnectDelay(opts: {
   firstRefusalAt: number | null;
   now: number;
 }): number | null {
-  const fast = Math.min(500 * 2 ** opts.attempts, 5000);
+  const base = opts.local && !opts.guest ? LOCAL_RECONNECT_INITIAL_MS : 500;
+  const cap = opts.local && !opts.guest ? LOCAL_RECONNECT_CAP_MS : 5000;
+  const fast = Math.min(base * 2 ** opts.attempts, cap);
   if (!opts.guest || opts.refusals < GUEST_FAST_REFUSALS) return fast;
   const since = opts.firstRefusalAt === null ? 0 : opts.now - opts.firstRefusalAt;
   return since < GUEST_RETRY_WINDOW_MS ? GUEST_SLOW_RETRY_MS : null;

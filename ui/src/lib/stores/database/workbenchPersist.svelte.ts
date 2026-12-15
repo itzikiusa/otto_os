@@ -467,9 +467,32 @@ export class DbWorkbenchPersistStore {
       this.workbenchRestored = true;
       return;
     }
-    // Bring persisted undo histories into memory before the editors mount
-    // (IndexedDB, a few ms) so ⌘Z reaches past the reload.
-    await hydrateEditorHistory();
+    // Kick off persisted undo-history hydration (IndexedDB) immediately so it
+    // overlaps with priority DB connection dialing instead of serializing it.
+    const historyP = hydrateEditorHistory();
+    if (priorityId && isPriorityDb) {
+      this.hydratedOnly = false;
+      this.workbenchRestored = true;
+      this.db.openConnIds = open;
+      const cs = new Map(this.db.connStatus);
+      for (const id of open) {
+        if (id !== priorityId && !cs.has(id)) cs.set(id, { phase: 'idle' });
+      }
+      this.db.connStatus = cs;
+      const others = open.filter((id) => id !== priorityId);
+      const active = this.db.conn.openConnection(priorityId);
+      if (this.db.conn.warmRestored === 'background' && others.length > 0) {
+        void active.finally(() => {
+          const live = others.filter((id) => this.db.openConnIds.includes(id));
+          if (live.length > 0) void this.db.conn.warmMany(live);
+        });
+      }
+      this.db.conn.ensureKeepAlive();
+      this.persistWorkbench();
+      await historyP;
+      return;
+    }
+    await historyP;
     if ((this.db.openConnIds.length > 0 && !this.hydratedOnly) || this.db.selectedConnId !== null) {
       this.hydratedOnly = false;
       this.workbenchRestored = true;
@@ -482,35 +505,18 @@ export class DbWorkbenchPersistStore {
       this.db.openConnIds = open;
       const cs = new Map(this.db.connStatus);
       for (const id of open) {
-        if (!isPriorityDb || id !== priorityId) {
-          if (!cs.has(id)) cs.set(id, { phase: 'idle' });
-        }
+        if (!cs.has(id)) cs.set(id, { phase: 'idle' });
       }
       this.db.connStatus = cs;
-      if (isPriorityDb) {
-        const others = open.filter((id) => id !== priorityId);
-        // Kick off the deep-linked DB connection FIRST; do not await a stale
-        // saved tab or compete with background warms while it connects.
-        const active = this.db.conn.openConnection(priorityId);
-        if (this.db.conn.warmRestored === 'background' && others.length > 0) {
-          void active.finally(() => {
-            const live = others.filter((id) => this.db.openConnIds.includes(id));
-            if (live.length > 0) void this.db.conn.warmMany(live);
-          });
-        }
-        this.db.conn.ensureKeepAlive();
-        this.persistWorkbench();
-      } else {
-        // SSH / Kafka deep-link: leave saved DB tabs idle and defer warming so
-        // the deep-link opens immediately without waiting on an unrelated DB.
-        if (this.db.conn.warmRestored === 'background' && open.length > 0) {
-          setTimeout(() => {
-            const live = open.filter((id) => this.db.openConnIds.includes(id));
-            if (live.length > 0) void this.db.conn.warmMany(live);
-          }, 0);
-        }
-        this.db.conn.ensureKeepAlive();
+      // SSH / Kafka deep-link: leave saved DB tabs idle and defer warming so
+      // the deep-link opens immediately without waiting on an unrelated DB.
+      if (this.db.conn.warmRestored === 'background' && open.length > 0) {
+        setTimeout(() => {
+          const live = open.filter((id) => this.db.openConnIds.includes(id));
+          if (live.length > 0) void this.db.conn.warmMany(live);
+        }, 0);
       }
+      this.db.conn.ensureKeepAlive();
       return;
     }
 

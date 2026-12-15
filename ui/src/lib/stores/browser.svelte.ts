@@ -50,7 +50,7 @@ function isNativeLive(tab: BrowserTab): boolean {
 }
 
 class BrowserStore {
-  tabs: BrowserTab[] = $state([]);
+  tabs: BrowserTab[] = $state.raw([]);
   loadingTabs = $state(false);
   tabsError = $state('');
   /** The open tab's id, or null when nothing is open. */
@@ -60,7 +60,7 @@ class BrowserStore {
   loadingPage = $state(false);
   pageError = $state('');
   /** Annotations for the active tab's URL. */
-  annotations: BrowserAnnotation[] = $state([]);
+  annotations: BrowserAnnotation[] = $state.raw([]);
   /** Inline error when fetching annotations fails without wiping matching marks (#105). */
   annotationsError = $state('');
   /** Identity of the page that `annotations` belongs to, so a marks-load error

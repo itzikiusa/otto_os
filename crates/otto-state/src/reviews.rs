@@ -20,6 +20,19 @@ pub struct ReviewRunContext {
     pub head_sha: Option<String>,
 }
 
+/// Lightweight review header + run context for prior-review lineage
+/// (`load_prior_review`), avoiding loading `pr_review_comments` or decoding
+/// `agents_json`.
+#[derive(Debug, Clone)]
+pub struct PriorReviewRow {
+    pub id: Id,
+    pub repo_id: Id,
+    pub pr_number: u64,
+    pub status: ReviewStatus,
+    pub scope_plan: Option<otto_core::domain::ReviewScopePlan>,
+    pub run_context: Option<ReviewRunContext>,
+}
+
 /// Last delivered observation of a tracked cause, keyed by the current
 /// comment. A changed line alone cannot justify a new reply.
 pub struct PreviousDelivery {
@@ -253,6 +266,9 @@ impl ReviewsRepo {
     pub async fn fail_orphaned_agents(&self, note: &str) -> Result<u64> {
         let rows = sqlx::query(
             "SELECT id, agents_json FROM pr_reviews WHERE status != 'running' \
+             AND (instr(agents_json, '\"pending\"') > 0 \
+               OR instr(agents_json, '\"running\"') > 0 \
+               OR instr(agents_json, '\"waiting\"') > 0) \
              AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(agents_json) THEN agents_json ELSE '[]' END) \
                WHERE json_extract(value, '$.status') IN ('pending', 'running', 'waiting'))",
         )
@@ -564,6 +580,127 @@ impl ReviewsRepo {
                 row_to_review(&r, comments).map(Some)
             }
         }
+    }
+
+    /// Fetch only the newest review id for `(repo_id, pr_number)` without
+    /// loading `agents_json`, `scope_plan_json`, or `pr_review_comments`.
+    pub async fn latest_id_for_pr(&self, repo_id: &Id, pr_number: u64) -> Result<Option<Id>> {
+        sqlx::query_scalar(
+            "SELECT id FROM pr_reviews WHERE repo_id = ? AND pr_number = ?
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(repo_id)
+        .bind(pr_number as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("latest review id"))
+    }
+
+    /// Fetch only `(repo_id, pr_number)` for a review id (e.g. merge-readiness
+    /// checks) without loading `agents_json`, `scope_plan_json`, or comments.
+    pub async fn review_repo_pr(&self, id: &Id) -> Result<(Id, u64)> {
+        let row = sqlx::query("SELECT repo_id, pr_number FROM pr_reviews WHERE id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("review repo and pr"))?;
+        let repo_id: Id = row.get("repo_id");
+        let pr_number: i64 = row.get("pr_number");
+        Ok((repo_id, pr_number as u64))
+    }
+
+    fn row_to_prior_candidate(r: &sqlx::sqlite::SqliteRow) -> Result<PriorReviewRow> {
+        let pr_number_raw: i64 = r.get("pr_number");
+        let has_ctx: i64 = r.get("has_ctx");
+        let run_context = (has_ctx != 0).then(|| ReviewRunContext {
+            source_branch: r.get("source_branch"),
+            cwd: r.get("cwd"),
+            head_sha: r.get("head_sha"),
+        });
+        Ok(PriorReviewRow {
+            id: r.get("id"),
+            repo_id: r.get("repo_id"),
+            pr_number: pr_number_raw as u64,
+            status: ReviewStatus::parse(&r.get::<String, _>("status"))
+                .ok_or_else(|| Error::Internal("bad review status".into()))?,
+            scope_plan: r
+                .try_get::<Option<String>, _>("scope_plan_json")
+                .ok()
+                .flatten()
+                .and_then(|text| serde_json::from_str(&text).ok()),
+            run_context,
+        })
+    }
+
+    /// Fetch one explicit prior-review candidate joined with `review_run_context`
+    /// in a single SQL query (no comments or `agents_json`).
+    pub async fn get_prior_candidate(&self, id: &Id) -> Result<PriorReviewRow> {
+        let row = sqlx::query(
+            "SELECT r.id, r.repo_id, r.pr_number, r.status, r.scope_plan_json,
+                    c.source_branch, c.cwd, c.head_sha,
+                    (c.review_id IS NOT NULL) AS has_ctx
+               FROM pr_reviews r
+               LEFT JOIN review_run_context c ON c.review_id = r.id
+              WHERE r.id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("prior review candidate"))?;
+        Self::row_to_prior_candidate(&row)
+    }
+
+    /// Find the newest prior `done` review for `(repo_id, pr_number)` other than
+    /// `exclude_id`, joined with `review_run_context` in 1 SQL query. For local
+    /// reviews (`pr_number == 0`), matches `c.source_branch = source_branch`
+    /// (returning `Ok(None)` immediately when `source_branch` is empty/missing).
+    pub async fn find_prior_done_for_pr(
+        &self,
+        repo_id: &Id,
+        pr_number: u64,
+        exclude_id: &Id,
+        source_branch: Option<&str>,
+    ) -> Result<Option<PriorReviewRow>> {
+        let row = if pr_number == 0 {
+            let Some(branch) = source_branch.filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            sqlx::query(
+                "SELECT r.id, r.repo_id, r.pr_number, r.status, r.scope_plan_json,
+                        c.source_branch, c.cwd, c.head_sha, 1 AS has_ctx
+                   FROM pr_reviews r
+                   JOIN review_run_context c ON c.review_id = r.id
+                  WHERE r.repo_id = ? AND r.pr_number = 0 AND r.status = 'done'
+                    AND r.id != ? AND c.source_branch = ?
+                  ORDER BY r.created_at DESC
+                  LIMIT 1",
+            )
+            .bind(repo_id)
+            .bind(exclude_id)
+            .bind(branch)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("find prior local review"))?
+        } else {
+            sqlx::query(
+                "SELECT r.id, r.repo_id, r.pr_number, r.status, r.scope_plan_json,
+                        c.source_branch, c.cwd, c.head_sha,
+                        (c.review_id IS NOT NULL) AS has_ctx
+                   FROM pr_reviews r
+                   LEFT JOIN review_run_context c ON c.review_id = r.id
+                  WHERE r.repo_id = ? AND r.pr_number = ? AND r.status = 'done'
+                    AND r.id != ?
+                  ORDER BY r.created_at DESC
+                  LIMIT 1",
+            )
+            .bind(repo_id)
+            .bind(pr_number as i64)
+            .bind(exclude_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("find prior pr review"))?
+        };
+        row.as_ref().map(Self::row_to_prior_candidate).transpose()
     }
 
     /// Fetch a single comment by id.
@@ -1453,5 +1590,94 @@ mod tests {
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].session_id.as_deref(), Some("s1"));
         assert!(repo.review_agents(&"missing".to_string()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn latest_id_repo_pr_and_prior_done_join_skip_comments_and_match_branch() {
+        let pool = mem_pool().await;
+        let repo = ReviewsRepo::new(pool.clone());
+        for (id, pr, status, at) in [
+            ("p1", 7, "done", "2026-01-01T00:00:00Z"),
+            ("p2", 7, "error", "2026-01-02T00:00:00Z"),
+            ("p3", 7, "running", "2026-01-03T00:00:00Z"),
+            ("l1", 0, "done", "2026-01-01T00:00:00Z"),
+            ("l2", 0, "done", "2026-01-02T00:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO pr_reviews (id, repo_id, pr_number, status, created_at)
+                 VALUES (?, 'r1', ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(pr)
+            .bind(status)
+            .bind(at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        repo.set_run_context(
+            &"p1".into(),
+            &ReviewRunContext {
+                source_branch: Some("feat/pr".into()),
+                cwd: None,
+                head_sha: Some("sha-p1".into()),
+            },
+        )
+        .await
+        .unwrap();
+        repo.set_run_context(
+            &"l1".into(),
+            &ReviewRunContext {
+                source_branch: Some("feat/a".into()),
+                cwd: None,
+                head_sha: Some("sha-l1".into()),
+            },
+        )
+        .await
+        .unwrap();
+        repo.set_run_context(
+            &"l2".into(),
+            &ReviewRunContext {
+                source_branch: Some("feat/b".into()),
+                cwd: None,
+                head_sha: Some("sha-l2".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            repo.latest_id_for_pr(&"r1".into(), 7).await.unwrap(),
+            Some("p3".into())
+        );
+        assert_eq!(
+            repo.review_repo_pr(&"p2".into()).await.unwrap(),
+            ("r1".into(), 7)
+        );
+        let prior_pr = repo
+            .find_prior_done_for_pr(&"r1".into(), 7, &"p3".into(), None)
+            .await
+            .unwrap()
+            .expect("prior done PR review");
+        assert_eq!(prior_pr.id, "p1");
+        assert_eq!(
+            prior_pr
+                .run_context
+                .as_ref()
+                .and_then(|c| c.head_sha.as_deref()),
+            Some("sha-p1")
+        );
+
+        let prior_local = repo
+            .find_prior_done_for_pr(&"r1".into(), 0, &"cur".into(), Some("feat/a"))
+            .await
+            .unwrap()
+            .expect("prior local branch review");
+        assert_eq!(prior_local.id, "l1");
+        assert!(repo
+            .find_prior_done_for_pr(&"r1".into(), 0, &"cur".into(), None)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

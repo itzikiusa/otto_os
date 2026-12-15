@@ -235,7 +235,7 @@
 {#snippet fileRow(c: FileChange, section: 'staged' | 'unstaged')}
   {@const isSel = selectedPath === c.path && selectedSection === section}
   {@const dirPart = c.path.includes('/') ? c.path.slice(0, c.path.lastIndexOf('/')) : ''}
-  <div class="side-row reveal-host" class:selected={isSel}>
+  <div class="side-row has-acts reveal-host" class:selected={isSel}>
     <button
       type="button"
       class="side-row-main"

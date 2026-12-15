@@ -139,29 +139,29 @@ async fn put_config(
 
 /// The caller's unarchived workspaces (the scheduler's set) where they hold
 /// `min`, plus how many more they can see but not change.
+///
+/// Resolved in a single SQL query (`list_user_active` for root;
+/// `list_user_active_for_user` JOIN `workspace_members` for non-root) instead
+/// of `2W` serial per-workspace role checks.
 async fn workspaces_with(
     s: &dyn ImproveCtx,
     user: &AuthUser,
     min: WorkspaceRole,
 ) -> Result<(Vec<Workspace>, u32), ApiErr> {
+    if user.0.is_root {
+        let allowed = s.workspaces().list_user_active(false).await?;
+        return Ok((allowed, 0));
+    }
+    let rows = s
+        .workspaces()
+        .list_user_active_for_user(&user.0.id, false)
+        .await?;
     let (mut allowed, mut skipped) = (Vec::new(), 0);
-    for ws in s.workspaces().list_user_all().await? {
-        if ws.archived {
-            continue;
-        }
-        match s.roles().check(&user.0, &ws.id, min).await {
-            Ok(()) => allowed.push(ws),
-            Err(Error::Forbidden(_)) => {
-                if min > WorkspaceRole::Viewer
-                    && s.roles()
-                        .check(&user.0, &ws.id, WorkspaceRole::Viewer)
-                        .await
-                        .is_ok()
-                {
-                    skipped += 1;
-                }
-            }
-            Err(e) => return Err(e.into()),
+    for (ws, role) in rows {
+        if role >= min {
+            allowed.push(ws);
+        } else if min > WorkspaceRole::Viewer && role >= WorkspaceRole::Viewer {
+            skipped += 1;
         }
     }
     Ok((allowed, skipped))

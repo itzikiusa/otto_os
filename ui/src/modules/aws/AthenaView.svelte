@@ -132,7 +132,7 @@
 
   type Tab = 'results' | 'history';
   let tab = $state<Tab>('results');
-  let history = $state<AthenaExecution[]>([]);
+  let history = $state.raw<AthenaExecution[]>([]);
   let historyLoading = $state(false);
   let historyError = $state('');
   let historyRegion = '';

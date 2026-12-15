@@ -955,18 +955,30 @@ impl Store {
         Ok(out.into_iter().collect())
     }
 
-    /// Link rows whose lower-cased raw target contains `needle` (ASCII,
-    /// lower-case) — the candidate set a newly created note can capture (F9).
+    /// Link rows whose raw target can capture a newly created note with ASCII
+    /// lowercase stem `needle` (F9). Indexed by `idx_vault_links_raw_base_lc`
+    /// on the trimmed lower-cased basename (`needle` or `needle.md`, plus
+    /// trailing-slash / dot segments normalized by `ResolveIndex`), then
+    /// filtered by `instr(lower(raw_target), needle) > 0`.
     pub async fn links_mentioning(
         &self,
         vault: i64,
         needle: &str,
     ) -> Result<Vec<(i64, String, String, Option<String>)>> {
+        let needle_md = format!("{needle}.md");
         let rows = sqlx::query(
-            "SELECT rowid, src_path, raw_target, dst_path FROM vault_links \
-             WHERE vault_id = ? AND instr(lower(raw_target), ?) > 0",
+            "SELECT rowid, src_path, raw_target, dst_path \
+             FROM vault_links INDEXED BY idx_vault_links_raw_base_lc \
+             WHERE vault_id = ? \
+               AND substr(lower(trim(raw_target)), \
+                          length(rtrim(lower(trim(raw_target)), \
+                                       replace(lower(trim(raw_target)), '/', ''))) + 1) \
+                   IN (?, ?, '', '.', '..') \
+               AND instr(lower(raw_target), ?) > 0",
         )
         .bind(vault)
+        .bind(needle)
+        .bind(&needle_md)
         .bind(needle)
         .fetch_all(&self.pool)
         .await
@@ -1284,7 +1296,7 @@ impl Store {
     }
 
     /// Resolved `(src, dst)` links touching any of `paths` in either
-    /// direction — one local-graph BFS hop over `idx_vault_links_src`/`_dst`.
+    /// direction — one local-graph BFS hop over `idx_vault_links_graph`/`_dst`.
     pub async fn link_neighbors(
         &self,
         vault: i64,
@@ -1319,7 +1331,7 @@ impl Store {
         Ok(out)
     }
 
-    /// `path → [tags]` for the given notes (indexed by `idx_vault_tags_path`).
+    /// `path → [tags]` for the given notes (indexed by `idx_vault_tags_vault_path_tag`).
     pub async fn note_tags_for(
         &self,
         vault: i64,
@@ -1377,12 +1389,28 @@ impl Store {
                  AND t.path = n.path AND (t.tag = ? OR (t.tag >= ? AND t.tag < ?)))",
             );
         }
-        if f.okf_status.is_some() {
-            filter_sql.push_str(
-                " AND lower(COALESCE(json_extract(n.frontmatter_json, '$.status'), '')) = lower(?)",
-            );
+        if let Some(status) = f.okf_status {
+            if status.is_empty() {
+                filter_sql.push_str(
+                    " AND lower(COALESCE(json_extract(n.frontmatter_json, '$.status'), '')) = ''",
+                );
+            } else {
+                // Matches `idx_vault_notes_fm_status` partial expression index.
+                filter_sql.push_str(
+                    " AND json_extract(n.frontmatter_json, '$.status') IS NOT NULL \
+                     AND json_extract(n.frontmatter_json, '$.status') != '' \
+                     AND lower(json_extract(n.frontmatter_json, '$.status')) = lower(?)",
+                );
+            }
         }
         if let Some(stale) = f.stale {
+            // Deterministic superset predicate matching `idx_vault_notes_stale_flag`.
+            const STALE_CANDIDATE_EXPR: &str = "(\
+                lower(COALESCE(json_extract(n.frontmatter_json, '$.status'), '')) = 'stale' \
+                OR lower(CAST(COALESCE(json_extract(n.frontmatter_json, '$.stale'), '') AS TEXT)) IN ('1', 'true') \
+                OR (json_extract(n.frontmatter_json, '$.review_at') IS NOT NULL \
+                    AND trim(CAST(json_extract(n.frontmatter_json, '$.review_at') AS TEXT)) != '')\
+            )";
             const STALE_EXPR: &str = "(\
                 lower(COALESCE(json_extract(n.frontmatter_json, '$.status'), '')) = 'stale' \
                 OR lower(CAST(COALESCE(json_extract(n.frontmatter_json, '$.stale'), '') AS TEXT)) IN ('1', 'true') \
@@ -1391,6 +1419,8 @@ impl Store {
                     AND CAST(json_extract(n.frontmatter_json, '$.review_at') AS TEXT) < date('now'))\
             )";
             if stale {
+                filter_sql.push_str(" AND ");
+                filter_sql.push_str(STALE_CANDIDATE_EXPR);
                 filter_sql.push_str(" AND ");
                 filter_sql.push_str(STALE_EXPR);
             } else {
@@ -1418,28 +1448,83 @@ impl Store {
                 .map(str::to_string)
                 .unwrap_or_else(|| target_lc.clone());
             let has_md = stem_lc != target_lc;
-            (target_lc, stem_lc, has_md)
+            let has_slash = target_lc.contains('/');
+            (target_lc, stem_lc, has_md, has_slash)
         });
-        if let Some((_, _, has_md)) = &links_to_params {
-            if *has_md {
+        if let Some((target_lc, _, has_md, has_slash)) = &links_to_params {
+            const DST_BASE_EXPR: &str = "substr(lower(l.dst_path), \
+                length(rtrim(lower(l.dst_path), replace(lower(l.dst_path), '/', ''))) + 1)";
+            const RAW_BASE_EXPR: &str = "substr(lower(trim(l.raw_target)), \
+                length(rtrim(lower(trim(l.raw_target)), replace(lower(trim(l.raw_target)), '/', ''))) + 1)";
+            if target_lc.is_empty() {
+                // Degenerate `links-to:/`: preserves legacy COALESCE(dst_path, '') = '' semantics.
                 filter_sql.push_str(
                     " AND EXISTS (SELECT 1 FROM vault_links l WHERE l.vault_id = n.vault_id \
                      AND l.src_path = n.path AND (\
-                        lower(COALESCE(l.dst_path, '')) = ? \
-                        OR lower(l.raw_target) IN (?, ?) \
-                        OR lower(COALESCE(l.dst_path, '')) LIKE ? ESCAPE '\\'\
+                        lower(COALESCE(l.dst_path, '')) IN ('', '.md') \
+                        OR lower(l.raw_target) = '' \
+                        OR lower(COALESCE(l.dst_path, '')) LIKE '%/' \
+                        OR lower(COALESCE(l.dst_path, '')) LIKE '%/.md'\
                      ))",
                 );
+            } else if *has_md {
+                if *has_slash {
+                    filter_sql.push_str(&format!(
+                        " AND n.path IN (\
+                            SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_dst_base_lc \
+                            WHERE l.vault_id = ? AND l.dst_path IS NOT NULL \
+                              AND {DST_BASE_EXPR} = ? \
+                              AND (lower(l.dst_path) = ? OR lower(l.dst_path) LIKE ? ESCAPE '\\') \
+                            UNION ALL \
+                            SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_raw_base_lc \
+                            WHERE l.vault_id = ? \
+                              AND {RAW_BASE_EXPR} IN (?, ?) \
+                              AND lower(l.raw_target) IN (?, ?)\
+                        )"
+                    ));
+                } else {
+                    filter_sql.push_str(&format!(
+                        " AND n.path IN (\
+                            SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_dst_base_lc \
+                            WHERE l.vault_id = ? AND l.dst_path IS NOT NULL \
+                              AND {DST_BASE_EXPR} = ? \
+                            UNION ALL \
+                            SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_raw_base_lc \
+                            WHERE l.vault_id = ? \
+                              AND {RAW_BASE_EXPR} IN (?, ?) \
+                              AND lower(l.raw_target) IN (?, ?)\
+                        )"
+                    ));
+                }
+            } else if *has_slash {
+                filter_sql.push_str(&format!(
+                    " AND n.path IN (\
+                        SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_dst_base_lc \
+                        WHERE l.vault_id = ? AND l.dst_path IS NOT NULL \
+                          AND {DST_BASE_EXPR} IN (?, ?) \
+                          AND (lower(l.dst_path) IN (?, ?) \
+                               OR lower(l.dst_path) LIKE ? ESCAPE '\\' \
+                               OR lower(l.dst_path) LIKE ? ESCAPE '\\') \
+                        UNION ALL \
+                        SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_raw_base_lc \
+                        WHERE l.vault_id = ? \
+                          AND {RAW_BASE_EXPR} = ? \
+                          AND lower(l.raw_target) = ?\
+                    )"
+                ));
             } else {
-                filter_sql.push_str(
-                    " AND EXISTS (SELECT 1 FROM vault_links l WHERE l.vault_id = n.vault_id \
-                     AND l.src_path = n.path AND (\
-                        lower(COALESCE(l.dst_path, '')) IN (?, ?) \
-                        OR lower(l.raw_target) = ? \
-                        OR lower(COALESCE(l.dst_path, '')) LIKE ? ESCAPE '\\' \
-                        OR lower(COALESCE(l.dst_path, '')) LIKE ? ESCAPE '\\'\
-                     ))",
-                );
+                filter_sql.push_str(&format!(
+                    " AND n.path IN (\
+                        SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_dst_base_lc \
+                        WHERE l.vault_id = ? AND l.dst_path IS NOT NULL \
+                          AND {DST_BASE_EXPR} IN (?, ?) \
+                        UNION ALL \
+                        SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_raw_base_lc \
+                        WHERE l.vault_id = ? \
+                          AND {RAW_BASE_EXPR} = ? \
+                          AND lower(l.raw_target) = ?\
+                    )"
+                ));
             }
         }
         let sql = match mode {
@@ -1492,27 +1577,70 @@ impl Store {
                 .bind(format!("{t}0"));
         }
         if let Some(status) = f.okf_status {
-            q = q.bind(status.to_string());
+            if !status.is_empty() {
+                q = q.bind(status.to_string());
+            }
         }
-        if let Some((target_lc, stem_lc, has_md)) = links_to_params {
-            if has_md {
-                let pat_target = format!("%/{}", like_escape(&target_lc));
-                q = q
-                    .bind(target_lc)
-                    .bind(stem_lc.clone())
-                    .bind(format!("{stem_lc}.md"))
-                    .bind(pat_target);
-            } else {
-                let esc = like_escape(&target_lc);
-                let pat_target = format!("%/{esc}");
-                let pat_md = format!("%/{esc}.md");
-                let target_md = format!("{target_lc}.md");
-                q = q
-                    .bind(target_lc.clone())
-                    .bind(target_md)
-                    .bind(target_lc)
-                    .bind(pat_target)
-                    .bind(pat_md);
+        if let Some((target_lc, stem_lc, has_md, has_slash)) = links_to_params {
+            if !target_lc.is_empty() {
+                let base_of = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+                let raw_base_of = |s: &str| s.trim().rsplit('/').next().unwrap_or("").to_string();
+                let dst_base = base_of(&target_lc);
+                if has_md {
+                    let target_md = format!("{stem_lc}.md");
+                    let raw_stem_base = raw_base_of(&stem_lc);
+                    let raw_md_base = raw_base_of(&target_md);
+                    if has_slash {
+                        let pat_target = format!("%/{}", like_escape(&target_lc));
+                        q = q
+                            .bind(vault)
+                            .bind(dst_base)
+                            .bind(target_lc)
+                            .bind(pat_target)
+                            .bind(vault)
+                            .bind(raw_stem_base)
+                            .bind(raw_md_base)
+                            .bind(stem_lc)
+                            .bind(target_md);
+                    } else {
+                        q = q
+                            .bind(vault)
+                            .bind(dst_base)
+                            .bind(vault)
+                            .bind(raw_stem_base)
+                            .bind(raw_md_base)
+                            .bind(stem_lc)
+                            .bind(target_md);
+                    }
+                } else {
+                    let dst_base_md = format!("{dst_base}.md");
+                    let raw_target_base = raw_base_of(&target_lc);
+                    if has_slash {
+                        let esc = like_escape(&target_lc);
+                        let pat_target = format!("%/{esc}");
+                        let pat_md = format!("%/{esc}.md");
+                        let target_md = format!("{target_lc}.md");
+                        q = q
+                            .bind(vault)
+                            .bind(dst_base)
+                            .bind(dst_base_md)
+                            .bind(target_lc.clone())
+                            .bind(target_md)
+                            .bind(pat_target)
+                            .bind(pat_md)
+                            .bind(vault)
+                            .bind(raw_target_base)
+                            .bind(target_lc);
+                    } else {
+                        q = q
+                            .bind(vault)
+                            .bind(dst_base)
+                            .bind(dst_base_md)
+                            .bind(vault)
+                            .bind(raw_target_base)
+                            .bind(target_lc);
+                    }
+                }
             }
         }
         let rows = q
@@ -2051,5 +2179,76 @@ mod fts_map_tests {
         s.delete_vault(7).await.unwrap();
         assert!(fts_rows(&s, 7).await.is_empty());
         assert!(fts_hits(&s, 7, "\"newer\"").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn perf_guard_vault_queries_zero_full_scan() {
+        let s = Store::new(otto_state::db::test_pool().await);
+        let dst_base = "substr(lower(l.dst_path), length(rtrim(lower(l.dst_path), replace(lower(l.dst_path), '/', ''))) + 1)";
+        let raw_base = "substr(lower(trim(l.raw_target)), length(rtrim(lower(trim(l.raw_target)), replace(lower(trim(l.raw_target)), '/', ''))) + 1)";
+        let raw_unqual = "substr(lower(trim(raw_target)), length(rtrim(lower(trim(raw_target)), replace(lower(trim(raw_target)), '/', ''))) + 1)";
+
+        let queries = [
+            (
+                "links_mentioning",
+                format!(
+                    "SELECT rowid, src_path, raw_target, dst_path \
+                     FROM vault_links INDEXED BY idx_vault_links_raw_base_lc \
+                     WHERE vault_id = 1 AND {raw_unqual} IN ('needle', 'needle.md', '', '.', '..') \
+                       AND instr(lower(raw_target), 'needle') > 0"
+                ),
+            ),
+            (
+                "links_to_exact",
+                format!(
+                    "SELECT n.path FROM vault_notes n WHERE n.vault_id = 1 AND n.path IN (\
+                        SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_dst_base_lc \
+                        WHERE l.vault_id = 1 AND l.dst_path IS NOT NULL AND {dst_base} = 'target.md' \
+                        UNION ALL \
+                        SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_raw_base_lc \
+                        WHERE l.vault_id = 1 AND {raw_base} IN ('target', 'target.md') \
+                          AND lower(l.raw_target) IN ('target', 'target.md'))"
+                ),
+            ),
+            (
+                "stale_filter",
+                "SELECT n.path FROM vault_notes n WHERE n.vault_id = 1 \
+                 AND (lower(COALESCE(json_extract(n.frontmatter_json, '$.status'), '')) = 'stale' \
+                      OR lower(CAST(COALESCE(json_extract(n.frontmatter_json, '$.stale'), '') AS TEXT)) IN ('1', 'true') \
+                      OR (json_extract(n.frontmatter_json, '$.review_at') IS NOT NULL \
+                          AND trim(CAST(json_extract(n.frontmatter_json, '$.review_at') AS TEXT)) != ''))"
+                    .to_string(),
+            ),
+            (
+                "status_filter",
+                "SELECT n.path FROM vault_notes n WHERE n.vault_id = 1 \
+                 AND json_extract(n.frontmatter_json, '$.status') IS NOT NULL \
+                 AND json_extract(n.frontmatter_json, '$.status') != '' \
+                 AND lower(json_extract(n.frontmatter_json, '$.status')) = lower('draft')"
+                    .to_string(),
+            ),
+            (
+                "okf_type_filter",
+                "SELECT n.path FROM vault_notes n WHERE n.vault_id = 1 AND n.okf_type = 'rfc' COLLATE NOCASE"
+                    .to_string(),
+            ),
+        ];
+
+        for (name, sql) in queries {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(s.pool())
+                    .await
+                    .unwrap();
+            let joined: Vec<&str> = plan.iter().map(|(.., d)| d.as_str()).collect();
+            assert!(
+                !joined.iter().any(|d| d.contains("SCAN ")),
+                "vault query [{name}] regressed to full SCAN: {joined:?}"
+            );
+            assert!(
+                !joined.iter().any(|d| d.contains("USE TEMP B-TREE")),
+                "vault query [{name}] regressed to TEMP B-TREE: {joined:?}"
+            );
+        }
     }
 }

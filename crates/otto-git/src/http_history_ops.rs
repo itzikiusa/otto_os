@@ -92,7 +92,7 @@ pub(super) async fn repo_branch_fast_forward(
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     git.fast_forward_branch(req.name.trim()).await?;
-    status_after_release(&git, _g).await
+    status_after_release(&id, &git, _g).await
 }
 
 #[derive(Deserialize)]
@@ -141,5 +141,5 @@ pub(super) async fn repo_conflict_restore(
     git.confined_worktree_file(path, false).await?;
     git.exec_locked(&GitCmd::write(&["checkout", "-m"]).paths([path]))
         .await?;
-    status_after_release(&git, g).await
+    status_after_release(&id, &git, g).await
 }

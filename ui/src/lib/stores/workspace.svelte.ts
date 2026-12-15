@@ -15,6 +15,7 @@ import { layout, type Axis } from './splitLayout.svelte';
 import { MAX_PANES, LS_PANES, keepPane, parseTabRefs, sessionRef, storeTabs, type PaneKind, type PaneRef } from './splitLayout';
 import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
+import type { WorkspaceBootPrefetch } from './workspaceBootPrefetch';
 import { runtimeFlagged } from './runtimeAttention.svelte';
 import { applyStatusPatches, canDropExited, patchSessionIn, staleStatusIds, type StatusPatch } from './sessionPatch';
 import { bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
@@ -548,24 +549,20 @@ class WorkspaceStore {
     // must not leave the list empty and `listSettled` false forever.
     const fresh = () => generation === this.loadGeneration && token === getToken();
     const current = () => fresh() && selection === this.selectionGeneration;
-    // The hidden scratch workspace — best-effort: a daemon without it leaves
-    // `scratch` null and the sheet falls back to `~`. Fetched WITH the list
-    // (perf F3: one round-trip instead of two before the session list).
-    const scratchReq = api.get<Workspace>(`/workspaces/${SCRATCH_WORKSPACE_ID}`).catch(() => null);
-    // The saved workspace's session list goes out WITH the list too (perf
-    // G3): it used to wait for `/workspaces` to answer, then for `select()`,
-    // so the sidebar filled after three round trips instead of two. Only used
-    // if the saved id survives validation below; otherwise dropped unread.
     const saved = lsGet(winKey(LS_CURRENT));
-    const boot = saved && saved !== SCRATCH_WORKSPACE_ID ? this.startBootSessions(token, saved) : null;
+    const prefetched = (globalThis as { __ottoTakeWsBoot?: (tok: string | null) => WorkspaceBootPrefetch | null }).__ottoTakeWsBoot?.(token) ?? null;
+    const scratchReq = prefetched?.scratch ?? api.get<Workspace>(`/workspaces/${SCRATCH_WORKSPACE_ID}`).catch(() => null);
+    const bootQ = shownListQuery(this.extraSources.keys());
+    const boot = saved && saved !== SCRATCH_WORKSPACE_ID
+      ? (prefetched?.saved === saved && !bootQ && prefetched.ownSessions && prefetched.scratchSessions
+          ? { key: `${token}|${saved}|${bootQ}`, own: prefetched.ownSessions, scratch: prefetched.scratchSessions, updates: new Map() }
+          : this.startBootSessions(token, saved))
+      : null;
     this.bootSessions = boot;
-    // Drop ours only — a newer load() may have replaced it meanwhile.
-    const dropBoot = () => {
-      if (this.bootSessions === boot) this.bootSessions = null;
-    };
+    const dropBoot = () => { if (this.bootSessions === boot) this.bootSessions = null; };
     let workspaces: WorkspaceWithRole[];
     try {
-      workspaces = await api.get<WorkspaceWithRole[]>('/workspaces');
+      workspaces = await (prefetched?.workspaces ?? api.get<WorkspaceWithRole[]>('/workspaces'));
     } catch (e) {
       dropBoot();
       this.listSettled = true;
@@ -787,9 +784,9 @@ class WorkspaceStore {
       if (released) return;
       released = true;
       for (const src of sources) {
+        if (src === 'thread_flow') continue;
         const n = (this.extraSources.get(src) ?? 1) - 1;
-        if (n <= 0) this.extraSources.delete(src);
-        else this.extraSources.set(src, n);
+        if (n <= 0) this.extraSources.delete(src); else this.extraSources.set(src, n);
       }
     };
   }

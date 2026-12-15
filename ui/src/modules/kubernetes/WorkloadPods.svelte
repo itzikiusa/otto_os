@@ -6,6 +6,7 @@
   // drawer; Logs / Shell open it straight on those tabs.
   import { untrack } from 'svelte';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -73,6 +74,7 @@
     }
   }
 
+  const isPageActive = usePageActive();
   $effect(() => {
     void clusterId;
     void ns;
@@ -91,7 +93,9 @@
         immediate: false,
       });
     });
+    const stopSync = syncPollerWithPageActive(t, isPageActive);
     return () => {
+      stopSync();
       t.stop();
       abort?.abort();
     };

@@ -355,7 +355,18 @@ impl SessionsRepo {
     }
 
     pub async fn create(&self, s: NewSession) -> Result<Session> {
-        tokio::try_join!(
+        self.create_with_project_context(s)
+            .await
+            .map(|(session, _)| session)
+    }
+
+    /// Create a session row and return the already-validated curated project
+    /// context in one pass so callers do not execute `project_context` twice.
+    pub async fn create_with_project_context(
+        &self,
+        s: NewSession,
+    ) -> Result<(Session, Option<String>)> {
+        let (project_context, _) = tokio::try_join!(
             self.project_context(&s.workspace_id, &s.meta),
             self.network_profile(&s.workspace_id, &s.meta),
         )?;
@@ -384,22 +395,25 @@ impl SessionsRepo {
         .map_err(dberr("create session"))?;
         bump_attribution_generation();
         let now_ts = ts(&now)?;
-        Ok(Session {
-            id,
-            workspace_id: s.workspace_id,
-            kind: s.kind,
-            provider: s.provider,
-            title: s.title,
-            status: SessionStatus::Running,
-            cwd: s.cwd,
-            provider_session_id: s.provider_session_id,
-            connection_id: s.connection_id,
-            created_by: s.created_by,
-            created_at: now_ts,
-            last_active_at: now_ts,
-            archived: false,
-            meta: s.meta,
-        })
+        Ok((
+            Session {
+                id,
+                workspace_id: s.workspace_id,
+                kind: s.kind,
+                provider: s.provider,
+                title: s.title,
+                status: SessionStatus::Running,
+                cwd: s.cwd,
+                provider_session_id: s.provider_session_id,
+                connection_id: s.connection_id,
+                created_by: s.created_by,
+                created_at: now_ts,
+                last_active_at: now_ts,
+                archived: false,
+                meta: s.meta,
+            },
+            project_context,
+        ))
     }
 
     pub async fn get(&self, id: &Id) -> Result<Session> {

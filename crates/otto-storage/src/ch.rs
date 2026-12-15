@@ -17,19 +17,26 @@ const SIZES_SQL: &str = "SELECT concat(database, '.', table) AS t, sum(bytes_on_
      GROUP BY t ORDER BY b DESC";
 
 /// `(database.table, bytes)` of every table, and why it is empty when it is.
-pub async fn table_bytes(ctx: &dyn StorageCtx) -> (Vec<(String, u64)>, Option<String>) {
+/// When `wake` is `false`, a parked usage store is left asleep (`Ok(None)`) so
+/// opening Settings → Storage never pays a ~4 s cold ClickHouse spawn; passing
+/// `wake = true` (explicit `?refresh=true`) wakes it once without resetting the
+/// idle clock.
+pub async fn table_bytes(ctx: &dyn StorageCtx, wake: bool) -> (Vec<(String, u64)>, Option<String>) {
     let Some(ch) = ctx.clickhouse() else {
         return (Vec::new(), Some("The usage store is not running.".into()));
     };
-    // A background read that may wake a parked server once, without keeping
-    // it awake (the person asked for these numbers).
-    match ch.query_rows_background(SIZES_SQL, true).await {
-        Ok(rows) => (
-            rows.unwrap_or_default()
-                .iter()
+    match ch.query_rows_background(SIZES_SQL, wake).await {
+        Ok(Some(rows)) => (
+            rows.iter()
                 .filter_map(|r| Some((r.get("t")?.as_str()?.to_string(), r.get("b")?.as_u64()?)))
                 .collect(),
             None,
+        ),
+        Ok(None) => (
+            Vec::new(),
+            Some(
+                "The usage store is sleeping. Click Refresh to wake it for per-table sizes.".into(),
+            ),
         ),
         Err(e) => (
             Vec::new(),

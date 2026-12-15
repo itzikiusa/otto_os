@@ -42,7 +42,7 @@
   import { ideTabRestore } from './shell/ideProjectHelpers';
   import { IdeTreeLive, LEASE_HEARTBEAT_MS } from './store/ideTreeLive';
   import { treeScroll } from './store/ideProjectSwitch';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pollWhileVisible } from '../../lib/poll'; import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { appLive } from '../../lib/live';
 
@@ -222,7 +222,7 @@
 
   // Live tree: the daemon watches the folders shown here and names the ones whose entries
   // changed on disk (ideTreeLive). The lease follows the project and its open folders.
-  const treeLive = new IdeTreeLive(ide);
+  const treeLive = new IdeTreeLive(ide); const isPageActive = usePageActive();
   let leaseTimer: ReturnType<typeof setTimeout> | null = null;
   $effect(() => {
     void ide.target.root;
@@ -238,18 +238,17 @@
   $effect(() => {
     // Back to the window (Remote SSH's only refresh), or events were lost.
     const catchUp = (): void => {
-      if (document.visibilityState === 'visible') treeLive.onFocus();
+      if (document.visibilityState === 'visible' && isPageActive()) treeLive.onFocus();
     };
     const offChanged = appLive.on(['ide_fs_changed'], (ev) => treeLive.apply(String(ev.client_id), (ev.dirs as string[] | undefined) ?? []));
     const offResync = appLive.onResync(() => treeLive.onResync());
     // Paused while hidden: the lease then lapses and the return to the window re-posts it.
     const beat = pollWhileVisible(() => treeLive.sync(true), { ms: LEASE_HEARTBEAT_MS, immediate: false });
+    const stopBeatSync = syncPollerWithPageActive(beat, isPageActive);
     window.addEventListener('focus', catchUp);
     document.addEventListener('visibilitychange', catchUp);
     return () => {
-      offChanged();
-      offResync();
-      beat.stop();
+      offChanged(); offResync(); stopBeatSync(); beat.stop();
       window.removeEventListener('focus', catchUp);
       document.removeEventListener('visibilitychange', catchUp);
       if (leaseTimer) clearTimeout(leaseTimer);
@@ -665,7 +664,7 @@
               {@const dirtyDir = meta?.dirtyDir ?? false}
               <!-- WebKit can apply the lazy stylesheet after first paint. Reserve
                    the virtualizer's row and hit target before a pointer lands. -->
-              <div class="tree-row side-row" style:block-size="{ROW_H}px" class:active={!node.isProjectRoot && ide.activePath === node.entry.path} class:selected={!node.isProjectRoot && ide.activePath === node.entry.path} class:is-root={Boolean(node.isProjectRoot)} role="none" style:--tree-depth={node.depth} data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}>
+              <div class="tree-row side-row has-acts" style:block-size="{ROW_H}px" class:active={!node.isProjectRoot && ide.activePath === node.entry.path} class:selected={!node.isProjectRoot && ide.activePath === node.entry.path} class:is-root={Boolean(node.isProjectRoot)} role="none" style:--tree-depth={node.depth} data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}>
                 <button type="button" class="tree-item side-row-main" style:min-block-size="0" style:block-size="100%" data-side-row dir="ltr" role="treeitem" aria-describedby={dirtyDir || gitLetter ? treeId + '-' + rowIndex : undefined} aria-level={node.depth + 1} aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path} tabindex={rowKey(node) === mountedTabStopKey ? 0 : -1} data-tree-key={rowKey(node)} onfocus={() => (focusKey = rowKey(node))} aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined} data-ignored={node.entry.ignored ? 'true' : undefined} aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined} onclick={(e) => onNodeClick(node, e)} ondblclick={() => node.entry.kind !== 'dir' && void ide.openFile(node.entry.path, { preview: false })} onkeydown={(e) => onNodeKeyDown(e, node, rowIndex)} oncontextmenu={(e) => openNodeMenu(e, node)} use:rowMenu title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}>
                   {#if node.isProjectRoot}
                     <span class="tree-chevron"><Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} noflip /></span>

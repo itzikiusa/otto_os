@@ -14,6 +14,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { keyContext } from '../../lib/keys';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { lazyModule } from '../../lib/lazyModule';
   import { plural } from '../../lib/plural';
   import { router } from '../../lib/router.svelte';
@@ -409,35 +410,31 @@
     });
   });
 
+  const isPageActive = usePageActive();
   $effect(() => {
+    if (!isPageActive()) { ide.suspendOnPageLeave(); return; }
     let cleanup: (() => void) | null = null;
     let disposed = false;
     void loadShellMenus().then((m) => {
       if (disposed) return;
-      cleanup = registry.register(
-        'ide',
-        m.buildIdePaletteCommands({
-          onAttachFolder: () => (folderPickerMode = 'attach'),
-          onTriggerAgent: () => triggerAgentShortcut(),
-        }),
-      );
+      cleanup = registry.register('ide', m.buildIdePaletteCommands({
+        onAttachFolder: () => (folderPickerMode = 'attach'),
+        onTriggerAgent: () => triggerAgentShortcut(),
+      }));
     });
-    return () => {
-      disposed = true;
-      cleanup?.();
-    };
+    return () => { disposed = true; cleanup?.(); };
   });
 
   $effect(() => {
+    if (!isPageActive()) return;
     const claim = (e: KeyboardEvent): boolean =>
       handleIdeChord(e, ui.overlayOpen, () => pageNav.toggle?.(), () => triggerAgentShortcut());
     keyContext.pageChords = claim;
-    return () => {
-      if (keyContext.pageChords === claim) keyContext.pageChords = null;
-    };
+    return () => { if (keyContext.pageChords === claim) keyContext.pageChords = null; };
   });
 
   $effect(() => {
+    if (!isPageActive()) return;
     let lastShiftUp = 0;
     let shiftDirty = false;
     const onKeyDown = (e: KeyboardEvent): void => {

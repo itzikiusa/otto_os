@@ -300,21 +300,33 @@ pub async fn run_claimed(ctx: ServerCtx, change: DatabaseChange, auth: AuthConte
                 let execution=ctx.db_explorer.execute_approved_change(&change.id,&attempt.id,&auth.effective_user.id);
                 tokio::pin!(execution);
                 let mut interval=tokio::time::interval(std::time::Duration::from_millis(500));
+                interval.reset();
+                let (mut seen_rev,mut seen_group)=(otto_rbac::tokens::revocation_generation(),otto_state::resource_access::group_membership_generation());
+                let mut seen_policy_rev:Option<i64>=sqlx::query_scalar("SELECT revision FROM resource_access_policies WHERE resource_kind='connection' AND resource_id=?").bind(&attempt.connection_id).fetch_optional(&ctx.pool).await.ok().flatten();
+                let mut last_policy_check=std::time::Instant::now();
                 let (success,completed)=loop {
                     tokio::select! {
                         result=&mut execution=>break match result {Ok(result)=>{let (ok,n)=result_progress(&result);(ok,Some(n))},Err(_)=>(false,None)},
                         _=interval.tick()=>{
+                            let (rev_gen,group_gen)=(otto_rbac::tokens::revocation_generation(),otto_state::resource_access::group_membership_generation());
+                            let mut changed=rev_gen!=seen_rev||group_gen!=seen_group;
+                            if !changed && last_policy_check.elapsed()>=std::time::Duration::from_secs(5) {
+                                last_policy_check=std::time::Instant::now();
+                                let cur_rev:Option<i64>=sqlx::query_scalar("SELECT revision FROM resource_access_policies WHERE resource_kind='connection' AND resource_id=?").bind(&attempt.connection_id).fetch_optional(&ctx.pool).await.ok().flatten();
+                                changed=cur_rev!=seen_policy_rev;
+                                seen_policy_rev=cur_rev;
+                            }
+                            if !changed { continue; }
+                            (seen_rev,seen_group)=(rev_gen,group_gen);
                             let eligible:Result<()>=async {
                                 executor_token_holds(ctx.authenticator.authenticate(&token).await,&auth)?;
                                 let author=UsersRepo::new(ctx.pool.clone()).get(&current.author_id).await?;
                                 authorize(&ctx,&author,&current.targets,"change_submit").await?;
-                                authorize(&ctx,&approver,&current.targets,"change_approve").await
+                                authorize(&ctx,&approver,&current.targets,"change_approve").await?;
+                                Ok(())
                             }.await;
                             if eligible.is_err() {
                                 let _=repo.request_cancel(&current,&auth.effective_user.id,&auth.real_user.id).await;
-                                // The DB adapter observes the invalidated claim
-                                // and attempts native cancellation. Unknown is
-                                // retained when interruption cannot be confirmed.
                                 let _=tokio::time::timeout(std::time::Duration::from_secs(5),&mut execution).await;
                                 break (false,None);
                             }
