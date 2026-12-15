@@ -115,59 +115,33 @@ pub async fn search(
     } else {
         vec![]
     };
-    let sql_fut = futures_util::future::join_all(
-        otto_state::search::Source::ALL
-            .into_iter()
-            .filter(|s| can(s.feature()))
-            .map(|source| {
+    use otto_state::search::Source;
+    let sql_fut =
+        futures_util::future::join_all(Source::ALL.into_iter().filter(|s| can(s.feature())).map(
+            |source| {
                 let (pool, q) = (ctx.pool.clone(), q.clone());
                 let wss = match source {
-                    otto_state::search::Source::ApiRequest => api_reach.clone(),
+                    Source::ApiRequest => api_reach.clone(),
                     _ => vec![ws_id.clone()],
                 };
                 async move {
-                    let mut rows = if wss.len() <= 1 {
-                        if let Some(ws) = wss.first() {
-                            otto_state::search::search(&pool, source, ws, &q, CAP)
-                                .await
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        let per_ws = futures_util::future::join_all(wss.iter().map(|ws| {
-                            let (pool, q) = (pool.clone(), q.clone());
-                            async move {
-                                otto_state::search::search(&pool, source, ws, &q, CAP)
-                                    .await
-                                    .unwrap_or_default()
-                            }
-                        }))
-                        .await;
-                        let mut out = Vec::with_capacity(CAP);
-                        for found in per_ws {
-                            out.extend(found);
-                            if out.len() >= CAP {
-                                out.truncate(CAP);
-                                break;
-                            }
-                        }
-                        out
-                    };
-                    rows.truncate(CAP);
+                    let per_ws = futures_util::future::join_all(
+                        wss.iter()
+                            .map(|ws| otto_state::search::search(&pool, source, ws, &q, CAP)),
+                    )
+                    .await;
                     let actions: &[&str] = match source {
-                        otto_state::search::Source::Story => {
-                            &["open", "send-to-agent", "copy-context"]
-                        }
-                        otto_state::search::Source::Workflow => &["open", "rerun"],
-                        otto_state::search::Source::ApiRequest => {
-                            &["open", "rerun", "send-to-agent"]
-                        }
-                        otto_state::search::Source::Repo => &["open", "review"],
-                        otto_state::search::Source::Canvas => &["Open in Canvas"],
+                        Source::Story => &["open", "send-to-agent", "copy-context"],
+                        Source::Workflow => &["open", "rerun"],
+                        Source::ApiRequest => &["open", "rerun", "send-to-agent"],
+                        Source::Repo => &["open", "review"],
+                        Source::Canvas => &["Open in Canvas"],
                         _ => &["open", "send-to-agent"],
                     };
-                    rows.into_iter()
+                    per_ws
+                        .into_iter()
+                        .flat_map(Result::unwrap_or_default)
+                        .take(CAP)
                         .map(|row| Scored {
                             score: row.score,
                             updated_at: row.updated_at,
@@ -181,8 +155,8 @@ pub async fn search(
                         })
                         .collect::<Vec<_>>()
                 }
-            }),
-    );
+            },
+        ));
 
     let can_product = can(Feature::Product);
     let mem_fut = async {
@@ -236,15 +210,11 @@ pub async fn search(
                     limit: CAP,
                     ..Default::default()
                 };
+                let opts = otto_vault::types::SearchOpts {
+                    include_snippets: false,
+                };
                 vault
-                    .search_with_opts(
-                        ws.as_str(),
-                        v.id,
-                        &req,
-                        otto_vault::types::SearchOpts {
-                            include_snippets: false,
-                        },
-                    )
+                    .search_with_opts(ws.as_str(), v.id, &req, opts)
                     .await
                     .unwrap_or_default()
                     .into_iter()
