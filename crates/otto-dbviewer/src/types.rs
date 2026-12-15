@@ -3228,4 +3228,30 @@ mod tests {
             "__ch_session_id must not fragment ClickHouse cache_key"
         );
     }
+
+    #[test]
+    fn perf_guard_clickhouse_cache_key_invariant_across_session_params() {
+        let mut cfg = ResolvedConfig {
+            lifecycle: None,
+            engine: Engine::Clickhouse,
+            host: "127.0.0.1".into(),
+            port: 8123,
+            user: Some("default".into()),
+            password: None,
+            database: Some("analytics".into()),
+            tls: Default::default(),
+            params: serde_json::json!({}),
+        };
+        let baseline = cfg.cache_key();
+        cfg.params = serde_json::json!({
+            "__ch_session": "s-1",
+            "__ch_session_continued": true,
+            "__ch_session_id": "id-1",
+        });
+        assert_eq!(
+            cfg.cache_key(),
+            baseline,
+            "transient ClickHouse session params must not invalidate cache_key"
+        );
+    }
 }

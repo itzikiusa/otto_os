@@ -928,3 +928,108 @@ async fn w2_empirical_benchmark_real_repos() {
         merged_before_ms / merged_after_ms.max(0.001),
     );
 }
+
+#[tokio::test]
+async fn perf_guard_focus_prs_168_bitbucket_repos_uses_at_most_2_http_calls() {
+    crate::focus_prs::invalidate_all();
+    let (_pool, ctx, user, ws_id) = setup_ctx().await;
+    let server = MockServer::start().await;
+    crate::providers::client::enable_cache_for_tests(&server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uuid": "{u-guard}",
+            "account_id": "acc-guard",
+            "display_name": "Guard",
+            "nickname": "guard"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/workspaces/guard-ws/pullrequests/%7Bu-guard%7D"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "values": [{
+                "id": 77,
+                "title": "Guard PR",
+                "state": "OPEN",
+                "author": { "uuid": "{u-guard}", "display_name": "Guard" },
+                "source": { "branch": { "name": "feat/guard" }, "commit": { "hash": "abcdef123456" } },
+                "destination": {
+                    "branch": { "name": "main" },
+                    "repository": { "slug": "svc-000", "full_name": "guard-ws/svc-000" }
+                },
+                "updated_on": "2026-12-15T10:00:00+00:00",
+                "created_on": "2026-12-15T09:00:00+00:00",
+                "links": { "html": { "href": "https://bitbucket.org/guard-ws/svc-000/pull-requests/77" } },
+                "participants": []
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let account = ctx
+        .store()
+        .create_account(NewGitAccount {
+            user_id: user.0.id.clone(),
+            provider: GitProviderKind::Bitbucket,
+            label: "BB Guard".into(),
+            username: "guard@example.com".into(),
+            token_ref: "bb-ref".into(),
+            api_base_url: None,
+            namespace: Some("guard-ws".into()),
+            token_expires_at: None,
+        })
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..168 {
+        let slug = format!("svc-{i:03}");
+        let dir = tmp.path().join(&slug);
+        std::fs::create_dir(&dir).unwrap();
+        ctx.store()
+            .create_repo(NewRepo {
+                workspace_id: ws_id.clone(),
+                path: dir.to_string_lossy().into_owned(),
+                name: slug.clone(),
+                remote_url: Some(format!("https://bitbucket.org/guard-ws/{slug}.git")),
+                provider: Some(GitProviderKind::Bitbucket),
+                git_account_id: Some(account.id.clone()),
+            })
+            .await
+            .unwrap();
+    }
+
+    // 4 concurrent callers coalesce through SingleFlight: <= 2 HTTP calls total (/user + /workspaces/.../pullrequests).
+    let base = server.uri();
+    let (r1, r2, r3, r4) = tokio::join!(
+        crate::focus_prs::aggregate_focus_prs(Arc::clone(&ctx), user.clone(), false, Some(&base)),
+        crate::focus_prs::aggregate_focus_prs(Arc::clone(&ctx), user.clone(), false, Some(&base)),
+        crate::focus_prs::aggregate_focus_prs(Arc::clone(&ctx), user.clone(), false, Some(&base)),
+        crate::focus_prs::aggregate_focus_prs(Arc::clone(&ctx), user.clone(), false, Some(&base)),
+    );
+    for r in [r1, r2, r3, r4] {
+        let resp = r.unwrap();
+        assert_eq!(resp.checked_repos, 168);
+        assert_eq!(resp.rows.len(), 1);
+    }
+    let received = server.received_requests().await.unwrap();
+    assert!(
+        received.len() <= 2,
+        "168 Bitbucket repos + 4 concurrent callers must use <= 2 HTTP calls, got {}",
+        received.len()
+    );
+
+    // Warm SWR hit makes 0 additional HTTP calls.
+    let warm = crate::focus_prs::aggregate_focus_prs(ctx, user, false, Some(&base))
+        .await
+        .unwrap();
+    assert_eq!(warm.rows.len(), 1);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        received.len(),
+        "warm Focus PR cache hit must make 0 additional HTTP calls"
+    );
+}

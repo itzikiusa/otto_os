@@ -685,3 +685,78 @@ pub fn fold_window<'a>(
         });
     }
 }
+
+#[cfg(test)]
+mod perf_guard_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn perf_guard_transcript_byte_cursor_tail_reads_bounded_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse-subagent.jsonl");
+
+        // Build a synthetic >24 MiB sparse transcript with valid Claude turns
+        // near 20 MiB and 24 MiB. An O(N) full-file scan would read >24 MiB;
+        // O(1) byte-offset tail + "Load earlier" must read <= 2 * WINDOW_BYTES.
+        let mut f = std::fs::File::create(&path).unwrap();
+        let make_turn = |n: usize| -> String {
+            format!(
+                "{{\"type\":\"user\",\"uuid\":\"u{n}\",\"timestamp\":\"2026-12-15T10:00:{:02}Z\",\"message\":{{\"role\":\"user\",\"content\":\"question {n}\"}}}}\n\
+                 {{\"type\":\"assistant\",\"uuid\":\"a{n}\",\"timestamp\":\"2026-12-15T10:00:{:02}Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"answer {n}\"}}]}}}}\n",
+                n % 60,
+                n % 60,
+            )
+        };
+        f.seek(SeekFrom::Start(18 * 1024 * 1024)).unwrap();
+        f.write_all(b"\n").unwrap();
+        for n in 0..8 {
+            f.write_all(make_turn(n).as_bytes()).unwrap();
+        }
+        f.seek(SeekFrom::Start(24 * 1024 * 1024)).unwrap();
+        f.write_all(b"\n").unwrap();
+        for n in 100..112 {
+            f.write_all(make_turn(n).as_bytes()).unwrap();
+        }
+        f.flush().unwrap();
+
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!(file_len > 24 * 1024 * 1024);
+
+        let tail = fold_window_cursor(
+            Provider::Claude,
+            &path,
+            FoldOpts::default(),
+            None,
+            WINDOW_BYTES,
+        )
+        .unwrap();
+        let tail_span = tail.end - tail.start;
+        assert!(
+            tail_span <= 2 * WINDOW_BYTES,
+            "cold tail window span {tail_span} exceeded 2 * WINDOW_BYTES"
+        );
+        let base_byte = tail
+            .base_byte
+            .expect("cold tail on >24 MiB file must return O(1) byte cursor");
+        assert!(
+            base_byte >= 20 * 1024 * 1024,
+            "cold tail must seek near EOF instead of byte 0 (got {base_byte})"
+        );
+
+        let earlier = fold_window_cursor(
+            Provider::Claude,
+            &path,
+            FoldOpts::default(),
+            Some(WindowCursor::Byte(base_byte)),
+            WINDOW_BYTES,
+        )
+        .unwrap();
+        let earlier_span = earlier.end - earlier.start;
+        assert!(
+            earlier_span <= 2 * WINDOW_BYTES,
+            "Load earlier window span {earlier_span} exceeded 2 * WINDOW_BYTES"
+        );
+        assert!(earlier.end <= base_byte);
+    }
+}

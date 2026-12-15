@@ -615,4 +615,32 @@ mod tests {
         writer.close().await.unwrap();
         let _ = tokio::fs::remove_dir_all(temp).await;
     }
+
+    #[test]
+    fn perf_guard_agy_stat_paths_touches_only_dirty_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        // Create 60 conversation .db files on disk, but report only 1 dirty .db-wal event.
+        let mut all_dbs = Vec::with_capacity(60);
+        for i in 0..60usize {
+            let p = dir.path().join(format!("conv-{i:03}.db"));
+            std::fs::write(&p, vec![b'x'; 256]).unwrap();
+            all_dbs.push(p);
+        }
+        let dirty_wal = PathBuf::from(format!("{}-wal", all_dbs[7].display()));
+        std::fs::write(&dirty_wal, b"wal-bytes").unwrap();
+
+        // Passing duplicate dirty paths (.db + .db-wal + unrelated file) deduplicates to 1 DB
+        // (<= 2 metadata stats, <= 4 total, never O(N=60) directory walk).
+        let got = stat_paths(vec![
+            all_dbs[7].clone(),
+            dirty_wal,
+            dir.path().join("ignored.tmp"),
+        ]);
+        assert_eq!(
+            got.len(),
+            1,
+            "stat_paths must deduplicate and scope to dirty DB only"
+        );
+        assert_eq!(got[0].0, all_dbs[7]);
+    }
 }

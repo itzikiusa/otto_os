@@ -2836,4 +2836,29 @@ mod tests {
         let u = tc.usage.unwrap();
         assert_eq!((u.input, u.output, u.cache_read), (300, 50, 700));
     }
+
+    #[test]
+    fn perf_guard_seen_keys_dirty_chunk_payload_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = SeenKeys::load(dir.path().join("seen.json"), 10_000);
+        for i in 0..5_000usize {
+            seen.insert(&format!("msg_{i:05}:req_{i:05}"));
+        }
+        seen.checkpoint_committed();
+
+        // Adding 1 new key among 5,000 existing keys must emit <= 2 dirty chunks
+        // and serialize <= 32 KiB (vs full O(N) snapshot).
+        assert!(seen.insert("msg_05000:req_05000"));
+        let (_off, chunks) = seen.take_dirty_chunks();
+        assert!(
+            chunks.len() <= 2,
+            "1-key delta must dirty <= 2 chunks, got {}",
+            chunks.len()
+        );
+        let payload_bytes = serde_json::to_vec(&chunks).unwrap().len();
+        assert!(
+            payload_bytes <= 32 * 1024,
+            "1-key dirty chunk payload {payload_bytes} B exceeded 32 KiB cap"
+        );
+    }
 }

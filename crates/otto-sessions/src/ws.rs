@@ -4689,6 +4689,22 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn perf_guard_ws_snapshot_concurrency_and_shallow_attach_caps() {
+        const { assert!(SNAPSHOT_CONCURRENCY >= 12) };
+        assert_eq!(
+            requested_snapshot_lines(4000, true),
+            otto_pty::SHALLOW_MIRROR_SCROLLBACK,
+            "viewport_only attach must clamp 4000-line requests to shallow mirror cap"
+        );
+        assert_eq!(
+            shallow_resync_lines(4000),
+            otto_pty::SHALLOW_MIRROR_SCROLLBACK,
+            "shallow resync must clamp deep requests to 0-IPC mirror depth"
+        );
+        assert_eq!(requested_snapshot_lines(0, true), 0);
+    }
+
     /// W2-A1: a mid-flight `grid_revision` tick during a deep (4,000-line)
     /// snapshot must NOT discard the deep snapshot and re-request another
     /// 4,000-line snapshot; it delivers the deep snapshot, updates the grid,

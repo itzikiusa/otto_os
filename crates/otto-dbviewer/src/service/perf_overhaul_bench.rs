@@ -693,3 +693,70 @@ async fn bench_t1_t2_t3_enforced_40ms_rtt_proof() {
         t3_1_http_ms
     );
 }
+
+#[tokio::test]
+async fn perf_guard_warm_capabilities_and_schema_zero_rtt() {
+    let raw_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    otto_state::migrator().run(&raw_pool).await.unwrap();
+    let pool = DbPool::from(raw_pool);
+    let users = otto_state::UsersRepo::new(pool.clone());
+    let u = users
+        .create("guard_root", "", "Guard Root", true)
+        .await
+        .unwrap();
+    let conns = ConnectionsRepo::new(pool.clone());
+    let conn = conns
+        .create(otto_state::NewConnection {
+            workspace_id: None,
+            name: "guard-mysql".into(),
+            kind: ConnectionKind::Mysql,
+            params: json!({"host": "127.0.0.1", "port": 3306}),
+            secret_ref: None,
+            first_command: None,
+            section_id: None,
+            environment: Environment::Dev,
+            read_only: false,
+            created_by: u.id.clone(),
+        })
+        .await
+        .unwrap();
+    let mut svc = DbViewerService::new(conns, Arc::new(NoSecrets), DbExplorerRepo::new(pool));
+    let drv = Arc::new(LatencyMysqlDriver::new(0));
+    svc.registry.set_for_test(Engine::Mysql, drv.clone());
+
+    // 1. Cold schema_root warms schema_roots + cached no_backslash_escapes (1 RTT).
+    let (roots, _) = svc.schema_root_with_version(&conn.id, &u.id).await.unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(drv.take_rtts(), 1);
+
+    // 2. Warm capabilities() executes 0 driver RTTs.
+    let caps = svc.capabilities(&conn.id, &u.id).await.unwrap();
+    assert!(caps.sql);
+    assert_eq!(
+        drv.take_rtts(),
+        0,
+        "warm capabilities() must execute 0 driver RTTs"
+    );
+
+    // 3. Second schema_children() within TTL executes 0 driver RTTs.
+    let first = svc
+        .schema_children(&conn.id, &u.id, "db:shop", None)
+        .await
+        .unwrap();
+    assert!(!first.is_empty());
+    assert_eq!(drv.take_rtts(), 1);
+    let second = svc
+        .schema_children(&conn.id, &u.id, "db:shop", None)
+        .await
+        .unwrap();
+    assert_eq!(second.len(), first.len());
+    assert_eq!(
+        drv.take_rtts(),
+        0,
+        "warm schema_children() within TTL must execute 0 driver RTTs"
+    );
+}

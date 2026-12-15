@@ -697,3 +697,69 @@ async fn concurrent_reads_stay_under_the_machine_wide_cap() {
         .unwrap();
     assert!(peak <= cap, "peak {peak} > cap {cap}");
 }
+
+#[tokio::test]
+async fn perf_guard_warm_git_caches_zero_spawns() {
+    let f = Fixture::new();
+
+    // 1. Warm worktree_cache: 0 git spawns on cached read.
+    let wt_id = format!("perf-guard-wt-{}", otto_core::new_id());
+    let _cold_wt = crate::worktree_cache::get_nonblocking(&wt_id, &f.git)
+        .await
+        .unwrap();
+    let _ = f.take_fg();
+    let _warm_wt = crate::worktree_cache::get_nonblocking(&wt_id, &f.git)
+        .await
+        .unwrap();
+    assert!(
+        f.take_fg().is_empty(),
+        "warm worktree_cache hit must spawn 0 git processes"
+    );
+
+    // 2. Warm push_target and pull_mode: 0 git spawns on mtime-cached read.
+    let _ = f.git.push_target().await.unwrap();
+    let _ = f.git.pull_mode_config().await;
+    let _ = f.take_fg();
+    let _ = f.git.push_target().await.unwrap();
+    let _ = f.git.pull_mode_config().await;
+    assert!(
+        f.take_fg().is_empty(),
+        "warm push_target + pull_mode must spawn 0 git processes"
+    );
+
+    // 3. Warm refs_summary and log_fast: 0 git spawns.
+    let _ = crate::plumbing::refs_summary(f.repo.clone(), None)
+        .await
+        .unwrap();
+    let _ = crate::plumbing::log_fast(f.repo.clone(), 50, 0, true, None)
+        .await
+        .unwrap();
+    let _ = f.take_fg();
+    let _ = crate::plumbing::refs_summary(f.repo.clone(), None)
+        .await
+        .unwrap();
+    let _ = crate::plumbing::log_fast(f.repo.clone(), 50, 0, true, None)
+        .await
+        .unwrap();
+    assert!(
+        f.take_fg().is_empty(),
+        "warm refs_summary + log_fast must spawn 0 git processes"
+    );
+
+    // 4. Write-seeded status_cache suppresses self-echo and serves warm hit with 0 git spawns.
+    let st_key = format!("perf-guard-st-{}", otto_core::new_id());
+    crate::status_cache::set_watched(&st_key, true);
+    let _ = crate::status_cache::seed_after_write(&st_key, &f.git).await;
+    let _ = f.take_fg();
+    assert!(
+        crate::status_cache::is_self_echo(&st_key, &f.repo.join(".git")),
+        "write-seeded status_cache must suppress immediate .git/index self-echo"
+    );
+    let _ = crate::status_cache::status_body(&st_key, &f.git)
+        .await
+        .unwrap();
+    assert!(
+        f.take_fg().is_empty(),
+        "warm status_cache hit must spawn 0 git processes"
+    );
+}

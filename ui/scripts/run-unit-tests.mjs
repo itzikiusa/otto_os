@@ -132,7 +132,7 @@ function runWorker(label, args) {
  *  run by fast PR/main CI (`--critical`). Full unit coverage stays in
  *  `npm run test:unit` (default) and `ci-full.yml`. */
 const CRITICAL_UNIT_RE =
-  /^unit\/(?:auth|boot|deepLink|e2e|events|nav|router|shell|sidebar|storage|workspace)/i;
+  /^unit\/(?:auth|boot|deepLink|e2e|events|nav|perfGuards|router|shell|sidebar|storage|workspace)/i;
 
 async function runAll({ critical = false } = {}) {
   const started = performance.now();

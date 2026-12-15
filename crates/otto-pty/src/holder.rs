@@ -1922,6 +1922,28 @@ mod tests {
         assert!(matches!(drained[4], ControlOp::Resize(90, 30)));
     }
 
+    #[test]
+    fn perf_guard_coalesced_resize_15_to_1() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..15u16 {
+            tx.send(ControlOp::Resize(80 + i * 4, 24 + (i % 5)))
+                .unwrap();
+        }
+        drop(tx);
+
+        let mut carry = None;
+        let mut applied = Vec::new();
+        while let Some(op) = recv_coalesced_control_op(&rx, &mut carry) {
+            applied.push(op);
+        }
+        assert_eq!(
+            applied.len(),
+            1,
+            "15 back-to-back resizes must coalesce into 1 applied resize"
+        );
+        assert!(matches!(applied[0], ControlOp::Resize(136, 28)));
+    }
+
     #[tokio::test]
     async fn snapshot_request_drains_live_output_without_duplicating_snapshot() {
         let handle = PtyHandle::spawn(&CommandSpec {

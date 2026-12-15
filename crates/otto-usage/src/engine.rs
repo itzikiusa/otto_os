@@ -4926,6 +4926,30 @@ mod writer_policy_tests {
             "shutdown during deferred ClickHouse window must return immediately"
         );
     }
+
+    #[tokio::test]
+    async fn perf_guard_query_rows_if_running_zero_clickhouse_boot_wakes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = UsageConfig {
+            enabled: true,
+            retention_days: 30,
+            clickhouse_path: Some("/nonexistent/clickhouse-perf-guard".into()),
+            ..UsageConfig::default()
+        };
+        let engine =
+            UsageEngine::start_deferred(cfg, tmp.path().to_path_buf(), Duration::from_secs(60))
+                .await;
+        let res = engine.query_rows_if_running("SELECT 1").await.unwrap();
+        assert!(
+            res.is_none(),
+            "query_rows_if_running must return None while ClickHouse is deferred/parked"
+        );
+        assert!(
+            !engine.initial_init_done.load(Ordering::Acquire),
+            "query_rows_if_running must trigger 0 ClickHouse boot wakes"
+        );
+        engine.shutdown().await;
+    }
 }
 
 fn journal_error(e: sqlx::Error) -> otto_core::Error {

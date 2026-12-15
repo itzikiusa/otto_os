@@ -921,4 +921,37 @@ mod tests {
         assert!(fks.contains("kcu.table_schema = 'shopdb'"));
         assert!(fks.contains("kcu.table_name = 'orders'"));
     }
+
+    #[test]
+    fn perf_guard_mysql_static_folders_and_unprepared_catalog_sql() {
+        // 0-RTT db:<name> folder expand returns all 5 static folders directly.
+        let folders = static_db_folders(&NodePath::parse("db:shop"));
+        assert_eq!(folders.len(), 5);
+        assert_eq!(folders[0].id, "db:shop/folder:tables");
+
+        // Unprepared COM_QUERY catalog SQL uses 0 `?` prepared placeholders (0 COM_STMT_PREPARE)
+        // and neutralizes single-quote, backslash, NUL, and SQL-comment breakouts.
+        let req = ObjectSearchReq {
+            q: "a' OR 1=1 --".into(),
+            schema: Some("db\\x\0".into()),
+            scope: "schema".into(),
+            kinds: Vec::new(),
+            limit: 25,
+        };
+        for sql in [
+            search_objects_sql(&req),
+            columns_of_sql("shop", "orders'; --", Some("col\\x")),
+            objects_in_folder_sql("shop", "BASE TABLE", None, false),
+            object_fks_sql("shop", "orders"),
+            db_routine_trigger_counts_sql("shop"),
+        ] {
+            assert!(
+                !sql.contains('?'),
+                "catalog SQL must use unprepared COM_QUERY without `?` bind placeholders: {sql}"
+            );
+            assert!(!sql.contains('\0'));
+        }
+        assert!(escape_sql_literal("foo\\'; --").starts_with("CONVERT(X'"));
+        assert_eq!(escape_sql_literal("a'b"), "'a''b'");
+    }
 }

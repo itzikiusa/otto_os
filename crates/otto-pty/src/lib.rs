@@ -3083,4 +3083,69 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[test]
+    fn perf_guard_shallow_mirror_attach_zero_holder_ipc() {
+        // Mirror with shallow scrollback serves 8 concurrent attaches in RAM
+        // with 0 holder IPCs and bounded formatted payload (<= 16 KiB each).
+        const { assert!(SHALLOW_MIRROR_SCROLLBACK <= 128) };
+        let mirror = Mirror::new(120, 36, RingBuffer::new(200, 8192));
+        {
+            let mut parser = lock_unpoisoned(&mirror.parser);
+            for i in 0..200 {
+                parser.process(format!("agent-line-{i:04}: ok\r\n").as_bytes());
+            }
+        }
+        for _ in 0..8 {
+            let (capture, _rx) = mirror.capture_and_subscribe();
+            let payload = capture.format(SHALLOW_MIRROR_SCROLLBACK);
+            assert!(
+                payload.len() <= 16 * 1024,
+                "shallow mirror payload too large: {} bytes",
+                payload.len()
+            );
+            assert!(String::from_utf8_lossy(&payload).contains("agent-line-0199"));
+        }
+    }
+
+    #[test]
+    fn perf_guard_vt100_rewrap_bounded_scrollback_rows() {
+        // 4,000-line scrollback resized across 15 width-changing steps must keep
+        // deep scrollback rows intact (bounded tail rewrap, <= 200 scrollback rows)
+        // and reflow cleanly on subsequent height growth.
+        let mut p = vt100::Parser::new(nz(40), nz(160), EMULATOR_SCROLLBACK_LINES);
+        let seg: String = (0..16).map(|k| format!("s{k:02}_xxxx")).collect();
+        for i in 0..EMULATOR_SCROLLBACK_LINES {
+            p.process(format!("L{i:04} {seg}\r\n").as_bytes());
+        }
+        p.process(b"$ ready");
+        for step in 0..15usize {
+            let cols = match step % 3 {
+                0 => 100,
+                1 => 140,
+                _ => 120,
+            };
+            p.screen_mut().set_size(nz(40), nz(cols));
+        }
+        let hist = p
+            .screen()
+            .scrollback_rows_formatted(EMULATOR_SCROLLBACK_LINES);
+        assert!(
+            hist.contains("L0250 "),
+            "deep scrollback lost across 15 resizes"
+        );
+        assert!(
+            hist.contains("L2000 "),
+            "middle scrollback lost across 15 resizes"
+        );
+        assert!(
+            hist.contains("L3950 "),
+            "recent scrollback lost across 15 resizes"
+        );
+        assert!(p.screen().contents().contains("$ ready"));
+
+        // Height-only growth pulls deep rows cleanly without panicking or truncating.
+        p.screen_mut().set_size(nz(240), nz(120));
+        assert_eq!(p.screen().size(), (nz(240), nz(120)));
+    }
 }

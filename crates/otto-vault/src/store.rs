@@ -2180,4 +2180,75 @@ mod fts_map_tests {
         assert!(fts_rows(&s, 7).await.is_empty());
         assert!(fts_hits(&s, 7, "\"newer\"").await.is_empty());
     }
+
+    #[tokio::test]
+    async fn perf_guard_vault_queries_zero_full_scan() {
+        let s = Store::new(otto_state::db::test_pool().await);
+        let dst_base = "substr(lower(l.dst_path), length(rtrim(lower(l.dst_path), replace(lower(l.dst_path), '/', ''))) + 1)";
+        let raw_base = "substr(lower(trim(l.raw_target)), length(rtrim(lower(trim(l.raw_target)), replace(lower(trim(l.raw_target)), '/', ''))) + 1)";
+        let raw_unqual = "substr(lower(trim(raw_target)), length(rtrim(lower(trim(raw_target)), replace(lower(trim(raw_target)), '/', ''))) + 1)";
+
+        let queries = [
+            (
+                "links_mentioning",
+                format!(
+                    "SELECT rowid, src_path, raw_target, dst_path \
+                     FROM vault_links INDEXED BY idx_vault_links_raw_base_lc \
+                     WHERE vault_id = 1 AND {raw_unqual} IN ('needle', 'needle.md', '', '.', '..') \
+                       AND instr(lower(raw_target), 'needle') > 0"
+                ),
+            ),
+            (
+                "links_to_exact",
+                format!(
+                    "SELECT n.path FROM vault_notes n WHERE n.vault_id = 1 AND n.path IN (\
+                        SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_dst_base_lc \
+                        WHERE l.vault_id = 1 AND l.dst_path IS NOT NULL AND {dst_base} = 'target.md' \
+                        UNION ALL \
+                        SELECT l.src_path FROM vault_links l INDEXED BY idx_vault_links_raw_base_lc \
+                        WHERE l.vault_id = 1 AND {raw_base} IN ('target', 'target.md') \
+                          AND lower(l.raw_target) IN ('target', 'target.md'))"
+                ),
+            ),
+            (
+                "stale_filter",
+                "SELECT n.path FROM vault_notes n WHERE n.vault_id = 1 \
+                 AND (lower(COALESCE(json_extract(n.frontmatter_json, '$.status'), '')) = 'stale' \
+                      OR lower(CAST(COALESCE(json_extract(n.frontmatter_json, '$.stale'), '') AS TEXT)) IN ('1', 'true') \
+                      OR (json_extract(n.frontmatter_json, '$.review_at') IS NOT NULL \
+                          AND trim(CAST(json_extract(n.frontmatter_json, '$.review_at') AS TEXT)) != ''))"
+                    .to_string(),
+            ),
+            (
+                "status_filter",
+                "SELECT n.path FROM vault_notes n WHERE n.vault_id = 1 \
+                 AND json_extract(n.frontmatter_json, '$.status') IS NOT NULL \
+                 AND json_extract(n.frontmatter_json, '$.status') != '' \
+                 AND lower(json_extract(n.frontmatter_json, '$.status')) = lower('draft')"
+                    .to_string(),
+            ),
+            (
+                "okf_type_filter",
+                "SELECT n.path FROM vault_notes n WHERE n.vault_id = 1 AND n.okf_type = 'rfc' COLLATE NOCASE"
+                    .to_string(),
+            ),
+        ];
+
+        for (name, sql) in queries {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(s.pool())
+                    .await
+                    .unwrap();
+            let joined: Vec<&str> = plan.iter().map(|(.., d)| d.as_str()).collect();
+            assert!(
+                !joined.iter().any(|d| d.contains("SCAN ")),
+                "vault query [{name}] regressed to full SCAN: {joined:?}"
+            );
+            assert!(
+                !joined.iter().any(|d| d.contains("USE TEMP B-TREE")),
+                "vault query [{name}] regressed to TEMP B-TREE: {joined:?}"
+            );
+        }
+    }
 }

@@ -1364,4 +1364,52 @@ mod tests {
         let second = journal.compact_native_ledger(cutoff_ms).await.unwrap();
         assert_eq!(second, CompactionStats::default());
     }
+
+    #[tokio::test]
+    async fn perf_guard_incremental_checkpoint_persist_bounded_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perf-guard-journal.sqlite3");
+        let journal = IngestionJournal::open(&path).await.unwrap();
+
+        // Seed 1,000 existing checkpoint_parts rows.
+        let mut cursors = serde_json::Map::new();
+        for i in 0..1_000usize {
+            cursors.insert(format!("/logs/session-{i:04}.jsonl"), json!(i * 1024));
+        }
+        journal
+            .commit(json!({"cursors": cursors}), &[])
+            .await
+            .unwrap();
+
+        // Measure total SQLite row changes across a 1-key incremental edit:
+        // must touch <= 3 rows and serialize <= 32 KiB.
+        let mut edits = CheckpointEdits::default();
+        edits.entries.push((
+            vec!["cursors".into(), "/logs/session-0001.jsonl".into()],
+            Some(json!(999_999)),
+        ));
+        let edit_bytes = serde_json::to_vec(&edits.entries).unwrap().len();
+        assert!(
+            edit_bytes <= 32 * 1024,
+            "1-key incremental edit payload {edit_bytes} B > 32 KiB"
+        );
+        let before_changes: i64 = sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(&journal.pool)
+            .await
+            .unwrap();
+        journal
+            .commit_with_edits(json!({}), edits, &[])
+            .await
+            .unwrap();
+        let after_changes: i64 = sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(&journal.pool)
+            .await
+            .unwrap();
+        let delta = after_changes - before_changes;
+        assert!(
+            delta <= 3,
+            "1-key incremental checkpoint commit mutated {delta} SQLite rows (must be <= 3)"
+        );
+        journal.close().await;
+    }
 }
