@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRemote, remoteComputerKey, remoteDisplayName, remoteSuggestion, remoteLabels, savedComputers, remoteFingerprint, serializeComputers, tailnetMacs } from '../src/lib/remoteComputer.ts';
+import { tailnetDirect, tailnetIPv4, isTailscaleServe, parseRemote, remoteComputerKey, remoteDisplayName, remoteSuggestion, remoteLabels, savedComputers, remoteFingerprint, serializeComputers, tailnetMacs } from '../src/lib/remoteComputer.ts';
 import { availableSections, filterSections } from '../src/modules/settings/sections.ts';
 
 const here = 'https://desk.example';
@@ -120,4 +120,22 @@ test('paired sign-in uses canonical v4 profile IDs only and keeps legacy formats
   }
   assert.deepEqual(savedComputers(JSON.stringify([{ ...legacy, profile }, { ...pair, profile }]), here), [legacy, pair]);
   assert.equal(serializeComputers([{ origin: bookmark, fingerprint: null, profile }]), JSON.stringify([bookmark]));
+});
+
+test('Serve trust is restricted to exact Tailscale HTTPS origins', () => {
+  assert.ok(isTailscaleServe('https://mac-1.tail42.ts.net'));
+  for (const other of [null, 'https://mac.ts.net', 'https://mac.tail42.ts.net:7701',
+    'https://mac.tail42.ts.net.attacker.invalid', 'https://user@mac.tail42.ts.net',
+    'https://-mac.tail42.ts.net', 'http://mac.tail42.ts.net']) assert.equal(isTailscaleServe(other), false);
+});
+
+test('direct IP discovery works with DNS disabled and filters offline and non-Mac peers', () => {
+  const mac = { name: 'studio', os: 'macOS', online: true, dns_name: null, ips: ['100.64.0.1'] };
+  for (const ip of ['100.63.1.1', '100.128.1.1', '100.64.1.999', '100.64.1.2@evil', '127.0.0.1']) {
+    assert.equal(tailnetIPv4([ip]), undefined);
+  }
+  assert.deepEqual(tailnetDirect({ self_ips: ['100.64.0.2'], devices: [
+    mac, mac, { ...mac, ips: ['100.64.0.2'] }, { ...mac, os: 'iOS', ips: ['100.65.1.1'] },
+    { ...mac, online: false, ips: ['100.65.1.2'] },
+  ] }, here), [{ name: 'studio', origin: 'https://100.64.0.1:7701' }]);
 });

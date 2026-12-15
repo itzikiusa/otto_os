@@ -119,8 +119,17 @@ pub async fn open_remote_pane(
         let (registered, ready) = oneshot::channel();
         view.with_webview(move |platform| {
             // SAFETY: a fresh, isolated, blank WKWebView on the main thread.
-            let isolated =
-                unsafe { room_trust::isolate_and_pin(platform.inner(), host, port, pin, checked) };
+            let isolated = unsafe {
+                room_trust::isolate_remote(
+                    platform.inner(),
+                    room_trust::ViewTrust::Pinned {
+                        host,
+                        port,
+                        fingerprint: pin,
+                        verified: checked,
+                    },
+                )
+            };
             let _ = registered.send(isolated);
         })
         .map_err(|_| PREPARE)?;

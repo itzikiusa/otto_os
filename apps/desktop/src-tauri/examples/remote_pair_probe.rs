@@ -1,5 +1,5 @@
 //! Run on macOS with an HTTPS origin and the listener's SHA-256 fingerprint.
-//! Exercise a private, hidden WebKit view against just the public health route.
+//! A hidden WebKit view loads public health (or the sign-in page with --login).
 //! No saved pairing, account, website data, or daemon invocation.
 #[allow(dead_code)]
 #[path = "../src/room_trust.rs"]
@@ -66,7 +66,17 @@ async fn check(
     window
         .with_webview(move |view| {
             // SAFETY: fresh WebKit view on the main thread.
-            let ok = unsafe { room_trust::isolate_and_pin(view.inner(), host, port, pin, checked) };
+            let ok = unsafe {
+                room_trust::isolate_remote(
+                    view.inner(),
+                    room_trust::ViewTrust::Pinned {
+                        host,
+                        port,
+                        fingerprint: pin,
+                        verified: checked,
+                    },
+                )
+            };
             let _ = registered.send(ok);
         })
         .map_err(|e| e.to_string())?;
@@ -78,7 +88,7 @@ async fn check(
     window.navigate(url).map_err(|e| e.to_string())?;
     connection::wait(verified, loaded).await?;
     eprintln!(
-        "certificate matched and health page committed after {:?}",
+        "certificate matched and page committed after {:?}",
         start.elapsed()
     );
     Ok(())
@@ -89,7 +99,9 @@ fn main() {
     let mut url = Url::parse(&origin).unwrap();
     assert_eq!(url.scheme(), "https");
     assert_eq!(url.origin().ascii_serialization(), origin);
-    url.set_path("/api/v1/health");
+    if !std::env::args().any(|arg| arg == "--login") {
+        url.set_path("/api/v1/health");
+    }
     let pin = room_trust::parse_fingerprint(&std::env::args().nth(2).expect("SHA-256 fingerprint"))
         .unwrap();
     let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());

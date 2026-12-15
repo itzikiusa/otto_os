@@ -134,13 +134,82 @@ pub async fn open_remote_otto(
     validate_caller(&webview)?;
     let (url, fingerprint) = pairing(&origin, &fingerprint)?;
     let store = profile_id(&url, &fingerprint, profile.as_deref())?;
+    open_window(app, webview, url, Some(fingerprint), store).await
+}
+
+// Serve terminates TLS before forwarding to Otto. Its rotating certificate
+// belongs to the exact MagicDNS host, independently of Otto's LAN leaf.
+fn serve_destination(origin: &str) -> Option<Url> {
+    let url = destination(origin)?;
+    let (machine, tailnet) = url.host_str()?.strip_suffix(".ts.net")?.split_once('.')?;
+    let label = |s: &str| {
+        (1..=63).contains(&s.len())
+            && !s.starts_with('-')
+            && !s.ends_with('-')
+            && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    };
+    (url.port().is_none() && label(machine) && label(tailnet)).then_some(url)
+}
+
+// Diagnostic only. A DNS test never grants trust or gates a successful
+// navigation (WebKit can use a different resolver).
+async fn resolves(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host, 443))).await {
+        Ok(Ok(mut ips)) => ips.next().is_some(),
+        _ => false,
+    }
+}
+
+#[tauri::command]
+pub async fn check_tailscale_dns(webview: tauri::Webview, origin: String) -> Result<bool, String> {
+    validate_caller(&webview)?;
+    let url = serve_destination(&origin).ok_or("Enter a Tailscale HTTPS address.")?;
+    Ok(resolves(&url).await)
+}
+
+#[tauri::command]
+pub async fn open_tailscale_otto(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    origin: String,
+) -> Result<(), String> {
+    validate_caller(&webview)?;
+    let url = serve_destination(&origin)
+        .ok_or("Use the HTTPS address from Phone access on the other Mac.")?;
+    open_window(app, webview, url, None, None).await
+}
+
+async fn open_window(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    url: Url,
+    fingerprint: Option<[u8; 32]>,
+    store: Option<[u8; 16]>,
+) -> Result<(), String> {
     install_delegate(&webview).await?;
-    let host = url
-        .host_str()
-        .ok_or(PREPARE)?
-        .trim_matches(['[', ']'])
-        .to_owned();
-    let port = url.port_or_known_default().ok_or(PREPARE)?;
+    let (trust, verified) = if let Some(fingerprint) = fingerprint {
+        let (checked, verified) = oneshot::channel();
+        let host = url
+            .host_str()
+            .ok_or(PREPARE)?
+            .trim_matches(['[', ']'])
+            .to_owned();
+        let port = url.port_or_known_default().ok_or(PREPARE)?;
+        (
+            room_trust::ViewTrust::Pinned {
+                host,
+                port,
+                fingerprint,
+                verified: checked,
+            },
+            Some(verified),
+        )
+    } else {
+        (room_trust::ViewTrust::System, None)
+    };
     let label = format!(
         "remote-otto-{}",
         NEXT_WINDOW.fetch_add(1, Ordering::Relaxed)
@@ -151,7 +220,7 @@ pub async fn open_remote_otto(
     let finished = Mutex::new(Some(finished));
 
     // about:blank is local to WebKit. No request to the target is issued
-    // until the per-view pin is registered and all IPC has been stripped.
+    // until the per-view trust policy is registered and all IPC has been stripped.
     let blank = Url::parse("about:blank").map_err(|_| PREPARE)?;
     let builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(blank))
         .title(format!("Otto — {}", url.origin().ascii_serialization()))
@@ -186,20 +255,29 @@ pub async fn open_remote_otto(
         }
     });
     let result: Result<(), &str> = async {
-        let (checked, verified) = oneshot::channel();
         let (registered, ready) = oneshot::channel();
         window
             .with_webview(move |platform| {
                 // SAFETY: fresh isolated WebKit view, running on the main thread.
                 let isolated = unsafe {
-                    room_trust::isolate_and_pin(platform.inner(), host, port, fingerprint, checked)
+                    room_trust::isolate_remote(platform.inner(), trust)
                 };
                 let _ = registered.send(isolated);
             })
             .map_err(|_| PREPARE)?;
         ready.await.map_err(|_| PREPARE)?.ok_or(PREPARE)?;
-        window.navigate(url).map_err(|_| UNREACHABLE)?;
-        connection::wait(verified, loaded).await?;
+        window.navigate(url.clone()).map_err(|_| UNREACHABLE)?;
+        if let Some(verified) = verified {
+            connection::wait(verified, loaded).await?;
+        } else {
+            // A same-origin document commits only after WebKit accepts TLS.
+            if !matches!(tokio::time::timeout(Duration::from_secs(30), loaded).await, Ok(Ok(()))) {
+                if !resolves(&url).await {
+                    return Err("This Mac couldn’t resolve the Tailscale name. Check Tailscale DNS settings on this Mac, then retry.");
+                }
+                return Err("The Tailscale name resolved, but WebKit couldn’t open the HTTPS page. Check the certificate and Phone access on the other Mac.");
+            }
+        }
         window.show().map_err(|_| PREPARE)?;
         let _ = window.set_focus();
         Ok(())
@@ -216,6 +294,23 @@ pub async fn open_remote_otto(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_accepts_only_canonical_magic_dns_https() {
+        assert!(serve_destination("https://mac-1.tail42.ts.net").is_some());
+        for other in [
+            "http://mac.tail42.ts.net",
+            "https://mac.tail42.ts.net:7701",
+            "https://mac.tail42.ts.net.attacker.invalid",
+            "https://mac.ts.net",
+            "https://mac.a.b.ts.net",
+            "https://mac.tail42.ts.net/login",
+            "https://-mac.tail42.ts.net",
+            "https://a@mac.tail42.ts.net",
+        ] {
+            assert!(serve_destination(other).is_none(), "{other}");
+        }
+    }
 
     #[test]
     fn profiles_separate_users_hosts_and_certificates() {

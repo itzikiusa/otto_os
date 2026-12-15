@@ -95,6 +95,12 @@ export function serializeComputers(entries: SavedComputer[]): string {
 
 /** These are possible addresses, not evidence of an Otto installation.
  *  Only suggest online Macs in the same MagicDNS domain. Never probe them. */
+/** Only canonical Serve origins on the default HTTPS port use WebKit trust. */
+export function isTailscaleServe(origin: string | null): boolean {
+  return !!origin && /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/.test(origin)
+    && parseRemote(origin, '').origin === origin;
+}
+
 export function tailnetMacs(status: Pick<PhoneAccessStatus, 'self_name' | 'devices'>, currentOrigin: string): string[] {
   const self = status.self_name?.toLowerCase();
   if (!self || !/^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/.test(self)) return [];
@@ -136,4 +142,26 @@ export function remoteLabels(raw: string | null, origins: string[]): Record<stri
   } catch {
     return {};
   }
+}
+
+/** Tailscale assigns IPv4 addresses from the shared 100.64.0.0/10 range.
+ *  No hostname is required. A candidate still needs the host's exact pin. */
+export function tailnetIPv4(ips?: readonly string[]): string | undefined {
+  return ips?.find(ip => {
+    const octets = ip.split('.');
+    return octets.length === 4 && octets.every(n => /^(0|[1-9]\d{0,2})$/.test(n) && +n <= 255)
+      && octets[0] === '100' && +octets[1] >= 64 && +octets[1] <= 127;
+  });
+}
+
+export function tailnetDirect(status: Pick<PhoneAccessStatus, 'self_ips' | 'devices'>, current: string) {
+  const addresses = new Map<string, string>();
+  for (const d of status.devices) {
+    if (!d.online || !/^(macos|darwin)$/i.test(d.os ?? '')) continue;
+    const ip = tailnetIPv4(d.ips);
+    if (!ip || status.self_ips?.includes(ip)) continue;
+    const origin = 'https://' + ip + ':7701';
+    if (origin !== current) addresses.set(origin, d.name || ip);
+  }
+  return Array.from(addresses, ([origin, name]) => ({ origin, name }));
 }

@@ -256,6 +256,8 @@ fn main() {
             popout::open_in_otto,
             rooms::open_room_window,
             remote_otto::open_remote_otto,
+            remote_otto::open_tailscale_otto,
+            remote_otto::check_tailscale_dns,
             remote_otto::forget_remote_profile,
             remote_otto::pane::open_remote_pane,
             remote_otto::pane::update_remote_pane,
