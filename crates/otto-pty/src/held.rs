@@ -54,7 +54,7 @@ const TERMINATE_CONFIRM: Duration = Duration::from_secs(2 * crate::KILL_GRACE.as
 const FALLBACK_ROUNDS: u32 = 3;
 
 type Ack = io::Result<()>;
-type SnapshotReply = (u16, u16, Vec<u8>, broadcast::Receiver<Bytes>);
+type SnapshotReply = (u16, u16, Bytes, broadcast::Receiver<Bytes>);
 
 pub(crate) struct HeldConn {
     path: PathBuf,
@@ -637,7 +637,7 @@ fn reader_loop(mut stream: UnixStream, conn: Arc<HeldConn>, mirror: Mirror) {
             Ok((frame::SNAPSHOT_RESP, payload)) => {
                 if payload.len() >= 8 {
                     let seq = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                    if let Some((cols, rows, data)) = frame::parse_grid(&payload[4..]) {
+                    if let Some((cols, rows, _)) = frame::parse_grid(&payload[4..]) {
                         if seq == 0 {
                             if let Some((code, _)) = final_exit.take() {
                                 mirror.install_snapshot(
@@ -656,7 +656,7 @@ fn reader_loop(mut stream: UnixStream, conn: Arc<HeldConn>, mirror: Mirror) {
                         if waiter.as_ref().is_some_and(|(s, _)| *s == seq) {
                             if let Some((_, tx)) = waiter.take() {
                                 let output = mirror.tx.subscribe();
-                                let _ = tx.send((cols, rows, data.to_vec(), output));
+                                let _ = tx.send((cols, rows, payload.slice(8..), output));
                             }
                         }
                     }

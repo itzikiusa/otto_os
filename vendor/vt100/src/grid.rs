@@ -198,23 +198,41 @@ impl Grid {
     }
 
     // OTTO PATCH 3: reflowing resize for the primary grid. Rebuilds
-    // scrollback + visible rows as LOGICAL LINES re-split at the new width,
-    // keeps the cursor attached to its logical position, and bottom-anchors
-    // the viewport (shell prompts live at the bottom). See set_size above.
-    // `on_row` sees every row pushed off the top of scrollback (upstream's
-    // `Callbacks::on_scroll` contract).
+    // recent scrollback + visible rows as LOGICAL LINES re-split at the new
+    // width, keeps the cursor attached to its logical position, and
+    // bottom-anchors the viewport (shell prompts live at the bottom). See
+    // set_size above. `on_row` sees every row pushed off the top of
+    // scrollback (upstream's `Callbacks::on_scroll` contract).
     fn set_size_reflow<F>(&mut self, size: Size, mut on_row: F)
     where
         F: FnMut(&crate::row::Row),
     {
         if size.cols != self.size.cols {
-            self.rewrap(size, &mut on_row);
+            self.rewrap(size, 0, &mut on_row);
         } else if size.rows != self.size.rows {
             // Height-only change, bottom-anchored like xterm: shrinking first
             // drops blank padding rows below the cursor, then pushes top rows
             // into scrollback; growing pulls rows back out of scrollback,
             // then adds blank rows at the bottom once scrollback is empty.
             let want = usize::from(size.rows());
+            if want > self.rows.len() {
+                // OTTO PATCH 7: deep untouched scrollback rows may still hold
+                // cells from a wider grid; if height growth reaches into
+                // them, reflow just that pulled suffix first so no grid row
+                // ever exceeds `size.cols()`.
+                let need = want - self.rows.len();
+                let needs_rewrap =
+                    self.scrollback.as_ref().is_some_and(|sb| {
+                        let start = sb.rows.len().saturating_sub(need);
+                        sb.rows
+                            .iter()
+                            .skip(start)
+                            .any(|r| r.cols() > size.cols())
+                    });
+                if needs_rewrap {
+                    self.rewrap(size, need, &mut on_row);
+                }
+            }
             while self.rows.len() > want {
                 let cursor_on_last =
                     usize::from(self.pos.row) + 1 >= self.rows.len();
@@ -266,11 +284,24 @@ impl Grid {
         self.saved_pos.col = self.saved_pos.col.min(size.cols() - 1);
     }
 
-    // OTTO PATCH 3: re-wrap scrollback + visible rows at `size.cols`.
-    fn rewrap<F>(&mut self, size: Size, on_row: &mut F)
-    where
+    // OTTO PATCH 3 + 7: re-wrap the visible viewport plus a bounded recent
+    // scrollback tail (`LIVE_REWRAP_SCROLLBACK_ROWS`, expanded backward to a
+    // logical line boundary) at `size.cols`. Deeper scrollback rows stay
+    // untouched as shared `Arc<Row>`s instead of draining/cloning all 4,000
+    // rows (~600k cells / ~19 MiB) under the parser mutex on every width
+    // change — `Screen::scrollback_rows_formatted` already emits every row at
+    // its full stored width and joins soft-wrapped rows into width-independent
+    // logical lines.
+    fn rewrap<F>(
+        &mut self,
+        size: Size,
+        min_scrollback_tail: usize,
+        on_row: &mut F,
+    ) where
         F: FnMut(&crate::row::Row),
     {
+        const LIVE_REWRAP_SCROLLBACK_ROWS: usize = 200;
+
         let new_cols = usize::from(size.cols());
         let vis = usize::from(size.rows());
         let Some(scrollback) = self.scrollback.as_mut() else {
@@ -278,103 +309,57 @@ impl Grid {
         };
         let capacity = scrollback.capacity;
 
-        // Cursor as (index into `lines`, cell offset within the line).
-        let cur_abs = scrollback.rows.len() + usize::from(self.pos.row);
+        let tail_budget = LIVE_REWRAP_SCROLLBACK_ROWS
+            .max(min_scrollback_tail)
+            .max(vis);
+        let mut keep_prefix =
+            scrollback.rows.len().saturating_sub(tail_budget);
+        // Never split in the middle of a soft-wrapped logical line.
+        while keep_prefix > 0 && scrollback.rows[keep_prefix - 1].wrapped() {
+            keep_prefix -= 1;
+        }
+        let tail_len = scrollback.rows.len() - keep_prefix;
+
+        // Cursor as (row index within the drained tail + visible rows, col).
+        let cur_abs = tail_len + usize::from(self.pos.row);
         let cur_col = usize::from(self.pos.col);
+        let total_rows = tail_len + self.rows.len();
 
-        // 1. Concatenate rows into logical lines. A row with the wrap flag
-        //    continues into the next; only the FINAL row of a line sheds its
-        //    trailing default-blank padding (wrapped rows are full by
-        //    definition, and their blanks are real content positions).
-        let total_rows = scrollback.rows.len() + self.rows.len();
-        let mut lines: Vec<Vec<crate::Cell>> = Vec::with_capacity(total_rows);
-        let mut acc: Vec<crate::Cell> = Vec::new();
-        let mut cursor: (usize, usize) = (0, 0);
-        for (i, row) in scrollback
-            .rows
-            .drain(..)
-            .map(unshare_row)
-            .chain(self.rows.drain(..))
-            .enumerate()
-        {
-            let wrapped = row.wrapped();
-            let take = if wrapped {
-                row.into_cells()
-            } else {
-                let len = row.content_len();
-                let mut cells = row.into_cells();
-                cells.truncate(len);
-                cells
-            };
-            if i == cur_abs {
-                cursor = (lines.len(), acc.len() + cur_col);
-            }
-            if !wrapped && acc.is_empty() {
-                lines.push(take);
-            } else {
-                acc.extend(take);
-                if !wrapped {
-                    lines.push(core::mem::take(&mut acc));
-                }
-            }
-        }
-        if !acc.is_empty() {
-            lines.push(acc);
-        }
-        if lines.is_empty() {
-            lines.push(Vec::new());
-        }
+        let (mut seq, mut cur_new) = rewrap_rows(
+            scrollback
+                .rows
+                .drain(keep_prefix..)
+                .map(unshare_row)
+                .chain(self.rows.drain(..)),
+            total_rows,
+            new_cols,
+            Some((cur_abs, cur_col)),
+        );
 
-        // 2. Re-split each logical line at the new width. Wide-char pairs are
-        //    atomic: a pair that would straddle the boundary moves whole to
-        //    the next row (terminals leave a spacer). Every produced row but
-        //    the last carries the wrap flag.
-        let mut seq: Vec<crate::row::Row> = Vec::with_capacity(lines.len());
-        let mut cur_new: Option<(usize, u16)> = None;
-        for (li, cells) in lines.into_iter().enumerate() {
-            let is_cursor_line = li == cursor.0;
-            let mut start = 0usize;
-            loop {
-                let mut end = (start + new_cols).min(cells.len());
-                if end < cells.len()
-                    && cells[end].is_wide_continuation()
-                    && end > start
-                {
-                    end -= 1;
-                }
-                let last = end >= cells.len();
-                if is_cursor_line
-                    && cur_new.is_none()
-                    && (cursor.1 < end || last)
-                {
-                    let col = cursor
-                        .1
-                        .saturating_sub(start)
-                        .min(new_cols.saturating_sub(1));
-                    cur_new = Some((
-                        seq.len(),
-                        u16::try_from(col).unwrap_or(u16::MAX),
-                    ));
-                }
-                if start == 0 && last {
-                    // Single-row non-wrapped line: move `cells` directly with
-                    // zero allocation or copy.
-                    seq.push(crate::row::Row::from_cells(cells, false));
-                    break;
-                }
-                let mut row_cells = cells[start..end].to_vec();
-                if !last && row_cells.len() < new_cols {
-                    // A wide char straddled the column boundary, leaving a
-                    // 1-cell spacer on this wrapped row. Keep wrapped rows
-                    // full width so later reflows preserve column alignment.
-                    row_cells.resize(new_cols, crate::Cell::new());
-                }
-                seq.push(crate::row::Row::from_cells(row_cells, !last));
-                if last {
-                    break;
-                }
-                start = end;
+        // Extreme widening (e.g. heavily wrapped narrow tail collapsing below
+        // `vis` rows): pull additional logical-line-aligned chunks from the
+        // untouched scrollback prefix so the viewport stays bottom-anchored
+        // without blank padding while history still exists above it.
+        while seq.len() < vis && !scrollback.rows.is_empty() {
+            let chunk =
+                vis.saturating_mul(4).max(LIVE_REWRAP_SCROLLBACK_ROWS);
+            let mut prefix = scrollback.rows.len().saturating_sub(chunk);
+            while prefix > 0 && scrollback.rows[prefix - 1].wrapped() {
+                prefix -= 1;
             }
+            let count = scrollback.rows.len() - prefix;
+            let (mut extra, _) = rewrap_rows(
+                scrollback.rows.drain(prefix..).map(unshare_row),
+                count,
+                new_cols,
+                None,
+            );
+            let shift = extra.len();
+            if let Some((row, _)) = cur_new.as_mut() {
+                *row += shift;
+            }
+            extra.append(&mut seq);
+            seq = extra;
         }
 
         // 3. Bottom-anchor the viewport, keeping the cursor on screen, and
@@ -393,16 +378,21 @@ impl Grid {
         seq.truncate((start + vis).min(seq.len().max(start + 1)));
         let mut visible: Vec<crate::row::Row> =
             seq.split_off(start.min(seq.len()));
-        let keep_from = seq.len().saturating_sub(capacity);
-        scrollback.unbounded_len = seq.len();
-        for row in &seq[..keep_from] {
+
+        let total_sb = scrollback.rows.len() + seq.len();
+        let overflow = total_sb.saturating_sub(capacity);
+        let drop_prefix = overflow.min(scrollback.rows.len());
+        for row in scrollback.rows.drain(0..drop_prefix) {
+            on_row(&row);
+        }
+        let drop_seq = overflow - drop_prefix;
+        for row in &seq[..drop_seq] {
             on_row(row);
         }
-        scrollback.rows = seq
-            .into_iter()
-            .skip(keep_from)
-            .map(scrollback_row)
-            .collect();
+        scrollback.unbounded_len = total_sb;
+        scrollback
+            .rows
+            .extend(seq.into_iter().skip(drop_seq).map(scrollback_row));
         for row in &mut visible {
             row.pad_to(size.cols());
         }
@@ -1291,4 +1281,104 @@ fn scrollback_row(
 fn unshare_row(row: alloc::sync::Arc<crate::row::Row>) -> crate::row::Row {
     alloc::sync::Arc::try_unwrap(row)
         .unwrap_or_else(|shared| (*shared).clone())
+}
+
+// OTTO PATCH 3 + 7: concatenate a contiguous logical-line-aligned slice of
+// rows into logical lines and re-split them at `new_cols`, optionally tracking
+// `(cur_abs, cur_col)` to its new `(row_idx, col)`.
+fn rewrap_rows(
+    rows: impl Iterator<Item = crate::row::Row>,
+    total_rows: usize,
+    new_cols: usize,
+    cursor_in: Option<(usize, usize)>,
+) -> (Vec<crate::row::Row>, Option<(usize, u16)>) {
+    // 1. Concatenate rows into logical lines. A row with the wrap flag
+    //    continues into the next; only the FINAL row of a line sheds its
+    //    trailing default-blank padding (wrapped rows are full by definition,
+    //    and their blanks are real content positions).
+    let mut lines: Vec<Vec<crate::Cell>> = Vec::with_capacity(total_rows);
+    let mut acc: Vec<crate::Cell> = Vec::new();
+    let mut cursor: Option<(usize, usize)> = None;
+    for (i, row) in rows.enumerate() {
+        let wrapped = row.wrapped();
+        let take = if wrapped {
+            row.into_cells()
+        } else {
+            let len = row.content_len();
+            let mut cells = row.into_cells();
+            cells.truncate(len);
+            cells
+        };
+        if let Some((cur_abs, cur_col)) = cursor_in {
+            if i == cur_abs {
+                cursor = Some((lines.len(), acc.len() + cur_col));
+            }
+        }
+        if !wrapped && acc.is_empty() {
+            lines.push(take);
+        } else {
+            acc.extend(take);
+            if !wrapped {
+                lines.push(core::mem::take(&mut acc));
+            }
+        }
+    }
+    if !acc.is_empty() {
+        lines.push(acc);
+    }
+    if lines.is_empty() && cursor_in.is_some() {
+        lines.push(Vec::new());
+    }
+
+    // 2. Re-split each logical line at the new width. Wide-char pairs are
+    //    atomic: a pair that would straddle the boundary moves whole to the
+    //    next row (terminals leave a spacer). Every produced row but the last
+    //    carries the wrap flag.
+    let mut seq: Vec<crate::row::Row> = Vec::with_capacity(lines.len());
+    let mut cur_new: Option<(usize, u16)> = None;
+    for (li, cells) in lines.into_iter().enumerate() {
+        let cursor_col =
+            cursor.and_then(|(cur_li, col)| (cur_li == li).then_some(col));
+        let mut start = 0usize;
+        loop {
+            let mut end = (start + new_cols).min(cells.len());
+            if end < cells.len()
+                && cells[end].is_wide_continuation()
+                && end > start
+            {
+                end -= 1;
+            }
+            let last = end >= cells.len();
+            if let Some(col_in_line) = cursor_col {
+                if cur_new.is_none() && (col_in_line < end || last) {
+                    let col = col_in_line
+                        .saturating_sub(start)
+                        .min(new_cols.saturating_sub(1));
+                    cur_new = Some((
+                        seq.len(),
+                        u16::try_from(col).unwrap_or(u16::MAX),
+                    ));
+                }
+            }
+            if start == 0 && last {
+                // Single-row non-wrapped line: move `cells` directly with
+                // zero allocation or copy.
+                seq.push(crate::row::Row::from_cells(cells, false));
+                break;
+            }
+            let mut row_cells = cells[start..end].to_vec();
+            if !last && row_cells.len() < new_cols {
+                // A wide char straddled the column boundary, leaving a 1-cell
+                // spacer on this wrapped row. Keep wrapped rows full width so
+                // later reflows preserve column alignment.
+                row_cells.resize(new_cols, crate::Cell::new());
+            }
+            seq.push(crate::row::Row::from_cells(row_cells, !last));
+            if last {
+                break;
+            }
+            start = end;
+        }
+    }
+    (seq, cur_new)
 }

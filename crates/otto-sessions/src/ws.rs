@@ -304,6 +304,11 @@ enum ClientFrame {
         cols: Option<u16>,
         #[serde(default)]
         rows: Option<u16>,
+        /// Fast viewport/screen attach: serve from `ottod`'s in-memory mirror
+        /// (`<= SHALLOW_MIRROR_SCROLLBACK` rows, or `0` for a screen-only
+        /// repaint) with zero `pty-holder` IPC.
+        #[serde(default)]
+        viewport_only: bool,
     },
     // Server-side search: grep the ring-buffer scrollback for `query` with
     // optional `case_sensitive` and `regex` flags matching xterm's local find.
@@ -354,6 +359,8 @@ enum ClientFrame {
         cols: Option<u16>,
         #[serde(default)]
         rows: Option<u16>,
+        #[serde(default)]
+        viewport_only: bool,
     },
     // Credit-based flow control (supersedes `pause`/`resume` for clients that
     // opt in). Sent once, first thing on a new socket: from the server's
@@ -485,12 +492,12 @@ impl Snap {
     }
 
     fn build_at(data: Vec<u8>, epoch: u64, binary: bool, grid: Option<SnapshotGrid>) -> Self {
+        Self::build_bytes_at(Bytes::from(data), epoch, binary, grid)
+    }
+
+    fn build_bytes_at(data: Bytes, epoch: u64, binary: bool, grid: Option<SnapshotGrid>) -> Self {
         if binary && !data.is_empty() {
-            Snap::Binary {
-                data: Bytes::from(data),
-                epoch,
-                grid,
-            }
+            Snap::Binary { data, epoch, grid }
         } else {
             Snap::Json(format!(
                 r#"{{"type":"scrollback","data":"{}","epoch":{epoch}{}}}"#,
@@ -545,11 +552,10 @@ impl Snap {
     }
 }
 
-/// Snapshot builds allowed at once (r3-06-02). Each copies the emulator
-/// state (up to ~25 MB for 4000 × 200 cells) and formats + base64-encodes it
-/// on the blocking pool; a tiled overview attaching 15 terminals at once must
-/// not turn that into 15 concurrent copies.
-const SNAPSHOT_CONCURRENCY: usize = 4;
+/// Snapshot builds allowed at once (r3-06-02 / W2-A1). Raised from 4 to 12 so
+/// returning to an Agents view with 4–8+ open terminals never serializes panes
+/// behind 4 global permits while still bounding peak concurrent blocking work.
+const SNAPSHOT_CONCURRENCY: usize = 12;
 static SNAPSHOT_PERMITS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(SNAPSHOT_CONCURRENCY)));
 
@@ -594,6 +600,7 @@ async fn next_search(
 struct BuiltSnapshot {
     snap: Snap,
     captured: Option<SnapshotGrid>,
+    lines: usize,
     output: Option<broadcast::Receiver<Bytes>>,
     status: Option<&'static str>,
     grid_force: bool,
@@ -947,7 +954,12 @@ async fn apply_credit_step(
                     conn.refund.add(frame.bytes.len() as u64);
                 }
                 if let Some(h) = conn.handle.as_ref().cloned() {
-                    conn.start_snapshot_with_handle(h, conn.history, false, None);
+                    conn.start_snapshot_with_handle(
+                        h,
+                        shallow_resync_lines(conn.history),
+                        false,
+                        None,
+                    );
                 }
                 Ok(())
             }
@@ -955,7 +967,7 @@ async fn apply_credit_step(
         },
         CreditStep::Resync => {
             if let Some(h) = conn.handle.as_ref().cloned() {
-                conn.start_snapshot_with_handle(h, conn.history, false, None);
+                conn.start_snapshot_with_handle(h, shallow_resync_lines(conn.history), false, None);
             }
             Ok(())
         }
@@ -1000,6 +1012,25 @@ fn requested_history(lines: usize) -> usize {
         DEFAULT_ATTACH_HISTORY_LINES
     } else {
         lines.min(DEFAULT_ATTACH_HISTORY_LINES)
+    }
+}
+
+/// Fast-path history depth for resyncs (lag, credit overflow, `pause`/`resume`,
+/// `resync`) and `viewport_only` requests: capped at `SHALLOW_MIRROR_SCROLLBACK`
+/// so `ottod` serves straight from its in-memory `Mirror` with zero `pty-holder`
+/// IPC (~8–25 KB, <0.5 ms).
+fn shallow_resync_lines(requested: usize) -> usize {
+    requested.min(otto_pty::SHALLOW_MIRROR_SCROLLBACK)
+}
+
+/// Resolve the snapshot depth for a `scrollback` request. When `viewport_only`
+/// is set, `0` yields a 0-line screen-only repaint (never expanded to 4,000)
+/// and any larger depth is clamped to `SHALLOW_MIRROR_SCROLLBACK`.
+fn requested_snapshot_lines(lines: usize, viewport_only: bool) -> usize {
+    if viewport_only {
+        shallow_resync_lines(lines)
+    } else {
+        requested_history(lines)
     }
 }
 
@@ -2032,6 +2063,10 @@ struct TerminalConn {
     /// resume, revive) honours it instead of always sending the full 4000
     /// rows to a 2000-row embed that then trims them.
     history: usize,
+    /// Whether this socket has already emitted at least one snapshot (used so
+    /// mid-flight `grid_revision` ticks on shallow resyncs emit a 0-line screen
+    /// repaint instead of re-sending scrollback).
+    has_sent_snapshot: bool,
     input_user: Id,
     input_scoped: bool,
     input_q: InputQueue,
@@ -2104,15 +2139,19 @@ impl TerminalConn {
                 // Read the revision before cloning. A resize on either side
                 // of the copy invalidates this whole subscription boundary.
                 let revision = source.grid_revision();
-                let (screen, output) = source.capture_and_subscribe_lines(lines);
+                let (screen, output) = if lines <= otto_pty::SHALLOW_MIRROR_SCROLLBACK {
+                    source.capture_mirror_and_subscribe()
+                } else {
+                    source.capture_and_subscribe_lines(lines)
+                };
                 let (cols, rows) = screen.size();
                 let grid = SnapshotGrid {
                     cols,
                     rows,
                     revision,
                 };
-                let snap =
-                    Snap::build_at(screen.format(lines), source.spawn_seq(), binary, Some(grid));
+                let data = screen.into_formatted_bytes(lines);
+                let snap = Snap::build_bytes_at(data, source.spawn_seq(), binary, Some(grid));
                 (snap, output, grid)
             })
             .await;
@@ -2120,6 +2159,7 @@ impl TerminalConn {
                 Some((snap, output, grid)) => BuiltSnapshot {
                     snap,
                     captured: Some(grid),
+                    lines,
                     output: Some(output),
                     status,
                     grid_force,
@@ -2128,6 +2168,7 @@ impl TerminalConn {
                 },
                 None => BuiltSnapshot {
                     captured: None,
+                    lines,
                     snap: Snap::build(Vec::new(), h.spawn_seq(), false),
                     output: Some(h.subscribe()),
                     status,
@@ -2151,11 +2192,55 @@ impl TerminalConn {
         // with an older replay. A resize after validation is instead a
         // separate, still-pending watch event.
         let grid = take_grid_frame(&mut self.grid_rx, self.conn_id, built.grid_force);
-        if let (Some(h), Some(captured)) = (&self.handle, built.captured) {
+        if let (Some(h), Some(captured)) = (self.handle.as_ref().cloned(), built.captured) {
             if h.grid_revision() != captured.revision {
+                if built.lines > otto_pty::SHALLOW_MIRROR_SCROLLBACK {
+                    // W2-A1: NEVER discard a completed deep (e.g. 4,000-line)
+                    // snapshot and re-request another 4,000-line IPC from
+                    // `pty-holder` just because `grid_revision` ticked mid-flight.
+                    // Deliver the deep snapshot at its captured grid (preserving
+                    // all width-independent history lines), then emit the updated
+                    // `grid` frame + a 0-line screen repaint from `ottod`'s
+                    // in-memory `Mirror` (0 holder IPC, <0.2 ms, ~4–8 KB).
+                    self.snap_gen = self.snap_gen.wrapping_add(1);
+                    self.send_ctrl(WriterItem::Snapshot {
+                        gen: self.snap_gen,
+                        status: built.status,
+                        grid: None,
+                        snap: built.snap,
+                    })
+                    .await?;
+                    self.superseded();
+                    self.has_sent_snapshot = true;
+                    let (screen, fresh_output) = h.capture_mirror_and_subscribe();
+                    let repaint = screen.into_formatted_bytes(0);
+                    self.out_rx = Some(fresh_output);
+                    if let Some(fresh_grid) =
+                        take_grid_frame(&mut self.grid_rx, self.conn_id, true).or(grid)
+                    {
+                        self.send_text(fresh_grid).await?;
+                    }
+                    if !repaint.is_empty() {
+                        let step = match self.credit.as_mut() {
+                            Some(c) => c.push(repaint, tokio::time::Instant::now()),
+                            None => CreditStep::Send(repaint),
+                        };
+                        apply_credit_step(step, self).await?;
+                    }
+                    return Ok(());
+                }
+                // Shallow/viewport snapshot (already 0 holder IPC): refresh
+                // immediately from `Mirror` (0-line screen repaint once the
+                // viewer already has scrollback, else preserve the shallow
+                // initial depth — still <= 64 lines, 0 holder IPC).
+                let retry_lines = if self.has_sent_snapshot || built.lines == 0 {
+                    0
+                } else {
+                    built.lines
+                };
                 self.start_snapshot_with_handle(
-                    Arc::clone(h),
-                    self.history,
+                    h,
+                    retry_lines,
                     true, // The stale attempt may have consumed a grid update.
                     built.status,
                 );
@@ -2174,6 +2259,7 @@ impl TerminalConn {
         })
         .await?;
         self.superseded();
+        self.has_sent_snapshot = true;
         Ok(())
     }
 
@@ -2197,12 +2283,13 @@ impl TerminalConn {
         true
     }
 
-    /// Resume the paused stream: held-back output becomes one snapshot off-loop.
+    /// Resume the paused stream: held-back output becomes one shallow snapshot
+    /// straight from `ottod`'s in-memory mirror off-loop (0 holder IPC).
     fn send_resume_snapshot(&mut self) {
         if let (Some(rx), Some(h)) = (self.out_rx.as_mut(), self.handle.as_ref()) {
             if drain_backlog(rx) {
                 let h = Arc::clone(h);
-                self.start_snapshot_with_handle(h, self.history, false, None);
+                self.start_snapshot_with_handle(h, shallow_resync_lines(self.history), false, None);
             }
         }
     }
@@ -2272,7 +2359,12 @@ impl TerminalConn {
                 }
                 Ok(())
             }
-            ClientFrame::Resync { lines, cols, rows } => self.on_resync(lines, cols, rows).await,
+            ClientFrame::Resync {
+                lines,
+                cols,
+                rows,
+                viewport_only,
+            } => self.on_resync(lines, cols, rows, viewport_only).await,
             ClientFrame::Credit {
                 window,
                 binary_snapshots,
@@ -2293,9 +2385,12 @@ impl TerminalConn {
                 }
                 Ok(())
             }
-            ClientFrame::Scrollback { lines, cols, rows } => {
-                self.on_scrollback(lines, cols, rows).await
-            }
+            ClientFrame::Scrollback {
+                lines,
+                cols,
+                rows,
+                viewport_only,
+            } => self.on_scrollback(lines, cols, rows, viewport_only).await,
             ClientFrame::Probe { id } => {
                 let frame = probe_ack_frame(id, self.handle.as_ref().map(|h| h.echo_stats()));
                 self.send_text(frame).await
@@ -2395,13 +2490,19 @@ impl TerminalConn {
         lines: usize,
         cols: Option<u16>,
         rows: Option<u16>,
+        viewport_only: bool,
     ) -> std::result::Result<(), ()> {
-        let want = requested_history(lines);
-        self.history = want;
+        let resync_lines = if viewport_only {
+            shallow_resync_lines(lines)
+        } else {
+            let want = requested_history(lines);
+            self.history = want;
+            shallow_resync_lines(want)
+        };
         self.resize_if_owner(cols, rows).await;
         self.flow.resume();
         if let Some(h) = self.handle.as_ref().cloned() {
-            self.start_snapshot_with_handle(h, want, false, None);
+            self.start_snapshot_with_handle(h, resync_lines, false, None);
         } else if let Some(grid) = take_grid_frame(&mut self.grid_rx, self.conn_id, false) {
             self.send_text(grid).await?;
         }
@@ -2413,9 +2514,12 @@ impl TerminalConn {
         lines: usize,
         cols: Option<u16>,
         rows: Option<u16>,
+        viewport_only: bool,
     ) -> std::result::Result<(), ()> {
-        let want = requested_history(lines);
-        self.history = want;
+        let want = requested_snapshot_lines(lines, viewport_only);
+        if !viewport_only {
+            self.history = want;
+        }
         self.resize_if_owner(cols, rows).await;
         if let Some(h) = self.handle.as_ref().cloned() {
             self.start_snapshot_with_handle(h, want, false, None);
@@ -2617,6 +2721,7 @@ async fn serve_terminal(
         credit: None,
         binary_snapshots: false,
         history: DEFAULT_ATTACH_HISTORY_LINES,
+        has_sent_snapshot: false,
         input_user,
         input_scoped,
         input_q,
@@ -2737,17 +2842,27 @@ async fn serve_terminal(
                                 }
                             }
                             Err(n) => {
-                                tracing::debug!(session = %conn.session_id, "terminal ws lagged by {n} chunks during burst coalesce; resyncing from snapshot");
+                                tracing::debug!(session = %conn.session_id, "terminal ws lagged by {n} chunks during burst coalesce; resyncing from shallow mirror");
                                 if let Some(h) = conn.handle.as_ref().cloned() {
-                                    conn.start_snapshot_with_handle(h, conn.history, false, None);
+                                    conn.start_snapshot_with_handle(
+                                        h,
+                                        shallow_resync_lines(conn.history),
+                                        false,
+                                        None,
+                                    );
                                 }
                             }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::debug!(session = %conn.session_id, "terminal ws lagged by {n} chunks; resyncing from snapshot");
+                        tracing::debug!(session = %conn.session_id, "terminal ws lagged by {n} chunks; resyncing from shallow mirror");
                         if let Some(h) = conn.handle.as_ref().cloned() {
-                            conn.start_snapshot_with_handle(h, conn.history, false, None);
+                            conn.start_snapshot_with_handle(
+                                h,
+                                shallow_resync_lines(conn.history),
+                                false,
+                                None,
+                            );
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -3813,7 +3928,8 @@ mod tests {
             Ok(ClientFrame::Resync {
                 lines: 2000,
                 cols: None,
-                rows: None
+                rows: None,
+                viewport_only: false,
             })
         ));
         assert!(matches!(
@@ -4365,7 +4481,8 @@ mod tests {
             Ok(ClientFrame::Scrollback {
                 lines: 2000,
                 cols: Some(132),
-                rows: Some(40)
+                rows: Some(40),
+                viewport_only: false,
             })
         ));
         assert!(matches!(
@@ -4373,7 +4490,8 @@ mod tests {
             Ok(ClientFrame::Scrollback {
                 lines: 10000,
                 cols: None,
-                rows: None
+                rows: None,
+                viewport_only: false,
             })
         ));
         assert!(matches!(
@@ -4383,12 +4501,193 @@ mod tests {
             Ok(ClientFrame::Resync {
                 lines: 500,
                 cols: Some(80),
-                rows: Some(24)
+                rows: Some(24),
+                viewport_only: false,
             })
         ));
         assert_eq!(requested_history(0), DEFAULT_ATTACH_HISTORY_LINES);
         assert_eq!(requested_history(2000), 2000);
         assert_eq!(requested_history(10_000), DEFAULT_ATTACH_HISTORY_LINES);
+        assert_eq!(SNAPSHOT_CONCURRENCY, 12);
+        assert_eq!(requested_snapshot_lines(0, true), 0);
+        assert_eq!(
+            requested_snapshot_lines(4000, true),
+            otto_pty::SHALLOW_MIRROR_SCROLLBACK
+        );
+        assert_eq!(requested_snapshot_lines(32, true), 32);
+        assert_eq!(
+            requested_snapshot_lines(0, false),
+            DEFAULT_ATTACH_HISTORY_LINES
+        );
+        assert_eq!(
+            shallow_resync_lines(4000),
+            otto_pty::SHALLOW_MIRROR_SCROLLBACK
+        );
+        assert!(matches!(
+            serde_json::from_str::<ClientFrame>(
+                r#"{"type":"scrollback","lines":0,"viewport_only":true}"#
+            ),
+            Ok(ClientFrame::Scrollback {
+                lines: 0,
+                viewport_only: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            serde_json::from_str::<ClientFrame>(
+                r#"{"type":"resync","lines":64,"viewport_only":true}"#
+            ),
+            Ok(ClientFrame::Resync {
+                lines: 64,
+                viewport_only: true,
+                ..
+            })
+        ));
+    }
+
+    /// W2-A1: a mid-flight `grid_revision` tick during a deep (4,000-line)
+    /// snapshot must NOT discard the deep snapshot and re-request another
+    /// 4,000-line snapshot; it delivers the deep snapshot, updates the grid,
+    /// and emits a compact 0-line screen repaint straight from the mirror.
+    #[tokio::test]
+    async fn mid_flight_grid_revision_tick_repaints_from_mirror_without_discarding_deep_snapshot() {
+        let pool = mem_pool().await;
+        let state = build(&pool).await;
+        let handle = Arc::new(
+            PtyHandle::spawn_sized(
+                &otto_pty::CommandSpec {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "printf 'LIVE_SCREEN\\n'; exec cat".into()],
+                    cwd: None,
+                    env: vec![],
+                },
+                120,
+                30,
+            )
+            .expect("spawn"),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !handle
+            .screen_rows()
+            .iter()
+            .any(|r| r.contains("LIVE_SCREEN"))
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<WriterItem>(16);
+        let (out_tx, mut out_rx_writer) = mpsc::channel::<OutFrame>(16);
+        let (input_q, _input_res_rx) = spawn_input_queue(|_, _| async { Ok(()) }, |_| {});
+        let (grid_tx, grid_rx) = watch::channel(crate::grid::GridState {
+            cols: 120,
+            rows: 30,
+            owner: Some(1),
+        });
+
+        let rev1 = handle.grid_revision();
+        let (cols1, rows1) = handle.size();
+        let deep_snap = Snap::build_at(
+            b"DEEP_4000_LINE_HISTORY".to_vec(),
+            handle.spawn_seq(),
+            true,
+            Some(SnapshotGrid {
+                cols: cols1,
+                rows: rows1,
+                revision: rev1,
+            }),
+        );
+        let built = BuiltSnapshot {
+            snap: deep_snap,
+            captured: Some(SnapshotGrid {
+                cols: cols1,
+                rows: rows1,
+                revision: rev1,
+            }),
+            lines: DEFAULT_ATTACH_HISTORY_LINES,
+            output: Some(handle.subscribe()),
+            status: None,
+            grid_force: false,
+            new_handle: None,
+            new_exit: None,
+        };
+
+        // Simulate a mid-flight resize ticking `grid_revision` before finish_snapshot runs.
+        handle.resize(100, 30).expect("resize");
+        let _ = grid_tx.send(crate::grid::GridState {
+            cols: 100,
+            rows: 30,
+            owner: Some(1),
+        });
+        assert_ne!(handle.grid_revision(), rev1);
+
+        let mut conn = TerminalConn {
+            ctrl_tx,
+            out_tx,
+            refund: Arc::new(CreditRefund::default()),
+            snap_gen: 0,
+            snap_task: None,
+            ctx: state.ctx,
+            session_id: "s1".into(),
+            conn_id: 1,
+            can_input: true,
+            view_only: false,
+            handle: Some(Arc::clone(&handle)),
+            out_rx: None,
+            exit_rx: None,
+            grid_rx: Some(grid_rx),
+            warned_forbidden: false,
+            warned_input: false,
+            flow: FlowGate::default(),
+            credit: Some(CreditGate::new(0)),
+            binary_snapshots: true,
+            history: DEFAULT_ATTACH_HISTORY_LINES,
+            has_sent_snapshot: false,
+            input_user: "u1".into(),
+            input_scoped: false,
+            input_q,
+            deferred: DeferredInput::default(),
+            search_task: None,
+        };
+
+        conn.finish_snapshot(built).await.expect("finish snapshot");
+        assert!(
+            conn.snap_task.is_none(),
+            "must not spawn a second 4,000-line snapshot task on mid-flight grid_revision tick"
+        );
+        assert!(conn.has_sent_snapshot);
+        assert!(conn.out_rx.is_some());
+
+        // 1. Deep snapshot delivered (not discarded!).
+        match ctrl_rx.try_recv().expect("snapshot item") {
+            WriterItem::Snapshot {
+                snap: Snap::Binary { data, .. },
+                ..
+            } => assert_eq!(&data[..], b"DEEP_4000_LINE_HISTORY"),
+            _ => panic!("expected binary deep snapshot"),
+        }
+        // 2. Updated grid frame (100x30) delivered right after.
+        match ctrl_rx.try_recv().expect("grid frame") {
+            WriterItem::Frame(Message::Text(txt)) => {
+                let v: serde_json::Value = serde_json::from_str(txt.as_str()).unwrap();
+                assert_eq!(v["type"], "grid");
+                assert_eq!(v["cols"], 100);
+                assert_eq!(v["rows"], 30);
+            }
+            _ => panic!("expected updated grid text frame"),
+        }
+        // 3. Compact 0-line screen repaint emitted from mirror.
+        let repaint = out_rx_writer.try_recv().expect("0-line screen repaint");
+        assert!(
+            String::from_utf8_lossy(&repaint.bytes).contains("LIVE_SCREEN"),
+            "screen repaint missing current viewport"
+        );
+        assert!(
+            repaint.bytes.len() < 4096,
+            "0-line mirror repaint should be compact, got {} B",
+            repaint.bytes.len()
+        );
+        let _ = handle.kill();
     }
 }
 
