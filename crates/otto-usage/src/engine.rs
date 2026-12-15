@@ -365,6 +365,15 @@ pub struct UsageEngine {
     /// No-keepalive HTTP client for background rollup refreshes over a
     /// [`crate::ClickHouseLease`] (never resets ClickHouse's idle clock).
     bg_http: reqwest::Client,
+    /// Wakes a deferred initial ClickHouse boot (`UsageEngine::start_deferred`)
+    /// early when an explicit foreground Usage/ClickHouse query arrives.
+    deferred_init_wake: Arc<tokio::sync::Notify>,
+    /// Becomes `true` once the initial ClickHouse bring-up attempt finishes
+    /// (or is cancelled on shutdown).
+    initial_init_done: Arc<AtomicBool>,
+    /// Broadcasts completion of the initial ClickHouse bring-up to on-demand
+    /// foreground callers waiting in [`Self::ensure_initial_start`].
+    initial_init_notify: Arc<tokio::sync::Notify>,
 }
 
 type SessionUsageMemo = HashMap<String, (u64, Option<SessionTotals>)>;
@@ -539,7 +548,34 @@ impl UsageEngine {
     /// Never fails — on any problem it stays a degraded (no-op) engine that can be
     /// revived later via [`Self::reinit`].
     pub async fn start(config: UsageConfig, data_dir: PathBuf) -> Arc<Self> {
+        Self::start_deferred(config, data_dir, Duration::ZERO).await
+    }
+
+    /// Daemon-boot constructor: defers embedded ClickHouse bring-up by 8 s
+    /// (unless `OTTO_E2E_FAST_TIMERS` or isolated E2E mode is active), waking
+    /// immediately on demand on the first foreground Usage/ClickHouse query.
+    pub async fn start_for_boot(config: UsageConfig, data_dir: PathBuf) -> Arc<Self> {
+        let delay = if std::env::var("OTTO_E2E_FAST_TIMERS").is_ok() || otto_core::e2e::isolated() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(8)
+        };
+        Self::start_deferred(config, data_dir, delay).await
+    }
+
+    /// Like [`Self::start`], but defers spawning embedded ClickHouse by
+    /// `initial_delay` so daemon boot dedicates 100% of CPU and disk I/O to
+    /// immediate user agent connections. Any explicit foreground ClickHouse
+    /// query cancels the delay and wakes startup immediately on demand;
+    /// shutting down before the delay elapses exits in ~0 ms without spawning
+    /// ClickHouse.
+    pub async fn start_deferred(
+        config: UsageConfig,
+        data_dir: PathBuf,
+        initial_delay: Duration,
+    ) -> Arc<Self> {
         let dirty_rollup_dates = Arc::new(std::sync::Mutex::new(RollupDirtyState::load(&data_dir)));
+        let is_deferred = !initial_delay.is_zero() && config.enabled;
         let engine = Arc::new(Self {
             inner: RwLock::new(Inner::default()),
             config: RwLock::new(config.clone()),
@@ -575,10 +611,30 @@ impl UsageEngine {
             rollup_backfilled: Arc::new(AtomicBool::new(false)),
             rollup_refresh_lock: tokio::sync::RwLock::new(()),
             bg_http: bg_http_client(),
+            deferred_init_wake: Arc::new(tokio::sync::Notify::new()),
+            initial_init_done: Arc::new(AtomicBool::new(!is_deferred)),
+            initial_init_notify: Arc::new(tokio::sync::Notify::new()),
         });
         let bg = Arc::clone(&engine);
         tokio::spawn(async move {
-            bg.reinit(config).await;
+            if is_deferred {
+                let notified = bg.deferred_init_wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !bg.recovery.shut_down.load(Ordering::SeqCst) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(initial_delay) => {}
+                        _ = notified => {}
+                    }
+                }
+            }
+            if !bg.recovery.shut_down.load(Ordering::SeqCst) {
+                bg.reinit(config).await;
+            }
+            if is_deferred {
+                bg.initial_init_done.store(true, Ordering::Release);
+                bg.initial_init_notify.notify_waiters();
+            }
         });
         recovery::spawn(Arc::downgrade(&engine), Arc::clone(&engine.recovery));
         // Self-heal watcher: when an insert path flags the server child as dead
@@ -825,6 +881,7 @@ impl UsageEngine {
     pub async fn shutdown(&self) {
         // No background retry may start a server after this.
         self.recovery.shut_down.store(true, Ordering::SeqCst);
+        self.deferred_init_wake.notify_waiters();
         let ch_opt = self.ch();
         let ch_running = ch_opt.as_ref().is_some_and(|ch| !ch.is_parked());
         if ch_running {
@@ -908,12 +965,33 @@ impl UsageEngine {
         self.inner.read().expect("usage inner lock").ch.clone()
     }
 
+    /// Wake a deferred initial ClickHouse startup on demand (e.g. when a user
+    /// opens the Usage dashboard or runs an explicit ClickHouse query during
+    /// the post-boot settle window) and wait briefly for bring-up to finish.
+    pub async fn ensure_initial_start(&self) {
+        if self.initial_init_done.load(Ordering::Acquire)
+            || !self.recording_enabled()
+            || self.recovery.shut_down.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let notified = self.initial_init_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        self.deferred_init_wake.notify_one();
+        if self.initial_init_done.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(15), notified).await;
+    }
+
     /// [`Self::ch`] for a foreground READ of `usage_events`: first has the
     /// writer flush what it buffered and waits (≤ READ_FLUSH_WAIT) for that,
     /// so the read sees the rows recorded before it (S9-303 — it used to only
     /// poke, and raced the flush it asked for). The read wakes a parked server
     /// anyway, so its flush may wake it too.
     async fn ch_read(&self) -> Option<Arc<ClickHouse>> {
+        self.ensure_initial_start().await;
         if let Err(e) = self.flush_ingestion().await {
             tracing::warn!("usage: pending journal rows: {e}");
         }
@@ -927,6 +1005,7 @@ impl UsageEngine {
     /// Dashboard totals must not acknowledge an update after a failed write.
     /// The background/best-effort readers can still use ch_read.
     async fn dashboard_read(&self) -> Result<Option<Arc<ClickHouse>>> {
+        self.ensure_initial_start().await;
         let pending = || {
             otto_core::Error::Upstream("Recent usage is still pending. Retry in a moment.".into())
         };
@@ -1447,6 +1526,7 @@ impl UsageEngine {
     /// Raw DDL/DML for sibling stores. Errors (instead of no-op) when the
     /// engine is degraded so callers can surface "usage engine offline".
     pub async fn exec_sql(&self, sql: &str) -> Result<()> {
+        self.ensure_initial_start().await;
         let Some(ch) = self.ch() else {
             return Err(otto_core::Error::Upstream("usage engine offline".into()));
         };
@@ -1481,6 +1561,7 @@ impl UsageEngine {
 
     /// Raw `SELECT … FORMAT JSONEachRow` passthrough.
     pub async fn query_rows(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
+        self.ensure_initial_start().await;
         let Some(ch) = self.ch() else {
             return Err(otto_core::Error::Upstream("usage engine offline".into()));
         };
@@ -4511,6 +4592,9 @@ mod writer_policy_tests {
             rollup_backfilled: Arc::new(AtomicBool::new(false)),
             rollup_refresh_lock: tokio::sync::RwLock::new(()),
             bg_http: bg_http_client(),
+            deferred_init_wake: Arc::new(tokio::sync::Notify::new()),
+            initial_init_done: Arc::new(AtomicBool::new(true)),
+            initial_init_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -4784,6 +4868,49 @@ mod writer_policy_tests {
         .unwrap();
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].session_id, "s-cached");
+    }
+
+    #[tokio::test]
+    async fn deferred_start_stays_idle_until_woken_or_shut_down() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = UsageConfig {
+            enabled: true,
+            retention_days: 30,
+            clickhouse_path: Some("/nonexistent/clickhouse-deferred-test".into()),
+            ..UsageConfig::default()
+        };
+        let engine = UsageEngine::start_deferred(
+            cfg.clone(),
+            tmp.path().to_path_buf(),
+            Duration::from_secs(60),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !engine.initial_init_done.load(Ordering::Acquire),
+            "deferred ClickHouse init must stay parked during settle window"
+        );
+        let t0 = std::time::Instant::now();
+        engine.ensure_initial_start().await;
+        assert!(
+            engine.initial_init_done.load(Ordering::Acquire),
+            "ensure_initial_start must wake deferred init immediately"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "on-demand wake must not wait for the 60 s defer timer"
+        );
+        engine.shutdown().await;
+
+        let engine2 =
+            UsageEngine::start_deferred(cfg, tmp.path().to_path_buf(), Duration::from_secs(60))
+                .await;
+        let t1 = std::time::Instant::now();
+        engine2.shutdown().await;
+        assert!(
+            t1.elapsed() < Duration::from_millis(200),
+            "shutdown during deferred ClickHouse window must return immediately"
+        );
     }
 }
 

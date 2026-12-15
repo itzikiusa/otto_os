@@ -82,42 +82,113 @@ impl IngestionJournal {
             .test_before_acquire(false)
             .connect_with(options)
             .await?;
-        // Additive schema in its own DB. Check physical integrity before
-        // accepting source state. A temporary mapping avoids copying the
-        // whole journal through SQLite's page cache during this linear scan.
-        // Release it before normal reads so those cannot build up mapped RSS.
+        // Additive schema in its own DB. Use a lightweight O(1) schema + root
+        // page probe on open (<1 ms even on 70+ MB journals) instead of a
+        // full-file `PRAGMA quick_check` (~3.4 s cold). If any SQLite
+        // corruption error is encountered during open, run `PRAGMA quick_check`
+        // on demand to surface the full integrity diagnostic without ever
+        // deleting or resetting a corrupt journal.
         sqlx::query("CREATE TABLE IF NOT EXISTS checkpoint_parts (path TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             .execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS outbox (sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)")
             .execute(&pool).await?;
-        let check: String = {
-            let mut conn = pool.acquire().await?;
-            sqlx::query("PRAGMA mmap_size = 268435456")
-                .execute(&mut *conn)
-                .await?;
-            let check = sqlx::query_scalar("PRAGMA quick_check")
-                .fetch_one(&mut *conn)
-                .await?;
-            sqlx::query("PRAGMA mmap_size = 0")
-                .execute(&mut *conn)
-                .await?;
-            check
+        if let Err(err) = Self::lightweight_health_probe(&pool).await {
+            return Err(Self::diagnose_if_corrupt(&pool, err).await);
+        }
+        let rows: Vec<(String, String)> = match sqlx::query_as(
+            "SELECT path,payload FROM checkpoint_parts WHERE path < ? OR path >= ?",
+        )
+        .bind(top_prefix("native"))
+        .bind(format!("{}~", top_prefix("native")))
+        .fetch_all(&pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(Self::diagnose_if_corrupt(&pool, err).await),
         };
+        Ok(Self {
+            pool,
+            parts: tokio::sync::Mutex::new(rows.into_iter().collect()),
+        })
+    }
+
+    /// O(1) schema and root-page probe verifying both journal tables exist and
+    /// their primary B-tree root/first-leaf pages are readable without scanning
+    /// the entire database file.
+    async fn lightweight_health_probe(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('checkpoint_parts', 'outbox')",
+        )
+        .fetch_one(pool)
+        .await?;
+        if tables != 2 {
+            return Err(sqlx::Error::Protocol(format!(
+                "usage journal schema incomplete: expected 2 tables, found {tables}"
+            )));
+        }
+        let _: Option<String> = sqlx::query_scalar("SELECT path FROM checkpoint_parts LIMIT 1")
+            .fetch_optional(pool)
+            .await?;
+        let _: Option<i64> = sqlx::query_scalar("SELECT sequence FROM outbox LIMIT 1")
+            .fetch_optional(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// True when `err` indicates physical SQLite corruption (`SQLITE_CORRUPT`
+    /// = 11 or `SQLITE_NOTADB` = 26) worth diagnosing with `PRAGMA quick_check`.
+    fn is_corruption_error(err: &sqlx::Error) -> bool {
+        if let sqlx::Error::Database(db_err) = err {
+            if matches!(db_err.code().as_deref(), Some("11") | Some("26")) {
+                return true;
+            }
+            let msg = db_err.message().to_ascii_lowercase();
+            return msg.contains("malformed")
+                || msg.contains("corrupt")
+                || msg.contains("not a database");
+        }
+        false
+    }
+
+    /// When a SQLite corruption error surfaces, run full `PRAGMA quick_check`
+    /// to return a clear integrity error (never deleting or resetting the DB).
+    async fn diagnose_if_corrupt(pool: &SqlitePool, err: sqlx::Error) -> sqlx::Error {
+        if !Self::is_corruption_error(&err) {
+            return err;
+        }
+        match Self::run_quick_check(pool).await {
+            Ok(check) if check != "ok" => {
+                sqlx::Error::Protocol(format!("usage journal integrity: {check}"))
+            }
+            _ => err,
+        }
+    }
+
+    /// Full physical integrity check (`PRAGMA quick_check`). Used only on
+    /// demand when corruption is detected — never on the healthy startup path.
+    async fn run_quick_check(pool: &SqlitePool) -> Result<String, sqlx::Error> {
+        let mut conn = pool.acquire().await?;
+        sqlx::query("PRAGMA mmap_size = 268435456")
+            .execute(&mut *conn)
+            .await?;
+        let check: Result<String, sqlx::Error> = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_one(&mut *conn)
+            .await;
+        let _ = sqlx::query("PRAGMA mmap_size = 0")
+            .execute(&mut *conn)
+            .await;
+        check
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn verify_integrity(&self) -> Result<(), sqlx::Error> {
+        let check = Self::run_quick_check(&self.pool).await?;
         if check != "ok" {
             return Err(sqlx::Error::Protocol(format!(
                 "usage journal integrity: {check}"
             )));
         }
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT path,payload FROM checkpoint_parts WHERE path < ? OR path >= ?")
-                .bind(top_prefix("native"))
-                .bind(format!("{}~", top_prefix("native")))
-                .fetch_all(&pool)
-                .await?;
-        Ok(Self {
-            pool,
-            parts: tokio::sync::Mutex::new(rows.into_iter().collect()),
-        })
+        Ok(())
     }
 
     pub async fn checkpoint(&self) -> Result<Option<Value>, sqlx::Error> {
@@ -1143,6 +1214,23 @@ mod tests {
         std::fs::write(&path, b"not a SQLite database").unwrap();
         assert!(IngestionJournal::open(&path).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"not a SQLite database");
+    }
+
+    #[tokio::test]
+    async fn open_skips_full_quick_check_and_verify_integrity_passes_on_valid_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let journal = IngestionJournal::open(&path).await.unwrap();
+        journal
+            .commit(json!({"cursors": {"/a": 1}}), &[event()])
+            .await
+            .unwrap();
+        journal.verify_integrity().await.unwrap();
+        journal.pool.close().await;
+
+        let reopened = IngestionJournal::open(&path).await.unwrap();
+        assert_eq!(reopened.pending_count().await.unwrap(), 1);
+        reopened.verify_integrity().await.unwrap();
     }
 
     #[tokio::test]

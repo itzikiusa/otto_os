@@ -104,6 +104,12 @@ pub(super) fn pick_codex_rollout(
 /// final buffered flush to the rollout file can still land.
 const CONFIRMED_EXIT_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Maximum mtime age of a rollout file that could plausibly still be actively
+/// written by another live process. On cold daemon boot / resume after suspend,
+/// `now - mtime > 1 s` is always true, so checking this first skips the 750 ms
+/// settle sleep in <0.05 ms.
+const ACTIVE_WRITER_MTIME_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// True when the rollout file for `psid` is being actively written by some
 /// process right now (size/mtime advances across a short settle window).
 #[cfg(test)]
@@ -116,9 +122,12 @@ pub(super) async fn rollout_actively_written(
     rollout_actively_written_with_exit(sessions_root, psid, known_path, settle, None).await
 }
 
-/// [`rollout_actively_written`] that skips the blind `settle` sleep when the
-/// daemon confirmed its own previous PTY child exited at `confirmed_exit_at`
-/// and the rollout file has not been modified after that exit (+ flush grace).
+/// [`rollout_actively_written`] that skips the blind `settle` sleep when:
+/// 1. the daemon confirmed its own previous PTY child exited at
+///    `confirmed_exit_at` and the rollout file was not modified after exit (+
+///    flush grace), or
+/// 2. the rollout file's mtime is already older than [`ACTIVE_WRITER_MTIME_WINDOW`]
+///    (always true after cold daemon boot or suspend).
 pub(super) async fn rollout_actively_written_with_exit(
     sessions_root: &std::path::Path,
     psid: &str,
@@ -126,28 +135,47 @@ pub(super) async fn rollout_actively_written_with_exit(
     settle: std::time::Duration,
     confirmed_exit_at: Option<std::time::SystemTime>,
 ) -> bool {
-    let (root, id) = (sessions_root.to_path_buf(), psid.to_string());
-    let known = known_path.map(std::path::Path::to_path_buf);
-    let path = tokio::task::spawn_blocking(move || {
-        if let Some(k) = known.filter(|p| p.is_file()) {
-            return Some(k);
-        }
-        codex_rollout_path_under(&root, &id)
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(path) = path else {
-        return false;
-    };
     let stat = |p: std::path::PathBuf| async move {
         tokio::fs::metadata(p)
             .await
             .ok()
+            .filter(|m| m.is_file())
             .map(|m| (m.len(), m.modified().ok()))
     };
-    let Some((len_before, mod_before)) = stat(path.clone()).await else {
-        return false;
+    // Fast path: when we already know the rollout path, stat it directly
+    // without spawning a blocking directory walk.
+    let (path, (len_before, mod_before)) = if let Some(known) = known_path {
+        let p = known.to_path_buf();
+        if let Some(meta) = stat(p.clone()).await {
+            (p, meta)
+        } else {
+            let (root, id) = (sessions_root.to_path_buf(), psid.to_string());
+            let Some(found) =
+                tokio::task::spawn_blocking(move || codex_rollout_path_under(&root, &id))
+                    .await
+                    .ok()
+                    .flatten()
+            else {
+                return false;
+            };
+            let Some(meta) = stat(found.clone()).await else {
+                return false;
+            };
+            (found, meta)
+        }
+    } else {
+        let (root, id) = (sessions_root.to_path_buf(), psid.to_string());
+        let Some(found) = tokio::task::spawn_blocking(move || codex_rollout_path_under(&root, &id))
+            .await
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        let Some(meta) = stat(found.clone()).await else {
+            return false;
+        };
+        (found, meta)
     };
     if let (Some(exit_at), Some(mtime)) = (confirmed_exit_at, mod_before) {
         let cutoff = exit_at + CONFIRMED_EXIT_FLUSH_GRACE;
@@ -157,7 +185,7 @@ pub(super) async fn rollout_actively_written_with_exit(
     }
     if mod_before
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age >= std::time::Duration::from_secs(10))
+        .is_some_and(|age| age > ACTIVE_WRITER_MTIME_WINDOW)
     {
         return false;
     }
@@ -288,6 +316,33 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_millis(100),
             "expected instant skip of 750 ms sleep, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_boot_stale_mtime_skips_750ms_settle_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-2026-12-15T10-00-00-PSID10.jsonl");
+        let file = std::fs::File::create(&path).unwrap();
+        writeln!(&file, "{}", meta()).unwrap();
+        let two_secs_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+        file.set_modified(two_secs_ago).unwrap();
+        drop(file);
+
+        let t0 = std::time::Instant::now();
+        let active = rollout_actively_written_with_exit(
+            dir.path(),
+            "PSID10",
+            Some(&path),
+            std::time::Duration::from_millis(750),
+            None,
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert!(!active);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "cold-boot stale rollout (>1 s old) must skip 750 ms sleep, took {elapsed:?}"
         );
     }
 }

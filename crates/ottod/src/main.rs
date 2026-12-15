@@ -684,9 +684,9 @@ fn post_listen_housekeeping(data_dir: std::path::PathBuf) {
 }
 
 /// Delay after `listen_ready` before launching the usage tailer so its startup
-/// SQLite `PRAGMA quick_check` (~1.4 s on large ingestion DBs) and FSEvents
-/// scan never contend with the UI's first-paint HTTP/WS burst.
-const USAGE_TAILER_POST_LISTEN_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+/// SQLite open and FSEvents scan never contend with the UI's first-paint
+/// HTTP/WS burst or immediate user agent connections.
+const USAGE_TAILER_POST_LISTEN_SETTLE: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Handle for a usage tailer whose startup is deferred until `:7700` is
 /// serving. Dropping it cancels either the pending wait or the running tailer.
