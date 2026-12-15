@@ -1487,14 +1487,19 @@ impl<'a> MethodEvaluator<'a> {
             return AbstractValue::Sanitized(sani_mask);
         }
 
-        // 3b. CRLF stripping via `replace("\r", "")` / `replace("\n", "")` / `replaceAll("[\r\n]", "")`.
-        if matches!(mname, "replace" | "replaceAll") {
-            if let Some(AbstractValue::ConstStr(pat)) = args.first() {
-                if pat.contains('\r')
-                    || pat.contains('\n')
-                    || pat.contains("\\r")
-                    || pat.contains("\\n")
-                {
+        // 3b. CRLF stripping via `replaceAll("[\r\n]", "")` — only when the pattern strips
+        // BOTH `\r` and `\n` and the replacement is a safe constant without CR/LF.
+        if mname == "replaceAll" {
+            if let (Some(AbstractValue::ConstStr(pat)), Some(AbstractValue::ConstStr(repl))) =
+                (args.first(), args.get(1))
+            {
+                let strips_cr = pat.contains('\r') || pat.contains("\\r");
+                let strips_lf = pat.contains('\n') || pat.contains("\\n");
+                let safe_repl = !repl.contains('\r')
+                    && !repl.contains('\n')
+                    && !repl.contains("\\r")
+                    && !repl.contains("\\n");
+                if strips_cr && strips_lf && safe_repl {
                     if recv_val.is_always_safe() {
                         return AbstractValue::Clean;
                     }
@@ -2260,15 +2265,12 @@ impl<'a> MethodEvaluator<'a> {
             .map(|n| self.text(n))
             .unwrap_or("");
         let obj = cur.child_by_field_name("object");
-        let args_txt = cur
-            .child_by_field_name("arguments")
-            .map(|n| self.text(n))
-            .unwrap_or("");
 
-        // 1. Canonical/normalized path containment guard: ONLY accept `startsWith` when the
-        //    receiver was explicitly canonicalized/normalized (`getCanonicalPath`,
-        //    `getCanonicalFile`, or `normalize()`). Unnormalized `"/data/../../etc/passwd"
-        //    .startsWith("/data")` is true and MUST NEVER be treated as safe.
+        // Canonical/normalized path containment guard: ONLY accept `startsWith` when the
+        // receiver was explicitly canonicalized/normalized (`getCanonicalPath`,
+        // `getCanonicalFile`, or `normalize()`). Unnormalized `"/data/../../etc/passwd"
+        // .startsWith("/data")` and bare `!x.contains("..")` (which allows `/etc/passwd`)
+        // MUST NEVER be treated as safe.
         if holds && mname == "startsWith" {
             if let Some(o) = obj {
                 let otxt = self.text(o);
@@ -2282,15 +2284,6 @@ impl<'a> MethodEvaluator<'a> {
                         self.analysis.path_guarded_vars.insert(root_var.to_owned());
                     }
                 }
-            }
-            return;
-        }
-
-        // 2. Traversal rejection guard: `!x.contains("..")` when `holds == false` on `x.contains("..")`.
-        if !holds && mname == "contains" && args_txt.contains("..") {
-            if let Some(root_var) = obj.and_then(|o| self.root_identifier(o)) {
-                self.sanitize_var_for(root_var, CWE_MASK_PATH, env);
-                self.analysis.path_guarded_vars.insert(root_var.to_owned());
             }
         }
     }

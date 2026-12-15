@@ -211,7 +211,7 @@ pub fn verify_sast_findings_with_options(
             .iter()
             .fold(0u16, |acc, c| acc | cwe_to_mask(c));
         // Check 1b: If this is a CWE-22 finding on a `new File(...)` declaration whose variable
-        // is validated by a canonical/normalized `startsWith` or `..` guard in the same method,
+        // is validated by a canonical/normalized `startsWith` guard in the same method,
         // it is a guarded path check rather than an unvalidated traversal.
         if (finding_mask & eval::CWE_MASK_PATH) != 0 {
             let guarded_decl = [line, line.saturating_sub(1), line + 1]
@@ -968,19 +968,20 @@ def vuln_handler():
 "#,
         )
         .unwrap();
-        // Go: path guard safe vs tainted exec.Command
+        // Go: canonicalized path guard safe vs tainted exec.Command
         std::fs::write(
             dir.path().join("main.go"),
             r#"package main
-import ("net/http"; "os/exec"; "os"; "strings")
+import ("net/http"; "os/exec"; "os"; "path/filepath"; "strings")
 func handle(w http.ResponseWriter, r *http.Request) {
     u := r.FormValue("u")
     exec.Command("sh", "-c", u)
     p := r.FormValue("p")
-    if strings.Contains(p, "..") {
+    clean := filepath.Clean(filepath.Join("/srv/data", p))
+    if !strings.HasPrefix(clean, "/srv/data/") {
         return
     }
-    os.ReadFile(p)
+    os.ReadFile(clean)
 }
 "#,
         )
@@ -1067,7 +1068,7 @@ pub fn run() void {
 
         let mut findings = vec![
             dummy_finding(dir.path(), "app.py", 5, "CWE-22"),
-            dummy_finding(dir.path(), "main.go", 10, "CWE-22"),
+            dummy_finding(dir.path(), "main.go", 11, "CWE-22"),
             dummy_finding(dir.path(), "view.js", 5, "CWE-79"),
         ];
         let stats = verify_sast_findings(dir.path(), &mut findings, true);
@@ -1137,6 +1138,19 @@ public class GuardChecks {
         }
     }
 
+    public void dotDotOnlyCheck(HttpServletRequest req) throws Exception {
+        String p = req.getParameter("path");
+        if (p.contains("..")) {
+            return;
+        }
+        new FileInputStream(p);
+    }
+
+    public void singleCharCrlfReplace(HttpServletRequest req, HttpServletResponse resp) {
+        String v = req.getParameter("v").replace("\r", "");
+        resp.setHeader("X-Test", v);
+    }
+
     public void canonicalizedStartsWith(HttpServletRequest req) throws Exception {
         String p = req.getParameter("path");
         String canon = new File("/data", p).getCanonicalPath();
@@ -1153,14 +1167,91 @@ public class GuardChecks {
             dummy_finding(dir.path(), "GuardChecks.java", 11, "CWE-22"),
             dummy_finding(dir.path(), "GuardChecks.java", 18, "CWE-89"),
             dummy_finding(dir.path(), "GuardChecks.java", 25, "CWE-89"),
-            dummy_finding(dir.path(), "GuardChecks.java", 35, "CWE-22"),
+            dummy_finding(dir.path(), "GuardChecks.java", 34, "CWE-22"),
+            dummy_finding(dir.path(), "GuardChecks.java", 39, "CWE-113"),
+            dummy_finding(dir.path(), "GuardChecks.java", 48, "CWE-22"),
         ];
         let stats = verify_sast_findings(dir.path(), &mut findings, false);
 
-        // Only the canonicalized startsWith guard (line 35) may be refuted!
+        // Only the canonicalized startsWith guard (line 48) may be refuted!
         assert_eq!(stats.refuted_safe_args, 1);
         let kept_lines: Vec<Option<u64>> = findings.iter().map(|f| f.line).collect();
-        assert_eq!(kept_lines, vec![Some(11), Some(18), Some(25)]);
+        assert_eq!(
+            kept_lines,
+            vec![Some(11), Some(18), Some(25), Some(34), Some(39)]
+        );
+
+        // Polyglot (JS + Go): normalizing ONLY the base path while checking raw `p` MUST NOT
+        // refute path traversal, whereas normalizing `p` itself before the prefix check DOES refute.
+        let js_code = r#"
+const fs = require("fs");
+const path = require("path");
+function badBaseOnly(req) {
+    const p = req.query.file;
+    if (p.startsWith(path.resolve(ROOT))) {
+        return fs.readFileSync(p);
+    }
+}
+function goodNormalizedTarget(req) {
+    const safe = path.resolve(ROOT, req.query.file);
+    if (!safe.startsWith(path.resolve(ROOT))) {
+        return;
+    }
+    return fs.readFileSync(safe);
+}
+"#;
+        let go_code = r#"
+package main
+import (
+    "net/http"
+    "net/url"
+    "os"
+    "path/filepath"
+    "strings"
+)
+func badBaseOnly(r *http.Request, base string) {
+    p := r.URL.Query().Get("file")
+    if strings.HasPrefix(p, filepath.Clean(base)) {
+        os.Open(p)
+    }
+}
+func badUrlParse(r *http.Request) {
+    u, _ := url.Parse(r.URL.Query().Get("next"))
+    http.Get(u.String())
+}
+func goodNormalizedTarget(r *http.Request, base string) {
+    p := r.URL.Query().Get("file")
+    clean := filepath.Clean(p)
+    if !strings.HasPrefix(clean, filepath.Clean(base)) {
+        return
+    }
+    os.Open(clean)
+}
+"#;
+        std::fs::write(dir.path().join("paths.js"), js_code).unwrap();
+        std::fs::write(dir.path().join("paths.go"), go_code).unwrap();
+
+        let mut poly_findings = vec![
+            dummy_finding(dir.path(), "paths.js", 7, "CWE-22"),
+            dummy_finding(dir.path(), "paths.js", 15, "CWE-22"),
+            dummy_finding(dir.path(), "paths.go", 13, "CWE-22"),
+            dummy_finding(dir.path(), "paths.go", 18, "CWE-918"),
+            dummy_finding(dir.path(), "paths.go", 26, "CWE-22"),
+        ];
+        let poly_stats = verify_sast_findings(dir.path(), &mut poly_findings, false);
+        assert_eq!(poly_stats.refuted_safe_args, 2);
+        let kept_poly: Vec<(&str, Option<u64>)> = poly_findings
+            .iter()
+            .map(|f| (f.path.as_str(), f.line))
+            .collect();
+        assert_eq!(
+            kept_poly,
+            vec![
+                ("paths.js", Some(7)),
+                ("paths.go", Some(13)),
+                ("paths.go", Some(18))
+            ]
+        );
     }
 
     #[test]

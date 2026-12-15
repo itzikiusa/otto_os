@@ -7,8 +7,8 @@
 //! - Dead-branch pruning for constant `if`/`elif`/`else` and ternary (`a if c else b`).
 //! - Flow-sensitive bounded `list` (`append`, `insert`, `pop`, `remove`, `clear`, `x[i]`)
 //!   and `dict` (`x[k] = v`, `x.get(k, d)`, `x.pop(k)`, `x.clear()`) tracking.
-//! - Generic validation guards (`if ".." in x: return/raise`, `if not x.startswith(b): return`,
-//!   `if not re.match(...): return`, `if x not in allowed: return`).
+//! - Generic validation guards (`if not normalized_x.startswith(b): return` when `normalized_x`
+//!   comes from `realpath`/`normpath`/`.resolve()`).
 //! - CWE-typed standard Python/Flask/Django sanitizers (`html.escape`, `markupsafe.escape`,
 //!   `shlex.quote`, `urllib.parse.quote`, `os.path.basename`, `secure_filename`).
 //! - Standard Python/Flask/Django external taint sources and sinks.
@@ -1387,27 +1387,12 @@ impl<'a> PyEvaluator<'a> {
     }
 
     fn apply_guard_refinements(&mut self, cond: Node<'a>, holds: bool, env: &mut Env) {
-        let txt = self.text(cond).trim();
         if cond.kind() == "not_operator" {
             if let Some(inner) = cond
                 .child_by_field_name("argument")
                 .or_else(|| cond.named_child(0))
             {
                 self.apply_guard_refinements(inner, !holds, env);
-            }
-            return;
-        }
-        // `if ".." in var:` or `if '../' in var:` -> when holds == false, `var` is path-sanitized.
-        if !holds && txt.contains("..") && txt.contains(" in ") {
-            if let Some(var) = txt.rsplit(" in ").next().map(str::trim) {
-                let clean_var = var.trim_end_matches(':').trim();
-                if env.vars.contains_key(clean_var) {
-                    env.vars.insert(
-                        clean_var.to_owned(),
-                        AbstractValue::Sanitized(CWE_MASK_PATH),
-                    );
-                    self.analysis.path_guarded_vars.insert(clean_var.to_owned());
-                }
             }
             return;
         }
@@ -1499,11 +1484,6 @@ fn eval_py_pure_call(
             ) = (recv, args.first(), args.get(1))
             {
                 return Some(AbstractValue::ConstStr(s.replace(a.as_str(), b.as_str())));
-            }
-            if let Some(AbstractValue::ConstStr(a)) = args.first() {
-                if a.contains('\r') || a.contains('\n') {
-                    return Some(AbstractValue::Sanitized(CWE_MASK_CRLF));
-                }
             }
             Some(recv.clone())
         }

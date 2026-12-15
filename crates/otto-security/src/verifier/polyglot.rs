@@ -5,8 +5,7 @@
 //! with `eval.rs` and `python.rs`. Performs:
 //! - Constant folding (`int`/`bool`/`str` arithmetic, comparisons, concatenation, template literals).
 //! - Dead-branch pruning on constant `if`/`else` and ternary (`?:`) expressions (`pruned_ranges`).
-//! - Validation-guard refinement (`startsWith`/`HasPrefix`/`starts_with`, `!contains("..")`,
-//!   `!includes("..")`, regex/allowlist guards).
+//! - Validation-guard refinement (canonicalized/normalized `startsWith`/`HasPrefix`/`starts_with`).
 //! - Per-language CWE-typed sanitizers (`filepath.Base`, `html.EscapeString`, `DOMPurify.sanitize`,
 //!   `encodeURIComponent`, `path.basename`, `HtmlEncoder.Encode`, `Path.GetFileName`, `file_name()`).
 //! - Per-language standard external sources and sinks (including Svelte `{@html ...}`, Angular
@@ -1203,7 +1202,8 @@ impl<'a> PolyEvaluator<'a> {
             return AbstractValue::Tainted;
         }
 
-        // 4. Pure conversions & string formatting (`fmt.Sprintf`, `format!`, `parseInt`, `strconv.Atoi`).
+        // 4. Pure primitive numeric/boolean/GUID conversions (`parseInt`, `strconv.Atoi`, `int.Parse`).
+        //    Never match bare `Parse` (which would falsely clean `url.Parse`, `JSON.Parse`, etc.).
         if matches!(
             mname,
             "parseInt"
@@ -1211,9 +1211,21 @@ impl<'a> PolyEvaluator<'a> {
                 | "Number"
                 | "Atoi"
                 | "ParseInt"
-                | "Parse"
+                | "ParseFloat"
+                | "ParseBool"
                 | "atoi"
                 | "strtol"
+        ) || matches!(
+            func_txt,
+            "int.Parse"
+                | "long.Parse"
+                | "double.Parse"
+                | "float.Parse"
+                | "decimal.Parse"
+                | "bool.Parse"
+                | "Guid.Parse"
+                | "Int32.Parse"
+                | "Int64.Parse"
         ) {
             return AbstractValue::Clean;
         }
@@ -1676,42 +1688,25 @@ impl<'a> PolyEvaluator<'a> {
             return;
         }
         // Generic canonical/normalized path containment guard across Go/JS/TS/Rust/C#:
-        // ONLY accept `startsWith`/`StartsWith`/`starts_with`/`HasPrefix` when the expression
-        // includes explicit canonicalization/normalization (`normalize`, `resolve`, `Clean`,
-        // `canonicalize`, `GetFullPath`, `realpath`).
+        // ONLY accept `startsWith`/`StartsWith`/`starts_with`/`HasPrefix` when the checked
+        // target itself (the receiver or `strings.HasPrefix` first argument — NEVER the base/prefix
+        // argument) was explicitly canonicalized/normalized.
         if holds
             && (txt.contains(".startsWith(")
                 || txt.contains(".StartsWith(")
                 || txt.contains(".starts_with(")
                 || txt.contains("strings.HasPrefix("))
         {
-            let has_inline_norm = txt.contains("normalize(")
-                || txt.contains("resolve(")
-                || txt.contains("filepath.Clean(")
-                || txt.contains("path.Clean(")
-                || txt.contains("canonicalize(")
-                || txt.contains("GetFullPath(")
-                || txt.contains("realpath(");
-            if let Some(var) = extract_guarded_var(txt) {
-                if has_inline_norm || env.normalized_vars.contains(&var) {
-                    env.vars
-                        .insert(var.clone(), AbstractValue::Sanitized(CWE_MASK_PATH));
-                    self.analysis.path_guarded_vars.insert(var);
+            if let Some(target_expr) = extract_prefix_guard_target(txt) {
+                if let Some((var, target_is_normalized)) =
+                    resolve_normalized_target(target_expr, env)
+                {
+                    if target_is_normalized {
+                        env.vars
+                            .insert(var.clone(), AbstractValue::Sanitized(CWE_MASK_PATH));
+                        self.analysis.path_guarded_vars.insert(var);
+                    }
                 }
-            }
-            return;
-        }
-        // Generic `..` traversal rejection guard across Go/JS/TS/Rust/C#:
-        if !holds
-            && (txt.contains("contains(\"..\")")
-                || txt.contains("Contains(\"..\")")
-                || txt.contains("includes(\"..\")")
-                || txt.contains("strings.Contains(") && txt.contains("\"..\""))
-        {
-            if let Some(var) = extract_guarded_var(txt) {
-                env.vars
-                    .insert(var.clone(), AbstractValue::Sanitized(CWE_MASK_PATH));
-                self.analysis.path_guarded_vars.insert(var);
             }
         }
     }
@@ -1730,21 +1725,77 @@ fn parse_poly_string(raw: &str) -> Option<String> {
     None
 }
 
-fn extract_guarded_var(txt: &str) -> Option<String> {
-    // Handle `strings.HasPrefix(clean, base)` / `strings.Contains(p, "..")`
-    if let Some(idx) = txt.find("strings.") {
-        if let Some(after) = txt[idx..].split_once('(').map(|(_, r)| r) {
-            let first = after.split(',').next()?.trim();
-            if first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !first.is_empty() {
-                return Some(first.to_owned());
+/// Extracts ONLY the expression being checked in a prefix guard (the first argument of
+/// `strings.HasPrefix(target, base)` or the receiver before `.startsWith(` / `.StartsWith(` /
+/// `.starts_with(`), completely excluding the base/prefix argument.
+fn extract_prefix_guard_target(txt: &str) -> Option<&str> {
+    if let Some(idx) = txt.find("strings.HasPrefix(") {
+        let after = &txt[idx + "strings.HasPrefix(".len()..];
+        let mut depth = 0usize;
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ',' if depth == 0 => {
+                    let arg = after[..i].trim();
+                    return (!arg.is_empty()).then_some(arg);
+                }
+                _ => {}
             }
         }
+        return None;
     }
-    // Handle `var.startsWith(...)` / `var.toPath().startsWith(...)`
-    let ident = txt.split(['.', '(']).next()?.trim();
-    if ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !ident.is_empty() {
-        Some(ident.to_owned())
-    } else {
-        None
+    for sep in [".startsWith(", ".StartsWith(", ".starts_with("] {
+        if let Some(idx) = txt.find(sep) {
+            let recv = txt[..idx].trim();
+            return (!recv.is_empty()).then_some(recv);
+        }
     }
+    None
+}
+
+fn is_plain_ident(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Resolves the variable name from a prefix guard's target expression and reports whether
+/// that target itself is canonicalized/normalized (either previously tracked in
+/// `env.normalized_vars` or directly wrapped in an inline normalization call).
+fn resolve_normalized_target(target: &str, env: &Env) -> Option<(String, bool)> {
+    let t = target.trim();
+    if is_plain_ident(t) {
+        return Some((t.to_owned(), env.normalized_vars.contains(t)));
+    }
+    // Single-argument wrapper: `filepath.Clean(p)`, `path.Clean(p)`, `path.normalize(p)`,
+    // `path.resolve(p)`, `Path.GetFullPath(p)`, `fs.realpathSync(p)`.
+    for prefix in [
+        "filepath.Clean(",
+        "path.Clean(",
+        "path.normalize(",
+        "path.resolve(",
+        "Path.GetFullPath(",
+        "realpath(",
+        "realpathSync(",
+    ] {
+        if let Some(idx) = t.find(prefix) {
+            let inner = t[idx + prefix.len()..].strip_suffix(')')?.trim();
+            if is_plain_ident(inner) {
+                return Some((inner.to_owned(), true));
+            }
+            return None;
+        }
+    }
+    // Method chain on a variable: `p.canonicalize()`, `p.normalize()`.
+    if PolyEvaluator::is_path_normalizer_expr(t) {
+        let head = t.split(['.', '(']).next()?.trim();
+        if is_plain_ident(head) {
+            return Some((head.to_owned(), true));
+        }
+    }
+    None
 }
