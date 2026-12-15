@@ -1,5 +1,6 @@
 use std::io;
 use std::mem::{size_of, MaybeUninit};
+use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,10 @@ use super::*;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const REPORT_LIMIT: u64 = 32 * 1024 * 1024;
+/// File-size cap (`RLIMIT_FSIZE`) for offline JSON reports written to disk by Trivy/Opengrep.
+/// Large monorepo and `--include-dev-deps` npm scans routinely exceed 32 MiB (hitting `EFBIG` /
+/// `SIGXFSZ`), while 256 MiB still bounds runaway disk writes inside the temporary scratch dir.
+pub(super) const OFFLINE_REPORT_FSIZE_LIMIT: u64 = 256 * 1024 * 1024;
 const MAX_STDOUT_LINE_BYTES: usize = 1024 * 1024;
 const TEMPLATE_UPDATE_FSIZE_LIMIT: u64 = 256 * 1024 * 1024;
 
@@ -174,7 +179,8 @@ async fn run_inner(
     let cpu_limit = timeout.as_secs() * u64::from(settings.parallelism);
     let fsize_limit = match network {
         NetworkScope::TemplateUpdate => TEMPLATE_UPDATE_FSIZE_LIMIT,
-        NetworkScope::Offline | NetworkScope::LoopbackPort(_) => REPORT_LIMIT,
+        NetworkScope::Offline => OFFLINE_REPORT_FSIZE_LIMIT,
+        NetworkScope::LoopbackPort(_) => REPORT_LIMIT,
     };
     // Only async-signal-safe calls run in the forked child before exec.
     unsafe {
@@ -222,6 +228,11 @@ async fn run_inner(
             status = child.wait() => {
                 match status {
                     Ok(status) if status.success() => break Ok(()),
+                    Ok(status) if status.signal() == Some(libc::SIGXFSZ) => {
+                        break Err(RunAbort::Error(Error::internal_public(
+                            "The scanner report exceeded the scan file-size limit. Exclude generated or vendored folders, or scan fewer roots.",
+                        )));
+                    }
                     _ => break Err(RunAbort::Error(Error::internal_public(
                         "The scanner could not finish this scan. Check the scan scope and resource limits.",
                     ))),

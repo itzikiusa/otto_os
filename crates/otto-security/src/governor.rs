@@ -335,4 +335,45 @@ mod tests {
         }
         panic!("child descendant survived stdout limit breach");
     }
+
+    #[tokio::test]
+    async fn offline_scan_allows_reports_larger_than_32_mib() {
+        let _guard = GOVERNOR_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let cache = root.join("cache");
+        let output = root.join("output");
+        for path in [&project, &cache, &output] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let report = output.join("big-report.json");
+        // Write 36 MiB (> old 32 MiB RLIMIT_FSIZE that broke large --include-dev-deps npm scans)
+        // using pure POSIX shell I/O inside Seatbelt (no /dev/zero read needed).
+        let args = vec![
+            "-c".into(),
+            format!(
+                "s='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+                 s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"; \
+                 s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"; \
+                 s=\"$s$s$s$s\"; \
+                 i=0; while [ $i -lt 576 ]; do printf '%s' \"$s\"; i=$((i+1)); done > '{}'",
+                report.display()
+            ),
+        ];
+        let token = CancellationToken::new();
+        let settings = ScanSettings::default();
+        run(
+            Path::new("/bin/sh"),
+            &args,
+            &project,
+            &cache,
+            &output,
+            &settings,
+            &token,
+        )
+        .await
+        .expect("36 MiB offline report must succeed under OFFLINE_REPORT_FSIZE_LIMIT");
+        assert!(std::fs::metadata(&report).unwrap().len() > 32 * 1024 * 1024);
+    }
 }

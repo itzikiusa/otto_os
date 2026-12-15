@@ -439,6 +439,60 @@ fn root_has_go_mod(root: &Path) -> bool {
     root.join("go.mod").is_file()
 }
 
+/// Discovers Go module directories under `roots` (top-level `go.mod` plus nested
+/// monorepo modules up to depth 4, skipping excluded/vendored directories).
+fn discover_go_module_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 4;
+    const MAX_MODULES_PER_ROOT: usize = 32;
+
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        if root_has_go_mod(root) && seen.insert(root.clone()) {
+            found.push(root.clone());
+            continue;
+        }
+        let mut count_for_root = 0usize;
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .hidden(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .max_depth(Some(MAX_DEPTH + 1))
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                let Some(name) = entry.file_name().to_str() else {
+                    return false;
+                };
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    !name.starts_with('.')
+                        && name != "vendor"
+                        && !BASE_EXCLUDED_DIRS.contains(&name)
+                } else {
+                    name == "go.mod"
+                }
+            });
+        for entry in builder.build().flatten() {
+            if count_for_root >= MAX_MODULES_PER_ROOT {
+                break;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_file()) && entry.file_name() == "go.mod" {
+                if let Some(mod_dir) = entry.path().parent() {
+                    let mod_path = mod_dir.to_path_buf();
+                    if seen.insert(mod_path.clone()) {
+                        found.push(mod_path);
+                        count_for_root += 1;
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 fn repo_label(root: &Path) -> String {
     root.file_name()
         .and_then(|n| n.to_str())
@@ -748,10 +802,21 @@ pub(crate) async fn run_extra_scanners(
     }
 
     let timeout = Duration::from_secs(u64::from(settings.timeout_secs).min(MAX_TOOL_TIMEOUT_SECS));
-    let go_roots: Vec<&PathBuf> = roots.iter().filter(|r| root_has_go_mod(r)).collect();
+    let discovered_go_roots = discover_go_module_roots(roots);
+    let go_roots: Vec<&PathBuf> = discovered_go_roots.iter().collect();
     let want_govulncheck = settings.checks.contains(&Check::Vulnerability) && !go_roots.is_empty();
     let want_gosec = settings.checks.contains(&Check::Sast) && !go_roots.is_empty();
     let want_gitleaks = settings.checks.contains(&Check::Secret) && !roots.is_empty();
+    let cargo_locks = if settings.checks.contains(&Check::Vulnerability) {
+        discover_manifest_files(roots, "Cargo.lock")
+    } else {
+        Vec::new()
+    };
+    let maven_poms = if settings.checks.contains(&Check::Vulnerability) {
+        discover_manifest_files(roots, "pom.xml")
+    } else {
+        Vec::new()
+    };
 
     let govulncheck_tool = if want_govulncheck {
         match resolve_govulncheck(
@@ -934,7 +999,12 @@ pub(crate) async fn run_extra_scanners(
                 );
             }
             let effective_excludes = settings.effective_excludes_for_root(root);
-            let mut args = vec!["-fmt=json".to_owned(), "-quiet".to_owned()];
+            let mut args = vec![
+                "-fmt=json".to_owned(),
+                "-quiet".to_owned(),
+                "-severity=medium".to_owned(),
+                "-confidence=high".to_owned(),
+            ];
             if !settings.include_tests {
                 args.push("-tests=false".to_owned());
             }
@@ -1100,7 +1170,408 @@ pub(crate) async fn run_extra_scanners(
         }
     }
 
+    // 4. cargo-audit RustSec advisory check (closes RUSTSEC-* gaps missed by Trivy)
+    if !cargo_locks.is_empty() && !cfg!(test) {
+        if let Some(bin) = find_binary("cargo-audit") {
+            let mut total_wall_ms = 0u64;
+            let mut any_ok = false;
+            for (root, lock_path) in &cargo_locks {
+                if cancel.is_cancelled() {
+                    return Err(cancelled());
+                }
+                let args = vec![
+                    "audit".to_owned(),
+                    "--json".to_owned(),
+                    "-f".to_owned(),
+                    lock_path.to_string_lossy().into_owned(),
+                ];
+                let path_env = build_tool_path_env(root, hints);
+                if let Ok(out) =
+                    run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
+                        .await?
+                {
+                    total_wall_ms += out.wall_ms;
+                    if let Ok(parsed) = parse_cargo_audit_report(&out.stdout, root, lock_path) {
+                        any_ok = true;
+                        merge_deduplicated_vuln_findings(findings, parsed);
+                    }
+                }
+            }
+            if any_ok {
+                runs.push(engine_run_with_version(
+                    "cargo-audit",
+                    local_engine_version("local"),
+                    total_wall_ms,
+                ));
+            }
+        }
+    }
+
+    // 5. Scoped osv-scanner for Java Maven pom.xml (closes test/optional scope misses without
+    //    paying npm DB cost or Go open-range false positives)
+    if !maven_poms.is_empty() && !cfg!(test) {
+        if let Some(bin) = find_binary("osv-scanner") {
+            let mut total_wall_ms = 0u64;
+            let mut any_ok = false;
+            for (root, pom_path) in &maven_poms {
+                if cancel.is_cancelled() {
+                    return Err(cancelled());
+                }
+                let args = vec![
+                    "scan".to_owned(),
+                    "source".to_owned(),
+                    "--format=json".to_owned(),
+                    format!("--lockfile=pom.xml:{}", pom_path.to_string_lossy()),
+                ];
+                let path_env = build_tool_path_env(root, hints);
+                if let Ok(out) =
+                    run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
+                        .await?
+                {
+                    total_wall_ms += out.wall_ms;
+                    if let Ok(parsed) =
+                        parse_osv_pom_report(&out.stdout, root, pom_path, settings.include_tests)
+                    {
+                        any_ok = true;
+                        merge_deduplicated_vuln_findings(findings, parsed);
+                    }
+                }
+            }
+            if any_ok {
+                runs.push(engine_run_with_version(
+                    "osv-scanner",
+                    local_engine_version("local"),
+                    total_wall_ms,
+                ));
+            }
+        }
+    }
+
     Ok(truncated)
+}
+
+fn discover_manifest_files(roots: &[PathBuf], file_name: &'static str) -> Vec<(PathBuf, PathBuf)> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_PER_ROOT: usize = 16;
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        let mut count = 0usize;
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .hidden(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .max_depth(Some(MAX_DEPTH + 1))
+            .filter_entry(move |entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                let Some(name) = entry.file_name().to_str() else {
+                    return false;
+                };
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    !name.starts_with('.')
+                        && name != "vendor"
+                        && !BASE_EXCLUDED_DIRS.contains(&name)
+                } else {
+                    name == file_name
+                }
+            });
+        for entry in builder.build().flatten() {
+            if count >= MAX_PER_ROOT {
+                break;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_file()) && entry.file_name() == file_name {
+                let p = entry.path().to_path_buf();
+                if seen.insert(p.clone()) {
+                    out.push((root.clone(), p));
+                    count += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn severity_from_cvss_score(cvss: &str) -> Severity {
+    if let Ok(score) = cvss.trim().parse::<f32>() {
+        return match score {
+            s if s >= 9.0 => Severity::Critical,
+            s if s >= 7.0 => Severity::High,
+            s if s >= 4.0 => Severity::Medium,
+            _ => Severity::Low,
+        };
+    }
+    match cvss.trim().to_ascii_uppercase().as_str() {
+        "CRITICAL" => Severity::Critical,
+        "HIGH" => Severity::High,
+        "MEDIUM" | "MODERATE" => Severity::Medium,
+        "LOW" => Severity::Low,
+        _ => Severity::High,
+    }
+}
+
+fn parse_cargo_audit_report(
+    bytes: &[u8],
+    root: &Path,
+    lock_path: &Path,
+) -> std::result::Result<Vec<Finding>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let doc: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid json: {e}"))?;
+    let list = doc
+        .pointer("/vulnerabilities/list")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let root_str = root.to_string_lossy().into_owned();
+    let rel_lock = lock_path
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| "Cargo.lock".to_owned());
+
+    let mut out = Vec::new();
+    for item in list {
+        let Some(adv) = item.get("advisory") else {
+            continue;
+        };
+        let Some(id) = adv.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let pkg_name = item
+            .pointer("/package/name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let pkg_ver = item
+            .pointer("/package/version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if pkg_name.is_empty() {
+            continue;
+        }
+        let mut cve_ids: Vec<String> = vec![id.to_owned()];
+        if let Some(aliases) = adv.get("aliases").and_then(Value::as_array) {
+            for a in aliases.iter().filter_map(Value::as_str) {
+                if !cve_ids.iter().any(|x| x == a) {
+                    cve_ids.push(a.to_owned());
+                }
+            }
+        }
+        let fixed_version = item
+            .pointer("/versions/patched")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let title = adv
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_owned();
+        let description = adv
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or(&title);
+        let severity = adv
+            .get("cvss")
+            .and_then(Value::as_str)
+            .map(severity_from_cvss_score)
+            .unwrap_or(Severity::High);
+        let refs: Vec<&str> = adv.get("url").and_then(Value::as_str).into_iter().collect();
+        let identity = format!("cargo-audit\0{root_str}\0{rel_lock}\0{pkg_name}\0{pkg_ver}\0{id}");
+        out.push(Finding {
+            fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
+            engine: "cargo-audit".into(),
+            check: Check::Vulnerability,
+            severity,
+            root: root_str.clone(),
+            path: rel_lock.clone(),
+            line: None,
+            end_line: None,
+            sarif_source: None,
+            rule: id.to_owned(),
+            title: text(&title, 200),
+            description: text(description, 900),
+            fix: match &fixed_version {
+                Some(v) => format!("Upgrade {pkg_name} to {v} or later."),
+                None => format!("Review advisory {id} for {pkg_name}."),
+            },
+            cve_ids,
+            cwe_ids: Vec::new(),
+            package_name: Some(pkg_name),
+            installed_version: (!pkg_ver.is_empty()).then_some(pkg_ver),
+            fixed_version,
+            references: sanitize_references(refs, MAX_REFERENCES),
+            original_severity: None,
+            relevance: None,
+            mitigation_reason: None,
+            reachability: None,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_osv_pom_report(
+    bytes: &[u8],
+    root: &Path,
+    pom_path: &Path,
+    include_tests: bool,
+) -> std::result::Result<Vec<Finding>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let doc: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid json: {e}"))?;
+    let results = doc
+        .get("results")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let root_str = root.to_string_lossy().into_owned();
+    let rel_pom = pom_path
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| "pom.xml".to_owned());
+
+    let mut out = Vec::new();
+    for res in results {
+        let Some(packages) = res.get("packages").and_then(Value::as_array) else {
+            continue;
+        };
+        for pkg in packages {
+            if !include_tests {
+                let is_test_group = pkg
+                    .pointer("/groups")
+                    .and_then(Value::as_array)
+                    .is_some_and(|gs| {
+                        gs.iter().any(|g| {
+                            g.get("ids").is_none()
+                                && g.as_str().is_some_and(|s| s.eq_ignore_ascii_case("test"))
+                        })
+                    })
+                    || pkg
+                        .pointer("/package/dep_groups")
+                        .and_then(Value::as_array)
+                        .is_some_and(|gs| {
+                            gs.iter()
+                                .filter_map(Value::as_str)
+                                .any(|s| s.eq_ignore_ascii_case("test"))
+                        });
+                if is_test_group {
+                    continue;
+                }
+            }
+            let pkg_name = pkg
+                .pointer("/package/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let pkg_ver = pkg
+                .pointer("/package/version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if pkg_name.is_empty() {
+                continue;
+            }
+            let Some(vulns) = pkg.get("vulnerabilities").and_then(Value::as_array) else {
+                continue;
+            };
+            for vuln in vulns {
+                let Some(id) = vuln.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut cve_ids = vec![id.to_owned()];
+                if let Some(aliases) = vuln.get("aliases").and_then(Value::as_array) {
+                    for a in aliases.iter().filter_map(Value::as_str) {
+                        if !cve_ids.iter().any(|x| x == a) {
+                            cve_ids.push(a.to_owned());
+                        }
+                    }
+                }
+                let severity = vuln
+                    .pointer("/database_specific/severity")
+                    .and_then(Value::as_str)
+                    .map(severity_from_cvss_score)
+                    .unwrap_or(Severity::High);
+                let summary = vuln.get("summary").and_then(Value::as_str).unwrap_or(id);
+                let details = vuln
+                    .get("details")
+                    .and_then(Value::as_str)
+                    .unwrap_or(summary);
+                let fixed_version =
+                    vuln.get("affected")
+                        .and_then(Value::as_array)
+                        .and_then(|aff| {
+                            aff.iter().find_map(|a| {
+                                a.get("ranges")?.as_array()?.iter().find_map(|r| {
+                                    r.get("events")?.as_array()?.iter().find_map(|ev| {
+                                        ev.get("fixed")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned)
+                                    })
+                                })
+                            })
+                        });
+                let identity =
+                    format!("osv-scanner\0{root_str}\0{rel_pom}\0{pkg_name}\0{pkg_ver}\0{id}");
+                out.push(Finding {
+                    fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
+                    engine: "osv-scanner".into(),
+                    check: Check::Vulnerability,
+                    severity,
+                    root: root_str.clone(),
+                    path: rel_pom.clone(),
+                    line: None,
+                    end_line: None,
+                    sarif_source: None,
+                    rule: id.to_owned(),
+                    title: text(summary, 200),
+                    description: text(details, 900),
+                    fix: match &fixed_version {
+                        Some(v) => format!("Upgrade {pkg_name} to {v} or later."),
+                        None => format!("Review advisory {id} for {pkg_name}."),
+                    },
+                    cve_ids,
+                    cwe_ids: Vec::new(),
+                    package_name: Some(pkg_name.clone()),
+                    installed_version: (!pkg_ver.is_empty()).then_some(pkg_ver.clone()),
+                    fixed_version,
+                    references: Vec::new(),
+                    original_severity: None,
+                    relevance: None,
+                    mitigation_reason: None,
+                    reachability: None,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn merge_deduplicated_vuln_findings(existing: &mut Vec<Finding>, incoming: Vec<Finding>) {
+    for candidate in incoming {
+        let dup = existing.iter().any(|e| {
+            e.check == Check::Vulnerability
+                && e.package_name == candidate.package_name
+                && e.installed_version == candidate.installed_version
+                && (e.rule == candidate.rule
+                    || candidate
+                        .cve_ids
+                        .iter()
+                        .any(|id| e.rule == *id || e.cve_ids.iter().any(|eid| eid == id)))
+        });
+        if !dup {
+            existing.push(candidate);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1405,5 +1876,67 @@ mod tests {
         assert!(gitleaks.dir().ends_with("security-gitleaks"));
         assert_eq!(crate::engine::EngineKind::Gosec.name(), "gosec");
         assert_eq!(crate::engine::EngineKind::Gitleaks.name(), "gitleaks");
+    }
+
+    #[test]
+    fn cargo_audit_and_osv_pom_parsers_extract_structured_ids_and_deduplicate() {
+        let root = Path::new("/project");
+        let cargo_json = br#"{
+          "vulnerabilities": {
+            "list": [{
+              "advisory": {
+                "id": "RUSTSEC-2024-0336",
+                "title": "rustls infinite loop",
+                "description": "Details",
+                "url": "https://rustsec.org/advisories/RUSTSEC-2024-0336",
+                "aliases": ["CVE-2024-32650", "GHSA-6g7w-8wpp-frhj"],
+                "cvss": "7.5"
+              },
+              "versions": { "patched": [">=0.23.5"] },
+              "package": { "name": "rustls", "version": "0.23.4" }
+            }]
+          }
+        }"#;
+        let rust_findings =
+            parse_cargo_audit_report(cargo_json, root, &root.join("Cargo.lock")).unwrap();
+        assert_eq!(rust_findings.len(), 1);
+        assert_eq!(rust_findings[0].engine, "cargo-audit");
+        assert_eq!(rust_findings[0].severity, Severity::High);
+        assert!(rust_findings[0]
+            .cve_ids
+            .contains(&"RUSTSEC-2024-0336".into()));
+        assert!(rust_findings[0].cve_ids.contains(&"CVE-2024-32650".into()));
+
+        // Deduplication skips duplicate CVE already reported by Trivy on same package+version.
+        let mut combined = vec![Finding {
+            engine: "trivy".into(),
+            rule: "CVE-2024-32650".into(),
+            cve_ids: vec!["CVE-2024-32650".into()],
+            ..rust_findings[0].clone()
+        }];
+        merge_deduplicated_vuln_findings(&mut combined, rust_findings);
+        assert_eq!(combined.len(), 1);
+
+        // OSV-Scanner Maven pom.xml parser respects include_tests flag.
+        let osv_json = br#"{
+          "results": [{
+            "packages": [{
+              "package": { "name": "junit:junit", "version": "4.12", "dep_groups": ["test"] },
+              "vulnerabilities": [{
+                "id": "GHSA-269g-pwp5-87pp",
+                "aliases": ["CVE-2020-15250"],
+                "summary": "JUnit temp folder vuln",
+                "database_specific": { "severity": "MODERATE" },
+                "affected": [{ "ranges": [{ "events": [{ "fixed": "4.13.1" }] }] }]
+              }]
+            }]
+          }]
+        }"#;
+        let excluded = parse_osv_pom_report(osv_json, root, &root.join("pom.xml"), false).unwrap();
+        assert!(excluded.is_empty());
+        let included = parse_osv_pom_report(osv_json, root, &root.join("pom.xml"), true).unwrap();
+        assert_eq!(included.len(), 1);
+        assert_eq!(included[0].fixed_version.as_deref(), Some("4.13.1"));
+        assert_eq!(included[0].severity, Severity::Medium);
     }
 }

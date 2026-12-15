@@ -350,13 +350,27 @@ impl Engine {
         let data = tokio::fs::read(&report).await.map_err(io_error)?;
         let kind = self.kind;
         let rules = rules.cloned();
+        let full_scan = !matches!(selection, crate::incremental::Selection::Files(_));
         let findings = tokio::task::spawn_blocking(move || match kind {
             EngineKind::Trivy => crate::report::parse_report(&data, &path),
-            EngineKind::Opengrep => crate::sast::parse(
-                &data,
-                &path,
-                rules.as_ref().expect("prepared Opengrep rules"),
-            ),
+            EngineKind::Opengrep => {
+                let mut parsed = crate::sast::parse(
+                    &data,
+                    &path,
+                    rules.as_ref().expect("prepared Opengrep rules"),
+                )?;
+                let stats = crate::verifier::verify_sast_findings(&path, &mut parsed, full_scan);
+                tracing::debug!(
+                    root = %path.display(),
+                    files_verified = stats.files_verified,
+                    refuted_dead_branch = stats.refuted_dead_branch,
+                    refuted_safe_args = stats.refuted_safe_args,
+                    augmented = stats.augmented_findings,
+                    wall_ms = stats.wall_ms,
+                    "Stage-2 deterministic SAST verification complete"
+                );
+                Ok(parsed)
+            }
             EngineKind::Nuclei => unreachable!("Nuclei runs through dast::run"),
             EngineKind::Gosec | EngineKind::Gitleaks => {
                 unreachable!("gosec and gitleaks run through extra_scanners")
