@@ -150,8 +150,23 @@ fn plan(cached: Option<Cache>, files: Option<Snapshot>, key: &str, kind: EngineK
                         })
                 })
             });
+            // The Stage-2 Java verifier reads helper classes, `.properties` files, and
+            // `.gitignore` across files, so any change/removal of those files must trigger a full
+            // re-verification so unchanged callers do not keep stale verdicts.
+            let verifier_cross_file_input = |path: &str| {
+                path.ends_with(".java")
+                    || path.ends_with(".properties")
+                    || path.ends_with(".gitignore")
+            };
+            let changed_or_removed_verifier_input =
+                changed.iter().any(|path| verifier_cross_file_input(path))
+                    || cache
+                        .files
+                        .keys()
+                        .any(|path| verifier_cross_file_input(path) && !current.contains_key(path));
             if !cross_file_change
                 && !removed_scope_input
+                && !changed_or_removed_verifier_input
                 && changed.len() <= 64
                 && changed.iter().all(|path| {
                     include_safe(path)

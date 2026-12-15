@@ -212,7 +212,9 @@ fn rule_technologies(rule: &Value) -> HashSet<String> {
 
 fn technologies_compatible(audit_tech: &HashSet<String>, taint_tech: &HashSet<String>) -> bool {
     if audit_tech.is_empty() {
-        return true;
+        // A generic (framework-agnostic) audit rule may only be superseded by a generic
+        // taint rule, never by a single-framework (e.g. Spring-only) taint rule.
+        return taint_tech.is_empty();
     }
     if taint_tech.is_empty() {
         return false;
@@ -899,17 +901,28 @@ mod tests {
     #[test]
     fn tsal_demotes_only_superseded_low_conf_audit_rules_with_overlapping_tech() {
         let pack = json!({"rules": [
-            // Active Java servlet SQLi taint rule.
-            {"id":"java.servlets.tainted-sql-string", "mode":"taint", "languages":["java"],
+            // Generic Java SQLi taint rule (no framework restriction) supersedes generic audit rule.
+            {"id":"java.lang.tainted-sql-string", "mode":"taint", "languages":["java"],
                 "metadata":{"category":"security", "subcategory":["vuln"], "confidence":"MEDIUM",
-                    "technology":["java","servlets"], "cwe":"CWE-89: SQL Injection"},
+                    "technology":["java"], "cwe":"CWE-89: SQL Injection"},
                 "pattern-sources":[{"pattern":"req.getParameter(...)"}],
                 "pattern-sinks":[{"pattern":"stmt.execute(...)"}]},
-            // Same language + CWE + overlapping technology -> superseded LOW audit rule.
+            // Framework-specific (spring-only) XSS taint rule MUST NOT supersede generic audit rule.
+            {"id":"java.spring.tainted-xss", "mode":"taint", "languages":["java"],
+                "metadata":{"category":"security", "subcategory":["vuln"], "confidence":"MEDIUM",
+                    "technology":["java","spring"], "cwe":"CWE-79: XSS"},
+                "pattern-sources":[{"pattern":"req.getParameter(...)"}],
+                "pattern-sinks":[{"pattern":"resp.getWriter().print(...)"}]},
+            // Same language + CWE + generic technology -> superseded LOW audit rule.
             {"id":"java.lang.security.audit.sqli.jdbc-sqli", "languages":["java"],
                 "metadata":{"category":"security", "subcategory":["audit"], "confidence":"LOW",
                     "technology":["java"], "cwe":"CWE-89: SQL Injection"},
                 "pattern":"stmt.execute(...)"},
+            // Generic XSS audit rule must NOT be demoted by a Spring-only taint rule.
+            {"id":"java.lang.security.audit.xss.generic-xss", "languages":["java"],
+                "metadata":{"category":"security", "subcategory":["audit"], "confidence":"LOW",
+                    "technology":["java"], "cwe":"CWE-79: XSS"},
+                "pattern":"resp.getWriter().print(...)"},
             // Same language + CWE but disjoint framework technology -> NOT superseded.
             {"id":"java.hibernate.audit.hql-sqli", "languages":["java"],
                 "metadata":{"category":"security", "subcategory":["audit"], "confidence":"LOW",
@@ -926,6 +939,8 @@ mod tests {
         let report = json!({"results":[
             {"check_id":"java.lang.security.audit.sqli.jdbc-sqli", "path":"src/A.java",
                 "start":{"line":10,"col":1}, "end":{"line":10,"col":20}, "extra":{"severity":"WARNING"}},
+            {"check_id":"java.lang.security.audit.xss.generic-xss", "path":"src/A.java",
+                "start":{"line":15,"col":1}, "end":{"line":15,"col":20}, "extra":{"severity":"WARNING"}},
             {"check_id":"java.hibernate.audit.hql-sqli", "path":"src/A.java",
                 "start":{"line":20,"col":1}, "end":{"line":20,"col":20}, "extra":{"severity":"WARNING"}},
             {"check_id":"java.lang.security.audit.weak-random", "path":"src/A.java",
@@ -948,6 +963,7 @@ mod tests {
             rel_of("java.lang.security.audit.sqli.jdbc-sqli"),
             Some(FindingRelevance::LowConfidence)
         );
+        assert_eq!(rel_of("java.lang.security.audit.xss.generic-xss"), None);
         assert_eq!(rel_of("java.hibernate.audit.hql-sqli"), None);
         assert_eq!(rel_of("java.lang.security.audit.weak-random"), None);
     }

@@ -29,6 +29,11 @@ use self::eval::{cwe_to_mask, parse_java, Env, MethodAnalysis, MethodEvaluator, 
 use self::polyglot::PolyLang;
 
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
+/// Stack size for verifier worker threads (8 MiB instead of the 2 MiB default on macOS/Linux)
+/// so deeply nested ASTs never risk overflowing worker thread stacks.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+/// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-2";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -210,36 +215,21 @@ pub fn verify_sast_findings_with_options(
             .cwe_ids
             .iter()
             .fold(0u16, |acc, c| acc | cwe_to_mask(c));
-        // Check 1b: If this is a CWE-22 finding on a `new File(...)` declaration whose variable
-        // is validated by a canonical/normalized `startsWith` guard in the same method,
-        // it is a guarded path check rather than an unvalidated traversal.
-        if (finding_mask & eval::CWE_MASK_PATH) != 0 {
-            let guarded_decl = [line, line.saturating_sub(1), line + 1]
-                .into_iter()
-                .filter_map(|l| analysis.file_decl_lines.get(&l))
-                .any(|var| analysis.path_guarded_vars.contains(var));
-            if guarded_decl {
-                stats.refuted_safe_args += 1;
-                continue;
-            }
-        }
         // Check 2: If a sink observation in our interpreter ALSO flagged this line + CWE, keep it!
         let confirmed_by_sink = analysis
             .detected_sinks
             .iter()
-            .any(|s| s.line.abs_diff(line) <= 2 && finding.cwe_ids.iter().any(|c| c == s.cwe));
+            .any(|s| s.line == line && finding.cwe_ids.iter().any(|c| c == s.cwe));
         if confirmed_by_sink {
             kept.push(finding);
             continue;
         }
-        // Check 3: Did all sink-relevant evaluated arguments prove safe for this finding's CWE?
-        let args_opt = sink_args_near_line(analysis, line, finding_mask)
-            .or_else(|| call_args_near_line(analysis, line));
-        if let Some(args) = args_opt {
-            if !args.is_empty() && args.iter().all(|v| v.is_provably_safe_for(finding_mask)) {
-                stats.refuted_safe_args += 1;
-                continue;
-            }
+        // Check 3: Refute ONLY when one or more modeled sinks for this finding's exact line and
+        // CWE mask were evaluated AND every evaluated argument across all matching sinks on this
+        // line is provably safe. Never fall back to nearby lines or arbitrary call arguments.
+        if all_sink_args_on_line_safe(analysis, line, finding_mask) {
+            stats.refuted_safe_args += 1;
+            continue;
         }
         kept.push(finding);
     }
@@ -270,14 +260,6 @@ pub fn verify_sast_findings_with_options(
             };
             for ((m_start, m_end), analysis) in methods {
                 for sink in &analysis.detected_sinks {
-                    if sink.cwe == "CWE-22"
-                        && analysis
-                            .file_decl_lines
-                            .get(&sink.line)
-                            .is_some_and(|var| analysis.path_guarded_vars.contains(var))
-                    {
-                        continue;
-                    }
                     // Deduplicate against existing findings in the same enclosing method + CWE.
                     let already_present = findings.iter().any(|existing| {
                         existing.path == rel_path
@@ -296,7 +278,7 @@ pub fn verify_sast_findings_with_options(
                         fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
                         engine: "otto-verifier".into(),
                         check: Check::Sast,
-                        severity: Severity::High,
+                        severity: severity_for_cwe(sink.cwe),
                         root: root_str.clone(),
                         path: rel_path.clone(),
                         line: Some(sink.line),
@@ -305,7 +287,7 @@ pub fn verify_sast_findings_with_options(
                         rule: sink.rule_id.into(),
                         title: sink.message.into(),
                         description: sink.message.into(),
-                        fix: "Validate, sanitize, or parameterize untrusted input before passing it to sensitive APIs, and use SHA-256 or stronger hash algorithms.".into(),
+                        fix: fix_for_cwe(sink.cwe).into(),
                         cve_ids: Vec::new(),
                         cwe_ids: vec![sink.cwe.into()],
                         package_name: None,
@@ -341,43 +323,45 @@ fn is_refutable_finding(f: &Finding) -> bool {
             .any(|cwe| DATAFLOW_CWES.contains(&cwe.as_str()))
 }
 
-fn sink_args_near_line(
-    analysis: &MethodAnalysis,
-    line: u64,
-    cwe_mask: u16,
-) -> Option<&[eval::AbstractValue]> {
-    if cwe_mask == 0 {
-        return None;
+fn severity_for_cwe(cwe: &str) -> Severity {
+    match cwe {
+        "CWE-78" | "CWE-89" | "CWE-94" | "CWE-95" | "CWE-120" | "CWE-502" | "CWE-611"
+        | "CWE-22" => Severity::High,
+        _ => Severity::Medium,
     }
-    for l in [
-        line,
-        line.saturating_sub(1),
-        line + 1,
-        line.saturating_sub(2),
-        line + 2,
-    ] {
-        for (&(sl, sm), args) in &analysis.line_sink_args {
-            if sl == l && (sm & cwe_mask) != 0 {
-                return Some(args.as_slice());
+}
+
+fn fix_for_cwe(cwe: &str) -> &'static str {
+    match cwe {
+        "CWE-328" | "CWE-327" => "Use SHA-256 or stronger cryptographic primitives (or pass usedforsecurity=False for non-security checksums).",
+        "CWE-22" => "Canonicalize the resolved path and verify it stays within an explicit base directory before filesystem access.",
+        "CWE-89" => "Use parameterized queries or prepared statements instead of string concatenation.",
+        "CWE-78" => "Avoid invoking a shell with untrusted input; pass arguments directly as an array and validate against an allowlist.",
+        "CWE-79" => "Encode or sanitize untrusted data for the target HTML/DOM context before rendering.",
+        "CWE-502" => "Use a safe loader (e.g. yaml.safe_load) and avoid deserializing untrusted input.",
+        _ => "Validate, sanitize, or parameterize untrusted input before passing it to sensitive APIs.",
+    }
+}
+
+/// Returns true ONLY when at least one modeled sink on `line` matches `cwe_mask` AND every
+/// recorded argument across ALL matching sinks on `line` is provably safe for `cwe_mask`.
+fn all_sink_args_on_line_safe(analysis: &MethodAnalysis, line: u64, cwe_mask: u16) -> bool {
+    if cwe_mask == 0 {
+        return false;
+    }
+    let mut saw_any = false;
+    for (&(sl, sm), args) in &analysis.line_sink_args {
+        if sl == line && (sm & cwe_mask) != 0 {
+            if args.is_empty() {
+                return false;
+            }
+            saw_any = true;
+            if !args.iter().all(|v| v.is_provably_safe_for(cwe_mask)) {
+                return false;
             }
         }
     }
-    None
-}
-
-fn call_args_near_line(analysis: &MethodAnalysis, line: u64) -> Option<&[eval::AbstractValue]> {
-    if let Some(args) = analysis.line_call_args.get(&line) {
-        return Some(args.as_slice());
-    }
-    if line > 1 {
-        if let Some(args) = analysis.line_call_args.get(&(line - 1)) {
-            return Some(args.as_slice());
-        }
-    }
-    if let Some(args) = analysis.line_call_args.get(&(line + 1)) {
-        return Some(args.as_slice());
-    }
-    None
+    saw_any
 }
 
 fn might_contain_target_sink(src: &str) -> bool {
@@ -448,51 +432,56 @@ fn analyze_files_parallel(
     std::thread::scope(|scope| {
         let handles: Vec<_> = rel_paths
             .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    let mut local = Vec::new();
-                    for rel in chunk {
-                        if is_cancelled(cancel) {
-                            break;
-                        }
-                        let abs = root.join(rel);
-                        let Ok(meta) = std::fs::metadata(&abs) else {
-                            continue;
-                        };
-                        if meta.len() > MAX_SOURCE_BYTES {
-                            continue;
-                        }
-                        let Ok(src) = std::fs::read_to_string(&abs) else {
-                            continue;
-                        };
-                        let only_lines = flagged_lines.and_then(|m| m.get(rel));
-                        let methods_opt = if rel.ends_with(".java") {
-                            if prefilter && !might_contain_target_sink(&src) {
-                                None
-                            } else {
-                                analyze_java_source(&src, project, only_lines, prefilter)
+            .enumerate()
+            .filter_map(|(idx, chunk)| {
+                std::thread::Builder::new()
+                    .name(format!("otto-sec-verify-{idx}"))
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        let mut local = Vec::new();
+                        for rel in chunk {
+                            if is_cancelled(cancel) {
+                                break;
                             }
-                        } else if rel.ends_with(".py") {
-                            if prefilter && !python::might_contain_py_sink(&src) {
-                                None
-                            } else {
-                                python::analyze_python_source(&src, root, only_lines, prefilter)
+                            let abs = root.join(rel);
+                            let Ok(meta) = std::fs::metadata(&abs) else {
+                                continue;
+                            };
+                            if meta.len() > MAX_SOURCE_BYTES {
+                                continue;
                             }
-                        } else if let Some(lang) = PolyLang::from_path(rel) {
-                            if prefilter && !lang.might_contain_sink(&src) {
-                                None
+                            let Ok(src) = std::fs::read_to_string(&abs) else {
+                                continue;
+                            };
+                            let only_lines = flagged_lines.and_then(|m| m.get(rel));
+                            let methods_opt = if rel.ends_with(".java") {
+                                if prefilter && !might_contain_target_sink(&src) {
+                                    None
+                                } else {
+                                    analyze_java_source(&src, project, only_lines, prefilter)
+                                }
+                            } else if rel.ends_with(".py") {
+                                if prefilter && !python::might_contain_py_sink(&src) {
+                                    None
+                                } else {
+                                    python::analyze_python_source(&src, root, only_lines, prefilter)
+                                }
+                            } else if let Some(lang) = PolyLang::from_path(rel) {
+                                if prefilter && !lang.might_contain_sink(&src) {
+                                    None
+                                } else {
+                                    polyglot::analyze_poly_source(lang, &src, only_lines, prefilter)
+                                }
                             } else {
-                                polyglot::analyze_poly_source(lang, &src, only_lines, prefilter)
+                                None
+                            };
+                            if let Some(methods) = methods_opt {
+                                local.push((rel.clone(), methods));
                             }
-                        } else {
-                            None
-                        };
-                        if let Some(methods) = methods_opt {
-                            local.push((rel.clone(), methods));
                         }
-                    }
-                    local
-                })
+                        local
+                    })
+                    .ok()
             })
             .collect();
         let mut all = Vec::new();
@@ -544,8 +533,8 @@ fn build_project_index(
     exclude_set: Option<&GlobSet>,
     cancel: Option<&CancellationToken>,
 ) -> ProjectIndex {
-    let mut classes = HashMap::new();
-    let mut interface_impls: HashMap<String, Vec<String>> = HashMap::new();
+    let mut classes: HashMap<String, PathBuf> = HashMap::new();
+    let mut ambiguous_classes: HashSet<String> = HashSet::new();
     let mut properties = HashMap::new();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
@@ -578,28 +567,14 @@ fn build_project_index(
         match path.extension().and_then(|e| e.to_str()) {
             Some("java") => {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    classes
-                        .entry(stem.to_owned())
-                        .or_insert_with(|| path.to_path_buf());
-                    // Lightweight CHA header scan for `class X implements Y, Z` (reads only first 2 KB, UTF-8 safe).
-                    if let Ok(mut f) = std::fs::File::open(path) {
-                        use std::io::Read;
-                        let mut buf = [0u8; 2048];
-                        if let Ok(n) = f.read(&mut buf) {
-                            let head = String::from_utf8_lossy(&buf[..n]);
-                            if let Some(idx) = head.find(" implements ") {
-                                let after = &head[idx + " implements ".len()..];
-                                let list_str = after.split('{').next().unwrap_or("");
-                                for iface in list_str.split(',') {
-                                    let iface_name = eval::simple_type_name(iface);
-                                    if !iface_name.is_empty() {
-                                        interface_impls
-                                            .entry(iface_name)
-                                            .or_default()
-                                            .push(stem.to_owned());
-                                    }
-                                }
-                            }
+                    if !ambiguous_classes.contains(stem) {
+                        if classes.contains_key(stem) {
+                            // Duplicate simple class name across packages -> mark ambiguous so
+                            // cross-file resolution safely returns Unknown.
+                            classes.remove(stem);
+                            ambiguous_classes.insert(stem.to_owned());
+                        } else {
+                            classes.insert(stem.to_owned(), path.to_path_buf());
                         }
                     }
                 }
@@ -616,7 +591,7 @@ fn build_project_index(
             _ => {}
         }
     }
-    ProjectIndex::new(classes, interface_impls, properties)
+    ProjectIndex::new(classes, HashMap::new(), properties)
 }
 
 fn collect_target_files(
@@ -936,18 +911,17 @@ public class GuardCase {
         )
         .unwrap();
         let mut findings = vec![
-            dummy_finding(dir.path(), "GuardCase.java", 7, "CWE-22"),
             dummy_finding(dir.path(), "GuardCase.java", 11, "CWE-22"),
             dummy_finding(dir.path(), "GuardCase.java", 15, "CWE-113"),
         ];
         let stats = verify_sast_findings(dir.path(), &mut findings, true);
-        assert_eq!(stats.refuted_safe_args, 3);
+        assert_eq!(stats.refuted_safe_args, 2);
         assert!(findings
             .iter()
             .any(|f| f.cwe_ids.contains(&"CWE-113".into()) && f.line == Some(19)));
         assert!(!findings
             .iter()
-            .any(|f| f.line == Some(7) || f.line == Some(11) || f.line == Some(15)));
+            .any(|f| f.line == Some(11) || f.line == Some(15)));
     }
 
     #[test]
@@ -1014,13 +988,12 @@ function renderVuln(req) {
 "#,
         )
         .unwrap();
-        // Rust: tainted Command::new
+        // Rust: tainted Command::new from web Query extractor
         std::fs::write(
             dir.path().join("cmd.rs"),
             r#"
-fn run() {
-    let bin = std::env::var("BIN").unwrap();
-    std::process::Command::new(bin);
+fn run(params: Query<Params>) {
+    std::process::Command::new(params.bin);
 }
 "#,
         )
@@ -1038,13 +1011,15 @@ class Repo {
 "#,
         )
         .unwrap();
-        // C: tainted system()
+        // C: tainted gets() -> system()
         std::fs::write(
             dir.path().join("tool.c"),
             r#"
+#include <stdio.h>
 #include <stdlib.h>
-int main(int argc, char **argv) {
-    system(argv[1]);
+int main(void) {
+    char *cmd = gets(buf);
+    system(cmd);
     return 0;
 }
 "#,
@@ -1334,5 +1309,408 @@ def handler():
         );
         assert!(cancelled_findings.is_empty());
         assert_eq!(stats.files_verified, 0);
+    }
+
+    #[test]
+    fn adversarial_deep_nesting_never_overflows_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        // Java: ~40k chained `&&` (~200 KB) + deeply nested parens
+        let mut java_and = String::from("class Boom { void f(boolean a, java.sql.Statement st, String q) throws Exception { if (a");
+        for _ in 0..40_000 {
+            java_and.push_str(" && a");
+        }
+        java_and.push_str(") { st.executeQuery(q); } } }\n");
+        let open_p = "(".repeat(2_000);
+        let close_p = ")".repeat(2_000);
+        let java_parens =
+            format!("class DeepP {{ String f(String x) {{ return {open_p}x{close_p}; }} }}\n");
+        // Python: ~40k chained `not` + 1,500 nested calls
+        let py_nots = format!(
+            "def f(request, x):\n    if {}x:\n        return 1\n",
+            "not ".repeat(40_000)
+        );
+        let py_calls = format!(
+            "def g(request, x):\n    return {}x{}\n",
+            "h(".repeat(1_500),
+            ")".repeat(1_500)
+        );
+        // JS: ~60k chained `!`
+        let js_bangs = format!(
+            "function f(x) {{ exec(\"\"); if ({}x) {{}} }}\n",
+            "!".repeat(60_000)
+        );
+
+        std::fs::write(dir.path().join("Boom.java"), java_and).unwrap();
+        std::fs::write(dir.path().join("DeepP.java"), java_parens).unwrap();
+        std::fs::write(dir.path().join("nots.py"), py_nots).unwrap();
+        std::fs::write(dir.path().join("calls.py"), py_calls).unwrap();
+        std::fs::write(dir.path().join("bangs.js"), js_bangs).unwrap();
+
+        let mut findings = vec![
+            dummy_finding(dir.path(), "Boom.java", 1, "CWE-89"),
+            dummy_finding(dir.path(), "nots.py", 2, "CWE-89"),
+            dummy_finding(dir.path(), "bangs.js", 1, "CWE-78"),
+        ];
+        // Must complete without stack overflow and fail-safe keep every finding.
+        let _ = verify_sast_findings(dir.path(), &mut findings, true);
+        assert!(findings.iter().any(|f| f.path == "Boom.java"));
+    }
+
+    #[test]
+    fn java_soundness_regressions_never_drop_real_vulns_or_emit_cli_fps() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+import javax.servlet.http.*;
+import java.io.*;
+import java.nio.file.*;
+import java.sql.*;
+import java.text.Normalizer;
+import java.util.*;
+
+public class SoundJava {
+    public void staticTrim(HttpServletRequest req, Statement st) throws Exception {
+        String q = StringUtils.trim(req.getParameter("q"));
+        st.executeQuery("SELECT * FROM u WHERE n='" + q + "'");
+    }
+
+    public void chainedBuilder(HttpServletRequest req, Statement st) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        sb.append("SELECT * FROM u WHERE n='").append(req.getParameter("q")).append("'");
+        st.executeQuery(sb.toString());
+    }
+
+    public void arrayListAndCharBuf(HttpServletRequest req, Statement st) throws Exception {
+        List<String> xs = new ArrayList<>(Arrays.asList(req.getParameter("q")));
+        for (String x : xs) {
+            st.executeQuery("SELECT * FROM u WHERE n='" + x + "'");
+        }
+        char[] b = new char[64];
+        req.getReader().read(b);
+        st.executeQuery("SELECT * FROM u WHERE n='" + new String(b) + "'");
+    }
+
+    public void nearbyCallAndPathsResolve(HttpServletRequest req, Statement st) throws Exception {
+        String sql = "SELECT * FROM u WHERE n='" + req.getParameter("n") + "'";
+        log("a");
+        log("b");
+        log("c");
+        st.executeQuery(sql);
+        Paths.get("/srv").resolve(req.getParameter("f"));
+        Paths.get("/a", "b", req.getParameter("f"));
+    }
+
+    public void loopCarriedAndBreak(HttpServletRequest req, Statement st, List<String> params) throws Exception {
+        String q = req.getParameter("q");
+        for (int i = 0; i < 2; i++) {
+            if (i == 1) {
+                st.executeQuery("SELECT * FROM u WHERE n='" + q + "'");
+            }
+        }
+        String v = "init";
+        for (String p : params) {
+            v = p;
+            if (check(p)) break;
+            v = "ok";
+        }
+        st.executeQuery("SELECT * FROM u WHERE n='" + v + "'");
+    }
+
+    public void fieldAliasAndSwitchAndPathGuard(HttpServletRequest req, Statement st, User u) throws Exception {
+        String name = "guest";
+        st.executeQuery("SELECT * FROM u WHERE n='" + u.name + "'");
+        int mode = 1;
+        switch (mode) {
+            case MODE_SQL:
+                st.executeQuery("SELECT * FROM u WHERE n='" + req.getParameter("q") + "'");
+                break;
+        }
+        String p = req.getParameter("p");
+        String norm = Normalizer.normalize(p, Normalizer.Form.NFC);
+        if (norm.startsWith("/data/")) {
+            new FileInputStream(norm);
+        }
+        String canon = new File("/data", p).getCanonicalPath();
+        if (canon.startsWith("/")) {
+            new FileInputStream(canon);
+        }
+        if (canon.startsWith("/data/")) {
+            log("ok");
+        }
+        new FileInputStream(canon);
+    }
+
+    public void safeCliAndHttpClient(HttpClient httpClient, String url) throws Exception {
+        Paths.get(System.getenv("APP_HOME"), "conf.yml");
+        httpClient.execute(url);
+    }
+}
+"#;
+        std::fs::write(dir.path().join("SoundJava.java"), code).unwrap();
+
+        let vuln_lines = [
+            (12u64, "CWE-89"),
+            (18, "CWE-89"),
+            (24, "CWE-89"),
+            (28, "CWE-89"),
+            (32, "CWE-89"),
+            (37, "CWE-22"),
+            (38, "CWE-22"),
+            (45, "CWE-89"),
+            (54, "CWE-89"),
+            (59, "CWE-89"),
+            (63, "CWE-89"),
+            (69, "CWE-22"),
+            (73, "CWE-22"),
+            (78, "CWE-22"),
+        ];
+        let mut findings: Vec<Finding> = vuln_lines
+            .iter()
+            .map(|&(line, cwe)| dummy_finding(dir.path(), "SoundJava.java", line, cwe))
+            .collect();
+        let stats = verify_sast_findings(dir.path(), &mut findings, true);
+
+        // ZERO of these real vulnerabilities may be refuted!
+        assert_eq!(stats.refuted_dead_branch, 0);
+        assert_eq!(stats.refuted_safe_args, 0);
+        for &(line, _) in &vuln_lines {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.engine == "opengrep" && f.line == Some(line)),
+                "real Java vulnerability on line {line} was wrongly refuted!"
+            );
+        }
+        // Safe CLI getenv + httpClient.execute must NOT trigger augmented findings!
+        assert!(!findings
+            .iter()
+            .any(|f| f.line == Some(82) || f.line == Some(83)));
+    }
+
+    #[test]
+    fn python_soundness_regressions_never_drop_real_vulns_or_emit_common_fps() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+import hashlib
+import os
+from os.path import join
+from pathlib import Path
+import yaml
+from flask import request
+
+def try_except_vuln(cursor):
+    uid = request.args.get("id")
+    try:
+        uid = int(uid)
+    except ValueError:
+        pass
+    cursor.execute("SELECT * FROM u WHERE id=%s" % uid)
+
+def loop_and_containers(cursor, xs):
+    first = True
+    for p in xs:
+        if not first:
+            cursor.execute("SELECT " + request.args["c"])
+        first = False
+    ids = request.args.getlist("id")
+    if not ids:
+        ids = ["0"]
+    cursor.execute("SELECT * FROM u WHERE id=" + ids[0])
+    d = {}
+    d.update(request.args)
+    cursor.execute("%s" % d["q"])
+
+def strings_and_paths(cursor, mode):
+    cursor.execute("SELECT '{n}'".format(n=request.args["n"]))
+    cursor.execute("SELECT :id".replace(":id", request.args["n"]))
+    open(join("/srv", request.args["f"]))
+    cursor.execute(("SELECT * FROM u " f"WHERE n='{request.args['n']}'"))
+    p = os.path.join(os.path.realpath("/srv"), request.args["f"])
+    if not p.startswith("/srv"):
+        return
+    open(p)
+    real_p = os.path.realpath(request.args["f"])
+    if real_p.startswith("/"):
+        open(real_p)
+    v = False
+    if v is False:
+        cursor.execute("SELECT " + request.args["c"])
+    open(os.path.join("/media", request.FILES["f"].name))
+    Path("/srv/up", request.args["f"])
+    sql = "SELECT 1"
+    match mode:
+        case "x":
+            sql = request.args["q"]
+    cursor.execute(sql)
+
+def safe_common_code(data):
+    yaml.load(data, Loader=yaml.SafeLoader)
+    hashlib.md5(b"non-security-etag", usedforsecurity=False)
+    return os.environ.get("HOME")
+
+def django_safe_view(request):
+    return render(request, "page.html", {"name": request.GET.get("n")})
+"#;
+        std::fs::write(dir.path().join("sound.py"), code).unwrap();
+
+        let vuln_lines = [
+            (15u64, "CWE-89"),
+            (21, "CWE-89"),
+            (26, "CWE-89"),
+            (29, "CWE-89"),
+            (32, "CWE-89"),
+            (33, "CWE-89"),
+            (34, "CWE-22"),
+            (35, "CWE-89"),
+            (39, "CWE-22"),
+            (42, "CWE-22"),
+            (45, "CWE-89"),
+            (46, "CWE-22"),
+            (47, "CWE-22"),
+            (52, "CWE-89"),
+        ];
+        let mut findings: Vec<Finding> = vuln_lines
+            .iter()
+            .map(|&(line, cwe)| dummy_finding(dir.path(), "sound.py", line, cwe))
+            .collect();
+        let stats = verify_sast_findings(dir.path(), &mut findings, true);
+
+        assert_eq!(stats.refuted_dead_branch, 0);
+        assert_eq!(stats.refuted_safe_args, 0);
+        for &(line, _) in &vuln_lines {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.engine == "opengrep" && f.line == Some(line)),
+                "real Python vulnerability on line {line} was wrongly refuted!"
+            );
+        }
+        // Safe yaml.SafeLoader, md5(usedforsecurity=False), helper `return os.environ.get`,
+        // and auto-escaped Django `return render(request, ...)` must NOT trigger augmented findings!
+        assert!(!findings
+            .iter()
+            .any(|f| { matches!(f.line, Some(55) | Some(56) | Some(57) | Some(60)) }));
+    }
+
+    #[test]
+    fn polyglot_soundness_regressions_never_drop_real_vulns_or_emit_common_fps() {
+        let dir = tempfile::tempdir().unwrap();
+        let js_code = r#"
+const fs = require("fs");
+async function handlers(req, db, c, force) {
+    console.log("x");
+    const r = await db.query("SELECT " + req.query.id);
+    let f;
+    if (c) {
+        f = "a";
+    } else {
+        f = req.query.f;
+    }
+    fs.readFile(f);
+    const p = req.query.p;
+    if (!p.startsWith("/srv/data") || force) {
+        fs.readFileSync(p);
+    }
+    const n = req.query.n.normalize("NFC");
+    if (n.startsWith("/srv/data")) {
+        fs.readFileSync(n);
+    }
+    let idx = 0;
+    while (idx < 2) {
+        if (idx > 0) {
+            exec(req.query.c);
+        }
+        idx++;
+    }
+    const ok = /^\d+$/.exec(req.query.id);
+    return ok;
+}
+"#;
+        let go_code = r#"
+package main
+import ("database/sql"; "fmt"; "net/http"; "os"; "os/exec")
+func h(r *http.Request, db *sql.DB) {
+    q := "SELECT " + r.FormValue("n")
+    q += " LIMIT 10"
+    db.Query(q)
+    if _, err := db.Exec("SELECT " + r.FormValue("id")); err != nil {}
+    fmt.Fprintf(os.Stderr, "%s", r.FormValue("x"))
+    exec.Command(os.Getenv("EDITOR"), "file.txt")
+}
+"#;
+        let cs_code = r#"
+class C {
+    void M() {
+        var d = new Dictionary<string, string>();
+        d["q"] = Request.Query["q"];
+        new SqlCommand("SELECT " + d["q"]);
+        var sql = "SELECT " + Request.Query["n"];
+        sql += " ORDER BY Id";
+        new SqlCommand(sql);
+    }
+}
+"#;
+        let rs_code = r#"
+use std::process::Command;
+fn f(u: String, field: MultipartField) {
+    Command::new("sh").arg("-c").arg(format!("echo {}", u));
+    let name = field.file_name();
+    std::fs::read_to_string(name);
+}
+"#;
+        let svelte_code = r#"<script>
+  import icon from './icon.svg?raw';
+  export let name;
+</script>
+<div>{@html icon}</div>
+<div>{@html '<b>' + name + '</b>'}</div>
+"#;
+
+        std::fs::write(dir.path().join("s.js"), js_code).unwrap();
+        std::fs::write(dir.path().join("s.go"), go_code).unwrap();
+        std::fs::write(dir.path().join("S.cs"), cs_code).unwrap();
+        std::fs::write(dir.path().join("s.rs"), rs_code).unwrap();
+        std::fs::write(dir.path().join("S.svelte"), svelte_code).unwrap();
+
+        let vuln_cases = [
+            ("s.js", 5u64, "CWE-89"),
+            ("s.js", 12, "CWE-22"),
+            ("s.js", 15, "CWE-22"),
+            ("s.js", 19, "CWE-22"),
+            ("s.js", 24, "CWE-78"),
+            ("s.go", 7, "CWE-89"),
+            ("s.go", 8, "CWE-89"),
+            ("S.cs", 6, "CWE-89"),
+            ("S.cs", 9, "CWE-89"),
+            ("s.rs", 4, "CWE-78"),
+            ("s.rs", 6, "CWE-22"),
+            ("S.svelte", 6, "CWE-79"),
+        ];
+        let mut findings: Vec<Finding> = vuln_cases
+            .iter()
+            .map(|&(p, l, cwe)| dummy_finding(dir.path(), p, l, cwe))
+            .collect();
+        let stats = verify_sast_findings(dir.path(), &mut findings, true);
+
+        assert_eq!(stats.refuted_dead_branch, 0);
+        assert_eq!(stats.refuted_safe_args, 0);
+        for &(p, l, _) in &vuln_cases {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.engine == "opengrep" && f.path == p && f.line == Some(l)),
+                "real vulnerability at {p}:{l} was wrongly refuted!"
+            );
+        }
+        // RegExp.exec, fmt.Fprintf(os.Stderr, ...), os.Getenv("EDITOR"), and imported Svelte SVG
+        // must NOT trigger augmented findings!
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "s.js" && f.line == Some(28)));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "s.go" && (f.line == Some(9) || f.line == Some(10))));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "S.svelte" && f.line == Some(5)));
     }
 }

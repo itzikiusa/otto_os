@@ -8,6 +8,10 @@ use crate::{ScanMetrics, ScanSettings};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NetworkScope {
     Offline,
+    /// Offline scan permitted to write up to 256 MiB JSON reports (Trivy dependency/monorepo
+    /// scans with `--include-dev-deps`). Opengrep stays on `Offline` (32 MiB) so a runaway SAST
+    /// report cannot OOM the daemon's JSON parser.
+    OfflineLargeReport,
     LoopbackPort(u16),
     TemplateUpdate,
 }
@@ -16,10 +20,12 @@ pub(crate) enum NetworkScope {
 #[path = "governor/macos.rs"]
 mod platform;
 
+#[cfg(all(test, target_os = "macos"))]
+use platform::run;
 #[cfg(target_os = "macos")]
-pub(crate) use platform::{run, run_with_network, run_with_network_lines};
+pub(crate) use platform::{run_with_network, run_with_network_lines};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(test, not(target_os = "macos")))]
 pub(crate) async fn run(
     program: &Path,
     args: &[String],
@@ -363,17 +369,18 @@ mod tests {
         ];
         let token = CancellationToken::new();
         let settings = ScanSettings::default();
-        run(
+        run_with_network(
             Path::new("/bin/sh"),
             &args,
             &project,
             &cache,
             &output,
             &settings,
+            NetworkScope::OfflineLargeReport,
             &token,
         )
         .await
-        .expect("36 MiB offline report must succeed under OFFLINE_REPORT_FSIZE_LIMIT");
+        .expect("36 MiB Trivy offline report must succeed under OFFLINE_REPORT_FSIZE_LIMIT");
         assert!(std::fs::metadata(&report).unwrap().len() > 32 * 1024 * 1024);
     }
 }

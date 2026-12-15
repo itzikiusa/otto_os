@@ -7,7 +7,7 @@
 //! - Dead-branch pruning on constant `if`/`else` and ternary (`?:`) expressions (`pruned_ranges`).
 //! - Validation-guard refinement (canonicalized/normalized `startsWith`/`HasPrefix`/`starts_with`).
 //! - Per-language CWE-typed sanitizers (`filepath.Base`, `html.EscapeString`, `DOMPurify.sanitize`,
-//!   `encodeURIComponent`, `path.basename`, `HtmlEncoder.Encode`, `Path.GetFileName`, `file_name()`).
+//!   `path.basename`, `HtmlEncoder.Encode`, `Path.GetFileName`, `Path::file_name()`).
 //! - Per-language standard external sources and sinks (including Svelte `{@html ...}`, Angular
 //!   `bypassSecurityTrust*`, Go `exec.Command`/`db.Query`/`os.Open`/`md5`/`sha1`, Rust
 //!   `Command::new`/`std::fs`, C# `SqlCommand`/`Process.Start`/`File.*`, C/C++ `system`/`popen`/
@@ -21,13 +21,16 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser, Tree};
 
 use super::eval::{
-    eval_binary, is_weak_hash_algorithm, parse_java_int, parse_java_string, AbstractValue, Env,
-    MethodAnalysis, SinkObservation, CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CODE,
-    CWE_MASK_CRLF, CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI, CWE_MASK_XSS,
+    eval_binary, is_nontrivial_base_prefix, is_weak_hash_algorithm, parse_java_int,
+    parse_java_string, AbstractValue, Env, MethodAnalysis, SinkObservation, CWE_MASK_ALL_INJECTION,
+    CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF, CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI,
+    CWE_MASK_XSS,
 };
 use super::FileMethodAnalyses;
 
 const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
+const MAX_POLY_EVAL_DEPTH: u16 = 160;
+const MAX_POLY_GUARD_DEPTH: u8 = 64;
 const MAX_POLY_STEPS: u32 = 1_500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +253,7 @@ fn analyze_svelte_source(
     let mut script_sanitized_vars: HashSet<String> = HashSet::new();
     let mut script_tainted_vars: HashSet<String> = HashSet::new();
     let mut script_clean_vars: HashSet<String> = HashSet::new();
+    let mut script_imported_vars: HashSet<String> = HashSet::new();
 
     // Extract `<script ...>...</script>` sections and evaluate them with the TS verifier.
     let mut search_from = 0usize;
@@ -265,19 +269,43 @@ fn analyze_svelte_source(
         let body_end = body_start + close_rel;
         let line_offset = source[..body_start].bytes().filter(|&b| b == b'\n').count() as u64;
         let script_src = &source[body_start..body_end];
+        // Collect static `import foo from '...'` bindings so `{@html icon}` for imported SVG/raw
+        // assets is not treated as attacker-tainted input.
+        for raw in script_src.lines() {
+            let t = raw.trim();
+            if let Some(rest) = t.strip_prefix("import ") {
+                if let Some((lhs, _)) = rest.split_once(" from ") {
+                    for part in lhs.trim().trim_matches(['{', '}']).split(',') {
+                        let ident = part.trim().rsplit(" as ").next().unwrap_or("").trim();
+                        if is_plain_ident(ident) {
+                            script_imported_vars.insert(ident.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        // Detect reactive statements (`$:`) or lifecycle/async callbacks that may mutate script
+        // vars after initial top-level execution (never treat such vars as Clean).
+        let has_dynamic_writes = script_src.contains("$:")
+            || script_src.contains("onMount(")
+            || script_src.contains("afterUpdate(")
+            || script_src.contains("beforeUpdate(")
+            || script_src.contains("=>");
         if let Some(tree) = parse_poly(PolyLang::TypeScript, script_src) {
             let mut ev = PolyEvaluator::new(PolyLang::TypeScript, script_src, line_offset);
             let mut env = Env::default();
             let _ = ev.exec_stmt(tree.root_node(), &mut env);
-            for (k, v) in &env.vars {
-                if v.is_provably_safe_for(CWE_MASK_XSS) {
-                    if matches!(v, AbstractValue::Sanitized(_)) {
-                        script_sanitized_vars.insert(k.clone());
-                    } else {
-                        script_clean_vars.insert(k.clone());
+            if !ev.analysis.incomplete {
+                for (k, v) in &env.vars {
+                    if v.is_provably_safe_for(CWE_MASK_XSS) && !has_dynamic_writes {
+                        if matches!(v, AbstractValue::Sanitized(_)) {
+                            script_sanitized_vars.insert(k.clone());
+                        } else {
+                            script_clean_vars.insert(k.clone());
+                        }
+                    } else if v.is_tainted_for(CWE_MASK_XSS) {
+                        script_tainted_vars.insert(k.clone());
                     }
-                } else if v.is_tainted_for(CWE_MASK_XSS) {
-                    script_tainted_vars.insert(k.clone());
                 }
             }
             let start = line_offset + 1;
@@ -287,24 +315,35 @@ fn analyze_svelte_source(
         search_from = body_end + "</script>".len();
     }
 
-    // Template scan for `{@html <expr>}` XSS sinks.
+    // Template scan for EVERY `{@html <expr>}` XSS sink on each line.
     let mut tmpl_analysis = MethodAnalysis::default();
     let total_lines = source.lines().count().max(1) as u64;
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = idx as u64 + 1;
         tmpl_analysis.reachable_lines.insert(line_no);
-        if let Some(pos) = raw_line.find("{@html ") {
+        let mut cursor = 0usize;
+        while let Some(rel) = raw_line[cursor..].find("{@html ") {
+            let pos = cursor + rel;
             let rest = &raw_line[pos + "{@html ".len()..];
-            let expr = rest.split('}').next().unwrap_or("").trim();
-            let is_safe = (expr.starts_with('"') && expr.ends_with('"'))
-                || (expr.starts_with('\'') && expr.ends_with('\''))
-                || expr.contains("DOMPurify.sanitize")
-                || expr.contains("sanitizeHtml")
-                || expr.contains("escapeHtml")
+            let Some(close_idx) = rest.find('}') else {
+                break;
+            };
+            let expr = rest[..close_idx].trim();
+            cursor = pos + "{@html ".len() + close_idx + 1;
+
+            let is_pure_literal = is_pure_single_quoted_literal(expr);
+            let is_direct_sanitizer_call = expr.starts_with("DOMPurify.sanitize(")
+                || expr.starts_with("sanitizeHtml(")
+                || expr.starts_with("escapeHtml(");
+            let is_safe = is_pure_literal
+                || (is_direct_sanitizer_call && expr.ends_with(')'))
                 || script_sanitized_vars.contains(expr)
                 || script_clean_vars.contains(expr);
+            let is_imported = script_imported_vars.contains(expr);
             let val = if is_safe {
                 AbstractValue::Sanitized(CWE_MASK_XSS)
+            } else if is_imported {
+                AbstractValue::Unknown
             } else if script_tainted_vars.contains(expr) || !expr.is_empty() {
                 AbstractValue::Tainted
             } else {
@@ -315,7 +354,11 @@ fn analyze_svelte_source(
                 .entry((line_no, CWE_MASK_XSS))
                 .or_default()
                 .push(val.clone());
-            if !is_safe && only_lines.is_none() && (!prefilter_fns || !expr.is_empty()) {
+            if !is_safe
+                && !is_imported
+                && only_lines.is_none()
+                && (!prefilter_fns || !expr.is_empty())
+            {
                 tmpl_analysis.detected_sinks.push(SinkObservation {
                     line: line_no,
                     cwe: "CWE-79",
@@ -327,6 +370,33 @@ fn analyze_svelte_source(
     }
     results.push(((1, total_lines), tmpl_analysis));
     results
+}
+
+fn is_pure_single_quoted_literal(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let q = bytes[0];
+    if (q != b'"' && q != b'\'') || bytes[bytes.len() - 1] != q {
+        return false;
+    }
+    // Reject concatenated expressions like `'<b>' + name + '</b>'` where the quote closes early!
+    let mut escaped = false;
+    for &b in &bytes[1..bytes.len() - 1] {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == q {
+            return false;
+        }
+    }
+    true
 }
 
 /// Deterministic Zig static verifier covering unsafe runtime-safety overrides,
@@ -435,6 +505,8 @@ struct PolyEvaluator<'a> {
     source: &'a str,
     line_offset: u64,
     branch_depth: u8,
+    eval_depth: u16,
+    in_loop_depth: u8,
     steps: u32,
     analysis: MethodAnalysis,
 }
@@ -446,6 +518,8 @@ impl<'a> PolyEvaluator<'a> {
             source,
             line_offset,
             branch_depth: 0,
+            eval_depth: 0,
+            in_loop_depth: 0,
             steps: 0,
             analysis: MethodAnalysis::default(),
         }
@@ -491,14 +565,13 @@ impl<'a> PolyEvaluator<'a> {
                     if !name.is_empty()
                         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                     {
-                        let is_tainted_param =
-                            matches!(name, "argv" | "req" | "request" | "ctx" | "c")
-                                || txt.contains("http.Request")
-                                || txt.contains("HttpRequest")
-                                || txt.contains("HttpContext")
-                                || txt.contains("Query<")
-                                || txt.contains("Path<");
-                        let val = if is_tainted_param && name == "argv" {
+                        // Mark web extractor parameters (Rust Axum `Query<...>` / `Path<...>` /
+                        // `Form<...>`) as tainted; keep CLI `argv` as Unknown so ordinary CLI
+                        // programs do not trigger High findings.
+                        let is_web_extractor = txt.contains("Query<")
+                            || txt.contains("Path<")
+                            || txt.contains("Form<");
+                        let val = if is_web_extractor {
                             AbstractValue::Tainted
                         } else {
                             AbstractValue::Unknown
@@ -547,17 +620,12 @@ impl<'a> PolyEvaluator<'a> {
     }
 
     fn mark_pruned(&mut self, node: Node<'a>) {
+        if self.in_loop_depth > 0 {
+            return;
+        }
         let start = node.start_position().row as u64 + 1 + self.line_offset;
         let end = node.end_position().row as u64 + 1 + self.line_offset;
         self.analysis.pruned_ranges.push((start, end));
-    }
-
-    fn record_call_args(&mut self, line: u64, args: &[AbstractValue]) {
-        self.analysis
-            .line_call_args
-            .entry(line)
-            .or_default()
-            .extend(args.iter().cloned());
     }
 
     fn record_sink_args(&mut self, line: u64, mask: u16, args: &[AbstractValue]) {
@@ -569,12 +637,20 @@ impl<'a> PolyEvaluator<'a> {
     }
 
     fn exec_stmt(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
-        if self.expired() {
+        if self.eval_depth >= MAX_POLY_EVAL_DEPTH || self.expired() {
+            self.analysis.incomplete = true;
             return FlowAction::Continue;
         }
+        self.eval_depth += 1;
+        let res = self.exec_stmt_inner(node, env);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn exec_stmt_inner(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
         match node.kind() {
             "program" | "source_file" | "compilation_unit" | "translation_unit" | "block"
-            | "statement_block" | "statement_list" | "compound_statement" => {
+            | "statement_block" | "statement_list" | "compound_statement" | "else_clause" => {
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
                     if is_function_node(ch.kind()) {
@@ -595,7 +671,7 @@ impl<'a> PolyEvaluator<'a> {
                 }
                 FlowAction::Return
             }
-            "break_statement" => {
+            "break_statement" | "continue_statement" => {
                 self.mark_line(node);
                 FlowAction::Break
             }
@@ -629,17 +705,22 @@ impl<'a> PolyEvaluator<'a> {
             }
             "try_statement" => {
                 self.analysis.reachable_lines.insert(self.line_of(node));
+                let before_try = env.clone();
                 if let Some(body) = node.child_by_field_name("body") {
                     let _ = self.exec_stmt(body, env);
                 }
+                let mut catch_base = before_try.join(env);
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.havoc_poly_assigned_vars(body, &mut catch_base);
+                }
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
-                    if ch.kind().contains("catch") || ch.kind().contains("finally") {
-                        let mut sub = env.clone();
+                    if ch.kind().contains("catch") {
+                        let mut sub = catch_base.clone();
                         let _ = self.exec_stmt(ch, &mut sub);
-                        if ch.kind().contains("finally") {
-                            *env = sub;
-                        }
+                        *env = env.join(&sub);
+                    } else if ch.kind().contains("finally") {
+                        let _ = self.exec_stmt(ch, env);
                     }
                 }
                 FlowAction::Continue
@@ -647,23 +728,94 @@ impl<'a> PolyEvaluator<'a> {
             "for_statement" | "for_in_statement" | "for_expression" | "while_statement"
             | "while_expression" | "foreach_statement" => {
                 self.analysis.reachable_lines.insert(self.line_of(node));
+                let pre_loop = env.clone();
+                // Sound loop abstraction: havoc all variables written/incremented inside the loop
+                // before executing the body, and suppress dead-branch pruning while inside a loop.
+                self.havoc_poly_assigned_vars(node, env);
                 if let Some(body) = node.child_by_field_name("body") {
+                    self.in_loop_depth = self.in_loop_depth.saturating_add(1);
                     let mut loop_env = env.clone();
                     let _ = self.exec_stmt(body, &mut loop_env);
-                    *env = env.join(&loop_env);
+                    self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
+                    *env = pre_loop.join(env).join(&loop_env);
                 }
                 FlowAction::Continue
             }
             _ => {
                 self.mark_line(node);
-                let _ = self.eval_expr(node, env);
+                // Evaluate unmodeled statement children (e.g. `switch`, `defer`, `inc_statement`,
+                // `catch_clause` body, closures) and havoc any mutated variables so stale constants
+                // can never survive.
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if !is_function_node(ch.kind()) {
+                        let _ = self.eval_expr(ch, env);
+                    }
+                }
+                self.havoc_poly_assigned_vars(node, env);
                 FlowAction::Continue
+            }
+        }
+    }
+
+    fn havoc_poly_assigned_vars(&self, node: Node<'a>, env: &mut Env) {
+        let mut stack = vec![node];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 4_096 {
+                break;
+            }
+            match cur.kind() {
+                "assignment_expression"
+                | "augmented_assignment_expression"
+                | "assignment_statement"
+                | "short_var_declaration" => {
+                    if let Some(left) = cur.child_by_field_name("left") {
+                        if left.kind() == "identifier" {
+                            let name = self.text(left);
+                            env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                            env.normalized_vars.remove(name);
+                        } else {
+                            let mut lc = left.walk();
+                            for ch in left.named_children(&mut lc) {
+                                if ch.kind() == "identifier" {
+                                    let name = self.text(ch);
+                                    env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                                    env.normalized_vars.remove(name);
+                                }
+                            }
+                        }
+                    }
+                }
+                "update_expression"
+                | "inc_statement"
+                | "dec_statement"
+                | "postfix_unary_expression"
+                | "prefix_unary_expression" => {
+                    if let Some(id) = cur.named_child(0) {
+                        if id.kind() == "identifier" {
+                            let name = self.text(id);
+                            env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                            env.normalized_vars.remove(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut c = cur.walk();
+            for ch in cur.named_children(&mut c) {
+                stack.push(ch);
             }
         }
     }
 
     fn exec_if(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
         self.analysis.reachable_lines.insert(self.line_of(node));
+        // Go `if _, err := db.Exec(...); err != nil { ... }` has an `initializer` statement.
+        if let Some(init) = node.child_by_field_name("initializer") {
+            let _ = self.exec_stmt(init, env);
+        }
         let cond_node = node.child_by_field_name("condition");
         let cond_val = cond_node
             .map(|c| self.eval_expr(c, env))
@@ -714,8 +866,8 @@ impl<'a> PolyEvaluator<'a> {
                 let mut env_then = env.clone();
                 let mut env_else = env.clone();
                 if let Some(cn) = cond_node {
-                    self.apply_guard_refinements(cn, true, &mut env_then);
-                    self.apply_guard_refinements(cn, false, &mut env_else);
+                    self.apply_guard_refinements(cn, true, &mut env_then, 0);
+                    self.apply_guard_refinements(cn, false, &mut env_else, 0);
                 }
                 let act_then = cons
                     .map(|c| self.exec_stmt(c, &mut env_then))
@@ -746,14 +898,44 @@ impl<'a> PolyEvaluator<'a> {
         }
     }
 
-    fn is_path_normalizer_expr(rhs_text: &str) -> bool {
-        rhs_text.contains(".normalize(")
-            || rhs_text.contains(".resolve(")
-            || rhs_text.contains("filepath.Clean(")
-            || rhs_text.contains("path.Clean(")
-            || rhs_text.contains(".canonicalize(")
-            || rhs_text.contains("GetFullPath(")
-            || rhs_text.contains("realpath(")
+    /// Returns true ONLY when the AST node itself IS a filesystem path normalization call
+    /// (never `str.normalize("NFC")` Unicode normalization or `x || path.resolve(d)`).
+    fn is_path_normalizer_node(&self, mut node: Node<'a>) -> bool {
+        for _ in 0..MAX_POLY_GUARD_DEPTH {
+            match node.kind() {
+                "parenthesized_expression" | "try_expression" | "await_expression" => {
+                    if let Some(inner) = node.named_child(0) {
+                        node = inner;
+                    } else {
+                        return false;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !matches!(node.kind(), "call_expression" | "invocation_expression") {
+            return false;
+        }
+        let Some(fn_node) = node
+            .child_by_field_name("function")
+            .or_else(|| node.named_child(0))
+        else {
+            return false;
+        };
+        let ft = self.text(fn_node).trim();
+        matches!(
+            ft,
+            "filepath.Clean"
+                | "path.Clean"
+                | "path.normalize"
+                | "path.resolve"
+                | "Path.GetFullPath"
+                | "fs.realpathSync"
+                | "realpathSync"
+                | "realpath"
+                | "std::fs::canonicalize"
+                | "fs::canonicalize"
+        ) || (self.lang == PolyLang::Rust && ft.ends_with(".canonicalize"))
     }
 
     fn bind_var(
@@ -764,9 +946,8 @@ impl<'a> PolyEvaluator<'a> {
         rhs_node: Option<Node<'a>>,
     ) {
         let is_norm = rhs_node.is_some_and(|n| {
-            let txt = self.text(n);
-            Self::is_path_normalizer_expr(txt)
-                || (n.kind() == "identifier" && env.normalized_vars.contains(txt))
+            self.is_path_normalizer_node(n)
+                || (n.kind() == "identifier" && env.normalized_vars.contains(self.text(n)))
         });
         if is_norm {
             env.normalized_vars.insert(name.clone());
@@ -797,7 +978,8 @@ impl<'a> PolyEvaluator<'a> {
             }
             return;
         }
-        // JS/TS/C#/C/C++ variable declarators
+        // JS/TS/C#/C/C++ variable declarators: uninitialized declarations (`let f;`, `string p;`)
+        // MUST start as Unknown, NEVER Clean!
         let mut stack = vec![node];
         while let Some(cur) = stack.pop() {
             if matches!(
@@ -815,7 +997,7 @@ impl<'a> PolyEvaluator<'a> {
                     .or_else(|| cur.named_child(1));
                 let val = val_n
                     .map(|n| self.eval_expr(n, env))
-                    .unwrap_or(AbstractValue::Clean);
+                    .unwrap_or(AbstractValue::Unknown);
                 if !name.is_empty() {
                     self.bind_var(env, name, val, val_n);
                 }
@@ -835,16 +1017,33 @@ impl<'a> PolyEvaluator<'a> {
         let Some(right) = node.child_by_field_name("right") else {
             return;
         };
+        let op = node
+            .child_by_field_name("operator")
+            .map(|n| self.text(n))
+            .unwrap_or("=");
+        let is_compound = op != "=" && op != ":=";
         let mut lc = left.walk();
         let lnodes: Vec<Node<'a>> = left.named_children(&mut lc).collect();
         let mut rc = right.walk();
         let rnodes: Vec<Node<'a>> = right.named_children(&mut rc).collect();
         if rnodes.len() == 1 && !lnodes.is_empty() {
             let v = self.eval_expr(rnodes[0], env);
-            if let Some(first_l) = lnodes.first() {
-                let name = self.text(*first_l).to_owned();
-                if name != "_" {
-                    self.bind_var(env, name, v, Some(rnodes[0]));
+            for (idx, lnode) in lnodes.iter().enumerate() {
+                let name = self.text(*lnode).to_owned();
+                if name == "_" {
+                    continue;
+                }
+                if idx == 0 {
+                    if is_compound {
+                        let next = env.get_var(&name).join(&v);
+                        self.bind_var(env, name, next, None);
+                    } else {
+                        self.bind_var(env, name, v.clone(), Some(rnodes[0]));
+                    }
+                } else {
+                    // Multi-return (`u, cmd := parse(r)`): never leave secondary targets with
+                    // stale constants from earlier assignments!
+                    self.bind_var(env, name, AbstractValue::Unknown, None);
                 }
             }
         } else {
@@ -852,16 +1051,29 @@ impl<'a> PolyEvaluator<'a> {
                 let v = self.eval_expr(*r, env);
                 let name = self.text(*l).to_owned();
                 if name != "_" {
-                    self.bind_var(env, name, v, Some(*r));
+                    if is_compound {
+                        let next = env.get_var(&name).join(&v);
+                        self.bind_var(env, name, next, None);
+                    } else {
+                        self.bind_var(env, name, v, Some(*r));
+                    }
                 }
             }
         }
     }
 
     fn eval_expr(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
-        if self.expired() {
+        if self.eval_depth >= MAX_POLY_EVAL_DEPTH || self.expired() {
+            self.analysis.incomplete = true;
             return AbstractValue::Unknown;
         }
+        self.eval_depth += 1;
+        let res = self.eval_expr_inner(node, env);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn eval_expr_inner(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
         match node.kind() {
             "parenthesized_expression" => node
                 .named_child(0)
@@ -908,10 +1120,11 @@ impl<'a> PolyEvaluator<'a> {
                     .map(|n| self.eval_expr(n, env))
                     .unwrap_or(AbstractValue::Unknown);
                 let txt = self.text(node);
-                if self.is_member_source(txt) {
+                if self.is_member_source(txt) || base.is_any_tainted() {
                     return AbstractValue::Tainted;
                 }
-                base
+                // Indexing into an unmodeled container (`d["q"]`) is Unknown, NEVER Clean!
+                AbstractValue::Unknown
             }
             "unary_expression" | "prefix_unary_expression" => {
                 let txt = self.text(node).trim_start();
@@ -996,7 +1209,13 @@ impl<'a> PolyEvaluator<'a> {
                     }
                     if l.kind() == "identifier" {
                         let name = ltxt.to_owned();
-                        if node.kind() == "augmented_assignment_expression" {
+                        let op = node
+                            .child_by_field_name("operator")
+                            .map(|n| self.text(n))
+                            .unwrap_or("=");
+                        let is_compound =
+                            node.kind() == "augmented_assignment_expression" || op != "=";
+                        if is_compound {
                             let cur = env.get_var(&name);
                             let next = cur.join(&rhs);
                             env.normalized_vars.remove(&name);
@@ -1013,7 +1232,17 @@ impl<'a> PolyEvaluator<'a> {
                 self.eval_call(node, env)
             }
             "object_creation_expression" | "new_expression" => self.eval_new(node, env),
-            _ => AbstractValue::Unknown,
+            _ => {
+                // Evaluate child expressions (e.g. `await db.query(...)`, `try_expression` `?`)
+                // so nested sinks are still recorded, then return Unknown.
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if !is_function_node(ch.kind()) {
+                        let _ = self.eval_expr(ch, env);
+                    }
+                }
+                AbstractValue::Unknown
+            }
         }
     }
 
@@ -1065,13 +1294,9 @@ impl<'a> PolyEvaluator<'a> {
                     || txt.starts_with("request.body")
                     || txt.starts_with("window.location")
                     || txt.starts_with("document.location")
-                    || txt.starts_with("process.env")
             }
             PolyLang::Go => {
-                txt.contains(".URL.Query")
-                    || txt.contains(".FormValue")
-                    || txt.contains(".Header")
-                    || txt.starts_with("os.Args")
+                txt.contains(".URL.Query") || txt.contains(".FormValue") || txt.contains(".Header")
             }
             PolyLang::CSharp => {
                 txt.contains("Request.Query")
@@ -1079,9 +1304,7 @@ impl<'a> PolyEvaluator<'a> {
                     || txt.contains("Request.Headers")
                     || txt.contains("Request.Cookies")
             }
-            PolyLang::C | PolyLang::Cpp => txt.starts_with("argv["),
-            PolyLang::Rust => txt.contains("env::args"),
-            PolyLang::Zig => false,
+            PolyLang::C | PolyLang::Cpp | PolyLang::Rust | PolyLang::Zig => false,
         }
     }
 
@@ -1093,7 +1316,6 @@ impl<'a> PolyEvaluator<'a> {
             .map(|n| self.text(n))
             .unwrap_or("");
         let args = self.eval_arg_list(node.child_by_field_name("arguments"), env);
-        self.record_call_args(line, &args);
 
         if self.lang == PolyLang::CSharp && ty.ends_with("SqlCommand") {
             if let Some(sql) = args.first() {
@@ -1125,9 +1347,9 @@ impl<'a> PolyEvaluator<'a> {
         }
         if args.iter().any(AbstractValue::is_any_tainted) {
             AbstractValue::Tainted
-        } else if args.iter().all(AbstractValue::is_always_safe) {
-            AbstractValue::Clean
         } else {
+            // Unknown/mutable constructors (`new Dictionary<>()`, `new Map()`, `new Foo()`)
+            // start as Unknown, never Clean.
             AbstractValue::Unknown
         }
     }
@@ -1162,12 +1384,18 @@ impl<'a> PolyEvaluator<'a> {
             .unwrap_or(func_txt)
             .trim();
 
-        let args = self.eval_arg_list(
-            node.child_by_field_name("arguments")
-                .or_else(|| node.child_by_field_name("token_tree")),
-            env,
-        );
-        self.record_call_args(line, &args);
+        let raw_arg_node = node.child_by_field_name("arguments").or_else(|| {
+            if node.kind() == "macro_invocation" {
+                let mut mc = node.walk();
+                let found = node
+                    .named_children(&mut mc)
+                    .find(|ch| ch.kind() == "token_tree");
+                found
+            } else {
+                None
+            }
+        });
+        let args = self.eval_arg_list(raw_arg_node, env);
 
         let recv_val = func_node
             .and_then(|f| {
@@ -1183,10 +1411,10 @@ impl<'a> PolyEvaluator<'a> {
                     None
                 }
             })
-            .unwrap_or(AbstractValue::Clean);
+            .unwrap_or(AbstractValue::Unknown);
 
         // 1. Check language-specific sinks.
-        self.check_poly_sink(line, func_txt, mname, &recv_val, &args);
+        self.check_poly_sink(line, func_txt, mname, &recv_val, &args, raw_arg_node);
 
         // 2. CWE-typed sanitizers per language.
         if let Some(mask) = self.sanitizer_mask(func_txt, mname) {
@@ -1229,31 +1457,32 @@ impl<'a> PolyEvaluator<'a> {
         ) {
             return AbstractValue::Clean;
         }
+        // Rust `format!(...)` macro: inspect the token_tree and treat `{ident}` captures or
+        // empty arg lists conservatively as Unknown (never silently Clean!).
+        if node.kind() == "macro_invocation" && func_txt == "format" {
+            let tt_txt = raw_arg_node.map(|n| self.text(n)).unwrap_or("");
+            if args.iter().any(AbstractValue::is_any_tainted) {
+                return AbstractValue::Tainted;
+            }
+            if args.is_empty() || tt_txt.contains('{') {
+                return AbstractValue::Unknown;
+            }
+            return args.iter().fold(AbstractValue::Clean, |acc, v| acc.join(v));
+        }
         if matches!(
             func_txt,
-            "fmt.Sprintf"
-                | "format"
-                | "String.Format"
-                | "filepath.Join"
-                | "path.join"
-                | "Path.Combine"
-        ) {
+            "fmt.Sprintf" | "String.Format" | "filepath.Join" | "path.join" | "Path.Combine"
+        ) && !args.is_empty()
+        {
             return args.iter().fold(AbstractValue::Clean, |acc, v| acc.join(v));
         }
 
-        // 5. Conservative taint propagation.
-        if recv_val.is_any_tainted() || args.iter().any(AbstractValue::is_any_tainted) {
-            let mut acc = if recv_val.is_any_tainted() {
-                recv_val
-            } else {
-                AbstractValue::Clean
-            };
-            for a in &args {
-                if a.is_any_tainted() {
-                    acc = acc.join(a);
-                }
-            }
-            acc
+        // 5. Conservative fallback for unknown calls: never preserve `Sanitized` masks through
+        //    unknown functions (e.g. `he.decode(escapeHtml(x))`).
+        if matches!(recv_val, AbstractValue::Tainted)
+            || args.iter().any(|a| matches!(a, AbstractValue::Tainted))
+        {
+            AbstractValue::Tainted
         } else {
             AbstractValue::Unknown
         }
@@ -1269,10 +1498,7 @@ impl<'a> PolyEvaluator<'a> {
             },
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
                 if func_txt.contains("DOMPurify.sanitize")
-                    || matches!(
-                        mname,
-                        "escapeHtml" | "sanitizeHtml" | "encodeURIComponent" | "xss"
-                    )
+                    || matches!(mname, "escapeHtml" | "sanitizeHtml" | "xss")
                 {
                     return Some(CWE_MASK_XSS);
                 }
@@ -1291,7 +1517,13 @@ impl<'a> PolyEvaluator<'a> {
                 _ => None,
             },
             PolyLang::Rust => {
-                if mname == "file_name" {
+                // Only `Path::file_name` / `PathBuf::file_name` is a path sanitizer — never
+                // web multipart `Field::file_name()` which returns an attacker-supplied filename!
+                if mname == "file_name"
+                    && (func_txt.contains("Path::")
+                        || func_txt.contains("path.")
+                        || func_txt.contains("PathBuf"))
+                {
                     Some(CWE_MASK_PATH)
                 } else {
                     None
@@ -1304,7 +1536,7 @@ impl<'a> PolyEvaluator<'a> {
     fn is_source_call(&self, func_txt: &str, mname: &str) -> bool {
         match self.lang {
             PolyLang::Go => {
-                matches!(mname, "FormValue" | "PostFormValue" | "Getenv" | "Cookie")
+                matches!(mname, "FormValue" | "PostFormValue" | "Cookie")
                     || (func_txt.contains(".Query()") && mname == "Get")
                     || (func_txt.contains(".Header") && mname == "Get")
                     || (func_txt.contains("c.Query") || func_txt.contains("c.Param"))
@@ -1313,12 +1545,9 @@ impl<'a> PolyEvaluator<'a> {
                 matches!(mname, "getHeader" | "header" | "param")
                     && (func_txt.starts_with("req.") || func_txt.starts_with("request."))
             }
-            PolyLang::Rust => matches!(func_txt, "std::env::var" | "env::var"),
-            PolyLang::CSharp => {
-                func_txt.contains("Environment.GetEnvironmentVariable")
-                    || (func_txt.contains("Request.") && mname == "ReadFormAsync")
-            }
-            PolyLang::C | PolyLang::Cpp => matches!(mname, "getenv" | "gets"),
+            PolyLang::Rust => false,
+            PolyLang::CSharp => func_txt.contains("Request.") && mname == "ReadFormAsync",
+            PolyLang::C | PolyLang::Cpp => mname == "gets",
             PolyLang::Zig => false,
         }
     }
@@ -1330,6 +1559,7 @@ impl<'a> PolyEvaluator<'a> {
         mname: &str,
         _recv: &AbstractValue,
         args: &[AbstractValue],
+        raw_arg_node: Option<Node<'a>>,
     ) {
         match self.lang {
             PolyLang::Go => {
@@ -1386,7 +1616,17 @@ impl<'a> PolyEvaluator<'a> {
                             });
                         }
                     }
-                } else if func_txt == "template.HTML" || func_txt == "fmt.Fprintf" {
+                } else if func_txt == "template.HTML"
+                    || (func_txt == "fmt.Fprintf"
+                        && raw_arg_node
+                            .and_then(|al| al.named_child(0))
+                            .is_some_and(|w| {
+                                let wt = self.text(w).trim();
+                                matches!(wt, "w" | "rw" | "resp" | "res" | "writer")
+                                    || wt.ends_with(".Writer")
+                                    || wt.ends_with("ResponseWriter")
+                            }))
+                {
                     let relevant: Vec<AbstractValue> = args
                         .iter()
                         .skip(usize::from(func_txt == "fmt.Fprintf"))
@@ -1411,7 +1651,19 @@ impl<'a> PolyEvaluator<'a> {
                 }
             }
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
-                if matches!(mname, "exec" | "execSync") {
+                // Only match child_process `exec`/`execSync` — never `RegExp.exec` (`/^\d+$/.exec(...)`)!
+                let is_child_process_exec = matches!(
+                    func_txt,
+                    "exec"
+                        | "execSync"
+                        | "child_process.exec"
+                        | "child_process.execSync"
+                        | "cp.exec"
+                        | "cp.execSync"
+                        | "childProcess.exec"
+                        | "childProcess.execSync"
+                );
+                if is_child_process_exec {
                     if let Some(cmd) = args.first() {
                         self.record_sink_args(line, CWE_MASK_CMDI, std::slice::from_ref(cmd));
                         if cmd.is_tainted_for(CWE_MASK_CMDI) {
@@ -1671,41 +1923,97 @@ impl<'a> PolyEvaluator<'a> {
         }
     }
 
-    fn apply_guard_refinements(&mut self, cond: Node<'a>, holds: bool, env: &mut Env) {
+    fn apply_guard_refinements(
+        &mut self,
+        cond: Node<'a>,
+        holds: bool,
+        env: &mut Env,
+        guard_depth: u8,
+    ) {
+        if guard_depth >= MAX_POLY_GUARD_DEPTH {
+            return;
+        }
+        // Iterative AST unwrap over parens and `!` unary negation (NEVER `txt.starts_with('!')`,
+        // which mis-parsed `!p.startsWith(ROOT) || force`, and NEVER unbounded recursion!).
         let mut cur = cond;
-        while cur.kind() == "parenthesized_expression" {
-            if let Some(inner) = cur.named_child(0) {
-                cur = inner;
-            } else {
-                break;
+        let mut holds = holds;
+        for _ in 0..MAX_POLY_GUARD_DEPTH {
+            match cur.kind() {
+                "parenthesized_expression" => {
+                    if let Some(inner) = cur.named_child(0) {
+                        cur = inner;
+                    } else {
+                        return;
+                    }
+                }
+                "unary_expression" | "prefix_unary_expression"
+                    if self.text(cur).trim_start().starts_with('!') =>
+                {
+                    if let Some(inner) = cur
+                        .child_by_field_name("operand")
+                        .or_else(|| cur.child_by_field_name("argument"))
+                        .or_else(|| cur.named_child(0))
+                    {
+                        cur = inner;
+                        holds = !holds;
+                    } else {
+                        return;
+                    }
+                }
+                _ => break,
             }
         }
-        let txt = self.text(cur).trim();
-        if txt.starts_with('!') {
-            if let Some(inner) = cur.named_child(0) {
-                self.apply_guard_refinements(inner, !holds, env);
+        if cur.kind() == "binary_expression" {
+            let op = cur
+                .child_by_field_name("operator")
+                .map(|n| self.text(n))
+                .unwrap_or("");
+            if (holds && op == "&&") || (!holds && op == "||") {
+                if let Some(l) = cur.child_by_field_name("left") {
+                    self.apply_guard_refinements(l, holds, env, guard_depth + 1);
+                }
+                if let Some(r) = cur.child_by_field_name("right") {
+                    self.apply_guard_refinements(r, holds, env, guard_depth + 1);
+                }
             }
             return;
         }
+        if !holds || !matches!(cur.kind(), "call_expression" | "invocation_expression") {
+            return;
+        }
+        let txt = self.text(cur).trim();
         // Generic canonical/normalized path containment guard across Go/JS/TS/Rust/C#:
-        // ONLY accept `startsWith`/`StartsWith`/`starts_with`/`HasPrefix` when the checked
-        // target itself (the receiver or `strings.HasPrefix` first argument — NEVER the base/prefix
-        // argument) was explicitly canonicalized/normalized.
-        if holds
-            && (txt.contains(".startsWith(")
-                || txt.contains(".StartsWith(")
-                || txt.contains(".starts_with(")
-                || txt.contains("strings.HasPrefix("))
-        {
-            if let Some(target_expr) = extract_prefix_guard_target(txt) {
-                if let Some((var, target_is_normalized)) =
-                    resolve_normalized_target(target_expr, env)
-                {
-                    if target_is_normalized {
-                        env.vars
-                            .insert(var.clone(), AbstractValue::Sanitized(CWE_MASK_PATH));
-                        self.analysis.path_guarded_vars.insert(var);
-                    }
+        // ONLY accept `startsWith`/`StartsWith`/`starts_with`/`HasPrefix` when:
+        // 1) the checked target itself (receiver or `strings.HasPrefix` first arg) is normalized, AND
+        // 2) the base/prefix argument is a non-trivial base directory (never `"/"`, `""`, `"\\"`).
+        let is_has_prefix = txt.contains("strings.HasPrefix(");
+        let is_starts_with = txt.contains(".startsWith(")
+            || txt.contains(".StartsWith(")
+            || txt.contains(".starts_with(");
+        if !is_has_prefix && !is_starts_with {
+            return;
+        }
+        let prefix_arg_idx = u32::from(is_has_prefix);
+        let prefix_ok = cur
+            .child_by_field_name("arguments")
+            .and_then(|al| al.named_child(prefix_arg_idx))
+            .is_some_and(|arg| {
+                let expr = if arg.kind() == "argument" {
+                    arg.named_child(0).unwrap_or(arg)
+                } else {
+                    arg
+                };
+                let arg_val = self.eval_expr(expr, env);
+                is_nontrivial_base_prefix(&arg_val, self.text(expr))
+            });
+        if !prefix_ok {
+            return;
+        }
+        if let Some(target_expr) = extract_prefix_guard_target(txt) {
+            if let Some((var, target_is_normalized)) = resolve_normalized_target(target_expr, env) {
+                if target_is_normalized {
+                    env.vars
+                        .insert(var.clone(), AbstractValue::Sanitized(CWE_MASK_PATH));
                 }
             }
         }
@@ -1790,8 +2098,8 @@ fn resolve_normalized_target(target: &str, env: &Env) -> Option<(String, bool)> 
             return None;
         }
     }
-    // Method chain on a variable: `p.canonicalize()`, `p.normalize()`.
-    if PolyEvaluator::is_path_normalizer_expr(t) {
+    // Method chain on a Rust Path variable: `p.canonicalize()`.
+    if t.ends_with(".canonicalize()") {
         let head = t.split(['.', '(']).next()?.trim();
         if is_plain_ident(head) {
             return Some((head.to_owned(), true));

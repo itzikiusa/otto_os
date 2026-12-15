@@ -35,6 +35,7 @@ impl Drop for Group {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run(
     program: &Path,
     args: &[String],
@@ -138,7 +139,9 @@ async fn run_inner(
         .parent()
         .ok_or_else(|| Error::Internal("scanner executable has no parent directory".into()))?;
     let policy = match network {
-        NetworkScope::Offline => SandboxPolicy::for_offline_scan(project, tool_dir, cache, output),
+        NetworkScope::Offline | NetworkScope::OfflineLargeReport => {
+            SandboxPolicy::for_offline_scan(project, tool_dir, cache, output)
+        }
         NetworkScope::LoopbackPort(port) => {
             SandboxPolicy::for_dast_scan(tool_dir, cache, output, port)
         }
@@ -179,8 +182,8 @@ async fn run_inner(
     let cpu_limit = timeout.as_secs() * u64::from(settings.parallelism);
     let fsize_limit = match network {
         NetworkScope::TemplateUpdate => TEMPLATE_UPDATE_FSIZE_LIMIT,
-        NetworkScope::Offline => OFFLINE_REPORT_FSIZE_LIMIT,
-        NetworkScope::LoopbackPort(_) => REPORT_LIMIT,
+        NetworkScope::OfflineLargeReport => OFFLINE_REPORT_FSIZE_LIMIT,
+        NetworkScope::Offline | NetworkScope::LoopbackPort(_) => REPORT_LIMIT,
     };
     // Only async-signal-safe calls run in the forked child before exec.
     unsafe {

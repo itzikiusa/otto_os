@@ -5,8 +5,9 @@
 //! - Constant folding (`int`/`bool`/`str` arithmetic, comparisons, `in`/`not in`,
 //!   string indexing & slicing, f-strings, `%` / `.format()` interpolation).
 //! - Dead-branch pruning for constant `if`/`elif`/`else` and ternary (`a if c else b`).
-//! - Flow-sensitive bounded `list` (`append`, `insert`, `pop`, `remove`, `clear`, `x[i]`)
-//!   and `dict` (`x[k] = v`, `x.get(k, d)`, `x.pop(k)`, `x.clear()`) tracking.
+//! - Flow-sensitive bounded `list` (`append`, `pop`, `clear`, `x[i]`)
+//!   and `dict` (`x[k] = v`, `x.get(k, d)`, `x.pop(k)`, `x.clear()`) tracking (unmodeled mutations
+//!   widen to `Opaque(Unknown)`).
 //! - Generic validation guards (`if not normalized_x.startswith(b): return` when `normalized_x`
 //!   comes from `realpath`/`normpath`/`.resolve()`).
 //! - CWE-typed standard Python/Flask/Django sanitizers (`html.escape`, `markupsafe.escape`,
@@ -22,15 +23,17 @@ use std::path::Path;
 use tree_sitter::{Node, Parser, Tree};
 
 use super::eval::{
-    eval_binary, is_weak_hash_algorithm, AbstractValue, Env, ListState, MapState, MethodAnalysis,
-    SinkObservation, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF, CWE_MASK_DESER, CWE_MASK_LDAPI,
-    CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI, CWE_MASK_TRUST, CWE_MASK_XPATHI, CWE_MASK_XSS,
-    CWE_MASK_XXE,
+    eval_binary, is_nontrivial_base_prefix, is_weak_hash_algorithm, AbstractValue, Env, ListState,
+    MapState, MethodAnalysis, SinkObservation, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF,
+    CWE_MASK_DESER, CWE_MASK_LDAPI, CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI,
+    CWE_MASK_TRUST, CWE_MASK_XPATHI, CWE_MASK_XSS, CWE_MASK_XXE,
 };
 use super::FileMethodAnalyses;
 
 const MAX_LIST_SLOTS: usize = 64;
 const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
+const MAX_PY_EVAL_DEPTH: u16 = 160;
+const MAX_PY_GUARD_DEPTH: u8 = 64;
 const MAX_PY_STEPS: u32 = 1_500;
 
 std::thread_local! {
@@ -128,6 +131,9 @@ enum FlowAction {
 struct PyEvaluator<'a> {
     source: &'a str,
     branch_depth: u8,
+    eval_depth: u16,
+    in_loop_depth: u8,
+    is_route_handler: bool,
     steps: u32,
     analysis: MethodAnalysis,
     /// Tracks whether `import random` or `import hashlib` etc. was seen in scope.
@@ -141,6 +147,9 @@ impl<'a> PyEvaluator<'a> {
         Self {
             source,
             branch_depth: 0,
+            eval_depth: 0,
+            in_loop_depth: 0,
+            is_route_handler: false,
             steps: 0,
             analysis: MethodAnalysis::default(),
             imports: HashSet::new(),
@@ -150,6 +159,23 @@ impl<'a> PyEvaluator<'a> {
 
     fn analyze_function(mut self, fn_node: Node<'a>) -> MethodAnalysis {
         let mut env = Env::default();
+        // Detect Flask/FastAPI/Django route handlers (decorated with @*.route/@*.get/@*.post etc.
+        // or taking a `request` parameter) so ordinary helper functions don't flag every `return` as XSS.
+        if let Some(parent) = fn_node.parent() {
+            if parent.kind() == "decorated_definition" {
+                let dec_txt = self.text(parent);
+                if dec_txt.contains(".route(")
+                    || dec_txt.contains(".get(")
+                    || dec_txt.contains(".post(")
+                    || dec_txt.contains(".put(")
+                    || dec_txt.contains(".delete(")
+                    || dec_txt.contains("@route(")
+                    || dec_txt.contains("@api_view")
+                {
+                    self.is_route_handler = true;
+                }
+            }
+        }
         if let Some(params) = fn_node.child_by_field_name("parameters") {
             let mut c = params.walk();
             for ch in params.named_children(&mut c) {
@@ -162,6 +188,9 @@ impl<'a> PyEvaluator<'a> {
                         .unwrap_or(""),
                     _ => "",
                 };
+                if name == "request" || name == "req" {
+                    self.is_route_handler = true;
+                }
                 if !name.is_empty() && name != "self" && name != "cls" {
                     env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                 }
@@ -210,17 +239,12 @@ impl<'a> PyEvaluator<'a> {
     }
 
     fn mark_pruned(&mut self, node: Node<'a>) {
+        if self.in_loop_depth > 0 {
+            return;
+        }
         let start = node.start_position().row as u64 + 1;
         let end = node.end_position().row as u64 + 1;
         self.analysis.pruned_ranges.push((start, end));
-    }
-
-    fn record_call_args(&mut self, line: u64, args: &[AbstractValue]) {
-        self.analysis
-            .line_call_args
-            .entry(line)
-            .or_default()
-            .extend(args.iter().cloned());
     }
 
     fn record_sink_args(&mut self, line: u64, mask: u16, args: &[AbstractValue]) {
@@ -232,9 +256,17 @@ impl<'a> PyEvaluator<'a> {
     }
 
     fn exec_stmt(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
-        if self.expired() {
+        if self.eval_depth >= MAX_PY_EVAL_DEPTH || self.expired() {
+            self.analysis.incomplete = true;
             return FlowAction::Continue;
         }
+        self.eval_depth += 1;
+        let res = self.exec_stmt_inner(node, env);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn exec_stmt_inner(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
         match node.kind() {
             "module" | "block" => {
                 let mut c = node.walk();
@@ -267,15 +299,18 @@ impl<'a> PyEvaluator<'a> {
                 let line = self.line_of(node);
                 if let Some(expr) = node.named_child(0) {
                     let v = self.eval_expr(expr, env);
-                    // Flask route returning tainted string directly (`return RESPONSE` / `return f"...{bar}"`).
-                    self.record_sink_args(line, CWE_MASK_XSS, std::slice::from_ref(&v));
-                    if v.is_tainted_for(CWE_MASK_XSS) {
-                        self.analysis.detected_sinks.push(SinkObservation {
-                            line,
-                            cwe: "CWE-79",
-                            rule_id: "otto.verifier.python.reflected-xss",
-                            message: "Tainted data is returned directly in an HTTP response body.",
-                        });
+                    // Only treat `return` as an HTTP XSS sink inside web route handlers!
+                    if self.is_route_handler {
+                        self.record_sink_args(line, CWE_MASK_XSS, std::slice::from_ref(&v));
+                        if v.is_tainted_for(CWE_MASK_XSS) {
+                            self.analysis.detected_sinks.push(SinkObservation {
+                                line,
+                                cwe: "CWE-79",
+                                rule_id: "otto.verifier.python.reflected-xss",
+                                message:
+                                    "Tainted data is returned directly in an HTTP response body.",
+                            });
+                        }
                     }
                 }
                 FlowAction::Return
@@ -284,33 +319,69 @@ impl<'a> PyEvaluator<'a> {
                 self.mark_line(node);
                 FlowAction::Return
             }
-            "break_statement" => {
+            "break_statement" | "continue_statement" => {
                 self.mark_line(node);
                 FlowAction::Break
             }
             "if_statement" => self.exec_if(node, env),
             "try_statement" => {
                 self.analysis.reachable_lines.insert(self.line_of(node));
+                let before_try = env.clone();
+                let mut after_body = env.clone();
+                let mut body_act = FlowAction::Continue;
                 if let Some(body) = node.child_by_field_name("body") {
-                    let _ = self.exec_stmt(body, env);
+                    body_act = self.exec_stmt(body, &mut after_body);
                 }
+                // Any exception can fire before or mid-way through `try`, so handlers see
+                // `before_try ⊔ after_body` with try-assigned vars havoced.
+                let mut except_entry = before_try.join(&after_body);
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.havoc_py_assigned_vars(body, &mut except_entry);
+                }
+                let mut normal_exit = after_body.clone();
+                let mut joined_exits: Option<Env> = None;
+                let mut finally_body: Option<Node<'a>> = None;
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
-                    if matches!(
-                        ch.kind(),
-                        "except_clause" | "else_clause" | "finally_clause"
-                    ) {
-                        if let Some(b) =
-                            ch.child_by_field_name("body").or_else(|| ch.named_child(0))
-                        {
-                            let mut sub_env = env.clone();
-                            let _ = self.exec_stmt(b, &mut sub_env);
-                            if ch.kind() == "finally_clause" {
-                                *env = sub_env;
+                    match ch.kind() {
+                        "else_clause" => {
+                            if let Some(b) =
+                                ch.child_by_field_name("body").or_else(|| ch.named_child(0))
+                            {
+                                let _ = self.exec_stmt(b, &mut normal_exit);
                             }
                         }
+                        "except_clause" | "except_group_clause" => {
+                            if let Some(b) =
+                                ch.child_by_field_name("body").or_else(|| ch.named_child(0))
+                            {
+                                let mut handler_env = except_entry.clone();
+                                let hact = self.exec_stmt(b, &mut handler_env);
+                                if hact != FlowAction::Return {
+                                    joined_exits = Some(match joined_exits {
+                                        Some(acc) => acc.join(&handler_env),
+                                        None => handler_env,
+                                    });
+                                }
+                            }
+                        }
+                        "finally_clause" => {
+                            finally_body =
+                                ch.child_by_field_name("body").or_else(|| ch.named_child(0));
+                        }
+                        _ => {}
                     }
                 }
+                let mut combined = match (body_act == FlowAction::Return, joined_exits) {
+                    (false, Some(h)) => normal_exit.join(&h),
+                    (false, None) => normal_exit,
+                    (true, Some(h)) => h,
+                    (true, None) => before_try,
+                };
+                if let Some(fb) = finally_body {
+                    let _ = self.exec_stmt(fb, &mut combined);
+                }
+                *env = combined;
                 FlowAction::Continue
             }
             "with_statement" => {
@@ -323,6 +394,8 @@ impl<'a> PyEvaluator<'a> {
                             if item.kind() == "with_item" {
                                 if let Some(val_n) = item.child_by_field_name("value") {
                                     let _ = self.eval_expr(val_n, env);
+                                    // Bind any `as target` identifier to Unknown so stale values don't survive.
+                                    self.havoc_py_pattern(val_n, env);
                                 }
                             }
                         }
@@ -334,16 +407,140 @@ impl<'a> PyEvaluator<'a> {
             }
             "for_statement" | "while_statement" => {
                 self.analysis.reachable_lines.insert(self.line_of(node));
+                if node.kind() == "for_statement" {
+                    let iter_val = node
+                        .child_by_field_name("right")
+                        .map(|r| self.eval_expr(r, env))
+                        .unwrap_or(AbstractValue::Unknown);
+                    if let Some(left) = node.child_by_field_name("left") {
+                        if left.kind() == "identifier" {
+                            let name = self.text(left).to_owned();
+                            env.vars.insert(name.clone(), iter_val);
+                            env.normalized_vars.remove(&name);
+                            env.lists.remove(&name);
+                            env.maps.remove(&name);
+                        } else {
+                            self.havoc_py_pattern(left, env);
+                        }
+                    }
+                }
+                let pre_loop = env.clone();
+                // Sound loop abstraction: havoc all variables assigned in the loop body BEFORE
+                // evaluating the body, and suppress dead-branch pruning while inside the loop.
+                self.havoc_py_assigned_vars(node, env);
                 if let Some(body) = node.child_by_field_name("body") {
+                    self.in_loop_depth = self.in_loop_depth.saturating_add(1);
                     let mut loop_env = env.clone();
                     let _ = self.exec_stmt(body, &mut loop_env);
-                    *env = env.join(&loop_env);
+                    self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
+                    *env = pre_loop.join(env).join(&loop_env);
                 }
                 FlowAction::Continue
             }
             _ => {
                 self.mark_line(node);
+                // Unmodeled compound statements (e.g. `match_statement`): havoc any assigned
+                // identifiers inside so stale constants can never survive.
+                self.havoc_py_assigned_vars(node, env);
                 FlowAction::Continue
+            }
+        }
+    }
+
+    fn havoc_py_pattern(&self, node: Node<'a>, env: &mut Env) {
+        let mut stack = vec![node];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            match cur.kind() {
+                "as_pattern_target" => {
+                    let mut c = cur.walk();
+                    for ch in cur.named_children(&mut c) {
+                        stack.push(ch);
+                    }
+                }
+                "identifier" => {
+                    let name = self.text(cur);
+                    env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                    env.normalized_vars.remove(name);
+                    env.lists.remove(name);
+                    env.maps.remove(name);
+                }
+                "pattern_list" | "tuple_pattern" | "list_pattern" | "as_pattern" => {
+                    let mut c = cur.walk();
+                    for ch in cur.named_children(&mut c) {
+                        if cur.kind() == "as_pattern" && ch.kind() != "as_pattern_target" {
+                            continue;
+                        }
+                        stack.push(ch);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn havoc_py_assigned_vars(&self, node: Node<'a>, env: &mut Env) {
+        let mut stack = vec![node];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 4_096 {
+                break;
+            }
+            match cur.kind() {
+                "assignment" | "augmented_assignment" | "named_expression" => {
+                    if let Some(left) = cur
+                        .child_by_field_name("left")
+                        .or_else(|| cur.child_by_field_name("name"))
+                    {
+                        if left.kind() == "identifier" {
+                            let name = self.text(left);
+                            env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                            env.normalized_vars.remove(name);
+                            if env.lists.contains_key(name) {
+                                env.lists.insert(
+                                    name.to_owned(),
+                                    ListState::Opaque(AbstractValue::Unknown),
+                                );
+                            }
+                            if env.maps.contains_key(name) {
+                                env.maps.insert(
+                                    name.to_owned(),
+                                    MapState::Opaque(AbstractValue::Unknown),
+                                );
+                            }
+                        } else if left.kind() == "subscript" {
+                            if let Some(base) = left.child_by_field_name("value") {
+                                if base.kind() == "identifier" {
+                                    let bname = self.text(base);
+                                    if env.lists.contains_key(bname) {
+                                        env.lists.insert(
+                                            bname.to_owned(),
+                                            ListState::Opaque(AbstractValue::Unknown),
+                                        );
+                                    }
+                                    if env.maps.contains_key(bname) {
+                                        env.maps.insert(
+                                            bname.to_owned(),
+                                            MapState::Opaque(AbstractValue::Unknown),
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            self.havoc_py_pattern(left, env);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut c = cur.walk();
+            for ch in cur.named_children(&mut c) {
+                stack.push(ch);
             }
         }
     }
@@ -482,9 +679,17 @@ impl<'a> PyEvaluator<'a> {
     }
 
     fn eval_expr(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
-        if self.expired() {
+        if self.eval_depth >= MAX_PY_EVAL_DEPTH || self.expired() {
+            self.analysis.incomplete = true;
             return AbstractValue::Unknown;
         }
+        self.eval_depth += 1;
+        let res = self.eval_expr_inner(node, env);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn eval_expr_inner(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
         match node.kind() {
             "parenthesized_expression" => node
                 .named_child(0)
@@ -575,6 +780,22 @@ impl<'a> PyEvaluator<'a> {
                 }
             }
             "assignment" => self.eval_assignment(node, env),
+            "named_expression" => {
+                let val = node
+                    .child_by_field_name("value")
+                    .map(|v| self.eval_expr(v, env))
+                    .unwrap_or(AbstractValue::Unknown);
+                if let Some(name_n) = node.child_by_field_name("name") {
+                    if name_n.kind() == "identifier" {
+                        let name = self.text(name_n).to_owned();
+                        env.vars.insert(name.clone(), val.clone());
+                        env.normalized_vars.remove(&name);
+                        env.lists.remove(&name);
+                        env.maps.remove(&name);
+                    }
+                }
+                val
+            }
             "augmented_assignment" => {
                 let left = node.child_by_field_name("left");
                 let right = node.child_by_field_name("right");
@@ -602,6 +823,15 @@ impl<'a> PyEvaluator<'a> {
     }
 
     fn eval_string(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
+        if node.kind() == "concatenated_string" {
+            let mut combined = AbstractValue::ConstStr(String::new());
+            let mut cursor = node.walk();
+            for ch in node.named_children(&mut cursor) {
+                let part = self.eval_string(ch, env);
+                combined = eval_binary("+", &combined, &part);
+            }
+            return combined;
+        }
         let raw = self.text(node);
         // Check if this is an f-string with interpolations.
         let mut has_interp = false;
@@ -634,15 +864,14 @@ impl<'a> PyEvaluator<'a> {
     }
 
     fn eval_attribute(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
-        let txt = self.text(node);
         let obj = node.child_by_field_name("object");
         let attr = node
             .child_by_field_name("attribute")
             .map(|n| self.text(n))
             .unwrap_or("");
-        // Standard Flask/Django/FastAPI request attributes.
+        // Standard Flask/Django/FastAPI request attributes (including Django `request.FILES`).
         let obj_txt = obj.map(|o| self.text(o)).unwrap_or("");
-        if (obj_txt == "request" || obj_txt.ends_with(".request"))
+        if (obj_txt == "request" || obj_txt == "req" || obj_txt.ends_with(".request"))
             && matches!(
                 attr,
                 "args"
@@ -653,6 +882,7 @@ impl<'a> PyEvaluator<'a> {
                     | "json"
                     | "data"
                     | "files"
+                    | "FILES"
                     | "query_string"
                     | "full_path"
                     | "path"
@@ -665,27 +895,23 @@ impl<'a> PyEvaluator<'a> {
         {
             return AbstractValue::Tainted;
         }
-        if (obj_txt == "os" && attr == "environ") || (obj_txt == "sys" && attr == "argv") {
-            return AbstractValue::Tainted;
-        }
-        // Module-level UPPERCASE constants (e.g. `helpers.utils.TESTFILES_DIR`, `os.sep`).
-        if attr
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-            && attr.chars().any(|c| c.is_ascii_uppercase())
+        // Known read-only OS/path separator constants only; never blanket-mark all uppercase
+        // attributes (e.g. `req.GET`, `request.FILES`) or arbitrary `os.*`/`sys.*` (`sys.stdin`) Clean.
+        if obj_txt == "os"
+            && matches!(
+                attr,
+                "sep" | "altsep" | "pathsep" | "linesep" | "curdir" | "pardir"
+            )
         {
             return AbstractValue::Clean;
         }
         if let Some(o) = obj {
             if o.kind() == "identifier" {
                 let v = env.get_var(self.text(o));
-                if v.is_always_safe() || v.is_any_tainted() {
+                if v.is_any_tainted() {
                     return v;
                 }
             }
-        }
-        if txt.starts_with("os.") || txt.starts_with("sys.") {
-            return AbstractValue::Clean;
         }
         AbstractValue::Unknown
     }
@@ -742,6 +968,13 @@ impl<'a> PyEvaluator<'a> {
             let idx_val = self.eval_expr(sn, env);
             if val_n.kind() == "identifier" {
                 let name = self.text(val_n);
+                // If `vars` holds a non-safe value (e.g. from another branch where `ids` was
+                // tainted/unknown), let `vars` win over any stale container state!
+                if let Some(vv) = env.vars.get(name) {
+                    if !vv.is_always_safe() {
+                        return vv.clone();
+                    }
+                }
                 if let Some(list_st) = env.lists.get(name) {
                     return match list_st {
                         ListState::Known(items) => {
@@ -751,7 +984,11 @@ impl<'a> PyEvaluator<'a> {
                                     return items[pos as usize].clone();
                                 }
                             }
-                            list_st.summary()
+                            if items.is_empty() {
+                                AbstractValue::Unknown
+                            } else {
+                                list_st.summary()
+                            }
                         }
                         ListState::Opaque(v) => v.clone(),
                     };
@@ -760,9 +997,13 @@ impl<'a> PyEvaluator<'a> {
                     return match map_st {
                         MapState::Known(entries) => {
                             if let Some(k) = idx_val.as_const_str() {
-                                return entries.get(&k).cloned().unwrap_or(AbstractValue::Clean);
+                                return entries.get(&k).cloned().unwrap_or(AbstractValue::Unknown);
                             }
-                            map_st.summary()
+                            if entries.is_empty() {
+                                AbstractValue::Unknown
+                            } else {
+                                map_st.summary()
+                            }
                         }
                         MapState::Opaque(v) => v.clone(),
                     };
@@ -805,6 +1046,19 @@ impl<'a> PyEvaluator<'a> {
                     }
                     return AbstractValue::Unknown;
                 }
+                if mid == "is" || mid == "is not" {
+                    let eq = match (&l, &r) {
+                        (AbstractValue::ConstBool(a), AbstractValue::ConstBool(b)) => Some(a == b),
+                        _ if named[0].kind() == "none" && named[1].kind() == "none" => Some(true),
+                        _ => None,
+                    };
+                    return match eq {
+                        Some(same) => {
+                            AbstractValue::ConstBool(if mid == "is" { same } else { !same })
+                        }
+                        None => AbstractValue::Unknown,
+                    };
+                }
                 return eval_binary(mid, &l, &r);
             }
             return AbstractValue::Unknown;
@@ -830,7 +1084,19 @@ impl<'a> PyEvaluator<'a> {
                 }
                 _ => l.join(&r),
             },
-            "//" => eval_binary("/", &l, &r),
+            // Python `/` is true floating-point division (7/2 == 3.5, never int 3).
+            "/" => {
+                if l.is_always_safe() && r.is_always_safe() {
+                    AbstractValue::Clean
+                } else {
+                    l.join(&r)
+                }
+            }
+            "//" => match (l.as_const_int(), r.as_const_int()) {
+                (Some(a), Some(b)) if b > 0 => AbstractValue::ConstInt(a.div_euclid(b)),
+                _ if l.is_always_safe() && r.is_always_safe() => AbstractValue::Clean,
+                _ => l.join(&r),
+            },
             "%" => {
                 // Python printf-style string interpolation: `"SELECT %s" % param`
                 if matches!(l, AbstractValue::ConstStr(_))
@@ -873,6 +1139,7 @@ impl<'a> PyEvaluator<'a> {
         if left.kind() == "identifier" && right.kind() == "dictionary" {
             let name = self.text(left).to_owned();
             let mut map = HashMap::new();
+            let mut opaque_val: Option<AbstractValue> = None;
             let mut c = right.walk();
             for ch in right.named_children(&mut c) {
                 if ch.kind() == "pair" {
@@ -884,9 +1151,29 @@ impl<'a> PyEvaluator<'a> {
                         let vv = self.eval_expr(vn, env);
                         if let Some(ks) = kv.as_const_str() {
                             map.insert(ks, vv);
+                        } else {
+                            let next = vv.join(&AbstractValue::Unknown);
+                            opaque_val = Some(match opaque_val {
+                                Some(prev) => prev.join(&next),
+                                None => next,
+                            });
                         }
                     }
+                } else {
+                    // `**splat` or unmodeled dict entry -> widen to Opaque(Unknown ⊔ splat).
+                    let sv = self.eval_expr(ch, env).join(&AbstractValue::Unknown);
+                    opaque_val = Some(match opaque_val {
+                        Some(prev) => prev.join(&sv),
+                        None => sv,
+                    });
                 }
+            }
+            if let Some(ov) = opaque_val {
+                let merged = map.values().fold(ov, |a, b| a.join(b));
+                env.maps
+                    .insert(name.clone(), MapState::Opaque(merged.clone()));
+                env.vars.remove(&name);
+                return merged;
             }
             let summary = MapState::Known(map.clone()).summary();
             env.maps.insert(name.clone(), MapState::Known(map));
@@ -927,29 +1214,69 @@ impl<'a> PyEvaluator<'a> {
                 }
                 if base_n.kind() == "identifier" {
                     let bname = base_txt.to_owned();
-                    if let Some(ListState::Known(items)) = env.lists.get_mut(&bname) {
-                        if let Some(i) = key_v.as_const_int() {
-                            if i >= 0 && (i as usize) < items.len() {
-                                items[i as usize] = val.clone();
-                                return val;
+                    if let Some(state) = env.lists.get_mut(&bname) {
+                        let updated = match state {
+                            ListState::Known(items) => {
+                                if let Some(i) = key_v.as_const_int() {
+                                    if i >= 0 && (i as usize) < items.len() {
+                                        items[i as usize] = val.clone();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
                             }
+                            ListState::Opaque(v) => {
+                                *v = v.join(&val);
+                                true
+                            }
+                        };
+                        if !updated {
+                            let cur = state.summary().join(&val).join(&AbstractValue::Unknown);
+                            *state = ListState::Opaque(cur);
                         }
+                        return val;
                     }
-                    if let Some(MapState::Known(entries)) = env.maps.get_mut(&bname) {
-                        if let Some(ks) = key_v.as_const_str() {
-                            entries.insert(ks, val.clone());
-                            return val;
+                    if let Some(state) = env.maps.get_mut(&bname) {
+                        let updated = match state {
+                            MapState::Known(entries) => {
+                                if let Some(ks) = key_v.as_const_str() {
+                                    entries.insert(ks, val.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            MapState::Opaque(v) => {
+                                *v = v.join(&val);
+                                true
+                            }
+                        };
+                        if !updated {
+                            let cur = state.summary().join(&val).join(&AbstractValue::Unknown);
+                            *state = MapState::Opaque(cur);
                         }
+                        return val;
                     }
                 }
             }
             return val;
         }
 
-        let rhs_txt = self.text(right);
-        let is_normalized_rhs = rhs_txt.contains("realpath(")
-            || rhs_txt.contains("normpath(")
-            || rhs_txt.contains(".resolve(");
+        // Only mark `normalized_vars` when the RHS itself IS a path normalization call (never
+        // `os.path.join(os.path.realpath(BASE), raw)` where the outer expression is unnormalized!).
+        let is_normalized_rhs = right.kind() == "call"
+            && right.child_by_field_name("function").is_some_and(|fn_n| {
+                let ft = self.text(fn_n).trim();
+                matches!(
+                    ft,
+                    "os.path.realpath" | "realpath" | "os.path.normpath" | "normpath"
+                ) || (fn_n.kind() == "attribute"
+                    && fn_n.child_by_field_name("attribute").map(|n| self.text(n))
+                        == Some("resolve"))
+            });
         let val = self.eval_expr(right, env);
         if left.kind() == "identifier" {
             let name = self.text(left).to_owned();
@@ -961,6 +1288,9 @@ impl<'a> PyEvaluator<'a> {
             }
             env.lists.remove(&name);
             env.maps.remove(&name);
+        } else {
+            // Tuple unpacking (`a, b = ...`): havoc all target identifiers to Unknown.
+            self.havoc_py_pattern(left, env);
         }
         val
     }
@@ -972,9 +1302,10 @@ impl<'a> PyEvaluator<'a> {
         let func_txt = self.text(func_n);
         let line = self.line_of(node);
 
-        // Evaluate positional & keyword arguments.
+        // Evaluate positional & keyword arguments (also keeping raw kwarg AST text for SafeLoader).
         let mut pos_args: Vec<AbstractValue> = Vec::new();
         let mut kw_args: HashMap<String, AbstractValue> = HashMap::new();
+        let mut kw_raw: HashMap<String, String> = HashMap::new();
         if let Some(arg_list) = node.child_by_field_name("arguments") {
             let mut c = arg_list.walk();
             for ch in arg_list.named_children(&mut c) {
@@ -984,6 +1315,7 @@ impl<'a> PyEvaluator<'a> {
                         ch.child_by_field_name("value"),
                     ) {
                         let k = self.text(kn).to_owned();
+                        kw_raw.insert(k.clone(), self.text(vn).to_owned());
                         let v = self.eval_expr(vn, env);
                         kw_args.insert(k, v);
                     }
@@ -992,7 +1324,6 @@ impl<'a> PyEvaluator<'a> {
                 }
             }
         }
-        self.record_call_args(line, &pos_args);
 
         let (obj_opt, mname) = if func_n.kind() == "attribute" {
             (
@@ -1007,7 +1338,9 @@ impl<'a> PyEvaluator<'a> {
         };
         let obj_txt = obj_opt.map(|o| self.text(o)).unwrap_or("");
 
-        // 1. Bounded list/dict mutations & lookups on identifier receivers.
+        // 1. Bounded list/dict mutations & lookups on identifier receivers. Any unmodeled method
+        //    on a tracked list/dict (e.g. `update`, `extend`, `insert`, `setdefault`) widens it
+        //    to Opaque(existing ⊔ args ⊔ Unknown) so stale Known state never survives.
         if let Some(obj) = obj_opt {
             if obj.kind() == "identifier" {
                 let var = self.text(obj);
@@ -1015,29 +1348,67 @@ impl<'a> PyEvaluator<'a> {
                     if let Some(res) = self.handle_py_list_call(var, mname, &pos_args, env) {
                         return res;
                     }
+                    let widened = pos_args
+                        .iter()
+                        .chain(kw_args.values())
+                        .fold(env.get_var(var).join(&AbstractValue::Unknown), |a, b| {
+                            a.join(b)
+                        });
+                    env.lists.insert(var.to_owned(), ListState::Opaque(widened));
                 }
                 if env.maps.contains_key(var) {
                     if let Some(res) = self.handle_py_dict_call(var, mname, &pos_args, env) {
                         return res;
                     }
+                    let widened = pos_args
+                        .iter()
+                        .chain(kw_args.values())
+                        .fold(env.get_var(var).join(&AbstractValue::Unknown), |a, b| {
+                            a.join(b)
+                        });
+                    env.maps.insert(var.to_owned(), MapState::Opaque(widened));
                 }
             }
         }
 
         let recv_val = obj_opt
             .map(|o| self.eval_expr(o, env))
-            .unwrap_or(AbstractValue::Clean);
+            .unwrap_or(AbstractValue::Unknown);
 
         // 2. Check standard Python/Flask/Django sinks.
-        self.check_py_sink(line, func_txt, obj_txt, mname, &pos_args, &kw_args);
+        self.check_py_sink(line, func_txt, obj_txt, mname, &pos_args, &kw_args, &kw_raw);
 
-        // 3. CWE-typed standard sanitizers.
+        // 3. CWE-typed standard sanitizers (only return `Sanitized` on actually tainted input,
+        //    and `Unknown` on unknown input so sanitizing an unknown value never triggers another CWE).
         if let Some(mask) = py_sanitizer_mask(func_txt, mname) {
             let input = pos_args.first().unwrap_or(&recv_val);
             if input.is_always_safe() {
                 return AbstractValue::Clean;
             }
-            return AbstractValue::Sanitized(mask);
+            if input.is_any_tainted() {
+                return AbstractValue::Sanitized(mask);
+            }
+            return AbstractValue::Unknown;
+        }
+
+        // 3b. Auto-escaping Django/Flask template & JSON/redirect response builders:
+        //     `render(request, "tpl.html", ctx)`, `render_template("tpl.html", ...)`, `jsonify(...)`,
+        //     `JsonResponse(...)`, `redirect(...)` do not return raw unescaped HTML (passing
+        //     `request` as arg 0 to Django `render` must never trigger reflected XSS on `return`).
+        if matches!(
+            func_txt,
+            "render"
+                | "django.shortcuts.render"
+                | "render_template"
+                | "flask.render_template"
+                | "jsonify"
+                | "flask.jsonify"
+                | "JsonResponse"
+                | "redirect"
+                | "flask.redirect"
+                | "HttpResponseRedirect"
+        ) {
+            return AbstractValue::Sanitized(CWE_MASK_XSS);
         }
 
         // 4. External input sources.
@@ -1045,24 +1416,27 @@ impl<'a> PyEvaluator<'a> {
             return AbstractValue::Tainted;
         }
 
-        // 5. Pure Python string/encoding/numeric conversions.
-        if let Some(res) = eval_py_pure_call(func_txt, mname, &recv_val, &pos_args) {
+        // 5. Pure Python string/encoding/numeric conversions (including kwargs!).
+        if let Some(res) = eval_py_pure_call(
+            func_txt,
+            obj_opt.is_some(),
+            mname,
+            &recv_val,
+            &pos_args,
+            &kw_args,
+        ) {
             return res;
         }
 
-        // 6. Conservative taint propagation for unmodeled calls.
-        if recv_val.is_any_tainted() || pos_args.iter().any(AbstractValue::is_any_tainted) {
-            let mut acc = if recv_val.is_any_tainted() {
-                recv_val
-            } else {
-                AbstractValue::Clean
-            };
-            for a in &pos_args {
-                if a.is_any_tainted() {
-                    acc = acc.join(a);
-                }
-            }
-            acc
+        // 6. Conservative taint propagation for unmodeled calls: never preserve `Sanitized` masks
+        //    through unknown calls.
+        if matches!(recv_val, AbstractValue::Tainted)
+            || pos_args
+                .iter()
+                .chain(kw_args.values())
+                .any(|a| matches!(a, AbstractValue::Tainted))
+        {
+            AbstractValue::Tainted
         } else {
             AbstractValue::Unknown
         }
@@ -1160,6 +1534,7 @@ impl<'a> PyEvaluator<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_py_sink(
         &mut self,
         line: u64,
@@ -1168,17 +1543,18 @@ impl<'a> PyEvaluator<'a> {
         mname: &str,
         pos_args: &[AbstractValue],
         kw_args: &HashMap<String, AbstractValue>,
+        kw_raw: &HashMap<String, String>,
     ) {
-        // 1. Path traversal (CWE-22): open / codecs.open / pathlib.Path
+        // 1. Path traversal (CWE-22): open / codecs.open / pathlib.Path (ALL positional args!)
         if func_txt == "open"
             || func_txt == "codecs.open"
             || func_txt == "io.open"
             || func_txt.ends_with(".Path")
             || func_txt == "Path"
         {
-            if let Some(p) = pos_args.first() {
-                self.record_sink_args(line, CWE_MASK_PATH, std::slice::from_ref(p));
-                if p.is_tainted_for(CWE_MASK_PATH) {
+            if !pos_args.is_empty() {
+                self.record_sink_args(line, CWE_MASK_PATH, pos_args);
+                if pos_args.iter().any(|p| p.is_tainted_for(CWE_MASK_PATH)) {
                     self.analysis.detected_sinks.push(SinkObservation {
                         line,
                         cwe: "CWE-22",
@@ -1229,9 +1605,9 @@ impl<'a> PyEvaluator<'a> {
         }
 
         // 4. Deserialization (CWE-502): pickle.loads / yaml.load / marshal.loads
-        let safe_yaml_loader = kw_args
-            .get("Loader")
-            .is_some_and(|v| matches!(v, AbstractValue::ConstStr(s) if s.contains("Safe")));
+        let safe_yaml_loader = kw_raw.get("Loader").is_some_and(|raw| {
+            raw.contains("SafeLoader") || raw.contains("CSafeLoader") || raw.contains("BaseLoader")
+        });
         if matches!(
             func_txt,
             "pickle.loads" | "pickle.load" | "_pickle.loads" | "cPickle.loads" | "marshal.loads"
@@ -1334,7 +1710,12 @@ impl<'a> PyEvaluator<'a> {
         }
 
         // 10. Weak cryptographic hash (CWE-328): hashlib.md5 / hashlib.sha1 / hashlib.new("md5")
-        if obj_txt == "hashlib" && matches!(mname, "md5" | "sha1") {
+        //     Honor `usedforsecurity=False`.
+        let non_security_hash = matches!(
+            kw_args.get("usedforsecurity"),
+            Some(AbstractValue::ConstBool(false))
+        );
+        if obj_txt == "hashlib" && matches!(mname, "md5" | "sha1") && !non_security_hash {
             self.analysis.detected_sinks.push(SinkObservation {
                 line,
                 cwe: "CWE-328",
@@ -1343,7 +1724,7 @@ impl<'a> PyEvaluator<'a> {
             });
             return;
         }
-        if func_txt == "hashlib.new" {
+        if func_txt == "hashlib.new" && !non_security_hash {
             if let Some(AbstractValue::ConstStr(alg)) = pos_args.first() {
                 if is_weak_hash_algorithm(alg) {
                     self.analysis.detected_sinks.push(SinkObservation {
@@ -1386,18 +1767,45 @@ impl<'a> PyEvaluator<'a> {
         }
     }
 
-    fn apply_guard_refinements(&mut self, cond: Node<'a>, holds: bool, env: &mut Env) {
-        if cond.kind() == "not_operator" {
-            if let Some(inner) = cond
-                .child_by_field_name("argument")
-                .or_else(|| cond.named_child(0))
-            {
-                self.apply_guard_refinements(inner, !holds, env);
+    fn apply_guard_refinements(&mut self, mut cond: Node<'a>, mut holds: bool, env: &mut Env) {
+        // Iterative loop over `not` / parentheses with explicit depth cap (prevents stack overflow
+        // on adversarial `if not not ... x:` inputs).
+        for _ in 0..MAX_PY_GUARD_DEPTH {
+            match cond.kind() {
+                "parenthesized_expression" => {
+                    if let Some(inner) = cond.named_child(0) {
+                        cond = inner;
+                    } else {
+                        return;
+                    }
+                }
+                "not_operator" => {
+                    if let Some(inner) = cond
+                        .child_by_field_name("argument")
+                        .or_else(|| cond.named_child(0))
+                    {
+                        cond = inner;
+                        holds = !holds;
+                    } else {
+                        return;
+                    }
+                }
+                _ => break,
             }
-            return;
         }
-        // `if normalized_var.startswith(base):` -> ONLY when normalized via `realpath`/`normpath`/`.resolve()`.
+        // `if normalized_var.startswith(base):` -> ONLY when `normalized_var` came directly from
+        // `realpath`/`normpath`/`.resolve()` AND `base` is a non-trivial base directory (never `"/"`).
         if holds && cond.kind() == "call" {
+            let prefix_ok = cond
+                .child_by_field_name("arguments")
+                .and_then(|al| al.named_child(0))
+                .is_some_and(|arg| {
+                    let arg_val = self.eval_expr(arg, env);
+                    is_nontrivial_base_prefix(&arg_val, self.text(arg))
+                });
+            if !prefix_ok {
+                return;
+            }
             if let Some(f) = cond.child_by_field_name("function") {
                 if f.kind() == "attribute" {
                     let m = f
@@ -1412,7 +1820,6 @@ impl<'a> PyEvaluator<'a> {
                                     otxt.to_owned(),
                                     AbstractValue::Sanitized(CWE_MASK_PATH),
                                 );
-                                self.analysis.path_guarded_vars.insert(otxt.to_owned());
                             }
                         }
                     }
@@ -1440,32 +1847,34 @@ fn py_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
     }
 }
 
-fn is_py_source_call(func_txt: &str, obj_txt: &str, mname: &str) -> bool {
-    if obj_txt.contains("request.") && matches!(mname, "get" | "getlist" | "get_json" | "get_data")
-    {
-        return true;
-    }
-    matches!(func_txt, "os.getenv" | "os.environ.get" | "input")
+fn is_py_source_call(_func_txt: &str, obj_txt: &str, mname: &str) -> bool {
+    obj_txt.contains("request.") && matches!(mname, "get" | "getlist" | "get_json" | "get_data")
 }
 
 fn eval_py_pure_call(
     func_txt: &str,
+    has_receiver: bool,
     mname: &str,
     recv: &AbstractValue,
     args: &[AbstractValue],
+    kw_args: &HashMap<String, AbstractValue>,
 ) -> Option<AbstractValue> {
     match mname {
-        "int" | "float" | "bool" | "len" => Some(AbstractValue::Clean),
-        "str" => Some(args.first().cloned().unwrap_or(AbstractValue::Clean)),
+        "int" | "float" | "bool" | "len" if !has_receiver => Some(AbstractValue::Clean),
+        "str" if !has_receiver => Some(args.first().cloned().unwrap_or(AbstractValue::Clean)),
         "unquote" | "unquote_plus" | "b64decode" | "b64encode" => {
             let input = args.first().unwrap_or(recv);
             if input.is_always_safe() {
                 Some(AbstractValue::Clean)
+            } else if matches!(input, AbstractValue::Tainted) {
+                Some(AbstractValue::Tainted)
             } else {
-                Some(input.clone())
+                Some(AbstractValue::Unknown)
             }
         }
-        "strip" | "lstrip" | "rstrip" | "lower" | "upper" | "title" | "encode" | "decode" => {
+        "strip" | "lstrip" | "rstrip" | "lower" | "upper" | "title" | "encode" | "decode"
+            if has_receiver =>
+        {
             match recv {
                 AbstractValue::ConstStr(s) => match mname {
                     "strip" => Some(AbstractValue::ConstStr(s.trim().to_owned())),
@@ -1476,7 +1885,7 @@ fn eval_py_pure_call(
                 _ => Some(recv.clone()),
             }
         }
-        "replace" => {
+        "replace" if has_receiver => {
             if let (
                 AbstractValue::ConstStr(s),
                 Some(AbstractValue::ConstStr(a)),
@@ -1485,29 +1894,32 @@ fn eval_py_pure_call(
             {
                 return Some(AbstractValue::ConstStr(s.replace(a.as_str(), b.as_str())));
             }
-            Some(recv.clone())
+            // Join the replacement value `args[1]` so `":id".replace(":id", tainted)` keeps taint!
+            let repl = args.get(1).unwrap_or(&AbstractValue::Unknown);
+            Some(recv.join(repl))
         }
-        "split" => Some(if recv.is_always_safe() {
+        "split" if has_receiver => Some(if recv.is_always_safe() {
             AbstractValue::Clean
         } else {
             recv.clone()
         }),
-        "join" if func_txt.contains("os.path.join") => {
-            let mut acc = AbstractValue::Clean;
-            for a in args {
-                acc = acc.join(a);
-            }
+        "join" => {
+            // Handles BOTH `os.path.join(a, b)`, bare `from os.path import join; join(a, b)`,
+            // AND `sep.join(items)` by folding ALL arguments (and receiver if present).
+            let init = if !has_receiver || func_txt.contains("path.join") {
+                AbstractValue::Clean
+            } else {
+                recv.clone()
+            };
+            let acc = args.iter().fold(init, |a, b| a.join(b));
             Some(acc)
         }
-        "join" => {
-            let arg = args.first().unwrap_or(&AbstractValue::Clean);
-            Some(recv.join(arg))
-        }
-        "format" => {
-            let mut acc = recv.clone();
-            for a in args {
-                acc = acc.join(a);
-            }
+        "format" if has_receiver => {
+            // Fold BOTH positional AND keyword arguments (`"SELECT {n}".format(n=tainted)`).
+            let acc = args
+                .iter()
+                .chain(kw_args.values())
+                .fold(recv.clone(), |a, b| a.join(b));
             Some(acc)
         }
         _ => None,

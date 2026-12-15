@@ -235,10 +235,15 @@ impl Engine {
             mode: crate::ScanMode::Cached,
         };
         let key = crate::store::encode(&(
-            "5",
+            "6",
             &version.version,
             &cache,
             rules.as_ref().map(|rules| &rules.digest),
+            if self.kind == EngineKind::Opengrep {
+                Some(crate::verifier::VERIFIER_VERSION)
+            } else {
+                None
+            },
             settings,
         ))?;
         let cache_context = crate::incremental::CacheContext::new(&self.dir, &key, settings);
@@ -345,7 +350,15 @@ impl Engine {
             tokio::fs::write(&config, "{}\n").await.map_err(io_error)?;
             trivy_args(root, cache, &report, &config, settings, excludes)
         };
-        let metrics = governor::run(program, &args, root, cache, &output, settings, cancel).await?;
+        let scope = if self.kind == EngineKind::Trivy {
+            governor::NetworkScope::OfflineLargeReport
+        } else {
+            governor::NetworkScope::Offline
+        };
+        let metrics = governor::run_with_network(
+            program, &args, root, cache, &output, settings, scope, cancel,
+        )
+        .await?;
         let path = root.to_path_buf();
         let data = tokio::fs::read(&report).await.map_err(io_error)?;
         let kind = self.kind;

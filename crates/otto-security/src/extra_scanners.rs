@@ -441,22 +441,28 @@ fn root_has_go_mod(root: &Path) -> bool {
 
 /// Discovers Go module directories under `roots` (top-level `go.mod` plus nested
 /// monorepo modules up to depth 4, skipping excluded/vendored directories).
-fn discover_go_module_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+fn discover_go_module_roots(roots: &[PathBuf], settings: &ScanSettings) -> Vec<(PathBuf, PathBuf)> {
     const MAX_DEPTH: usize = 4;
     const MAX_MODULES_PER_ROOT: usize = 32;
 
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     for root in roots {
-        if root_has_go_mod(root) && seen.insert(root.clone()) {
-            found.push(root.clone());
-            continue;
-        }
+        let exclude_set = crate::incremental::exclude_globs_for_patterns(
+            &settings.effective_excludes_for_root(root),
+        )
+        .ok();
         let mut count_for_root = 0usize;
+        if root_has_go_mod(root) && seen.insert(root.clone()) {
+            found.push((root.clone(), root.clone()));
+            count_for_root += 1;
+        }
         let mut builder = ignore::WalkBuilder::new(root);
         builder
             .hidden(false)
-            .git_ignore(false)
+            .git_ignore(true)
+            .require_git(false)
+            .parents(false)
             .git_global(false)
             .git_exclude(false)
             .max_depth(Some(MAX_DEPTH + 1))
@@ -470,6 +476,7 @@ fn discover_go_module_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
                 if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                     !name.starts_with('.')
                         && name != "vendor"
+                        && name != "testdata"
                         && !BASE_EXCLUDED_DIRS.contains(&name)
                 } else {
                     name == "go.mod"
@@ -481,9 +488,16 @@ fn discover_go_module_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
             }
             if entry.file_type().is_some_and(|ft| ft.is_file()) && entry.file_name() == "go.mod" {
                 if let Some(mod_dir) = entry.path().parent() {
+                    if let (Some(excludes), Ok(rel)) =
+                        (exclude_set.as_ref(), entry.path().strip_prefix(root))
+                    {
+                        if excludes.is_match(rel) {
+                            continue;
+                        }
+                    }
                     let mod_path = mod_dir.to_path_buf();
                     if seen.insert(mod_path.clone()) {
-                        found.push(mod_path);
+                        found.push((root.clone(), mod_path));
                         count_for_root += 1;
                     }
                 }
@@ -802,16 +816,17 @@ pub(crate) async fn run_extra_scanners(
     }
 
     let timeout = Duration::from_secs(u64::from(settings.timeout_secs).min(MAX_TOOL_TIMEOUT_SECS));
-    let discovered_go_roots = discover_go_module_roots(roots);
-    let go_roots: Vec<&PathBuf> = discovered_go_roots.iter().collect();
-    let want_govulncheck = settings.checks.contains(&Check::Vulnerability) && !go_roots.is_empty();
-    let want_gosec = settings.checks.contains(&Check::Sast) && !go_roots.is_empty();
+    let discovered_go_modules = discover_go_module_roots(roots, settings);
+    let go_mod_dirs: Vec<&PathBuf> = discovered_go_modules.iter().map(|(_, m)| m).collect();
+    let want_govulncheck =
+        settings.checks.contains(&Check::Vulnerability) && !go_mod_dirs.is_empty();
+    let want_gosec = settings.checks.contains(&Check::Sast) && !go_mod_dirs.is_empty();
     let want_gitleaks = settings.checks.contains(&Check::Secret) && !roots.is_empty();
 
     let govulncheck_tool = if want_govulncheck {
         match resolve_govulncheck(
             engines.toolchains,
-            &go_roots,
+            &go_mod_dirs,
             hints,
             timeout,
             progress,
@@ -869,11 +884,11 @@ pub(crate) async fn run_extra_scanners(
     };
 
     let extra_steps = (if govulncheck_tool.is_some() {
-        go_roots.len()
+        go_mod_dirs.len()
     } else {
         0
     }) + (if gosec_tool.is_some() {
-        go_roots.len()
+        go_mod_dirs.len()
     } else {
         0
     }) + (if gitleaks_tool.is_some() {
@@ -901,12 +916,12 @@ pub(crate) async fn run_extra_scanners(
         }
         args.push("./...".to_owned());
 
-        for root in &go_roots {
+        for (scan_root, mod_dir) in &discovered_go_modules {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            let root_str = root.to_string_lossy().into_owned();
-            let label = repo_label(root);
+            let root_str = scan_root.to_string_lossy().into_owned();
+            let label = repo_label(mod_dir);
             if let Some(tracker) = progress {
                 tracker.set_stage(
                     ScanStage::Scanning,
@@ -915,8 +930,8 @@ pub(crate) async fn run_extra_scanners(
                     Some(&root_str),
                 );
             }
-            let path_env = build_tool_path_env(root, hints);
-            match run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
+            let path_env = build_tool_path_env(mod_dir, hints);
+            match run_command_bounded(&bin, &args, mod_dir, path_env.as_deref(), timeout, cancel)
                 .await?
             {
                 Ok(out) => {
@@ -924,7 +939,8 @@ pub(crate) async fn run_extra_scanners(
                     let report = parse_govulncheck_stream(&out.stdout);
                     if out.status_code == Some(0) && report.complete {
                         any_ok = true;
-                        let downgraded = apply_govulncheck_reachability(findings, root, &report);
+                        let downgraded =
+                            apply_govulncheck_reachability(findings, scan_root, &report);
                         tracing::debug!(
                             root = %root_str,
                             downgraded,
@@ -974,12 +990,12 @@ pub(crate) async fn run_extra_scanners(
         let mut total_wall_ms = 0u64;
         let mut any_ok = false;
 
-        for root in &go_roots {
+        for (scan_root, mod_dir) in &discovered_go_modules {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            let root_str = root.to_string_lossy().into_owned();
-            let label = repo_label(root);
+            let root_str = scan_root.to_string_lossy().into_owned();
+            let label = repo_label(mod_dir);
             if let Some(tracker) = progress {
                 tracker.set_stage(
                     ScanStage::Scanning,
@@ -988,7 +1004,7 @@ pub(crate) async fn run_extra_scanners(
                     Some(&root_str),
                 );
             }
-            let effective_excludes = settings.effective_excludes_for_root(root);
+            let effective_excludes = settings.effective_excludes_for_root(scan_root);
             let mut args = vec![
                 "-fmt=json".to_owned(),
                 "-quiet".to_owned(),
@@ -1003,13 +1019,13 @@ pub(crate) async fn run_extra_scanners(
             }
             args.push("./...".to_owned());
 
-            let path_env = build_tool_path_env(root, hints);
-            match run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
+            let path_env = build_tool_path_env(mod_dir, hints);
+            match run_command_bounded(&bin, &args, mod_dir, path_env.as_deref(), timeout, cancel)
                 .await?
             {
                 Ok(out) => {
                     total_wall_ms += out.wall_ms;
-                    match parse_gosec_report(&out.stdout, root) {
+                    match parse_gosec_report(&out.stdout, scan_root) {
                         Ok(mut parsed) => {
                             any_ok = true;
                             if let Ok(exclude_set) =
