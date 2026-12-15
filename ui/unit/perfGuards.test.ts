@@ -173,16 +173,21 @@ test('desktop Terminal resize avoids 2-stage 200+150ms deferral and PaneMountQue
   assert.equal(scheduled.length, 1, 'no further cold stagger timers scheduled');
 });
 
-test('KeepAlivePool retains >= 6 hot modules with 0 remounts and foldNavWhileMounted restores ui.railOverride on blur', () => {
+test('KeepAlivePool retains >= 12 hot modules (incl. home/product/design/containers/scheduled-tasks, excl. rooms/browser) and restores ui.railOverride on blur', () => {
   const { KeepAlivePool, KEEP_ALIVE_CAP, KEEP_ALIVE_PAGES } = loadSource(
     new URL('../src/shell/keepAlive.svelte.ts', import.meta.url),
     {},
   );
-  assert.ok(KEEP_ALIVE_CAP >= 6, `expected KEEP_ALIVE_CAP >= 6, got ${KEEP_ALIVE_CAP}`);
+  assert.ok(KEEP_ALIVE_CAP >= 12, `expected KEEP_ALIVE_CAP >= 12, got ${KEEP_ALIVE_CAP}`);
 
   const pool = new KeepAlivePool();
-  const hotPages = ['agents', 'connections', 'database', 'git', 'threads', 'usage'];
+  const hotPages = [
+    'home', 'agents', 'connections', 'database', 'git', 'threads',
+    'usage', 'ide', 'product', 'design', 'containers', 'scheduled-tasks',
+  ];
   for (const key of hotPages) assert.equal(KEEP_ALIVE_PAGES.has(key), true, `${key} must be keep-alive eligible`);
+  assert.equal(KEEP_ALIVE_PAGES.has('rooms'), false, 'rooms must stay out of keep-alive (WebRTC)');
+  assert.equal(KEEP_ALIVE_PAGES.has('browser'), false, 'browser must stay out of keep-alive (native WKWebView)');
 
   const comps = new Map<string, object>();
   let remountCount = 0;
@@ -199,7 +204,7 @@ test('KeepAlivePool retains >= 6 hot modules with 0 remounts and foldNavWhileMou
   };
 
   for (const key of hotPages) visit(key);
-  assert.equal(pool.slots.length, 6, 'all 6 hot pages stay mounted');
+  assert.equal(pool.slots.length, 12, 'all 12 hot pages stay mounted');
 
   const slotsAfterWarm = pool.slots;
   // Revisit every page in reverse and return to agents: zero evictions, zero remounts, stable DOM order.
@@ -699,4 +704,159 @@ test('$state.raw stores keep 5,000-row payloads completely unproxied', () => {
   brokers.clusters = rawClusters;
   assert.equal(Object.is(brokers.clusters, rawClusters), true, 'brokers.clusters must stay unproxied ($state.raw)');
   assert.equal(Object.is(brokers.clusters[0], rawClusters[0]), true);
+});
+
+test('renderMarkdownGfm and renderMarkdown hit bounded LRU cache with 0 re-parses on warm renders', () => {
+  let parseCalls = 0;
+  let sanitizeCalls = 0;
+  const mdMod = loadSource(
+    new URL('../src/lib/md.ts', import.meta.url),
+    {
+      marked: {
+        marked: {
+          parse(src: string, opts?: { breaks?: boolean }) {
+            parseCalls++;
+            return opts?.breaks ? `<p>${src.replace(/\n/g, '<br>')}</p>` : `<p>${src}</p>`;
+          },
+        },
+      },
+      './sanitize': {
+        sanitizeHtml(html: string) {
+          sanitizeCalls++;
+          return html;
+        },
+      },
+      './html.ts': loadSource(new URL('../src/lib/html.ts', import.meta.url), {}),
+      './mdCache.ts': loadSource(new URL('../src/lib/mdCache.ts', import.meta.url), {}),
+    },
+  );
+
+  const comments = Array.from({ length: 50 }, (_, i) => `Comment #${i}\nsecond line with **bold**`);
+  for (let pass = 0; pass < 10; pass++) {
+    for (const c of comments) mdMod.renderMarkdownGfm(c, { breaks: true });
+  }
+  assert.equal(parseCalls, 50, '50 comments x 10 renders must call marked.parse only 50 times');
+  assert.equal(sanitizeCalls, 50, '50 comments x 10 renders must call sanitizeHtml only 50 times');
+
+  // Option key separation: breaks: false must render independently from breaks: true.
+  const withBreaks = mdMod.renderMarkdownGfm(comments[0], { breaks: true });
+  const noBreaks = mdMod.renderMarkdownGfm(comments[0], { breaks: false });
+  assert.notEqual(withBreaks, noBreaks);
+  assert.equal(parseCalls, 51);
+  // Warm hit on breaks: false
+  assert.equal(mdMod.renderMarkdownGfm(comments[0], { breaks: false }), noBreaks);
+  assert.equal(parseCalls, 51);
+
+  // Bounded LRU eviction: inserting 450 distinct strings caps size at 400.
+  for (let i = 0; i < 450; i++) mdMod.renderMarkdownGfm(`unique-entry-${i}`);
+  assert.ok(mdMod.markdownCacheStats().gfmSize <= 400, 'GFM LRU cache must stay capped at 400 entries');
+
+  // renderMarkdown also memoizes warm hits cleanly.
+  mdMod.clearMarkdownCaches();
+  const beforeTiny = mdMod.markdownCacheStats().tinyRenders;
+  for (let pass = 0; pass < 10; pass++) {
+    for (const c of comments) mdMod.renderMarkdown(c);
+  }
+  assert.equal(mdMod.markdownCacheStats().tinyRenders - beforeTiny, 50);
+});
+
+test('31 Hz RuntimeViews reasoning & command_output.delta stream via zero-clone liveItems/liveOutput overlays', () => {
+  let liveListener: ((ev: { event: unknown }) => void) | null = null;
+  const projMod = loadSource(new URL('../src/modules/threads/runtime/projection.ts', import.meta.url), {}, {}, { relative: true });
+  const tasksMod = loadSource(new URL('../src/modules/threads/runtime/agentTasks.ts', import.meta.url), {
+    '../../../lib/plural': plural,
+    '../../../lib/perfCount': { perfCount() {} },
+    './projection': projMod,
+    './timeline': { subagentChildren: () => new Map(), workLabel: () => 'work' },
+    './nativeTaskRows': { buildNativeTaskRows: () => [] },
+    './backgroundTasks': { backgroundTasks: () => [] },
+  }, {}, { relative: true });
+  const bufferMod = loadSource(new URL('../src/modules/threads/runtime/runtimeBuffer.ts', import.meta.url), {
+    './projection': projMod,
+  }, {}, { relative: true });
+  const rvMod = loadSource(
+    new URL('../src/modules/threads/runtime/runtimeView.svelte.ts', import.meta.url),
+    {
+      '../../../lib/api/client': { api: { get: async () => ({ kind: 'events', events: [] }) } },
+      '../../../lib/api/lane': { inLane: async (_l: string, fn: () => Promise<unknown>) => fn(), tagSignal() {} },
+      '../../../lib/perfCount': { perfCount() {} },
+      '../../../lib/telemetry': { startMeasurement: () => null },
+      '../../../lib/live': {
+        onLive: (_t: string[], fn: (ev: { event: unknown }) => void) => { liveListener = fn; return () => {}; },
+        appLive: { onResync: () => () => {}, onConnection: () => () => {}, connected: () => true },
+      },
+      '../../../lib/poll': { pollWhileVisible: () => ({ stop() {} }) },
+      '../../../lib/loadError': { loadErrorText: String },
+      '../../../lib/stores/loadedEdits.svelte': { loadedEdits: {} },
+      '../../../lib/conversationPosition': { initialPosition: () => null },
+      '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { hold: () => () => {} } },
+      './runtimeThreads.svelte': {
+        runtimeThreads: { removed: () => false, isActiveOrWaiting: () => true, onSequence: () => () => {}, markGone() {} },
+      },
+      './projection': projMod,
+      './agentTasks': tasksMod,
+      './runtimeBuffer': bufferMod,
+    },
+    { requestAnimationFrame: (fn: () => void) => fn() },
+  );
+
+  const rv = new rvMod.RuntimeViews();
+  const close = rv.open('s-stream');
+  const reasonItem = {
+    id: 'r-1', turn_id: 't-1', ordinal: 1, type: 'reasoning', status: 'running',
+    title: null, text: 'start', streaming: true, started_at: '2026-12-15T10:00:00Z', updated_at: '2026-12-15T10:00:00Z',
+  };
+  const cmdItem = {
+    id: 'c-1', turn_id: 't-1', ordinal: 2, type: 'command_execution', input: 'cargo test', status: 'running',
+    title: null, started_at: '2026-12-15T10:00:01Z', updated_at: '2026-12-15T10:00:01Z',
+  };
+  const initialProj = {
+    ...projMod.emptyProjection(),
+    lastSequence: 10,
+    turns: [{ id: 't-1', ordinal: 1, status: 'running', started_at: '2026-12-15T10:00:00Z' }],
+    items: [reasonItem, cmdItem],
+    output: { 'c-1': 'line-0\n' },
+  };
+  rv.projections['s-stream'] = initialProj;
+  const view = rv.views.get('s-stream');
+  view.held = null;
+  view.overlaySeq = 10;
+
+  let seq = 11;
+  // 50 streaming reasoning updates + 50 streaming command_output.delta chunks = 0 projection clones!
+  for (let i = 1; i <= 50; i++) {
+    view.lastLiveFlushAt = 0;
+    liveListener!({
+      event: {
+        session_id: 's-stream', sequence: seq++, ts: '2026-12-15T10:00:02Z',
+        type: 'turn_item.updated', turn_item: { ...reasonItem, text: `start step-${i}` },
+      },
+    });
+    assert.equal(Object.is(rv.projections['s-stream'], initialProj), true, 'reasoning stream must not clone projection');
+    view.lastLiveFlushAt = 0;
+    liveListener!({
+      event: {
+        session_id: 's-stream', sequence: seq++, ts: '2026-12-15T10:00:02Z',
+        type: 'command_output.delta', item_id: 'c-1', chunk: `line-${i}\n`,
+      },
+    });
+    assert.equal(Object.is(rv.projections['s-stream'], initialProj), true, 'command_output.delta must not clone projection');
+  }
+  assert.equal(rv.liveItems.get('s-stream')?.['r-1']?.text, 'start step-50');
+  assert.ok(rv.liveOutput.get('s-stream')?.['c-1']?.endsWith('line-50\n'));
+  assert.equal(rv.liveSeq.get('s-stream'), 110);
+
+  // Non-overlay terminal event flushes both overlays cleanly into projection.
+  liveListener!({
+    event: {
+      session_id: 's-stream', sequence: seq++, ts: '2026-12-15T10:00:05Z',
+      type: 'turn.terminal', turn_id: 't-1', status: 'completed',
+    },
+  });
+  assert.equal(rv.liveItems.has('s-stream'), false);
+  assert.equal(rv.liveOutput.has('s-stream'), false);
+  assert.equal(rv.projections['s-stream'].lastSequence, 111);
+  assert.equal(rv.projections['s-stream'].items[0].text, 'start step-50');
+  assert.ok(rv.projections['s-stream'].output['c-1'].endsWith('line-50\n'));
+  close();
 });

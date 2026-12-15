@@ -19,13 +19,21 @@ test('KeepAlivePool keeps hot pages in stable insertion order and enforces LRU c
     KEEP_ALIVE_PAGES: ReadonlySet<string>;
   };
 
-  assert.equal(KEEP_ALIVE_CAP, 8);
-  for (const k of ['agents', 'threads', 'connections', 'database', 'git', 'usage', 'ide', 'vault', 'api', 'workflows', 'kubernetes', 'ci', 'brokers']) {
-    assert.equal(KEEP_ALIVE_PAGES.has(k), true);
+  assert.equal(KEEP_ALIVE_CAP, 12);
+  for (const k of [
+    'home', 'agents', 'threads', 'connections', 'database', 'git', 'usage',
+    'ide', 'vault', 'api', 'workflows', 'kubernetes', 'ci', 'brokers',
+    'product', 'design', 'containers', 'scheduled-tasks',
+  ]) {
+    assert.equal(KEEP_ALIVE_PAGES.has(k), true, `${k} must be keep-alive eligible`);
   }
+  assert.equal(KEEP_ALIVE_PAGES.has('rooms'), false, 'rooms must stay out of keep-alive (WebRTC)');
+  assert.equal(KEEP_ALIVE_PAGES.has('browser'), false, 'browser must stay out of keep-alive (WKWebView)');
+
   const pool = new KeepAlivePool();
   const comps = Object.fromEntries([...KEEP_ALIVE_PAGES].map((k) => [k, { name: k }]));
-  pool.touch('home', { name: 'home' }); // non-hot page ignored
+  pool.touch('rooms', { name: 'rooms' }); // non-hot page ignored
+  pool.touch('browser', { name: 'browser' }); // non-hot page ignored
   assert.equal(pool.slots.length, 0);
 
   pool.touch('database', comps.database);
@@ -36,16 +44,14 @@ test('KeepAlivePool keeps hot pages in stable insertion order and enforces LRU c
   pool.touch('database', comps.database);
   assert.deepEqual([...pool.slots.map((s) => s.key)], ['database', 'connections', 'usage']);
 
-  pool.touch('agents', comps.agents);
-  pool.touch('threads', comps.threads);
-  pool.touch('git', comps.git);
-  pool.touch('ide', comps.ide);
-  pool.touch('vault', comps.vault);
-  assert.equal(pool.slots.length, 8);
+  for (const k of ['home', 'agents', 'threads', 'git', 'ide', 'vault', 'product', 'design', 'containers']) {
+    pool.touch(k, comps[k]);
+  }
+  assert.equal(pool.slots.length, 12);
   assert.equal(pool.has('database'), true);
-  // Touching a 9th hot page evicts the LRU ('connections', since 'database' was re-touched).
+  // Touching a 13th hot page evicts the LRU ('connections', since 'database' was re-touched).
   pool.touch('api', comps.api);
-  assert.equal(pool.slots.length, 8);
+  assert.equal(pool.slots.length, 12);
   assert.equal(pool.has('connections'), false);
   assert.equal(pool.has('database'), true);
   assert.equal(pool.has('api'), true);

@@ -24,6 +24,7 @@
   import { scheduledTasksApi } from '../../lib/api/scheduledTasks';
   import { router } from '../../lib/router.svelte';
   import { registry, type Command } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { rememberSelection } from '../../lib/lastSelection';
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
@@ -125,6 +126,7 @@
   let convertedWfId = $state<string | null>(null);
 
   const canEdit = $derived(ws.myRole !== 'viewer'); // mutation routes need Editor+
+  const isPageActive = usePageActive();
 
   // Keyed on the workspace ONLY: the loaders read store state synchronously
   // (`loadPresets` checks `presets.length`), which would otherwise subscribe
@@ -149,6 +151,7 @@
   // while the form is closed. One register() owns the set, so closing the
   // form or losing the task drops the row verbs.
   $effect(() => {
+    if (!isPageActive()) return;
     const commands: Command[] = [];
     if (ws.currentId && canEdit) {
       commands.push({

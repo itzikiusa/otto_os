@@ -182,7 +182,11 @@ test('RoomConversation loadEarlier prepends older turns and preserves scroll off
     scroller,
     conv: { turns: [{ id: 't3', blocks: [], system: [] }] },
     items: [],
-    groupTurns: (turns: Array<{ id: string }>) => turns,
+    itemCache: new Map(),
+    TURN_WINDOW: 50,
+    followTail: true,
+    windowStart: 0,
+    stableGroupTurns: (turns: Array<{ id: string }>) => turns,
     tick: async () => { scroller.scrollHeight = 950; },
     loadErrorText: String,
     fetchRoomTranscript: async () => ({

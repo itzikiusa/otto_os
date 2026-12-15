@@ -1,7 +1,13 @@
 // Memory retained by an open runtime view or a parked projection.
 import type { RuntimeEvent, TurnItem } from '../../../lib/api/types';
 import type { Measurement } from '../../../lib/telemetry';
-import { applyEvents, type RuntimeProjection } from './projection';
+import {
+  appendBoundedOutput,
+  applyEvents,
+  isCommandOutputOverlay,
+  isStreamingMessageOverlay,
+  type RuntimeProjection,
+} from './projection';
 
 export interface View {
   refs: number;
@@ -35,7 +41,49 @@ export interface View {
   /** Latest buffered in-place streaming overlay event per item id (older full-text
    *  revisions of the same item are superseded), not yet folded into `p.items`. */
   overlayEvents: Map<string, RuntimeEvent>;
+  /** Buffered streaming `command_output.delta` text per item id, not yet folded into `p.output`. */
+  overlayOutput: Map<string, string>;
   overlaySeq: number;
+}
+
+/** Route a contiguous batch of streaming message/reasoning/stdout deltas into
+ *  the per-thread live overlays without cloning `RuntimeProjection`. */
+export function applyOverlayBatch(
+  prev: RuntimeProjection | undefined,
+  view: View,
+  batch: readonly RuntimeEvent[],
+  curItems: Record<string, TurnItem> | undefined,
+  curOutput: Record<string, string> | undefined,
+): { matched: boolean; nextItems?: Record<string, TurnItem>; nextOutput?: Record<string, string> } {
+  if (!prev) return { matched: false };
+  let seqFloor = Math.max(prev.lastSequence, view.overlaySeq);
+  for (let i = 0; i < batch.length; i++) {
+    const ev = batch[i];
+    if (isStreamingMessageOverlay(prev, ev, seqFloor) || isCommandOutputOverlay(prev, ev, seqFloor)) {
+      seqFloor = ev.sequence;
+      continue;
+    }
+    return { matched: false };
+  }
+  let nextItems: Record<string, TurnItem> | undefined;
+  let nextOutput: Record<string, string> | undefined;
+  for (let i = 0; i < batch.length; i++) {
+    const ev = batch[i];
+    if (ev.type === 'turn_item.updated') {
+      nextItems ??= { ...curItems };
+      nextItems[ev.turn_item.id] = ev.turn_item;
+      view.overlayEvents.set(ev.turn_item.id, ev);
+      view.overlaySeq = ev.sequence;
+    } else if (ev.type === 'command_output.delta') {
+      nextOutput ??= { ...curOutput };
+      const base = nextOutput[ev.item_id] ?? prev.output[ev.item_id];
+      const appended = appendBoundedOutput(base, ev.chunk);
+      nextOutput[ev.item_id] = appended;
+      view.overlayOutput.set(ev.item_id, appended);
+      view.overlaySeq = ev.sequence;
+    }
+  }
+  return { matched: true, nextItems, nextOutput };
 }
 
 // Count retained JSON values without stringifying large inline images, tool

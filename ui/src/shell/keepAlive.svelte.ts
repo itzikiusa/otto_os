@@ -9,10 +9,12 @@ import type { Component } from 'svelte';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type KeptPageComponent = Component<any>;
 
-export const KEEP_ALIVE_CAP = 8;
+export const KEEP_ALIVE_CAP = 12;
 
-/** Hot top-level pages eligible for LRU keep-alive in the desktop/mobile shell. */
+/** Hot top-level pages eligible for LRU keep-alive in the desktop/mobile shell.
+ *  Keep `rooms` and `browser` out (live WebRTC / native WKWebView bounds). */
 export const KEEP_ALIVE_PAGES: ReadonlySet<string> = new Set([
+  'home',
   'agents',
   'threads',
   'connections',
@@ -26,6 +28,10 @@ export const KEEP_ALIVE_PAGES: ReadonlySet<string> = new Set([
   'kubernetes',
   'ci',
   'brokers',
+  'product',
+  'design',
+  'containers',
+  'scheduled-tasks',
 ]);
 
 export interface KeptSlot {

@@ -10,6 +10,7 @@
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import { containersApi } from '../../lib/api/containers';
   import { pollWhileVisible, type Poller } from '../../lib/poll';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
   import { plural } from '../../lib/plural';
@@ -67,6 +68,7 @@
   let nextLineId = 1;
   let activeAbort: AbortController | null = null;
   let followPoller: Poller | null = null;
+  const isPageActive = usePageActive();
 
   onDestroy(() => {
     session.logs = { tail, timestamps, softWrap, streamFilter, findQuery, anchor };
@@ -254,9 +256,9 @@
     };
   });
 
-  // Live Follow polling while running + follow toggled on.
+  // Live Follow polling while running + follow toggled on + page visible.
   $effect(() => {
-    const active = follow && running;
+    const active = follow && running && isPageActive();
     void containerId;
     void tail;
     if (!active) {

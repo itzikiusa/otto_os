@@ -18,6 +18,7 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { designBus } from '../../lib/events.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { search as searchApi } from '../../lib/api/design';
   import { isAbortError } from '../../lib/api/client';
   import type { DesignSearchHit } from '../../lib/api/types';
@@ -38,15 +39,33 @@
   }
   let { onnew, onimport, onnewproject }: Props = $props();
   const canEdit = $derived(auth.can('design', 'edit'));
+  const isPageActive = usePageActive();
 
   // ── Library (rail, project + story names) + live refresh ─────────────────
+  let initialLoaded = false;
+  let dirtyResync = false;
+  let lastResync = untrack(() => designBus.resyncTick);
   $effect(() => {
-    void designBus.resyncTick;
-    untrack(() => void library.load());
+    const active = isPageActive();
+    const tick = designBus.resyncTick;
+    untrack(() => {
+      if (tick !== lastResync) {
+        lastResync = tick;
+        dirtyResync = true;
+      }
+      if (!active) return;
+      if (!initialLoaded || dirtyResync) {
+        initialLoaded = true;
+        dirtyResync = false;
+        void library.load();
+      }
+    });
   });
   let seen = designBus.seq;
   $effect(() => {
+    const active = isPageActive();
     const now = designBus.seq;
+    if (!active) return;
     untrack(() => {
       const evs = designBus.since(seen);
       seen = now;

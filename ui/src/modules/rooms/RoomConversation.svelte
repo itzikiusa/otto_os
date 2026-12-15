@@ -9,7 +9,7 @@
   import { onDestroy, setContext, tick, untrack } from 'svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
-  import { TurnItem, CONV_CTX, groupTurns, type ConvContext, type RenderItem } from '../agents/conversation';
+  import { TurnItem, CONV_CTX, stableGroupTurns, type ConvContext, type RenderItem } from '../agents/conversation';
   import { Conversation } from '../../lib/stores/transcript.svelte';
   import { openExternal } from '../../lib/external';
   import { loadErrorText } from '../../lib/loadError';
@@ -39,15 +39,27 @@
   // new room), so the initial id is the id.
   const sid = untrack(() => sessionId);
   const conv = new Conversation({ sessionId: sid }, () => true, () => {});
-  let items = $state<RenderItem[]>([]);
+  const TURN_WINDOW = 50;
+  const TURN_WINDOW_STEP = 25;
+  const itemCache = new Map<string, RenderItem>();
+  let items = $state.raw<RenderItem[]>([]);
   let error = $state('');
   let loaded = $state(false);
   let unavailable = $state('');
-  let earlierTurns = $state<Turn[]>([]);
+  let earlierTurns = $state.raw<Turn[]>([]);
   let earlierCursor = $state<string | null>(null);
   let hasEarlier = $state(false);
   let loadingEarlier = $state(false);
   let earlierError = $state('');
+  let followTail = $state(true);
+  let windowStart = $state(0);
+  const winStart = $derived(
+    followTail ? Math.max(0, items.length - TURN_WINDOW) : Math.min(windowStart, Math.max(0, items.length - TURN_WINDOW)),
+  );
+  const winEnd = $derived(Math.min(items.length, winStart + TURN_WINDOW));
+  const visibleItems = $derived(items.slice(winStart, winEnd));
+  const hasEarlierWindow = $derived(winStart > 0);
+  const hasLaterWindow = $derived(winEnd < items.length);
   let draft = $state(untrack(() => initialDraft));
   $effect(() => { ondraft?.(draft); });
   let sending = $state(false);
@@ -122,8 +134,8 @@
       const merged = mergeTurns(earlierTurns, turns);
       conv.transcript = t;
       conv.turns = merged;
-      items = groupTurns(merged);
-      if (follow) { await tick(); scroller?.scrollTo({ top: scroller.scrollHeight }); }
+      items = stableGroupTurns(merged, itemCache);
+      if (follow && followTail) { await tick(); scroller?.scrollTo({ top: scroller.scrollHeight }); }
       return true;
     } catch (e) {
       if (signal?.aborted || destroyed) return false;
@@ -149,7 +161,11 @@
       hasEarlier = !!older.has_earlier && incoming.length > 0;
       const merged = mergeTurns(earlierTurns, conv.turns);
       conv.turns = merged;
-      items = groupTurns(merged);
+      items = stableGroupTurns(merged, itemCache);
+      if (items.length > TURN_WINDOW) {
+        followTail = false;
+        windowStart = 0;
+      }
       await tick();
       if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
     } catch (e) {
@@ -157,6 +173,30 @@
     } finally {
       if (!destroyed) loadingEarlier = false;
     }
+  }
+  async function showEarlierWindow(): Promise<void> {
+    if (winStart <= 0) return;
+    const el = scroller;
+    const prevHeight = el?.scrollHeight ?? 0;
+    const prevTop = el?.scrollTop ?? 0;
+    followTail = false;
+    windowStart = Math.max(0, winStart - TURN_WINDOW_STEP);
+    await tick();
+    if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+  }
+  function showLaterWindow(): void {
+    const next = winStart + TURN_WINDOW_STEP;
+    if (next + TURN_WINDOW >= items.length) {
+      followTail = true;
+    } else {
+      followTail = false;
+      windowStart = next;
+    }
+  }
+  async function jumpToLatest(): Promise<void> {
+    followTail = true;
+    await tick();
+    scroller?.scrollTo({ top: scroller.scrollHeight });
   }
   // On screen = laid out and in the viewport; a pane hidden by layout (or
   // scrolled away) reports not intersecting. No IntersectionObserver: always on.
@@ -181,6 +221,7 @@
     if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null; }
     for (const url of blobUrls.values()) URL.revokeObjectURL(url);
     blobUrls.clear();
+    itemCache.clear();
   });
   /** Activity: back to the fast cadence and poll now (one chain, lib/poll.ts). */
   function wake(): void {
@@ -222,7 +263,13 @@
     {:else if !items.length}
       <EmptyState variant="page" icon="comment" title="No messages yet" body="The agent’s turns appear here as the session runs." />
     {:else}
-      {#if hasEarlier}
+      {#if hasEarlierWindow}
+        <div class="earlier-row">
+          <button type="button" class="btn small" onclick={() => void showEarlierWindow()}>
+            Show earlier messages ({winStart} hidden)
+          </button>
+        </div>
+      {:else if hasEarlier}
         <div class="earlier-row">
           <button type="button" class="btn small" disabled={loadingEarlier} onclick={() => void loadEarlier()}>
             {loadingEarlier ? 'Loading earlier…' : 'Load earlier messages'}
@@ -230,7 +277,17 @@
           {#if earlierError}<span class="error">{earlierError}</span>{/if}
         </div>
       {/if}
-      {#each items as item (item.id)}<TurnItem {item} />{/each}
+      {#each visibleItems as item (item.id)}<TurnItem {item} />{/each}
+      {#if hasLaterWindow}
+        <div class="earlier-row">
+          <button type="button" class="btn small" onclick={showLaterWindow}>
+            Show newer ({items.length - winEnd})
+          </button>
+          <button type="button" class="btn small ghost" onclick={() => void jumpToLatest()}>
+            Jump to latest
+          </button>
+        </div>
+      {/if}
     {/if}
     {#if error && loaded}<p class="error" use:announceShown={{ text: `Updates paused: ${error}` }}>Updates paused: {error}</p>{/if}
   </div>

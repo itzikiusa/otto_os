@@ -25,6 +25,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { registry } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import HomeToday from './HomeToday.svelte';
   import { spaces, spaceNumber } from '../../lib/stores/spaces.svelte';
@@ -35,6 +36,7 @@
   // frame loads as its own chunk the first time a space has a widget, behind a
   // placeholder of the box's own grid size (no layout jump).
   const HomeBoxView = lazyComponent(() => import('./HomeBox.svelte'));
+  const isPageActive = usePageActive();
 
   const can = (f: Parameters<typeof auth.can>[0]): boolean => auth.can(f, 'view');
   const kinds = $derived(HOME_KINDS.filter((k) => can(k.feature)));
@@ -59,7 +61,7 @@
   // back as a minimum resizes this same wrapper during observer delivery.
   let todayRect = $state<DOMRectReadOnly>();
   $effect(() => {
-    const on = home.rotating && !picking && !hovering && !focusInside;
+    const on = isPageActive() && home.rotating && !picking && !hovering && !focusInside;
     void home.rotationEpoch;
     if (!on) return;
     const h = window.setTimeout(() => {
@@ -68,11 +70,11 @@
     }, ROTATE_MS);
     return () => clearTimeout(h);
   });
-  const rotating = $derived(home.rotating && !picking && !hovering && !focusInside);
+  const rotating = $derived(isPageActive() && home.rotating && !picking && !hovering && !focusInside);
 
   // ── Keyboard + swipe ─────────────────────────────────────────────────────
   function onKey(e: KeyboardEvent): void {
-    if (e.defaultPrevented || ui.overlayOpen || ui.navDrawerOpen || ctxMenu.open) return;
+    if (!isPageActive() || e.defaultPrevented || ui.overlayOpen || ui.navDrawerOpen || ctxMenu.open) return;
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
     // A composite widget in a box (window radios, tabs) owns its arrow keys —
@@ -215,6 +217,7 @@
 
   // ⌘K: switch spaces / toggle cycling from anywhere on the page.
   $effect(() => {
+    if (!isPageActive()) return;
     const cmds = home.views.map((v, i) => ({
       id: `home.view-${v.id}`,
       title: `Go to space ${spaceNumber(i)} · ${v.name}`,
@@ -273,7 +276,7 @@
         inert={!!zoomId}
         bind:contentRect={todayRect}
         style:min-block-size={todayRect && (focusInside || hovering || picking) ? todayRect.height + 'px' : null}
-      ><HomeToday paused={!!zoomId} /></div>
+      ><HomeToday paused={!!zoomId || !isPageActive()} /></div>
       <div class="pinned-head read-col" hidden={!!zoomId} inert={!!zoomId}>
         <h2 class="pinned-title">Pinned</h2>
         <div class="spaces-bar">
@@ -378,7 +381,7 @@
                 {#if isActive || visitedViews.has(v.id)}
                   {#if HomeBoxView.component}
                     {@const Box = HomeBoxView.component}
-                    <Box box={b} viewId={v.id} index={i} count={v.boxes.length} zoomed={z} covered={isActive && !!zoomId && !z} active={isActive && (!zoomId || z)} ondragbox={(id) => (dragId = id)} ondropon={dropOn} />
+                    <Box box={b} viewId={v.id} index={i} count={v.boxes.length} zoomed={z} covered={isActive && !!zoomId && !z} active={isPageActive() && isActive && (!zoomId || z)} ondragbox={(id) => (dragId = id)} ondropon={dropOn} />
                   {:else}
                     <div class="box-ph" style:grid-column={viewport.isPhone ? null : `span ${b.w}`} style:grid-row="span {b.h}">
                       {#if HomeBoxView.error}

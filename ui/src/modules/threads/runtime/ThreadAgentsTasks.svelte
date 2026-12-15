@@ -104,7 +104,7 @@
   {@const open = Boolean(expandedIds[t.id])}
   {@const subLine = [t.sublabel, t.stepSummary].filter(Boolean).join(' · ')}
   {@const activity = open && t.itemId ? (childrenMap.get(t.itemId) ?? []) : []}
-  {@const liveOut = (t.itemId ? p?.output?.[t.itemId] : null) || t.output}
+  {@const liveOut = (t.itemId ? (runtimeViews.liveOutput.get(sessionId)?.[t.itemId] ?? p?.output?.[t.itemId]) : null) || t.output}
   {@const detailKey = t.itemId ? `${sessionId}:${t.itemId}` : ''}
   {@const detailLoading = Boolean(detailKey && runtimeViews.loadingItem[detailKey])}
   {@const detailError = detailKey ? (runtimeViews.itemError[detailKey] ?? null) : null}
@@ -177,7 +177,7 @@
                 <RuntimeWorkRow
                   {sessionId}
                   item={a}
-                  output={p?.output?.[a.id]}
+                  output={runtimeViews.liveOutput.get(sessionId)?.[a.id] ?? p?.output?.[a.id]}
                 />
               {/if}
             {/each}

@@ -33,13 +33,12 @@ import {
   applyReplay,
   emptyProjection,
   isCoalesceableStreamEvent,
-  isStreamingMessageOverlay,
   mergeHistoryPage,
   replaceHydratedItem,
   trimProjectionToTail,
   type RuntimeProjection,
 } from './projection';
-import { estimateProjectionBytes, ReplayBuffer, type View } from './runtimeBuffer';
+import { applyOverlayBatch, estimateProjectionBytes, ReplayBuffer, type View } from './runtimeBuffer';
 import { evictSharedAgentTasks } from './agentTasks';
 import { runtimeThreads } from './runtimeThreads.svelte';
 import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
@@ -141,8 +140,10 @@ export class RuntimeViews {
    *  (projections are replaced, never mutated in place — projection.ts). */
   projections: Record<string, RuntimeProjection> = projectionRecord();
   /** Keyed live streaming overlay (`sessionId -> itemId -> TurnItem`) so prose
-   *  deltas update the single streaming row without copying `p.items`. */
+   *  and reasoning deltas update the single streaming row without copying `p.items`. */
   liveItems = new SvelteMap<string, Record<string, TurnItem>>();
+  /** Keyed live stdout overlay (`sessionId -> itemId -> string`) for 31 Hz `command_output.delta`. */
+  liveOutput = new SvelteMap<string, Record<string, string>>();
   liveSeq = new SvelteMap<string, number>();
   /** A failed first load of an open thread, by session id. */
   loadError = $state<Record<string, string>>({});
@@ -322,6 +323,7 @@ export class RuntimeViews {
         openSpan: opts?.measure ? startMeasurement('ui.thread.open', 'threads') : null,
         abortCtrl: new AbortController(),
         overlayEvents: new Map(),
+        overlayOutput: new Map(),
         overlaySeq: cached ? cached.projection.lastSequence : (this.projections[id]?.lastSequence ?? 0),
       });
       void this.replay(id, false);
@@ -489,36 +491,26 @@ export class RuntimeViews {
   }
 
   private flushLiveOverlay(id: string, view: View): void {
-    if (view.overlayEvents.size === 0) return;
+    if (view.overlayEvents.size === 0 && view.overlayOutput.size === 0) return;
     const evs = [...view.overlayEvents.values()];
+    const outs = view.overlayOutput.size > 0 ? new Map(view.overlayOutput) : undefined;
     view.overlayEvents.clear();
+    view.overlayOutput.clear();
     const prev = this.projections[id];
     if (prev) {
-      const projection = applyOverlayEvents(prev, evs, view.overlaySeq);
+      const projection = applyOverlayEvents(prev, evs, view.overlaySeq, outs);
       if (projection !== prev) this.projections[id] = projection;
     }
     this.liveItems.delete(id);
+    this.liveOutput.delete(id);
     this.liveSeq.delete(id);
   }
 
   private applyOverlayOrBatch(id: string, view: View, batch: RuntimeEvent[]): void {
-    const prev = this.projections[id];
-    let seqFloor = Math.max(prev?.lastSequence ?? 0, view.overlaySeq);
-    if (prev && batch.every((ev) => {
-      if (isStreamingMessageOverlay(prev, ev, seqFloor)) { seqFloor = ev.sequence; return true; }
-      return false;
-    })) {
-      // Only the streaming items live in this per-thread record (it is dropped on
-      // flush), so the copy is tiny; the outer map re-notifies just this thread.
-      const nextMap = { ...this.liveItems.get(id) };
-      for (const ev of batch) {
-        if (ev.type === 'turn_item.updated') {
-          nextMap[ev.turn_item.id] = ev.turn_item;
-          view.overlayEvents.set(ev.turn_item.id, ev);
-          view.overlaySeq = ev.sequence;
-        }
-      }
-      this.liveItems.set(id, nextMap);
+    const res = applyOverlayBatch(this.projections[id], view, batch, this.liveItems.get(id), this.liveOutput.get(id));
+    if (res.matched) {
+      if (res.nextItems) this.liveItems.set(id, res.nextItems);
+      if (res.nextOutput) this.liveOutput.set(id, res.nextOutput);
       this.liveSeq.set(id, view.overlaySeq);
       view.lastLiveFlushAt = Date.now();
       return;

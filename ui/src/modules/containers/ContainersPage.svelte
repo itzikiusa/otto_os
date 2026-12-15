@@ -20,6 +20,7 @@
   import { onTabKey } from '../../lib/tabKeys';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { registry } from '../../lib/commands.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { buildContainerCommands } from '../../lib/uiCommands/containers';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { formatBytes } from '../../lib/metric-format';
@@ -36,6 +37,7 @@
   const NetworksTab = lazyComponent(() => import('./NetworksTab.svelte'));
 
   const ctrl = new ContainersController();
+  const isPageActive = usePageActive();
 
   let runModalOpen = $state(false);
   let runInitialImage = $state('');
@@ -149,8 +151,9 @@
     return () => ctrl.dispose();
   });
 
-  $effect(() =>
-    registry.register(
+  $effect(() => {
+    if (!isPageActive()) return;
+    return registry.register(
       'containers',
       buildContainerCommands({
         containers: ctrl.containers,
@@ -171,8 +174,8 @@
         stopRuntime: () => void ctrl.stopRuntime(),
         restartRuntime: () => void ctrl.restartRuntime(),
       }),
-    ),
-  );
+    );
+  });
 
   const engineLabel = $derived(ctrl.status ? engineKindLabel(ctrl.status.engine_kind) : 'Docker');
   const canStartKiri = $derived(!!ctrl.runtime?.installed && ctrl.runtime.can_start && !ctrl.runtime.running);

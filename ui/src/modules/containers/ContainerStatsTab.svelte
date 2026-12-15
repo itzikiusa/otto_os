@@ -9,6 +9,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { containersApi } from '../../lib/api/containers';
   import { pollWhileVisible, type Poller } from '../../lib/poll';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { formatBytes, formatCount } from '../../lib/metric-format';
   import type { ContainerStatsResp } from '../../lib/api/types/containers';
@@ -39,6 +40,7 @@
   let poller: Poller | null = null;
   let prevSnap: ContainerStatsResp | null = null;
   let prevAtMs = 0;
+  const isPageActive = usePageActive();
 
   function formatRate(bytesPerSec: number | null): string {
     if (bytesPerSec == null) return '—';
@@ -89,15 +91,17 @@
     const id = containerId;
     const isRunning = running;
     const isPaused = paused;
+    const pageActive = isPageActive();
 
-    if (!isRunning || isPaused) {
+    if (!isRunning || isPaused || !pageActive) {
       loading = false;
       poller?.stop();
       poller = null;
       return;
     }
 
-    loading = !untrack(() => latest);
+    const hasLatest = Boolean(untrack(() => latest));
+    loading = !hasLatest;
     const p = pollWhileVisible(
       async (signal) => {
         try {
@@ -128,7 +132,7 @@
           return false;
         }
       },
-      { ms: 2500, floorMs: 1500, maxBackoff: 6, hidden: 'pause' },
+      { ms: 2500, floorMs: 1500, maxBackoff: 6, hidden: 'pause', immediate: !hasLatest },
     );
     poller = p;
 

@@ -15,6 +15,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { designBus } from '../../lib/events.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { getArtifact, search, updateArtifact } from '../../lib/api/design';
   import type { DesignArtifact, DesignSearchHit } from '../../lib/api/types';
   import ArtifactCard from './ArtifactCard.svelte';
@@ -69,6 +70,7 @@
   let hasMore = $state(false);
   let seq = 0;
   let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+  const isPageActive = usePageActive();
   const query = $derived(gridQuery(scope, filters));
   const queryKey = $derived(JSON.stringify(query));
   const meId = $derived(auth.me?.id ?? null);
@@ -115,11 +117,25 @@
       void load();
     });
   });
-  // A resync (WS reconnect: events may have been missed) reloads.
+  // A resync (WS reconnect: events may have been missed) reloads only while active.
+  let dirtyResync = false;
+  let lastResync = untrack(() => designBus.resyncTick);
   $effect(() => {
-    void designBus.resyncTick;
+    const active = isPageActive();
+    const tick = designBus.resyncTick;
     untrack(() => {
-      if (loaded) scheduleReload();
+      if (tick !== lastResync) {
+        lastResync = tick;
+        if (loaded) dirtyResync = true;
+      }
+      if (!active) {
+        clearTimeout(reloadTimer);
+        return;
+      }
+      if (dirtyResync && loaded) {
+        dirtyResync = false;
+        scheduleReload();
+      }
     });
     return () => clearTimeout(reloadTimer);
   });
@@ -132,7 +148,9 @@
   const patchIds = new Set<string>();
   let patchTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
+    const active = isPageActive();
     const now = designBus.seq;
+    if (!active) return;
     untrack(() => {
       const evs = designBus.since(seen);
       seen = now;

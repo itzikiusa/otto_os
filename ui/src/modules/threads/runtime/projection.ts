@@ -202,7 +202,7 @@ export function trimProjectionToTail(
 export const MAX_STREAM_OUTPUT_BYTES = 128 * 1024;
 const STREAM_OUTPUT_TRUNC_MARKER = '…[truncated]\n';
 
-function appendBoundedOutput(prev: string | undefined, chunk: string): string {
+export function appendBoundedOutput(prev: string | undefined, chunk: string): string {
   const combined = (prev ?? '') + chunk;
   if (combined.length <= MAX_STREAM_OUTPUT_BYTES) return combined;
   const keep = Math.max(0, MAX_STREAM_OUTPUT_BYTES - STREAM_OUTPUT_TRUNC_MARKER.length);
@@ -669,16 +669,26 @@ export function isCoalesceableStreamEvent(ev: RuntimeEvent): boolean {
 }
 
 /** True when `ev` is a contiguous in-place streaming update to an existing
- *  top-level assistant message already in `p.items`, so the view can route it
- *  through a keyed live overlay without copying `p.items` on every delta. */
+ *  top-level assistant message or running reasoning item already in `p.items`,
+ *  so the view can route it through a keyed live overlay without copying
+ *  `p.items` on every delta. */
 export function isStreamingMessageOverlay(p: RuntimeProjection | undefined, ev: RuntimeEvent, seqFloor: number): boolean {
   if (!p || ev.sequence !== seqFloor + 1 || ev.type !== 'turn_item.updated') return false;
   const next = ev.turn_item;
-  if (next.type !== 'assistant_message' || !next.streaming || next.status !== 'running' || next.parent_item_id) return false;
+  if (next.status !== 'running' || next.parent_item_id) return false;
+  if (next.type !== 'assistant_message' && next.type !== 'reasoning') return false;
+  if (next.type === 'assistant_message' && !next.streaming) return false;
   const idx = getItemIndex(p.items).get(next.id);
   if (idx === undefined) return false;
   const prev = p.items[idx];
-  return prev?.id === next.id && prev.type === 'assistant_message' && !!prev.streaming && prev.started_at === next.started_at;
+  if (!prev || prev.id !== next.id || prev.type !== next.type || prev.status !== 'running' || prev.started_at !== next.started_at) return false;
+  return next.type === 'reasoning' ? true : Boolean(prev.streaming);
+}
+
+/** True when `ev` is a contiguous `command_output.delta` that can be routed
+ *  through `RuntimeViews.liveOutput` without cloning `RuntimeProjection`. */
+export function isCommandOutputOverlay(p: RuntimeProjection | undefined, ev: RuntimeEvent, seqFloor: number): boolean {
+  return Boolean(p && ev.sequence === seqFloor + 1 && ev.type === 'command_output.delta');
 }
 
 /** Fold sequenced events in a single batched pass. Events at or below
@@ -699,8 +709,14 @@ export function applyOverlayEvents(
   p: RuntimeProjection,
   latestPerItem: readonly RuntimeEvent[],
   upToSequence: number,
+  overlayOutput?: ReadonlyMap<string, string>,
 ): RuntimeProjection {
-  const cur = foldEventBatch(p, latestPerItem, false).projection;
+  let cur = latestPerItem.length > 0 ? foldEventBatch(p, latestPerItem, false).projection : p;
+  if (overlayOutput && overlayOutput.size > 0) {
+    const output = { ...cur.output };
+    for (const [itemId, text] of overlayOutput) output[itemId] = text;
+    cur = { ...cur, output };
+  }
   return cur.lastSequence < upToSequence ? { ...cur, lastSequence: upToSequence } : cur;
 }
 

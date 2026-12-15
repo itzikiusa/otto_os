@@ -72,7 +72,7 @@
   const steps = $derived(useCount > 0 ? plural(useCount, 'step') : null);
   const prompt = $derived(subagent?.prompt ?? task?.prompt ?? (typeof tool?.input === 'string' ? tool.input : null));
   const input = $derived(!prompt && tool?.input != null ? JSON.stringify(tool.input, null, 2) : null);
-  const result = $derived(output[selectedItem] || (subagent?.output ?? tool?.output ?? task?.output ?? notice?.message ?? null));
+  const result = $derived(runtimeViews.liveOutput.get(sessionId)?.[selectedItem] || output[selectedItem] || (subagent?.output ?? tool?.output ?? task?.output ?? notice?.message ?? null));
   const error = $derived(subagent?.error ?? tool?.error ?? task?.error ?? null);
   const hydrateId = $derived(item?.id ?? task?.itemId ?? (!swarm && !task ? itemId : null));
   const detailKey = $derived(hydrateId ? `${sessionId}:${hydrateId}` : '');

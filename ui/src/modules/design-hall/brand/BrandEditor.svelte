@@ -30,6 +30,7 @@
   import { router } from '../../../lib/router.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { designBus } from '../../../lib/events.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { ApiError } from '../../../lib/api/client';
   import * as api from '../../../lib/api/design';
   import { downloadText } from '../../../lib/components/exporters';
@@ -67,6 +68,7 @@
     onnew: () => void;
   }
   let { id, kits, onnew }: Props = $props();
+  const isPageActive = usePageActive();
 
   const errText = loadErrorText;
 
@@ -500,7 +502,7 @@
   {/if}
 {/snippet}
 
-<svelte:window onkeydown={onKey} />
+<svelte:window onkeydown={(e) => { if (isPageActive()) onKey(e); }} />
 
 {#if phase === 'loading'}
   <PageHeader title="Brand Kit" leading={brandBack} crumbs={viewport.isPhone ? [] : [{ label: 'Design Hall', onclick: () => router.go('design') }]} />

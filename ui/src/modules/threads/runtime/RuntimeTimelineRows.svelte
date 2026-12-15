@@ -225,6 +225,7 @@
   const turns = $derived(projection.turns);
   const turnById = $derived(turns.length === 0 ? EMPTY_TURNS : new Map(turns.map((t) => [t.id, t] as const)));
   const outputMap = $derived(projection.output);
+  const liveOutput = $derived(runtimeViews.liveOutput.get(sessionId));
   const rawRequests = $derived(projection.requests);
   // Tool calls the person chose to hide (⋯ › View) are left out; failures and approvals stay.
   const rows = $derived(visibleTools(providedRows ?? timelineRows(projection.items, turns), threadPrefs.tools));
@@ -283,8 +284,8 @@
     {@const gate = approval ? approvals.get(approval.request_id) : undefined}
     <RuntimeWorkRow
       {sessionId}
-      {item}
-      output={outputMap[item.id]}
+      item={liveItems?.[item.id] ?? item}
+      output={liveOutput?.[item.id] ?? outputMap[item.id]}
       pending={gate}
       note={ask && !gate ? approvalOutcome(ask, requests.get(ask.request_id), agentName) : null}
       {onrespond}

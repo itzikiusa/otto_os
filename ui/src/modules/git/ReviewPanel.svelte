@@ -1099,11 +1099,6 @@
                       <span class="rp-diff-content">{dl.content}</span>
                     </div>
                   {/each}
-          {#if history.length - 1 > historyLimit}
-            <button type="button" class="btn small ghost" onclick={() => (historyLimit += 20)}>
-              Show older reviews ({history.length - 1 - historyLimit} more)
-            </button>
-          {/if}
                 </div>
               {/if}
             {/if}
@@ -1174,11 +1169,6 @@
                         </div>
                       </div>
                     {/each}
-          {#if history.length - 1 > historyLimit}
-            <button type="button" class="btn small ghost" onclick={() => (historyLimit += 20)}>
-              Show older reviews ({history.length - 1 - historyLimit} more)
-            </button>
-          {/if}
                   {/if}
                 </div>
               {/if}
