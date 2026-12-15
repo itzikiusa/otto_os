@@ -255,6 +255,13 @@ pub(crate) fn apply_govulncheck_reachability(
             }
             f.reachability = Some(reach.clone());
         } else if let Some(reach) = no_call {
+            // Never let a subsequent no-call report overwrite a confirmed Called reachability.
+            if f.reachability
+                .as_ref()
+                .is_some_and(|r| r.state == ReachState::Called)
+            {
+                continue;
+            }
             f.reachability = Some(reach.clone());
             if f.original_severity.is_some() {
                 continue;

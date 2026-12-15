@@ -188,6 +188,19 @@ pub(crate) fn analyze_poly_source(
     }
 
     let tree = parse_poly(lang, source)?;
+    // Build a sorted list of 1-based line numbers containing any sink token in ONE linear pass
+    // over the file (O(N)), preventing quadratic rescans on deeply nested arrow functions.
+    let sink_lines: Option<Vec<u64>> = if prefilter_fns && only_lines.is_none() {
+        let mut lines = Vec::new();
+        for (idx, line) in source.lines().enumerate() {
+            if lang.might_contain_sink(line) {
+                lines.push(idx as u64 + 1);
+            }
+        }
+        Some(lines)
+    } else {
+        None
+    };
     let mut results = Vec::new();
     let mut stack = vec![tree.root_node()];
     let mut found_fn = false;
@@ -199,10 +212,13 @@ pub(crate) fn analyze_poly_source(
             let end = node.end_position().row as u64 + 1;
             let should_analyze = match only_lines {
                 Some(lines) => lines.iter().any(|&l| l >= start && l <= end),
-                None if prefilter_fns => node
-                    .utf8_text(source.as_bytes())
-                    .is_ok_and(|s| lang.might_contain_sink(s)),
-                None => true,
+                None => match &sink_lines {
+                    Some(sl) => {
+                        let i = sl.partition_point(|&l| l < start);
+                        sl.get(i).is_some_and(|&l| l <= end)
+                    }
+                    None => true,
+                },
             };
             if should_analyze {
                 let ev = PolyEvaluator::new(lang, source, 0);
@@ -284,20 +300,40 @@ fn analyze_svelte_source(
                 }
             }
         }
-        // Detect reactive statements (`$:`) or lifecycle/async callbacks that may mutate script
-        // vars after initial top-level execution (never treat such vars as Clean).
-        let has_dynamic_writes = script_src.contains("$:")
-            || script_src.contains("onMount(")
-            || script_src.contains("afterUpdate(")
-            || script_src.contains("beforeUpdate(")
-            || script_src.contains("=>");
         if let Some(tree) = parse_poly(PolyLang::TypeScript, script_src) {
+            // Collect immutable top-level `const` bindings ONLY: mutable `let`/`var` bindings
+            // can be written inside functions, async handlers, reactive `$:` statements, or
+            // template `bind:`/`on:` directives, so NEVER treat `let`/`var` as Clean.
+            let mut const_names: HashSet<String> = HashSet::new();
+            let mut root_c = tree.root_node().walk();
+            for ch in tree.root_node().named_children(&mut root_c) {
+                if ch.kind() == "lexical_declaration" {
+                    let decl_txt = ch
+                        .utf8_text(script_src.as_bytes())
+                        .unwrap_or("")
+                        .trim_start();
+                    if decl_txt.starts_with("const ") {
+                        let mut dc = ch.walk();
+                        for d in ch.named_children(&mut dc) {
+                            if d.kind() == "variable_declarator" {
+                                if let Some(n) = d.child_by_field_name("name") {
+                                    if n.kind() == "identifier" {
+                                        if let Ok(id) = n.utf8_text(script_src.as_bytes()) {
+                                            const_names.insert(id.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut ev = PolyEvaluator::new(PolyLang::TypeScript, script_src, line_offset);
             let mut env = Env::default();
             let _ = ev.exec_stmt(tree.root_node(), &mut env);
             if !ev.analysis.incomplete {
                 for (k, v) in &env.vars {
-                    if v.is_provably_safe_for(CWE_MASK_XSS) && !has_dynamic_writes {
+                    if const_names.contains(k) && v.is_provably_safe_for(CWE_MASK_XSS) {
                         if matches!(v, AbstractValue::Sanitized(_)) {
                             script_sanitized_vars.insert(k.clone());
                         } else {
@@ -331,15 +367,9 @@ fn analyze_svelte_source(
             let expr = rest[..close_idx].trim();
             cursor = pos + "{@html ".len() + close_idx + 1;
 
-            let is_pure_literal = is_pure_single_quoted_literal(expr);
-            let is_direct_sanitizer_call = expr.starts_with("DOMPurify.sanitize(")
-                || expr.starts_with("sanitizeHtml(")
-                || expr.starts_with("escapeHtml(");
-            let is_safe = is_pure_literal
-                || (is_direct_sanitizer_call && expr.ends_with(')'))
-                || script_sanitized_vars.contains(expr)
-                || script_clean_vars.contains(expr);
-            let is_imported = script_imported_vars.contains(expr);
+            let is_safe =
+                svelte_html_expr_is_safe(expr, &script_sanitized_vars, &script_clean_vars);
+            let is_imported = is_plain_ident(expr) && script_imported_vars.contains(expr);
             let val = if is_safe {
                 AbstractValue::Sanitized(CWE_MASK_XSS)
             } else if is_imported {
@@ -372,31 +402,65 @@ fn analyze_svelte_source(
     results
 }
 
-fn is_pure_single_quoted_literal(expr: &str) -> bool {
-    let bytes = expr.as_bytes();
-    if bytes.len() < 2 {
+/// Parses a Svelte `{@html <expr>}` expression with tree-sitter TypeScript and returns true
+/// ONLY when the root AST expression is:
+/// - a single string literal (never `'<b>' + x + '</b>'`), OR
+/// - a single call expression to `DOMPurify.sanitize(...)` / `sanitizeHtml(...)` /
+///   `escapeHtml(...)` (never `escapeHtml(a) + raw(b)`), OR
+/// - a single identifier referring to an immutable `const` proven safe in `<script>`.
+fn svelte_html_expr_is_safe(
+    expr: &str,
+    script_sanitized_vars: &HashSet<String>,
+    script_clean_vars: &HashSet<String>,
+) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let q = bytes[0];
-    if (q != b'"' && q != b'\'') || bytes[bytes.len() - 1] != q {
+    let Some(tree) = parse_poly(PolyLang::TypeScript, trimmed) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() || root.named_child_count() != 1 {
         return false;
     }
-    // Reject concatenated expressions like `'<b>' + name + '</b>'` where the quote closes early!
-    let mut escaped = false;
-    for &b in &bytes[1..bytes.len() - 1] {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if b == q {
+    let Some(stmt) = root.named_child(0) else {
+        return false;
+    };
+    let mut node = if stmt.kind() == "expression_statement" {
+        let Some(e) = stmt.named_child(0) else {
             return false;
+        };
+        e
+    } else {
+        stmt
+    };
+    for _ in 0..MAX_POLY_GUARD_DEPTH {
+        if node.kind() == "parenthesized_expression" {
+            let Some(inner) = node.named_child(0) else {
+                return false;
+            };
+            node = inner;
+        } else {
+            break;
         }
     }
-    true
+    match node.kind() {
+        "string" => true,
+        "identifier" => {
+            let id = node.utf8_text(trimmed.as_bytes()).unwrap_or("");
+            script_sanitized_vars.contains(id) || script_clean_vars.contains(id)
+        }
+        "call_expression" => {
+            let fn_txt = node
+                .child_by_field_name("function")
+                .and_then(|n| n.utf8_text(trimmed.as_bytes()).ok())
+                .unwrap_or("")
+                .trim();
+            matches!(fn_txt, "DOMPurify.sanitize" | "sanitizeHtml" | "escapeHtml")
+        }
+        _ => false,
+    }
 }
 
 /// Deterministic Zig static verifier covering unsafe runtime-safety overrides,
@@ -676,6 +740,16 @@ impl<'a> PolyEvaluator<'a> {
                 FlowAction::Break
             }
             "if_statement" | "if_expression" => self.exec_if(node, env),
+            "export_statement" => {
+                self.mark_line(node);
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if !is_function_node(ch.kind()) {
+                        let _ = self.exec_stmt(ch, env);
+                    }
+                }
+                FlowAction::Continue
+            }
             "lexical_declaration"
             | "variable_declaration"
             | "short_var_declaration"
@@ -699,8 +773,19 @@ impl<'a> PolyEvaluator<'a> {
                     if expr.kind() == "if_expression" {
                         return self.exec_if(expr, env);
                     }
+                    if matches!(
+                        expr.kind(),
+                        "for_expression" | "while_expression" | "loop_expression"
+                    ) {
+                        return self.exec_loop(expr, env);
+                    }
                     let _ = self.eval_expr(expr, env);
                 }
+                FlowAction::Continue
+            }
+            "inc_statement" | "dec_statement" => {
+                self.mark_line(node);
+                self.havoc_poly_assigned_vars(node, env);
                 FlowAction::Continue
             }
             "try_statement" => {
@@ -717,39 +802,54 @@ impl<'a> PolyEvaluator<'a> {
                 for ch in node.named_children(&mut c) {
                     if ch.kind().contains("catch") {
                         let mut sub = catch_base.clone();
-                        let _ = self.exec_stmt(ch, &mut sub);
+                        if let Some(cb) = ch.child_by_field_name("body").or_else(|| {
+                            let mut cc = ch.walk();
+                            let found = ch.named_children(&mut cc).find(|n| {
+                                matches!(
+                                    n.kind(),
+                                    "block" | "statement_block" | "compound_statement"
+                                )
+                            });
+                            found
+                        }) {
+                            let _ = self.exec_stmt(cb, &mut sub);
+                        }
                         *env = env.join(&sub);
                     } else if ch.kind().contains("finally") {
-                        let _ = self.exec_stmt(ch, env);
+                        if let Some(fb) = ch.child_by_field_name("body").or_else(|| {
+                            let mut fc = ch.walk();
+                            let found = ch.named_children(&mut fc).find(|n| {
+                                matches!(
+                                    n.kind(),
+                                    "block" | "statement_block" | "compound_statement"
+                                )
+                            });
+                            found
+                        }) {
+                            let _ = self.exec_stmt(fb, env);
+                        }
                     }
                 }
                 FlowAction::Continue
             }
-            "for_statement" | "for_in_statement" | "for_expression" | "while_statement"
-            | "while_expression" | "foreach_statement" => {
-                self.analysis.reachable_lines.insert(self.line_of(node));
-                let pre_loop = env.clone();
-                // Sound loop abstraction: havoc all variables written/incremented inside the loop
-                // before executing the body, and suppress dead-branch pruning while inside a loop.
-                self.havoc_poly_assigned_vars(node, env);
-                if let Some(body) = node.child_by_field_name("body") {
-                    self.in_loop_depth = self.in_loop_depth.saturating_add(1);
-                    let mut loop_env = env.clone();
-                    let _ = self.exec_stmt(body, &mut loop_env);
-                    self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
-                    *env = pre_loop.join(env).join(&loop_env);
-                }
-                FlowAction::Continue
-            }
+            "for_statement" | "for_in_statement" | "for_range_loop" | "for_expression"
+            | "while_statement" | "while_expression" | "do_statement" | "loop_expression"
+            | "foreach_statement" => self.exec_loop(node, env),
+            "comment" | "line_comment" | "block_comment" | "empty_statement"
+            | "import_statement" | "import_declaration" | "package_clause" | "use_declaration"
+            | "using_directive" | "preproc_include" => FlowAction::Continue,
             _ => {
+                // Opt-in soundness: any unmodeled statement (`switch`, `match`, `defer`, `go`,
+                // etc.) disables refutation for this function. Evaluate children on cloned envs
+                // (never strong-updating across arms!) and havoc all assigned vars.
+                self.analysis.incomplete = true;
                 self.mark_line(node);
-                // Evaluate unmodeled statement children (e.g. `switch`, `defer`, `inc_statement`,
-                // `catch_clause` body, closures) and havoc any mutated variables so stale constants
-                // can never survive.
+                let base = env.clone();
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
                     if !is_function_node(ch.kind()) {
-                        let _ = self.eval_expr(ch, env);
+                        let mut child_env = base.clone();
+                        let _ = self.eval_expr(ch, &mut child_env);
                     }
                 }
                 self.havoc_poly_assigned_vars(node, env);
@@ -758,13 +858,40 @@ impl<'a> PolyEvaluator<'a> {
         }
     }
 
-    fn havoc_poly_assigned_vars(&self, node: Node<'a>, env: &mut Env) {
+    fn exec_loop(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
+        self.analysis.reachable_lines.insert(self.line_of(node));
+        let pre_loop = env.clone();
+        // Sound loop abstraction: havoc all variables written/incremented/addressed inside the
+        // loop BEFORE executing the body, and suppress dead-branch pruning while inside a loop.
+        self.havoc_poly_assigned_vars(node, env);
+        let body_opt = node.child_by_field_name("body").or_else(|| {
+            let mut c = node.walk();
+            let found = node.named_children(&mut c).find(|ch| {
+                matches!(
+                    ch.kind(),
+                    "block" | "statement_block" | "compound_statement"
+                )
+            });
+            found
+        });
+        if let Some(body) = body_opt {
+            self.in_loop_depth = self.in_loop_depth.saturating_add(1);
+            let mut loop_env = env.clone();
+            let _ = self.exec_stmt(body, &mut loop_env);
+            self.in_loop_depth = self.in_loop_depth.saturating_sub(1);
+            *env = pre_loop.join(env).join(&loop_env);
+        }
+        FlowAction::Continue
+    }
+
+    fn havoc_poly_assigned_vars(&mut self, node: Node<'a>, env: &mut Env) {
         let mut stack = vec![node];
         let mut visited = 0usize;
         while let Some(cur) = stack.pop() {
             visited += 1;
             if visited > 4_096 {
-                break;
+                self.analysis.incomplete = true;
+                return;
             }
             match cur.kind() {
                 "assignment_expression"
@@ -774,14 +901,16 @@ impl<'a> PolyEvaluator<'a> {
                     if let Some(left) = cur.child_by_field_name("left") {
                         if left.kind() == "identifier" {
                             let name = self.text(left);
-                            env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                            let next = env.get_var(name).join(&AbstractValue::Unknown);
+                            env.vars.insert(name.to_owned(), next);
                             env.normalized_vars.remove(name);
                         } else {
                             let mut lc = left.walk();
                             for ch in left.named_children(&mut lc) {
                                 if ch.kind() == "identifier" {
                                     let name = self.text(ch);
-                                    env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                                    let next = env.get_var(name).join(&AbstractValue::Unknown);
+                                    env.vars.insert(name.to_owned(), next);
                                     env.normalized_vars.remove(name);
                                 }
                             }
@@ -796,8 +925,39 @@ impl<'a> PolyEvaluator<'a> {
                     if let Some(id) = cur.named_child(0) {
                         if id.kind() == "identifier" {
                             let name = self.text(id);
-                            env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                            let next = env.get_var(name).join(&AbstractValue::Unknown);
+                            env.vars.insert(name.to_owned(), next);
                             env.normalized_vars.remove(name);
+                        }
+                    }
+                }
+                "pointer_expression" | "reference_expression" | "unary_expression"
+                    if self.text(cur).trim_start().starts_with('&') =>
+                {
+                    if let Some(id) = cur
+                        .child_by_field_name("argument")
+                        .or_else(|| cur.child_by_field_name("operand"))
+                        .or_else(|| cur.named_child(0))
+                    {
+                        if id.kind() == "identifier" {
+                            let name = self.text(id);
+                            let next = env.get_var(name).join(&AbstractValue::Unknown);
+                            env.vars.insert(name.to_owned(), next);
+                            env.normalized_vars.remove(name);
+                        }
+                    }
+                }
+                "argument" => {
+                    let txt = self.text(cur).trim_start();
+                    if txt.starts_with("out ") || txt.starts_with("ref ") {
+                        let mut ac = cur.walk();
+                        for ch in cur.named_children(&mut ac) {
+                            if ch.kind() == "identifier" {
+                                let name = self.text(ch);
+                                let next = env.get_var(name).join(&AbstractValue::Unknown);
+                                env.vars.insert(name.to_owned(), next);
+                                env.normalized_vars.remove(name);
+                            }
                         }
                     }
                 }
@@ -812,9 +972,15 @@ impl<'a> PolyEvaluator<'a> {
 
     fn exec_if(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
         self.analysis.reachable_lines.insert(self.line_of(node));
-        // Go `if _, err := db.Exec(...); err != nil { ... }` has an `initializer` statement.
+        // Go `if _, err := db.Exec(...); err != nil { ... }` has a lexically scoped `initializer`.
+        // If it shadows an outer variable, mark incomplete and restore outer bindings on exit.
+        let mut init_outer: Option<Env> = None;
         if let Some(init) = node.child_by_field_name("initializer") {
+            let outer = env.clone();
             let _ = self.exec_stmt(init, env);
+            if init.kind() == "short_var_declaration" {
+                init_outer = Some(outer);
+            }
         }
         let cond_node = node.child_by_field_name("condition");
         let cond_val = cond_node
@@ -829,27 +995,30 @@ impl<'a> PolyEvaluator<'a> {
             _ => None,
         };
 
-        match cond_bool {
+        let act = match cond_bool {
             Some(true) => {
                 if let Some(a) = alt {
                     self.mark_pruned(a);
                 }
                 if let Some(c) = cons {
-                    return self.exec_stmt(c, env);
+                    self.exec_stmt(c, env)
+                } else {
+                    FlowAction::Continue
                 }
-                FlowAction::Continue
             }
             Some(false) => {
                 if let Some(c) = cons {
                     self.mark_pruned(c);
                 }
                 if let Some(a) = alt {
-                    return self.exec_stmt(a, env);
+                    self.exec_stmt(a, env)
+                } else {
+                    FlowAction::Continue
                 }
-                FlowAction::Continue
             }
             None => {
                 if self.branch_depth >= MAX_UNKNOWN_BRANCH_DEPTH {
+                    self.analysis.incomplete = true;
                     let pre = env.clone();
                     if let Some(c) = cons {
                         let _ = self.exec_stmt(c, env);
@@ -860,42 +1029,51 @@ impl<'a> PolyEvaluator<'a> {
                         let _ = self.exec_stmt(a, env);
                     }
                     *env = env.join(&after_then);
-                    return FlowAction::Continue;
-                }
-                self.branch_depth += 1;
-                let mut env_then = env.clone();
-                let mut env_else = env.clone();
-                if let Some(cn) = cond_node {
-                    self.apply_guard_refinements(cn, true, &mut env_then, 0);
-                    self.apply_guard_refinements(cn, false, &mut env_else, 0);
-                }
-                let act_then = cons
-                    .map(|c| self.exec_stmt(c, &mut env_then))
-                    .unwrap_or(FlowAction::Continue);
-                let act_else = alt
-                    .map(|a| self.exec_stmt(a, &mut env_else))
-                    .unwrap_or(FlowAction::Continue);
-                self.branch_depth -= 1;
-                match (act_then, act_else) {
-                    (FlowAction::Return, FlowAction::Return) => {
-                        *env = env_then.join(&env_else);
-                        FlowAction::Return
+                    FlowAction::Continue
+                } else {
+                    self.branch_depth += 1;
+                    let mut env_then = env.clone();
+                    let mut env_else = env.clone();
+                    if let Some(cn) = cond_node {
+                        self.apply_guard_refinements(cn, true, &mut env_then, 0);
+                        self.apply_guard_refinements(cn, false, &mut env_else, 0);
                     }
-                    (FlowAction::Return, _) => {
-                        *env = env_else;
-                        act_else
-                    }
-                    (_, FlowAction::Return) => {
-                        *env = env_then;
-                        act_then
-                    }
-                    _ => {
-                        *env = env_then.join(&env_else);
-                        FlowAction::Continue
+                    let act_then = cons
+                        .map(|c| self.exec_stmt(c, &mut env_then))
+                        .unwrap_or(FlowAction::Continue);
+                    let act_else = alt
+                        .map(|a| self.exec_stmt(a, &mut env_else))
+                        .unwrap_or(FlowAction::Continue);
+                    self.branch_depth -= 1;
+                    match (act_then, act_else) {
+                        (FlowAction::Return, FlowAction::Return) => {
+                            *env = env_then.join(&env_else);
+                            FlowAction::Return
+                        }
+                        (FlowAction::Return, _) => {
+                            *env = env_else;
+                            act_else
+                        }
+                        (_, FlowAction::Return) => {
+                            *env = env_then;
+                            act_then
+                        }
+                        _ => {
+                            *env = env_then.join(&env_else);
+                            FlowAction::Continue
+                        }
                     }
                 }
             }
+        };
+        if let Some(outer) = init_outer {
+            // Re-join any outer variable that may have been lexically shadowed by Go `if x := ...;`.
+            for (k, v) in outer.vars {
+                let merged = env.get_var(&k).join(&v);
+                env.vars.insert(k, merged);
+            }
         }
+        act
     }
 
     /// Returns true ONLY when the AST node itself IS a filesystem path normalization call
@@ -1128,10 +1306,36 @@ impl<'a> PolyEvaluator<'a> {
             }
             "unary_expression" | "prefix_unary_expression" => {
                 let txt = self.text(node).trim_start();
-                let inner = node
+                let operand = node
                     .child_by_field_name("operand")
                     .or_else(|| node.child_by_field_name("argument"))
-                    .or_else(|| node.named_child(0))
+                    .or_else(|| node.named_child(0));
+                if txt.starts_with("++") || txt.starts_with("--") {
+                    if let Some(op_n) = operand {
+                        if op_n.kind() == "identifier" {
+                            let name = self.text(op_n);
+                            let next = env.get_var(name).join(&AbstractValue::Unknown);
+                            env.vars.insert(name.to_owned(), next);
+                            env.normalized_vars.remove(name);
+                        }
+                    }
+                    return AbstractValue::Unknown;
+                }
+                if txt.starts_with('&') {
+                    // Taking the address of a variable (`&mode`, `&debug`) allows callee mutation:
+                    // havoc the identifier and mark the function incomplete for refutation.
+                    if let Some(op_n) = operand {
+                        if op_n.kind() == "identifier" {
+                            let name = self.text(op_n);
+                            let next = env.get_var(name).join(&AbstractValue::Unknown);
+                            env.vars.insert(name.to_owned(), next);
+                            env.normalized_vars.remove(name);
+                        }
+                    }
+                    self.analysis.incomplete = true;
+                    return AbstractValue::Unknown;
+                }
+                let inner = operand
                     .map(|n| self.eval_expr(n, env))
                     .unwrap_or(AbstractValue::Unknown);
                 if txt.starts_with('!') {
@@ -1141,12 +1345,75 @@ impl<'a> PolyEvaluator<'a> {
                     }
                 } else if txt.starts_with('-') {
                     match inner {
-                        AbstractValue::ConstInt(n) => AbstractValue::ConstInt(n.wrapping_neg()),
+                        AbstractValue::ConstInt(n) => n
+                            .checked_neg()
+                            .map(AbstractValue::ConstInt)
+                            .unwrap_or(AbstractValue::Clean),
                         _ => inner,
                     }
                 } else {
                     inner
                 }
+            }
+            "update_expression" | "postfix_unary_expression" => {
+                if let Some(id) = node
+                    .child_by_field_name("argument")
+                    .or_else(|| node.named_child(0))
+                {
+                    if id.kind() == "identifier" {
+                        let name = self.text(id);
+                        let next = env.get_var(name).join(&AbstractValue::Unknown);
+                        env.vars.insert(name.to_owned(), next);
+                        env.normalized_vars.remove(name);
+                    }
+                }
+                AbstractValue::Unknown
+            }
+            "pointer_expression" | "reference_expression" => {
+                let txt = self.text(node).trim_start();
+                let operand = node
+                    .child_by_field_name("argument")
+                    .or_else(|| node.child_by_field_name("value"))
+                    .or_else(|| node.named_child(0));
+                if txt.starts_with('&') {
+                    if let Some(op_n) = operand {
+                        if op_n.kind() == "identifier" {
+                            let name = self.text(op_n);
+                            let next = env.get_var(name).join(&AbstractValue::Unknown);
+                            env.vars.insert(name.to_owned(), next);
+                            env.normalized_vars.remove(name);
+                        }
+                    }
+                    self.analysis.incomplete = true;
+                    return AbstractValue::Unknown;
+                }
+                operand
+                    .map(|n| self.eval_expr(n, env))
+                    .unwrap_or(AbstractValue::Unknown)
+            }
+            "array" | "array_expression" | "slice_expression" => {
+                let mut acc: Option<AbstractValue> = None;
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    let v = self.eval_expr(ch, env);
+                    acc = Some(match acc {
+                        Some(prev) => prev.join(&v),
+                        None => v,
+                    });
+                }
+                acc.unwrap_or(AbstractValue::Unknown)
+            }
+            "await_expression"
+            | "try_expression"
+            | "cast_expression"
+            | "as_expression"
+            | "type_conversion_expression" => node
+                .named_child(0)
+                .map(|c| self.eval_expr(c, env))
+                .unwrap_or(AbstractValue::Unknown),
+            "for_expression" | "while_expression" | "loop_expression" => {
+                let _ = self.exec_loop(node, env);
+                AbstractValue::Unknown
             }
             "binary_expression" => {
                 let Some(l) = node.child_by_field_name("left") else {
@@ -1232,15 +1499,29 @@ impl<'a> PolyEvaluator<'a> {
                 self.eval_call(node, env)
             }
             "object_creation_expression" | "new_expression" => self.eval_new(node, env),
+            "this" | "self" => AbstractValue::Unknown,
+            _ if is_function_node(node.kind()) => {
+                // Closure / arrow function / func literal: may run asynchronously, zero times,
+                // or multiple times. Never strong-update the caller's env; havoc anything it
+                // writes and disable refutation for this function.
+                self.analysis.incomplete = true;
+                self.havoc_poly_assigned_vars(node, env);
+                AbstractValue::Unknown
+            }
             _ => {
-                // Evaluate child expressions (e.g. `await db.query(...)`, `try_expression` `?`)
-                // so nested sinks are still recorded, then return Unknown.
+                // Opt-in soundness: any unmodeled expression disables refutation for this
+                // function. Evaluate non-function children on cloned envs so strong updates
+                // inside an unmodeled expression can never clobber the caller's state.
+                self.analysis.incomplete = true;
+                let base = env.clone();
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
                     if !is_function_node(ch.kind()) {
-                        let _ = self.eval_expr(ch, env);
+                        let mut child_env = base.clone();
+                        let _ = self.eval_expr(ch, &mut child_env);
                     }
                 }
+                self.havoc_poly_assigned_vars(node, env);
                 AbstractValue::Unknown
             }
         }
@@ -1361,12 +1642,35 @@ impl<'a> PolyEvaluator<'a> {
         let mut out = Vec::new();
         let mut c = al.walk();
         for ch in al.named_children(&mut c) {
-            let expr = if ch.kind() == "argument" {
-                ch.named_child(0).unwrap_or(ch)
+            if ch.kind() == "argument" {
+                let raw = self.text(ch).trim_start();
+                if raw.starts_with("out ") || raw.starts_with("ref ") {
+                    // C# `out` / `ref` parameter (e.g. `TryParse(..., out mode)` or `out int mode`):
+                    // havoc any identifier inside and mark the function incomplete.
+                    self.analysis.incomplete = true;
+                    let mut ac = ch.walk();
+                    for sub in ch.named_children(&mut ac) {
+                        if sub.kind() == "identifier" {
+                            let name = self.text(sub);
+                            let next = env.get_var(name).join(&AbstractValue::Unknown);
+                            env.vars.insert(name.to_owned(), next);
+                            env.normalized_vars.remove(name);
+                        } else if sub.kind() == "declaration_expression" {
+                            if let Some(id) = sub.child_by_field_name("name") {
+                                let name = self.text(id);
+                                env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                                env.normalized_vars.remove(name);
+                            }
+                        }
+                    }
+                    out.push(AbstractValue::Unknown);
+                    continue;
+                }
+                let expr = ch.named_child(0).unwrap_or(ch);
+                out.push(self.eval_expr(expr, env));
             } else {
-                ch
-            };
-            out.push(self.eval_expr(expr, env));
+                out.push(self.eval_expr(ch, env));
+            }
         }
         out
     }
@@ -1760,7 +2064,7 @@ impl<'a> PolyEvaluator<'a> {
                 }
             }
             PolyLang::Rust => {
-                if func_txt.ends_with("Command::new") || mname == "arg" {
+                if func_txt.ends_with("Command::new") || matches!(mname, "arg" | "args") {
                     if let Some(a) = args.first() {
                         self.record_sink_args(line, CWE_MASK_CMDI, std::slice::from_ref(a));
                         if a.is_tainted_for(CWE_MASK_CMDI) && func_txt.ends_with("Command::new") {

@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::BASE_EXCLUDED_DIRS;
+use crate::incremental::EXTRA_PRUNED_BUILD_DIRS;
 use crate::{Check, Finding, FindingRelevance, Severity};
 
 use self::eval::{cwe_to_mask, parse_java, Env, MethodAnalysis, MethodEvaluator, ProjectIndex};
@@ -33,7 +34,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-2";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-3";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -130,7 +131,7 @@ pub fn verify_sast_findings_with_options(
     let project = if has_java {
         build_project_index(root, exclude_set.as_ref(), opts.cancel)
     } else {
-        ProjectIndex::new(HashMap::new(), HashMap::new(), HashMap::new())
+        ProjectIndex::new(HashMap::new(), HashMap::new())
     };
     if is_cancelled(opts.cancel) {
         stats.wall_ms = started.elapsed().as_millis() as u64;
@@ -412,6 +413,58 @@ fn is_cancelled(cancel: Option<&CancellationToken>) -> bool {
     cancel.is_some_and(CancellationToken::is_cancelled)
 }
 
+fn analyze_chunk(
+    root: &Path,
+    chunk: &[String],
+    project: &ProjectIndex,
+    prefilter: bool,
+    flagged_lines: Option<&HashMap<String, HashSet<u64>>>,
+    cancel: Option<&CancellationToken>,
+) -> Vec<(String, FileMethodAnalyses)> {
+    let mut local = Vec::new();
+    for rel in chunk {
+        if is_cancelled(cancel) {
+            break;
+        }
+        let abs = root.join(rel);
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if meta.len() > MAX_SOURCE_BYTES {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&abs) else {
+            continue;
+        };
+        let only_lines = flagged_lines.and_then(|m| m.get(rel));
+        let methods_opt = if rel.ends_with(".java") {
+            if prefilter && !might_contain_target_sink(&src) {
+                None
+            } else {
+                analyze_java_source(&src, project, only_lines, prefilter)
+            }
+        } else if rel.ends_with(".py") {
+            if prefilter && !python::might_contain_py_sink(&src) {
+                None
+            } else {
+                python::analyze_python_source(&src, root, only_lines, prefilter)
+            }
+        } else if let Some(lang) = PolyLang::from_path(rel) {
+            if prefilter && !lang.might_contain_sink(&src) {
+                None
+            } else {
+                polyglot::analyze_poly_source(lang, &src, only_lines, prefilter)
+            }
+        } else {
+            None
+        };
+        if let Some(methods) = methods_opt {
+            local.push((rel.clone(), methods));
+        }
+    }
+    local
+}
+
 fn analyze_files_parallel(
     root: &Path,
     rel_paths: &[String],
@@ -430,61 +483,34 @@ fn analyze_files_parallel(
         .min(rel_paths.len());
     let chunk_size = rel_paths.len().div_ceil(workers);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = rel_paths
-            .chunks(chunk_size)
-            .enumerate()
-            .filter_map(|(idx, chunk)| {
-                std::thread::Builder::new()
-                    .name(format!("otto-sec-verify-{idx}"))
-                    .stack_size(WORKER_STACK_BYTES)
-                    .spawn_scoped(scope, move || {
-                        let mut local = Vec::new();
-                        for rel in chunk {
-                            if is_cancelled(cancel) {
-                                break;
-                            }
-                            let abs = root.join(rel);
-                            let Ok(meta) = std::fs::metadata(&abs) else {
-                                continue;
-                            };
-                            if meta.len() > MAX_SOURCE_BYTES {
-                                continue;
-                            }
-                            let Ok(src) = std::fs::read_to_string(&abs) else {
-                                continue;
-                            };
-                            let only_lines = flagged_lines.and_then(|m| m.get(rel));
-                            let methods_opt = if rel.ends_with(".java") {
-                                if prefilter && !might_contain_target_sink(&src) {
-                                    None
-                                } else {
-                                    analyze_java_source(&src, project, only_lines, prefilter)
-                                }
-                            } else if rel.ends_with(".py") {
-                                if prefilter && !python::might_contain_py_sink(&src) {
-                                    None
-                                } else {
-                                    python::analyze_python_source(&src, root, only_lines, prefilter)
-                                }
-                            } else if let Some(lang) = PolyLang::from_path(rel) {
-                                if prefilter && !lang.might_contain_sink(&src) {
-                                    None
-                                } else {
-                                    polyglot::analyze_poly_source(lang, &src, only_lines, prefilter)
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(methods) = methods_opt {
-                                local.push((rel.clone(), methods));
-                            }
-                        }
-                        local
-                    })
-                    .ok()
-            })
-            .collect();
-        let mut all = Vec::new();
+        let mut handles = Vec::new();
+        let mut inline_results = Vec::new();
+        for (idx, chunk) in rel_paths.chunks(chunk_size).enumerate() {
+            match std::thread::Builder::new()
+                .name(format!("otto-sec-verify-{idx}"))
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    analyze_chunk(root, chunk, project, prefilter, flagged_lines, cancel)
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        chunk_len = chunk.len(),
+                        "verifier worker spawn failed; running chunk inline"
+                    );
+                    inline_results.extend(analyze_chunk(
+                        root,
+                        chunk,
+                        project,
+                        prefilter,
+                        flagged_lines,
+                        cancel,
+                    ));
+                }
+            }
+        }
+        let mut all = inline_results;
         for handle in handles {
             if let Ok(mut part) = handle.join() {
                 all.append(&mut part);
@@ -545,10 +571,9 @@ fn build_project_index(
         .git_global(false)
         .git_exclude(false)
         .filter_entry(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_none_or(|name| !BASE_EXCLUDED_DIRS.contains(&name))
+            entry.file_name().to_str().is_none_or(|name| {
+                !BASE_EXCLUDED_DIRS.contains(&name) && !EXTRA_PRUNED_BUILD_DIRS.contains(&name)
+            })
         });
 
     for entry in builder.build().flatten() {
@@ -591,7 +616,7 @@ fn build_project_index(
             _ => {}
         }
     }
-    ProjectIndex::new(classes, HashMap::new(), properties)
+    ProjectIndex::new(classes, properties)
 }
 
 fn collect_target_files(
@@ -612,9 +637,9 @@ fn collect_target_files(
             }
             let rel_path = Path::new(&rel_str);
             if rel_path.components().any(|c| {
-                c.as_os_str()
-                    .to_str()
-                    .is_some_and(|name| BASE_EXCLUDED_DIRS.contains(&name))
+                c.as_os_str().to_str().is_some_and(|name| {
+                    BASE_EXCLUDED_DIRS.contains(&name) || EXTRA_PRUNED_BUILD_DIRS.contains(&name)
+                })
             }) {
                 continue;
             }
@@ -639,10 +664,9 @@ fn collect_target_files(
         .git_global(false)
         .git_exclude(false)
         .filter_entry(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_none_or(|name| !BASE_EXCLUDED_DIRS.contains(&name))
+            entry.file_name().to_str().is_none_or(|name| {
+                !BASE_EXCLUDED_DIRS.contains(&name) && !EXTRA_PRUNED_BUILD_DIRS.contains(&name)
+            })
         });
     for entry in builder.build().flatten() {
         if is_cancelled(cancel) {
@@ -1169,7 +1193,7 @@ function badBaseOnly(req) {
 }
 function goodNormalizedTarget(req) {
     const safe = path.resolve(ROOT, req.query.file);
-    if (!safe.startsWith(path.resolve(ROOT))) {
+    if (!safe.startsWith(path.resolve(ROOT) + path.sep)) {
         return;
     }
     return fs.readFileSync(safe);
@@ -1197,7 +1221,7 @@ func badUrlParse(r *http.Request) {
 func goodNormalizedTarget(r *http.Request, base string) {
     p := r.URL.Query().Get("file")
     clean := filepath.Clean(p)
-    if !strings.HasPrefix(clean, filepath.Clean(base)) {
+    if !strings.HasPrefix(clean, filepath.Clean(base) + "/") {
         return
     }
     os.Open(clean)
@@ -1607,11 +1631,11 @@ async function handlers(req, db, c, force) {
     }
     fs.readFile(f);
     const p = req.query.p;
-    if (!p.startsWith("/srv/data") || force) {
+    if (!p.startsWith("/srv/data/") || force) {
         fs.readFileSync(p);
     }
     const n = req.query.n.normalize("NFC");
-    if (n.startsWith("/srv/data")) {
+    if (n.startsWith("/srv/data/")) {
         fs.readFileSync(n);
     }
     let idx = 0;
@@ -1621,8 +1645,9 @@ async function handlers(req, db, c, force) {
         }
         idx++;
     }
-    const ok = /^\d+$/.exec(req.query.id);
-    return ok;
+}
+function safeRegexOnly(req) {
+    return /^\d+$/.exec(req.query.id);
 }
 "#;
         let go_code = r#"
@@ -1639,10 +1664,15 @@ func h(r *http.Request, db *sql.DB) {
 "#;
         let cs_code = r#"
 class C {
-    void M() {
+    void M1() {
         var d = new Dictionary<string, string>();
         d["q"] = Request.Query["q"];
-        new SqlCommand("SELECT " + d["q"]);
+        new SqlCommand("SELECT " + d.ToString());
+    }
+    void M2(Dictionary<string, string> ext) {
+        new SqlCommand("SELECT " + ext["q"]);
+    }
+    void M3() {
         var sql = "SELECT " + Request.Query["n"];
         sql += " ORDER BY Id";
         new SqlCommand(sql);
@@ -1657,19 +1687,23 @@ fn f(u: String, field: MultipartField) {
     std::fs::read_to_string(name);
 }
 "#;
-        let svelte_code = r#"<script>
-  import icon from './icon.svg?raw';
+        let svelte_vuln = r#"<script>
   export let name;
 </script>
-<div>{@html icon}</div>
 <div>{@html '<b>' + name + '</b>'}</div>
+"#;
+        let svelte_safe_icon = r#"<script>
+  import icon from './icon.svg?raw';
+</script>
+<div>{@html icon}</div>
 "#;
 
         std::fs::write(dir.path().join("s.js"), js_code).unwrap();
         std::fs::write(dir.path().join("s.go"), go_code).unwrap();
         std::fs::write(dir.path().join("S.cs"), cs_code).unwrap();
         std::fs::write(dir.path().join("s.rs"), rs_code).unwrap();
-        std::fs::write(dir.path().join("S.svelte"), svelte_code).unwrap();
+        std::fs::write(dir.path().join("S.svelte"), svelte_vuln).unwrap();
+        std::fs::write(dir.path().join("Icon.svelte"), svelte_safe_icon).unwrap();
 
         let vuln_cases = [
             ("s.js", 5u64, "CWE-89"),
@@ -1681,9 +1715,10 @@ fn f(u: String, field: MultipartField) {
             ("s.go", 8, "CWE-89"),
             ("S.cs", 6, "CWE-89"),
             ("S.cs", 9, "CWE-89"),
+            ("S.cs", 14, "CWE-89"),
             ("s.rs", 4, "CWE-78"),
             ("s.rs", 6, "CWE-22"),
-            ("S.svelte", 6, "CWE-79"),
+            ("S.svelte", 4, "CWE-79"),
         ];
         let mut findings: Vec<Finding> = vuln_cases
             .iter()
@@ -1701,16 +1736,389 @@ fn f(u: String, field: MultipartField) {
                 "real vulnerability at {p}:{l} was wrongly refuted!"
             );
         }
-        // RegExp.exec, fmt.Fprintf(os.Stderr, ...), os.Getenv("EDITOR"), and imported Svelte SVG
+        // RegExp.exec (in its own function, no dedupe mask), fmt.Fprintf(os.Stderr, ...),
+        // os.Getenv("EDITOR"), and imported Svelte SVG (in its own file, no dedupe mask)
         // must NOT trigger augmented findings!
         assert!(!findings
             .iter()
-            .any(|f| f.path == "s.js" && f.line == Some(28)));
+            .any(|f| f.path == "s.js" && f.line == Some(30)));
         assert!(!findings
             .iter()
             .any(|f| f.path == "s.go" && (f.line == Some(9) || f.line == Some(10))));
         assert!(!findings
             .iter()
-            .any(|f| f.path == "S.svelte" && f.line == Some(5)));
+            .any(|f| f.path == "Icon.svelte" && f.line == Some(4)));
+    }
+
+    #[test]
+    fn round2_soundness_and_opt_in_refutation_regressions() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Java Round 2 soundness regressions:
+        //    Formatter(sb), List alias, forEach lambda, switch nested if-break,
+        //    base.getCanonicalPath()+"/"+name, loop StringBuilder flush, same-file helper cache
+        //    with concrete class arg, untracked array write, subclass override, org.junit.Assert,
+        //    Java try/catch, duplicate class name, conflicting import, and Medium severity on CWE-328.
+        let java_r2 = r#"
+import javax.servlet.http.*;
+import java.io.*;
+import java.sql.*;
+import java.util.*;
+import java.security.MessageDigest;
+import org.external.lib.UniqueHelper;
+
+class ConstSrc { String read() { return "const"; } }
+class ParamSrc { String read(HttpServletRequest r) { return r.getParameter("q"); } }
+class Base { String build() { return "safe"; } }
+class Sub extends Base { String build() { return System.console().readLine(); } }
+
+class JavaR2 {
+    private String readFrom(Object src, HttpServletRequest r) {
+        if (src instanceof ConstSrc) { return ((ConstSrc) src).read(); }
+        return ((ParamSrc) src).read(r);
+    }
+    void formatterEscape(HttpServletRequest req, Statement st) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        Formatter f = new Formatter(sb);
+        f.format("%s", req.getParameter("q"));
+        st.execute(sb.toString());
+    }
+    void listAlias(HttpServletRequest req, Statement st) throws Exception {
+        List<String> l = new ArrayList<>();
+        List<String> a = l;
+        a.add(req.getParameter("q"));
+        st.executeQuery("SELECT " + l.get(0));
+    }
+    void lambdaEscape(Map<String, String[]> m, Statement st) throws Exception {
+        List<String> l = new ArrayList<>();
+        m.forEach((k, v) -> l.add(v[0]));
+        st.executeQuery("SELECT " + l.get(0));
+    }
+    void switchNestedBreak(HttpServletRequest req, Statement st, String m) throws Exception {
+        String v = "init";
+        switch (m) {
+            case "a":
+                v = req.getParameter("q");
+                if (v.length() < 9) break;
+                v = "ok";
+                break;
+        }
+        st.executeQuery("SELECT '" + v + "'");
+    }
+    void canonicalConcat(HttpServletRequest req, File base) throws Exception {
+        String full = base.getCanonicalPath() + "/" + req.getParameter("f");
+        if (!full.startsWith(base.getCanonicalPath() + "/")) { return; }
+        new FileInputStream(full);
+    }
+    void loopBuilderFlush(Statement st, List<String> vals) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        for (String v : vals) {
+            if (n++ > 100) {
+                st.executeUpdate(sb.toString());
+                sb.setLength(0);
+            }
+            sb.append(v);
+        }
+    }
+    void helperCacheByConcreteArg(HttpServletRequest req, Statement st) throws Exception {
+        String a = readFrom(new ConstSrc(), req);
+        String b = readFrom(new ParamSrc(), req);
+        st.executeQuery("SELECT " + b);
+    }
+    void untrackedArraySlot(HttpServletRequest req, Statement st) throws Exception {
+        String[] p = req.getParameterValues("i");
+        p[0] = "0";
+        st.executeQuery("SELECT " + p[1]);
+    }
+    void subclassOverride(Base b, Statement st) throws Exception {
+        st.executeQuery("SELECT " + b.build());
+    }
+    void junitAssertFalse(HttpServletRequest req) throws Exception {
+        String c = new File(req.getParameter("f")).getCanonicalPath();
+        org.junit.Assert.assertFalse(c.startsWith("/data/"));
+        new FileInputStream(c);
+    }
+    void javaTryCatch(HttpServletRequest req, Statement st) throws Exception {
+        String q = "SELECT 1";
+        try {
+            q = req.getParameter("q");
+            Integer.parseInt(q);
+            q = "SELECT 2";
+        } catch (NumberFormatException e) {
+        }
+        st.executeQuery(q);
+    }
+    void importConflictAndDup(UniqueHelper u, DupClass d, Statement st) throws Exception {
+        st.executeQuery("SELECT " + u.safe() + d.safe());
+    }
+    void weakHashSeverity() throws Exception {
+        MessageDigest.getInstance("MD5");
+    }
+}
+"#;
+        let unique_helper = "package com.repo.other;\npublic class UniqueHelper { public static String safe() { return \"ok\"; } }\n";
+        let dup1 = "package p1;\npublic class DupClass { public static String safe() { return \"ok\"; } }\n";
+        let dup2 = "package p2;\npublic class DupClass { public static String safe() { return \"ok\"; } }\n";
+        std::fs::write(dir.path().join("JavaR2.java"), java_r2).unwrap();
+        std::fs::create_dir_all(dir.path().join("p1")).unwrap();
+        std::fs::create_dir_all(dir.path().join("p2")).unwrap();
+        std::fs::write(dir.path().join("UniqueHelper.java"), unique_helper).unwrap();
+        std::fs::write(dir.path().join("p1/DupClass.java"), dup1).unwrap();
+        std::fs::write(dir.path().join("p2/DupClass.java"), dup2).unwrap();
+
+        let java_vuln_lines = [
+            (23u64, "CWE-89"),
+            (29, "CWE-89"),
+            (34, "CWE-89"),
+            (45, "CWE-89"),
+            (50, "CWE-22"),
+            (57, "CWE-89"),
+            (66, "CWE-89"),
+            (71, "CWE-89"),
+            (74, "CWE-89"),
+            (79, "CWE-22"),
+            (89, "CWE-89"),
+            (92, "CWE-89"),
+        ];
+        let mut java_findings: Vec<Finding> = java_vuln_lines
+            .iter()
+            .map(|&(l, cwe)| dummy_finding(dir.path(), "JavaR2.java", l, cwe))
+            .collect();
+        let jstats = verify_sast_findings(dir.path(), &mut java_findings, true);
+        assert_eq!(jstats.refuted_dead_branch, 0);
+        assert_eq!(jstats.refuted_safe_args, 0);
+        for &(l, _) in &java_vuln_lines {
+            assert!(
+                java_findings
+                    .iter()
+                    .any(|f| f.engine == "opengrep" && f.line == Some(l)),
+                "Java R2 vuln on line {l} was wrongly refuted!"
+            );
+        }
+        let md5_finding = java_findings
+            .iter()
+            .find(|f| f.engine == "otto-verifier" && f.cwe_ids.iter().any(|c| c == "CWE-328"))
+            .expect("MD5 augmented finding expected");
+        assert_eq!(md5_finding.severity, Severity::Medium);
+
+        // 2. Python Round 2 soundness regressions:
+        //    except ValueError body, p += "/"+tainted, cmd += ["-l"]; append(t), add_args escape,
+        //    set literal + add, loop parts.append, elif walrus, (Path("/srv")/t).read_text(),
+        //    d.get(k, tainted), ~x, tainted or True, with open(t) as f, Django middleware not XSS,
+        //    stdlib xml.etree not XXE, true float division 7/2 != 3.
+        let py_r2 = r#"
+import os
+import subprocess
+from pathlib import Path
+import xml.etree.ElementTree as ET
+from flask import request
+
+def except_body_vuln(cursor):
+    q = "SELECT 1"
+    try:
+        int(request.args["n"])
+    except ValueError:
+        q = "SELECT " + request.args["n"]
+    cursor.execute(q)
+
+def plus_eq_path_and_list():
+    p = os.path.realpath("/srv/data")
+    p += "/" + request.args["f"]
+    if not p.startswith("/srv/data/"):
+        return
+    open(p)
+    cmd = ["ls"]
+    cmd += ["-l"]
+    cmd.append(request.args["d"])
+    subprocess.call(cmd)
+
+def escapes_and_sets(cursor, xs, add_args):
+    cmd = ["ls"]
+    add_args(cmd, request)
+    subprocess.run(cmd)
+    cols = {"id"}
+    cols.add(request.args["s"])
+    cursor.execute("SELECT " + ",".join(cols))
+    parts = ["safe"]
+    for p in xs:
+        os.system(parts[-1])
+        parts.append(p)
+
+def elif_walrus_and_pathlib(a, cursor, k):
+    cmd = "ls"
+    if a:
+        pass
+    elif (cmd := request.args.get("c")):
+        os.system(cmd)
+    (Path("/srv") / request.args["n"]).read_text()
+    d = {"a": "safe"}
+    cursor.execute("SELECT " + d.get(k, request.args["d"]))
+    if ~0 == 0:
+        pass
+    else:
+        cursor.execute("SELECT " + request.args["b"])
+    q = request.args["q"] or True
+    cursor.execute("SELECT " + str(q))
+    with open(request.args["w"]) as f:
+        pass
+    if 7 / 2 != 3:
+        cursor.execute("SELECT " + request.args["div"])
+
+def django_middleware(self, request):
+    return self.get_response(request)
+
+def stdlib_xml_safe():
+    ET.fromstring(request.args["xml"])
+"#;
+        std::fs::write(dir.path().join("py_r2.py"), py_r2).unwrap();
+        let py_vuln_lines = [
+            (14u64, "CWE-89"),
+            (21, "CWE-22"),
+            (25, "CWE-78"),
+            (30, "CWE-78"),
+            (33, "CWE-89"),
+            (36, "CWE-78"),
+            (44, "CWE-78"),
+            (45, "CWE-22"),
+            (47, "CWE-89"),
+            (51, "CWE-89"),
+            (53, "CWE-89"),
+            (54, "CWE-22"),
+            (57, "CWE-89"),
+        ];
+        let mut py_findings: Vec<Finding> = py_vuln_lines
+            .iter()
+            .map(|&(l, cwe)| dummy_finding(dir.path(), "py_r2.py", l, cwe))
+            .collect();
+        let pstats = verify_sast_findings(dir.path(), &mut py_findings, true);
+        assert_eq!(pstats.refuted_dead_branch, 0);
+        assert_eq!(pstats.refuted_safe_args, 0);
+        for &(l, _) in &py_vuln_lines {
+            assert!(
+                py_findings
+                    .iter()
+                    .any(|f| f.engine == "opengrep" && f.line == Some(l)),
+                "Python R2 vuln on line {l} was wrongly refuted!"
+            );
+        }
+        // Django middleware and stdlib xml.etree must NOT trigger augmented findings!
+        assert!(!py_findings
+            .iter()
+            .any(|f| f.path == "py_r2.py" && matches!(f.line, Some(60) | Some(63))));
+
+        // 3. Polyglot Round 2 soundness regressions:
+        //    JS switch strong-update, JS closure strong-update, JS n++, C scanf(&mode),
+        //    Go flag.BoolVar(&debug) + if-init shadow, C# TryParse(out mode), Rust for-loop &
+        //    Command::args, Svelte let+async function & `{@html escapeHtml(a) + raw(b)}`.
+        let js_r2 = r#"
+function r2(req, m, check) {
+    let cmd = req.query.c;
+    switch (m) {
+        case "a": cmd = "ls"; break;
+        case "b": exec(cmd); break;
+    }
+    let ok = false;
+    check(() => { ok = true; });
+    if (!ok) {
+        exec(req.query.c2);
+    }
+    let n = 0;
+    n++;
+    if (n > 0) {
+        exec(req.query.c3);
+    }
+}
+"#;
+        let c_r2 = r#"
+#include <stdio.h>
+#include <stdlib.h>
+void run(char *cmd) {
+    int mode = 0;
+    scanf("%d", &mode);
+    if (mode == 1) {
+        system(cmd);
+    }
+}
+"#;
+        let go_r2 = r#"
+package main
+import ("flag"; "net/http"; "os/exec")
+func run(r *http.Request, x bool) {
+    debug := false
+    flag.BoolVar(&debug, "d", false, "")
+    if debug {
+        exec.Command("sh", "-c", r.FormValue("c"))
+    }
+    cmd := r.FormValue("cmd")
+    if cmd := "ls"; x {}
+    exec.Command("sh", "-c", cmd)
+}
+"#;
+        let cs_r2 = r#"
+class R2 {
+    void Run(string s) {
+        int mode = 0;
+        int.TryParse(s, out mode);
+        if (mode == 1) {
+            Process.Start(Request.Query["c"]);
+        }
+    }
+}
+"#;
+        let rs_r2 = r#"
+use std::process::Command;
+fn run(body: &str, url: &str) {
+    let mut c = "true";
+    for l in body.lines() {
+        Command::new("sh").arg("-c").arg(c);
+        c = l;
+    }
+    Command::new("git").args(["clone", url]);
+}
+"#;
+        let svelte_r2 = r#"<script>
+  let bio = "";
+  async function load(r) { bio = (await r.json()).bio; }
+  load();
+</script>
+<div>{@html bio}</div>
+<div>{@html escapeHtml(a) + raw(b)}</div>
+"#;
+        std::fs::write(dir.path().join("r2.js"), js_r2).unwrap();
+        std::fs::write(dir.path().join("r2.c"), c_r2).unwrap();
+        std::fs::write(dir.path().join("r2.go"), go_r2).unwrap();
+        std::fs::write(dir.path().join("R2.cs"), cs_r2).unwrap();
+        std::fs::write(dir.path().join("r2.rs"), rs_r2).unwrap();
+        std::fs::write(dir.path().join("R2.svelte"), svelte_r2).unwrap();
+
+        let poly_r2_cases = [
+            ("r2.js", 6u64, "CWE-78"),
+            ("r2.js", 11, "CWE-78"),
+            ("r2.js", 16, "CWE-78"),
+            ("r2.c", 8, "CWE-78"),
+            ("r2.go", 8, "CWE-78"),
+            ("r2.go", 12, "CWE-78"),
+            ("R2.cs", 7, "CWE-78"),
+            ("r2.rs", 6, "CWE-78"),
+            ("r2.rs", 9, "CWE-78"),
+            ("R2.svelte", 6, "CWE-79"),
+            ("R2.svelte", 7, "CWE-79"),
+        ];
+        let mut poly_r2_findings: Vec<Finding> = poly_r2_cases
+            .iter()
+            .map(|&(p, l, cwe)| dummy_finding(dir.path(), p, l, cwe))
+            .collect();
+        let pr2_stats = verify_sast_findings(dir.path(), &mut poly_r2_findings, false);
+        assert_eq!(pr2_stats.refuted_dead_branch, 0);
+        assert_eq!(pr2_stats.refuted_safe_args, 0);
+        for &(p, l, _) in &poly_r2_cases {
+            assert!(
+                poly_r2_findings
+                    .iter()
+                    .any(|f| f.engine == "opengrep" && f.path == p && f.line == Some(l)),
+                "Polyglot R2 vuln at {p}:{l} was wrongly refuted!"
+            );
+        }
     }
 }

@@ -26,7 +26,6 @@ use tree_sitter::{Node, Parser, Tree};
 
 const MAX_LIST_SLOTS: usize = 64;
 const MAX_CALL_DEPTH: u8 = 2;
-const MAX_INTERFACE_IMPLS: usize = 4;
 const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
 const MAX_EVAL_DEPTH: u16 = 160;
 const MAX_GUARD_DEPTH: u8 = 64;
@@ -337,11 +336,13 @@ pub(crate) struct ParsedJavaFile {
 type SummaryKey = (String, String, Vec<AbstractValue>, bool);
 type MethodSummaryResult = Option<(AbstractValue, Option<String>)>;
 
+const MAX_PARSED_CLASS_CACHE: usize = 256;
+const MAX_PREPASS_NODES: usize = 4_096;
+
 /// Lightweight project-wide index of Java classes, interface implementations (CHA),
 /// `.properties` configuration values, and memoized 1-hop method summaries.
 pub(crate) struct ProjectIndex {
     pub(crate) classes: HashMap<String, PathBuf>,
-    pub(crate) interface_impls: HashMap<String, Vec<String>>,
     pub(crate) properties: HashMap<String, String>,
     cache: Mutex<HashMap<PathBuf, Arc<ParsedJavaFile>>>,
     summary_cache: Mutex<HashMap<SummaryKey, MethodSummaryResult>>,
@@ -350,12 +351,10 @@ pub(crate) struct ProjectIndex {
 impl ProjectIndex {
     pub(crate) fn new(
         classes: HashMap<String, PathBuf>,
-        interface_impls: HashMap<String, Vec<String>>,
         properties: HashMap<String, String>,
     ) -> Self {
         Self {
             classes,
-            interface_impls,
             properties,
             cache: Mutex::new(HashMap::new()),
             summary_cache: Mutex::new(HashMap::new()),
@@ -388,11 +387,17 @@ impl ProjectIndex {
                 return Some(Arc::clone(cached));
             }
         }
+        let meta = std::fs::metadata(&path).ok()?;
+        if meta.len() > super::MAX_SOURCE_BYTES {
+            return None;
+        }
         let source = std::fs::read_to_string(&path).ok()?;
         let tree = parse_java(&source)?;
         let parsed = Arc::new(ParsedJavaFile { source, tree });
         if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(path, Arc::clone(&parsed));
+            if guard.len() < MAX_PARSED_CLASS_CACHE {
+                guard.insert(path, Arc::clone(&parsed));
+            }
         }
         Some(parsed)
     }
@@ -435,8 +440,15 @@ pub(crate) struct MethodAnalysis {
     pub(crate) incomplete: bool,
 }
 
-type SameFileCache =
-    HashMap<(Option<String>, String, Vec<AbstractValue>), Option<(AbstractValue, Option<String>)>>;
+type SameFileCache = HashMap<
+    (
+        Option<String>,
+        String,
+        Vec<AbstractValue>,
+        Vec<Option<String>>,
+    ),
+    Option<(AbstractValue, Option<String>)>,
+>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlowAction {
@@ -490,9 +502,11 @@ impl<'a> MethodEvaluator<'a> {
         file_tree: &'a Tree,
         project: &'a ProjectIndex,
         depth: u8,
+        eval_depth: u16,
         shared_steps: &'a std::cell::Cell<u32>,
     ) -> Self {
         let mut s = Self::new(source, file_tree, project, depth);
+        s.eval_depth = eval_depth;
         s.shared_steps = Some(shared_steps);
         s
     }
@@ -630,12 +644,8 @@ impl<'a> MethodEvaluator<'a> {
                         }
                         if let Some(val_node) = child.child_by_field_name("value") {
                             self.assign_var(&name, &ty, val_node, env);
-                        } else if is_list_type(&ty) {
-                            env.lists.insert(name, ListState::Known(Vec::new()));
-                        } else if is_map_type(&ty) {
-                            env.maps.insert(name, MapState::Known(HashMap::new()));
                         } else {
-                            env.vars.insert(name, AbstractValue::Clean);
+                            env.vars.insert(name, AbstractValue::Unknown);
                         }
                     }
                 }
@@ -699,8 +709,10 @@ impl<'a> MethodEvaluator<'a> {
                     }
                     _ => {
                         if self.branch_depth >= MAX_UNKNOWN_BRANCH_DEPTH {
-                            // Linear-time fallback beyond nested-branch cap: evaluate both arms
-                            // without exponential Env cloning and widen with the pre-branch state.
+                            // Beyond nested-branch cap: mark method incomplete so no findings
+                            // are refuted under degraded branch precision, while still evaluating
+                            // both arms for recall augmentation.
+                            self.analysis.incomplete = true;
                             let pre = env.clone();
                             if let Some(c) = cons {
                                 let _ = self.exec_stmt(c, env);
@@ -852,20 +864,24 @@ impl<'a> MethodEvaluator<'a> {
                 }
                 FlowAction::Continue
             }
+            "empty_statement" | "line_comment" | "block_comment" => FlowAction::Continue,
             _ => {
+                // Opt-in soundness: any unmodeled statement kind disables refutation for this method.
+                self.analysis.incomplete = true;
                 self.mark_line(node);
                 FlowAction::Continue
             }
         }
     }
 
-    fn havoc_assigned_vars(&self, node: Node<'a>, env: &mut Env) {
+    fn havoc_assigned_vars(&mut self, node: Node<'a>, env: &mut Env) {
         let mut stack = vec![node];
         let mut visited = 0usize;
         while let Some(cur) = stack.pop() {
             visited += 1;
-            if visited > 4_096 {
-                break;
+            if visited > MAX_PREPASS_NODES {
+                self.analysis.incomplete = true;
+                return;
             }
             match cur.kind() {
                 "assignment_expression" => {
@@ -888,6 +904,17 @@ impl<'a> MethodEvaluator<'a> {
                             }
                             if env.builders.contains_key(name) {
                                 env.builders.insert(name.to_owned(), AbstractValue::Unknown);
+                            }
+                        } else if left.kind() == "array_access" {
+                            if let Some(arr) = left.child_by_field_name("array") {
+                                if arr.kind() == "identifier" {
+                                    let name = self.text(arr);
+                                    env.lists.insert(
+                                        name.to_owned(),
+                                        ListState::Opaque(AbstractValue::Unknown),
+                                    );
+                                    env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                                }
                             }
                         }
                     }
@@ -919,17 +946,18 @@ impl<'a> MethodEvaluator<'a> {
         }
     }
 
-    fn widen_mutated_containers(&self, node: Node<'a>, env: &mut Env) {
+    fn widen_mutated_containers(&mut self, node: Node<'a>, env: &mut Env) {
         let mut stack = vec![node];
+        let mut visited = 0usize;
         while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > MAX_PREPASS_NODES {
+                self.analysis.incomplete = true;
+                return;
+            }
             if cur.kind() == "method_invocation" {
-                if let (Some(obj), Some(name)) = (
-                    cur.child_by_field_name("object"),
-                    cur.child_by_field_name("name"),
-                ) {
-                    let var = self.text(obj);
-                    let m = self.text(name);
-                    if matches!(m, "add" | "remove" | "set" | "clear" | "put") {
+                if let Some(obj) = cur.child_by_field_name("object") {
+                    if let Some(var) = self.root_identifier(obj) {
                         if let Some(l) = env.lists.get(var) {
                             let s = l.summary().join(&AbstractValue::Unknown);
                             env.lists.insert(var.to_owned(), ListState::Opaque(s));
@@ -937,6 +965,10 @@ impl<'a> MethodEvaluator<'a> {
                         if let Some(mp) = env.maps.get(var) {
                             let s = mp.summary().join(&AbstractValue::Unknown);
                             env.maps.insert(var.to_owned(), MapState::Opaque(s));
+                        }
+                        if env.builders.contains_key(var) {
+                            env.builders.insert(var.to_owned(), AbstractValue::Unknown);
+                            env.vars.insert(var.to_owned(), AbstractValue::Unknown);
                         }
                     }
                 }
@@ -957,6 +989,14 @@ impl<'a> MethodEvaluator<'a> {
         let Some(body) = node.child_by_field_name("body") else {
             return;
         };
+        if switch_has_nested_break(body) {
+            // Conditional `break` inside a nested `if`/block inside a switch arm can split
+            // control flow in ways straight-line arm joining cannot track soundly: mark the
+            // method incomplete and havoc switch-assigned vars.
+            self.analysis.incomplete = true;
+            self.havoc_assigned_vars(body, env);
+            self.widen_mutated_containers(body, env);
+        }
 
         let mut groups: Vec<Node<'a>> = Vec::new();
         let mut cursor = body.walk();
@@ -1095,8 +1135,9 @@ impl<'a> MethodEvaluator<'a> {
                 val_node.child_by_field_name("name"),
             ) {
                 if let Some(cls) = self.resolve_receiver_class(obj, env) {
+                    let exact = self.is_exact_concrete_receiver(obj, env);
                     if let Some((_, ret_concrete)) =
-                        self.invoke_project_method(&cls, self.text(mname), &[], false)
+                        self.invoke_project_method(&cls, self.text(mname), &[], false, exact)
                     {
                         concrete = ret_concrete;
                     }
@@ -1113,6 +1154,7 @@ impl<'a> MethodEvaluator<'a> {
                 .map(|n| simple_type_name(self.text(n)))
                 .unwrap_or_default();
             let args = self.eval_arg_list(val_node.child_by_field_name("arguments"), env);
+            self.widen_escaped_args(val_node.child_by_field_name("arguments"), env);
             let line = self.line_of(val_node);
             self.check_constructor_sink(line, &ctor_ty, &args);
 
@@ -1245,21 +1287,47 @@ impl<'a> MethodEvaluator<'a> {
             }
         }
 
-        let rhs_txt = self.text(val_node);
-        // Only filesystem canonicalization/normalization counts — never `Normalizer.normalize(...)`.
-        let is_normalized_rhs = !rhs_txt.contains("Normalizer.")
-            && (rhs_txt.contains(".getCanonicalPath(")
-                || rhs_txt.contains(".getCanonicalFile(")
-                || rhs_txt.contains(".toPath().normalize(")
-                || rhs_txt.contains(".toPath().toAbsolutePath().normalize(")
-                || (val_node.kind() == "method_invocation"
-                    && val_node.child_by_field_name("name").map(|n| self.text(n))
-                        == Some("normalize")
-                    && val_node
-                        .child_by_field_name("object")
-                        .and_then(|o| self.resolve_receiver_class(o, env))
-                        .as_deref()
-                        == Some("Path")));
+        // Aliasing a tracked mutable container/builder (`List a = l;` or `StringBuilder b = sb;`):
+        // subsequent mutations through the alias would desync the original binding, so widen both
+        // and disable refutation for this method.
+        if val_node.kind() == "identifier" {
+            let rhs_name = self.text(val_node);
+            if env.lists.contains_key(rhs_name)
+                || env.maps.contains_key(rhs_name)
+                || env.builders.contains_key(rhs_name)
+            {
+                if env.lists.contains_key(rhs_name) {
+                    env.lists.insert(
+                        rhs_name.to_owned(),
+                        ListState::Opaque(AbstractValue::Unknown),
+                    );
+                    env.lists
+                        .insert(name.to_owned(), ListState::Opaque(AbstractValue::Unknown));
+                }
+                if env.maps.contains_key(rhs_name) {
+                    env.maps.insert(
+                        rhs_name.to_owned(),
+                        MapState::Opaque(AbstractValue::Unknown),
+                    );
+                    env.maps
+                        .insert(name.to_owned(), MapState::Opaque(AbstractValue::Unknown));
+                }
+                if env.builders.contains_key(rhs_name) {
+                    env.builders
+                        .insert(rhs_name.to_owned(), AbstractValue::Unknown);
+                    env.vars.insert(rhs_name.to_owned(), AbstractValue::Unknown);
+                    env.builders.insert(name.to_owned(), AbstractValue::Unknown);
+                }
+                env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                env.normalized_vars.remove(name);
+                self.analysis.incomplete = true;
+                return;
+            }
+        }
+
+        // Only filesystem canonicalization/normalization as the OUTERMOST call counts — never
+        // `Normalizer.normalize(...)` and never `base.getCanonicalPath() + "/" + name`.
+        let is_normalized_rhs = self.is_canonical_path_expr(val_node, env);
         let val = self.eval_expr(val_node, env);
         env.vars.insert(name.to_owned(), val);
         if is_normalized_rhs {
@@ -1513,16 +1581,24 @@ impl<'a> MethodEvaluator<'a> {
                             if let Some(i) = idx.as_const_int() {
                                 if i >= 0 && (i as usize) < MAX_LIST_SLOTS {
                                     let slot = i as usize;
-                                    let entry = env
-                                        .lists
-                                        .entry(arr_name)
-                                        .or_insert_with(|| ListState::Known(Vec::new()));
-                                    if let ListState::Known(items) = entry {
+                                    // ONLY update a slot if the array is ALREADY a tracked Known
+                                    // list! Writing one slot of an untracked array (e.g.
+                                    // `String[] p = req.getParameterValues("i"); p[0] = "0"`)
+                                    // must NEVER fabricate a Known list whose other slots are Clean.
+                                    if let Some(ListState::Known(items)) =
+                                        env.lists.get_mut(&arr_name)
+                                    {
                                         if items.len() <= slot {
-                                            items.resize(slot + 1, AbstractValue::Clean);
+                                            items.resize(slot + 1, AbstractValue::Unknown);
                                         }
                                         items[slot] = val.clone();
+                                        return val;
                                     }
+                                    env.lists.insert(
+                                        arr_name.clone(),
+                                        ListState::Opaque(AbstractValue::Unknown),
+                                    );
+                                    env.vars.insert(arr_name, AbstractValue::Unknown);
                                     return val;
                                 }
                             }
@@ -1540,6 +1616,7 @@ impl<'a> MethodEvaluator<'a> {
                     .map(|n| simple_type_name(self.text(n)))
                     .unwrap_or_default();
                 let args = self.eval_arg_list(node.child_by_field_name("arguments"), env);
+                self.widen_escaped_args(node.child_by_field_name("arguments"), env);
                 let line = self.line_of(node);
                 self.check_constructor_sink(line, &ctor_ty, &args);
                 if matches!(
@@ -1591,7 +1668,32 @@ impl<'a> MethodEvaluator<'a> {
                 }
                 AbstractValue::Clean
             }
-            _ => AbstractValue::Unknown,
+            "this" | "super" => AbstractValue::Unknown,
+            "class_literal" => AbstractValue::Clean,
+            "instanceof_expression" => {
+                if let Some(l) = node.child_by_field_name("left") {
+                    let _ = self.eval_expr(l, env);
+                }
+                AbstractValue::Unknown
+            }
+            "array_creation_expression" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "array_initializer" {
+                        let mut ic = ch.walk();
+                        for elem in ch.named_children(&mut ic) {
+                            let _ = self.eval_expr(elem, env);
+                        }
+                    }
+                }
+                AbstractValue::Unknown
+            }
+            _ => {
+                // Opt-in soundness: lambdas, method references, and any unmodeled expression
+                // constructs disable refutation for this method.
+                self.analysis.incomplete = true;
+                AbstractValue::Unknown
+            }
         }
     }
 
@@ -1676,27 +1778,7 @@ impl<'a> MethodEvaluator<'a> {
 
         // If any tracked container/array/builder is passed as an argument to a call (e.g.
         // `req.getReader().read(buf)` or `populate(list)`), widen it so stale state never remains.
-        if let Some(arg_list) = node.child_by_field_name("arguments") {
-            let mut ac = arg_list.walk();
-            for arg_n in arg_list.named_children(&mut ac) {
-                if arg_n.kind() == "identifier" {
-                    let aname = self.text(arg_n);
-                    if env.lists.contains_key(aname) {
-                        env.lists
-                            .insert(aname.to_owned(), ListState::Opaque(AbstractValue::Unknown));
-                    }
-                    if env.maps.contains_key(aname) {
-                        env.maps
-                            .insert(aname.to_owned(), MapState::Opaque(AbstractValue::Unknown));
-                    }
-                    if env.builders.contains_key(aname) {
-                        env.builders
-                            .insert(aname.to_owned(), AbstractValue::Unknown);
-                        env.vars.insert(aname.to_owned(), AbstractValue::Unknown);
-                    }
-                }
-            }
-        }
+        self.widen_escaped_args(node.child_by_field_name("arguments"), env);
 
         let obj_txt = obj_node.map(|n| self.text(n)).unwrap_or("");
         let recv_class = obj_node.and_then(|o| self.resolve_receiver_class(o, env));
@@ -1726,10 +1808,12 @@ impl<'a> MethodEvaluator<'a> {
         // 2. Check standard sinks on this invocation (records sink-relevant args + tainted detections).
         self.check_method_sink(line, obj_txt, recv_class.as_deref(), mname, &args);
 
-        // 2b. Assertion validation guards ONLY on well-known assertion helpers (never `BooleanUtils.isTrue`).
-        if (mname == "isTrue" && matches!(obj_txt, "Assert" | "Validate")
-            || obj_txt.ends_with(".Assert")
-            || obj_txt.ends_with(".Validate"))
+        // 2b. Assertion validation guards ONLY on well-known assertion helpers (never `BooleanUtils.isTrue`
+        //     and never `org.junit.Assert.assertFalse`).
+        if (mname == "isTrue"
+            && (matches!(obj_txt, "Assert" | "Validate")
+                || obj_txt.ends_with(".Assert")
+                || obj_txt.ends_with(".Validate")))
             || (matches!(mname, "checkArgument" | "checkState")
                 && (obj_txt == "Preconditions" || obj_txt.ends_with(".Preconditions")))
         {
@@ -1820,8 +1904,13 @@ impl<'a> MethodEvaluator<'a> {
             return pure_res;
         }
 
-        // 8. Bounded 1-hop same-file, inner-class, cross-file, or CHA interface method summary.
+        // 8. Bounded 1-hop same-file, inner-class, or cross-file method summary.
+        //    Only devirtualize when the concrete class is known (e.g. `new Foo()`, static call)
+        //    OR the target method/class is non-overridable (`private`/`static`/`final`).
         if self.depth < MAX_CALL_DEPTH {
+            let is_exact_concrete = obj_node.is_some_and(|o| {
+                is_static_class_receiver || self.is_exact_concrete_receiver(o, env)
+            });
             if obj_node.is_none() || obj_txt == "this" {
                 if let Some((ret, _)) = self.invoke_same_file_method(
                     None,
@@ -1829,6 +1918,7 @@ impl<'a> MethodEvaluator<'a> {
                     &args,
                     node.child_by_field_name("arguments"),
                     env,
+                    false,
                 ) {
                     return ret;
                 }
@@ -1840,38 +1930,18 @@ impl<'a> MethodEvaluator<'a> {
                     &args,
                     node.child_by_field_name("arguments"),
                     env,
+                    is_exact_concrete,
                 ) {
                     return ret;
                 }
                 let has_req = obj_node.is_some_and(|o| {
                     o.kind() == "identifier" && env.obj_has_request.contains(self.text(o))
                 });
-                // Next check concrete class in ProjectIndex.
-                if let Some((ret, _)) = self.invoke_project_method(&cls, mname, &args, has_req) {
+                // Next check concrete class in ProjectIndex (strictly respecting imports & overrides).
+                if let Some((ret, _)) =
+                    self.invoke_project_method(&cls, mname, &args, has_req, is_exact_concrete)
+                {
                     return ret;
-                }
-                // Next check Java CHA (concrete classes implementing interface `cls` in ProjectIndex).
-                if let Some(impls) = self.project.interface_impls.get(&cls) {
-                    if !impls.is_empty() && impls.len() <= MAX_INTERFACE_IMPLS {
-                        let mut joined: Option<AbstractValue> = None;
-                        let mut resolved_any = false;
-                        for impl_cls in impls {
-                            if let Some((ret, _)) =
-                                self.invoke_project_method(impl_cls, mname, &args, has_req)
-                            {
-                                resolved_any = true;
-                                joined = Some(match joined {
-                                    Some(prev) => prev.join(&ret),
-                                    None => ret,
-                                });
-                            }
-                        }
-                        if resolved_any {
-                            if let Some(v) = joined {
-                                return v;
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1946,11 +2016,21 @@ impl<'a> MethodEvaluator<'a> {
         args: &[AbstractValue],
         arg_list: Option<Node<'a>>,
         caller_env: &Env,
+        is_exact_concrete: bool,
     ) -> Option<(AbstractValue, Option<String>)> {
+        let arg_concretes: Vec<Option<String>> = arg_list
+            .map(|al| {
+                let mut c = al.walk();
+                al.named_children(&mut c)
+                    .map(|arg_n| self.extract_concrete_class(arg_n, caller_env))
+                    .collect()
+            })
+            .unwrap_or_default();
         let cache_key = (
             inner_class.map(str::to_owned),
             method_name.to_owned(),
             args.to_vec(),
+            arg_concretes,
         );
         if let Some(hit) = self.same_file_cache.get(&cache_key) {
             return hit.clone();
@@ -1965,6 +2045,10 @@ impl<'a> MethodEvaluator<'a> {
             self.same_file_cache.insert(cache_key, None);
             return None;
         };
+        if !is_exact_concrete && !is_non_overridable_method(target, self.source) {
+            self.same_file_cache.insert(cache_key, None);
+            return None;
+        }
         let mut callee_env = Env::default();
         bind_callee_params(
             target,
@@ -1982,16 +2066,21 @@ impl<'a> MethodEvaluator<'a> {
             self.file_tree,
             self.project,
             self.depth + 1,
+            self.eval_depth.saturating_add(1),
             shared,
         );
         let (sub_analysis, ret_val, ret_cls) = evaluator.analyze_method(target, callee_env);
-        self.steps = shared.get();
+        if self.depth == 0 {
+            self.steps = shared.get();
+        }
         let res = if sub_analysis.incomplete {
             Some((AbstractValue::Unknown, None))
         } else {
             Some((ret_val.unwrap_or(AbstractValue::Unknown), ret_cls))
         };
-        self.same_file_cache.insert(cache_key, res.clone());
+        if !sub_analysis.incomplete {
+            self.same_file_cache.insert(cache_key, res.clone());
+        }
         res
     }
 
@@ -2001,7 +2090,22 @@ impl<'a> MethodEvaluator<'a> {
         method_name: &str,
         args: &[AbstractValue],
         instance_has_request: bool,
+        is_exact_concrete: bool,
     ) -> Option<(AbstractValue, Option<String>)> {
+        let parsed = self.project.load_class(class_name)?;
+        if imports_conflict_with_class(self.source, class_name, &parsed.source) {
+            return None;
+        }
+        let target = find_method_in_tree(
+            parsed.tree.root_node(),
+            &parsed.source,
+            method_name,
+            args.len(),
+        )?;
+        target.child_by_field_name("body")?;
+        if !is_exact_concrete && !is_non_overridable_method(target, &parsed.source) {
+            return None;
+        }
         let key: SummaryKey = (
             class_name.to_owned(),
             method_name.to_owned(),
@@ -2010,20 +2114,6 @@ impl<'a> MethodEvaluator<'a> {
         );
         if let Some(hit) = self.project.cached_summary(&key) {
             return hit;
-        }
-        let parsed = self.project.load_class(class_name)?;
-        let Some(target) = find_method_in_tree(
-            parsed.tree.root_node(),
-            &parsed.source,
-            method_name,
-            args.len(),
-        ) else {
-            self.project.store_summary(key, None);
-            return None;
-        };
-        if target.child_by_field_name("body").is_none() {
-            self.project.store_summary(key, None);
-            return None;
         }
         let mut callee_env = Env::default();
         bind_class_fields(
@@ -2040,16 +2130,23 @@ impl<'a> MethodEvaluator<'a> {
             &parsed.tree,
             self.project,
             self.depth + 1,
+            self.eval_depth.saturating_add(1),
             shared,
         );
         let (sub_analysis, ret_val, ret_cls) = evaluator.analyze_method(target, callee_env);
-        self.steps = shared.get();
+        if self.depth == 0 {
+            self.steps = shared.get();
+        }
         let result = if sub_analysis.incomplete {
             Some((AbstractValue::Unknown, None))
         } else {
             Some((ret_val.unwrap_or(AbstractValue::Unknown), ret_cls))
         };
-        self.project.store_summary(key, result.clone());
+        // Never pollute the global cross-thread summary cache with a budget-exhausted or
+        // incomplete result (ensures deterministic verdicts regardless of thread scheduling).
+        if !sub_analysis.incomplete {
+            self.project.store_summary(key, result.clone());
+        }
         result
     }
 
@@ -2620,34 +2717,117 @@ impl<'a> MethodEvaluator<'a> {
         let obj = cur.child_by_field_name("object");
 
         // Canonical/normalized path containment guard: ONLY accept `startsWith` when the
-        // receiver was explicitly canonicalized/normalized (`getCanonicalPath`, `getCanonicalFile`,
-        // or `Path.normalize()`, never `Normalizer.normalize`) AND the prefix argument is a
-        // non-trivial base directory (never `"/"`, `""`, or `"\\"`).
+        // receiver's OUTERMOST expression is canonicalized/normalized (`getCanonicalPath`,
+        // `getCanonicalFile`, or `Path.normalize()`, never `Normalizer.normalize` and never
+        // `base.getCanonicalPath() + "/" + name`) AND the prefix argument is either a `Path`
+        // (for `Path.startsWith(Path)`, which checks path components) or a non-trivial constant
+        // base directory ending with a path separator.
         if holds && mname == "startsWith" {
-            let prefix_ok = cur
+            let arg_node = cur
                 .child_by_field_name("arguments")
-                .and_then(|al| al.named_child(0))
-                .is_some_and(|arg| {
-                    let arg_val = self.eval_expr(arg, env);
-                    is_nontrivial_base_prefix(&arg_val, self.text(arg))
-                });
+                .and_then(|al| al.named_child(0));
+            let Some(o) = obj else {
+                return;
+            };
+            let recv_is_path = self.resolve_receiver_class(o, env).as_deref() == Some("Path");
+            let prefix_ok = arg_node.is_some_and(|arg| {
+                if recv_is_path && self.resolve_receiver_class(arg, env).as_deref() == Some("Path")
+                {
+                    return true;
+                }
+                let arg_val = self.eval_expr(arg, env);
+                is_nontrivial_base_prefix(&arg_val, self.text(arg))
+            });
             if !prefix_ok {
                 return;
             }
-            if let Some(o) = obj {
-                let otxt = self.text(o);
-                if let Some(root_var) = self.root_identifier(o) {
-                    let is_canonicalized = !otxt.contains("Normalizer.")
-                        && (otxt.contains(".getCanonicalPath(")
-                            || otxt.contains(".getCanonicalFile(")
-                            || otxt.contains(".toPath().normalize(")
-                            || otxt.contains(".toPath().toAbsolutePath().normalize(")
-                            || env.normalized_vars.contains(root_var));
-                    if is_canonicalized {
-                        self.sanitize_var_for(root_var, CWE_MASK_PATH, env);
-                    }
+            if let Some(root_var) = self.root_identifier(o) {
+                let is_canonicalized = self.is_canonical_path_expr(o, env)
+                    || (o.kind() == "identifier" && env.normalized_vars.contains(root_var));
+                if is_canonicalized {
+                    self.sanitize_var_for(root_var, CWE_MASK_PATH, env);
                 }
             }
+        }
+    }
+
+    fn widen_escaped_args(&mut self, arg_list: Option<Node<'a>>, env: &mut Env) {
+        let Some(al) = arg_list else {
+            return;
+        };
+        let mut ac = al.walk();
+        for arg_n in al.named_children(&mut ac) {
+            if arg_n.kind() == "identifier" {
+                let aname = self.text(arg_n);
+                if env.lists.contains_key(aname) {
+                    env.lists
+                        .insert(aname.to_owned(), ListState::Opaque(AbstractValue::Unknown));
+                }
+                if env.maps.contains_key(aname) {
+                    env.maps
+                        .insert(aname.to_owned(), MapState::Opaque(AbstractValue::Unknown));
+                }
+                if env.builders.contains_key(aname) {
+                    env.builders
+                        .insert(aname.to_owned(), AbstractValue::Unknown);
+                    env.vars.insert(aname.to_owned(), AbstractValue::Unknown);
+                }
+            }
+        }
+    }
+
+    fn is_exact_concrete_receiver(&self, mut obj: Node<'a>, env: &Env) -> bool {
+        for _ in 0..MAX_GUARD_DEPTH {
+            match obj.kind() {
+                "parenthesized_expression" => {
+                    let Some(inner) = obj.named_child(0) else {
+                        return false;
+                    };
+                    obj = inner;
+                }
+                "object_creation_expression" => return true,
+                "identifier" => return env.obj_concrete.contains_key(self.text(obj)),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Returns true ONLY when the OUTERMOST expression node (unwrapping parens) is a filesystem
+    /// canonicalization/normalization call (`getCanonicalPath`, `getCanonicalFile`, or
+    /// `Path.normalize()`, or `.toAbsolutePath()` wrapping a `Path.normalize()`).
+    /// Rejects `base.getCanonicalPath() + "/" + name` (outermost is `binary_expression`) and
+    /// `Normalizer.normalize(...)` (unicode normalizer, not a filesystem path).
+    fn is_canonical_path_expr(&self, mut node: Node<'a>, env: &Env) -> bool {
+        for _ in 0..MAX_GUARD_DEPTH {
+            if node.kind() == "parenthesized_expression" {
+                let Some(inner) = node.named_child(0) else {
+                    return false;
+                };
+                node = inner;
+                continue;
+            }
+            break;
+        }
+        if node.kind() != "method_invocation" {
+            return false;
+        }
+        let mname = node
+            .child_by_field_name("name")
+            .map(|n| self.text(n))
+            .unwrap_or("");
+        let Some(obj) = node.child_by_field_name("object") else {
+            return false;
+        };
+        let obj_txt = self.text(obj);
+        if obj_txt == "Normalizer" || obj_txt.ends_with(".Normalizer") {
+            return false;
+        }
+        match mname {
+            "getCanonicalPath" | "getCanonicalFile" | "toRealPath" => true,
+            "normalize" => self.resolve_receiver_class(obj, env).as_deref() == Some("Path"),
+            "toAbsolutePath" | "toString" => self.is_canonical_path_expr(obj, env),
+            _ => false,
         }
     }
 
@@ -2696,13 +2876,28 @@ pub(crate) fn eval_binary(op: &str, left: &AbstractValue, right: &AbstractValue)
         return eval_string_concat(left, right);
     }
     match (op, left.as_const_int(), right.as_const_int()) {
-        ("+", Some(a), Some(b)) => return AbstractValue::ConstInt(a.wrapping_add(b)),
-        ("-", Some(a), Some(b)) => return AbstractValue::ConstInt(a.wrapping_sub(b)),
-        ("*", Some(a), Some(b)) => return AbstractValue::ConstInt(a.wrapping_mul(b)),
-        ("/", Some(a), Some(b)) if b != 0 => return AbstractValue::ConstInt(a.wrapping_div(b)),
-        ("%", Some(a), Some(b)) if b != 0 => return AbstractValue::ConstInt(a.wrapping_rem(b)),
-        ("<<", Some(a), Some(b)) => return AbstractValue::ConstInt(a.wrapping_shl(b as u32)),
-        (">>", Some(a), Some(b)) => return AbstractValue::ConstInt(a.wrapping_shr(b as u32)),
+        ("+", Some(a), Some(b)) => return checked_int32_fold(a, b, i32::checked_add),
+        ("-", Some(a), Some(b)) => return checked_int32_fold(a, b, i32::checked_sub),
+        ("*", Some(a), Some(b)) => return checked_int32_fold(a, b, i32::checked_mul),
+        ("/", Some(a), Some(b)) if b != 0 => return checked_int32_fold(a, b, i32::checked_div),
+        // Avoid folding `%` on negative operands because Java/C use truncated remainder while
+        // Python uses floor modulo.
+        ("%", Some(a), Some(b)) if a >= 0 && b > 0 => {
+            return checked_int32_fold(a, b, i32::checked_rem);
+        }
+        ("%", Some(_), Some(b)) if b != 0 => return AbstractValue::Clean,
+        ("<<", Some(a), Some(b)) if (0..32).contains(&b) => {
+            if let Ok(a32) = i32::try_from(a) {
+                return AbstractValue::ConstInt(i64::from(a32.wrapping_shl(b as u32)));
+            }
+            return AbstractValue::Clean;
+        }
+        (">>", Some(a), Some(b)) if (0..32).contains(&b) => {
+            if let Ok(a32) = i32::try_from(a) {
+                return AbstractValue::ConstInt(i64::from(a32.wrapping_shr(b as u32)));
+            }
+            return AbstractValue::Clean;
+        }
         ("&", Some(a), Some(b)) => return AbstractValue::ConstInt(a & b),
         ("|", Some(a), Some(b)) => return AbstractValue::ConstInt(a | b),
         ("^", Some(a), Some(b)) => return AbstractValue::ConstInt(a ^ b),
@@ -2744,16 +2939,49 @@ fn eval_string_concat(left: &AbstractValue, right: &AbstractValue) -> AbstractVa
     left.join(right)
 }
 
+fn checked_int32_fold(a: i64, b: i64, op: fn(i32, i32) -> Option<i32>) -> AbstractValue {
+    match (i32::try_from(a), i32::try_from(b)) {
+        (Ok(x), Ok(y)) => op(x, y)
+            .map(|r| AbstractValue::ConstInt(i64::from(r)))
+            .unwrap_or(AbstractValue::Clean),
+        _ => AbstractValue::Clean,
+    }
+}
+
+/// Validates that a `startsWith`/`HasPrefix`/`startswith` base prefix cannot be trivially bypassed:
+/// - Rejects root-only prefixes (`"/"`, `"\\"`, `"."`, `""`),
+/// - Rejects sibling-directory bypass prefixes without a trailing path separator (`"/data"`
+///   matches `"/data-secret"`),
+/// - Never falls back to arbitrary raw text for `Clean` / ternary / tuple expressions; accepts
+///   only a constant string ending with `/` or `\`, or a non-tainted expression that explicitly
+///   appends a path separator (`+ path.sep`, `+ os.sep`, `+ File.separator`, `+ "/"`).
 pub(crate) fn is_nontrivial_base_prefix(val: &AbstractValue, raw_text: &str) -> bool {
     match val {
         AbstractValue::ConstStr(s) => {
             let trimmed = s.trim();
-            trimmed.len() > 1 && trimmed != "/" && trimmed != "\\" && trimmed != "."
+            trimmed.len() > 1
+                && (trimmed.ends_with('/') || trimmed.ends_with('\\'))
+                && trimmed != "./"
+                && trimmed != ".\\"
         }
         AbstractValue::Tainted => false,
         _ => {
-            let t = raw_text.trim().trim_matches(['"', '\'', '`']);
-            !t.is_empty() && t != "/" && t != "\\" && t != "."
+            let compact: String = raw_text.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains('?')
+                || compact.contains("if")
+                || compact.starts_with('(')
+                || compact.starts_with('[')
+            {
+                return false;
+            }
+            compact.ends_with("+path.sep")
+                || compact.ends_with("+os.sep")
+                || compact.ends_with("+os.path.sep")
+                || compact.ends_with("+File.separator")
+                || compact.ends_with("+string(os.PathSeparator)")
+                || compact.ends_with("+\"/\"")
+                || compact.ends_with("+'/'")
+                || compact.ends_with("+\"\\\\\"")
         }
     }
 }
@@ -3080,9 +3308,114 @@ pub(crate) fn simple_type_name(raw: &str) -> String {
         .to_owned()
 }
 
+fn switch_has_nested_break(switch_body: Node<'_>) -> bool {
+    let mut stack = vec![switch_body];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > MAX_PREPASS_NODES {
+            return true;
+        }
+        if cur.kind() == "break_statement" {
+            // A direct child of `switch_block_statement_group` is a normal arm terminator;
+            // any `break` nested inside `if` / `try` / inner block splits control flow.
+            if cur.parent().map(|p| p.kind()) != Some("switch_block_statement_group") {
+                return true;
+            }
+        }
+        // Do not descend into inner switches or loops whose `break` targets that inner construct.
+        if matches!(
+            cur.kind(),
+            "switch_expression"
+                | "for_statement"
+                | "enhanced_for_statement"
+                | "while_statement"
+                | "do_statement"
+        ) && cur != switch_body
+        {
+            continue;
+        }
+        let mut c = cur.walk();
+        for ch in cur.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+fn has_modifier_token(node: Node<'_>, source: &str, tokens: &[&str]) -> bool {
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        if ch.kind() == "modifiers" {
+            let txt = ch.utf8_text(source.as_bytes()).unwrap_or("");
+            if txt.split_whitespace().any(|t| tokens.contains(&t)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if a Java method cannot be dynamically overridden by a subclass
+/// (`private`, `static`, `final` method, or declared inside a `final` class).
+fn is_non_overridable_method(method: Node<'_>, source: &str) -> bool {
+    if has_modifier_token(method, source, &["private", "static", "final"]) {
+        return true;
+    }
+    let mut cur = method.parent();
+    while let Some(p) = cur {
+        if p.kind() == "class_declaration" {
+            return has_modifier_token(p, source, &["final"]);
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn extract_java_package(source: &str) -> Option<&str> {
+    for line in source.lines().take(40) {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("package ") {
+            if let Some(pkg) = rest.strip_suffix(';') {
+                return Some(pkg.trim());
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if `caller_src` explicitly imports `class_name` from a DIFFERENT package
+/// than `target_src`'s `package` declaration (preventing a library class with the same simple
+/// name as a repo class from resolving to the repo class).
+fn imports_conflict_with_class(caller_src: &str, class_name: &str, target_src: &str) -> bool {
+    let target_pkg = extract_java_package(target_src);
+    let suffix = format!(".{class_name};");
+    for line in caller_src.lines().take(120) {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("import ") {
+            let rest = rest.trim();
+            if rest.starts_with("static ") {
+                continue;
+            }
+            if let Some(imported_pkg) = rest.strip_suffix(&suffix) {
+                let imported_pkg = imported_pkg.trim();
+                if target_pkg != Some(imported_pkg) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn find_class_in_tree<'a>(root: Node<'a>, source: &'a str, class_name: &str) -> Option<Node<'a>> {
     let mut stack = vec![root];
+    let mut visited = 0usize;
     while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > MAX_PREPASS_NODES {
+            return None;
+        }
         if cur.kind() == "class_declaration" {
             let cname = cur
                 .child_by_field_name("name")
@@ -3108,7 +3441,12 @@ fn find_method_in_tree<'a>(
 ) -> Option<Node<'a>> {
     let mut stack = vec![root];
     let mut matched: Option<Node<'a>> = None;
+    let mut visited = 0usize;
     while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > MAX_PREPASS_NODES {
+            return None;
+        }
         if cur.kind() == "method_declaration" {
             let mname = cur
                 .child_by_field_name("name")
@@ -3231,6 +3569,14 @@ fn bind_callee_params(
                     }
                     if caller_env.obj_has_request.contains(caller_name) {
                         callee_env.obj_has_request.insert(name);
+                    }
+                } else if arg_node.kind() == "object_creation_expression" {
+                    if let Some(ty_n) = arg_node.child_by_field_name("type") {
+                        let cls =
+                            simple_type_name(ty_n.utf8_text(caller_src.as_bytes()).unwrap_or(""));
+                        if !cls.is_empty() {
+                            callee_env.obj_concrete.insert(name, cls);
+                        }
                     }
                 }
             }

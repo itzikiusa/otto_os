@@ -288,7 +288,7 @@ fn stat_stamp(path: &Path) -> Option<(u128, u64, bool)> {
     Some((mtime_nanos, meta.len(), safe_to_cache))
 }
 
-const EXTRA_PRUNED_BUILD_DIRS: &[&str] = &[
+pub(crate) const EXTRA_PRUNED_BUILD_DIRS: &[&str] = &[
     "vendor",
     "dist",
     "build",
@@ -752,6 +752,32 @@ mod tests {
         assert_eq!(
             plan(Some(create()), Some(before.clone()), "k", EngineKind::Trivy).mode,
             ScanMode::Cached
+        );
+
+        // Editing a `.java` or `.properties` file promotes Opengrep to Full scan so cross-file
+        // Java helper/config verification cannot leave stale verdicts on unmodified callers.
+        let java_before = Snapshot::from([
+            ("A.java".into(), "1".into()),
+            ("Util.java".into(), "1".into()),
+        ]);
+        let java_after = Snapshot::from([
+            ("A.java".into(), "1".into()),
+            ("Util.java".into(), "2".into()),
+        ]);
+        let java_cache = Cache {
+            key: "k".into(),
+            files: java_before,
+            findings: vec![],
+        };
+        assert_eq!(
+            plan(
+                Some(java_cache),
+                Some(java_after),
+                "k",
+                EngineKind::Opengrep
+            )
+            .mode,
+            ScanMode::Full
         );
     }
 }

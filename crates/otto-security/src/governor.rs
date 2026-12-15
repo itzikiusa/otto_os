@@ -359,5 +359,34 @@ mod tests {
         .await
         .expect("36 MiB Trivy offline report must succeed under OFFLINE_REPORT_FSIZE_LIMIT");
         assert!(std::fs::metadata(&report).unwrap().len() > 32 * 1024 * 1024);
+
+        // Meanwhile standard `NetworkScope::Offline` (used by Opengrep) MUST keep the 32 MiB cap.
+        let opengrep_report = output.join("opengrep-big.json");
+        let args_og = vec![
+            "-c".into(),
+            format!(
+                "s='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+                 s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"; \
+                 s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"; \
+                 s=\"$s$s$s$s\"; \
+                 i=0; while [ $i -lt 576 ]; do printf '%s' \"$s\"; i=$((i+1)); done > '{}'",
+                opengrep_report.display()
+            ),
+        ];
+        let og_res = run_with_network(
+            Path::new("/bin/sh"),
+            &args_og,
+            &project,
+            &cache,
+            &output,
+            &settings,
+            NetworkScope::Offline,
+            &token,
+        )
+        .await;
+        assert!(
+            og_res.is_err(),
+            "36 MiB report under NetworkScope::Offline must hit the 32 MiB RLIMIT_FSIZE cap"
+        );
     }
 }

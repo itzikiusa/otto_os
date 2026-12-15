@@ -818,15 +818,19 @@ pub(crate) async fn run_extra_scanners(
     let timeout = Duration::from_secs(u64::from(settings.timeout_secs).min(MAX_TOOL_TIMEOUT_SECS));
     let discovered_go_modules = discover_go_module_roots(roots, settings);
     let go_mod_dirs: Vec<&PathBuf> = discovered_go_modules.iter().map(|(_, m)| m).collect();
+    // govulncheck reachability applies only to top-level `go.mod`/`go.sum` roots (see
+    // `reachability::go`: never infer absence from a nested module). `gosec` still scans
+    // every discovered Go module including nested monorepo modules.
+    let govulncheck_roots: Vec<&PathBuf> = roots.iter().filter(|r| root_has_go_mod(r)).collect();
     let want_govulncheck =
-        settings.checks.contains(&Check::Vulnerability) && !go_mod_dirs.is_empty();
+        settings.checks.contains(&Check::Vulnerability) && !govulncheck_roots.is_empty();
     let want_gosec = settings.checks.contains(&Check::Sast) && !go_mod_dirs.is_empty();
     let want_gitleaks = settings.checks.contains(&Check::Secret) && !roots.is_empty();
 
     let govulncheck_tool = if want_govulncheck {
         match resolve_govulncheck(
             engines.toolchains,
-            &go_mod_dirs,
+            &govulncheck_roots,
             hints,
             timeout,
             progress,
@@ -884,7 +888,7 @@ pub(crate) async fn run_extra_scanners(
     };
 
     let extra_steps = (if govulncheck_tool.is_some() {
-        go_mod_dirs.len()
+        govulncheck_roots.len()
     } else {
         0
     }) + (if gosec_tool.is_some() {
@@ -904,7 +908,7 @@ pub(crate) async fn run_extra_scanners(
 
     let mut truncated = false;
 
-    // 1. govulncheck reachability enrichment
+    // 1. govulncheck reachability enrichment (root Go modules only)
     if let Some(tool) = govulncheck_tool {
         let bin = tool.binary;
         let version = tool.version;
@@ -916,12 +920,12 @@ pub(crate) async fn run_extra_scanners(
         }
         args.push("./...".to_owned());
 
-        for (scan_root, mod_dir) in &discovered_go_modules {
+        for root in &govulncheck_roots {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            let root_str = scan_root.to_string_lossy().into_owned();
-            let label = repo_label(mod_dir);
+            let root_str = root.to_string_lossy().into_owned();
+            let label = repo_label(root);
             if let Some(tracker) = progress {
                 tracker.set_stage(
                     ScanStage::Scanning,
@@ -930,8 +934,8 @@ pub(crate) async fn run_extra_scanners(
                     Some(&root_str),
                 );
             }
-            let path_env = build_tool_path_env(mod_dir, hints);
-            match run_command_bounded(&bin, &args, mod_dir, path_env.as_deref(), timeout, cancel)
+            let path_env = build_tool_path_env(root, hints);
+            match run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
                 .await?
             {
                 Ok(out) => {
@@ -939,8 +943,7 @@ pub(crate) async fn run_extra_scanners(
                     let report = parse_govulncheck_stream(&out.stdout);
                     if out.status_code == Some(0) && report.complete {
                         any_ok = true;
-                        let downgraded =
-                            apply_govulncheck_reachability(findings, scan_root, &report);
+                        let downgraded = apply_govulncheck_reachability(findings, root, &report);
                         tracing::debug!(
                             root = %root_str,
                             downgraded,
@@ -1329,6 +1332,65 @@ mod tests {
             findings[2].relevance,
             Some(FindingRelevance::RuntimeMitigated)
         );
+
+        // A subsequent NoCallFound report must NEVER downgrade an already-Called finding.
+        let no_call_stream = br#"{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck","scanner_version":"v1.1.4","scan_level":"symbol","scan_mode":"source"}}
+{"osv":{"id":"GO-2024-2222","aliases":["CVE-2024-2222"]}}
+{"finding":{"osv":"GO-2024-2222","trace":[{"module":"github.com/example/called","version":"v2.0.0"}]}}"#;
+        let no_call_report = parse_govulncheck_stream(no_call_stream);
+        let downgraded2 = apply_govulncheck_reachability(&mut findings, root, &no_call_report);
+        assert_eq!(downgraded2, 0);
+        assert_eq!(
+            findings[1].reachability.as_ref().unwrap().state,
+            crate::ReachState::Called,
+            "NoCallFound must never overwrite Called"
+        );
+        assert_eq!(findings[1].severity, Severity::High);
+        assert_eq!(findings[1].original_severity, None);
+    }
+
+    #[test]
+    fn discover_go_module_roots_finds_nested_modules_and_honors_excludes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("go.mod"), "module root\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored_mod/\n").unwrap();
+        for sub in [
+            "services/api",
+            "testdata/fixture",
+            "ignored_mod",
+            "excluded_mod",
+        ] {
+            let p = root.join(sub);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("go.mod"), format!("module {sub}\n")).unwrap();
+        }
+        let settings = ScanSettings {
+            excludes: vec!["excluded_mod/**".into()],
+            ..Default::default()
+        };
+        let discovered = discover_go_module_roots(&[root.to_path_buf()], &settings);
+        let mod_rels: Vec<String> = discovered
+            .iter()
+            .map(|(r, m)| {
+                assert_eq!(r, root);
+                m.strip_prefix(r)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(
+            mod_rels.contains(&String::new()),
+            "root module missing: {mod_rels:?}"
+        );
+        assert!(
+            mod_rels.contains(&"services/api".to_owned()),
+            "nested module missing: {mod_rels:?}"
+        );
+        assert!(!mod_rels.iter().any(|p| p.contains("testdata")));
+        assert!(!mod_rels.iter().any(|p| p.contains("ignored_mod")));
+        assert!(!mod_rels.iter().any(|p| p.contains("excluded_mod")));
     }
 
     #[test]
