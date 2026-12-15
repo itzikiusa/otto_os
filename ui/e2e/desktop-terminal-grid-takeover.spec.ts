@@ -75,7 +75,7 @@ test('another window sizing the PTY: the pane offers a take-over and reclaims it
 
   const chip = page.locator('.term-overlay[data-foreign-grid="60x15"]');
   await expect(chip).toBeVisible({ timeout: 10_000 });
-  await expect(chip).toContainText('Sized for another window');
+  await expect(chip).toContainText('Live · Local size');
 
   // One click takes the grid back at the pane's own size.
   await chip.getByRole('button', { name: 'Use this pane' }).click();
@@ -279,5 +279,67 @@ test('desktop and phone keep the same screen, history and cursor while keyboard 
     await expect.poll(async () => (await screen(phone)).text).toContain('row-500\nbuild-succeeded');
   } finally {
     await browser.close();
+  }
+});
+
+test('two desktops render one shell at their own font and pane width, including after handoff', async ({ page, browser, baseURL }, info) => {
+  const ws = await seedWorkspace(ctx, base);
+  const r = await ctx.post(`${base}/api/v1/workspaces/${ws}/sessions`, {
+    data: { kind: 'agent', provider: 'shell', title: 'Two desktops', cwd: '/tmp', meta: { origin: 'e2e' } },
+  });
+  expect(r.ok()).toBeTruthy();
+  const { id } = await r.json() as { id: string };
+  const office = await browser.newPage({ baseURL, storageState: info.project.use.storageState, deviceScaleFactor: 2 });
+  const open = async (p: Page, font: number, width: number, height: number) => {
+    await p.setViewportSize({ width, height });
+    await p.addInitScript(({ ws, font }) => {
+      localStorage.setItem('otto_workspace', ws);
+      localStorage.setItem('otto_term_font', String(font));
+      localStorage.setItem('otto_right_open', '0');
+      localStorage.setItem('otto_term_rtl_bidi', '0');
+      (window as unknown as PairedWindow).__ottoTermProbe = [];
+    }, { ws, font });
+    await p.goto('/#/agents/' + id);
+    await expect(p.locator('.term-host')).toBeVisible();
+    await expect.poll(async () => (await screen(p)).text.trim()).not.toBe('');
+  };
+  const live = (p: Page) => p.getByRole('region', { name: 'Live terminal output' });
+  try {
+    await open(page, 13, 2220, 1190);
+    await page.locator('.term-host').click();
+    await page.keyboard.type("printf 'FROM_HOME\\n'; stty size");
+    await page.keyboard.press('Enter');
+    const { cols, rows } = (await screen(page)).grid;
+    const home = { cols, rows };
+    await expect.poll(async () => (await screen(page)).text).toContain(`FROM_HOME\n${home.rows} ${home.cols}`);
+    await open(office, 17, 1360, 800);
+    await expect(live(office)).toContainText('FROM_HOME');
+    await expect(live(office)).toHaveCSS('font-size', '17px');
+    await expect(live(office)).toHaveCSS('transform', 'none');
+    await page.keyboard.type("printf '%0180d\\n' 42; echo STILL_LIVE");
+    await page.keyboard.press('Enter');
+    await expect(live(office)).toContainText('0'.repeat(178) + '42');
+    const width = () => live(office).evaluate(el => el.clientWidth);
+    const first = await width();
+    await office.setViewportSize({ width: 1150, height: 710 });
+    await expect.poll(width).toBeLessThan(first);
+    expect(await live(office).evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    expect((await screen(page)).grid).toMatchObject(home);
+    await office.getByRole('button', { name: 'Exact grid' }).click();
+    await expect(live(office)).toBeHidden();
+    await expect(office.locator('[data-foreign-grid]')).toContainText(`${cols}×${rows}`);
+    await office.getByRole('button', { name: 'Exact grid' }).click();
+    await live(office).click();
+    await office.keyboard.type('echo OFFICE_ACTIVE');
+    await office.keyboard.press('Enter');
+    await expect(live(page)).toContainText('OFFICE_ACTIVE');
+    await expect(live(page)).toHaveCSS('font-size', '13px');
+    await expect(live(office)).toBeHidden();
+    expect((await screen(office)).grid.cols).toBeLessThan(home.cols);
+    await page.getByRole('button', { name: 'Use this pane' }).click();
+    await expect.poll(async () => (await screen(page)).grid).toMatchObject(home);
+    await expect(live(office)).toHaveCSS('font-size', '17px');
+  } finally {
+    await office.close();
   }
 });

@@ -2,7 +2,7 @@
   import { tick } from 'svelte';
   import type { Terminal } from '@xterm/xterm';
   import type { Grid } from './termGridSync';
-  import { terminalText } from './terminalReading';
+  import { readingRuns, terminalText } from './terminalReading';
   import { inspectPasteSafety } from './termFlow';
   import { confirmer } from '../confirm.svelte';
   import { ui } from '../stores/ui.svelte';
@@ -16,6 +16,9 @@
     terminal: () => Terminal | null;
     connection: () => WebSocket | null;
     foreignGrid: Grid | null;
+    exactGrid: boolean;
+    localView: boolean;
+    fontSize: number;
     claimOnAttach: boolean;
     connected: boolean;
     ended: boolean;
@@ -28,9 +31,68 @@
     keybarVisible: boolean;
     phoneView: 'terminal' | 'read' | 'draft';
   }
-  let { sessionId, terminal, connection, foreignGrid, claimOnAttach, connected, ended,
+  let { exactGrid = $bindable(), localView, fontSize, sessionId, terminal, connection, foreignGrid, claimOnAttach, connected, ended,
     relay, readOnly, hasMarks, jump, takeOver, enter, keybarVisible = $bindable(),
     phoneView = $bindable() }: Props = $props();
+
+  // The terminal keeps parsing control sequences at their source grid. Read
+  // only the visible tail during bursts, and freeze while selecting or reading
+  // older lines. The exact view retains xterm search, colors and scrollback.
+  function localOutput(el: HTMLElement) {
+    const t = terminal();
+    if (!t) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let following = true;
+    let dirty = true;
+    function paint() {
+      timer = undefined;
+      if (!dirty || !following || document.hidden || !t) return;
+      const sel = document.getSelection();
+      if (sel && !sel.isCollapsed && el.contains(sel.anchorNode)) return;
+      dirty = false;
+      const runs = readingRuns(t, Math.max(300, t.rows * 3));
+      // Keep stable nodes across repaints, including the common case of
+      // the same prompt with one new character at the end.
+      for (let i = 0; i < runs.length; i++) {
+        const span = el.children[i] ?? el.appendChild(document.createElement('span'));
+        const { style, text } = runs[i];
+        if (span.getAttribute('style') !== style) span.setAttribute('style', style);
+        if (span.textContent !== text) span.textContent = text;
+      }
+      while (el.children.length > runs.length) el.lastElementChild?.remove();
+      el.tabIndex = el.scrollHeight > el.clientHeight ? 0 : -1;
+      el.scrollTop = el.scrollHeight;
+    }
+    function schedule() {
+      if (dirty && following && timer === undefined) timer = setTimeout(paint, 80);
+    }
+    const changed = () => { dirty = true; schedule(); };
+    const parsed = t.onWriteParsed(changed);
+    const resized = t.onResize(changed);
+    const resize = new ResizeObserver(() => {
+      el.tabIndex = el.scrollHeight > el.clientHeight ? 0 : -1;
+      if (following) el.scrollTop = el.scrollHeight;
+    });
+    resize.observe(el);
+    el.onscroll = () => {
+      following = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+      schedule();
+    };
+    el.onclick = () => {
+      if (document.getSelection()?.isCollapsed) t.focus();
+    };
+    document.addEventListener('selectionchange', schedule);
+    document.addEventListener('visibilitychange', schedule);
+    paint();
+    return { destroy() {
+      clearTimeout(timer);
+      parsed.dispose();
+      resized.dispose();
+      resize.disconnect();
+      document.removeEventListener('selectionchange', schedule);
+      document.removeEventListener('visibilitychange', schedule);
+    } };
+  }
 
   // Local-only phone views. A draft never enters the terminal's input
   // stream until the named session and live socket are checked at submit.
@@ -88,11 +150,20 @@
 {#if foreignGrid && connected && !ended}
   <div class="term-overlay remote-header" data-foreign-grid="{foreignGrid.cols}x{foreignGrid.rows}">
     <span class="remote-label" title="Another screen controls the terminal size">
-      {viewport.navDrawer ? 'Viewing' : 'Sized for another window'} · {foreignGrid.cols}×{foreignGrid.rows}
+      {#if localView}Live · Local size{:else}{viewport.navDrawer ? 'Viewing' : 'Exact grid'} · {foreignGrid.cols}×{foreignGrid.rows}{/if}
     </span>
+    {#if !viewport.navDrawer}
+      <button class="btn" aria-pressed={exactGrid} title="Show the original terminal grid, colors and full scrollback"
+        onclick={() => exactGrid = !exactGrid}>Exact grid</button>
+    {/if}
     <button class="btn" onclick={() => { phoneView = 'terminal'; takeOver(); terminal()?.focus(); }}
       title="Resize the session to this pane">Use this pane</button>
   </div>
+{/if}
+
+{#if localView}
+  <div class="local-output" role="region" aria-label="Live terminal output"
+    style:font-family={ui.termFontStack} style:font-size={fontSize + 'px'} use:localOutput></div>
 {/if}
 
 {#if viewport.navDrawer && phoneView !== 'terminal' && claimOnAttach}
@@ -181,8 +252,26 @@
     opacity: 1;
     background: var(--surface);
   }
+  .local-output {
+    position: absolute;
+    inset-block: 42px 4px;
+    inset-inline: 8px 0;
+    direction: ltr;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    line-height: 1.35;
+    color: var(--text);
+    background: var(--term-bg);
+    user-select: text;
+    -webkit-user-select: text;
+    unicode-bidi: plaintext;
+  }
+  .remote-header [aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
   .remote-label { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .remote-header button { flex: none; white-space: nowrap; }
+  .remote-header { overflow-x: auto; }
   :global(.phone) .remote-header { height: 46px; padding-inline: 6px 120px; }
   :global(.phone) .remote-header button { min-height: 40px; }
   .phone-panel {

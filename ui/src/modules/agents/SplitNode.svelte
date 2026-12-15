@@ -233,6 +233,9 @@
 </script>
 
 {#if node.kind === 'split'}
+  <!-- Enforce the same minimum on restore and resize as on drag. For a
+       narrow parent share what fits. Never persist the temporary clamp. -->
+  {@const floor = `min(${MIN_PANE_PX}px, 50% - 4px)`}
   <div
     class="split-node"
     bind:this={el}
@@ -240,8 +243,8 @@
     data-key={node.key}
     data-depth={depth}
     style={node.axis === 'col'
-      ? `grid-template-columns: minmax(0, ${node.frac}fr) 8px minmax(0, ${1 - node.frac}fr); grid-template-rows: minmax(0, 1fr);`
-      : `grid-template-rows: minmax(0, ${node.frac}fr) 8px minmax(0, ${1 - node.frac}fr); grid-template-columns: minmax(0, 1fr);`}
+      ? `grid-template-columns: minmax(${floor}, ${node.frac}fr) 8px minmax(${floor}, ${1 - node.frac}fr); grid-template-rows: minmax(0, 1fr);`
+      : `grid-template-rows: minmax(${floor}, ${node.frac}fr) 8px minmax(${floor}, ${1 - node.frac}fr); grid-template-columns: minmax(0, 1fr);`}
   >
     <Self node={node.a} depth={depth + 1} {mountedKeys} />
     <!-- The window splitter (`splitter`: focus, keys, drag, double-click reset). -->

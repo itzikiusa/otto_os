@@ -325,6 +325,15 @@ for (const bidi of [false, true]) {
     for (const byte of Buffer.from(update)) sockets.get('p1')!.send(Buffer.from([byte]));
     await expect.poll(async () => (await buffer()).text).toBe(rows.join('\n') + '\n'.repeat(5) + 'step: ה✓ Z');
     await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    // A fallback face can finish loading seconds after English text
+    // first appears. Exercise both an unrelated face and the actual stack.
+    await page.evaluate(async () => {
+      for (const name of ['Unrelated', 'Cousine']) {
+        const fontfaces = [new FontFace(name, 'local("Menlo")')];
+        document.fonts.dispatchEvent(Object.assign(new Event('loadingdone'), { fontfaces }));
+        await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+      }
+    });
     const after = await capture('after');
     expect(before.equals(after), renderer + ' changed glyphs outside the updated row').toBe(true);
   });

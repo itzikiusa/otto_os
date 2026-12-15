@@ -1,3 +1,15 @@
+import type { Terminal } from '@xterm/xterm';
+
+/** Escape hatch: `localStorage['otto.term.renderer'] = 'dom'` forces the
+ *  DOM renderer everywhere (read once per load). */
+export const FORCE_DOM_RENDERER = (() => {
+  try {
+    return globalThis.localStorage?.getItem('otto.term.renderer') === 'dom';
+  } catch {
+    return false;
+  }
+})();
+
 // WebKit silently drops the oldest context above its per-window limit.
 // Leave room for other canvases. With software rasterization, six streaming
 // panes can instead starve the entire page. Use DOM while more than one pane is open.
@@ -19,4 +31,25 @@ export function softwareRendering(root: HTMLElement | undefined): boolean {
     // Some webviews refuse the optional extension.
   }
   return false;
+}
+
+// A web font finishing after fallback measurement can change both metrics
+// and glyphs under the same atlas key. Never clearTextureAtlas() on just
+// one renderer. xterm shares the texture but its cell coordinates are private.
+export function watchTerminalFonts(current: () => Terminal | null, refit: () => void) {
+  const fonts = globalThis.document?.fonts;
+  if (!fonts?.addEventListener) return;
+  const normalize = (name: string) => name.trim().toLowerCase().replace(/['"]/g, '');
+  const loaded = (event: FontFaceSetLoadEvent) => {
+    const term = current();
+    const stack = term?.options.fontFamily?.split(',').map(normalize);
+    if (!term || (event.fontfaces && !event.fontfaces.some(face => stack?.includes(normalize(face.family))))) return;
+    try {
+      const core = (term as unknown as { _core?: { _charSizeService?: { measure?: () => void } } })._core;
+      core?._charSizeService?.measure?.();
+    } catch { /* xterm private measurement hook unavailable */ }
+    refit();
+  };
+  fonts.addEventListener('loadingdone', loaded);
+  return () => fonts.removeEventListener('loadingdone', loaded);
 }

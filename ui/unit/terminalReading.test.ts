@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import type { Terminal } from '@xterm/xterm';
-import { captureReading, commandMarks, terminalText } from '../src/lib/components/terminalReading.ts';
+import { captureReading, commandMarks, readingRuns, terminalText } from '../src/lib/components/terminalReading.ts';
 import { terminalReply } from '../src/lib/components/terminalInput.ts';
 
 const { Terminal: XTerm } = createRequire(import.meta.url)('@xterm/xterm') as typeof import('@xterm/xterm');
@@ -84,5 +84,18 @@ test('xterm mode, color, size and status replies are passive, even for a focused
     for (const key of ['\x1b[1;2A', '\x1bOP', '\x1b[23~', '\x1b[200~a\x1b[201~', '\x1b[?2004;1$ytyped']) {
       assert.equal(terminalReply(key), false);
     }
+  } finally { t.dispose(); }
+});
+
+test('local reading keeps styles and whitespace across soft wraps, omits concealed text and preserves the source grid', async () => {
+  const t = new XTerm({ cols: 8, rows: 5, allowProposedApi: true });
+  try {
+    await write(t, '1234567 \x1b[1;38;2;12;34;56mabc\x1b[0m\r\n\x1b[8msecret\x1b[0m X\r\nlast');
+    const runs = readingRuns(t, 5);
+    assert.equal(runs.map(r => r.text).join(''), '1234567 abc\n       X\nlast');
+    assert.match(runs.find(r => r.text === 'abc')!.style, /rgb\(12,34,56\).*bold/);
+    assert.equal(terminalText(t), '1234567 abc\n       X\nlast');
+    assert.equal(t.cols, 8);
+    assert.equal(readingRuns(t, 2).map(r => r.text).join(''), 'last');
   } finally { t.dispose(); }
 });
