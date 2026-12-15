@@ -21,10 +21,8 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser, Tree};
 
 use super::eval::{
-    eval_binary, is_nontrivial_base_prefix, is_weak_hash_algorithm, parse_java_int,
-    parse_java_string, AbstractValue, Env, MethodAnalysis, SinkObservation, CWE_MASK_ALL_INJECTION,
-    CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF, CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI,
-    CWE_MASK_XSS,
+    eval_binary, is_nontrivial_base_prefix, parse_java_int, parse_java_string, AbstractValue, Env,
+    MethodAnalysis, SinkObservation, CWE_MASK_CODE, CWE_MASK_PATH, CWE_MASK_XSS,
 };
 use super::FileMethodAnalyses;
 
@@ -66,77 +64,19 @@ impl PolyLang {
     }
 
     pub(crate) fn might_contain_sink(self, src: &str) -> bool {
+        use super::frameworks;
         match self {
-            Self::Go => {
-                src.contains("exec.Command")
-                    || src.contains("Query(")
-                    || src.contains("Exec(")
-                    || src.contains("os.Open")
-                    || src.contains("os.ReadFile")
-                    || src.contains("ioutil.ReadFile")
-                    || src.contains("http.Redirect")
-                    || src.contains("md5.")
-                    || src.contains("sha1.")
-                    || src.contains("template.HTML(")
-                    || src.contains("fmt.Fprintf")
-            }
+            Self::Go => frameworks::go::might_contain_go_sink(src),
             Self::JavaScript | Self::TypeScript | Self::Tsx => {
-                src.contains("exec(")
-                    || src.contains("execSync(")
-                    || src.contains("eval(")
-                    || src.contains("innerHTML")
-                    || src.contains("dangerouslySetInnerHTML")
-                    || src.contains("bypassSecurityTrust")
-                    || src.contains("readFile")
-                    || src.contains("writeFile")
-                    || src.contains(".query(")
-                    || src.contains(".send(")
-                    || src.contains(".redirect(")
-                    || src.contains("createHash(")
+                frameworks::js_ts::might_contain_jsts_sink(src)
             }
             Self::Svelte => {
-                src.contains("{@html")
-                    || src.contains("innerHTML")
-                    || src.contains("eval(")
-                    || src.contains("document.write")
+                src.contains("{@html") || frameworks::js_ts::might_contain_jsts_sink(src)
             }
-            Self::Rust => {
-                src.contains("Command::new")
-                    || src.contains("fs::read")
-                    || src.contains("File::open")
-                    || src.contains("sqlx::query")
-                    || src.contains("Md5::")
-                    || src.contains("Sha1::")
-                    || src.contains("md5::compute")
-            }
-            Self::CSharp => {
-                src.contains("SqlCommand")
-                    || src.contains("Process.Start")
-                    || src.contains("File.ReadAllText")
-                    || src.contains("File.Open")
-                    || src.contains("Response.Write")
-                    || src.contains("Response.Redirect")
-                    || src.contains("MD5.Create")
-                    || src.contains("SHA1.Create")
-            }
-            Self::C | Self::Cpp => {
-                src.contains("system(")
-                    || src.contains("popen(")
-                    || src.contains("gets(")
-                    || src.contains("strcpy(")
-                    || src.contains("strcat(")
-                    || src.contains("sprintf(")
-                    || src.contains("fopen(")
-                    || src.contains("MD5(")
-                    || src.contains("SHA1(")
-            }
-            Self::Zig => {
-                src.contains("@setRuntimeSafety(false)")
-                    || src.contains("std.c.system")
-                    || src.contains("std.c.popen")
-                    || src.contains("Md5")
-                    || src.contains("Sha1")
-            }
+            Self::Rust => frameworks::rust::might_contain_rust_sink(src),
+            Self::CSharp => frameworks::csharp::might_contain_cs_sink(src),
+            Self::C | Self::Cpp => frameworks::c_cpp::might_contain_c_sink(src),
+            Self::Zig => frameworks::zig::might_contain_zig_sink(src),
         }
     }
 }
@@ -181,7 +121,7 @@ pub(crate) fn analyze_poly_source(
     prefilter_fns: bool,
 ) -> Option<FileMethodAnalyses> {
     if lang == PolyLang::Zig {
-        return Some(analyze_zig_source(source));
+        return Some(super::frameworks::zig::analyze_zig_framework_source(source));
     }
     if lang == PolyLang::Svelte {
         return Some(analyze_svelte_source(source, only_lines, prefilter_fns));
@@ -334,7 +274,7 @@ fn analyze_svelte_source(
             if !ev.analysis.incomplete {
                 for (k, v) in &env.vars {
                     if const_names.contains(k) && v.is_provably_safe_for(CWE_MASK_XSS) {
-                        if matches!(v, AbstractValue::Sanitized(_)) {
+                        if matches!(v, AbstractValue::Sanitized(_) | AbstractValue::SafeFor(_)) {
                             script_sanitized_vars.insert(k.clone());
                         } else {
                             script_clean_vars.insert(k.clone());
@@ -463,87 +403,6 @@ fn svelte_html_expr_is_safe(
     }
 }
 
-/// Deterministic Zig static verifier covering unsafe runtime-safety overrides,
-/// C shell execution (`std.c.system`/`popen`), and broken crypto hashes (`Md5`/`Sha1`),
-/// with simple constant `if (false)` dead-block awareness.
-fn analyze_zig_source(source: &str) -> FileMethodAnalyses {
-    let mut analysis = MethodAnalysis::default();
-    let total_lines = source.lines().count().max(1) as u64;
-    let mut dead_brace_depth: i32 = 0;
-
-    for (idx, line) in source.lines().enumerate() {
-        let line_no = idx as u64 + 1;
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if dead_brace_depth > 0 {
-            analysis.pruned_ranges.push((line_no, line_no));
-            for ch in trimmed.chars() {
-                if ch == '{' {
-                    dead_brace_depth += 1;
-                } else if ch == '}' {
-                    dead_brace_depth -= 1;
-                    if dead_brace_depth <= 0 {
-                        dead_brace_depth = 0;
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if trimmed.starts_with("if (false)") && trimmed.contains('{') {
-            dead_brace_depth = 1;
-            continue;
-        }
-        analysis.reachable_lines.insert(line_no);
-        if trimmed.contains("@setRuntimeSafety(false)") {
-            analysis.detected_sinks.push(SinkObservation {
-                line: line_no,
-                cwe: "CWE-703",
-                rule_id: "otto.verifier.zig.runtime-safety-disabled",
-                message: "Zig @setRuntimeSafety(false) disables bounds and overflow checks.",
-            });
-        }
-        if trimmed.contains("std.c.system(") || trimmed.contains("std.c.popen(") {
-            let is_const_only = trimmed
-                .split_once('(')
-                .and_then(|(_, r)| r.rsplit_once(')'))
-                .is_some_and(|(arg, _)| {
-                    let a = arg.trim();
-                    a.starts_with('"') && a.ends_with('"') && !a.contains('{')
-                });
-            let arg_val = if is_const_only {
-                AbstractValue::Clean
-            } else {
-                AbstractValue::Tainted
-            };
-            analysis
-                .line_sink_args
-                .entry((line_no, CWE_MASK_CMDI))
-                .or_default()
-                .push(arg_val.clone());
-            if arg_val.is_tainted_for(CWE_MASK_CMDI) {
-                analysis.detected_sinks.push(SinkObservation {
-                    line: line_no,
-                    cwe: "CWE-78",
-                    rule_id: "otto.verifier.zig.c-shell-exec",
-                    message: "Dynamic argument reaches std.c.system()/popen() shell execution.",
-                });
-            }
-        }
-        if trimmed.contains("std.crypto.hash.Md5") || trimmed.contains("std.crypto.hash.Sha1") {
-            analysis.detected_sinks.push(SinkObservation {
-                line: line_no,
-                cwe: "CWE-328",
-                rule_id: "otto.verifier.zig.weak-hash",
-                message: "Weak cryptographic hash (MD5/SHA-1) used in Zig.",
-            });
-        }
-    }
-    vec![((1, total_lines), analysis)]
-}
-
 fn is_function_node(kind: &str) -> bool {
     matches!(
         kind,
@@ -620,6 +479,19 @@ impl<'a> PolyEvaluator<'a> {
                 | "optional_parameter"
                 | "formal_parameter" => {
                     let txt = self.text(cur);
+                    if matches!(
+                        self.lang,
+                        PolyLang::JavaScript
+                            | PolyLang::TypeScript
+                            | PolyLang::Tsx
+                            | PolyLang::Svelte
+                    ) {
+                        for binding in
+                            super::frameworks::js_ts::jsts_source_destructured_bindings(txt)
+                        {
+                            env.vars.insert(binding, AbstractValue::Tainted);
+                        }
+                    }
                     let name = cur
                         .child_by_field_name("name")
                         .or_else(|| cur.child_by_field_name("pattern"))
@@ -629,13 +501,24 @@ impl<'a> PolyEvaluator<'a> {
                     if !name.is_empty()
                         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                     {
-                        // Mark web extractor parameters (Rust Axum `Query<...>` / `Path<...>` /
-                        // `Form<...>`) as tainted; keep CLI `argv` as Unknown so ordinary CLI
-                        // programs do not trigger High findings.
-                        let is_web_extractor = txt.contains("Query<")
-                            || txt.contains("Path<")
-                            || txt.contains("Form<");
-                        let val = if is_web_extractor {
+                        let is_framework_source = match self.lang {
+                            PolyLang::Rust => {
+                                let param_ty = cur
+                                    .child_by_field_name("type")
+                                    .map(|n| self.text(n))
+                                    .unwrap_or(txt);
+                                super::frameworks::rust::is_rust_source_param(param_ty)
+                            }
+                            PolyLang::CSharp => super::frameworks::csharp::is_cs_source_param(txt),
+                            PolyLang::JavaScript
+                            | PolyLang::TypeScript
+                            | PolyLang::Tsx
+                            | PolyLang::Svelte => {
+                                super::frameworks::js_ts::is_jsts_source_param(txt)
+                            }
+                            _ => false,
+                        };
+                        let val = if is_framework_source {
                             AbstractValue::Tainted
                         } else {
                             AbstractValue::Unknown
@@ -1101,6 +984,7 @@ impl<'a> PolyEvaluator<'a> {
             return false;
         };
         let ft = self.text(fn_node).trim();
+        let mname = ft.rsplit(['.', ':', '>']).next().unwrap_or(ft).trim();
         matches!(
             ft,
             "filepath.Clean"
@@ -1114,6 +998,14 @@ impl<'a> PolyEvaluator<'a> {
                 | "std::fs::canonicalize"
                 | "fs::canonicalize"
         ) || (self.lang == PolyLang::Rust && ft.ends_with(".canonicalize"))
+            || (matches!(
+                self.lang,
+                PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte
+            ) && super::frameworks::js_ts::is_jsts_path_normalizer(ft))
+            || (self.lang == PolyLang::CSharp
+                && super::frameworks::csharp::is_cs_path_normalizer(ft, mname))
+            || (matches!(self.lang, PolyLang::C | PolyLang::Cpp)
+                && super::frameworks::c_cpp::is_c_path_normalizer(ft, mname))
     }
 
     fn bind_var(
@@ -1462,16 +1354,25 @@ impl<'a> PolyEvaluator<'a> {
                     let rhs = self.eval_expr(r, env);
                     let ltxt = self.text(l);
                     let line = self.line_of(node);
-                    // DOM XSS sink: `el.innerHTML = tainted` / `el.outerHTML = tainted`
-                    if ltxt.ends_with(".innerHTML") || ltxt.ends_with(".outerHTML") {
-                        self.record_sink_args(line, CWE_MASK_XSS, std::slice::from_ref(&rhs));
-                        if rhs.is_tainted_for(CWE_MASK_XSS) {
-                            self.analysis.detected_sinks.push(SinkObservation {
+                    // Assignment sinks (`innerHTML`, `outerHTML`, `srcdoc`, Koa `ctx.body`,
+                    // `window.location`) via declarative JS/TS catalog.
+                    if matches!(
+                        self.lang,
+                        PolyLang::JavaScript
+                            | PolyLang::TypeScript
+                            | PolyLang::Tsx
+                            | PolyLang::Svelte
+                    ) {
+                        if let Some(hit) =
+                            super::frameworks::js_ts::match_jsts_assignment_sink(ltxt, self.text(r))
+                        {
+                            self.record_poly_framework_hit(
                                 line,
-                                cwe: "CWE-79",
-                                rule_id: "otto.verifier.js.dom-xss-innerhtml",
-                                message: "Tainted data assigned directly to innerHTML/outerHTML.",
-                            });
+                                hit,
+                                None,
+                                std::slice::from_ref(&rhs),
+                                true,
+                            );
                         }
                     }
                     if l.kind() == "identifier" {
@@ -1497,6 +1398,63 @@ impl<'a> PolyEvaluator<'a> {
             }
             "call_expression" | "invocation_expression" | "macro_invocation" => {
                 self.eval_call(node, env)
+            }
+            "jsx_attribute" => {
+                if matches!(
+                    self.lang,
+                    PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx
+                ) {
+                    let attr_name = node.named_child(0).map(|n| self.text(n)).unwrap_or("");
+                    if let Some(hit) =
+                        super::frameworks::js_ts::match_jsts_html_attr_sink(attr_name)
+                    {
+                        if let Some(val_n) = node.named_child(1) {
+                            let inner = if val_n.kind() == "jsx_expression" {
+                                val_n.named_child(0).unwrap_or(val_n)
+                            } else {
+                                val_n
+                            };
+                            let v = if inner.kind() == "object" {
+                                let mut acc: Option<AbstractValue> = None;
+                                let mut oc = inner.walk();
+                                for pair in inner.named_children(&mut oc) {
+                                    if pair.kind() == "pair" {
+                                        if let Some(pv) = pair.child_by_field_name("value") {
+                                            let ev = self.eval_expr(pv, env);
+                                            acc = Some(match acc {
+                                                Some(prev) => prev.join(&ev),
+                                                None => ev,
+                                            });
+                                        }
+                                    }
+                                }
+                                acc.unwrap_or(AbstractValue::Unknown)
+                            } else {
+                                self.eval_expr(inner, env)
+                            };
+                            self.record_poly_framework_hit(
+                                self.line_of(node),
+                                hit,
+                                None,
+                                std::slice::from_ref(&v),
+                                true,
+                            );
+                        }
+                    }
+                }
+                AbstractValue::Unknown
+            }
+            "jsx_element"
+            | "jsx_self_closing_element"
+            | "jsx_opening_element"
+            | "jsx_expression" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if !is_function_node(ch.kind()) {
+                        let _ = self.eval_expr(ch, env);
+                    }
+                }
+                AbstractValue::Unknown
             }
             "object_creation_expression" | "new_expression" => self.eval_new(node, env),
             "this" | "self" => AbstractValue::Unknown,
@@ -1566,27 +1524,29 @@ impl<'a> PolyEvaluator<'a> {
     fn is_member_source(&self, txt: &str) -> bool {
         match self.lang {
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
-                txt.starts_with("req.query")
-                    || txt.starts_with("req.body")
-                    || txt.starts_with("req.params")
-                    || txt.starts_with("req.headers")
-                    || txt.starts_with("req.cookies")
-                    || txt.starts_with("request.query")
-                    || txt.starts_with("request.body")
-                    || txt.starts_with("window.location")
-                    || txt.starts_with("document.location")
+                super::frameworks::js_ts::is_jsts_source_member(txt)
             }
-            PolyLang::Go => {
-                txt.contains(".URL.Query") || txt.contains(".FormValue") || txt.contains(".Header")
-            }
-            PolyLang::CSharp => {
-                txt.contains("Request.Query")
-                    || txt.contains("Request.Form")
-                    || txt.contains("Request.Headers")
-                    || txt.contains("Request.Cookies")
-            }
+            PolyLang::Go => super::frameworks::go::is_go_source_member(txt),
+            PolyLang::CSharp => super::frameworks::csharp::is_cs_source_member(txt),
             PolyLang::C | PolyLang::Cpp | PolyLang::Rust | PolyLang::Zig => false,
         }
+    }
+
+    fn raw_arg_texts(&self, arg_list: Option<Node<'a>>) -> Vec<&'a str> {
+        let Some(al) = arg_list else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut c = al.walk();
+        for ch in al.named_children(&mut c) {
+            let expr = if ch.kind() == "argument" {
+                ch.named_child(0).unwrap_or(ch)
+            } else {
+                ch
+            };
+            out.push(self.text(expr));
+        }
+        out
     }
 
     fn eval_new(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
@@ -1596,34 +1556,51 @@ impl<'a> PolyEvaluator<'a> {
             .or_else(|| node.child_by_field_name("constructor"))
             .map(|n| self.text(n))
             .unwrap_or("");
-        let args = self.eval_arg_list(node.child_by_field_name("arguments"), env);
+        let arg_node = node.child_by_field_name("arguments");
+        let args = self.eval_arg_list(arg_node, env);
+        let raw_args = self.raw_arg_texts(arg_node);
 
-        if self.lang == PolyLang::CSharp && ty.ends_with("SqlCommand") {
-            if let Some(sql) = args.first() {
-                self.record_sink_args(line, CWE_MASK_SQLI, std::slice::from_ref(sql));
-                if sql.is_tainted_for(CWE_MASK_SQLI) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-89",
-                        rule_id: "otto.verifier.csharp.sql-injection",
-                        message: "Tainted SQL command passed to SqlCommand constructor.",
-                    });
-                }
+        if self.lang == PolyLang::CSharp {
+            let short_ty = ty.rsplit('.').next().unwrap_or(ty).trim();
+            if let Some(hit) = super::frameworks::csharp::match_cs_sink(
+                ty,
+                short_ty,
+                Some(short_ty),
+                &args,
+                &raw_args,
+            ) {
+                self.record_poly_framework_hit(line, hit, None, &args, true);
             }
         }
         if matches!(
             self.lang,
-            PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx
-        ) && ty == "Function"
-        {
-            self.record_sink_args(line, CWE_MASK_CODE, &args);
-            if args.iter().any(|v| v.is_tainted_for(CWE_MASK_CODE)) {
-                self.analysis.detected_sinks.push(SinkObservation {
-                    line,
-                    cwe: "CWE-94",
-                    rule_id: "otto.verifier.js.code-injection",
-                    message: "Tainted input reaches dynamic Function() constructor.",
-                });
+            PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte
+        ) {
+            if ty == "Function" {
+                self.record_sink_args(line, CWE_MASK_CODE, &args);
+                if args.iter().any(|v| v.is_tainted_for(CWE_MASK_CODE)) {
+                    self.analysis.detected_sinks.push(SinkObservation {
+                        line,
+                        cwe: "CWE-94",
+                        rule_id: "otto.verifier.js.code-injection",
+                        message: "Tainted input reaches dynamic Function() constructor.",
+                    });
+                }
+            } else {
+                let short_ty = ty.rsplit('.').next().unwrap_or(ty).trim();
+                if let Some(hit) =
+                    super::frameworks::js_ts::match_jsts_sink(ty, short_ty, &args, self.text(node))
+                {
+                    self.record_poly_framework_hit(line, hit, None, &args, true);
+                }
+            }
+        }
+        if matches!(self.lang, PolyLang::C | PolyLang::Cpp) {
+            let short_ty = ty.rsplit(['.', ':']).next().unwrap_or(ty).trim();
+            if let Some(hit) =
+                super::frameworks::c_cpp::match_c_sink(ty, short_ty, &args, &raw_args)
+            {
+                self.record_poly_framework_hit(line, hit, None, &args, true);
             }
         }
         if args.iter().any(AbstractValue::is_any_tainted) {
@@ -1700,6 +1677,9 @@ impl<'a> PolyEvaluator<'a> {
             }
         });
         let args = self.eval_arg_list(raw_arg_node, env);
+        let raw_args = self.raw_arg_texts(raw_arg_node);
+        let raw_call_txt = self.text(node);
+        let is_macro = node.kind() == "macro_invocation";
 
         let recv_val = func_node
             .and_then(|f| {
@@ -1717,20 +1697,32 @@ impl<'a> PolyEvaluator<'a> {
             })
             .unwrap_or(AbstractValue::Unknown);
 
-        // 1. Check language-specific sinks.
-        self.check_poly_sink(line, func_txt, mname, &recv_val, &args, raw_arg_node);
+        // 1. Check language-specific sinks via the Carbon-audited 20+-framework catalogs.
+        self.check_poly_sink(
+            line,
+            func_txt,
+            mname,
+            &recv_val,
+            &args,
+            &raw_args,
+            raw_call_txt,
+            is_macro,
+        );
 
-        // 2. CWE-typed sanitizers per language.
+        // 2. CWE-typed sanitizers per language (preserving `Unknown -> Unknown` so sanitizing
+        //    an unknown value never triggers another CWE, and respecting multi-arg C sanitizers).
         if let Some(mask) = self.sanitizer_mask(func_txt, mname) {
-            let input = args.first().unwrap_or(&recv_val);
-            if input.is_always_safe() {
-                return AbstractValue::Clean;
-            }
-            return AbstractValue::Sanitized(mask);
+            let idx = if matches!(self.lang, PolyLang::C | PolyLang::Cpp) {
+                super::frameworks::c_cpp::c_sanitizer_input_index(func_txt, mname)
+            } else {
+                0
+            };
+            let input = args.get(idx).or_else(|| args.first()).unwrap_or(&recv_val);
+            return input.with_sanitized(mask);
         }
 
         // 3. Language-specific external input sources.
-        if self.is_source_call(func_txt, mname) {
+        if self.is_source_call(func_txt, mname, &raw_args) {
             return AbstractValue::Tainted;
         }
 
@@ -1793,437 +1785,123 @@ impl<'a> PolyEvaluator<'a> {
     }
 
     fn sanitizer_mask(&self, func_txt: &str, mname: &str) -> Option<u16> {
+        use super::frameworks;
         match self.lang {
-            PolyLang::Go => match func_txt {
-                "html.EscapeString" => Some(CWE_MASK_XSS),
-                "url.QueryEscape" | "url.PathEscape" => Some(CWE_MASK_CRLF | CWE_MASK_XSS),
-                "filepath.Base" | "path.Base" => Some(CWE_MASK_PATH),
-                _ => None,
-            },
+            PolyLang::Go => frameworks::go::go_sanitizer_mask(func_txt, mname),
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
-                if func_txt.contains("DOMPurify.sanitize")
-                    || matches!(mname, "escapeHtml" | "sanitizeHtml" | "xss")
-                {
-                    return Some(CWE_MASK_XSS);
-                }
-                if func_txt.ends_with(".basename") || mname == "basename" {
-                    return Some(CWE_MASK_PATH);
-                }
-                None
+                frameworks::js_ts::jsts_sanitizer_mask(func_txt, mname)
             }
-            PolyLang::CSharp => match mname {
-                "HtmlEncode" | "Encode"
-                    if func_txt.contains("Html") || func_txt.contains("WebUtility") =>
-                {
-                    Some(CWE_MASK_XSS)
-                }
-                "GetFileName" if func_txt.contains("Path") => Some(CWE_MASK_PATH),
-                _ => None,
-            },
-            PolyLang::Rust => {
-                // Only `Path::file_name` / `PathBuf::file_name` is a path sanitizer — never
-                // web multipart `Field::file_name()` which returns an attacker-supplied filename!
-                if mname == "file_name"
-                    && (func_txt.contains("Path::")
-                        || func_txt.contains("path.")
-                        || func_txt.contains("PathBuf"))
-                {
-                    Some(CWE_MASK_PATH)
-                } else {
-                    None
-                }
-            }
-            PolyLang::C | PolyLang::Cpp | PolyLang::Zig => None,
+            PolyLang::CSharp => frameworks::csharp::cs_sanitizer_mask(func_txt, mname),
+            PolyLang::Rust => frameworks::rust::rust_sanitizer_mask(func_txt, mname),
+            PolyLang::C | PolyLang::Cpp => frameworks::c_cpp::c_sanitizer_mask(func_txt, mname),
+            PolyLang::Zig => None,
         }
     }
 
-    fn is_source_call(&self, func_txt: &str, mname: &str) -> bool {
+    fn is_source_call(&self, func_txt: &str, mname: &str, raw_args: &[&str]) -> bool {
+        use super::frameworks;
         match self.lang {
-            PolyLang::Go => {
-                matches!(mname, "FormValue" | "PostFormValue" | "Cookie")
-                    || (func_txt.contains(".Query()") && mname == "Get")
-                    || (func_txt.contains(".Header") && mname == "Get")
-                    || (func_txt.contains("c.Query") || func_txt.contains("c.Param"))
-            }
+            PolyLang::Go => frameworks::go::is_go_source_call(func_txt, mname),
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
-                matches!(mname, "getHeader" | "header" | "param")
-                    && (func_txt.starts_with("req.") || func_txt.starts_with("request."))
+                frameworks::js_ts::is_jsts_source_call(func_txt, mname)
             }
-            PolyLang::Rust => false,
-            PolyLang::CSharp => func_txt.contains("Request.") && mname == "ReadFormAsync",
-            PolyLang::C | PolyLang::Cpp => mname == "gets",
+            PolyLang::Rust => frameworks::rust::is_rust_source_call(func_txt, mname),
+            PolyLang::CSharp => frameworks::csharp::is_cs_source_call(func_txt, mname),
+            PolyLang::C | PolyLang::Cpp => {
+                frameworks::c_cpp::is_c_source_call(func_txt, mname, raw_args)
+            }
             PolyLang::Zig => false,
         }
     }
 
+    fn record_poly_framework_hit(
+        &mut self,
+        line: u64,
+        hit: super::frameworks::FrameworkSinkHit,
+        recv: Option<&AbstractValue>,
+        args: &[AbstractValue],
+        allow_augment: bool,
+    ) {
+        if hit.scope == super::frameworks::SinkArgScope::Unconditional {
+            if allow_augment {
+                self.analysis.detected_sinks.push(SinkObservation {
+                    line,
+                    cwe: hit.cwe,
+                    rule_id: hit.rule_id,
+                    message: hit.message,
+                });
+            }
+            return;
+        }
+        let relevant = hit.relevant_args(recv, args);
+        if relevant.is_empty() {
+            return;
+        }
+        if hit.mask != 0 {
+            self.record_sink_args(line, hit.mask, &relevant);
+        }
+        if !allow_augment {
+            return;
+        }
+        let is_tainted = if hit.mask != 0 {
+            relevant.iter().any(|v| v.is_tainted_for(hit.mask))
+        } else {
+            relevant.iter().any(AbstractValue::is_any_tainted)
+        };
+        if is_tainted {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: hit.cwe,
+                rule_id: hit.rule_id,
+                message: hit.message,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_poly_sink(
         &mut self,
         line: u64,
         func_txt: &str,
         mname: &str,
-        _recv: &AbstractValue,
+        recv: &AbstractValue,
         args: &[AbstractValue],
-        raw_arg_node: Option<Node<'a>>,
+        raw_args: &[&str],
+        raw_call_txt: &str,
+        is_macro: bool,
     ) {
-        match self.lang {
+        use super::frameworks;
+        let hit = match self.lang {
             PolyLang::Go => {
-                if func_txt == "exec.Command" || func_txt == "exec.CommandContext" {
-                    self.record_sink_args(line, CWE_MASK_CMDI, args);
-                    if args.iter().any(|v| v.is_tainted_for(CWE_MASK_CMDI)) {
-                        self.analysis.detected_sinks.push(SinkObservation {
-                            line,
-                            cwe: "CWE-78",
-                            rule_id: "otto.verifier.go.command-injection",
-                            message: "Tainted argument reaches os/exec.Command.",
-                        });
-                    }
-                } else if matches!(
-                    mname,
-                    "Query" | "QueryRow" | "Exec" | "QueryContext" | "ExecContext"
-                ) {
-                    let sql_idx = if mname.ends_with("Context") { 1 } else { 0 };
-                    if let Some(sql) = args.get(sql_idx) {
-                        self.record_sink_args(line, CWE_MASK_SQLI, std::slice::from_ref(sql));
-                        if sql.is_tainted_for(CWE_MASK_SQLI) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-89",
-                                rule_id: "otto.verifier.go.sql-injection",
-                                message: "Tainted SQL query reaches database/sql execution.",
-                            });
-                        }
-                    }
-                } else if matches!(
-                    func_txt,
-                    "os.Open" | "os.ReadFile" | "os.Create" | "ioutil.ReadFile"
-                ) {
-                    if let Some(p) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_PATH, std::slice::from_ref(p));
-                        if p.is_tainted_for(CWE_MASK_PATH) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-22",
-                                rule_id: "otto.verifier.go.path-traversal",
-                                message: "Tainted path reaches Go filesystem API.",
-                            });
-                        }
-                    }
-                } else if func_txt == "http.Redirect" {
-                    if let Some(url) = args.get(2) {
-                        self.record_sink_args(line, CWE_MASK_REDIRECT, std::slice::from_ref(url));
-                        if url.is_tainted_for(CWE_MASK_REDIRECT) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-601",
-                                rule_id: "otto.verifier.go.open-redirect",
-                                message: "Tainted URL reaches http.Redirect.",
-                            });
-                        }
-                    }
-                } else if func_txt == "template.HTML"
-                    || (func_txt == "fmt.Fprintf"
-                        && raw_arg_node
-                            .and_then(|al| al.named_child(0))
-                            .is_some_and(|w| {
-                                let wt = self.text(w).trim();
-                                matches!(wt, "w" | "rw" | "resp" | "res" | "writer")
-                                    || wt.ends_with(".Writer")
-                                    || wt.ends_with("ResponseWriter")
-                            }))
-                {
-                    let relevant: Vec<AbstractValue> = args
-                        .iter()
-                        .skip(usize::from(func_txt == "fmt.Fprintf"))
-                        .cloned()
-                        .collect();
-                    self.record_sink_args(line, CWE_MASK_XSS, &relevant);
-                    if relevant.iter().any(|v| v.is_tainted_for(CWE_MASK_XSS)) {
-                        self.analysis.detected_sinks.push(SinkObservation {
-                            line,
-                            cwe: "CWE-79",
-                            rule_id: "otto.verifier.go.xss",
-                            message: "Tainted data written unescaped to HTTP/HTML output.",
-                        });
-                    }
-                } else if matches!(func_txt, "md5.New" | "md5.Sum" | "sha1.New" | "sha1.Sum") {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-328",
-                        rule_id: "otto.verifier.go.weak-hash",
-                        message: "Weak cryptographic hash (MD5/SHA-1) used in Go.",
-                    });
-                }
+                frameworks::go::match_go_sink(func_txt, mname, raw_args).or_else(|| {
+                    let imports_text_tpl = frameworks::go::go_imports_text_template(self.source);
+                    frameworks::go::match_go_text_template_exec(mname, raw_args, imports_text_tpl)
+                })
             }
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
-                // Only match child_process `exec`/`execSync` — never `RegExp.exec` (`/^\d+$/.exec(...)`)!
-                let is_child_process_exec = matches!(
-                    func_txt,
-                    "exec"
-                        | "execSync"
-                        | "child_process.exec"
-                        | "child_process.execSync"
-                        | "cp.exec"
-                        | "cp.execSync"
-                        | "childProcess.exec"
-                        | "childProcess.execSync"
-                );
-                if is_child_process_exec {
-                    if let Some(cmd) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_CMDI, std::slice::from_ref(cmd));
-                        if cmd.is_tainted_for(CWE_MASK_CMDI) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-78",
-                                rule_id: "otto.verifier.js.command-injection",
-                                message: "Tainted input reaches child_process shell execution.",
-                            });
-                        }
-                    }
-                } else if func_txt == "eval" {
-                    if let Some(code) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_CODE, std::slice::from_ref(code));
-                        if code.is_tainted_for(CWE_MASK_CODE) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-94",
-                                rule_id: "otto.verifier.js.code-injection",
-                                message: "Tainted input reaches dynamic eval().",
-                            });
-                        }
-                    }
-                } else if matches!(
-                    mname,
-                    "readFile"
-                        | "readFileSync"
-                        | "writeFile"
-                        | "writeFileSync"
-                        | "createReadStream"
-                ) {
-                    if let Some(p) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_PATH, std::slice::from_ref(p));
-                        if p.is_tainted_for(CWE_MASK_PATH) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-22",
-                                rule_id: "otto.verifier.js.path-traversal",
-                                message: "Tainted path reaches Node.js filesystem API.",
-                            });
-                        }
-                    }
-                } else if mname == "query" {
-                    if let Some(sql) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_SQLI, std::slice::from_ref(sql));
-                        if sql.is_tainted_for(CWE_MASK_SQLI) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-89",
-                                rule_id: "otto.verifier.js.sql-injection",
-                                message: "Tainted SQL reaches database query.",
-                            });
-                        }
-                    }
-                } else if mname.starts_with("bypassSecurityTrust")
-                    || (matches!(mname, "send" | "write")
-                        && (func_txt.starts_with("res.") || func_txt.starts_with("document.")))
-                {
-                    if let Some(html) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_XSS, std::slice::from_ref(html));
-                        if html.is_tainted_for(CWE_MASK_XSS) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-79",
-                                rule_id: "otto.verifier.js.xss",
-                                message:
-                                    "Tainted data reaches unsanitized HTML/Angular trust sink.",
-                            });
-                        }
-                    }
-                } else if mname == "redirect" && func_txt.starts_with("res.") {
-                    if let Some(url) = args.last() {
-                        self.record_sink_args(line, CWE_MASK_REDIRECT, std::slice::from_ref(url));
-                        if url.is_tainted_for(CWE_MASK_REDIRECT) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-601",
-                                rule_id: "otto.verifier.js.open-redirect",
-                                message: "Tainted URL reaches HTTP redirect.",
-                            });
-                        }
-                    }
-                } else if mname == "createHash" {
-                    if let Some(AbstractValue::ConstStr(alg)) = args.first() {
-                        if is_weak_hash_algorithm(alg) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-328",
-                                rule_id: "otto.verifier.js.weak-hash",
-                                message: "Weak cryptographic hash (MD5/SHA-1) passed to crypto.createHash.",
-                            });
-                        }
-                    }
-                }
+                frameworks::js_ts::match_jsts_sink(func_txt, mname, args, raw_call_txt)
             }
             PolyLang::Rust => {
-                if func_txt.ends_with("Command::new") || matches!(mname, "arg" | "args") {
-                    if let Some(a) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_CMDI, std::slice::from_ref(a));
-                        if a.is_tainted_for(CWE_MASK_CMDI) && func_txt.ends_with("Command::new") {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-78",
-                                rule_id: "otto.verifier.rust.command-injection",
-                                message: "Tainted binary reaches std::process::Command::new.",
-                            });
-                        }
-                    }
-                } else if matches!(
-                    func_txt,
-                    "std::fs::read"
-                        | "std::fs::read_to_string"
-                        | "fs::read"
-                        | "fs::read_to_string"
-                        | "File::open"
-                ) {
-                    if let Some(p) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_PATH, std::slice::from_ref(p));
-                        if p.is_tainted_for(CWE_MASK_PATH) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-22",
-                                rule_id: "otto.verifier.rust.path-traversal",
-                                message: "Tainted path reaches Rust filesystem API.",
-                            });
-                        }
-                    }
-                } else if func_txt.contains("md5::compute")
-                    || func_txt.contains("Md5::new")
-                    || func_txt.contains("Sha1::new")
-                {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-328",
-                        rule_id: "otto.verifier.rust.weak-hash",
-                        message: "Weak cryptographic hash (MD5/SHA-1) used in Rust.",
-                    });
-                }
+                frameworks::rust::match_rust_sink(func_txt, mname, raw_args, is_macro)
             }
             PolyLang::CSharp => {
-                if func_txt.ends_with("Process.Start") {
-                    self.record_sink_args(line, CWE_MASK_CMDI, args);
-                    if args.iter().any(|v| v.is_tainted_for(CWE_MASK_CMDI)) {
-                        self.analysis.detected_sinks.push(SinkObservation {
-                            line,
-                            cwe: "CWE-78",
-                            rule_id: "otto.verifier.csharp.command-injection",
-                            message: "Tainted argument reaches Process.Start.",
-                        });
-                    }
-                } else if matches!(
-                    func_txt,
-                    "File.ReadAllText" | "File.Open" | "File.OpenRead" | "File.WriteAllText"
-                ) {
-                    if let Some(p) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_PATH, std::slice::from_ref(p));
-                        if p.is_tainted_for(CWE_MASK_PATH) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-22",
-                                rule_id: "otto.verifier.csharp.path-traversal",
-                                message: "Tainted path reaches System.IO.File API.",
-                            });
-                        }
-                    }
-                } else if func_txt.ends_with("Response.Write") {
-                    if let Some(html) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_XSS, std::slice::from_ref(html));
-                        if html.is_tainted_for(CWE_MASK_XSS) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-79",
-                                rule_id: "otto.verifier.csharp.xss",
-                                message: "Tainted input written directly to HTTP Response.",
-                            });
-                        }
-                    }
-                } else if func_txt.ends_with("Response.Redirect") {
-                    if let Some(url) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_REDIRECT, std::slice::from_ref(url));
-                        if url.is_tainted_for(CWE_MASK_REDIRECT) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-601",
-                                rule_id: "otto.verifier.csharp.open-redirect",
-                                message: "Tainted URL reaches Response.Redirect.",
-                            });
-                        }
-                    }
-                } else if func_txt.contains("MD5.Create") || func_txt.contains("SHA1.Create") {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-328",
-                        rule_id: "otto.verifier.csharp.weak-hash",
-                        message: "Weak cryptographic hash (MD5/SHA-1) used in C#.",
-                    });
-                }
+                frameworks::csharp::match_cs_sink(func_txt, mname, None, args, raw_args)
             }
             PolyLang::C | PolyLang::Cpp => {
-                if matches!(mname, "system" | "popen") {
-                    if let Some(cmd) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_CMDI, std::slice::from_ref(cmd));
-                        if cmd.is_tainted_for(CWE_MASK_CMDI) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-78",
-                                rule_id: "otto.verifier.c.command-injection",
-                                message: "Tainted command reaches C/C++ system()/popen().",
-                            });
-                        }
-                    }
-                } else if mname == "gets" {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-120",
-                        rule_id: "otto.verifier.c.unbounded-gets",
-                        message: "gets() performs unbounded buffer read (classic buffer overflow).",
-                    });
-                } else if matches!(mname, "strcpy" | "strcat" | "sprintf") {
-                    let src_idx = if mname == "sprintf" { 2 } else { 1 };
-                    let relevant: Vec<AbstractValue> =
-                        args.iter().skip(src_idx.min(args.len())).cloned().collect();
-                    self.record_sink_args(line, CWE_MASK_ALL_INJECTION, &relevant);
-                    if relevant
-                        .iter()
-                        .any(|v| v.is_tainted_for(CWE_MASK_ALL_INJECTION))
-                    {
-                        self.analysis.detected_sinks.push(SinkObservation {
-                            line,
-                            cwe: "CWE-120",
-                            rule_id: "otto.verifier.c.unbounded-copy",
-                            message: "Tainted data reaches unbounded C string copy/format API.",
-                        });
-                    }
-                } else if mname == "fopen" {
-                    if let Some(p) = args.first() {
-                        self.record_sink_args(line, CWE_MASK_PATH, std::slice::from_ref(p));
-                        if p.is_tainted_for(CWE_MASK_PATH) {
-                            self.analysis.detected_sinks.push(SinkObservation {
-                                line,
-                                cwe: "CWE-22",
-                                rule_id: "otto.verifier.c.path-traversal",
-                                message: "Tainted path reaches fopen().",
-                            });
-                        }
-                    }
-                } else if matches!(mname, "MD5" | "SHA1" | "MD5_Init" | "SHA1_Init") {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-328",
-                        rule_id: "otto.verifier.c.weak-hash",
-                        message: "Weak cryptographic hash (MD5/SHA-1) used in C/C++.",
-                    });
-                }
+                frameworks::c_cpp::match_c_sink(func_txt, mname, args, raw_args)
             }
-            PolyLang::Zig => {}
+            PolyLang::Zig => None,
+        };
+        if let Some(hit) = hit {
+            // For Rust `.arg`/`.args`, always record `line_sink_args` for refutation safety
+            // (so `Command::new("git").args(["clone", url])` never gets refuted by the constant
+            // `"git"` binary), while scoping augmented CWE-78 detections to `Command::new` or
+            // shell invocations (`sh`/`bash`/`cmd`/`powershell`).
+            let allow_augment = !(self.lang == PolyLang::Rust
+                && hit.cwe == "CWE-78"
+                && matches!(mname, "arg" | "args")
+                && !is_rust_shell_chain(func_txt));
+            self.record_poly_framework_hit(line, hit, Some(recv), args, allow_augment);
         }
     }
 
@@ -2316,8 +1994,8 @@ impl<'a> PolyEvaluator<'a> {
         if let Some(target_expr) = extract_prefix_guard_target(txt) {
             if let Some((var, target_is_normalized)) = resolve_normalized_target(target_expr, env) {
                 if target_is_normalized {
-                    env.vars
-                        .insert(var.clone(), AbstractValue::Sanitized(CWE_MASK_PATH));
+                    let cur = env.get_var(&var);
+                    env.vars.insert(var, cur.with_sanitized(CWE_MASK_PATH));
                 }
             }
         }
@@ -2373,6 +2051,20 @@ fn extract_prefix_guard_target(txt: &str) -> Option<&str> {
 
 fn is_plain_ident(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_rust_shell_chain(func_txt: &str) -> bool {
+    func_txt.contains("\"sh\"")
+        || func_txt.contains("\"bash\"")
+        || func_txt.contains("\"dash\"")
+        || func_txt.contains("\"zsh\"")
+        || func_txt.contains("\"cmd\"")
+        || func_txt.contains("\"cmd.exe\"")
+        || func_txt.contains("\"powershell\"")
+        || func_txt.contains("\"pwsh\"")
+        || func_txt.contains("\"-c\"")
+        || func_txt.contains("\"/C\"")
+        || func_txt.contains("\"/c\"")
 }
 
 /// Resolves the variable name from a prefix guard's target expression and reports whether

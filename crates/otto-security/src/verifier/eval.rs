@@ -90,6 +90,9 @@ pub(crate) enum AbstractValue {
     /// Tainted input that passed through a CWE-specific sanitizer (safe ONLY for CWEs in mask,
     /// still Tainted for every other CWE!).
     Sanitized(u16),
+    /// Unknown (non-tainted) input that passed through a CWE-specific sanitizer (provably safe
+    /// ONLY for CWEs in mask, remains Unknown — never Tainted — for every other CWE!).
+    SafeFor(u16),
     /// Derived from an untrusted external source (HTTP request, env, stream, etc.).
     Tainted,
     /// Conservative top value for unmodeled control/data flow — NEVER refutes a finding.
@@ -104,7 +107,7 @@ impl AbstractValue {
             | Self::ConstBool(_)
             | Self::ConstStr(_)
             | Self::Clean => true,
-            Self::Sanitized(m) => cwe_mask != 0 && (*m & cwe_mask) == cwe_mask,
+            Self::Sanitized(m) | Self::SafeFor(m) => cwe_mask != 0 && (*m & cwe_mask) == cwe_mask,
             Self::Tainted | Self::Unknown => false,
         }
     }
@@ -132,6 +135,21 @@ impl AbstractValue {
         )
     }
 
+    /// Applies a CWE-typed sanitizer mask without fabricating taint on `Unknown` or `Clean` inputs.
+    pub(crate) fn with_sanitized(&self, mask: u16) -> Self {
+        match self {
+            Self::ConstInt(_)
+            | Self::ConstChar(_)
+            | Self::ConstBool(_)
+            | Self::ConstStr(_)
+            | Self::Clean => Self::Clean,
+            Self::Tainted => Self::Sanitized(mask),
+            Self::Sanitized(m) => Self::Sanitized(m | mask),
+            Self::SafeFor(m) => Self::SafeFor(m | mask),
+            Self::Unknown => Self::SafeFor(mask),
+        }
+    }
+
     pub(crate) fn join(&self, other: &Self) -> Self {
         if self == other {
             return self.clone();
@@ -139,7 +157,9 @@ impl AbstractValue {
         match (self, other) {
             (Self::Tainted, _) | (_, Self::Tainted) => Self::Tainted,
             (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
-            (Self::Sanitized(a), Self::Sanitized(b)) => {
+            (Self::Sanitized(a), Self::Sanitized(b))
+            | (Self::Sanitized(a), Self::SafeFor(b))
+            | (Self::SafeFor(b), Self::Sanitized(a)) => {
                 let both = a & b;
                 if both == 0 {
                     Self::Tainted
@@ -147,7 +167,16 @@ impl AbstractValue {
                     Self::Sanitized(both)
                 }
             }
+            (Self::SafeFor(a), Self::SafeFor(b)) => {
+                let both = a & b;
+                if both == 0 {
+                    Self::Unknown
+                } else {
+                    Self::SafeFor(both)
+                }
+            }
             (Self::Sanitized(m), _) | (_, Self::Sanitized(m)) => Self::Sanitized(*m),
+            (Self::SafeFor(m), _) | (_, Self::SafeFor(m)) => Self::SafeFor(*m),
             _ => Self::Clean,
         }
     }
@@ -532,8 +561,11 @@ impl<'a> MethodEvaluator<'a> {
                     if !name.is_empty() {
                         let simple = simple_type_name(&ty);
                         env.var_types.insert(name.clone(), simple.clone());
+                        let param_txt = self.text(child);
+                        let is_annotated_src =
+                            super::frameworks::java::is_annotated_source_param(param_txt);
                         env.vars.entry(name).or_insert_with(|| {
-                            if simple == "Cookie" {
+                            if simple == "Cookie" || is_annotated_src {
                                 AbstractValue::Tainted
                             } else {
                                 AbstractValue::Unknown
@@ -1805,8 +1837,16 @@ impl<'a> MethodEvaluator<'a> {
             AbstractValue::Unknown
         };
 
-        // 2. Check standard sinks on this invocation (records sink-relevant args + tainted detections).
-        self.check_method_sink(line, obj_txt, recv_class.as_deref(), mname, &args);
+        // 2. Check standard & framework sinks on this invocation (records sink-relevant args +
+        //    tainted detections).
+        self.check_method_sink(
+            line,
+            obj_txt,
+            recv_class.as_deref(),
+            mname,
+            &recv_val,
+            &args,
+        );
 
         // 2b. Assertion validation guards ONLY on well-known assertion helpers (never `BooleanUtils.isTrue`
         //     and never `org.junit.Assert.assertFalse`).
@@ -1824,13 +1864,16 @@ impl<'a> MethodEvaluator<'a> {
             }
         }
 
-        // 3. CWE-typed standard sanitizers (ESAPI, Spring HtmlUtils, OWASP Encoder, Commons, URLEncoder).
-        if let Some(sani_mask) = standard_sanitizer_mask(obj_txt, mname) {
-            let input = args.first().unwrap_or(&recv_val);
-            if input.is_always_safe() {
-                return AbstractValue::Clean;
-            }
-            return AbstractValue::Sanitized(sani_mask);
+        // 3. CWE-typed standard & framework sanitizers (ESAPI, Spring HtmlUtils, OWASP Encoder,
+        //    Commons, Guava, Jsoup, URLEncoder). Use `framework_sanitizer_input_index` so 2-arg
+        //    ESAPI calls like `encodeForSQL(codec, input)` inspect arg 1 instead of arg 0, and
+        //    preserve `Unknown -> Unknown` so sanitizing an unknown value never triggers another CWE.
+        if let Some(sani_mask) = standard_sanitizer_mask(obj_txt, mname)
+            .or_else(|| super::frameworks::java::framework_sanitizer_mask(obj_txt, mname))
+        {
+            let idx = super::frameworks::java::framework_sanitizer_input_index(mname);
+            let input = args.get(idx).or_else(|| args.first()).unwrap_or(&recv_val);
+            return input.with_sanitized(sani_mask);
         }
 
         // 3b. CRLF stripping via `replaceAll("[\r\n]", "")` — ONLY when the pattern is a character
@@ -1848,13 +1891,7 @@ impl<'a> MethodEvaluator<'a> {
                     && !repl.contains("\\r")
                     && !repl.contains("\\n");
                 if is_char_class && strips_cr && strips_lf && safe_repl {
-                    if recv_val.is_always_safe() {
-                        return AbstractValue::Clean;
-                    }
-                    return match recv_val {
-                        AbstractValue::Sanitized(m) => AbstractValue::Sanitized(m | CWE_MASK_CRLF),
-                        _ => AbstractValue::Sanitized(CWE_MASK_CRLF),
-                    };
+                    return recv_val.with_sanitized(CWE_MASK_CRLF);
                 }
             }
         }
@@ -1886,8 +1923,14 @@ impl<'a> MethodEvaluator<'a> {
             return AbstractValue::Unknown;
         }
 
-        // 6. Standard Servlet / JDK external input sources.
-        if is_external_source_call(recv_class.as_deref(), obj_txt, mname) {
+        // 6. Standard Servlet / JDK / Java framework external input sources.
+        if is_external_source_call(recv_class.as_deref(), obj_txt, mname)
+            || super::frameworks::java::is_framework_source_call(
+                recv_class.as_deref(),
+                obj_txt,
+                mname,
+            )
+        {
             return AbstractValue::Tainted;
         }
 
@@ -2389,6 +2432,49 @@ impl<'a> MethodEvaluator<'a> {
                     message: "Tainted data reaches ProcessBuilder command execution.",
                 });
             }
+            return;
+        }
+        if let Some(hit) = super::frameworks::java::match_framework_constructor_sink(ctor_ty, args)
+        {
+            self.record_framework_sink_hit(line, hit, None, args);
+        }
+    }
+
+    fn record_framework_sink_hit(
+        &mut self,
+        line: u64,
+        hit: super::frameworks::FrameworkSinkHit,
+        recv: Option<&AbstractValue>,
+        args: &[AbstractValue],
+    ) {
+        if hit.scope == super::frameworks::SinkArgScope::Unconditional {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: hit.cwe,
+                rule_id: hit.rule_id,
+                message: hit.message,
+            });
+            return;
+        }
+        let relevant = hit.relevant_args(recv, args);
+        if relevant.is_empty() {
+            return;
+        }
+        if hit.mask != 0 {
+            self.record_sink_args(line, hit.mask, &relevant);
+        }
+        let is_tainted = if hit.mask != 0 {
+            relevant.iter().any(|v| v.is_tainted_for(hit.mask))
+        } else {
+            relevant.iter().any(AbstractValue::is_any_tainted)
+        };
+        if is_tainted {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: hit.cwe,
+                rule_id: hit.rule_id,
+                message: hit.message,
+            });
         }
     }
 
@@ -2398,6 +2484,7 @@ impl<'a> MethodEvaluator<'a> {
         obj_txt: &str,
         recv_class: Option<&str>,
         mname: &str,
+        recv_val: &AbstractValue,
         args: &[AbstractValue],
     ) {
         if self.depth > 0 {
@@ -2514,7 +2601,8 @@ impl<'a> MethodEvaluator<'a> {
             || (matches!(
                 mname,
                 "query" | "queryForObject" | "queryForList" | "queryForRowSet" | "update"
-            ) && (low_obj.contains("jdbc") || recv_class.is_some_and(|c| c.contains("Jdbc"))));
+            ) && !low_obj.contains(".sql(")
+                && (low_obj.contains("jdbc") || recv_class.is_some_and(|c| c.contains("Jdbc"))));
         if is_sql_call {
             if let Some(sql_arg) = args.first() {
                 self.record_sink_args(line, CWE_MASK_SQLI, std::slice::from_ref(sql_arg));
@@ -2652,6 +2740,14 @@ impl<'a> MethodEvaluator<'a> {
                     });
                 }
             }
+            return;
+        }
+
+        // 12. Declarative Java framework catalog (21+ web/ORM/DB/NoSQL/template/HTTP frameworks).
+        if let Some(hit) =
+            super::frameworks::java::match_framework_sink(obj_txt, recv_class, mname, args)
+        {
+            self.record_framework_sink_hit(line, hit, Some(recv_val), args);
         }
     }
 
@@ -2848,12 +2944,11 @@ impl<'a> MethodEvaluator<'a> {
     }
 
     fn sanitize_var_for(&self, var: &str, mask: u16, env: &mut Env) {
-        let next = match env.vars.get(var) {
-            Some(v) if v.is_always_safe() => return,
-            Some(AbstractValue::Sanitized(existing)) => AbstractValue::Sanitized(*existing | mask),
-            _ => AbstractValue::Sanitized(mask),
-        };
-        env.vars.insert(var.to_owned(), next);
+        let cur = env.get_var(var);
+        if cur.is_always_safe() {
+            return;
+        }
+        env.vars.insert(var.to_owned(), cur.with_sanitized(mask));
     }
 }
 
@@ -3149,11 +3244,7 @@ fn eval_jdk_pure_method(
                     || obj_txt.contains("Paths.get")
                     || obj_txt.contains("Path.of")) =>
         {
-            if recv.is_always_safe() {
-                Some(AbstractValue::Clean)
-            } else {
-                Some(AbstractValue::Sanitized(CWE_MASK_PATH))
-            }
+            Some(recv.with_sanitized(CWE_MASK_PATH))
         }
         "getResource" | "getResourceAsStream" => {
             if args.iter().all(AbstractValue::is_always_safe) {
@@ -3283,7 +3374,7 @@ fn is_request_type(ty: &str) -> bool {
             | "HttpServletRequestWrapper"
             | "MultipartHttpServletRequest"
             | "Cookie"
-    )
+    ) || super::frameworks::java::is_framework_request_type(ty)
 }
 
 fn is_list_type(ty: &str) -> bool {

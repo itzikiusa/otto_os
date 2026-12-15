@@ -12,6 +12,7 @@
 //!    `.properties`-configured weak `MessageDigest` hashes).
 
 pub(crate) mod eval;
+pub(crate) mod frameworks;
 pub(crate) mod polyglot;
 pub(crate) mod python;
 
@@ -34,7 +35,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-3";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-4";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -42,7 +43,7 @@ pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-3";
 const DATAFLOW_CWES: &[&str] = &[
     "CWE-22", "CWE-23", "CWE-36", "CWE-78", "CWE-79", "CWE-80", "CWE-81", "CWE-83", "CWE-89",
     "CWE-90", "CWE-94", "CWE-95", "CWE-113", "CWE-120", "CWE-501", "CWE-502", "CWE-601", "CWE-611",
-    "CWE-643", "CWE-918",
+    "CWE-643", "CWE-918", "CWE-943",
 ];
 
 type MethodSpanAnalysis = ((u64, u64), MethodAnalysis);
@@ -327,7 +328,7 @@ fn is_refutable_finding(f: &Finding) -> bool {
 fn severity_for_cwe(cwe: &str) -> Severity {
     match cwe {
         "CWE-78" | "CWE-89" | "CWE-94" | "CWE-95" | "CWE-120" | "CWE-502" | "CWE-611"
-        | "CWE-22" => Severity::High,
+        | "CWE-22" | "CWE-918" | "CWE-943" => Severity::High,
         _ => Severity::Medium,
     }
 }
@@ -336,10 +337,11 @@ fn fix_for_cwe(cwe: &str) -> &'static str {
     match cwe {
         "CWE-328" | "CWE-327" => "Use SHA-256 or stronger cryptographic primitives (or pass usedforsecurity=False for non-security checksums).",
         "CWE-22" => "Canonicalize the resolved path and verify it stays within an explicit base directory before filesystem access.",
-        "CWE-89" => "Use parameterized queries or prepared statements instead of string concatenation.",
+        "CWE-89" | "CWE-943" => "Use parameterized queries or structured query builders instead of concatenating untrusted input.",
         "CWE-78" => "Avoid invoking a shell with untrusted input; pass arguments directly as an array and validate against an allowlist.",
         "CWE-79" => "Encode or sanitize untrusted data for the target HTML/DOM context before rendering.",
         "CWE-502" => "Use a safe loader (e.g. yaml.safe_load) and avoid deserializing untrusted input.",
+        "CWE-918" => "Validate outbound URLs against an explicit host/scheme allowlist and block private/loopback/metadata IP ranges.",
         _ => "Validate, sanitize, or parameterize untrusted input before passing it to sensitive APIs.",
     }
 }
@@ -366,6 +368,9 @@ fn all_sink_args_on_line_safe(analysis: &MethodAnalysis, line: u64, cwe_mask: u1
 }
 
 fn might_contain_target_sink(src: &str) -> bool {
+    if frameworks::java::might_contain_framework_sink(src) {
+        return true;
+    }
     let has_sink = src.contains("MessageDigest")
         || src.contains("setAttribute")
         || src.contains("putValue")
@@ -1097,7 +1102,7 @@ pub fn run() void {
             .any(|f| f.path == "tool.c" && f.cwe_ids.contains(&"CWE-78".into())));
         assert!(findings
             .iter()
-            .any(|f| f.path == "fast.zig" && f.cwe_ids.contains(&"CWE-703".into())));
+            .any(|f| f.path == "fast.zig" && f.cwe_ids.contains(&"CWE-120".into())));
         assert!(findings
             .iter()
             .any(|f| f.path == "fast.zig" && f.cwe_ids.contains(&"CWE-328".into())));
@@ -2120,5 +2125,277 @@ fn run(body: &str, url: &str) {
                 "Polyglot R2 vuln at {p}:{l} was wrongly refuted!"
             );
         }
+    }
+
+    #[test]
+    fn end_to_end_multi_language_frameworks_detect_vulns_and_keep_parameterized_safe() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Java: Spring Boot @RequestParam -> JdbcTemplate raw SQL (vuln) vs parameterized (safe) + SpEL (vuln)
+        std::fs::write(
+            dir.path().join("UserController.java"),
+            r#"
+class UserController {
+    void search(@RequestParam String q, @RequestParam int id, JdbcTemplate jdbc, SpelExpressionParser spel) {
+        jdbc.query("SELECT * FROM users WHERE name = '" + q + "'", rowMapper);
+        jdbc.query("SELECT * FROM users WHERE id = ?", q);
+        jdbc.query("SELECT * FROM users WHERE id = " + id, rowMapper);
+        spel.parseExpression(q);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // Python: FastAPI Query() -> SQLAlchemy text() raw (vuln) vs bound param (safe) + HTMLResponse (vuln) vs JSONResponse (safe)
+        std::fs::write(
+            dir.path().join("api.py"),
+            r#"
+from fastapi import FastAPI, Query
+from fastapi.responses import HTMLResponse, JSONResponse
+from sqlalchemy import text
+
+@app.get("/search")
+def search(session, q: str = Query(...)):
+    session.execute(text("SELECT * FROM items WHERE q = '" + q + "'"))
+    session.execute(text("SELECT * FROM items WHERE q = :q"), {"q": q})
+    return HTMLResponse("<b>" + q + "</b>")
+
+@app.get("/json")
+def safe_json(q: str = Query(...)):
+    return JSONResponse({"q": q})
+"#,
+        )
+        .unwrap();
+
+        // JS/TS: Express + Prisma $queryRawUnsafe (vuln) vs $queryRaw tagged (safe) + Drizzle sql.raw (vuln)
+        std::fs::write(
+            dir.path().join("routes.ts"),
+            r#"
+async function prismaHandler(req, res, prisma) {
+    const q = req.query.q;
+    await prisma.$queryRawUnsafe("SELECT * FROM u WHERE n = '" + q + "'");
+    await prisma.$queryRaw`SELECT * FROM u WHERE n = ${q}`;
+    res.json({ q });
+}
+async function drizzleHandler(req, db) {
+    const q = req.query.q;
+    await db.execute(sql.raw("SELECT * FROM u WHERE n = '" + q + "'"));
+}
+"#,
+        )
+        .unwrap();
+
+        // Go: Gin + GORM raw Where (vuln) vs parameterized Where (safe) + c.JSON (safe)
+        std::fs::write(
+            dir.path().join("handlers.go"),
+            r#"
+package main
+func handle(c *gin.Context, db *gorm.DB) {
+    q := c.Query("q")
+    db.Where("name = '" + q + "'")
+    db.Where("name = ?", q)
+    c.JSON(200, q)
+}
+"#,
+        )
+        .unwrap();
+
+        // Rust: Axum Query<P> -> Diesel sql_query (vuln) + Html (vuln) vs sqlx::query! macro (safe) + Json (safe)
+        std::fs::write(
+            dir.path().join("web.rs"),
+            r#"
+fn handler(params: Query<Params>, conn: &mut PgConnection) {
+    diesel::sql_query(format!("SELECT * FROM u WHERE n = '{}'", params.q));
+    sqlx::query!("SELECT * FROM u WHERE n = $1", params.q);
+    axum::response::Html(params.q);
+}
+"#,
+        )
+        .unwrap();
+
+        // C#: ASP.NET Core [FromQuery] -> EF Core FromSqlRaw (vuln) vs FromSqlInterpolated (safe)
+        std::fs::write(
+            dir.path().join("Ctrl.cs"),
+            r#"
+class Ctrl {
+    void Search([FromQuery] string q, [FromRoute] int id, DbSet<User> users) {
+        users.FromSqlRaw("SELECT * FROM Users WHERE Name = '" + q + "'");
+        users.FromSqlInterpolated($"SELECT * FROM Users WHERE Name = {q}");
+        users.FromSqlRaw("SELECT * FROM Users WHERE Id = " + id);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // C++: Qt QSqlQuery + libcurl
+        std::fs::write(
+            dir.path().join("svc.cpp"),
+            r#"
+void handle(QSqlQuery &q, HttpRequest &req) {
+    auto name = req.get_param_value("name");
+    q.exec("SELECT * FROM u WHERE n = '" + name + "'");
+    q.exec("SELECT * FROM u WHERE id = 1");
+}
+"#,
+        )
+        .unwrap();
+
+        // Zig: Zap + pg.zig raw allocPrint SQLi (vuln) vs parameterized query (safe)
+        std::fs::write(
+            dir.path().join("server.zig"),
+            r#"
+pub fn handle(r: zap.Request, conn: *pg.Conn, alloc: std.mem.Allocator) !void {
+    const q = r.getParamStr(alloc, "q", false);
+    const sql = try std.fmt.allocPrint(alloc, "SELECT * FROM u WHERE n = '{s}'", .{q});
+    _ = try conn.query(sql, .{});
+    _ = try conn.query("SELECT * FROM u WHERE n = $1", .{q});
+}
+"#,
+        )
+        .unwrap();
+
+        let mut findings = Vec::new();
+        let stats = verify_sast_findings(dir.path(), &mut findings, true);
+        assert!(
+            stats.augmented_findings >= 10,
+            "expected >=10 framework findings, got {stats:?}"
+        );
+
+        // Vulnerable lines MUST fire across ALL 8 file types!
+        assert!(findings.iter().any(|f| f.path == "UserController.java"
+            && f.line == Some(4)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "UserController.java"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-94".into())));
+        assert!(findings.iter().any(|f| f.path == "api.py"
+            && f.line == Some(8)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "api.py"
+            && f.line == Some(10)
+            && f.cwe_ids.contains(&"CWE-79".into())));
+        assert!(findings.iter().any(|f| f.path == "routes.ts"
+            && f.line == Some(4)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "routes.ts"
+            && f.line == Some(10)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "handlers.go"
+            && f.line == Some(5)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "web.rs"
+            && f.line == Some(3)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "web.rs"
+            && f.line == Some(5)
+            && f.cwe_ids.contains(&"CWE-79".into())));
+        assert!(findings.iter().any(|f| f.path == "Ctrl.cs"
+            && f.line == Some(4)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "svc.cpp"
+            && f.line == Some(4)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "server.zig"
+            && f.line == Some(5)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+
+        // Parameterized queries, coerced integer params, and JSON responses MUST NOT fire!
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "UserController.java" && matches!(f.line, Some(5) | Some(6))));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "api.py" && matches!(f.line, Some(9) | Some(14))));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "routes.ts" && matches!(f.line, Some(5) | Some(6))));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "handlers.go" && matches!(f.line, Some(6) | Some(7))));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "web.rs" && f.line == Some(4)));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "Ctrl.cs" && matches!(f.line, Some(5) | Some(6))));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "svc.cpp" && f.line == Some(5)));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "server.zig" && f.line == Some(6)));
+
+        // Carbon #53 soundness regressions:
+        // 1. Flask `Response(response=u); return resp` with Unknown `u` must NOT refute XSS.
+        // 2. Spring `jdbcClient.sql("SELECT " + u)\n.query(User.class)` must NOT refute SQLi.
+        // 3. `format_html("<b>{}</b>", u)` on Unknown `u` must NOT fabricate SQLi taint.
+        std::fs::write(
+            dir.path().join("flask_resp.py"),
+            r#"
+from flask import Flask, Response
+from django.utils.html import format_html
+
+@app.route("/x")
+def h(u, cursor):
+    resp = Response(response=u)
+    safe_h = format_html("<b>{}</b>", u)
+    cursor.execute(safe_h)
+    return resp
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("JdbcClientCase.java"),
+            r#"
+class JdbcClientCase {
+    void load(JdbcClient jdbcClient, String unknownQ) {
+        jdbcClient.sql("SELECT * FROM users WHERE name = " + unknownQ)
+            .query(User.class);
+    }
+}
+"#,
+        )
+        .unwrap();
+        let mut r53_findings = vec![
+            dummy_finding(dir.path(), "flask_resp.py", 10, "CWE-79"),
+            dummy_finding(dir.path(), "JdbcClientCase.java", 5, "CWE-89"),
+        ];
+        let r53_stats = verify_sast_findings(dir.path(), &mut r53_findings, true);
+        assert_eq!(r53_stats.refuted_safe_args, 0);
+        assert!(r53_findings
+            .iter()
+            .any(|f| f.path == "flask_resp.py" && f.line == Some(10)));
+        assert!(r53_findings
+            .iter()
+            .any(|f| f.path == "JdbcClientCase.java" && f.line == Some(5)));
+        // `format_html("<b>{}</b>", unknown)` must NOT fabricate SQLi taint on line 9!
+        assert!(!r53_findings.iter().any(|f| f.engine == "otto-verifier"
+            && f.path == "flask_resp.py"
+            && f.line == Some(9)));
+
+        // TSX `dangerouslySetInnerHTML={{ __html: ... }}`: tainted fires CWE-79, DOMPurify refutes!
+        std::fs::write(
+            dir.path().join("Card.tsx"),
+            r#"
+function VulnCard(req: any) {
+    return <div dangerouslySetInnerHTML={{ __html: req.query.bio }} />;
+}
+function SafeCard(req: any) {
+    return <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(req.query.bio) }} />;
+}
+"#,
+        )
+        .unwrap();
+        let mut tsx_findings = vec![dummy_finding(dir.path(), "Card.tsx", 6, "CWE-79")];
+        let tsx_stats = verify_sast_findings(dir.path(), &mut tsx_findings, true);
+        assert_eq!(tsx_stats.refuted_safe_args, 1);
+        assert!(tsx_findings.iter().any(|f| f.path == "Card.tsx"
+            && f.line == Some(3)
+            && f.cwe_ids.contains(&"CWE-79".into())));
+        assert!(!tsx_findings
+            .iter()
+            .any(|f| f.path == "Card.tsx" && f.line == Some(6)));
     }
 }

@@ -25,8 +25,8 @@ use tree_sitter::{Node, Parser, Tree};
 use super::eval::{
     eval_binary, is_nontrivial_base_prefix, is_weak_hash_algorithm, AbstractValue, Env, ListState,
     MapState, MethodAnalysis, SinkObservation, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF,
-    CWE_MASK_DESER, CWE_MASK_LDAPI, CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI,
-    CWE_MASK_TRUST, CWE_MASK_XPATHI, CWE_MASK_XSS, CWE_MASK_XXE,
+    CWE_MASK_DESER, CWE_MASK_LDAPI, CWE_MASK_PATH, CWE_MASK_TRUST, CWE_MASK_XPATHI, CWE_MASK_XSS,
+    CWE_MASK_XXE,
 };
 use super::FileMethodAnalyses;
 
@@ -49,6 +49,9 @@ pub(crate) fn parse_python(source: &str) -> Option<Tree> {
 }
 
 pub(crate) fn might_contain_py_sink(src: &str) -> bool {
+    if super::frameworks::python::might_contain_py_framework_sink(src) {
+        return true;
+    }
     src.contains("open(")
         || src.contains("subprocess")
         || src.contains("os.system")
@@ -164,14 +167,7 @@ impl<'a> PyEvaluator<'a> {
         if let Some(parent) = fn_node.parent() {
             if parent.kind() == "decorated_definition" {
                 let dec_txt = self.text(parent);
-                if dec_txt.contains(".route(")
-                    || dec_txt.contains(".get(")
-                    || dec_txt.contains(".post(")
-                    || dec_txt.contains(".put(")
-                    || dec_txt.contains(".delete(")
-                    || dec_txt.contains("@route(")
-                    || dec_txt.contains("@api_view")
-                {
+                if super::frameworks::python::is_py_route_decorator(dec_txt) {
                     self.is_route_handler = true;
                 }
             }
@@ -189,7 +185,13 @@ impl<'a> PyEvaluator<'a> {
                     _ => "",
                 };
                 if !name.is_empty() && name != "self" && name != "cls" {
-                    env.vars.insert(name.to_owned(), AbstractValue::Unknown);
+                    let val =
+                        if super::frameworks::python::is_py_annotated_source_param(self.text(ch)) {
+                            AbstractValue::Tainted
+                        } else {
+                            AbstractValue::Unknown
+                        };
+                    env.vars.insert(name.to_owned(), val);
                 }
             }
         }
@@ -992,6 +994,9 @@ impl<'a> PyEvaluator<'a> {
         {
             return AbstractValue::Tainted;
         }
+        if super::frameworks::python::is_py_framework_source_attr(self.text(node)) {
+            return AbstractValue::Tainted;
+        }
         // Known read-only OS/path separator constants only; never blanket-mark all uppercase
         // attributes (e.g. `req.GET`, `request.FILES`) or arbitrary `os.*`/`sys.*` (`sys.stdin`) Clean.
         if obj_txt == "os"
@@ -1491,6 +1496,11 @@ impl<'a> PyEvaluator<'a> {
                         kw_args.insert(k, v);
                     }
                 } else {
+                    if pos_args.is_empty() {
+                        // Expose raw positional arg 0 under reserved key `"#0"` for PyMongo
+                        // `$where`/`$function` filter inspection without colliding with Python kwargs.
+                        kw_raw.insert("#0".to_owned(), self.text(ch).to_owned());
+                    }
                     if ch.kind() == "identifier" {
                         let aname = self.text(ch);
                         if env.lists.contains_key(aname) || env.maps.contains_key(aname) {
@@ -1552,9 +1562,9 @@ impl<'a> PyEvaluator<'a> {
             .map(|o| self.eval_expr(o, env))
             .unwrap_or(AbstractValue::Unknown);
 
-        // 2. Check standard Python/Flask/Django sinks (using pre-escape argument values so
+        // 2. Check standard & framework Python sinks (using pre-escape argument values so
         //    e.g. `subprocess.run(cmd)` sees `cmd`'s evaluated elements before widening).
-        self.check_py_sink(
+        let matched_xss_sink = self.check_py_sink(
             line, func_txt, obj_txt, mname, &recv_val, &pos_args, &kw_args, &kw_raw,
         );
 
@@ -1576,41 +1586,66 @@ impl<'a> PyEvaluator<'a> {
             }
         }
 
-        // 3. CWE-typed standard sanitizers (only return `Sanitized` on actually tainted input,
-        //    and `Unknown` on unknown input so sanitizing an unknown value never triggers another CWE).
-        if let Some(mask) = py_sanitizer_mask(func_txt, mname) {
+        // 3. CWE-typed standard & framework sanitizers (only return `Sanitized` on actually
+        //    tainted input, and `Unknown` on unknown input so sanitizing an unknown value never
+        //    triggers another CWE).
+        if let Some(mask) = py_sanitizer_mask(func_txt, mname)
+            .or_else(|| super::frameworks::python::py_framework_sanitizer_mask(func_txt, mname))
+        {
             let input = pos_args.first().unwrap_or(&recv_val);
-            if input.is_always_safe() {
-                return AbstractValue::Clean;
-            }
-            if input.is_any_tainted() {
-                return AbstractValue::Sanitized(mask);
-            }
-            return AbstractValue::Unknown;
+            return input.with_sanitized(mask);
         }
 
-        // 3b. Auto-escaping Django/Flask template & JSON/redirect response builders:
-        //     `render(request, "tpl.html", ctx)`, `render_template("tpl.html", ...)`, `jsonify(...)`,
-        //     `JsonResponse(...)`, `redirect(...)` do not return raw unescaped HTML (passing
-        //     `request` as arg 0 to Django `render` must never trigger reflected XSS on `return`).
-        if matches!(
-            func_txt,
-            "render"
-                | "django.shortcuts.render"
-                | "render_template"
-                | "flask.render_template"
-                | "jsonify"
-                | "flask.jsonify"
-                | "JsonResponse"
-                | "redirect"
-                | "flask.redirect"
-                | "HttpResponseRedirect"
-        ) {
-            return AbstractValue::Sanitized(CWE_MASK_XSS);
+        // 3a. Django `format_html(fmt, *args)` / `format_html_join(sep, fmt, args)`:
+        //     only sanitized when the format-string template itself is provably safe, without
+        //     fabricating phantom taint when all inputs are Clean or Unknown.
+        if mname == "format_html" && pos_args.first().is_some_and(AbstractValue::is_always_safe) {
+            let folded = pos_args
+                .iter()
+                .skip(1)
+                .chain(kw_args.values())
+                .fold(AbstractValue::Clean, |a, b| a.join(b));
+            return folded.with_sanitized(CWE_MASK_XSS);
+        }
+        if mname == "format_html_join" && pos_args.get(1).is_some_and(AbstractValue::is_always_safe)
+        {
+            let folded = pos_args
+                .iter()
+                .skip(2)
+                .chain(kw_args.values())
+                .fold(AbstractValue::Clean, |a, b| a.join(b));
+            return folded.with_sanitized(CWE_MASK_XSS);
         }
 
-        // 4. External input sources.
-        if is_py_source_call(func_txt, obj_txt, mname) {
+        // 3b. Auto-escaping template & JSON/redirect response builders:
+        //     - Never apply when `check_py_sink` matched an XSS sink on this call.
+        //     - Bare `Response(...)` is treated as safe ONLY when Django REST Framework is
+        //       imported OR an explicit non-HTML content_type/mimetype/media_type is passed
+        //       (preventing Flask/Starlette `Response(response=unknown)` from falsely refuting XSS!).
+        let is_bare_response = func_txt == "Response";
+        let bare_response_is_safe = !is_bare_response
+            || self.imports.iter().any(|i| i.contains("rest_framework"))
+            || ["content_type", "mimetype", "media_type"].iter().any(|k| {
+                kw_raw.get(*k).is_some_and(|v| {
+                    let lv = v.to_ascii_lowercase();
+                    !lv.contains("html") && !lv.contains("xml") && !lv.contains("svg")
+                })
+            });
+        if !matched_xss_sink
+            && bare_response_is_safe
+            && super::frameworks::python::is_py_safe_response_call(func_txt)
+        {
+            let folded = pos_args
+                .iter()
+                .chain(kw_args.values())
+                .fold(AbstractValue::Clean, |a, b| a.join(b));
+            return folded.with_sanitized(CWE_MASK_XSS);
+        }
+
+        // 4. External input sources (built-in + 26-framework catalog).
+        if is_py_source_call(func_txt, obj_txt, mname)
+            || super::frameworks::python::is_py_framework_source_call(func_txt, obj_txt, mname)
+        {
             return AbstractValue::Tainted;
         }
 
@@ -1755,7 +1790,77 @@ impl<'a> PyEvaluator<'a> {
         pos_args: &[AbstractValue],
         kw_args: &HashMap<String, AbstractValue>,
         kw_raw: &HashMap<String, String>,
+    ) -> bool {
+        if self.check_py_builtin_sink(
+            line, func_txt, obj_txt, mname, recv_val, pos_args, kw_args, kw_raw,
+        ) {
+            return false;
+        }
+        if let Some(hit) = super::frameworks::python::match_py_framework_sink(
+            func_txt,
+            obj_txt,
+            mname,
+            pos_args,
+            kw_args,
+            kw_raw,
+            &self.imports,
+        ) {
+            self.record_py_framework_hit(line, hit, Some(recv_val), pos_args);
+            return hit.cwe == "CWE-79";
+        }
+        false
+    }
+
+    fn record_py_framework_hit(
+        &mut self,
+        line: u64,
+        hit: super::frameworks::FrameworkSinkHit,
+        recv: Option<&AbstractValue>,
+        pos_args: &[AbstractValue],
     ) {
+        if hit.scope == super::frameworks::SinkArgScope::Unconditional {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: hit.cwe,
+                rule_id: hit.rule_id,
+                message: hit.message,
+            });
+            return;
+        }
+        let relevant = hit.relevant_args(recv, pos_args);
+        if relevant.is_empty() {
+            return;
+        }
+        if hit.mask != 0 {
+            self.record_sink_args(line, hit.mask, &relevant);
+        }
+        let is_tainted = if hit.mask != 0 {
+            relevant.iter().any(|v| v.is_tainted_for(hit.mask))
+        } else {
+            relevant.iter().any(AbstractValue::is_any_tainted)
+        };
+        if is_tainted {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: hit.cwe,
+                rule_id: hit.rule_id,
+                message: hit.message,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_py_builtin_sink(
+        &mut self,
+        line: u64,
+        func_txt: &str,
+        obj_txt: &str,
+        mname: &str,
+        recv_val: &AbstractValue,
+        pos_args: &[AbstractValue],
+        kw_args: &HashMap<String, AbstractValue>,
+        kw_raw: &HashMap<String, String>,
+    ) -> bool {
         // 1. Path traversal (CWE-22): `open` / `codecs.open` / `io.open`, plus `Path` I/O methods
         //    (`read_text`, `read_bytes`, `write_text`, `write_bytes`, `p.open()`). `Path(...)`
         //    itself is a taint-carrying path builder value, NOT a sink!
@@ -1771,14 +1876,29 @@ impl<'a> PyEvaluator<'a> {
                     });
                 }
             }
-            return;
+            return true;
         }
         if !obj_txt.is_empty()
             && matches!(
                 mname,
                 "read_text" | "read_bytes" | "write_text" | "write_bytes" | "open"
             )
-            && !matches!(obj_txt, "codecs" | "io" | "os" | "urllib" | "webbrowser")
+            && !matches!(
+                obj_txt,
+                "codecs"
+                    | "io"
+                    | "os"
+                    | "urllib"
+                    | "webbrowser"
+                    | "aiofiles"
+                    | "gzip"
+                    | "bz2"
+                    | "lzma"
+                    | "tarfile"
+                    | "shelve"
+                    | "dbm"
+                    | "wave"
+            )
         {
             self.record_sink_args(line, CWE_MASK_PATH, std::slice::from_ref(recv_val));
             if recv_val.is_tainted_for(CWE_MASK_PATH) {
@@ -1789,7 +1909,7 @@ impl<'a> PyEvaluator<'a> {
                     message: "Tainted pathlib.Path reaches filesystem I/O API.",
                 });
             }
-            return;
+            return true;
         }
 
         // 2. Command Injection (CWE-78): os.system / os.popen / subprocess.*
@@ -1811,7 +1931,7 @@ impl<'a> PyEvaluator<'a> {
                     });
                 }
             }
-            return;
+            return true;
         }
 
         // 3. Code Injection (CWE-94/95): eval / exec
@@ -1827,7 +1947,7 @@ impl<'a> PyEvaluator<'a> {
                     });
                 }
             }
-            return;
+            return true;
         }
 
         // 4. Deserialization (CWE-502): pickle.loads / yaml.load / marshal.loads
@@ -1850,26 +1970,12 @@ impl<'a> PyEvaluator<'a> {
                     });
                 }
             }
-            return;
+            return true;
         }
 
-        // 5. SQL Injection (CWE-89): cursor.execute / executemany
-        if matches!(mname, "execute" | "executemany") && !obj_txt.is_empty() {
-            if let Some(sql) = pos_args.first() {
-                self.record_sink_args(line, CWE_MASK_SQLI, std::slice::from_ref(sql));
-                if sql.is_tainted_for(CWE_MASK_SQLI) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-89",
-                        rule_id: "otto.verifier.python.sql-injection",
-                        message: "Tainted SQL statement reaches database execution.",
-                    });
-                }
-            }
-            return;
-        }
-
-        // 6. XPath Injection (CWE-643): lxml.etree.XPath(q) / .xpath(q)
+        // 5. XPath Injection (CWE-643): lxml.etree.XPath(q) / .xpath(q)
+        //    (SQL `execute`/`executemany` and `redirect` are handled by `frameworks::python`
+        //    so `executor.execute(...)` exemptions and keyword arguments work cleanly.)
         if mname == "XPath" || mname == "xpath" {
             if let Some(q) = pos_args.first() {
                 self.record_sink_args(line, CWE_MASK_XPATHI, std::slice::from_ref(q));
@@ -1882,10 +1988,10 @@ impl<'a> PyEvaluator<'a> {
                     });
                 }
             }
-            return;
+            return true;
         }
 
-        // 7. LDAP Injection (CWE-90): ldap.search_s / search
+        // 6. LDAP Injection (CWE-90): ldap.search_s / search
         if matches!(mname, "search_s" | "search_ext_s") {
             let relevant: Vec<AbstractValue> = pos_args.iter().take(3).cloned().collect();
             self.record_sink_args(line, CWE_MASK_LDAPI, &relevant);
@@ -1897,50 +2003,12 @@ impl<'a> PyEvaluator<'a> {
                     message: "Tainted filter reaches LDAP directory search.",
                 });
             }
-            return;
+            return true;
         }
 
-        // 8. Open Redirect (CWE-601): flask.redirect(url)
-        if func_txt == "redirect" || func_txt == "flask.redirect" {
-            if let Some(url) = pos_args.first() {
-                self.record_sink_args(line, CWE_MASK_REDIRECT, std::slice::from_ref(url));
-                if url.is_tainted_for(CWE_MASK_REDIRECT) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-601",
-                        rule_id: "otto.verifier.python.open-redirect",
-                        message: "Tainted URL reaches HTTP redirect.",
-                    });
-                }
-            }
-            return;
-        }
-
-        // 9. XSS / SSTI (CWE-79): render_template_string / make_response / HttpResponse
-        if matches!(
-            func_txt,
-            "render_template_string"
-                | "flask.render_template_string"
-                | "make_response"
-                | "HttpResponse"
-                | "django.http.HttpResponse"
-        ) {
-            if let Some(body) = pos_args.first() {
-                self.record_sink_args(line, CWE_MASK_XSS, std::slice::from_ref(body));
-                if body.is_tainted_for(CWE_MASK_XSS) {
-                    self.analysis.detected_sinks.push(SinkObservation {
-                        line,
-                        cwe: "CWE-79",
-                        rule_id: "otto.verifier.python.reflected-xss",
-                        message: "Tainted content reaches HTTP response rendering.",
-                    });
-                }
-            }
-            return;
-        }
-
-        // 10. Weak cryptographic hash (CWE-328): hashlib.md5 / hashlib.sha1 / hashlib.new("md5")
-        //     Honor `usedforsecurity=False`.
+        // 9. Weak cryptographic hash (CWE-328): hashlib.md5 / hashlib.sha1 / hashlib.new("md5")
+        //    Honor `usedforsecurity=False`. (XSS/SSTI/Response sinks are handled with full
+        //    framework precision in `frameworks::python::match_py_framework_sink`.)
         let non_security_hash = matches!(
             kw_args.get("usedforsecurity"),
             Some(AbstractValue::ConstBool(false))
@@ -1952,7 +2020,7 @@ impl<'a> PyEvaluator<'a> {
                 rule_id: "otto.verifier.python.weak-hash",
                 message: "Weak cryptographic hash algorithm (MD5/SHA-1) used.",
             });
-            return;
+            return true;
         }
         if func_txt == "hashlib.new" && !non_security_hash {
             if let Some(AbstractValue::ConstStr(alg)) = pos_args.first() {
@@ -1965,10 +2033,10 @@ impl<'a> PyEvaluator<'a> {
                     });
                 }
             }
-            return;
+            return true;
         }
 
-        // 11. Insecure Cookie (CWE-614): response.set_cookie(..., secure=False)
+        // 10. Insecure Cookie (CWE-614): response.set_cookie(..., secure=False)
         if mname == "set_cookie" {
             if let Some(AbstractValue::ConstBool(false)) = kw_args.get("secure") {
                 self.analysis.detected_sinks.push(SinkObservation {
@@ -1978,10 +2046,10 @@ impl<'a> PyEvaluator<'a> {
                     message: "Cookie is explicitly configured with secure=False.",
                 });
             }
-            return;
+            return true;
         }
 
-        // 12. XXE (CWE-611): lxml.etree.parse / fromstring (stdlib xml.etree disables external
+        // 11. XXE (CWE-611): lxml.etree.parse / fromstring (stdlib xml.etree disables external
         //     entities by default and is NOT vulnerable to XXE).
         let is_lxml = obj_txt.contains("lxml")
             || (obj_txt.contains("etree") && self.imports.iter().any(|i| i.contains("lxml")));
@@ -1997,7 +2065,9 @@ impl<'a> PyEvaluator<'a> {
                     });
                 }
             }
+            return true;
         }
+        false
     }
 
     fn apply_guard_refinements(&mut self, mut cond: Node<'a>, mut holds: bool, env: &mut Env) {
@@ -2049,10 +2119,9 @@ impl<'a> PyEvaluator<'a> {
                         if let Some(o) = f.child_by_field_name("object") {
                             let otxt = self.text(o);
                             if o.kind() == "identifier" && env.normalized_vars.contains(otxt) {
-                                env.vars.insert(
-                                    otxt.to_owned(),
-                                    AbstractValue::Sanitized(CWE_MASK_PATH),
-                                );
+                                let cur = env.get_var(otxt);
+                                env.vars
+                                    .insert(otxt.to_owned(), cur.with_sanitized(CWE_MASK_PATH));
                             }
                         }
                     }
