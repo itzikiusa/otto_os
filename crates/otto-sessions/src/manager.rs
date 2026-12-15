@@ -1095,6 +1095,10 @@ pub struct SessionManager {
     /// Only the tiny watch receiver is kept, never the handle (its emulator
     /// and ring must be freed by the suspend).
     retiring: Arc<DashMap<Id, tokio::sync::watch::Receiver<Option<i32>>>>,
+    /// Wall-clock time when the daemon observed this session's previous PTY
+    /// child exit. Lets Codex quick-resume skip the blind 750 ms settle sleep
+    /// when the rollout file was not touched after our own child exited.
+    confirmed_exits: Arc<DashMap<Id, std::time::SystemTime>>,
     /// Serializes the best-effort `meta.pty_cols/pty_rows` writes of
     /// [`Self::resize_pty`] so they can never land out of order.
     size_persist: Arc<tokio::sync::Mutex<()>>,
@@ -1248,6 +1252,7 @@ impl SessionManager {
             suspend_hold: Arc::new(DashMap::new()),
             passive_resume: Arc::new(DashMap::new()),
             retiring: Arc::new(DashMap::new()),
+            confirmed_exits: Arc::new(DashMap::new()),
             size_persist: Arc::new(tokio::sync::Mutex::new(())),
             size_persist_pending: Arc::new(DashMap::new()),
             spawn_watches: Arc::new(DashMap::new()),
@@ -2218,10 +2223,9 @@ impl SessionManager {
             crate::accounts::validate_account(&spec, account)?;
             meta["account_label"] = account.label.clone().into();
         }
-        let project_context = self.repo.project_context(&ws.id, &meta).await?;
-        let session = self
+        let (session, project_context) = self
             .repo
-            .create(NewSession {
+            .create_with_project_context(NewSession {
                 workspace_id: ws.id.clone(),
                 kind: req.kind,
                 provider,
@@ -2245,48 +2249,28 @@ impl SessionManager {
         // The cwd must exist (a missing dir makes the child fall back to
         // $HOME) and agent CLIs should already trust the workspace folder.
         let _ = std::fs::create_dir_all(&session.cwd);
-        if session.kind == SessionKind::Agent {
-            // The legacy trust helper writes default CLI homes. Named profiles
-            // let their native CLI/prompt guard persist trust in their own home.
-            if account.is_none() {
-                let fam = self.cli_family(&session.provider);
-                let cdir = self.claude_config_dir_for(&session.provider);
-                crate::trust::ensure_trusted_with_claude_dir_async(&fam, &session.cwd, cdir).await;
-            }
-            // Otto's first-party read-only tool server: when the workspace has
-            // opted in (`otto_mcp_enabled`), mint a per-session token; the
-            // launcher entry itself lands via the reconcile below. Opt-in,
-            // best-effort — never blocks spawn.
-            let otto_tools = self.maybe_enable_otto_tools(&session).await;
+        let ide_env = if session.kind == SessionKind::Agent {
+            let trust_fut = async {
+                if account.is_none() {
+                    let fam = self.cli_family(&session.provider);
+                    let cdir = self.claude_config_dir_for(&session.provider);
+                    crate::trust::ensure_trusted_with_claude_dir_async(&fam, &session.cwd, cdir)
+                        .await;
+                }
+            };
+            let ((), otto_tools, ide_env) = tokio::join!(
+                trust_fut,
+                self.maybe_enable_otto_tools(&session),
+                self.ide_terminal_env(&session),
+            );
             let codex_otto = !otto_tools.args.is_empty();
             spec.args.extend(otto_tools.args);
             spec.env.extend(otto_tools.env);
-            // Everything MCP in the shared cwd — the browser opt-in
-            // (meta.browser), the workspace's *enabled* user servers, and the
-            // `otto` entry above — is written in ONE reconcile per launcher
-            // file, so disables propagate as removals and concurrent spawns
-            // sharing a cwd can't lose each other's updates. Codex doesn't
-            // read `.mcp.json`; its user servers ride per-spawn `-c` overrides.
             let codex_user_args = self
                 .sync_workspace_mcp(&session, otto_tools.server, codex_otto)
                 .await;
             spec.args.extend(codex_user_args);
-            // Otto context provisioning: materialize the workspace's active
-            // skills + soul + context into this CLI's native form. Best-effort —
-            // the hook logs and swallows its own errors, never blocking spawn.
-            //
-            // Reviews receive the same workspace knowledge. Keep ordinary
-            // provider bundle paths stable (Codex credentials depend on its
-            // home identity); explicit accounts/projects retain scoped bundles.
             if let Some(hook) = &self.pre_spawn_hook {
-                // Materialize the workspace context into its out-of-tree
-                // bundle and append the launch flags/env that load it
-                // (--add-dir / --append-system-prompt-file / codex
-                // developer_instructions). Nothing is written into the cwd.
-                // Materialize is synchronous disk churn (skill dir copies)
-                // — run it on the blocking pool so it can't stall an async
-                // worker (part of the intermittent create-session 2-3s
-                // latency; see also the PtyHandle spawn below).
                 let hook = Arc::clone(hook);
                 let ws_owned = ws.clone();
                 let cwd = session.cwd.clone();
@@ -2311,13 +2295,12 @@ impl SessionManager {
                 spec.args.extend(injection.args);
                 spec.env.extend(injection.env);
             }
-            // Wire this session's injected hooks back to the daemon: the
-            // provisioner wrote a hooks config that reads these env vars and
-            // posts trail/task activity to the per-session ingest endpoint.
             spec.env.extend(self.ingest_env(&session.id));
-        }
+            ide_env
+        } else {
+            self.ide_terminal_env(&session).await
+        };
         // First, so every Otto-owned var set above still wins.
-        let ide_env = self.ide_terminal_env(&session).await;
         spec.env.splice(0..0, ide_env);
 
         // Restore the saved grid from `pty_cols` / `pty_rows` in the session's
@@ -2383,6 +2366,7 @@ impl SessionManager {
         {
             self.spawn_session_id_capture(&session);
         }
+        self.confirmed_exits.remove(&session.id);
         self.live.insert(session.id.clone(), Arc::clone(&handle));
         self.notify_spawn(&session.id, handle.spawn_seq());
         self.publish_grid(&session.id);
@@ -3158,11 +3142,17 @@ impl SessionManager {
                 if let Some(psid) = &session.provider_session_id {
                     let persisted = self.repo.transcript_path(id).await.ok().flatten();
                     let known = persisted.as_deref().map(std::path::Path::new);
-                    if rollout_actively_written(
+                    let confirmed_exit = self.confirmed_exits.get(id).map(|t| *t).or_else(|| {
+                        self.retiring
+                            .get(id)
+                            .and_then(|rx| rx.borrow().is_some().then(std::time::SystemTime::now))
+                    });
+                    if rollout_actively_written_with_exit(
                         &self.codex_root_for(&session),
                         psid,
                         known,
                         Duration::from_millis(750),
+                        confirmed_exit,
                     )
                     .await
                     {
@@ -5065,18 +5055,29 @@ impl SessionManager {
     ) -> Result<Session> {
         let _mcp_activation = crate::mcp::activation_gate().read().await;
         let mut session = self.repo.get(id).await?;
-        let account = self
-            .resolve_account(&session.created_by, &session.provider, &session.meta)
-            .await?;
-        let project_context = self
-            .repo
-            .project_context(&session.workspace_id, &session.meta)
-            .await?;
-        let workspace = if session.kind == SessionKind::Agent {
-            Some(self.repo.workspace(&session.workspace_id).await?)
-        } else {
-            None
-        };
+        let is_agent = session.kind == SessionKind::Agent;
+        let (account_res, project_ctx_res, workspace_res, sandbox_cfg) = tokio::join!(
+            self.resolve_account(&session.created_by, &session.provider, &session.meta),
+            self.repo
+                .project_context(&session.workspace_id, &session.meta),
+            async {
+                if is_agent {
+                    self.repo.workspace(&session.workspace_id).await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+            async {
+                if is_agent {
+                    Some(self.load_process_sandbox().await)
+                } else {
+                    None
+                }
+            },
+        );
+        let account = account_res?;
+        let project_context = project_ctx_res?;
+        let workspace = workspace_res?;
         if session.archived {
             return Err(Error::Conflict(
                 "session is archived — unarchive it first".into(),
@@ -5088,11 +5089,6 @@ impl SessionManager {
                 return Err(Error::Conflict(msg));
             }
         }
-        let sandbox_cfg = if session.kind == SessionKind::Agent {
-            Some(self.load_process_sandbox().await)
-        } else {
-            None
-        };
         let mut assigned_provider_id = None;
         let mut spec = match spec_override {
             Some(s) => s,
@@ -5198,13 +5194,20 @@ impl SessionManager {
             await_retired_exit(id, rx).await;
         }
         let _ = std::fs::create_dir_all(&session.cwd);
-        if session.kind == SessionKind::Agent {
-            if account.is_none() {
-                let fam = self.cli_family(&session.provider);
-                let cdir = self.claude_config_dir_for(&session.provider);
-                crate::trust::ensure_trusted_with_claude_dir_async(&fam, &session.cwd, cdir).await;
-            }
-            let otto_tools = self.maybe_enable_otto_tools(&session).await;
+        let ide_env = if session.kind == SessionKind::Agent {
+            let trust_fut = async {
+                if account.is_none() {
+                    let fam = self.cli_family(&session.provider);
+                    let cdir = self.claude_config_dir_for(&session.provider);
+                    crate::trust::ensure_trusted_with_claude_dir_async(&fam, &session.cwd, cdir)
+                        .await;
+                }
+            };
+            let ((), otto_tools, ide_env) = tokio::join!(
+                trust_fut,
+                self.maybe_enable_otto_tools(&session),
+                self.ide_terminal_env(&session),
+            );
             let codex_otto = !otto_tools.args.is_empty();
             spec.args.extend(otto_tools.args);
             spec.env.extend(otto_tools.env);
@@ -5218,9 +5221,11 @@ impl SessionManager {
             // Re-wire the per-session ingest env (the hooks config persists in
             // the workspace from the initial spawn).
             spec.env.extend(self.ingest_env(&session.id));
-        }
+            ide_env
+        } else {
+            self.ide_terminal_env(&session).await
+        };
         // First, so every Otto-owned var set above still wins.
-        let ide_env = self.ide_terminal_env(&session).await;
         spec.env.splice(0..0, ide_env);
         // Restore the saved grid — the client will confirm its own size via a
         // Resize frame on connect, but we want the PTY and emulator to agree
@@ -5307,6 +5312,7 @@ impl SessionManager {
         {
             self.spawn_session_id_capture(&session);
         }
+        self.confirmed_exits.remove(id);
         self.live.insert(id.clone(), Arc::clone(&handle));
         self.notify_spawn(id, handle.spawn_seq());
         self.publish_grid(id);
@@ -5982,12 +5988,12 @@ mod background_archive;
 mod cli_flags;
 #[path = "manager/codex_rollout.rs"]
 mod codex_rollout;
-#[cfg(test)]
-use codex_rollout::codex_rollout_first_user_message;
 use codex_rollout::{
     arbitrate_codex_candidates, discover_codex_candidates, pick_codex_rollout,
-    rollout_actively_written, CodexCandidate,
+    rollout_actively_written_with_exit, CodexCandidate,
 };
+#[cfg(test)]
+use codex_rollout::{codex_rollout_first_user_message, rollout_actively_written};
 #[path = "manager/ide_terminal_env.rs"]
 mod ide_terminal_env;
 #[path = "manager/input_timeout.rs"]

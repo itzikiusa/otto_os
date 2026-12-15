@@ -46,8 +46,8 @@ pub use model::*;
 pub use peek::{peek, Peek};
 pub use records::{for_each_record, parse_records, read_head_tail, read_records};
 pub use subagents::{
-    read_subagents, read_subagents_limited, subagent_charge, subagent_path, subagent_path_for,
-    subagents_dir, SubagentScanner,
+    read_sidecars_stamp, read_subagents, read_subagents_limited, subagent_charge, subagent_path,
+    subagent_path_for, subagents_dir, SidecarsStamp, SubagentMetaCache, SubagentScanner,
 };
 pub use tailer::{TailDelta, Tailer};
 pub use util::{TOOL_INPUT_CAP, TOOL_TEXT_CAP};
@@ -243,6 +243,20 @@ impl<'a> Folder<'a> {
     /// Pages never reach before record `base` (see [`window::Window::base`]).
     pub fn set_base(&mut self, base: usize) {
         self.parts().0.base = base;
+    }
+
+    /// Attach O(1) byte-offset window metadata so `page()` emits `b:<offset>`
+    /// cursors without a full-file line scan.
+    pub fn set_byte_window(
+        &mut self,
+        base_byte: u64,
+        byte_offset_base: usize,
+        byte_offsets: Vec<u64>,
+    ) {
+        let f = self.parts().0;
+        f.base_byte = Some(base_byte);
+        f.byte_offset_base = byte_offset_base;
+        f.byte_offsets = byte_offsets;
     }
 
     /// First record of turn `i` of this fold.

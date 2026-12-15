@@ -370,7 +370,15 @@ pub struct UsageEngine {
 type SessionUsageMemo = HashMap<String, (u64, Option<SessionTotals>)>;
 const SESSION_USAGE_CACHE_MAX: usize = 256;
 
-type SidebarTotalsMemo = HashMap<u32, (std::time::Instant, Arc<Vec<SessionTotals>>)>;
+type SidebarTotalsMemo = HashMap<
+    u32,
+    (
+        std::time::Instant,
+        u64,
+        (chrono::NaiveDate, chrono::NaiveDate),
+        Arc<Vec<SessionTotals>>,
+    ),
+>;
 const SIDEBAR_TOTALS_TTL: Duration = Duration::from_secs(60);
 const SIDEBAR_TOTALS_MAX_STALE: Duration = Duration::from_secs(24 * 3600);
 
@@ -1669,7 +1677,13 @@ impl UsageEngine {
         self.totals_cache.lock().await.clear();
     }
 
-    fn store_sidebar_totals(&self, days: u32, rows: Arc<Vec<SessionTotals>>) {
+    fn store_sidebar_totals(
+        &self,
+        days: u32,
+        gen: u64,
+        day: (chrono::NaiveDate, chrono::NaiveDate),
+        rows: Arc<Vec<SessionTotals>>,
+    ) {
         let mut map = self
             .sidebar_totals_cache
             .lock()
@@ -1677,35 +1691,101 @@ impl UsageEngine {
         if map.len() >= LAST_TOTAL_WINDOWS && !map.contains_key(&days) {
             map.clear();
         }
-        map.insert(days, (std::time::Instant::now(), rows));
+        map.insert(days, (std::time::Instant::now(), gen, day, rows));
+    }
+
+    /// Non-waking per-session totals read (`wake: false`) for background/sidebar
+    /// surfaces. When ClickHouse is parked, returns the last cached rollup (if
+    /// any) without spawning ClickHouse or resetting its foreground idle clock.
+    async fn session_totals_non_waking(
+        &self,
+        days: u32,
+        otto_only: bool,
+    ) -> Result<Option<Arc<Vec<SessionTotals>>>> {
+        let Some(ch) = self.ch() else {
+            return Ok(None);
+        };
+        let key = (days, otto_only);
+        let last = || {
+            self.last_totals
+                .lock()
+                .expect("last totals lock")
+                .get(&key)
+                .filter(|value| value.day == totals_window_day())
+                .map(|value| Arc::clone(&value.rows))
+        };
+        if ch.is_parked() {
+            return Ok(last());
+        }
+        if let Err(e) = self.flush_ingestion_with(false).await {
+            tracing::debug!("usage: non-waking sidebar journal flush skipped: {e}");
+        }
+        if self.pending_legacy.load(Ordering::SeqCst) > 0 {
+            self.flush_sync.flush_and_wait(false, READ_FLUSH_WAIT).await;
+        }
+        let gen = self.usage_generation();
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
+            return Ok(Some(rows));
+        }
+        let _flight = self.totals_inflight.lock(&key).await;
+        let gen = self.usage_generation();
+        if let Some(rows) = self.totals_cache.lock().await.get(key, gen) {
+            return Ok(Some(rows));
+        }
+        let _rollup_guard = match self.ensure_rollup_fresh_background(&ch, false).await? {
+            Some(g) => g,
+            None => return Ok(last()),
+        };
+        let raw = match ch
+            .query_rows_background(&session_totals_sql(days, otto_only), false)
+            .await?
+        {
+            Some(raw) => raw,
+            None => return Ok(last()),
+        };
+        drop(_rollup_guard);
+        let rows = Arc::new(decode_rows::<SessionTotals>(raw)?);
+        let mut memo = self.totals_cache.lock().await;
+        self.remember_totals(&mut memo, key, gen, &rows);
+        Ok(Some(rows))
     }
 
     /// Pre-warm the default 30-day sidebar rollup once ClickHouse comes up so
-    /// the first Agents sidebar query returns from memory.
+    /// the first Agents sidebar query returns from memory without waking a
+    /// parked server or resetting its foreground idle clock.
     pub async fn warm_sidebar_session_totals(self: &Arc<Self>) {
         if !self.available() {
             return;
         }
-        if let Ok(rows) = self.session_totals_shared(30, false).await {
-            self.store_sidebar_totals(30, rows);
+        let gen = self.usage_generation();
+        let day = totals_window_day();
+        if let Ok(Some(rows)) = self.session_totals_non_waking(30, false).await {
+            self.store_sidebar_totals(30, gen, day, rows);
         }
     }
 
     /// Daemon-wide `session_totals(days, false)` rollup owned by this engine,
-    /// cached for 60 s and served stale-while-revalidate up to 24 h while one
-    /// background task refreshes ClickHouse. Errors are not cached.
+    /// cached for 60 s and served stale-while-revalidate up to 24 h without
+    /// ever waking a parked ClickHouse server. When `usage_gen` has not moved
+    /// or ClickHouse is parked, serves cached totals directly. Explicit Usage
+    /// dashboard reads still wake ClickHouse via [`Self::session_totals_shared`].
     pub async fn sidebar_session_totals(
         self: &Arc<Self>,
         days: u32,
     ) -> Result<Arc<Vec<SessionTotals>>> {
+        let gen = self.usage_generation();
+        let today = totals_window_day();
         let cached = self
             .sidebar_totals_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&days)
-            .map(|(at, rows)| (at.elapsed(), Arc::clone(rows)));
-        if let Some((age, rows)) = cached {
-            if age < SIDEBAR_TOTALS_TTL {
+            .map(|(at, cgen, cday, rows)| (at.elapsed(), *cgen, *cday, Arc::clone(rows)));
+        if let Some((age, cached_gen, cached_day, rows)) = cached {
+            if age < SIDEBAR_TOTALS_TTL || (cached_gen == gen && cached_day == today) {
+                return Ok(rows);
+            }
+            if self.ch().is_none_or(|ch| ch.is_parked()) {
                 return Ok(rows);
             }
             if age < SIDEBAR_TOTALS_MAX_STALE {
@@ -1717,8 +1797,11 @@ impl UsageEngine {
                 if should_spawn {
                     let engine = Arc::clone(self);
                     tokio::spawn(async move {
-                        if let Ok(fresh) = engine.session_totals_shared(days, false).await {
-                            engine.store_sidebar_totals(days, fresh);
+                        let refresh_gen = engine.usage_generation();
+                        let refresh_day = totals_window_day();
+                        if let Ok(Some(fresh)) = engine.session_totals_non_waking(days, false).await
+                        {
+                            engine.store_sidebar_totals(days, refresh_gen, refresh_day, fresh);
                         }
                         engine
                             .sidebar_totals_refreshing
@@ -1730,9 +1813,13 @@ impl UsageEngine {
                 return Ok(rows);
             }
         }
-        let rows = self.session_totals_shared(days, false).await?;
-        self.store_sidebar_totals(days, Arc::clone(&rows));
-        Ok(rows)
+        match self.session_totals_non_waking(days, false).await? {
+            Some(rows) => {
+                self.store_sidebar_totals(days, gen, today, Arc::clone(&rows));
+                Ok(rows)
+            }
+            None => Ok(Arc::new(Vec::new())),
+        }
     }
 
     /// [`Self::session_totals`] without the copy: memoised for

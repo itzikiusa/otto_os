@@ -60,12 +60,6 @@ pub struct CodexMeta {
     pub model: Option<String>,
 }
 
-/// Read a `u64` from a JSON object field, defaulting to 0 when absent or not a
-/// number. Defensive on purpose: transcript schemas drift between CLI versions.
-fn u64_field(obj: &Value, key: &str) -> u64 {
-    obj.get(key).and_then(Value::as_u64).unwrap_or(0)
-}
-
 /// A parsed Claude Code assistant line: normalized usage plus the identity
 /// needed to count each API response exactly once.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -248,19 +242,65 @@ impl<'de> Deserialize<'de> for LenientU64 {
 }
 
 /// A string field that reads as `None` when absent or of any other JSON type.
+/// Uses a direct streaming `Visitor` (no `#[serde(untagged)]` buffering).
 fn lenient_str<'de: 'a, 'a, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<std::borrow::Cow<'a, str>>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum S<'b> {
-        Str(#[serde(borrow)] std::borrow::Cow<'b, str>),
-        Other(serde::de::IgnoredAny),
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Option<std::borrow::Cow<'de, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("optional string")
+        }
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(std::borrow::Cow::Borrowed(v)))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(std::borrow::Cow::Owned(v.to_owned())))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(std::borrow::Cow::Owned(v)))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            lenient_str(d)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
     }
-    Ok(match S::deserialize(d)? {
-        S::Str(s) => Some(s),
-        S::Other(_) => None,
-    })
+    d.deserialize_any(V)
 }
 
 /// A Claude response held back until its usage is final (see
@@ -295,11 +335,148 @@ pub struct HeldResponse {
 ///
 /// Corrections are delta rows with the same key timestamp, so summing rows
 /// still yields the response's final usage.
-#[derive(Debug, Serialize, Deserialize)]
+/// One remembered response in [`ResponseFolder`]: counted usage, first
+/// timestamp, and a monotonic sequence number replacing the legacy monolithic
+/// `order` array in journal checkpoints.
+#[derive(Debug, Clone)]
+struct RememberedResponse {
+    usage: ParsedUsage,
+    timestamp: Option<String>,
+    seq: u64,
+}
+
+impl Serialize for RememberedResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (&self.usage, &self.timestamp, self.seq).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RememberedResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            WithSeq(ParsedUsage, Option<String>, u64),
+            Legacy(ParsedUsage, Option<String>),
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::WithSeq(usage, timestamp, seq) => Self {
+                usage,
+                timestamp,
+                seq,
+            },
+            Wire::Legacy(usage, timestamp) => Self {
+                usage,
+                timestamp,
+                seq: 0,
+            },
+        })
+    }
+}
+
+#[derive(Debug)]
 pub struct ResponseFolder {
     cap: usize,
-    recent: HashMap<String, (ParsedUsage, Option<String>)>,
+    recent: HashMap<String, RememberedResponse>,
     order: std::collections::VecDeque<String>,
+    next_seq: u64,
+    dirty_keys: std::collections::HashSet<String>,
+    removed_keys: std::collections::HashSet<String>,
+    /// True after loading a legacy checkpoint that carried a monolithic
+    /// `["folder","order"]` row so the next incremental commit deletes it.
+    legacy_order_present: bool,
+}
+
+impl Serialize for ResponseFolder {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            cap: usize,
+            recent: &'a HashMap<String, RememberedResponse>,
+        }
+        Wire {
+            cap: self.cap,
+            recent: &self.recent,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ResponseFolder {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            cap: usize,
+            recent: HashMap<String, RememberedResponse>,
+            #[serde(default)]
+            order: Vec<String>,
+        }
+        let mut wire = Wire::deserialize(deserializer)?;
+        let cap = wire.cap.max(1);
+        let legacy_order_present = !wire.order.is_empty();
+        let mut order = std::collections::VecDeque::with_capacity(wire.recent.len());
+        let mut next_seq = 0u64;
+        if legacy_order_present {
+            let mut seen = std::collections::HashSet::with_capacity(wire.recent.len());
+            for key in wire.order {
+                if let Some(entry) = wire.recent.get_mut(&key) {
+                    if seen.insert(key.clone()) {
+                        next_seq += 1;
+                        if entry.seq == 0 {
+                            entry.seq = next_seq;
+                        } else {
+                            next_seq = next_seq.max(entry.seq);
+                        }
+                        order.push_back(key);
+                    }
+                }
+            }
+            // Any recent key absent from legacy `order` still enters the queue.
+            let mut extras: Vec<String> = wire
+                .recent
+                .keys()
+                .filter(|k| !seen.contains(*k))
+                .cloned()
+                .collect();
+            extras.sort();
+            for key in extras {
+                if let Some(entry) = wire.recent.get_mut(&key) {
+                    next_seq += 1;
+                    if entry.seq == 0 {
+                        entry.seq = next_seq;
+                    } else {
+                        next_seq = next_seq.max(entry.seq);
+                    }
+                    order.push_back(key);
+                }
+            }
+        } else {
+            let mut keyed: Vec<(u64, String)> = wire
+                .recent
+                .iter()
+                .map(|(k, v)| (v.seq, k.clone()))
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (seq, key) in keyed {
+                next_seq = next_seq.max(seq);
+                order.push_back(key);
+            }
+        }
+        while order.len() > cap {
+            if let Some(old) = order.pop_front() {
+                wire.recent.remove(&old);
+            }
+        }
+        Ok(Self {
+            cap,
+            recent: wire.recent,
+            order,
+            next_seq,
+            dirty_keys: std::collections::HashSet::new(),
+            removed_keys: std::collections::HashSet::new(),
+            legacy_order_present,
+        })
+    }
 }
 
 impl ResponseFolder {
@@ -308,7 +485,41 @@ impl ResponseFolder {
             cap: cap.max(1),
             recent: HashMap::new(),
             order: std::collections::VecDeque::new(),
+            next_seq: 0,
+            dirty_keys: std::collections::HashSet::new(),
+            removed_keys: std::collections::HashSet::new(),
+            legacy_order_present: false,
         }
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        !self.dirty_keys.is_empty() || !self.removed_keys.is_empty() || self.legacy_order_present
+    }
+
+    /// Incremental journal edits for [`ResponseFolder`]: returns
+    /// `(clear_legacy_order, entries)` where each entry is `(key, Some(value))`
+    /// for mutated keys or `(key, None)` for evicted keys.
+    pub fn dirty_checkpoint_entries(&self) -> (bool, Vec<(&str, Option<Value>)>) {
+        let mut out = Vec::with_capacity(self.dirty_keys.len() + self.removed_keys.len());
+        for k in &self.dirty_keys {
+            if let Some(entry) = self.recent.get(k) {
+                out.push((k.as_str(), Some(serde_json::json!(entry))));
+            }
+        }
+        for k in &self.removed_keys {
+            out.push((k.as_str(), None));
+        }
+        (self.legacy_order_present, out)
+    }
+
+    pub fn checkpoint_committed(&mut self) {
+        self.dirty_keys.clear();
+        self.removed_keys.clear();
+        self.legacy_order_present = false;
     }
 
     /// Feed one parsed line found at byte `offset` of the file whose held
@@ -374,29 +585,35 @@ impl ResponseFolder {
     /// Remember `line` as the counted usage of `key` (used after a bulk
     /// rebuild, so in-flight responses can still be corrected).
     pub fn remember(&mut self, key: &str, line: &ClaudeLine) {
-        if self
-            .recent
-            .insert(
-                key.to_string(),
-                (line.usage.clone(), line.timestamp.clone()),
-            )
-            .is_none()
-        {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let entry = RememberedResponse {
+            usage: line.usage.clone(),
+            timestamp: line.timestamp.clone(),
+            seq,
+        };
+        if self.recent.insert(key.to_string(), entry).is_none() {
             self.order.push_back(key.to_string());
             while self.order.len() > self.cap {
                 if let Some(old) = self.order.pop_front() {
                     self.recent.remove(&old);
+                    self.dirty_keys.remove(&old);
+                    self.removed_keys.insert(old);
                 }
             }
         }
+        self.removed_keys.remove(key);
+        self.dirty_keys.insert(key.to_string());
     }
 
     /// Emit the positive difference between `line` and what was counted for
     /// `key`, if it is still remembered and anything grew.
     fn correct(&mut self, key: &str, line: &ClaudeLine, out: &mut Vec<ClaudeLine>) {
-        let Some((counted, ts)) = self.recent.get_mut(key) else {
+        let Some(entry) = self.recent.get_mut(key) else {
             return; // long-gone key: a resume replay — already counted
         };
+        let counted = &mut entry.usage;
+        let ts = &entry.timestamp;
         let u = &line.usage;
         let delta = ParsedUsage {
             model: if u.model.is_empty() {
@@ -416,11 +633,13 @@ impl ResponseFolder {
         counted.output = counted.output.max(u.output);
         counted.cache_read = counted.cache_read.max(u.cache_read);
         counted.cache_write = counted.cache_write.max(u.cache_write);
+        let ts_out = ts.clone().or_else(|| line.timestamp.clone());
+        self.dirty_keys.insert(key.to_string());
         out.push(ClaudeLine {
             cache_write_1h: line.cache_write_1h.min(delta.cache_write),
             usage: delta,
             dedup_key: Some(key.to_string()),
-            timestamp: ts.clone().or_else(|| line.timestamp.clone()),
+            timestamp: ts_out,
             complete: true,
         });
     }
@@ -462,28 +681,254 @@ pub fn merge_max(a: &mut ClaudeLine, b: &ClaudeLine) {
 /// `input + output + cache_read + cache_write` total (and the per-token cost,
 /// which prices `input` at the base rate and `cache_read` at ~0.1×) counts the
 /// cached tokens twice — nearly doubling codex, which is overwhelmingly cache.
+/// A single-pass parsed Codex rollout record carrying model change, timestamp,
+/// and/or cumulative usage without building a `serde_json::Value` DOM on
+/// unrelated lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexRecord {
+    pub model: Option<String>,
+    pub timestamp: Option<String>,
+    pub usage: Option<ParsedUsage>,
+}
+
+fn lenient_map<'de, T, D>(d: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct V<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+        type Value = Option<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("optional map")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Option<T>, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_unit<E>(self) -> Result<Option<T>, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Option<T>, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Option<T>, D2::Error> {
+            lenient_map(d)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Option<T>, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Option<T>, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Option<T>, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Option<T>, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Option<T>, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Option<T>, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    d.deserialize_any(V(std::marker::PhantomData))
+}
+
+#[derive(Deserialize)]
+struct CodexWire<'a> {
+    #[serde(rename = "type", default, borrow, deserialize_with = "lenient_str")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "lenient_str")]
+    timestamp: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "lenient_map")]
+    payload: Option<CodexWirePayload<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CodexWirePayload<'a> {
+    #[serde(rename = "type", default, borrow, deserialize_with = "lenient_str")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    model: Option<Value>,
+    #[serde(default, deserialize_with = "lenient_map")]
+    info: Option<CodexWireInfo>,
+}
+
+#[derive(Deserialize)]
+struct CodexWireInfo {
+    #[serde(default, deserialize_with = "lenient_map")]
+    total_token_usage: Option<CodexWireTotal>,
+}
+
+#[derive(Deserialize)]
+struct CodexWireTotal {
+    #[serde(default)]
+    input_tokens: LenientU64,
+    #[serde(default)]
+    output_tokens: LenientU64,
+    #[serde(default)]
+    cached_input_tokens: LenientU64,
+}
+
+struct CodexFinders {
+    type_key: memchr::memmem::Finder<'static>,
+    event_msg: memchr::memmem::Finder<'static>,
+    token_count: memchr::memmem::Finder<'static>,
+    turn_context: memchr::memmem::Finder<'static>,
+    session_meta: memchr::memmem::Finder<'static>,
+    payload_key: memchr::memmem::Finder<'static>,
+}
+
+fn codex_finders() -> &'static CodexFinders {
+    static F: std::sync::OnceLock<CodexFinders> = std::sync::OnceLock::new();
+    F.get_or_init(|| CodexFinders {
+        type_key: memchr::memmem::Finder::new(b"\"type\""),
+        event_msg: memchr::memmem::Finder::new(b"\"event_msg\""),
+        token_count: memchr::memmem::Finder::new(b"\"token_count\""),
+        turn_context: memchr::memmem::Finder::new(b"\"turn_context\""),
+        session_meta: memchr::memmem::Finder::new(b"\"session_meta\""),
+        payload_key: memchr::memmem::Finder::new(b"\"payload\""),
+    })
+}
+
+/// Fast header-scoped substring check for Codex rollout lines. Real rollouts
+/// place `"type":"..."` within the first ~100 bytes; checking at most 512 bytes
+/// rejects bulky `response_item` / `function_call_output` lines in nanoseconds
+/// without scanning multi-hundred-KB bodies. Falls back to the full slice only
+/// if `"type"` itself did not appear in the header.
+#[inline]
+fn codex_header_slice<'a>(bytes: &'a [u8], f: &CodexFinders) -> &'a [u8] {
+    if bytes.len() <= 512 {
+        return bytes;
+    }
+    let head = &bytes[..512];
+    if f.type_key.find(head).is_some() {
+        head
+    } else {
+        bytes
+    }
+}
+
+/// Single-pass, header-prefiltered Codex rollout record parser.
+///
+/// Rejects ~87 % of rollout lines (bulky `function_call_output`, `response_item`,
+/// `reasoning`, `agent_message`) by inspecting at most the first 512 bytes
+/// before touching `serde_json`, and parses matching `token_count`,
+/// `turn_context`, and `session_meta` lines ONCE into a borrowed typed struct
+/// with zero intermediate `Value`/`Content` DOM allocation.
+pub fn parse_codex_record(line: &str) -> Option<CodexRecord> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let f = codex_finders();
+    let bytes = line.as_bytes();
+    let head = codex_header_slice(bytes, f);
+    let maybe_event = f.event_msg.find(head).is_some();
+    let maybe_usage = maybe_event && f.token_count.find(head).is_some();
+    let maybe_model = !maybe_event
+        && (f.turn_context.find(head).is_some() || f.session_meta.find(head).is_some());
+    // Fallback when `event_msg` is in head but `"token_count"` appears past 512 B.
+    let maybe_usage = maybe_usage
+        || (maybe_event
+            && head.len() < bytes.len()
+            && f.payload_key.find(head).is_none()
+            && f.token_count.find(bytes).is_some());
+    if !maybe_usage && !maybe_model {
+        return None;
+    }
+    let wire: CodexWire<'_> = serde_json::from_str(line).ok()?;
+    let kind = wire.kind.as_deref()?;
+    let payload = wire.payload?;
+    let model = if matches!(kind, "turn_context" | "session_meta") {
+        payload.model.as_ref().and_then(crate::codex::model_name)
+    } else {
+        None
+    };
+    let usage = if kind == "event_msg" && payload.kind.as_deref() == Some("token_count") {
+        payload.info.and_then(|i| i.total_token_usage).map(|total| {
+            let output = total.output_tokens.0;
+            let cache_read = total.cached_input_tokens.0;
+            let input = total.input_tokens.0.saturating_sub(cache_read);
+            ParsedUsage {
+                model: "codex".to_string(),
+                input,
+                output,
+                cache_read,
+                cache_write: 0,
+            }
+        })
+    } else {
+        None
+    };
+    if model.is_none() && usage.is_none() {
+        return None;
+    }
+    Some(CodexRecord {
+        model,
+        usage,
+        timestamp: wire.timestamp.map(|t| t.into_owned()),
+    })
+}
+
+/// Fast prefiltered extractor for model-only scans (`read_codex_model`): skips
+/// even `token_count` lines without touching JSON.
+pub fn parse_codex_model_line(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let f = codex_finders();
+    let head = codex_header_slice(line.as_bytes(), f);
+    if f.turn_context.find(head).is_none() && f.session_meta.find(head).is_none() {
+        return None;
+    }
+    let wire: CodexWire<'_> = serde_json::from_str(line).ok()?;
+    if !matches!(wire.kind.as_deref(), Some("turn_context" | "session_meta")) {
+        return None;
+    }
+    wire.payload?
+        .model
+        .as_ref()
+        .and_then(crate::codex::model_name)
+}
+
 pub fn parse_codex_line(line: &str, fallback_model: &str) -> Option<ParsedUsage> {
     let line = line.trim();
     if line.is_empty() {
         return None;
     }
-    let v: Value = serde_json::from_str(line).ok()?;
-    if v.get("type").and_then(Value::as_str) != Some("event_msg") {
+    let f = codex_finders();
+    let bytes = line.as_bytes();
+    let head = codex_header_slice(bytes, f);
+    f.event_msg.find(head)?;
+    if f.token_count.find(head).is_none()
+        && !(head.len() < bytes.len()
+            && f.payload_key.find(head).is_none()
+            && f.token_count.find(bytes).is_some())
+    {
         return None;
     }
-    let payload = v.get("payload")?;
-    if payload.get("type").and_then(Value::as_str) != Some("token_count") {
+    let wire: CodexWire<'_> = serde_json::from_str(line).ok()?;
+    if wire.kind.as_deref() != Some("event_msg") {
         return None;
     }
-    let total = payload.get("info")?.get("total_token_usage")?;
-    if !total.is_object() {
+    let payload = wire.payload?;
+    if payload.kind.as_deref() != Some("token_count") {
         return None;
     }
-    let output = u64_field(total, "output_tokens");
-    let cache_read = u64_field(total, "cached_input_tokens");
+    let total = payload.info?.total_token_usage?;
+    let output = total.output_tokens.0;
+    let cache_read = total.cached_input_tokens.0;
     // `saturating_sub` guards against schema drift where cached briefly exceeds
     // the reported input; codex's input is cache-inclusive (see doc above).
-    let input = u64_field(total, "input_tokens").saturating_sub(cache_read);
+    let input = total.input_tokens.0.saturating_sub(cache_read);
     Some(ParsedUsage {
         model: fallback_model.to_string(),
         input,
@@ -554,6 +999,8 @@ pub struct CursorStore {
     offsets: HashMap<String, u64>,
     /// Keys whose offset changed since the last persist.
     dirty: std::collections::HashSet<String>,
+    /// Keys removed since the last journal commit.
+    removed: std::collections::HashSet<String>,
     /// A key was removed (or can't be line-encoded): the next persist must
     /// rewrite the full map.
     needs_compact: bool,
@@ -570,6 +1017,7 @@ impl CursorStore {
     pub fn restore_checkpoint(&mut self, value: Value) -> Result<(), serde_json::Error> {
         self.offsets = serde_json::from_value(value)?;
         self.dirty.clear();
+        self.removed.clear();
         self.needs_compact = false;
         Ok(())
     }
@@ -577,7 +1025,23 @@ impl CursorStore {
     /// The transaction has durably captured all offsets, including held state.
     pub fn checkpoint_committed(&mut self) {
         self.dirty.clear();
+        self.removed.clear();
         self.needs_compact = false;
+    }
+
+    /// Incremental journal edits for [`CursorStore`]: mutated keys with their
+    /// current offset (`Some(off)`) and evicted keys (`None`).
+    pub fn dirty_checkpoint_entries(&self) -> Vec<(&str, Option<u64>)> {
+        let mut out = Vec::with_capacity(self.dirty.len() + self.removed.len());
+        for k in &self.dirty {
+            if let Some(&off) = self.offsets.get(k) {
+                out.push((k.as_str(), Some(off)));
+            }
+        }
+        for k in &self.removed {
+            out.push((k.as_str(), None));
+        }
+        out
     }
 
     /// Load the cursor map from `path`. A missing or unparseable file yields an
@@ -637,6 +1101,7 @@ impl CursorStore {
     /// [`Self::persist`] to persist).
     pub fn set(&mut self, file: &Path, offset: u64) {
         let k = key(file);
+        self.removed.remove(&k);
         if self.offsets.insert(k.clone(), offset) != Some(offset) {
             self.dirty.insert(k);
         }
@@ -666,17 +1131,27 @@ impl CursorStore {
 
     /// True when something changed since the last persist.
     pub fn is_dirty(&self) -> bool {
-        self.needs_compact || !self.dirty.is_empty()
+        self.needs_compact || !self.dirty.is_empty() || !self.removed.is_empty()
     }
 
     /// Drop cursors whose key fails `keep` (e.g. transcripts the CLI has since
     /// pruned). Returns how many were removed.
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) -> usize {
-        let before = self.offsets.len();
-        self.offsets.retain(|k, _| keep(k));
-        let removed = before - self.offsets.len();
+        let mut dropped = Vec::new();
+        self.offsets.retain(|k, _| {
+            if keep(k) {
+                true
+            } else {
+                dropped.push(k.clone());
+                false
+            }
+        });
+        let removed = dropped.len();
         if removed > 0 {
-            self.dirty.retain(|k| keep(k));
+            for k in dropped {
+                self.dirty.remove(&k);
+                self.removed.insert(k);
+            }
             self.needs_compact = true;
         }
         removed
@@ -722,6 +1197,7 @@ impl CursorStore {
             Err(e) => return Err(e),
         }
         self.dirty.clear();
+        self.removed.clear();
         self.needs_compact = false;
         self.log_lines = 0;
         Ok(())
@@ -778,6 +1254,10 @@ fn key(file: &Path) -> String {
     file.to_string_lossy().into_owned()
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// One session's last observed cumulative Codex counters, already normalized
 /// into disjoint Otto buckets (`input` excludes `cache_read`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -786,6 +1266,10 @@ struct CodexCounters {
     output: u64,
     cache_read: u64,
     cache_write: u64,
+    /// Monotonic recency sequence replacing the monolithic `["codex","order"]`
+    /// array in SQLite journal checkpoints.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    seq: u64,
 }
 
 impl From<&ParsedUsage> for CodexCounters {
@@ -795,6 +1279,7 @@ impl From<&ParsedUsage> for CodexCounters {
             output: value.output,
             cache_read: value.cache_read,
             cache_write: value.cache_write,
+            seq: 0,
         }
     }
 }
@@ -954,22 +1439,84 @@ pub struct CodexCounterStore {
     cap: usize,
     counters: HashMap<String, CodexCounters>,
     lru: LruOrder,
+    next_seq: u64,
+    dirty_keys: std::collections::HashSet<String>,
+    removed_keys: std::collections::HashSet<String>,
+    /// True after loading a legacy checkpoint that carried `["codex","order"]`
+    /// so the next incremental commit deletes the monolithic 46 KB row.
+    legacy_order_present: bool,
 }
 
 impl CodexCounterStore {
     pub fn checkpoint(&self) -> Value {
-        serde_json::json!(CodexCounterStateRef {
-            counters: &self.counters,
-            order: self.lru.ordered_keys(),
-        })
+        serde_json::json!({ "counters": &self.counters })
     }
 
     pub fn restore_checkpoint(&mut self, value: Value) -> Result<(), serde_json::Error> {
-        let parsed: CodexCounterState = serde_json::from_value(value)?;
-        self.lru = LruOrder::from_order(parsed.order, &parsed.counters);
+        let mut parsed: CodexCounterState = serde_json::from_value(value)?;
+        let legacy_order_present = !parsed.order.is_empty();
+        let mut next_seq = 0u64;
+        if legacy_order_present {
+            let lru = LruOrder::from_order(parsed.order, &parsed.counters);
+            let ordered: Vec<String> = lru.ordered_keys().into_iter().map(str::to_owned).collect();
+            for key in ordered {
+                if let Some(c) = parsed.counters.get_mut(&key) {
+                    next_seq += 1;
+                    if c.seq == 0 {
+                        c.seq = next_seq;
+                    } else {
+                        next_seq = next_seq.max(c.seq);
+                    }
+                }
+            }
+            self.lru = lru;
+        } else {
+            let mut keyed: Vec<(u64, String)> = parsed
+                .counters
+                .iter()
+                .map(|(k, v)| (v.seq, k.clone()))
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut lru = LruOrder::default();
+            for (seq, key) in keyed {
+                next_seq = next_seq.max(seq);
+                lru.touch(&key);
+            }
+            self.lru = lru;
+        }
         self.counters = parsed.counters;
+        self.next_seq = next_seq;
         self.evict();
+        self.dirty_keys.clear();
+        self.removed_keys.clear();
+        self.legacy_order_present = legacy_order_present;
         Ok(())
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        !self.dirty_keys.is_empty() || !self.removed_keys.is_empty() || self.legacy_order_present
+    }
+
+    /// Incremental journal edits for [`CodexCounterStore`]: returns
+    /// `(clear_legacy_order, entries)` where each entry is `(session_id, Some(value))`
+    /// for mutated sessions or `(session_id, None)` for evicted sessions.
+    pub fn dirty_checkpoint_entries(&self) -> (bool, Vec<(&str, Option<Value>)>) {
+        let mut out = Vec::with_capacity(self.dirty_keys.len() + self.removed_keys.len());
+        for k in &self.dirty_keys {
+            if let Some(c) = self.counters.get(k) {
+                out.push((k.as_str(), Some(serde_json::json!(c))));
+            }
+        }
+        for k in &self.removed_keys {
+            out.push((k.as_str(), None));
+        }
+        (self.legacy_order_present, out)
+    }
+
+    pub fn checkpoint_committed(&mut self) {
+        self.dirty_keys.clear();
+        self.removed_keys.clear();
+        self.legacy_order_present = false;
     }
 
     pub fn load(path: impl Into<PathBuf>, cap: usize) -> Self {
@@ -979,20 +1526,27 @@ impl CodexCounterStore {
             .and_then(|s| serde_json::from_str::<CodexCounterState>(&s).ok())
             .unwrap_or_default();
         let lru = LruOrder::from_order(state.order, &state.counters);
+        let next_seq = state.counters.values().map(|c| c.seq).max().unwrap_or(0);
         let mut store = Self {
             path,
             cap: cap.max(1),
             counters: state.counters,
             lru,
+            next_seq,
+            dirty_keys: std::collections::HashSet::new(),
+            removed_keys: std::collections::HashSet::new(),
+            legacy_order_present: false,
         };
         store.evict();
+        store.dirty_keys.clear();
+        store.removed_keys.clear();
         store
     }
 
     /// Establish or replace a baseline without emitting usage. Used when the
     /// byte cursor skips pre-existing transcript history at startup.
     pub fn seed(&mut self, session_id: &str, usage: &ParsedUsage) {
-        let current = CodexCounters::from(usage);
+        let mut current = CodexCounters::from(usage);
         if self.counters.get(session_id).is_some_and(|previous| {
             current.input < previous.input
                 || current.output < previous.output
@@ -1001,19 +1555,27 @@ impl CodexCounterStore {
         }) {
             return;
         }
+        self.next_seq += 1;
+        current.seq = self.next_seq;
         self.counters.insert(session_id.to_string(), current);
+        self.removed_keys.remove(session_id);
+        self.dirty_keys.insert(session_id.to_string());
         self.touch(session_id);
         self.evict();
     }
 
     /// Apply a cumulative snapshot and return only its newly accrued usage.
     pub fn apply(&mut self, session_id: &str, usage: &ParsedUsage) -> Option<ParsedUsage> {
-        let current = CodexCounters::from(usage);
+        let mut current = CodexCounters::from(usage);
         let previous = match self.counters.get(session_id).copied() {
             Some(previous) => previous,
             None => {
                 self.seed(session_id, usage);
-                return (current != CodexCounters::default()).then(|| usage.clone());
+                return (current.input != 0
+                    || current.output != 0
+                    || current.cache_read != 0
+                    || current.cache_write != 0)
+                    .then(|| usage.clone());
             }
         };
 
@@ -1036,7 +1598,11 @@ impl CodexCounterStore {
         {
             return None;
         }
+        self.next_seq += 1;
+        current.seq = self.next_seq;
         self.counters.insert(session_id.to_string(), current);
+        self.removed_keys.remove(session_id);
+        self.dirty_keys.insert(session_id.to_string());
         self.touch(session_id);
         self.evict();
         Some(delta)
@@ -1050,6 +1616,8 @@ impl CodexCounterStore {
         while self.lru.len() > self.cap {
             if let Some(old) = self.lru.pop_front() {
                 self.counters.remove(&old);
+                self.dirty_keys.remove(&old);
+                self.removed_keys.insert(old);
             }
         }
     }
@@ -1112,6 +1680,13 @@ pub struct SeenKeys {
     set: indexmap::IndexSet<u128>,
     /// Keys inserted since the last `save`/`append_pending`.
     pending: Vec<u128>,
+    /// Chunk IDs (`(checkpoint_offset + index) / 256`) mutated since the last
+    /// journal commit; only these ~9 KB chunks are serialized per commit.
+    dirty_chunks: std::collections::BTreeSet<u64>,
+    /// Chunk IDs fully drained by FIFO eviction since the last journal commit.
+    removed_chunks: std::collections::BTreeSet<u64>,
+    /// True when `checkpoint_offset` moved since the last journal commit.
+    offset_dirty: bool,
     /// Lines currently in the sidecar log (drives compaction).
     log_lines: usize,
 }
@@ -1137,6 +1712,10 @@ fn decode_seen_entry(entry: &str) -> u128 {
 fn encode_seen_entry(h: u128) -> String {
     format!("{h:032x}")
 }
+
+/// Incremental chunk edit batch returned by [`SeenKeys::dirty_checkpoint_chunks`]
+/// and [`SeenKeys::take_dirty_chunks`]: `(new_offset_if_changed, Vec<(chunk_id, Option<keys>)>)`.
+pub type SeenChunkEdits = (Option<u64>, Vec<(u64, Option<Vec<String>>)>);
 
 impl SeenKeys {
     /// Stable 256-key chunks avoid rewriting the entire seen set on each scan.
@@ -1167,11 +1746,61 @@ impl SeenKeys {
         }
         self.evict();
         self.pending.clear();
+        self.dirty_chunks.clear();
+        self.removed_chunks.clear();
+        self.offset_dirty = false;
         Ok(())
     }
 
     pub fn checkpoint_committed(&mut self) {
         self.pending.clear();
+        self.dirty_chunks.clear();
+        self.removed_chunks.clear();
+        self.offset_dirty = false;
+    }
+
+    /// Encode one 256-key chunk in O(256) without scanning the entire set.
+    fn encode_chunk(&self, chunk_id: u64) -> Option<Vec<String>> {
+        let chunk_start = chunk_id.saturating_mul(256);
+        let chunk_end = chunk_start.saturating_add(256);
+        let start_idx = chunk_start.saturating_sub(self.checkpoint_offset) as usize;
+        let end_idx =
+            (chunk_end.saturating_sub(self.checkpoint_offset) as usize).min(self.set.len());
+        if start_idx >= end_idx {
+            return None;
+        }
+        let mut out = Vec::with_capacity(end_idx - start_idx);
+        for i in start_idx..end_idx {
+            if let Some(&h) = self.set.get_index(i) {
+                out.push(format!("{h:032x}"));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Snapshot of dirty chunk edits for an incremental journal commit:
+    /// `(new_offset_if_changed, Vec<(chunk_id, Some(keys) | None)>)`.
+    /// Does not clear dirty state until [`Self::checkpoint_committed`] so a
+    /// failed SQLite commit can safely retry.
+    pub fn dirty_checkpoint_chunks(&self) -> SeenChunkEdits {
+        let mut out = Vec::with_capacity(self.removed_chunks.len() + self.dirty_chunks.len());
+        for &c in &self.removed_chunks {
+            out.push((c, None));
+        }
+        for &c in &self.dirty_chunks {
+            out.push((c, self.encode_chunk(c)));
+        }
+        (self.offset_dirty.then_some(self.checkpoint_offset), out)
+    }
+
+    /// Take and clear the dirty chunk edits (convenience for callers that own
+    /// their own durability retry).
+    pub fn take_dirty_chunks(&mut self) -> SeenChunkEdits {
+        let snapshot = self.dirty_checkpoint_chunks();
+        self.dirty_chunks.clear();
+        self.removed_chunks.clear();
+        self.offset_dirty = false;
+        snapshot
     }
 
     /// Load from `path`, keeping at most `cap` keys (oldest evicted first). A
@@ -1196,6 +1825,9 @@ impl SeenKeys {
             cap: cap.max(1),
             set,
             pending: Vec::new(),
+            dirty_chunks: std::collections::BTreeSet::new(),
+            removed_chunks: std::collections::BTreeSet::new(),
+            offset_dirty: false,
             log_lines: 0,
         };
         // Replay the append-only sidecar (keys persisted since the last
@@ -1224,6 +1856,9 @@ impl SeenKeys {
     /// True when keys were inserted since the last persist.
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+            || !self.dirty_chunks.is_empty()
+            || !self.removed_chunks.is_empty()
+            || self.offset_dirty
     }
 
     /// Persist only the keys inserted since the last write by appending them
@@ -1253,6 +1888,9 @@ impl SeenKeys {
         self.log_lines += self.pending.len();
         self.pending.clear();
         self.pending.shrink_to(1024);
+        self.dirty_chunks.clear();
+        self.removed_chunks.clear();
+        self.offset_dirty = false;
         Ok(())
     }
 
@@ -1271,6 +1909,9 @@ impl SeenKeys {
         if !self.set.insert(h) {
             return false;
         }
+        let chunk_id = (self.checkpoint_offset + (self.set.len() - 1) as u64) / 256;
+        self.removed_chunks.remove(&chunk_id);
+        self.dirty_chunks.insert(chunk_id);
         self.pending.push(h);
         self.evict();
         true
@@ -1282,9 +1923,23 @@ impl SeenKeys {
     /// be O(n) per key; batching keeps inserts amortized O(1).
     fn evict(&mut self) {
         if self.set.len() > self.cap + self.slack() {
+            let old_first = self.checkpoint_offset / 256;
             let over = self.set.len() - self.cap;
             self.set.drain(..over);
             self.checkpoint_offset += over as u64;
+            self.offset_dirty = true;
+            let new_first = self.checkpoint_offset / 256;
+            for c in old_first..new_first {
+                self.dirty_chunks.remove(&c);
+                self.removed_chunks.insert(c);
+            }
+            if !self.set.is_empty() && !self.checkpoint_offset.is_multiple_of(256) {
+                self.removed_chunks.remove(&new_first);
+                self.dirty_chunks.insert(new_first);
+            } else if self.set.is_empty() && old_first == new_first {
+                self.dirty_chunks.remove(&old_first);
+                self.removed_chunks.insert(old_first);
+            }
         }
     }
 
@@ -1339,6 +1994,9 @@ impl SeenKeys {
         }
         self.log_lines = 0;
         self.pending.clear();
+        self.dirty_chunks.clear();
+        self.removed_chunks.clear();
+        self.offset_dirty = false;
         Ok(())
     }
 }
@@ -2039,5 +2697,143 @@ mod tests {
         assert!(reloaded.contains("s1"));
         assert!(reloaded.contains("s3"));
         assert_eq!(reloaded.lru.ordered_keys(), vec!["s1", "s3"]);
+    }
+
+    #[test]
+    fn seen_keys_dirty_chunks_only_emit_mutated_and_evicted_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = SeenKeys::load(dir.path().join("seen.json"), 600);
+        for i in 0..520 {
+            assert!(seen.insert(&format!("msg_{i}:req_{i}")));
+        }
+        seen.checkpoint_committed();
+        assert!(!seen.has_pending());
+        // One new insert touches ONLY chunk 2 (520 / 256 == 2).
+        assert!(seen.insert("msg_520:req_520"));
+        let (off, chunks) = seen.take_dirty_chunks();
+        assert_eq!(off, None);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].0, 2);
+        assert_eq!(chunks[0].1.as_ref().unwrap().len(), 9);
+        assert!(!seen.has_pending() || !seen.pending.is_empty());
+        seen.checkpoint_committed();
+        assert!(!seen.has_pending());
+        // Insert enough to trigger FIFO eviction past cap + slack (600 + 37 = 637).
+        for i in 521..700 {
+            seen.insert(&format!("msg_{i}:req_{i}"));
+        }
+        let (off, chunks) = seen.dirty_checkpoint_chunks();
+        assert!(off.is_some_and(|o| o > 0));
+        assert!(chunks.iter().any(|(_, v)| v.is_some()));
+        // Reconstruct via full checkpoint and verify restored membership matches.
+        let full = seen.checkpoint();
+        let mut restored = SeenKeys::load(dir.path().join("seen2.json"), 600);
+        restored.restore_checkpoint(full).unwrap();
+        assert_eq!(restored.len(), seen.len());
+        assert!(restored.contains("msg_699:req_699"));
+        assert!(!restored.contains("msg_0:req_0"));
+    }
+
+    #[test]
+    fn folder_and_codex_load_legacy_order_and_emit_dirty_entries_without_order() {
+        // Legacy ResponseFolder with 2-tuple entries and monolithic `order` array.
+        let legacy_folder = serde_json::json!({
+            "cap": 2,
+            "recent": {
+                "k1": [{"model":"claude","input":1,"output":2,"cache_read":0,"cache_write":0}, "2026-01-01T00:00:00Z"],
+                "k2": [{"model":"claude","input":3,"output":4,"cache_read":0,"cache_write":0}, "2026-01-01T00:01:00Z"]
+            },
+            "order": ["k1", "k2"]
+        });
+        let mut folder: ResponseFolder = serde_json::from_value(legacy_folder).unwrap();
+        let (clear_legacy, dirty) = folder.dirty_checkpoint_entries();
+        assert!(clear_legacy);
+        assert!(dirty.is_empty());
+        folder.remember(
+            "k3",
+            &ClaudeLine {
+                usage: ParsedUsage {
+                    model: "claude".into(),
+                    input: 5,
+                    output: 6,
+                    ..Default::default()
+                },
+                dedup_key: Some("k3".into()),
+                timestamp: Some("2026-01-01T00:02:00Z".into()),
+                cache_write_1h: 0,
+                complete: true,
+            },
+        );
+        let (_, dirty) = folder.dirty_checkpoint_entries();
+        // k3 inserted, k1 evicted (FIFO via legacy order).
+        assert!(dirty.iter().any(|(k, v)| *k == "k3" && v.is_some()));
+        assert!(dirty.iter().any(|(k, v)| *k == "k1" && v.is_none()));
+        // Serialized form omits monolithic `order` and round-trips via seq.
+        let ser = serde_json::to_value(&folder).unwrap();
+        assert!(ser.get("order").is_none());
+        let restored: ResponseFolder = serde_json::from_value(ser).unwrap();
+        assert_eq!(
+            restored.order.iter().cloned().collect::<Vec<_>>(),
+            vec!["k2", "k3"]
+        );
+
+        // Legacy CodexCounterStore with monolithic `order` array.
+        let dir = tempfile::tempdir().unwrap();
+        let mut codex = CodexCounterStore::load(dir.path().join("c.json"), 2);
+        codex
+            .restore_checkpoint(serde_json::json!({
+                "counters": {
+                    "s1": {"input": 10, "output": 1, "cache_read": 0, "cache_write": 0},
+                    "s2": {"input": 20, "output": 2, "cache_read": 0, "cache_write": 0}
+                },
+                "order": ["s2", "s1"]
+            }))
+            .unwrap();
+        let (clear_order, _) = codex.dirty_checkpoint_entries();
+        assert!(clear_order);
+        codex.seed(
+            "s3",
+            &ParsedUsage {
+                model: "gpt-5".into(),
+                input: 30,
+                output: 3,
+                ..Default::default()
+            },
+        );
+        let (_, dirty) = codex.dirty_checkpoint_entries();
+        // s2 was oldest in legacy order, so s2 is evicted and s3 is inserted.
+        assert!(dirty.iter().any(|(k, v)| *k == "s3" && v.is_some()));
+        assert!(dirty.iter().any(|(k, v)| *k == "s2" && v.is_none()));
+        let cp = codex.checkpoint();
+        assert!(cp.get("order").is_none());
+        let mut restored_codex = CodexCounterStore::load(dir.path().join("c2.json"), 2);
+        restored_codex.restore_checkpoint(cp).unwrap();
+        assert_eq!(restored_codex.lru.ordered_keys(), vec!["s1", "s3"]);
+    }
+
+    #[test]
+    fn parse_codex_record_prefilters_and_parses_single_pass() {
+        assert!(parse_codex_record(
+            r#"{"type":"response_item","payload":{"type":"function_call_output","output":"huge"}}"#
+        )
+        .is_none());
+        let turn = parse_codex_record(
+            r#"{"timestamp":"2026-12-15T10:00:00Z","type":"turn_context","payload":{"model":"gpt-5.4"}}"#,
+        )
+        .unwrap();
+        assert_eq!(turn.model.as_deref(), Some("gpt-5.4"));
+        assert!(turn.usage.is_none());
+        assert_eq!(
+            parse_codex_model_line(r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#)
+                .as_deref(),
+            Some("gpt-5.4")
+        );
+        let tc = parse_codex_record(
+            r#"{"timestamp":"2026-12-15T10:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":700,"output_tokens":50}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(tc.timestamp.as_deref(), Some("2026-12-15T10:01:00Z"));
+        let u = tc.usage.unwrap();
+        assert_eq!((u.input, u.output, u.cache_read), (300, 50, 700));
     }
 }

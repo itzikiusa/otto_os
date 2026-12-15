@@ -100,13 +100,31 @@ pub(super) fn pick_codex_rollout(
     arbitrate_codex_candidates(candidates, claimed, probe)
 }
 
+/// Grace window after a daemon-confirmed child exit during which the kernel's
+/// final buffered flush to the rollout file can still land.
+const CONFIRMED_EXIT_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// True when the rollout file for `psid` is being actively written by some
 /// process right now (size/mtime advances across a short settle window).
+#[cfg(test)]
 pub(super) async fn rollout_actively_written(
     sessions_root: &std::path::Path,
     psid: &str,
     known_path: Option<&std::path::Path>,
     settle: std::time::Duration,
+) -> bool {
+    rollout_actively_written_with_exit(sessions_root, psid, known_path, settle, None).await
+}
+
+/// [`rollout_actively_written`] that skips the blind `settle` sleep when the
+/// daemon confirmed its own previous PTY child exited at `confirmed_exit_at`
+/// and the rollout file has not been modified after that exit (+ flush grace).
+pub(super) async fn rollout_actively_written_with_exit(
+    sessions_root: &std::path::Path,
+    psid: &str,
+    known_path: Option<&std::path::Path>,
+    settle: std::time::Duration,
+    confirmed_exit_at: Option<std::time::SystemTime>,
 ) -> bool {
     let (root, id) = (sessions_root.to_path_buf(), psid.to_string());
     let known = known_path.map(std::path::Path::to_path_buf);
@@ -131,6 +149,12 @@ pub(super) async fn rollout_actively_written(
     let Some((len_before, mod_before)) = stat(path.clone()).await else {
         return false;
     };
+    if let (Some(exit_at), Some(mtime)) = (confirmed_exit_at, mod_before) {
+        let cutoff = exit_at + CONFIRMED_EXIT_FLUSH_GRACE;
+        if mtime <= cutoff {
+            return false;
+        }
+    }
     if mod_before
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age >= std::time::Duration::from_secs(10))
@@ -241,6 +265,29 @@ mod tests {
         assert_eq!(
             codex_rollout_first_user_message(f.path()).as_deref(),
             Some("Scan the repository")
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_exit_skips_blind_settle_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-2026-12-15T10-00-00-PSID9.jsonl");
+        std::fs::write(&path, format!("{}\n", meta())).unwrap();
+        let exit_at = std::time::SystemTime::now();
+        let t0 = std::time::Instant::now();
+        let active = rollout_actively_written_with_exit(
+            dir.path(),
+            "PSID9",
+            Some(&path),
+            std::time::Duration::from_millis(750),
+            Some(exit_at),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert!(!active);
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "expected instant skip of 750 ms sleep, took {elapsed:?}"
         );
     }
 }

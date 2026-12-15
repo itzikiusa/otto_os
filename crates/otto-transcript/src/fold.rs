@@ -123,9 +123,31 @@ pub struct Folded {
     /// A window's first whole turn (`window::Window::base`): pages start
     /// here and `has_earlier` holds. 0 for a whole-file fold.
     pub base: usize,
+    /// When `Some(b)`, this fold was produced by O(1) byte-offset windowing
+    /// (`window::fold_window_cursor`), `b` is the byte offset of the first
+    /// whole turn (0 when the window reaches byte 0), and `byte_offsets` maps
+    /// `record_idx - byte_offset_base` to each record's exact byte offset so
+    /// `page()` emits `b:<offset>` cursors with zero full-file line scan.
+    pub base_byte: Option<u64>,
+    pub byte_offset_base: usize,
+    pub byte_offsets: Vec<u64>,
 }
 
 impl Folded {
+    /// Format the paging cursor for a byte-windowed fold (`b:<offset>` when
+    /// `byte_off > 0`, `"0"` at byte 0).
+    fn format_byte_cursor(&self, record_idx: Option<usize>, base_byte: u64) -> String {
+        let byte_off = record_idx
+            .and_then(|idx| idx.checked_sub(self.byte_offset_base))
+            .and_then(|rel| self.byte_offsets.get(rel).copied())
+            .unwrap_or(base_byte);
+        if byte_off == 0 {
+            "0".into()
+        } else {
+            format!("b:{byte_off}")
+        }
+    }
+
     /// The API page: the last `limit` turns whose first record index is
     /// `< before` (all turns when `before` is `None`). `has_earlier` says
     /// whether another page exists.
@@ -156,14 +178,22 @@ impl Folded {
             kept += 1;
         }
         start = eligible.len() - kept;
-        let has_earlier = start > 0 || self.base > 0;
         let page = &eligible[start..];
-        let cursor = page
-            .first()
-            .map(|t| t.first)
-            .or((self.base > 0).then_some(self.base))
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| before.map(|b| b.to_string()).unwrap_or_else(|| "0".into()));
+        let (has_earlier, cursor) = if let Some(base_byte) = self.base_byte {
+            let first_rec = page.first().map(|t| t.first);
+            let cursor = self.format_byte_cursor(first_rec, base_byte);
+            let has_earlier = start > 0 || base_byte > 0;
+            (has_earlier, cursor)
+        } else {
+            let has_earlier = start > 0 || self.base > 0;
+            let cursor = page
+                .first()
+                .map(|t| t.first)
+                .or((self.base > 0).then_some(self.base))
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| before.map(|b| b.to_string()).unwrap_or_else(|| "0".into()));
+            (has_earlier, cursor)
+        };
         Transcript {
             session_id: self.session_id.clone(),
             provider: self.provider,
@@ -257,6 +287,10 @@ pub(crate) struct Fold<'a> {
     pub tool_calls: HashMap<String, BlockRef>,
     /// Pages start at this record (a window's first whole turn).
     pub base: usize,
+    /// Byte-window cursor state (set only by O(1) byte-offset windows).
+    pub base_byte: Option<u64>,
+    pub byte_offset_base: usize,
+    pub byte_offsets: Vec<u64>,
     /// `Agent` tool call id → the `agentId` its result reported (Claude), so a
     /// spawned agent with no `.meta.json` sidecar still gets a `subagent` block.
     pub agent_ids: HashMap<String, String>,
@@ -317,6 +351,9 @@ impl<'a> Fold<'a> {
             cost_fallback: None,
             pending_usage: None,
             base: 0,
+            base_byte: None,
+            byte_offset_base: 0,
+            byte_offsets: Vec::new(),
             out_of_order_max_last: 0,
             out_of_order_turns: HashMap::new(),
         }
@@ -758,6 +795,9 @@ impl<'a> Fold<'a> {
         meta.first_ts = self.first_ts.clone();
         meta.last_ts = self.last_ts.clone();
         meta.base = self.base;
+        meta.base_byte = self.base_byte;
+        meta.byte_offset_base = self.byte_offset_base;
+        meta.byte_offsets = self.byte_offsets.clone();
         let mut out = meta.finish(record_count);
         out.turns = turns;
         out
@@ -778,16 +818,28 @@ impl<'a> Fold<'a> {
         }
         let window = self.window(record_count, before, limit, PAGE_BYTES_BUDGET);
         let first_idx = window.turns.first().map(|t| t.first);
-        let has_earlier = self.base > 0
-            || first_idx.is_some_and(|first| {
-                self.turns
-                    .first()
-                    .is_some_and(|oldest| oldest.first < first)
-            });
-        let cursor = first_idx
-            .or((self.base > 0).then_some(self.base))
-            .map(|f| f.to_string())
-            .unwrap_or_else(|| before.map(|b| b.to_string()).unwrap_or_else(|| "0".into()));
+        let (has_earlier, cursor) = if let Some(base_byte) = self.base_byte {
+            let has_earlier = base_byte > 0
+                || first_idx.is_some_and(|first| {
+                    self.turns
+                        .first()
+                        .is_some_and(|oldest| oldest.first < first)
+                });
+            let cursor = window.format_byte_cursor(first_idx, base_byte);
+            (has_earlier, cursor)
+        } else {
+            let has_earlier = self.base > 0
+                || first_idx.is_some_and(|first| {
+                    self.turns
+                        .first()
+                        .is_some_and(|oldest| oldest.first < first)
+                });
+            let cursor = first_idx
+                .or((self.base > 0).then_some(self.base))
+                .map(|f| f.to_string())
+                .unwrap_or_else(|| before.map(|b| b.to_string()).unwrap_or_else(|| "0".into()));
+            (has_earlier, cursor)
+        };
         Transcript {
             session_id: window.session_id,
             provider: window.provider,
@@ -908,7 +960,7 @@ impl<'a> Fold<'a> {
         } else {
             self.cost_fallback
         };
-        if self.base > 0 {
+        if self.base > 0 || self.base_byte.is_some_and(|b| b > 0) {
             // A window's totals would read as the conversation's: say none.
             let s = &mut self.stats;
             (s.cost_usd, s.input_tokens, s.output_tokens, s.duration_ms) = (None, None, None, None);
@@ -929,6 +981,9 @@ impl<'a> Fold<'a> {
             first_ts: self.first_ts,
             last_ts: self.last_ts,
             base: self.base,
+            base_byte: self.base_byte,
+            byte_offset_base: self.byte_offset_base,
+            byte_offsets: self.byte_offsets,
         }
     }
 

@@ -5,17 +5,85 @@ use crate::ingestion::{CheckpointEdits, IngestionJournal};
 use crate::ParsedUsage;
 
 #[path = "native/agy.rs"]
-mod agy;
+pub(super) mod agy;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+/// Max committed `totals` / `aliases` entries retained in RAM across commits
+/// so active Antigravity/Grok steps hit memory instead of re-querying SQLite
+/// 64–128 times on every debounce tick.
+const NATIVE_LRU_CAP: usize = 4_096;
+
+/// Simple amortized-O(1) bounded LRU read cache (evicts the oldest 25% when
+/// exceeding `cap + cap/4`). Uncommitted writes live separately in `NativeState`
+/// so eviction can never drop dirty rows before a commit lands.
+struct BoundedLru<V> {
+    cap: usize,
+    tick: u64,
+    entries: HashMap<String, (V, u64)>,
+}
+
+impl<V> Default for BoundedLru<V> {
+    fn default() -> Self {
+        Self {
+            cap: NATIVE_LRU_CAP,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<V: Clone> BoundedLru<V> {
+    fn get(&mut self, key: &str) -> Option<V> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.1 = self.tick;
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (value, self.tick));
+        if self.entries.len() > self.cap + self.cap / 4 {
+            self.evict();
+        }
+    }
+
+    fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.entries.retain(|k, _| keep(k));
+    }
+
+    fn evict(&mut self) {
+        let target = self.cap;
+        if self.entries.len() <= target {
+            return;
+        }
+        let drop_n = self.entries.len() - target;
+        let mut by_age: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .map(|(k, (_, t))| (*t, k.clone()))
+            .collect();
+        by_age.select_nth_unstable_by_key(drop_n, |(t, _)| *t);
+        for (_, k) in by_age.into_iter().take(drop_n) {
+            self.entries.remove(&k);
+        }
+    }
+}
 
 #[derive(Default, serde::Deserialize)]
 pub(super) struct NativeState {
-    // Only uncommitted records live here. The journal holds older baselines,
-    // including aliases for provider responses that may reappear on replay.
+    // Uncommitted records written since the last journal commit.
     #[serde(skip)]
     totals: HashMap<String, NativeTotals>,
     #[serde(skip)]
     aliases: HashMap<String, String>,
+    // Bounded in-memory LRU of committed baselines/aliases retained across
+    // commits so active conversations avoid 64–128 SQLite lookups per tick.
+    #[serde(skip)]
+    totals_cache: BoundedLru<NativeTotals>,
+    #[serde(skip)]
+    aliases_cache: BoundedLru<String>,
     #[serde(skip)]
     removed_sources: Vec<String>,
     #[serde(default)]
@@ -83,14 +151,22 @@ impl NativeState {
         );
         CheckpointEdits {
             entries,
+            exact_deletes: Vec::new(),
+            subtree_deletes: Vec::new(),
             native_sources_removed: self.removed_sources.clone(),
             ensure_native_totals: true,
         }
     }
 
     pub(super) fn checkpoint_committed(&mut self) {
-        self.totals = HashMap::new();
-        self.aliases = HashMap::new();
+        // Promote committed entries into the bounded LRU read cache instead of
+        // wiping all in-memory baselines after every commit.
+        for (k, v) in self.totals.drain() {
+            self.totals_cache.insert(k, v);
+        }
+        for (k, v) in self.aliases.drain() {
+            self.aliases_cache.insert(k, v);
+        }
         self.removed_sources.clear();
         self.agy_files_changed.clear();
         self.dirty = false;
@@ -100,6 +176,8 @@ impl NativeState {
         for prefix in prefixes {
             self.totals.retain(|k, _| !k.starts_with(&prefix));
             self.aliases.retain(|k, _| !k.starts_with(&prefix));
+            self.totals_cache.retain_keys(|k| !k.starts_with(&prefix));
+            self.aliases_cache.retain_keys(|k| !k.starts_with(&prefix));
             self.removed_sources.push(prefix);
             self.dirty = true;
         }
@@ -116,7 +194,7 @@ impl NativeState {
     }
 
     async fn read_total(
-        &self,
+        &mut self,
         journal: &IngestionJournal,
         key: &str,
     ) -> Result<Option<NativeTotals>, sqlx::Error> {
@@ -126,11 +204,18 @@ impl NativeState {
         if self.source_removed(key) {
             return Ok(None);
         }
-        journal.native_record("totals", key).await
+        if let Some(cached) = self.totals_cache.get(key) {
+            return Ok(Some(cached));
+        }
+        let found: Option<NativeTotals> = journal.native_record("totals", key).await?;
+        if let Some(ref val) = found {
+            self.totals_cache.insert(key.to_owned(), val.clone());
+        }
+        Ok(found)
     }
 
     async fn read_alias(
-        &self,
+        &mut self,
         journal: &IngestionJournal,
         key: &str,
     ) -> Result<Option<String>, sqlx::Error> {
@@ -140,7 +225,14 @@ impl NativeState {
         if self.source_removed(key) {
             return Ok(None);
         }
-        journal.native_record("aliases", key).await
+        if let Some(cached) = self.aliases_cache.get(key) {
+            return Ok(Some(cached));
+        }
+        let found: Option<String> = journal.native_record("aliases", key).await?;
+        if let Some(ref val) = found {
+            self.aliases_cache.insert(key.to_owned(), val.clone());
+        }
+        Ok(found)
     }
 
     /// Retain the original identity when the provider supplies response ids
@@ -249,22 +341,26 @@ impl super::UsageTailer {
     /// New provider history starts at byte zero; its baselines commit alongside
     /// the emitted events, so a restart cannot replay the historical backfill.
     pub(super) async fn scan_native(&mut self) -> Result<(), String> {
-        self.scan_native_parts(true, true, true).await
+        self.scan_native_parts(true, None, true).await
     }
 
     /// [`Self::scan_native`] limited to the providers whose trees changed
-    /// (an event-driven pass); the reconcile pass scans both.
+    /// (an event-driven pass); the reconcile pass scans all (`agy_paths = None`).
+    /// When `agy_paths = Some(paths)`, only those changed `.db`/`.db-wal` paths
+    /// are stat-ed (empty vec skips Antigravity completely).
     pub(super) async fn scan_native_parts(
         &mut self,
         grok: bool,
-        agy: bool,
+        agy_paths: Option<Vec<PathBuf>>,
         muse: bool,
     ) -> Result<(), String> {
         if grok {
             self.scan_grok().await?;
         }
-        if agy {
-            self.scan_agy().await?;
+        match agy_paths {
+            None => self.scan_agy(None).await?,
+            Some(paths) if !paths.is_empty() => self.scan_agy(Some(paths)).await?,
+            Some(_) => {}
         }
         if muse {
             self.scan_muse().await?;
@@ -446,22 +542,37 @@ impl super::UsageTailer {
         Ok(())
     }
 
-    async fn scan_agy(&mut self) -> Result<(), String> {
+    async fn scan_agy(&mut self, changed_paths: Option<Vec<PathBuf>>) -> Result<(), String> {
         let journal = self
             .usage
             .ingestion()
             .await
             .map_err(|e| e.to_string())?
             .clone();
-        let roots = self.agy_roots();
-        let files = match tokio::task::spawn_blocking(move || agy::discover(roots)).await {
-            Ok(files) => files,
-            Err(error) => {
-                tracing::warn!("usage tailer: Antigravity discovery failed: {error}");
-                return Ok(());
+        let files = match changed_paths {
+            Some(paths) => {
+                match tokio::task::spawn_blocking(move || agy::stat_paths(paths)).await {
+                    Ok(files) => files,
+                    Err(error) => {
+                        tracing::warn!("usage tailer: Antigravity stat_paths failed: {error}");
+                        return Ok(());
+                    }
+                }
+            }
+            None => {
+                let roots = self.agy_roots();
+                let discovered =
+                    match tokio::task::spawn_blocking(move || agy::discover(roots)).await {
+                        Ok(files) => files,
+                        Err(error) => {
+                            tracing::warn!("usage tailer: Antigravity discovery failed: {error}");
+                            return Ok(());
+                        }
+                    };
+                self.forget_vanished_agy(&discovered);
+                discovered
             }
         };
-        self.forget_vanished_agy(&files);
         for (path, fingerprint) in files {
             let key = path.to_string_lossy().into_owned();
             let mark = match self.native.agy_files.get(&key) {
@@ -829,5 +940,48 @@ mod tests {
             100,
             "different source records remain independent"
         );
+    }
+
+    #[tokio::test]
+    async fn native_lru_retains_committed_baselines_and_stat_paths_normalizes_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = IngestionJournal::open(&dir.path().join("journal.db"))
+            .await
+            .unwrap();
+        let mut state = NativeState::default();
+        let u = usage(42);
+        state
+            .delta_aliased(
+                &journal,
+                "agy:c1:step:1",
+                &["agy:c1:resp:r1".into()],
+                &u,
+                Some(0.5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        commit(&journal, &mut state).await;
+        // Uncommitted maps drained, bounded LRU cache retained both entries!
+        assert!(state.totals.is_empty());
+        assert!(state.aliases.is_empty());
+        assert!(state.totals_cache.get("agy:c1:step:1").is_some());
+        assert_eq!(
+            state.aliases_cache.get("agy:c1:resp:r1").as_deref(),
+            Some("agy:c1:step:1")
+        );
+        // Forgetting prefix evicts from LRU cache too.
+        state.forget_prefixes(["agy:c1:".to_string()]);
+        assert!(state.totals_cache.get("agy:c1:step:1").is_none());
+        assert!(state.aliases_cache.get("agy:c1:resp:r1").is_none());
+
+        // `agy::stat_paths` normalizes `.db-wal` to parent `.db` and deduplicates.
+        let db = dir.path().join("conv-1.db");
+        let wal = dir.path().join("conv-1.db-wal");
+        std::fs::write(&db, vec![0u8; 256]).unwrap();
+        std::fs::write(&wal, vec![1u8; 64]).unwrap();
+        let found = agy::stat_paths(vec![db.clone(), wal, dir.path().join("ignored.txt")]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, db);
     }
 }

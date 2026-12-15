@@ -73,6 +73,7 @@ impl SessionManager {
         let grid_maps = (Arc::clone(&self.grids), Arc::clone(&self.attached_conns));
         let size_owner = Arc::clone(&self.size_owner);
         let ingest_tokens = Arc::clone(&self.ingest_tokens);
+        let confirmed_exits = Arc::clone(&self.confirmed_exits);
         tokio::spawn(async move {
             let mut exit_rx = handle.on_exit();
             let mut current = SessionStatus::Running;
@@ -168,6 +169,7 @@ impl SessionManager {
                         // handle, orphaning its process (alive but untracked, so
                         // suspend/archive never kill it). See `evict_if_same`.
                         let owned = evict_if_same(&live, &id, &handle);
+                        confirmed_exits.insert(id.clone(), std::time::SystemTime::now());
                         if owned {
                             // A real exit of the current process (the CLI quit,
                             // crashed, or `kill_session` killed it in place).

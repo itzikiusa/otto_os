@@ -27,9 +27,73 @@ pub const MAX_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 const SCAN_CHUNK: usize = 1 << 20;
 const CACHED_INDEXES: usize = 32;
 
+/// A pagination cursor accepted by [`fold_window_cursor`]:
+/// - [`WindowCursor::Record`] is the legacy 0-based non-blank line number
+///   (`"12345"`), kept for full backward compatibility and live-tail deltas.
+/// - [`WindowCursor::Byte`] is an O(1) file byte offset (`"b:888540886"`),
+///   seeking directly to `[offset - window .. offset]` with zero `0..offset`
+///   prefix scan on multi-hundred-MB transcripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCursor {
+    Record(usize),
+    Byte(u64),
+}
+
+impl WindowCursor {
+    pub fn parse(s: &str) -> Option<Self> {
+        if let Some(rest) = s.strip_prefix("b:") {
+            rest.parse::<u64>().ok().map(Self::Byte)
+        } else {
+            s.parse::<usize>().ok().map(Self::Record)
+        }
+    }
+
+    pub fn as_record(self) -> Option<usize> {
+        match self {
+            Self::Record(r) => Some(r),
+            Self::Byte(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for WindowCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Record(r) => write!(f, "{r}"),
+            Self::Byte(b) => write!(f, "b:{b}"),
+        }
+    }
+}
+
 /// True when `path` is long enough to open on a window.
 pub fn is_long(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() > WHOLE_FILE_BYTES)
+}
+
+/// Collect exact file byte offsets of every complete non-blank line inside
+/// `slice` (whose byte 0 sits at file offset `base_offset`), matching
+/// [`crate::records::for_each_line_bytes`] 1:1.
+fn collect_line_byte_offsets(slice: &[u8], base_offset: u64) -> Vec<u64> {
+    let mut offsets = Vec::new();
+    let mut pos = 0usize;
+    for nl in memchr::memchr_iter(b'\n', slice) {
+        let mut line = &slice[pos..nl];
+        let line_start = pos;
+        pos = nl + 1;
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        let trimmed = crate::records::trim_ascii_whitespace(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed[0].is_ascii() && std::str::from_utf8(trimmed).is_ok_and(|s| s.trim().is_empty())
+        {
+            continue;
+        }
+        offsets.push(base_offset + line_start as u64);
+    }
+    offsets
 }
 
 /// Byte offset of every record (complete, non-blank line) of one file:
@@ -255,6 +319,7 @@ fn fold_window_cold_tail<'a>(
             start: 0,
             end: 0,
             base: 0,
+            base_byte: None,
         }));
     }
     loop {
@@ -304,6 +369,7 @@ fn fold_window_cold_tail<'a>(
                     start: end,
                     end,
                     base: 0,
+                    base_byte: None,
                 }));
             }
             if budget < MAX_WINDOW_BYTES {
@@ -338,7 +404,159 @@ fn fold_window_cold_tail<'a>(
             start,
             end,
             base,
+            base_byte: None,
         }));
+    }
+}
+
+/// O(1) seek-based window fold using byte offsets (ZERO `0..start` linear
+/// scan). Works for BOTH cold open (`before_byte == None`) and `"Load earlier"`
+/// (`before_byte == Some(offset)`), emitting `b:<offset>` cursors on pages.
+///
+/// Record indices inside `[start..end)` start at `start as usize`. Since every
+/// non-blank JSONL line is at least 2 bytes (`x\n`), every record in
+/// `[start..end)` receives a strictly increasing index `< end`, guaranteeing
+/// disjoint turn ids (`r{idx}`) across adjacent windows without scanning bytes
+/// before `start`.
+fn fold_window_byte<'a>(
+    provider: Provider,
+    path: &Path,
+    opts: FoldOpts<'a>,
+    before_byte: Option<u64>,
+    mut budget: u64,
+) -> std::io::Result<Window<'a>> {
+    let mut f = std::fs::File::open(path)?;
+    let meta = f.metadata()?;
+    let len = meta.len();
+    let end = match before_byte {
+        Some(b) => b.min(len),
+        None => last_complete_end(&mut f, len)?,
+    };
+    if end == 0 {
+        let mut folder = Folder::new(provider, opts);
+        folder.start_at(0);
+        folder.set_base(0);
+        folder.set_byte_window(0, 0, Vec::new());
+        return Ok(Window {
+            folder,
+            first: 0,
+            start: 0,
+            end: 0,
+            base: 0,
+            base_byte: Some(0),
+        });
+    }
+    loop {
+        let seek_target = end.saturating_sub(budget);
+        let read_from = seek_target.saturating_sub(1);
+        let read_len = end - read_from;
+        let mut raw = Vec::with_capacity(read_len as usize);
+        f.seek(SeekFrom::Start(read_from))?;
+        f.by_ref().take(read_len).read_to_end(&mut raw)?;
+
+        let mut rel = if seek_target == 0 {
+            0usize
+        } else if raw.first() == Some(&b'\n') {
+            1usize
+        } else {
+            match memchr::memchr(b'\n', &raw[1..]) {
+                Some(nl) => nl + 2,
+                None => {
+                    if budget < MAX_WINDOW_BYTES {
+                        budget = (budget * 4).min(MAX_WINDOW_BYTES);
+                        continue;
+                    }
+                    return Err(crate::limit_exceeded());
+                }
+            }
+        };
+
+        // Advance past blank lines to the first complete non-blank line.
+        while rel < raw.len() {
+            let Some(nl) = memchr::memchr(b'\n', &raw[rel..]) else {
+                break;
+            };
+            if raw[rel..rel + nl].iter().all(u8::is_ascii_whitespace) {
+                rel += nl + 1;
+            } else {
+                break;
+            }
+        }
+        if rel >= raw.len() {
+            if seek_target == 0 {
+                let mut folder = Folder::new(provider, opts);
+                folder.start_at(0);
+                folder.set_base(0);
+                folder.set_byte_window(0, 0, Vec::new());
+                return Ok(Window {
+                    folder,
+                    first: 0,
+                    start: end,
+                    end,
+                    base: 0,
+                    base_byte: Some(0),
+                });
+            }
+            if budget < MAX_WINDOW_BYTES {
+                budget = (budget * 4).min(MAX_WINDOW_BYTES);
+                continue;
+            }
+            return Err(crate::limit_exceeded());
+        }
+
+        let start = read_from + rel as u64;
+        if end - start > budget.max(MAX_WINDOW_BYTES) {
+            return Err(crate::limit_exceeded());
+        }
+        let slice = &raw[rel..];
+        let byte_offsets = collect_line_byte_offsets(slice, start);
+        let first = usize::try_from(start).unwrap_or(0);
+        let mut folder = Folder::new(provider, opts.clone());
+        folder.start_at(first);
+        folder.seed_bytes(slice);
+        let second = folder.turn_first(1);
+        let (base, base_byte) = match second {
+            _ if start == 0 => (first, 0),
+            Some(b) => {
+                let bb = b
+                    .checked_sub(first)
+                    .and_then(|rel_idx| byte_offsets.get(rel_idx).copied())
+                    .unwrap_or(start);
+                (b, bb)
+            }
+            None if budget < MAX_WINDOW_BYTES => {
+                budget = (budget * 4).min(MAX_WINDOW_BYTES);
+                continue;
+            }
+            None => (first, start),
+        };
+        folder.set_base(base);
+        folder.set_byte_window(base_byte, first, byte_offsets);
+        return Ok(Window {
+            folder,
+            first,
+            start,
+            end,
+            base,
+            base_byte: Some(base_byte),
+        });
+    }
+}
+
+/// Fold a window before `before`, supporting both O(1) byte-offset cursors
+/// (`None` / `Some(WindowCursor::Byte(off))`) with zero `0..start` linear scan
+/// and backward-compatible line-index cursors (`Some(WindowCursor::Record(r))`).
+pub fn fold_window_cursor<'a>(
+    provider: Provider,
+    path: &Path,
+    opts: FoldOpts<'a>,
+    before: Option<WindowCursor>,
+    budget: u64,
+) -> std::io::Result<Window<'a>> {
+    match before {
+        None => fold_window_byte(provider, path, opts, None, budget),
+        Some(WindowCursor::Byte(off)) => fold_window_byte(provider, path, opts, Some(off), budget),
+        Some(WindowCursor::Record(r)) => fold_window(provider, path, opts, Some(r), budget),
     }
 }
 
@@ -375,17 +593,17 @@ pub fn find_back<T>(
     opts: FoldOpts<'_>,
     mut found: impl FnMut(crate::Folded) -> Option<T>,
 ) -> std::io::Result<Option<T>> {
-    let mut before = None;
+    let mut before: Option<WindowCursor> = None;
     loop {
-        let w = fold_window(provider, path, opts.clone(), before, WINDOW_BYTES)?;
-        let (first, base) = (w.first, w.base);
+        let w = fold_window_cursor(provider, path, opts.clone(), before, WINDOW_BYTES)?;
+        let base_byte = w.base_byte.unwrap_or(0);
         if let Some(t) = found(w.folder.into_folded()) {
             return Ok(Some(t));
         }
-        if first == 0 {
+        if base_byte == 0 {
             return Ok(None);
         }
-        before = Some(base);
+        before = Some(WindowCursor::Byte(base_byte));
     }
 }
 
@@ -401,6 +619,9 @@ pub struct Window<'a> {
     /// cut its first turn, so pages start here and the cut turn opens whole
     /// on the page before (0 when the window reaches the file's start).
     pub base: usize,
+    /// When `Some(b)`, this window was read by O(1) byte seek and `b` is the
+    /// exact byte offset of the first whole turn (`0` at file start).
+    pub base_byte: Option<u64>,
 }
 
 /// Fold the records before `before` (the file's end when `None`) that fit
@@ -460,6 +681,7 @@ pub fn fold_window<'a>(
             start,
             end,
             base,
+            base_byte: None,
         });
     }
 }
