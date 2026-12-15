@@ -269,8 +269,14 @@ test('the right-to-left dashboard keeps the traffic number before its unit', asy
   expect(Math.abs((await week.boundingBox())!.y - before.y)).toBeLessThan(2);
   await expect(week).toBeFocused();
   await page.mouse.move(0, 0);
-  await page.getByTestId('home-ask').focus();
-  await expect.poll(async () => (await week.boundingBox())!.y).toBeLessThan(before.y - 20);
+  // Focusing Ask can scroll it back into view. Measure the released space
+  // relative to Ask so that browser scrolling cannot mask the layout change.
+  const ask = page.getByTestId('home-ask');
+  const distance = async () => (await week.boundingBox())!.y - (await ask.boundingBox())!.y;
+  const held = await distance();
+  await ask.focus();
+  await expect(ask).toBeFocused();
+  await expect.poll(distance).toBeLessThan(held - 20);
 });
 
 for (const width of [320, 1360]) {
