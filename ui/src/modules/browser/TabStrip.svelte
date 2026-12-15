@@ -5,22 +5,35 @@
   // `browser_tab_updated` WS event, which the store applies in place (see
   // `browser.applyEvent` wired from `lib/events.svelte.ts`); no polling here.
 
+  import type { fileTabs } from './fileTabs.svelte';
   import { tick } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { browser } from '../../lib/stores/browser.svelte';
   import { toastError } from '../../lib/toastError';
 
   // inbar: rendered inside the PageHeader bar (no own border row / padding).
-  let { onnew, inbar = false }: { onnew: () => void; inbar?: boolean } = $props();
+  let { files, onnew, inbar = false }: { files: ReturnType<typeof fileTabs>; onnew: () => void; inbar?: boolean } = $props();
   let stripEl = $state<HTMLDivElement | null>(null);
   let newBtnEl = $state<HTMLButtonElement | null>(null);
 
+  const tabs = $derived([...browser.tabs, ...files.files]);
+  const activeId = $derived(files.active?.id ?? browser.activeId);
+  $effect(() => {
+    void activeId;
+    stripEl?.querySelector('.tab.active')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  });
+  function select(id: string) {
+    if (files.files.some(f => f.id === id)) files.select(id);
+    else browser.select(id);
+  }
+
   async function close(e: MouseEvent, id: string): Promise<void> {
     e.stopPropagation();
-    const idx = browser.tabs.findIndex((t) => t.id === id);
+    const idx = tabs.findIndex((t) => t.id === id);
     const hadFocus = stripEl?.contains(document.activeElement) ?? false;
     try {
-      await browser.closeTab(id);
+      if (files.files.some(f => f.id === id)) files.close(id);
+      else await browser.closeTab(id);
     } catch (err: unknown) {
       toastError('Couldn’t close the tab', err);
       return;
@@ -35,7 +48,7 @@
     }
   }
   function onTabKeydown(e: KeyboardEvent, idx: number): void {
-    const len = browser.tabs.length;
+    const len = tabs.length;
     if (len === 0) return;
     const rtl = typeof document !== 'undefined' && document.documentElement.dir === 'rtl';
     let nextIdx: number | null = null;
@@ -45,8 +58,8 @@
     else if (e.key === 'End') nextIdx = len - 1;
     if (nextIdx === null) return;
     e.preventDefault();
-    const target = browser.tabs[nextIdx];
-    if (target) browser.select(target.id);
+    const target = tabs[nextIdx];
+    if (target) select(target.id);
     const mains = stripEl?.querySelectorAll<HTMLButtonElement>('.tab-main');
     mains?.[nextIdx]?.focus();
   }
@@ -57,8 +70,8 @@
      scrolled/clipped off the edge once a few tabs were open. -->
 <div class="strip" class:inbar bind:this={stripEl}>
   <div class="tabs-scroll scroll-thin" role="tablist" aria-label="Browser tabs"><!-- ui-guards: allow — closeable browser tab strip with roving focus and arrow keys -->
-  {#each browser.tabs as tab, idx (tab.id)}
-    {@const selected = tab.id === browser.activeId}
+  {#each tabs as tab, idx (tab.id)}
+    {@const selected = tab.id === activeId}
     <!-- The tab is a wrapper holding TWO real buttons (select + close): a
          close control nested inside the select button was a clickable span
          no keyboard or screen reader could reach. Middle-click closes too. -->
@@ -68,8 +81,8 @@
         role="tab"
         aria-selected={selected}
         aria-controls={selected ? 'browser-tabpanel' : undefined}
-        tabindex={selected || (!browser.activeId && idx === 0) ? 0 : -1}
-        onclick={() => browser.select(tab.id)}
+        tabindex={selected || (!activeId && idx === 0) ? 0 : -1}
+        onclick={() => select(tab.id)}
         onkeydown={(e) => onTabKeydown(e, idx)}
         onauxclick={(e) => { if (e.button === 1) void close(e, tab.id); }}
         title={tab.title ? `${tab.title}\n${tab.url}` : tab.url}

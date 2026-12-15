@@ -8,7 +8,10 @@
   import { browser } from '../../lib/stores/browser.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { isAbortError } from '../../lib/api/client';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { pageSaver } from './savePage.svelte';
+  import { fileTabs } from './fileTabs.svelte';
+  import BrowserStart from './BrowserStart.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { keyContext } from '../../lib/keys';
   import { nativeBrowser, nativeBrowserAvailable, type Rect } from '../../lib/nativeBrowser';
@@ -23,7 +26,7 @@
   import Notice from '../../lib/components/Notice.svelte';
   import BrowserMenu from './BrowserMenu.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import ReaderView from './ReaderView.svelte';
+  import type ReaderView from './ReaderView.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import AskBar from './AskBar.svelte';
@@ -39,6 +42,7 @@
   const AgentDockChunk = lazyComponent(() => import('./AgentDock.svelte'));
   const BrowserSummaryChunk = lazyComponent(() => import('./BrowserSummary.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
+  const Reader = lazyComponent(() => import('./ReaderView.svelte'));
   const LiveBrowserStage = lazyComponent(() => import('./live/LiveBrowserStage.svelte'));
   const LiveEngineSetup = lazyComponent(() => import('./live/LiveEngineSetup.svelte')); // only before the engine is ready
   const SimulatorView = lazyComponent(() => import('./simulators/SimulatorView.svelte')); // rare: loads on first use
@@ -61,21 +65,27 @@
   }
   let { embedded = false, targetSessionId = null }: Props = $props();
 
-  let local = $state.raw<{ input: string | File; tab: string | null; workspace: string | null }>();
-  const preview = $derived(local && local.tab === browser.activeId && local.workspace === ws.currentId ? local : undefined);
-  $effect(() => { if (local && !preview) local = undefined; });
-  function openFile(input: string | File) {
-    local = { input, tab: browser.activeId, workspace: ws.currentId };
-    urlInput = browser.activeTab?.url ?? '';
+  const files = fileTabs();
+  const preview = $derived(files.active);
+  const openFile = files.open;
+  const FolderPicker = lazyComponent(() => import('../../lib/components/FolderPicker.svelte'));
+  let picking = $state(false);
+  function closePreview() {
+    if (preview) files.close(preview.id);
+    requestAnimationFrame(focusUrl);
   }
   function submitAddress(address: string) {
     if (/^(?:file:|\/)/i.test(address.trim())) return openFile(address.trim());
-    local = undefined;
+    if (preview) files.select(null);
     urlInput = address;
     void go();
   }
   let urlInput = $state('');
-  let vaultSaving = $state(false);
+  const saver = pageSaver(async () => {
+    const { vault } = await import('../vault/vault.svelte');
+    if (!vault.vaults.length) await vault.load();
+    return vault.vaults;
+  });
   let urlFocused = $state(false);
   let showCredentials = $state(false);
   let showSimulators = $state(false);
@@ -502,24 +512,29 @@
   // Hide currently shown native webview on unmount; prune closed tabs' reader history.
   $effect(() => () => { if (nativeBrowserAvailable && shownNativeId) { void nativeBrowser.hide(shownNativeId); shownNativeId = null; } });
 
+  const liveCapable = $derived(nativeBrowserAvailable || browserLive.supported !== false);
+  const startLive = $derived(opensNewTabLive(embedded, liveCapable, (nativeBrowserAvailable && browserLive.renderer === 'native') || browserLive.ready));
   async function go(): Promise<void> {
     if (/\s/.test(urlInput.trim())) { toasts.warn('Enter a web address', 'For example example.com/docs'); return; }
     const t = urlInput.trim();
     if (!t || /^file:/i.test(t)) return;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^https?:\/\//i.test(t) && !/^[\w.-]+:\d+(?:[/?#]|$)/.test(t)) {
+      toasts.warn('Use an HTTP or HTTPS address'); return;
+    }
     const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`;
+    try { new URL(url); } catch { toasts.warn('Enter a valid web address'); return; }
     urlInput = url;
     try {
-      if (!browser.activeTab && opensNewTabLive(embedded, liveCapable, !nativeBrowserAvailable && browserLive.ready)) { await browser.openLiveTab(url); return; }
+      if (!browser.activeTab && startLive) { await browser.openLiveTab(url); return; }
       await browser.navigate(url);
       const tab = browser.activeTab;
       if (tab && tab.mode === 'reader') recordReaderVisit(tab.id, tab.url || url);
       browser.summary = '';
     } catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
   }
-  function newTab(): void { local = undefined; urlInput = ''; browser.deselect(); requestAnimationFrame(focusUrl); }
+  function newTab(): void { urlInput = ''; files.select(null); requestAnimationFrame(focusUrl); }
 
   const liveUnavailable = $derived(browser.activeTab?.mode === 'live' && !activeLive && !activeRemote);
-  const liveCapable = $derived(nativeBrowserAvailable || browserLive.supported !== false);
   function openInOwnBrowser(): void { const url = browser.activeTab?.url; if (url) window.open(url, '_blank', 'noopener,noreferrer'); }
 
   async function toggleMode(mode: 'reader' | 'live'): Promise<void> {
@@ -540,46 +555,6 @@
       if (isAbortError(e)) toasts.info('Summary stopped');
       else toastError('Couldn’t summarize the page', e);
     }
-  }
-
-  async function saveToVault(vaultId: number, url: string, derived: string): Promise<void> {
-    if (vaultSaving) return;
-    vaultSaving = true;
-    try {
-      // Always pass a summary — the prior /summarize output when present,
-      // else a slice of the already-fetched page markdown. Either way this
-      // keeps the daemon on the caller-supplied-summary path (no second page
-      // fetch); omitting it would make vault-save re-fetch the URL server-side.
-      const resp = await browser.vaultSave(url, vaultId, derived);
-      toasts.success('Saved to vault', resp.note_path);
-    } catch (e) {
-      toastError('Couldn’t save to the vault', e);
-    } finally {
-      vaultSaving = false;
-    }
-  }
-
-  async function doVaultSave(anchor: HTMLElement): Promise<void> {
-    // Snapshot the page now: picking a vault must not save a tab switched to meanwhile.
-    const url = browser.activeTab?.url;
-    if (!url) return;
-    const derived = browser.summary || browser.page?.markdown?.slice(0, 4000) || '';
-    const { vault } = await import('../vault/vault.svelte'); // rare: loads on first use
-    if (vault.vaults.length === 0) await vault.load();
-    if (vault.vaults.length === 0) {
-      toasts.warn('No vault registered', 'Open the Vault module and register one first.');
-      return;
-    }
-    if (vault.vaults.length === 1) {
-      await saveToVault(vault.vaults[0].id, url, derived);
-      return;
-    }
-    const items: MenuItem[] = vault.vaults.map((v) => ({
-      label: v.name,
-      icon: 'note',
-      action: () => void saveToVault(v.id, url, derived),
-    }));
-    ctxMenu.showAt(anchor, items);
   }
 
   function toggleDevicePreview(): void {
@@ -629,7 +604,7 @@
   // ⌘L → address, ⌘R → reload the live or Reader page. The streamed page's own
   // key sink handles both itself while it has focus.
   $effect(() => {
-    if (embedded) return;
+    if (embedded || preview) return;
     const claim = (e: KeyboardEvent): boolean => {
       const k = e.key.toLowerCase();
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || (k !== 'l' && k !== 'r') || ui.overlayOpen) return false;
@@ -666,7 +641,7 @@
 
 <div class="browser">
   {#if embedded}
-    <TabStrip onnew={newTab} />
+    <TabStrip {files} onnew={newTab} />
   {:else}
     <PageHeader title="Browser">
       {#snippet actions()}
@@ -674,7 +649,7 @@
         <BrowserMenu oncredentials={openCredentials} onsimulators={openSimulators} simActive={!!mirroredSim} />
       {/snippet}
       {#snippet tabs()}
-        <TabStrip onnew={newTab} inbar />
+        <TabStrip {files} onnew={newTab} inbar />
       {/snippet}
     </PageHeader>
   {/if}
@@ -686,9 +661,16 @@
   {/if}
 </div>
 
+{#if picking}
+  <LazyMount lazy={FolderPicker} what="file picker" props={{
+    title: nativeBrowserAvailable ? 'Open a file on this Mac' : 'Open a file on the connected Mac',
+    files: true, onpick: (path: string) => { picking = false; openFile(path); }, onclose: () => { picking = false; },
+  }} />
+{/if}
+
 {#snippet browserContent()}
   {#if preview}
-    <LazyMount lazy={LocalFileView} what="the local file preview" variant="panel" props={{ input: preview.input, close: () => { local = undefined; requestAnimationFrame(focusUrl); }, navigate: submitAddress, openFile }} />
+    <LazyMount lazy={LocalFileView} what="the local file preview" variant="panel" props={{ input: preview.input, close: closePreview, navigate: submitAddress, openFile }} />
   {:else}
     {@render webContent()}
   {/if}
@@ -712,7 +694,7 @@
       filling,
     }}
     tools={{
-      vaultSaving,
+      vaultSaving: saver.busy,
       emulationEnabled: emulation.enabled,
       inspectorOpen,
       mirroredSim,
@@ -726,7 +708,7 @@
     actions={{
       onUrlInput: (v) => (urlInput = v),
       onUrlFocus: (f) => (urlFocused = f),
-      go: () => submitAddress(urlInput), openFile,
+      go: () => submitAddress(urlInput), openFile, browse: () => { picking = true; },
       liveNav,
       readerNav: (nav) => void readerNav(nav),
       toggleMode: (m) => void toggleMode(m),
@@ -739,7 +721,7 @@
       screenshot: () => void remoteView?.captureScreenshot('viewport'),
       simulators: embedded ? openSimulators : undefined,
       summarize: () => void doSummarize(),
-      vaultSave: (anchor) => void doVaultSave(anchor),
+      vaultSave: (anchor) => void saver.save(anchor),
       toggleReaderMark: () => void readerView?.toggleMark(),
       openExternal: liveUnavailable ? openInOwnBrowser : undefined,
       toggleMarksRail: () => toggleView('marks'),
@@ -755,6 +737,8 @@
         {#if browser.tabsError || (browser.loadingTabs && !browser.tabs.length)}
           <LoadState what="browser tabs" variant="page" loading={browser.loadingTabs} error={browser.tabsError} empty
             onretry={() => ws.currentId && void browser.loadTabs(ws.currentId)} />
+        {:else if !browser.activeTab && !browser.loadingPage && !browser.pageError && !browser.page}
+          <BrowserStart browse={() => { picking = true; }} pick={() => urlBar?.chooseFile()} navigate={submitAddress} live={startLive} />
         {:else if activeLive}
           <!-- The native child webview paints ABOVE this div's rect — the div
                itself just holds the geometry the ResizeObserver above tracks. -->
@@ -780,13 +764,16 @@
           />
         {:else if activeRemote}
           <LazyMount lazy={LiveEngineSetup} what="live browsing setup" variant="panel" props={{ onreader: () => toggleMode('reader') }} />
+        {:else if !Reader.component}
+          <LoadState what="Reader" variant="panel" empty loading={!Reader.error} error={Reader.error} onretry={() => Reader.retry()} />
         {:else}
+          {@const Article = Reader.component}
           {#if liveUnavailable}
             <Notice tone="info" title="Showing Reader view" action={{ label: 'Switch to Reader', onclick: () => void toggleMode('reader') }}>
               Live browsing is unavailable on this daemon.
             </Notice>
           {/if}
-          <ReaderView
+          <Article
             bind:this={readerView}
             page={browser.page}
             loading={browser.loadingPage}

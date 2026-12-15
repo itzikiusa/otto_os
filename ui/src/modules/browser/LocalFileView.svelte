@@ -5,7 +5,9 @@
   import { nativeBrowserAvailable } from '../../lib/nativeBrowser';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { frameDocument, readFileInput, type FileInput, type LocalDocument } from './localFile';
+  import { api } from '../../lib/api/client';
+  import type { FsRead } from '../../lib/api/types';
+  import { frameDocument, localPath, readFileInput, type FileInput, type LocalDocument } from './localFile';
 
   let { input, close, navigate, openFile }: { input: FileInput; openFile: (f: File) => void; close: () => void; navigate: (address: string) => void } = $props();
   let draft = $state('');
@@ -30,8 +32,34 @@
     return () => obs.disconnect();
   });
 
-  async function readPath(address: string) {
-    if (!nativeBrowserAvailable) throw new Error('Choose the file on this device. Direct paths open in Otto for Mac.');
+  const hostFile = $derived(typeof input === 'string' && !nativeBrowserAvailable);
+  function interactive(node: HTMLIFrameElement, content: string) {
+    // srcdoc inherits the main document's CSP. Use the isolated preview
+    // asset for trusted scripts. File bytes never enter a URL or storage.
+    const key = crypto.getRandomValues(new Uint32Array(4)).join('-');
+    const timeout = setTimeout(() => { error = 'Couldn’t start the interactive preview. Reload the file and try again.'; }, 12000);
+    function dispose() {
+      clearTimeout(timeout);
+      window.removeEventListener('message', receive);
+    }
+    function receive(e: MessageEvent) {
+      if (e.source !== node.contentWindow || e.origin !== 'null' || e.data?.previewReady !== key || !e.ports[0]) return;
+      dispose();
+      e.ports[0].postMessage(content);
+      e.ports[0].close();
+    }
+    window.addEventListener('message', receive);
+    const origin = location.protocol === 'tauri:' ? 'otto-preview://localhost' : '';
+    node.src = `${origin}/file-preview.html#${key}`;
+    return { destroy: dispose };
+  }
+
+  async function readPath(address: string, signal: AbortSignal) {
+    if (!nativeBrowserAvailable) {
+      const result = await api.get<FsRead>(`/fs/read?path=${encodeURIComponent(localPath(address))}`, signal);
+      if (result.truncated) throw new Error('This file exceeds the 400 KiB remote preview limit. Choose a smaller file or open a copy on this device.');
+      return result.content;
+    }
     const { invoke } = await import('@tauri-apps/api/core');
     return invoke<string>('browser_read_local_file', { address });
   }
@@ -46,7 +74,8 @@
     source = false;
     scripts = false;
     error = '';
-    void readFileInput(selected, readPath).then(async doc => {
+    const request = new AbortController();
+    void readFileInput(selected, address => readPath(address, request.signal)).then(async doc => {
       if (stale) return;
       if (doc.kind === 'Markdown') {
         const { marked } = await import('marked');
@@ -60,7 +89,7 @@
       if (stale) return;
       error = typeof e === 'string' ? e : e instanceof Error ? e.message : 'Couldn’t open this file.';
     });
-    return () => { stale = true; };
+    return () => { stale = true; request.abort(); };
   });
 
   async function toggleScripts() {
@@ -72,6 +101,13 @@
     if (ok && current === file && current) scripts = true;
   }
 
+  let addressInput: HTMLInputElement;
+  function shortcut(e: KeyboardEvent) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.defaultPrevented || !addressInput?.closest('.files')?.contains(document.activeElement)) return;
+    if (e.key.toLowerCase() === 'l') { e.preventDefault(); addressInput.select(); }
+    if (e.key.toLowerCase() === 'r') { e.preventDefault(); revision++; }
+  }
+
   function submit(event: SubmitEvent) {
     event.preventDefault();
     const dest = draft.trim();
@@ -81,11 +117,12 @@
   }
 </script>
 
-<div class="files" role="region" aria-label="Local file">
+<svelte:window onkeydown={shortcut} />
+<div class="files" id="browser-tabpanel" role="region" aria-label="Local file">
   <div class="tools tools-nav">
     <button type="button" class="icon-btn" aria-label="Back to browser" title="Back to browser" onclick={close}><Icon name="chevronLeft" /></button>
     <form onsubmit={submit}>
-      <input class="input" dir="ltr" bind:value={draft} aria-label="Address" spellcheck="false" />
+      <input class="input" dir="ltr" bind:this={addressInput} bind:value={draft} aria-label="Address" spellcheck="false" />
       <button class="icon-btn" title="Go" aria-label="Go" type="submit"><Icon name="chevronRight" /></button>
     </form>
     <button type="button" class="icon-btn" aria-label="Reload file" title="Reload file" onclick={() => revision++}><Icon name="refresh" /></button>
@@ -103,7 +140,7 @@
   {:else}
     <div class="tools tools-meta">
       <strong title={file.name} dir="auto">{file.name}</strong>
-      <span class="kind">{file.kind} · Local</span>
+      <span class="kind">{file.kind} · {hostFile ? 'Connected Mac' : 'Local'}</span>
       {#if file.kind === 'HTML' && !source}
         <button type="button" class="btn small" onclick={toggleScripts}>{scripts ? 'Disable scripts' : 'Run scripts…'}</button>
       {/if}
@@ -118,13 +155,17 @@
       <div class="blank" use:announceShown={{ text: 'This file is empty.' }}>This file is empty.</div>
     {:else if !source && (file.kind === 'HTML' || file.kind === 'Markdown')}
       {#key `${scripts}:${file.kind === 'Markdown' ? scheme : 'html'}`}
+        {#if scripts}
+          <iframe sandbox="allow-scripts" title={`${file.name} preview`} referrerpolicy="no-referrer" use:interactive={frameDocument(frame, true, false)}></iframe>
+        {:else}
         <iframe
           class:markdown={file.kind === 'Markdown'}
-          sandbox={scripts ? 'allow-scripts' : ''}
+          sandbox=""
           title={`${file.name} preview`}
           referrerpolicy="no-referrer"
           srcdoc={frameDocument(frame, scripts, file.kind === 'Markdown', file.kind === 'Markdown' ? scheme : 'light')}
         ></iframe>
+        {/if}
       {/key}
     {:else}
       <div class="source-view" role="textbox" aria-readonly="true" aria-multiline="true" tabindex="0" aria-label={`${file.name} ${source ? 'source' : 'contents'}`}>

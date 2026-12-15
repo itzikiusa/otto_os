@@ -33,6 +33,7 @@
     onUrlInput: (v: string) => void;
     onUrlFocus: (focused: boolean) => void;
     go: () => void;
+    browse: () => void;
     openFile: (file: File) => void;
     liveNav: (nav: LiveNav) => void;
     readerNav?: (nav: 'back' | 'forward' | 'reload') => void;
@@ -111,6 +112,7 @@
   }
 
   let picker: HTMLInputElement;
+  export function chooseFile(): void { picker.click(); }
   function onSubmit(e: SubmitEvent): void {
     e.preventDefault();
     actions.go();
@@ -153,6 +155,7 @@
   function openCompactTools(e: MouseEvent): void {
     const tab = browser.activeTab;
     const items: MenuItem[] = [{ label: 'Open local file…', icon: 'file', action: () => picker.click() }];
+    items.push({ label: nativeBrowserAvailable ? 'Browse this Mac…' : 'Browse connected Mac…', icon: 'folder', action: actions.browse });
     const anchor = e.currentTarget as HTMLElement;
     // Compact = the CSS below hid the inline extras (phone, short or narrow bar).
     const probe = barEl?.querySelector<HTMLElement>('.desktop-tool');
@@ -335,7 +338,10 @@
       bind:this={urlEl}
       value={urlInput}
       oninput={(e) => actions.onUrlInput((e.currentTarget as HTMLInputElement).value)}
-      onfocus={() => actions.onUrlFocus(true)}
+      onfocus={(event) => { actions.onUrlFocus(true); event.currentTarget.select(); }}
+      onkeydown={event => {
+        if (event.key === 'Escape') { actions.onUrlInput(browser.activeTab?.url ?? ''); event.currentTarget.blur(); }
+      }}
       onblur={() => actions.onUrlFocus(false)}
     />
     <button type="submit" class="icon-btn go-btn" title="Go" aria-label="Go" disabled={!urlInput.trim()}>
@@ -426,9 +432,14 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 2px;
+    padding-inline: 4px;
+    background: var(--surface);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-m);
   }
-  .address { flex: 1; min-inline-size: 0; }
+  .url-form:focus-within { border-color: var(--accent-solid); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .url-form .address { flex: 1; min-inline-size: 0; background: transparent; border: 0; box-shadow: none; outline: none; }
   .mode-picker { flex: none; }
   .mode-picker > button { display: inline-flex; align-items: center; gap: 4px; }
   .reader-mark[aria-pressed='true'], .marks-toggle[aria-pressed='true'], .agent-toggle[aria-pressed='true'] {

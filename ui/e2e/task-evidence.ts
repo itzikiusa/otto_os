@@ -4,7 +4,7 @@ import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 export async function taskTheme(page: Page) {
   const theme = process.env.OTTO_TASK_THEME;
   if (theme === 'dark' || theme === 'light') {
-    await page.addInitScript(scheme => localStorage.setItem('otto_scheme', scheme), theme);
+    await page.addInitScript(scheme => { if (window.top === window) localStorage.setItem('otto_scheme', scheme); }, theme);
   }
 }
 

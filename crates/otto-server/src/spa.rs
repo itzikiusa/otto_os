@@ -113,6 +113,32 @@ fn cow_body(data: Cow<'static, [u8]>) -> Body {
 }
 
 fn serve_spa(path: &str, load: AssetLoader) -> Response {
+    // A srcdoc inherits the app CSP, which intentionally blocks inline JS.
+    // Only this static, opaque sandbox can run a confirmed HTML preview. Match
+    // the actual asset, never a deep link falling back to the SPA document.
+    if path == "/file-preview.html" {
+        let Some(data) = load("file-preview.html") else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let mut response = harden(
+            (
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                cow_body(data),
+            )
+                .into_response(),
+        );
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
+                 style-src 'unsafe-inline'; img-src data:; font-src data:; \
+                 base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+            ),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
     harden(serve_spa_inner(path, load))
 }
 
@@ -251,6 +277,7 @@ mod tests {
             "assets/App-Dx-3l_Gc.js" | "assets/mermaid.core-B7Hx2kzQ.js" => {
                 Some(Cow::Borrowed(b"export {}"))
             }
+            "file-preview.html" => Some(Cow::Borrowed(b"<title>Sandbox</title>")),
             "sw.js" => Some(Cow::Borrowed(b"self")),
             _ => None,
         }
@@ -302,6 +329,28 @@ mod tests {
         assert_eq!(directive("object-src "), "object-src 'none'");
         assert_eq!(directive("frame-ancestors "), "frame-ancestors 'self'");
         assert!(!SPA_CSP.contains('*'), "no wildcard sources");
+    }
+
+    #[test]
+    fn only_the_dedicated_preview_asset_can_run_inline_scripts() {
+        let preview = serve_spa("/file-preview.html", fixture);
+        let policy = preview.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy.starts_with("sandbox allow-scripts; default-src 'none';"));
+        assert!(policy.contains("script-src 'unsafe-inline'"));
+        assert!(!policy.contains("allow-same-origin"));
+        assert_eq!(preview.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serve_spa("/file-preview.html", |_| None).status(),
+            StatusCode::NOT_FOUND
+        );
+        for path in ["/", "/other/file-preview.html"] {
+            assert_eq!(
+                serve_spa(path, fixture).headers()[header::CONTENT_SECURITY_POLICY],
+                SPA_CSP
+            );
+        }
     }
 
     #[tokio::test]

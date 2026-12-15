@@ -10,10 +10,10 @@ export const browserView = {
   ],
   defaultActions: ['mark', 'notes', 'reload'],
   views: [{ id: 'reader', label: 'Reader' }, { id: 'live', label: 'Live' }],
-  fallbackView: 'reader',
+  fallbackView: 'live',
 } satisfies ViewCustomization;
 
 export function opensNewTabLive(embedded: boolean, liveCapable: boolean, automaticLive: boolean): boolean {
   if (embedded) return automaticLive;
-  return liveCapable && pagePrefs.defaultView(browserView.pageId, browserView.fallbackView) === 'live';
+  return liveCapable && pagePrefs.defaultView(browserView.pageId, automaticLive ? 'live' : 'reader') === 'live';
 }
