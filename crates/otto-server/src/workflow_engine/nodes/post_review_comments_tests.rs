@@ -714,11 +714,14 @@ async fn repeat_review(checkout_len: usize, forge_len: usize) {
         );
         moved["sha"] = json!(different);
         moved["diff_refs"]["head_sha"] = json!(different);
-        let _moved = Mock::given(method("GET"))
+        // Only the first posting attempt sees a changed head.
+        Mock::given(method("GET"))
             .and(path(MR))
             .respond_with(ResponseTemplate::new(200).set_body_json(moved))
             .with_priority(1)
-            .mount_as_scoped(&p.forge)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&p.forge)
             .await;
         let err = p.run(json!({"review_from":"n5"})).await.unwrap_err();
         assert!(
