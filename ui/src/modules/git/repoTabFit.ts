@@ -115,9 +115,9 @@ export function computeTabFit(opts: {
 
   const measures = tabs.map((r, i) => {
     const nameW = measureTextW(r.name, uiFont, 7);
-    // Keep a useful branch prefix when several long refs share the row.
-    // Flex shows the rest when space permits and the tooltip has the full ref.
-    const branchW = r.branch ? 12 + 2 + measureTextW(r.branch.slice(0, 24), monoFont, 6.5) + 6 : 0;
+    // Name and branch share a column. Only the excess over the name costs
+    // width. Let long refs fall back to the full-width History picker.
+    const branchW = r.branch ? Math.max(0, 14 + measureTextW(r.branch, monoFont, 6.5) - nameW) : 0;
     const dirtyW = r.dirty && i !== active ? changedW : 0;
     return { full: tabChrome + nameW + branchW + dirtyW + GAP, branch: branchW, nameW };
   });

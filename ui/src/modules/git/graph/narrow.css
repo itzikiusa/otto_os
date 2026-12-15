@@ -6,7 +6,8 @@
     position: absolute;
     inset-inline-end: 0;
     inset-block-end: 3px;
-    max-inline-size: 44%;
+    /* Use the space already reserved by .ci-meta for long refs. */
+    inline-size: 44%;
     justify-content: flex-end;
   }
   .branch-cell:not(:has(> *)) { display: none; }

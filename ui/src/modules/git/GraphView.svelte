@@ -30,6 +30,7 @@
   import { createGraphViewport } from './graph/graphViewport.svelte';
   import { createGraphSelection } from './graph/graphSelection.svelte';
   import { createRefPopover } from './graph/refPopoverState.svelte';
+  import HistoryPicker from './graph/HistoryPicker.svelte';
   import RefSidebar from './graph/RefSidebar.svelte';
   import GraphSearchBar from './GraphSearchBar.svelte';
   import RefChip from './graph/RefChip.svelte';
@@ -54,10 +55,7 @@
     onresolveconflicts?: () => void;
   }
   let {
-    repoId,
-    repoPath = '',
-    workspaceId = '',
-    status,
+    repoId, repoPath = '', workspaceId = '', status,
     onstatus,
     onmergerequest,
     onresolveconflicts,
@@ -68,7 +66,7 @@
   /** The Detail pane is a sheet over the graph right now (DetailPane decides). */
   let detailSheet = $state(false);
   // The sheet belongs to the graph: on a phone, whatever opens it (the
-  // landing on a dirty tree, an agent's WIP request) pushes the graph first.
+  // Changes action, an agent's WIP request) pushes the graph first.
   $effect(() => {
     if (sel.detailOpen && viewport.navDrawer) phoneOpen = true;
   });
@@ -77,7 +75,7 @@
    *  becomes a sheet. */
   const GRAPH_MIN = 320;
   let graph: HTMLDivElement;
-  const DETAIL: PaneRange = { default: 560, min: 340, max: 1200 };
+  const DETAIL: PaneRange = { default: 440, min: 340, max: 1200 };
 
   let checkoutBusy = $state('');
   /** Path of the worktree currently being opened as a git tab (busy guard). */
@@ -139,7 +137,7 @@
     scrollToCommit: (sha) => vp.scrollToCommit(sha),
     focusRow: (sha) => void vp.focusRow(sha),
     isHeadCommit: (c) => index.isHeadCommit(c),
-    initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, wipSelected: cachedUi.wipSelected } : undefined,
+    initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, wipSelected: cachedUi.wipSelected, summaryOnly: cachedUi.summaryOnly } : undefined,
     onselectionchange: (s) => graphCache.patchUi(repoId, s),
   });
   const tabSha = $derived(vp.tabStop(sel.selectedSha)); // G-546: one Tab stop in the list
@@ -287,7 +285,7 @@
   open={phoneOpen}
   onback={() => (phoneOpen = false)}
   drawerBelow={LIST_PANE.min + GRAPH_MIN + 1}
-  defaultWidth={240}
+  defaultWidth={278}
   legacy={{ w: 'otto_git_graph_side_width' }}
   testid="git-history"
 >
@@ -303,6 +301,8 @@
   {/snippet}
 
   <div class="graphview" bind:this={graph} class:touch={!viewport.isDesktop}>
+  <HistoryPicker branch={status.branch} busy={!!checkoutBusy || !!openWtBusy} refs={data.refs} worktrees={data.worktrees}
+    currentPath={currentRepoPath} onbranch={(b) => void sel.selectBranchRow(b)} onworktree={(w) => void actions.openWorktree(w)} />
   <GraphSearchBar {repoId} scope={data.scope} onscope={(s) => void data.setScope(s)} />
   <div class="graph-panel" class:tight={vp.tight} class:single-line={vp.singleLine} bind:this={vp.panelEl} onscroll={vp.onScroll}>
     {#if data.commitsError && data.commits.length === 0}
@@ -355,7 +355,7 @@
             </svg>
             <div class="commit-info">
               <div class="ci-top">
-                <span class="ci-subject wip-subject">Working tree</span>
+                <span class="ci-subject wip-subject">Changes</span>
               </div>
               <div class="ci-meta">
                 <span class="dim">
@@ -446,7 +446,7 @@
           stashLabel={index.stashLabel}
           selectedBranch={sel.selectedBranch}
           diffSha={sel.diffSha}
-          diffHeld={sel.diffHeld}
+          diffHeld={sel.diffHeld} summaryOnly={sel.summaryOnly}
           onresume={() => sel.selectedSha && sel.scheduleDiff(sel.selectedSha, 0)}
           onfiletools={fileToolsMenu}
           oncommitmenu={commitMenu}

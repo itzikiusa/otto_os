@@ -63,12 +63,15 @@ export function remoteSubject(repo: CardRepo): string {
   return execFileSync('git', ['--git-dir', repo.bare, 'log', '-1', '--format=%s', repo.branch]).toString().trim();
 }
 
-/** A dirty repository opens on History with its WIP row selected: the commit
- *  card over every change, included, the message empty until "Draft with
- *  agent" is pressed — then drafted (the stubbed drafting agent). */
-export async function expectWipFirst(page: Page): Promise<void> {
+/** History comes first on every device. Open Changes explicitly and verify
+ *  the commit card starts with the changes included and no generated draft. */
+export async function openChangesAndDraft(page: Page): Promise<void> {
   await expect(page.locator('.rv-tabs [role="tab"][aria-selected="true"]')).toHaveText('History', { timeout: 15_000 });
   const wip = page.locator('.wip-row');
+  await expect(wip).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await expect(page.locator('.graph-row[data-sha]').first()).toBeVisible();
+  await expect(page.locator('.wip-panel')).toHaveCount(0);
+  await wip.click();
   await expect(wip).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   const card = page.getByTestId('commit-card');
   await expect(card).toBeVisible();
@@ -95,7 +98,7 @@ export async function expectWipFirst(page: Page): Promise<void> {
 export async function expectDraftStreams(page: Page, name: string): Promise<void> {
   const repo = await seedCardRepo(name, 'hello world\nfake-draft: slow\n');
   await stubForge(page, () => [], false);
-  await openPage(page, `git/${repo.id}`);
+  await openPage(page, `git/${repo.id}/changes`);
   const card = page.getByTestId('commit-card');
   const subject = card.locator('.subject-input');
   const body = card.locator('.body-input');
@@ -132,7 +135,7 @@ export async function expectDraftStreams(page: Page, name: string): Promise<void
 export async function expectDraftFailureSaysWhy(page: Page, name: string): Promise<void> {
   const repo = await seedCardRepo(name, 'hello world\nfake-draft: fail\n');
   await stubForge(page, () => [], false);
-  await openPage(page, `git/${repo.id}`);
+  await openPage(page, `git/${repo.id}/changes`);
   const card = page.getByTestId('commit-card');
   const why = card.getByTestId('load-error');
   await expect(card).toBeVisible({ timeout: 15_000 });

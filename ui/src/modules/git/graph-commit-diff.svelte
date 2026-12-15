@@ -50,10 +50,11 @@
     /** Selected but deliberately NOT loaded (a double-click checked the branch
      *  out): show a button instead of fetching. */
     held?: boolean;
+    summaryOnly?: boolean;
     onresume?: () => void;
     onfiletools?: (e: MouseEvent, path: string) => void;
   }
-  let { repoId, sha, held = false, onresume, onfiletools }: Props = $props();
+  let { repoId, sha, held = false, summaryOnly = false, onresume, onfiletools }: Props = $props();
 
   const COLLAPSE_ALL_FILES = 40;
   const COLLAPSE_ALL_LINES = 2000;
@@ -76,6 +77,8 @@
   let view = $state<'tree' | 'path'>(lsGet('otto.git.commit.view') === 'path' ? 'path' : 'tree');
   let showAll = $state(lsGet('otto.git.commit.all') === '1');
   let selected = $state<string | null>(null);
+  let wrapCode = $state(lsGet('otto.git.commit.wrap') !== '0');
+  $effect(() => lsSet('otto.git.commit.wrap', wrapCode ? '1' : '0'));
   $effect(() => lsSet('otto.git.commit.view', view));
   $effect(() => lsSet('otto.git.commit.all', showAll ? '1' : '0'));
   const selFile = $derived(summary?.files.find((f) => f.path === selected) ?? null);
@@ -175,7 +178,7 @@
    *  response doesn't carry (capped, omitted, or a failure) falls back to the
    *  per-file path. */
   async function loadSmallBodies(id: string, s: string, r: SumResp, ctl: AbortController, my: number): Promise<void> {
-    if (!isSmall(r)) return;
+    if ((summaryOnly && !showAll) || !isSmall(r)) return;
     const pending: SumFile[] = [];
     for (const f of r.files) {
       if (!needsFetch(f)) continue;
@@ -418,7 +421,6 @@
         <span class="mono df-path" dir="ltr">
           {#if file.old_path}<span class="df-rename-from">{file.old_path}</span><span class="df-rename-arrow"> → </span>{/if}{file.path}
         </span>
-        <span class="grow"></span>
         <span class="ds-add">+{st.add}</span>
         <span class="ds-del">−{st.del}</span>
       </button>
@@ -488,7 +490,7 @@
   </div>
 {/snippet}
 
-<div class="detail-diff">
+<div class="detail-diff" class:wrap-code={wrapCode}>
   <span class="sr-only" role="status">{filesLoading ? 'Loading file changes' : ''}</span>
   {#if held}
     <div class="dd-held">
@@ -507,7 +509,7 @@
         <div class="dim dd-empty">No file changes.</div>
       {:else}
         <div class="cd-split" class:single={!showAll}>
-          <CommitFileList files={summary.files} {stats} {totals} {selected} onselect={select} bind:view bind:all={showAll} large={collapseAll} />
+          <CommitFileList files={summary.files} {stats} {totals} {selected} onselect={select} bind:view bind:all={showAll} bind:wrapCode large={collapseAll} {summaryOnly} />
           {#if showAll}
             {#each shownFiles as file (file.path)}{@render fileBlock(file)}{/each}
           {:else if selFile}
@@ -638,10 +640,9 @@
     transform: scaleX(-1);
   }
   .df-path {
-    font-size: var(--fs-xs);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    font-size: var(--fs-s);
+    white-space: normal;
+    overflow-wrap: anywhere;
     flex: 1;
     min-width: 0;
     color: var(--text);
@@ -668,6 +669,7 @@
   }
 
   .hunk-header {
+    overflow-wrap: anywhere;
     padding: 2px 10px;
     font-size: var(--fs-xs);
     color: var(--accent-text);
@@ -715,8 +717,11 @@
     font-size: var(--fs-xs);
     font-family: var(--font-mono);
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  }
+  .wrap-code .dl-code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   tr.dl-row.dl-add {
     background: color-mix(in srgb, var(--success) 11%, transparent);
@@ -734,9 +739,6 @@
     color: var(--text-dim);
   }
 
-  .grow {
-    flex: 1;
-  }
   .dim {
     color: var(--text-dim);
   }
@@ -744,21 +746,10 @@
     font-family: var(--font-mono);
   }
 
-  /* A narrow pane (a phone, a sheet, a tablet's or a default desktop pane):
-     table-layout:fixed pins the gutter/sign columns to their declared widths
-     and hands the rest to the code column, so a long unbroken line wraps
-     INSIDE that column instead of widening the table past the pane. */
+  /* With wrap off the table scrolls inside the diff, including in a narrow
+     sheet. With wrap on, reserve the line numbers and wrap even long tokens. */
+  .wrap-code .dl-table { table-layout: fixed; }
   @container cdiff (max-width: 640px) {
-    .df-hunks { overflow-x: hidden; }
-    .dl-table { table-layout: fixed; width: 100%; }
-    .dl-code {
-      width: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
-      overflow-wrap: anywhere;
-      overflow: visible;
-      text-overflow: clip;
-    }
     .dl-gut { width: 30px; min-width: 30px; }
   }
   /* Touch: finger-sized file heads and legible code. */

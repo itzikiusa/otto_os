@@ -22,7 +22,7 @@ export interface GraphSelectionHost {
    *  list only shows its commit on the graph (a tap on the row opens it). */
   readonly compact: boolean;
   sheetOnOpen: () => boolean;
-  /** A phone (or one on its side): the list pushes, a dirty tree still lands on its WIP sheet. */
+  /** A phone (or one on its side): the list pushes into the graph. */
   readonly phone: boolean;
   /** Phone: push the graph on screen before a jump from the Branches list. */
   showGraph(): Promise<void>;
@@ -42,8 +42,8 @@ export interface GraphSelectionHost {
   focusRow(sha: string | null): void;
   isHeadCommit(c: CommitInfo): boolean;
   /** Optional restored selection from GraphSnapshot. */
-  initialSelection?: { selectedSha?: string | null; wipSelected?: boolean };
-  onselectionchange?: (state: { selectedSha: string | null; wipSelected: boolean }) => void;
+  initialSelection?: { selectedSha?: string | null; wipSelected?: boolean; summaryOnly?: boolean };
+  onselectionchange?: (state: { selectedSha: string | null; wipSelected: boolean; summaryOnly: boolean }) => void;
 }
 
 export type GraphSelection = ReturnType<typeof createGraphSelection>;
@@ -61,6 +61,8 @@ export function createGraphSelection(h: GraphSelectionHost) {
   let diffSha = $state<string | null>(null);
   /** Selected but deliberately not loaded (a double-click checked it out). */
   let diffHeld = $state(false);
+  // On initial entry, show the HEAD summary without downloading a patch.
+  let summaryOnly = $state(false);
   let diffTimer: ReturnType<typeof setTimeout> | null = null;
 
   // ── WIP (working tree) row selection ──────────────────────────────────────
@@ -80,6 +82,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
   function openWip(markOnly = false): void {
     revealSeq++;
     quiet = markOnly;
+    summaryOnly = false;
     wipSelected = true;
     selectedSha = null;
     selectedCommit = null;
@@ -102,9 +105,9 @@ export function createGraphSelection(h: GraphSelectionHost) {
   });
 
   /** Select the checked-out commit (HEAD; the newest loaded one without it). */
-  function selectHead(): void {
+  function selectHead(landing = false): void {
     const head = h.commits.find((c) => h.isHeadCommit(c)) ?? h.commits[0];
-    if (head && selectedSha !== head.sha) selectCommit(head);
+    if (head && selectedSha !== head.sha) selectCommit(head, { landing });
   }
 
   // After a commit from the WIP panel: select it once the graph has it (the
@@ -118,7 +121,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
   });
 
   /** Open the detail on the work: the WIP row with uncommitted changes, else
-   *  the checked-out commit (landing, and ⌥⌘B on a closed pane). */
+   *  the checked-out commit (⌥⌘B on a closed pane). */
   function reopen(): void {
     if (h.status.changes.length > 0) openWip();
     else selectHead();
@@ -130,13 +133,13 @@ export function createGraphSelection(h: GraphSelectionHost) {
   function restore(commit?: CommitInfo): void {
     untrack(() => void tick().then(() => {
       if (wipSelected || selectedSha || revealSeq) return;
-      const markOnly = !h.phone && h.sheetOnOpen();
-      if (commit) selectCommit(commit, { quiet: markOnly });
+      const markOnly = h.phone || h.sheetOnOpen();
+      if (commit) selectCommit(commit, { quiet: markOnly, landing: h.initialSelection?.summaryOnly });
       else if (dirty) openWip(markOnly);
     }));
   }
 
-  // Restore selection from GraphSnapshot when remounting a cached repo, else land on work.
+  // Restore selection from GraphSnapshot when remounting a cached repo, else start on History.
   let landed = false;
   $effect(() => {
     if (landed) return;
@@ -159,33 +162,33 @@ export function createGraphSelection(h: GraphSelectionHost) {
         return;
       }
     }
-    if (!dirty && (h.commitsLoading || h.commits.length === 0)) return;
+    if (h.commitsLoading || h.commits.length === 0) return;
     landed = true;
-    // A fresh dirty checkout starts on its changes, including the phone
-    // sheet. A clean phone and compact tablets start on the graph.
+    // History always starts at HEAD. Never open a sheet over the graph on
+    // entry. Explicit Changes / composer requests win, including on phones.
     untrack(() => void tick().then(() => {
-      if (wipSelected || selectedSha || revealSeq) return;
-      const sheet = h.sheetOnOpen();
-      if (dirty && (h.phone || !sheet)) openWip();
-      else if (!h.phone && !sheet) selectHead();
+      if (wipSelected || selectedSha || revealSeq || h.phone || h.sheetOnOpen()) return;
+      selectHead(true);
     }));
   });
 
   $effect(() => {
-    h.onselectionchange?.({ selectedSha, wipSelected });
+    h.onselectionchange?.({ selectedSha, wipSelected, summaryOnly });
   });
 
   /** Select a commit (opens the detail, lights its spine). `deferDiff` holds the
    *  diff load for DIFF_DEFER_MS — used by controls whose double-click checks
    *  out, so that gesture's lead click costs nothing. */
-  function selectCommit(commit: CommitInfo, opts: { deferDiff?: boolean; quiet?: boolean } = {}): void {
+  function selectCommit(commit: CommitInfo, opts: { landing?: boolean; deferDiff?: boolean; quiet?: boolean } = {}): void {
     revealSeq++; // a direct pick supersedes a jump still paging history in
     if (selectedSha === commit.sha) {
       // clicking again deselects (a quietly marked row opens instead)
       if (quiet && !opts.quiet) quiet = false;
+      else if (summaryOnly) summaryOnly = false;
       else clearSelection();
       return;
     }
+    summaryOnly = !!opts.landing;
     wipSelected = false;
     quiet = !!opts.quiet;
     selectedSha = commit.sha;
@@ -415,6 +418,7 @@ export function createGraphSelection(h: GraphSelectionHost) {
     get selectedSha() { return selectedSha; },
     get selectedCommit() { return selectedCommit; },
     get diffSha() { return diffSha; },
+    get summaryOnly() { return summaryOnly; },
     get diffHeld() { return diffHeld; },
     get wipSelected() { return wipSelected; },
     get detailOpen() { return detailOpen; },

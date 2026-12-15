@@ -207,7 +207,7 @@ test('a summary-only preview remains read-only and does not hide the next regula
         status: 'modified', hunks: [], hunks_omitted: true, too_large: true, fingerprint: '' }],
     } });
   });
-  await page.goto(`/#/git/${id}/graph`);
+  await page.goto(`/#/git/${id}/changes`);
   const pane = page.locator('.wip-panel .wp-diff');
   const readOnly = page.getByRole('region', { name: 'Read-only change summary' });
   await expect(readOnly).toContainText('100 added · 12 deleted');

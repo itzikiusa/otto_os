@@ -38,6 +38,7 @@
     selectedBranch: string | null;
     diffSha: string | null;
     diffHeld: boolean;
+    summaryOnly: boolean;
     onresume: () => void;
     onfiletools: (e: MouseEvent, path: string) => void;
     oncommitmenu?: (e: MouseEvent, commit: CommitInfo) => void;
@@ -57,6 +58,7 @@
     selectedBranch,
     diffSha,
     diffHeld,
+    summaryOnly,
     onresume,
     onfiletools,
     oncommitmenu,
@@ -174,7 +176,7 @@
     </div>
 
     <!-- Diff area: summary-first, per-file lazy (see graph-commit-diff). -->
-    <GraphCommitDiff {repoId} sha={diffSha} held={diffHeld} {onresume} {onfiletools} />
+    <GraphCommitDiff {repoId} sha={diffSha} held={diffHeld} {summaryOnly} {onresume} {onfiletools} />
   {/if}
 </div>
 
@@ -257,13 +259,18 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    flex: 1;
+    flex: 1 1 160px;
+    flex-wrap: wrap;
     min-width: 0;
-    overflow: hidden;
+    max-block-size: 6em;
+    overflow-y: auto;
   }
-  .detail-refs :global(.ref-chip) {
-    flex-shrink: 1;
+  .detail-refs:empty { display: none; }
+  .detail-refs :global(.ref-chip), .detail-refs :global(.chip-label) {
+    max-inline-size: 100%;
     min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .issue-link { color: var(--accent-text); }
   .detail-subject {
@@ -276,6 +283,7 @@
   }
   .detail-meta {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     min-width: 0;

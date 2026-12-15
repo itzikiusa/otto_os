@@ -92,7 +92,7 @@
         <div class="side-row ref-action-row">
           <button use:rowMenu
             type="button"
-            class="side-row-main ref-row stash-row is-worktree"
+            class="side-row-main ref-row is-worktree"
             data-side-row
             role="treeitem"
             aria-selected={false}
@@ -113,28 +113,26 @@
             }}
           >
             <Icon name="worktree" size={12} />
-            <span class="ref-name side-row-title stash-msg" class:dim={w.prunable}>{actions.wtName(w)}</span>
-            {#if f.unknown}<span class="wt-dirty" title="Changes unknown — status check unavailable">?</span>
-            {:else if f.changes + f.untracked > 0}<span class="wt-dirty" title={`${plural(f.changes, 'uncommitted change')}, ${plural(f.untracked, 'untracked file')}`}>●{f.changes + f.untracked}</span>{/if}
-            {#if f.unpushed > 0}<span class="wt-dirty" title={`${plural(f.unpushed, 'commit')} on no remote and not in ${w.base ?? 'the default branch'}`}>↑{f.unpushed}</span>{/if}
-            {#if f.localOnly}<span class="wt-flag mono" title="This branch is not on any remote">local</span>{/if}
-            {#if w.locked}<Icon name="lock" size={12} />{/if}
-            {#if w.prunable}
-              <span class="wt-flag mono dim">stale</span>
-            {:else if isHere}
-              <span class="wt-flag mono dim">current</span>
-            {:else if w.is_main}
-              <span class="wt-open-hint">open worktree</span>
-              <span class="wt-flag mono dim">main</span>
-            {:else}
-              <span class="wt-open-hint">open worktree</span>
-              {#if w.branch}
-                <span class="stash-branch mono dim">{w.branch}</span>
-              {:else}
-                <span class="wt-flag mono dim">detached</span>
-              {/if}
-            {/if}
-            {#if openWtBusy === w.path}<span class="dim">…</span>{/if}
+            <span class="wt-info">
+              <bdi class="wt-folder" class:dim={w.prunable}>{actions.wtName(w)}</bdi>
+              <bdi class="wt-branch mono">{w.branch || (w.head ? `Detached · ${w.head.slice(0, 8)}` : 'Bare repository')}</bdi>
+              <span class="wt-facts">
+                {#if w.prunable}
+                  <span class="wt-flag">Stale</span>
+                {:else}
+                  {#if isHere}<span>Current</span>{/if}
+                  {#if w.is_main}<span class="wt-flag">Main folder</span>{/if}
+                  {#if f.unknown}<span class="wt-dirty" title="Changes unknown — status check unavailable">?</span>
+                  {:else if f.changes + f.untracked > 0}
+                    <span class="wt-dirty" title={`${plural(f.changes, 'uncommitted change')}, ${plural(f.untracked, 'untracked file')}`}>{f.changes + f.untracked} changed</span>
+                  {/if}
+                  {#if f.unpushed > 0}<span title={`${plural(f.unpushed, 'commit')} on no remote and not in ${w.base ?? 'the default branch'}`}>↑{f.unpushed} unpushed</span>{/if}
+                  {#if f.localOnly}<span class="wt-flag">Local only</span>{/if}
+                  {#if w.locked}<span class="wt-flag"><Icon name="lock" size={12} /> Locked</span>{/if}
+                  {#if openWtBusy === w.path}<span class="dim">Opening…</span>{/if}
+                {/if}
+              </span>
+            </span>
           </button>
           {#if !w.is_main}
             <button
@@ -226,6 +224,21 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .is-worktree { padding-block: 8px; align-items: baseline; }
+  .wt-info {
+    flex: 1;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    line-height: 1.4;
+  }
+  .wt-folder { font-size: var(--fs-s); font-weight: 600; }
+  .wt-branch { font-size: var(--fs-xs); color: var(--text); }
+  .wt-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: var(--fs-xs); }
+  .wt-facts:empty { display: none; }
   .wt-dirty {
     flex-shrink: 0;
     color: var(--warning);

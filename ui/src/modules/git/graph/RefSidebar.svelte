@@ -17,7 +17,7 @@
   import { gitPhoneMenu } from '../gitPhoneMenu.svelte';
   import { branchTracking } from '../refTracking';
   import { planSection } from '../ref-budget';
-  import { groupBranches, midParts, recentBranches, type BranchFolder, type BranchLeaf } from '../ref-menus';
+  import { groupBranches, recentBranches, type BranchFolder, type BranchLeaf } from '../ref-menus';
   import { rel } from '../../../lib/stores/now.svelte';
   import RefSideLists from './RefSideLists.svelte';
   import RefDialogs from './RefDialogs.svelte';
@@ -116,26 +116,19 @@
     else collapsedFolders.add(key);
   }
 
-  const filterNeedle = $derived(filter.trim().toLowerCase());
-  const filtering = $derived(filterNeedle !== '');
-  const filteredLocal = $derived(
-    !refs ? [] : !filtering ? refs.local : refs.local.filter((b) => b.name.toLowerCase().includes(filterNeedle)),
-  );
-  const filteredRemote = $derived(
-    !refs ? [] : !filtering ? refs.remote : refs.remote.filter((b) => b.name.toLowerCase().includes(filterNeedle)),
-  );
-  const filteredTags = $derived(
-    !refs ? [] : !filtering ? refs.tags : refs.tags.filter((t) => t.name.toLowerCase().includes(filterNeedle)),
-  );
+  // Match independent words across the full ref and worktree path. Keep the
+  // unfiltered lists allocation-free even when there are thousands of refs.
+  const words = $derived(filter.trim().toLowerCase().split(/\s+/).filter(Boolean));
+  const filtering = $derived(words.length > 0);
+  function matches(label: string): boolean {
+    const value = label.toLowerCase();
+    return words.every((word) => value.includes(word));
+  }
+  const filteredLocal = $derived(!refs ? [] : !filtering ? refs.local : refs.local.filter((b) => matches(b.name)));
+  const filteredRemote = $derived(!refs ? [] : !filtering ? refs.remote : refs.remote.filter((b) => matches(b.name)));
+  const filteredTags = $derived(!refs ? [] : !filtering ? refs.tags : refs.tags.filter((t) => matches(t.name)));
   const filteredWorktrees = $derived(
-    !filtering
-      ? worktrees
-      : worktrees.filter(
-          (w) =>
-            w.path.toLowerCase().includes(filterNeedle) ||
-            (w.branch ?? '').toLowerCase().includes(filterNeedle) ||
-            actions.wtName(w).toLowerCase().includes(filterNeedle),
-        ),
+    !filtering ? worktrees : worktrees.filter((w) => matches(`${w.path} ${w.branch ?? ''} ${w.head}`)),
   );
 
   // Grouped once per `refs` / filter change.
@@ -208,15 +201,8 @@
   }
 </script>
 
-<!-- Branch leaf name with MIDDLE ellipsis so the distinguishing suffix
-     (e.g. "…-retry-fix") stays visible; short names render plain. -->
 {#snippet refName(label: string)}
-  {@const mp = midParts(label)}
-  {#if mp}
-    <span class="mono ref-name side-row-title mid"><span class="mid-head">{mp.head}</span><span class="mid-tail">{mp.tail}</span></span>
-  {:else}
-    <span class="mono ref-name side-row-title">{label}</span>
-  {/if}
+  <bdi class="mono ref-name side-row-title">{label}</bdi>
 {/snippet}
 
 <!-- "Already in develop / main" mark: names every integration branch that
@@ -273,40 +259,44 @@
     {#if b.is_current}
       <span class="cur-pip" title="Checked out"><Icon name="check" size={12} /></span>
     {:else if wtElsewhere}
-      <span class="cur-pip wt-pip" title="Worktree — click to open"><Icon name="worktree" size={12} /></span>
+      <span class="cur-pip wt-pip" title="Worktree — double-click to open"><Icon name="worktree" size={12} /></span>
     {:else}
       <Icon name="dot" size={12} />
     {/if}
-    {@render refName(leaf.label)}
-    {#if recent && b.tip_time}
-      {@const when = new Date(b.tip_time * 1000)}
-      <span class="ref-age dim" title="Last commit {when.toLocaleString()}{b.tip_author ? ` by ${b.tip_author}` : ''}">{rel(when.toISOString(), { compact: true })}</span>
-    {/if}
-    {#if into.length > 0}{@render mergedMark(b, into)}{/if}
-    {#if wtElsewhere}
-      <span class="wt-open-hint" title="Open worktree (do not switch branch)">open worktree</span>
-    {/if}
-    {#if tracking.ahead > 0 || tracking.behind > 0}
-      <span class="ref-ab" title="{tracking.ahead} ahead · {tracking.behind} behind upstream">
-        {#if tracking.ahead > 0}<span class="ab-ahead">↑{tracking.ahead}</span>{/if}
-        {#if tracking.behind > 0}<span class="ab-behind">↓{tracking.behind}</span>{/if}
+    <span class="ref-copy">
+      {@render refName(filtering ? b.name : leaf.label)}
+      <span class="ref-facts">
+        {#if recent && b.tip_time}
+          {@const when = new Date(b.tip_time * 1000)}
+          <span class="ref-age dim" title="Last commit {when.toLocaleString()}{b.tip_author ? ` by ${b.tip_author}` : ''}">{rel(when.toISOString(), { compact: true })}</span>
+        {/if}
+        {#if into.length > 0}{@render mergedMark(b, into)}{/if}
+        {#if wtElsewhere}
+          <span class="wt-open-hint" title="Open worktree (do not switch branch)">open worktree</span>
+        {/if}
+        {#if tracking.ahead > 0 || tracking.behind > 0}
+          <span class="ref-ab" title="{tracking.ahead} ahead · {tracking.behind} behind upstream">
+            {#if tracking.ahead > 0}<span class="ab-ahead">↑{tracking.ahead}</span>{/if}
+            {#if tracking.behind > 0}<span class="ab-behind">↓{tracking.behind}</span>{/if}
+          </span>
+        {/if}
+        {#if b.upstream_gone}
+          <span class="ref-age dim" title="{b.upstream} was deleted on the remote">remote deleted</span>
+        {/if}
+        {#if b.upstream}
+          {#if b.upstream.endsWith(`/${b.name}`)}
+            <!-- Default same-named tracking (e.g. origin/<branch>): redundant,
+                 so collapse to a small "tracked" glyph and leave the row's
+                 width for the branch NAME instead of a duplicate string. -->
+            <span class="ref-track" title={`tracks ${b.upstream}`}><Icon name="globe" size={12} /></span>
+          {:else}
+            <!-- Non-default upstream (tracks a differently-named branch) → show it. -->
+            <span class="ref-upstream mono dim" title={`upstream: ${b.upstream}`}>{b.upstream}</span>
+          {/if}
+        {/if}
+        {#if checkoutBusy === b.name || (wtElsewhere && openWtBusy === wtElsewhere.path)}<span class="dim" title="Working…">…</span>{/if}
       </span>
-    {/if}
-    {#if b.upstream_gone}
-      <span class="ref-age dim" title="{b.upstream} was deleted on the remote">remote deleted</span>
-    {/if}
-    {#if b.upstream}
-      {#if b.upstream.endsWith(`/${b.name}`)}
-        <!-- Default same-named tracking (e.g. origin/<branch>): redundant,
-             so collapse to a small "tracked" glyph and leave the row's
-             width for the branch NAME instead of a duplicate string. -->
-        <span class="ref-track" title={`tracks ${b.upstream}`}><Icon name="globe" size={12} /></span>
-      {:else}
-        <!-- Non-default upstream (tracks a differently-named branch) → show it. -->
-        <span class="ref-upstream mono dim" title={`upstream: ${b.upstream}`}>{b.upstream}</span>
-      {/if}
-    {/if}
-    {#if checkoutBusy === b.name || (wtElsewhere && openWtBusy === wtElsewhere.path)}<span class="dim" title="Working…">…</span>{/if}
+    </span>
   </button>
   {@render more(`Actions for branch ${b.name}`, (e) => menus.branchMenu(e, b), checkoutBusy !== '' || openWtBusy !== '')}
   </div>
@@ -334,9 +324,13 @@
     title="{b.name} — click to highlight · double-click to checkout as a local tracking branch · drag onto a local branch to merge"
   >
     <Icon name="dot" size={12} />
-    {@render refName(leaf.label)}
-    {#if into.length > 0}{@render mergedMark(b, into)}{/if}
-    {#if checkoutBusy === b.name.replace(/^[^/]+\//, '')}<span class="dim">…</span>{/if}
+    <span class="ref-copy">
+      {@render refName(filtering ? b.name : leaf.label)}
+      <span class="ref-facts">
+        {#if into.length > 0}{@render mergedMark(b, into)}{/if}
+        {#if checkoutBusy === b.name.replace(/^[^/]+\//, '')}<span class="dim">…</span>{/if}
+      </span>
+    </span>
   </button>
   {@render more(`Actions for branch ${b.name}`, (e) => menus.branchMenu(e, b), checkoutBusy !== '' || openWtBusy !== '')}
   </div>
@@ -421,6 +415,9 @@
   {/snippet}
   {#if refs}
     <div class="refs-panel">
+      {#if filtering && !filteredLocal.length && !filteredRemote.length && !filteredTags.length && !filteredWorktrees.length}
+        <div class="ref-empty">No matches. Try a shorter name or path.</div>
+      {/if}
       <SideSection title="Local" count={filteredLocal.length} bind:open={() => (filtering ? filteredLocal.length > 0 : localOpen), (v) => { if (!filtering) localOpen = v; }}>
         {#snippet actions()}
           <button class="icon-btn" aria-pressed={recent} title={recent ? 'Sorted by last commit — click for A–Z' : 'Sort by last commit'} aria-label="Sort local branches by last commit" onclick={() => (recent = !recent)}><Icon name="clock" size={12} /></button>
@@ -474,28 +471,31 @@
      rules only draw what a ref row adds. Written under `.refs-panel :global(…)`
      because RefSideLists (stashes / worktrees / submodules) renders the same
      rows inside this panel. */
-  /* Middle-ellipsized branch name: the head span shrinks + ellipsizes while the
-     tail (distinguishing suffix) stays pinned and fully visible. */
-  .refs-panel :global(.ref-name.mid) {
-    display: inline-flex;
-    align-items: baseline;
-    text-overflow: clip;
+  .ref-copy {
+    flex: 1;
+    min-inline-size: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    text-align: start;
   }
-  .mid-head {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-    flex: 0 1 auto;
-  }
-  .mid-tail {
-    flex: 0 0 auto;
-    white-space: nowrap;
-  }
-  .refs-panel :global(.ref-name) {
+  .refs-panel :global(.ref-name:not(.stash-msg)), .folder-name {
     flex: 1;
     font-size: var(--fs-s);
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
   }
+  .ref-facts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+  }
+  .ref-facts:empty { display: none; }
+  .ref-facts > * { max-inline-size: 100%; }
   /* "Already in develop / main" mark: a small, muted success check + names. */
   .merged-mark {
     flex-shrink: 0;
@@ -507,7 +507,8 @@
   }
   .merged-into {
     font-size: var(--fs-xs);
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .refs-panel :global(.side-row:hover .merged-mark) {
     opacity: 1;
@@ -589,21 +590,10 @@
   .refs-panel :global(.ref-row.is-worktree) {
     color: var(--worktree-text);
   }
-  /* Inline "open worktree" affordance next to the branch / worktree name. */
-  /* Yields first (ellipsized) so a narrow pane keeps the BRANCH name, not 0 px of it. */
-  .refs-panel :global(.wt-open-hint) {
-    flex: 0 100 auto;
-    min-width: 0;
-    overflow: hidden; text-overflow: ellipsis;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: .06em;
+  .wt-open-hint {
     color: var(--worktree-text);
-    opacity: 0.85;
-    white-space: nowrap;
-  }
-  .refs-panel :global(.side-row:hover .wt-open-hint) {
-    opacity: 1;
+    font-size: var(--fs-xs);
+    font-weight: 500;
   }
   .ref-ab {
     display: inline-flex;
@@ -622,10 +612,8 @@
   .ref-upstream {
     flex-shrink: 0;
     font-size: var(--fs-xs);
-    max-width: 90px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+    white-space: normal;
   }
   .refs-panel :global(.ref-empty) {
     padding-block: 4px 6px;

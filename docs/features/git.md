@@ -39,21 +39,26 @@ repos and the active tab **persist across app restarts** (stored in the UI's git
 store via `localStorage`).
 
 On desktop, the top row holds the repository tabs and Focus. The toolbar
-underneath belongs to the active repository. Use the branch name to switch
+underneath belongs to the active repository. Use **Switch** to switch
 branches or **Branch** to create one. **Customize view** lets you choose
 which commands appear here. As the panel narrows, additional commands move
 to **More actions**. Turn off **More actions → Compact view** for roomier
 branches, history, changes and file rows. This choice is saved on the device.
 
 Each repository tab has **History**, **Pull requests** and **Review**.
-New tabs open in **History** by default. In **Customize view**, you can
-choose a different starting view, including **Changes**. This opens the
-**WIP** row in History. If the repository has uncommitted changes, History
-selects that row and shows the changes in the details pane. Phones
-open Changes in a sheet. On a narrow desktop or tablet, select WIP to open the
-sheet. A clean repo opens on its checked-out commit or the phone's commit list.
-**Changes** (or **More actions → Open changes**), a `#/git/<repo>/changes` link or an agent's
-"show the working tree" request opens the same working tree. A conflicted merge
+New tabs open on the **History** graph even when there are uncommitted
+changes. Wide screens show a summary of the checked-out commit. On phones
+and narrow screens, tap a commit to open the details sheet.
+
+- Choose the branch name above the graph to search branches, worktrees and
+  repositories by several words. Use ↑/↓ and Enter to pick a result. A branch
+  result jumps to its history without checking it out.
+- Select **Changes** above the commits to stage, review or commit. You can
+  also use **More actions → Open changes** or a `#/git/<repo>/changes` link.
+- Choose a different starting view in **Customize view** to start in Changes
+  or another destination.
+
+A conflicted merge
 surfaces a temporary **Resolve conflicts** view.
 
 ### Prepare context for an agent
@@ -282,9 +287,11 @@ a file navigator (`graph/CommitFileList.svelte`) — "N files +A −D", a
 **Path / Tree** switch (Tree by default, remembered), Expand all / Collapse
 all, folders with per-folder file counts and a status letter per file.
 Picking a file shows **only that file's diff**, beside the list when the pane
-is at least 760 px wide and below it otherwise; the first file opens on
-arrival, and ↑/↓ move through the files. **View all files** (remembered)
-stacks every file's diff instead (large commits start collapsed).
+is at least 760 px wide and below it otherwise. The initial History summary
+waits for a file choice. Filter by path, including a renamed file's previous
+path. Use the previous and next buttons to step through visible matches,
+and toggle wrapping for long lines. **View all files** (remembered) stacks
+every file's diff instead (large commits start collapsed).
 
 Double-clicking a **remote** branch (`origin/x`, `upstream/x`) switches to the
 local `x` when it exists; otherwise it creates `x` at that remote ref with

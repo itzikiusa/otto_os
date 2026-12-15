@@ -125,7 +125,7 @@
     "src/lib/api/mock.ts": 2699,
     "src/lib/components/CodeEditor.svelte": 943,
     "src/lib/components/FloatingBar.svelte": 1490,
-    "src/lib/components/Terminal.svelte": 3420,
+    "src/lib/components/Terminal.svelte": 3414,
     "src/lib/components/cm-ide-hover.ts": 856,
     "src/lib/components/cm-ide-lsp.ts": 1050,
     "src/lib/components/cm-ide-semantic.ts": 804,

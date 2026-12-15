@@ -28,13 +28,17 @@
     view: 'tree' | 'path';
     /** Every diff stacked instead of one file at a time. */
     all: boolean;
+    wrapCode: boolean;
     /** A large commit (files start collapsed in the stacked view). */
     large: boolean;
+    summaryOnly: boolean;
   }
-  let { files, stats, totals, selected, onselect, view = $bindable(), all = $bindable(), large }: Props = $props();
+  let { files, stats, totals, selected, onselect, view = $bindable(), all = $bindable(), wrapCode = $bindable(), large, summaryOnly }: Props = $props();
 
+  let filter = $state('');
+  const query = $derived(filter.trim().toLowerCase());
   const changes: FileChange[] = $derived(
-    files.map((f) => ({ path: f.path, orig_path: f.old_path, kind: kindOfStatus(f.status), staged: false, unstaged: false })),
+    (query ? files.filter((f) => f.path.toLowerCase().includes(query) || f.old_path?.toLowerCase().includes(query)) : files).map((f) => ({ path: f.path, orig_path: f.old_path, kind: kindOfStatus(f.status), staged: false, unstaged: false })),
   );
   const tree = $derived(buildTree(changes));
   let folds = $state.raw<Map<string, boolean>>(new Map());
@@ -45,7 +49,7 @@
   function setAll(shut: boolean): void {
     folds = new Map(folderPaths(tree).map((p) => [p, shut]));
   }
-  const rows = $derived(view === 'tree' ? treeRows(tree, collapsed) : listRows(changes, true));
+  const rows = $derived(view === 'tree' && !query ? treeRows(tree, collapsed) : listRows(changes, true));
 
   const lw = new ListWindow('.cf-row');
   const win = $derived(lw.range(rows.length));
@@ -59,10 +63,19 @@
   // file of another commit) is selected — except on a LARGE commit, where the
   // list paints alone and a patch loads only when a file is picked.
   $effect(() => {
-    if (all || large || (selected !== null && files.some((f) => f.path === selected))) return;
+    if (all || large || summaryOnly || (selected !== null && files.some((f) => f.path === selected))) return;
     const first = rows.find((r) => r.node.type === 'file');
     if (first && first.node.type === 'file') onselect(first.node.change.path);
   });
+
+  const visiblePaths = $derived(rows.flatMap(({ node }) => node.type === 'file' ? [node.change.path] : []));
+  function step(by: number): void {
+    const n = visiblePaths.length;
+    if (!n) return;
+    const at = selected === null ? -1 : visiblePaths.indexOf(selected);
+    const i = at < 0 ? (by > 0 ? 0 : n - 1) : (at + by + n) % n;
+    onselect(visiblePaths[i]);
+  }
 
   /** ↑/↓ (Home/End) move AND open; ←/→ fold a folder (mirrored in RTL). */
   const rowNav: Attachment<HTMLElement> = (el) => {
@@ -101,11 +114,25 @@
     <span class="cf-add">+{fmt(totals.add)}</span>
     <span class="cf-del">−{fmt(totals.del)}</span>
     <span class="cf-grow"></span>
+    <button class="icon-btn cf-control" title="Wrap lines" aria-label="Wrap lines" aria-pressed={wrapCode}
+      onclick={() => (wrapCode = !wrapCode)}><Icon name="wrap" size={14} /></button>
     <label class="cf-all" title={large ? 'Large commit — the stacked view starts collapsed' : 'Show every file’s diff stacked'}>
       <input type="checkbox" bind:checked={all} /> View all files
     </label>
   </div>
   {#if !all}
+    {#if files.length > 1}
+      <div class="cf-search">
+        <input type="search" dir="ltr" placeholder="Filter paths" aria-label="Filter changed files" bind:value={filter} />
+        <span class="cf-count">{changes.length}</span>
+        {#each [-1, 1] as direction}
+          {@const label = direction < 0 ? 'Previous file' : 'Next file'}
+          <button type="button" class="icon-btn cf-control" title={label} aria-label={label} disabled={!visiblePaths.length}
+            onclick={() => step(direction)}><Icon name={direction < 0 ? 'chevronLeft' : 'chevronRight'} size={14} /></button>
+        {/each}
+      </div>
+    {/if}
+    {#if !query}
     <div class="cf-tools">
       <div class="segmented cf-view" role="group" aria-label="File view">
         <button class:active={view === 'path'} aria-pressed={view === 'path'} onclick={() => (view = 'path')}>Path</button>
@@ -117,6 +144,8 @@
         <button class="btn small ghost" onclick={() => setAll(true)}>Collapse all</button>
       {/if}
     </div>
+    {/if}
+    {#if !changes.length}<p class="cf-empty">No matching files.</p>{/if}
     <div class="cf-list" {@attach rowNav}>
       <div {@attach densityRows(lw)}>
         {#if win.top > 0}<div style="height:{win.top}px" aria-hidden="true"></div>{/if}
@@ -144,7 +173,7 @@
               <span class="cf-kind k-{c.kind}" aria-hidden="true">{KIND_LETTER[c.kind]}</span>
               <span class="sr-only">{KIND_WORD[c.kind]}</span>
               <span class="side-row-title cf-name" dir="ltr">{r.node.name}</span>
-              {#if view === 'path' && r.node.dir}<span class="cf-dir" dir="ltr">{r.node.dir}</span>{:else}<span class="cf-grow"></span>{/if}
+              {#if (view === 'path' || query) && r.node.dir}<span class="cf-dir" dir="ltr">{r.node.dir}</span>{:else}<span class="cf-grow"></span>{/if}
               {#if st && st.add + st.del > 0}
                 <span class="cf-stat">{#if st.add}<span class="cf-add">+{fmt(st.add)}</span>{/if}{#if st.del}<span class="cf-del">−{fmt(st.del)}</span>{/if}</span>
               {/if}
@@ -198,6 +227,20 @@
     color: var(--text-dim);
     cursor: pointer;
     white-space: nowrap;
+  }
+  .cf-search, .cf-empty {
+    display: flex;
+    align-items: center;
+    padding: 4px 8px;
+    gap: 6px;
+    font-size: var(--fs-s);
+  }
+  .cf-search input { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); color: var(--text); min-inline-size: 0; flex: 1; }
+  .cf-bar .cf-control[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); }
+  .cf-bar, .cf-tools { flex-wrap: wrap; }
+  @media (pointer: coarse) {
+    .cf-search .cf-control, .cf-bar .cf-control { min-inline-size: 44px; min-block-size: 44px; }
+    .cf-search input { font-size: 16px; } /* ui-guards: allow — iOS focus zoom */
   }
   .cf-tools {
     display: flex;

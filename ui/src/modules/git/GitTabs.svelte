@@ -355,12 +355,14 @@
           }
         }}
       >
-        <span class="git-tab-name">{r.name}</span>
-        {#if branch}
-          <span class="git-tab-branch mono" aria-hidden="true">
-            <Icon name="branch" size={12} /><span class="git-tab-branch-name">{branch}</span>
-          </span>
-        {/if}
+        <span class="git-tab-identity">
+          <span class="git-tab-name">{r.name}</span>
+          {#if branch}
+            <span class="git-tab-branch mono" aria-hidden="true">
+              <Icon name="branch" size={12} /><bdi class="git-tab-branch-name">{branch}</bdi>
+            </span>
+          {/if}
+        </span>
         <!-- A word, not a dot; the open tab's WIP row counts them. -->
         {#if dirty && selectedId !== r.id}<span class="git-tab-word" aria-hidden="true">changed</span>{/if}
       </button>
@@ -462,12 +464,9 @@
     background: var(--accent-soft);
     color: var(--text);
   }
-  /* Under the "+N" menu (fitTabs); shown again while it measures. */
+  /* Hidden tabs stay accessible under +N. */
   .git-tab.off {
     display: none;
-  }
-  .git-tablist:global([data-branches='measure']) .git-tab.off {
-    display: flex;
   }
   .git-tab-more {
     display: inline-flex;
@@ -492,37 +491,6 @@
   }
   .git-tab-more.none,
   .git-focus-sep.none {
-    display: none;
-  }
-  /* fitTabs()'s measure layout (one synchronous read, never painted): the
-     strip at its fullest — every tab, Focus with its word and the
-     separator, "+N" at its fixed width — and the verbs with their labels,
-     the repo's state words aside (they yield to the tabs). */
-  .git-tabs:global([data-fit='measure']) .git-tab-more.none {
-    display: inline-flex;
-  }
-  .git-tabs:global([data-fit='measure']) .git-focus-sep.none {
-    display: block;
-  }
-  .git-tabs:global([data-fit='measure']) .git-focus-word {
-    position: static;
-    width: auto;
-    height: auto;
-    margin: 0;
-    overflow: visible;
-    clip: auto;
-    clip-path: none;
-  }
-  :global(.ph-actions[data-git-fit='measure'] .vlbl.sr-only) {
-    position: static;
-    width: auto;
-    height: auto;
-    margin: 0;
-    overflow: visible;
-    clip: auto;
-    clip-path: none;
-  }
-  :global(.ph-actions[data-git-fit='measure'] :is(.git-state, .git-autofetch-paused)) {
     display: none;
   }
   .git-tab-more:hover {
@@ -553,16 +521,21 @@
     text-overflow: ellipsis;
     font-weight: 500;
   }
-  /* The repo name is the tab's identity, the branch is context: when a tab
-     is constrained on mobile the branch gives way first (shrinks 4× faster), so "bo_common_ui" stays readable instead of
-     "bo_co…" next to a full "feature/kyb-co…". Short branches ("main") are
-     untouched. The full name + branch are in the tab's tooltip. */
+  /* Stack the two labels so the branch gets the full tab width. The
+     graph picker also names the active branch when only names fit. */
+  .git-tab-identity {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    min-inline-size: 0;
+    line-height: 1.25;
+    text-align: start;
+  }
   .git-tab-branch {
     display: inline-flex;
     align-items: center;
     gap: 2px;
     min-width: 0;
-    flex-shrink: 4;
     font-size: var(--fs-xs);
     color: var(--text-dim);
     max-width: none;
@@ -580,10 +553,6 @@
   }
   /* fitTabs(): the row would overflow — name-only tabs (the active one
      keeps its branch when that alone fits). */
-  .git-tablist:global([data-branches='measure']) .git-tab,
-  .git-tablist:global([data-branches='fit']) .git-tab {
-    flex-shrink: 0;
-  }
   .git-tablist:global([data-branches='none']) .git-tab-branch,
   .git-tablist:global([data-branches='active']) .git-tab:not(.active) .git-tab-branch {
     display: none;
@@ -680,7 +649,7 @@
   .embedded .git-tab {
     border: 1px solid transparent;
     border-radius: var(--radius-s);
-    padding-block: 4px; padding-inline: 8px 6px;
+    padding-block: 2px; padding-inline: 8px 6px;
   }
   .embedded .git-tab-new {
     height: 28px;

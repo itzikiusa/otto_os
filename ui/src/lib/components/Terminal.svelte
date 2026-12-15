@@ -1,20 +1,10 @@
 <script module lang="ts">
   // ── GPU renderer budget (shared by every Terminal in this window) ─────────
-  import { MAX_WEBGL_TERMINALS, softwareRendering, gpuSlots } from './termRenderer';
+  import { MAX_WEBGL_TERMINALS, softwareRendering, gpuSlots, FORCE_DOM_RENDERER, watchTerminalFonts } from './termRenderer';
   export { MAX_WEBGL_TERMINALS };
   let softwareGpu: boolean | undefined;
   const gpuLimit = () => gpuSlots(softwareGpu, gpuClients.size);
   let liveWebgl = 0;
-  /** Escape hatch: `localStorage['otto.term.renderer'] = 'dom'` forces the
-   *  DOM renderer everywhere (read once per load). */
-  const FORCE_DOM_RENDERER = (() => {
-    try {
-      return globalThis.localStorage?.getItem('otto.term.renderer') === 'dom';
-    } catch {
-      return false;
-    }
-  })();
-
   // ── GPU slot arbitration (review 01 L4) ───────────────────────────────────
   // Every mounted Terminal registers here: a freed slot goes to the most
   // recently focused terminal still waiting for one, and focusing a DOM-
@@ -1219,6 +1209,10 @@
   /** Another attached viewer sizes the PTY to a different grid (the primary
    *  pane offers a one-click take-over). */
   let foreignGrid = $state<{ cols: number; rows: number } | null>(null);
+  // Cursor addressing stays on the PTY grid. The local desktop view reads
+  // the parsed lines at this pane's font and wraps them at its own width.
+  let exactGrid = $state(false);
+  const localView = $derived(!!foreignGrid && !viewport.navDrawer && !exactGrid && !findOpen && connected && exitCode === null);
   const gridSync = new TermGridSync({
     term: () => preferredGrid ?? measuredGrid ?? term,
     readOnly: () => readOnly,
@@ -1298,6 +1292,13 @@
     return !!gridSync.pty?.cols && (gridSync.owner === 'other' || (gridSync.owner === 'self' && gridSync.owed && gridSync.differs()));
   }
 
+  $effect(() => {
+    void localView;
+    untrack(() => {
+      if (term && container && measuredGrid && mirroring() && gridSync.pty) displayGrid(gridSync.pty);
+    });
+  });
+
   function receiveGrid(f: WsTermGridFrame): void {
     const previous = gridSync.pty;
     const changed = previous && (previous.cols !== f.cols || previous.rows !== f.rows);
@@ -1321,7 +1322,7 @@
     const fitGrid = preferredGrid ?? measuredGrid;
     const differs = term.cols !== g.cols || term.rows !== g.rows;
     if (differs && reason === 'mirror') reading ??= captureReading(term);
-    if (fitGrid) horizontalOverflow = fitTerminalScreen(term, container, fitGrid, g, mirroring());
+    if (fitGrid) horizontalOverflow = fitTerminalScreen(term, container, fitGrid, g, mirroring() && !localView);
     if (differs) {
       if (latencyOn) console.debug('[otto term]', sessionId, reason, g.cols, g.rows);
       term.resize(g.cols, g.rows);
@@ -2707,23 +2708,14 @@
     const family = ui.termFontStack;
     if (term && term.options.fontFamily !== family) { term.options.fontFamily = family; invalidateFitCache(); if (safeFit()) sendResize(); forceViewportRefresh(); }
   });
-  // A web font finishing its load AFTER measuring with a fallback face leaves wrong metrics/glyphs.
-  $effect(() => {
-    const fonts = typeof document !== 'undefined' ? document.fonts : undefined;
-    if (!fonts?.addEventListener) return;
-    const onLoaded = (): void => {
-      if (!term) return;
-      try { (term as unknown as { _core?: { _charSizeService?: { measure?: () => void } } })._core?._charSizeService?.measure?.(); } catch { /* private API moved */ }
-      // xterm selects a matching shared glyph atlas on font, size and theme
-      // changes. Clearing it from just one pane leaves siblings pointing at
-      // stale glyph coordinates. Only a loaded face changes glyphs under the
-      // same cache key, and this document event reaches all mounted panes.
-      try { webglAddon?.clearTextureAtlas(); } catch { /* addon disposed */ }
-      invalidateFitCache(); if (safeFit()) sendResize(); forceViewportRefresh();
-    };
-    fonts.addEventListener('loadingdone', onLoaded);
-    return () => fonts.removeEventListener('loadingdone', onLoaded);
-  });
+  $effect(() => watchTerminalFonts(() => term, () => {
+    // Release matching renderers together. The GPU grant microtask runs
+    // after all listeners, without changing PTY state or selection.
+    if (webglAddon) dropWebgl();
+    invalidateFitCache();
+    if (safeFit()) sendResize();
+    forceViewportRefresh();
+  }));
 
   // React to a parent restart: the session was respawned/resumed server-side, so
   // drop the exited overlay and reconnect to the now-live PTY. Only a nonce that
@@ -2961,6 +2953,7 @@
       class:remote={!!foreignGrid}
       class:phone-strip={viewport.navDrawer && claimOnAttach}
       class:mirror={!!foreignGrid}
+      class:local-view={localView}
       inert={viewport.navDrawer && phoneView !== 'terminal'}
       class:ro={readOnly}
       class:force-dark={forceDark}
@@ -3011,7 +3004,7 @@
     {/if}
 
     {#if viewport.navDrawer || claimOnAttach}
-      <TermScreenControls {sessionId} {foreignGrid} {claimOnAttach} {readOnly} {connected} ended={exitCode !== null}
+      <TermScreenControls bind:exactGrid {localView} fontSize={effFontSize} {sessionId} {foreignGrid} {claimOnAttach} {readOnly} {connected} ended={exitCode !== null}
         terminal={() => term} connection={() => sock} relay={!!socketFactory} takeOver={() => { prepareTakeover(); gridSync.claim(); }}
         enter={() => sendSeqToTerm('\r')} {hasMarks} jump={(kind) => commands?.jump(kind) ?? false}
         bind:keybarVisible bind:phoneView />
@@ -3113,6 +3106,7 @@
   .term-host.remote { inset-block-start: 42px; }
   .term-host.phone-strip { inset-block-start: 50px; }
   .term-host.mirror { overflow: hidden; }
+  .term-host.local-view { opacity: 0; }
   .term-host :global(.xterm-scrollable-element > .scrollbar.vertical) {
     transform: translateX(var(--term-vbar-x, 0px));
   }

@@ -258,7 +258,9 @@ test('WIP diff of a 40k-line rewrite: large-file gate, windowed rows, capped hun
   await page.goto(`/#/git/${repoId}/graph`);
   await expect(page.locator('.rv-tabs')).toBeVisible({ timeout: 15_000 });
   const wipRow = page.locator('.wip-row');
-  // History lands on the WIP row of a dirty tree.
+  // Open Changes from History.
+  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await wipRow.click();
   await expect(wipRow).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   const panel = page.locator('.wip-panel');
   // …beside its first (here only) file's diff.

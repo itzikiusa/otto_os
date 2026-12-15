@@ -1,4 +1,4 @@
-import type { IBuffer, Terminal } from '@xterm/xterm';
+import type { IBuffer, IBufferCell, ITheme, Terminal } from '@xterm/xterm';
 
 /** A saved point within a logical line, in terminal cells. Wrapped rows
  * change when a different viewer takes control. A physical Y alone cannot
@@ -62,18 +62,74 @@ export function captureReading(t: Terminal) {
   };
 }
 
-/** Read explicitly on opening the phone reader, never on the output path.
- * This is a static copy so selecting a paragraph is stable during bursts. */
-export function terminalText(t: Terminal): string {
+const ansi = [
+  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite',
+] as const;
+
+function color(theme: ITheme, value: number, rgb: boolean) {
+  if (rgb) return `rgb(${value >> 16},${value >> 8 & 255},${value & 255})`;
+  if (value < 16) return theme[ansi[value]];
+  if (value >= 232) {
+    const gray = 8 + 10 * (value - 232);
+    return `rgb(${gray},${gray},${gray})`;
+  }
+  const channel = (n: number) => n ? 55 + 40 * n : 0;
+  const i = value - 16;
+  return `rgb(${channel(Math.floor(i / 36))},${channel(Math.floor(i / 6) % 6)},${channel(i % 6)})`;
+}
+
+// CSS is constructed solely from xterm's numeric attributes and the local
+// theme. Terminal output itself always goes through a text node.
+function attributes(c: IBufferCell, theme: ITheme): string {
+  let fg = c.isFgDefault() ? undefined : color(theme, c.getFgColor(), c.isFgRGB());
+  let bg = c.isBgDefault() ? undefined : color(theme, c.getBgColor(), c.isBgRGB());
+  if (c.isInverse()) [fg, bg] = [bg ?? theme.background, fg ?? theme.foreground];
+  return (fg ? `color:${fg};` : '') + (bg ? `background-color:${bg};` : '') +
+    (c.isBold() ? 'font-weight:bold;' : '') + (c.isItalic() ? 'font-style:italic;' : '') +
+    (c.isUnderline() ? 'text-decoration:underline;' : '') + (c.isDim() ? 'opacity:0.75;' : '');
+}
+
+/** Project parsed cells into locally wrapped text. Only soft wraps join.
+ * Bound both the live tail and the number of styles a stream can create. */
+export function readingRuns(t: Terminal, limit: number, styled = true) {
   const b = t.buffer.active;
-  let text = '';
-  for (let y = 0; y < b.length; y++) {
+  const cell = b.getNullCell();
+  const theme = t.options.theme ?? {};
+  const runs: { style: string; text: string }[] = [];
+  function append(style: string, text: string) {
+    const last = runs.at(-1);
+    if (last?.style === style) last.text += text;
+    else runs.push({ style, text });
+  }
+  const start = Math.max(0, b.length - limit);
+  for (let y = start; y < b.length; y++) {
     const row = b.getLine(y);
     if (!row) continue;
-    if (y && !row.isWrapped) text += '\n';
-    text += row.translateToString(true);
+    if (y > start && !row.isWrapped) append('', '\n');
+    let end = row.length;
+    if (!b.getLine(y + 1)?.isWrapped) {
+      while (end && !row.getCell(end - 1, cell)?.getChars()) end--;
+    }
+    for (let x = 0; x < end; x++) {
+      const c = row.getCell(x, cell);
+      if (!c?.getWidth()) continue;
+      const text = c.isInvisible() ? ' '.repeat(c.getWidth()) : c.getChars() || ' ';
+      append(styled && runs.length < 2000 ? attributes(c, theme) : '', text);
+    }
   }
-  return text.trimEnd();
+  while (runs.length) {
+    const last = runs[runs.length - 1];
+    last.text = last.text.trimEnd();
+    if (last.text) break;
+    runs.pop();
+  }
+  return runs;
+}
+
+/** Static copy for the phone reader. */
+export function terminalText(t: Terminal): string {
+  return readingRuns(t, Infinity, false).map(run => run.text).join('');
 }
 
 /** OSC 133 is opt-in shell integration. Guessing prompts from text would

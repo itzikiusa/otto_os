@@ -257,3 +257,20 @@ test('the frame between two panes resizes from the pane edge, not only the divid
   await page.mouse.up();
   await expect.poll(async () => Number(await gutter.getAttribute('aria-valuenow'))).toBeGreaterThan(before);
 });
+
+test('a narrow desktop clamps the split locally without replacing its wide layout', async ({ page }) => {
+  await page.setViewportSize({ width: 2500, height: 1100 });
+  await openSession(page, 'Pirlo');
+  await page.keyboard.press('Meta+d');
+  await expect(leaves(page)).toHaveCount(2);
+  const gutter = page.locator('.split-node > .gutter').first();
+  await gutter.press('Home');
+  await expect(gutter).toHaveAttribute('aria-valuenow', '10');
+  const left = async () => (await leafBoxes(page))[0].w;
+  const wide = await left();
+  expect(wide).toBeGreaterThan(160);
+  await page.setViewportSize({ width: 1120, height: 750 });
+  await expect.poll(left).toBe(160);
+  await page.setViewportSize({ width: 2500, height: 1100 });
+  await expect.poll(left).toBe(wide);
+});

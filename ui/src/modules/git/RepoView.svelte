@@ -320,8 +320,8 @@
         <LazyMount lazy={LocalReviewLazy} what="the local review" variant="panel" props={{ repoId: repo.id }} />
       </div>
     {:else if status}
-      <!-- History: Branches · the graph · the Detail pane (it lands on the
-           WIP row or the HEAD commit; a file's history / blame opens there). -->
+      <!-- History: Branches · the graph · the Detail pane (it starts at HEAD;
+           a file's history / blame opens there). -->
       <GraphView
         repoId={repo.id}
         repoPath={repo.path}
@@ -377,6 +377,7 @@
 <style>
 
   @media (min-width: 1025px) and (pointer: fine) {
+    .repoview:not(.dense) :global(.refs-panel .ref-row) { padding-block: 8px; }
     .repoview.dense {
       --git-file-height: 25px;
       --git-ref-height: 26px;

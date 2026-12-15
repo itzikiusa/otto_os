@@ -590,7 +590,7 @@
       aria-label="Switch branch, current branch {status.branch}"
       title="{status.branch}{status.upstream ? ' → ' + status.upstream : ''}{words ? ' · ' + words : ''}"
       onclick={(e) => void chooseBranchMenu(e.currentTarget.offsetWidth ? e.currentTarget : document.querySelector<HTMLElement>('.git-header .ph-more'), true)}
-    ><Icon name="branch" size={16} /><span dir="ltr">{status.branch}</span><Icon name="chevronDown" size={12} /></button>
+    ><Icon name="branch" size={16} /><span>Switch</span><Icon name="chevronDown" size={12} /></button>
   {/if}
   <!-- Inline sync recovery hints beside disabled Pull/Push (keeps both buttons visible). -->
   {#if detached}
@@ -624,12 +624,6 @@
 {/if}
 
 <style>
-  .switch-branch span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-inline-size: clamp(9ch, 9vw, 22ch);
-    color: var(--text);
-  }
   .switch-branch :global(svg:first-child) { color: var(--accent-text); }
   .verb-icon { display: inline-grid; place-items: center; flex: none; }
   :global(.git-header .ph-actions) .tbtn {
