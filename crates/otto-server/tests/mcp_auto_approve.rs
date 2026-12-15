@@ -2583,12 +2583,14 @@ async fn close_session_approval_preserves_delegated_lifecycle_authority() {
 async fn workflow_prompt_preview_supports_human_and_explicit_auto_approval() {
     let d = boot().await;
     enable_tools(&d, &["get_workflow", "update_workflow"]).await;
+    let edge =
+        |id: &str, source: &str, target: &str| json!({"id":id,"source":source,"target":target});
     let graph = json!({"nodes":[
         {"id":"start","kind":"manual_trigger"},
         {"id":"n4","kind":"agent_prompt","params":{"prompt":"gather","provider":"codex"}},
         {"id":"n5","kind":"review_run","params":{"summarizer":{"instructions":"check","provider":"claude"},"scoring":{"bug":25,"warn":3,"info":0},"threshold":80}},
         {"id":"n6","kind":"agent_prompt","params":{"prompt":"post"}}],
-        "edges":[{"id":"a","source":"start","target":"n4"},{"id":"b","source":"n4","target":"n5"},{"id":"c","source":"n5","target":"n6"}]});
+        "edges":[edge("a","start","n4"),edge("b","n4","n5"),edge("c","n5","n6")]});
     let (status, wf) = d
         .send(
             "POST",
