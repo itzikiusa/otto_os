@@ -6,9 +6,10 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { agentProviders, defaultAgentProvider } from '../../../lib/providers';
+  import ThreadAccess from './ThreadAccess.svelte';
   import JsonLabel from './JsonLabel.svelte';
   import {
-    LOOP_AGENT_KINDS, LOOP_STEP_KINDS, loopSteps as loopStepsOf, loopStepParam as stepParam, loopStepParamList as stepParamList,
+    THREAD_KINDS, LOOP_AGENT_KINDS, LOOP_STEP_KINDS, loopSteps as loopStepsOf, loopStepParam as stepParam, loopStepParamList as stepParamList,
     loopStepSummarizer as stepSummarizer, newStepParams, paramBool, paramJson, paramNum, paramStr, withLoopStepParam, withLoopStepSummarizer,
     type LoopStep, type SetParam,
   } from './util';
@@ -161,6 +162,9 @@
       <p class="insp-note">
         {kindLabel(step.kind)} takes no agent — edit its params in Advanced (JSON) below.
       </p>
+    {/if}
+    {#if THREAD_KINDS.includes(step.kind)}
+      <ThreadAccess params={step.params} onchange={(mode) => updateLoopStepParam(i, 'access_mode', mode)} />
     {/if}
   </div>
 {/each}

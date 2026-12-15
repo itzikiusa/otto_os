@@ -146,6 +146,7 @@ async fn resume_row(
             files: Vec::new(),
             continue_thread: None,
             handoff: Some(findings),
+            access_mode: None,
             read_only: true,
             timeout: None,
             no_progress: Some(c.grace),

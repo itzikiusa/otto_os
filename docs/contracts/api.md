@@ -3229,7 +3229,7 @@ as before, so the previous build reads every row. New enums end in a catch-all
 `NodeTypeSpec`, now including `output_schema` (declared output shape; drives UI
 expression hints + warn-only runtime validation) and `params_schema` (declared
 for `review_run` (`mode`, `scope_assessment`, `timeout_s`), `agent_prompt`
-(`effort`, `timeout_s`, `continue_from`), `manual_trigger` (`chat_updates`,
+(`effort`, `timeout_s`, `continue_from`, `access_mode`), `manual_trigger` (`chat_updates`,
 `inputs` — UI-only, never seeded into the run input —, `lane`), `loop`
 (`steps[].same_thread`, `max_active_s`, `stop_on_repeat_failure`,
 `hold_when_unmet`) and the new kinds `git_checkout` (`mode: pr|branch`),
@@ -7410,7 +7410,12 @@ Transcript session GETs reuse bounded immutable folds (32 retained entries / 128
   never `sessions` — and its `agent_prompt` output carries `thread_id`
   instead of `session_id`. Agent step params `effort`, `timeout_s`
   (60–36,000) and `continue_from` (a node id: continue that step's thread;
-  a removed thread starts a fresh one) reach the runner. The thread's phases
+  a removed thread starts a fresh one) reach the runner. For new structured
+  workflow threads, the optional step parameter `access_mode` accepts
+  `full-access` (default), `auto-accept-edits` or `approval-required`.
+  An invalid override blocks saving and execution. Existing threads retain
+  their access on continuation and resume. This default does not apply to
+  review workers, standalone threads or PTY sessions. The thread's phases
   (`waiting` with `wait`, `starting`, `working`, `needs_you` with
   `attention`, `finishing`) are appended to `phases`; an answered question
   is kept in `human_log`. The thread is closed when the step settles (unless

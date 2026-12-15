@@ -922,7 +922,10 @@ fn review_acts(prompt: &str, cfg: &Config) -> Option<Vec<Act>> {
         let scope = all.contains("Assess review scope BEFORE any reviewers run");
         (if scope { "scope" } else { "reviewer" }, p)
     } else {
-        ("summarizer", after("first, then atomically rename it to ")?)
+        (
+            "summarizer",
+            after(otto_core::finding::VERIFIER_PATH_INTRO)?,
+        )
     };
     // An orchestrator's sub-agents: (lens slug, that lens's own file).
     let mut slug = "";

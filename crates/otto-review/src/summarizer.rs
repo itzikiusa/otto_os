@@ -80,10 +80,9 @@ impl Attempt {
     /// this attempt's own directory.
     pub fn prompt(&self, prompt: &str) -> String {
         let handoff = format!("Return the final draft comments as a JSON array. Each item must include a string body. \
-Write the COMPLETE JSON array to the temporary file {} first, then atomically rename it to {}. \
-Do not write directly to the final file or publish it before all comments are complete. \
-The final file is the completion signal; a chat reply alone does not complete this task.",
-            self.temporary_path().display(), self.result_path().display());
+This run is unattended. Do not ask questions or wait for input. {} {} as your last action. \
+Otto validates and finalizes the file. Do not rename files, run shell commands, or publish comments. A chat reply alone does not complete this task.",
+            otto_core::finding::VERIFIER_PATH_INTRO, self.temporary_path().display());
         crate::handoff::typed_prompt(
             &format!("{prompt}\n\n{handoff}"),
             &self.instructions_path(),
@@ -96,6 +95,38 @@ The final file is the completion signal; a chat reply alone does not complete th
 /// the comments themselves ([`crate::engine::draft_comments_from_json`]).
 pub fn valid_result(text: &str) -> bool {
     crate::engine::draft_comments_from_json(text).is_ok()
+}
+
+/// Publish the validated bytes, never a path that an agent could swap for a
+/// symlink between validation and rename. The private scratch file is on the
+/// same filesystem. The attempt owns cleanup, including the agent's input.
+pub fn finalize_result(path: &std::path::Path, text: String) -> Result<String, String> {
+    if !valid_result(&text) {
+        return Err("the summarizer wrote no valid result file".into());
+    }
+    // A thread started by an earlier build already wrote the final file.
+    if path
+        .file_name()
+        .is_some_and(|name| name == "result.json.tmp")
+    {
+        use std::io::Write;
+        let dir = path.parent().ok_or("missing summarizer directory")?;
+        let mut checked = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        checked
+            .write_all(text.as_bytes())
+            .map_err(|e| e.to_string())?;
+        checked
+            .persist(dir.join("result.json"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(text)
+}
+
+pub async fn read_handoff(path: &std::path::Path) -> Result<String, String> {
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|_| "the summarizer wrote no valid result file")?;
+    finalize_result(path, text)
 }
 
 /// Extract a held summarizer thread's persisted `result_path` from its `meta`.
@@ -344,6 +375,9 @@ mod tests {
     fn a_large_brief_is_handed_over_as_a_file_and_a_small_one_inline() {
         let attempt = Attempt::new("claude", "").unwrap();
         let small = attempt.prompt("Summarize these 2 claims.");
+        assert_eq!(attempt.meta["read_only"], true);
+        assert!(small.contains("Do not ask questions"));
+        assert!(!small.contains("atomically rename"));
         assert!(small.starts_with("Summarize these 2 claims."));
         assert!(!attempt.instructions_path().exists());
 
@@ -356,10 +390,10 @@ mod tests {
         );
         let path = attempt.instructions_path();
         assert!(typed.contains(&path.display().to_string()));
-        assert!(typed.contains(&attempt.result_path().display().to_string()));
+        assert!(typed.contains(&attempt.temporary_path().display().to_string()));
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.starts_with("BRIEF-START"));
-        assert!(written.contains(&attempt.result_path().display().to_string()));
+        assert!(written.contains(&attempt.temporary_path().display().to_string()));
     }
 
     #[tokio::test]
@@ -467,7 +501,9 @@ mod tests {
         std::fs::write(retry.result_path(), r#"[{"body":"partial"}"#).unwrap();
         assert!(read_result(&retry.result_path()).await.is_none());
         std::fs::write(retry.temporary_path(), r#"[{"body":"fresh"}]"#).unwrap();
-        std::fs::rename(retry.temporary_path(), retry.result_path()).unwrap();
+        assert!(finalize_result(&retry.temporary_path(), "[{".into()).is_err());
+        assert!(read_result(&retry.result_path()).await.is_none());
+        read_handoff(&retry.temporary_path()).await.unwrap();
         assert_eq!(
             read_result(&retry.result_path()).await.unwrap(),
             r#"[{"body":"fresh"}]"#

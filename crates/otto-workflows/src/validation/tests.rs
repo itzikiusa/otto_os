@@ -416,3 +416,16 @@ fn write_sql_needs_approval_on_every_path_or_allow_write() {
     );
     assert!(validate(&fine).is_empty(), "{:?}", validate(&fine));
 }
+
+#[test]
+fn workflow_thread_access_defaults_and_restrictions() {
+    use crate::step_util::thread_access;
+    use otto_core::agent_runtime::RuntimeAccessMode::*;
+    assert_eq!(thread_access(&json!({})), Ok(FullAccess));
+    for mode in [ApprovalRequired, AutoAcceptEdits, FullAccess] {
+        assert_eq!(thread_access(&json!({"access_mode": mode})), Ok(mode));
+    }
+    for invalid in [json!(null), json!("typo"), json!(true)] {
+        assert!(thread_access(&json!({"access_mode": invalid})).is_err());
+    }
+}

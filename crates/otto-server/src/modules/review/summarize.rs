@@ -553,7 +553,7 @@ impl SummarizerTurn<'_> {
             deadline.saturating_duration_since(Instant::now()),
             crate::agent_session::TurnOpts {
                 cancel: self.cancel_flag.cloned(),
-                done_file: Some(attempt.result_path()),
+                done_file: Some(attempt.temporary_path()),
                 done_file_validator: Some(crate::review_summarizer::valid_result),
                 ..Default::default()
             },
@@ -563,9 +563,8 @@ impl SummarizerTurn<'_> {
         );
         crate::review_summarizer::drive(
             async {
-                turn.await
-                    .map(|(text, _)| text)
-                    .map_err(|e| e.0.to_string())
+                let (text, _) = turn.await.map_err(|e| e.0.to_string())?;
+                crate::review_summarizer::finalize_result(&attempt.temporary_path(), text)
             },
             ready_rx,
             deadline,

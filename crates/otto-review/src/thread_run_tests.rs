@@ -452,7 +452,12 @@ async fn the_summarizer_turn_on_a_thread_returns_its_validated_result_file() {
         attempt.prompt("brief"),
         "the terminal turn's brief and hand-off"
     );
-    assert_eq!(t.handoff, Some(attempt.result_path()));
+    assert_eq!(t.handoff, Some(attempt.temporary_path()));
+    assert!(t.read_only);
+    assert_eq!(
+        std::fs::read_to_string(attempt.result_path()).unwrap(),
+        draft
+    );
     assert_eq!(
         (t.model.as_deref(), t.effort.as_deref()),
         (Some("sonnet"), Some("low"))

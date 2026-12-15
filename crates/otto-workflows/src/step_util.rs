@@ -5,7 +5,7 @@
 //! thread record — engine.md §2.2, §4.2).
 
 use otto_core::agent_runtime::{
-    Attention, SubThreadUse, TranscriptDigest, TurnTokenUsage, WaitReason,
+    Attention, RuntimeAccessMode, SubThreadUse, TranscriptDigest, TurnTokenUsage, WaitReason,
 };
 use otto_core::text::clip_bytes as truncate;
 use otto_core::workflows::{
@@ -21,6 +21,28 @@ pub fn node_label(node: &WorkflowNode) -> String {
         node.kind.clone()
     } else {
         node.name.clone()
+    }
+}
+
+/// Blank overrides carry no thread or model preference.
+pub fn thread_text(params: &Value, key: &str) -> Option<String> {
+    params
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Only workflow steps opt into full access. Invalid overrides must never
+/// silently fall back to a more permissive mode.
+pub fn thread_access(params: &Value) -> Result<RuntimeAccessMode, &'static str> {
+    match params.get("access_mode") {
+        None => Ok(RuntimeAccessMode::FullAccess),
+        Some(value) => value
+            .as_str()
+            .and_then(RuntimeAccessMode::parse)
+            .ok_or("Choose Full access, Auto-accept edits or Supervised for this step."),
     }
 }
 

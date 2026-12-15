@@ -158,13 +158,9 @@ pub(super) async fn run(
     activity_tx: &tokio::sync::mpsc::UnboundedSender<NodeActivity>,
 ) -> Result<(String, Id)> {
     let p = &node.params;
-    let text = |k: &str| {
-        p.get(k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
+    let text = |key| otto_workflows::step_util::thread_text(p, key);
+    let access_mode = otto_workflows::step_util::thread_access(p)
+        .map_err(|msg| otto_core::Error::Invalid(msg.into()))?;
     let continued_from = text("continue_from");
     // A loop step with `same_thread` names the previous iteration's thread.
     let mut continue_thread = text("continue_thread");
@@ -214,6 +210,7 @@ pub(super) async fn run(
         files: Vec::new(),
         continue_thread,
         handoff: done_file,
+        access_mode: Some(access_mode),
         read_only: false,
         timeout: p
             .get("timeout_s")

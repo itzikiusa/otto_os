@@ -412,6 +412,9 @@ fn validate_node(node: &WorkflowNode, root_id: &str, depth: usize, push: &mut Pu
         );
     }
     let p = &node.params;
+    if let Err(message) = crate::step_util::thread_access(p) {
+        issue("access_mode", message.to_string(), IssueClass::Save);
+    }
     let required: &[&str] = match node.kind.as_str() {
         "http_request" | "api_run" => &["url"],
         "db_query" | "db_execute" => &["connection_id", "statement"],

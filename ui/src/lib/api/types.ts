@@ -68,6 +68,11 @@ export type { SessionUsage, UsageReport, UsageSummary, UnattendedBudget, Unatten
 export * from './types/worktree-ready';
 export * from './types/vault';
 export * from './types/workflows';
+
+/** Optional params on steps that launch a new workflow agent thread. */
+export interface WorkflowThreadOptions {
+  access_mode?: import('./types/agent-runtime').RuntimeAccessMode;
+}
 export * from './types/optimize';
 export * from './types/ws-term';
 

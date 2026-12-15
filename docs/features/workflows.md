@@ -405,6 +405,8 @@ node's policy verbatim. A retry opens a fresh thread (the failed attempt's is
 closed and kept for the failed period).
 
 ### Retrying steps of a finished run (`POST /workflow-runs/{id}/retry-node`)
+When retrying a review after a successful PR Checkout step, Otto restores the recorded head and merge base in the run’s isolated worktree before review. A changed PR, a missing revision or a conflicting checkout stops the retry. Re-run from Checkout to review a new revision. Otto leaves a user-selected worktree on its current branch and verifies its head before using it.
+
 A **finished** run can be re-entered in place without re-running the earlier
 (possibly hours-long) steps: the run reopens, out-of-scope nodes keep their
 prior state/output/thread record, in-scope nodes re-execute — against the same
@@ -1851,18 +1853,28 @@ start), when a step starts or stops **waiting on a person**, on the
   keeps the UI live if the WS connection is unavailable. The Runs tab's
   **Needs you** and **Running** rows and the sidebar badge update in place
   from the event's `overview` (a full refetch only for unknown run ids);
-  **Recent** refetches only when a run ends.
+  Finished runs refresh when a run ends.
 
 ### Inspect: Runs and the run page
-**Workflows opens on Runs** (`#/workflows`), one reading column:
+**Workflows opens on Runs** (`#/workflows`). On a wide screen, select a run
+to see its progress, approval cards and steps beside the queue. Pick a step
+or **Open run** for the complete view. On a phone, tap a row to open the run.
+The inbox keeps the search, filters and position when you return.
+
 - **Needs you** — runs waiting on a person (an approval, a question, a
   criterion you check, a usage limit) and goals held **Blocked** or **Out of
   budget**, the oldest wait first. The tab shows how many.
 - **Running** — working, waiting and paused runs; queued ones last.
-- **Recent** — finished runs, unread failures first, with **Search runs…**
+- **Failed** and **Completed** group finished runs. Use **Search runs**
   (the workflow's name, the ask, repository, branch, PR, step names and
   errors), a **Failed** chip and a workflow filter ("Runs of this workflow"
   sets it).
+
+**New thread access** defaults to **Full access** for fresh workflow agent
+threads. This lets the agent edit files and run commands without permission
+prompts. In the step inspector, choose **Supervised** or **Auto-accept edits**
+to restrict new threads. A continued thread keeps its original access. Workflow
+approval steps, folder trust and sandbox rules still apply.
 
 Each row says in words what the run is doing and what it is about (the PR or
 ticket, else the branch or the ask). A row's menu: **Copy

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedGitRepo } from './seed';
-import { headerMenu, runsTab, workflowRow, workflowsTab } from './workflowsUi';
+import { headerMenu, openEditor, saveEditor, selectStep, runsTab, workflowRow, workflowsTab } from './workflowsUi';
 
 // Workflow orchestrator E2E. Drives the API against the isolated OTTO_E2E daemon
 // (agent turns return a deterministic canned reply + a session id, so agent nodes
@@ -601,8 +601,26 @@ test.describe('workflows page (desktop)', () => {
     // Open it, then watch the run flip to success IN PLACE — no re-navigation —
     // once the delay elapses (live auto-update).
     await row.click();
+    await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
     const run = page.locator(`[data-testid="wf-run-page"][data-run-id="${runId}"]`);
     await expect(run).toBeVisible({ timeout: 10_000 });
     await expect(run).toHaveAttribute('data-state', 'succeeded', { timeout: 25_000 });
   });
+});
+
+test('agent settings default to Full access and persist an explicit restriction', async ({ page }) => {
+  const id = await createWorkflow('Access settings', [
+    node('trigger', 'manual_trigger'), node('worker', 'agent_prompt', { prompt: 'Read the overview' }),
+  ], [edge('trigger', 'worker')]);
+  await openEditor(page, id);
+  await selectStep(page, 'worker');
+  const access = page.getByLabel('New thread access', { exact: true });
+  await expect(access).toHaveValue('full-access');
+  await access.selectOption('approval-required');
+  const saved = page.waitForResponse(r => r.url().endsWith('/workflows/' + id) && ['PUT', 'PATCH'].includes(r.request().method()));
+  await saveEditor(page);
+  expect((await saved).ok()).toBeTruthy();
+  await page.reload();
+  await selectStep(page, 'worker');
+  await expect(access).toHaveValue('approval-required');
 });
