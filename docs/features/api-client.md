@@ -228,6 +228,12 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
 
 `RequestBuilder.svelte`. Shared by the full page and the compact panel.
 
+On the full page, the method, URL and **Send** span the request and response
+panes. The request stays editable while you inspect the last response.
+Use **⌘Enter** or **Ctrl+Enter** to send. On a phone, **Response** jumps to
+the result and **Edit request** returns to the fields. **Collections** takes
+you back to your saved requests.
+
 ### Header row
 
 - **Name** — edit it in place (placeholder: `METHOD /path`), next to where the

@@ -32,7 +32,8 @@
   import AutomationsView from './AutomationsView.svelte';
   import AutomationEditor from './AutomationEditor.svelte';
   import EnvironmentsView from './EnvironmentsView.svelte';
-  import ImportDialog from './ImportDialog.svelte';
+  import ImportDialog from './LazyImport.svelte';
+  import ApiStart from './ApiStart.svelte';
   import GitSyncDialog from './GitSyncDialog.svelte';
   import EnvQuickLookModal from './EnvQuickLookModal.svelte';
   import ApiTabBar from './ApiTabBar.svelte';
@@ -462,6 +463,7 @@
   const activeEnvName = $derived(apiClient.activeEnv ? environmentLabel(apiClient.activeEnv) : null);
   const activeEnvProd = $derived(isProdApiEnv(apiClient.activeEnv?.name ?? null));
   const automationName = $derived(view.kind === 'automation' ? (apiClient.automations.find((a) => a.id === (view as { id: Id }).id)?.name ?? 'Automation') : '');
+  let requestStrip = $state<HTMLDivElement | null>(null);
   let responsePane = $state<HTMLElement | null>(null);
   let previousResultTab: string | undefined;
   let previousResult: unknown;
@@ -541,23 +543,7 @@
 
   <PageBody fill padded={false}>
     {#if onboarding}
-      <div class="onboard">
-        <EmptyState
-          variant="page"
-          icon="send"
-          title="Create your first request"
-          body={'Call any HTTP API and see the status, headers and body. Save requests into collections, keep base URLs and tokens in environments as {{variables}}, and chain requests into automated checks.'}
-          actionLabel="New request"
-          actionIcon="plus"
-          onaction={newRequest}
-        >
-          <div class="onboard-more">
-            <button class="btn ghost" onclick={() => (importOpen = true)}><Icon name="download" size={13} />Import from curl, Postman or OpenAPI…</button>
-            <button class="btn ghost" onclick={tryExample}><Icon name="play" size={13} />Try an example request</button>
-          </div>
-          <p class="onboard-note">Requests go out from Otto’s daemon, so browser CORS rules don’t apply. Localhost and private networks are blocked unless an admin allows them.</p>
-        </EmptyState>
-      </div>
+      <ApiStart create={newRequest} onimport={() => importOpen = true} example={tryExample} />
     {:else}
       <!-- Busy while the lists are in flight: the editor is usable
            meanwhile, and an untouched empty API client swaps to onboarding once
@@ -600,38 +586,49 @@
             {:else if view.kind === 'automations'}
               <EmptyState icon="zap" title={apiClient.automationsLoading ? 'Loading automations…' : 'Automations'} body="Choose or create an automation in the list." />
             {:else}
-              <div class="work-split" class:side-by-side={horizontalSplit} bind:this={splitEl}>
-                <div
-                  class="builder-pane"
-                  bind:this={builderEl}
-                  style:height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? `${ui.apiBuilderHeight}px` : null}
-                  style:max-height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? 'none' : null}
-                  style:width={horizontalSplit ? `${splitPct}%` : null}
-                >
-                  <RequestBuilder bind:tab={apiPageState.builderTab} />
-                </div>
-                {#if !viewport.isPhone && horizontalSplit}
-                  <div
-                    class="resizer col"
-                    role="separator"
-                    aria-label="Resize the request and response panes"
-                    title={RESIZE_TITLE}
-                    use:paneResizer={{ onDragStart: startHorizontalResize, value: splitPct, min: 25, max: 75, orientation: 'vertical', step: 2, bigStep: 5, onChange: (p) => setSplitPct(p), onReset: () => setSplitPct(50), text: (v) => `${Math.round(v)} percent wide` }}
-                  ></div>
-                {:else if !viewport.isPhone}
-                  <!-- paneResizer makes it the focusable window splitter and wires the drag + double-click reset. -->
-                  <div
-                    class="resizer r-row"
-                    role="separator"
-                    aria-label="Resize the request and response panes"
-                    title={RESIZE_TITLE_VERTICAL}
-                    use:paneResizer={{ onDragStart: startBuilderResize, value: ui.apiBuilderHeight || builderEl?.offsetHeight || 300, min: 180, max: Math.round((typeof window === 'undefined' ? 900 : window.innerHeight) * 0.8), orientation: 'horizontal', step: 10, bigStep: 40, onChange: (h) => ui.setApiBuilderHeight(h), onReset: () => ui.resetApiBuilderHeight(), text: (v) => `${Math.round(v)} pixels tall` }}
-                  ></div>
-                {/if}
-                <section bind:this={responsePane} class="resp-pane" aria-label="Response">
-                  <ResponseViewer onsettings={showTimeoutSettings} onscripts={showScriptsTab} />
-                </section>
-              </div>
+              <RequestBuilder bind:tab={apiPageState.builderTab}>
+                {#snippet layout(address, editor)}
+                  <div class="request-strip" bind:this={requestStrip}>{@render address()}</div>
+                  {#if viewport.isPhone}
+                    <nav class="api-jump" aria-label="Request and response">
+                      <button class="btn small ghost" onclick={() => requestStrip?.scrollIntoView({ behavior: scrollBehavior() })}>Edit request</button>
+                      <button class="btn small ghost" onclick={() => responsePane?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' })}>Response <Icon name="chevronDown" size={12} /></button>
+                    </nav>
+                  {/if}
+                  <div class="work-split" class:side-by-side={horizontalSplit} bind:this={splitEl}>
+                    <div
+                      class="builder-pane"
+                      bind:this={builderEl}
+                      style:height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? `${ui.apiBuilderHeight}px` : null}
+                      style:max-height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? 'none' : null}
+                      style:width={horizontalSplit ? `${splitPct}%` : null}
+                    >
+                      {@render editor()}
+                    </div>
+                    {#if !viewport.isPhone && horizontalSplit}
+                      <div
+                        class="resizer col"
+                        role="separator"
+                        aria-label="Resize the request and response panes"
+                        title={RESIZE_TITLE}
+                        use:paneResizer={{ onDragStart: startHorizontalResize, value: splitPct, min: 25, max: 75, orientation: 'vertical', step: 2, bigStep: 5, onChange: (p) => setSplitPct(p), onReset: () => setSplitPct(50), text: (v) => `${Math.round(v)} percent wide` }}
+                      ></div>
+                    {:else if !viewport.isPhone}
+                      <!-- paneResizer makes it the focusable window splitter and wires the drag + double-click reset. -->
+                      <div
+                        class="resizer r-row"
+                        role="separator"
+                        aria-label="Resize the request and response panes"
+                        title={RESIZE_TITLE_VERTICAL}
+                        use:paneResizer={{ onDragStart: startBuilderResize, value: ui.apiBuilderHeight || builderEl?.offsetHeight || 300, min: 180, max: Math.round((typeof window === 'undefined' ? 900 : window.innerHeight) * 0.8), orientation: 'horizontal', step: 10, bigStep: 40, onChange: (h) => ui.setApiBuilderHeight(h), onReset: () => ui.resetApiBuilderHeight(), text: (v) => `${Math.round(v)} pixels tall` }}
+                      ></div>
+                    {/if}
+                    <section bind:this={responsePane} class="resp-pane" aria-label="Response">
+                      <ResponseViewer onsettings={showTimeoutSettings} onscripts={showScriptsTab} />
+                    </section>
+                  </div>
+                {/snippet}
+              </RequestBuilder>
             {/if}
           </div>
         </ListDetail>
@@ -681,26 +678,6 @@
     font-weight: 500;
     color: var(--text-dim);
   }
-  .onboard {
-    flex: 1;
-    overflow-y: auto;
-  }
-  .onboard :global(.empty.page p) {
-    max-width: 520px;
-  }
-  .onboard-more {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 6px;
-    margin-top: 4px;
-  }
-  .onboard-note {
-    max-width: 460px;
-    margin: 12px 0 0;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
   .api-page {
     flex: 1;
     display: flex;
@@ -713,6 +690,9 @@
     flex-direction: column;
     min-height: 0;
   }
+  .request-strip { flex: none; max-block-size: 42%; overflow-y: auto; }
+  .api-jump { display: flex; justify-content: space-between; position: sticky; inset-block-start: 0; background: var(--surface-2); padding-inline: 8px; z-index: 3; }
+  .api-jump :global(.btn) { min-block-size: 44px; color: var(--accent-text); }
   .work-split {
     flex: 1;
     display: flex;
@@ -774,6 +754,9 @@
   }
 
   @media (max-width: 640px) {
+    .request-strip { max-block-size: none; overflow: visible; }
+    .work-split { flex: none; }
+    .builder-pane, .resp-pane { scroll-margin-block-start: 46px; }
     .builder-pane {
       max-height: none;
       padding: 12px;

@@ -9,10 +9,10 @@ async function setup(page: Page) {
   const workspace = await seedWorkspace(ctx, base);
   const otherWorkspace = await seedWorkspace(ctx, base);
   const api = `${base}/api/v1/workspaces/${workspace}/api-client`;
-  const response = await ctx.post(`${api}/environments`, { data: { name: 'Environment A', variables: { base_url: 'original' }, secret_keys: ['token'] } });
+  const response = await ctx.post(`${api}/environments`, { data: { name: `Environment A ${workspace}`, variables: { base_url: 'original' }, secret_keys: ['token'] } });
   expect(response.ok()).toBe(true);
   const env = await response.json();
-  expect((await ctx.post(`${api}/environments`, { data: { name: 'Environment B', variables: { base_url: 'other' } } })).ok()).toBe(true);
+  expect((await ctx.post(`${api}/environments`, { data: { name: `Environment B ${workspace}`, variables: { base_url: 'other' } } })).ok()).toBe(true);
   await page.addInitScript(id => {
     localStorage.setItem('otto_workspace', id);
     localStorage.setItem('otto_rail_expanded', '0');
@@ -20,7 +20,7 @@ async function setup(page: Page) {
   await openApiEditor(page);
   await page.getByRole('button', { name: /^Environment:/ }).click();
   await page.getByRole('menuitem', { name: 'Manage environments…', exact: true }).click();
-  await page.getByTestId('api-env-row').filter({ hasText: 'Environment A' }).click();
+  await page.getByTestId('api-env-row').filter({ hasText: `Environment A ${workspace}` }).click();
   return { ctx, api, env, workspace, otherWorkspace };
 }
 
@@ -36,7 +36,7 @@ test('environment draft guards request tabs, close, module, workspace, selection
       () => page.locator('.req-tab:not(.special) .req-tab-main').first().click(),
       () => page.getByRole('button', { name: 'Close environments', exact: true }).click(),
       () => home(page).click(),
-      () => page.getByTestId('api-env-row').filter({ hasText: 'Environment B' }).click(),
+      () => page.getByTestId('api-env-row').filter({ hasText: `Environment B ${fixture.workspace}` }).click(),
       () => page.getByRole('button', { name: 'New environment', exact: true }).click(),
       async () => {
         await page.getByRole('button', { name: /^Environment:/ }).click();

@@ -17,7 +17,9 @@
   // else) · type + method + URL + Send · the {{variables}} this request uses
   // and what they resolve to · Params / Headers / Body / Auth / Scripts / Docs
   // / Settings, each with a one-line explanation.
-  import { untrack } from 'svelte';
+  import { AUTH_TYPES, AUTH_SHORT, REQUEST_KINDS } from './requestChoices';
+  import { formCodec, type FieldType, type FormRow } from './formRows';
+  import { untrack, type Snippet } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -31,7 +33,7 @@
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import SaveRequestDialog from './SaveRequestDialog.svelte';
-  import ImportDialog from './ImportDialog.svelte';
+  import ImportDialog from './LazyImport.svelte';
   import VarChipsBar from './VarChipsBar.svelte';
   import { composeDisplayUrl, syncUrlToParams } from './urlParams';
   import { buildMoveToMenuItems, moveSavedRequest } from './requestActions';
@@ -63,8 +65,9 @@
     compact?: boolean;
     /** The open editor tab (bindable, so the response pane can jump to Settings). */
     tab?: Tab;
+    layout?: Snippet<[Snippet, Snippet]>;
   }
-  let { compact = false, tab = $bindable('params') }: Props = $props();
+  let { layout, compact = false, tab = $bindable('params') }: Props = $props();
 
   // The draft lives in the store so the page + panel share one editing target.
   const draft = $derived(apiClient.draft);
@@ -230,35 +233,7 @@
   }
 
   // ── form-body rows ─────────────────────────────────────────────────────────
-  type FieldType = 'text' | 'file';
-  interface FormRow { id: number; key: string; value: string; type: FieldType; filename?: string; missing_content?: boolean; size?: number; }
-  let nextFormRowId = 1;
-  function parseForm(s: string, mode: ApiBodyMode): FormRow[] {
-    if (mode === 'multipart' && s.trim().startsWith('[')) {
-      try {
-        const arr = JSON.parse(s) as Partial<FormRow>[];
-        return arr.map((r) => ({ id: nextFormRowId++, key: r.key ?? '', value: r.value ?? '', type: r.type === 'file' ? 'file' : 'text', filename: r.filename, missing_content: r.missing_content || (r.size !== undefined && !r.value) }));
-      } catch { /* fall through to urlencoded parsing */ }
-    }
-    if (!s) return [];
-    return s.split('&').map((pair) => {
-      const eq = pair.indexOf('=');
-      if (eq < 0) return { id: nextFormRowId++, key: decode(pair), value: '', type: 'text' as FieldType };
-      return { id: nextFormRowId++, key: decode(pair.slice(0, eq)), value: decode(pair.slice(eq + 1)), type: 'text' as FieldType };
-    });
-  }
-  function encodeForm(rows: FormRow[], mode: ApiBodyMode): string {
-    const live = rows.filter((r) => r.key.trim() !== '');
-    if (mode === 'multipart') {
-      return JSON.stringify(live.map((r) => (r.type === 'file'
-        ? { key: r.key, type: 'file', value: r.value, filename: r.filename ?? '', ...(r.missing_content ? {missing_content:true} : {}) }
-        : { key: r.key, type: 'text', value: r.value })));
-    }
-    return live.map((r) => `${encodeURIComponent(r.key)}=${encodeURIComponent(r.value)}`).join('&');
-  }
-  function decode(s: string): string {
-    try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch { return s; }
-  }
+  const { parseForm, encodeForm, nextId } = formCodec();
   let formRows = $state<FormRow[]>([]);
   let lastFormEncoded = $state('');
   let lastFormScope = '';
@@ -283,7 +258,7 @@
     apiClient.draft = { ...apiClient.draft, body: enc };
   }
   function addFormRow(): void {
-    formRows = [...formRows, { id: nextFormRowId++, key: '', value: '', type: 'text' }];
+    formRows = [...formRows, { id: nextId(), key: '', value: '', type: 'text' }];
     syncFormBody();
   }
   function updateFormRow(i: number, patch: Partial<FormRow>): void {
@@ -339,14 +314,6 @@
   function setAuth(patch: Partial<ApiAuth>): void {
     apiClient.draft = { ...draft, auth: { ...draft.auth, ...patch } as ApiAuth };
   }
-  const AUTH_TYPES: { id: ApiAuth['type']; label: string; help: string }[] = [
-    { id: 'none', label: 'No auth', help: 'Nothing is added. You can still set an Authorization header yourself.' },
-    { id: 'bearer', label: 'Bearer token', help: 'Adds “Authorization: Bearer <token>”. Common for API tokens and JWTs.' },
-    { id: 'basic', label: 'Basic auth', help: 'Adds “Authorization: Basic …” from a username and password.' },
-    { id: 'api_key', label: 'API key', help: 'Sends a key/value pair as a header or a query parameter.' },
-    { id: 'oauth2', label: 'OAuth 2.0', help: 'Gets an access token from a token endpoint (or your browser) and sends it as a bearer token.' },
-  ];
-  const AUTH_SHORT: Record<string, string> = { none: '', bearer: 'Bearer', basic: 'Basic', api_key: 'API key', oauth2: 'OAuth' };
   let showBearerToken = $state(false);
   let showApiKeyValue = $state(false);
   $effect(() => {
@@ -426,12 +393,6 @@
   }
 
   // ── request kind: HTTP is the default, so its select shows only for SSE / WebSocket / gRPC (picked from the method menu's Protocol group)
-  const REQUEST_KINDS: { id: ApiRequestKind; label: string; title: string }[] = [
-    { id: 'http', label: 'HTTP', title: 'A normal HTTP request (REST, GraphQL)' },
-    { id: 'sse', label: 'SSE', title: 'Server-sent events: keep the connection open and stream events' },
-    { id: 'websocket', label: 'WebSocket', title: 'A two-way WebSocket connection' },
-    { id: 'grpc', label: 'gRPC', title: 'Call a gRPC method (unary or server-streaming)' },
-  ];
   const isStreaming = $derived(draft.kind === 'sse' || draft.kind === 'websocket');
   function setKind(k: ApiRequestKind): void {
     if (apiStream.active) apiStream.disconnect(draft.tabId);
@@ -836,7 +797,17 @@
 
 <svelte:window onkeydown={onDocKeydown} />
 
-<div class="builder" class:compact bind:this={rootEl}>
+<!-- The page gives the URL the entire workbench width. The docked editor
+     renders the same two snippets together, with one draft and shortcut owner. -->
+{#if layout}
+  {@render layout(address, editor)}
+{:else}
+  {@render address()}
+  {@render editor()}
+{/if}
+
+{#snippet address()}
+<div class="builder request-head" class:compact bind:this={rootEl}>
   <div class="name-row">
       <input
         class="name-input" dir="auto"
@@ -929,11 +900,16 @@
     {/if}
   </div>
 
+</div>
+{/snippet}
+
+{#snippet editor()}
+<div class="builder parts" class:compact>
   <!-- what the {{variables}} resolve to -->
   {#if usedVars.length > 0}
     <VarChipsBar {usedVars} env={envForVars} {canEdit} />
   {:else if !compact && !draft.url.trim()}
-    <p class="tip">Type or paste a URL, or paste a whole <code>curl</code> command. Use <code>{'{{name}}'}</code> to insert a value from the active environment.</p>
+    <p class="tip">Paste a URL or <code>curl</code> command above. Use <code>{'{{name}}'}</code> to insert a value from the active environment.</p>
   {/if}
 
   {#if draft.kind === 'grpc'}
@@ -1284,6 +1260,7 @@
     {/if}
   </div>
 </div>
+{/snippet}
 
 {#snippet settingSwitch(label: string, hint: string, checked: boolean, onchange: (on: boolean) => void)}
   <div class="set-toggle">
@@ -1403,6 +1380,15 @@
 
 <style>
   .builder { display: flex; flex-direction: column; min-height: 0; gap: 10px; container-type: inline-size; }
+  .request-head:not(.compact) { padding: 10px 16px 14px; background: var(--surface); border-block-end: 1px solid var(--separator); }
+  .request-head:not(.compact) .url-layer { block-size: 38px; line-height: 36px; font-size: var(--fs-m); }
+  .request-head:not(.compact) :is(.kind, .method, .send, .stop) { block-size: 38px; font-size: var(--fs-m); }
+  .request-head:not(.compact) .method { color: var(--accent-text); background: var(--accent-soft); }
+  .parts.compact { margin-block-start: 10px; }
+  @media (pointer: coarse) {
+    .request-head:not(.compact) :is(.kind, .method, .send, .stop, .url-layer) { min-block-size: 44px; }
+    .request-head:not(.compact) .url-layer { font-size: var(--fs-l); line-height: 42px; }
+  }
   .name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .name-input { text-overflow: ellipsis; flex: 0 1 auto; min-width: 80px; max-width: 60%; height: 32px; padding: 0 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xl); font-weight: 600; }
   .compact .name-input { width: auto; flex: 1; }
@@ -1506,7 +1492,16 @@
     .kv-head > span:not(.kv-check-h):not(.kv-type-h):not(.kv-x-h) { flex: 1 1 0; min-width: 0; }
     .field-row { flex-wrap: wrap; }
     .field-row > label, .field-spacer { width: 100%; }
-    .name-row { flex-wrap: wrap; row-gap: 2px; }
+    .request-head:not(.compact) { padding: 10px 16px 14px; background: var(--surface); border-block-end: 1px solid var(--separator); }
+  .request-head:not(.compact) .url-layer { block-size: 38px; line-height: 36px; font-size: var(--fs-m); }
+  .request-head:not(.compact) :is(.kind, .method, .send, .stop) { block-size: 38px; font-size: var(--fs-m); }
+  .request-head:not(.compact) .method { color: var(--accent-text); background: var(--accent-soft); }
+  .parts.compact { margin-block-start: 10px; }
+  @media (pointer: coarse) {
+    .request-head:not(.compact) :is(.kind, .method, .send, .stop, .url-layer) { min-block-size: 44px; }
+    .request-head:not(.compact) .url-layer { font-size: var(--fs-l); line-height: 42px; }
+  }
+  .name-row { flex-wrap: wrap; row-gap: 2px; }
     .name-input { flex: 1 1 60%; max-width: none; }
     .where { order: 3; flex: 1 1 100%; }
   }
