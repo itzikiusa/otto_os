@@ -316,7 +316,12 @@ async fn post_target(
         .map(|p| p.head_sha.as_str())
         .filter(|s| !s.is_empty())
     {
-        if detail.summary.head_sha.as_deref() != Some(head) {
+        if !detail
+            .summary
+            .head_sha
+            .as_deref()
+            .is_some_and(|sha| otto_git::causal_diff::sha_matches(head, sha))
+        {
             return Err(otto_core::Error::Conflict(format!(
                 "PR #{number} has changed since review {}. Run a fresh review.",
                 review.id

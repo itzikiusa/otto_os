@@ -448,10 +448,12 @@ async fn launch(
     // The preceding agent's output is not authoritative for PR identity.
     // Bind the checkout registry to this repository and verify the local
     // HEAD in the launch path. A stale registry cannot select another PR.
-    let pinned = otto_workflows::review_targets::pinned(&plan.env.files, repo_id, &label)?;
-    let pr = pinned.as_ref();
+    let mut pinned = otto_workflows::review_targets::pinned(&plan.env.files, repo_id, &label)?;
     let mut context = plan.run_context.clone();
-    if let Some(pr) = pr.filter(|_| node.params["include_context"] != false) {
+    if let Some(pr) = pinned
+        .as_mut()
+        .filter(|_| node.params["include_context"] != false)
+    {
         let repo = ctx.git_store.get_repo(repo_id).await?;
         let discussion = async {
             let (provider, remote) =
@@ -462,12 +464,9 @@ async fn launch(
         .await;
         let text = match discussion {
             Ok(detail) => {
-                if detail
-                    .summary
-                    .head_sha
-                    .as_ref()
-                    .is_some_and(|h| Some(h) != pr.head_sha.as_ref())
-                    || detail.summary.target_branch != pr.base
+                let head = detail.summary.head_sha.as_deref();
+                if detail.summary.target_branch != pr.base
+                    || head.is_some_and(|h| !pr.confirm_head(h))
                 {
                     return Err(otto_core::Error::Conflict(format!(
                         "{label} PR #{} changed. Refresh checkout.",
@@ -499,7 +498,7 @@ async fn launch(
         context,
         Some(plan.mode),
         review_deadline,
-        pr,
+        pinned.as_ref(),
         (run_id, association),
     )
     .await

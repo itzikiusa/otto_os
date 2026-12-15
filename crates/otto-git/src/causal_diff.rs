@@ -2,6 +2,17 @@
 use crate::{local::GitCmd, LocalGit};
 use otto_core::{Error, Result};
 
+/// Match a forge head against a resolved commit. Bitbucket commonly returns
+/// 12 hex characters. Never truncate a longer expected hash to get a match.
+pub fn sha_matches(full: &str, head: &str) -> bool {
+    let (full, head) = (full.trim(), head.trim());
+    head.len() >= 7
+        && head.bytes().all(|b| b.is_ascii_hexdigit())
+        && full
+            .get(..head.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(head))
+}
+
 pub struct CausalReviewDiff {
     pub base_sha: String,
     pub head_sha: String,

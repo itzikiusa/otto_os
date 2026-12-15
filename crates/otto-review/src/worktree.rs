@@ -218,12 +218,7 @@ pub async fn materialize_pr_worktree(
     None
 }
 
-/// Does the resolved full sha `full` name the host's `head` (which Bitbucket
-/// abbreviates to 12 chars)? A prefix match of at least 7 hex chars.
-pub fn sha_matches(full: &str, head: &str) -> bool {
-    let (full, head) = (full.trim(), head.trim());
-    head.len() >= 7 && head.len() <= full.len() && full[..head.len()].eq_ignore_ascii_case(head)
-}
+pub use otto_git::causal_diff::sha_matches;
 
 /// Tear down a [`PrWorktree`] (best-effort; leaves no litter in the user's
 /// branch list). The branch is review-only, so force-delete is safe, and its
@@ -520,6 +515,12 @@ mod tests {
         assert!(!sha_matches(full, "0123")); // too short to mean anything
         assert!(!sha_matches(full, "ffff456789ab"));
         assert!(!sha_matches("0123456", full));
+        assert!(!sha_matches(full, ""));
+        assert!(!sha_matches(
+            full,
+            "0123456789abcdef0123456789abcdef01234568"
+        ));
+        assert!(!sha_matches("invalid", "invalid"));
     }
 
     #[allow(clippy::disallowed_methods)] // test helper: a blocking git call is fine here
