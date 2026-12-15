@@ -117,6 +117,57 @@ pub trait DbTester: Send + Sync {
     fn forget_secret(&self, _secret_ref: &str) {}
 }
 
+/// Wait for a newly spawned connection PTY to emit initial shell output/prompt
+/// before typing `first_command`, with a 1.5 s fallback ceiling for silent hosts.
+pub async fn wait_for_first_command_ready<B: AsRef<[u8]> + Clone>(
+    has_initial_output: bool,
+    mut rx: Option<tokio::sync::broadcast::Receiver<B>>,
+) {
+    const FALLBACK_CEILING: Duration = Duration::from_millis(1500);
+    const QUIET_SETTLE: Duration = Duration::from_millis(50);
+    const MAX_POST_OUTPUT_SETTLE: Duration = Duration::from_millis(150);
+
+    let deadline = tokio::time::Instant::now() + FALLBACK_CEILING;
+    let Some(mut rx) = rx.take() else {
+        tokio::time::sleep_until(deadline).await;
+        return;
+    };
+
+    let mut saw_output = has_initial_output;
+    if !saw_output {
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(chunk)) if !chunk.as_ref().is_empty() => {
+                    saw_output = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    saw_output = true;
+                    break;
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => return,
+            }
+        }
+    }
+
+    if !saw_output {
+        return;
+    }
+
+    let settle_ceiling = (tokio::time::Instant::now() + MAX_POST_OUTPUT_SETTLE).min(deadline);
+    loop {
+        let quiet_at = (tokio::time::Instant::now() + QUIET_SETTLE).min(settle_ceiling);
+        if tokio::time::Instant::now() >= settle_ceiling {
+            break;
+        }
+        match tokio::time::timeout_at(quiet_at, rx.recv()).await {
+            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
+        }
+    }
+}
+
 /// Spawns a connection session. Implemented at integration time on top of
 /// `otto_sessions::SessionManager` (kept as a trait so otto-connections does
 /// not depend on otto-sessions).
@@ -1787,6 +1838,30 @@ mod tests {
                 (ids[1].clone(), serde_json::json!({"host": "db"}))
             ],
             "discover-only is redacted, configure is whole, no rule is hidden"
+        );
+    }
+
+    #[tokio::test]
+    async fn bench_t3_2_first_command_prompt_readiness() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<Vec<u8>>(8);
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx.send(b"deploy@bastion:~$ ".to_vec());
+            // Keep channel open past settle window so Closed doesn't shortcut it.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let started = Instant::now();
+        wait_for_first_command_ready(false, Some(rx)).await;
+        let after_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let _ = sender.await;
+        assert!(
+            after_ms < 300.0,
+            "prompt-driven first_command must fire well below old 1500 ms sleep (took {after_ms:.1} ms)"
+        );
+        eprintln!(
+            "T3-2 first_command readiness (30 ms SSH prompt): BEFORE 1500.0 ms fixed sleep -> AFTER {:.2} ms | {:.1}x",
+            after_ms,
+            1500.0 / after_ms.max(0.1)
         );
     }
 }

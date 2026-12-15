@@ -33,6 +33,25 @@ pub mod sftp;
 pub use diagnose::{diagnose as diagnose_ssh_stderr, diagnose_terminal_output, SshDiagnosis};
 pub use sftp::{SftpEntry, SftpParams, SftpSession};
 
+/// Return the live `ControlPath` socket for `cfg` if Otto's global bastion
+/// `MuxPool` already has a warm ControlMaster for that bastion (zero spawns,
+/// `<1 µs`). Lets SSH terminals and SFTP sessions multiplex over an already
+/// authenticated bastion connection in ~15–40 ms instead of cold TCP+KEX+auth.
+pub fn existing_mux_control_path(cfg: &SshTunnelConfig) -> Option<std::path::PathBuf> {
+    mux::MuxPool::global().existing_control_path(cfg)
+}
+
+/// Ensure a warm ControlMaster exists for `cfg` in Otto's global bastion
+/// `MuxPool` and return its `ControlPath` socket (best-effort `None` if mux
+/// is unavailable).
+pub async fn ensure_mux_control_path(cfg: &SshTunnelConfig) -> Option<std::path::PathBuf> {
+    if let Some(path) = existing_mux_control_path(cfg) {
+        return Some(path);
+    }
+    let _lease = mux::MuxPool::global().lease_master(cfg).await.ok()?;
+    existing_mux_control_path(cfg)
+}
+
 /// SSH tunnel config. Auth uses the system ssh client, so it honours the
 /// ssh-agent, `~/.ssh/config`, and known_hosts. Provide an `identity_file` for
 /// key auth, or rely on the agent.
@@ -1044,9 +1063,12 @@ mod tests {
             sample_sock.display()
         );
 
-        let margs = mux::master_args(&c1, &sample_sock);
+        let margs = mux::master_args(&c1, &sample_sock, Some(("-L", "127.0.0.1:4444:db:3306")));
+        assert!(margs.iter().any(|a| a == "-v"));
+        assert!(!margs.iter().any(|a| a == "LogLevel=ERROR"));
         assert!(margs.iter().any(|a| a == "-M"));
         assert!(margs.iter().any(|a| a == "-N"));
+        assert!(margs.iter().any(|a| a == "-L"));
         assert!(margs.iter().any(|a| a == "ControlPersist=no"));
         let s_idx = margs.iter().position(|a| a == "-S").unwrap();
         assert_eq!(margs[s_idx + 1], sample_sock.to_string_lossy());
@@ -1116,7 +1138,7 @@ for arg in "$@"; do
   PREV="$arg"
 done
 if [ "$IS_MASTER" = "1" ]; then
-  echo "MASTER_START $SOCK" >> "$LOG"
+  echo "MASTER_START $SOCK $FWD" >> "$LOG"
   sleep 0.03
   touch "$SOCK"
   echo "debug1: Entering interactive session." >&2
@@ -1190,13 +1212,15 @@ exit 255
             1,
             "all 5 tunnels must share 1 bastion master: {log_now}"
         );
+        // The 1st tunnel carries its `-L` directly on `start_master` (saving 1
+        // ssh spawn on cold bastions); the other 4 attach via `-O forward`.
         assert_eq!(
             log_now
                 .lines()
                 .filter(|l| l.starts_with("FORWARD "))
                 .count(),
-            5,
-            "each tunnel attaches via -O forward: {log_now}"
+            4,
+            "subsequent 4 tunnels attach via -O forward (1st rides on start_master): {log_now}"
         );
 
         // Dropping all tunnels sends -O cancel for every forward.
@@ -1361,7 +1385,7 @@ for arg in "$@"; do
   PREV="$arg"
 done
 if [ "$IS_MASTER" = "1" ]; then
-  echo "MASTER_START $SOCK" >> "$LOG"
+  echo "MASTER_START $SOCK $DFWD" >> "$LOG"
   touch "$SOCK"
   echo "debug1: Entering interactive session." >&2
   exec sleep 30
@@ -1399,7 +1423,11 @@ exit 255
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         let log = std::fs::read_to_string(&log_path).unwrap();
-        assert!(log.contains("SOCKS_FORWARD "), "{log}");
+        assert!(
+            log.lines()
+                .any(|l| l.starts_with("MASTER_START ") && l.contains("127.0.0.1:")),
+            "initial SOCKS -D rides directly on start_master: {log}"
+        );
         assert!(log.contains("SOCKS_CANCEL "), "{log}");
         let _ = std::fs::remove_dir_all(&base);
     }

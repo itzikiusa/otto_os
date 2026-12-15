@@ -64,6 +64,10 @@ pub struct MysqlDriver {
     completions: crate::complete::CompletionCache,
     /// Per-`cache_key` server version captured by `schema_root` / `test`.
     server_versions: std::sync::Mutex<HashMap<String, String>>,
+    /// Per-`cache_key` `NO_BACKSLASH_ESCAPES` session mode flag captured by
+    /// `after_connect` (MySQL wire status flags) and piggybacked on
+    /// `schema_root` (0 extra RTTs). Read by `GET /db/capabilities` in RAM.
+    no_backslash_escapes: std::sync::Arc<std::sync::Mutex<HashMap<String, bool>>>,
 }
 
 impl MysqlDriver {
@@ -76,6 +80,13 @@ impl MysqlDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(cfg.cache_key(), v.to_string());
+    }
+
+    fn record_no_backslash_escapes(&self, cfg: &ResolvedConfig, enabled: bool) {
+        self.no_backslash_escapes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cfg.cache_key(), enabled);
     }
 }
 
@@ -154,6 +165,14 @@ impl Driver for MysqlDriver {
             .unwrap_or_else(|e| e.into_inner())
             .get(&cfg.cache_key())
             .cloned()
+    }
+
+    fn cached_no_backslash_escapes_by_key(&self, cache_key: &str) -> Option<bool> {
+        self.no_backslash_escapes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cache_key)
+            .copied()
     }
 
     async fn native_grants(
@@ -239,13 +258,15 @@ impl Driver for MysqlDriver {
     async fn schema_root(&self, cfg: &ResolvedConfig) -> Result<Vec<SchemaNode>> {
         let pool = self.pool(cfg).await?;
         // Unprepared text query (COM_QUERY): 0 parameters, so 1 RTT instead of
-        // COM_STMT_PREPARE + COM_STMT_EXECUTE. Piggyback VERSION() so GET /db/schema
-        // returns X-Otto-Server-Version without a second round-trip. System schemas
-        // last, still included.
+        // COM_STMT_PREPARE + COM_STMT_EXECUTE. Piggyback VERSION() and
+        // @@SESSION.sql_mode so GET /db/schema and GET /db/capabilities both
+        // stay populated without extra round-trips. System schemas last, still
+        // included.
         let rows = sqlx::raw_sql(
             // information_schema text columns come back as VARBINARY in MySQL 8;
             // CAST to CHAR so sqlx decodes them as String.
-            "SELECT CAST(schema_name AS CHAR), CAST(VERSION() AS CHAR) FROM information_schema.schemata \
+            "SELECT CAST(schema_name AS CHAR), CAST(VERSION() AS CHAR), CAST(@@SESSION.sql_mode AS CHAR) \
+             FROM information_schema.schemata \
              ORDER BY schema_name IN ('mysql','information_schema','performance_schema','sys'), \
                       schema_name",
         )
@@ -255,6 +276,9 @@ impl Driver for MysqlDriver {
         if let Some(first) = rows.first() {
             if let Ok(ver) = first.try_get::<String, _>(1) {
                 self.record_version(cfg, &ver);
+            }
+            if let Ok(mode) = first.try_get::<String, _>(2) {
+                self.record_no_backslash_escapes(cfg, sql_mode_has_no_backslash_escapes(&mode));
             }
         }
         rows.into_iter()
@@ -615,7 +639,10 @@ impl Driver for MysqlDriver {
     /// completion snapshot keyed to the same config.
     fn detach(&self, cache_key: &str) -> Option<std::sync::Arc<dyn Driver>> {
         let captured = Self::default();
-        for (key, value) in self.pools.take_where(|key| key == cache_key) {
+        for (key, value) in self
+            .pools
+            .take_where(|key| key == cache_key || key.strip_prefix(cache_key) == Some("\0no_db"))
+        {
             captured.pools.insert_ready(key, value);
         }
         self.completions.invalidate(cache_key);
@@ -623,12 +650,18 @@ impl Driver for MysqlDriver {
     }
 
     async fn close(&self, cache_key: &str) {
-        let pool = self.pools.remove(cache_key);
-        if let Some(pool) = pool {
-            pool.close().await;
+        let no_db_key = format!("{cache_key}\0no_db");
+        for k in [cache_key, no_db_key.as_str()] {
+            if let Some(pool) = self.pools.remove(k) {
+                pool.close().await;
+            }
         }
         self.completions.invalidate(cache_key);
         self.server_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cache_key);
+        self.no_backslash_escapes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(cache_key);
@@ -647,8 +680,14 @@ impl Driver for MysqlDriver {
                 .server_versions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut nbe = self
+                .no_backslash_escapes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for (key, _) in &evicted {
-                versions.remove(key);
+                let base = key.strip_suffix("\0no_db").unwrap_or(key.as_str());
+                versions.remove(base);
+                nbe.remove(base);
             }
         }
         evicted.len()
@@ -824,20 +863,23 @@ impl Driver for MysqlDriver {
         let retire = local_infile;
         let timed_out = std::sync::atomic::AtomicBool::new(false);
         let execution = async {
+            let scope_db = req.scope_database();
+            let active_db = effective_db(scope_db.as_deref(), cfg);
             if cfg
                 .params
                 .get("__read_only_execution")
                 .and_then(Value::as_bool)
                 == Some(true)
             {
-                return governed_read(&self.pool(cfg).await?, cfg, req, token).await;
+                let pool = self.pool_for_scope(cfg, active_db).await?;
+                return governed_read(&pool, cfg, req, token).await;
             }
             let text = req.statement.trim();
             if text.is_empty() {
                 return Err(types::invalid("empty statement"));
             }
             let max_rows = req.max_rows.unwrap_or(DEFAULT_MAX_ROWS);
-            let base_pool = self.pool(cfg).await?;
+            let base_pool = self.pool_for_scope(cfg, active_db).await?;
             // LOCAL_FILES is never enabled on the shared pool. Clone its TLS,
             // authentication and setup callbacks onto a request-owned pool.
             let pool = if local_infile {
@@ -850,13 +892,6 @@ impl Driver for MysqlDriver {
             } else {
                 base_pool
             };
-
-            // The active database (if the user selected one, else the profile
-            // default) scopes unqualified table names: we `USE` it on the
-            // connection before running the query — ALWAYS explicitly, since a
-            // pooled session may still be in another request's database.
-            let scope_db = req.scope_database();
-            let active_db = effective_db(scope_db.as_deref(), cfg);
 
             run_script(
                 &pool,
@@ -961,9 +996,10 @@ impl Driver for MysqlDriver {
         if stmt.is_empty() {
             return Err(types::invalid("empty statement"));
         }
-        let pool = self.pool(cfg).await?;
         let node = node.map(str::trim).filter(|s| !s.is_empty());
-        let mut conn = acquire_scoped(&pool, effective_db(node, cfg), None).await?;
+        let active_db = effective_db(node, cfg);
+        let pool = self.pool_for_scope(cfg, active_db).await?;
+        let mut conn = acquire_scoped(&pool, active_db, None).await?;
         let mut conn = conn
             .begin_with("START TRANSACTION READ ONLY")
             .await
@@ -1081,9 +1117,10 @@ impl Driver for MysqlDriver {
             ));
         }
 
-        let pool = self.pool(cfg).await?;
         let node = node.map(str::trim).filter(|s| !s.is_empty());
-        let mut conn = acquire_scoped(&pool, effective_db(node, cfg), None).await?;
+        let active_db = effective_db(node, cfg);
+        let pool = self.pool_for_scope(cfg, active_db).await?;
+        let mut conn = acquire_scoped(&pool, active_db, None).await?;
         // A capped export can leave unread rows; retiring the session avoids
         // draining the entire result just to roll the read-only transaction back.
         if max_rows.is_some() || types::sql_leaves_session_state(statement) {
@@ -1985,20 +2022,53 @@ impl MysqlDriver {
     /// expensive handshake is paid once. Initializers serialize only their own
     /// key; unrelated warm pools never wait for this handshake.
     async fn pool(&self, cfg: &ResolvedConfig) -> Result<sqlx::MySqlPool> {
+        let key = cfg.cache_key();
+        let nbe_cache = std::sync::Arc::clone(&self.no_backslash_escapes);
+        let nbe_key = key.clone();
         self.pools
             .get_or_try_init(
-                cfg.cache_key(),
+                key,
                 cfg.lifecycle.as_ref(),
                 |_| true,
-                build_pool(cfg),
+                build_pool(cfg, Some((nbe_cache, nbe_key))),
+            )
+            .await
+    }
+
+    /// Pool keyed by `(cache_key, has_default_db)`: queries with `db == None`
+    /// (e.g. `SELECT * FROM db.tbl`) use a dedicated no-default-db sub-pool so
+    /// they never pick up a session tainted by an earlier `USE <db>` and never
+    /// close+reconnect warm SSH MySQL connections.
+    async fn pool_for_scope(
+        &self,
+        cfg: &ResolvedConfig,
+        db: Option<&str>,
+    ) -> Result<sqlx::MySqlPool> {
+        if db.is_some() {
+            return self.pool(cfg).await;
+        }
+        let base_key = cfg.cache_key();
+        let pool_key = format!("{base_key}\0no_db");
+        let nbe_cache = std::sync::Arc::clone(&self.no_backslash_escapes);
+        self.pools
+            .get_or_try_init(
+                pool_key,
+                cfg.lifecycle.as_ref(),
+                |_| true,
+                build_pool(cfg, Some((nbe_cache, base_key))),
             )
             .await
     }
 }
 
+type NoBackslashCache = std::sync::Arc<std::sync::Mutex<HashMap<String, bool>>>;
+
 /// Build a fresh `MySqlPool` from a resolved config. Never called directly by
 /// the driver methods — they go through [`MysqlDriver::pool`] for caching.
-async fn build_pool(cfg: &ResolvedConfig) -> Result<sqlx::MySqlPool> {
+async fn build_pool(
+    cfg: &ResolvedConfig,
+    no_backslash_cache: Option<(NoBackslashCache, String)>,
+) -> Result<sqlx::MySqlPool> {
     let mut opts = MySqlConnectOptions::new().host(&cfg.host).port(cfg.port);
     if let Some(user) = cfg.user.as_deref().filter(|s| !s.is_empty()) {
         opts = opts.username(user);
@@ -2073,6 +2143,7 @@ async fn build_pool(cfg: &ResolvedConfig) -> Result<sqlx::MySqlPool> {
             let setup = connect_setup_sql(&tz);
             let [tz_stmt, stats_stmt] = connect_setup_fallback_sql(&tz);
             let setup_mode = std::sync::Arc::clone(&setup_mode);
+            let no_backslash_cache = no_backslash_cache.clone();
             Box::pin(async move {
                 // ONE round trip, unprepared (COM_QUERY): both settings in a
                 // single statement (with `/*!80000 ... */` so MySQL < 8.0
@@ -2167,6 +2238,14 @@ async fn build_pool(cfg: &ResolvedConfig) -> Result<sqlx::MySqlPool> {
                 // Neither setup statement applies here: autocommit on its own.
                 if ConnectSetupMode::load(&setup_mode) == ConnectSetupMode::None {
                     let _ = sqlx::raw_sql(AUTOCOMMIT_SQL).execute(&mut *conn).await;
+                }
+                // Record NO_BACKSLASH_ESCAPES from MySQL wire SERVER_STATUS flags
+                // (0 extra RTTs) so GET /db/capabilities answers from RAM.
+                if let Some((cache, key)) = no_backslash_cache {
+                    cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, conn.no_backslash_escapes());
                 }
                 Ok(())
             })
@@ -2441,6 +2520,19 @@ fn session_setup_sql(db: Option<&str>) -> String {
     }
 }
 
+/// Combined 1-RTT setup for `governed_read`: scopes the database (when set),
+/// reads `CONNECTION_ID()` + `DATABASE()`, and starts the read-only
+/// transaction in a single `COM_QUERY` multi-statement round trip.
+fn governed_session_setup_sql(db: Option<&str>) -> String {
+    match db {
+        Some(db) => format!(
+            "{}; SELECT CONNECTION_ID(), DATABASE(); START TRANSACTION READ ONLY",
+            use_db_sql(db)
+        ),
+        None => "SELECT CONNECTION_ID(), DATABASE(); START TRANSACTION READ ONLY".to_string(),
+    }
+}
+
 /// `CONNECTION_ID()` from a text-protocol row (decoded as whichever integer /
 /// string form the server sent).
 fn conn_id_of(row: &MySqlRow) -> Option<u64> {
@@ -2475,10 +2567,18 @@ async fn acquire_scoped(
     db: Option<&str>,
     token: Option<&CancelToken>,
 ) -> Result<sqlx::pool::PoolConnection<sqlx::MySql>> {
-    let setup = session_setup_sql(db);
+    acquire_scoped_with_setup(pool, db, token, &session_setup_sql(db)).await
+}
+
+async fn acquire_scoped_with_setup(
+    pool: &sqlx::MySqlPool,
+    db: Option<&str>,
+    token: Option<&CancelToken>,
+    setup: &str,
+) -> Result<sqlx::pool::PoolConnection<sqlx::MySql>> {
     let mut conn = acquire(pool).await?;
     for _ in 0..=POOL_MAX_CONNECTIONS {
-        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(setup.as_str()))
+        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
             .fetch_all(&mut *conn)
             .await
             .map_err(types::upstream)?;
@@ -3643,7 +3743,10 @@ const FUNCTIONS: &[(&str, &str)] = &[
 // --- Unit tests -------------------------------------------------------------
 
 /// Native read-only transaction protects against effects hidden in a read
-/// expression. RAII rollback also cleans up cancelled or failed reads.
+/// expression. Setup (`USE` + `CONNECTION_ID()` + `START TRANSACTION READ ONLY`)
+/// travels in 1 RTT, `SessionGuard` closes the session on cancel/error/unread
+/// (server rolls back on disconnect), and clean read completion rolls back
+/// asynchronously off the response path before returning the session to the pool.
 async fn governed_read(
     pool: &sqlx::MySqlPool,
     cfg: &ResolvedConfig,
@@ -3655,16 +3758,13 @@ async fn governed_read(
         return Err(types::invalid("empty statement"));
     }
     let scope_db = req.scope_database();
-    let mut conn = SessionGuard::new(
-        acquire_scoped(pool, effective_db(scope_db.as_deref(), cfg), Some(token)).await?,
-    );
+    let db = effective_db(scope_db.as_deref(), cfg);
+    let setup = governed_session_setup_sql(db);
+    let mut conn =
+        SessionGuard::new(acquire_scoped_with_setup(pool, db, Some(token), &setup).await?);
     let mut dirty = spans
         .iter()
         .any(|span| types::sql_leaves_session_state(&span.text));
-    let mut tx = conn
-        .begin_with("START TRANSACTION READ ONLY")
-        .await
-        .map_err(types::upstream)?;
     let max_rows = req.max_rows.unwrap_or(DEFAULT_MAX_ROWS);
     let single = spans.len() == 1;
     let mut results = Vec::new();
@@ -3679,7 +3779,7 @@ async fn governed_read(
         );
         let sql = limited.sql;
         let bounded = limited.limited;
-        let out = match exec_read_conn(&mut tx, &sql, max_rows, bounded, &mut budget).await {
+        let out = match exec_read_conn(&mut conn, &sql, max_rows, bounded, &mut budget).await {
             Ok(out) => out,
             // A batch keeps its completed results and flags the failing
             // statement (same contract as `run_batch`); a single statement's
@@ -3705,18 +3805,20 @@ async fn governed_read(
         }
         results.push(result);
     }
-    if unread {
-        // A ROLLBACK would first drain the unread rows. Drop the transaction
-        // (its rollback is queued) and discard the session: the server rolls
-        // the read-only transaction back when the connection closes.
-        drop(tx);
-        dirty = true;
-    } else {
-        tx.rollback().await.map_err(types::upstream)?;
+    if !unread && !dirty {
+        // Roll back the read-only transaction asynchronously before returning
+        // the session to the pool so the HTTP response does not block on an
+        // extra SSH RTT. `SessionGuard` holds ownership until `ROLLBACK`
+        // succeeds and closes the session on drop if `ROLLBACK` fails.
+        tokio::spawn(async move {
+            if sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.is_ok() {
+                conn.keep_on_drop();
+            }
+        });
     }
-    if !dirty {
-        conn.keep_on_drop();
-    }
+    // Otherwise `SessionGuard` drops with `close_on_drop = true`: the server
+    // rolls the read-only transaction back immediately on disconnect without
+    // draining unread rows.
     Ok(types::fold_batch_results(results))
 }
 

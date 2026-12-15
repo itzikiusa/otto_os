@@ -60,6 +60,7 @@ impl DbViewerService {
 
     /// All history for a connection — root / ws-Admin view.
     pub async fn list_history(&self, conn_id: &Id, limit: i64) -> Result<Vec<HistoryEntry>> {
+        self.history_writer.flush().await;
         self.repo.list_history(conn_id, limit).await
     }
 
@@ -73,6 +74,7 @@ impl DbViewerService {
         is_root: bool,
     ) -> Result<HistoryEntry> {
         self.authorize(conn_id, user_id, None, "db_query").await?;
+        self.history_writer.flush().await;
         let entry = self.repo.get_history(entry_id).await?;
         let visible =
             &entry.connection_id == conn_id && (is_root || entry.user_id.as_ref() == Some(user_id));
@@ -99,6 +101,7 @@ impl DbViewerService {
         limit: i64,
     ) -> Result<Vec<HistoryEntry>> {
         self.authorize(conn_id, user_id, None, "db_query").await?;
+        self.history_writer.flush().await;
         self.repo
             .list_history_for_user(conn_id, user_id, limit)
             .await
@@ -121,6 +124,7 @@ impl DbViewerService {
         if conn_ids.is_empty() {
             return Ok((Vec::new(), false));
         }
+        self.history_writer.flush().await;
         let limit = limit.clamp(1, 200);
         let placeholders = vec!["?"; conn_ids.len()].join(", ");
         let mut sql = format!(

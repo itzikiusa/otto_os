@@ -591,6 +591,9 @@ impl otto_connections::ConnectionsCtx for ServerCtx {
     fn pool(&self) -> otto_state::DbPool {
         self.pool.clone()
     }
+    fn grant_cache(&self) -> Option<otto_state::GrantCache> {
+        self.auth_cache.grant_cache()
+    }
     fn db_tester(&self) -> Option<Arc<dyn otto_connections::DbTester>> {
         Some(Arc::new(DbViewerTester {
             db: Arc::clone(&self.db_explorer),
@@ -652,9 +655,10 @@ impl otto_dbviewer::DbViewerCtx for ServerCtx {
         &self.roles
     }
     fn pool(&self) -> Option<otto_state::DbPool> {
-        // Lets the global-connection branch of the route gates consult the
-        // caller's `Database` grant instead of falling back to root-only.
         Some(self.pool.clone())
+    }
+    fn grant_cache(&self) -> Option<otto_state::GrantCache> {
+        self.auth_cache.grant_cache()
     }
     fn drafter(&self) -> Option<std::sync::Arc<dyn otto_dbviewer::nl::SqlDrafter>> {
         // Wire the verified NL→SQL loop to the real agent/LLM via the same
@@ -1145,12 +1149,22 @@ impl Spawner for PtySpawner {
             let session = self.manager.create(&ws, user_id, req, Some(spec)).await?;
 
             if let Some(cmd) = first_command {
-                let manager = Arc::clone(&self.manager);
-                let session_id = session.id.clone();
-                let user_id = user_id.clone();
-                let pool = self.pool.clone();
+                let (manager, session_id, user_id, pool) = (
+                    Arc::clone(&self.manager),
+                    session.id.clone(),
+                    user_id.clone(),
+                    self.pool.clone(),
+                );
+                let (has_out, pty_rx) = manager
+                    .live_handle(&session_id)
+                    .map(|h| (!h.scrollback(4).is_empty(), h.subscribe()))
+                    .unzip();
                 otto_core::supervise::spawn_boxed(async move {
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    otto_connections::service::wait_for_first_command_ready(
+                        has_out.unwrap_or(false),
+                        pty_rx,
+                    )
+                    .await;
                     let result: Result<()> = async {
                         let current = manager.get(&session_id).await?;
                         input_user(&pool, &user_id, &current).await?;

@@ -103,6 +103,8 @@ fn maybe_wrap_ssh_tunnel(
     let mut ssh_args: Vec<String> = vec![
         "-t".into(),
         "-o".into(),
+        "GSSAPIAuthentication=no".into(),
+        "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
     ];
     ssh_args.extend(keepalive_opts(user_ssh_cfg));
@@ -206,7 +208,10 @@ fn build_command_with_ssh_config(
             // Trust a first-time host on first connect (adds its key to
             // known_hosts), matching what a user does by answering "yes" to the
             // authenticity prompt; a *changed* known key is still refused.
+            // Disable GSSAPI to avoid multi-second Kerberos/DNS stalls on VPN.
             let mut args = vec![
+                "-o".to_string(),
+                "GSSAPIAuthentication=no".to_string(),
                 "-o".to_string(),
                 "StrictHostKeyChecking=accept-new".to_string(),
             ];
@@ -218,15 +223,34 @@ fn build_command_with_ssh_config(
                 args.push("-o".into());
                 args.push("IdentitiesOnly=yes".into());
             }
-            if let Some(port) = opt_port(p, "port", "ssh")? {
+            let port = opt_port(p, "port", "ssh")?;
+            if let Some(port) = port {
                 args.push("-p".into());
                 args.push(port.to_string());
             }
-            if let Some(jump) = opt_str(p, "jump") {
+            let jump = opt_str(p, "jump");
+            if let Some(jump) = jump {
                 reject_option_like("ssh", "jump", jump)?;
                 args.extend(otto_ssh::jump_args(jump, identity));
             }
-            let target = match opt_str(p, "user") {
+            let user = opt_str(p, "user");
+            // Reuse a warm ControlMaster socket from Otto's shared bastion
+            // MuxPool when one is already live for this exact host/port/user/key/jump,
+            // opening the interactive terminal in ~15–40 ms instead of cold KEX.
+            let mux_cfg = otto_ssh::SshTunnelConfig {
+                host: host.to_string(),
+                port: port.unwrap_or(22),
+                user: user.unwrap_or_default().to_string(),
+                identity_file: identity.map(str::to_string),
+                proxy_jump: jump.map(str::to_string),
+            };
+            if let Some(ctl_path) = otto_ssh::existing_mux_control_path(&mux_cfg) {
+                args.push("-o".into());
+                args.push("ControlMaster=auto".into());
+                args.push("-S".into());
+                args.push(ctl_path.to_string_lossy().into_owned());
+            }
+            let target = match user {
                 Some(user) => {
                     reject_option_like("ssh", "user", user)?;
                     format!("{user}@{host}")
@@ -596,6 +620,8 @@ mod tests {
             spec.args,
             vec![
                 "-o",
+                "GSSAPIAuthentication=no",
+                "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",
                 "ServerAliveInterval=15",
@@ -698,6 +724,8 @@ mod tests {
         assert_eq!(
             spec.args,
             vec![
+                "-o",
+                "GSSAPIAuthentication=no",
                 "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",
@@ -1047,6 +1075,8 @@ mod tests {
             vec![
                 "-t",
                 "-o",
+                "GSSAPIAuthentication=no",
+                "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",
                 "ServerAliveInterval=15",
@@ -1141,6 +1171,8 @@ mod tests {
             spec.args,
             vec![
                 "-t",
+                "-o",
+                "GSSAPIAuthentication=no",
                 "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",

@@ -4,11 +4,14 @@ use otto_core::domain::{Capability, Feature};
 use otto_core::domain::{Connection, User};
 use otto_core::{Error, Id, Result};
 use otto_rbac::resource_access::ResourceAccess;
-use otto_state::{DbPool, GrantsRepo, UsersRepo, WorkspacesRepo};
+use otto_state::{DbPool, GrantCache, GrantsRepo, UsersRepo, WorkspacesRepo};
 use sqlparser::ast::{Expr, ObjectName, Statement, Visit, Visitor};
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
+use sqlx::Row as _;
+use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex};
 
 use crate::types::{Engine, Scope};
 
@@ -56,6 +59,155 @@ pub(crate) use reads::bump as count_read;
 #[inline(always)]
 pub(crate) fn count_read() {}
 
+/// Bounded RAM cache of immutable parsed [`AccessPolicy`] versions keyed by
+/// `(ResourceKind, resource_id, revision)`. Policy rows in
+/// `resource_access_policy_versions` are append-only/immutable per revision, so
+/// reading only the live `revision` integer from SQLite lets every warm check
+/// skip reading and parsing `policy_json` while catching edits immediately.
+#[derive(Default)]
+pub(crate) struct PolicyCache {
+    entries: Mutex<HashMap<(ResourceKind, Id, i64), Arc<AccessPolicy>>>,
+}
+
+const POLICY_CACHE_MAX: usize = 512;
+
+impl PolicyCache {
+    pub(crate) async fn get_for_connection(
+        &self,
+        pool: &DbPool,
+        conn_id: &Id,
+    ) -> Result<Arc<AccessPolicy>> {
+        count_read();
+        let revision: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM resource_access_policies
+             WHERE resource_kind = ? AND resource_id = ?",
+        )
+        .bind(ResourceKind::Connection.as_str())
+        .bind(conn_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Error::Internal(format!("resource access policy revision: {e}")))?;
+        let Some(revision) = revision else {
+            return Ok(Arc::new(AccessPolicy::legacy(
+                ResourceKind::Connection,
+                conn_id.clone(),
+            )));
+        };
+        let key = (ResourceKind::Connection, conn_id.clone(), revision);
+        if let Some(hit) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let policy = Arc::new(
+            otto_state::resource_access::ResourceAccessRepo::new(pool.clone())
+                .get_policy_version(ResourceKind::Connection, conn_id, revision)
+                .await?,
+        );
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= POLICY_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&policy));
+        Ok(policy)
+    }
+}
+
+/// Request-scoped caller identity + group memberships loaded once for an
+/// enforced request so every authorization, credential-profile and native-grant
+/// check evaluates purely in memory via [`ResourceAccess::evaluate_policy`].
+#[derive(Clone)]
+pub(crate) struct LoadedCaller {
+    pub(crate) user: User,
+    pub(crate) groups: Vec<Id>,
+}
+
+/// Reload the effective user, global Database grant, workspace membership (if
+/// scoped), and group memberships (only for non-root enforced callers) ONCE.
+pub(crate) async fn load_caller(
+    pool: &DbPool,
+    conn: &Connection,
+    policy: &AccessPolicy,
+    user_id: &Id,
+    grant_cache: Option<&GrantCache>,
+) -> Result<LoadedCaller> {
+    let user = current_user_with_cache(pool, conn, user_id, grant_cache).await?;
+    let groups = load_groups_if_needed(pool, &user, policy).await?;
+    Ok(LoadedCaller { user, groups })
+}
+
+/// 1-query fast post-execution check: verifies in a single indexed SQLite read
+/// that the connection row, its policy revision, and the caller's active/root
+/// flags are all identical to the pre-execution snapshot. Returns `Ok(true)`
+/// only when it is provably safe to skip a full snapshot reload (root or
+/// legacy, where group membership cannot change the decision); returns
+/// `Ok(false)` when anything changed OR for non-root enforced callers so the
+/// caller falls back to a full fresh re-evaluation.
+pub(crate) async fn snapshot_unchanged_fast(
+    pool: &DbPool,
+    conn: &Connection,
+    policy: &AccessPolicy,
+    caller: Option<&LoadedCaller>,
+) -> Result<bool> {
+    let Some(caller) = caller else {
+        return Ok(false);
+    };
+    // Non-root enforced callers depend on group memberships too; let them fall
+    // back to full re-evaluation (still using RAM-cached AccessPolicy).
+    if policy.mode == AccessMode::Enforced && !caller.user.is_root {
+        return Ok(false);
+    }
+    count_read();
+    let row = sqlx::query(
+        "SELECT c.kind, c.read_only, c.environment, c.secret_ref, c.workspace_id, c.params_json,
+                (SELECT revision FROM resource_access_policies
+                 WHERE resource_kind = 'connection' AND resource_id = c.id) AS revision,
+                u.disabled, u.is_root
+         FROM connections c, users u
+         WHERE c.id = ? AND u.id = ?",
+    )
+    .bind(&conn.id)
+    .bind(&caller.user.id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| Error::Internal(format!("post-execution eligibility check: {e}")))?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let kind: String = row.get("kind");
+    let read_only: bool = row.get::<i64, _>("read_only") != 0;
+    let environment: String = row.get("environment");
+    let secret_ref: Option<String> = row.get("secret_ref");
+    let workspace_id: Option<String> = row.get("workspace_id");
+    let params_raw: String = row.get("params_json");
+    let revision: Option<i64> = row.get("revision");
+    let disabled: bool = row.get::<i64, _>("disabled") != 0;
+    let is_root: bool = row.get::<i64, _>("is_root") != 0;
+
+    let same_policy = match (policy.mode, revision) {
+        (AccessMode::Legacy, None) => true,
+        (AccessMode::Enforced, Some(rev)) => rev == policy.revision,
+        _ => false,
+    };
+    let same_params = serde_json::from_str::<serde_json::Value>(&params_raw)
+        .ok()
+        .as_ref()
+        == Some(&conn.params);
+    Ok(same_policy
+        && !disabled
+        && is_root == caller.user.is_root
+        && kind == conn.kind.as_str()
+        && read_only == conn.read_only
+        && environment == conn.environment.as_str()
+        && secret_ref == conn.secret_ref
+        && workspace_id == conn.workspace_id
+        && same_params)
+}
+
 pub(crate) async fn policy(pool: &DbPool, id: &Id) -> Result<AccessPolicy> {
     count_read();
     otto_state::resource_access::ResourceAccessRepo::new(pool.clone())
@@ -66,12 +218,25 @@ pub(crate) async fn policy(pool: &DbPool, id: &Id) -> Result<AccessPolicy> {
 /// Reload the effective user and membership for every action. The passed id is
 /// supplied by authenticated adapters, never accepted from a request body.
 pub(crate) async fn current_user(pool: &DbPool, conn: &Connection, id: &Id) -> Result<User> {
+    current_user_with_cache(pool, conn, id, None).await
+}
+
+pub(crate) async fn current_user_with_cache(
+    pool: &DbPool,
+    conn: &Connection,
+    id: &Id,
+    grant_cache: Option<&GrantCache>,
+) -> Result<User> {
     count_read();
     let user = UsersRepo::new(pool.clone()).get(id).await?;
     if user.disabled {
         return Err(Error::Forbidden("account disabled".into()));
     }
-    GrantsRepo::new(pool.clone())
+    let grants = match grant_cache {
+        Some(cache) => GrantsRepo::new(pool.clone()).with_cache(cache.clone()),
+        None => GrantsRepo::new(pool.clone()),
+    };
+    grants
         .check_global(
             &user,
             Feature::Database,
@@ -89,6 +254,180 @@ pub(crate) async fn current_user(pool: &DbPool, conn: &Connection, id: &Id) -> R
         }
     }
     Ok(user)
+}
+
+/// Pure in-memory authorization against an already-loaded policy + caller
+/// (zero SQLite queries).
+pub(crate) fn check_loaded(
+    conn: &Connection,
+    policy: &AccessPolicy,
+    caller: &LoadedCaller,
+    child: Option<&str>,
+    operation: &str,
+) -> Result<()> {
+    if policy.mode == AccessMode::Legacy {
+        return Ok(());
+    }
+    if !ResourceAccess::evaluate_policy(
+        &caller.user.id,
+        caller.user.is_root,
+        caller.user.disabled,
+        &caller.groups,
+        policy,
+        &target(&conn.id, None),
+        "discover",
+    )?
+    .allowed
+    {
+        return Err(Error::NotFound("connection".into()));
+    }
+    let decision = ResourceAccess::evaluate_policy(
+        &caller.user.id,
+        caller.user.is_root,
+        caller.user.disabled,
+        &caller.groups,
+        policy,
+        &target(&conn.id, child),
+        operation,
+    )?;
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(Error::Forbidden(decision.reason))
+    }
+}
+
+/// Pure in-memory multi-node authorization (zero SQLite queries).
+pub(crate) fn check_many_loaded(
+    conn: &Connection,
+    policy: &AccessPolicy,
+    caller: &LoadedCaller,
+    children: &[Option<String>],
+    operation: &str,
+) -> Result<Vec<bool>> {
+    if policy.mode == AccessMode::Legacy {
+        return Ok(vec![true; children.len()]);
+    }
+    if !ResourceAccess::evaluate_policy(
+        &caller.user.id,
+        caller.user.is_root,
+        caller.user.disabled,
+        &caller.groups,
+        policy,
+        &target(&conn.id, None),
+        "discover",
+    )?
+    .allowed
+    {
+        return Ok(vec![false; children.len()]);
+    }
+    let mut out = Vec::with_capacity(children.len());
+    for child in children {
+        let allowed = ResourceAccess::evaluate_policy(
+            &caller.user.id,
+            caller.user.is_root,
+            caller.user.disabled,
+            &caller.groups,
+            policy,
+            &target(&conn.id, child.as_deref()),
+            operation,
+        )
+        .is_ok_and(|d| d.allowed);
+        out.push(allowed);
+    }
+    Ok(out)
+}
+
+/// Pure in-memory credential-profile selection against an already-loaded policy
+/// and caller (zero SQLite queries — replaces 3 `ResourceAccess` DB round trips).
+pub(crate) fn credential_profile_loaded(
+    conn: &Connection,
+    policy: &AccessPolicy,
+    caller: &LoadedCaller,
+    child: Option<&str>,
+    operation: &str,
+) -> Result<(Id, Option<String>)> {
+    if policy.mode == AccessMode::Legacy {
+        return Ok((conn.id.clone(), None));
+    }
+    if !ResourceAccess::evaluate_policy(
+        &caller.user.id,
+        caller.user.is_root,
+        caller.user.disabled,
+        &caller.groups,
+        policy,
+        &target(&conn.id, None),
+        "discover",
+    )?
+    .allowed
+    {
+        return Err(Error::NotFound("connection".into()));
+    }
+    let decision = ResourceAccess::evaluate_policy(
+        &caller.user.id,
+        caller.user.is_root,
+        caller.user.disabled,
+        &caller.groups,
+        policy,
+        &target(&conn.id, child),
+        operation,
+    )?;
+    if !decision.allowed {
+        return Err(Error::Forbidden(decision.reason));
+    }
+    let mut profiles = std::collections::BTreeSet::new();
+    for rule in &policy.rules {
+        if rule.effect == RuleEffect::Allow && decision.matched_rule_ids.contains(&rule.id) {
+            profiles.insert(
+                rule.credential_connection_id
+                    .as_ref()
+                    .unwrap_or(&conn.id)
+                    .clone(),
+            );
+        }
+    }
+    if profiles.len() > 1 {
+        return Err(crate::native_access::setup_error(
+            "matching access rules select conflicting credential profiles",
+        ));
+    }
+    let profile = profiles
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| conn.id.clone());
+    let scope = format!(
+        "{}:{}:{}:{}:{}",
+        caller.user.id,
+        policy.revision,
+        operation,
+        child.unwrap_or(""),
+        decision.matched_rule_ids.join(",")
+    );
+    Ok((profile, Some(scope)))
+}
+
+/// Pure in-memory native-grant ceiling verification (zero SQLite queries).
+pub(crate) fn verify_native_grants_loaded<'a>(
+    conn_id: &Id,
+    policy: &AccessPolicy,
+    caller: &LoadedCaller,
+    grants: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<bool> {
+    for (child, operation) in grants {
+        let decision = ResourceAccess::evaluate_policy(
+            &caller.user.id,
+            caller.user.is_root,
+            caller.user.disabled,
+            &caller.groups,
+            policy,
+            &target(conn_id, Some(child)),
+            operation,
+        )?;
+        if !decision.allowed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) async fn check(
@@ -115,30 +454,8 @@ pub(crate) async fn check_with(
     if policy.mode == AccessMode::Legacy {
         return Ok(());
     }
-    let user = current_user(pool, conn, user_id).await?;
-    check_loaded_user(pool, conn, &user, child, operation).await
-}
-
-/// The enforced half of [`check_with`] for a user the caller JUST reloaded via
-/// [`current_user`] in the same request step (no second user/grant reload).
-async fn check_loaded_user(
-    pool: &DbPool,
-    conn: &Connection,
-    user: &User,
-    child: Option<&str>,
-    operation: &str,
-) -> Result<()> {
-    let access = ResourceAccess::new(pool.clone());
-    if !access
-        .evaluate(user, &target(&conn.id, None), "discover")
-        .await?
-        .allowed
-    {
-        return Err(Error::NotFound("connection".into()));
-    }
-    access
-        .check(user, &target(&conn.id, child), operation)
-        .await
+    let caller = load_caller(pool, conn, policy, user_id, None).await?;
+    check_loaded(conn, policy, &caller, child, operation)
 }
 
 /// [`check_with`] for many children at once (tree roots, search hits, ERD edge
@@ -156,48 +473,10 @@ pub(crate) async fn check_many(
     if policy.mode == AccessMode::Legacy {
         return Ok(vec![true; children.len()]);
     }
-    let Ok(user) = current_user(pool, conn, user_id).await else {
+    let Ok(caller) = load_caller(pool, conn, policy, user_id, None).await else {
         return Ok(vec![false; children.len()]);
     };
-    let live_policy = load_live_policy(pool, &conn.id).await?;
-    let access = ResourceAccess::new(pool.clone());
-    let groups = load_groups_if_needed(pool, &user, &live_policy).await?;
-    if !ResourceAccess::evaluate_policy(
-        &user.id,
-        user.is_root,
-        user.disabled,
-        &groups,
-        &live_policy,
-        &target(&conn.id, None),
-        "discover",
-    )?
-    .allowed
-    {
-        return Ok(vec![false; children.len()]);
-    }
-    let mut out = Vec::with_capacity(children.len());
-    for child in children {
-        let allowed = ResourceAccess::evaluate_policy(
-            &user.id,
-            user.is_root,
-            user.disabled,
-            &groups,
-            &live_policy,
-            &target(&conn.id, child.as_deref()),
-            operation,
-        )
-        .is_ok_and(|d| d.allowed);
-        out.push(allowed);
-    }
-    let _ = access;
-    Ok(out)
-}
-
-async fn load_live_policy(pool: &DbPool, conn_id: &Id) -> Result<AccessPolicy> {
-    count_read();
-    otto_state::resource_access::ResourceAccessRepo::new(pool.clone())
-        .get_live_policy(ResourceKind::Connection, conn_id)
-        .await
+    check_many_loaded(conn, policy, &caller, children, operation)
 }
 
 async fn load_groups_if_needed(
@@ -212,33 +491,6 @@ async fn load_groups_if_needed(
     otto_state::resource_access::ResourceAccessRepo::new(pool.clone())
         .groups_for_user(&user.id)
         .await
-}
-
-/// Evaluate a slice of native `(child, operation)` grants against a single live
-/// policy + user-group snapshot (never reloading SQLite policy/groups per grant).
-pub(crate) async fn verify_native_grants<'a>(
-    pool: &DbPool,
-    user: &User,
-    conn_id: &Id,
-    grants: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Result<bool> {
-    let live_policy = load_live_policy(pool, conn_id).await?;
-    let groups = load_groups_if_needed(pool, user, &live_policy).await?;
-    for (child, operation) in grants {
-        let decision = ResourceAccess::evaluate_policy(
-            &user.id,
-            user.is_root,
-            user.disabled,
-            &groups,
-            &live_policy,
-            &target(conn_id, Some(child)),
-            operation,
-        )?;
-        if !decision.allowed {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// Choose only credentials attached to matching Allow rules. Ambiguous profiles
@@ -266,40 +518,8 @@ pub(crate) async fn credential_profile_with(
     if policy.mode == AccessMode::Legacy {
         return Ok((conn.id.clone(), None));
     }
-    let user = current_user(pool, conn, user_id).await?;
-    check_loaded_user(pool, conn, &user, child, operation).await?;
-    let decision = ResourceAccess::new(pool.clone())
-        .evaluate(&user, &target(&conn.id, child), operation)
-        .await?;
-    let mut profiles = std::collections::BTreeSet::new();
-    for rule in &policy.rules {
-        if rule.effect == RuleEffect::Allow && decision.matched_rule_ids.contains(&rule.id) {
-            profiles.insert(
-                rule.credential_connection_id
-                    .as_ref()
-                    .unwrap_or(&conn.id)
-                    .clone(),
-            );
-        }
-    }
-    if profiles.len() > 1 {
-        return Err(crate::native_access::setup_error(
-            "matching access rules select conflicting credential profiles",
-        ));
-    }
-    let profile = profiles
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| conn.id.clone());
-    let scope = format!(
-        "{}:{}:{}:{}:{}",
-        user.id,
-        policy.revision,
-        operation,
-        child.unwrap_or(""),
-        decision.matched_rule_ids.join(",")
-    );
-    Ok((profile, Some(scope)))
+    let caller = load_caller(pool, conn, policy, user_id, None).await?;
+    credential_profile_loaded(conn, policy, &caller, child, operation)
 }
 
 /// Restrict executable expressions as an additional boundary around builtin

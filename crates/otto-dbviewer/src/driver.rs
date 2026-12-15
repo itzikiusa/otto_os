@@ -38,6 +38,20 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// Cached `NO_BACKSLASH_ESCAPES` session mode flag captured for `cfg`'s
+    /// connection key (e.g. piggybacked on MySQL `schema_root` or learned from
+    /// `after_connect` wire status flags). Pure memory lookup — never performs
+    /// network I/O.
+    fn cached_no_backslash_escapes(&self, cfg: &ResolvedConfig) -> Option<bool> {
+        self.cached_no_backslash_escapes_by_key(&cfg.cache_key())
+    }
+
+    /// Same as [`Self::cached_no_backslash_escapes`], looking up directly by
+    /// an already-known `cache_key` without re-resolving or probing a tunnel.
+    fn cached_no_backslash_escapes_by_key(&self, _cache_key: &str) -> Option<bool> {
+        None
+    }
+
     /// Inspect the actual native credential ceiling. Unsupported engines fail
     /// closed for governed arbitrary scripts; no caller-supplied assertion is used.
     async fn native_grants(
