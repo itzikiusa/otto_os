@@ -7,6 +7,16 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.0
 
+#### 0.8.0-rc.5
+
+- **Open connections in one click or tap.** Pinned and recent targets come first. Search by name, host, engine or environment, and use the info button to check a target before connecting.
+- **Query desk.** Keep the connection and database in view, resize the results pane on desktop, and switch between editing and results on a phone. The single-record view is now called Record.
+- **Workflows.** See runs that need attention first. Review approvals, retry failures and prepare reruns alongside the queue on wide screens. Tap a run for details on a phone.
+- **Workflow permissions changed.** New workflow agent threads now default to Full access. They can edit files and run commands without asking. Choose Supervised or Auto-accept edits in the step settings to limit access. Existing threads keep their permissions.
+- **Usage.** Otto detects more Antigravity sessions, including activity waiting in SQLite’s write-ahead log. Administrators can include sessions outside Otto. The overview holds its position while model and limit data loads.
+- **Tailscale.** Choose a direct IP with DNS off, or check name resolution in Remote computers. Open a Serve HTTPS address privately using macOS certificate validation. Direct connections keep their fingerprint check and get a separate timeout for the sign-in page.
+- **PR reviews.** Otto validates and finalizes the verifier’s output without requiring shell access. Retrying a review restores the PR revision recorded by Checkout.
+
 #### 0.8.0-rc.4
 
 - **Resume Bitbucket PR reviews.** Otto now recognizes Bitbucket’s 12-character commit IDs when checking out a PR, reading its discussion and posting review comments. A changed commit still blocks posting.
