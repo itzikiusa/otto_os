@@ -29,6 +29,64 @@ fn defer_cleanup(path: PathBuf) {
     }
 }
 
+/// An explicitly selected linked worktree belongs to the user. Only
+/// verify it. Otto may switch revisions only in a worktree it provisions.
+pub async fn provision_entry(
+    data_dir: &Path,
+    run_id: &str,
+    repo: &otto_core::domain::Repo,
+    synced: Option<&otto_git::branch_sync::SyncReport>,
+    snapshot: Option<&crate::checkout::Row>,
+    bases: &mut HashMap<PathBuf, String>,
+    entry: &mut crate::context::RepoEntry,
+) -> Result<Option<String>, String> {
+    let Some(worktree) = entry.worktree.as_deref() else {
+        return if snapshot.is_some() {
+            Err(format!("Missing checkout for {}", repo.name))
+        } else {
+            Ok(None)
+        };
+    };
+    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    let root = canon(&repo.path);
+    let provisioned = if canon(worktree) != root {
+        if let Some(row) = snapshot {
+            let head = otto_git::LocalGit::new(worktree).rev_parse("HEAD").await;
+            if !head.is_ok_and(|head| head == row.head) {
+                return Err(format!("{} no longer matches the PR checkout", repo.name));
+            }
+        }
+        None
+    } else {
+        let base = entry.base.as_deref().unwrap_or_default().trim();
+        if base.is_empty() {
+            return Err(format!("no base branch for {}: name one", repo.name));
+        }
+        if bases
+            .insert(root, base.to_owned())
+            .is_some_and(|prior| prior != base)
+        {
+            return Err(format!("{} has more than one base in this run", repo.name));
+        }
+        let wt = provision(
+            data_dir,
+            run_id,
+            &repo.path,
+            (&repo.id, &repo.name),
+            base,
+            synced.and_then(|r| r.resolved(base)),
+            snapshot.map(|r| r.head.as_str()),
+        )
+        .await?;
+        entry.worktree = Some(wt.clone());
+        Some(wt)
+    };
+    if let Some(row) = snapshot {
+        crate::review_retry::apply(entry, row);
+    }
+    Ok(provisioned)
+}
+
 /// Create the run's linked worktree of `repo_path` on a fresh
 /// `otto-wf/<run_id>` branch at `base` (the run-start sync's `synced` ref
 /// first, else [`resolve_wf_base`]). Returns the worktree path, or the message
@@ -45,6 +103,7 @@ pub async fn provision(
     (repo_id, repo_name): (&str, &str),
     base: &str,
     synced: Option<&str>,
+    review_head: Option<&str>,
 ) -> Result<String, String> {
     let git = otto_git::LocalGit::new(repo_path);
     let synced = match synced {
@@ -96,7 +155,34 @@ pub async fn provision(
         Ok(_) => {
             let linked = otto_git::LocalGit::new(&wt_path);
             let actual = linked.run(&["symbolic-ref", "--short", "HEAD"]).await;
-            if !actual.is_ok_and(|name| name.trim() == branch) {
+            let on_branch = actual.is_ok_and(|name| name.trim() == branch);
+            if let Some(head) = review_head {
+                // Only this provisioned worktree can be switched. A retained
+                // detached checkout must already match. Never force a switch.
+                let fail = || {
+                    format!("Cannot restore the PR checkout for {repo_name}. Re-run from Checkout.")
+                };
+                if !matches!(head.len(), 40 | 64)
+                    || !head.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !linked
+                        .run(&["status", "--porcelain"])
+                        .await
+                        .is_ok_and(|s| s.trim().is_empty())
+                {
+                    return Err(fail());
+                }
+                if on_branch {
+                    linked
+                        .run(&["checkout", "--detach", "--no-overwrite-ignore", head])
+                        .await
+                        .map_err(|_| fail())?;
+                } else if linked.run(&["symbolic-ref", "-q", "HEAD"]).await.is_ok() {
+                    return Err(fail());
+                }
+                if !linked.rev_parse("HEAD").await.is_ok_and(|s| s == head) {
+                    return Err(fail());
+                }
+            } else if !on_branch {
                 return Err(format!(
                     "Isolated worktree of {repo_name} is on an unexpected branch"
                 ));
@@ -247,6 +333,41 @@ mod tests {
     }
     use super::*;
 
+    #[tokio::test]
+    async fn review_retry_restores_only_the_isolated_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "develop"]);
+        git(&repo, &["config", "user.email", "t@example.invalid"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&repo, &["checkout", "-q", "-b", "feature"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "feature"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "develop"]);
+        let retry = || {
+            provision(
+                &data,
+                "r",
+                repo.to_str().unwrap(),
+                ("id", "app"),
+                "develop",
+                None,
+                Some(&head),
+            )
+        };
+        let path = retry().await.unwrap();
+        let wt = Path::new(&path);
+        assert_eq!(git(wt, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&repo, &["branch", "--show-current"]), "develop");
+        assert_eq!(retry().await.unwrap(), path);
+        std::fs::write(wt.join("pending"), "keep").unwrap();
+        assert!(retry().await.is_err());
+        assert_eq!(std::fs::read_to_string(wt.join("pending")).unwrap(), "keep");
+    }
+
     /// G-436: provision, commit, push, reap (the pushed branch is deleted
     /// locally), provision again → the worktree resumes at the pushed commit.
     #[tokio::test]
@@ -271,7 +392,7 @@ mod tests {
             &["remote", "add", "origin", origin.to_str().unwrap()],
         );
         let path = repo.to_string_lossy().to_string();
-        let wt = provision(&data, "r1", &path, ("id1", "app"), "main", None)
+        let wt = provision(&data, "r1", &path, ("id1", "app"), "main", None, None)
             .await
             .unwrap();
         let wt_dir = Path::new(&wt);
@@ -287,7 +408,7 @@ mod tests {
                 .branch_exists("otto-wf/r1")
                 .await
         );
-        let again = provision(&data, "r1", &path, ("id1", "app"), "main", None)
+        let again = provision(&data, "r1", &path, ("id1", "app"), "main", None, None)
             .await
             .unwrap();
         assert_eq!(git(Path::new(&again), &["rev-parse", "HEAD"]), pushed);

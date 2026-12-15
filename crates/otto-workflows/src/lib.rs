@@ -35,6 +35,7 @@ pub mod review_context;
 pub mod review_history;
 pub mod review_parallel;
 pub mod review_plan;
+pub mod review_retry;
 pub mod review_scoring;
 pub mod review_targets;
 pub mod run_queue;

@@ -114,7 +114,8 @@ async fn run_start_sync_resolves_remote_only_pr_branches_and_fast_forwards_a_sta
     assert_eq!(git(&checkout, &["branch", "--show-current"]), "main");
 
     let run_id: Id = "run-sync-1".into();
-    let (primary, failures) = provision_wf_worktrees(&ctx, &run_id, &mut entries, &synced).await;
+    let (primary, failures) =
+        provision_wf_worktrees(&ctx, &run_id, &mut entries, &synced, &Default::default()).await;
     assert!(failures.is_empty(), "{failures:?}");
     let wt = primary.expect("isolated worktree provisioned");
     // The run's worktree is cut from the CURRENT remote base, not the stale copy.

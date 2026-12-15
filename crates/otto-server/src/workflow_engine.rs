@@ -2460,6 +2460,7 @@ async fn provision_wf_worktrees(
     run_id: &Id,
     entries: &mut [crate::workflow_context::RepoEntry],
     synced: &HashMap<String, otto_git::branch_sync::SyncReport>,
+    retry: &otto_workflows::review_retry::Snapshots,
 ) -> (Option<String>, Vec<String>) {
     let _lease = otto_workflows::run_worktrees::WORKTREE_LOCKS
         .lock(run_id)
@@ -2467,45 +2468,31 @@ async fn provision_wf_worktrees(
     let mut bases = HashMap::new();
     let mut primary: Option<String> = None;
     let mut failures: Vec<String> = Vec::new();
-    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
     for e in entries.iter_mut().filter(|e| e.error.is_none()) {
-        let (Some(repo_id), Some(worktree)) = (&e.repo_id, &e.worktree) else {
+        let Some(id) = e.repo_id.as_ref() else {
             continue;
         };
-        let base = e.base.as_deref().unwrap_or_default().trim();
-        let Ok(repo) = ctx.git_store.get_repo(repo_id).await else {
+        let Ok(repo) = ctx.git_store.get_repo(id).await else {
+            if retry.contains_key(id) {
+                failures.push(format!("Cannot restore {id} for review"));
+            }
             continue;
         };
-        // An entry already pointing at a dedicated worktree is left as-is.
-        if canon(worktree) != canon(&repo.path) {
-            continue;
-        }
-        if base.is_empty() {
-            failures.push(format!("no base branch for {}: name one", repo.name));
-            continue;
-        }
-        if bases
-            .insert(canon(&repo.path), base.to_owned())
-            .is_some_and(|prior| prior != base)
-        {
-            failures.push(format!("{} has more than one base in this run", repo.name));
-            continue;
-        }
-        let synced = synced.get(repo_id).and_then(|r| r.resolved(base));
-        match otto_workflows::run_worktrees::provision(
+        let result = otto_workflows::run_worktrees::provision_entry(
             &ctx.data_dir,
             run_id,
-            &repo.path,
-            (repo_id, &repo.name),
-            base,
-            synced,
+            &repo,
+            synced.get(id),
+            retry.get(id),
+            &mut bases,
+            e,
         )
-        .await
-        {
-            Ok(wt) => {
-                primary.get_or_insert_with(|| wt.clone());
-                e.worktree = Some(wt);
+        .await;
+        match result {
+            Ok(Some(wt)) => {
+                primary.get_or_insert(wt);
             }
+            Ok(None) => {}
             Err(msg) => failures.push(msg),
         }
     }
