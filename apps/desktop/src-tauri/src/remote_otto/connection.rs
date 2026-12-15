@@ -3,12 +3,12 @@
 use tauri::{webview::PageLoadEvent, Url};
 use tokio::{
     sync::oneshot,
-    time::{timeout_at, Duration, Instant},
+    time::{timeout, Duration},
 };
 
 pub const UNREACHABLE: &str = "No certificate received. Check the HTTPS address, port and connection to the other Mac, then try again.";
 const CHANGED: &str = "Certificate mismatch. Check the fingerprint on the other Mac. If it changed intentionally, forget the saved computer before pairing again.";
-const NO_PAGE: &str = "The certificate matched, but the other Mac didn’t open an Otto page. Check its network listener and try again.";
+const NO_PAGE: &str = "The certificate matched, but the sign-in page didn’t load. Retry, or use the HTTPS address from Phone access on the other Mac for Tailscale Serve.";
 
 pub fn allowed(source: &Url, target: &Url) -> bool {
     target.origin() == source.origin()
@@ -27,15 +27,16 @@ pub async fn wait(
     verified: oneshot::Receiver<bool>,
     loaded: oneshot::Receiver<()>,
 ) -> Result<(), &'static str> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    if !timeout_at(deadline, verified)
+    if !timeout(Duration::from_secs(20), verified)
         .await
         .map_err(|_| UNREACHABLE)?
         .map_err(|_| UNREACHABLE)?
     {
         return Err(CHANGED);
     }
-    timeout_at(deadline, loaded)
+    // A cold tailnet route can consume most of the handshake budget.
+    // Start a fresh timer for the first document after the pin matches.
+    timeout(Duration::from_secs(30), loaded)
         .await
         .map_err(|_| NO_PAGE)?
         .map_err(|_| NO_PAGE)

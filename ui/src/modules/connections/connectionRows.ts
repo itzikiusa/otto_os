@@ -240,6 +240,8 @@ function scoreTokenInField(text: string, tok: string): { score: number; pos: num
   if (lower.startsWith(tok)) return { score: 100 - Math.min(20, (lower.length - tok.length) * 0.25), pos: 0 };
   const wb = boundarySubstr(text, lower, tok);
   if (wb >= 0) return { score: 86 - Math.min(18, wb * 0.15) - Math.min(10, (lower.length - tok.length) * 0.1), pos: wb };
+  // A staging shortcut must not select an unrelated PostgreSQL host.
+  if (/^(stg|staging|prod|production|dev|development)$/.test(tok)) return null;
   const sub = lower.indexOf(tok);
   if (sub >= 0) return { score: 70 - Math.min(18, sub * 0.15) - Math.min(10, (lower.length - tok.length) * 0.1), pos: sub };
 
@@ -479,6 +481,20 @@ export function groupItems(
   const rest: ListGroup[] = [];
   for (const g of groups) (g.items.some(isConnected) ? active : rest).push(g);
   return [...first, ...active, ...rest];
+}
+
+// Recent targets stay in their own section when managing folders. The
+// default view promotes each of the five latest targets exactly once.
+export function quickGroups(items: ListItem[], sections: ConnectionSection[], pinned: (item: ListItem) => boolean, connected: (item: ListItem) => boolean): ListGroup[] {
+  const recent = items.filter(i => !pinned(i) && i.lastOpened)
+    .sort((a, b) => Date.parse(b.lastOpened!) - Date.parse(a.lastOpened!) || byName(a, b)).slice(0, 5);
+  const groups = groupItems(items, sections, false, connected, pinned);
+  if (!recent.length) return groups;
+  const picked = new Set(recent);
+  const rest = groups.map(g => ({ ...g, items: g.items.filter(i => !picked.has(i)) }))
+    .filter((g, index) => g.items.length || !groups[index].items.length);
+  rest.splice(rest[0]?.key === 'pinned' ? 1 : 0, 0, { key: 'recent', label: 'Recent', items: recent, section: null });
+  return rest;
 }
 
 /** Resolve the active search match by connection ID so reordering never silently shifts selection. */

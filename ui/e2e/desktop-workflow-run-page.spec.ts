@@ -51,7 +51,7 @@ test('a wide fan-out: named reviewer rows, one ring tick each, no "Open session"
   // Reviewers are named rows (done ones may sit under their "N reviewers done" fold); the summarizer trails.
   const kids = page.getByTestId('wf-step-child');
   expect(await kids.count()).toBeGreaterThan(0);
-  for (const k of await kids.all()) await expect(k).toContainText(/lens-\d+|Summarizer/);
+  for (const k of await kids.all()) await expect(k).toContainText(/Lens \d+|Summarizer/);
   await expect(page.getByRole('button', { name: 'Open session' })).toHaveCount(0);
 });
 
@@ -250,6 +250,7 @@ test('the old link format and the inbox row both land on the run page', async ({
   await expect(page.locator(`[data-testid="wf-run-page"][data-run-id="${run}"]`)).toBeVisible({ timeout: 20_000 });
   await runsTab(page);
   await runRow(page, run).getByRole('button').first().click();
+  await page.getByTestId('wf-inbox-details').getByRole('button', { name: 'Open run', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`#/workflows/${wf}/runs/${run}$`));
   await expectNoHorizontalOverflow(page);
 });
@@ -352,8 +353,9 @@ test('live conversation opens at bottom, follows tail, and holds scrollTop stead
   // User scrolls up with the wheel: scrollTop must not move for 3 seconds while new items keep arriving.
   const box = (await scroller.boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-  await page.mouse.wheel(0, -600);
-  await page.mouse.wheel(0, -600);
+  // One wheel event. Two independent events can straddle the first
+  // data-at-bottom update and look like a 600px jump during the hold.
+  await page.mouse.wheel(0, -1200);
   await expect.poll(() => scroller.getAttribute('data-at-bottom')).toBe('0');
   const pinnedTop = await scroller.evaluate((el) => el.scrollTop);
   const beforeHeight = await scroller.evaluate((el) => el.scrollHeight);
@@ -452,4 +454,33 @@ test('long conversation folds like Threads, loads newest page first, and anchors
   expect(scrolledDown, 'scrollTop shifted downward when older turns were prepended').toBeGreaterThan(240);
   const afterTop21 = await conv.getByText('Question number 21', { exact: true }).evaluate((el) => el.getBoundingClientRect().top);
   expect(Math.abs(afterTop21 - beforeTop21), 'first visible row stayed anchored within 4px across prepend').toBeLessThanOrEqual(4);
+});
+
+test('Action inbox switches the live panel, offers retry and prepares a rerun without starting it', async ({ page }) => {
+  const a = await createWorkflow(api, 'Verify checkout', chain(agentStep('verify', 'Check build', ['fail-attempts 1 provider'], { retry: { max_attempts: 0 } })));
+  const b = await createWorkflow(api, 'Prepare release notes', chain(agentStep('write', 'Draft changes')));
+  const failed = await startRun(api, a);
+  const done = await startRun(api, b);
+  await waitRun(api, failed, settled);
+  await waitRun(api, done, settled);
+  const writes: string[] = [];
+  page.on('request', r => {
+    if (r.method() === 'POST' && /\/(run|retry|approve|cancel)$/.test(new URL(r.url()).pathname)) writes.push(r.url());
+  });
+  await runsTab(page);
+  const panel = page.getByTestId('wf-inbox-details');
+  await runRow(page, failed).locator('.tr-main').click();
+  await expect(panel.getByTestId('inbox-run-action')).toContainText('Retry');
+  await expect(panel).toContainText('Check build');
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/inbox-' + colorScheme + '.png' });
+  }
+  await runRow(page, done).locator('.tr-main').click();
+  await expect(panel.getByTestId('inbox-run-action')).toContainText('Run again');
+  await expect(panel).toContainText('Draft changes');
+  await panel.getByTestId('inbox-run-action').click();
+  await expect(page.getByTestId('wf-start-form')).toContainText('Full access');
+  expect(writes).toEqual([]);
+  await expectNoHorizontalOverflow(page);
 });

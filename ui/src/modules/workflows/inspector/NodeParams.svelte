@@ -48,6 +48,8 @@
   let { node, set, setParams, wsId, pickers, workflowName, onzoom, body, rawDraft = null, onrawchange, types }: Props = $props();
   /** The other kinds that run an agent: provider · model · effort under their form. */
   const MODEL_KINDS = ['prepare_context', 'product_analyze', 'product_rewrite', 'product_plan', 'canvas'];
+  import ThreadAccess from './ThreadAccess.svelte';
+  import { THREAD_KINDS } from './util';
   const UTILITY_KINDS = ['delay', 'transform', 'game_engine', 'channel_notify', 'budget_gate', 'human_approval', 'condition'];
   const PRODUCT_STEP_KINDS = ['product_analyze', 'product_rewrite', 'product_plan'];
 </script>
@@ -86,6 +88,9 @@
     <span class="np-label np-sec">Agent</span>
     <StepModel value={{ provider: paramStr(node, 'provider'), model: paramStr(node, 'model'), effort: paramStr(node, 'effort') }} defaultProvider={defaultAgentProvider()}
       onchange={(v) => { set('provider', v.provider || undefined); set('model', v.model || undefined); set('effort', v.effort || undefined); }} />
+  {/if}
+  {#if THREAD_KINDS.includes(node.kind)}
+    <ThreadAccess params={node.params} onchange={(mode) => set('access_mode', mode)} />
   {/if}
 </div>
 

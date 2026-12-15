@@ -447,6 +447,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             files,
             continue_thread: thread.clone(),
             handoff: None,
+            access_mode: None,
             read_only: t.read_only,
             // The Flow watchdog counts engine and live heavy-lock waits separately.
             timeout: None,

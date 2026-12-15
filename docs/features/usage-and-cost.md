@@ -151,6 +151,9 @@ simply not Otto's (external) never re-queries. Indexes:
 - **Codex** — by the exact `session_meta` provider session ID.
 - **Grok** — by the exact `params.sessionId` (or session-directory fallback).
 - **Antigravity** — by conversation UUID, then recorded parent/root conversation.
+  Otto watches the default and account-specific conversation databases, even
+  before the first transcript appears. Live writes can appear in the SQLite
+  write-ahead log before the main database changes.
 - **Muse** — by the session directory name. A Threads session's ACP `sessionId`
   is that name; a terminal session learns it from the `.session.lock` naming its
   PTY child's pid (`otto-sessions` `muse.rs`, every spawn/restart/re-adoption).
@@ -173,7 +176,9 @@ A turn that maps to nothing is recorded under the special workspace id
 **`external`** (constant `EXTERNAL_WORKSPACE`) with the transcript UUID as the
 session id. The dashboard calls this activity **Unattributed**. It can include a CLI
 run outside Otto or activity Otto could not link to a session. Root can include
-it by turning off **⋯ → Otto sessions only**.
+it by selecting **All sessions on this Mac** above the overview total or by
+turning off **⋯ → Otto sessions only**. This changes which activity is visible.
+It does not assign unmatched conversations to a workspace.
 
 **Codex / Antigravity owner grace.** Their provider session id is learnt only
 after the CLI starts (the session manager finds the conversation it spawned), so

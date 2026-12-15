@@ -216,7 +216,8 @@ async function installPairingFixture(page: Page) {
         async invoke(command: string, args: unknown) {
           if (command === 'keep_awake_state') return { active: false, until_ms: null };
           if (command === 'windows_registry') return ['main'];
-          if (command === 'open_remote_otto' || command === 'forget_remote_profile' || command === 'plugin:opener|open_url') {
+          if (command === 'check_tailscale_dns') return false;
+          if (command === 'open_tailscale_otto' || command === 'open_remote_otto' || command === 'forget_remote_profile' || command === 'plugin:opener|open_url') {
             const fixture = window as Window & { fixtureOpen?: (cmd: string, args: unknown) => Promise<boolean> };
             if (!await fixture.fixtureOpen!(command, args)) {
               throw new Error(command === 'forget_remote_profile' ? 'Close this computer first.' : 'Certificate mismatch.');
@@ -860,3 +861,76 @@ for (const notified of [false, true]) {
     expect(calls).toEqual([]);
   });
 }
+
+test('Tailscale Serve opens privately without a LAN pin or a browser fallback', async ({ page }) => {
+  const origin = 'https://studio.tail42.ts.net';
+  const commands: unknown[] = [];
+  await page.exposeFunction('fixtureOpen', (command: string, args: unknown) => {
+    commands.push({ command, args });
+    return commands.length > 1;
+  });
+  await installPairingFixture(page);
+  await page.goto('/#/settings/remote-computers');
+  const address = page.getByLabel('Otto address', { exact: true });
+  await address.fill(origin);
+  for (const attempt of [1, 2]) {
+    await page.getByRole('button', { name: 'Open in Otto…' }).click();
+    await expect(page.getByRole('dialog')).toContainText(origin);
+    await page.getByRole('button', { name: 'Open privately' }).click();
+    await expect.poll(() => commands.length).toBe(attempt);
+    if (attempt === 1) await expect(page.locator('#remote-error').filter({ hasText: /Certificate mismatch/ })).toBeVisible();
+  }
+  expect(commands).toEqual(Array(2).fill({ command: 'open_tailscale_otto', args: { origin } }));
+  await address.fill(origin + ':7701');
+  await expect(page.getByRole('button', { name: 'Pair and open…' })).toBeVisible();
+});
+
+test('Tailscale setup explains system DNS and offers hosting without changing preferences', async ({ page }) => {
+  await installPairingFixture(page);
+  await page.route('**/api/v1/phone/status', r => r.fulfill({ json: {
+    installed: true, logged_in: true, self_name: 'local.tail42.ts.net', magic_dns: true, devices: [],
+  } }));
+  await page.goto('/#/settings/remote-computers');
+  await page.getByText('Find a Mac on Tailscale').click();
+  const setup = page.getByRole('region', { name: 'Tailscale setup' });
+  await expect(setup).toContainText('Couldn’t resolve https://local.tail42.ts.net');
+  await expect(setup.getByRole('button', { name: 'Copy command' })).toBeVisible();
+  await expect(setup.getByRole('link', { name: 'Configure serving on this Mac' })).toHaveAttribute('href', '#/settings/phone-access');
+  await setup.getByRole('button', { name: 'Check again' }).click();
+  await expect(setup).toContainText('tailscale set --accept-dns');
+});
+
+test('Tailscale IP pairing needs no DNS and keeps the host fingerprint and port', async ({ page }) => {
+  const fingerprint = 'ab'.repeat(32);
+  const origin = 'https://100.64.0.7:7701';
+  const commands: unknown[] = [];
+  await page.exposeFunction('fixtureOpen', (command: string, args: unknown) => {
+    commands.push({ command, args });
+    return true;
+  });
+  await installPairingFixture(page);
+  await page.route('**/api/v1/security-posture', r => r.fulfill({ json: {
+    network_listener: true, network_listener_port: 7811, network_certificate_sha256: fingerprint,
+  } }));
+  await page.route('**/api/v1/phone/status', r => r.fulfill({ json: {
+    installed: true, logged_in: true, self_name: null, self_ips: ['100.64.0.6'], magic_dns: false,
+    devices: [{ name: 'Studio', ips: ['100.64.0.7'], online: true, os: 'macOS' }],
+  } }));
+  await page.goto('/#/settings/remote-computers');
+  await page.getByText('Find a Mac on Tailscale').click();
+  const setup = page.getByRole('region', { name: 'Tailscale setup' });
+  await expect(setup).toContainText('https://100.64.0.6:7811');
+  await expect(setup).toContainText(fingerprint);
+  await page.getByLabel('Online Macs').selectOption(origin);
+  if (process.env.OTTO_E2E_SHOTS) {
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.screenshot({ animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/tailscale-' + colorScheme + '.png' });
+    }
+  }
+  await page.getByLabel('Otto address', { exact: true }).press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Verify this computer' });
+  await dialog.getByRole('textbox').fill(fingerprint);
+  await dialog.getByRole('button', { name: 'Pair and open' }).click();
+  await expect.poll(() => commands).toEqual([{ command: 'open_remote_otto', args: { origin, fingerprint, profile: null } }]);
+});

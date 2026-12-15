@@ -97,7 +97,7 @@
   let zoom = $state<{ field: string; label: string } | null>(null);
   const pickers = new InspectorOptions();
   const defaultProvider = $derived(defaultAgentProvider());
-  const phone = $derived(viewport.isPhone);
+  const phone = $derived(viewport.navDrawer);
   /** Desktop / tablet: the inspector is open (ⓘ, ⌥⌘B, its ✕). */
   let inspectorOpen = $state(true);
   const PANELS = [

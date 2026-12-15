@@ -44,6 +44,9 @@ pub struct StepTurn {
     pub continue_thread: Option<Id>,
     /// The step file the agent must write (the engine deletes it before the call).
     pub handoff: Option<PathBuf>,
+    /// Requested permissions for a fresh thread. None keeps the host default.
+    /// A continuation always keeps the original thread's permissions.
+    pub access_mode: Option<otto_core::agent_runtime::RuntimeAccessMode>,
     pub read_only: bool,
     /// The one hard per-step budget: a slow agent and an unanswered wait alike.
     pub timeout: Option<Duration>,

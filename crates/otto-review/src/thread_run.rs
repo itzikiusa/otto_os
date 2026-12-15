@@ -170,7 +170,8 @@ impl Threads {
             images: Vec::new(),
             files: Vec::new(),
             continue_thread: None,
-            handoff: Some(attempt.result_path()),
+            handoff: Some(attempt.temporary_path()),
+            access_mode: None,
             read_only: true,
             timeout: None,
             no_progress: None,
@@ -199,14 +200,9 @@ impl Threads {
             }
         }
         let o = result.map_err(|e| e.to_string())?;
-        let text = std::fs::read_to_string(attempt.result_path()).ok();
-        match text.filter(|t| crate::summarizer::valid_result(t)) {
-            Some(text) => Ok(text),
-            None => Err(o
-                .error
-                .map(|e| e.message)
-                .unwrap_or_else(|| "the summarizer wrote no valid result file".into())),
-        }
+        crate::summarizer::read_handoff(&attempt.temporary_path())
+            .await
+            .map_err(|err| o.error.map(|e| e.message).unwrap_or(err))
     }
 
     /// Await a summarizer thread that survived a daemon restart in its holder,
@@ -242,6 +238,7 @@ impl Threads {
             files: Vec::new(),
             continue_thread: None,
             handoff: Some(result_path.to_path_buf()),
+            access_mode: None,
             read_only: true,
             timeout: None,
             no_progress: None,
@@ -254,14 +251,9 @@ impl Threads {
         })
         .await
         .map_err(|e| e.to_string())?;
-        let text = tokio::fs::read_to_string(result_path).await.ok();
-        match text.filter(|t| crate::summarizer::valid_result(t)) {
-            Some(text) => Ok(text),
-            None => Err(o
-                .error
-                .map(|e| e.message)
-                .unwrap_or_else(|| "the resumed summarizer wrote no valid result file".into())),
-        }
+        crate::summarizer::read_handoff(result_path)
+            .await
+            .map_err(|err| o.error.map(|e| e.message).unwrap_or(err))
     }
 
     /// Drive a held summarizer thread through `summarizer::drive` and clean up
@@ -315,7 +307,7 @@ impl Threads {
         PF: std::future::Future<Output = Result<(), String>>,
     {
         attempt.persist_for_restart();
-        attempt.meta["result_path"] = serde_json::json!(attempt.result_path().to_string_lossy());
+        attempt.meta["result_path"] = serde_json::json!(attempt.temporary_path().to_string_lossy());
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let turn = self.summarizer_turn(attempt, brief, ready_tx, cancel);
         let stop = |sid: String| async move { self.close(&sid).await };
@@ -538,6 +530,7 @@ pub async fn run_agent_thread(
         files: Vec::new(),
         continue_thread: None,
         handoff: Some(path.clone()),
+        access_mode: None,
         read_only: true,
         timeout: None,
         no_progress: Some(grace),

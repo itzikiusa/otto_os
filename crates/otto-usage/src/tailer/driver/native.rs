@@ -453,17 +453,14 @@ impl super::UsageTailer {
             .await
             .map_err(|e| e.to_string())?
             .clone();
-        let home = self.home.clone();
-        let extra = self.agy_extra_dir.clone();
-        let files =
-            match tokio::task::spawn_blocking(move || agy::discover(&home, extra.as_deref())).await
-            {
-                Ok(files) => files,
-                Err(error) => {
-                    tracing::warn!("usage tailer: Antigravity discovery failed: {error}");
-                    return Ok(());
-                }
-            };
+        let roots = self.agy_roots();
+        let files = match tokio::task::spawn_blocking(move || agy::discover(roots)).await {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!("usage tailer: Antigravity discovery failed: {error}");
+                return Ok(());
+            }
+        };
         self.forget_vanished_agy(&files);
         for (path, fingerprint) in files {
             let key = path.to_string_lossy().into_owned();

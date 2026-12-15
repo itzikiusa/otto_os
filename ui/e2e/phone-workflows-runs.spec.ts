@@ -47,6 +47,7 @@ for (const scheme of ['light', 'dark'] as const) test(`inbox → run → step �
   await expect(page.getByTestId('wf-runs-running').locator(`[data-run-id="${running}"]`)).toBeVisible({ timeout: 20_000 });
   await expect(live).toHaveAttribute('data-state', 'running');
   await expect(live).toContainText(/Working/);
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/inbox-phone-' + scheme + '.png' });
   await expect(page.getByTestId('wf-runs-recent').locator(`[data-run-id="${done}"]`)).toBeVisible();
   await expectNoHorizontalOverflow(page);
 

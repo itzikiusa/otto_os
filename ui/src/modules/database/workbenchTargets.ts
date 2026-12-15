@@ -1,3 +1,5 @@
+import type { Connection } from '../../lib/api/types';
+import { envTone } from '../../lib/status';
 import { executionTarget } from '../../lib/database/connectionTarget';
 import { connectionList } from '../../lib/stores/connectionList.svelte';
 import { toasts } from '../../lib/toast.svelte';
@@ -66,3 +68,9 @@ export function captureTarget() {
       database.selectedConnId === conn?.id && database.tab.uid === tabUid && database.activeDb === activeDb,
   };
 }
+
+// Brokers, SSH and databases share the same badge and rail rules.
+export type EnvGuarded = Pick<Connection, 'environment' | 'read_only'>;
+export const isProdConn = (c: EnvGuarded): boolean => c.environment === 'prod';
+export const isGuardedConn = (c: EnvGuarded): boolean => isProdConn(c) || c.read_only;
+export const envBadge = (c: EnvGuarded): boolean => envTone(c.environment).key !== 'dev' || c.read_only;

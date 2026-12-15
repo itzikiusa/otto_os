@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::Id;
 
+/// Shared by the verifier prompt and scripted agents. Otto owns finalization.
+pub const VERIFIER_PATH_INTRO: &str =
+    "Use the file-writing tool once to write the complete array to";
+
 /// The words right before a reviewer's findings path in its prompt
 /// (`otto_review::session::augment_prompt`): the next line is the path. The
 /// fake agents' review persona finds the file by it, so both read this one

@@ -148,6 +148,8 @@ export const LOOP_AGENT_KINDS = [
   'product_plan',
   'canvas',
 ];
+// These steps can start workflow agent threads, including optional follow-up work.
+export const THREAD_KINDS = [...LOOP_AGENT_KINDS, 'check', 'git_pr', 'review_run'];
 // Kinds a loop sub-step can be (agent kinds + review_run + the common
 // non-agent utilities). Anything else stays editable via Advanced JSON.
 export const LOOP_STEP_KINDS = [...LOOP_AGENT_KINDS, 'review_run', 'http_request', 'db_query', 'delay', 'transform'];

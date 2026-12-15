@@ -2,6 +2,8 @@
   import { tick } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { daemonOrigin } from '../../lib/api/client';
+  import type { PhoneAccessStatus } from '../../lib/api/types';
+  import TailscaleSetup from './TailscaleSetup.svelte';
   import { phoneApi } from '../../lib/api/phone';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -18,7 +20,7 @@
   import { phoneDevice } from '../../lib/stores/phoneDevice.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { sectionLabel } from './sections';
-  import { parseRemote, remoteComputerKey, remoteDisplayName, remoteFingerprint, remoteLabels, remoteSuggestion, savedComputers, serializeComputers, tailnetMacs, type SavedComputer } from '../../lib/remoteComputer';
+  import { isTailscaleServe, parseRemote, remoteComputerKey, remoteDisplayName, remoteFingerprint, remoteLabels, remoteSuggestion, savedComputers, serializeComputers, tailnetDirect, tailnetMacs, type SavedComputer } from '../../lib/remoteComputer';
   import RemoteMcpConfig from './RemoteMcpConfig.svelte';
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
@@ -39,10 +41,13 @@
   let saved = $state<SavedComputer[]>([]);
   const canPair = $derived(!!key && isTauri && !phoneDevice.isPairedPhone);
   const paired = $derived(saved.some(item => item.origin === target.origin && item.fingerprint));
+  const serve = $derived(!paired && isTailscaleServe(target.origin));
   let opening = $state('');
   let removing = $state(false);
   let forgottenProfile = $state('');
   let peers = $state<string[]>([]);
+  let setup = $state<PhoneAccessStatus | null>(null);
+  const direct = $derived(setup?.logged_in ? tailnetDirect(setup, current) : []);
   let loading = $state(false);
   let loadError = $state('');
   let emptyText = $state('');
@@ -67,6 +72,7 @@
     address = '';
     error = '';
     errorOrigin = '';
+    setup = null;
     peers = [];
     loading = false;
     loadError = emptyText = '';
@@ -88,13 +94,14 @@
       if (owner !== key || phoneDevice.isPairedPhone) return;
       const status = await phoneApi.status();
       if (owner !== key) return;
+      setup = status;
       peers = tailnetMacs(status, current);
       loadError = status.error ?? '';
       emptyText = !status.installed
         ? 'Tailscale isn’t installed on the Mac running Otto. Install it there or enter an HTTPS address above.'
         : !status.logged_in
           ? 'Sign in to Tailscale on the Mac running Otto, or enter an HTTPS address above.'
-          : 'No other online Macs with a Tailscale name.';
+          : 'No other online Macs found. You can enter a Tailscale IP and listener port above.';
     } catch (e) {
       if (owner === key) loadError = loadErrorText(e);
     } finally {
@@ -246,6 +253,25 @@
     node.scrollIntoView({ block: 'nearest' });
   }
 
+  async function openServe(owner: string, origin: string, previous?: SavedComputer) {
+    if (!canPair || opening || previous?.fingerprint) return;
+    const { value } = await confirmer.choose(
+      `Open ${origin} in a private Otto window? macOS verifies the Tailscale HTTPS certificate. Sign in separately on the other Mac.`,
+      { title: 'Connect over Tailscale?', options: [{ label: 'Open privately', value: 'open', kind: 'primary' }] },
+    );
+    if (value !== 'open' || owner !== key || !canPair || opening) return;
+    opening = origin;
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      if (!canPair || !currentEntries(owner, origin, previous)) return;
+      await invoke('open_tailscale_otto', { origin });
+    } catch (e) {
+      if (key === owner) error = `${origin} — ${loadErrorText(e)}`;
+    } finally {
+      opening = '';
+    }
+  }
+
   async function connect(raw: string, pair = false): Promise<void> {
     const { origin, error: problem } = parseRemote(raw, current);
     if (!origin) {
@@ -261,6 +287,10 @@
     }
     const owner = key;
     const entry = saved.find(item => item.origin === origin);
+    if (owner && pair && !entry?.fingerprint && isTailscaleServe(origin)) {
+      await openServe(owner, origin, entry);
+      return;
+    }
     if (owner && (pair || entry?.fingerprint)) {
       await openPaired(owner, origin, entry);
       return;
@@ -341,7 +371,7 @@
         bind:this={field} bind:value={address} oninput={() => { if (!errorOrigin) error = ''; }}
         aria-invalid={!!addressError} aria-describedby={addressError ? 'remote-error' : 'remote-help'} />
       {#if canPair}
-        <button class="btn primary" type="submit" disabled={!address.trim() || !!opening}>{paired ? 'Open paired Otto' : 'Pair and open…'}</button>
+        <button class="btn primary" type="submit" disabled={!address.trim() || !!opening}>{paired ? 'Open paired Otto' : serve ? 'Open in Otto…' : 'Pair and open…'}</button>
         {#if !paired}
           <button class="btn" type="button" disabled={!address.trim() || !!opening} onclick={() => { errorOrigin = ''; void connect(address); }}>Browser…</button>
         {/if}
@@ -360,13 +390,21 @@
       {@const action = removing ? 'Removing' : 'Verifying'}
       <p use:announceShown={`${action} ${opening}…`}>{action} <bdi dir="ltr">{opening}</bdi>…</p>
     {:else if addressError}
-      <p class="problem" id="remote-error" use:announceShown={{ text: addressError, assertive: true }}>{addressError}</p>
+      {#if canPair && target.origin}
+        <div id="remote-error">
+          <LoadState what="the remote computer" variant="compact" empty error={addressError} onretry={() => void connect(address, true)} />
+        </div>
+      {:else}
+        <p class="problem" id="remote-error" use:announceShown={{ text: addressError, assertive: true }}>{addressError}</p>
+      {/if}
     {:else if missingRowError}
       <p class="problem" id="remote-error" use:announceShown={{ text: missingRowError, assertive: true }} use:revealProblem>{missingRowError}</p>
     {/if}
     <p id="remote-help">
       {#if onclose && target.origin}
         Sign in separately at <bdi dir="ltr">{target.origin}</bdi>. This window stays open.
+      {:else if canPair && serve}
+        For Tailscale Serve, use the HTTPS address from Phone access. macOS verifies this connection. The Daemon fingerprint applies to the direct network listener.
       {:else if canPair}
         Copy the HTTPS address and fingerprint from Settings → Daemon on the other Mac. For a browser connection, use an address your browser trusts.
       {:else}
@@ -398,19 +436,32 @@
         {#key key}
           <details ontoggle={(event) => { if (event.currentTarget.open) void loadPeers(); }}>
             <summary>Find a Mac on Tailscale</summary>
-            <LoadState what="Tailscale devices" variant="compact" {loading} error={loadError} empty={!peers.length} onretry={loadPeers}>
+            {#if setup}
+              <TailscaleSetup status={setup} {loading} onrefresh={loadPeers} target={serve ? target.origin : null} />
+            {/if}
+            <LoadState what="Tailscale devices" variant="compact" {loading} error={loadError} empty={!peers.length && !direct.length} onretry={loadPeers}>
               {#snippet emptyView()}<p>{emptyText}</p>{/snippet}
               <p>Online in Tailscale. You’ll still need Otto running on that Mac and a separate sign-in.</p>
-              <select class="input" dir="ltr" aria-label="Online Macs" value={peers.includes(address) ? address : ''} onchange={(event) => {
+              <select class="input" dir="ltr" aria-label="Online Macs" value={peers.includes(address) || direct.some(d => d.origin === address) ? address : ''} onchange={(event) => {
                 address = event.currentTarget.value;
                 error = '';
                 field.focus();
               }}>
                 <option value="" disabled>Choose a Mac…</option>
-                {#each peers as peer (peer)}
-                  <option value={peer}>{peer}</option>
-                {/each}
+                {#if direct.length}
+                  <optgroup label="Direct IP · no DNS required">
+                    {#each direct as d (d.origin)}<option value={d.origin}>{d.name} · {d.origin}</option>{/each}
+                  </optgroup>
+                {/if}
+                {#if peers.length}
+                  <optgroup label="Tailscale Serve · HTTPS name">
+                    {#each peers as peer (peer)}<option value={peer}>{peer}</option>{/each}
+                  </optgroup>
+                {/if}
               </select>
+              {#if direct.some(d => d.origin === address)}
+                <p>Using a Tailscale IP. Change 7701 above if the other Mac uses a different listener port. Verify its Daemon fingerprint.</p>
+              {/if}
             </LoadState>
           </details>
         {/key}
@@ -434,7 +485,7 @@
               }}>{profile ? 'Remembered profile…' : 'Sign-in…'}</button>
               <RemoteMcpConfig {origin} {fingerprint} />
             {:else if canPair}
-              <button class="btn" disabled={!!opening} onclick={() => savedAction(origin, () => connect(origin, true))}>Pair…</button>
+              <button class="btn" disabled={!!opening} onclick={() => savedAction(origin, () => connect(origin, true))}>{isTailscaleServe(origin) ? 'Open in Otto…' : 'Pair…'}</button>
             {/if}
             <button class="btn" disabled={!!opening} aria-label="Rename {origin}" onclick={() => void rename(item)}>Name</button>
             <button class="icon-btn" disabled={!!opening || (!!profile && !canPair)} title="Forget {origin}" aria-label="Forget {origin}" onclick={() => savedAction(origin, () => forget(item))}>

@@ -85,6 +85,8 @@ to reading the patch in isolation. Reverting the change must remove the defect.
 An existing issue merely widened by the change belongs in a summary note, not a
 new finding thread. Author preferences and hypothetical cleanup are not defects.
 
+The unattended verifier writes the complete array once to `result.json.tmp`. Otto validates those bytes and publishes `result.json` atomically. The verifier keeps its read-only project sandbox and needs no shell or interactive confirmation to finish. This step creates drafts only. Posting to a PR remains a separate operation.
+
 The final verifier accounts for each original claim with a source ID and an
 explicit disposition. Retained findings need `verified` plus evidence. Rejected,
 unverified and duplicate claims appear as verification notes instead of PR

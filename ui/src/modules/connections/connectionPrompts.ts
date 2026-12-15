@@ -3,9 +3,11 @@ import { brokers } from '../../lib/stores/brokers.svelte';
 import type { BrokerCluster, Connection, ConnectionSection } from '../../lib/api/types';
 import { confirmer } from '../../lib/confirm.svelte';
 import { connectionList } from '../../lib/stores/connectionList.svelte';
+import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
 
 export type ConnectionPrompt =
+  | { action: 'duplicate'; profile: Connection; edit: (copy: Connection) => void }
   | { action: 'removeProfile'; profile: Connection }
   | { action: 'removeCluster'; cluster: BrokerCluster }
   | { action: 'create'; parent?: ConnectionSection }
@@ -16,6 +18,18 @@ export type ConnectionPrompt =
 export async function promptConnection(
   request: ConnectionPrompt, workspace: string, current: () => boolean, refresh: () => Promise<void>,
 ): Promise<void> {
+  if (request.action === 'duplicate') {
+    try {
+      const copy = await api.post<Connection>(`/connections/${request.profile.id}/duplicate`, {});
+      if (!current()) return;
+      connectionList.upsert(copy);
+      request.edit(copy);
+      toasts.info('Configuration duplicated', 'Set a password for the new connection. Access grants were not copied.');
+    } catch (e) {
+      if (current()) toastError('Couldn’t duplicate connection', e);
+    }
+    return;
+  }
   if (request.action === 'removeProfile') {
     const c = request.profile;
     const ok = await confirmer.ask(`Delete “${c.name}”? The connection profile and its saved password are removed from Otto.`, {

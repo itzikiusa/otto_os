@@ -350,7 +350,7 @@ impl ThreadStepRunner {
             cwd: Some(t.cwd.display().to_string()),
             title: Some(t.title.clone()),
             model: t.model.clone().filter(|m| !m.trim().is_empty()),
-            access_mode: None,
+            access_mode: t.access_mode,
             title_auto: false,
             meta: Some(meta),
         };

@@ -151,7 +151,11 @@ test('a missing run retains the filtered queue, second page, focus and reading p
   for (const method of ['link', 'back']) {
     await row.evaluate(el => el.scrollIntoView({ block: 'center' }));
     const y = (await row.boundingBox())!.y;
+    // A missing run in the split view can be opened by its deep link, too.
     await row.click();
+    await expect(page.getByTestId('wf-inbox-details')).toContainText('This run no longer exists');
+    await row.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Open', exact: true }).click();
     const goBack = page.getByRole('button', { name: 'Go to Runs' });
     await expect(goBack).toBeVisible();
     if (method === 'link') await goBack.click();
@@ -265,8 +269,14 @@ test('the right-to-left dashboard keeps the traffic number before its unit', asy
   expect(Math.abs((await week.boundingBox())!.y - before.y)).toBeLessThan(2);
   await expect(week).toBeFocused();
   await page.mouse.move(0, 0);
-  await page.getByTestId('home-ask').focus();
-  await expect.poll(async () => (await week.boundingBox())!.y).toBeLessThan(before.y - 20);
+  // Focusing Ask can scroll it back into view. Measure the released space
+  // relative to Ask so that browser scrolling cannot mask the layout change.
+  const ask = page.getByTestId('home-ask');
+  const distance = async () => (await week.boundingBox())!.y - (await ask.boundingBox())!.y;
+  const held = await distance();
+  await ask.focus();
+  await expect(ask).toBeFocused();
+  await expect.poll(distance).toBeLessThan(held - 20);
 });
 
 for (const width of [320, 1360]) {

@@ -380,8 +380,14 @@ async fn provision_fails_a_main_checkout_entry_without_a_base() {
         worktree: Some(main_str.clone()),
         ..Default::default()
     }];
-    let (primary, failures) =
-        provision_wf_worktrees(&f.ctx, &f.run_id, &mut entries, &Default::default()).await;
+    let (primary, failures) = provision_wf_worktrees(
+        &f.ctx,
+        &f.run_id,
+        &mut entries,
+        &Default::default(),
+        &Default::default(),
+    )
+    .await;
     assert!(primary.is_none());
     assert_eq!(
         failures,

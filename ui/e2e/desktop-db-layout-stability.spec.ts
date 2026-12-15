@@ -123,7 +123,7 @@ test('opting MySQL in re-enables auto-Vertical for wide results', async ({ page 
   await openMock(page);
   await typeStatement(page, 'SELECT * FROM shop.orders');
   await page.locator('.btn.small.primary', { hasText: 'Run' }).first().click();
-  await expect(page.locator('.view-seg .vs.on')).toHaveText('Vertical', { timeout: 15_000 });
+  await expect(page.locator('.view-seg .vs.on')).toHaveText('Record', { timeout: 15_000 });
   await expect(page.locator('.view-seg')).toHaveAttribute('title', /auto: 12 columns > 10/);
 });
 

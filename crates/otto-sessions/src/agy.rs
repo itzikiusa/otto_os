@@ -45,10 +45,14 @@ fn agy_conversation_fresh(
     floor: std::time::SystemTime,
 ) -> bool {
     let dir = cli_root.join("conversations");
-    ["db", "pb"].iter().any(|ext| {
-        std::fs::metadata(dir.join(format!("{id}.{ext}")))
-            .and_then(|m| m.modified())
-            .map(|m| m >= floor)
-            .unwrap_or(false)
-    })
+    let fresh = |ext: &str| {
+        std::fs::metadata(dir.join(format!("{id}.{ext}"))).is_ok_and(|m| {
+            m.is_file()
+                && (ext != "db-wal" || m.len() > 0)
+                && m.modified().is_ok_and(|modified| modified >= floor)
+        })
+    };
+    // SQLite can leave the main file untouched until it checkpoints.
+    // Never let an orphan WAL establish a conversation on its own.
+    fresh("db") || fresh("pb") || (fresh("db-wal") && dir.join(format!("{id}.db")).is_file())
 }

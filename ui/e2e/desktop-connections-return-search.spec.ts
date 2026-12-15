@@ -232,13 +232,13 @@ test('desktop typed search (top match) restores Search focus and selection on Ba
 }) => {
   const f = await setupConnections(page, { width: 1440, height: 900 });
   const target = f.row('conn-analytics');
-  const detail = page.getByRole('region', { name: 'Connection details' });
+  const detail = target.locator('.tr-main');
 
   // Type a query whose top/only match is already selected — no Arrow keys pressed.
   await f.search.fill('analytics');
   await expect(page.locator('.conn-row')).toHaveCount(1);
   await expect(target).toHaveAttribute('aria-selected', 'true');
-  await expect(detail.getByRole('heading', { name: 'analytics clickhouse', exact: true })).toBeVisible();
+  await expect(detail.getByText('analytics clickhouse', { exact: true })).toBeVisible();
   await expect(detail).toContainText('analytics.invalid:8123');
   await expect(detail).toContainText('metrics');
 
@@ -255,7 +255,7 @@ test('desktop typed search (top match) restores Search focus and selection on Ba
   await expect(f.search).toHaveValue('analytics');
   await expect(target).toHaveAttribute('aria-selected', 'true');
   await expect(f.search).toHaveAttribute('aria-activedescendant', (await target.getAttribute('id'))!);
-  await expect(detail.getByRole('heading', { name: 'analytics clickhouse', exact: true })).toBeVisible();
+  await expect(detail.getByText('analytics clickhouse', { exact: true })).toBeVisible();
   // No redundant click/Tab to refocus Search after returning from interruption.
   await expect(f.search).toBeFocused();
   await expectNoHorizontalOverflow(page);
@@ -335,14 +335,14 @@ test('keyboard return via Command Palette Go to Connections restores Search focu
 }) => {
   const f = await setupConnections(page, { width: 1440, height: 900 });
   const target = f.row('conn-analytics');
-  const detail = page.getByRole('region', { name: 'Connection details' });
+  const detail = target.locator('.tr-main');
 
   await f.search.fill('staging');
   await expect(target).toBeVisible();
   // Wrap to the last match (analytics clickhouse matches by staging environment).
   await f.search.press('ArrowUp');
   await expect(target).toHaveAttribute('aria-selected', 'true');
-  await expect(detail.getByRole('heading', { name: 'analytics clickhouse', exact: true })).toBeVisible();
+  await expect(detail.getByText('analytics clickhouse', { exact: true })).toBeVisible();
 
   // Action 1: Home via palette. Action 2: return via Go to Connections (module resume, not Back).
   let explicitActions = 0;
@@ -354,7 +354,7 @@ test('keyboard return via Command Palette Go to Connections restores Search focu
   await expect(f.search).toHaveValue('staging');
   await expect(target).toHaveAttribute('aria-selected', 'true');
   await expect(f.search).toHaveAttribute('aria-activedescendant', (await target.getAttribute('id'))!);
-  await expect(detail.getByRole('heading', { name: 'analytics clickhouse', exact: true })).toBeVisible();
+  await expect(detail.getByText('analytics clickhouse', { exact: true })).toBeVisible();
   // Focus returns directly to Search without a redundant click/Tab.
   await expect(f.search).toBeFocused();
   await taskEvidence(page, 'desktop-resume-return');
@@ -378,11 +378,12 @@ test('pointer search-and-return keeps preview selection, zero writes, zero impli
   const detail = page.getByRole('region', { name: 'Connection details' });
 
   await f.search.fill('staging');
-  await target.locator('.tr-main').click();
+  await target.locator('.details').click();
   await expect(target).toHaveAttribute('aria-selected', 'true');
   await expect(detail.getByRole('heading', { name: 'staging mysql', exact: true })).toBeVisible();
   await expect(detail).toContainText('mysql-stg.invalid:3306');
   await expect(detail).toContainText('orders');
+  await page.keyboard.press('Escape');
 
   // Action 1: pointer Home. Action 2: pointer Back.
   let explicitActions = 0;
@@ -396,7 +397,7 @@ test('pointer search-and-return keeps preview selection, zero writes, zero impli
   await expect(page).toHaveURL(/#\/connections$/);
   await expect(f.search).toHaveValue('staging');
   await expect(target).toHaveAttribute('aria-selected', 'true');
-  await expect(detail.getByRole('heading', { name: 'staging mysql', exact: true })).toBeVisible();
+  await expect(target).toContainText('staging mysql');
   // Pointer selection must not unexpectedly focus Search on Back.
   await expect(f.search).not.toBeFocused();
   await expectNoHorizontalOverflow(page);
@@ -409,7 +410,7 @@ test('pointer search-and-return keeps preview selection, zero writes, zero impli
 
   // Explicit activation opens ONLY the selected connection.
   f.allowExplicitOpen('conn-stg-mysql');
-  const openBtn = detail.getByRole('button', { name: 'Open staging mysql in workbench', exact: true });
+  const openBtn = target.locator('.tr-main');
   await expect(openBtn).toBeVisible();
   await openBtn.click();
   explicitActions += 1;

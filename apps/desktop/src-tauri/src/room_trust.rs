@@ -27,10 +27,20 @@ static INSTALLED: OnceLock<()> = OnceLock::new();
 
 /// A paired computer has its own isolated WebKit data store and a
 /// single pin scoped to that exact webview. Never add these to room PINS.
+pub enum ViewTrust {
+    System,
+    Pinned {
+        host: String,
+        port: u16,
+        fingerprint: [u8; 32],
+        verified: tokio::sync::oneshot::Sender<bool>,
+    },
+}
+
 struct ViewPin {
     host: String,
     port: u16,
-    fingerprint: [u8; 32],
+    fingerprint: Option<[u8; 32]>,
     verified: std::cell::Cell<Option<tokio::sync::oneshot::Sender<bool>>>,
 }
 
@@ -46,7 +56,7 @@ define_class!(
 static VIEW_PIN_KEY: u8 = 0;
 
 /// SAFETY: WebKit calls this delegate on the main thread with a live view.
-/// Only isolate_and_pin writes under this unique key, once per private view.
+/// Only isolate_remote writes under this unique key, once per private view.
 unsafe fn view_pin(view: &AnyObject) -> Option<&ViewPin> {
     objc2::ffi::objc_getAssociatedObject(view, std::ptr::addr_of!(VIEW_PIN_KEY).cast())
         .cast::<OttoRemoteCertificatePin>()
@@ -59,13 +69,7 @@ unsafe fn view_pin(view: &AnyObject) -> Option<&ViewPin> {
 ///
 /// # Safety
 /// Only call from with_webview on the main thread, on a fresh isolated view.
-pub unsafe fn isolate_and_pin(
-    webview: *mut c_void,
-    host: String,
-    port: u16,
-    fingerprint: [u8; 32],
-    verified: tokio::sync::oneshot::Sender<bool>,
-) -> Option<()> {
+pub unsafe fn isolate_remote(webview: *mut c_void, trust: ViewTrust) -> Option<()> {
     if webview.is_null() || INSTALLED.get().is_none() {
         return None;
     }
@@ -77,14 +81,11 @@ pub unsafe fn isolate_and_pin(
     }
     let _: () = msg_send![controller, removeAllUserScripts];
     let _: () = msg_send![controller, removeAllScriptMessageHandlers];
+    // Even a system-trusted view needs its own marker, so that it cannot
+    // inherit exceptions granted to a room with the same host and port.
     let pin = MainThreadMarker::new()?
         .alloc::<OttoRemoteCertificatePin>()
-        .set_ivars(ViewPin {
-            host,
-            port,
-            fingerprint,
-            verified: std::cell::Cell::new(Some(verified)),
-        });
+        .set_ivars(ViewPin::new(trust));
     let pin: Retained<OttoRemoteCertificatePin> = msg_send![super(pin), init];
     objc2::ffi::objc_setAssociatedObject(
         view,
@@ -93,6 +94,30 @@ pub unsafe fn isolate_and_pin(
         objc2::ffi::OBJC_ASSOCIATION_RETAIN_NONATOMIC,
     );
     view_pin(&*view).map(|_| ())
+}
+
+impl ViewPin {
+    fn new(trust: ViewTrust) -> Self {
+        match trust {
+            ViewTrust::System => Self {
+                host: String::new(),
+                port: 0,
+                fingerprint: None,
+                verified: Default::default(),
+            },
+            ViewTrust::Pinned {
+                host,
+                port,
+                fingerprint,
+                verified,
+            } => Self {
+                host,
+                port,
+                fingerprint: Some(fingerprint),
+                verified: std::cell::Cell::new(Some(verified)),
+            },
+        }
+    }
 }
 
 /// None = WebKit's ordinary validation. A paired window must never inherit a
@@ -109,6 +134,7 @@ fn verify_pin(
             .copied()?;
         return Some(leaf() == Some(room));
     };
+    let expected = pin.fingerprint?;
     if !host
         .trim_matches(['[', ']'])
         .eq_ignore_ascii_case(&pin.host)
@@ -116,7 +142,6 @@ fn verify_pin(
     {
         return None;
     }
-    let expected = pin.fingerprint;
     let verified = pin.verified.take();
     let matched = leaf() == Some(expected);
     if let Some(verified) = verified {
@@ -291,7 +316,7 @@ mod tests {
         let pin = ViewPin {
             host: "mac.invalid".into(),
             port: 7701,
-            fingerprint: [2; 32],
+            fingerprint: Some([2; 32]),
             verified: std::cell::Cell::new(Some(tx)),
         };
         let check = |view, host, port, digest| verify_pin(view, host, port, || Some([digest; 32]));
@@ -308,6 +333,16 @@ mod tests {
             verify_pin(Some(&pin), "mac.invalid", 7701, || None),
             Some(false)
         );
+    }
+
+    #[test]
+    fn tailscale_uses_default_validation_even_when_a_room_trusts_the_same_host() {
+        let host = "mac.tail42.ts.net";
+        pin(host, 443, [9; 32]);
+        let system = ViewPin::new(ViewTrust::System);
+        assert_eq!(verify_pin(Some(&system), host, 443, || Some([9; 32])), None);
+        assert_eq!(verify_pin(Some(&system), host, 443, || None), None);
+        assert_eq!(verify_pin(None, host, 443, || Some([9; 32])), Some(true));
     }
 
     #[test]

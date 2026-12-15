@@ -10,11 +10,11 @@
     autoTitle: string;
     pickView: (mode: ViewMode | null) => void;
   } = $props();
-  const VIEW_LABEL: Record<ViewMode, string> = { grid: 'Grid', vertical: 'Vertical', json: 'JSON' };
+  const VIEW_LABEL: Record<ViewMode, string> = { grid: 'Grid', vertical: 'Record', json: 'JSON' };
   function phoneViews(e: MouseEvent): void {
     ctxMenu.show(e, [
       ...(['grid', 'vertical', 'json'] as const).map(m => ({
-        label: m === 'vertical' ? 'Vertical · one record at a time' : VIEW_LABEL[m],
+        label: m === 'vertical' ? 'Record · one row at a time' : VIEW_LABEL[m],
         checked: mode === m,
         action: () => pickView(m),
       })),
@@ -23,7 +23,7 @@
   }
 </script>
 
-{#if viewport.isPhone}
+{#if viewport.navDrawer}
   <button class="btn small phone-views" aria-label="Result view: {VIEW_LABEL[mode]}" aria-haspopup="menu" onclick={phoneViews}>
     {VIEW_LABEL[mode]} <Icon name="chevronDown" size={12} />
   </button>
@@ -31,7 +31,7 @@
 <div class="view-seg" title={modeReason}>
   <div class="view-tabs" role="group" aria-label="Result view">
     <button class="vs" class:on={mode === 'grid'} aria-pressed={mode === 'grid'} onclick={() => pickView('grid')} title="Columnar grid">Grid</button>
-    <button class="vs" class:on={mode === 'vertical'} aria-pressed={mode === 'vertical'} onclick={() => pickView('vertical')} title="One record per block (field: value)">Vertical</button>
+    <button class="vs" class:on={mode === 'vertical'} aria-pressed={mode === 'vertical'} onclick={() => pickView('vertical')} title="One record per block (field: value)">Record</button>
     <button class="vs" class:on={mode === 'json'} aria-pressed={mode === 'json'} onclick={() => pickView('json')} title="One JSON object per row">JSON</button>
   </div>
   {#if showAutoChip}

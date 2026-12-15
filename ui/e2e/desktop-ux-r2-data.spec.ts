@@ -163,7 +163,7 @@ for (const variant of variants) test(`Loaded data workbenches ${variant.name}`, 
   await editor.fill('SELECT id, customer, notes FROM customers LIMIT 20');
   await page.getByRole('button',{name:/^Run\s+⌘/}).click();
   await expect(page.getByText('Example customer',{exact:true})).toBeVisible();
-  if (variant.name === 'phone') await page.getByRole('group',{name:'Result view'}).getByRole('button',{name:'Vertical',exact:true}).click();
+  if (variant.name === 'phone') await page.getByRole('group',{name:'Result view'}).getByRole('button',{name:'Record',exact:true}).click();
   await page.getByText('Example customer',{exact:true}).scrollIntoViewIfNeeded();
   await shot('database');
 

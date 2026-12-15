@@ -18,7 +18,6 @@
   import { loadFlag } from '../../lib/stores/dbPrefs.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
-  import { envTone } from '../../lib/status';
   import LoadState from '../../lib/components/LoadState.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import SchemaTree from './SchemaTree.svelte';
@@ -35,8 +34,8 @@
   import { editorBar } from './workbenchBar.svelte';
   import { comparePin, toggleCompare } from './comparePin.svelte';
   import { closeDbWithGuard } from '../../lib/database/conn-close';
-  import { connectionState, followTabs } from './workbenchTargets';
-  import { databaseName } from '../../lib/database/connectionTarget';
+  import { connectionState, followTabs, isProdConn, isGuardedConn, envBadge, type EnvGuarded } from './workbenchTargets';
+  import { databaseName, hostOf } from '../../lib/database/connectionTarget';
   import { targetLabels } from './targetLabels';
   import ConnectionTabActions from './ConnectionTabActions.svelte';
   import CompactTargets from './CompactTargets.svelte';
@@ -479,20 +478,6 @@
     else { database.activePane = null; if (!database.selectedConnId && database.openConnIds.length > 0) void database.openConnection(database.openConnIds[0]); }
   }
 
-  // ── Environment guardrail (danger styling) ─────────────────────────────────
-  // Prod connections are dangerous; read-only are locked. Both get a badge, and
-  // the selected one draws a red rail down the main area as a constant reminder.
-  // Structural pick so broker clusters (same guard fields) share the badges.
-  type EnvGuarded = Pick<Connection, 'environment' | 'read_only'>;
-  const isProdConn = (c: EnvGuarded): boolean => c.environment === 'prod';
-  const isGuardedConn = (c: EnvGuarded): boolean => c.environment === 'prod' || c.read_only;
-  // Whether a row gets the shared <EnvBadge> — the same rule as Brokers /
-  // Kubernetes / AWS: prod and staging are badged, and so is read-only (RO);
-  // dev (the default) stays unbadged. Uses `envTone` so env aliases agree with
-  // the badge itself.
-  function envBadge(c: EnvGuarded): boolean {
-    return envTone(c.environment).key !== 'dev' || c.read_only;
-  }
   const activeGuarded = $derived<EnvGuarded | null>(
     activeCluster ?? (activeSsh ? sshConn(activeSsh.connId) : database.selectedConn),
   );
@@ -523,11 +508,11 @@
     {#if database.selectedConn && database.activePane === null}
       <span class="db-conn-state" data-testid="db-conn-state" title={connState.tip}>
         <span class="db-word {connState.tone}">
-          {#if viewport.isPhone && connState.tone === 'success'}<Icon name="check" size={14} /><span class="sr-only">{connState.word}</span>
+          {#if viewport.navDrawer && connState.tone === 'success'}<Icon name="check" size={14} /><span class="sr-only">{connState.word}</span>
           {:else}{connState.word}{/if}
         </span>
         {#if connState.detail}<span class="db-sub ellipsis">{connState.tone === 'danger' ? '—' : '·'} {connState.detail}</span>{/if}
-        {#if connState.tone === 'danger' && !viewport.isPhone}
+        {#if connState.tone === 'danger' && !viewport.navDrawer}
           <!-- Can't connect: this one line says it; the raw error and the ways
                to fix it (Diagnose, Edit connection) are behind Details. (A
                phone's header has no room: the details card shows under it.) -->
@@ -604,7 +589,7 @@
         <CompactTargets {labels} {openConns} {sshConn} {openCluster} {connMenu} {clusterMenu} {sshMenu} onlibrary={showConnections} />
       {:else}
       <!-- Each column holds a tab and separate actions. Only tabs belong to the tablist. -->
-      <div class="conn-tabs" style:--columns={allWorkbenchTabs.length} bind:this={connTabsEl}>
+      <div class="conn-tabs" class:solo={allWorkbenchTabs.length === 1 && openConns.length === 1} style:--columns={allWorkbenchTabs.length} bind:this={connTabsEl}>
         <div class="conn-tablist" role="tablist" aria-label="Open connections" tabindex="-1" onkeydown={onTabKey}><!-- ui-guards: allow — closable document tabs with status and per-tab controls -->
         {#each openConns as c (c.id)}
           {@const st = database.connStatus.get(c.id)}
@@ -615,6 +600,9 @@
             <button class="conn-tab-main" role="tab" aria-selected={on} aria-describedby={stText ? `conn-st-${c.id}` : undefined} tabindex={connTabStop(on, `db:${c.id}`)} onclick={() => database.openConnection(c.id)} title="{labels.get(c.id)} — right-click to open beside agents">
               <span class="conn-tab-glyph {c.kind}"><Icon name={engineGlyph(c.kind)} size={12} /></span>
               <span class="conn-tab-name ellipsis">{labels.get(c.id)}</span>
+              {#if allWorkbenchTabs.length === 1}
+                <span class="desk-host ellipsis" dir="auto">{KIND_LABEL[c.kind]} · {hostOf(c)}</span>
+              {/if}
               {#if envBadge(c)}<EnvBadge env={c.environment} readOnly={c.read_only} />{/if}
             </button>
             {#if stText}<span id="conn-st-{c.id}" class="sr-only">{stText}</span>{/if}
@@ -684,7 +672,7 @@
            agent panel side-by-side, separated by a draggable, persisted divider. -->
       <div class="main-split" class:assist-open={database.assistOpen}>
         <div class="main-body">
-          {#if errDetails || viewport.isPhone}<DbConnErrorBanner onedit={editableConn(database.selectedConn)} onretry={viewport.isPhone ? retryConn : undefined} {retrying} />{/if}
+          {#if errDetails || viewport.navDrawer}<DbConnErrorBanner onedit={editableConn(database.selectedConn)} onretry={viewport.navDrawer ? retryConn : undefined} {retrying} />{/if}
           {#key database.accessRevision}
           {#if comparePin.value !== null}
             <LazyMount lazy={ConnectionComparisonLazy} what="the comparison view" variant="panel">
@@ -906,6 +894,10 @@
     scrollbar-width: none;
     flex-shrink: 0;
   }
+  .conn-tabs.solo { grid-template-columns: minmax(0, 1fr); background: var(--surface); }
+  .solo .conn-tab.active { background: transparent; border: none; max-width: none; min-inline-size: 0; }
+  .solo .conn-tab-main { flex: 1; }
+  .desk-host { margin-inline-start: auto; color: var(--text-dim); font-size: var(--fs-s); font-weight: 400; }
   .conn-tabs::-webkit-scrollbar {
     display: none;
   }

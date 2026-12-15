@@ -69,6 +69,7 @@ test('F7: Help guides unify project/workspace/session/thread/report/group/occurr
   }
 
   const connections = sections.get('connections')!.raw;
-  assert.ok(connections.includes('Double-click, press `Enter`, or choose **Open**'), 'connections.md matches single-click inspect / double-click open behavior');
-  assert.ok(!connections.includes('Click a **database** row to open it'), 'connections.md removes stale single-click-connects copy');
+  assert.ok(connections.includes('Click or tap a row once to open it'), 'connections.md explains Quick open');
+  assert.ok(connections.includes('info button to inspect'), 'connections.md shows how to inspect without connecting');
+  assert.ok(!connections.includes('Double-click, press'), 'connections.md removes stale double-click guidance');
 });

@@ -644,6 +644,7 @@ impl Rig {
             files: Vec::new(),
             continue_thread: None,
             handoff: None,
+            access_mode: None,
             read_only: false,
             timeout: None,
             no_progress: None,
@@ -1490,4 +1491,25 @@ async fn a_steps_sub_agents_are_reported_as_activity() {
         "{rows:?}"
     );
     assert!(rows.iter().any(|a| a.pending_tasks == 1), "{rows:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn step_access_applies_to_fresh_threads_only() {
+    use otto_core::agent_runtime::RuntimeAccessMode::*;
+    let rig = Rig::new(true).await;
+    let runner = rig.runner();
+    for mode in [FullAccess, ApprovalRequired, AutoAcceptEdits] {
+        let mut t = rig.turn("claude", &fake(&["reply one"]));
+        t.access_mode = Some(mode);
+        let (first, _) = run(&runner, t).await;
+        assert_eq!(first.error, None);
+        let id = first.thread_id;
+        assert_eq!(rig.rt.get(&id).await.unwrap().access_mode, mode);
+        let mut next = rig.turn("claude", &fake(&["reply two"]));
+        next.continue_thread = Some(id.clone());
+        next.access_mode = Some(FullAccess);
+        let (out, _) = run(&runner, next).await;
+        assert_eq!(out.error, None);
+        assert_eq!(rig.rt.get(&id).await.unwrap().access_mode, mode);
+    }
 }

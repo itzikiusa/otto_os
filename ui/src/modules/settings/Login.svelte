@@ -3,7 +3,7 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { ApiError, daemonOrigin } from '../../lib/api/client';
 
-  let { onremote }: { onremote?: () => void } = $props();
+  let { onremote }: { onremote?: (event: MouseEvent) => void } = $props();
 
   let username = $state('');
   let password = $state('');

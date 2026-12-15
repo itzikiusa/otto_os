@@ -23,6 +23,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { formatUsd } from '../../lib/metric-format';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -114,6 +115,10 @@
   );
   const recovering = $derived(!!usage.status?.enabled && !usage.status.available && !!usage.status.outage_since);
   const showScope = $derived(view !== 'otto' && (!!usage.status?.available || (!reportView && recovering && !!usage.summary)));
+  // Keep the reading row and toolbar in their final positions while the
+  // status and summary requests settle independently on a cold visit.
+  const opening = $derived(canView && view === 'overview' && !settledScope &&
+    ((!usage.status && !usage.statusError) || (showScope && busy)));
   const scopeStatus = $derived(scopeMismatch
     ? `${!admin || settledScope?.ottoOnly === usage.ottoOnly ? usage.days + 'd' : requestedScopeLabel} ${busy ? 'loading…' : failure ? 'failed' : 'requested'}`
     : busy ? 'Refreshing…'
@@ -122,7 +127,7 @@
   const subtitle = $derived.by(() => {
     // Keep the scope with the numbers. The header truncates on phones and
     // the session filter does not apply to provider limits.
-    if (showScope) return;
+    if (showScope || opening) return;
     if (view === 'overview') return admin ? 'Token activity and remaining plan limits' : 'Token activity in your sessions';
   });
   let overview = $state<UsageOverview | undefined>();
@@ -291,7 +296,7 @@
 {/snippet}
 
 <div class="usage">
-  <PageHeader {title} {crumbs} {subtitle} tabs={showScope ? usageTabs : undefined} tabsPlacement="inline" more={view === 'otto' ? undefined : moreItems}>
+  <PageHeader {title} {crumbs} {subtitle} tabs={showScope || opening ? usageTabs : undefined} tabsPlacement="inline" more={view === 'otto' ? undefined : moreItems}>
     {#snippet actions()}
       {#if canView}<CustomizeViewButton {...customization} />{/if}
       {#if showScope && pinned.includes('refresh')}
@@ -307,7 +312,9 @@
     {/snippet}
   </PageHeader>
 
-  {#if showScope && settledScope}
+  {#if opening}
+    <div class="reading"><Skeleton rows={1} height={22} announce={false} /></div>
+  {:else if showScope && settledScope}
     <div class="reading" class:issue={!!failure && !busy} data-testid="usage-export-summary">
       {#if !reportView && (usage.summary?.total_events || usage.summary?.total_tokens)}
         <div class="segmented metric" role="group" aria-label="Chart shows">
@@ -388,7 +395,7 @@
       {#if !usage.status}
         <!-- Status unknown (loading, or /usage/status failed): never fall through to
              the "Install ClickHouse" prompt — a failed load is not "not installed". -->
-        <LoadState what="usage" variant="page" rows={6} loading={usage.loading || !usage.statusError} error={usage.statusError} empty onretry={() => reportView ? usage.loadStatus() : usage.loadAll()} />
+        <LoadState what="usage" variant="panel" rows={4} loading={usage.loading || !usage.statusError} error={usage.statusError} empty onretry={() => reportView ? usage.loadStatus() : usage.loadAll()} />
       {:else if recovering}
         <LoadState what="usage" variant="page" loading={usage.loading} error="Usage database unavailable. Otto is retrying." empty onretry={() => reportView ? usage.loadStatus() : usage.loadAll()} />
       {:else if !usage.status.available && !admin}
@@ -452,7 +459,7 @@
     justify-content: space-between;
     gap: var(--sp-3);
     padding-inline: var(--sp-6);
-    min-block-size: 42px;
+    min-block-size: 48px;
     flex-shrink: 0;
     background: var(--surface);
     border-block-end: 1px solid var(--separator);

@@ -31,62 +31,41 @@
   // and `tray` webviews render only BarHost / TrayPage, so they no longer parse
   // and compile the entire app — and start its global timers — at launch.
   // One promise per chunk, so re-renders never re-import.
-  let shellChunk: Promise<typeof import('./shell/App.svelte')> | null = null;
-  let onboardingChunk: Promise<typeof import('./modules/settings/Onboarding.svelte')> | null = null;
-  let loginChunk: Promise<typeof import('./modules/settings/Login.svelte')> | null = null;
+  function once<T>(load: () => Promise<T>) {
+    let pending: Promise<T> | undefined;
+    return () => pending ??= load();
+  }
   let Remote = $state.raw<typeof import('./modules/settings/RemoteComputers.svelte').default | null>(null);
-  async function openRemote(): Promise<void> {
+  async function openRemote(event: MouseEvent): Promise<void> {
+    // WebKit does not focus a clicked button. Preserve the trigger through
+    // a cold settings import so dismissing the sheet returns to it.
+    (event.currentTarget as HTMLButtonElement).focus({ preventScroll: true });
     try {
       Remote = (await import('./modules/settings/RemoteComputers.svelte')).default;
     } catch {
       toasts.error('Couldn’t load remote computers', 'Check your connection and try again.');
     }
   }
-  let roomChunk: Promise<typeof import('./modules/rooms/RoomGuest.svelte')> | null = null;
-  let hostRoomChunk: Promise<typeof import('./modules/rooms/RoomHost.svelte')> | null = null;
-  let shareChunk: Promise<[
-    typeof import('./modules/share/SharePage.svelte'),
-    typeof import('./lib/components/ContextMenu.svelte'),
-    typeof import('./lib/components/ConfirmDialog.svelte'),
-  ]> | null = null;
-  let pairChunk: Promise<typeof import('./modules/phone/PairPage.svelte')> | null = null;
-  let ideGuestChunk: Promise<[
-     ReturnType<typeof loadPage> extends Promise<infer P> ? P : never,
-    typeof import('./lib/components/ContextMenu.svelte'),
-    typeof import('./lib/components/ConfirmDialog.svelte'),
-  ]> | null = null;
-  let barChunk: Promise<typeof import('./modules/desktop/BarHost.svelte')> | null = null;
-  let trayChunk: Promise<typeof import('./modules/desktop/TrayPage.svelte')> | null = null;
-  let clipChunk: Promise<typeof import('./modules/clipboard/ClipboardPanel.svelte')> | null = null;
-  // Mount the shell as soon as its chunk resolves while the initial route chunk
-  // loads in parallel — don't block shell mount on `preloadRoute`.
-  // `untrack`: the template's `{#await shell()}` must not depend on the route
-  // — a sidebar switch re-running it is how the shell used to remount.
-  const shell = () =>
-    (shellChunk ??= (() => {
-      void preloadRoute(untrack(() => router.parts)).catch(() => {});
-      return import('./shell/App.svelte');
-    })());
-  const onboarding = () => (onboardingChunk ??= import('./modules/settings/Onboarding.svelte'));
-  const login = () => (loginChunk ??= import('./modules/settings/Login.svelte'));
-  const room = () => (roomChunk ??= import('./modules/rooms/RoomGuest.svelte'));
-  const hostRoom = () => (hostRoomChunk ??= import('./modules/rooms/RoomHost.svelte'));
-  const share = () =>
-    (shareChunk ??= Promise.all([
-      import('./modules/share/SharePage.svelte'),
-      import('./lib/components/ContextMenu.svelte'),
-      import('./lib/components/ConfirmDialog.svelte'),
-    ]));
-  const pair = () => (pairChunk ??= import('./modules/phone/PairPage.svelte'));
-  const ideGuest = () =>
-    (ideGuestChunk ??= Promise.all([
-      loadPage('ide'),
-      import('./lib/components/ContextMenu.svelte'),
-      import('./lib/components/ConfirmDialog.svelte'),
-    ]));
-  const barHost = () => (barChunk ??= import('./modules/desktop/BarHost.svelte'));
-  const trayPage = () => (trayChunk ??= import('./modules/desktop/TrayPage.svelte'));
-  const clipPanel = () => (clipChunk ??= import('./modules/clipboard/ClipboardPanel.svelte'));
+  // Keep route changes out of the await block so the shell stays mounted.
+  const shell = once(() => {
+    void preloadRoute(untrack(() => router.parts)).catch(() => {});
+    return import('./shell/App.svelte');
+  });
+  const onboarding = once(() => import('./modules/settings/Onboarding.svelte'));
+  const login = once(() => import('./modules/settings/Login.svelte'));
+  const room = once(() => import('./modules/rooms/RoomGuest.svelte'));
+  const hostRoom = once(() => import('./modules/rooms/RoomHost.svelte'));
+  const withGuestDialogs = <T,>(page: Promise<T>) => Promise.all([
+    page,
+    import('./lib/components/ContextMenu.svelte'),
+    import('./lib/components/ConfirmDialog.svelte'),
+  ]);
+  const share = once(() => withGuestDialogs(import('./modules/share/SharePage.svelte')));
+  const pair = once(() => import('./modules/phone/PairPage.svelte'));
+  const ideGuest = once(() => withGuestDialogs(loadPage('ide')));
+  const barHost = once(() => import('./modules/desktop/BarHost.svelte'));
+  const trayPage = once(() => import('./modules/desktop/TrayPage.svelte'));
+  const clipPanel = once(() => import('./modules/clipboard/ClipboardPanel.svelte'));
 
   // Capability-token IDE guest link (`#/ide?collab=<roomId>&token=<inviteToken>`):
   // invited teammates have no owner account, so bypass login/onboarding and
@@ -245,7 +224,7 @@
 {:else if auth.phase === 'loading' && isEmbedded}
   <!-- The side-by-side pane boots under its host's loading cover: no second
        "Otto" splash inside the pane. -->
-  <div class="boot" aria-busy="true"></div>
+  {@render chunkWait()}
 {:else if auth.phase === 'loading'}
   <div class="boot">
     <div class="boot-mark">Otto</div>
@@ -322,21 +301,20 @@
     letter-spacing: -0.01em;
     color: var(--text);
   }
-  .boot-sub {
-    font-size: var(--fs-m);
+  .boot-sub, .boot-hint {
     color: var(--text-dim);
-    max-inline-size: 100%;
-    padding-inline: 16px;
     text-align: center;
     overflow-wrap: anywhere;
+  }
+  .boot-sub {
+    font-size: var(--fs-m);
+    max-inline-size: 100%;
+    padding-inline: 16px;
   }
   .boot-hint {
     max-width: 420px;
     padding-inline: 24px;
-    text-align: center;
     font-size: var(--fs-s);
-    color: var(--text-dim);
-    overflow-wrap: anywhere;
   }
   .boot-actions {
     display: flex;

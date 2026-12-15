@@ -113,6 +113,7 @@ pub(in crate::workflow_engine) async fn admit(
         input,
         &files,
         &rs,
+        run_set.as_ref(),
         prior_nodes,
     )
     .await?;
@@ -231,6 +232,7 @@ async fn isolate_repos(
     input: Value,
     files: &crate::workflow_context::RunContextFiles,
     rs: &RunState,
+    run_set: Option<&HashSet<String>>,
     prior_nodes: Option<&[NodeRunState]>,
 ) -> Option<Value> {
     // The run's Base branch (from the input) is the fallback for a declared
@@ -283,27 +285,25 @@ async fn isolate_repos(
         run_base_hint.as_deref(),
     )
     .await;
-    // Put the work on a clean, ISOLATED checkout of the BASE branch: for a repo
-    // we'd otherwise operate on in the user's own working copy, cut a dedicated
-    // linked worktree from `base` under the data dir and repoint the entry at
-    // it — so agent steps never run on whatever branch the user's checkout
-    // happens to be on. Best-effort + SAFE (only creates a new worktree under
-    // data_dir; never touches the user's checkout). Returns the primary
-    // provisioned worktree to adopt as the run's working directory.
-    // Fetch + fast-forward (where safe) every branch the run names BEFORE
-    // cutting worktrees: a PR base/head that exists only on the remote must
-    // resolve, and a stale local base must not seed the worktree.
-    // A run that names its PR only by number (Slack `PR: 15`) learns the
-    // PR's head + base from the provider: the base becomes the entry's base
-    // unless one was given explicitly, and both branches are synced below.
+    // Sync and pin remote refs before provisioning isolated worktrees.
+    // Review retries also need the skipped Checkout step's original snapshot.
     let mut prs = run::refs::lookup_run_prs(ctx, user, &entries, input.get("pr")).await;
     let pr_branch =
         otto_workflows::run_refs::apply_prs(&mut entries, &prs, run_base_hint.is_some(), &input);
     let synced = sync_run_branches(ctx, &entries, pr_branch.as_deref(), &prs).await;
     run::refs::pin_pr_heads(ctx, &mut prs).await;
+    let snapshots = otto_workflows::review_retry::snapshots(
+        &workflow.graph,
+        run_set,
+        prior_nodes,
+        &entries,
+        &mut prs,
+    );
+    let (provisioned_cwd, mut isolation_failures) = match snapshots {
+        Ok(retry) => provision_wf_worktrees(ctx, run_id, &mut entries, &synced, &retry).await,
+        Err(error) => (None, vec![error]),
+    };
     let input = otto_workflows::run_refs::publish_prs(input, &prs, pr_branch.as_deref(), files);
-    let (provisioned_cwd, mut isolation_failures) =
-        provision_wf_worktrees(ctx, run_id, &mut entries, &synced).await;
     // A re-review must not silently score cached refs after a failed refresh.
     if input
         .get(otto_workflows::rereview::PREVIOUS_RUN_KEY)

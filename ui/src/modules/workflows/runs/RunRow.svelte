@@ -10,10 +10,12 @@
     unread: boolean;
     now: number;
     focused?: boolean;
+    selected?: boolean;
     onopen: (run: InboxRun) => void;
+    ondetail: (run: InboxRun) => void;
     menu?: (run: InboxRun) => MenuItem[];
   }
-  let { run, unread, now, focused = false, onopen, menu }: Props = $props();
+  let { run, unread, now, focused = false, selected = false, onopen, ondetail, menu }: Props = $props();
 
   const w = $derived(run.overview ? runWord(run.overview, { startedAt: run.startedAt, now }) : runWord({ state: run.state, attention: [] }, { startedAt: run.startedAt, now, raw: run.status }));
   const word = $derived(run.state === 'succeeded' && !unread ? null : w.word);
@@ -21,7 +23,7 @@
   const link = $derived(originLink(run.origin));
   const menuItems = $derived(menu?.(run) ?? []);
   const primaryAction = $derived(
-    menuItems.find((m) => !m.separator && typeof m.label === 'string' && /stop run|run again/i.test(m.label)),
+    menuItems.find((m) => !m.separator && typeof m.label === 'string' && (inboxFold(run.state) === 'recent' ? /^Run again/ : /^Stop run/).test(m.label)),
   );
   const isRunning = $derived(run.state === 'running' || run.state === 'waiting');
   const progressPct = $derived.by(() => {
@@ -33,7 +35,7 @@
   function openMenu(e: MouseEvent): void {
     e.preventDefault();
     ctxMenu.show(e, [
-      { label: 'Open', icon: 'external', action: () => onopen(run) },
+      { label: 'Open', icon: 'external', action: () => ondetail(run) },
       ...(link ? [{ label: link.label, icon: 'external' as const, action: () => void openExternal(link.url) }] : []),
       ...menuItems,
     ]);
@@ -46,7 +48,7 @@
     {word}
     tone={word ? w.tone : ''}
     {time}
-    onPage
+    {selected} onPage
     strong={inboxFold(run.state) === 'needs' || unread}
     tip={run.overview?.headline}
     onclick={() => onopen(run)}
@@ -67,7 +69,7 @@
       {#if link}
         <button
           type="button"
-          class="icon-btn reveal-on-hover"
+          class="icon-btn reveal-on-hover extra-action"
           aria-label={link.label}
           title={link.label}
           onclick={(e) => { e.stopPropagation(); void openExternal(link.url); }}
@@ -78,7 +80,7 @@
         {@const actLabel = primaryAction.label}
         <button
           type="button"
-          class="icon-btn reveal-on-hover"
+          class="icon-btn reveal-on-hover extra-action"
           aria-label={actLabel}
           title={actLabel}
           onclick={(e) => { e.stopPropagation(); act.action?.(); }}
@@ -96,8 +98,12 @@
 </div>
 
 <style>
+  @media (max-width: 640px) { .run-row .extra-action { display: none; } }
   .run-row { border-block-end: 1px solid var(--separator); }
   .run-row :global(.tr-row) { border-radius: 0; }
+  .run-row :global(.tr-row.selected) { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent-solid); }
+  .run-row :global(.tr-row.selected .tr-title) { color: var(--accent-text); }
+  .run-row[data-state='failed'] :global(.tr-status) { color: var(--danger); }
   .run-row.kbd-focus :global(.tr-row),
   .run-row:has(:global(.tr-main:focus-visible)) :global(.tr-row) { background: var(--accent-soft); }
   .run-row.kbd-focus :global(.tr-title),

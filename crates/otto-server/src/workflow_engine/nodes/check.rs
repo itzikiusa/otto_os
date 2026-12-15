@@ -69,6 +69,9 @@ pub(in crate::workflow_engine) async fn execute(
         let mut n = node.clone();
         n.name = label.into();
         n.params = json!({"effort": cp.effort, "timeout_s": 1800, "check_phase": phase});
+        if let Some(mode) = node.params.get("access_mode") {
+            n.params["access_mode"] = mode.clone();
+        }
         let provider = cp.provider.as_deref().unwrap_or(&env.default_provider);
         let (wf, model, cwd) = (&env.wf_name, cp.model.as_deref(), &env.run_cwd);
         let (reply, _) = Box::pin(run_node_agent(

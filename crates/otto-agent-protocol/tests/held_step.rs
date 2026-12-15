@@ -118,6 +118,7 @@ fn turn(root: &Path, prompt: &str) -> StepTurn {
         files: Vec::new(),
         continue_thread: None,
         handoff: None,
+        access_mode: None,
         read_only: false,
         timeout: None,
         no_progress: None,

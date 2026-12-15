@@ -28,6 +28,27 @@ You can also choose **Connect to another Otto…** from the machine gauge,
 sign-in screen or connection error screen. The last two entry points work
 without a local account session and never show saved addresses.
 
+### Connect two Macs over Tailscale
+
+Sign in to Tailscale on both Macs using the same tailnet. The Macs can be on different networks. Choose one of these routes.
+
+**Direct IP works with DNS off**
+
+1. On the destination Mac, check **Settings → Daemon**. A direct connection requires the network listener, which also accepts connections on other interfaces. Enable it only on trusted networks.
+2. Open **Settings → Remote computers → Find a Mac on Tailscale** on the destination. Copy its Tailscale IP address with the active listener port and its SHA-256 fingerprint.
+3. On the connecting Mac, paste the address or pick **Direct IP** from the list of online Macs. The picker suggests port 7701. Use the actual port shown on the destination. Choose **Pair and open…** and verify the fingerprint. This route requires no DNS preference changes.
+
+**Tailscale Serve uses a name and a private window**
+
+1. Check that the destination’s Tailscale name resolves on the connecting Mac.
+2. On the Mac you want to open, go to **Settings → Phone access**. Turn on serving and copy the **HTTPS** address. The same address works for another Mac. Leave the LAN listener off if you only need Serve.
+3. On the connecting Mac, open **Settings → Remote computers → Find a Mac on Tailscale**. Check the connection and DNS status. Select the remote Mac or paste its address, such as `https://studio.tail42.ts.net`.
+4. Choose **Open in Otto…**, confirm the exact destination and sign in there. WebKit verifies the Serve certificate using macOS trust. The window is private. It receives no local token and does not save a fingerprint.
+
+**If the name does not resolve**, check that both Macs are connected. Check MagicDNS in the tailnet admin console and the Tailscale DNS preference on the connecting Mac. The setup panel can copy the command to accept tailnet DNS settings. It never runs that command for you. Choose **Check again** after making a change.
+
+**If the certificate mismatches**, check which address you used. Serve on the default HTTPS port has its own certificate. The Daemon fingerprint is for direct listener addresses such as an IP on port 7701. Saved pairs keep their pin and Otto never retries a mismatched pair with verification disabled. If the certificate matches but the page times out, check serving on the destination and retry. The handshake and the first page load have separate time limits.
+
 ### Pair a Mac on your LAN
 
 1. On the destination Mac, open **Settings → Daemon**. If needed, enable

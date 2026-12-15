@@ -165,8 +165,13 @@
     }
   }
 
-  const kinds = $derived(new Set(wf?.graph.nodes.flatMap((n) => [n.kind, ...(((n.params as { steps?: { kind?: string }[] } | null)?.steps ?? []).map((s) => s?.kind ?? ''))]) ?? []));
+  import { THREAD_KINDS, loopSteps } from '../inspector/util';
+  import type { WorkflowThreadOptions } from '../../../lib/api/types';
+  const steps = $derived(wf?.graph.nodes.flatMap(n => n.kind === 'loop' ? [n, ...loopSteps(n)] : [n]) ?? []);
+  const kinds = $derived(new Set(steps.map(step => step?.kind)));
   let reviewMode = $state<'' | ReviewMode>('');
+  const fullAccess = $derived(steps.some(step => THREAD_KINDS.includes(step?.kind)
+    && ((step.params as WorkflowThreadOptions | null)?.access_mode ?? 'full-access') === 'full-access'));
   const touches = $derived(wf ? graphSideEffects(wf.graph) : []);
   const fixedDest = $derived(resultDestinations(trigger));
   const payloadDest = $derived(resultDestinations(input));
@@ -328,6 +333,9 @@
     {/if}
 
     <div class="sr-will">
+      {#if fullAccess}
+        <p><Icon name="shieldOff" size={13} />New threads with Full access can run commands and edit files without asking. Change access in the step settings.</p>
+      {/if}
       <strong>This run will</strong>
       {#each touches as t, i (`${t.nodeId}:${i}`)}
         <p class:danger={t.danger}><Icon name="external" size={12} />{t.summary}</p>

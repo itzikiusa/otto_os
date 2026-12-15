@@ -130,7 +130,7 @@
 <div class="as-conv" role="radiogroup" aria-labelledby="{ids}-conv" data-testid="wf-continue-from">
   <label class="as-radio">
     <input type="radio" name="{ids}-conv" checked={!from} onchange={() => set('continue_from', undefined)} />
-    <span><span>New thread</span><span class="node-hint">Starts clean, like every step today.</span></span>
+    <span><span>New thread</span><span class="node-hint">Starts with a fresh conversation.</span></span>
   </label>
   <label class="as-radio" class:off={eligible.length === 0}>
     <input type="radio" name="{ids}-conv" checked={!!from} disabled={eligible.length === 0} onchange={() => set('continue_from', eligible[0]?.node.id)} />
