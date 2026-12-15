@@ -1,20 +1,20 @@
 //! A paired Otto runs as a web client in an isolated WebKit profile. No local
 //! API URL, login, Tauri bridge or privileged shell capability travels with it.
 
+mod connection;
 pub mod pane;
 use crate::room_trust;
+use connection::{allowed, UNREACHABLE};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::webview::{NewWindowResponse, PageLoadEvent};
+use tauri::webview::NewWindowResponse;
 use tauri::{Url, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
 
 static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
 const PREPARE: &str = "Otto couldn’t prepare an isolated view.";
-const UNREACHABLE: &str = "Couldn’t verify this computer. Check the address, network listener and connection, then try again.";
-const CHANGED: &str = "Certificate mismatch. Check the fingerprint on the other Mac. If it changed intentionally, forget the saved computer before pairing again.";
 
 fn destination(origin: &str) -> Option<Url> {
     let url = Url::parse(origin).ok()?;
@@ -35,13 +35,6 @@ fn destination(origin: &str) -> Option<Url> {
         return None;
     }
     Some(url)
-}
-
-fn allowed(source: &Url, target: &Url) -> bool {
-    target.origin() == source.origin()
-        && target.scheme() == "https"
-        && target.username().is_empty()
-        && target.password().is_none()
 }
 
 fn validate_caller(webview: &tauri::Webview) -> Result<(), String> {
@@ -170,7 +163,7 @@ pub async fn open_remote_otto(
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .on_download(|_, _| false)
         .on_page_load(move |_, payload| {
-            if payload.event() == PageLoadEvent::Finished && allowed(&page, payload.url()) {
+            if connection::committed(&page, payload.url(), payload.event()) {
                 if let Some(tx) = finished.lock().unwrap_or_else(|p| p.into_inner()).take() {
                     let _ = tx.send(());
                 }
@@ -206,14 +199,7 @@ pub async fn open_remote_otto(
             .map_err(|_| PREPARE)?;
         ready.await.map_err(|_| PREPARE)?.ok_or(PREPARE)?;
         window.navigate(url).map_err(|_| UNREACHABLE)?;
-        tokio::time::timeout(Duration::from_secs(15), async {
-            if !verified.await.map_err(|_| UNREACHABLE)? {
-                return Err(CHANGED);
-            }
-            loaded.await.map_err(|_| UNREACHABLE)
-        })
-        .await
-        .map_err(|_| UNREACHABLE)??;
+        connection::wait(verified, loaded).await?;
         window.show().map_err(|_| PREPARE)?;
         let _ = window.set_focus();
         Ok(())

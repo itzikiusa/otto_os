@@ -99,7 +99,7 @@ pub async fn open_remote_pane(
         .on_download(|_, _| false)
         .on_navigation(move |next| allowed(&navigation, next))
         .on_page_load(move |_, payload| {
-            if payload.event() == PageLoadEvent::Finished && allowed(&page, payload.url()) {
+            if connection::committed(&page, payload.url(), payload.event()) {
                 if let Some(tx) = done.lock().unwrap_or_else(|p| p.into_inner()).take() {
                     let _ = tx.send(());
                 }
@@ -126,14 +126,7 @@ pub async fn open_remote_pane(
         .map_err(|_| PREPARE)?;
         ready.await.map_err(|_| PREPARE)?.ok_or(PREPARE)?;
         view.navigate(url).map_err(|_| UNREACHABLE)?;
-        tokio::time::timeout(Duration::from_secs(15), async {
-            if !verified.await.map_err(|_| UNREACHABLE)? {
-                return Err(CHANGED);
-            }
-            loaded.await.map_err(|_| UNREACHABLE)
-        })
-        .await
-        .map_err(|_| UNREACHABLE)??;
+        connection::wait(verified, loaded).await?;
         view.show().map_err(|_| PREPARE)?;
         Ok(())
     }

@@ -63,6 +63,12 @@ indicates a local preference. It does not confirm that you’re signed in.
   Verify the address and fingerprint on the destination Mac before forgetting
   and pairing again after an intentional certificate change.
 
+Desktop pairing opens the view as soon as WebKit verifies the pinned certificate
+and starts displaying a page from that HTTPS origin. Slow images and other
+resources can finish afterward. If Otto receives no certificate, check the
+address, port, and network route. If the certificate matches but no page opens,
+check the network listener and any redirects to a different origin.
+
 ### Switch computers in Sessions or Threads
 
 In Otto desktop, open **Agents** and choose the computer icon beside the
