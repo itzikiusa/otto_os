@@ -450,8 +450,23 @@ async fn one_inline_post_failing_of_two_is_a_partial_delivery() {
 /// A repeat review with two accepted prior claims and three new warnings.
 /// The only network peer is the mock forge, including the discussion read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::disallowed_methods)]
 async fn goals_only_repeat_review_scores_and_posts_only_verified_current_claims() {
+    repeat_review(40, 40).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bitbucket_abbreviated_head_survives_review_and_posting() {
+    repeat_review(12, 12).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bitbucket_checkout_and_discussion_can_use_different_sha_lengths() {
+    repeat_review(12, 40).await;
+    repeat_review(40, 12).await;
+}
+
+#[allow(clippy::disallowed_methods)]
+async fn repeat_review(checkout_len: usize, forge_len: usize) {
     use otto_review::engine::raw_claim_id;
     let p = post_fixture(201).await;
     let mut f = p.f;
@@ -489,15 +504,16 @@ async fn goals_only_repeat_review_scores_and_posts_only_verified_current_claims(
     git(&["add", "pay.go"]);
     git(&["commit", "-qm", "deposit"]);
     let head = git(&["rev-parse", "HEAD"]);
-    let mr = json!({"iid":7,"title":"Deposit","state":"opened","source_branch":"f","target_branch":"develop","sha":head,
+    // Simulate Bitbucket's abbreviated source.commit.hash on our mock forge.
+    let forge_head = &head[..forge_len];
+    let mr = json!({"iid":7,"title":"Deposit","state":"opened","source_branch":"f","target_branch":"develop","sha":forge_head,
         "updated_at":"2026-11-01T00:00:00Z","web_url":"https://gitlab.example/team/app/-/merge_requests/7",
-        "diff_refs":{"base_sha":base,"start_sha":base,"head_sha":head}});
-    Mock::given(method("GET"))
+        "diff_refs":{"base_sha":base,"start_sha":base,"head_sha":forge_head}});
+    let current = Mock::given(method("GET"))
         .and(path(MR))
-        .respond_with(ResponseTemplate::new(200).set_body_json(mr))
-        .with_priority(1)
-        .mount(&p.forge)
-        .await;
+        .respond_with(ResponseTemplate::new(200).set_body_json(mr.clone()))
+        .with_priority(2);
+    current.mount(&p.forge).await;
     let prior = f
         .ctx
         .reviews_store
@@ -617,7 +633,7 @@ async fn goals_only_repeat_review_scores_and_posts_only_verified_current_claims(
     );
     f.files.write_brief(&brief);
     f.files.write_named("step1-lookup.md", &"x".repeat(51000));
-    f.files.write_named("prs.json",&json!([{"repo_id":p.repo_id,"repo_path":main,"number":7,"head":"f","base":"develop","head_sha":head}]).to_string());
+    f.files.write_named("prs.json",&json!([{"repo_id":p.repo_id,"repo_path":main,"number":7,"head":"f","base":"develop","head_sha":&head[..checkout_len]}]).to_string());
     let step = json!({"repos":[{"repo_id":p.repo_id,"worktree":main,"base":"develop"}]});
     let (out, logs) = f
         .run_after(
@@ -637,6 +653,7 @@ async fn goals_only_repeat_review_scores_and_posts_only_verified_current_claims(
     let review = f.ctx.reviews_store.get_review(&review_id).await.unwrap();
     assert_eq!(review.pr_number, 7);
     let plan = review.scope_plan.unwrap();
+    assert_eq!(plan.head_sha, head);
     assert_eq!(plan.prior_findings.len(), 2);
     assert!(plan
         .verification_notes
@@ -688,6 +705,29 @@ async fn goals_only_repeat_review_scores_and_posts_only_verified_current_claims(
         .await
         .unwrap();
     let p = Post { f, review_id, ..p };
+    if forge_len == 12 {
+        let mut moved = mr;
+        let different = format!(
+            "{}{}",
+            &head[..11],
+            if &head[11..12] == "0" { "1" } else { "0" }
+        );
+        moved["sha"] = json!(different);
+        moved["diff_refs"]["head_sha"] = json!(different);
+        let _moved = Mock::given(method("GET"))
+            .and(path(MR))
+            .respond_with(ResponseTemplate::new(200).set_body_json(moved))
+            .with_priority(1)
+            .mount_as_scoped(&p.forge)
+            .await;
+        let err = p.run(json!({"review_from":"n5"})).await.unwrap_err();
+        assert!(
+            err.to_string().contains("has changed since review"),
+            "{err}"
+        );
+        assert!(p.posts("/discussions").await.is_empty());
+        assert!(p.posts("/notes").await.is_empty());
+    }
     for expected in [3, 0] {
         let (sent, logs) = p.run(json!({"review_from":"n5"})).await.unwrap();
         assert_eq!(sent["posted"], expected, "{sent} {logs:?}");

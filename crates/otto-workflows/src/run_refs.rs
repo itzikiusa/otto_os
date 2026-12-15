@@ -103,6 +103,25 @@ pub struct RunPr {
     pub title: Option<String>,
 }
 
+impl RunPr {
+    /// List and detail endpoints can return different lengths. Preserve
+    /// the longer pin so launch checks every known digit against local HEAD.
+    pub fn confirm_head(&mut self, reported: &str) -> bool {
+        use otto_git::causal_diff::sha_matches;
+        let Some(saved) = self.head_sha.as_deref() else {
+            return false;
+        };
+        if sha_matches(saved, reported) {
+            return true;
+        }
+        if sha_matches(reported, saved) {
+            self.head_sha = Some(reported.trim().to_owned());
+            return true;
+        }
+        false
+    }
+}
+
 /// The run context file listing the run's resolved PRs (read back by the
 /// reaper to release fetched fork-head refs).
 pub const PRS_FILE: &str = "prs.json";
@@ -277,6 +296,21 @@ mod tests {
             base: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn bitbucket_discussion_keeps_the_most_specific_head() {
+        let mut pr: RunPr = serde_json::from_value(json!({
+            "repo_id":"games","repo_path":"/games","number":43,
+            "head":"topic","base":"main","head_sha":"0123456789ab"
+        }))
+        .unwrap();
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        assert!(pr.confirm_head(full));
+        assert!(pr.confirm_head("0123456789AB"));
+        assert!(!pr.confirm_head("0123456789abcdef0123456789abcdef01234568"));
+        assert!(!pr.confirm_head("0123"));
+        assert_eq!(pr.head_sha.as_deref(), Some(full));
     }
 
     #[test]

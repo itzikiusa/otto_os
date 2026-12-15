@@ -80,7 +80,10 @@ async fn start_review_for_branch(
             || !review::same_dir(&pr.repo_path, &repo.path)
             || pr.number == 0
             || resolved.branch != pr.base
-            || pr.head_sha.as_deref() != Some(&head)
+            || !pr
+                .head_sha
+                .as_deref()
+                .is_some_and(|sha| otto_review::worktree::sha_matches(&head, sha))
         {
             return Err(Error::Conflict(
                 "PR checkout changed. Refresh the PR before reviewing.".into(),
