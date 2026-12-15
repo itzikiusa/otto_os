@@ -2767,6 +2767,14 @@ impl DbViewerService {
             match node.kind {
                 NodeKind::Folder => {
                     let child = NodePath::parse(&node.id);
+                    // Only table-like folders belong on the ERD — skip routine
+                    // and trigger folders before issuing catalog reads.
+                    if matches!(
+                        child.get("folder"),
+                        Some("procedures" | "functions" | "triggers")
+                    ) {
+                        continue;
+                    }
                     for inner in r
                         .with_lifecycle(driver.schema_children(&cfg, &child, None))
                         .await?

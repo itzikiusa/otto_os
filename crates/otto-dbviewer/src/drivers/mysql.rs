@@ -8,6 +8,8 @@
 //! clone is just an `Arc` bump, so the expensive TCP+TLS+auth handshake is paid
 //! once and amortized over every subsequent schema/object/query call.
 
+mod catalog;
+
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -27,10 +29,9 @@ use crate::split::{split_statements, SqlDialect, StatementScanner};
 use crate::sql_class::ReadClass;
 use crate::tls::TlsFiles;
 use crate::types::{
-    self, compact_count, CancelToken, Capabilities, Column, ColumnDef, CompletionContext,
-    CompletionResponse, DbQueryPlan, Engine, ForeignKey, IndexDef, NodeKind, NodePath,
-    ObjectDetail, ObjectHit, ObjectSearchReq, ObjectSearchResult, QueryHandle, QueryRequest,
-    QueryResult, ResolvedConfig, SchemaNode, TestResult,
+    self, CancelToken, Capabilities, Column, ColumnDef, CompletionContext, CompletionResponse,
+    DbQueryPlan, Engine, NodeKind, NodePath, ObjectDetail, ObjectSearchReq, ObjectSearchResult,
+    QueryHandle, QueryRequest, QueryResult, ResolvedConfig, SchemaNode, TestResult,
 };
 
 const DEFAULT_MAX_ROWS: usize = 1000;
@@ -46,7 +47,9 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// A pooled connection used this recently is handed out as is; one idle longer
 /// is pinged first (sqlx's default pings EVERY acquire: one extra round trip
 /// in front of each query, keep-alive and tree read on a remote server).
-const PING_IF_IDLE_FOR: Duration = Duration::from_secs(30);
+/// SSH `ServerAliveInterval=15s×2` already detects dead bastions; 180 s avoids
+/// an extra synchronous ping RTT after reading results for >30 s.
+const PING_IF_IDLE_FOR: Duration = Duration::from_secs(180);
 /// How long a request waits for a pooled session before failing with a clear
 /// "connection busy" error instead of sqlx's silent 30 s default.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -305,76 +308,7 @@ impl Driver for MysqlDriver {
         req: &ObjectSearchReq,
     ) -> Result<ObjectSearchResult> {
         let pool = self.pool(cfg).await?;
-        let limit = req.capped();
-        // ONE catalog query covers every schema — the whole reason this is cheap
-        // on MySQL. Ask for limit+1 so a full page tells us more exist.
-        let mut sql = String::from(
-            "SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(table_type AS CHAR) \
-             FROM information_schema.tables \
-             WHERE LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) \
-             AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys')",
-        );
-        // A typed `db.name` names its database, so it searches past the scope.
-        let (schema_pattern, pattern) = super::sql_common::search_patterns(&req.q);
-        let scoped = !req.all_schemas() && schema_pattern.is_none();
-        if scoped {
-            sql.push_str(" AND table_schema = ?");
-        }
-        if schema_pattern.is_some() {
-            sql.push_str(" AND LOWER(CAST(table_schema AS CHAR)) LIKE LOWER(?)");
-        }
-        // Relevance (C-316): names that start with the term, then the shortest
-        // (an exact match first), so the cap keeps the best hits.
-        sql.push_str(
-            " ORDER BY LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) DESC, \
-             CHAR_LENGTH(table_name), table_name, table_schema LIMIT ?",
-        );
-        let q = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(&pattern);
-        let q = match schema_pattern {
-            Some(p) => q.bind(p),
-            None if scoped => q.bind(req.schema.clone().unwrap_or_default()),
-            None => q,
-        };
-        let rows = q
-            .bind(&pattern[1..])
-            .bind((limit + 1) as i64)
-            .fetch_all(&pool)
-            .await
-            .map_err(types::upstream)?;
-
-        let truncated = rows.len() > limit;
-        let mut schemas: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let hits = rows
-            .into_iter()
-            .take(limit)
-            .filter_map(|(schema, name, ttype)| {
-                let (kind, seg, label) = if ttype.eq_ignore_ascii_case("VIEW") {
-                    (NodeKind::View, "view", "view")
-                } else {
-                    (NodeKind::Table, "table", "table")
-                };
-                if !req.wants(label) {
-                    return None;
-                }
-                schemas.insert(schema.clone());
-                let path = NodePath::parse(&format!("db:{schema}"))
-                    .child(seg, &name)
-                    .to_id();
-                Some(ObjectHit {
-                    schema,
-                    name,
-                    kind,
-                    path,
-                })
-            })
-            .collect();
-        Ok(ObjectSearchResult {
-            hits,
-            truncated,
-            scanned: schemas.len(),
-            supported: true,
-        })
+        catalog::fetch_search_objects(&pool, req).await
     }
 
     async fn schema_children_with_counts(
@@ -401,11 +335,13 @@ impl Driver for MysqlDriver {
                 .await;
         }
 
-        // db:<n> -> the object folders; no per-folder filter at this level.
-        // Tables & Views are always shown (matching Workbench). Procedures &
-        // Functions are shown only when the database actually has routines of that
-        // kind — with their count as dimmed detail — so the many databases without
-        // routines stay uncluttered.
+        // db:<n> -> static object folders in 0 DB RTTs when counts are not requested,
+        // avoiding a slow `information_schema.routines UNION ALL triggers` scan
+        // before the user can even see `Tables` / `Views`.
+        if !counts {
+            return Ok(catalog::static_db_folders(parent));
+        }
+
         let mut folders = vec![
             SchemaNode::new(
                 parent.child("folder", "tables").to_id(),
@@ -420,23 +356,10 @@ impl Driver for MysqlDriver {
             )
             .expandable(),
         ];
-        // Best-effort routine + trigger counts in a single UNION ALL round-trip;
-        // on error (e.g. no privilege on information_schema.routines/triggers) we
-        // simply omit those folders rather than failing the whole database expand.
+        // Best-effort routine + trigger counts in a single unprepared COM_QUERY
+        // UNION ALL round-trip; on error we simply omit those folders.
         if let Ok(pool) = self.pool(cfg).await {
-            let counts = sqlx::query_as::<_, (String, i64)>(
-                "SELECT CAST(routine_type AS CHAR) AS kind, COUNT(*) AS cnt \
-                 FROM information_schema.routines WHERE routine_schema = ? \
-                 GROUP BY routine_type \
-                 UNION ALL \
-                 SELECT 'TRIGGER' AS kind, COUNT(*) AS cnt \
-                 FROM information_schema.triggers WHERE trigger_schema = ?",
-            )
-            .bind(&db)
-            .bind(&db)
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default();
+            let counts = catalog::fetch_db_routine_trigger_counts(&pool, &db).await;
             let count_of = |t: &str| {
                 counts
                     .iter()
@@ -485,8 +408,9 @@ impl Driver for MysqlDriver {
     }
 
     /// Object metadata with opt-in `information_schema.tables.table_rows`
-    /// estimate fetched in parallel inside the same `tokio::join!` wave as
-    /// columns, indexes, foreign keys, and `SHOW CREATE`.
+    /// estimate, executed via unprepared `COM_QUERY` on at most 1–2 pooled
+    /// connections so fresh SSH-tunneled pools never trigger a 4–5 connection
+    /// cold TCP+TLS+MySQL handshake storm.
     async fn object_detail_with_opts(
         &self,
         cfg: &ResolvedConfig,
@@ -514,118 +438,7 @@ impl Driver for MysqlDriver {
         let is_view = path.get("view").is_some();
 
         let pool = self.pool(cfg).await?;
-
-        // All independent catalog reads (plus opt-in InnoDB table_rows estimate)
-        // run in one concurrent wave on the 6-connection pool.
-        let cols_q = sqlx::query_as::<_, ColumnRow>(
-            // CAST text columns to CHAR (MySQL 8 returns information_schema text
-            // as VARBINARY); keep the original names so FromRow still matches.
-            "SELECT CAST(column_name AS CHAR) AS column_name, \
-                    CAST(data_type AS CHAR) AS data_type, \
-                    CAST(column_type AS CHAR) AS column_type, \
-                    CAST(is_nullable AS CHAR) AS is_nullable, \
-                    CAST(column_default AS CHAR) AS column_default, \
-                    CAST(column_key AS CHAR) AS column_key, \
-                    CAST(extra AS CHAR) AS extra, \
-                    CAST(column_comment AS CHAR) AS column_comment, \
-                    CAST(collation_name AS CHAR) AS collation_name \
-             FROM information_schema.columns \
-             WHERE table_schema = ? AND table_name = ? \
-             ORDER BY ordinal_position",
-        )
-        .bind(&db)
-        .bind(&table)
-        .fetch_all(&pool);
-
-        let stats_q = async {
-            if approx_row_count && !is_view {
-                // MariaDB answers BIGINT UNSIGNED: cast, or the decode fails silently.
-                sqlx::query_scalar::<_, Option<i64>>(
-                    "SELECT CAST(table_rows AS SIGNED) FROM information_schema.tables \
-                     WHERE table_schema = ? AND table_name = ? AND table_type = 'BASE TABLE'",
-                )
-                .bind(&db)
-                .bind(&table)
-                .fetch_optional(&pool)
-                .await
-                .ok()
-                .flatten()
-                .flatten()
-            } else {
-                None
-            }
-        };
-
-        let indexes_q = async {
-            if is_view {
-                Ok(Vec::new())
-            } else {
-                // Indexes via SHOW INDEX, grouped by Key_name (ordered by Seq_in_index).
-                self.indexes_of(&pool, &db, &table).await
-            }
-        };
-        let fks_q = async {
-            if is_view {
-                Ok(Vec::new())
-            } else {
-                // Foreign keys (CRITICAL for the JOIN builder).
-                self.foreign_keys_of(&pool, &db, &table).await
-            }
-        };
-
-        let (col_rows, indexes, foreign_keys, ddl, est) = tokio::join!(
-            cols_q,
-            indexes_q,
-            fks_q,
-            // DDL via SHOW CREATE TABLE / VIEW (2nd column).
-            self.show_create(&pool, &db, &table, is_view),
-            stats_q,
-        );
-        let col_rows = col_rows.map_err(types::upstream)?;
-        let indexes = indexes?;
-        let foreign_keys = foreign_keys?;
-        let ddl = ddl.ok();
-
-        let mut columns = Vec::with_capacity(col_rows.len());
-        let mut primary_key = Vec::new();
-        for c in col_rows {
-            if c.column_key.as_deref() == Some("PRI") {
-                primary_key.push(c.column_name.clone());
-            }
-            let data_type = if c.column_type.is_empty() {
-                c.data_type
-            } else {
-                c.column_type
-            };
-            columns.push(ColumnDef {
-                name: c.column_name,
-                data_type,
-                nullable: c.is_nullable.eq_ignore_ascii_case("YES"),
-                default: c.column_default,
-                key: c.column_key.filter(|s| !s.is_empty()),
-                extra: c.extra.filter(|s| !s.is_empty()),
-                comment: c.column_comment.filter(|s| !s.is_empty()),
-                collation: c.collation_name.filter(|s| !s.is_empty()),
-            });
-        }
-
-        let mut detail = ObjectDetail::new(
-            table,
-            if is_view {
-                NodeKind::View
-            } else {
-                NodeKind::Table
-            },
-        );
-        detail.columns = columns;
-        detail.primary_key = primary_key;
-        detail.indexes = indexes;
-        detail.foreign_keys = foreign_keys;
-        detail.ddl = ddl;
-        if let Some(n) = est.filter(|&n| n >= 0) {
-            detail.row_count = Some(n);
-        }
-        Ok(detail)
+        catalog::fetch_object_detail_core(&pool, &db, &table, is_view, approx_row_count).await
     }
 
     async fn run(&self, cfg: &ResolvedConfig, req: &QueryRequest) -> Result<QueryResult> {
@@ -1204,51 +1017,7 @@ impl MysqlDriver {
         filter: Option<&str>,
     ) -> Result<Vec<SchemaNode>> {
         let pool = self.pool(cfg).await?;
-        // Build the LIKE pattern when a filter is present; the `%` wrapping makes
-        // it a substring match. `LOWER()` on both sides is the portable MySQL way
-        // to do case-insensitive LIKE without relying on the collation.
-        let (sql, name_filter): (&str, Option<String>) = match filter {
-            Some(f) if !f.is_empty() => (
-                "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR) \
-                 FROM information_schema.columns \
-                 WHERE table_schema = ? AND table_name = ? \
-                 AND LOWER(CAST(column_name AS CHAR)) LIKE LOWER(?) \
-                 ORDER BY ordinal_position",
-                Some(format!("%{f}%")),
-            ),
-            _ => (
-                "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR) \
-                 FROM information_schema.columns \
-                 WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
-                None,
-            ),
-        };
-        let rows: Vec<(String, String)> = if let Some(pat) = name_filter {
-            sqlx::query_as(sql)
-                .bind(db)
-                .bind(table)
-                .bind(pat)
-                .fetch_all(&pool)
-                .await
-        } else {
-            sqlx::query_as(sql)
-                .bind(db)
-                .bind(table)
-                .fetch_all(&pool)
-                .await
-        }
-        .map_err(types::upstream)?;
-        Ok(rows
-            .into_iter()
-            .map(|(name, column_type)| {
-                SchemaNode::new(
-                    parent.child("column", &name).to_id(),
-                    name,
-                    NodeKind::Column,
-                )
-                .with_detail(column_type)
-            })
-            .collect())
+        catalog::fetch_columns_of(&pool, db, table, parent, filter).await
     }
 
     /// Tables or views in a database folder. When `filter` is given, returns only
@@ -1276,80 +1045,7 @@ impl MysqlDriver {
             other => return Err(types::invalid(format!("unknown folder: {other}"))),
         };
         let pool = self.pool(cfg).await?;
-        // The db node only carries `db:<n>`, not the folder; build children off
-        // a clean db path so ids are `db:<n>/<seg>:<name>`.
-        let db_path = NodePath::parse(&format!("db:{db}"));
-        let name_filter = filter.filter(|f| !f.is_empty()).map(|f| format!("%{f}%"));
-        if counts {
-            // Single catalog query fetches both table names AND InnoDB row-count
-            // estimates in 1 RTT instead of 2 sequential queries.
-            let sql = if name_filter.is_some() {
-                "SELECT CAST(table_name AS CHAR), CAST(table_rows AS SIGNED) \
-                 FROM information_schema.tables \
-                 WHERE table_schema = ? AND table_type = ? \
-                 AND LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) \
-                 ORDER BY table_name"
-            } else {
-                "SELECT CAST(table_name AS CHAR), CAST(table_rows AS SIGNED) \
-                 FROM information_schema.tables \
-                 WHERE table_schema = ? AND table_type = ? ORDER BY table_name"
-            };
-            let rows: Vec<(String, Option<i64>)> = if let Some(pat) = name_filter {
-                sqlx::query_as(sql)
-                    .bind(db)
-                    .bind(table_type)
-                    .bind(pat)
-                    .fetch_all(&pool)
-                    .await
-            } else {
-                sqlx::query_as(sql)
-                    .bind(db)
-                    .bind(table_type)
-                    .fetch_all(&pool)
-                    .await
-            }
-            .map_err(types::upstream)?;
-            return Ok(rows
-                .into_iter()
-                .map(|(name, est)| {
-                    SchemaNode::new(db_path.child(seg, &name).to_id(), &name, kind)
-                        .expandable()
-                        .with_detail(compact_count(est.unwrap_or(0)))
-                })
-                .collect());
-        }
-        // List by NAME only when `counts` is false: avoids computing InnoDB
-        // row-count statistics when expanding a database on big servers.
-        let sql = if name_filter.is_some() {
-            "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
-             WHERE table_schema = ? AND table_type = ? \
-             AND LOWER(CAST(table_name AS CHAR)) LIKE LOWER(?) \
-             ORDER BY table_name"
-        } else {
-            "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
-             WHERE table_schema = ? AND table_type = ? ORDER BY table_name"
-        };
-        let rows: Vec<(String,)> = if let Some(pat) = name_filter {
-            sqlx::query_as(sql)
-                .bind(db)
-                .bind(table_type)
-                .bind(pat)
-                .fetch_all(&pool)
-                .await
-        } else {
-            sqlx::query_as(sql)
-                .bind(db)
-                .bind(table_type)
-                .fetch_all(&pool)
-                .await
-        }
-        .map_err(types::upstream)?;
-        Ok(rows
-            .into_iter()
-            .map(|(name,)| {
-                SchemaNode::new(db_path.child(seg, &name).to_id(), &name, kind).expandable()
-            })
-            .collect())
+        catalog::fetch_objects_in_folder(&pool, db, table_type, kind, seg, filter, counts).await
     }
 
     /// List stored procedures / functions in a database (the `Procedures` /
@@ -1369,166 +1065,7 @@ impl MysqlDriver {
             other => return Err(types::invalid(format!("unknown routine folder: {other}"))),
         };
         let pool = self.pool(cfg).await?;
-        // CAST text → CHAR (MySQL 8 returns information_schema text as VARBINARY).
-        let (sql, name_filter): (&str, Option<String>) = match filter {
-            Some(f) if !f.is_empty() => (
-                "SELECT CAST(routine_name AS CHAR) FROM information_schema.routines \
-                 WHERE routine_schema = ? AND routine_type = ? \
-                 AND LOWER(CAST(routine_name AS CHAR)) LIKE LOWER(?) \
-                 ORDER BY routine_name",
-                Some(format!("%{f}%")),
-            ),
-            _ => (
-                "SELECT CAST(routine_name AS CHAR) FROM information_schema.routines \
-                 WHERE routine_schema = ? AND routine_type = ? ORDER BY routine_name",
-                None,
-            ),
-        };
-        let rows: Vec<(String,)> = if let Some(pat) = name_filter {
-            sqlx::query_as(sql)
-                .bind(db)
-                .bind(routine_type)
-                .bind(pat)
-                .fetch_all(&pool)
-                .await
-        } else {
-            sqlx::query_as(sql)
-                .bind(db)
-                .bind(routine_type)
-                .fetch_all(&pool)
-                .await
-        }
-        .map_err(types::upstream)?;
-        let db_path = NodePath::parse(&format!("db:{db}"));
-        Ok(rows
-            .into_iter()
-            .map(|(name,)| SchemaNode::new(db_path.child(seg, &name).to_id(), name, kind))
-            .collect())
-    }
-
-    async fn indexes_of(
-        &self,
-        pool: &sqlx::MySqlPool,
-        db: &str,
-        table: &str,
-    ) -> Result<Vec<IndexDef>> {
-        let sql = format!("SHOW INDEX FROM `{}`.`{}`", esc_ident(db), esc_ident(table));
-        let rows = match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .fetch_all(pool)
-            .await
-        {
-            Ok(rows) => rows,
-            // Views and permission edge-cases: no indexes rather than a hard error.
-            Err(_) => return Ok(Vec::new()),
-        };
-        // Preserve first-seen order of Key_name, columns ordered by Seq_in_index.
-        let mut order: Vec<String> = Vec::new();
-        #[allow(clippy::type_complexity)]
-        let mut by_name: std::collections::HashMap<
-            String,
-            (bool, Option<String>, Vec<(i64, String)>),
-        > = std::collections::HashMap::new();
-        for row in rows {
-            let key_name: String = row.try_get("Key_name").unwrap_or_default();
-            let non_unique: i64 = try_get_int(&row, "Non_unique").unwrap_or(1);
-            let seq: i64 = try_get_int(&row, "Seq_in_index").unwrap_or(0);
-            let col: String = row.try_get("Column_name").unwrap_or_default();
-            let index_type: Option<String> = row.try_get("Index_type").ok();
-            let entry = by_name.entry(key_name.clone()).or_insert_with(|| {
-                order.push(key_name.clone());
-                (non_unique == 0, index_type, Vec::new())
-            });
-            entry.2.push((seq, col));
-        }
-        let mut indexes = Vec::with_capacity(order.len());
-        for name in order {
-            if let Some((unique, method, mut cols)) = by_name.remove(&name) {
-                cols.sort_by_key(|(seq, _)| *seq);
-                indexes.push(IndexDef {
-                    name,
-                    columns: cols.into_iter().map(|(_, c)| c).collect(),
-                    unique,
-                    method,
-                    definition: None,
-                });
-            }
-        }
-        Ok(indexes)
-    }
-
-    async fn foreign_keys_of(
-        &self,
-        pool: &sqlx::MySqlPool,
-        db: &str,
-        table: &str,
-    ) -> Result<Vec<ForeignKey>> {
-        // key_column_usage already carries referenced_table_name /
-        // referenced_column_name for FK constraints (NULL for PK/UNIQUE).
-        // Skipping the unused referential_constraints join avoids a secondary
-        // data-dictionary scan. Order by position for composite keys.
-        let rows: Vec<FkRow> = sqlx::query_as(
-            "SELECT CAST(kcu.constraint_name AS CHAR) AS constraint_name, \
-                    CAST(kcu.column_name AS CHAR) AS column_name, \
-                    CAST(kcu.referenced_table_schema AS CHAR) AS referenced_table_schema, \
-                    CAST(kcu.referenced_table_name AS CHAR) AS referenced_table_name, \
-                    CAST(kcu.referenced_column_name AS CHAR) AS referenced_column_name \
-             FROM information_schema.key_column_usage kcu \
-             WHERE kcu.table_schema = ? AND kcu.table_name = ? \
-               AND kcu.referenced_table_name IS NOT NULL \
-             ORDER BY kcu.constraint_name, kcu.ordinal_position",
-        )
-        .bind(db)
-        .bind(table)
-        .fetch_all(pool)
-        .await
-        .map_err(types::upstream)?;
-
-        let mut order: Vec<String> = Vec::new();
-        let mut by_name: std::collections::HashMap<String, ForeignKey> =
-            std::collections::HashMap::new();
-        for r in rows {
-            let entry = by_name.entry(r.constraint_name.clone()).or_insert_with(|| {
-                order.push(r.constraint_name.clone());
-                ForeignKey {
-                    name: r.constraint_name.clone(),
-                    columns: Vec::new(),
-                    ref_table: r.referenced_table_name.clone().unwrap_or_default(),
-                    ref_columns: Vec::new(),
-                    ref_schema: r.referenced_table_schema.clone(),
-                }
-            });
-            entry.columns.push(r.column_name);
-            if let Some(rc) = r.referenced_column_name {
-                entry.ref_columns.push(rc);
-            }
-        }
-        Ok(order
-            .into_iter()
-            .filter_map(|n| by_name.remove(&n))
-            .collect())
-    }
-
-    async fn show_create(
-        &self,
-        pool: &sqlx::MySqlPool,
-        db: &str,
-        table: &str,
-        is_view: bool,
-    ) -> Result<String> {
-        let kw = if is_view { "VIEW" } else { "TABLE" };
-        let sql = format!(
-            "SHOW CREATE {kw} `{}`.`{}`",
-            esc_ident(db),
-            esc_ident(table)
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .fetch_one(pool)
-            .await
-            .map_err(types::upstream)?;
-        // The DDL is the 2nd column for tables; for views it's "Create View"
-        // (also the 2nd column). Read by index for robustness.
-        let ddl: String = row.try_get(1).map_err(types::upstream)?;
-        Ok(ddl)
+        catalog::fetch_routines_in_folder(&pool, db, routine_type, kind, seg, filter).await
     }
 
     /// Structure of a stored procedure / function: its parameters (mapped into the
@@ -1548,25 +1085,8 @@ impl MysqlDriver {
             (n.to_string(), false, NodeKind::Procedure)
         };
         let pool = self.pool(cfg).await?;
-
-        // Parameters, in declaration order. For a FUNCTION, ordinal_position 0 is
-        // the RETURN type (no name / mode). CAST(... AS SIGNED/CHAR) so sqlx
-        // decodes ordinal as i64 and the text columns as String (MySQL 8 returns
-        // information_schema text as VARBINARY).
-        let param_rows: Vec<RoutineParamRow> = sqlx::query_as(
-            "SELECT CAST(ordinal_position AS SIGNED) AS ordinal_position, \
-                    CAST(parameter_mode AS CHAR) AS parameter_mode, \
-                    CAST(parameter_name AS CHAR) AS parameter_name, \
-                    CAST(dtd_identifier AS CHAR) AS dtd_identifier \
-             FROM information_schema.parameters \
-             WHERE specific_schema = ? AND specific_name = ? \
-             ORDER BY ordinal_position",
-        )
-        .bind(&db)
-        .bind(&name)
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
+        let mut conn = acquire(&pool).await?;
+        let param_rows = catalog::fetch_routine_params(&mut conn, &db, &name).await;
 
         let mut columns = Vec::with_capacity(param_rows.len());
         for p in param_rows {
@@ -1591,11 +1111,7 @@ impl MysqlDriver {
             });
         }
 
-        // `.ok().flatten()`: a hard error (routine dropped concurrently, or SHOW
-        // CREATE itself denied) OR a NULL "Create …" column (definer privilege
-        // missing) both collapse to `None` → the UI shows a privilege hint.
-        let ddl = self
-            .show_create_routine(&pool, &db, &name, is_function)
+        let ddl = catalog::fetch_show_create_routine_conn(&mut conn, &db, &name, is_function)
             .await
             .ok()
             .flatten();
@@ -1604,28 +1120,6 @@ impl MysqlDriver {
         detail.columns = columns;
         detail.ddl = ddl;
         Ok(detail)
-    }
-
-    /// `SHOW CREATE PROCEDURE|FUNCTION` DDL. Unlike `SHOW CREATE TABLE`, the DDL
-    /// here is the **3rd** column ("Create Procedure"/"Create Function"), read by
-    /// index for robustness. Returns `Ok(None)` when that column is NULL — MySQL
-    /// blanks it (rather than erroring) when the account lacks the privilege to
-    /// view the routine's definition (`SHOW_ROUTINE` / SELECT on the routine).
-    async fn show_create_routine(
-        &self,
-        pool: &sqlx::MySqlPool,
-        db: &str,
-        name: &str,
-        is_function: bool,
-    ) -> Result<Option<String>> {
-        let kw = if is_function { "FUNCTION" } else { "PROCEDURE" };
-        let sql = format!("SHOW CREATE {kw} `{}`.`{}`", esc_ident(db), esc_ident(name));
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .fetch_one(pool)
-            .await
-            .map_err(types::upstream)?;
-        let ddl: Option<String> = row.try_get(2).map_err(types::upstream)?;
-        Ok(ddl)
     }
 
     /// List a database's triggers (the `Triggers` tree folder), optional
@@ -1638,41 +1132,7 @@ impl MysqlDriver {
         filter: Option<&str>,
     ) -> Result<Vec<SchemaNode>> {
         let pool = self.pool(cfg).await?;
-        let (sql, name_filter): (&str, Option<String>) = match filter {
-            Some(f) if !f.is_empty() => (
-                "SELECT CAST(trigger_name AS CHAR) FROM information_schema.triggers \
-                 WHERE trigger_schema = ? \
-                 AND LOWER(CAST(trigger_name AS CHAR)) LIKE LOWER(?) \
-                 ORDER BY trigger_name",
-                Some(format!("%{f}%")),
-            ),
-            _ => (
-                "SELECT CAST(trigger_name AS CHAR) FROM information_schema.triggers \
-                 WHERE trigger_schema = ? ORDER BY trigger_name",
-                None,
-            ),
-        };
-        let rows: Vec<(String,)> = if let Some(pat) = name_filter {
-            sqlx::query_as(sql)
-                .bind(db)
-                .bind(pat)
-                .fetch_all(&pool)
-                .await
-        } else {
-            sqlx::query_as(sql).bind(db).fetch_all(&pool).await
-        }
-        .map_err(types::upstream)?;
-        let db_path = NodePath::parse(&format!("db:{db}"));
-        Ok(rows
-            .into_iter()
-            .map(|(name,)| {
-                SchemaNode::new(
-                    db_path.child("trigger", &name).to_id(),
-                    name,
-                    NodeKind::Trigger,
-                )
-            })
-            .collect())
+        catalog::fetch_triggers_in_folder(&pool, db, filter).await
     }
 
     /// Trigger structure: its event/timing/table metadata (in `extra`) plus the
@@ -1687,23 +1147,13 @@ impl MysqlDriver {
             .ok_or_else(|| types::invalid("trigger_detail: path has no trigger segment"))?
             .to_string();
         let pool = self.pool(cfg).await?;
-        let meta: Option<TriggerRow> = sqlx::query_as(
-            "SELECT CAST(event_manipulation AS CHAR) AS event_manipulation, \
-                    CAST(action_timing AS CHAR) AS action_timing, \
-                    CAST(event_object_table AS CHAR) AS event_object_table \
-             FROM information_schema.triggers \
-             WHERE trigger_schema = ? AND trigger_name = ?",
-        )
-        .bind(&db)
-        .bind(&name)
-        .fetch_optional(&pool)
-        .await
-        .map_err(types::upstream)?;
+        let mut conn = acquire(&pool).await?;
+        let meta = catalog::fetch_trigger_meta(&mut conn, &db, &name).await?;
 
         // `.ok().flatten()`: a hard error or a NULL definition (privilege missing)
         // both collapse to `None`.
         let ddl = self
-            .show_create_trigger(&pool, &db, &name)
+            .show_create_trigger_conn(&mut conn, &db, &name)
             .await
             .ok()
             .flatten();
@@ -1722,21 +1172,20 @@ impl MysqlDriver {
 
     /// `SHOW CREATE TRIGGER` DDL (the "SQL Original Statement" column, index 2).
     /// `SHOW CREATE TRIGGER` resolves against the default database, so we `USE`
-    /// the trigger's schema on a scratch connection first. Returns `Ok(None)` when
-    /// the definition column is NULL (definer privilege missing).
-    async fn show_create_trigger(
+    /// the trigger's schema first. Returns `Ok(None)` when the definition column
+    /// is NULL (definer privilege missing).
+    async fn show_create_trigger_conn(
         &self,
-        pool: &sqlx::MySqlPool,
+        conn: &mut sqlx::MySqlConnection,
         db: &str,
         name: &str,
     ) -> Result<Option<String>> {
-        let mut conn = acquire(pool).await?;
         (&mut *conn)
             .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(use_db_sql(db))))
             .await
             .map_err(types::upstream)?;
         let sql = format!("SHOW CREATE TRIGGER `{}`", esc_ident(name));
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        let row = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .fetch_one(&mut *conn)
             .await
             .map_err(types::upstream)?;
@@ -1778,16 +1227,16 @@ impl MysqlDriver {
 
         let pool = self.pool(cfg).await.ok()?;
 
-        // No db scope ⇒ only the (cheap) database list is needed.
+        // No db scope ⇒ only the (cheap) database list is needed (1-RTT COM_QUERY).
         if db.is_empty() {
-            let databases: Vec<String> = sqlx::query_as::<_, (String,)>(
+            let databases: Vec<String> = sqlx::raw_sql(
                 "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata ORDER BY schema_name",
             )
             .fetch_all(&pool)
             .await
             .ok()?
             .into_iter()
-            .map(|(d,)| d)
+            .filter_map(|row| row.try_get::<String, _>(0).ok())
             .collect();
             return Some(SchemaSnapshot {
                 databases,
@@ -1796,47 +1245,57 @@ impl MysqlDriver {
             });
         }
 
-        // Three lightweight catalog-name queries (at most 3 concurrent queries,
-        // leaving half the pool free for user queries).
+        // Three lightweight unprepared COM_QUERY catalog-name reads.
+        let db_lit = catalog::escape_sql_literal(db);
+        let tables_sql = format!(
+            "SELECT CAST(table_name AS CHAR), CAST(table_type AS CHAR) \
+             FROM information_schema.tables WHERE table_schema = {db_lit} ORDER BY table_name"
+        );
+        let routines_sql = format!(
+            "SELECT CAST(routine_name AS CHAR), CAST(routine_type AS CHAR) \
+             FROM information_schema.routines WHERE routine_schema = {db_lit} ORDER BY routine_name"
+        );
         let (databases, tables, routines_raw) = tokio::join!(
-            sqlx::query_as::<_, (String,)>(
+            sqlx::raw_sql(
                 "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata ORDER BY schema_name",
             )
             .fetch_all(&pool),
-            sqlx::query_as::<_, (String, String)>(
-                "SELECT CAST(table_name AS CHAR), table_type FROM information_schema.tables \
-                 WHERE table_schema = ? ORDER BY table_name",
-            )
-            .bind(db)
-            .fetch_all(&pool),
-            sqlx::query_as::<_, (String, String)>(
-                "SELECT CAST(routine_name AS CHAR), CAST(routine_type AS CHAR) \
-                 FROM information_schema.routines WHERE routine_schema = ? ORDER BY routine_name",
-            )
-            .bind(db)
-            .fetch_all(&pool),
+            sqlx::raw_sql(sqlx::AssertSqlSafe(tables_sql)).fetch_all(&pool),
+            sqlx::raw_sql(sqlx::AssertSqlSafe(routines_sql)).fetch_all(&pool),
         );
 
-        let databases: Vec<String> = databases.ok()?.into_iter().map(|(d,)| d).collect();
+        let databases: Vec<String> = databases
+            .ok()?
+            .into_iter()
+            .filter_map(|row| row.try_get::<String, _>(0).ok())
+            .collect();
         let objects: Vec<ObjectSnap> = tables
             .unwrap_or_default()
             .into_iter()
-            .map(|(name, ttype)| ObjectSnap {
-                name,
-                kind: if ttype.eq_ignore_ascii_case("VIEW") {
-                    ObjKind::View
-                } else {
-                    ObjKind::Table
-                },
-                fields: Vec::new(),
+            .filter_map(|row| {
+                let name: String = row.try_get(0).ok()?;
+                let ttype: String = row.try_get(1).ok()?;
+                Some(ObjectSnap {
+                    name,
+                    kind: if ttype.eq_ignore_ascii_case("VIEW") {
+                        ObjKind::View
+                    } else {
+                        ObjKind::Table
+                    },
+                    fields: Vec::new(),
+                })
             })
             .collect();
         let routines: Vec<RoutineSnap> = routines_raw
             .unwrap_or_default()
             .into_iter()
-            .map(|(name, rtype)| RoutineSnap {
-                name,
-                is_function: rtype.eq_ignore_ascii_case("FUNCTION"),
+            .filter_map(|row| {
+                let name: String = row.try_get(0).ok()?;
+                let rtype: String = row.try_get(1).ok()?;
+                Some(RoutineSnap {
+                    name,
+                    is_function: rtype.eq_ignore_ascii_case("FUNCTION"),
+                })
             })
             .collect();
 

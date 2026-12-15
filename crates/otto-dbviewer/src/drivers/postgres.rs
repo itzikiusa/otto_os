@@ -44,7 +44,9 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// A pooled connection used this recently is handed out as is; one idle longer
 /// is pinged first (sqlx's default pings EVERY acquire: one extra round trip
 /// in front of each query, keep-alive and tree read on a remote server).
-const PING_IF_IDLE_FOR: Duration = Duration::from_secs(30);
+/// SSH `ServerAliveInterval=15s×2` already detects dead bastions; 180 s avoids
+/// an extra synchronous ping RTT after reading results for >30 s.
+const PING_IF_IDLE_FOR: Duration = Duration::from_secs(180);
 /// How long a request waits for a pooled session before failing with a clear
 /// "connection busy" error instead of sqlx's silent 30 s default.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,6 +84,23 @@ impl PostgresDriver {
             .unwrap_or_else(|e| e.into_inner())
             .insert(cfg.cache_key(), v.to_string());
     }
+}
+
+/// Static folder nodes under Postgres `db:<schema>` returned in 0 DB RTTs when
+/// `counts` is false. Avoids blocking `Tables` & `Views` behind `pg_matviews` +
+/// `pg_proc` catalog count queries.
+fn postgres_static_db_folders(parent: &NodePath) -> Vec<SchemaNode> {
+    [
+        ("tables", "Tables"),
+        ("views", "Views"),
+        ("matviews", "Materialized Views"),
+        ("functions", "Functions"),
+    ]
+    .into_iter()
+    .map(|(seg, label)| {
+        SchemaNode::new(parent.child("folder", seg).to_id(), label, NodeKind::Folder).expandable()
+    })
+    .collect()
 }
 
 #[async_trait]
@@ -406,6 +425,17 @@ impl Driver for PostgresDriver {
         parent: &NodePath,
         filter: Option<&str>,
     ) -> Result<Vec<SchemaNode>> {
+        self.schema_children_with_counts(cfg, parent, filter, false)
+            .await
+    }
+
+    async fn schema_children_with_counts(
+        &self,
+        cfg: &ResolvedConfig,
+        parent: &NodePath,
+        filter: Option<&str>,
+        counts: bool,
+    ) -> Result<Vec<SchemaNode>> {
         let schema = parent
             .get("db")
             .ok_or_else(|| types::invalid("schema_children: parent has no schema segment"))?
@@ -430,8 +460,13 @@ impl Driver for PostgresDriver {
             return self.objects_in_folder(cfg, &schema, folder, filter).await;
         }
 
-        // db:<schema> → the object folders. Tables & Views always; Materialized
-        // Views & Functions only when the schema actually has some (dimmed count).
+        // db:<schema> → static object folders in 0 DB RTTs when counts are not
+        // requested, avoiding 2 catalog queries (`pg_matviews` + `pg_proc`)
+        // before the user can even see `Tables` / `Views`.
+        if !counts {
+            return Ok(postgres_static_db_folders(parent));
+        }
+
         let mut folders = vec![
             SchemaNode::new(
                 parent.child("folder", "tables").to_id(),
@@ -447,20 +482,17 @@ impl Driver for PostgresDriver {
             .expandable(),
         ];
         if let Ok(pool) = self.pool(cfg).await {
-            let matviews_q = sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM pg_catalog.pg_matviews WHERE schemaname = $1",
+            let (matviews, functions): (i64, i64) = sqlx::query_as(
+                "SELECT \
+                    (SELECT count(*) FROM pg_catalog.pg_matviews WHERE schemaname = $1), \
+                    (SELECT count(*) FROM pg_catalog.pg_proc p \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = $1)",
             )
             .bind(&schema)
-            .fetch_one(&pool);
-            let functions_q = sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM pg_catalog.pg_proc p \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE n.nspname = $1",
-            )
-            .bind(&schema)
-            .fetch_one(&pool);
-            let (matviews, functions) = tokio::join!(matviews_q, functions_q);
-            let matviews = matviews.unwrap_or(0);
+            .fetch_one(&pool)
+            .await
+            .unwrap_or((0, 0));
             if matviews > 0 {
                 folders.push(
                     SchemaNode::new(
@@ -472,7 +504,6 @@ impl Driver for PostgresDriver {
                     .expandable(),
                 );
             }
-            let functions = functions.unwrap_or(0);
             if functions > 0 {
                 folders.push(
                     SchemaNode::new(

@@ -29,7 +29,8 @@ use crate::{forward_host, free_local_port, jump_args, ssh_target, SshTunnelConfi
 
 /// How long an unused bastion ControlMaster (zero active forwards) stays warm
 /// before the idle reaper shuts it down cleanly with `ssh -O exit`.
-const MUX_IDLE_TTL: Duration = Duration::from_secs(600);
+/// Aligned with `TUNNEL_IDLE_TTL` (1,800 s) so idle bastions aren't reaped early.
+const MUX_IDLE_TTL: Duration = Duration::from_secs(1800);
 /// Startup timeout for a new bastion ControlMaster.
 const MASTER_START_TIMEOUT: Duration = Duration::from_secs(12);
 /// Timeout for a control command (`-O forward`, `-O cancel`, `-O exit`).

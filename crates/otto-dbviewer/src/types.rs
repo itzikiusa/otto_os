@@ -205,6 +205,12 @@ impl ResolvedConfig {
             map.remove("__mysql_local_infile_authorized");
             map.remove("__mongosh_authorized");
             map.remove("__access_scope");
+            // Transient ClickHouse batch session markers are per-request HTTP
+            // params and must never bust the cached `reqwest::Client` or
+            // `map_arrays` negotiation across statements in a batch.
+            map.remove("__ch_session");
+            map.remove("__ch_session_continued");
+            map.remove("__ch_session_id");
         }
         let raw = format!(
             "{engine}|{host}|{port}|{user}|pw{password_len}|{database}|\
@@ -3183,5 +3189,43 @@ mod tests {
             "different policy revision must isolate pool"
         );
         assert_ne!(discover, legacy, "enforced vs legacy must isolate pool");
+    }
+
+    #[test]
+    fn cache_key_strips_transient_clickhouse_session_params() {
+        let mut base = ResolvedConfig {
+            lifecycle: None,
+            engine: Engine::Clickhouse,
+            host: "127.0.0.1".into(),
+            port: 8443,
+            user: Some("default".into()),
+            password: Some("secret".into()),
+            database: Some("analytics".into()),
+            tls: TlsConfig::default(),
+            params: serde_json::json!({ "transport": "http", "timezone": "UTC" }),
+        };
+        let warm_key = base.cache_key();
+
+        base.params["__ch_session"] = Value::String("batch-session-1".into());
+        base.params["__ch_session_continued"] = Value::Bool(false);
+        assert_eq!(
+            base.cache_key(),
+            warm_key,
+            "statement 0 of ClickHouse batch must reuse warm cache_key"
+        );
+
+        base.params["__ch_session_continued"] = Value::Bool(true);
+        assert_eq!(
+            base.cache_key(),
+            warm_key,
+            "continued statements of ClickHouse batch must reuse warm cache_key"
+        );
+
+        base.params["__ch_session_id"] = Value::String("batch-session-2".into());
+        assert_eq!(
+            base.cache_key(),
+            warm_key,
+            "__ch_session_id must not fragment ClickHouse cache_key"
+        );
     }
 }

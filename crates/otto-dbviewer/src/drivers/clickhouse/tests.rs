@@ -1019,7 +1019,10 @@ async fn metadata_queries_skip_map_arrays_probe_and_schema_root_captures_version
         );
     }
 
-    // User `run()` SHOULD negotiate map_arrays once.
+    // Because `schema_root` already observed ClickHouse 24.8.3.1 (>= 23.1),
+    // `map_arrays` is piggybacked with 0 extra RTTs — user `run()` sends
+    // `output_format_json_map_as_array_of_tuples=1` directly without probing
+    // `system.settings`!
     let res = driver
         .run(
             &cfg,
@@ -1031,13 +1034,99 @@ async fn metadata_queries_skip_map_arrays_probe_and_schema_root_captures_version
         .await
         .unwrap();
     assert_eq!(res.rows, vec![vec![json!(1)]]);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .filter(|(_, sql)| sql.contains("FROM system.settings"))
+                .count(),
+            0,
+            "modern ClickHouse (>= 23.1) must piggyback map_arrays from schema_root version(): {seen:?}"
+        );
+        let run_req = seen
+            .iter()
+            .find(|(_, sql)| sql.starts_with("SELECT 1"))
+            .expect("SELECT 1 request recorded");
+        assert!(
+            run_req
+                .0
+                .contains("output_format_json_map_as_array_of_tuples=1"),
+            "piggybacked map_arrays must still enable tuple-array map format: {}",
+            run_req.0
+        );
+    }
+
+    // A multi-statement batch must reuse the exact same cached HTTP client and
+    // map_arrays entry across ALL statements (0 extra probes, client still warm).
+    let batch = driver
+        .run(
+            &cfg,
+            &QueryRequest {
+                statement: "SELECT 1; SELECT 2".into(),
+                node: Some("db:analytics".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.rows, vec![vec![json!(1)]]);
+    assert_eq!(batch.more_results.len(), 1);
+    assert!(
+        driver.clients.get_ready(&cfg.cache_key()).is_some(),
+        "batch must keep the shared HTTP client warm in cache"
+    );
+    assert_eq!(
+        driver.map_arrays.get_ready(&cfg.cache_key()),
+        Some(true),
+        "batch must keep map_arrays warm in cache"
+    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .filter(|(_, sql)| sql.contains("FROM system.settings"))
+                .count(),
+            0,
+            "batch must NOT re-probe map_arrays: {seen:?}"
+        );
+        let batch_reqs: Vec<&String> = seen
+            .iter()
+            .filter(|(url, _)| url.contains("session_id="))
+            .map(|(url, _)| url)
+            .collect();
+        assert_eq!(batch_reqs.len(), 2, "expected 2 session_id batch requests");
+        assert!(
+            batch_reqs[0].contains("database=analytics"),
+            "stmt 0 should scope database: {}",
+            batch_reqs[0]
+        );
+        assert!(
+            !batch_reqs[1].contains("database="),
+            "stmt 1 must preserve session USE without resetting database: {}",
+            batch_reqs[1]
+        );
+    }
+
+    // Cold `run()` without prior `schema_root()` still negotiates map_arrays once.
+    let cold_driver = ClickhouseDriver::default();
+    let cold_res = cold_driver
+        .run(
+            &cfg,
+            &QueryRequest {
+                statement: "SELECT 99".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cold_res.rows, vec![vec![json!(1)]]);
     let seen = seen.lock().unwrap();
     assert_eq!(
         seen.iter()
-            .filter(|(_, sql)| sql.contains("output_format_json_map_as_array_of_tuples"))
+            .filter(|(_, sql)| sql.contains("FROM system.settings"))
             .count(),
         1,
-        "user run() must negotiate map_arrays once"
+        "cold run() without prior version() must negotiate map_arrays once"
     );
 }
 
