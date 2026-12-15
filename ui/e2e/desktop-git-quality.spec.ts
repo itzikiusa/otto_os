@@ -11,7 +11,7 @@ async function mockGit(page: Page, path: string): Promise<void> {
 
 test('only the selected file and its hunks appear in a demo', async ({ page }) => {
   await page.setViewportSize({ width: 1360, height: 840 });
-  await mockGit(page, '');
+  await mockGit(page, '/changes');
   const wip = page.locator('.wip-panel');
   await expect(wip.locator('.wp-name').first()).toBeVisible();
   await expect(page.locator('.graph-panel.tight')).toBeVisible();
@@ -40,7 +40,7 @@ test('narrow history shows both lines for subjects that diverge late', async ({ 
   for (const subject of subjects) execFileSync('git', ['-C', r.dir, 'commit', '--allow-empty', '-qm', subject]);
   await page.setViewportSize({ width: 1360, height: 840 });
   await stubForge(page);
-  await openPage(page, 'git/' + r.id);
+  await openPage(page, 'git/' + r.id + '/changes');
   await expect(page.locator('.wip-panel')).toBeVisible();
   for (const subject of subjects) {
     const text = page.locator('.graph-panel.tight .ci-subject').filter({ hasText: subject });
@@ -76,7 +76,7 @@ test('keyboard commit is scoped to its branch, with drafts on two branches', asy
   const r = await seedCardRepo('git-composer-branches');
   const git = (...args: string[]) => execFileSync('git', ['-C', r.dir, ...args], { encoding: 'utf8' }).trim();
   await stubForge(page);
-  await openPage(page, 'git/' + r.id);
+  await openPage(page, 'git/' + r.id + '/changes');
   const summary = page.locator('.subject-input');
   const draftState = () => page.evaluate((id) => JSON.parse(localStorage.getItem('otto_commit_composer:' + id) ?? '{}'), r.id);
   await summary.fill('On branch A');
@@ -121,7 +121,7 @@ test('without a remote, the editing hint and shortcut only commit', async ({ pag
   await stubForge(page);
   let pushes = 0;
   page.on('request', (req) => { if (/\/push(-target)?$/.test(req.url())) pushes++; });
-  await openPage(page, 'git/' + r.id);
+  await openPage(page, 'git/' + r.id + '/changes');
   const summary = page.locator('.subject-input');
   await summary.fill('Local commit');
   for (const field of [summary, page.locator('.body-input')]) {
@@ -137,7 +137,7 @@ test('without a remote, the editing hint and shortcut only commit', async ({ pag
 test('review-first borrows the graph width and returns it to the commit list', async ({ page }) => {
   await page.setViewportSize({ width: 1360, height: 840 });
   await page.addInitScript(() => localStorage.setItem('otto_git_review_first', '1'));
-  await mockGit(page, '');
+  await mockGit(page, '/changes');
   const bar = page.locator('.review-bar');
   await expect(bar).toBeVisible();
   await expect(page.locator('.graph-panel')).toBeHidden();

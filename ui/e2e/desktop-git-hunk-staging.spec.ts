@@ -69,10 +69,12 @@ async function openWipFile(page: Page, name: string, path: string) {
     await menu.getByRole('menuitem', { name }).first().click();
   }
   await expect(page.locator('.rv-tabs')).toBeVisible();
-  // A dirty repository opens on History with its WIP row selected and every
+  // Select the WIP row in History and every
   // change virtually included; the open diff says how to get hunk tools
   // (Pick hunks leaves every file out, so single hunks can be staged).
   const wipRow = page.locator('.wip-row');
+  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await wipRow.click();
   await expect(wipRow).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   const panel = page.locator('.wip-panel');
   await expect(panel).toBeVisible();

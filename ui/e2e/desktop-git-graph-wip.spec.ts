@@ -9,7 +9,7 @@ import { expectFullyInViewport, openPage } from './helpers';
 // GitKraken-style WIP flow on the commit graph (desktop-browser only).
 //
 // There is no Changes view: a dirty working tree renders as a dashed "WIP"
-// row pinned above the graph, and History opens with it selected — the
+// row pinned above the graph, and selecting it opens — the
 // staging / commit panel in the right detail pane. This spec drives the full
 // loop: dirty repo → History on the WIP row → stage via the panel → commit →
 // WIP row gone, the new commit on top of the graph and selected.
@@ -77,11 +77,13 @@ test('WIP row → stage → commit, all on the graph', async ({ page }) => {
   // The dirty working tree renders as the dashed WIP row above the graph.
   const wipRow = page.locator('.wip-row');
   await expect(wipRow).toBeVisible({ timeout: 15_000 });
-  await expect(wipRow).toHaveAccessibleName(/WIP.*Working tree/);
+  await expect(wipRow).toHaveAccessibleName(/WIP.*Changes/);
   await expect(wipRow).toContainText('2 files changed');
 
-  // History lands on it: the staging panel is open in the right detail pane,
+  // Selecting Changes opens the staging panel in the right detail pane,
   // with the first file's diff beside the list.
+  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await wipRow.click();
   await expect(wipRow).toHaveAttribute('aria-pressed', 'true');
   const panel = page.locator('.wip-panel');
   await expect(panel).toBeVisible();
@@ -163,6 +165,8 @@ test('selecting a file in a LARGE changeset shows its diff immediately', async (
 
   await openRepo(page, bigName);
   const wipRow = page.locator('.wip-row');
+  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await wipRow.click();
   await expect(wipRow).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   const panel = page.locator('.wip-panel');
   await expect(panel).toBeVisible();

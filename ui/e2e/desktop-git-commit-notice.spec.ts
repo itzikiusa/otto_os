@@ -66,7 +66,7 @@ async function openComposer(page: Page, phone: boolean, withRemote = false) {
       : resource === 'log' || resource === 'graph' ? { commits: [], has_more: false } : [];
     return route.fulfill({ json });
   });
-  await page.goto('/#/git/notes/graph');
+  await page.goto('/#/git/notes/changes');
   const card = page.getByTestId('commit-card');
   const input = card.getByLabel('Commit summary');
   await expect(input).toBeVisible();
@@ -134,7 +134,7 @@ for (const destination of ['card', 'phone', 'home', 'calendar']) {
         await page.evaluate(() => { location.hash = '#/home'; });
         await expect(input).toHaveCount(0);
       } else if (destination === 'calendar') {
-        await page.evaluate(() => { location.hash = '#/git/calendar/graph'; });
+        await page.evaluate(() => { location.hash = '#/git/calendar/changes'; });
         await expect(input).toHaveValue('');
       }
       release();

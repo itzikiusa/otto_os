@@ -23,7 +23,7 @@
   {#if chip.kind === 'remote' || chip.onRemote}<Icon name="globe" size={12} />{/if}
   {#if chip.kind === 'tag'}<Icon name="tag" size={12} />{/if}
   {#if chip.kind === 'stash'}<Icon name="stash" size={12} />{/if}
-  <span class="chip-label">{label}</span>
+  <span class="chip-label"><bdi dir="ltr">{label}</bdi></span>
   {#if tracking && (tracking.ahead > 0 || tracking.behind > 0)}
     <span class="chip-ab" title="{tracking.ahead} ahead · {tracking.behind} behind upstream">
       {#if tracking.ahead > 0}<span class="ab-ahead">↑{tracking.ahead}</span>{/if}
@@ -69,6 +69,7 @@
   /* Only the LABEL ellipsizes, and never below a few letters: the whole chip
      used to ellipsize, so the icons ate a narrow column and HEAD read "d…". */
   .chip-label {
+    direction: rtl; /* Keep the distinguishing suffix of long refs. */
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

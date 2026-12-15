@@ -31,7 +31,7 @@ test('the commit message is drafted only on request: one press, one request', as
   const aborted: string[] = [];
   page.on('request', (r) => { if (r.url().includes('/draft-commit-message')) drafts.push(r.method()); });
   page.on('requestfailed', (r) => { if (r.url().includes('/draft-commit-message')) aborted.push(r.url()); });
-  await openPage(page, `git/${repo.id}`);
+  await openPage(page, `git/${repo.id}/changes`);
   const card = page.getByTestId('commit-card');
   const subject = card.locator('.subject-input');
   const body = card.locator('.body-input');
