@@ -53,6 +53,8 @@ pub const DELTA_MAX: usize = 512 * 1024;
 /// (then `patch`), marked `elided: true`; the full result is one
 /// `GET …/transcript/tool/{tool_id}` away (SA-04).
 pub const TRIM_TEXT: usize = 4 * 1024;
+/// Coalesce repeated `oversize: true` (`turns: []`) invalidations on >512 KiB turns.
+pub const OVERSIZE_COOLDOWN: Duration = Duration::from_secs(4);
 /// `transcript_live` drafts are capped to this many bytes (tail kept).
 pub const LIVE_CAP: usize = 16 * 1024;
 
@@ -71,6 +73,8 @@ struct TailState {
     first: usize,
     start: u64,
     base: usize,
+    last_oversize_at: Option<Instant>,
+    oversize_pending: bool,
 }
 
 impl TailState {
@@ -418,6 +422,8 @@ fn refold_with(
         first: w.first,
         start: w.start,
         base: w.base,
+        last_oversize_at: None,
+        oversize_pending: false,
     };
     st.budget.reserve(st.charge(w.end, 0))?;
     if provider == Provider::Claude {
@@ -468,103 +474,6 @@ fn refresh_subagents(provider: Provider, path: &Path, st: &mut TailState) -> std
     Ok(())
 }
 
-/// Cut `s` to at most `max` bytes on a char boundary. `true` when cut.
-fn cut_str(s: &mut String, max: usize) -> bool {
-    if s.len() <= max {
-        return false;
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
-    true
-}
-
-/// Elide `text` or `patch` of every tool result in typed `turns` longer than
-/// `keep` bytes, marking `elided = true` and returning total bytes removed.
-fn elide_turn_results(turns: &mut [otto_transcript::Turn], patch: bool, keep: usize) -> usize {
-    let mut saved = 0usize;
-    for turn in turns {
-        for block in &mut turn.blocks {
-            let otto_transcript::Block::ToolCall {
-                result: Some(r), ..
-            } = block
-            else {
-                continue;
-            };
-            let field = if patch { &mut r.patch } else { &mut r.text };
-            if let Some(s) = field.as_mut() {
-                let before = s.len();
-                if cut_str(s, keep) {
-                    saved = saved.saturating_add(before - s.len());
-                    r.elided = true;
-                }
-            }
-        }
-    }
-    saved
-}
-
-/// Keep a `transcript_appended` delta under [`EVENT_CAP`] by eliding typed
-/// tool-result bodies (`text` before `patch`) using O(blocks) byte estimates
-/// in a single sizing pass instead of up to 9 `serde_json::to_vec` passes.
-fn trim_oversized_turns(turns: &mut [otto_transcript::Turn]) -> usize {
-    let mut size: usize = turns
-        .iter()
-        .map(otto_transcript::Turn::estimated_json_bytes)
-        .sum();
-    for keep in [TRIM_TEXT, 1024, 256, 0] {
-        for patch in [false, true] {
-            if size <= EVENT_CAP {
-                return size;
-            }
-            size = size.saturating_sub(elide_turn_results(turns, patch, keep));
-        }
-    }
-    size
-}
-
-#[cfg(test)]
-fn json_size(turns: &[serde_json::Value]) -> usize {
-    serde_json::to_vec(turns)
-        .map(|v| v.len())
-        .unwrap_or(usize::MAX)
-}
-
-#[cfg(test)]
-fn trim_oversized(turns: &mut [serde_json::Value]) -> usize {
-    let mut size = json_size(turns);
-    for keep in [TRIM_TEXT, 1024, 256, 0] {
-        for key in ["text", "patch"] {
-            if size <= EVENT_CAP {
-                return size;
-            }
-            for turn in turns.iter_mut() {
-                let Some(blocks) = turn.get_mut("blocks").and_then(|b| b.as_array_mut()) else {
-                    continue;
-                };
-                for block in blocks {
-                    if block.get("kind").and_then(|k| k.as_str()) != Some("tool_call") {
-                        continue;
-                    }
-                    let Some(result) = block.get_mut("result").and_then(|r| r.as_object_mut())
-                    else {
-                        continue;
-                    };
-                    if let Some(serde_json::Value::String(s)) = result.get_mut(key) {
-                        if cut_str(s, keep) {
-                            result.insert("elided".into(), serde_json::Value::Bool(true));
-                        }
-                    }
-                }
-            }
-            size = json_size(turns);
-        }
-    }
-    size
-}
-
 /// The full `tool_call` block `tool_id` from a fold (newest turn first — the
 /// lazy load is for a step the live push just elided). `None` when absent.
 pub fn find_tool_block(folded: &Folded, tool_id: &str) -> Option<otto_transcript::Block> {
@@ -584,18 +493,42 @@ struct Step {
     new_artifacts: Vec<Artifact>,
 }
 
+fn collect_new_artifacts(st: &TailState, known: &mut HashSet<String>) -> Vec<Artifact> {
+    st.folder
+        .artifacts()
+        .iter()
+        .filter(|a| known.insert(a.id.clone()))
+        .cloned()
+        .collect()
+}
+
 /// Poll the file and fold what appeared. `None` = nothing new (or a read
 /// error, logged). Runs under the state lock inside `spawn_blocking`.
-fn step(
+fn step_at(
     opts: &dyn Fn() -> otto_transcript::FoldOpts<'static>,
     sid: &Id,
     live: &Live,
     st: &mut TailState,
     known_artifacts: &mut HashSet<String>,
+    now: Instant,
 ) -> Option<Step> {
     let meta = std::fs::metadata(&live.path).ok()?;
     if st.tailer.is_unchanged(&meta) {
-        return None;
+        let ready = st.oversize_pending
+            && st
+                .last_oversize_at
+                .is_none_or(|t| now.duration_since(t) >= OVERSIZE_COOLDOWN);
+        if !ready {
+            return None;
+        }
+        st.oversize_pending = false;
+        st.last_oversize_at = Some(now);
+        return Some(Step {
+            turns: vec![],
+            cursor: st.folder.record_count().saturating_sub(1).to_string(),
+            oversize: true,
+            new_artifacts: collect_new_artifacts(st, known_artifacts),
+        });
     }
     let source_len = meta.len();
     // Reserve the incoming source footprint before Tailer allocates/parses
@@ -605,7 +538,7 @@ fn step(
     {
         return rewindow(opts, live, st);
     }
-    let delta = match st.tailer.poll_up_to(
+    let delta = match st.tailer.poll_raw_up_to(
         source_len,
         TAIL_RECORD_CAP.saturating_sub(st.folder.record_count() - st.first),
     ) {
@@ -616,12 +549,12 @@ fn step(
             return None;
         }
     };
-    if delta.records.is_empty() && !delta.restarted {
+    if delta.is_empty() && !delta.restarted {
         return None;
     }
     if st
         .budget
-        .reserve(st.charge(st.tailer.offset, delta.records.len()))
+        .reserve(st.charge(st.tailer.offset, delta.len()))
         .is_err()
     {
         return rewindow(opts, live, st);
@@ -631,7 +564,10 @@ fn step(
     } else {
         st.folder.record_count()
     };
-    let needs_refold = delta.restarted || delta.records.iter().any(|r| st.folder.push(r));
+    let needs_refold = delta.restarted
+        || delta
+            .iter()
+            .any(|(off, raw)| st.folder.push_raw_line_at(off, raw));
     if needs_refold {
         st.budget = TailBudget::default(); // the fresh fold takes this charge's place
         *st = match refold_with(live.provider, &live.path, opts()) {
@@ -650,17 +586,23 @@ fn step(
     } else if refresh_subagents(live.provider, &live.path, st).is_err() {
         return rewindow(opts, live, st);
     }
-    let mut raw_turns = st.folder.turns_since(prev_count);
+    let (raw_turns, size) = st.folder.turns_since_trimmed(prev_count, EVENT_CAP);
     let cursor = st.folder.record_count().saturating_sub(1).to_string();
-    let size = trim_oversized_turns(&mut raw_turns);
     let oversize = size > DELTA_MAX;
-    let new_artifacts = st
-        .folder
-        .artifacts()
-        .iter()
-        .filter(|a| known_artifacts.insert(a.id.clone()))
-        .cloned()
-        .collect::<Vec<_>>();
+    if oversize
+        && !needs_refold
+        && st
+            .last_oversize_at
+            .is_some_and(|t| now.duration_since(t) < OVERSIZE_COOLDOWN)
+    {
+        st.oversize_pending = true;
+        return None;
+    }
+    st.oversize_pending = false;
+    if oversize {
+        st.last_oversize_at = Some(now);
+    }
+    let new_artifacts = collect_new_artifacts(st, known_artifacts);
     // Records that touch no turn (sidecar lines): nothing to show, and an
     // empty delta would read as "did not fit" and re-fetch the page.
     if raw_turns.is_empty() && new_artifacts.is_empty() && !needs_refold {
@@ -815,7 +757,7 @@ async fn run(ctx: ServerCtx, session: Session, live: Arc<Live>) {
             }
             let out = if let Some(st) = guard.as_mut() {
                 let opts = || crate::transcript::fold::fold_opts(&cx, lv.provider, &lv.path);
-                let out = step(&opts, &id, &lv, st, &mut known);
+                let out = step_at(&opts, &id, &lv, st, &mut known, Instant::now());
                 if st.retired {
                     *guard = None;
                     known.clear();

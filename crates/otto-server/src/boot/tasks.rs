@@ -187,6 +187,7 @@ pub async fn spawn_background(
         Arc::clone(&listen_ready),
     )));
     bg.keep(AbortOnDrop(spawn_mcp_health_sweep(ctx)));
+    bg.keep(AbortOnDrop(spawn_idle_cache_janitor(ctx)));
     bg.keep(IdeShutdownOnDrop(Arc::clone(&ctx.ide)));
     bg
 }
@@ -905,6 +906,33 @@ fn spawn_mcp_health_sweep(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
             mcp.health_sweep().await;
         }
     })
+}
+
+/// 5-min idle-cache RSS janitor across IDE, Jenkins, transcript, Vault, refine & UI bridge.
+fn spawn_idle_cache_janitor(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
+    let args = (
+        Arc::clone(&ctx.vault),
+        Arc::clone(&ctx.vault_docs_refine),
+        Arc::clone(&ctx.ui_bridge),
+    );
+    supervise::spawn(
+        "idle-cache-janitor",
+        args,
+        |(vault, refine, ui)| async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                let n = otto_ide::target::TargetManager::sweep_idle_search_cache()
+                    + otto_jenkins::joblog::cache::sweep_idle()
+                    + otto_transcript::window::sweep_idle()
+                    + vault.sweep_idle()
+                    + crate::vault_docs_agent::sweep_idle_refine(&refine)
+                    + ui.sweep_idle();
+                if n > 0 {
+                    tracing::debug!(evicted = n, "idle-cache janitor evicted entries");
+                }
+            }
+        },
+    )
 }
 
 #[cfg(test)]

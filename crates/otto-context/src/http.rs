@@ -496,7 +496,8 @@ async fn list_provider_skills(
     State(_s): State<Arc<dyn ContextCtx>>,
     Extension(_user): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<ProviderSkillInfo>>> {
-    Ok(Json(crate::provider_skills::list()))
+    let skills = off_runtime(crate::provider_skills::list).await?;
+    Ok(Json(skills))
 }
 
 async fn get_provider_skill(
@@ -504,7 +505,9 @@ async fn get_provider_skill(
     Extension(_user): Extension<AuthUser>,
     Path((provider, name)): Path<(String, String)>,
 ) -> ApiResult<Json<ProviderSkillContent>> {
-    crate::provider_skills::content(&provider, &name)
+    let (p, n) = (provider.clone(), name.clone());
+    off_runtime(move || crate::provider_skills::content(&p, &n))
+        .await?
         .map(Json)
         .ok_or_else(|| Error::NotFound(format!("provider skill '{provider}/{name}'")).into())
 }
@@ -515,7 +518,9 @@ async fn get_provider_skill_file(
     Path((provider, name)): Path<(String, String)>,
     Query(q): Query<FileQuery>,
 ) -> ApiResult<Json<SkillFileContentResp>> {
-    crate::provider_skills::read_file(&provider, &name, &q.path)
+    let (p, n, rel) = (provider.clone(), name.clone(), q.path.clone());
+    off_runtime(move || crate::provider_skills::read_file(&p, &n, &rel))
+        .await?
         .map(Json)
         .ok_or_else(|| {
             Error::NotFound(format!(

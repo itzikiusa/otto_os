@@ -541,6 +541,48 @@ fn register_trigram_indexed_root(entry: &Arc<RootIndex>) {
     }
 }
 
+/// Evict cached IDE `RootIndex` entries (and their CSR trigram indexes) older
+/// than [`FILE_INDEX_TTL`], shrinking backing maps when empty so idle daemons
+/// release up to 48 MiB of trigram postings without waiting for the next search.
+pub fn sweep_idle() -> usize {
+    sweep_idle_with_ttl(FILE_INDEX_TTL)
+}
+
+fn sweep_idle_with_ttl(ttl: Duration) -> usize {
+    let removed = {
+        let mut cache = file_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let before = cache.len();
+        cache.retain(|_, v| {
+            if v.built_at.elapsed() < ttl {
+                true
+            } else {
+                v.trigrams.clear();
+                false
+            }
+        });
+        let removed = before - cache.len();
+        if cache.is_empty() {
+            cache.shrink_to_fit();
+        }
+        removed
+    };
+    let mut roots = trigram_indexed_roots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    roots.retain(|w| w.upgrade().is_some());
+    if roots.is_empty() {
+        roots.shrink_to_fit();
+    }
+    removed
+}
+
+impl super::TargetManager {
+    /// Evict expired IDE search root & trigram caches to reclaim idle RSS.
+    pub fn sweep_idle_search_cache() -> usize {
+        sweep_idle()
+    }
+}
+
 struct BgTrigramGuard {
     entry: Arc<RootIndex>,
     finished: bool,
@@ -3906,5 +3948,34 @@ mod tests {
         )
         .unwrap();
         assert!(cancel_resp.items.is_empty());
+    }
+
+    #[test]
+    fn sweep_idle_evicts_expired_root_indexes_and_clears_trigrams() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("hello.rs"), "pub fn needle_sweep() {}\n").unwrap();
+        invalidate_file_index_cache(&root);
+        let resp = search_local_sync(
+            &root,
+            &[],
+            false,
+            &make_req(&root, "needle_sweep", IdeSearchMode::Text, 10),
+            10,
+        )
+        .unwrap();
+        assert_eq!(resp.items.len(), 1);
+        assert!(file_index_cache()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.canon_root == root));
+        let evicted = sweep_idle_with_ttl(Duration::ZERO);
+        assert!(evicted >= 1);
+        assert!(!file_index_cache()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.canon_root == root));
     }
 }

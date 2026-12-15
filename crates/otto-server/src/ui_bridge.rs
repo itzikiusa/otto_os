@@ -860,6 +860,26 @@ impl UiBridge {
         }
     }
 
+    /// Evict expired rate-limit entries and dead-connection debug pins.
+    pub fn sweep_idle(&self) -> usize {
+        let mut reqs = self.last_request.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = reqs.len();
+        reqs.retain(|_, t| t.elapsed() < REQUEST_EVERY);
+        removed -= reqs.len();
+        if reqs.is_empty() {
+            reqs.shrink_to_fit();
+        }
+        drop(reqs);
+        let docs = self.docs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pins = self.debug_doc.lock().unwrap_or_else(|e| e.into_inner());
+        let pins_before = pins.len();
+        pins.retain(|_, (conn, _)| docs.contains_key(conn));
+        if pins.is_empty() {
+            pins.shrink_to_fit();
+        }
+        removed + (pins_before - pins.len())
+    }
+
     /// Wait up to `wait` for a document matching `f`.
     async fn wait_for_doc(
         &self,

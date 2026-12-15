@@ -212,6 +212,9 @@ pub(crate) struct IndexState {
     pub publication: tokio::sync::Mutex<()>,
     pub cache: RwLock<Option<VaultIndexes>>,
     epoch: AtomicU64,
+    /// Monotonic milliseconds since process epoch of the last vault index use
+    /// (`0` = never touched); drives idle [`VaultIndexes`] eviction.
+    last_used_ms: AtomicU64,
     retired: AtomicBool,
     pub links_dirty: AtomicBool,
     dirty_link_scope: Mutex<DirtyLinkScope>,
@@ -244,6 +247,7 @@ impl IndexState {
     /// The caller must not already hold publication: hydration owns that gate
     /// through its consistent DB snapshot and cache publication.
     pub async fn ensure(&self, store: &Store, vault: i64) -> Result<()> {
+        self.touch();
         self.check_active()?;
         if self.cache.read().unwrap().is_some() {
             return Ok(());
@@ -598,6 +602,41 @@ impl IndexState {
     pub fn invalidate(&self) {
         *self.cache.write().unwrap() = None;
     }
+
+    pub fn touch(&self) {
+        self.last_used_ms.store(monotonic_ms(), Ordering::Relaxed);
+    }
+
+    /// Drop the derived in-memory `VaultIndexes` when this vault has been idle
+    /// for at least `ttl` and no scan/hydration holds `publication`. Next
+    /// access re-hydrates transparently from SQLite in `<10 ms`.
+    pub fn try_evict_idle(&self, ttl: std::time::Duration) -> bool {
+        let last = self.last_used_ms.load(Ordering::Relaxed);
+        let ttl_ms = ttl.as_millis() as u64;
+        if last == 0 || monotonic_ms().saturating_sub(last) < ttl_ms {
+            return false;
+        }
+        let Ok(_pub_guard) = self.publication.try_lock() else {
+            return false;
+        };
+        let last_now = self.last_used_ms.load(Ordering::Relaxed);
+        if last_now == 0 || monotonic_ms().saturating_sub(last_now) < ttl_ms {
+            return false;
+        }
+        let mut cache = self.cache.write().unwrap();
+        if cache.is_some() {
+            *cache = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    (start.elapsed().as_millis() as u64).max(1)
 }
 fn db_error(e: sqlx::Error) -> Error {
     Error::Internal(format!("Vault index: {e}"))

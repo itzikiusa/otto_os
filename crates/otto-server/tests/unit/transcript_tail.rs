@@ -1,5 +1,65 @@
 use super::*;
 
+fn step(
+    opts: &dyn Fn() -> otto_transcript::FoldOpts<'static>,
+    sid: &Id,
+    live: &Live,
+    st: &mut TailState,
+    known_artifacts: &mut HashSet<String>,
+) -> Option<Step> {
+    step_at(opts, sid, live, st, known_artifacts, Instant::now())
+}
+
+fn cut_str(s: &mut String, max: usize) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    true
+}
+
+fn json_size(turns: &[serde_json::Value]) -> usize {
+    serde_json::to_vec(turns)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn trim_oversized(turns: &mut [serde_json::Value]) -> usize {
+    let mut size = json_size(turns);
+    for keep in [TRIM_TEXT, 1024, 256, 0] {
+        for key in ["text", "patch"] {
+            if size <= EVENT_CAP {
+                return size;
+            }
+            for turn in turns.iter_mut() {
+                let Some(blocks) = turn.get_mut("blocks").and_then(|b| b.as_array_mut()) else {
+                    continue;
+                };
+                for block in blocks {
+                    if block.get("kind").and_then(|k| k.as_str()) != Some("tool_call") {
+                        continue;
+                    }
+                    let Some(result) = block.get_mut("result").and_then(|r| r.as_object_mut())
+                    else {
+                        continue;
+                    };
+                    if let Some(serde_json::Value::String(s)) = result.get_mut(key) {
+                        if cut_str(s, keep) {
+                            result.insert("elided".into(), serde_json::Value::Bool(true));
+                        }
+                    }
+                }
+            }
+            size = json_size(turns);
+        }
+    }
+    size
+}
+
 fn rows(s: &str) -> Vec<String> {
     s.lines().map(str::to_string).collect()
 }
@@ -144,11 +204,14 @@ fn a_long_transcript_tails_its_newest_window_and_follows_appends() {
     let len = Tailer::current_len(&path);
     assert!(st.first > 0 && st.base > st.first, "a window, not the file");
     assert!(len - st.start <= otto_transcript::window::WINDOW_BYTES);
-    assert_eq!(
-        st.folder.record_count(),
-        n,
-        "records keep their absolute index"
+    let page0 = st.folder.page(None, 60, vec![]);
+    assert!(
+        page0.cursor.starts_with("b:") && page0.has_earlier,
+        "long live tail emits O(1) b:<offset> cursor, got {}",
+        page0.cursor
     );
+    let before_count = st.folder.record_count();
+    assert_eq!(st.first, st.start as usize, "byte-windowed record base");
     f.write_all(prompt(n).as_bytes()).unwrap();
     let live = Live {
         provider: Provider::Claude,
@@ -164,9 +227,15 @@ fn a_long_transcript_tails_its_newest_window_and_follows_appends() {
         &mut HashSet::new(),
     )
     .unwrap();
-    assert_eq!(out.cursor, n.to_string());
+    assert_eq!(out.cursor, before_count.to_string());
     assert_eq!(out.turns.len(), 1);
     assert_eq!(out.turns[0]["id"], format!("u{n}"));
+    let page1 = st.folder.page(None, 1, vec![]);
+    assert_eq!(
+        page1.cursor,
+        format!("b:{len}"),
+        "push_raw_line_at must record exact byte offset of live-appended turns"
+    );
 }
 
 #[test]
@@ -742,4 +811,100 @@ fn appends_to_a_live_chat_never_force_a_page_reread() {
         !out.oversize && out.turns.len() == 1,
         "a 65 KB turn ships, no re-read"
     );
+}
+
+#[test]
+fn oversize_invalidations_respect_cooldown_and_flush_when_idle() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversize.jsonl");
+    std::fs::write(
+        &path,
+        "{\"type\":\"user\",\"uuid\":\"u0\",\"message\":{\"content\":\"hi\"}}\n",
+    )
+    .unwrap();
+    let mut st = refold_with(Provider::Claude, &path, Default::default()).unwrap();
+    let live = Live {
+        provider: Provider::Claude,
+        path: path.clone(),
+        state: Mutex::new(None),
+        settled: tokio::sync::watch::Sender::new(true),
+    };
+    let mut known = HashSet::new();
+    let chunk = "x".repeat(60 * 1024);
+    let append_line = |seq: usize, body: &str| {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let line = format!(
+            r#"{{"type":"assistant","uuid":"a{seq}","requestId":"r_big","message":{{"id":"m{seq}","role":"assistant","content":[{{"type":"text","text":"{body}"}}]}}}}"#
+        );
+        writeln!(f, "{line}").unwrap();
+    };
+    let t0 = Instant::now();
+    // Each text block is capped at 64 KiB; 10 blocks in one turn exceed DELTA_MAX (512 KiB).
+    for i in 1..=10 {
+        append_line(i, &chunk);
+    }
+    let first = step_at(
+        &|| Default::default(),
+        &"t".into(),
+        &live,
+        &mut st,
+        &mut known,
+        t0,
+    )
+    .expect("first oversize invalidation emits immediately");
+    assert!(first.oversize && first.turns.is_empty());
+
+    // Subsequent appends within the 4 s cooldown fold into memory but do NOT
+    // spam `turns: []` page refetches every 700 ms.
+    append_line(11, "more prose");
+    assert!(
+        step_at(
+            &|| Default::default(),
+            &"t".into(),
+            &live,
+            &mut st,
+            &mut known,
+            t0 + Duration::from_secs(1),
+        )
+        .is_none(),
+        "suppressed during cooldown"
+    );
+    append_line(12, "final prose");
+    assert!(
+        step_at(
+            &|| Default::default(),
+            &"t".into(),
+            &live,
+            &mut st,
+            &mut known,
+            t0 + Duration::from_secs(2),
+        )
+        .is_none(),
+        "still suppressed during cooldown"
+    );
+    // File is now unchanged; once cooldown elapses, the deferred invalidation flushes.
+    let flushed = step_at(
+        &|| Default::default(),
+        &"t".into(),
+        &live,
+        &mut st,
+        &mut known,
+        t0 + OVERSIZE_COOLDOWN,
+    )
+    .expect("deferred oversize update flushes after cooldown even when file stops growing");
+    assert!(flushed.oversize && flushed.turns.is_empty());
+    // Further idle polls emit nothing.
+    assert!(step_at(
+        &|| Default::default(),
+        &"t".into(),
+        &live,
+        &mut st,
+        &mut known,
+        t0 + OVERSIZE_COOLDOWN * 2,
+    )
+    .is_none());
 }

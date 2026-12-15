@@ -440,7 +440,39 @@ impl VaultEngine {
     }
 
     pub(crate) fn index_state(&self, id: i64) -> Arc<crate::index::IndexState> {
-        self.indexes.lock().unwrap().entry(id).or_default().clone()
+        let state = self.indexes.lock().unwrap().entry(id).or_default().clone();
+        state.touch();
+        state
+    }
+
+    /// Drop in-memory `VaultIndexes` (plus derived graph & switcher caches) for
+    /// vaults idle for at least 30 minutes. Re-hydrates on demand from SQLite
+    /// in `<10 ms`.
+    pub fn sweep_idle(&self) -> usize {
+        self.sweep_idle_with_ttl(std::time::Duration::from_secs(30 * 60))
+    }
+
+    pub fn sweep_idle_with_ttl(&self, ttl: std::time::Duration) -> usize {
+        let entries: Vec<(i64, Arc<crate::index::IndexState>)> = self
+            .indexes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&id, st)| (id, Arc::clone(st)))
+            .collect();
+        let mut evicted = 0usize;
+        for (id, state) in entries {
+            if state.try_evict_idle(ttl) {
+                evicted += 1;
+                let mut gc = self.graph_cache.lock().unwrap();
+                gc.remove(&id);
+                if gc.is_empty() {
+                    gc.shrink_to_fit();
+                }
+                self.search_index.evict_switcher(id);
+            }
+        }
+        evicted
     }
 
     /// Caller owns publication. Ordinary note updates never load global links.
@@ -4340,5 +4372,34 @@ mod graph_json_tests {
         assert!(results
             .iter()
             .all(|b| b.as_ptr() == first_ptr && !b.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn sweep_idle_drops_vault_indexes_and_rehydrates_on_demand() {
+        let engine = VaultEngine::new(otto_state::db::test_pool().await);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.md"), "# Idle Evict\nhello").unwrap();
+        let id = engine
+            .store
+            .create_vault("ws", "Idle", dir.path().to_str().unwrap(), false)
+            .await
+            .unwrap();
+        engine.scan(id).await.unwrap();
+        // Hydrate index cache.
+        let state = engine.index_state(id);
+        state.ensure(&engine.store, id).await.unwrap();
+        assert!(state.cache.read().unwrap().is_some());
+        // With large TTL, active vault stays resident.
+        assert_eq!(
+            engine.sweep_idle_with_ttl(std::time::Duration::from_secs(3600)),
+            0
+        );
+        assert!(state.cache.read().unwrap().is_some());
+        // With zero TTL, derived VaultIndexes are dropped to reclaim RSS.
+        assert_eq!(engine.sweep_idle_with_ttl(std::time::Duration::ZERO), 1);
+        assert!(state.cache.read().unwrap().is_none());
+        // Next read transparently re-hydrates from SQLite.
+        state.ensure(&engine.store, id).await.unwrap();
+        assert!(state.cache.read().unwrap().is_some());
     }
 }

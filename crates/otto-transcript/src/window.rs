@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::{FoldOpts, Folder, Provider};
 
@@ -26,6 +27,9 @@ pub const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 const SCAN_CHUNK: usize = 1 << 20;
 const CACHED_INDEXES: usize = 32;
+/// Idle TTL for cached `LineIndex`es and tail line-count checkpoints before
+/// [`sweep_idle`] evicts them to reclaim RSS.
+pub const INDEX_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// A pagination cursor accepted by [`fold_window_cursor`]:
 /// - [`WindowCursor::Record`] is the legacy 0-based non-blank line number
@@ -164,7 +168,12 @@ fn file_id(_: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-type IndexCache = HashMap<PathBuf, Arc<RwLock<Arc<LineIndex>>>>;
+struct CachedIndex {
+    slot: Arc<RwLock<Arc<LineIndex>>>,
+    last_used: Instant,
+}
+
+type IndexCache = HashMap<PathBuf, CachedIndex>;
 
 fn index_cache() -> &'static Mutex<IndexCache> {
     static CACHE: OnceLock<Mutex<IndexCache>> = OnceLock::new();
@@ -174,14 +183,26 @@ fn index_cache() -> &'static Mutex<IndexCache> {
 /// Shared cached `RwLock<Arc<LineIndex>>` slot brought up to date without
 /// cloning the offset vector on concurrent reads.
 fn line_index_slot(path: &Path) -> std::io::Result<Arc<RwLock<Arc<LineIndex>>>> {
+    let now = Instant::now();
     let slot = {
         let mut map = index_cache().lock().unwrap_or_else(|p| p.into_inner());
         if map.len() >= CACHED_INDEXES && !map.contains_key(path) {
-            if let Some(old) = map.keys().next().cloned() {
+            if let Some(old) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
                 map.remove(&old);
             }
         }
-        map.entry(path.to_path_buf()).or_default().clone()
+        let entry = map
+            .entry(path.to_path_buf())
+            .or_insert_with(|| CachedIndex {
+                slot: Arc::default(),
+                last_used: now,
+            });
+        entry.last_used = now;
+        entry.slot.clone()
     };
     let meta = std::fs::metadata(path)?;
     let up_to_date = {
@@ -195,14 +216,45 @@ fn line_index_slot(path: &Path) -> std::io::Result<Arc<RwLock<Arc<LineIndex>>>> 
     Ok(slot)
 }
 
-/// Cached `(file_id, byte_offset, record_count)` for cold tail opens so
-/// reopening a long transcript scans 0 bytes before the tail window without
+/// Cached `(file_id, byte_offset, record_count, last_used)` for cold tail opens
+/// so reopening a long transcript scans 0 bytes before the tail window without
 /// allocating a full `LineIndex` (`Vec<u64>`).
-type TailCountCache = HashMap<PathBuf, (Option<(u64, u64)>, u64, usize)>;
+type TailCountCache = HashMap<PathBuf, (Option<(u64, u64)>, u64, usize, Instant)>;
 
 fn tail_count_cache() -> &'static Mutex<TailCountCache> {
     static CACHE: OnceLock<Mutex<TailCountCache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+
+/// Evict idle cached `LineIndex`es and tail count checkpoints older than
+/// [`INDEX_IDLE_TTL`], shrinking the maps when empty to release RSS.
+pub fn sweep_idle() -> usize {
+    sweep_idle_with_ttl(INDEX_IDLE_TTL)
+}
+
+fn sweep_idle_with_ttl(ttl: Duration) -> usize {
+    let mut removed = 0usize;
+    {
+        let mut map = index_cache().lock().unwrap_or_else(|p| p.into_inner());
+        let before = map.len();
+        map.retain(|_, entry| {
+            Arc::strong_count(&entry.slot) > 1 || entry.last_used.elapsed() < ttl
+        });
+        removed += before - map.len();
+        if map.is_empty() {
+            map.shrink_to_fit();
+        }
+    }
+    {
+        let mut map = tail_count_cache().lock().unwrap_or_else(|p| p.into_inner());
+        let before = map.len();
+        map.retain(|_, (_, _, _, used)| used.elapsed() < ttl);
+        removed += before - map.len();
+        if map.is_empty() {
+            map.shrink_to_fit();
+        }
+    }
+    removed
 }
 
 /// Offset just past the last `b'\n'` in `f` (matching `LineIndex::end`).
@@ -269,11 +321,14 @@ fn records_before(
     if start == 0 {
         return Ok(0);
     }
-    let cached = tail_count_cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(path)
-        .copied();
+    let now = Instant::now();
+    let cached = {
+        let mut map = tail_count_cache().lock().unwrap_or_else(|p| p.into_inner());
+        map.get_mut(path).map(|entry| {
+            entry.3 = now;
+            (entry.0, entry.1, entry.2)
+        })
+    };
     let count = match cached {
         Some((cf, off, cnt)) if cf == fid && off == start => return Ok(cnt),
         Some((cf, off, cnt)) if cf == fid && off < start => {
@@ -283,11 +338,15 @@ fn records_before(
     };
     let mut map = tail_count_cache().lock().unwrap_or_else(|p| p.into_inner());
     if map.len() >= CACHED_INDEXES && !map.contains_key(path) {
-        if let Some(old) = map.keys().next().cloned() {
+        if let Some(old) = map
+            .iter()
+            .min_by_key(|(_, (_, _, _, used))| *used)
+            .map(|(k, _)| k.clone())
+        {
             map.remove(&old);
         }
     }
-    map.insert(path.to_path_buf(), (fid, start, count));
+    map.insert(path.to_path_buf(), (fid, start, count, now));
     Ok(count)
 }
 
@@ -570,18 +629,18 @@ pub fn line_index(path: &Path) -> std::io::Result<Arc<LineIndex>> {
 }
 
 /// The newest window of `path` for a live tail: the whole file when it is
-/// short, else the last [`WINDOW_BYTES`].
+/// short, else the last [`WINDOW_BYTES`] via O(1) byte-cursor seek (0 prefix
+/// scan, emitting `b:<offset>` cursors so `"Load earlier"` stays O(1)).
 pub fn fold_recent<'a>(
     provider: Provider,
     path: &Path,
     opts: FoldOpts<'a>,
 ) -> std::io::Result<Window<'a>> {
-    let span = if is_long(path) {
-        WINDOW_BYTES
+    if is_long(path) {
+        fold_window_cursor(provider, path, opts, None, WINDOW_BYTES)
     } else {
-        WHOLE_FILE_BYTES
-    };
-    fold_window(provider, path, opts, None, span)
+        fold_window(provider, path, opts, None, WHOLE_FILE_BYTES)
+    }
 }
 
 /// The first value `found` yields walking `path`'s windows from the newest
@@ -758,5 +817,44 @@ mod perf_guard_tests {
             "Load earlier window span {earlier_span} exceeded 2 * WINDOW_BYTES"
         );
         assert!(earlier.end <= base_byte);
+
+        // AT-1: fold_recent on a >8 MiB transcript must also use O(1) byte cursor
+        // with zero LineIndex allocation and emit `b:<offset>` cursors.
+        let recent = fold_recent(Provider::Claude, &path, FoldOpts::default()).unwrap();
+        assert!(recent.base_byte.is_some_and(|b| b >= 20 * 1024 * 1024));
+        assert!(recent.end - recent.start <= 2 * WINDOW_BYTES);
+        let page = recent.folder.page(None, 60, vec![]);
+        assert!(page.cursor.starts_with("b:") && page.has_earlier);
+        assert!(
+            !index_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&path),
+            "fold_recent on >8 MiB must NOT build a full-file LineIndex"
+        );
+    }
+
+    #[test]
+    fn sweep_idle_evicts_expired_line_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.jsonl");
+        std::fs::write(
+            &path,
+            b"{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+        let idx = line_index(&path).unwrap();
+        assert_eq!(idx.starts.len(), 1);
+        drop(idx);
+        assert!(index_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&path));
+        let evicted = sweep_idle_with_ttl(Duration::ZERO);
+        assert!(evicted >= 1);
+        assert!(!index_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&path));
     }
 }

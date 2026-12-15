@@ -30,6 +30,9 @@ const LIVE_MAX: usize = 8;
 /// Console bytes the builds kept in memory may add up to (a parsed 100 MB
 /// log holds about 250 MB of outline): past it the idle ones go first.
 const LIVE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Idle TTL for in-memory parsed Jenkins build logs before [`sweep_idle`]
+/// drops them (finished builds reload cleanly from `.outline.json` on disk).
+pub const LIVE_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
 const NOTE_OPEN: &[u8] = b"\x1b[8mha:";
 const NOTE_CLOSE: &[u8] = b"\x1b[0m";
@@ -215,6 +218,22 @@ pub async fn wake(root: &Path, controller: &str, job: &str, number: u64) {
     if let Some(e) = kept {
         e.lock().await.synced = None;
     }
+}
+
+/// Evict parsed build logs that nobody is currently holding and that have been
+/// idle for at least [`LIVE_IDLE_TTL`], shrinking the map when empty.
+pub fn sweep_idle() -> usize {
+    sweep_idle_in(&mut live(), LIVE_IDLE_TTL)
+}
+
+fn sweep_idle_in(map: &mut HashMap<PathBuf, (Shared, Instant)>, ttl: Duration) -> usize {
+    let before = map.len();
+    map.retain(|_, (e, used)| Arc::strong_count(e) > 1 || used.elapsed() < ttl);
+    let removed = before - map.len();
+    if map.is_empty() {
+        map.shrink_to_fit();
+    }
+    removed
 }
 
 /// Forget the least recently used builds that nobody is reading until one
@@ -640,5 +659,27 @@ mod tests {
         make_room(&mut map, MB);
         assert_eq!(map.len(), LIVE_MAX - 1);
         assert!(!map.contains_key(Path::new("0")));
+    }
+
+    #[test]
+    fn sweep_idle_evicts_expired_unheld_logs_and_keeps_active_readers() {
+        const MB: u64 = 1024 * 1024;
+        let now = Instant::now();
+        let old = now - Duration::from_secs(60);
+        let mut map: HashMap<PathBuf, (Shared, Instant)> = HashMap::new();
+        let active = kept(10 * MB);
+        let _holder = active.clone();
+        map.insert("active".into(), (active, old));
+        map.insert("stale".into(), (kept(20 * MB), old));
+        map.insert("fresh".into(), (kept(5 * MB), now));
+        let evicted = sweep_idle_in(&mut map, Duration::from_secs(30));
+        assert_eq!(evicted, 1);
+        assert!(map.contains_key(Path::new("active")));
+        assert!(map.contains_key(Path::new("fresh")));
+        assert!(!map.contains_key(Path::new("stale")));
+        drop(_holder);
+        let evicted2 = sweep_idle_in(&mut map, Duration::ZERO);
+        assert_eq!(evicted2, 2);
+        assert!(map.is_empty());
     }
 }
