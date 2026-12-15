@@ -41,8 +41,10 @@ test('an on-disk edit, a new file and a CLI `git add` appear without waiting for
   const menu = page.locator('.ctx-menu');
   await menu.locator('.ctx-search-input').fill(name);
   await menu.getByRole('menuitem', { name }).first().click();
-  // A dirty repository opens on History with its WIP row selected.
+  // Select the WIP row in History.
   const wipRow = page.locator('.wip-row');
+  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await wipRow.click();
   await expect(wipRow).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   const panel = page.locator('.wip-panel');
   await expect(wipRow).toContainText('1 file changed');

@@ -276,7 +276,8 @@
                   title={`Open ${worktreeName(w)} in Git\n${w.path}${w.branch ? ` · ${w.branch}` : ''} — ${worktreeSummary(w)}`}
                   onclick={() => void openWorktree(w)}
                 >
-                  <span class="gp-wt-name ellipsis">{worktreeName(w)}</span>
+                  <bdi class="gp-wt-name">{worktreeName(w)}</bdi>
+                  <bdi class="gp-wt-branch">{w.branch || (w.head ? `Detached · ${w.head.slice(0, 8)}` : 'Bare repository')}</bdi>
                   <span class="gp-wt-badges">
                     {#if unseen.has(w.path)}
                       <span class="gp-wt-new" role="img" aria-label="Changed since you last opened it" title="Changed since you last opened it"></span>
@@ -291,14 +292,13 @@
                       <span class="gp-wt-flag">current</span>
                     {:else if w.is_main}
                       <span class="gp-wt-flag">main</span>
-                    {:else if w.branch}
-                      <span class="gp-wt-flag ellipsis">{w.branch}</span>
                     {/if}
                   </span>
                 </button>
               {:else}
                 <div class="gp-wt-meta" title={`${w.path}${w.branch ? ` · ${w.branch}` : ''} — ${worktreeSummary(w)}`}>
-                  <span class="gp-wt-name ellipsis dim">{worktreeName(w)}</span>
+                  <bdi class="gp-wt-name dim">{worktreeName(w)}</bdi>
+                  {#if w.branch}<bdi class="gp-wt-branch">{w.branch}</bdi>{/if}
                   <span class="gp-wt-badges">
                     <span class="gp-wt-flag">stale</span>
                   </span>
@@ -392,7 +392,8 @@
     list-style: none;
     margin: 0;
     padding: 0 var(--sp-2) var(--sp-2);
-    max-block-size: 180px;
+    max-block-size: min(32dvh, 300px);
+    grid-template-columns: minmax(0, 1fr);
     overflow-y: auto;
     display: grid;
     gap: var(--sp-1);
@@ -412,24 +413,29 @@
     flex: 1;
     min-inline-size: 0;
     display: flex;
-    align-items: center;
-    gap: var(--sp-2);
+    flex-direction: column;
+    align-items: stretch;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    line-height: 1.4;
+    gap: 2px;
   }
   .gp-wt-name {
     color: var(--text);
-    min-inline-size: 0;
+    font-size: var(--fs-s);
+    font-weight: 600;
   }
+  .gp-wt-branch { font-family: var(--font-mono); color: var(--text-dim); }
   .gp-wt-name.dim {
     color: var(--text-dim);
   }
   .gp-wt-badges {
-    margin-inline-start: auto;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--sp-2);
-    flex-shrink: 0;
-    max-inline-size: 110px;
   }
+  .gp-wt-badges:empty { display: none; }
   .gp-wt-dirty {
     color: var(--warning);
     font-family: var(--font-mono);

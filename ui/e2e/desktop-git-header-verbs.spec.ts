@@ -202,6 +202,7 @@ test('compact rows keep the graph, lanes, branches and changes in sync across re
   await open(page, 'dirty');
   const graph = page.locator('.graph-panel .graph-row:not(.wip-row)').first();
   const branch = page.locator('.refs-panel .ref-row').first();
+  await page.locator('.wip-row').click();
   const file = page.locator('.wp-file').first();
   for (const row of [graph, branch, file]) await expect(row).toBeVisible();
   const heights = () => Promise.all([graph, branch, file].map(row => row.evaluate(el => el.getBoundingClientRect().height)));
@@ -216,6 +217,7 @@ test('compact rows keep the graph, lanes, branches and changes in sync across re
   const comfortable = await heights();
   await expect(graph.locator('.gutter')).toHaveAttribute('height', String(comfortable[0]));
   await page.reload();
+  await page.locator('.wip-row').click();
   await expect(file).toBeVisible();
   await expect.poll(heights).toEqual(comfortable);
   await toggle();
@@ -317,6 +319,7 @@ test('a refused commit separates the full report from the draft, and only a deli
     return route.fulfill({ status: 400, json: { code: 'bad_request', message: report } });
   });
   await open(page, 'dirty');
+  await page.locator('.wip-row').click();
   const card = page.getByTestId('commit-card');
   const summary = card.getByLabel('Commit summary');
   const body = card.getByLabel('Commit description (optional)');
@@ -388,7 +391,7 @@ for (const push of [false, true]) {
       await route.fulfill({ json: { ok: false, commits_ahead: 1, incomplete: true, oversized_patches: ['674c014'], secrets: [], control_paths: [], large_blobs: [] } });
     });
     await page.route(path + '/push', route => { pushes++; return route.abort(); });
-    await openPage(page, 'git/' + repo.id);
+    await openPage(page, 'git/' + repo.id + '/changes');
     const card = page.getByTestId('commit-card');
     const summary = card.getByLabel('Commit summary');
     const body = card.getByLabel('Commit description (optional)');

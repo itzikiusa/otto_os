@@ -16,7 +16,7 @@ const repos: { id: string; name: string; branch: string }[] = [];
 test.beforeAll(async () => {
   const { ctx, base } = await apiCtx();
   workspaceId = await seedWorkspace(ctx, base);
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 18; i++) {
     const dir = tempDir('otto-git-tabs-');
     const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
     const branch = `release/5.02.${40 + i}-long-branch-name`;
@@ -28,7 +28,7 @@ test.beforeAll(async () => {
     git('add', '.');
     git('commit', '-qm', 'init');
     // Real-world lengths (the owner's repos), not "repo-1".
-    const name = ['otto', 'platform_docs', 'bo_common_ui', 'go_utilities', 'go_casino_kit', 'koala-groove', 'claude_ade', 'go_tests_utils', 'pr_bo_migrations', 'wallet-gateway'][i];
+    const name = ['otto', 'platform_docs', 'bo_common_ui', 'go_utilities', 'go_casino_kit', 'koala-groove', 'claude_ade', 'go_tests_utils', 'pr_bo_migrations', 'wallet-gateway'][i] ?? `service-${i}`;
     const r = await ctx.post(`${base}/api/v1/workspaces/${workspaceId}/repos`, { data: { path: dir, name } });
     expect(r.ok()).toBeTruthy();
     repos.push({ id: (await r.json()).id, name, branch });
@@ -110,7 +110,7 @@ const closeBtn = (page: Page, i: number) => page.locator('.git-tablist').getByRo
 
 test('at the "+N" limit: switch, close the active, close another, pick from "+N", rapid closes — the strip settles', async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 800 });
-  await openTabs(page, 8);
+  await openTabs(page, 18);
   await expect(page.getByTestId('git-tabs-overflow')).toBeVisible();
   let set = await settles(page, 'load');
   // Switch to the second tab.
@@ -158,8 +158,8 @@ test('every tab fits: switch and close keep the strip still', async ({ page }) =
 test('closing down to the limit: the tab that just fits never flickers in and out of "+N"', async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1700, height: 800 });
-  await openTabs(page, 5);
-  // Close the active one: four tabs left, the next one active.
+  await openTabs(page, 11);
+  // Close the active one: ten tabs left, the next one active.
   await page.locator('.git-tab.active .git-tab-close').click();
   await expect(page.locator('.git-tab.active [data-repo-id]')).toHaveAttribute('data-repo-id', repos[1].id);
   const more = page.getByTestId('git-tabs-overflow');
@@ -169,12 +169,12 @@ test('closing down to the limit: the tab that just fits never flickers in and ou
     await page.setViewportSize({ width: w, height: 800 });
     await frames(page, 3);
     const rec = await frames(page, 6);
-    if (rec.every((s) => s.split(',').length === 4) && !(await more.isVisible())) {
+    if (rec.every((s) => s.split(',').length === 10) && !(await more.isVisible())) {
       edge = w;
       break;
     }
   }
-  expect(edge, 'four tabs fit somewhere between 1100 and 1700 px').toBeGreaterThan(1100);
+  expect(edge, 'ten tabs fit somewhere between 1100 and 1700 px').toBeGreaterThan(1100);
   const moving: string[] = [];
   for (let w = edge - 16; w <= edge; w++) {
     await page.setViewportSize({ width: w, height: 800 });

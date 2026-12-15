@@ -1,19 +1,16 @@
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { expectFullyInViewport, openPage } from './helpers';
-import { expectWipFirst, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
+import { openChangesAndDraft, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
 
-// WIP first (G1): a dirty repository opens on History with its WIP row
-// selected and the commit card below the files — every file included, the message
-// drafted — and ONE primary that moves Commit and push → Create pull request
-// → Open pull request (the pushed HEAD commit's next step). Open → read → one click.
+// History → Changes → Commit and push → Create pull request → Open pull request.
 
 const NAME = 'e2e-commit-card';
 // The forge is stubbed with page.route: keep the app's service worker out
 // of the way (on WebKit its fetches bypass the routes).
 test.use({ serviceWorkers: 'block' });
 
-test('dirty repo: History on the WIP row → Commit and push → Create pull request', async ({ page }, info) => {
+test('dirty repo: History → Changes → Commit and push → Create pull request', async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
   // Seeded here, not in beforeAll: every worker of this file runs beforeAll,
   // and a second repo under the same name made the picker open the wrong one.
@@ -27,7 +24,7 @@ test('dirty repo: History on the WIP row → Commit and push → Create pull req
   await menu.locator('.ctx-search-input').fill(NAME);
   await menu.getByRole('menuitem', { name: NAME }).first().click();
 
-  await expectWipFirst(page);
+  await openChangesAndDraft(page);
   const card = page.getByTestId('commit-card');
   await expectFullyInViewport(page, card, 'commit card');
   const files = (await page.locator('.wip-panel .wp-scroll').boundingBox())!;
@@ -116,7 +113,7 @@ test('unpublished branch: after Commit only, Publish is the primary', async ({ p
   execFileSync('git', ['-C', r.dir, 'branch', '--unset-upstream']);
   await stubForge(page);
   await openPage(page, 'git/' + r.id);
-  await expectWipFirst(page);
+  await openChangesAndDraft(page);
   await page.getByTestId('commit-card').locator('.wc-commit-only').click();
   await expect(page.locator('.wip-row')).toHaveCount(0, { timeout: 15_000 });
   await expect(page.locator('.git-header .ph-actions').getByRole('button', { name: /^Publish/ })).toHaveClass(/primary/, { timeout: 15_000 });
@@ -163,13 +160,14 @@ test('commit refusal keeps the draft, a later push refusal clears the locally co
     status: 502, json: { code: 'upstream', message: 'offline in tests' },
   }));
   await openPage(page, 'git/' + repo.id);
-  await expectWipFirst(page);
+  await openChangesAndDraft(page);
   const draft = () => page.evaluate((id) => localStorage.getItem(`otto_commit_composer:${id}`), repo.id);
   const commit = page.getByTestId('commit-card').locator('.wc-commit');
   await commit.click();
   await expect(page.getByTestId('commit-failure')).toContainText('fixture hook rejected this subject');
   expect(await draft()).toContain('ship the commit card');
   await page.reload();
+  await page.locator('.wip-row').click();
   const subject = page.locator('.wip-panel .subject-input');
   await expect(subject).toHaveValue('feat: ship the commit card');
   await subject.fill('feat: revise the message');
@@ -194,7 +192,7 @@ test('header and composer share a push preview, and push verifies the new HEAD a
   });
   const preview = () => page.waitForResponse((r) => new URL(r.url()).pathname === target);
   const [initial] = await Promise.all([preview(), openPage(page, 'git/' + repo.id)]);
-  await expectWipFirst(page);
+  await openChangesAndDraft(page);
   const original = execFileSync('git', ['-C', repo.dir, 'rev-parse', 'HEAD']).toString().trim();
   expect((await initial.json()).source_sha).toBe(original);
   expect(requests).toBe(1);
@@ -210,7 +208,7 @@ test('the optimistic file count cannot commit or draft against the previous inde
   const repo = await seedCardRepo('e2e-card-staging');
   await stubForge(page);
   await openPage(page, 'git/' + repo.id);
-  await expectWipFirst(page);
+  await openChangesAndDraft(page);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   await page.route('**/api/v1/repos/*/stage', async (route) => {

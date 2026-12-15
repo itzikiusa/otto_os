@@ -46,7 +46,7 @@ test('File history: arrow keys step through each commit and show its change to t
   test.skip(page.viewportSize()!.width <= 1024, 'desktop History');
   await openRepo(page);
   const head = page.locator('.graph-row').filter({ hasText: 'step three' }).first();
-  await head.click();
+  await expect(head.locator('.graph-select')).toHaveAttribute('aria-pressed', 'true');
   await page.locator('.detail-diff .cf-row[data-path="a.txt"]').first().click();
   await page.locator('.detail-diff .df-tools').first().click();
   await page.getByRole('menuitem', { name: 'History' }).click();
@@ -67,6 +67,7 @@ test('File history: arrow keys step through each commit and show its change to t
 test('Hide whitespace changes in a WIP diff empties an indent-only change and offers to show it (G-114)', async ({ page }) => {
   test.skip(page.viewportSize()!.width <= 1024, 'desktop Changes');
   await openRepo(page);
+  await page.locator('.wip-row').click();
   const panel = page.locator('.wip-panel');
   const pane = panel.locator('.wp-diff');
   await expect(pane).toContainText('@@ -1,3 +1,3 @@');

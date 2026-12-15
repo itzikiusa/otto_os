@@ -170,9 +170,8 @@
     outline: none;
   }
   .ref-pop-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
     flex: 1 1 auto;
     min-width: 0;
   }

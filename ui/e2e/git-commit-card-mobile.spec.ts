@@ -3,9 +3,9 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, expect } from '@playwright/test';
 import { expectFullyInViewport, expectNoHorizontalOverflow, openPage } from './helpers';
-import { expectWipFirst, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
+import { openChangesAndDraft, remoteSubject, seedCardRepo, stubForge, type CardRepo } from './git-commit-card-fixture';
 
-// The commit card on a phone (G1/G5): a dirty repository opens on History's
+// The commit card on a phone (G1/G5): open Changes from History's
 // WIP row (the Detail pane's sheet over the graph), the composer sits
 // below the files with 44 px targets, one tap commits and pushes.
 
@@ -28,17 +28,17 @@ test('phone: leaving one file out keeps the others included', async ({ page }, i
   const r = await seedCardRepo(`e2e-card-out-${info.project.name}`);
   await stubForge(page);
   await openPage(page, `git/${r.id}`);
-  await expectWipFirst(page);
+  await openChangesAndDraft(page);
   await page.getByRole('checkbox', { name: /app\.txt$/ }).tap();
   await expect(page.getByTestId('commit-card-included')).toHaveText('1 of 2 included');
   await expect(page.getByRole('checkbox', { name: /notes\.txt$/ })).toBeChecked();
 });
 
-test('phone: WIP first → one tap commits and pushes', async ({ page }, info) => {
+test('phone: History → Changes → one tap commits and pushes', async ({ page }, info) => {
   test.skip(!PHONES.includes(info.project.name), 'phone projects only');
   await stubForge(page);
   await openPage(page, `git/${repo.id}`);
-  await expectWipFirst(page);
+  await openChangesAndDraft(page);
   const primary = page.getByTestId('commit-card').locator('.wc-commit');
   const box = (await primary.boundingBox())!;
   expect(box.height).toBeGreaterThanOrEqual(44);
@@ -88,7 +88,7 @@ test('short phone viewport keeps Changes actions and a long history search reach
     author: 'Fixture', date: '2026-01-01T00:00:00Z', parents: [], refs: [],
   })) }));
   await openPage(page, 'git/' + r.id);
-  await expectWipFirst(page);
+  await openChangesAndDraft(page);
   await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
   await page.getByRole('textbox', { name: 'Commit summary' }).fill('תיקון בדיקת שינויים');
   await expectNoHorizontalOverflow(page);
@@ -117,7 +117,7 @@ test('a short phone shows the code on the first tap and returns to the same file
   for (let i = 0; i < 8; i++) writeFileSync(join(r.dir, 'extra' + i + '.txt'), 'more');
   await page.setViewportSize({ width: 812, height: 380 });
   await stubForge(page);
-  await openPage(page, 'git/' + r.id);
+  await openPage(page, 'git/' + r.id + '/changes');
   const summary = page.getByRole('textbox', { name: 'Commit summary' });
   await summary.fill('Keep this draft');
   await summary.evaluate((el: HTMLInputElement) => el.setSelectionRange(4, 4));
@@ -160,7 +160,7 @@ test('landscape Changes opens with complete rows, with a return from writing the
   test.skip(!PHONES.includes(info.project.name), 'phone projects only');
   await page.setViewportSize({ width: 667, height: 320 });
   await page.addInitScript(() => localStorage.setItem('otto_mock', '1'));
-  await page.goto('/#/git/rep_otto');
+  await page.goto('/#/git/rep_otto/changes');
   const row = page.locator('.wp-name').first();
   const edit = page.locator('.wc-resume');
   await expect(page.locator('.wp-stage-all')).toBeVisible();
@@ -194,7 +194,7 @@ test('nested staging targets own all four corners at 320px', async ({ page }, in
   for (const dir of ['a', 'a/b', 'a/b/c']) writeFileSync(join(r.dir, dir, 'edit.txt'), 'edit');
   await page.setViewportSize({ width: 320, height: 568 });
   await stubForge(page);
-  await openPage(page, 'git/' + r.id);
+  await openPage(page, 'git/' + r.id + '/changes');
   for (const [path, count] of [['folder a', 3], ['folder a/b', 2], ['folder a/b/c', 1], ['a/b/c/edit.txt', 1]] as const) {
     const box = page.locator('.wp-check').and(page.getByRole('checkbox', { name: new RegExp(path + '$') })).first();
     for (const [x, y] of [[3, 3], [40, 40], [40, 3], [3, 40]]) {
@@ -220,7 +220,7 @@ test('review-first layout stages two hunks and returns to the third file across 
   execFileSync('git', ['-C', r.dir, 'commit', '-qm', 'three files']);
   for (const name of names) writeFileSync(join(r.dir, name), 'after ' + name + '\n');
   await stubForge(page);
-  await openPage(page, 'git/' + r.id);
+  await openPage(page, 'git/' + r.id + '/changes');
   await page.getByRole('button', { name: 'Commit options' }).tap();
   await page.getByText('Review files first', { exact: true }).tap();
   const remaining = page.locator('.review-bar span');

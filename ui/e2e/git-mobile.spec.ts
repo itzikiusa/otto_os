@@ -152,15 +152,12 @@ async function showGraph(page: Page): Promise<void> {
   await expect(graph).toBeVisible({ timeout: 25_000 });
 }
 
-/** A dirty tree's WIP panel in the Detail pane: a phone lands on it (a sheet
- *  over the graph); a tablet, where it would be a sheet too, taps the WIP row. */
+/** History opens unobstructed. Changes takes one tap on a phone or tablet. */
 async function openWip(page: Page): Promise<void> {
   await page.goto(`/#/git/${dirtyRepoId}/graph`);
   const wip = page.locator('.wip-row');
-  if (!pushes(page)) {
-    await expect(wip).toBeVisible({ timeout: 25_000 });
-    await wip.tap();
-  }
+  await expect(wip).toBeVisible({ timeout: 25_000 });
+  if (await wip.getAttribute('aria-pressed') === 'false') await wip.tap();
   await expect(wip).toHaveAttribute('aria-pressed', 'true', { timeout: 25_000 });
   await expect(page.locator('.wip-panel')).toBeVisible({ timeout: 15_000 });
 }
@@ -471,7 +468,6 @@ test('shell: many open repo tabs scroll instead of overflowing the page', async 
   // Wait for EACH hop's tab to register before the next hop: `.gitpage` is
   // already visible after the first goto, so waiting on it was a no-op and a
   // fast second hash hop raced the tab registration (S12-304, git-mobile:331).
-  // The clean repo last: a dirty one opens its WIP sheet over the header on a phone.
   const ids = [dirtyRepoId, conflictRepoId, repoId];
   const phone = pushes(page);
   const openCount = (): Promise<number> =>
@@ -483,6 +479,8 @@ test('shell: many open repo tabs scroll instead of overflowing the page', async 
     else await expect(page.locator('.git-tab')).toHaveCount(i + 1, { timeout: 15_000 });
   }
   if (phone) {
+    // The header registers its actions after the last repo mounts.
+    await expect(page.locator('.graph-row').filter({ hasText: 'E2E commit' }).first()).toBeVisible();
     // ⋯ › Repository lists every open repo (one header row, no strip; the
     // graph is pushed, so the switcher is under ⋯ — design.md §7.11).
     await page.locator('.gitpage > [data-testid="page-header"]').getByRole('button', { name: 'More actions' }).click();

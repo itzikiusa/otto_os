@@ -446,17 +446,24 @@ stops acknowledging output: the daemon holds or drops what it would have sent
 and the pane catches up with one snapshot when it returns. If a pane still looks garbled, **⋯ → Session settings → Redraw terminal** (or ⌘K
 "Redraw terminal") rebuilds the screen from the session without reconnecting.
 
-**One session, several windows.** A session's PTY has ONE size, set by the
-window that typed into it last (or clicked into it). When another window
-takes it — a remote browser, a phone tab — the daemon tells every attached
-pane (the `grid` frame), and the open pane shows **Sized for another window**
-with **Use this pane**. The pane also takes the size back by itself when you
-return to its window (focus, or the window becoming visible) and as soon as
-the other window closes, then rebuilds its screen from one snapshot. Before
-this, the pane kept drawing output laid out for the other window's size: a
-bottom strip the agent never repainted when that window had fewer rows, or
-broken TUI frames, until the session was restarted. **Redraw terminal** now
-takes the size back too.
+**One session, several windows.** Desktop windows share a session's output.
+Each computer uses its own pane widths, terminal font and zoom. When a saved
+split would leave a pane too narrow, Otto adjusts it to fit the current
+window and restores the original proportions when space returns.
+
+The running program has one terminal grid for cursor positions. When another
+window controls that grid, the desktop shows live text wrapped at the local
+pane width. Selecting text or scrolling up pauses this view while you read.
+Return to the bottom and clear the selection to follow output again.
+
+- **Exact grid** shows the original colors, full scrollback and cursor layout
+  for programs such as editors. Terminal search also uses this view.
+- **Use this pane** or start typing to give the program this pane's dimensions.
+  The other desktop keeps its own reading size. **Redraw terminal** also
+  takes control and refreshes the screen.
+- Reconnecting, refocusing or resizing a passive window leaves the active
+  window in control. When it closes, a visible primary pane can take over.
+  Phones retain their grid preview, **Read** and **Draft** controls.
 
 ### Watching, splitting, tiling
 
@@ -1421,9 +1428,10 @@ devices' sessions stay hidden here (they still run on the daemon)."* This is a
   JSON and that `cmd` is on `PATH` (`GET /meta.tools` reports detected tools).
 - **The bottom of the terminal stops updating, or the pane looks broken after
   you used the session from another computer or a phone.** Another window
-  sized the session. Click **Use this pane** on the "Sized for another window"
-  notice, click into the terminal, or use **Redraw terminal** — each takes the
-  size back and rebuilds the screen; no restart needed. The daemon log shows
+  sized the session. **Live · Local size** wraps the latest output here.
+  Clear any selection and scroll to the bottom to keep following. For a
+  full-screen app, try **Exact grid**. To resize it here, use **Use this pane**,
+  start typing or choose **Redraw terminal**. The daemon log shows
   each change as `pty resize A -> B` and each refused one as `terminal resize
   denied (not size owner)`.
 - **A TUI pane is garbled after switching tabs** (blank rows, fragments on the
