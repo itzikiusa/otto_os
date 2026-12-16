@@ -68,7 +68,7 @@
       if (agent) {
         const nextRuns = await personalAgentsApi.runs(agent.id);
         if (version !== loadVersion) return;
-        runs = nextRuns.slice(0, 12);
+        runs = nextRuns;
         await openRun(runs.find((r) => r.report_path) ?? runs[0] ?? null);
       }
     } catch (e) {

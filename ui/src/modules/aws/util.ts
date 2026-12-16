@@ -25,6 +25,24 @@ export function fmtDate(iso: string | null | undefined): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+export function fmtLogTimestamp(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number, w = 2) => String(n).padStart(w, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+
+export function formatLogMessage(msg: string): { json: boolean; text: string } {
+  const t = msg.trim();
+  if (t.startsWith('{') || t.startsWith('[')) {
+    try {
+      return { json: true, text: JSON.stringify(JSON.parse(t), null, 2) };
+    } catch {
+      // not JSON — show as-is
+    }
+  }
+  return { json: false, text: msg };
+}
+
 /** ms → "1.2 s" / "340 ms". */
 export function fmtMs(ms: number | null | undefined): string {
   if (ms == null) return '—';

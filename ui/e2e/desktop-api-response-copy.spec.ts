@@ -30,7 +30,7 @@ for (const kind of ['complete', 'cached', 'over limit', 'preview only']) {
         return route.fulfill({ json: {
           status: 200, status_text: 'OK', headers: [], body: preview, body_base64: '',
           body_id: cached || kind === 'over limit' ? 'fixture' : null, truncated, too_large: false,
-          size_bytes: truncated ? 10 * 1024 * 1024 + Number(kind === 'over limit') : preview.length,
+          size_bytes: truncated ? 10 * 1024 * 1024 + Number(kind === 'over limit') : Buffer.byteLength(preview),
           duration_ms: 1, content_type: 'text/plain', trace: [],
         } });
       }
@@ -87,7 +87,14 @@ for (const kind of ['complete', 'cached', 'over limit', 'preview only']) {
     await button('Send').click();
     const filter = page.getByRole('textbox', { name: /Search response text/ });
     await expect(filter).toBeVisible();
-    if (truncated) await expect(page.locator('.notice.warn')).toContainText(hint);
+    const warning = page.locator('.notice.warn');
+    if (truncated) {
+      // A preview can be shorter than the live cap. Café and 京都 also make
+      // the UTF-8 byte length different from the JS string length.
+      await expect(warning).toContainText(`Partial response · ${Buffer.byteLength(preview)} B of text. ${hint}`);
+    } else {
+      await expect(warning).toHaveCount(0);
+    }
     const direct = page.locator('.head').filter({ has: more }).getByRole('button', {
       name: previewOnly ? 'Copy preview' : 'Copy', exact: true,
     });

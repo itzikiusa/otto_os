@@ -77,11 +77,11 @@ export async function openChangesAndDraft(page: Page): Promise<void> {
   await expect(card).toBeVisible();
   // The count is said once, on the WIP row (design review 2, H4): the card
   // says all is included, the Included header carries the +/− totals, and no
-  // lone "+1 −1" line floats between them.
+  // lone "+2 −1" line floats between them.
   await expect(wip).toContainText('2 files changed');
   await expect(card.getByTestId('commit-card-included')).toHaveText('all files included');
   await expect(page.locator('[data-wp-section="staged"] .wp-sec-count')).toHaveCount(0);
-  await expect(page.getByTestId('wip-section-lines')).toHaveText(/\+1\s*−1/);
+  await expect(page.getByTestId('wip-section-lines')).toHaveText(/\+2\s*−1/);
   await expect(page.locator('.wp-totals')).toHaveCount(0);
   // Nothing drafts by itself; the person asks.
   await expect(card.locator('.subject-input')).toHaveValue('');

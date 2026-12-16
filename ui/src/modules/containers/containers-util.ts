@@ -17,6 +17,7 @@ import type {
   VolumeSummary,
 } from '../../lib/api/types/containers';
 import type { BadgeTone } from '../../lib/status';
+import { formatBytes } from '../../lib/metric-format.ts';
 import {
   filterIndexedContainers,
   findLongestOverlapLinear,
@@ -669,6 +670,19 @@ export function filterImages(images: readonly ImageSummary[], query: string, onl
       img.repo_tags.some((t) => t.toLowerCase().includes(q))
     );
   });
+}
+
+/** Docker can omit UsageData.Size or report -1. Only a measured zero means 0 B. */
+export function volumeSizeLabel(volumes: readonly Pick<VolumeSummary, 'size_bytes'>[]): string | null {
+  let bytes = 0;
+  let known = 0;
+  for (const { size_bytes } of volumes) {
+    if (size_bytes == null || size_bytes < 0) continue;
+    bytes += size_bytes;
+    known++;
+  }
+  if (!known) return null;
+  return known === volumes.length ? formatBytes(bytes) : `${formatBytes(bytes)} (partial)`;
 }
 
 /** Filter volumes by query and optional unused-only flag (excludes unknown-usage volumes from Unused). */

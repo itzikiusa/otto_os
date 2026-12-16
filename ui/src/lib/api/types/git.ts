@@ -690,7 +690,7 @@ export interface FileDiff {
   too_large?: boolean | null;
   /** Hunks not included (summary mode, per-file cap, or response budget): fetch via `?path=` (+`old_path=`). */
   hunks_omitted?: boolean | null;
-  /** Always populated by the server (numstat); null only for binary files. */
+  /** Null for binary files or unavailable counts (unreadable or >4 MiB untracked files). */
   added?: number | null;
   deleted?: number | null;
   status?: FileChangeStatus | null;

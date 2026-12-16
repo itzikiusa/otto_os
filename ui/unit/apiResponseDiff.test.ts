@@ -34,6 +34,15 @@ test('formatForDiff canonicalizes valid JSON, preserves raw text, and caps overs
   assert.ok(big.text.includes('truncated'));
 });
 
+test('diff truncation reports the UTF-8 size of the prefix without splitting a character', () => {
+  const clipped = formatForDiff('é京🙂more', 'text/plain', true, 3);
+  assert.equal(clipped.text, 'é京\n… (truncated at 5 B for diff)');
+  assert.equal(clipped.truncated, true);
+  const exact = formatForDiff('é京🙂', 'text/plain', true, 4);
+  assert.equal(exact.text, 'é京🙂');
+  assert.equal(exact.truncated, false);
+});
+
 test('summarizeResponseDelta detects identical canonical JSON and status/latency/size deltas', () => {
   const s1 = snapshotFromResponse(
     { status: 200, status_text: 'OK', duration_ms: 120, size_bytes: 20, content_type: 'application/json', body: '{"b":1,"a":2}' },

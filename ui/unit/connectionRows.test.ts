@@ -56,6 +56,23 @@ test('sectionPath follows parents; matches searches name, kind, host and section
   assert.ok(!f('', 'all', ''), 'a filed row is not ungrouped');
 });
 
+test('deeply nested connections retain every ancestor in paths, search and filters', () => {
+  const sections = Array.from({ length: 21 }, (_, i) =>
+    sec(String(i), i ? `Level ${i}` : 'Warehouse', i ? String(i - 1) : null));
+  const item = fromConnection(conn({ section_id: '20' }));
+  const path = sections.map(s => s.name).join(' / ');
+  assert.equal(sectionPath(sections, '20'), path);
+  assert.equal(groupItems([item], sections, true)[0].label, path);
+  assert.deepEqual(rankItems([item], { q: 'warehouse', kind: 'all', section: null }, sections), [item]);
+  assert.deepEqual(rankItems([item], { q: '', kind: 'all', section: '0' }, sections), [item]);
+});
+
+test('section walks stop at a repeated ancestor', () => {
+  const sections = [sec('a', 'A', 'b'), sec('b', 'B', 'a')];
+  assert.equal(sectionPath(sections, 'a'), 'B / A');
+  assert.equal(matches(fromConnection(conn({ section_id: 'a' })), { q: '', kind: 'all', section: 'other' }, sections), false);
+});
+
 test('groupItems: sections in tree order with their path, Ungrouped last; every row listed once', () => {
   const secs = [sec('b', 'B', null, 1), sec('a', 'A', null, 0), sec('a1', 'A1', 'a')];
   const items = [

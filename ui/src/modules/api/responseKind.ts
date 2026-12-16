@@ -3,6 +3,14 @@
 // body as lossy UTF-8 text (`ApiResponse.body`), so a PDF / zip / protobuf
 // would otherwise render as a screen of U+FFFD and control characters.
 
+import { formatBytes } from '../../lib/metric-format.ts';
+
+/** Measure the actual text prefix. Live, history, gRPC and diff previews have
+ *  different limits, and a JS string length isn't a UTF-8 byte count. */
+export function formatResponseTextSize(text: string): string {
+  return formatBytes(new TextEncoder().encode(text).byteLength);
+}
+
 /** MIME types that are text whatever their top-level type says. */
 const TEXTUAL_MIME =
   /^(text\/|application\/(json|xml|javascript|ecmascript|x-www-form-urlencoded|graphql|x-ndjson|ndjson|yaml|x-yaml|toml|sql|csv|problem\+json)$|image\/svg\+xml$)|\+(json|xml)$/i;

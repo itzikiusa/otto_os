@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import {
   buildStatus,
   checkoutGroups,
+  endedDeployCount,
   stageLocations,
   computePopoverPlacement,
   isRebuildCauseFor,
@@ -12,6 +13,7 @@ import {
   keepLoaded,
   landingStage,
   openingJob,
+  stagePauses,
   stageAccessibleLabel,
   stageTooltip,
   visibleRows,
@@ -66,6 +68,43 @@ test('the log lands on the failing parallel branch, not its parent; else the run
   assert.equal(landingStage([st('Build', 'success'), st('Deploy', 'failed')])?.name, 'Deploy');
   assert.equal(landingStage([st('Build', 'success'), st('Test', 'running')])?.name, 'Test');
   assert.equal(landingStage([st('Build', 'success')]), null);
+});
+
+test('the Environments refresh count includes deploy stages inside matrix cells', () => {
+  const stage = (name: string, status: string, children: JenkinsStage[] = []): JenkinsStage =>
+    ({ id: name, name, status, start_ms: 0, duration_ms: 0, children });
+  const deploy = stage('Deploy app', 'running');
+  const stages = [
+    stage('Deploy assets', 'success'),
+    stage('Matrix', 'running', [
+      stage('Linux', 'running', [stage('Test', 'success'), deploy]),
+      stage('Windows', 'skipped', [stage('Deploy app', 'skipped')]),
+    ]),
+  ];
+  assert.equal(endedDeployCount(stages), 1);
+  deploy.status = 'success';
+  assert.equal(endedDeployCount(stages), 2);
+  deploy.status = 'failure';
+  assert.equal(endedDeployCount(stages), 2);
+});
+
+test('a nested pause refreshes approvals and excludes its matrix and later stages from the prior count', () => {
+  const stage = (id: string, status: string, children: JenkinsStage[] = []): JenkinsStage =>
+    ({ id, name: id, status, start_ms: 0, duration_ms: 0, children });
+  const first = stage('check', 'paused');
+  const next = stage('release', 'queued');
+  const build = stage('Build', 'success');
+  const stages = [
+    build,
+    stage('Matrix', 'running', [stage('Linux', 'running', [first, next])]),
+    stage('Publish', 'queued'),
+  ];
+  assert.deepEqual(stagePauses(stages), { ids: ['check'], before: [build] });
+  first.status = 'success';
+  next.status = 'paused';
+  assert.deepEqual(stagePauses(stages), { ids: ['release'], before: [build] });
+  next.status = 'success';
+  assert.deepEqual(stagePauses(stages), { ids: [], before: [] });
 });
 
 test('build results read as words', () => {

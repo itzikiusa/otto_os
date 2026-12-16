@@ -22,7 +22,8 @@
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import {
-    CLEAN_DAYS, GROUPS, RETENTION_DAYS, daysFor, groupCategories, loadStorageView, saveStorageView, storageCache,
+    CLEAN_DAYS, GROUPS, RETENTION_DAYS, cleanSummary, daysFor, groupCategories, groupSummary, incompleteCategory,
+    loadStorageView, saveStorageView, storageCache, unlistedBytes,
   } from './storageView';
 
   let report = $state<StorageReport | null>(storageCache.report);
@@ -77,16 +78,6 @@
     report ? new Date(report.computed_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '',
   );
 
-  function groupSummary(group: string): string {
-    if (!report) return '';
-    if (group === 'usage' && report.usage_store_note) return 'Breakdown unavailable';
-    if (group === 'database') {
-      const free = report.db_free_bytes > 0 ? ` · ${formatBytes(report.db_free_bytes)} reclaimable` : '';
-      return `${formatBytes(report.db_file_bytes)}${free}`;
-    }
-    return formatBytes(groupCategories(report, group).reduce((n, c) => n + c.bytes, 0));
-  }
-
   function toggle(id: string): void {
     view.open = view.open === id ? null : id;
     preview = null;
@@ -111,14 +102,13 @@
     }
   }
 
-  const itemsText = (r: StorageCleanReport): string => plural(r.items.length, 'item');
-
   async function apply(c: StorageCategory): Promise<void> {
     if (!preview) return;
     const days = preview.older_than_days;
     const ok = await confirmer.ask(
-      `Delete ${itemsText(preview)} from ${c.label} older than ${days} days (about ${formatBytes(preview.total_bytes)})? ` +
-        'Only what the preview lists goes; anything newer stays. Deleted data can’t be recovered.',
+      `Delete data older than ${days} days from ${c.label}? The preview found ${cleanSummary(preview.items)} ` +
+        `(about ${formatBytes(preview.total_bytes)}). Otto checks the age again at deletion, so totals can change. ` +
+        'Deleted data can’t be recovered.',
       { title: `Clean up ${c.label}`, confirmLabel: 'Delete', danger: true },
     );
     if (!ok) return;
@@ -132,7 +122,7 @@
           : r.compaction === 'reclaimed'
             ? ' The database space was given back.'
             : '';
-      toasts.success(`Cleaned up ${c.label}`, `Removed ${itemsText(r)}, about ${formatBytes(r.total_bytes)}.${after}`);
+      toasts.success(`Cleaned up ${c.label}`, `Otto selected ${cleanSummary(r.items)} for deletion, about ${formatBytes(r.total_bytes)}.${after}`);
       await load(true);
     } catch (e) {
       toastError(`Couldn’t clean up ${c.label}`, e);
@@ -201,13 +191,13 @@
         <LoadState what="storage sizes" error={loadError} onretry={() => load(true)} variant="compact" />
       {/if}
       {#each GROUPS as g (g.id)}
-        <SettingsGroup title={`${g.label} · ${groupSummary(g.id)}`} testid={`storage-group-${g.id}`}>
+        <SettingsGroup title={`${g.label} · ${groupSummary(report, g.id)}`} testid={`storage-group-${g.id}`}>
           {#if g.id === 'usage' && report.usage_store_note}
             <p class="note">{report.usage_store_note}</p>
           {/if}
           {#each groupCategories(report, g.id) as c (c.id)}
             {@const open = view.open === c.id}
-            {@const incomplete = c.group === 'usage' && !!report.usage_store_note}
+            {@const incomplete = incompleteCategory(c, report.usage_store_note)}
             <div class="cat" class:open data-testid={`storage-cat-${c.id}`}>
               <button class="cat-row" aria-expanded={open} onclick={() => toggle(c.id)}>
                 <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
@@ -218,12 +208,18 @@
               </button>
               {#if open}
                 <div class="detail">
-                  <p class="hint">{c.hint}</p>
+                  <p class="hint">{c.id === 'usage-other' && report.usage_store_note
+                    ? 'Includes the entire usage store folder while table sizes are unavailable.'
+                    : c.hint}</p>
                   {#if c.parts.length}
+                    {@const other = unlistedBytes(c)}
                     <ul class="parts" aria-label={`What ${c.label} holds`}>
                       {#each c.parts as p (p.label)}
                         <li><span class="mono">{p.label}</span><span class="size">{formatBytes(p.bytes)}</span></li>
                       {/each}
+                      {#if other > 0}
+                        <li><span>Other entries</span><span class="size">{formatBytes(other)}</span></li>
+                      {/if}
                     </ul>
                   {/if}
                   {#if incomplete}
@@ -243,7 +239,7 @@
                           <p class="dim">Nothing in {c.label} is older than {preview.older_than_days} days.</p>
                         {:else}
                           <p>
-                            {itemsText(preview)}, about <strong>{formatBytes(preview.total_bytes)}</strong>, would be deleted:
+                            Otto would delete {cleanSummary(preview.items)}, about <strong>{formatBytes(preview.total_bytes)}</strong>.
                           </p>
                           <ul class="parts">
                             {#each preview.items.slice(0, PREVIEW_ROWS) as it, i (i)}

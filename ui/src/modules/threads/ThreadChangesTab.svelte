@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { changeCount } from '../../lib/gitNextStep';
   // Review an uncommitted change, one outgoing commit or the full outgoing range.
   import { focusRow, focusSettled } from './changesFocus';
   import { tick } from 'svelte';
@@ -505,7 +506,7 @@
             data-testid="changes-scope-working"
             onclick={() => (scope = 'working')}
           >
-            Uncommitted{status && status.changes.length > 0 ? ` ${status.changes.length}` : ''}
+            Uncommitted{status && status.changes.length > 0 ? ` ${changeCount(status)}` : ''}
           </button>
           <button
             type="button"
@@ -524,7 +525,7 @@
           <Icon name="branch" size={13} />
           <span class="mono ellipsis" dir="ltr">{status?.branch ?? repo.name}</span>
           {#if status && status.changes.length > 0}
-            <Badge tone="info" label={`${status.changes.length}`} />
+            <Badge tone="info" label={`${changeCount(status)}`} />
           {/if}
         </div>
       {/if}

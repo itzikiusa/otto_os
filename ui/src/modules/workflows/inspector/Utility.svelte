@@ -3,6 +3,7 @@
   // budget_gate, human_approval and condition.
   import type { WorkflowNode } from '../../../lib/api/types';
   import { agentProviders, defaultAgentProvider } from '../../../lib/providers';
+  import { MAX_DELAY_MS } from '../editor/nodeSummary';
   import JsonLabel from './JsonLabel.svelte';
   import { jsonValue, paramJson, paramNum, paramStr, type SetParam } from './util';
 
@@ -10,13 +11,13 @@
 </script>
 
 {#if node.kind === 'delay'}
-  <label for="np-ms">Wait (ms)</label>
+  <label for="np-ms">Wait (ms, maximum {MAX_DELAY_MS.toLocaleString()})</label>
   <input
     id="np-ms"
     type="number"
     min="0"
-    max="10000"
-    step="100"
+    max={MAX_DELAY_MS}
+    step="1"
     value={paramNum(node, 'ms', 0)}
     oninput={(e) => set('ms', Number(e.currentTarget.value))}
   />

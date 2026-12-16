@@ -102,7 +102,7 @@ fn summary_stat_cache() -> &'static Mutex<SummaryCacheMap> {
 
 fn summarize_one(root: &Path, f: &str) -> FileDiff {
     let (is_binary, lines, too_large) = if !is_safe_rel_path(f) {
-        (false, Some(0), None)
+        (false, None, None)
     } else {
         let full = root.join(f);
         match std::fs::symlink_metadata(&full) {
@@ -190,7 +190,7 @@ fn summarize_one(root: &Path, f: &str) -> FileDiff {
                     computed
                 }
             }
-            _ => (false, Some(0), None),
+            _ => (false, None, None),
         }
     };
     FileDiff {
@@ -772,4 +772,19 @@ pub(crate) fn append_review_untracked_diff(
         ));
     }
     Ok(())
+}
+
+#[test]
+fn untracked_summary_distinguishes_empty_from_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("empty"), b"").unwrap();
+    std::fs::File::create(dir.path().join("large"))
+        .unwrap()
+        .set_len(SUMMARY_MAX_READ_BYTES + 1)
+        .unwrap();
+    let rows = untracked_summary(dir.path(), &["empty".into(), "gone".into(), "large".into()]);
+    assert_eq!(rows[0].added, Some(0));
+    assert_eq!(rows[1].added, None);
+    assert_eq!(rows[2].added, None);
+    assert_eq!(rows[2].too_large, Some(true));
 }

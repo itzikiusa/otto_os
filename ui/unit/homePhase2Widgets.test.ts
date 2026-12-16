@@ -3,7 +3,7 @@
 // candidate repo filtering, ranking/sorting, truncation, and empty/error states.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadSource } from './sourceHarness.ts';
+import * as data from '../src/modules/home/boxes/homeBoxesData.ts';
 import { HOME_KINDS, isHomeKind, kindDef } from '../src/lib/home/kinds.ts';
 import type {
   ActiveWorkflowRun,
@@ -13,11 +13,6 @@ import type {
   Review,
   Workflow,
 } from '../src/lib/api/types.ts';
-
-const pluralMod = loadSource(new URL('../src/lib/plural.ts', import.meta.url), {});
-const data = loadSource(new URL('../src/modules/home/boxes/homeBoxesData.ts', import.meta.url), {
-  '../../../lib/plural': pluralMod,
-});
 
 const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
@@ -259,6 +254,17 @@ test('summarizePrQueue ranks active reviews first, counts stats, omits cancelled
   assert.equal(summary.rows[1].route, 'git/repo-a/pr/14');
 });
 
+test('PR queue only shows exact counts after all sources report complete results', () => {
+  assert.equal(data.queueCount(0, false), '0');
+  assert.equal(data.queueCount(0, true), '—');
+  assert.equal(data.queueCount(3, true), '3+');
+  const page = { items: Array.from({ length: 10 }, (_, i) => makePr(i + 1)), page: 1, per_page: 10 };
+  for (const has_more of [false, true]) {
+    const { items, capped } = data.prQueuePage(makeRepo('repo-a'), { ...page, has_more });
+    assert.equal(data.queueCount(items.length, capped), has_more ? '10+' : '10');
+  }
+});
+
 test('summarizePrQueue handles empty input cleanly', () => {
   const empty = plain(data.summarizePrQueue({ repos: [], prs: [] }));
   assert.deepEqual(empty, {
@@ -277,6 +283,17 @@ test('automationRoute builds encoded routes for workflows and runs', () => {
     data.automationRoute({ kind: 'workflow-run', workflowId: 'wf/2', runId: 'run 9' }),
     'workflows/wf%2F2/runs/run%209',
   );
+});
+
+test('Home workflow counts distinguish each pending or failed read from an empty result', () => {
+  const runsFirst = data.summarizeAutomations({ activeRuns: [makeRun('live')], workflows: [] });
+  assert.deepEqual(data.automationCounts(runsFirst.stats, { runs: true, workflows: false }),
+    { running: '1', workflows: '—' });
+  const workflowsFirst = data.summarizeAutomations({ activeRuns: [], workflows: [makeWorkflow('wf-1')] });
+  assert.deepEqual(data.automationCounts(workflowsFirst.stats, { runs: false, workflows: true }),
+    { running: '—', workflows: '1' });
+  assert.deepEqual(data.automationCounts({ running: 0, workflows: 0 }, { runs: true, workflows: true }),
+    { running: '0', workflows: '0' });
 });
 
 test('summarizeAutomations ranks waiting and running runs first, deduplicates active workflow rows, marks goal runs, and truncates', () => {
@@ -346,6 +363,47 @@ test('summarizeAutomations ranks waiting and running runs first, deduplicates ac
   );
   assert.equal(summary.rows[0].route, 'workflows/wf-approve/runs/run-wait');
   assert.equal(summary.rows[1].detail, 'Workflow · step 3/5 · Run tests');
+});
+
+test('Workflows keeps queued and held runs visible without counting them as running', () => {
+  const summary = data.summarizeAutomations({
+    activeRuns: [
+      makeRun('pending', { status: 'pending' }),
+      makeRun('paused', {
+        status: 'canceled',
+        overview: {
+          rev: 2, state: 'paused', headline: '', steps_done: 1, steps_total: 4,
+          attention: [], deliverables: [], elapsed_ms: 100,
+          usage: { input_tokens: 0, output_tokens: 0 },
+          time: { queued_ms: 0, waiting_ms: 0, with_you_ms: 0, working_ms: 100 },
+          hold: { kind: 'paused', since: '2026-11-19T12:31:00Z', reason: 'Paused by user', node_ids: [] },
+        },
+      }),
+    ],
+    workflows: [makeWorkflow('wf-1')],
+  });
+  assert.equal(summary.stats.running, 0);
+  assert.equal(summary.totalRows, 2);
+  assert.deepEqual(Object.fromEntries(summary.rows.map((row: { id: string; badgeLabel: string }) => [row.id, row.badgeLabel])), {
+    'run:pending': 'Queued',
+    'run:paused': 'Paused',
+  });
+});
+
+test('Workflows shows a machine wait and step totals excluding unvisited branches', () => {
+  const run = makeRun('machine', {
+    nodes_done: 2, nodes_total: 4, current_step: 'Wait for CI',
+    overview: {
+      rev: 3, state: 'waiting', headline: '', steps_done: 1, steps_total: 3,
+      attention: [], deliverables: [], elapsed_ms: 100,
+      usage: { input_tokens: 0, output_tokens: 0 },
+      time: { queued_ms: 0, waiting_ms: 50, with_you_ms: 0, working_ms: 50 },
+    },
+  });
+  const summary = data.summarizeAutomations({ activeRuns: [run], workflows: [] });
+  assert.equal(summary.stats.running, 1);
+  assert.equal(summary.rows[0].badgeLabel, 'Waiting');
+  assert.equal(summary.rows[0].detail, 'Workflow · 1/3 steps · Wait for CI');
 });
 
 test('summarizeAutomations formats workflow step counts and handles empty state', () => {

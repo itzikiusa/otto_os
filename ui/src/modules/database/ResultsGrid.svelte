@@ -64,6 +64,7 @@
   import { ALT_BATCH, altBatchSize, cellStr, copyWithToast, isComplex } from './results-format';
   import { newExpansionState } from '../../lib/jsonTree/expansion-plan';
   import { cellMatchesFilter, resultSetLabel } from './grid-format';
+  import { columnStats } from './column-stats';
   import { tsvLine } from './grid-range';
   import { sortView, toggleThen, type SortKey } from './grid-sort';
   import SortChip from './SortChip.svelte';
@@ -80,6 +81,7 @@
     dropColScans,
     dropScan,
     filterRowsChunked,
+    gridResultScope,
     memoFilter,
     memoSort,
     prebuild,
@@ -569,7 +571,7 @@
   // search, so typing into a header box over 100k rows doesn't run a full
   // filter pass per key.
   let colFiltersInput = $state.raw<Record<number, string>>({});
-  let colFilters = $state.raw<Record<number, string>>({});
+  let colFilters = $state.raw<Record<number, string>>(untrack(() => colFiltersInput));
   let colFilterTimer: ReturnType<typeof setTimeout> | null = null;
   /** Replace BOTH maps at once (reset / tab restore) — never debounced. */
   function setColFilters(next: Record<number, string>): void {
@@ -671,9 +673,11 @@
       (view) => { asyncFiltered = { key, rows, view }; filteringBusy = false; },
     );
   });
-  // A large-result filter for the CURRENT key hasn't landed: viewRows is the unfiltered stand-in, so row actions wait.
-  const filterStale = $derived(!!filterKey && liveRows.length > SEARCH_DEBOUNCE_ROWS && (filtering || activeColFilters.length > 0)
-    && !(asyncFiltered && asyncFiltered.rows === liveRows && asyncFiltered.key === filterKey));
+  // Row actions wait through both the debounce and the chunked scan. Until
+  // both finish the grid may show the previous filter or every loaded row.
+  const filterStale = $derived(searchInput !== search || colFiltersInput !== colFilters ||
+    (!!filterKey && liveRows.length > SEARCH_DEBOUNCE_ROWS && (filtering || activeColFilters.length > 0)
+      && !(asyncFiltered && asyncFiltered.rows === liveRows && asyncFiltered.key === filterKey)));
   const filteredRows = $derived.by<ViewRow[]>(() => {
     const rows = liveRows;
     const key = filterKey;
@@ -866,6 +870,7 @@
       uniqueColNames,
       mini,
       viewOrder: viewOrderOf(viewRows),
+      filterStale,
       resultCount: resultSets.length,
     });
   });
@@ -983,7 +988,7 @@
     }
     if (flow.editable) {
       items.push({ separator: true });
-      if (flow.selected.size > 0) items.push({ label: `Delete selected (${flow.selected.size})…`, icon: 'trash', danger: true, action: () => flow.deleteSelected() });
+      if (flow.selected.size > 0) items.push({ label: `Delete selected (${flow.selected.size})…`, icon: 'trash', danger: true, disabled: filterStale, action: () => flow.deleteSelected() });
       if (!flow.selected.has(rowIdx)) items.push({ label: 'Delete this row…', icon: 'trash', danger: true, action: () => flow.deleteRows([rowIdx]) });
     }
     return items;
@@ -997,6 +1002,7 @@
     }
   }
   function copyColumnAsIn(ci: number): void {
+    if (filterStale) return;
     const col = result?.columns[ci];
     if (!col) return;
     const rows = exportRows();
@@ -1042,7 +1048,7 @@
       { separator: true },
       ...(hosted ? [{ label: `Filter by ${col}…`, icon: 'search' as const, action: () => database.addColumnFilter(col) }] : []),
       { label: 'Copy column name', icon: 'file', action: () => copyWithToast(col) },
-      { label: 'Copy column values as IN (…)', icon: 'copy', action: () => copyColumnAsIn(ci) },
+      { label: 'Copy column values as IN (…)', icon: 'copy', disabled: filterStale, action: () => copyColumnAsIn(ci) },
       ...(layout
         ? [
             { separator: true as const },
@@ -1073,12 +1079,9 @@
     // (ObjectId("…")/ISODate("…")), never as "[object Object]".
     return cellStr(v);
   }
-  // Quick-filter chips narrow the grid too — exports must honor them (viewRows
-  // already carries chip + search filtering and the sort).
-  // (Header filter-row boxes count as chips here: they narrow the view too.)
-  const chipFiltering = $derived(activeChips.length > 0 || activeColFilters.length > 0);
+  const resultScope = $derived(gridResultScope(liveRows, viewRows, filterKey, sorting));
   function exportRows(): unknown[][] {
-    return filtering || sorting || chipFiltering ? viewRows.map((r) => r.row) : liveRows;
+    return resultScope.rows;
   }
   const CHUNKED_FROM = 20_000;
   const CHUNK_ROWS = 5_000;
@@ -1154,16 +1157,17 @@
 
   const exportScope = $derived.by(() => {
     const parts: string[] = [];
-    if (filtering || chipFiltering) parts.push('filtered');
+    if (resultScope.filtered) parts.push('filtered');
     if (sorting) parts.push('sorted');
     return parts.length ? ` (${parts.join(' + ')} view)` : '';
   });
 
   async function copyTsv(): Promise<void> {
     if (filterStale) return;
+    const scope = exportScope;
     try {
       await withProgress('TSV', () => copyBuilt(tsvParts));
-      toasts.success('Copied', `Result copied as TSV${exportScope}`);
+      toasts.success('Copied', `Result copied as TSV${scope}`);
     } catch {
       toasts.error('Couldn’t copy', 'Select the text and copy it manually.');
     }
@@ -1180,11 +1184,11 @@
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
   async function exportCsv(): Promise<void> {
-    if (!canExport) return;
+    if (!canExport || filterStale) return;
     download(await withProgress('CSV', csvParts), 'result.csv', 'text/csv');
   }
   async function exportJson(): Promise<void> {
-    if (!canExport) return;
+    if (!canExport || filterStale) return;
     download(await withProgress('JSON', jsonParts), 'result.json', 'application/json');
   }
   function mdCell(v: unknown): string {
@@ -1200,13 +1204,14 @@
   }
   const copyScopeCount = $derived(exportRows().length);
   const copyScopeLabel = $derived(
-    `${copyScopeCount.toLocaleString()} ${filtering || chipFiltering ? 'filtered ' : ''}${pluralNoun(copyScopeCount, 'row')}`,
+    `${copyScopeCount.toLocaleString()} ${resultScope.filtered ? 'filtered ' : ''}${pluralNoun(copyScopeCount, 'row')}`,
   );
   async function copyAs(kind: 'csv' | 'json' | 'markdown' | 'columns'): Promise<void> {
+    if (kind !== 'columns' && filterStale) return;
     try {
+      const what = kind === 'columns' ? 'Column names copied' : `${copyScopeLabel} copied as ${kind === 'markdown' ? 'Markdown' : kind.toUpperCase()}`;
       if (kind === 'columns') await copyTextOrThrow((result?.columns ?? []).map((c) => c.name).join(', '));
       else await withProgress(kind.toUpperCase(), () => copyBuilt(kind === 'csv' ? csvParts : kind === 'markdown' ? markdownParts : jsonParts));
-      const what = kind === 'columns' ? 'Column names copied' : `${copyScopeLabel} copied as ${kind === 'markdown' ? 'Markdown' : kind.toUpperCase()}`;
       toasts.success('Copied', what);
     } catch {
       toasts.error('Couldn’t copy', 'Select the text and copy it manually.');
@@ -1231,44 +1236,26 @@
           ? sortCol
           : null,
   );
-  const colStats = $derived.by(() => {
-    if (mini || !result || activeStatsCol === null) return null;
-    const col = result.columns[activeStatsCol];
-    if (!col) return null;
-    const rows = viewRows;
-    const maxSample = Math.min(rows.length, 25_000);
-    let sum = 0;
-    let numCount = 0;
-    let nonNull = 0;
-    const distinct = new Set<string>();
-    for (let i = 0; i < maxSample; i++) {
-      const v = rows[i].row[activeStatsCol];
-      if (v === null || v === undefined) continue;
-      nonNull++;
-      if (distinct.size <= 10_000) distinct.add(typeof v === 'object' ? JSON.stringify(v) : String(v));
-      const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' && /^-?\d+(?:\.\d+)?$/.test(v.trim()) ? Number(v) : Number.NaN);
-      if (Number.isFinite(n)) {
-        sum += n;
-        numCount++;
-      }
-    }
-    const fmtNum = (n: number): string =>
-      Number.isInteger(n) ? n.toLocaleString() : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
-    const distinctText = distinct.size > 10_000 ? '10k+' : distinct.size.toLocaleString();
-    const summary =
-      numCount > 0 && numCount === nonNull
-        ? `sum ${fmtNum(sum)} · avg ${fmtNum(sum / numCount)} · ${distinctText} distinct`
-        : `${nonNull.toLocaleString()} non-null · ${distinctText} distinct`;
-    return { col: col.name, ci: activeStatsCol, summary, sampled: rows.length > maxSample };
+  let colStats = $state.raw<{ col: string; ci: number; summary: string } | null>(null);
+  $effect(() => {
+    colStats = null;
+    const ci = activeStatsCol;
+    if (mini || !result || ci === null || filterStale) return;
+    const col = result.columns[ci];
+    if (!col) return;
+    return columnStats(viewRows, ci, (summary) => {
+      colStats = { col: col.name, ci, summary };
+    });
   });
 
   function openStatsMenu(e: MouseEvent): void {
     if (!result) return;
     const items: MenuItem[] = [];
-    if (colStats) {
+    const stats = colStats;
+    if (stats) {
       items.push(
-        { label: `Copy stats (${colStats.col})`, icon: 'copy', action: () => void copyWithToast(`${colStats.col}: ${colStats.summary}`, ['Copied column stats', colStats.col]) },
-        { label: `Copy ${colStats.col} values as IN (…)`, icon: 'copy', action: () => copyColumnAsIn(colStats.ci) },
+        { label: `Copy stats (${stats.col})`, icon: 'copy', action: () => void copyWithToast(`${stats.col}: ${stats.summary}`, ['Copied column stats', stats.col]) },
+        { label: `Copy ${stats.col} values as IN (…)`, icon: 'copy', action: () => copyColumnAsIn(stats.ci) },
         { separator: true },
       );
     }
@@ -1301,7 +1288,7 @@
     if (flow.copyTarget) {
       const rows = flow.selected.size > 0 ? flow.selectedIndices() : viewRows.map((r) => r.idx);
       const scope = flow.selected.size > 0 ? 'selected' : 'all';
-      items.push({ separator: true }, ...insertItems(flow, filterStale, rows, engine === 'mongodb'
+      items.push({ separator: true }, ...insertItems(flow, filterStale || !rows.length, rows, engine === 'mongodb'
         ? `Open ${scope} as insertMany(…)` : `Open ${scope} as INSERT statements`));
     }
     return items;
@@ -1354,14 +1341,17 @@
     const c = await confirmer.promptText("A condition for the WHERE clause, e.g. status = 'paid'", { title: 'Filter on the server', confirmLabel: 'Filter' });
     if (c?.trim()) { database.chips.addRawFilter(c); void database.runQuery(); }
   }
+  const hiddenSelected = $derived(!filterStale && flow.selected.size && viewRows.length < liveRows.length
+    ? flow.selected.size - flow.selectedIndices().length : 0);
+  const selectionCopyDisabled = $derived(filterStale || hiddenSelected === flow.selected.size);
   function selectionMenu(e: MouseEvent): void {
     const items: MenuItem[] = [];
-    if (flow.copyTarget) items.push(...insertItems(flow, filterStale, flow.selectedIndices(), 'Copy as INSERT'));
-    if (flow.editable && engine !== 'redis') items.push({ label: 'Copy WHERE pk IN (…)', icon: 'copy', action: () => flow.copySelectedWhere() });
+    if (flow.copyTarget) items.push(...insertItems(flow, selectionCopyDisabled, flow.selectedIndices(), 'Copy as INSERT'));
+    if (flow.editable && engine !== 'redis') items.push({ label: 'Copy WHERE pk IN (…)', icon: 'copy', disabled: selectionCopyDisabled, action: () => flow.copySelectedWhere() });
     if (flow.selected.size === 2) items.push({ label: 'Compare', icon: 'split', action: () => (compare = [...flow.selected] as [number, number]) });
     if (flow.editable) items.push({
       label: 'Delete selected rows…', icon: 'trash', danger: true, disabled: filterStale,
-      action: () => flow.deleteSelected(filtering || chipFiltering ? new Set(viewRows.map(r => r.idx)) : undefined),
+      action: () => flow.deleteSelected(),
     });
     ctxMenu.show(e, items);
   }
@@ -1664,18 +1654,19 @@
 
     {#if !mini && flow.selected.size > 0}
       <div class="sel-bar">
-        <span class="sel-count">{flow.selected.size} selected</span>
+        <span class="sel-count">{flow.selected.size} selected{hiddenSelected ? ` (${hiddenSelected} hidden)` : ''}</span>
         {#if viewport.navDrawer}
           {#if flow.copyTarget || flow.editable || flow.selected.size === 2}
             <button class="btn small ghost" aria-haspopup="menu" onclick={selectionMenu}>Actions <Icon name="chevronDown" size={12} /></button>
           {/if}
         {:else}
         {#if flow.copyTarget}
-          <InsertActions {flow} disabled={filterStale} />
+          <InsertActions {flow} disabled={selectionCopyDisabled} />
         {/if}
         {#if flow.editable && engine !== 'redis'}
           <button
             class="sel-gen"
+            disabled={selectionCopyDisabled}
             onclick={() => flow.copySelectedWhere()}
             title="Copy a `pk IN (…)` predicate for the selected rows to the clipboard"
           >
@@ -1686,7 +1677,7 @@
           <button class="sel-gen" onclick={() => (compare = [...flow.selected] as [number, number])} title="Compare the two selected records side by side"><Icon name="split" size={12} />Compare</button>
         {/if}
         {#if flow.editable}
-        <button class="sel-del" onclick={() => flow.deleteSelected(filtering || chipFiltering ? new Set(viewRows.map((r) => r.idx)) : undefined)} disabled={filterStale} title={filterStale ? 'Still filtering…' : 'Delete selected rows (you review before it runs)'}>
+        <button class="sel-del" onclick={() => flow.deleteSelected()} disabled={filterStale} title={filterStale ? 'Still filtering…' : 'Delete selected rows (you review before it runs)'}>
           <Icon name="trash" size={12} />Delete…
         </button>
         {/if}
@@ -1875,10 +1866,10 @@
       <!-- Status bar: one fixed-height line. Late-arriving facts (the edit
            probe's verdict) land in its trailing slot without moving anything. -->
       <div class="grid-foot">
-        {#if (filtering || chipFiltering) && showPager && pageRowCount > 0}
+        {#if filterStale}<span>Filtering {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}…</span>
+        {:else if resultScope.filtered && showPager && pageRowCount > 0}
           <span><strong>{viewRows.length.toLocaleString()}</strong> shown from rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
-        {:else if filterStale}<span>Filtering {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}…</span>
-        {:else if filtering || chipFiltering}
+        {:else if resultScope.filtered}
           <span><strong>{viewRows.length.toLocaleString()}</strong> of {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}{filteringBusy ? ' (filtering…)' : ''}</span>
         {:else}
           <span><strong>{result.stats.row_count.toLocaleString()}</strong> {pluralNoun(result.stats.row_count, 'row')}</span>
@@ -1894,7 +1885,7 @@
             class="foot-stats mono"
             onclick={openStatsMenu}
             aria-haspopup="menu"
-            title={`${colStats.col}: ${colStats.summary}${colStats.sampled ? ' (first 25k rows)' : ''} — click to copy or pick another column`}
+            title={`${colStats.col}: ${colStats.summary} — click to copy or pick another column`}
           >
             {colStats.col}: {colStats.summary}
           </button>

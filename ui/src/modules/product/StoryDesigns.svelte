@@ -195,8 +195,9 @@
     <div class="sd-head">
       <h2 class="sd-title">
         Designs
-        {#if gridLoaded}<span class="sd-count" data-testid="story-designs-count">{count}</span>{/if}
+        {#if gridLoaded}<span class="sd-count" data-testid="story-designs-count">{count} shown</span>{/if}
       </h2>
+      <span class="sr-only" role="status">{gridLoaded ? `Designs shown: ${count}` : ''}</span>
       <div class="sd-actions">
         <button class="btn primary" onclick={openNew} disabled={!canEdit}
           title={canEdit ? `A new design that implements ${storyName}` : 'You can view designs but not create them'}

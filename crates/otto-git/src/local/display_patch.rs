@@ -6,6 +6,18 @@ use super::{
 };
 
 impl LocalGit {
+    /// Before the first commit the net change is relative to the empty
+    /// tree. Ask Git for its id (SHA-1 or SHA-256) without writing objects.
+    pub(super) async fn empty_tree(&self) -> Result<String> {
+        let oid = self
+            .run_read(&["hash-object", "-t", "tree", "--stdin"])
+            .await?;
+        if !super::is_full_oid(oid.trim()) {
+            return Err(otto_core::Error::Internal("invalid empty tree id".into()));
+        }
+        Ok(oid.trim().to_owned())
+    }
+
     pub(crate) async fn diff_with_output_limit(
         &self,
         target: &DiffTarget,
@@ -109,7 +121,7 @@ impl LocalGit {
             DiffTarget::Worktree => run(diff("diff", &["-U3", m, l])).await?,
             DiffTarget::Working => {
                 // Staged + unstaged tracked changes vs HEAD (a staged-new file
-                // shows as fully added). Falls back to cached+worktree ONLY when
+                // shows as fully added). Use the empty tree only when
                 // HEAD is unborn; any other failure is an error, not "no changes".
                 let Some(head) = capture(diff("diff", &["-U3", m, l, "HEAD"]), limit).await? else {
                     return Ok(None);
@@ -122,16 +134,8 @@ impl LocalGit {
                         &head.stdout,
                         head.status.code(),
                     )?;
-                    let Some(mut cached) = run(diff("diff", &["-U3", m, l, "--cached"])).await?
-                    else {
-                        return Ok(None);
-                    };
-                    let remaining = limit.map(|n| n.saturating_sub(cached.len()));
-                    let Some(work) = read(diff("diff", &["-U3", m, l]), remaining).await? else {
-                        return Ok(None);
-                    };
-                    cached.extend(work);
-                    Some(cached)
+                    let empty = self.empty_tree().await?;
+                    run(diff("diff", &["-U3", m, l, &empty])).await?
                 }
             }
             DiffTarget::Staged => run(diff("diff", &["-U3", m, l, "--cached"])).await?,

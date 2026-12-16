@@ -33,10 +33,10 @@ export function storyHallRoute(storyId: string): string {
   return `design/story/${encodeURIComponent(storyId)}`;
 }
 
-/** "3 designs" / "1 design" / "No designs yet"; `more` when the count is a
- *  capped page (the line says "100+"). */
-export function designCountLabel(n: number, more = false): string {
+/** The list endpoint returns no total. Only an extra row proves overflow. */
+export const DESIGN_COUNT_CAP = 100;
+export function designCountLabel(n: number): string {
   if (n <= 0) return 'No designs yet';
-  // A capped page ("1+") always reads as more than one.
-  return `${n}${more ? '+' : ''} ${pluralNoun(more ? Infinity : n, 'design')}`;
+  if (n > DESIGN_COUNT_CAP) return `${DESIGN_COUNT_CAP}+ designs`;
+  return `${n} ${pluralNoun(n, 'design')}`;
 }

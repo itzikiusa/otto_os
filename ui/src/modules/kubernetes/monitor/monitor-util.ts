@@ -251,6 +251,22 @@ export function computeFleetKpis(summary: K8sFleetSummary | null, rows: readonly
   return { restarts, oom, crash, churn, mem, rps, errPct: rps > 0 ? (100 * err) / rps : 0, pods, workloads: rows.length };
 }
 
+/** Keep the SVG and its legend readable, but make every returned series
+ *  reachable. A refresh can shrink the last page or remove it entirely. */
+export function fleetChartPage(data: K8sFleetSeries, requested: number) {
+  const size = 12;
+  const total = data.series.length;
+  const page = Math.max(0, Math.min(requested, Math.ceil(total / size) - 1));
+  const start = page * size;
+  const end = Math.min(start + size, total);
+  const series = data.series.slice(start, end).map((x) => ({
+    label: data.metric === 'restarts' ? classLabel(x.key) : x.label,
+    color: data.metric === 'restarts' ? classColor(x.key) : undefined,
+    points: x.points.map((p) => ({ t: Date.parse(p.t), v: p.v })),
+  }));
+  return { page, start, end, total, series };
+}
+
 /** Direct structural equality for K8sFleetSeries (avoids JSON.stringify allocations on every live tick). */
 export function sameFleetSeries(a: K8sFleetSeries, b: K8sFleetSeries): boolean {
   if (a === b) return true;

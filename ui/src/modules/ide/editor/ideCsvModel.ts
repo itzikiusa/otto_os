@@ -218,6 +218,54 @@ export function rowMatchesFilter(t: SparseCsvTable, rowIdx: number, qLower: stri
   return Boolean(row && row.some((c) => c.toLowerCase().includes(qLower)));
 }
 
+/** Selection is a source row index, which can disappear after filtering or deletion. */
+export function csvDeleteTarget(visibleRowIndices: readonly number[], selectedRow: number): number | null {
+  return visibleRowIndices.includes(selectedRow) ? selectedRow : null;
+}
+
+/** Aggregate the selected column over the filtered row indices. */
+export function csvColumnStats(table: SparseCsvTable, visibleRowIndices: readonly number[], selectedCol: number) {
+  const col = Math.min(selectedCol, Math.max(0, table.headers.length - 1));
+  const colName = table.headers[col] ?? `col_${col + 1}`;
+  const uniq = new Set<string>();
+  let nonEmpty = 0;
+  let numCount = 0;
+  let sum = 0;
+  let correction = 0;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const rowIdx of visibleRowIndices) {
+    const raw = getTableCell(table, rowIdx, col).trim();
+    if (!raw) continue;
+    nonEmpty++;
+    uniq.add(raw);
+    const n = Number(raw);
+    if (Number.isFinite(n)) {
+      numCount++;
+      // Neumaier summation retains small amounts when sorting places them
+      // between large positive and negative values.
+      const next = sum + n;
+      if (Number.isFinite(next)) {
+        correction += Math.abs(sum) >= Math.abs(n) ? (sum - next) + n : (n - next) + sum;
+      }
+      sum = next;
+      if (n < min) min = n;
+      if (n > max) max = n;
+    }
+  }
+  sum += correction;
+  return {
+    colName,
+    nonEmpty,
+    unique: uniq.size,
+    numeric: numCount > 0,
+    min: numCount > 0 ? min : null,
+    max: numCount > 0 ? max : null,
+    sum: numCount > 0 ? Number(sum.toFixed(4)) : null,
+    avg: numCount > 0 ? Number((sum / numCount).toFixed(4)) : null,
+  };
+}
+
 export function serializeSparseTable(t: SparseCsvTable): string {
   if (t.isJsonl) {
     return `${t.jsonlRecords.map((rec) => JSON.stringify(rec ?? {})).join('\n')}\n`;

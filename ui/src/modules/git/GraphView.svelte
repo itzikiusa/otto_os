@@ -1,7 +1,6 @@
 <script lang="ts">
   import './graph/narrow.css';
-  // Branches, history, then one shared detail slot (commit, changes or file
-  // history). On phones, Branches pushes history and detail opens in a sheet.
+  import { changeCount, changeNoun } from '../../lib/gitNextStep';
   import { tick, untrack } from 'svelte';
   import { graphCache } from './graph-cache';
   import { rowMenu } from '../../lib/rowMenu';
@@ -225,6 +224,7 @@
 
   // WIP row: sits on the HEAD commit's lane (O(1) via `vp.wipCol`).
   const wipCol = $derived(vp.wipCol);
+  const noun = $derived(changeNoun(status));
   const wipStagedCount = $derived(status.changes.filter((c) => c.staged).length);
   const wipConflictCount = $derived(status.changes.filter((c) => c.kind === 'conflicted').length);
 
@@ -359,7 +359,7 @@
               </div>
               <div class="ci-meta">
                 <span class="dim">
-                  {status.changes.length ? `${plural(status.changes.length, 'file')} changed` : 'No uncommitted changes'}{wipStagedCount > 0 ? ` · ${wipStagedCount} staged` : ''}
+                  {status.changes.length ? `${plural(changeCount(status), noun)} changed` : 'No uncommitted changes'}{wipStagedCount > 0 ? ` · ${wipStagedCount} staged` : ''}
                 </span>
                 {#if wipConflictCount > 0}
                   <span class="wip-conflicts" title="{plural(wipConflictCount, 'conflicted file')} — open the WIP panel to resolve">
@@ -418,7 +418,7 @@
       testid="git-detail"
     >
       {#snippet action()}
-        {#if !fileTool && sel.wipSelected}<span class="dim">{plural(status.changes.length, 'file')}</span>{/if}
+        {#if !fileTool && sel.wipSelected}<span class="dim">{plural(changeCount(status), noun)}</span>{/if}
       {/snippet}
       {#if fileTool}
         <div class="file-tool" tabindex="-1" {@attach toolFocus}>

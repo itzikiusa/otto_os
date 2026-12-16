@@ -39,7 +39,7 @@
     setExpansionMode,
     type ExpansionState,
   } from '../../lib/jsonTree/expansion-plan';
-  import { ALT_BATCH, cellStr, copyWithToast, isComplex, prettyJson, SET_EMPTY, SET_NULL, VERTICAL_FIELD_STEP } from './results-format';
+  import { altBatchSize, cellStr, copyWithToast, isComplex, prettyJson, SET_EMPTY, SET_NULL, VERTICAL_FIELD_STEP } from './results-format';
   import { LineIndex, revealSteps, type FindTop, type RevealState } from '../../lib/jsonTree/json-find';
 
   interface Props {
@@ -162,11 +162,15 @@
     const at = idx.locate(i);
     if (!at) return;
     if (at.rec >= objRows.length) {
-      for (let n = objRows.length; n <= at.rec; n += ALT_BATCH) onshowmore();
+      const batch = altBatchSize(result.columns.length);
+      for (let n = objRows.length; n <= at.rec; n += batch) onshowmore();
       await tick();
     }
     const key = objRows[at.rec]?.idx;
     if (key === undefined) return;
+    // The find index follows source columns, but the field cap follows display order.
+    const position = fields.indexOf(at.line.top);
+    if (position >= fieldLimit(key)) fieldCaps.set(key, (Math.floor(position / VERTICAL_FIELD_STEP) + 1) * VERTICAL_FIELD_STEP);
     let r = reveals.get(key);
     if (!r) {
       r = { opens: new SvelteSet(), shown: new SvelteMap(), strs: new SvelteSet() };
@@ -497,13 +501,14 @@
       <button class="vv-tool" onclick={() => setMode('budget')} title="Back to the default: open what fits the node budget" disabled={!resettable}>Reset</button>
       <button
         class="vv-tool"
-        disabled={objRows.length === 0}
+        disabled={flow.filterStale || objRows.length === 0}
         onclick={() => copyWithToast(prettyJson(objRows.map((r) => r.obj)), ['Copied', `${objRows.length} records copied as JSON`])}
         title="Copy the {objRows.length} drawn records as a JSON array"
       >{objRows.length < totalRows ? `Copy shown JSON (${objRows.length})` : 'Copy all JSON'}</button>
       {#if oncopyall && objRows.length < totalRows}
         <button
           class="vv-tool"
+          disabled={flow.filterStale}
           onclick={oncopyall}
           title="Copy all {totalRows.toLocaleString()} filtered records as a JSON array"
         >Copy all filtered ({totalRows.toLocaleString()})</button>
@@ -527,7 +532,7 @@
       <div class="vrec-head mono" data-find-skip>
         {#if !mini}
           <label class="record-choice">
-            <input type="checkbox" checked={flow.selected.has(idx)} onclick={(e) => flow.toggleRow(idx, e)} aria-label="Select row {idx + 1}" />
+            <input type="checkbox" checked={flow.selected.has(idx)} disabled={flow.filterStale} onclick={(e) => flow.toggleRow(idx, e)} aria-label="Select row {idx + 1}" />
             <span>#{idx + 1}</span>
           </label>
         {:else}
@@ -578,7 +583,7 @@
   {/each}
   {#if altRemaining > 0}
     <button class="alt-more" onclick={onshowmore} data-find-skip>
-      Show {Math.min(ALT_BATCH, altRemaining)} more · {altRemaining} not rendered
+      Show {Math.min(altBatchSize(result.columns.length), altRemaining)} more · {altRemaining} not rendered
     </button>
   {/if}
 </div>

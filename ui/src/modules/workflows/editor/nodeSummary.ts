@@ -4,6 +4,7 @@
 // "Runs pr_gates.sh · 15 min limit" — never the kind's raw name.
 import type { WorkflowNode } from '../../../lib/api/types';
 import type { IconName } from '../../../lib/components/Icon.svelte';
+import { formatSeconds } from '../../../lib/metric-format.ts';
 
 type Params = Record<string, unknown>;
 
@@ -58,10 +59,13 @@ const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 const cut = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
-function waits(ms: number): string {
-  if (ms >= 3_600_000) return `${Math.round(ms / 3_600_000)}h`;
-  if (ms >= 60_000) return `${Math.round(ms / 60_000)}m`;
-  return `${Math.round(ms / 1000)}s`;
+// Mirror workflow_engine/nodes/mod.rs: unsigned whole milliseconds, capped
+// even for saved or imported workflows that exceed the inspector maximum.
+export const MAX_DELAY_MS = 10_000;
+function waits(value: unknown): string {
+  const ms = typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
+  if (ms > MAX_DELAY_MS) return `${formatSeconds(MAX_DELAY_MS / 1000)} (maximum)`;
+  return ms % 1000 === 0 ? formatSeconds(ms / 1000) : `${ms} ms`;
 }
 
 /** The script a command runs ("pr_gates.sh"), else its first word. */
@@ -123,7 +127,7 @@ export function nodeSummary(node: WorkflowNode, ctx: SummaryContext = {}): strin
       return [max ? `Up to ${max} times` : 'Repeats', until ? `until ${until}` : ''].filter(Boolean).join(' · ');
     }
     case 'delay':
-      return `Waits ${waits(typeof p.ms === 'number' ? p.ms : 0)}`;
+      return `Waits ${waits(p.ms)}`;
     case 'human_approval':
       return str(p.prompt) ? `Asks: ${cut(str(p.prompt), 60)}` : 'Waits for your approval';
     case 'http_request':

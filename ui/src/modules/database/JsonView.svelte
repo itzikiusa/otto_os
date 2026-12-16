@@ -23,7 +23,7 @@
     setExpansionMode,
     type ExpansionState,
   } from '../../lib/jsonTree/expansion-plan';
-  import { ALT_BATCH, cellStr, copyWithToast, prettyJson } from './results-format';
+  import { altBatchSize, cellStr, copyWithToast, prettyJson } from './results-format';
   import { LineIndex, revealSteps, type FindTop, type RevealState } from '../../lib/jsonTree/json-find';
 
   interface Props {
@@ -123,7 +123,8 @@
     const at = idx.locate(i);
     if (!at) return;
     if (at.rec >= objRows.length) {
-      for (let n = objRows.length; n <= at.rec; n += ALT_BATCH) onshowmore();
+      const batch = altBatchSize(result.columns.length);
+      for (let n = objRows.length; n <= at.rec; n += batch) onshowmore();
       await tick();
     }
     const key = objRows[at.rec]?.idx;
@@ -230,13 +231,14 @@
       <button class="vv-tool" onclick={() => setMode('budget')} title="Back to the default: open what fits the node budget" disabled={!resettable}>Reset</button>
       <button
         class="vv-tool"
-        disabled={objRows.length === 0}
+        disabled={flow.filterStale || objRows.length === 0}
         onclick={() => copyWithToast(prettyJson(objRows.map((r) => r.obj)), ['Copied', `${objRows.length} records copied as JSON`])}
         title="Copy the {objRows.length} drawn records as a JSON array"
       >{objRows.length < totalRows ? `Copy shown JSON (${objRows.length})` : 'Copy all JSON'}</button>
       {#if oncopyall && objRows.length < totalRows}
         <button
           class="vv-tool"
+          disabled={flow.filterStale}
           onclick={oncopyall}
           title="Copy all {totalRows.toLocaleString()} filtered records as a JSON array"
         >Copy all filtered ({totalRows.toLocaleString()})</button>
@@ -273,7 +275,7 @@
   {/each}
   {#if altRemaining > 0}
     <button class="alt-more" onclick={onshowmore} data-find-skip>
-      Show {Math.min(ALT_BATCH, altRemaining)} more · {altRemaining} not rendered
+      Show {Math.min(altBatchSize(result.columns.length), altRemaining)} more · {altRemaining} not rendered
     </button>
   {/if}
 </div>

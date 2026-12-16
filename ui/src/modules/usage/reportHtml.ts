@@ -3,7 +3,7 @@
 // secondary column. Pure (no Svelte, no DOM) so it is unit-testable under
 // `node --test`; every interpolated string goes through `esc`.
 
-import type { SessionUsage, UsageReport, TokenTotals } from '../../lib/api/usage.svelte';
+import type { SessionUsage, UsageReport } from '../../lib/api/usage.svelte';
 import { escapeHtml } from '../../lib/html.ts';
 
 /** HTML-escape text for element content and double-quoted attributes. */
@@ -80,19 +80,6 @@ ${body}
 </tbody>${foot}</table></div></section>`;
 }
 
-function sum(rows: Row[]): TokenTotals {
-  const t: TokenTotals = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0, cost_usd: 0 };
-  for (const r of rows) {
-    t.input_tokens += r.input_tokens;
-    t.output_tokens += r.output_tokens;
-    t.cache_read_tokens += r.cache_read_tokens;
-    t.cache_write_tokens += r.cache_write_tokens;
-    t.total_tokens += r.total_tokens;
-    t.cost_usd += r.cost_usd;
-  }
-  return t;
-}
-
 /** Build the downloadable report: one HTML file, inline CSS, no external
  *  assets, light/dark via `prefers-color-scheme`. */
 export function buildReportHtml(report: UsageReport): string {
@@ -105,24 +92,26 @@ export function buildReportHtml(report: UsageReport): string {
     ['Cache write', t.cache_write_tokens],
     ['Cache read', t.cache_read_tokens],
   ];
+  // Each full-range footer uses the same totals as the in-app report.
+  // Re-summing rounded rows can put the estimate on the wrong side of a cent.
   const sections = [
     table(
       'Daily',
       ['Date'],
       report.daily.map((d) => ({ lead: [d.day], r: d })),
-      sum(report.daily),
+      t,
     ),
     table(
       'Monthly',
       ['Month'],
       report.monthly.map((m) => ({ lead: [m.month], r: m })),
-      sum(report.monthly),
+      t,
     ),
     table(
       'By model',
       ['Provider', 'Model'],
       report.models.map((m) => ({ lead: [m.provider, m.model || 'unknown'], r: m })),
-      sum(report.models),
+      t,
     ),
     table(
       'Daily by model',

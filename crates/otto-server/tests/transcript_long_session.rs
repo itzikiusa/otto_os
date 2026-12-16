@@ -9,6 +9,7 @@ use axum::Router;
 use otto_core::domain::SessionKind;
 use otto_server::ServerCtx;
 use otto_state::{DbPool, NewSession, SessionsRepo};
+use otto_transcript::window::{WindowCursor, MAX_WINDOW_BYTES};
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tower::ServiceExt;
@@ -139,7 +140,10 @@ async fn a_long_session_opens_on_its_recent_turns_and_pages_back() {
             found_prompt |= t["blocks"].to_string().contains(&long.last_prompt);
         }
         let next = older["cursor"].as_str().unwrap().to_string();
-        assert!(next.parse::<usize>().unwrap() < cursor.parse::<usize>().unwrap());
+        match (WindowCursor::parse(&next), WindowCursor::parse(&cursor)) {
+            (Some(WindowCursor::Byte(a)), Some(WindowCursor::Byte(b))) => assert!(a < b),
+            other => panic!("expected byte cursors for a long session, got {other:?}"),
+        }
         cursor = next;
         if found_prompt {
             break;
@@ -187,11 +191,11 @@ async fn a_long_session_opens_on_its_recent_turns_and_pages_back() {
     }
 
     // What is still refused says so in words with its own status, never 500:
-    // a sub-agent transcript holding one record over the 16 MiB record cap.
+    // a sub-agent transcript holding one record larger than a long-session window.
     let subagents = path.with_extension("").join("subagents");
     let huge = format!(
         "{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n",
-        "z".repeat(17 << 20)
+        "z".repeat(MAX_WINDOW_BYTES as usize + 1)
     );
     std::fs::write(subagents.join("agent-huge.jsonl"), huge).unwrap();
     let (status, body) = get(&app, &format!("{base}?sub=huge"), &token).await;

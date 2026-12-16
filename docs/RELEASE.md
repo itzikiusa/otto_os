@@ -352,6 +352,7 @@ cargo build --release -p ottod --features embed-ui
 
 # 3. Bundle the daemon as the app's sidecar (Tauri externalBin).
 #    The filename MUST carry the host target triple.
+mkdir -p apps/desktop/src-tauri/binaries
 cp target/release/ottod \
    apps/desktop/src-tauri/binaries/ottod-$(rustc -vV | sed -n 's/host: //p')
 
@@ -381,7 +382,7 @@ the cert is **trusted for code signing**, which is what keeps login-keychain
 packaging/make-cert.sh
 
 # Sign the app and the standalone ottod (path the sidecar copy came from):
-packaging/sign.sh <path-to>/Otto.app target/release/ottod
+packaging/sign.sh apps/desktop/src-tauri/target/release/bundle/macos/Otto.app target/release/ottod
 ```
 
 - [ ] Signing identity `Otto Dev Signing` present
@@ -401,7 +402,7 @@ packaging/sign.sh <path-to>/Otto.app target/release/ottod
 `tauri.conf.json`). To repackage a *signed* app into a DMG explicitly:
 
 ```bash
-packaging/dmg.sh <path-to>/Otto.app Otto.dmg
+packaging/dmg.sh apps/desktop/src-tauri/target/release/bundle/macos/Otto.app Otto.dmg
 ```
 
 - [ ] DMG created and opens; dragging to `/Applications` installs cleanly
@@ -412,8 +413,12 @@ Install with `ditto` (it preserves the signature). The app self-deploys the
 `ottod` daemon under the `com.otto.daemon` launchd agent on launch.
 
 ```bash
-rm -rf /Applications/Otto.app && ditto <path-to>/Otto.app /Applications/Otto.app
-open /Applications/Otto.app
+app=apps/desktop/src-tauri/target/release/bundle/macos/Otto.app
+if [ -e /Applications/Otto.app ] || [ -L /Applications/Otto.app ]; then
+  echo "Otto is already installed. Use packaging/deploy.sh for a local update."
+elif codesign --verify --strict "$app"; then
+  ditto "$app" /Applications/Otto.app && open /Applications/Otto.app
+fi
 ```
 
 > If the app was already running, **quit it first** (`osascript -e 'quit app

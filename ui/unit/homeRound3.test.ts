@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { loadSource } from './sourceHarness.ts';
+import * as workflowRun from '../src/modules/home/homeWorkflowRun.ts';
 
 const src = (p: string) => new URL(`../src/${p}`, import.meta.url);
 const read = (p: string) => readFileSync(src(p), 'utf8');
@@ -47,7 +48,12 @@ test('Today lists a waiting thread (labelled, opening Threads) and counts the un
     currentId: 'w', listSettled: true, foregroundActive: [], activeSessions: [t1], sessionById: new Map([['t1', t1]]),
     needsYou: { t1: true }, statusMap: {}, activeWorkflowRuns: [{
       workflow_id: 'w/1', run_id: 'r 1', workflow_name: 'Build', current_step: 'Release',
-      nodes_total: 4, nodes_done: 2, waiting_approval: true,
+      status: 'running', nodes_total: 4, nodes_done: 2, waiting_approval: true,
+      overview: { state: 'needs_you', attention: [], steps_done: 1, steps_total: 3 },
+    }, {
+      run_id: 'queued', status: 'pending',
+    }, {
+      run_id: 'paused', status: 'canceled', overview: { state: 'paused', attention: [] },
     }], threadsNeedsYouCount: 3,
   };
   const { today, filterWork } = loadSource(src('modules/home/today.svelte.ts'), {
@@ -61,6 +67,7 @@ test('Today lists a waiting thread (labelled, opening Threads) and counts the un
     '../../lib/toast.svelte': { toasts: {} },
     '../../lib/plural': { plural: (n: number, w: string) => `${n} ${w}s` },
     '../../lib/stores/runtimeAttention.svelte': { runtimeWaiting: () => [] },
+    './homeWorkflowRun': workflowRun,
     './homeThreads': threads,
     './boxes/poll': { livePoll: () => ({}) },
   });
@@ -75,7 +82,9 @@ test('Today lists a waiting thread (labelled, opening Threads) and counts the un
   rows[0].open();
   assert.deepEqual(routes, ['threads/t1']);
   const run = today.running.find((r: { id: string }) => r.id === 'run:r 1');
-  assert.equal(run.detail, 'Awaiting approval · step 3 of 4 · Release');
+  assert.equal(today.running.length, 1, 'queued and paused workflows do not count as working');
+  assert.equal(run.word, 'Approval');
+  assert.equal(run.detail, 'Awaiting approval · 1/3 steps · Release');
   run.open();
   assert.equal(routes.at(-1), 'workflows/w%2F1/runs/r%201');
 });

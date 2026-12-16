@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
+import * as workflowRun from '../src/modules/home/homeWorkflowRun.ts';
 
 function fixture() {
   const pending = deferred<any[]>();
@@ -16,6 +17,7 @@ function fixture() {
     '../../lib/stores/workspace.svelte': { ws }, '../../lib/toast.svelte': { toasts: { success() {} } },
     './boxes/poll': { livePoll: () => ({ now() {}, stop() {} }) },
     '../../lib/plural': { plural: () => '' },
+    './homeWorkflowRun': workflowRun,
     './homeThreads': { threadSessions: () => [], threadRoute: (id: string) => `threads/${id}`, unlistedWaiting: () => 0 },
     '../../lib/stores/runtimeAttention.svelte': { runtimeWaiting: () => [] },
   });

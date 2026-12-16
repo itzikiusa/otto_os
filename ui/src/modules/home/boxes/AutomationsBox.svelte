@@ -12,10 +12,11 @@
   import { router } from '../../../lib/router.svelte';
   import { rel } from '../../../lib/stores/now.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
+  import { workflowRuns } from '../../../lib/stores/workflowRuns.svelte';
   import type { Workflow } from '../../../lib/api/types';
   import type { HomeBox } from '../home.svelte';
   import { freshness, livePoll, type Poller } from './poll';
-  import { DEFAULT_BOX_ROW_LIMIT, summarizeAutomations } from './homeBoxesData';
+  import { automationCounts, DEFAULT_BOX_ROW_LIMIT, summarizeAutomations } from './homeBoxesData';
 
   interface Props {
     box: HomeBox;
@@ -46,6 +47,8 @@
       }
       return true;
     }
+    // Retry a missing run list on refresh. The store coalesces concurrent reads.
+    if (!workflowRuns.isLoadedFor(wsId)) void ws.refreshActiveWorkflowRuns();
     try {
       const list = await api.bg.get<Workflow[]>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, signal);
       if (mine !== seq || signal?.aborted) return false;
@@ -103,18 +106,20 @@
   );
 
   const hasData = $derived(loaded || summary.rows.length > 0);
-  const unknown = $derived(!loaded && summary.rows.length === 0 && (loading || !!error));
-  const statText = (n: number): string => (unknown ? '—' : String(n));
+  const counts = $derived(automationCounts(summary.stats, {
+    runs: ws.currentId ? workflowRuns.isLoadedFor(ws.currentId) : loaded,
+    workflows: loaded,
+  }));
 </script>
 
 <div class="auto">
   <div class="stats">
     <div class="stat">
-      <span class="n" class:info={!unknown && summary.stats.running > 0}>{statText(summary.stats.running)}</span>
+      <span class="n" class:info={summary.stats.running > 0}>{counts.running}</span>
       <span class="l">running</span>
     </div>
     <div class="stat">
-      <span class="n">{statText(summary.stats.workflows)}</span>
+      <span class="n">{counts.workflows}</span>
       <span class="l">workflows</span>
     </div>
   </div>

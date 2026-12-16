@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import * as workflowRun from '../src/modules/home/homeWorkflowRun.ts';
 
 interface StubApproval {
   id: string;
@@ -75,6 +76,7 @@ function makeToday(opts: {
       },
       '../../lib/plural': { plural: (n: number, w: string) => `${n} ${w}` },
       '../../lib/stores/runtimeAttention.svelte': { runtimeWaiting: () => [] },
+      './homeWorkflowRun': workflowRun,
       './homeThreads': {
         threadRoute: (id: string) => `threads/${id}`,
         threadSessions: () => [],

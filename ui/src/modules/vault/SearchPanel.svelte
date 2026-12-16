@@ -170,12 +170,6 @@
     }
   }
 
-  function snippetMatchCount(snippet: string | null | undefined): number {
-    if (!snippet) return 0;
-    const m = snippet.match(/‹[^‹›]*›/g);
-    return m ? m.length : 0;
-  }
-
   function renderSnippet(s: string): string {
     // Server marks matches with ‹ › — escape everything else. Only a
     // balanced ‹…› pair (no nested ‹) becomes a <mark>: a stray literal ‹ or
@@ -185,6 +179,9 @@
 
   const hitsVisible = $derived(!vault.searchError && vault.searchHits.length > 0 && Boolean(vault.searchQuery.trim()));
   const resultsStale = $derived(vault.searching || (Boolean(vault.searchQuery.trim()) && vault.searchQuery.trim() !== vault.searchedQuery));
+  const summary = $derived(resultsStale ? 'Updating results…' : vault.searchHasMore
+    ? `Showing the first ${vault.searchHits.length} matching notes`
+    : plural(vault.searchHits.length, 'matching note'));
 </script>
 
 <ListPane {views} {primary} testid="vault-search">
@@ -244,6 +241,7 @@
     </div>
   {/snippet}
   <div role="tabpanel" id="vault-left-panel-search" aria-labelledby="vault-left-tab-search">
+  <span class="sr-only" role="status">{hitsVisible ? summary : ''}</span>
   {#if vault.searching && vault.searchHits.length === 0}
     <div class="dim">Searching…</div>
   {:else if vault.searchError}
@@ -268,13 +266,10 @@
     </div>
   {/if}
   {#if hitsVisible}
-    <div class="match-summary">
-      {resultsStale ? 'Updating results…' : vault.searchHits.length >= 50 ? '50+ matching notes' : plural(vault.searchHits.length, 'matching note')}
-    </div>
+    <div class="match-summary">{summary}</div>
     <div id="vsearch-list" role="listbox" aria-label="Matching notes" aria-busy={resultsStale} class="hits-wrap" class:refreshing={resultsStale}>
     {#each vault.searchHits as h, idx (h.path)}
       {@const open = vault.centerMode === 'note' && vault.notePath === h.path}
-      {@const hitsInFile = snippetMatchCount(h.snippet)}
       <div class="side-row two-line" role="presentation" class:selected={open} class:kbd-sel={idx === selIdx}>
         <button
           id="vsearch-hit-{idx}"
@@ -293,12 +288,7 @@
           }}
         >
           <span class="side-row-text">
-            <span class="hit-head">
-              <span class="side-row-title t" dir="auto">{h.title}</span>
-              {#if hitsInFile > 0}
-                <Badge tone="neutral" label={String(hitsInFile)} title={plural(hitsInFile, 'match')} />
-              {/if}
-            </span>
+            <span class="side-row-title t" dir="auto">{h.title}</span>
             <span class="side-row-meta" title={h.path}>{h.path}</span>
             {#if h.snippet}
               <span class="s">{@html renderSnippet(h.snippet)}</span>
@@ -307,8 +297,8 @@
         </button>
       </div>
     {/each}
-    {#if vault.searchHits.length >= 50}
-      <div class="dim cap-note">Showing the first 50 matches. Narrow with status:, type:, tag:, path:, stale:true, orphan:true, or links-to:.</div>
+    {#if vault.searchHasMore && !resultsStale}
+      <div class="dim cap-note">Narrow with status:, type:, tag:, path:, stale:true, orphan:true, or links-to:.</div>
     {/if}
     </div>
   {/if}
@@ -351,8 +341,6 @@
   .recent-clear { border: none; background: none; color: var(--accent-text); font: inherit; font-size: var(--fs-xs); cursor: pointer; padding: 0; }
   .recent-list { display: flex; flex-wrap: wrap; gap: 4px; }
   .match-summary { font-size: var(--fs-xs); color: var(--text-dim); padding: 2px 8px 4px; }
-  .hit-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .hit-head .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cap-note {
     font-size: var(--fs-xs);
     padding: 6px 8px;

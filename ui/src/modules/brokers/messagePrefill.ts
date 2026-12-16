@@ -3,6 +3,8 @@
 // plain-Node unit tests can exercise every edge case directly.
 
 import type { DecodedPayload, KafkaMessage, MessageHeader, PartitionRange } from '../../lib/api/types';
+import { bytesToBase64 } from '../../lib/b64.ts';
+import { decodeHexBytes } from './topicDetailHelpers.ts';
 
 export interface ProducePrefill {
   key: string;
@@ -35,6 +37,10 @@ function decodeForProduce(payload: DecodedPayload | null): { text: string; base6
   const binary = payload.format === 'base64' || payload.format === 'hex';
   if (binary && payload.raw_base64) return { text: payload.raw_base64, base64: true };
   if (payload.format === 'base64') return { text: payload.text, base64: true };
+  if (payload.format === 'hex') {
+    const bytes = decodeHexBytes(payload.text);
+    if (bytes) return { text: bytesToBase64(bytes), base64: true };
+  }
   return { text: payload.text, base64: false };
 }
 

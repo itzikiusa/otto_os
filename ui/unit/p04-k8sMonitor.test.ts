@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { componentFunctions } from './componentFunctions.ts';
 import { revalidateAfterRemove, validateMonitorConfig } from '../src/modules/kubernetes/monitor/monitor-settings.ts';
 import { credentialsRejected, rbacMessage } from '../src/modules/kubernetes/monitor/monitor-util.ts';
 
@@ -53,4 +54,25 @@ test('MetricChart never keys its series by label', () => {
   assert.ok(blocks.length >= 4, `found the series blocks: ${blocks.join(' | ')}`);
   for (const b of blocks) assert.match(b, /\(i\)\}$/, `${b} keys by position`);
   assert.doesNotMatch(src, /\(s\.label\)/);
+});
+
+test('the watchdog keeps every run and opens the first available report beyond run twelve', async () => {
+  const runs = Array.from({ length: 15 }, (_, i) => ({ id: String(i), report_path: i >= 12 ? `report-${i}` : null }));
+  const view = componentFunctions(new URL('../src/modules/kubernetes/monitor/MonitorInsights.svelte', import.meta.url), ['load', 'openRun'], {
+    loadVersion: 0, reportVersion: 0, ws: { currentId: 'workspace' }, K8S_WATCHDOG_MARK: 'watchdog',
+    agent: null, runs: [], selected: null, running: false, loading: true, error: '',
+    report: '', reportError: '', reportLoading: false,
+    personalAgentsApi: {
+      list: async () => [{ id: 'agent', soul_md: 'watchdog' }],
+      runs: async () => runs,
+      reportPath: (id: string) => `/reports/${id}`,
+    },
+    authedText: async (path: string) => `Loaded ${path}`,
+  });
+  await view.load();
+  assert.deepEqual(view.runs, runs);
+  assert.equal(view.selected.id, '12');
+  assert.equal(view.report, 'Loaded /reports/12');
+  await view.openRun(view.runs[14]);
+  assert.equal(view.report, 'Loaded /reports/14');
 });

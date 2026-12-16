@@ -17,6 +17,7 @@ import type {
   Session,
   Workflow,
 } from '../../../lib/api/types.ts';
+import { homeWorkflowRun } from '../homeWorkflowRun.ts';
 import { defaultTimezone, isValidTimezone } from '../briefing/prefs.ts';
 
 export interface TimelineScope { user: string; workspace: string }
@@ -237,19 +238,20 @@ export function buildTimeline(input: TimelineInput): TimelineBuildResult {
       if (r.workspace_id !== wsId || !wfById.has(r.workflow_id)) continue;
       const at = parseMs(r.started_at);
       if (!at) continue;
+      const { waiting, state, word, attention, progress } = homeWorkflowRun(r);
       mergeEvent(map, {
         id: `workflow-run:${r.run_id}`,
         workspaceId: wsId,
         sourceKind: 'workflow',
         sourceLabel: 'Workflow',
-        action: r.waiting_approval ? 'Awaiting approval' : 'Running workflow',
+        action: waiting ? 'Awaiting approval' : state === 'running' ? 'Running workflow' : word,
         title: r.workflow_name || 'Workflow run',
-        detail: [r.current_step, r.nodes_total ? `step ${Math.min(r.nodes_done + 1, r.nodes_total)}/${r.nodes_total}` : ''].filter(Boolean).join(' · ') || 'Workflow run',
+        detail: [r.current_step, progress].filter(Boolean).join(' · ') || 'Workflow run',
         at,
         actor: 'Workflow engine',
         actorKind: 'system',
         tasks: [],
-        tone: r.waiting_approval ? 'warn' : 'info',
+        tone: attention ? 'warn' : 'info',
         target: { kind: 'route', route: `workflows/${encodeURIComponent(r.workflow_id)}/runs/${encodeURIComponent(r.run_id)}`, feature: 'workflows' },
       });
     }

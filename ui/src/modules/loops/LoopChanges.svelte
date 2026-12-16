@@ -6,6 +6,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { untrackedLabel } from './loopPresentation';
 
   interface GoalLoopDiffResp {
     loop_id: string;
@@ -16,8 +17,6 @@
     truncated: boolean;
     untracked: string[];
   }
-  /** The server lists at most this many untracked files. */
-  const UNTRACKED_CAP = 500;
 
   // The page is keyed per loop, so this component is too.
   let { loopId }: { loopId: string } = $props();
@@ -74,10 +73,10 @@
               <button
                 type="button"
                 class="btn small ghost"
-                title={diffData.truncated ? 'Only the shown prefix is copied — the full diff was truncated' : 'Copy worktree diff'}
-                onclick={() => void copyWithToast(diffData?.patch ?? '', diffData?.truncated ? 'partial worktree diff (truncated)' : 'worktree diff')}
+                title={diffData.truncated ? 'Copy the visible patch, which may be incomplete' : 'Copy worktree diff'}
+                onclick={() => void copyWithToast(diffData?.patch ?? '', diffData?.truncated ? 'visible patch' : 'worktree diff')}
               >
-                <Icon name="copy" size={12} /> {diffData.truncated ? 'Copy partial diff' : 'Copy diff'}
+                <Icon name="copy" size={12} /> {diffData.truncated ? 'Copy visible patch' : 'Copy diff'}
               </button>
             {/if}
             <button type="button" class="btn small" disabled={diffLoading} onclick={() => void loadDiff(true)}>
@@ -108,11 +107,12 @@
                 <pre class="diff-stat" dir="ltr">{diffData.stat.trim()}</pre>
               {/if}
               {#if diffData.untracked.length > 0}
-                <p class="dim small-note">{diffData.untracked.length >= UNTRACKED_CAP ? `The first ${UNTRACKED_CAP} untracked files` : `Untracked files (${diffData.untracked.length})`}</p>
-                <ul class="untracked mono" dir="ltr">{#each diffData.untracked as f (f)}<li>{f}</li>{/each}</ul>
+                <p class="dim small-note">{untrackedLabel(diffData.untracked.length, diffData.truncated)}</p>
+                <!-- A byte cut can leave a partial final path identical to an earlier one. -->
+                <ul class="untracked mono" dir="ltr">{#each diffData.untracked as f, i (i)}<li>{f}</li>{/each}</ul>
               {/if}
               {#if diffData.truncated}
-                <p class="warn-note"><Icon name="warning" size={12} /> Diff output was truncated to keep the view responsive.</p>
+                <p class="warn-note"><Icon name="warning" size={12} /> Output was truncated. The summary, patch or untracked paths may be incomplete.</p>
               {/if}
               {#if diffData.patch.trim()}
                 <pre class="diff-patch" dir="ltr" data-testid="loop-diff-patch">{#each diffData.patch.split('\n') as line, i (i)}<span class="dl dl-{lineKind(line)}">{line}

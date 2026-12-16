@@ -1316,13 +1316,16 @@ async fn legacy_revision_layout_still_restores() {
 async fn status_polls_reuse_counts_and_skip_walks_when_watched() {
     let (e, dir, id) = fixture().await;
     e.watch_enabled.store(true, Relaxed);
-    e.status("ws", id).await.unwrap(); // starts the watcher
-    for _ in 0..50 {
-        if e.stale_after(id).is_some() {
-            break;
+    e.status("ws", id).await.unwrap();
+    // A cold FSEvents subscription can take several seconds. Wait for the
+    // startup task to finish before measuring status polls on a watched vault.
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while e.watch_starting.lock().unwrap().contains(&id) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    })
+    .await
+    .expect("vault watcher startup did not finish");
     assert!(e.stale_after(id).is_some(), "watcher should be running");
     // Force "stale by the 30 s rule" — a watched vault must not walk.
     e.last_scan_cell(id)

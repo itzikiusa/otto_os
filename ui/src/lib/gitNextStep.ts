@@ -1,8 +1,22 @@
 // The ONE next git step for a checkout — Commit → Push → Create PR → the
 // open PR — shared by Git's commit card (modules/git/CommitCard.svelte),
-// Threads' details card and its commit sheet. Import-free (types only),
+// Threads' details card and its commit sheet.
 // unit-tested in unit/gitNextStep.test.ts and unit/threadsDetails.test.ts.
-import type { Repo } from './api/types';
+import { plural } from './plural.ts';
+import type { Repo, RepoStatusResp } from './api/types';
+
+/** The status row cap only applies to untracked entries. Keep the actual
+ * change count visible even when only a subset is available for staging. */
+export function changeCount(status: Pick<RepoStatusResp, 'changes' | 'untracked_truncated' | 'untracked_total'>): number {
+  const { changes, untracked_truncated, untracked_total } = status;
+  if (!untracked_truncated || untracked_total == null) return changes.length;
+  const shown = changes.filter(c => c.kind === 'untracked').length;
+  return changes.length + Math.max(0, untracked_total - shown);
+}
+
+export function changeNoun(status: Pick<RepoStatusResp, 'changes'>): 'file' | 'path' {
+  return status.changes.some(c => c.path.endsWith('/')) ? 'path' : 'file';
+}
 
 export type GitActionKind = 'commit' | 'push' | 'publish' | 'create-pr' | 'pr' | 'none';
 
@@ -69,9 +83,9 @@ export function primaryStep(s: GitActionState): GitAction {
 
 /** The repo's state in words for the header ("3 files changed · ↑2 not
  *  pushed"); empty parts drop out, a clean synced branch says "Clean". */
-export function stateWords(s: { changes: number; ahead: number; behind: number; upstream: string | null; branch: string | null }): string {
+export function stateWords(s: { changes: number; noun?: 'file' | 'path'; ahead: number; behind: number; upstream: string | null; branch: string | null }): string {
   const parts: string[] = [];
-  if (s.changes > 0) parts.push(s.changes === 1 ? '1 file changed' : `${s.changes} files changed`);
+  if (s.changes > 0) parts.push(`${plural(s.changes, s.noun ?? 'file')} changed`);
   if (s.branch && !s.upstream) parts.push('not published');
   else if (s.ahead > 0) parts.push(`↑${s.ahead} not pushed`);
   if (s.behind > 0) parts.push(`↓${s.behind} to pull`);

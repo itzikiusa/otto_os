@@ -35,7 +35,7 @@ test('E-15: buildFiresNext merges tasks & agent routines in chronological order 
     ],
   };
 
-  const upcoming = buildFiresNext(tasks, agents, schedulesByAgent, 6);
+  const upcoming = buildFiresNext(tasks, agents, schedulesByAgent);
   assert.deepEqual(
     upcoming.map((u) => u.id),
     ['task:t-soon', 'routine:s1', 'task:t-later'],
@@ -45,6 +45,19 @@ test('E-15: buildFiresNext merges tasks & agent routines in chronological order 
 
   const counts = countActiveAutomations(tasks, agents, schedulesByAgent);
   assert.deepEqual(counts, { tasks: 2, agents: 1, routines: 1, total: 3 });
+});
+
+test('Fires next retains a cached routine even when six tasks fire before it', () => {
+  const tasks = Array.from({ length: 6 }, (_, i) => ({
+    id: String(i), name: 'Check', enabled: true, next_run_at: '2026-11-20T08:00:00Z',
+  } as ScheduledTask));
+  const agent = { id: 'agent', enabled: true, name: 'Ops' } as PersonalAgent;
+  const routine = {
+    id: 'late', enabled: true, directive: 'Review', next_run_at: '2026-11-20T09:00:00Z',
+  } as PersonalAgentSchedule;
+  const upcoming = buildFiresNext(tasks, [agent], { agent: [routine] });
+  assert.equal(upcoming.length, 7);
+  assert.equal(upcoming[6].id, 'routine:late');
 });
 
 test('a failed routine read limits Pause to the tasks confirmed, even if a retry lands during confirmation', async () => {

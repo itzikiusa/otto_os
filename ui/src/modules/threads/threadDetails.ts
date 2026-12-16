@@ -1,9 +1,32 @@
 // The thread details card's pure half (ThreadDetailsCard.svelte): where the
 // card may float. The ONE git action it offers (Commit → Push → Create PR →
 // "PR #N") is shared with Git's commit card: lib/gitNextStep.ts.
-// Import-free (types only), unit-tested in unit/threadsDetails.test.ts.
+import { plural } from '../../lib/plural.ts';
+import type { DiffResp } from '../../lib/api/types/git.ts';
 
 export { gitAction, type GitAction, type GitActionKind, type GitActionState } from '../../lib/gitNextStep.ts';
+
+/** The daemon sums missing counts as zero, including unreadable untracked
+ *  files and those over 4 MiB. Fall back to file count for a partial sum. */
+export function workingLineTotals(diff: DiffResp) {
+  let added = 0;
+  let deleted = 0;
+  for (const file of diff.files) {
+    if (file.is_binary) continue;
+    if (file.added == null || file.deleted == null) return null;
+    added += file.added;
+    deleted += file.deleted;
+  }
+  return { added: diff.total_added ?? added, deleted: diff.total_deleted ?? deleted };
+}
+
+/** Both card layouts distinguish a clean checkout from edits with no line
+ *  delta (binary files, mode changes, empty files, pure renames). */
+export function changeStats(files: number | undefined, totals: { added: number; deleted: number } | null, noun: 'file' | 'path' = 'file') {
+  const lines = files !== 0 && totals && (totals.added || totals.deleted) ? totals : null;
+  const fileLabel = !lines && files ? plural(files, noun) : null;
+  return { clean: files === 0, lines, fileLabel };
+}
 
 /** The card's inline size and the room it takes beside the conversation
  *  (card + a gap on each side): `--thread-card-reserve` while it floats. */

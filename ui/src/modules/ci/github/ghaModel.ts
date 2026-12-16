@@ -114,20 +114,22 @@ export function paneRows(i: PaneInput): PaneRow[] {
   const q = i.q.trim().toLowerCase();
   const hit = (...s: (string | undefined)[]) => !q || s.some((x) => x?.toLowerCase().includes(q));
   const repos = i.status?.repos ?? [];
-  const names = new Map<string, string>();
+  const workflows = new Map<string, GhaWorkflow>();
   const last = new Map<string, GhaRunSummary>();
   for (const r of repos.flatMap((x) => [...x.waiting, ...x.running, ...x.recent])) {
     const k = wfKey(r.repo, r.workflow_id);
-    names.set(k, r.name);
     const was = last.get(k);
     if (!was || was.created_at < r.created_at) last.set(k, r);
   }
-  for (const [repo, st] of i.workflows) if (Array.isArray(st)) for (const w of st as GhaWorkflow[]) names.set(wfKey(repo, w.id), w.name);
+  for (const [repo, st] of i.workflows) if (Array.isArray(st)) for (const w of st as GhaWorkflow[]) workflows.set(wfKey(repo, w.id), w);
   const pinned = new Set(i.pins.map((p) => wfKey(p.repo, p.workflow_id)));
   const wf = (g: GroupId, repo: string, id: number, nested = false): PaneRow[] => {
     const k = wfKey(repo, id);
-    const name = names.get(k) ?? `Workflow ${id}`;
-    return hit(name, repo) || (g === 'all' && hit(repo)) ? [{ kind: 'wf', key: `${g}:${k}`, repo, id, name, last: last.get(k), pinned: pinned.has(k), nested }] : [];
+    const workflow = workflows.get(k);
+    const run = last.get(k);
+    const name = workflow?.name ?? run?.name ?? `Workflow ${id}`;
+    if (!hit(name, repo, workflow?.path, run?.display_title, run?.head_branch)) return [];
+    return [{ kind: 'wf', key: `${g}:${k}`, repo, id, name, last: run, pinned: pinned.has(k), nested }];
   };
 
   const out: PaneRow[] = [];

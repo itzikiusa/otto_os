@@ -73,6 +73,8 @@ export function statusEq(a: RepoStatusResp, b: RepoStatusResp): boolean {
     a.ahead !== b.ahead ||
     a.behind !== b.behind ||
     (a.op_in_progress ?? null) !== (b.op_in_progress ?? null) ||
+    !!a.untracked_truncated !== !!b.untracked_truncated ||
+    (a.untracked_total ?? null) !== (b.untracked_total ?? null) ||
     a.changes.length !== b.changes.length
   ) {
     return false;

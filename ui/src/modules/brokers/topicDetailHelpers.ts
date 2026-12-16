@@ -151,32 +151,60 @@ export function parseSelectedJson(
   }
 }
 
+/** Count decoded bytes without allocating a second copy of a large payload. */
+export function base64ByteLength(b64: string): number {
+  const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+}
+
+/** Recover bytes from a hex display when the daemon omits raw_base64. */
+export function decodeHexBytes(hex: string): Uint8Array | undefined {
+  if (hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return undefined;
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
 export function formatHexDump(m: KafkaMessage): string {
   const val = m.value;
   if (!val) return '∅ (null / tombstone)';
   const MAX_HEX_BYTES = 4096;
   const MAX_B64_CHARS = 5464;
-  let bytes: Uint8Array;
-  let totalBytes: number;
-  if (val.raw_base64) {
+  let bytes: Uint8Array | undefined;
+  let totalBytes = 0;
+  // Above 256 KiB the daemon omits raw_base64. For binary formats the
+  // display text still contains the bytes, encoded in the selected format.
+  const b64 = val.raw_base64 ?? (val.format === 'base64' ? val.text : undefined);
+  if (b64) {
     try {
-      const b64 = val.raw_base64;
-      const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
-      totalBytes = Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+      totalBytes = base64ByteLength(b64);
       const slice = b64.length > MAX_B64_CHARS ? b64.slice(0, MAX_B64_CHARS) : b64;
       const bin = atob(slice);
       const take = Math.min(bin.length, MAX_HEX_BYTES);
       bytes = new Uint8Array(take);
       for (let i = 0; i < take; i++) bytes[i] = bin.charCodeAt(i);
     } catch {
-      const encoded = new TextEncoder().encode(val.text.slice(0, MAX_HEX_BYTES));
-      bytes = encoded.subarray(0, MAX_HEX_BYTES);
-      totalBytes = val.text.length > MAX_HEX_BYTES ? val.text.length : encoded.length;
+      // Fall back to display text for malformed input.
     }
-  } else {
-    const encoded = new TextEncoder().encode(val.text.slice(0, MAX_HEX_BYTES));
+  } else if (val.format === 'hex' && val.text.length % 2 === 0) {
+    bytes = decodeHexBytes(val.text.slice(0, MAX_HEX_BYTES * 2));
+    if (bytes) totalBytes = val.text.length / 2;
+  }
+  if (!bytes) {
+    // Include a possible trailing surrogate pair and count the rest without
+    // allocating an encoded copy of the whole message.
+    const encoded = new TextEncoder().encode(val.text.slice(0, MAX_HEX_BYTES + 1));
     bytes = encoded.subarray(0, MAX_HEX_BYTES);
-    totalBytes = val.text.length > MAX_HEX_BYTES ? val.text.length : encoded.length;
+    totalBytes = encoded.length;
+    if (val.text.length > MAX_HEX_BYTES + 1) {
+      totalBytes = 0;
+      for (const ch of val.text) {
+        const code = ch.codePointAt(0)!;
+        totalBytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+      }
+    }
   }
   if (bytes.length === 0) return '(0 bytes)';
   const maxBytes = Math.min(bytes.length, MAX_HEX_BYTES);

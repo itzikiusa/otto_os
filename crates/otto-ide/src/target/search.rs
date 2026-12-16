@@ -629,7 +629,10 @@ fn spawn_bg_trigram_warm(entry: Arc<RootIndex>) {
 }
 
 #[cfg(test)]
-static FILE_INDEX_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    // These synchronous search probes must not observe walks by parallel tests.
+    static FILE_INDEX_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn is_ignored_path_component(path: &Path, owning_root: &Path) -> bool {
     let rel = path.strip_prefix(owning_root).unwrap_or(path);
@@ -847,7 +850,7 @@ fn cached_root_index_cancellable(
         };
 
         #[cfg(test)]
-        FILE_INDEX_WALKS.fetch_add(1, Ordering::Relaxed);
+        FILE_INDEX_WALKS.set(FILE_INDEX_WALKS.get() + 1);
 
         let walked_cap = cap.max(min_walk_cap);
         let mut out = Vec::new();
@@ -976,7 +979,7 @@ impl CompiledMask {
             return Self::Any;
         }
         if let Some(ext) = mask.strip_prefix("*.") {
-            if !ext.contains('*') && !ext.contains('/') && !ext.contains('?') {
+            if !ext.contains(['.', '*', '/', '?']) {
                 return Self::Ext(ext.to_ascii_lowercase());
             }
         }
@@ -1030,6 +1033,12 @@ pub(super) struct CompiledFileGlob {
     negatives: Vec<CompiledMask>,
 }
 
+pub(super) fn masks(glob: &str) -> impl Iterator<Item = &str> {
+    glob.split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 impl CompiledFileGlob {
     pub(super) fn compile(file_glob: Option<&str>) -> Self {
         let Some(glob) = file_glob.map(str::trim).filter(|g| !g.is_empty()) else {
@@ -1040,11 +1049,7 @@ impl CompiledFileGlob {
         };
         let mut positives = Vec::new();
         let mut negatives = Vec::new();
-        for raw_part in glob
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
+        for raw_part in masks(glob) {
             if let Some(neg) = raw_part.strip_prefix('!').map(str::trim) {
                 if !neg.is_empty() {
                     negatives.push(CompiledMask::compile(neg));
@@ -3506,7 +3511,6 @@ fn scan_text_in_file(
 mod tests {
     use super::*;
     use crate::types::IdeTargetSpec;
-    use std::sync::atomic::Ordering;
 
     fn make_req(root: &Path, query: &str, mode: IdeSearchMode, limit: usize) -> IdeSearchReq {
         IdeSearchReq {
@@ -3520,6 +3524,18 @@ mod tests {
             scope_path: None,
             limit: Some(limit),
         }
+    }
+
+    #[test]
+    fn compound_file_masks_include_and_exclude_the_entire_suffix() {
+        let tests = CompiledFileGlob::compile(Some("*.test.ts"));
+        assert!(tests.matches("src/button.unit.TEST.ts"));
+        assert!(!tests.matches("src/button.ts"));
+        assert!(!tests.matches("src/buttonXtest.ts"));
+
+        let sources = CompiledFileGlob::compile(Some("*.ts; !*.test.ts"));
+        assert!(!sources.matches("button.test.ts"));
+        assert!(sources.matches("src/button.ts"));
     }
 
     #[test]
@@ -3559,7 +3575,7 @@ mod tests {
         .unwrap();
 
         invalidate_file_index_cache(tmp.path());
-        let before = FILE_INDEX_WALKS.load(Ordering::Relaxed);
+        let before = FILE_INDEX_WALKS.get();
 
         let r1 = search_local_sync(
             tmp.path(),
@@ -3571,7 +3587,7 @@ mod tests {
         .unwrap();
         assert_eq!(r1.items.len(), 1);
         assert!(r1.items[0].preview.ends_with("WorkflowPage.svelte"));
-        let after_first = FILE_INDEX_WALKS.load(Ordering::Relaxed);
+        let after_first = FILE_INDEX_WALKS.get();
         assert!(after_first > before, "first search must walk the root");
 
         let r2 = search_local_sync(
@@ -3585,7 +3601,7 @@ mod tests {
         assert_eq!(r2.items.len(), 1);
         assert!(r2.items[0].preview.ends_with("IdeEditorArea.svelte"));
         assert_eq!(
-            FILE_INDEX_WALKS.load(Ordering::Relaxed),
+            FILE_INDEX_WALKS.get(),
             after_first,
             "second search on same root must hit the cached file index"
         );
@@ -3602,7 +3618,7 @@ mod tests {
         .unwrap();
         assert_eq!(r3.items.len(), 1);
         assert!(r3.items[0].preview.ends_with("NewPanel.svelte"));
-        assert!(FILE_INDEX_WALKS.load(Ordering::Relaxed) > after_first);
+        assert!(FILE_INDEX_WALKS.get() > after_first);
     }
 
     #[test]
@@ -3748,7 +3764,7 @@ mod tests {
         )
         .unwrap();
         assert!(r0.items.is_empty());
-        let walks_after_warm = FILE_INDEX_WALKS.load(Ordering::Relaxed);
+        let walks_after_warm = FILE_INDEX_WALKS.get();
 
         // Modify one file and reconcile just that file (no full root walk!).
         let edited = tmp.path().join("file_042.rs");
@@ -3766,7 +3782,7 @@ mod tests {
         assert_eq!(r1.items.len(), 1);
         assert!(r1.items[0].path.ends_with("file_042.rs"));
         assert_eq!(
-            FILE_INDEX_WALKS.load(Ordering::Relaxed),
+            FILE_INDEX_WALKS.get(),
             walks_after_warm,
             "single-file reconciliation must not re-walk the entire root"
         );
@@ -3785,7 +3801,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r2.items.len(), 2);
-        assert_eq!(FILE_INDEX_WALKS.load(Ordering::Relaxed), walks_after_warm);
+        assert_eq!(FILE_INDEX_WALKS.get(), walks_after_warm);
 
         // Removing the file reconciles cleanly without ghost matches.
         std::fs::remove_file(&added).unwrap();

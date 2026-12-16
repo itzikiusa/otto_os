@@ -25,7 +25,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
-  import { stateWords } from '../../lib/gitNextStep';
+  import { changeCount, stateWords } from '../../lib/gitNextStep';
   import { toastStashDropped } from './stashUndo';
   import { refNameProblem } from '../../lib/gitRefName';
   import { gitRepoCommands } from './gitCommands';
@@ -557,8 +557,8 @@
   {#if header && oncompose && showVerb('changes')}
     <button type="button" class="{compact ? 'icon-btn' : 'btn small ghost'} tbtn"
       data-verb="changes" data-label="Open changes" data-icon="commit" data-overflow="2"
-      aria-label="Open changes" title="Open working changes ({status.changes.length})" onclick={oncompose}
-    >{@render glyph('changes', 'commit')}{@render label('Changes', status.changes.length)}</button>
+      aria-label="Open changes" title="Open working changes ({changeCount(status)})" onclick={oncompose}
+    >{@render glyph('changes', 'commit')}{@render label('Changes', changeCount(status))}</button>
   {/if}
 {/snippet}
 

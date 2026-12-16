@@ -161,6 +161,20 @@ test('buildProducePrefill copies key, value, partition and cloned headers; handl
   assert.equal(binPre.tombstone, false);
 });
 
+test('Edit & Produce preserves hex bytes above the 256 KiB raw_base64 limit', () => {
+  const raw = '\x00\xff'.repeat(131073);
+  const pre = buildProducePrefill({
+    partition: 0, offset: 7, timestamp_ms: null, headers: [],
+    key: { format: 'hex', text: '00ff' },
+    value: { format: 'hex', text: '00ff'.repeat(131073) },
+    size_bytes: raw.length + 2,
+  });
+  assert.equal(pre.valueBase64, true);
+  assert.equal(atob(pre.value), raw);
+  assert.equal(pre.keyBase64, true);
+  assert.equal(atob(pre.key), '\x00\xff');
+});
+
 test('Replay prefill helpers set offset_range and avoid overwriting on same-cluster re-render', () => {
   const first = { sourceTopic: 'orders-dlq', partition: 0, offset: 0, seq: 1 };
   assert.equal(shouldApplyReplayPrefill(null, null), false);

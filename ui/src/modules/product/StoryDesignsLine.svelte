@@ -12,7 +12,7 @@
   import { product } from '../../lib/stores/product.svelte';
   import { designBus } from '../../lib/events.svelte';
   import { listArtifacts } from '../../lib/api/design';
-  import { designCountLabel } from './storyDesigns';
+  import { DESIGN_COUNT_CAP, designCountLabel } from './storyDesigns';
 
   interface Props {
     storyId: string;
@@ -20,11 +20,8 @@
   }
   let { storyId, isEpic }: Props = $props();
 
-  /** One page is enough for a count; a full page reads "100+". */
-  const CAP = 100;
   const canView = $derived(auth.can('design', 'view'));
   let n = $state<number | null>(null);
-  let more = $state(false);
   let error = $state<string | null>(null);
   let seq = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -32,10 +29,9 @@
   async function load(): Promise<void> {
     const my = ++seq;
     try {
-      const rows = await listArtifacts({ story_id: storyId, include_children: isEpic, limit: CAP });
+      const rows = await listArtifacts({ story_id: storyId, include_children: isEpic, limit: DESIGN_COUNT_CAP + 1 });
       if (my !== seq) return;
       n = rows.length;
-      more = rows.length >= CAP;
       error = null;
     } catch (e) {
       if (my === seq) error = loadErrorText(e);
@@ -62,10 +58,11 @@
     return () => clearTimeout(timer);
   });
 
-  const label = $derived(!canView || n === null ? 'Designs' : designCountLabel(n, more));
+  const label = $derived(!canView || n === null ? 'Designs' : designCountLabel(n));
 </script>
 
 <div class="sd-line" data-testid="story-designs-line">
+  <span class="sr-only" role="status">{canView && n !== null ? label : ''}</span>
   <Icon name="palette" size={14} />
   {#if error && n === null}
     <LoadState variant="compact" what="this story’s designs" {error} empty onretry={() => void load()} />

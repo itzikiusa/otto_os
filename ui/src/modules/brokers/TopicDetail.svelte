@@ -36,6 +36,7 @@
   import { buildKcatSnippet } from './cliSnippet';
   import { buildProducePrefill, mergePartitionRanges, offsetPct, rangePct, type ReplayPrefill } from './messagePrefill';
   import {
+    base64ByteLength,
     cloneProduceDraft,
     formatHexDump,
     getProduceJsonState,
@@ -908,7 +909,7 @@
             ? '0 B (present empty)'
             : formatBytes(
                 frozenValueBase64
-                  ? Math.floor((frozenValue.length * 3) / 4)
+                  ? base64ByteLength(frozenValue)
                   : new TextEncoder().encode(frozenValue).length,
               );
       const keyDesc =

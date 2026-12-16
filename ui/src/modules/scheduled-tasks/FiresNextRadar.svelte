@@ -56,7 +56,7 @@
   });
 
   const wsAgents = $derived(personalAgents.agents.filter((a) => a.workspace_id === wsId));
-  const upcoming = $derived(buildFiresNext(tasks, wsAgents, personalAgents.schedulesByAgent, 6));
+  const upcoming = $derived(buildFiresNext(tasks, wsAgents, personalAgents.schedulesByAgent));
   const agentsLoadError = $derived(agentStateWs === wsId ? personalAgents.agentsError : null);
   // Tasks and routines have independent reads. A task alone isn't cached routine data.
   const hasCachedRoutine = $derived(upcoming.some((item) => item.kind === 'routine'));

@@ -334,7 +334,6 @@
   });
   /** Over-cap files ("Load anyway") re-fetch through the same target. */
   const loadWipFile = $derived(repoDiffFileLoader(repoId, selTarget));
-  // A file's diff loads with the first file opened.
   const DiffPane = lazyComponent(() => import('./wip/WipDiffPane.svelte'));
   /** A hunk staged / unstaged / discarded from the diff. */
   function onapplied(r: StageHunkResp): void {
@@ -446,6 +445,7 @@
       onstatus(await gitApi.status(repoId).catch(() => prev)); // the truth, not the guess
       toastError(`Couldn’t ${stage ? 'stage' : 'unstage'} ${pathsLabel(paths)}`, e);
     } finally {
+      indexRev++; // An optimistic row can have the same path and kind as the final index.
       clearTimeout(slow);
       const remaining = new Set(busy);
       for (const path of affected) remaining.delete(path);
@@ -582,11 +582,9 @@
     if (selectedPath !== null) void tick().then(() => panelEl?.querySelector('.wp-diff')?.scrollIntoView({ block: 'nearest' }));
   }
 
-  // +/− line counts per side (independent worktree vs index keys).
-  const counts = wipLineCounts(() => wipCountInputs(repoId, unstaged, staged, git.liveRev[repoId], status.branch, status.ahead, indexRev));
-  const totals = $derived(counts.totals);
+  const counts = wipLineCounts(() => wipCountInputs(repoId, unstaged, staged, git.liveRev[repoId], status.branch, status.ahead, indexRev + (git.indexRev[repoId] ?? 0), untracked, !includeAll));
+  const totals = $derived(includeAll || conflicted.length || hiddenUntracked ? null : counts.totals);
 
-  // Keyboard across the rows (wip/wipRowNav.ts).
   const rowNav = wipRowNav(() => selectedPath !== null, (section, path) => {
     stagedView = section === 'staged';
     selectedPath = path;
@@ -814,7 +812,7 @@
 </script>
 
 {#snippet section(id: Section, title: string, changes: FileChange[], rows: Row[], lw: ListWindow, empty: string, counts: LineCounts | null)}
-  <WipSection section={id} {title} count={changes.length} lines={includeAll && id === 'staged'} {rows} {lw} {empty} tree={treeView} {partial} {counts} {diffId} {busy} {waiting}
+  <WipSection section={id} {title} count={changes.length} included={includeAll && id === 'staged' ? inStaged : undefined} {rows} {lw} {empty} tree={treeView} {partial} {counts} {diffId} {busy} {waiting}
     bind:open={() => sectionOpen[id], (v) => (sectionOpen[id] = v)}
     all={changes.map((c) => c.path)}
     selected={isSelected(id)}
@@ -853,8 +851,10 @@
        +/− totals; the row holds only what it can do here (never a lone icon). -->
   {#if !includeAll || inUnstaged.length + inUntracked.length > 0 || folders > 1 || onclose || showFilter}
   <div class="wp-head">
-    {#if !includeAll}<span class="wp-count">{plural(status.changes.length, 'file')} changed</span>{/if}
-    {#if totals && !includeAll}
+    {#if !includeAll}<span class="wp-count">{plural(status.changes.length + hiddenUntracked, 'file')} changed</span>{/if}
+    {#if totals?.incomplete}
+      <span class="wp-count">Incomplete line count</span>
+    {:else if totals}
       <span class="wp-totals" title="{totals.added.toLocaleString()} lines added, {totals.deleted.toLocaleString()} deleted">
         <span class="wp-add">+{totals.added.toLocaleString()}</span>
         <span class="wp-del">−{totals.deleted.toLocaleString()}</span>
@@ -894,7 +894,7 @@
         {@render section('unstaged', 'Not included', vUnstaged, unstagedRows, unstagedWin, filter.trim() ? 'No matching files.' : 'Everything is included.', counts.unstaged)}
       {/if}
       {#if vUntracked.length > 0 || (hiddenUntracked > 0 && !virtualAll)}
-        {@render section('untracked', 'New files, not included', vUntracked, untrackedRows, untrackedWin, filter.trim() ? 'No matching files.' : 'No new files shown.', null)}
+        {@render section('untracked', 'New files, not included', vUntracked, untrackedRows, untrackedWin, filter.trim() ? 'No matching files.' : 'No new files shown.', counts.untracked)}
       {/if}
       {#if reviewing}{@render included()}{/if}
     </div>

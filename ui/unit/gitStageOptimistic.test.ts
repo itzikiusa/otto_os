@@ -17,7 +17,7 @@ function harness(post: () => Promise<unknown>, extra: Record<string, unknown> = 
   const toasted: string[] = [];
   let ctx: Record<string, any> = {};
   const state: Record<string, any> = {
-    repoId: 'r1', virtualAll: false, materialized: false, inStaged: [], busy: new Set(), waiting: false,
+    repoId: 'r1', indexRev: 0, virtualAll: false, materialized: false, inStaged: [], busy: new Set(), waiting: false,
     status: { changes: [ch('a.ts', false), ch('b.ts', false)] },
     optimisticStage, indexOf: () => 0, settleFocus: async () => {}, pathsLabel: (p: string[]) => p.join(', '),
     onstatus: (s: any) => { statuses.push(s); ctx.status = s; },
@@ -39,6 +39,7 @@ test('staging moves the row before the daemon answers (G-088)', async () => {
   assert.deepEqual(h.statuses[0].changes.map((c) => [c.path, c.staged]), [['a.ts', true], ['b.ts', false]]);
   answer({ changes: [ch('a.ts', true), ch('b.ts', false)] });
   await done;
+  assert.equal(h.state.indexRev, 1, 'the final index invalidates any optimistic counts');
   assert.equal(h.statuses.length, 2, "then the daemon's status replaces it");
 });
 

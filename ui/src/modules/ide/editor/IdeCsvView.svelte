@@ -13,6 +13,8 @@
   } from '../../../lib/components/cm-ide-csv';
   import {
     applyGridUndoEntry,
+    csvColumnStats,
+    csvDeleteTarget,
     getTableCell,
     getTableRow,
     insertRowInTable,
@@ -121,8 +123,6 @@
     return parsed;
   });
 
-  const totalParsedRows = $derived(tableRowCount(table));
-
   // Filtered + sorted row index mapping (sparse JSONL + RFC-4180 aware).
   const visibleRowIndices = $derived.by((): number[] => {
     const rowLen = tableRowCount(table);
@@ -151,6 +151,7 @@
   });
 
   const totalRows = $derived(visibleRowIndices.length);
+  const deleteTarget = $derived(csvDeleteTarget(visibleRowIndices, selectedRow));
   const startOffsetIdx = $derived(Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN));
   const endOffsetIdx = $derived(
     Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN),
@@ -182,41 +183,7 @@
     1 + (leftColPadPx > 0 ? 1 : 0) + visibleColIndices.length + (rightColPadPx > 0 ? 1 : 0),
   );
 
-  // Column aggregate statistics for active column (capped scan at 50k rows -> <2ms).
-  const colStats = $derived.by(() => {
-    const col = Math.min(selectedCol, Math.max(0, table.headers.length - 1));
-    const colName = table.headers[col] ?? `col_${col + 1}`;
-    const scanCap = Math.min(visibleRowIndices.length, 50_000);
-    const uniq = new Set<string>();
-    let nonEmpty = 0;
-    let numCount = 0;
-    let sum = 0;
-    let min = Infinity;
-    let max = -Infinity;
-    for (let i = 0; i < scanCap; i++) {
-      const raw = getTableCell(table, visibleRowIndices[i], col).trim();
-      if (!raw) continue;
-      nonEmpty++;
-      if (uniq.size < 10_000) uniq.add(raw);
-      const n = Number(raw);
-      if (Number.isFinite(n)) {
-        numCount++;
-        sum += n;
-        if (n < min) min = n;
-        if (n > max) max = n;
-      }
-    }
-    return {
-      colName,
-      nonEmpty,
-      unique: uniq.size,
-      numeric: numCount > 0,
-      min: numCount > 0 ? min : null,
-      max: numCount > 0 ? max : null,
-      sum: numCount > 0 ? Number(sum.toFixed(4)) : null,
-      avg: numCount > 0 ? Number((sum / numCount).toFixed(4)) : null,
-    };
-  });
+  const colStats = $derived(csvColumnStats(table, visibleRowIndices, selectedCol));
 
   $effect(() => {
     const el = scrollerEl;
@@ -310,9 +277,8 @@
   }
 
   function deleteSelectedRow(): void {
-    const count = tableRowCount(table);
-    if (readOnly || count === 0) return;
-    const idx = Math.max(0, Math.min(count - 1, selectedRow));
+    const idx = deleteTarget;
+    if (readOnly || idx === null) return;
     const removed = getTableRow(table, idx);
     const record = table.isJsonl ? table.jsonlRecords[idx] : undefined;
     removeRowInTable(table, idx);
@@ -404,7 +370,7 @@
         class="icon-btn"
         aria-label="Delete selected row"
         title="Delete selected row"
-        disabled={totalParsedRows === 0}
+        disabled={deleteTarget === null}
         onclick={deleteSelectedRow}
       >
         <Icon name="trash" size={12} />

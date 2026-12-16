@@ -40,7 +40,9 @@ function setup(
     '../../lib/toast.svelte': { toasts: { info: (t: string) => toasts.push(`info:${t}`), success: (t: string) => toasts.push(`success:${t}`), warn: (t: string) => toasts.push(`warn:${t}`), error: (t: string) => toasts.push(`error:${t}`) } },
     './review-batch': reviewBatch,
     './review-reconcile': reviewReconcile,
-    './delete-guard': { resolveDeleteTargets: async (s: ReadonlySet<number>, n: number) => [...s].filter((i) => i >= 0 && i < n) },
+    './delete-guard': loadSource(new URL('../src/modules/database/delete-guard.ts', import.meta.url), {
+      '../../lib/confirm.svelte': { confirmer: { choose: async () => ({ value: 'visible' }), ask: async () => false } },
+    }, {}, { relative: true }),
     '../../lib/stores/database.svelte': { database },
     './results-format': {}, './edit-types': { adapterFor: () => adapter },
     './edit-sql': { scopeDatabase: (n: string | null) => n },
@@ -234,6 +236,42 @@ test('delete review carries an INSERT undo for SELECT * only', () => {
     Object.assign(h.flow, { statement, copyTarget: { db: 'app', table: 't' } });
     h.flow.deleteRows([0, 1]);
     assert.equal(h.flow.reviewSql?.undo, want, statement);
+  }
+});
+
+test('selection waits for the filtered view, including Select All and shift-click ranges', () => {
+  const { flow } = setup(() => ({}));
+  flow.viewOrder = [0, 1];
+  flow.filterStale = true;
+  flow.toggleAllInView();
+  assert.equal(flow.selected.size, 0);
+  flow.lastClickedIdx = 0;
+  flow.toggleRow(1, { shiftKey: true, stopPropagation() {} });
+  assert.equal(flow.selected.size, 0);
+  flow.filterStale = false;
+  flow.viewOrder = [1];
+  flow.toggleAllInView();
+  assert.deepEqual([...flow.selected], [1]);
+  flow.viewOrder = [0, 1];
+  flow.filterStale = true;
+  assert.deepEqual([...flow.selectedIndices()], [], 'no copy from the temporary unfiltered view');
+  flow.viewOrder = [1];
+  flow.filterStale = false;
+  assert.deepEqual([...flow.selectedIndices()], [1]);
+});
+
+test('a visible-only delete choice never retargets indices after a refresh', async () => {
+  for (const refresh of [false, true]) {
+    const { flow } = setup(() => ({}));
+    flow.viewOrder = [1];
+    flow.selected = new Set([0, 1]);
+    flow.deleteSelected();
+    if (refresh) {
+      flow.resetForResult();
+      flow.liveRows = [[3, 'c'], [4, 'd']];
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(flow.reviewSql?.undo, refresh ? undefined : 'INSERT 1');
   }
 });
 

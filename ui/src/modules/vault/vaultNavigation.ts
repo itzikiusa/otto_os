@@ -13,6 +13,18 @@ export interface VaultTabLike {
 export const NAV_HISTORY_MAX = 50;
 export const RECENT_PATHS_MAX = 30;
 
+/** Removing notes can join two visits to the same note, including the open one. */
+export function pruneNavStack(
+  stack: readonly string[], removed: (path: string) => boolean, currentPath: string | null,
+): string[] {
+  const kept: string[] = [];
+  for (const path of stack) {
+    if (!removed(path) && kept.at(-1) !== path) kept.push(path);
+  }
+  if (kept.at(-1) === currentPath) kept.pop();
+  return kept;
+}
+
 /** Push a navigation transition (`fromPath` → `toPath`) onto back/forward stacks. */
 export function pushNavHistory(
   backStack: readonly string[],

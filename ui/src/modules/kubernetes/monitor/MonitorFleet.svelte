@@ -26,7 +26,7 @@
     K8sFleetSeriesBy,
     K8sFleetSortKey,
   } from '../../../lib/api/types';
-  import type { MetricChartSeries, MetricChartUnit } from '../../../lib/metric-format';
+  import type { MetricChartUnit } from '../../../lib/metric-format';
   import Icon from '../../../lib/components/Icon.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
   import PageBody from '../../../lib/components/PageBody.svelte';
@@ -39,7 +39,8 @@
   import EnvBadge from '../../../lib/components/EnvBadge.svelte';
   import VirtualList from '../../../lib/components/VirtualList.svelte';
   import { ApiError } from '../../../lib/api/client';
-  import { WINDOWS, classColor, classLabel, computeFleetKpis, fmtMs, fmtPct, fmtRate, isWindow, liveRefreshLimit, FLEET_TABLE_MAX, FLEET_EVENTS_MAX, fleetEventKey, fleetRowKey, reuseByKey, sameFleetSeries, uniqueKeys } from './monitor-util';
+  import { BYS, loadFleetPrefs, saveFleetPrefs, type FleetPrefs } from './fleetPrefs';
+  import { WINDOWS, classColor, classLabel, computeFleetKpis, fleetChartPage, fmtMs, fmtPct, fmtRate, liveRefreshLimit, FLEET_TABLE_MAX, FLEET_EVENTS_MAX, fleetEventKey, fleetRowKey, reuseByKey, sameFleetSeries, uniqueKeys } from './monitor-util';
 
   interface Props {
     tab: string;
@@ -58,53 +59,8 @@
   }
 
   // ── Persisted selection ───────────────────────────────────────────────────
-  // One JSON blob: filters + table/event ordering. Anything malformed falls
-  // back field-by-field so an older blob never breaks the page.
-  const LS = 'otto_k8s_fleet';
-  interface Saved {
-    window: (typeof WINDOWS)[number];
-    clusters: string[];
-    ns: string;
-    workload: string;
-    pod: string;
-    group: K8sFleetGroup;
-    sort: K8sFleetSortKey;
-    dir: 'asc' | 'desc';
-    by: K8sFleetSeriesBy;
-    evSort: K8sFleetEventSort;
-    evDir: 'asc' | 'desc';
-    evClass: string;
-  }
-  const SORT_KEYS: K8sFleetSortKey[] = ['cluster', 'namespace', 'workload', 'pod', 'pods', 'restarts', 'oom', 'crash', 'probe', 'churn', 'mem_last', 'mem_avg', 'mem_max', 'rps', 'err_pct', 'latency_ms'];
-  const EV_SORT_KEYS: K8sFleetEventSort[] = ['ts', 'cluster', 'namespace', 'workload', 'pod', 'kind', 'class', 'reason'];
-  const BYS: K8sFleetSeriesBy[] = ['cluster', 'namespace', 'workload', 'pod'];
-  function load(): Saved {
-    const d: Saved = { window: '24h', clusters: [], ns: '', workload: '', pod: '', group: 'workload', sort: 'restarts', dir: 'desc', by: 'cluster', evSort: 'ts', evDir: 'desc', evClass: '' };
-    try {
-      const raw = localStorage.getItem(LS);
-      if (!raw) return d;
-      const o = JSON.parse(raw) as Partial<Saved>;
-      const str = (v: unknown): string => (typeof v === 'string' ? v : '');
-      return {
-        window: isWindow(str(o.window)) ? (o.window as Saved['window']) : d.window,
-        clusters: Array.isArray(o.clusters) ? o.clusters.filter((c): c is string => typeof c === 'string') : [],
-        ns: str(o.ns),
-        workload: str(o.workload),
-        pod: str(o.pod),
-        group: o.group === 'pod' ? 'pod' : 'workload',
-        sort: SORT_KEYS.includes(o.sort as K8sFleetSortKey) ? (o.sort as K8sFleetSortKey) : d.sort,
-        dir: o.dir === 'asc' ? 'asc' : 'desc',
-        by: BYS.includes(o.by as K8sFleetSeriesBy) ? (o.by as K8sFleetSeriesBy) : d.by,
-        evSort: EV_SORT_KEYS.includes(o.evSort as K8sFleetEventSort) ? (o.evSort as K8sFleetEventSort) : d.evSort,
-        evDir: o.evDir === 'asc' ? 'asc' : 'desc',
-        evClass: str(o.evClass),
-      };
-    } catch {
-      return d;
-    }
-  }
-  const saved = load();
-  let window = $state<Saved['window']>(saved.window);
+  const saved = loadFleetPrefs();
+  let window = $state<FleetPrefs['window']>(saved.window);
   let clusters = $state<string[]>(saved.clusters);
   let ns = $state(saved.ns);
   let workload = $state(saved.workload);
@@ -117,12 +73,7 @@
   let evDir = $state<'asc' | 'desc'>(saved.evDir);
   let evClass = $state(saved.evClass);
   $effect(() => {
-    const s: Saved = { window, clusters, ns, workload, pod, group, sort, dir, by, evSort, evDir, evClass };
-    try {
-      localStorage.setItem(LS, JSON.stringify(s));
-    } catch {
-      /* ignore */
-    }
+    saveFleetPrefs({ window, clusters, ns, workload, pod, group, sort, dir, by, evSort, evDir, evClass });
   });
   /** The query fragment every fleet call shares. */
   const sel = $derived({ window, cluster: clusters.join(',') || undefined, ns: ns || undefined, workload: workload || undefined, pod: pod || undefined });
@@ -214,6 +165,19 @@
    *  different selection must not keep showing the old cluster's numbers. */
   let tableKey = '';
   async function loadTable(quiet = false, append = false): Promise<void> {
+    const q = activeTab === 'table' && quickQuery ? quickQuery : undefined;
+    const params = { ...sel, group, sort, dir, q };
+    const key = JSON.stringify(params);
+    if (key !== tableKey) {
+      // The old offset and totals belong to a different query, even when
+      // only the quick filter changed. Never append to that snapshot.
+      if (append) return;
+      rows = [];
+      total = 0;
+      unfilteredTotal = null;
+      summary = null;
+      tableLoadedAt = null;
+    }
     // A live (quiet) refresh must not throw away the user's "Load more"
     // pages or abort one in flight (r3-02-04): it re-reads as many rows as
     // are loaded, or skips when that is past the server's page cap.
@@ -223,31 +187,25 @@
     const ctrl = (tAbort = new AbortController());
     if (!quiet && !append) tableLoading = true;
     if (append) tAppendCtrl = ctrl;
-    const key = JSON.stringify({ ...sel, group });
     try {
-      const qParam = activeTab === 'table' && quickQuery ? quickQuery : undefined;
-      const r = await fetchFleetTableExt({ ...sel, group, sort, dir, q: qParam, limit: refreshLimit, offset: append ? rows.length : 0 }, ctrl.signal);
+      const r = await fetchFleetTableExt({ ...params, limit: refreshLimit, offset: append ? rows.length : 0 }, ctrl.signal);
+      if (ctrl.signal.aborted) return;
       const before = rows.length;
       // perf K8s: unchanged rows keep their object (keyed each skips them).
       rows = append ? [...rows, ...r.rows] : reuseByKey(rows, r.rows, fleetRowKey);
       total = r.total;
       unfilteredTotal = typeof r.unfiltered_total === 'number' ? r.unfiltered_total : null;
-      if (r.summary) summary = r.summary;
+      summary = r.summary ?? null;
       tableKey = key;
       tableLoadedAt = Date.now();
       tableError = '';
       // "Load more": bring the first new row into view (the list is windowed).
       if (append && rows.length > before) void scrollTableTo(before);
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
       tableError = loadErrorText(e);
-      if (key !== tableKey) {
-        rows = [];
-        total = 0;
-        summary = null;
-      }
     } finally {
-      tableLoading = false;
+      if (tAbort === ctrl) tableLoading = false;
       if (tAppendCtrl === ctrl) tAppendCtrl = null;
     }
   }
@@ -287,11 +245,16 @@
   let chartsKey = '';
   async function loadSeries(quiet = false): Promise<void> {
     sAbort?.abort();
-    sAbort = new AbortController();
+    const ctrl = (sAbort = new AbortController());
     if (!quiet) chartsLoading = true;
     const key = JSON.stringify({ ...sel, by });
+    if (key !== chartsKey) {
+      charts = {};
+      chartsLoadedAt = null;
+    }
     try {
-      const fresh = await fetchSeries(sAbort.signal);
+      const fresh = await fetchSeries(ctrl.signal);
+      if (ctrl.signal.aborted) return;
       const next: Partial<Record<K8sFleetMetric, K8sFleetSeries>> = {};
       for (const m of METRICS) {
         const f = fresh[m.id];
@@ -303,11 +266,10 @@
       chartsLoadedAt = Date.now();
       chartsError = '';
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
       chartsError = loadErrorText(e);
-      if (key !== chartsKey) charts = {};
     } finally {
-      chartsLoading = false;
+      if (sAbort === ctrl) chartsLoading = false;
     }
   }
   /** perf K8s: every chart in ONE request (`/fleet/series/batch`). A daemon
@@ -327,35 +289,8 @@
     METRICS.forEach((m, i) => (out[m.id] = all[i]));
     return out;
   }
-  /** toChart per metric, memoised on the series object (unchanged metric ⇒
-   *  same array ⇒ the chart doesn't redraw). */
-  const chartMemo = new WeakMap<K8sFleetSeries, MetricChartSeries[]>();
-  const chartData = $derived.by(() => {
-    const out: Partial<Record<K8sFleetMetric, MetricChartSeries[]>> = {};
-    for (const m of METRICS) {
-      const s = charts[m.id];
-      if (!s) {
-        out[m.id] = [];
-        continue;
-      }
-      let c = chartMemo.get(s);
-      if (!c) {
-        c = toChart(s);
-        chartMemo.set(s, c);
-      }
-      out[m.id] = c;
-    }
-    return out;
-  });
-  function toChart(s: K8sFleetSeries | undefined): MetricChartSeries[] {
-    if (!s) return [];
-    // Restart classes keep their semantic colours; everything else cycles the palette.
-    return s.series.slice(0, 12).map((x) => ({
-      label: s.metric === 'restarts' ? classLabel(x.key) : x.label,
-      color: s.metric === 'restarts' ? classColor(x.key) : undefined,
-      points: x.points.map((p) => ({ t: Date.parse(p.t), v: p.v })),
-    }));
-  }
+  // Each keyed chart derives its own page from the stable series object.
+  let chartPages = $state<Partial<Record<K8sFleetMetric, number>>>({});
 
   // ── Events ───────────────────────────────────────────────────────────────
   const CLASS_OPTIONS = ['', 'oom', 'crash', 'probe', 'unknown', 'churn', 'version', 'k8s_event'];
@@ -366,7 +301,16 @@
   let evError = $state('');
   let eAbort: AbortController | null = null;
   let eAppendCtrl: AbortController | null = null;
+  let evKey = '';
   async function loadEvents(quiet = false, append = false): Promise<void> {
+    const params = { ...sel, class: evClass || undefined, sort: evSort, dir: evDir };
+    const key = JSON.stringify(params);
+    if (key !== evKey) {
+      if (append) return;
+      events = [];
+      evTotal = 0;
+      evLoadedAt = null;
+    }
     // Same rule as the table: a live refresh keeps paged-in events.
     const refreshLimit = liveRefreshLimit(quiet && !append, events.length, PAGE, FLEET_EVENTS_MAX, eAppendCtrl !== null);
     if (refreshLimit === null) return;
@@ -375,16 +319,18 @@
     if (!quiet && !append) evLoading = true;
     if (append) eAppendCtrl = ctrl;
     try {
-      const r = await k8sApi.fleetEvents({ ...sel, class: evClass || undefined, sort: evSort, dir: evDir, limit: refreshLimit, offset: append ? events.length : 0 }, ctrl.signal);
+      const r = await k8sApi.fleetEvents({ ...params, limit: refreshLimit, offset: append ? events.length : 0 }, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      evKey = key;
       events = append ? [...events, ...r.rows] : reuseByKey(events, r.rows, fleetEventKey);
       evTotal = r.total;
       evLoadedAt = Date.now();
       evError = '';
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
       evError = loadErrorText(e);
     } finally {
-      evLoading = false;
+      if (eAbort === ctrl) evLoading = false;
       if (eAppendCtrl === ctrl) eAppendCtrl = null;
     }
   }
@@ -419,19 +365,28 @@
   let reqSort = $state<'rps' | 'err_pct' | 'avg_ms' | 'path'>('rps');
   let reqDir = $state<'asc' | 'desc'>('desc');
   let rAbort: AbortController | null = null;
+  let reqKey = '';
   async function loadRequests(quiet = false): Promise<void> {
     rAbort?.abort();
-    rAbort = new AbortController();
+    const ctrl = (rAbort = new AbortController());
     if (!quiet) reqLoading = true;
+    const key = JSON.stringify(sel);
+    if (key !== reqKey) {
+      reqs = null;
+      reqLoadedAt = null;
+    }
     try {
-      reqs = await k8sApi.fleetRequests(sel, rAbort.signal);
+      const fresh = await k8sApi.fleetRequests(sel, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      reqs = fresh;
+      reqKey = key;
       reqLoadedAt = Date.now();
       reqError = '';
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
       reqError = loadErrorText(e);
     } finally {
-      reqLoading = false;
+      if (rAbort === ctrl) reqLoading = false;
     }
   }
   const reqRows = $derived.by(() => {
@@ -465,6 +420,7 @@
   $effect(() => {
     void sel;
     void by;
+    chartPages = {};
     if (activeTab === 'overview') untrack(() => void loadSeries());
   });
   $effect(() => {
@@ -649,7 +605,9 @@
           <button role="radio" onkeydown={radioKey} aria-checked={group === 'pod'} tabindex={group === 'pod' ? 0 : -1} onclick={() => (group = 'pod')}>Pods</button>
         </div>
         <span class="dim small num filter-count" data-testid="k8s-fleet-table-count">
-          {#if quickQuery && unfilteredTotal !== null}
+          {#if tableLoadedAt === null}
+            —
+          {:else if quickQuery && unfilteredTotal !== null}
             {total.toLocaleString()} of {unfilteredTotal.toLocaleString()} matching {group === 'pod' ? 'pods' : 'workloads'}
           {:else}
             {total.toLocaleString()} {group === 'pod' ? 'pods' : 'workloads'}
@@ -661,7 +619,7 @@
             <option value={c}>{c === '' ? 'Restarts + churn' : c === 'churn' ? 'Churn only' : c === 'version' ? 'New versions' : c === 'k8s_event' ? 'Raw cluster events' : classLabel(c)}</option>
           {/each}
         </select>
-        <span class="dim small num filter-count" data-testid="k8s-fleet-events-count">{evTotal.toLocaleString()} events</span>
+        <span class="dim small num filter-count" data-testid="k8s-fleet-events-count">{evLoadedAt === null ? '—' : `${evTotal.toLocaleString()} events`}</span>
       {/if}
     </div>
   </div>
@@ -692,9 +650,19 @@
       {/if}
       <div class="charts" data-testid="k8s-fleet-charts">
         {#each METRICS as m (m.id)}
+          {@const data = charts[m.id]}
+          {@const chart = data && fleetChartPage(data, chartPages[m.id] ?? 0)}
           <div class="f-card chart">
-            <div class="chart-head"><b>{m.label}</b><span class="dim small">{charts[m.id]?.step_secs ? `${charts[m.id]?.step_secs}s buckets` : ''}</span></div>
-            <MetricChart series={chartData[m.id] ?? []} unit={m.unit} height={150} area={m.id !== 'restarts'} emptyText="No samples in this window" />
+            <div class="chart-head"><b>{m.label}</b><span class="dim small">{data?.step_secs ? `${data.step_secs}s buckets` : ''}</span></div>
+            {#if chart && (chart.start > 0 || chart.end < chart.total)}
+              <div class="series-pager">
+                <button class="icon-btn" title="Previous series" aria-label="Previous series for {m.label}" disabled={chart.start === 0} onclick={() => (chartPages[m.id] = chart.page - 1)}><Icon name="chevronLeft" size={13} /></button>
+                <span class="dim small num" aria-live="polite">Series {chart.start + 1}{#if chart.series.length > 1}–{chart.end}{/if} of {chart.total}</span>
+                <button class="icon-btn" title="Next series" aria-label="Next series for {m.label}" disabled={chart.end === chart.total} onclick={() => (chartPages[m.id] = chart.page + 1)}><Icon name="chevronRight" size={13} /></button>
+              </div>
+              {#if chart.series.length === 1}<div class="trunc small" title={chart.series[0].label}>{chart.series[0].label}</div>{/if}
+            {/if}
+            <MetricChart series={chart?.series ?? []} unit={m.unit} height={150} area={m.id !== 'restarts'} emptyText="No samples in this window" />
           </div>
         {/each}
       </div>
@@ -953,6 +921,12 @@
   .chart {
     padding: 10px 12px;
     min-width: 0;
+  }
+  .series-pager {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
   }
   .chart-head {
     display: flex;

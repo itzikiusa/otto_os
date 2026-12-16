@@ -16,7 +16,7 @@
   import { plural } from '../../../lib/plural';
   import Icon from '../../../lib/components/Icon.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
-  import { KIND_LETTER, KIND_WORD, type LineCounts, type Row, type TFile, type TFolder, type WipSection } from './wipTree';
+  import { sumLines, KIND_LETTER, KIND_WORD, type LineCounts, type Row, type TFile, type TFolder, type WipSection } from './wipTree';
 
   type Origin = { section: WipSection; key: string };
   interface Props {
@@ -24,9 +24,8 @@
     title: string;
     /** Files in the section (the header count; folders excluded). */
     count: number;
-    /** The header carries the section's +/− line totals instead of the count
-     *  (the WIP row already counts the files). */
-    lines?: boolean;
+    /** The commit includes filtered-out files too. Bulk actions still use all (visible paths). */
+    included?: FileChange[];
     rows: Row[];
     lw: ListWindow;
     open: boolean;
@@ -56,7 +55,7 @@
     large?: Record<string, number>;
   }
   let {
-    section, title, count, lines = false, rows, lw, open = $bindable(), empty, tree, selected, partial, counts,
+    section, title, count, included, rows, lw, open = $bindable(), empty, tree, selected, partial, counts,
     collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer, busy, waiting = false, large,
   }: Props = $props();
 
@@ -99,17 +98,7 @@
   }
 
   const fmt = (n: number): string => n.toLocaleString();
-  const lineTotals = $derived.by(() => {
-    if (!lines || !counts) return null;
-    let added = 0;
-    let deleted = 0;
-    for (const p of all) {
-      const v = counts.get(p);
-      added += v?.added ?? 0;
-      deleted += v?.deleted ?? 0;
-    }
-    return added + deleted > 0 ? { added, deleted } : null;
-  });
+  const lineTotals = $derived(included && counts ? sumLines(included.map(c => c.path), counts) : null);
 </script>
 
 {#snippet kindBadge(kind: FileChange['kind'])}
@@ -161,7 +150,9 @@
       {#if large?.[path]}
         <Badge tone="warn" variant="outline" label="{(large[path] / 1048576).toFixed(0)} MB" title="Large file — leave it out (.gitignore) or track it with Git LFS before committing" testid="wip-large" />
       {/if}
-      {#if stat && (stat.added || stat.deleted)}
+      {#if stat?.incomplete}
+        <span class="wp-stat wp-bin" title="Line count unavailable for large or unreadable files">Unavailable</span>
+      {:else if stat && (stat.added || stat.deleted)}
         <span class="wp-stat" title="{fmt(stat.added ?? 0)} added, {fmt(stat.deleted ?? 0)} deleted">
           {#if stat.added}<span class="wp-add">+{fmt(stat.added)}</span>{/if}
           {#if stat.deleted}<span class="wp-del">−{fmt(stat.deleted)}</span>{/if}
@@ -223,8 +214,10 @@
     <button type="button" class="wp-sec-toggle" data-wp-head={section} onclick={() => (open = !open)} aria-expanded={open}>
       <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
       <span class="wp-sec-title">{title}</span>
-      {#if !lines}
+      {#if !included}
         <Badge><span class="num">{fmt(count)}</span></Badge>
+      {:else if lineTotals?.incomplete}
+        <span class="wp-stat" title="Some files are too large, unreadable or missing from the summary">Incomplete line count</span>
       {:else if lineTotals}
         <span class="wp-stat" data-testid="wip-section-lines" title="{fmt(lineTotals.added)} lines added, {fmt(lineTotals.deleted)} deleted">
           <span class="wp-add">+{fmt(lineTotals.added)}</span>
