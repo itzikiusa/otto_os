@@ -80,6 +80,17 @@ test('every group spent: the blanket "Limit reached" with the soonest reset', ()
   const s = limitSummary(all, false, NOW);
   assert.equal(s.kind, 'full');
   assert.equal(s.text, 'Limit reached — new turns wait for the reset (resets in 1 h).');
+  assert.equal(limitSummary(acct('agy', [...all.windows].reverse()), false, NOW).text, s.text);
+});
+
+test('a group has to wait for all exhausted windows, and a global limit applies to every group', () => {
+  const weekly = win('secondary', 'Weekly', 0, 10080, 48 * HOUR);
+  const primary = win('primary', '5-hour', 0, 300, HOUR);
+  const spark = win('spark:primary', 'Codex Spark · 5-hour', 0, 300, HOUR);
+  assert.match(limitSummary(acct('codex', [primary, weekly]), false, NOW).text, /resets in 2 d/);
+  assert.match(limitSummary(acct('codex', [spark, weekly]), false, NOW).text, /resets in 2 d/);
+  const unknown = { ...weekly, resets_at: null };
+  assert.doesNotMatch(limitSummary(acct('codex', [primary, unknown]), false, NOW).text, /resets in/);
 });
 
 test('the main group spent blocks every model even when a model bucket has quota', () => {

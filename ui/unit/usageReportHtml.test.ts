@@ -53,6 +53,22 @@ test('token cells lead with tokens and end with the cost', () => {
   assert.equal(fmtUsd(0.001), '<$0.01');
 });
 
+test('exported totals agree with the report at the one-cent boundary', () => {
+  // Summing the two costs again in JavaScript yields 0.009999999999999998.
+  const a = row({ cost_usd: 0.00002 });
+  const b = row({ cost_usd: 0.00998 });
+  const html = buildReportHtml(report({
+    totals: row({ input_tokens: 20, output_tokens: 4000, cache_read_tokens: 600000,
+      cache_write_tokens: 8000, total_tokens: 612020, cost_usd: 0.01 }),
+    daily: [{ day: '2026-09-30', ...a }, { day: '2026-10-01', ...b }],
+    monthly: [{ month: '2026-09', ...a }, { month: '2026-10', ...b }],
+    models: [{ provider: 'claude', model: 'a', ...a }, { provider: 'claude', model: 'b', ...b }],
+  }));
+  const footers = html.match(/<tfoot>.*?<\/tfoot>/g) ?? [];
+  assert.equal(footers.length, 3);
+  for (const footer of footers) assert.match(footer, />\$0\.01<\/td>/);
+});
+
 test('the report is one self-contained, escaped HTML document', () => {
   const html = buildReportHtml(report());
   assert.ok(html.startsWith('<!doctype html>'));

@@ -2,7 +2,9 @@
 // reload and a restart (which category is open, the window chosen per
 // category, the scroll position), plus the last measurement for this app
 // session so coming back shows it at once instead of measuring again.
-import type { StorageCategory, StorageReport } from '../../lib/api/types';
+import type { StorageCategory, StorageGone, StorageReport } from '../../lib/api/types';
+import { formatBytes } from '../../lib/metric-format.ts';
+import { pluralNoun } from '../../lib/plural.ts';
 
 export const STORAGE_VIEW_KEY = 'otto.settings.storage.view';
 /** "Older than" choices, in days. */
@@ -72,4 +74,46 @@ export const GROUPS = [
 /** A group's categories, largest first. */
 export function groupCategories(report: StorageReport, group: string): StorageCategory[] {
   return report.categories.filter((c) => c.group === group).sort((a, b) => b.bytes - a.bytes);
+}
+
+/** With ClickHouse asleep, the daemon puts its whole measured folder in
+ * usage-other. Only the per-table categories lack complete sizes. */
+export function incompleteCategory(category: StorageCategory, usageNote: string | null): boolean {
+  return !!usageNote && category.group === 'usage' && category.id !== 'usage-other';
+}
+
+export function groupSummary(report: StorageReport, group: string): string {
+  if (group === 'database') {
+    const free = report.db_free_bytes > 0 ? ` · ${formatBytes(report.db_free_bytes)} reclaimable` : '';
+    return `${formatBytes(report.db_file_bytes)}${free}`;
+  }
+  const categories = groupCategories(report, group);
+  if (group === 'usage' && report.usage_store_note && !categories.some((c) => c.id === 'usage-other')) {
+    return 'Breakdown unavailable';
+  }
+  // The group includes separately measured files outside the store folder.
+  return formatBytes(categories.reduce((n, c) => n + c.bytes, 0));
+}
+
+/** Category sizes include every part, even when only the largest 12 are listed. */
+export function unlistedBytes(category: Pick<StorageCategory, 'bytes' | 'parts'>): number {
+  return Math.max(0, category.bytes - category.parts.reduce((sum, part) => sum + part.bytes, 0));
+}
+
+/** One clean-up entry can stand for a whole table, partition or folder. */
+export function cleanSummary(items: StorageGone[]): string {
+  let rows = 0, files = 0, folders = 0, inside = 0;
+  for (const item of items) {
+    if (item.kind === 'folder') {
+      folders++;
+      inside += item.count;
+    } else if (item.kind === 'file') files += item.count;
+    else rows += item.count;
+  }
+  const count = (n: number, noun: string) => `${n.toLocaleString()} ${pluralNoun(n, noun)}`;
+  const parts = [];
+  if (rows) parts.push(count(rows, 'row'));
+  if (files) parts.push(count(files, 'file'));
+  if (folders) parts.push(`${count(folders, 'folder')} (${count(inside, 'file')} inside)`);
+  return parts.join(', ') || count(items.length, 'item');
 }

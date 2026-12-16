@@ -226,7 +226,9 @@ export interface LimitGroup {
   name: string;
   /** An enforced window of this group is at 0 % and has not reset. */
   exhausted: boolean;
-  /** "resets in 2 h 34 min" for the soonest exhausted window ('' when unknown). */
+  /** When all exhausted windows in this group have reset, if known. */
+  resetAt: number | null;
+  /** "resets in 2 h 34 min" ('' when unknown). */
   reset: string;
   /** "5h at limit (resets in 2 h 34 min) · 50% weekly" — which window hit 0% plus any remaining window. */
   blockedDetail: string;
@@ -249,18 +251,20 @@ export function limitGroups(a: Pick<AccountLimits, 'windows'>, now: number): Lim
   }
   return [...by].map(([g, windows]) => {
     const hit = windows.filter((w) => isExhausted(w, now));
-    const soonest = hit
-      .map((w) => ms(w.resets_at))
-      .filter((t): t is number => t !== null)
-      .sort((x, y) => x - y)[0];
+    // Resetting the 5-hour window does not lift an exhausted weekly cap.
+    const resetAt = hit.reduce<number | null>((latest, w) => {
+      const at = ms(w.resets_at);
+      return latest === null || at === null ? null : Math.max(latest, at);
+    }, hit.length ? now : null);
     const live = windows.filter((w) => w.active !== false && !windowReset(w, now) && w.left_percent !== null);
-    const reset = soonest === undefined ? '' : resetText({ resets_at: new Date(soonest).toISOString() }, now);
+    const reset = resetAt === null ? '' : `resets in ${formatSpan(resetAt - now)}`;
     const hitNames = hit.map((w) => shortLen(w)).join(', ');
     const remaining = live.filter((w) => !isExhausted(w, now)).map((w) => `${Math.round(w.left_percent ?? 0)}% ${shortLen(w)}`).join(', ');
     const head = hitNames ? `${hitNames} at limit${reset ? ` (${reset})` : ''}` : reset || 'waiting for the reset';
     return {
       name: groupName(g),
       exhausted: hit.length > 0,
+      resetAt,
       reset,
       blockedDetail: remaining ? `${head} · ${remaining}` : head,
       left: live.map((w) => `${Math.round(w.left_percent ?? 0)}% ${shortLen(w)}`).join(', '),
@@ -292,9 +296,13 @@ export function limitSummary(
   const groups = limitGroups(a, now);
   const blocked = groups.filter((g) => g.exhausted);
   const available = groups.filter((g) => !g.exhausted);
-  const mainHit = blocked.some((g) => g.name === groupName(''));
+  const mainHit = blocked.find((g) => g.name === groupName(''));
   if (blocked.length === 0 || available.length === 0 || mainHit) {
-    const reset = blocked.map((g) => g.reset).find(Boolean);
+    // Independent model groups can resume separately, in any order. A
+    // shared limit always has to clear before any model can run.
+    const first = mainHit ?? blocked.reduce<LimitGroup | undefined>((best, g) =>
+      g.resetAt !== null && g.resetAt < (best?.resetAt ?? Infinity) ? g : best, undefined);
+    const reset = first?.reset;
     return {
       kind: 'full',
       blocked: blocked.length ? blocked : groups,
