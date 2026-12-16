@@ -112,6 +112,13 @@ test('pane: Waiting, Pinned, Recent, then All (repositories → workflows); fold
   assert.deepEqual(rowsOf(paneRows({ ...base, openRepos: new Set() })).slice(-2), ['repo:acme/shop+', 'repo:acme/gateway+']);
   // The filter matches names, opens repositories and drops what does not match.
   assert.deepEqual(rowsOf(paneRows({ ...base, q: 'deploy', openRepos: new Set() })), ['[waiting 1]', 'run:9', '[pinned 1]', 'wf:Deploy*', '[all 2]', 'repo:acme/shop', 'wf:Deploy*']);
+  // Match a workflow's file and latest run even when its name is unrelated.
+  for (const q of ['CI.YML', 'Change 4', 'topic/docs']) {
+    const recent = [run(4, { head_branch: 'topic/docs' }), run(3)];
+    const matches = paneRows({ ...base, q, status: status([{ recent }]) });
+    assert.deepEqual(rowsOf(matches.filter((r) => r.kind === 'wf')), ['wf:CI'], q);
+  }
+  assert.deepEqual(rowsOf(paneRows({ ...base, q: 'deploy.yml' }).filter((r) => r.kind === 'wf')), ['wf:Deploy*', 'wf:Deploy*']);
   assert.deepEqual(rowsOf(paneRows({ ...base, q: 'zzz' })), []);
   // A workflow error shows in place.
   const err = paneRows({ ...base, workflows: new Map([['acme/shop', { error: 'no access' }]]), pins: [], recent: [], status: null });

@@ -174,6 +174,33 @@ export function landingJob(
   return (mode === 'place' ? (waiting[0] ?? pinned[0]) : undefined) ?? openingJob(tree, remembered);
 }
 
+/** A matrix branch can pause while its ancestors still run. Track every paused
+ *  node for input refreshes and only count top-level stages preceding the first
+ *  pause. A wait known solely from controller status has no stage boundary. */
+export function stagePauses(stages: readonly JenkinsStage[]) {
+  const ids: string[] = [];
+  function visit(stage: JenkinsStage) {
+    if (stage.status === 'paused') ids.push(stage.id);
+    stage.children.forEach(visit);
+  }
+  let boundary: number | undefined;
+  for (const [index, stage] of stages.entries()) {
+    visit(stage);
+    if (ids.length) boundary ??= index;
+  }
+  return { ids, before: stages.slice(0, boundary ?? 0) };
+}
+
+/** Re-read Environments when a deploy stage ends, including inside a matrix cell. */
+export function endedDeployCount(stages: readonly JenkinsStage[]): number {
+  let count = 0;
+  for (const stage of stages) {
+    if (/deploy/i.test(stage.name) && /^(success|failed|failure|unstable|aborted)$/.test(stage.status)) count++;
+    if (stage.children.length) count += endedDeployCount(stage.children);
+  }
+  return count;
+}
+
 /** The stage the log lands on: the first failed (or unstable) leaf — a
  *  failing parallel branch rather than its parent — else the running one. */
 export function landingStage(stages: readonly JenkinsStage[]): JenkinsStage | null {

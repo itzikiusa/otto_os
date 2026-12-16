@@ -59,6 +59,7 @@ import {
   portUrl,
   runtimeStateInfo,
   stackActionConfirm,
+  volumeSizeLabel,
   volumeUsageState,
   type ImagePullJob,
 } from '../src/modules/containers/containers-util.ts';
@@ -293,6 +294,15 @@ describe('run-modal parsers and resource filters', () => {
       'echo hello world',
       'arg 2',
     ]);
+  });
+
+  it('distinguishes partial totals and unknown filtered sizes from measured zeroes', () => {
+    const unknown = [{}, { size_bytes: null }, { size_bytes: -1 }];
+    const measured = [{ size_bytes: 1024 }, { size_bytes: 1024 }];
+    assert.equal(volumeSizeLabel([...measured, ...unknown]), '2 KB (partial)');
+    assert.equal(volumeSizeLabel(unknown), null);
+    assert.equal(volumeSizeLabel(measured), '2 KB');
+    assert.equal(volumeSizeLabel([{ size_bytes: 0 }]), '0 B');
   });
 
   it('filters logs, images, volumes, networks and maps status/engine labels', () => {

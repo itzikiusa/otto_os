@@ -71,10 +71,10 @@
   }
 
   // ── buckets (paged + windowed) ──
-  let pagedBuckets = $state.raw<S3Bucket[] | null>(null);
-  let bucketsNextToken = $state<string | null>(null);
+  const bucketPage = $derived(aws.s3Buckets[account.id]);
+  const buckets = $derived(bucketPage?.buckets ?? null);
+  const bucketsNextToken = $derived(bucketPage?.next_token ?? null);
   let bucketsMoreError = $state('');
-  const buckets = $derived(pagedBuckets ?? aws.s3Buckets[account.id] ?? null);
   let bucketsLoading = $state(false);
   let bucketsError = $state('');
   let bucketFilter = $state('');
@@ -91,35 +91,30 @@
   const bucketsWindow = $derived(bucketsShown.slice(bwin.start, bwin.end));
   $effect(() => { void bucketsWindow; btw.measure(bucketWrap); });
   $effect(() => { void bucketFilter; btw.reset(bucketWrap); });
-  // Revoked access drops the paged copy too (it would otherwise outlive the cleared cache).
+  // Invalidate in-flight requests when access changes or this view unmounts.
   $effect(() => {
     void aws.accessRevision;
-    untrack(() => {
-      bucketsReq++;
-      pagedBuckets = null;
-      bucketsNextToken = null;
-      bucketsLoading = false;
-    });
+    bucketsLoading = false;
+    return () => { bucketsReq++; };
   });
 
   async function loadBuckets(more = false): Promise<void> {
-    const req = ++bucketsReq;
     const acctId = account.id;
-    // Access revocation bumps the revision: an in-flight page that lands after
-    // it must neither repopulate the (just-cleared) cache nor the local list.
+    const previous = more ? aws.s3Buckets[acctId] : null;
+    if (more && !previous?.next_token) return;
+    const req = ++bucketsReq;
+    // A page that lands after access revocation must not refill the cache.
     const revision = aws.accessRevision;
     bucketsLoading = true;
     try {
       const qs = new URLSearchParams({ max: '200' });
-      if (more && bucketsNextToken) qs.set('token', bucketsNextToken);
+      if (previous?.next_token) qs.set('token', previous.next_token);
       const r = await api.get<{ buckets: S3Bucket[]; next_token?: string | null }>(
         `/aws/accounts/${encodeURIComponent(acctId)}/s3/buckets?${qs}`,
       );
       if (req !== bucketsReq || account.id !== acctId || revision !== aws.accessRevision) return;
-      const merged = more ? (buckets ?? []).concat(r.buckets) : r.buckets;
-      pagedBuckets = merged;
-      aws.s3Buckets = { ...aws.s3Buckets, [acctId]: merged };
-      bucketsNextToken = r.next_token ?? null;
+      const merged = previous ? previous.buckets.concat(r.buckets) : r.buckets;
+      aws.s3Buckets = { ...aws.s3Buckets, [acctId]: { buckets: merged, next_token: r.next_token ?? null } };
       bucketsError = '';
       bucketsMoreError = '';
     } catch (e) {
@@ -676,7 +671,7 @@
 {#if !bucket}
   <ViewToolbar
     title="S3"
-    subtitle={buckets ? `${plural(buckets.length, 'bucket')}` : ''}
+    subtitle={buckets ? `${plural(buckets.length, 'bucket')}${bucketsNextToken ? ' loaded' : ''}` : ''}
     bind:filter={bucketFilter}
     filterPlaceholder="Filter buckets…"
     loading={bucketsLoading}

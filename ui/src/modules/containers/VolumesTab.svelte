@@ -20,6 +20,7 @@
     RESOURCE_PAGE_SIZE,
     filterVolumes,
     paginateItems,
+    volumeSizeLabel,
     volumeUsageState,
   } from './containers-util';
 
@@ -101,13 +102,8 @@
   });
   const paged = $derived(paginateItems(visible, page, RESOURCE_PAGE_SIZE));
 
-  const hasKnownSizes = $derived(volumes.some((v) => v.size_bytes != null && v.size_bytes >= 0));
-  const totalBytes = $derived(
-    volumes.reduce((sum, v) => sum + (v.size_bytes != null && v.size_bytes >= 0 ? v.size_bytes : 0), 0),
-  );
-  const visibleBytes = $derived(
-    visible.reduce((sum, v) => sum + (v.size_bytes != null && v.size_bytes >= 0 ? v.size_bytes : 0), 0),
-  );
+  const totalSize = $derived(volumeSizeLabel(volumes));
+  const visibleSize = $derived(visible.length === volumes.length ? totalSize : volumeSizeLabel(visible));
 
   async function removeVolume(vol: VolumeSummary): Promise<void> {
     const startContext = contextKey;
@@ -335,13 +331,15 @@
       </div>
       <div class="ct-res-foot">
         <span>{plural(visible.length, 'volume')}{visible.length !== volumes.length ? ` of ${volumes.length}` : ''}</span>
-        {#if hasKnownSizes}
+        {#if totalSize}
           <span>·</span>
-          <span>
-            {visible.length !== volumes.length
-              ? `Showing ${formatBytes(visibleBytes)} of ${formatBytes(totalBytes)}`
-              : `Total ${formatBytes(totalBytes)}`}
-          </span>
+          {#if visible.length === volumes.length}
+            <span>Total {totalSize}</span>
+          {:else if visibleSize}
+            <span>Showing {visibleSize} of {totalSize}</span>
+          {:else}
+            <span>Filtered size unknown · Total {totalSize}</span>
+          {/if}
         {/if}
         {#if paged.pageCount > 1}
           <span class="ct-pager">

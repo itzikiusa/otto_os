@@ -112,7 +112,8 @@ class AwsStore {
   login: { accountId: Id; sessionId: Id } | null = $state(null);
 
   // --- per-service caches (keyed by account id, or `${account}:${region}`) ---
-  s3Buckets: Record<Id, S3Bucket[]> = $state.raw({});
+  // Rows and continuation must survive service switches and access resets together.
+  s3Buckets: Record<Id, { buckets: S3Bucket[]; next_token?: string | null }> = $state.raw({});
   sqsQueues: Record<Id, SqsQueue[]> = $state.raw({});
   /** queue url → attributes (approx counts). */
   sqsAttrs: Record<string, SqsQueueAttributesResp> = $state.raw({});
@@ -291,7 +292,8 @@ class AwsStore {
     const revision=this.accessRevision;
     const r = await awsApi.s3Buckets(id);
     if(revision!==this.accessRevision)return [];
-    this.s3Buckets = { ...this.s3Buckets, [id]: r.buckets };
+    // A command's first page must not replace pages already loaded in the browser.
+    if (!this.s3Buckets[id]) this.s3Buckets = { ...this.s3Buckets, [id]: r };
     return r.buckets;
   }
 

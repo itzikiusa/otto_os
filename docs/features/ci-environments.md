@@ -181,8 +181,8 @@ the next read fetches what it needs again.
   sets can list its environments by hand meanwhile).
 - The build number and source commit come from the version's shape
   (`<release>-<build>-<commit>`); other shapes show the version without them.
-- Otto does not yet suggest the deploy name and presets from a build's log, nor
-  refresh when a deploy stage ends; Refresh does.
+- Otto refreshes Environments when a deployment stage finishes, including
+  a nested stage. You can also refresh manually.
 - The source card does not show a branch's last build (that needs the
   build-facts cache). Its first read of a big repository with an empty filter
   fetches the history of up to 500 refs (commits only); past the 30 s budget

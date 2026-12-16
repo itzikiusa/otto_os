@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import { componentFunctions } from './componentFunctions.ts';
 
 const { s3Route, parseS3Route, splitBucketSegment } = loadSource(
   new URL('../src/modules/aws/util.ts', import.meta.url),
@@ -33,6 +34,31 @@ const { LogsTailCursor } = loadSource(new URL('../src/modules/aws/logsTail.ts', 
 const { SqsAttrManager } = loadSource(new URL('../src/modules/aws/sqsAttrs.ts', import.meta.url), {});
 
 const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+
+test('S3 bucket pagination survives a remount and an empty permission-filtered page', async () => {
+  const aws = { accessRevision: 0, s3Buckets: {} as Record<string, any> };
+  const tokens: (string | null)[] = [];
+  const mount = () => componentFunctions(new URL('../src/modules/aws/S3Browser.svelte', import.meta.url),
+    ['loadBuckets'], {
+      account: { id: 'a' }, aws, URLSearchParams, bucketsReq: 0, bucketsLoading: false,
+      bucketsError: '', bucketsMoreError: '', awsLoadText: String,
+      api: { get: async (url: string) => {
+        const token = new URL(url, 'http://localhost').searchParams.get('token');
+        tokens.push(token);
+        if (!token) return { buckets: [{ name: 'first' }], next_token: 'n1:a+b' };
+        if (token === 'n1:a+b') return { buckets: [], next_token: 'n1:last' };
+        return { buckets: [{ name: 'last' }] };
+      } },
+    });
+  await mount().loadBuckets();
+  assert.equal(aws.s3Buckets.a.next_token, 'n1:a+b');
+  await mount().loadBuckets(true);
+  assert.equal(aws.s3Buckets.a.next_token, 'n1:last');
+  await mount().loadBuckets(true);
+  assert.deepEqual(tokens, [null, 'n1:a+b', 'n1:last']);
+  assert.deepEqual(plain(aws.s3Buckets.a.buckets), [{ name: 'first' }, { name: 'last' }]);
+  assert.equal(aws.s3Buckets.a.next_token, null);
+});
 
 test('S3 folder prefixes with & and special chars round-trip without truncation', () => {
   const route = s3Route('acct-1', 'prod-bucket', 'team & shared/q?a=1&b=2/');
@@ -101,6 +127,38 @@ test('Athena result pages bound retained memory and support Prev/Next navigation
 });
 
 const ev = (id: string, timestamp: number) => ({ id, timestamp });
+
+test('CloudWatch continues an empty page with the original range after a delay and a failed request', async () => {
+  let now = 10_000;
+  const queries: { start: number; token: string | null }[] = [];
+  const c = componentFunctions(new URL('../src/modules/aws/LogsView.svelte', import.meta.url),
+    ['loadEvents', 'resetEvents', 'pushEvents', 'retryEvents'], {
+      AbortController, Date: { now: () => now }, rangeMs: () => 5_000,
+      account: { id: 'a' }, region: 'us-east-1', selected: 'logs', stream: '', appliedPattern: 'error',
+      seen: new Set(), RING: 5000, events: [], eventsToken: null, eventsStart: 0, eventsAbort: null,
+      detail: null, eventsLoading: false, eventsError: '', awsLoadText: String,
+      awsApi: { logEvents: async (_id: string, q: typeof queries[number]) => {
+        queries.push({ start: q.start, token: q.token });
+        if (queries.length === 2) throw new Error('offline');
+        return q.token ? { events: [ev('match', 5100)] } : { events: [], next_token: 'n1:next' };
+      } },
+    });
+  await c.loadEvents();
+  assert.equal(c.events.length, 0);
+  assert.equal(c.eventsToken, 'n1:next');
+  now += 2_000;
+  await c.loadEvents(true);
+  assert.match(c.eventsError, /offline/);
+  await c.retryEvents();
+  assert.equal(c.eventsError, '');
+  assert.equal(c.events[0].id, 'match');
+  assert.equal(c.eventsToken, null);
+  await c.loadEvents();
+  assert.deepEqual(queries, [
+    { start: 5000, token: null }, { start: 5000, token: 'n1:next' },
+    { start: 5000, token: 'n1:next' }, { start: 7000, token: null },
+  ]);
+});
 
 test('CloudWatch live tail drains equal-timestamp bursts by token before advancing watermark', () => {
   const cursor = new LogsTailCursor(1000);

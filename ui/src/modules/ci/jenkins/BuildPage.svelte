@@ -33,7 +33,7 @@
   import InputBanner from './input/InputBanner.svelte';
   import InputCard from './input/InputCard.svelte';
   import { answeredText, type BuildInputs } from './input/buildInputs.svelte';
-  import { buildStatus, checkoutGroups, durationText, stageLocations, stageStatus } from './jenkinsModel';
+  import { buildStatus, checkoutGroups, durationText, endedDeployCount, stageLocations, stagePauses, stageStatus } from './jenkinsModel';
   import { registry } from '../../../lib/commands.svelte';
   import { router } from '../../../lib/router.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
@@ -177,9 +177,7 @@
   const InputDialog = lazyComponent(() => import('./input/InputDialog.svelte'));
   const extras = buildTabs.map((t) => ({ ...t, lazy: lazyComponent(t.load) }));
   // Ended "deploy…" stages, parallel branches too: the Environments tab reads git again when one ends.
-  const deploysEnded = $derived(
-    view.stages.stages.flatMap((s) => [s, ...s.children]).filter((s) => /deploy/i.test(s.name) && /^(success|failed|unstable|aborted)$/.test(s.status)).length,
-  );
+  const deploysEnded = $derived(endedDeployCount(view.stages.stages));
   const shownExtras = $derived(extras.filter((t) => !t.show || t.show(controller, job)));
   const extra = $derived(shownExtras.find((t) => t.id === tab));
   const tabs = $derived([
@@ -199,8 +197,7 @@
   const graphView = $derived(view.stages.source === 'graph_view');
   /** What the approval dialog shows is being approved (what this page already holds). */
   const approvalFacts = $derived.by(() => {
-    const at = view.stages.stages.findIndex((s) => s.status === 'paused');
-    const top = at < 0 ? view.stages.stages : view.stages.stages.slice(0, at);
+    const top = stagePauses(view.stages.stages).before;
     const done = top.filter((s) => s.status === 'success').length;
     const branch = (d.branch ?? '').replace(/^refs\/remotes\/origin\//, '');
     return [

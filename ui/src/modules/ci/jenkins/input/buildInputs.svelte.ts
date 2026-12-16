@@ -4,6 +4,7 @@
 // (`status.waiting_input`), and again after an answer — no polling of its own.
 import type { JenkinsAnsweredInput, JenkinsBuildViewExt, JenkinsController, JenkinsInputStep, JenkinsPendingInputs } from '../../../../lib/api/types';
 import type { GroupEntry } from '../jobGroups';
+import { stagePauses } from '../jenkinsModel';
 import { inputApi } from './inputApi';
 
 export interface InputsAt {
@@ -32,7 +33,7 @@ export class BuildInputs {
   private readonly key = $derived.by(() => {
     const { ctrl, job, view, waiting } = this.at();
     const n = view?.detail.number;
-    const paused = (view?.stages.stages ?? []).flatMap((s) => [s, ...s.children]).filter((s) => s.status === 'paused').map((s) => s.id);
+    const paused = stagePauses(view?.stages.stages ?? []).ids;
     const waits = !!view?.detail.building && (paused.length > 0 || waiting.some((w) => w.job === job && w.number === n));
     return waits && job && n !== undefined ? `${ctrl.id}\n${job}\n${n}\n${paused.join(',')}` : '';
   });

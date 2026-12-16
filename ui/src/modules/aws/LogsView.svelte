@@ -36,7 +36,7 @@
   const ResultsGridLazy = lazyComponent(() => import('../database/ResultsGrid.svelte'));
   import ViewToolbar from './ViewToolbar.svelte';
   import LogStreamPicker from './LogStreamPicker.svelte';
-  import { awsErrorText, fmtBytes, logsRoute } from './util';
+  import { awsErrorText, fmtBytes, fmtLogTimestamp, formatLogMessage, logsRoute } from './util';
   import { awsLoadText } from './loadText';
   import { buildAwsInsightsPacket, buildAwsLogEventPacket } from './agentContext';
   import { readSavedQueries, writeSavedQueries, type SavedInsightsQuery as SavedQuery } from './logsSaved';
@@ -159,6 +159,8 @@
   // 5000-row ring re-wrapped every row on each 2 s tail append.
   let events = $state.raw<AwsLogEvent[]>([]);
   let eventsToken = $state<string | null>(null);
+  // Keep the original range for continuations and retries as the preset window moves.
+  let eventsStart = 0;
   let eventsLoading = $state(false);
   let eventsError = $state('');
   let tail = $state(false);
@@ -200,7 +202,10 @@
     eventsAbort?.abort();
     const ctl = new AbortController();
     eventsAbort = ctl;
-    if (!more) resetEvents();
+    if (!more) {
+      resetEvents();
+      eventsStart = Date.now() - rangeMs();
+    }
     eventsLoading = true;
     try {
       const r = await awsApi.logEvents(
@@ -209,7 +214,7 @@
           group: g,
           streams: stream ? [stream] : undefined,
           pattern: appliedPattern,
-          start: Date.now() - rangeMs(),
+          start: eventsStart,
           token: more ? eventsToken : null,
           max: 500,
           region,
@@ -227,6 +232,8 @@
       if (eventsAbort === ctl) eventsLoading = false;
     }
   }
+
+  function retryEvents(): Promise<void> { return loadEvents(!!eventsToken); }
 
   // Reload whenever the group / stream / range / applied pattern changes.
   $effect(() => {
@@ -263,9 +270,7 @@
     const pat = appliedPattern;
     const rg = region;
     const cadence = adaptiveCadence({ min: TAIL_MIN_MS, max: TAIL_MAX_MS });
-    const initialWatermark = untrack(() =>
-      events.length ? events[events.length - 1].timestamp : Date.now() - 60_000,
-    );
+    const initialWatermark = untrack(() => events.at(-1)?.timestamp ?? Date.now() - 60_000);
     const cursor = new LogsTailCursor(initialWatermark);
     untrack(() => {
       tailError = '';
@@ -348,23 +353,6 @@
       queueMicrotask(() => (el.scrollTop = el.scrollHeight));
     }
   });
-
-  function fmtTs(ms: number): string {
-    const d = new Date(ms);
-    const p = (n: number, w = 2) => String(n).padStart(w, '0');
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
-  }
-  function pretty(msg: string): { json: boolean; text: string } {
-    const t = msg.trim();
-    if (t.startsWith('{') || t.startsWith('[')) {
-      try {
-        return { json: true, text: JSON.stringify(JSON.parse(t), null, 2) };
-      } catch {
-        // not JSON — show as-is
-      }
-    }
-    return { json: false, text: msg };
-  }
 
   async function copy(text: string, what: string): Promise<void> {
     try {
@@ -710,7 +698,16 @@
             {#if eventsLoading && !events.length}
               <div class="pad"><Skeleton rows={8} label="events" /></div>
             {:else if eventsError && !events.length}
-              <LoadState what="log events" error={awsErrorText(eventsError)} empty onretry={() => void loadEvents()}>{#snippet errorActions()}{#if eventsLogin && onsignin}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
+              <LoadState what="log events" error={awsErrorText(eventsError)} empty onretry={retryEvents}>{#snippet errorActions()}{#if eventsLogin && onsignin}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
+            {:else if !events.length && eventsToken}
+              <EmptyState
+                icon="file"
+                title="No events on this page"
+                body={tail ? 'Pause live tail to search the remaining pages.' : 'More pages are available in this range.'}
+                actionLabel={tail ? undefined : 'Load more'}
+                onaction={() => void loadEvents(true)}
+                actionKind="secondary"
+              />
             {:else if !events.length}
               <EmptyState
                 icon="file"
@@ -724,7 +721,7 @@
                   {#if win.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style="height:{win.top}px"></td></tr>{/if}
                   {#each events.slice(win.start, win.end) as e (e.id)}
                     <tr class="trow" class:sel={detail?.id === e.id} tabindex="0" onclick={() => (detail = e)} onkeydown={(k) => { if (k.target === k.currentTarget && (k.key === 'Enter' || k.key === ' ')) { k.preventDefault(); detail = e; } }}>
-                      <td class="mono dim ts">{fmtTs(e.timestamp)}</td>
+                      <td class="mono dim ts">{fmtLogTimestamp(e.timestamp)}</td>
                       <td class="mono dim hide-sm" title={e.stream}>{e.stream}</td>
                       <td class="mono msg" title={e.message}>{e.message}</td>
                     </tr>
@@ -732,17 +729,19 @@
                   {#if win.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style="height:{win.bottom}px"></td></tr>{/if}
                 </tbody>
               </table>
-              {#if eventsToken && !tail}
+              {#if eventsError && !eventsLoading && !tail}
+                <LoadState variant="compact" what="more log events" error={awsErrorText(eventsError)} empty={false} onretry={retryEvents} />
+              {:else if eventsToken && !tail}
                 <div class="more-row"><button class="btn small" onclick={() => void loadEvents(true)} disabled={eventsLoading}>Load more</button></div>
               {/if}
               {#if events.length >= RING}<p class="note">Showing the newest {RING.toLocaleString()} events.</p>{/if}
             {/if}
           </div>
           {#if detail}
-            {@const p = pretty(detail.message)}
+            {@const p = formatLogMessage(detail.message)}
             <div class="detail" aria-label="Event detail">
               <div class="d-head">
-                <span class="mono dim">{fmtTs(detail.timestamp)}</span>
+                <span class="mono dim">{fmtLogTimestamp(detail.timestamp)}</span>
                 <span class="mono dim d-stream" title={detail.stream}>{detail.stream}</span>
                 <span class="spacer"></span>
                 {#if ws.current}

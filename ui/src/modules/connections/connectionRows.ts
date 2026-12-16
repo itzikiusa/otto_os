@@ -72,7 +72,20 @@ export interface SectionIndex {
   known: Set<Id>;
 }
 
-/** Precompute section paths and parent pointers in O(S) once outside per-item loops. */
+/** Section nesting has no fixed depth. Stop only at the root, a missing parent or a cycle. */
+function pathFromSection(byId: ReadonlyMap<Id, ConnectionSection>, id: Id): string {
+  const parts: string[] = [];
+  const seen = new Set<Id>();
+  let cur = byId.get(id);
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    parts.push(cur.name);
+    cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
+  }
+  return parts.reverse().join(' / ');
+}
+
+/** Precompute section paths and parent pointers once outside per-item loops. */
 export function buildSectionIndex(sections: readonly ConnectionSection[]): SectionIndex {
   const byId = new Map<Id, ConnectionSection>();
   const parents = new Map<Id, Id | null>();
@@ -83,29 +96,14 @@ export function buildSectionIndex(sections: readonly ConnectionSection[]): Secti
     known.add(s.id);
   }
   const paths = new Map<Id, string>();
-  for (const s of sections) {
-    const parts: string[] = [];
-    let cur: ConnectionSection | undefined = s;
-    for (let guard = 0; cur && guard < 20; guard++) {
-      parts.unshift(cur.name);
-      cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
-    }
-    paths.set(s.id, parts.join(' / '));
-  }
+  for (const s of sections) paths.set(s.id, pathFromSection(byId, s.id));
   return { paths, parents, known };
 }
 
 /** "PLATFORM / STG" — the folder path of a section id ('' when none/unknown). */
 export function sectionPath(sections: readonly ConnectionSection[], id: Id | null): string {
   if (!id) return '';
-  const byId = new Map(sections.map((s) => [s.id, s]));
-  const parts: string[] = [];
-  let cur = byId.get(id);
-  for (let guard = 0; cur && guard < 20; guard++) {
-    parts.unshift(cur.name);
-    cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
-  }
-  return parts.join(' / ');
+  return pathFromSection(new Map(sections.map((s) => [s.id, s])), id);
 }
 
 const MIN = 60_000;
@@ -396,9 +394,10 @@ export function rankItems(
 
 /** Whether `id` is `target` or nested under it. */
 function inSectionIndex(id: Id | null, target: Id, parents: Map<Id, Id | null>): boolean {
-  for (let cur = id, guard = 0; cur && guard < 20; guard++) {
+  const seen = new Set<Id>();
+  for (let cur = id; cur && !seen.has(cur); cur = parents.get(cur) ?? null) {
     if (cur === target) return true;
-    cur = parents.get(cur) ?? null;
+    seen.add(cur);
   }
   return false;
 }
