@@ -2,7 +2,7 @@
 // tree, the flat list, the visible-row walk the windowed sections render, and
 // the status letters. Pure — no Svelte state — so the row shapes are
 // unit-tested without mounting the panel.
-import type { FileChange } from '../../../lib/api/types';
+import type { DiffResp, FileChange } from '../../../lib/api/types';
 
 /** One section of the panel. Untracked files are their own section (git
  *  can't diff them hunk by hunk, and "Discard" deletes them), but they stage
@@ -143,12 +143,17 @@ export function wipCountInputs(
   ahead: number,
   /** Bumped by every hunk stage/unstage: the paths stay the same while the index moved (G-099). */
   indexRev = 0,
+  newFiles: readonly FileChange[] = [],
+  net = false,
 ) {
   return {
     repoId,
+    untracked: newFiles.map(c => c.path),
+    paths: new Set([...unstaged, ...staged, ...newFiles].map(c => c.path)),
+    net,
     unstaged: unstaged.length,
     staged: staged.length,
-    unstagedKey: `${repoId}\0${unstaged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${liveRev ?? 0}`,
+    unstagedKey: `${repoId}\0${[...unstaged, ...newFiles].map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${liveRev ?? 0}\0${indexRev}`,
     stagedKey: `${repoId}\0${staged.map((c) => `${c.path}\t${c.kind}`).join('\n')}\0${branch ?? ''}\0${ahead}\0${indexRev}`,
   };
 }
@@ -205,7 +210,44 @@ export function listRows(changes: FileChange[], byPath = false): Row[] {
 }
 
 /** `+12 −3` line counts per path, from a `summary=true` diff. */
-export type LineCounts = Map<string, { added: number | null; deleted: number | null }>;
+export type LineCounts = Map<string, { added: number | null; deleted: number | null; incomplete?: boolean }>;
+
+/** Status may group a whole untracked folder as one row, while a working
+ * summary names every file inside. Roll up only the status paths, never
+ * sibling prefixes (src/ vs src-old/) or unrelated staged rows. */
+export function countsOf(diff: DiffResp, untracked: readonly string[]): LineCounts {
+  const dirs = new Set(untracked.filter(p => p.endsWith('/')));
+  const counts: LineCounts = new Map();
+  for (const f of diff.files) {
+    let path = f.path;
+    if (dirs.size) {
+      for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/', i + 1)) {
+        const prefix = path.slice(0, i + 1);
+        if (dirs.has(prefix)) { path = prefix; break; }
+      }
+    }
+    const prev = counts.get(path);
+    const incomplete = !!prev?.incomplete || (!f.is_binary && (f.added == null || f.deleted == null));
+    const binary = f.is_binary && prev?.added == null && !incomplete;
+    counts.set(path, {
+      added: binary ? null : (prev?.added ?? 0) + (f.added ?? 0),
+      deleted: binary ? null : (prev?.deleted ?? 0) + (f.deleted ?? 0),
+      incomplete,
+    });
+  }
+  return counts;
+}
+
+export function sumLines(paths: Iterable<string>, counts: LineCounts) {
+  let added = 0, deleted = 0, incomplete = false;
+  for (const p of paths) {
+    const v = counts.get(p);
+    if (!v || v.incomplete) incomplete = true;
+    added += v?.added ?? 0;
+    deleted += v?.deleted ?? 0;
+  }
+  return added + deleted || incomplete ? { added, deleted, incomplete } : null;
+}
 
 /** Every folder path in a tree (Expand all / Collapse all). */
 export function folderPaths(nodes: TNode[], out: string[] = []): string[] {

@@ -39,7 +39,8 @@
   import { toastError } from '../../lib/toastError';
   import { mcpServerRows, mcpSummary } from './runtime/mcpServers';
   import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
-  import { gitAction } from './threadDetails';
+  import { changeCount, changeNoun } from '../../lib/gitNextStep';
+  import { changeStats, gitAction, workingLineTotals } from './threadDetails';
   import { perfCount } from '../../lib/perfCount';
   import { anyThread } from './threadRelay';
   import { subagentSection, subagentTally, type ChildTone, type SubagentRow, type SubagentWord } from './runtime/childThreads';
@@ -120,6 +121,8 @@
   const repo = $derived(threadRepos.repoFor(project));
   const repoChecked = $derived(threadRepos.checked(project));
   const status = $derived(repo ? (git.statusById[repo.id] ?? null) : null);
+  const revision = $derived(repo ? git.liveRev[repo.id] : undefined);
+  const stats = $derived(changeStats(status ? changeCount(status) : undefined, totals, status ? changeNoun(status) : 'file'));
   const branch = $derived(status?.branch || null);
   const forge = $derived(forgeLabel(repo));
   const pr = $derived(threadPrs.prFor(repo, branch));
@@ -144,30 +147,22 @@
     return git.subscribeRepo(repo.id);
   });
 
-  // Working-tree totals for "Changes +N −M" — re-read whenever the repo's
-  // status changes (the git store follows repo events), one summary pass only.
+  // Editing a file already marked modified bumps liveRev even though the
+  // status object stays identical. Debounce both signals into one summary.
   $effect(() => {
     const id = repo?.id ?? null;
     const st = status;
-    if (!id) {
-      totals = null;
-      return;
-    }
-    if (st && st.changes.length === 0) {
-      totals = { added: 0, deleted: 0 };
-      return;
-    }
+    // Never show a previous checkout's totals while this read is pending.
+    totals = null;
+    if (!id || st?.changes.length === 0) return;
+    void revision;
     const ctl = new AbortController();
     const timer = setTimeout(() => {
       void api
         .get<DiffResp>(`/repos/${encodeURIComponent(id)}/diff?target=working&summary=true`, ctl.signal)
         .then((r) => {
           if (ctl.signal.aborted) return;
-          let added = r.total_added ?? 0;
-          let deleted = r.total_deleted ?? 0;
-          if (r.total_added == null) for (const f of r.files) added += f.added ?? 0;
-          if (r.total_deleted == null) for (const f of r.files) deleted += f.deleted ?? 0;
-          totals = { added, deleted };
+          totals = workingLineTotals(r);
         })
         .catch((e) => {
           if (!ctl.signal.aborted && !isAbortError(e)) totals = null;
@@ -307,6 +302,7 @@
   // Compact past 10k (T3: "1m", not "1000k") so huge diffs keep the row calm.
   const compactFmt = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
   const fmt = (n: number): string => (n >= 10_000 ? compactFmt.format(n) : n.toLocaleString());
+  const changeSummary = $derived(stats.clean ? 'No changes' : stats.lines ? `+${fmt(stats.lines.added)} −${fmt(stats.lines.deleted)}` : stats.fileLabel);
 
   // A sheet that failed to load says so instead of silently not opening.
   $effect(() => {
@@ -387,7 +383,7 @@
     <div class="dc-line">
     <button type="button" class="dc-row dc-grow dc-summary" aria-expanded={expanded} title={expanded ? 'Fold the thread details' : 'Show the thread details'} data-testid="details-summary" onclick={() => (expanded = !expanded)}>
       <Icon name="folder" size={14} />
-      <span class="dc-label" dir="auto">{[project.split('/').pop(), branch, totals ? (totals.added + totals.deleted ? `+${fmt(totals.added)} −${fmt(totals.deleted)}` : 'No changes') : null].filter(Boolean).join(' · ')}</span>
+      <span class="dc-label" dir="auto">{[project.split('/').pop(), branch, changeSummary].filter(Boolean).join(' · ')}</span>
       <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />
     </button>
       {#if summary && runningCount > 0}
@@ -473,15 +469,13 @@
       {/if}
       <button type="button" class="dc-row" title="Review the working-tree changes" data-testid="details-changes" onclick={() => (agents ? ui.openRight('git') : threads.setInspectorTab('changes'))}>
         <Icon name="file" size={14} />
-        <!-- One source with the git row above: the status's changed files (a binary
-             or untracked file adds no lines, yet it is a change to commit). -->
-        <span class="dc-label">{status && status.changes.length === 0 ? 'No changes' : 'Changes'}</span>
-        {#if status && status.changes.length > 0 && (!totals || totals.added + totals.deleted === 0)}
-          <span class="dc-stat" data-testid="details-changes-files">{status.changes.length === 1 ? '1 file' : `${status.changes.length} files`}</span>
-        {:else if totals && totals.added + totals.deleted > 0}
-          <span class="dc-stat mono" dir="ltr" title="{totals.added.toLocaleString()} added, {totals.deleted.toLocaleString()} deleted">
-            <span class="dc-add">+{fmt(totals.added)}</span>
-            <span class="dc-del">−{fmt(totals.deleted)}</span>
+        <span class="dc-label">{stats.clean ? 'No changes' : 'Changes'}</span>
+        {#if stats.fileLabel}
+          <span class="dc-stat" data-testid="details-changes-files">{stats.fileLabel}</span>
+        {:else if stats.lines}
+          <span class="dc-stat mono" dir="ltr" title="{stats.lines.added.toLocaleString()} added, {stats.lines.deleted.toLocaleString()} deleted">
+            <span class="dc-add">+{fmt(stats.lines.added)}</span>
+            <span class="dc-del">−{fmt(stats.lines.deleted)}</span>
           </span>
         {/if}
       </button>

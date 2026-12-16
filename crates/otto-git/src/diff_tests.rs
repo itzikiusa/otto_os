@@ -968,6 +968,15 @@ async fn display_overflow_preserves_unborn_working_summary_and_real_errors() {
         .unwrap();
     assert_eq!(resp.truncated, Some(true));
     assert_eq!(by_path(&resp, "untracked.txt").added, Some(1));
+    // Staged then edited before the first commit: one net addition, not
+    // the staged copy plus a second patch replacing it.
+    let full = git.diff(DiffTarget::Working, None).await.unwrap();
+    for diff in [&resp, &full] {
+        assert_eq!(diff.files.len(), 2);
+        assert_eq!(by_path(diff, "a.txt").added, Some(300));
+        assert_eq!(diff.total_added, Some(301));
+        assert_eq!(diff.total_deleted, Some(0));
+    }
     assert!(resp
         .files
         .iter()

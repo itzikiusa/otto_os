@@ -199,3 +199,31 @@ test('a whole untracked directory has a name and an explicit inclusion scope', a
   await expect(row).toContainText('Entire folder');
   await expect(row.getByRole('checkbox', { name: /entire folder assets\// })).toBeChecked();
 });
+
+test('Included counts nested files even when a filter hides them', async ({ page }) => {
+  const repo = await seedCardRepo('changes-summary');
+  mkdirSync(join(repo.dir, 'guides'));
+  writeFileSync(join(repo.dir, 'guides', 'setup.md'), 'Setup\n\nInstall\n');
+  writeFileSync(join(repo.dir, 'guides', 'usage.md'), 'Usage\nExamples');
+  writeFileSync(join(repo.dir, 'guides', 'image.bin'), Buffer.from([0, 10]));
+  await stubForge(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openPage(page, 'git/' + repo.id + '/changes');
+  const lines = page.getByTestId('wip-section-lines');
+  await expect(lines).toHaveText(/\+7\s*−1/);
+  await expect(page.locator('.wp-name', { hasText: 'guides/' })).toContainText('+5');
+  for (const scheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
+    await expect(page.locator('html')).toHaveAttribute('data-scheme', scheme);
+    await capture(page, 'changes-' + scheme);
+  }
+  const filter = page.getByRole('searchbox', { name: 'Filter changed files' });
+  await filter.fill('notes.txt');
+  await expect(page.locator('.wp-hidden')).toContainText('2 included files hidden');
+  await expect(lines).toHaveText(/\+7\s*−1/);
+  await filter.press('Escape');
+  await expect(filter).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(lines).toBeVisible();
+  await capture(page, 'changes-phone');
+});

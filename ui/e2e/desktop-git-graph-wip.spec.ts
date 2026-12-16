@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { expectFullyInViewport, openPage } from './helpers';
@@ -97,6 +97,7 @@ test('WIP row → stage → commit, all on the graph', async ({ page }) => {
   await expect(panel.getByTestId('commit-card-included')).toHaveText('all files included');
   expect(execFileSync('git', ['-C', repoDir, 'diff', '--cached', '--name-only'], { encoding: 'utf8' })).toBe('');
 
+  await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+2\s*−1/);
   // Clicking another file name opens its working diff inline in the panel.
   await panel.locator('.wp-name', { hasText: 'notes.txt' }).click();
   await expect(panel.locator('.wp-diff')).toContainText('notes.txt');
@@ -108,6 +109,7 @@ test('WIP row → stage → commit, all on the graph', async ({ page }) => {
   await panel.getByRole('checkbox', { name: /notes\.txt$/ }).click();
   await expect(panel.getByTestId('commit-card-included')).toHaveText(/^1 of 2/, { timeout: 10_000 });
   await expect(panel.getByText('New files, not included', { exact: true })).toBeVisible();
+  await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+1\s*−1/);
   await panel.getByText('Include all', { exact: true }).click();
   await expect(panel.getByText('New files, not included', { exact: true })).toHaveCount(0, { timeout: 10_000 });
   const commitBtn = panel.locator('.btn.primary');
@@ -155,6 +157,9 @@ test('selecting a file in a LARGE changeset shows its diff immediately', async (
   for (let i = 0; i < 120; i++) {
     writeFileSync(join(dir, `bulk-${String(i).padStart(3, '0')}.txt`), `bulk ${i}\n`);
   }
+  mkdirSync(join(dir, 'nested'));
+  writeFileSync(join(dir, 'nested/new.txt'), 'one\ntwo\nthree');
+  writeFileSync(join(dir, 'nested/data.bin'), Buffer.from([0, 10]));
   const { ctx, base } = await apiCtx();
   const wsId = await seedWorkspace(ctx, base);
   const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/repos`, {
@@ -171,6 +176,8 @@ test('selecting a file in a LARGE changeset shows its diff immediately', async (
   const panel = page.locator('.wip-panel');
   await expect(panel).toBeVisible();
 
+  // All untracked, including a whole new directory and a binary.
+  await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+123\s*−0/);
   // The first file's diff is open on landing; another one opens on click.
   await expect(panel.locator('.wp-diff')).toContainText('bulk 0');
   await panel.locator('.wp-name', { hasText: 'bulk-001.txt' }).click();

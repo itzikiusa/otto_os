@@ -71,6 +71,27 @@ test('a change to a shown repo re-reads its local status after trailing debounce
   await flush();
   assert.equal(f.git.statusById.r1.changes.length, 2);
   assert.equal(f.git.liveRev.r1, 1);
+  assert.equal(f.git.indexRev.r1, 1);
+  f.git.applyRepoChanged('r1', ['f0.ts']);
+  await f.advance(300);
+  f.gets[1].result.resolve(status(2));
+  await flush();
+  assert.equal(f.git.indexRev.r1, 1, 'an edit to a tracked file leaves the index alone');
+  const forced = f.git.refreshStatus('r1', { force: true });
+  f.gets[2].result.resolve(status(2));
+  await forced;
+  assert.equal(f.git.indexRev.r1, 2);
+});
+
+test('status retains cap transitions even if the visible paths do not change', () => {
+  const { git } = fixture();
+  const s = status(1);
+  s.changes[0].kind = 'untracked';
+  git.setStatus('r1', s);
+  assert.equal(git.setStatus('r1', { ...s, untracked_truncated: true, untracked_total: 2 }), true);
+  assert.equal(git.setStatus('r1', { ...s, untracked_truncated: true, untracked_total: 3 }), true);
+  assert.equal(git.statusById.r1.untracked_total, 3);
+  assert.equal(git.setStatus('r1', s), true);
 });
 
 test('a repo nobody shows is ignored', async () => {

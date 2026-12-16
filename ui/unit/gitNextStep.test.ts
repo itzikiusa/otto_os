@@ -2,7 +2,7 @@
 // checkout's state, and the state in words for the repository header.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { forgeLabel, prStepPossible, primaryStep, stateWords, type GitActionState } from '../src/lib/gitNextStep.ts';
+import { changeCount, forgeLabel, prStepPossible, primaryStep, stateWords, type GitActionState } from '../src/lib/gitNextStep.ts';
 
 const S: GitActionState = { changes: 0, branch: 'feat/x', upstream: 'origin/feat/x', ahead: 0, remote: true, forge: true, prNumber: null };
 
@@ -65,4 +65,12 @@ test('a pull request step is possible only on a clean, pushed, non-default branc
   assert.equal(prStepPossible({ ...S, changes: 1 }), false);
   assert.equal(prStepPossible({ ...S, ahead: 1 }), false);
   assert.equal(prStepPossible({ ...S, upstream: null }), false);
+});
+
+test('capped status counts hidden untracked entries once alongside tracked changes', () => {
+  const changes = ['modified', 'untracked', 'untracked'].map(kind => ({
+    path: kind, kind, orig_path: null, staged: false, unstaged: true,
+  })) as Parameters<typeof changeCount>[0]['changes'];
+  assert.equal(changeCount({ changes }), 3);
+  assert.equal(changeCount({ changes, untracked_truncated: true, untracked_total: 5001 }), 5002);
 });

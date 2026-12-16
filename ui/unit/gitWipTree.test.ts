@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildTree, discardConfirm, filterChanges, listRows, wipCountInputs, splitPath, treeRows, type TFolder,
+  buildTree, countsOf, discardConfirm, filterChanges, listRows, splitPath, sumLines, treeRows, wipCountInputs, type TFolder,
 } from '../src/modules/git/wip/wipTree.ts';
-import type { FileChange } from '../src/lib/api/types';
+import type { FileChange, FileDiff } from '../src/lib/api/types';
 
 // The WIP panel's file-list model: the list view puts the file name first
 // with its directory beside it, the tree view folds folders, and both give
@@ -31,6 +31,43 @@ test('an untracked directory is a named change with its literal trailing slash i
       ['assets/', 'f:assets/'], ['generated/', 'f:src/generated/'],
     ]);
   }
+});
+
+const stat = (path: string, added: number | null, deleted: number | null, is_binary = false): FileDiff =>
+  ({ path, old_path: null, hunks: [], is_binary, added, deleted });
+
+test('working totals roll up untracked folders at path boundaries and count a partially staged file once', () => {
+  const partial = ch('src/new-old/a.ts');
+  const input = wipCountInputs('r', [partial], [partial], 0, 'main', 0, 0, [ch('src/new/', 'untracked')], true);
+  const files = [
+    stat('src/new/a.ts', 2, 0), stat('src/new/deep/b.ts', 3, 0), stat('src/new/logo.png', null, null, true),
+    stat(partial.path, 1, 4),
+  ];
+  for (const order of [files, [...files].reverse()]) {
+    const counts = countsOf({ files: order }, input.untracked);
+    assert.equal(counts.size, 2);
+    assert.deepEqual(sumLines(input.untracked, counts), { added: 5, deleted: 0, incomplete: false });
+    assert.deepEqual(sumLines(input.paths, counts), { added: 6, deleted: 4, incomplete: false });
+  }
+});
+
+test('a binary-only folder keeps the binary marker and does not invalidate a text total', () => {
+  const counts = countsOf({ files: [
+    stat('art/a.png', null, null, true), stat('art/b.png', null, null, true), stat('old.txt', 0, 3),
+  ] }, ['art/']);
+  assert.deepEqual(counts.get('art/'), { added: null, deleted: null, incomplete: false });
+  assert.equal(sumLines(['art/'], counts), null);
+  assert.deepEqual(sumLines(['art/', 'old.txt'], counts), { added: 0, deleted: 3, incomplete: false });
+});
+
+test('an unreadable child or an absent summary row makes only the affected selections incomplete', () => {
+  const counts = countsOf({ files: [
+    stat('new/large.txt', null, null), stat('new/ok.txt', 7, 0), stat('other.txt', 2, 1),
+  ] }, ['new/']);
+  assert.equal(counts.get('new/')?.incomplete, true);
+  assert.deepEqual(sumLines(['new/'], counts), { added: 7, deleted: 0, incomplete: true });
+  assert.deepEqual(sumLines(['missing.txt'], counts), { added: 0, deleted: 0, incomplete: true });
+  assert.deepEqual(sumLines(['other.txt'], counts), { added: 2, deleted: 1, incomplete: false });
 });
 
 test('list rows sort by file name, then directory, all at depth 0', () => {
@@ -84,6 +121,8 @@ test('the discard confirm names the count and the new files it deletes (G-002)',
 
 test('staging another hunk of a partial file re-reads the staged +/− (G-099)', () => {
   const staged = [ch('a.ts')];
+  assert.notEqual(wipCountInputs('r', staged, staged, 0, 'main', 0, 1).unstagedKey,
+    wipCountInputs('r', staged, staged, 0, 'main', 0, 0).unstagedKey);
   const before = wipCountInputs('r', [], staged, 0, 'main', 0, 0).stagedKey;
   assert.notEqual(wipCountInputs('r', [], staged, 0, 'main', 0, 1).stagedKey, before, 'same paths, the index moved');
   assert.equal(wipCountInputs('r', [], staged, 5, 'main', 0, 0).stagedKey, before, 'a worktree edit leaves the staged side alone');

@@ -2508,9 +2508,8 @@ impl LocalGit {
                 if head_ok {
                     head_out
                 } else {
-                    let mut s = run(stat("diff", &["--cached"])).await?;
-                    s.extend(run(stat("diff", &[])).await?);
-                    s
+                    let empty = self.empty_tree().await?;
+                    run(stat("diff", &[&empty])).await?
                 }
             }
             DiffTarget::Commit(sha) => {

@@ -451,6 +451,7 @@ class GitStore {
       const s = await gitApi.status(repoId, fresh ? { fresh: true } : undefined);
       this.setStatus(repoId, s, start);
       if (fresh) {
+        this.indexRev[repoId] = (this.indexRev[repoId] ?? 0) + 1;
         this.liveChanged = { ...this.liveChanged, [repoId]: null };
         this.liveRev = { ...this.liveRev, [repoId]: (this.liveRev[repoId] ?? 0) + 1 };
       }
@@ -466,6 +467,8 @@ class GitStore {
   // ── Live working-tree changes (otto-git watch.rs) ──────────────────────────
   /** Bumped per applied change so open diffs re-read content even when the file list is unchanged. */
   liveRev: Record<string, number> = $state({});
+  /** Index writes have no worktree paths. Forced reads also invalidate the staged summary. */
+  indexRev: Record<string, number> = $state({});
   /** Repo-relative paths covered by the latest `liveRev` bump (`null` = unknown). */
   liveChanged: Record<string, string[] | null> = $state({});
   private readonly liveCtrl = new GitLiveController({
@@ -475,6 +478,7 @@ class GitStore {
       const skipGet = had && taken != null && taken.size === 0 && this.freshFetchStatus(repoId) != null;
       if (!skipGet) await this.refreshStatus(repoId);
       if (movedRefs && had && !skipGet) this.bumpRefs(repoId);
+      if (taken == null) this.indexRev[repoId] = (this.indexRev[repoId] ?? 0) + 1;
       this.liveChanged = { ...this.liveChanged, [repoId]: taken == null ? null : [...taken] };
       this.liveRev = { ...this.liveRev, [repoId]: (this.liveRev[repoId] ?? 0) + 1 };
     },

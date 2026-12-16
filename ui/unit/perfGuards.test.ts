@@ -17,6 +17,7 @@ import { fetchFocusPrs } from '../src/modules/git/focusPrLoader.ts';
 import { graphCache, type GraphSnapshot } from '../src/modules/git/graph-cache.ts';
 import * as blobText from '../src/lib/database/blob-text.ts';
 import * as plural from '../src/lib/plural.ts';
+import * as wipTree from '../src/modules/git/wip/wipTree.ts';
 import { loadSource } from './sourceHarness.ts';
 
 function fakeTimers() {
@@ -581,6 +582,7 @@ test('Git UI guards: graphCache retains >= 12 repos, FocusView batches via /git/
   const { wipLineCounts } = loadSource(
     new URL('../src/modules/git/wip/wipLineCounts.svelte.ts', import.meta.url),
     {
+      './wipTree': wipTree,
       '../../../lib/api/client': {
         api: {
           get: async () => { intGets++; return { files: [] }; },
@@ -601,7 +603,8 @@ test('Git UI guards: graphCache retains >= 12 repos, FocusView batches via /git/
   );
   wipLineCounts(() => ({
     repoId: 'r1',
-    unstaged: 2,
+    untracked: [],
+    unstaged: 2001,
     staged: 1,
     unstagedKey: 'u1',
     stagedKey: 's1',

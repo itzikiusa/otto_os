@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { changeCount } from '../../lib/gitNextStep';
   // Thread details: the Threads Detail pane (design.md §3, DetailPane) as T3's
   // "Open a surface" (person-facing: "panel"): with nothing open it lists them
   // (B F C P S O while the panel has focus); opened ones are the pane's views
@@ -136,7 +137,10 @@
     const slash = path.lastIndexOf('/');
     return slash === 0 ? '/' : slash > 0 ? path.slice(0, slash) : '';
   });
-  const changesCount = $derived(repo ? (git.statusById[repo.id]?.changes.length ?? 0) : 0);
+  const changesCount = $derived.by(() => {
+    const status = repo && git.statusById[repo.id];
+    return status ? changeCount(status) : 0;
+  });
   const connCount = $derived(
     focusedSession ? threads.mcpActivities.filter((a) => a.session_id === focusedSession.id).length : 0,
   );

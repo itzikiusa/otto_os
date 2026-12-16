@@ -2,7 +2,28 @@
 // checkout's state, and where the card may float.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cardFloats, gitAction, type GitActionState } from '../src/modules/threads/threadDetails.ts';
+import { cardFloats, changeStats, gitAction, workingLineTotals, type GitActionState } from '../src/modules/threads/threadDetails.ts';
+
+test('details show changed files when a working summary excludes uncounted text from line totals', () => {
+  const text = { path: 'a.txt', old_path: null, is_binary: false, hunks: [], added: 8, deleted: 2 };
+  const unknown = { path: 'large.txt', old_path: null, is_binary: false, hunks: [], too_large: true };
+  const partial = workingLineTotals({ files: [text, unknown], total_added: 8, total_deleted: 2 });
+  assert.deepEqual(changeStats(2, partial), { clean: false, fileLabel: '2 files', lines: null });
+  const binary = { ...unknown, is_binary: true };
+  assert.deepEqual(workingLineTotals({ files: [text, binary] }), { added: 8, deleted: 2 });
+  assert.deepEqual(workingLineTotals({ files: [{ ...text, too_large: true }] }), { added: 8, deleted: 2 });
+});
+
+test('folded and expanded details only report a clean checkout when status confirms it', () => {
+  const zero = { added: 0, deleted: 0 };
+  assert.equal(changeStats(1, zero, 'path').fileLabel, '1 path');
+  assert.deepEqual(changeStats(1, zero), { clean: false, fileLabel: '1 file', lines: null });
+  assert.deepEqual(changeStats(2, null), { clean: false, fileLabel: '2 files', lines: null });
+  assert.deepEqual(changeStats(undefined, zero), { clean: false, fileLabel: null, lines: null });
+  const edits = { added: 0, deleted: 52 };
+  assert.deepEqual(changeStats(2, edits), { clean: false, fileLabel: null, lines: edits });
+  assert.deepEqual(changeStats(0, edits), { clean: true, fileLabel: null, lines: null });
+});
 
 const S: GitActionState = { changes: 0, branch: 'feat/x', upstream: 'origin/feat/x', ahead: 0, remote: true, forge: true, prNumber: null };
 

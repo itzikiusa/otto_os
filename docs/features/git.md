@@ -520,8 +520,13 @@ the diff, then stage the hunks you want.
 
 The file list groups conflicts, tracked changes, new files and included files
 in collapsible sections. Rows show the status letter (M/A/D/R/U),
-the file name with its directory dimmed beside it, and `+/−` line counts (one
-`summary=true` numstat per side, skipped past 2,000 files). The folder button
+the file name with its directory dimmed beside it, and `+/−` line counts.
+**Included** counts every file in the proposed commit, even when a filter
+hides some rows. Before staging, that includes new files and every non-ignored
+file inside a new folder. After staging, it counts only the staged changes.
+Otto reads summaries in the background, without fetching patches. Binary
+files contribute no lines. If a new file exceeds 4 MiB or a count is
+unavailable, Otto marks the count incomplete. The folder button
 in the header switches between the folder tree (the default, ordered by
 folder) and a flat list (remembered per viewer). ↑/↓ move between rows across sections (with a diff open, the
 diff follows), ←/→ fold a folder. The selected file's diff opens **beside**

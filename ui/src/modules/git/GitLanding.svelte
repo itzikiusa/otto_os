@@ -10,7 +10,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { copyWithToast } from '../../lib/clipboard';
-  import { forgeLabel, stateWords } from '../../lib/gitNextStep';
+  import { changeCount, changeNoun, forgeLabel, stateWords } from '../../lib/gitNextStep';
   import { git } from '../../lib/stores/git.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
@@ -41,7 +41,7 @@
     const s = git.statusById[r.id];
     if (!s) return null;
     const branch = s.branch === '(detached)' ? null : s.branch;
-    return stateWords({ changes: s.changes.length, ahead: s.ahead, behind: s.behind, upstream: s.upstream, branch });
+    return stateWords({ changes: changeCount(s), noun: changeNoun(s), ahead: s.ahead, behind: s.behind, upstream: s.upstream, branch });
   }
 
   let accounts: GitAccount[] | null = null;
