@@ -115,6 +115,41 @@ test('csv: editing past the end of a ragged row with a trailing delimiter lands 
   }
 });
 
+test('csv: stats cover every filtered row and distinct value even after sorting', () => {
+  const m = loadCsvModel();
+  const indices = Array.from({ length: 50_001 }, (_, i) => i);
+  const content = ['amount', ...indices, '999999'].join('\n');
+  const table = m.parseSparseTable(content, { isJsonl: false, delimiter: ',', firstRowHeader: true });
+  const expected = {
+    colName: 'amount', nonEmpty: 50_001, unique: 50_001, numeric: true,
+    min: 0, max: 50_000, sum: 1_250_025_000, avg: 25_000,
+  };
+  assert.deepEqual(plain(m.csvColumnStats(table, indices, 0)), expected);
+  assert.deepEqual(plain(m.csvColumnStats(table, indices.reverse(), 0)), expected);
+});
+
+test('csv: sorting large offsets around small amounts preserves the sum and average', () => {
+  const m = loadCsvModel();
+  const amounts = [1e13, -1e13, ...Array<number>(100).fill(0.01)];
+  const content = ['amount', ...amounts].join('\n');
+  const table = m.parseSparseTable(content, { isJsonl: false, delimiter: ',', firstRowHeader: true });
+  const indices = amounts.map((_, i) => i);
+  for (const rows of [indices, [...indices].sort((a, b) => amounts[a] - amounts[b])]) {
+    const stats = m.csvColumnStats(table, rows, 0);
+    assert.equal(stats.sum, 1);
+    assert.equal(stats.avg, 0.0098);
+  }
+});
+
+test('csv: delete only targets the selected source row while it remains in the filtered list', () => {
+  const m = loadCsvModel();
+  assert.equal(m.csvDeleteTarget([2, 1], 0), null, 'selected row filtered out');
+  assert.equal(m.csvDeleteTarget([], 0), null, 'no matches');
+  assert.equal(m.csvDeleteTarget([0, 1], 2), null, 'last row already removed');
+  assert.equal(m.csvDeleteTarget([2, 1], 2), 2, 'sorted by a column');
+  assert.equal(m.csvDeleteTarget([1, 0], 0), 0);
+});
+
 test('jsonl: undoing a row delete restores the record as parsed (nested values, types)', () => {
   const m = loadCsvModel();
   const content = '{"id":1,"meta":{"k":[1,2]},"ok":true}\n{"id":2}\n';

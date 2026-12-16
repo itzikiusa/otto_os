@@ -63,3 +63,15 @@ test('rows show the parent folder, and the file mask filters Find in path', () =
   assert.equal(matchesFileMask('a.ts', 'web/a.ts', 'web/*'), true);
   assert.equal(matchesFileMask('a.ts', 'web/a.ts', ''), true);
 });
+
+test('Find in path keeps daemon hits for recursive masks, exclusions and mixed separators', () => {
+  const mask = '**/*.ts; *.go, !web/*.ts';
+  assert.equal(matchesFileMask('main.ts', 'main.ts', mask), true);
+  assert.equal(matchesFileMask('main.go', 'cmd/main.go', mask), true);
+  assert.equal(matchesFileMask('main.ts', 'web/main.ts', mask), false);
+  assert.equal(matchesFileMask('main.ts', 'web/src/main.ts', mask), true);
+  assert.equal(matchesFileMask('a.ts', 'web/a.ts', 'web/**/*.ts'), true);
+  assert.equal(matchesFileMask('a.ts', 'web/src/a.ts', 'web/**/*.ts'), true);
+  assert.equal(matchesFileMask('a.ts', 'web/src/a.ts', 'web/*.ts'), false);
+  assert.equal(matchesFileMask('README', 'README', '**/*'), true);
+});

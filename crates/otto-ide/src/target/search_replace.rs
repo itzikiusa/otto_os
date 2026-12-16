@@ -522,9 +522,14 @@ pub(super) async fn search_remote_ssh(
             .collect(),
     };
 
+    // Probe past the SSH candidate budget. A partial filename scan must
+    // still let All mode search file contents.
+    let mut partial_scan = false;
     if matches!(req.mode, IdeSearchMode::Files | IdeSearchMode::All) {
-        let files = mgr.list_files(target, 5_000).await?;
-        for f in files {
+        const MAX_FILES: usize = 5_000;
+        let files = mgr.list_files(target, MAX_FILES + 1).await?;
+        partial_scan = files.len() > MAX_FILES;
+        for f in files.into_iter().take(MAX_FILES) {
             if !search_roots
                 .iter()
                 .any(|sr| f == *sr || f.starts_with(&format!("{}/", sr.trim_end_matches('/'))))
@@ -572,9 +577,9 @@ pub(super) async fn search_remote_ssh(
                 "--exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=.venv",
             );
             if let Some(raw_glob) = req.file_glob.as_deref() {
-                for tok in raw_glob.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for tok in super::search::masks(raw_glob) {
                     let quoted = shell_words::quote(tok);
-                    rg_globs.push_str(&format!(" -g {quoted}"));
+                    rg_globs.push_str(&format!(" --iglob {quoted}"));
                     if !tok.starts_with('!') && !tok.contains('/') {
                         grep_globs.push_str(&format!(" --include={quoted}"));
                     }
@@ -610,6 +615,8 @@ pub(super) async fn search_remote_ssh(
                 } else {
                     &out.stdout
                 };
+                // The remote line budget is applied before local mask checks.
+                partial_scan |= stdout.lines().take(cap).count() == cap;
                 for raw_line in stdout.lines() {
                     if items.len() >= limit {
                         truncated = true;
@@ -632,7 +639,10 @@ pub(super) async fn search_remote_ssh(
         }
     }
 
-    Ok(IdeSearchResp { items, truncated })
+    Ok(IdeSearchResp {
+        items,
+        truncated: truncated || partial_scan,
+    })
 }
 
 fn parse_rg_or_grep_line(root: &str, raw: &str) -> Option<IdeSearchItem> {

@@ -85,7 +85,7 @@ export type CompiledFileMask = (baseName: string, relPath: string) => boolean;
 
 /** Precompile a Find-in-Path file mask (`*.go, *.ts, !*_test.go`) once per mask edit. */
 export function compileFileMask(rawMask: string): CompiledFileMask | null {
-  const patterns = rawMask.split(',').map((p) => p.trim()).filter(Boolean);
+  const patterns = rawMask.split(/[,;]/).map((p) => p.trim()).filter(Boolean);
   if (patterns.length === 0) return null;
   const rules: Array<{ neg: boolean; matchPath: boolean; re: RegExp }> = [];
   let hasPositive = false;
@@ -94,8 +94,11 @@ export function compileFileMask(rawMask: string): CompiledFileMask | null {
     const clean = neg ? pat.slice(1).trim() : pat;
     if (!clean) continue;
     if (!neg) hasPositive = true;
-    const escaped = clean.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-    rules.push({ neg, matchPath: clean.includes('/'), re: new RegExp(`^${escaped}$`, 'i') });
+    // Both the picker and dock recheck daemon hits. Mirror otto-ide's CompiledMask:
+    // **/ can span zero directories, whereas * never crosses a path separator.
+    const escaped = clean.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/?|\*|\?/g,
+      (token) => token === '*' ? '[^/]*' : token === '?' ? '.' : '.*');
+    rules.push({ neg, matchPath: clean.includes('/'), re: new RegExp(`^${escaped}$`, 'iu') });
   }
   if (rules.length === 0) return null;
   return (baseName: string, relPath: string): boolean => {
