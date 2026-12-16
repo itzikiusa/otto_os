@@ -10,11 +10,12 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { TurnItem, CONV_CTX, stableGroupTurns, type ConvContext, type RenderItem } from '../agents/conversation';
-  import { Conversation } from '../../lib/stores/transcript.svelte';
+  import { Conversation, TURN_CAP } from '../../lib/stores/transcript.svelte';
   import { openExternal } from '../../lib/external';
   import { loadErrorText } from '../../lib/loadError';
   import { announceShown } from '../../lib/announce.svelte';
   import { pollWhileVisible, type Poller } from '../../lib/poll';
+  import type { RoomComposer } from './roomComposer.svelte';
   import { ChatCadence } from './chatCadence';
   import { detectBlockDirection } from '../../lib/textDirection';
   import type { RoomCredential } from '../../lib/api/room-types';
@@ -27,11 +28,9 @@
     sessionId: string;
     /** Set while this member drives the terminal (enables the composer). */
     grantEpoch: number | null;
-    /** Lifted draft text so unsent prompts survive Chat/Terminal switches and brief reconnects (#111). */
-    draft?: string;
-    ondraft?: (next: string) => void;
+    composer: RoomComposer;
   }
-  let { origin, credential, sessionId, grantEpoch, draft: initialDraft = '', ondraft }: Props = $props();
+  let { origin, credential, sessionId, grantEpoch, composer }: Props = $props();
 
   const cadence = new ChatCadence();
   let poller: Poller | null = null;
@@ -60,13 +59,9 @@
   const visibleItems = $derived(items.slice(winStart, winEnd));
   const hasEarlierWindow = $derived(winStart > 0);
   const hasLaterWindow = $derived(winEnd < items.length);
-  let draft = $state(untrack(() => initialDraft));
-  $effect(() => { ondraft?.(draft); });
-  let sending = $state(false);
-  let stopping = $state(false);
-  let sendError = $state('');
   let scroller: HTMLElement | undefined = $state();
   let lastKey = '';
+  let tailDeferred = false;
 
   const blobUrls = new Map<string, string>();
   let destroyed = false;
@@ -104,11 +99,10 @@
     return [...older.filter(t => !tailIds.has(t.id)), ...tail];
   }
   function transcriptKey(t: Transcript): string {
-    const turns = t.turns ?? [];
-    const last = turns[turns.length - 1];
-    const lastBlock = last?.blocks[last.blocks.length - 1];
-    const lastBlockLen = lastBlock && 'text' in lastBlock && typeof lastBlock.text === 'string' ? lastBlock.text.length : 0;
-    return `${t.cursor}:${turns.length}:${last?.id ?? ''}:${last?.blocks.length ?? 0}:${last?.system.length ?? 0}:${last?.duration_ms ?? -1}:${lastBlock?.kind ?? ''}:${lastBlockLen}:${t.unavailable_reason ?? ''}`;
+    // The cursor is the oldest record, not a revision. Even a non-final
+    // block can change in place (tool results, edits to assistant prose).
+    // Compare the bounded page only, never the older pages loaded by hand.
+    return JSON.stringify(t);
   }
   async function refresh(signal?: AbortSignal): Promise<boolean> {
     try {
@@ -118,10 +112,6 @@
       loaded = true;
       unavailable = t.unavailable_reason ? 'The agent’s conversation isn’t available for this session yet.' : '';
       const turns = t.turns ?? [];
-      if (!earlierTurns.length) {
-        hasEarlier = !!t.has_earlier;
-        earlierCursor = t.cursor || null;
-      }
       const key = transcriptKey(t);
       if (key === lastKey) {
         cadence.unchanged();
@@ -131,6 +121,26 @@
       cadence.active();
       ctx.provider = (t.provider ?? 'claude') as TranscriptProvider;
       const follow = nearBottom();
+      // A poll slides the newest page forward. Retain the contiguous
+      // prefix when a reader has paged back (including the first pending
+      // page), or turns falling off the tail disappear between pages.
+      const preserve = (earlierTurns.length || loadingEarlier || !followTail) && turns.length && t.has_earlier;
+      const boundary = preserve ? conv.turns.findIndex(turn => turn.id === turns[0].id) : -1;
+      // A history reader can miss a whole page while the tab is hidden.
+      // Defer a disjoint tail just as we do at the cap, until they resume.
+      if (!followTail && (tailDeferred || (preserve && boundary < 0) || boundary + turns.length > TURN_CAP)) {
+        tailDeferred = true;
+        return true;
+      }
+      if (boundary > 0 && boundary + turns.length <= TURN_CAP) {
+        earlierTurns = conv.turns.slice(0, boundary);
+      } else {
+        // After a long gap there may be no overlap. Rebase paging on the
+        // actual tail so the missing history can be requested again.
+        earlierTurns = [];
+        hasEarlier = !!t.has_earlier;
+        earlierCursor = t.cursor || null;
+      }
       const merged = mergeTurns(earlierTurns, turns);
       conv.transcript = t;
       conv.turns = merged;
@@ -150,9 +160,12 @@
     const el = scroller;
     const prevHeight = el?.scrollHeight ?? 0;
     const prevTop = el?.scrollTop ?? 0;
+    const before = earlierCursor;
+    const wasFollowing = followTail, start = windowStart;
+    const stillHere = () => !destroyed && before === earlierCursor && wasFollowing === followTail && start === windowStart;
     try {
-      const older = await fetchRoomTranscript(origin, credential, { before: earlierCursor });
-      if (destroyed) return;
+      const older = await fetchRoomTranscript(origin, credential, { before });
+      if (!stillHere()) return;
       const incoming = older.turns ?? [];
       const seen = new Set(earlierTurns.map(t => t.id));
       const fresh = incoming.filter(t => !seen.has(t.id));
@@ -169,7 +182,7 @@
       await tick();
       if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
     } catch (e) {
-      if (!destroyed) earlierError = loadErrorText(e);
+      if (stillHere()) earlierError = loadErrorText(e);
     } finally {
       if (!destroyed) loadingEarlier = false;
     }
@@ -179,22 +192,31 @@
     const el = scroller;
     const prevHeight = el?.scrollHeight ?? 0;
     const prevTop = el?.scrollTop ?? 0;
-    followTail = false;
+    // winStart follows windowStart as soon as tail-following is off.
     windowStart = Math.max(0, winStart - TURN_WINDOW_STEP);
+    followTail = false;
     await tick();
     if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+  }
+  function resumeTail(): void {
+    followTail = true;
+    if (tailDeferred) {
+      tailDeferred = false;
+      lastKey = '';
+      wake();
+    }
   }
   function showLaterWindow(): void {
     const next = winStart + TURN_WINDOW_STEP;
     if (next + TURN_WINDOW >= items.length) {
-      followTail = true;
+      resumeTail();
     } else {
       followTail = false;
       windowStart = next;
     }
   }
   async function jumpToLatest(): Promise<void> {
-    followTail = true;
+    resumeTail();
     await tick();
     scroller?.scrollTo({ top: scroller.scrollHeight });
   }
@@ -234,21 +256,37 @@
   }
 
   async function submit(): Promise<void> {
-    const text = draft.trim();
-    if (!text || grantEpoch === null || sending) return;
-    sending = true; sendError = '';
-    try { await roomPrompt(origin, credential, grantEpoch, text, true); draft = ''; cadence.active(); if (typeof scheduleWake === 'function') scheduleWake(); else setTimeout(wake, 800); }
-    catch (e) { sendError = loadErrorText(e); }
-    finally { sending = false; }
+    const text = composer.draft.trim();
+    if (!text || grantEpoch === null || composer.sending) return;
+    composer.sending = true;
+    composer.sendError = '';
+    try {
+      await roomPrompt(origin, credential, grantEpoch, text, true);
+      if (composer.draft.trim() === text) composer.draft = '';
+      if (!destroyed) { cadence.active(); scheduleWake(); }
+    } catch (e) {
+      composer.sendError = loadErrorText(e);
+    } finally {
+      composer.sending = false;
+    }
   }
   async function interrupt(): Promise<void> {
-    if (grantEpoch === null || stopping) return;
-    stopping = true;
-    try { await roomPrompt(origin, credential, grantEpoch, '\u001b', false); wake(); } catch (e) { sendError = loadErrorText(e); }
-    finally { stopping = false; }
+    if (grantEpoch === null || composer.stopping) return;
+    composer.stopping = true;
+    try { await roomPrompt(origin, credential, grantEpoch, '\u001b', false); if (!destroyed) wake(); }
+    catch (e) { composer.sendError = loadErrorText(e); }
+    finally { composer.stopping = false; }
   }
   function onKey(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void submit(); }
+    if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+    if (e.key === 'Escape' && !e.repeat && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      void interrupt();
+    } else if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void submit();
+    }
   }
 </script>
 
@@ -293,12 +331,12 @@
   </div>
   {#if grantEpoch !== null}
     <form class="composer" onsubmit={(e) => { e.preventDefault(); void submit(); }}>
-      <textarea dir={detectBlockDirection(draft)} rows="2" bind:value={draft} onkeydown={onKey} placeholder="Message the agent (Enter to send, Shift+Enter for a new line)" aria-label="Message the agent" disabled={sending}></textarea>
+      <textarea dir={detectBlockDirection(composer.draft)} rows="2" bind:value={composer.draft} onkeydown={onKey} placeholder="Message the agent (Enter to send, Shift+Enter for a new line)" aria-label="Message the agent" disabled={composer.sending}></textarea>
       <div class="actions">
-        <button type="button" class="btn small" disabled={stopping} onclick={interrupt} title="Interrupt the agent (Esc)">{stopping ? 'Stopping…' : 'Stop'}</button>
-        <button class="btn small primary" disabled={sending || !draft.trim()}>{sending ? 'Sending…' : 'Send'}</button>
+        <button type="button" class="btn small" disabled={composer.stopping} onclick={interrupt} title="Interrupt the agent (Esc)">{composer.stopping ? 'Stopping…' : 'Stop'}</button>
+        <button class="btn small primary" disabled={composer.sending || !composer.draft.trim()}>{composer.sending ? 'Sending…' : 'Send'}</button>
       </div>
-      {#if sendError}<p class="error" use:announceShown={{ text: sendError, assertive: true }}>{sendError}</p>{/if}
+      {#if composer.sendError}<p class="error" use:announceShown={{ text: composer.sendError, assertive: true }}>{composer.sendError}</p>{/if}
     </form>
   {:else}
     <p class="muted hint">Take control of the terminal to message the agent.</p>

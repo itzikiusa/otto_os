@@ -945,9 +945,15 @@ fn parse_file_size(output: &str, path: &str) -> Option<u64> {
         if column == 4 {
             size = rest[..end].parse::<u64>().ok();
         }
-        rest = rest[end..].trim_start();
+        // The final separator is one space. Any more are part of the
+        // relative filename, just as in parse_longname_line.
+        rest = if column == 7 {
+            rest[end..].strip_prefix(' ')?
+        } else {
+            rest[end..].trim_start()
+        };
     }
-    // Unlike general directory listing, retain repeated spaces in the path.
+    // Retain repeated spaces in the path.
     // Numeric OpenSSH listings supply the full path (relative if requested so).
     use std::path::Component;
     let visible = std::path::Path::new(rest)
@@ -1035,19 +1041,17 @@ fn quote_path_checked(path: &str) -> Result<String> {
 /// like `Remote working directory: /home/me`; we also tolerate a bare path.
 fn parse_pwd(out: &str) -> Option<String> {
     for line in out.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.split_once(": ") {
-            // "Remote working directory: /home/me"
-            let p = rest.1.trim();
-            if p.starts_with('/') {
-                return Some(p.to_string());
-            }
-        }
+        // Directory names can end in whitespace or contain ": /". Only
+        // remove the prefix of a labeled response, never path characters.
+        let line = line.trim_start();
         if line.starts_with('/') {
             return Some(line.to_string());
+        }
+        if let Some((_, path)) = line.split_once(": ") {
+            let path = path.trim_start();
+            if path.starts_with('/') {
+                return Some(path.to_string());
+            }
         }
     }
     None
@@ -1148,10 +1152,25 @@ fn ls_date_iso(mon: &str, day: &str, year_or_time: &str, today: (i64, u32, u32))
     if let Some((h, min)) = year_or_time.split_once(':') {
         let (h, min): (u32, u32) = (h.parse().ok()?, min.parse().ok()?);
         let (ty, tm, td) = today;
-        let y = if m * 32 + d > tm * 32 + td + 1 {
-            ty - 1
+        let leap = ty % 4 == 0 && (ty % 100 != 0 || ty % 400 == 0);
+        let last_day = match tm {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        // One day's slack must also cross month and year boundaries.
+        let tomorrow = if td < last_day {
+            (ty, tm, td + 1)
+        } else if tm == 12 {
+            (ty + 1, 1, 1)
         } else {
-            ty
+            (ty, tm + 1, 1)
+        };
+        let y = if (m, d) > (tomorrow.1, tomorrow.2) {
+            tomorrow.0 - 1
+        } else {
+            tomorrow.0
         };
         Some(format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}"))
     } else {
@@ -1315,6 +1334,22 @@ drwxr-xr-x    3 me   staff    96 Jun 20 12:00 src
     }
 
     #[test]
+    fn sftp_date_slack_crosses_month_and_year_boundaries() {
+        for (today, month, year) in [
+            ((2026, 2, 28), "Mar", "2026-03"),
+            ((2028, 2, 29), "Mar", "2028-03"),
+            ((2028, 2, 28), "Mar", "2027-03"),
+            ((2026, 12, 31), "Jan", "2027-01"),
+            ((2026, 4, 30), "May", "2026-05"),
+        ] {
+            assert_eq!(
+                ls_date_iso(month, "1", "00:05", today).unwrap(),
+                format!("{year}-01T00:05")
+            );
+        }
+    }
+
+    #[test]
     fn filters_echo_and_prompt_lines() {
         // A stray command echo, the sftp prompt, and a "total" header must all
         // be filtered — only real listing rows survive.
@@ -1346,6 +1381,18 @@ not-a-mode-string here we go
             assert_eq!(entries[0].name, name);
             assert!(entries[0].symlink_target.is_none());
         }
+    }
+
+    #[test]
+    fn sftp_pwd_keeps_literal_path_characters() {
+        assert_eq!(
+            parse_pwd("Remote working directory: /home/work  \r\n").as_deref(),
+            Some("/home/work  ")
+        );
+        assert_eq!(
+            parse_pwd("/archive: /active \n").as_deref(),
+            Some("/archive: /active ")
+        );
     }
 
     #[test]
@@ -1517,6 +1564,13 @@ mod file_size_tests {
         assert!(file_probe_command("a\n!command").is_err());
         assert!(file_probe_command("").is_err());
     }
+    #[test]
+    fn sftp_size_probe_distinguishes_leading_spaces() {
+        let listing = "-rw-r--r-- 1 1 1 7 Mar 12 2026  name";
+        assert_eq!(parse_file_size(listing, " name"), Some(7));
+        assert_eq!(parse_file_size(listing, "name"), None);
+    }
+
     #[test]
     fn file_size_parser_preserves_spaces_and_rejects_directory_child() {
         let line = "-rw-r--r-- 1 1 1 42 Sep 13 10:00 /a  b/.stage";

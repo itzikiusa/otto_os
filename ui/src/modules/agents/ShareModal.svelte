@@ -54,6 +54,7 @@
   // ── existing-shares state ────────────────────────────────────────────────────
   let shares = $state<ShareInfo[]>([]);
   let sharesLoading = $state(false);
+  const revokedIds = new Set<string>();
   /** Cause of the last failed list load; null = ok. A failed load must never read as "no shares". */
   let sharesError = $state<string | null>(null);
 
@@ -87,11 +88,17 @@
   const isOtpShare = $derived(recipientEmail.trim() !== '');
 
   async function loadShares(): Promise<void> {
+    if (sharesLoading) return;
     sharesLoading = true;
+    const before = new Set(shares.map(s => s.id));
     sharesError = null;
     try {
       const resp = await api.get<{ shares: ShareInfo[] }>(`/sessions/${encodeURIComponent(sessionId)}/shares`);
-      shares = resp.shares;
+      // Creation and revocation can finish while the initial read is in flight.
+      const created = shares.filter(s => !before.has(s.id));
+      const local = new Set(created.map(s => s.id));
+      shares = [...created, ...resp.shares.filter(s => !local.has(s.id) && !revokedIds.has(s.id))];
+      if (mintedShareId && !shares.some(s => s.id === mintedShareId)) removeShare(mintedShareId);
     } catch (e) {
       // Not fatal for minting a new link, but the list says it couldn't load.
       sharesError = loadErrorText(e);
@@ -133,7 +140,6 @@
     });
     if (!ok) return;
     generating = true;
-    mintedUrl = null;
     const mintedForRole = role;
     try {
       const email = recipientEmail.trim();
@@ -149,6 +155,7 @@
         `/sessions/${encodeURIComponent(sessionId)}/share`,
         body,
       );
+      if (revokedIds.has(resp.info.id)) return;
       mintedRole = mintedForRole;
       mintedUrl = resp.url;
       // Older daemons omit the flag — treat absence as reachable (old behaviour).
@@ -156,7 +163,7 @@
       mintedLan = resp.reach === 'lan';
       mintedShareId = resp.info.id;
       // Optimistically prepend the new share to the list.
-      shares = [resp.info, ...shares];
+      shares = [resp.info, ...shares.filter(s => s.id !== resp.info.id)];
       toasts.success(
         'Share link created',
         email
@@ -184,24 +191,26 @@
   }
 
   // ── revoke a single share ────────────────────────────────────────────────────
+  function removeShare(shareId: string): void {
+    revokedIds.add(shareId);
+    shares = shares.filter(s => s.id !== shareId);
+    if (shareId === mintedShareId) {
+      mintedUrl = null;
+      mintedShareId = null;
+    }
+  }
+
   async function revoke(shareId: string): Promise<void> {
-    if (revoking[shareId]) return;
+    if (revokingAll || revoking[shareId]) return;
     const ok = await confirmer.ask(
       'Revoke this share link? Guests attached through it are disconnected, and the link can’t be used again.',
       { title: 'Revoke share link', confirmLabel: 'Revoke link', danger: true },
     );
-    if (!ok || revoking[shareId]) return;
+    if (!ok || revokingAll || revoking[shareId] || revokedIds.has(shareId)) return;
     revoking = { ...revoking, [shareId]: true };
     try {
       await api.del(`/auth/shares/${encodeURIComponent(shareId)}`);
-      shares = shares.filter((s) => s.id !== shareId);
-      // If the just-revoked share is the one we just minted, clear the URL panel
-      // (the old check looked the id up AFTER filtering it out, so revoking any
-      // older link also wiped the fresh URL + QR).
-      if (shareId === mintedShareId) {
-        mintedUrl = null;
-        mintedShareId = null;
-      }
+      removeShare(shareId);
       toasts.success('Share revoked');
     } catch (e) {
       toastError('Couldn’t revoke the share link', e);
@@ -217,25 +226,26 @@
   // links, one DELETE each. `POST /auth/shares/revoke-all` is caller-wide — it
   // silently killed the links of every OTHER session too.
   async function revokeAll(): Promise<void> {
-    if (revokingAll || shares.length === 0) return;
-    const n = shares.length;
+    if (revokingAll || Object.keys(revoking).length || !shares.length) return;
+    const targets = shares.map(s => s.id);
+    const n = targets.length;
     const ok = await confirmer.ask(
       `Revoke ${n === 1 ? 'the share link' : `all ${n} share links`} for this session? Guests attached through ${n === 1 ? 'it' : 'them'} are disconnected, and ${n === 1 ? 'the link' : 'the links'} can’t be used again.`,
       { title: 'Revoke share links', confirmLabel: n === 1 ? 'Revoke link' : `Revoke ${n} links`, danger: true },
     );
-    if (!ok) return;
+    if (!ok || revokingAll || Object.keys(revoking).length) return;
     revokingAll = true;
     const failed: string[] = [];
-    for (const share of [...shares]) {
+    for (const id of targets) {
+      if (revokedIds.has(id)) continue;
       try {
-        await api.del(`/auth/shares/${encodeURIComponent(share.id)}`);
-        shares = shares.filter((s) => s.id !== share.id);
+        await api.del(`/auth/shares/${encodeURIComponent(id)}`);
+        removeShare(id);
       } catch (e) {
         failed.push(loadErrorText(e));
       }
     }
     if (failed.length === 0) {
-      mintedUrl = null;
       toasts.success('Share links revoked');
     } else {
       toasts.error('Some links were not revoked', `${failed.length} of ${n} failed: ${failed[0]}`);
@@ -366,7 +376,7 @@
     </button>
 
     <!-- ── Minted link + QR ──────────────────────────────────────────── -->
-    {#if mintedUrl}
+    {#if mintedUrl && !generating}
       <div class="sm-result">
         <div class="sm-url-row">
           <span class="sm-url" title={mintedUrl}>{mintedUrl}</span>
@@ -432,7 +442,7 @@
       {#if shares.length > 0}
         <button
           class="sm-link-btn danger"
-          disabled={revokingAll}
+          disabled={revokingAll || Object.keys(revoking).length > 0 || sharesLoading || !!sharesError}
           onclick={revokeAll}
         >
           {revokingAll ? 'Revoking…' : 'Revoke all'}
@@ -441,9 +451,10 @@
     </div>
 
     <div class="sm-shares-list">
-      {#if (sharesLoading || sharesError) && shares.length === 0}
+      {#if sharesLoading || sharesError}
         <LoadState what="share links" variant="compact" loading={sharesLoading} error={sharesError} empty={true} onretry={loadShares} />
-      {:else if shares.length === 0}
+      {/if}
+      {#if !sharesLoading && !sharesError && shares.length === 0}
         <div class="sm-empty">No active share links for this session.</div>
       {:else}
         {#each shares as share (share.id)}
@@ -466,7 +477,7 @@
               >
               <button
                 class="btn sm-revoke-btn"
-                disabled={revoking[share.id]}
+                disabled={revokingAll || revoking[share.id]}
                 onclick={() => revoke(share.id)}
                 title="Revoke this link"
               >

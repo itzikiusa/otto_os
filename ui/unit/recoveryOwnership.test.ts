@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred } from './sourceHarness.ts';
 function analysis(getAnalysis: (id: string) => Promise<any>) {
-  const product = { selectedId: 'story', getAnalysis, captureSelection() {
+  const product = { selectedId: 'story', analyses: [], getAnalysis, captureSelection() {
     const id = this.selectedId; return () => this.selectedId === id;
   } };
   return componentFunctions(new URL('../src/modules/product/AnalysisTab.svelte', import.meta.url),

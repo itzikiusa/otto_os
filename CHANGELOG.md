@@ -5,6 +5,15 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.8.2
+
+- **Git** can discard untracked folders from Changes and restore their files from Recovery. Ignored files and tracked edits stay in place. Undo no longer replays unrelated staged edits. Unchecking a file in Included stages the remaining selection correctly.
+- **Threads, Agents and Terminal** preserve drafts and attachments across failed sends, keep approvals with the right session, and improve scrolling, keyboard input and reconnects.
+- **IDE and workspace notes** protect edits during tab changes and recovery. Replace respects the selected folder and an empty file selection. Notes save the final keystroke before you leave.
+- **API, Database Explorer and connections** keep late responses with their original requests and connections. CSV and TSV imports and exports handle empty values, quotes and line endings more reliably.
+- **Workflows, scheduled tasks and CI** keep approvals, retries and edits tied to the intended task or build. Kubernetes checks controller ownership before sending requests to workload pods.
+- **Product, Vault and Design Hall** preserve drafts across navigation and improve recovery after interrupted saves. Other fixes cover settings, notifications, usage reports and navigation on phones and tablets.
+
 ### What's new in 0.8.1
 
 - **Git** counts new files and whole folders in the proposed commit, even when the list is filtered. The 2,000-file cutoff is gone. Large or unreadable files now trigger an incomplete-count message. Threads distinguishes a clean checkout from a change with no text lines.

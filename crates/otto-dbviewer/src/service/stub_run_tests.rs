@@ -298,6 +298,36 @@ async fn postgres_import_moves_serial_sequences_past_imported_ids() {
     );
 }
 
+#[tokio::test]
+async fn cancel_stops_a_stalled_import_body_before_the_first_batch() {
+    let (fx, stub, conn) = setup(Engine::Mysql, ConnectionKind::Mysql).await;
+    let token = tokio_util::sync::CancellationToken::new();
+    let signal = token.clone();
+    let body = futures_util::stream::poll_fn(move |_| {
+        signal.cancel();
+        std::task::Poll::Pending
+    });
+    let opts = crate::import::ImportOptions::default();
+    let upload = fx.svc.import_upload(
+        &conn,
+        &fx.user,
+        ImportFormat::Csv,
+        "t",
+        None,
+        500,
+        false,
+        &opts,
+        None,
+        body,
+        Some(token),
+    );
+    let res = tokio::time::timeout(Duration::from_secs(5), upload)
+        .await
+        .expect("stalled upload stopped");
+    assert!(res.unwrap_err().to_string().contains("canceled"));
+    assert!(stub.ran.lock().unwrap().is_empty());
+}
+
 /// C-422: a canceled upload stops at the batch boundary and still records
 /// how many rows landed.
 #[tokio::test]

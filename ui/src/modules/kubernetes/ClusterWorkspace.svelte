@@ -114,6 +114,7 @@
   }));
   let filterEl = $state<HTMLInputElement | null>(null);
   let nsPicker = $state<NamespacePicker | null>(null);
+  let resourceTable = $state<ResourceTable | null>(null);
   let hintsOpen = $state(false);
   /** The workspace root: shortcuts act only while focus is inside it. */
   let wspEl: HTMLDivElement | undefined = $state();
@@ -121,9 +122,9 @@
   let singleKeys = $state(lsGet(SINGLE_KEYS_PREF) !== '0');
   let k9sInstallOpen = $state(false);
   let k9sOpening = $state(false);
-  let scaleFor = $state<{ row: K8sRow; def: ActionDef } | null>(null);
+  let scaleFor = $state<{ row: K8sRow; def: ActionDef; kind: K8sResourceKind } | null>(null);
   let scaleBusy = $state(false);
-  let syncFor = $state<{ row: K8sRow; def: ActionDef } | null>(null);
+  let syncFor = $state<{ row: K8sRow; def: ActionDef; kind: K8sResourceKind } | null>(null);
   let syncBusy = $state(false);
   /** Set by the `s` shortcut so the drawer's Terminal tab opens the shell at once. */
   let autoExec = $state(false);
@@ -134,6 +135,7 @@
   // --- routing helpers ----------------------------------------------------------
   const base = $derived(`kubernetes/${encodeURIComponent(cluster.id)}`);
   function goKind(k: K8sResourceKind): void {
+    autoExec = false;
     phoneOpen = true;
     router.go(`${base}/${k}`);
   }
@@ -143,7 +145,9 @@
   function openRow(r: K8sRow, tab?: K8sDrawerTab, exec = false): void { autoExec = exec;
     inspected = null;
     k8s.transientDrawerTab = null;
-    if (tab) k8s.drawerTab = tab;
+    // A single click can change the selection without changing the URL.
+    // Switch the drawer target before any tab action, even on a same-hash open.
+    k8s.select({ ns: r.namespace, name: r.name }, tab);
     router.go(`${base}/${kind}/${encodeURIComponent(r.namespace || '-')}/${encodeURIComponent(r.name)}`);
   }
   function openPod(podNs: string, pod: string, tab?: K8sDrawerTab): void {
@@ -225,11 +229,11 @@
   async function doAction(a: ActionDef, r: K8sRow): Promise<void> {
     if (!canAction(a, r)) return;
     if (a.needs === 'scale') {
-      scaleFor = { row: r, def: a };
+      scaleFor = { row: r, def: a, kind };
       return;
     }
     if (a.needs === 'sync') {
-      syncFor = { row: r, def: a };
+      syncFor = { row: r, def: a, kind };
       return;
     }
     const resp = await runAction(cluster.id, kind, r, a);
@@ -345,7 +349,8 @@
         return;
       }
       if (isTyping(e.target)) return;
-      const row = k8s.selectedRow ?? (k8s.selected ? null : k8s.filteredRows[0] ?? null);
+      const rows = resourceTable?.orderedRows() ?? k8s.filteredRows;
+      const row = k8s.selectedRow ?? (k8s.selected ? null : rows[0] ?? null);
       switch (e.key) {
         case '/':
           e.preventDefault();
@@ -393,7 +398,6 @@
           break;
         case 'j':
         case 'k': {
-          const rows = k8s.filteredRows;
           if (!rows.length) break;
           e.preventDefault();
           const i = k8s.selectedRow ? rows.indexOf(k8s.selectedRow) : -1;
@@ -408,7 +412,7 @@
         }
         case 'Enter':
           // Native controls own Enter; the workspace shortcut is for the table.
-          if ((e.target as HTMLElement | null)?.closest('button, a[href], summary, [role="button"], [role="tab"]')) return;
+          if ((e.target as HTMLElement | null)?.closest('button, a[href], summary, [role="button"], [role="tab"], [role="option"]')) return;
           if (row) {
             e.preventDefault();
             openRow(row);
@@ -427,6 +431,7 @@
   const inspecting = $derived(kind === 'pods' && ui.rightOpenNow && rightPanel.shown === 'page:selection');
   let inspected = $state.raw<typeof k8s.selected>(null);
   function selectRow(r: K8sRow): void {
+    autoExec = false;
     k8s.transientDrawerTab = null;
     k8s.select({ ns: r.namespace, name: r.name });
     inspected = inspecting ? k8s.selected : null;
@@ -522,7 +527,7 @@
               clusterId: cluster.id, kind, ns: sel.ns, name: sel.name, row: selRow,
               tab: k8s.drawerTabFor(sel), canEdit, autoExec, onautoexec: () => (autoExec = false),
               onclose: closeDrawer, onopenpod: openPod,
-              ontab: (t: K8sDrawerTab) => { k8s.transientDrawerTab = null; k8s.drawerTab = t; },
+              ontab: (t: K8sDrawerTab) => { autoExec = false; k8s.transientDrawerTab = null; k8s.drawerTab = t; },
               onopenresource: openResource, onshowinpods: showInPods, reloadNonce: drawerNonce,
               onaction: (a: ActionDef, r: K8sRow) => void doAction(a, r), onmonitor: openInMonitor,
             }} />
@@ -540,6 +545,7 @@
           </span>
         </div>
         <ResourceTable
+          bind:this={resourceTable}
           {kind}
           rows={k8s.filteredRows}
           total={rowsForKey.length}
@@ -571,7 +577,7 @@
     onerror={() => { if (!scaleBusy) scaleFor = null; }}
     props={{
       row: scaleFor.row,
-      kindLabel: def.singular,
+      kindLabel: kindDef(scaleFor.kind).singular,
       busy: scaleBusy,
       onclose: () => { if (!scaleBusy) scaleFor = null; },
       onsubmit: async (n: number) => {
@@ -579,7 +585,7 @@
         if (!f || scaleBusy) return;
         scaleBusy = true;
         try {
-          const r = await runAction(cluster.id, kind, f.row, f.def, { replicas: n });
+          const r = await runAction(cluster.id, f.kind, f.row, f.def, { replicas: n });
           if (r) {
             scaleFor = null;
             afterAction();
@@ -606,7 +612,7 @@
         if (!f || syncBusy) return;
         syncBusy = true;
         try {
-          const r = await runAction(cluster.id, kind, f.row, f.def, p);
+          const r = await runAction(cluster.id, f.kind, f.row, f.def, p);
           if (r) {
             syncFor = null;
             afterAction();

@@ -125,3 +125,31 @@ test('scheduled-task run events refetch only while a view watches; missed ones r
   assert.deepEqual(calls, ['list'], 'one reload replays what was missed');
   release();
 });
+
+test('late feed and list loads cannot repopulate a deleted channel', async () => {
+  const list = deferred<unknown[]>(), feed = deferred<unknown[]>();
+  const row = { room: { id: 'r' }, members: [] };
+  let calls = 0;
+  const store = agentsStore({ rooms: async () => ++calls === 1 ? list.promise : [], messagesBefore: () => feed.promise, deleteRoom: async () => {} });
+  store.rooms = [row];
+  const work = [store.loadRooms('A'), store.loadMessages('r')];
+  await store.deleteRoom('r');
+  list.resolve([row]);
+  feed.resolve([{ id: 'm' }]);
+  await Promise.all(work);
+  assert.equal(store.rooms.length, 0);
+  assert.equal(store.messagesByRoom.r, undefined);
+});
+
+test('a list snapshot cannot undo a completed membership change', async () => {
+  const pending = deferred<unknown[]>();
+  const row = { room: { id: 'r' }, members: [] };
+  let calls = 0;
+  const store = agentsStore({ rooms: async () => ++calls === 2 ? pending.promise : [{ ...row, members: calls > 2 ? ['agent'] : [] }], addMember: async () => {} });
+  await store.loadRooms('A');
+  const refresh = store.loadRooms('A');
+  await store.addMember('r', 'agent');
+  pending.resolve([row]);
+  await refresh;
+  assert.equal(store.rooms[0].members[0], 'agent');
+});

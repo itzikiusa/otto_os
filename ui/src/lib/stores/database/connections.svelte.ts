@@ -46,7 +46,7 @@ export type ConnectionsHost = Pick<
   | 'accessEpoch' | 'activeDb' | 'activePane' | 'activeTab' | 'builderTablesCache'
   | 'capabilities' | 'childrenCache' | 'connBase' | 'connStatus' | 'connView'
   | 'connections' | 'connectionsError' | 'connectionsLoading' | 'epochs' | 'expanded'
-  | 'history' | 'historyError' | 'historyLimit' | 'loadHistory' | 'loadingNodes'
+  | 'history' | 'historyLoading' | 'historyError' | 'historyLimit' | 'loadHistory' | 'loadingNodes'
   | 'mainTab' | 'nodeFilters' | 'objectDetail' | 'objectError' | 'objectSearchHits'
   | 'objectSearchQuery' | 'objectSearchScanned' | 'objectSearchTruncated'
   | 'objectSearching' | 'objects' | 'openConnIds' | 'otherConnections' | 'persist'
@@ -94,9 +94,6 @@ export class DbConnectionsStore {
 
   // ── Loading ───────────────────────────────────────────────────────────────
 
-  /** Load connections for the current workspace. DB kinds drive the workbench
-   *  (`connections`); ssh/custom land in `otherConnections` so the unified
-   *  sidebar tree can render EVERY profile (opens route by type). */
   /** In-flight connection-list load, keyed by workspace + access epoch: a
    *  Home box and a page mounting together share one request. */
   private connectionsInFlight: { key: string; p: Promise<void> } | null = null;
@@ -167,6 +164,7 @@ export class DbConnectionsStore {
     // Any debounced tab write still belongs to THIS connection — flush it while
     // the key is still right.
     this.db.persist.flushPersistTabs();
+    if (this.db.historyLoading || this.db.historyError) this.markHistoryDirty(id);
     for (const t of this.db.tabs) scheduleInactiveGridCacheEvict(t.result?.rows);
     this.snapshots.delete(id);
     this.snapshots.set(id, {
@@ -193,6 +191,8 @@ export class DbConnectionsStore {
       activeTab: this.db.activeTab,
       savedQueries: this.db.savedQueries,
       history: this.db.history,
+      historyLimit: this.db.historyLimit,
+      nodeFilters: this.db.nodeFilters,
       mainTab: this.db.mainTab,
       // 'connections' is a global picker view, not a per-connection state —
       // collapse it to 'schema' so reopening a connection never lands back on
@@ -268,8 +268,9 @@ export class DbConnectionsStore {
     this.db.activeTab = snap.activeTab;
     cancelInactiveGridCacheEvict(snap.tabs[snap.activeTab]?.result?.rows);
     // Saved queries belong to the workspace, not this connection snapshot.
+    this.db.nodeFilters = snap.nodeFilters ?? new Map();
     this.db.history = snap.history;
-    this.db.historyError = null;
+    this.db.historyLimit = snap.historyLimit ?? 100;
     if (snap.sideTab === 'history') this.refreshHistoryIfStale(id);
     this.db.mainTab = snap.mainTab;
     this.db.sideTab = snap.sideTab;
@@ -769,7 +770,6 @@ export class DbConnectionsStore {
     this.db.connView = view?.view ?? null;
     // Fresh window of history for this connection.
     this.db.history = [];
-    this.db.historyError = null;
     this.db.historyLimit = 100;
     const inflightWarm = this.warming.get(id);
     if (inflightWarm && inflightWarm.epoch === epoch && !inflightWarm.ctl.signal.aborted) {

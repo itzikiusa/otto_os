@@ -9,7 +9,7 @@ import { hotSwapRun } from './ideHotSwapState.svelte';
 
 export interface HotSwapHost {
   activeDebug: IdeDebugSessionSnapshot | null;
-  saveAll(): Promise<void>;
+  saveAll(): Promise<boolean>;
   applyDebugSnapshot(snap: IdeDebugSessionSnapshot): void;
 }
 
@@ -24,11 +24,14 @@ export async function applyCodeChanges(host: HotSwapHost): Promise<void> {
   const busy = toasts.info('Applying code changes…', 'Building the project');
   hotSwapRun.busy = true;
   try {
-    await host.saveAll();
+    const saved = await host.saveAll();
+    if (host.activeDebug?.id !== s.id || !canHotSwap(host.activeDebug)) return;
+    if (saved === false) throw new Error('Save the remaining changes before rebuilding.');
     const resp = await api.long.post<IdeDebugCommandResp>(
       `/ide/debug/sessions/${encodeURIComponent(s.id)}/command`,
       { action: 'hot_swap' },
     );
+    if (host.activeDebug?.id !== s.id || !canHotSwap(host.activeDebug)) return;
     host.applyDebugSnapshot(resp.session);
     const notice = resp.notice ?? 'code changes applied';
     toasts.success('Apply code changes', `${notice.charAt(0).toUpperCase()}${notice.slice(1)}`);

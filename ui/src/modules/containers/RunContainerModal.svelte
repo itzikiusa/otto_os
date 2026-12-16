@@ -1,7 +1,7 @@
 <script lang="ts">
   // Modal form to create and start a Docker container (`POST /containers/run`).
   // Validates image, port mappings and KEY=VALUE environment lines inline.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { containersApi } from '../../lib/api/containers';
@@ -19,11 +19,14 @@
   } from './image-hints';
 
   interface Props {
+    contextKey: string;
     initialImage?: string;
     onclose: () => void;
     oncreated: (resp: RunContainerResp) => void;
   }
-  let { initialImage = '', onclose, oncreated }: Props = $props();
+  let { contextKey, initialImage = '', onclose, oncreated }: Props = $props();
+  let alive = true;
+  onDestroy(() => { alive = false; });
 
   let image = $state(untrack(() => initialImage));
   let seededInitialImage = untrack(() => initialImage);
@@ -136,6 +139,13 @@
 
     submitting = true;
     try {
+      // Another window can change the daemon-wide context while the form is open.
+      const target = await containersApi.status(undefined, true);
+      if (!alive) return;
+      if (!target.available || contextKey !== `${target.active_context}::${target.socket_path}`) {
+        toasts.warn('Container not started', 'The original Docker engine is unavailable or changed. Switch back and try again.');
+        return;
+      }
       const resp = await containersApi.run({
         image: img,
         name: trimmedName || null,
@@ -152,7 +162,7 @@
       if (resp.warnings.length > 0) {
         toasts.warn('Container started with warnings', resp.warnings.join(' · '));
       }
-      oncreated(resp);
+      if (alive) oncreated(resp);
     } catch (e) {
       toastError('Couldn’t start container', e);
     } finally {

@@ -350,3 +350,8 @@ test('ranking: "git" puts Go to Git above Open Git panel (whole-word Navigate hi
   const r = rankCommands(more, 'git', {}, NOW);
   assert.equal(r[0].cmd.id, 'core.go-git');
 });
+
+test('the final IME candidate key cannot execute a selected command', () => {
+  const candidate = { ...k('Enter'), keyCode: 229, isComposing: false };
+  assert.equal(barKeyAction(candidate), null);
+});

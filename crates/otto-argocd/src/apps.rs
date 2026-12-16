@@ -115,6 +115,7 @@ pub struct SourceRef {
 fn source(v: &Value, at: &str) -> Option<SourceRef> {
     let src = v
         .pointer(&format!("{at}/source"))
+        .filter(|src| src.as_object().is_some_and(|obj| !obj.is_empty()))
         .or_else(|| v.pointer(&format!("{at}/sources/0")))?;
     Some(SourceRef {
         repo: s(src, "/repoURL"),
@@ -127,7 +128,9 @@ fn source(v: &Value, at: &str) -> Option<SourceRef> {
 /// One application as a list row.
 pub fn app_row(v: &Value) -> ArgoCdApp {
     let src = source(v, "/spec");
-    let automated = v.pointer("/spec/syncPolicy/automated");
+    let automated = v
+        .pointer("/spec/syncPolicy/automated")
+        .filter(|a| a.is_object());
     ArgoCdApp {
         name: s(v, "/metadata/name").unwrap_or_default(),
         app_namespace: s(v, "/metadata/namespace"),
@@ -281,7 +284,10 @@ pub fn app_detail(v: &Value) -> ArgoCdAppDetail {
     let last_operation = v.pointer("/status/operationState").and_then(|st| {
         Some(LastOperation {
             op: operation(st)?,
-            revision: s(st, "/syncResult/revision").or_else(|| s(st, "/operation/sync/revision")),
+            revision: s(st, "/syncResult/revision")
+                .or_else(|| s(st, "/syncResult/revisions/0"))
+                .or_else(|| s(st, "/operation/sync/revision"))
+                .or_else(|| s(st, "/operation/sync/revisions/0")),
             dry_run: b(st, "/operation/sync/dryRun"),
             prune: b(st, "/operation/sync/prune"),
             initiated_by: initiator(st, "/operation/initiatedBy"),
@@ -444,9 +450,13 @@ pub fn events(v: &Value) -> Vec<ArgoCdEvent> {
             kind: s(e, "/type").unwrap_or_else(|| "Normal".into()),
             reason: s(e, "/reason").unwrap_or_default(),
             message: s(e, "/message").unwrap_or_default(),
-            count: i(e, "/count").unwrap_or(1),
+            count: i(e, "/series/count")
+                .or_else(|| i(e, "/count"))
+                .unwrap_or(1),
             first_seen: s(e, "/firstTimestamp").or_else(|| s(e, "/eventTime")),
-            last_seen: s(e, "/lastTimestamp").or_else(|| s(e, "/eventTime")),
+            last_seen: s(e, "/series/lastObservedTime")
+                .or_else(|| s(e, "/lastTimestamp"))
+                .or_else(|| s(e, "/eventTime")),
             object: EventObject {
                 kind: s(e, "/involvedObject/kind").unwrap_or_default(),
                 name: s(e, "/involvedObject/name").unwrap_or_default(),
@@ -455,8 +465,14 @@ pub fn events(v: &Value) -> Vec<ArgoCdEvent> {
             source: s(e, "/source/component").or_else(|| s(e, "/reportingComponent")),
         })
         .collect();
-    // RFC 3339 UTC times sort as text.
-    out.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+    // Event times may have a fractional second while legacy timestamps omit it.
+    out.sort_by_cached_key(|e| {
+        std::cmp::Reverse(
+            e.last_seen
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+        )
+    });
     out.truncate(MAX_EVENTS);
     out
 }
@@ -703,4 +719,63 @@ pub async fn rollouts(
         }
     });
     Ok(join_all(reads).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn repeated_events_use_the_series_time_and_count() {
+        let rows = events(&json!({"items":[{"eventTime":"2026-01-01T00:00:00Z",
+            "series":{"count":7,"lastObservedTime":"2026-01-01T01:00:00Z"}}]}));
+        assert_eq!(rows[0].count, 7);
+        assert_eq!(rows[0].last_seen.as_deref(), Some("2026-01-01T01:00:00Z"));
+        assert_eq!(rows[0].first_seen.as_deref(), Some("2026-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn events_sort_chronologically_before_capping() {
+        let rows = events(
+            &json!({"items":[{"reason":"first","lastTimestamp":"2026-01-01T00:00:00Z"},
+            {"reason":"next","eventTime":"2026-01-01T00:00:00.2Z"}]}),
+        );
+        assert_eq!(rows[0].reason, "next");
+    }
+
+    #[test]
+    fn null_automated_policy_is_manual() {
+        for (policy, enabled) in [
+            (Value::Null, false),
+            (json!({}), true),
+            (json!({"enabled":false}), false),
+        ] {
+            let row = app_row(&json!({"spec":{"syncPolicy":{"automated":policy}}}));
+            assert_eq!(row.auto_sync, enabled);
+        }
+    }
+
+    #[test]
+    fn multi_source_operation_prefers_resolved_revision() {
+        let detail = app_detail(&json!({"status":{"operationState":{"phase":"Succeeded",
+            "syncResult":{"revisions":["abc123","v2"]},"operation":{"sync":{"revisions":["main","v2"]}}}}}));
+        assert_eq!(
+            detail.last_operation.unwrap().revision.as_deref(),
+            Some("abc123")
+        );
+    }
+
+    #[test]
+    fn empty_single_source_does_not_hide_sources() {
+        let detail = app_detail(
+            &json!({"spec":{"source":null,"sources":[{"repoURL":"charts"}]},
+            "status":{"history":[{"id":1,"source":{},"sources":[{"repoURL":"charts"}]}]}}),
+        );
+        assert_eq!(detail.app.repo.as_deref(), Some("charts"));
+        assert_eq!(
+            detail.history[0].source.as_ref().unwrap().repo.as_deref(),
+            Some("charts")
+        );
+    }
 }

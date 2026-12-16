@@ -15,7 +15,7 @@ test('a burst of turn events costs one GET /draft, after it settles', async () =
     svelte: { untrack: (f: () => unknown) => f() },
     '../api/client': { api: { get: async () => (gets++, { revision: 1, draft: null }), put: async () => ({ revision: 2, draft: null }) } },
     '../live': { appLive: { on: (_: string[], fn: typeof onEvent) => ((onEvent = fn), () => {}), onResync: () => () => {}, onConnection: () => () => {} } },
-    './runtimeDrafts.svelte': { runtimeDrafts: { configure: (fn: typeof init) => (init = fn), epoch: 0, owns: () => true, held: () => true } },
+    './runtimeDrafts.svelte': { runtimeDrafts: { configure: (fn: typeof init) => (init = fn), epoch: 0, owns: () => true, held: () => true, saved: () => {} } },
     './runtimeDraftPersistence': persistence,
   }, {
     $effect: Object.assign(() => {}, { root: () => () => {} }),

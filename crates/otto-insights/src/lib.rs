@@ -373,7 +373,8 @@ pub fn period_done(dir: &Path, kind: Kind, start: NaiveDate, end: NaiveDate) -> 
     if !manifest.exists() {
         return true; // Reports generated before the completion handshake.
     }
-    completion_manifest(&manifest).is_some_and(|m| m["complete"] == true)
+    completion_manifest(&manifest)
+        .is_some_and(|m| m["complete"] == true && m["no_activity"] != true)
         && base.join(format!("summary-{stem}.md")).is_file()
         && base.join(format!("metrics-{stem}.json")).is_file()
 }
@@ -398,16 +399,27 @@ fn artifact_stem(dir: &Path, key: &str) -> Option<(PathBuf, String)> {
     ))
 }
 
-/// The attempt number a run writes into its pending completion manifest: one
-/// more than an unfinished previous attempt at the period, or 0 for a person's
-/// own Run (which also clears an earlier Stop).
-fn next_attempt(prev: Option<&serde_json::Value>, manual: bool) -> u64 {
-    if manual {
-        return 0;
+/// The pending manifest is also the durable retry budget. Keep a manual
+/// reset timestamp across retries so older failures cannot consume it.
+fn write_pending_manifest(
+    dir: &Path,
+    key: &str,
+    path: &Path,
+    id: &str,
+    manual: bool,
+) -> std::io::Result<()> {
+    let (attempt, reset) = if manual {
+        (0, Some(Utc::now()))
+    } else {
+        let budget = catch_up_attempts(dir, key)
+            .ok_or_else(|| std::io::Error::other("scheduled retries are paused"))?;
+        (budget.used + 1, budget.reset)
+    };
+    let mut manifest = serde_json::json!({"run_id":id,"complete":false,"attempt":attempt});
+    if let Some(reset) = reset {
+        manifest["reset_at"] = serde_json::json!(reset);
     }
-    prev.filter(|m| m["complete"] != true)
-        .and_then(|m| m["attempt"].as_u64())
-        .map_or(1, |n| n + 1)
+    write_atomic(path, manifest.to_string().as_bytes())
 }
 
 /// Whether the hourly catch-up may (re)run a period, from its durable pending
@@ -415,17 +427,49 @@ fn next_attempt(prev: Option<&serde_json::Value>, manual: bool) -> u64 {
 /// [`MAX_PERIOD_ATTEMPTS`] scheduled attempts — across daemon restarts too
 /// (the in-memory counter alone reset on every restart).
 fn catch_up_allowed(dir: &Path, key: &str) -> bool {
-    let Some((base, stem)) = artifact_stem(dir, key) else {
-        return true;
-    };
-    match completion_manifest(&base.join(format!("completion-{stem}.json"))) {
-        Some(m) if m["complete"] == true && m["no_activity"] == true => false,
-        Some(m) if m["complete"] != true => {
-            m["stopped"] != true
-                && m["attempt"].as_u64().unwrap_or(0) < u64::from(MAX_PERIOD_ATTEMPTS)
+    catch_up_attempts(dir, key).is_some()
+}
+
+#[derive(Default)]
+struct AttemptBudget {
+    used: u32,
+    reset: Option<DateTime<Utc>>,
+}
+
+/// Scheduled attempts already spent, or None if catch-up must stop. Restoring
+/// this count keeps the displayed attempt and backoff aligned across restarts.
+fn catch_up_attempts(dir: &Path, key: &str) -> Option<AttemptBudget> {
+    let (base, stem) = artifact_stem(dir, key)?;
+    let manifest = completion_manifest(&base.join(format!("completion-{stem}.json")));
+    let pending = manifest.as_ref().filter(|m| m["complete"] != true);
+    if manifest.as_ref().is_some_and(|m| {
+        if m["complete"] == true {
+            m["no_activity"] == true
+        } else {
+            m["stopped"] == true
         }
-        _ => true,
+    }) {
+        return None;
     }
+    // Provider and session startup can fail before the pending manifest is
+    // written. The scheduler still records those attempts in schedule-state.
+    // A manual run starts a new budget without deleting that history.
+    let reset =
+        pending.and_then(|m| serde_json::from_value::<DateTime<Utc>>(m["reset_at"].clone()).ok());
+    let mut used = u32::try_from(pending.and_then(|m| m["attempt"].as_u64()).unwrap_or(0)).ok()?;
+    if pending.is_some() || manifest.is_none() {
+        if let Some(row) = read_schedule_status(dir)
+            .get(key.split_once(':')?.0)
+            .filter(|row| {
+                row.period == key
+                    && row.last_error.is_some()
+                    && reset.is_none_or(|when| row.at >= when)
+            })
+        {
+            used = used.max(row.attempts);
+        }
+    }
+    (used < MAX_PERIOD_ATTEMPTS).then_some(AttemptBudget { used, reset })
 }
 
 /// Mark a period's pending manifest as stopped by a person — only while it
@@ -446,27 +490,27 @@ fn completion_manifest(path: &Path) -> Option<serde_json::Value> {
 }
 
 /// Read `<insights>/index.json` and report whether its `series` array contains
-/// a row whose `period_key` equals `key`. Cached by `(mtime, len)` so repeated
+/// a row whose `period_key` equals `key`. Cached by file signature so repeated
 /// checks across active-run polls and catch-up scans skip re-reading/re-parsing
 /// an unchanged `index.json`.
 fn index_has_period(dir: &Path, key: &str) -> bool {
     use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex as StdMutex, OnceLock};
-    use std::time::SystemTime;
 
-    type CacheEntry = (Option<SystemTime>, u64, HashSet<String>);
+    type CacheEntry = (DirSig, HashSet<String>);
     static INDEX_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
 
     let path = dir.join("index.json");
-    let Ok(meta) = std::fs::metadata(&path) else {
+    // Atomic replacement can preserve mtime and length. Include the inode
+    // and change time on Unix so a restored index invalidates prior hits.
+    let Some(sig) = file_signature(&path) else {
         return false;
     };
-    let sig = (meta.modified().ok(), meta.len());
     let cache = INDEX_CACHE.get_or_init(Default::default);
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((mtime, len, keys)) = guard.get(&path) {
-            if *mtime == sig.0 && *len == sig.1 {
+        if let Some((cached, keys)) = guard.get(&path) {
+            if *cached == sig {
                 return keys.contains(key);
             }
         }
@@ -495,7 +539,7 @@ fn index_has_period(dir: &Path, key: &str) -> bool {
     if guard.len() >= 16 && !guard.contains_key(&path) {
         guard.clear();
     }
-    guard.insert(path, (sig.0, sig.1, keys));
+    guard.insert(path, (sig, keys));
     hit
 }
 
@@ -548,23 +592,29 @@ type DirSig = (u64, i64, i64, i64, i64, u64);
 type DirSig = (Option<std::time::SystemTime>, u64);
 
 #[allow(clippy::disallowed_methods)] // called only by blocking archive readers
-fn dir_signature(path: &Path) -> Option<DirSig> {
-    let meta = std::fs::metadata(path).ok()?;
+fn file_signature(path: &Path) -> Option<DirSig> {
+    std::fs::metadata(path)
+        .ok()
+        .as_ref()
+        .map(metadata_signature)
+}
+
+fn metadata_signature(meta: &std::fs::Metadata) -> DirSig {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some((
+        (
             meta.ino(),
             meta.mtime(),
             meta.mtime_nsec(),
             meta.ctime(),
             meta.ctime_nsec(),
             meta.size(),
-        ))
+        )
     }
     #[cfg(not(unix))]
     {
-        Some((meta.modified().ok(), meta.len()))
+        (meta.modified().ok(), meta.len())
     }
 }
 
@@ -589,9 +639,9 @@ const REPORT_PAGE_CACHE_CAP: usize = 32;
 #[allow(clippy::disallowed_methods)] // called only by blocking archive readers
 fn archive_dir_sigs(dir: &Path) -> [Option<DirSig>; 3] {
     [
-        dir_signature(&dir.join(Kind::Day.word())),
-        dir_signature(&dir.join(Kind::Week.word())),
-        dir_signature(&dir.join(Kind::Month.word())),
+        file_signature(&dir.join(Kind::Day.word())),
+        file_signature(&dir.join(Kind::Week.word())),
+        file_signature(&dir.join(Kind::Month.word())),
     ]
 }
 
@@ -653,7 +703,9 @@ fn reconciled_periods_with_sigs(
                         &entry.file_name().to_string_lossy(),
                         kind.word(),
                     ) {
-                        set.insert((end, start));
+                        if entry.file_type().is_ok_and(|t| t.is_file()) {
+                            set.insert((end, start));
+                        }
                     }
                 }
             }
@@ -699,11 +751,18 @@ fn reconciled_periods_with_sigs(
 
 #[allow(clippy::disallowed_methods)] // synchronous archive work runs on the blocking pool
 fn report_page(dir: &Path, q: &ReportsQuery) -> Vec<ReportView> {
+    report_page_at(dir, q, std::time::Instant::now())
+}
+
+fn report_page_at(dir: &Path, q: &ReportsQuery, now: std::time::Instant) -> Vec<ReportView> {
     use std::collections::VecDeque;
     use std::sync::{Mutex as StdMutex, OnceLock};
 
     type PageKey = (PathBuf, [Option<DirSig>; 3], bool, bool, usize, usize);
-    type PageCacheEntry = (PageKey, Vec<ReportView>);
+    // In-place updates leave directory timestamps unchanged. Revalidate
+    // the visible rows by the next 3-second poll, even on a hot page.
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3);
+    type PageCacheEntry = (PageKey, Vec<ReportView>, std::time::Instant);
     static PAGE_CACHE: OnceLock<StdMutex<VecDeque<PageCacheEntry>>> = OnceLock::new();
 
     let offset = if q.latest { 0 } else { q.offset.unwrap_or(0) };
@@ -724,7 +783,9 @@ fn report_page(dir: &Path, q: &ReportsQuery) -> Vec<ReportView> {
     let cache = PAGE_CACHE.get_or_init(Default::default);
     {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+        if let Some(pos) = guard.iter().position(|(k, _, loaded)| {
+            k == &key && now.saturating_duration_since(*loaded) < MAX_AGE
+        }) {
             let entry = guard.remove(pos).unwrap();
             let out = entry.1.clone();
             guard.push_back(entry);
@@ -744,8 +805,8 @@ fn report_page(dir: &Path, q: &ReportsQuery) -> Vec<ReportView> {
 
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     // Drop stale pages for the same archive directory once any kind-dir signature changes.
-    guard.retain(|(k, _)| k.0 != dir || (k.1 == current_sigs && k != &key));
-    guard.push_back((key, out.clone()));
+    guard.retain(|(k, _, _)| k.0 != dir || (k.1 == current_sigs && k != &key));
+    guard.push_back((key, out.clone(), now));
     while guard.len() > REPORT_PAGE_CACHE_CAP {
         guard.pop_front();
     }
@@ -804,19 +865,28 @@ fn report_status_checked(
     };
     let html_revision = meta[0].as_ref().map(revision);
     let (complete, completed_run_id, no_activity) = if check_completion {
-        let manifest = completion_manifest(&base.join(format!("completion-{stem}.json")));
+        // Use the same canonical cadence as the resolved artifact filenames.
+        let index_key = format!("{}:{range}", kind.word());
+        let manifest_path = base.join(format!("completion-{stem}.json"));
+        let manifest = completion_manifest(&manifest_path);
         let all_files = meta[0].is_some() && meta[1].is_some() && meta[2].is_some();
         match manifest {
             Some(m) => {
-                let done_flag = m["complete"] == true;
-                let run_id = done_flag
-                    .then(|| m["run_id"].as_str().map(str::to_owned))
-                    .flatten();
-                let no_act = done_flag && m["no_activity"] == true;
-                let full_pub = done_flag && all_files && index_has_period(dir, key);
-                (no_act || full_pub, run_id, no_act)
+                let no_act = m["complete"] == true && m["no_activity"] == true;
+                let complete = no_act
+                    || (m["complete"] == true && all_files && index_has_period(dir, &index_key));
+                let run_id = m["run_id"].as_str().filter(|_| complete).map(str::to_owned);
+                (complete, run_id, no_act)
             }
-            None => (all_files && index_has_period(dir, key), None, false),
+            // Match period_done: legacy publications required only the HTML
+            // and index. A broken manifest is not a legacy publication.
+            None => (
+                meta[0].is_some()
+                    && matches!(manifest_path.try_exists(), Ok(false))
+                    && index_has_period(dir, &index_key),
+                None,
+                false,
+            ),
         }
     } else {
         (meta[0].is_some(), None, false)
@@ -837,7 +907,7 @@ fn report_status_checked(
         .map(fmt_systime)
         .unwrap_or_default();
     let text = if summary {
-        summary_preview(&summary_path, meta[1].as_ref().map(revision))
+        summary_preview(&summary_path, meta[1].as_ref().map(metadata_signature))
     } else {
         String::new()
     };
@@ -873,10 +943,10 @@ fn report_metadata(path: &Path) -> Option<std::fs::Metadata> {
 }
 
 #[allow(clippy::disallowed_methods)] // bounded synchronous read on the blocking pool
-fn summary_preview(path: &Path, revision: Option<String>) -> String {
+fn summary_preview(path: &Path, revision: Option<DirSig>) -> String {
     use std::io::Read;
     use std::sync::{Mutex as StdMutex, OnceLock};
-    type Entry = (PathBuf, Option<String>, String);
+    type Entry = (PathBuf, Option<DirSig>, String);
     static CACHE: OnceLock<StdMutex<std::collections::VecDeque<Entry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     {
@@ -914,12 +984,13 @@ fn summary_preview(path: &Path, revision: Option<String>) -> String {
 /// `<prefix>-<word>-<start>_<end>.<ext>` where `<word>` is the kind word. Returns
 /// `None` for non-matching names. Accepts `report-`, `summary-`, `metrics-`.
 fn parse_period_from_filename(name: &str, word: &str) -> Option<(String, String)> {
+    // Pagination and "latest" select periods before loading their files. A
+    // backup or unfinished temp file must never occupy a real report's slot.
     let stem = name
         .strip_prefix("report-")
-        .or_else(|| name.strip_prefix("summary-"))
-        .or_else(|| name.strip_prefix("metrics-"))?;
-    // strip the extension
-    let stem = stem.rsplit_once('.').map(|(s, _)| s).unwrap_or(stem);
+        .and_then(|s| s.strip_suffix(".html"))
+        .or_else(|| name.strip_prefix("summary-")?.strip_suffix(".md"))
+        .or_else(|| name.strip_prefix("metrics-")?.strip_suffix(".json"))?;
     // now: <word>-<start>_<end>
     let rest = stem.strip_prefix(word)?.strip_prefix('-')?;
     let (start, end) = rest.split_once('_')?;
@@ -929,6 +1000,9 @@ fn parse_period_from_filename(name: &str, word: &str) -> Option<(String, String)
         && end.len() == 8
         && start.chars().all(|c| c.is_ascii_digit())
         && end.chars().all(|c| c.is_ascii_digit())
+        && start <= end
+        && NaiveDate::parse_from_str(start, "%Y%m%d").is_ok()
+        && (start == end || NaiveDate::parse_from_str(end, "%Y%m%d").is_ok())
     {
         Some((start.to_string(), end.to_string()))
     } else {
@@ -1438,15 +1512,11 @@ pub async fn run_insights(
     // leaves a pending manifest, so catch-up must finish the partial report.
     let (path, id) = (manifest_path.clone(), sid.clone());
     let manual = mode == RunMode::Manual;
+    let budget_key = report_key.clone();
+    let budget_dir = dir.clone();
     let prepared = ctx::blocking(move || -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().expect("manifest parent"))?;
-        let attempt = next_attempt(completion_manifest(&path).as_ref(), manual);
-        write_atomic(
-            &path,
-            serde_json::json!({"run_id":id,"complete":false,"attempt":attempt})
-                .to_string()
-                .as_bytes(),
-        )
+        write_pending_manifest(&budget_dir, &budget_key, &path, &id, manual)
     })
     .await;
     if let Err(error) = prepared {
@@ -1855,19 +1925,19 @@ const HOURLY_GATE: Duration = Duration::from_secs(60 * 60);
 /// Scheduled attempts at one period before the scheduler leaves it alone.
 const MAX_PERIOD_ATTEMPTS: u32 = 3;
 
-/// Scheduled attempts per due period (in memory; a restart starts over).
+/// Scheduled attempts per due period and the manual reset they belong to.
 /// A run that never completes — the agent fails, the provider isn't signed
 /// in, the user pressed Stop — leaves the period undone, so the hourly tick
 /// used to re-spawn a full (up to 2 h) agent run every hour for the rest of
 /// the period: ~24 tries for a daily report, ~720 for a monthly one, and a
 /// Stop only bought an hour.
 #[derive(Default)]
-struct PeriodAttempts(std::collections::HashMap<String, u32>);
+struct PeriodAttempts(std::collections::HashMap<String, AttemptBudget>);
 
 impl PeriodAttempts {
     /// Count one more attempt at `key`; `false` once the cap is reached.
     fn admit(&mut self, key: &str) -> bool {
-        let n = self.0.entry(key.to_string()).or_default();
+        let n = &mut self.0.entry(key.to_string()).or_default().used;
         if *n >= MAX_PERIOD_ATTEMPTS {
             return false;
         }
@@ -1877,7 +1947,7 @@ impl PeriodAttempts {
 
     /// Attempts counted at `key` so far.
     fn count(&self, key: &str) -> u32 {
-        self.0.get(key).copied().unwrap_or(0)
+        self.0.get(key).map_or(0, |budget| budget.used)
     }
 
     /// Forget periods that are no longer due (keeps the map tiny).
@@ -1929,12 +1999,17 @@ fn next_scheduled_at(
         {
             return None;
         }
-        // `admit` last: only a period that will really start counts a try.
-        (!period_done(dir, kind, start, end)
-            && !period_no_activity(dir, kind, start, end)
-            && catch_up_allowed(dir, &key)
-            && attempts.admit(&key))
-        .then_some((kind, start, end))
+        if period_done(dir, kind, start, end) {
+            return None;
+        }
+        let saved = catch_up_attempts(dir, &key)?;
+        let local = attempts.0.entry(key.clone()).or_default();
+        if saved.reset.is_some() && saved.reset != local.reset {
+            *local = saved;
+        } else {
+            local.used = local.used.max(saved.used);
+        }
+        attempts.admit(&key).then_some((kind, start, end))
     })
 }
 
@@ -1993,6 +2068,25 @@ impl InFlightGuard {
             .ok()
             .map(|_| Self(Arc::clone(flag)))
     }
+
+    /// The disk scan may have been awaiting a result when shutdown arrived.
+    /// Otherwise keep the slot until the outcome and retry deadline are
+    /// persisted, then release it before waking the next tick.
+    fn spawn(
+        self,
+        cancel: &CancelSignal,
+        wake: Arc<tokio::sync::Notify>,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        tokio::spawn(async move {
+            let _notify = NotifyOnDrop(wake);
+            let _guard = self;
+            work.await;
+        });
+    }
 }
 
 impl Drop for InFlightGuard {
@@ -2050,7 +2144,14 @@ impl InsightsScheduler {
             }
             let today = local_today(Utc::now(), &chrono::Local);
             let more_due = self
-                .tick(today, &in_flight, &mut attempts, &retry_after, &wake)
+                .tick(
+                    today,
+                    &in_flight,
+                    &mut attempts,
+                    &retry_after,
+                    &wake,
+                    &cancel,
+                )
                 .await;
             let wait = if more_due {
                 Duration::from_secs(5 * 60)
@@ -2079,6 +2180,7 @@ impl InsightsScheduler {
         attempts: &mut PeriodAttempts,
         retry_after: &Arc<std::sync::Mutex<std::collections::HashMap<String, DateTime<Utc>>>>,
         wake: &Arc<tokio::sync::Notify>,
+        cancel: &CancelSignal,
     ) -> bool {
         use std::sync::atomic::Ordering;
         let dir = insights_dir(self.ctx.as_ref());
@@ -2131,14 +2233,9 @@ impl InsightsScheduler {
         let wake = Arc::clone(wake);
         let word = kind.word();
         info!(kind = word, "insights: scheduled catch-up run is due");
-        tokio::spawn(async move {
-            let _notify = NotifyOnDrop(wake);
+        flight_guard.spawn(cancel, wake, async move {
             let mut failure: Option<String> = None;
             let session_id = {
-                // The guard clears `in_flight` on drop — including on panic —
-                // while holding the slot until the headless run archives.
-                // Declared after `_notify` so `_guard` drops BEFORE `_notify` wakes `supervise`!
-                let _guard = flight_guard;
                 // `today` (local) is both the due check's day and the
                 // collector's `--as-of`, so the run's key is the due key.
                 let session_id = match run_insights(&ctx, kind, 1, today, RunMode::Scheduled).await
@@ -2342,11 +2439,112 @@ mod tests {
         assert!(catch_up_allowed(dir, key));
         mark_stopped(&manifest, "s1").unwrap();
         assert!(!catch_up_allowed(dir, key), "stopped by a person");
-        // Attempt numbering: +1 on a scheduled retry, 0 for a manual Run.
+        write_pending_manifest(dir, key, &manifest, "manual", true).unwrap();
         let m = completion_manifest(&manifest).unwrap();
-        assert_eq!(next_attempt(Some(&m), false), 2);
-        assert_eq!(next_attempt(Some(&m), true), 0);
-        assert_eq!(next_attempt(None, false), 1);
+        assert_eq!(m["attempt"], 0);
+        assert_eq!(catch_up_attempts(dir, key).unwrap().used, 0);
+        write_pending_manifest(dir, key, &manifest, "retry", false).unwrap();
+        assert_eq!(completion_manifest(&manifest).unwrap()["attempt"], 1);
+    }
+
+    #[test]
+    fn scheduler_restores_the_attempt_number_before_retrying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let key = "daily:20261130_20261130";
+        let (base, stem) = artifact_stem(dir, key).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            base.join(format!("completion-{stem}.json")),
+            r#"{"attempt":2,"complete":false}"#,
+        )
+        .unwrap();
+        let cfg = InsightsConfig {
+            daily: true,
+            ..Default::default()
+        };
+        let mut attempts = PeriodAttempts::default();
+        assert!(next_scheduled(dir, &cfg, today, false, &mut attempts).is_some());
+        assert_eq!(attempts.count(key), MAX_PERIOD_ATTEMPTS);
+        assert!(!any_cadence_pending(dir, &cfg, today, &attempts));
+        assert!(next_scheduled(dir, &cfg, today, false, &mut attempts).is_none());
+    }
+
+    #[test]
+    fn a_manual_restart_resets_both_retry_counters_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let today = at(2026, 12, 1);
+        let key = "daily:20261130_20261130";
+        let cfg = InsightsConfig {
+            daily: true,
+            ..Default::default()
+        };
+        let mut attempts = PeriodAttempts::default();
+        for _ in 0..MAX_PERIOD_ATTEMPTS {
+            assert!(attempts.admit(key));
+        }
+        let (base, stem) = artifact_stem(dir, key).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        write_schedule_status(
+            dir,
+            "daily",
+            Some(ScheduleAttempt {
+                period: key.into(),
+                attempts: MAX_PERIOD_ATTEMPTS,
+                last_error: Some("failed".into()),
+                gave_up: true,
+                no_activity: false,
+                at: Utc::now() - chrono::Duration::seconds(1),
+            }),
+        );
+        let path = base.join(format!("completion-{stem}.json"));
+        write_pending_manifest(dir, key, &path, "manual", true).unwrap();
+        let tick =
+            |attempts: &mut PeriodAttempts| next_scheduled(dir, &cfg, today, false, attempts);
+        assert!(tick(&mut attempts).is_some());
+        assert_eq!(attempts.count(key), 1);
+        write_pending_manifest(dir, key, &path, "retry", false).unwrap();
+        assert!(tick(&mut attempts).is_some());
+        assert_eq!(attempts.count(key), 2);
+    }
+
+    #[test]
+    fn startup_failures_before_manifest_publication_still_consume_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let today = at(2026, 12, 1);
+        let key = "daily:20261130_20261130";
+        let cfg = InsightsConfig {
+            daily: true,
+            ..Default::default()
+        };
+        let failed = |attempts| {
+            write_schedule_status(
+                dir,
+                "daily",
+                Some(ScheduleAttempt {
+                    period: key.into(),
+                    attempts,
+                    last_error: Some("provider unavailable".into()),
+                    gave_up: attempts == MAX_PERIOD_ATTEMPTS,
+                    no_activity: false,
+                    at: Utc::now(),
+                }),
+            );
+        };
+        failed(2);
+        let mut after_restart = PeriodAttempts::default();
+        assert!(next_scheduled(dir, &cfg, today, false, &mut after_restart).is_some());
+        assert_eq!(after_restart.count(key), 3);
+        failed(3);
+        assert!(!catch_up_allowed(dir, key));
+        let mut restarted = PeriodAttempts::default();
+        assert!(next_scheduled(dir, &cfg, today, false, &mut restarted).is_none());
+        assert!(
+            next_scheduled(dir, &cfg, today.succ_opt().unwrap(), false, &mut restarted).is_some()
+        );
     }
 
     #[test]
@@ -3102,6 +3300,205 @@ mod tests {
     }
 
     #[test]
+    fn non_files_cannot_displace_a_report_from_latest_or_pagination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daily = tmp.path().join("daily");
+        std::fs::create_dir_all(daily.join("report-daily-20261201_20261201.html")).unwrap();
+        std::fs::write(daily.join("summary-daily-20261130_20261130.md"), "summary").unwrap();
+        for latest in [true, false] {
+            let page = report_page(
+                tmp.path(),
+                &ReportsQuery {
+                    latest,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].period_start, "2026-11-30");
+        }
+    }
+
+    #[test]
+    fn in_place_edits_refresh_archive_pages_without_a_directory_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daily = tmp.path().join("daily");
+        std::fs::create_dir(&daily).unwrap();
+        let summary = daily.join("summary-daily-20261201_20261201.md");
+        std::fs::write(&summary, "old").unwrap();
+        let q = ReportsQuery {
+            summaries: true,
+            ..Default::default()
+        };
+        let now = std::time::Instant::now();
+        assert_eq!(report_page_at(tmp.path(), &q, now)[0].summary, "old");
+        std::fs::write(&summary, "updated").unwrap();
+        ARCHIVE_DIR_SCANS.with(|c| c.set(0));
+        let poll = now + std::time::Duration::from_secs(3);
+        assert_eq!(report_page_at(tmp.path(), &q, poll)[0].summary, "updated");
+        assert_eq!(ARCHIVE_DIR_SCANS.with(|c| c.get()), 0);
+    }
+
+    #[test]
+    fn status_checks_the_canonical_index_key_for_accepted_period_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daily = tmp.path().join("daily");
+        std::fs::create_dir(&daily).unwrap();
+        std::fs::write(daily.join("report-daily-20261201_20261201.html"), "report").unwrap();
+        std::fs::write(
+            tmp.path().join("index.json"),
+            r#"{"series":[{"period_key":"daily:20261201_20261201"}]}"#,
+        )
+        .unwrap();
+        for key in [
+            "daily:20261201_20261201",
+            "day:20261201_20261201",
+            "DAILY:20261201_20261201",
+        ] {
+            let status = report_status_checked(tmp.path(), key, false, true).unwrap();
+            assert!(status.report.is_some());
+            assert!(status.complete, "{key}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_index_with_the_same_length_and_mtime_rechecks_membership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index.json");
+        let next = tmp.path().join("next");
+        let write = |path: &Path, day: &str| {
+            std::fs::write(
+                path,
+                format!(r#"{{"series":[{{"period_key":"daily:{day}_{day}"}}]}}"#),
+            )
+            .unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        };
+        write(&index, "20261201");
+        assert!(index_has_period(tmp.path(), "daily:20261201_20261201"));
+        write(&next, "20261202");
+        std::fs::rename(&next, &index).unwrap();
+        assert!(index_has_period(tmp.path(), "daily:20261202_20261202"));
+        assert!(!index_has_period(tmp.path(), "daily:20261201_20261201"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_rechecks_replacements_even_at_equal_length_and_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let key = "daily:20261201_20261201";
+        let (base, stem) = artifact_stem(dir, key).unwrap();
+        std::fs::create_dir(&base).unwrap();
+        let summary = base.join(format!("summary-{stem}.md"));
+        let next = base.join("next");
+        for text in ["old", "new"] {
+            std::fs::write(&next, text).unwrap();
+            std::fs::File::open(&next)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            std::fs::rename(&next, &summary).unwrap();
+            let report = report_status(dir, key, true).unwrap().report.unwrap();
+            assert_eq!(report.summary, text);
+        }
+    }
+
+    #[test]
+    fn archive_keys_require_real_ordered_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        for bad in ["20260229_20260229", "20261231_20261230"] {
+            assert!(report_status(tmp.path(), &format!("daily:{bad}"), false).is_err());
+        }
+        assert!(report_status(tmp.path(), "daily:20240229_20240229", false).is_ok());
+    }
+
+    #[test]
+    fn no_activity_supersedes_previous_report_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let key = period_key(Kind::Day, day, day);
+        let (base, stem) = artifact_stem(dir, &key).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        for (prefix, ext) in [("report", "html"), ("metrics", "json"), ("summary", "md")] {
+            std::fs::write(base.join(format!("{prefix}-{stem}.{ext}")), "previous").unwrap();
+        }
+        std::fs::write(
+            dir.join("index.json"),
+            format!(r#"{{"series":[{{"period_key":"{key}"}}]}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join(format!("completion-{stem}.json")),
+            r#"{"run_id":"empty","complete":true,"no_activity":true}"#,
+        )
+        .unwrap();
+        assert!(period_no_activity(dir, Kind::Day, day, day));
+        assert!(!period_done(dir, Kind::Day, day, day));
+    }
+
+    #[test]
+    fn checked_status_distinguishes_legacy_and_corrupt_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let key = "daily:20261201_20261201";
+        let (base, stem) = artifact_stem(dir, key).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            dir.join("index.json"),
+            format!(r#"{{"series":[{{"period_key":"{key}"}}]}}"#),
+        )
+        .unwrap();
+        std::fs::write(base.join(format!("report-{stem}.html")), "report").unwrap();
+        let status = || report_status_checked(dir, key, false, true).unwrap();
+        assert!(status().complete, "legacy report");
+        let manifest = base.join(format!("completion-{stem}.json"));
+        std::fs::write(&manifest, r#"{"complete":true,"run_id":"incomplete"}"#).unwrap();
+        assert!(!status().complete);
+        assert!(status().completed_run_id.is_none());
+        std::fs::write(base.join(format!("summary-{stem}.md")), "summary").unwrap();
+        std::fs::write(base.join(format!("metrics-{stem}.json")), "{}").unwrap();
+        assert!(status().complete);
+        std::fs::write(&manifest, "{").unwrap();
+        assert!(
+            !status().complete,
+            "a broken manifest is not a legacy report"
+        );
+    }
+
+    #[test]
+    fn backup_files_cannot_hide_the_latest_report_or_consume_page_slots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daily = tmp.path().join("daily");
+        std::fs::create_dir_all(&daily).unwrap();
+        for name in [
+            "report-daily-20261130_20261130.html",
+            "report-daily-20261201_20261201.bak",
+            "metrics-daily-20261202_20261202.tmp",
+            "summary-daily-20261203_20261203",
+        ] {
+            std::fs::write(daily.join(name), "data").unwrap();
+        }
+        for latest in [true, false] {
+            let page = report_page(
+                tmp.path(),
+                &ReportsQuery {
+                    latest,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].period_start, "2026-11-30");
+        }
+    }
+
+    #[test]
     fn parse_period_from_filename_accepts_all_three_prefixes() {
         assert_eq!(
             parse_period_from_filename("report-daily-20260617_20260617.html", "daily"),
@@ -3122,6 +3519,44 @@ mod tests {
         );
         // Junk file.
         assert_eq!(parse_period_from_filename("index.json", "weekly"), None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_the_scan_prevents_scheduled_dispatch() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = CancelSignal::new();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let (started, observed) = tokio::sync::oneshot::channel();
+        cancel.cancel();
+        InFlightGuard::claim(&flag)
+            .unwrap()
+            .spawn(&cancel, wake, async move {
+                let _ = started.send(());
+            });
+        assert!(observed.await.is_err());
+        assert!(InFlightGuard::claim(&flag).is_some());
+    }
+
+    #[tokio::test]
+    async fn scheduled_slot_stays_occupied_until_the_outcome_is_recorded() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = CancelSignal::new();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let (archived, checking) = tokio::sync::oneshot::channel();
+        let (recorded, waiting) = tokio::sync::oneshot::channel();
+        InFlightGuard::claim(&flag)
+            .unwrap()
+            .spawn(&cancel, wake.clone(), async move {
+                archived.send(()).unwrap();
+                waiting.await.unwrap();
+            });
+        checking.await.unwrap();
+        assert!(InFlightGuard::claim(&flag).is_none());
+        recorded.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wake.notified())
+            .await
+            .unwrap();
+        assert!(InFlightGuard::claim(&flag).is_some());
     }
 
     #[tokio::test]

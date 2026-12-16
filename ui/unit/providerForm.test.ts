@@ -68,3 +68,17 @@ test('provider preview expands templates within their own argument boundaries', 
     assert.deepEqual(office.resume, [cmd, '--resume', '00000000-0000-4000-8000-000000000001']);
   }
 });
+
+test('editing an override preserves an explicit empty resume command instead of enabling inferred flags', async () => {
+  const { previewProvider } = await import('../src/modules/settings/providerForm.ts');
+  const def = { cmd: 'codex', args: [], resume_args: [] };
+  const form = providerToForm(def);
+  assert.deepEqual(formToProvider(form, def), def);
+  assert.deepEqual(previewProvider(form, 'work', '/tmp', '', def).resume, ['codex']);
+});
+
+test('resume preview prepends only missing inline arguments like the provider registry', async () => {
+  const { previewProvider } = await import('../src/modules/settings/providerForm.ts');
+  const form = providerToForm({ cmd: 'tool --verbose --profile work', resume_args: ['--profile', 'work', '--resume'] });
+  assert.deepEqual(previewProvider(form, 'work', '/tmp', '').resume, ['tool', '--verbose', '--profile', 'work', '--resume']);
+});

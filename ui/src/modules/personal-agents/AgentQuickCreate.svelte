@@ -106,7 +106,8 @@
     }
     busy = true;
     error = '';
-    const t = templateById(createdAgent ? createdStart : start);
+    const submittedStart = createdAgent ? createdStart : start;
+    const t = templateById(submittedStart);
     // A template's full instructions, unless its one-line purpose was rewritten.
     const soul = t && purpose.trim() === t.description ? t.soul_md : purpose.trim();
     try {
@@ -120,7 +121,7 @@
           ...(t?.primary ? { primary: true } : {}),
         });
         createdAgent = a;
-        createdStart = start;
+        createdStart = submittedStart;
         scheduleIdemKey = newId();
       }
       if (t?.schedule) {
@@ -154,7 +155,8 @@
           action: { label: 'Set personality', run: () => router.go(`personal-agents/${a.id}/about`) },
         });
       }
-      oncreated(a);
+      if (ws.currentId === a.workspace_id) oncreated(a);
+      else onclose();
     } catch (e) {
       error = `Couldn’t create the agent. ${loadErrorText(e)}`;
     } finally {
@@ -165,6 +167,7 @@
 
 <Modal title="New agent" width={440} dismissable={!busy} {onclose}>
   <form class="qc" onsubmit={(e) => { e.preventDefault(); void create(); }} data-testid="pa-quick-create">
+    <fieldset class="qc-fields" disabled={busy || !!createdAgent}>
     <div class="qc-who">
       <AgentAvatar {avatar} name={name || '?'} size={48} />
       <div class="field qc-name">
@@ -199,6 +202,7 @@
       {/each}
     </fieldset>
     </details>
+    </fieldset>
     {#if startTemplate?.schedule}
       <p class="qc-hint" data-testid="pa-qc-starter">Also adds a routine: {cadenceLabel(startTemplate.schedule, browserTz(), { cronWords: true })} — “{startTemplate.directive}”</p>
     {:else}
@@ -208,7 +212,7 @@
     <div class="qc-actions">
       <span class="qc-gap"></span>
       {#if createdAgent}
-        <button type="button" class="btn" disabled={busy} onclick={() => createdAgent && oncreated(createdAgent)}>Open {createdAgent.name}</button>
+        <button type="button" class="btn" disabled={busy} onclick={() => createdAgent && (createdAgent.workspace_id === ws.currentId ? oncreated(createdAgent) : onclose())}>Open {createdAgent.name}</button>
         <button type="submit" class="btn primary" disabled={busy}>{busy ? 'Adding routine…' : 'Add routine again'}</button>
       {:else}
         <button type="button" class="btn" disabled={busy} onclick={onclose}>Cancel</button>
@@ -222,7 +226,8 @@
   .qc-options > summary { cursor: pointer; color: var(--text-dim); font-size: var(--fs-s); padding-block: 6px; }
   .qc-options > summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
   .qc-options[open] { display: grid; gap: 14px; }
-  .qc { display: flex; flex-direction: column; gap: 12px; }
+  .qc-fields { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
+  .qc, .qc-fields { display: flex; flex-direction: column; gap: 12px; }
   .qc :global(.field) { margin: 0; }
   .qc-who { display: flex; align-items: flex-end; gap: 12px; }
   .qc-name { flex: 1; margin: 0; }

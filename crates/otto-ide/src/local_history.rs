@@ -69,6 +69,26 @@ impl Drop for StagingDirGuard {
     }
 }
 
+// A filename alone is not proof that the previous bytes survived. Check
+// before deduplication, using bounded memory even if the blob was damaged.
+fn blob_matches(path: &Path, bytes: &[u8]) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+    {
+        return false;
+    }
+    let mut scratch = [0u8; 8192];
+    bytes.chunks(scratch.len()).all(|chunk| {
+        let buf = &mut scratch[..chunk.len()];
+        file.read_exact(buf).is_ok() && buf == chunk
+    })
+}
+
 /// Atomic temp-file write without per-blob `fsync` for batched directory delete
 /// snapshots (the batch commits with a single fsynced `write_index`).
 fn write_atomic_no_fsync(dest: &Path, bytes: &[u8]) -> Result<()> {
@@ -183,19 +203,23 @@ impl LocalHistoryStore {
         std::fs::create_dir_all(&blobs_dir)
             .map_err(|e| Error::Internal(format!("create local history dir: {e}")))?;
 
-        let loaded = read_index(&root_dir);
+        let loaded = read_index(&root_dir)?;
         let mut idx = loaded.index;
+        let blob_path = blobs_dir.join(format!("{sha}.blob"));
+        if !blob_matches(&blob_path, bytes) {
+            write_atomic_sync(&blob_path, bytes)?;
+        }
+
         if skip_if_unchanged {
             if let Some(latest) = idx.entries.iter().rev().find(|s| s.entry.path == file_str) {
                 if latest.entry.sha256 == sha && latest.entry.event_kind != "deleted" {
+                    if retention_days.is_some() && retention_days != idx.retention_days {
+                        idx.retention_days = retention_days;
+                        write_index(&root_dir, &idx)?;
+                    }
                     return Ok(Some(latest.entry.clone()));
                 }
             }
-        }
-
-        let blob_path = blobs_dir.join(format!("{sha}.blob"));
-        if !blob_path.is_file() {
-            write_atomic_sync(&blob_path, bytes)?;
         }
 
         let ts = now_ms();
@@ -267,20 +291,20 @@ impl LocalHistoryStore {
         std::fs::create_dir_all(&blobs_dir)
             .map_err(|e| Error::Internal(format!("create local history dir: {e}")))?;
 
-        let loaded = read_index(&root_dir);
+        let loaded = read_index(&root_dir)?;
         let mut idx = loaded.index;
         let ts = now_ms();
         let mut added = false;
 
         let mut push_one = |bytes: &[u8], sha: &str, event_kind: &str, label: &str| -> Result<()> {
+            let blob_path = blobs_dir.join(format!("{sha}.blob"));
+            if !blob_matches(&blob_path, bytes) {
+                write_atomic_no_fsync(&blob_path, bytes)?;
+            }
             if let Some(latest) = idx.entries.iter().rev().find(|s| s.entry.path == file_str) {
                 if latest.entry.sha256 == sha && latest.entry.event_kind != "deleted" {
                     return Ok(());
                 }
-            }
-            let blob_path = blobs_dir.join(format!("{sha}.blob"));
-            if !blob_path.is_file() {
-                write_atomic_no_fsync(&blob_path, bytes)?;
             }
             idx.next_seq = idx.next_seq.saturating_add(1);
             let entry = IdeLocalHistoryEntry {
@@ -309,6 +333,10 @@ impl LocalHistoryStore {
             push_one(new_bytes, new_sha, "saved", "Saved")?;
         }
         if !added {
+            if retention_days.is_some() && retention_days != idx.retention_days {
+                idx.retention_days = retention_days;
+                write_index(&root_dir, &idx)?;
+            }
             return Ok(());
         }
 
@@ -502,7 +530,7 @@ impl LocalHistoryStore {
                 }
             };
             if !stage.staged_shas.contains(&sha)
-                && !stage.blobs_dir.join(format!("{sha}.blob")).is_file()
+                && !blob_matches(&stage.blobs_dir.join(format!("{sha}.blob")), &scratch)
             {
                 let staged_path = stage.staging_dir.join(format!("{sha}.blob"));
                 if write_atomic_no_fsync(&staged_path, &scratch).is_err() {
@@ -533,20 +561,25 @@ impl LocalHistoryStore {
             if std::fs::create_dir_all(&stage.blobs_dir).is_err() {
                 continue;
             }
+            let mut failed = HashSet::new();
             for sha in &stage.staged_shas {
                 let src = stage.staging_dir.join(format!("{sha}.blob"));
                 let dst = stage.blobs_dir.join(format!("{sha}.blob"));
-                if !dst.is_file() && src.is_file() {
-                    let _ = std::fs::rename(&src, &dst);
+                if std::fs::rename(&src, &dst).is_err() {
+                    failed.insert(sha.as_str());
                 }
             }
-            let loaded = read_index(&stage.root_dir);
+            let Ok(loaded) = read_index(&stage.root_dir) else {
+                continue;
+            };
             let mut idx = loaded.index;
             let ts = now_ms();
             let mut added_in_bucket = 0usize;
 
             for f in stage.entries {
-                if !stage.blobs_dir.join(format!("{}.blob", f.sha)).is_file() {
+                if failed.contains(f.sha.as_str())
+                    || !stage.blobs_dir.join(format!("{}.blob", f.sha)).is_file()
+                {
                     continue;
                 }
                 idx.next_seq = idx.next_seq.saturating_add(1);
@@ -656,7 +689,7 @@ impl LocalHistoryStore {
             }
             let idx = {
                 let _guard = self.lock_bucket(&bucket);
-                read_index(&root_dir).index
+                read_index(&root_dir)?.index
             };
             let scan_root_str = scan_root.to_string_lossy();
             let blobs_dir = root_dir.join("blobs");
@@ -714,8 +747,10 @@ impl LocalHistoryStore {
                     entries.push(stored.entry);
                     continue;
                 }
+                // Only blob reads spend the byte budget. Older labels and
+                // paths are already in memory and must remain searchable.
                 if scanned_bytes >= MAX_HISTORY_SEARCH_SCAN_BYTES {
-                    break;
+                    continue;
                 }
                 let blob_path = blobs_dir.join(format!("{}.blob", stored.entry.sha256));
                 let Ok(f) = std::fs::File::open(&blob_path) else {
@@ -732,7 +767,9 @@ impl LocalHistoryStore {
                 let Ok(text) = std::str::from_utf8(&scratch) else {
                     continue;
                 };
-                if contains_ignore_ascii_case(text, q) {
+                if contains_ignore_ascii_case(text, q)
+                    && sha256_hex(&scratch) == stored.entry.sha256
+                {
                     entries.push(stored.entry);
                 }
             }
@@ -741,5 +778,304 @@ impl LocalHistoryStore {
         }
 
         Ok(IdeHistoryListResp { entries })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(root: &Path) -> (LocalHistoryStore, IdeLocalHistoryEntry) {
+        let store = LocalHistoryStore::new(root.join("data"));
+        let entry = store
+            .record_bytes_sync(root, &root.join("note.md"), b"old", "saved", "Saved", false)
+            .unwrap()
+            .unwrap();
+        (store, entry)
+    }
+
+    #[test]
+    fn restore_refuses_corrupt_blob_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (store, entry) = snapshot(&root);
+        let blob = store
+            .bucket_dir(&root)
+            .1
+            .join(format!("blobs/{}.blob", entry.sha256));
+        std::fs::write(&blob, "bad").unwrap();
+        std::fs::write(&entry.path, "current").unwrap();
+        assert!(store.restore_entry(&root, &[], true, &entry.id).is_err());
+        assert_eq!(std::fs::read(&entry.path).unwrap(), b"current");
+    }
+
+    #[test]
+    fn restore_preserves_files_that_cannot_be_snapshotted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (store, entry) = snapshot(&root);
+        for bytes in [
+            vec![0, 1],
+            vec![0xff],
+            vec![b'x'; MAX_HISTORY_FILE_BYTES + 1],
+        ] {
+            std::fs::write(&entry.path, &bytes).unwrap();
+            assert!(store.restore_entry(&root, &[], true, &entry.id).is_err());
+            assert_eq!(std::fs::read(&entry.path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn restore_leaves_read_only_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (store, entry) = snapshot(&root);
+        std::fs::write(&entry.path, "locked").unwrap();
+        let mut perms = std::fs::metadata(&entry.path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&entry.path, perms).unwrap();
+        assert!(store.restore_entry(&root, &[], true, &entry.id).is_err());
+        assert_eq!(std::fs::read(&entry.path).unwrap(), b"locked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_cannot_follow_a_replaced_path_to_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (store, entry) = snapshot(&root);
+        let other = root.join("other.md");
+        std::fs::write(&other, "unrelated").unwrap();
+        std::os::unix::fs::symlink(&other, &entry.path).unwrap();
+        assert!(store.restore_entry(&root, &[], true, &entry.id).is_err());
+        assert_eq!(std::fs::read(other).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn saving_unchanged_content_repairs_missing_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (store, entry) = snapshot(&root);
+        let blob = store
+            .bucket_dir(&root)
+            .1
+            .join(format!("blobs/{}.blob", entry.sha256));
+        for paired in [false, true] {
+            std::fs::remove_file(&blob).unwrap();
+            if paired {
+                store
+                    .record_save_pair_with_retention_sync(
+                        &root,
+                        Path::new(&entry.path),
+                        None,
+                        (b"old", &entry.sha256),
+                        None,
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .record_bytes_sync(
+                        &root,
+                        Path::new(&entry.path),
+                        b"old",
+                        "saved",
+                        "Saved",
+                        true,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                store
+                    .get_entry(&root, &[], true, &entry.id)
+                    .unwrap()
+                    .content,
+                "old"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_recreates_missing_file_and_preserves_the_previous_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (store, entry) = snapshot(&root);
+        assert!(
+            store
+                .restore_entry(&root, &[], true, &entry.id)
+                .unwrap()
+                .recreated
+        );
+        std::fs::write(&entry.path, "latest").unwrap();
+        assert!(
+            !store
+                .restore_entry(&root, &[], true, &entry.id)
+                .unwrap()
+                .recreated
+        );
+        let history = store
+            .list_entries(&root, &[], true, None, true, None, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_entry(&root, &[], true, &history.entries[1].id)
+                .unwrap()
+                .content,
+            "latest"
+        );
+        assert_eq!(std::fs::read(&entry.path).unwrap(), b"old");
+    }
+
+    #[test]
+    fn restore_keeps_the_configured_history_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = LocalHistoryStore::new(root.join("data"));
+        let note = root.join("note.md");
+        let entry = store
+            .record_bytes_with_retention_sync(
+                &root,
+                &note,
+                b"first",
+                "saved",
+                "Saved",
+                false,
+                Some(14),
+            )
+            .unwrap()
+            .unwrap();
+        // A changed retention preference can arrive with a duplicate save.
+        store
+            .record_save_pair_with_retention_sync(
+                &root,
+                &note,
+                None,
+                (b"first", &entry.sha256),
+                Some(60),
+            )
+            .unwrap();
+        let bucket = store.bucket_dir(&root).1;
+        let mut index = read_index(&bucket).unwrap().index;
+        index.entries[0].entry.timestamp_ms -= 30 * 86_400_000;
+        write_index(&bucket, &index).unwrap();
+        std::fs::write(&note, "second").unwrap();
+        store.restore_entry(&root, &[], true, &entry.id).unwrap();
+        assert_eq!(std::fs::read(&note).unwrap(), b"first");
+        assert_eq!(
+            store
+                .get_entry(&root, &[], true, &entry.id)
+                .unwrap()
+                .content,
+            "first"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_index_cannot_be_replaced_with_one_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (store, _) = snapshot(&root);
+        let index = store.bucket_dir(&root).1.join("index.json");
+        std::fs::rename(&index, index.with_extension("held")).unwrap();
+        std::os::unix::fs::symlink("index.json", &index).unwrap();
+        assert!(store
+            .record_bytes_sync(
+                &root,
+                &root.join("note.md"),
+                b"second",
+                "saved",
+                "Saved",
+                false
+            )
+            .is_err());
+        assert!(index.is_symlink());
+    }
+
+    #[test]
+    fn corrupt_blobs_are_repaired_before_duplicate_snapshots_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (store, entry) = snapshot(&root);
+        let blob = store
+            .bucket_dir(&root)
+            .1
+            .join(format!("blobs/{}.blob", entry.sha256));
+        let folder = root.join("draft");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("copy.md"), "old").unwrap();
+        for step in 0..3 {
+            std::fs::write(&blob, b"bad").unwrap();
+            match step {
+                0 => {
+                    store
+                        .record_bytes_sync(
+                            &root,
+                            Path::new(&entry.path),
+                            b"old",
+                            "saved",
+                            "Saved",
+                            true,
+                        )
+                        .unwrap();
+                }
+                1 => store
+                    .record_save_pair_with_retention_sync(
+                        &root,
+                        Path::new(&entry.path),
+                        None,
+                        (b"old", &entry.sha256),
+                        None,
+                    )
+                    .unwrap(),
+                _ => assert_eq!(store.record_deleted_dir_sync(&root, &folder), 1),
+            }
+            assert_eq!(
+                store
+                    .get_entry(&root, &[], true, &entry.id)
+                    .unwrap()
+                    .content,
+                "old"
+            );
+        }
+    }
+
+    #[test]
+    fn history_content_search_does_not_report_corrupt_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (store, entry) = snapshot(&root);
+        let blob = store
+            .bucket_dir(&root)
+            .1
+            .join(format!("blobs/{}.blob", entry.sha256));
+        std::fs::write(&blob, b"bad").unwrap();
+        let hits = store
+            .list_entries(&root, &[], true, None, true, None, Some("bad"))
+            .unwrap();
+        assert!(hits.entries.is_empty());
+    }
+
+    #[test]
+    fn text_search_keeps_path_hits_after_the_blob_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = LocalHistoryStore::new(root.clone());
+        let add = |name: &str, bytes: &[u8]| {
+            store
+                .record_bytes_sync(&root, &root.join(name), bytes, "saved", "Saved", false)
+                .unwrap()
+                .unwrap();
+        };
+        add("needle.txt", b"first");
+        add("unrelated.txt", b"needle");
+        let full = vec![b'x'; MAX_HISTORY_FILE_BYTES];
+        for _ in 0..MAX_HISTORY_SEARCH_SCAN_BYTES / MAX_HISTORY_FILE_BYTES {
+            add("recent.txt", &full);
+        }
+        let response = store
+            .list_entries(&root, &[], true, None, true, None, Some("needle"))
+            .unwrap();
+        assert_eq!(response.entries.len(), 1);
+        assert_eq!(response.entries[0].rel_path, "needle.txt");
     }
 }

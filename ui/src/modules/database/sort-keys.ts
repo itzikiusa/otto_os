@@ -26,3 +26,19 @@ export function exactIntTie(a: unknown, b: unknown): number {
   if (sa === null || sb === null || !INT.test(sa) || !INT.test(sb)) return 0;
   return compareIntStrings(sa, sb);
 }
+
+/** Equal doubles can hide distinct decimal fractions, as well as integer
+ *  digits. Numeric grid keys are trimmed before sorting. */
+export function exactNumericTie(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.includes('.') && !b.includes('.')) return exactIntTie(a, b);
+  const [ai, af = ''] = a.split('.'), [bi, bf = ''] = b.split('.');
+  if (!INT.test(ai) || !INT.test(bi) || /\D/.test(af + bf)) return 0;
+  const whole = compareIntStrings(ai, bi);
+  if (whole) return whole;
+  for (let i = 0; i < Math.max(af.length, bf.length); i++) {
+    const left = af[i] ?? '0', right = bf[i] ?? '0';
+    if (left !== right) return (left < right ? -1 : 1) * (ai.startsWith('-') ? -1 : 1);
+  }
+  return 0;
+}

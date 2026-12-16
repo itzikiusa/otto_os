@@ -136,3 +136,53 @@ async fn trash_restore_is_guarded_and_cleans_up_after_a_failure() {
         "created folders are taken back"
     );
 }
+
+#[tokio::test]
+async fn trash_recreated_folder_keeps_later_deletions_independent() {
+    let (e, dir, id) = vault(&[("notes/old.md", b"original")]).await;
+    e.delete_note("ws", id, "notes").await.unwrap();
+    e.write_note("ws", id, "notes/new.md", "later", None)
+        .await
+        .unwrap();
+    e.delete_note("ws", id, "notes/new.md").await.unwrap();
+    let entries = e.trash_entries("ws", id).await.unwrap();
+    let folder = entries.iter().find(|i| i.original_path == "notes").unwrap();
+    let note = entries
+        .iter()
+        .find(|i| i.original_path == "notes/new.md")
+        .unwrap();
+    e.restore_trash("ws", id, &folder.id, Some("recovered"))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("recovered/old.md")).unwrap(),
+        b"original"
+    );
+    assert!(!dir.path().join("recovered/new.md").exists());
+    e.restore_trash("ws", id, &note.id, None).await.unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("notes/new.md")).unwrap(),
+        b"later"
+    );
+    assert!(e.trash_entries("ws", id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn trash_restore_starts_a_new_autosave_revision() {
+    let (e, _dir, id) = vault(&[("notes/n.md", b"start")]).await;
+    let path = "notes/n.md";
+    e.write_note_opts("ws", id, path, "last before trash", None, true)
+        .await
+        .unwrap();
+    e.delete_note("ws", id, "notes").await.unwrap();
+    let folder = e.trash_entries("ws", id).await.unwrap().remove(0);
+    e.restore_trash("ws", id, &folder.id, None).await.unwrap();
+    e.write_note_opts("ws", id, path, "after restore", None, true)
+        .await
+        .unwrap();
+    let versions = e.revisions("ws", id, Some(path)).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    let newest = e.revision("ws", id, &versions[0].id).await.unwrap();
+    assert_eq!(newest.before.as_deref(), Some("last before trash"));
+    assert_eq!(newest.after, "after restore");
+}

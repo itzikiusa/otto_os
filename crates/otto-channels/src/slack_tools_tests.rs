@@ -331,15 +331,96 @@ async fn bot_reads_need_the_workspace_bot_token_and_validate_input() {
     assert_eq!(st, 400);
     assert!(body["message"].as_str().unwrap().contains("bot token"));
     secrets.put("chan-bot-ws1-slack", "xoxb-ws1").unwrap();
+    let boundary = || (chrono::Utc::now() - chrono::Duration::hours(2)).timestamp_micros();
+    let before = boundary();
     let (st, body) = send(reqwest::Method::GET, format!("{read}&oldest=2h"), None).await;
+    let after = boundary();
     assert_eq!(st, 200, "{body}");
     assert_eq!(body["as"], "bot");
     assert_eq!(body["messages"][0]["ts"], "1.000000");
-    assert!(mock::params(&calls, "conversations.history")["oldest"].ends_with(".000000"));
+    let params = mock::params(&calls, "conversations.history");
+    let (seconds, fraction) = params["oldest"].split_once('.').unwrap();
+    assert_eq!(fraction.len(), 6);
+    let oldest = seconds.parse::<i64>().unwrap() * 1_000_000 + fraction.parse::<i64>().unwrap();
+    assert!((before..=after).contains(&oldest));
     let (st, _) = send(reqwest::Method::GET, format!("{read}&thread_ts=abc"), None).await;
     assert_eq!(st, 400);
     let (st, _) = send(reqwest::Method::GET, format!("{read}&as=admin"), None).await;
     assert_eq!(st, 400);
+}
+
+#[tokio::test]
+async fn activity_pages_mentions_and_reports_a_partial_scan() {
+    let (slack, calls) = mock::serve(
+        vec![
+            ("auth.test", auth_test("T1", "Acme")),
+            ("users.list", json!({"ok":true,"members":[]})),
+            (
+                "search.messages",
+                json!({"ok":true,"messages":{"paging":{"pages":4},"matches":[]}}),
+            ),
+        ],
+        "search:read",
+    )
+    .await;
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemSecrets::default());
+    let api = serve(&slack, "u1", AsMe::All, secrets).await;
+    let (st, _) = send(
+        reqwest::Method::POST,
+        format!("{api}/integrations/slack/me"),
+        Some(json!({"token":"xoxp-activity"})),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, body) = send(
+        reqwest::Method::GET,
+        format!("{api}/workspaces/ws1/integrations/slack/activity?team=T1&limit=300"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["complete"], false);
+    let pages: Vec<_> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, params, _)| {
+            method == "search.messages" && params["query"].contains("<@U1>")
+        })
+        .map(|(_, params, _)| params["page"].clone())
+        .collect();
+    assert_eq!(pages, ["1", "2", "3"]);
+}
+
+#[test]
+fn digest_orders_numeric_seconds_and_deduplicates_channel_timestamp_pairs() {
+    use crate::slack_api::Hit;
+    let hit = |id: &str, ts: &str| Hit {
+        channel_id: id.into(),
+        channel_name: id.into(),
+        kind: "im",
+        ts: ts.into(),
+        time: String::new(),
+        user: None,
+        user_name: None,
+        text: String::new(),
+        permalink: None,
+        from_me: false,
+    };
+    let (_, direct) = super::build_digest(
+        "0",
+        "U1",
+        vec![],
+        vec![
+            hit("A", "99"),
+            hit("A", "100"),
+            hit("B", "100"),
+            hit("A", "100"),
+        ],
+        10,
+    );
+    assert_eq!(direct.len(), 3);
+    assert_eq!(direct.last().unwrap().ts, "99");
 }
 
 #[test]

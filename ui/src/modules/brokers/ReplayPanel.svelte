@@ -12,7 +12,7 @@
 </script>
 
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   // DLQ/Replay panel. Lets an operator re-publish selected messages from a
@@ -51,6 +51,9 @@
   let addHeaderVal = $state('');
 
   let running = $state(false);
+  // Switching a keyed cluster or leaving Replay retires an unanswered approval.
+  function leaveReplay(): void { running = false; }
+  onDestroy(leaveReplay);
   let result = $state<ReplayResp | null>(null);
   let targetTopicEl = $state<HTMLInputElement>();
   let loadedClusterId: string | null = null;
@@ -158,6 +161,9 @@
     }
 
     const clusterId = cluster.id;
+    const target = () => JSON.stringify([cluster.id, cluster.bootstrap_servers, cluster.ssh,
+      cluster.security_protocol, cluster.sasl_mechanism, cluster.sasl_username, cluster.environment, cluster.read_only]);
+    const reviewed = target();
     const src = sourceTopic.trim();
     const tgt = targetTopic.trim();
     const warnKey = replayWarningKey(clusterId, src, tgt);
@@ -177,7 +183,8 @@
           : 'Produces the selected messages to the target topic.',
         danger: guarded || !!prior?.error,
       });
-      if (!ok || cluster.id !== clusterId) return;
+      if (!ok || !running) return;
+      if (target() !== reviewed) return void toasts.info('Cluster settings changed. Review the replay again.');
 
       const resp = await api.post<ReplayResp>(`/brokers/clusters/${clusterId}/replay`, body);
       if (cluster.id !== clusterId) return;

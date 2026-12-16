@@ -7,6 +7,7 @@
 // A failed read keeps the last value and stays silent: usage is a nicety,
 // never a reason for an error toast.
 import { api } from '../api/client';
+import { latestByKey } from '../latest';
 import type { Id, SessionTotals, WorkspaceSessionsUsage } from '../api/types';
 
 const MIN_INTERVAL_MS = 60_000;
@@ -23,6 +24,7 @@ class SessionUsageStore {
   available = $state(true);
 
   private lastSession = new Map<Id, number>();
+  private sessionReads = latestByKey<Id>();
   private lastWorkspace = new Map<Id, number>();
 
   /** Load one session's totals (throttled; `force` skips the throttle). */
@@ -30,8 +32,10 @@ class SessionUsageStore {
     const t = Date.now();
     if (!force && t - (this.lastSession.get(id) ?? 0) < MIN_INTERVAL_MS) return;
     this.lastSession.set(id, t);
+    const read = this.sessionReads.begin(id);
     try {
-      const totals = await api.get<SessionTotals | null>(`/sessions/${encodeURIComponent(id)}/usage`);
+      const totals = await api.get<SessionTotals | null>(`/sessions/${encodeURIComponent(id)}/usage`, read.signal);
+      if (!read.current) return;
       this.bySession = { ...this.bySession, [id]: totals ?? null };
     } catch {
       /* forbidden / offline — keep what we had */
@@ -40,6 +44,7 @@ class SessionUsageStore {
 
   /** The totals moved (a turn ended): the next `loadSession` reads fresh. */
   invalidate(id: Id): void {
+    this.sessionReads.cancel(id);
     this.lastSession.delete(id);
   }
 

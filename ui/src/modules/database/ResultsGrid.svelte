@@ -347,20 +347,20 @@
       pending: parkOpenEditors(flow), // a half-typed cell / viewer edit survives the switch
     };
   }
-  // Park the shown tab's state when the grid goes away (view switch, page
-  // navigation) so coming back restores it.
+  // Re-check the outgoing profile before carrying a draft onto fresh rows.
+  let shownTarget: (() => boolean) | undefined;
   onDestroy(() => {
     if (prevTabKey) stashGridState(prevTabKey, untrack(currentGridState));
   });
   $effect(() => {
     // Rows always re-seed (edits re-query, not patch in place); a new result of the SAME tab + shape carries its drafts by key (pending-carry.ts).
-    const scope = untrack(() => carryScope(statement, ranNode, connectionId)), moved = (tabKey ?? null) === prevTabKey && resultProp !== shownResult ? untrack(() => carryOrDrop(flow, liveRows, colKey === prevColKey && scope === shownScope)) : null;
+    const scope = untrack(() => carryScope(statement, ranNode, connectionId)), moved = (tabKey ?? null) === prevTabKey && resultProp !== shownResult ? untrack(() => carryOrDrop(flow, liveRows, colKey === prevColKey && scope === shownScope && shownTarget?.() !== false)) : null;
     liveRows = result ? (mini ? result.rows.slice(0, MINI_MAX) : result.rows) : [];
     // A different query tab: park the outgoing tab's sort/search/filters and
     // un-applied edits, and bring back the incoming tab's (when its result is
     // still the one they were made on) — never carry one tab's onto another.
     const key = tabKey ?? null;
-    // Viewing a tab keeps its result resident (least-recently-VIEWED goes first).
+    shownTarget = key ? untrack(() => database.tab?.ranCurrent) : undefined;
     if (key) resultBudget.touch(key);
     if (key !== prevTabKey) {
       if (prevTabKey) stashGridState(prevTabKey, untrack(currentGridState));
@@ -836,7 +836,7 @@
       ? accessChild
       : databaseAccessChild(connectionId === database.selectedConnId ? ranNode : undefined),
   );
-  const canModify = $derived(!!connectionId && resourceAccess.can('connection',connectionId,'db_data','database','edit',editAccessChild));
+  const canModify = $derived(!!connectionId && (!tabKey || database.tab?.ranCurrent?.() !== false) && resourceAccess.can('connection',connectionId,'db_data','database','edit',editAccessChild));
   const canExport = $derived(!!connectionId && resourceAccess.can('connection',connectionId,'db_export','database','view',accessChild));
   $effect(()=>{if(connectionId)void resourceAccess.load('connection',connectionId,accessChild);});
   $effect(()=>{if(connectionId&&editAccessChild!==accessChild&&editAccessChild!==undefined)void resourceAccess.load('connection',connectionId,editAccessChild);});
@@ -1395,8 +1395,8 @@
   let showExportDialog = $state(false);
 
   function openExportDialog(): void {
-    if (!canExport) return;
-    showExportDialog = true;
+    if (tabKey && database.tab?.ranCurrent?.() === false) return void toasts.info('Connection settings changed. Run the query again before exporting.');
+    if (canExport) showExportDialog = true;
   }
 
   // Paste the query + result rows into the running agent's input (bracketed
@@ -1928,7 +1928,7 @@
           <span class="pager">
             <button class="pg-btn" disabled={offset <= 0} onclick={() => database.runPage(-1)} title="Previous page" aria-label="Previous page"><Icon name="chevronLeft" size={12} />Prev</button>
             <input dir="ltr" class="pg-num mono" inputmode="numeric" size="3" value={Math.floor(offset / pageSize) + 1} aria-label="Page" title="Page: type a number, then Enter"
-              onkeydown={(e) => { const p = Number.parseInt(e.currentTarget.value, 10); if (e.key === 'Enter' && p >= 1) void (e.preventDefault(), database.runPage(p - 1 - Math.floor(offset / pageSize))); }} />
+              onkeydown={(e) => { const p = Number(e.currentTarget.value); if (e.key === 'Enter' && Number.isSafeInteger(p) && p >= 1) void (e.preventDefault(), database.runPage({ page: p })); }} />
             <span class="pg-range mono">rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
             <button class="pg-btn" disabled={!hasNextPage} onclick={() => database.runPage(1)} title="Next page" aria-label="Next page">Next<Icon name="chevronRight" size={12} /></button>
             {#if !hasOrderBy}<span class="pg-unordered" title="Without an ORDER BY, row order can shift between pages">unordered</span>{/if}

@@ -352,7 +352,8 @@
   async function resolveConflict(): Promise<string | null> {
     let latest: DesignVersion | null = null;
     try {
-      latest = (await api.listVersions(id, { limit: 1 }))[0] ?? null;
+      // Agent side versions can have a higher sequence than the writable head.
+      latest = (await api.getArtifact(id)).head;
     } catch {
       /* unknown author */
     }

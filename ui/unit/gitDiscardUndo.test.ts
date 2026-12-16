@@ -13,7 +13,8 @@ function harness(backup?: string) {
   const pushed: { action?: { label: string; run: () => Promise<void> } }[] = [];
   const statuses: unknown[] = [];
   const fns = componentFunctions(WIP, ['discardPaths'], {
-    repoId: 'r1',
+    repoId: 'r1', alive: true, branchName: 'main',
+    git: { setStatus: () => {} },
     confirmer: { ask: async () => true },
     discardConfirm,
     status: { changes: [] },
@@ -31,7 +32,7 @@ function harness(backup?: string) {
     },
     toasts: { push: (_l: string, _t: string, _b: unknown, _ms: number, opts: { action?: never }) => pushed.push(opts), error: () => {}, info: () => {} },
   });
-  return { discardPaths: fns.discardPaths as (p: string[], l: string, s: string) => Promise<void>, posts, pushed, statuses };
+  return { state: fns, discardPaths: fns.discardPaths as (p: string[], l: string, s: string) => Promise<void>, posts, pushed, statuses };
 }
 
 test('Undo applies the backup stash', async () => {
@@ -48,4 +49,23 @@ test('no backup, no Undo', async () => {
   const h = harness();
   await h.discardPaths(['a.txt'], 'a.txt', 'staged');
   assert.equal(h.pushed[0].action, undefined);
+});
+
+test('discard confirmation cannot move to a different checkout or branch', async () => {
+  for (const change of [{ repoId: 'r2' }, { branchName: 'other' }, { alive: false }]) {
+    const h = harness();
+    const done = h.discardPaths(['src/new/'], 'src/new/', 'staged');
+    Object.assign(h.state, change);
+    await done;
+    assert.deepEqual(h.posts, []);
+  }
+});
+
+test('a later Undo still targets the original repository without overwriting the active panel', async () => {
+  const h = harness('d'.repeat(40));
+  await h.discardPaths(['logs/'], 'logs/', 'staged');
+  h.state.repoId = 'r2';
+  await h.pushed[0].action!.run();
+  assert.deepEqual(h.posts[1], { url: '/repos/r1/stash', body: { op: 'apply', sha: 'd'.repeat(40) } });
+  assert.equal(h.statuses.length, 1);
 });

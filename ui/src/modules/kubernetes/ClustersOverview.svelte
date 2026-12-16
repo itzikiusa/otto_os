@@ -122,7 +122,7 @@
       <Icon name="gauge" size={12} /> Monitor
     </button>
     {/if}
-    <button class="icon-btn" data-icon="refresh" data-label="Refresh clusters" data-overflow="1" onclick={() => void k8s.loadClusters()} title="Refresh" aria-label="Refresh clusters">
+    <button class="icon-btn" data-icon="refresh" data-label="Refresh clusters" data-overflow="1" onclick={() => void k8s.loadClusters(true)} title="Refresh" aria-label="Refresh clusters">
       <Icon name="refresh" size={14} />
     </button>
     {#if isAdmin && k8s.clusters.length > 0}

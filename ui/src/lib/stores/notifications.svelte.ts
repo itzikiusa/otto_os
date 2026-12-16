@@ -498,27 +498,37 @@ class NotificationStore {
     if (ids.length) await this.markManyRead(ids);
   }
 
+  // Only roll back the objects we changed. Even a snapshot of the same
+  // revision may already reflect a successful read from another window.
+  private optimisticRead(ids?: string[]) {
+    const selected = ids && new Set(ids);
+    const flipped = new Map<Notice, Notice>();
+    const next = this.notices.map(n => {
+      if (n.read || (selected && !selected.has(n.id))) return n;
+      const optimistic = { ...n, read: true };
+      flipped.set(optimistic, n);
+      return optimistic;
+    });
+    if (!flipped.size) return null;
+    this.notices = next;
+    return {
+      ids: [...flipped.values()].map(n => n.id),
+      rollback: () => { this.notices = this.notices.map(n => flipped.get(n) ?? n); },
+    };
+  }
+
   async markRead(id: string): Promise<void> {
-    const target = this.notices.find((n) => n.id === id);
-    if (!target || target.read) return;
-    this.notices = this.notices.map((n) => (n.id === id ? { ...n, read: true } : n));
-    try {
-      await api.post(`/notifications/${id}/read`);
-    } catch {
-      this.notices = this.notices.map((n) => (n.id === id ? { ...n, read: false } : n));
-    }
+    const change = this.optimisticRead([id]);
+    if (!change) return;
+    try { await api.post(`/notifications/${id}/read`); }
+    catch { change.rollback(); }
   }
 
   async markAllRead(): Promise<void> {
-    const flipped = new Set(this.notices.filter((n) => !n.read).map((n) => n.id));
-    if (flipped.size === 0) return;
-    this.notices = this.notices.map((n) => (flipped.has(n.id) ? { ...n, read: true } : n));
-    try {
-      await api.post('/notifications/read-all');
-    } catch {
-      // Restore only the entries we flipped, preserving newer notices ingested while pending.
-      this.notices = this.notices.map((n) => (flipped.has(n.id) ? { ...n, read: false } : n));
-    }
+    const change = this.optimisticRead();
+    if (!change) return;
+    try { await api.post('/notifications/read-all'); }
+    catch { change.rollback(); }
   }
 
   /** Mark every notice this client currently holds as read — what the open
@@ -535,62 +545,67 @@ class NotificationStore {
    *  ONE request + one `notifications_changed` broadcast (perf §15 N4). */
   async markManyRead(ids: string[]): Promise<void> {
     const epoch = this.identityEpoch;
-    const selected = new Set(ids);
-    const want = new Map(this.notices.filter(n => selected.has(n.id) && !n.read).map(n => [n.id, n.created_at]));
-    if (want.size === 0) return;
-    this.notices = this.notices.map((n) => (want.has(n.id) ? { ...n, read: true } : n));
+    const change = this.optimisticRead(ids);
+    if (!change) return;
     try {
-      const result = await api.post<BulkNoticeResult>('/notifications/read', { ids: [...want.keys()] });
-      if (epoch !== this.identityEpoch || !(result?.changed < want.size)) return;
+      const result = await api.post<BulkNoticeResult>('/notifications/read', { ids: change.ids });
+      if (epoch !== this.identityEpoch || !(result?.changed < change.ids.length)) return;
       // A bulk response can skip a global or inaccessible notice. It only
       // provides a count, so restore our revisions and reconcile from source.
     } catch {
       if (epoch !== this.identityEpoch) return;
-      this.notices = this.notices.map(n => want.get(n.id) === n.created_at ? { ...n, read: false } : n);
+      change.rollback();
       return;
     }
-    this.notices = this.notices.map(n => want.get(n.id) === n.created_at ? { ...n, read: false } : n);
+    change.rollback();
     await this.load();
   }
 
   /** Dismiss a group of notices (a grouped session row) in ONE request. */
   async dismissMany(ids: string[]): Promise<void> {
+    const epoch = this.identityEpoch;
     const drop = new Set(ids);
-    const prev = this.notices;
-    const back = prev.filter((n) => drop.has(n.id));
+    const back = this.notices.filter((n) => drop.has(n.id));
     if (back.length === 0) return;
     this.notices = this.notices.filter((n) => !drop.has(n.id));
     try {
-      await api.post<BulkNoticeResult>('/notifications/dismiss', { ids: back.map((n) => n.id) });
+      const result = await api.post<BulkNoticeResult>('/notifications/dismiss', { ids: back.map(n => n.id) });
+      if (epoch !== this.identityEpoch || !(result?.changed < back.length)) return;
     } catch {
-      // Nothing was removed (one statement): put the group back.
-      const kept = new Set(this.notices.map((n) => n.id));
-      this.notices = [...back.filter((n) => !kept.has(n.id)), ...this.notices].sort(newestFirst);
+      if (epoch === this.identityEpoch) this.restoreDismissed(back);
+      return;
     }
+    // A shared notice can be skipped. Reconcile the count-only reply as for reads.
+    this.restoreDismissed(back);
+    await this.load();
+  }
+
+  private restoreDismissed(rows: Notice[]): void {
+    const kept = new Set(this.notices.map(n => n.id));
+    this.notices = capNotices([...rows.filter(n => !kept.has(n.id)), ...this.notices].sort(newestFirst));
   }
 
   async dismiss(id: string): Promise<void> {
+    const epoch = this.identityEpoch;
     const removed = this.notices.find((n) => n.id === id);
     if (!removed) return;
     this.notices = this.notices.filter((n) => n.id !== id);
     try {
       await api.del(`/notifications/${id}`);
     } catch {
-      if (!this.notices.some((n) => n.id === id)) {
-        this.notices = capNotices([removed, ...this.notices].sort(newestFirst));
-      }
+      if (epoch === this.identityEpoch) this.restoreDismissed([removed]);
     }
   }
 
   async clear(): Promise<void> {
+    const epoch = this.identityEpoch;
     if (this.notices.length === 0) return;
     const removed = this.notices;
     this.notices = [];
     try {
       await api.del('/notifications');
     } catch {
-      const kept = new Set(this.notices.map((n) => n.id));
-      this.notices = capNotices([...removed.filter((n) => !kept.has(n.id)), ...this.notices].sort(newestFirst));
+      if (epoch === this.identityEpoch) this.restoreDismissed(removed);
     }
   }
 

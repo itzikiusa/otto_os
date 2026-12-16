@@ -355,6 +355,11 @@ impl<W: Write> ExportSink<W> {
 /// Write an already-guarded text cell into `out` with CSV/TSV escaping and zero
 /// intermediate `String` allocations.
 fn write_escaped_str(out: &mut Vec<u8>, s: &str, format: ExportFormat) {
+    if s.is_empty() {
+        // An unquoted empty field represents NULL to the delimited importer.
+        out.extend_from_slice(br#""""#);
+        return;
+    }
     match format {
         ExportFormat::Csv | ExportFormat::CsvWithNames => {
             let needs_quote = s
@@ -377,6 +382,11 @@ fn write_escaped_str(out: &mut Vec<u8>, s: &str, format: ExportFormat) {
         }
         // TabSeparated escapes, as ClickHouse writes them; the import reads them back.
         ExportFormat::Tsv | ExportFormat::TsvWithNames => {
+            // A leading quote would start an RFC-style quoted field in the
+            // importer. Escape it while retaining TabSeparated line escapes.
+            if s.starts_with('"') {
+                out.push(b'\\');
+            }
             for &b in s.as_bytes() {
                 match b {
                     b'\t' => out.extend_from_slice(b"\\t"),
@@ -535,10 +545,12 @@ impl ExportWriter {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             match self {
-                Self::Channel { buf, tx } if !buf.is_empty() => {
+                // A successful empty export must still create a staging file.
+                // Drivers that fail before writing drop the channel without
+                // closing it, leaving any existing destination untouched.
+                Self::Channel { buf, tx } => {
                     tx.send(std::mem::take(buf)).await.map_err(|_| closed())
                 }
-                Self::Channel { .. } => Ok(()),
                 Self::Direct(w) => w.flush(),
                 Self::Masked(inner) => inner.close().await,
             }
@@ -1013,6 +1025,31 @@ mod tests {
             &[vec![json!(true), json!(3.5)]],
         );
         assert_eq!(out, "x\ty\ntrue\t3.5\n");
+    }
+
+    #[test]
+    fn delimited_export_preserves_empty_strings_and_nulls() {
+        use crate::import::{parse_rows, ImportFormat};
+        for (export, import) in [
+            (ExportFormat::CsvWithNames, ImportFormat::Csv),
+            (ExportFormat::TsvWithNames, ImportFormat::Tsv),
+        ] {
+            let rows = vec![vec![json!(""), json!(null)], vec![json!(null), json!("")]];
+            let (out, _) = render(export, &cols(&["a", "b"]), &rows);
+            assert_eq!(parse_rows(import, out.as_bytes()).unwrap().rows, rows);
+        }
+    }
+
+    #[test]
+    fn tsv_export_preserves_leading_quotes_and_row_boundaries() {
+        let rows = vec![
+            vec![json!("\"title\""), json!("\"open\tline\n\\n")],
+            vec![json!("\"\""), json!("next")],
+        ];
+        let (out, _) = render(ExportFormat::TsvWithNames, &cols(&["a", "b"]), &rows);
+        let back =
+            crate::import::parse_rows(crate::import::ImportFormat::Tsv, out.as_bytes()).unwrap();
+        assert_eq!(back.rows, rows);
     }
 
     // --- JSON / NDJSON --------------------------------------------------------

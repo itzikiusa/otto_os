@@ -61,9 +61,10 @@
   });
   // Reconnect replaces the session: on a live one, ask like closing the tab does.
   async function reconnect(): Promise<void> {
+    const original = sessionId;
     const q = sshCloseQuestion(tab, liveness);
     if (q && !(await confirmer.ask(q, { title: 'Reconnect?', confirmLabel: 'Reconnect', danger: true }))) return;
-    onreconnect();
+    if (sessionId === original) onreconnect();
   }
 </script>
 

@@ -3,7 +3,7 @@
   // Streams frames over `WS /ws/simulators/{id}/stream` (binary envelope via
   // `decodeSimFrame`), routes capability-gated tap/swipe/text/key/rotate/
   // appearance/open-URL actions, and offers a collapsible live log tail.
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
@@ -62,6 +62,8 @@
   let canDrive = $state(true);
   let fps = $state(5);
   let busy = $state(false);
+  let alive = true;
+  onDestroy(() => { alive = false; });
   let showTextBar = $state(false);
   let textInput = $state('');
   let textInputEl = $state<HTMLInputElement | null>(null);
@@ -93,8 +95,8 @@
 
   let pointerStart: { clientX: number; clientY: number; norm: { x: number; y: number }; t: number } | null = null;
 
-  function sendStream(msg: SimStreamClientMsg): void {
-    streamHandle?.send(msg);
+  function sendStream(msg: SimStreamClientMsg): boolean {
+    return streamHandle?.send(msg) ?? false;
   }
 
   function draw(): void {
@@ -131,6 +133,7 @@
 
   function disconnectStream(): void {
     gen++;
+    pointerStart = null;
     pendingFrame = null;
     const h = streamHandle;
     streamHandle = null;
@@ -171,15 +174,14 @@
         },
         onClosed: (reason) => {
           if (mine !== gen) return;
-          streamState = 'idle';
+          disconnectStream();
           streamError = reason;
         },
         onClose: () => {
           if (mine !== gen) return;
-          streamHandle = null;
-          if (streamState === 'live' || streamState === 'connecting') {
-            streamState = 'idle';
-          }
+          const failed = streamState === 'error';
+          disconnectStream(); // Also invalidate any frame still decoding.
+          if (failed) streamState = 'error';
         },
       },
     );
@@ -190,6 +192,12 @@
   // `ondevicechange` (e.g. hello/state frames) don't tear down the live WS.
   const deviceId = $derived(device.id);
   const propBooted = $derived(device.state === 'booted');
+  $effect(() => {
+    void deviceId;
+    clearLogs();
+    textInput = '';
+    showTextBar = false;
+  });
   $effect(() => {
     const id = deviceId;
     const isBooted = propBooted;
@@ -264,6 +272,11 @@
       logFlushRaf = null;
     }
     pendingLogs = [];
+  }
+
+  function clearLogs(): void {
+    cancelPendingLogs();
+    logs = [];
   }
 
   // Optional live logs WebSocket. Keyed strictly on primitive id/capability
@@ -390,7 +403,9 @@
     busy = true;
     try {
       // The parent's device prop flips to booted, so the stream effect connects.
-      const updated = await simulatorsApi.boot(dev.id, { wait: true });
+      const id = dev.id;
+      const updated = await simulatorsApi.boot(id, { wait: true });
+      if (!alive || deviceId !== id) return;
       liveDevice = updated;
       ondevicechange?.(updated);
       toasts.success('Simulator ready', updated.name);
@@ -405,8 +420,11 @@
     if (busy) return;
     busy = true;
     try {
-      const updated = await simulatorsApi.restart(dev.id, { wait: true });
+      const id = dev.id;
+      const updated = await simulatorsApi.restart(id, { wait: true });
+      if (!alive || deviceId !== id) return;
       disconnectStream(); // only now: a failed restart keeps the still-running device's stream
+      logRetrySeq++;
       liveDevice = updated;
       ondevicechange?.(updated);
       if (updated.state === 'booted' && updated.capabilities.stream) connectStream(updated.id);
@@ -422,10 +440,15 @@
     if (busy) return;
     busy = true;
     try {
-      const updated =
-        dev.platform === 'ios'
-          ? await simulatorsApi.boot(dev.id, { wait: false, open_gui: true })
-          : await simulatorsApi.restart(dev.id, { wait: true, headless: false });
+      const { id, platform } = dev;
+      const updated = platform === 'ios'
+        ? await simulatorsApi.boot(id, { wait: false, open_gui: true })
+        : await simulatorsApi.restart(id, { wait: true, headless: false });
+      if (!alive || deviceId !== id) return;
+      if (platform === 'android') {
+        disconnectStream();
+        logRetrySeq++;
+      }
       liveDevice = updated;
       ondevicechange?.(updated);
       if (updated.state === 'booted' && updated.capabilities.stream && streamState !== 'live') connectStream(updated.id);
@@ -468,7 +491,9 @@
     if (busy) return;
     busy = true;
     try {
-      const updated = await simulatorsApi.shutdown(dev.id);
+      const id = dev.id;
+      const updated = await simulatorsApi.shutdown(id);
+      if (!alive || deviceId !== id) return;
       liveDevice = updated;
       ondevicechange?.(updated);
       disconnectStream();
@@ -497,7 +522,9 @@
   async function doRotate(): Promise<void> {
     const next: Exclude<SimOrientation, 'unknown'> = dev.orientation === 'landscape' ? 'portrait' : 'landscape';
     try {
-      await simulatorsApi.setOrientation(dev.id, { orientation: next });
+      const id = dev.id;
+      await simulatorsApi.setOrientation(id, { orientation: next });
+      if (!alive || deviceId !== id) return;
       liveDevice = { ...dev, orientation: next };
       if (streamState === 'live') sendStream({ type: 'snapshot' });
     } catch (e) {
@@ -508,7 +535,9 @@
   async function doToggleAppearance(): Promise<void> {
     const next: SimAppearance = dev.appearance === 'dark' ? 'light' : 'dark';
     try {
-      await simulatorsApi.setAppearance(dev.id, { appearance: next });
+      const id = dev.id;
+      await simulatorsApi.setAppearance(id, { appearance: next });
+      if (!alive || deviceId !== id) return;
       liveDevice = { ...dev, appearance: next };
       if (streamState === 'live') sendStream({ type: 'snapshot' });
     } catch (e) {
@@ -518,8 +547,9 @@
 
   async function doSendKey(key: string): Promise<void> {
     try {
-      if (streamState === 'live') sendStream({ type: 'key_event', key });
-      else await simulatorsApi.input(dev.id, { type: 'key_event', key });
+      if (streamState === 'live') {
+        if (!sendStream({ type: 'key_event', key })) throw new Error('Reconnect to the simulator and try again.');
+      } else await simulatorsApi.input(dev.id, { type: 'key_event', key });
     } catch (e) {
       toastError('Couldn’t send key', e);
     }
@@ -531,9 +561,11 @@
     if (textInput.length === 0) return;
     const t = textInput;
     try {
-      if (streamState === 'live') sendStream({ type: 'text', text: t });
-      else await simulatorsApi.input(dev.id, { type: 'text', text: t });
-      textInput = '';
+      const id = dev.id;
+      if (streamState === 'live') {
+        if (!sendStream({ type: 'text', text: t })) throw new Error('Reconnect to the simulator and try again.');
+      } else await simulatorsApi.input(id, { type: 'text', text: t });
+      if (alive && deviceId === id && textInput === t) textInput = '';
     } catch (e) {
       toastError('Couldn’t type text', e);
     }
@@ -541,12 +573,13 @@
 
   async function doScreenshot(): Promise<void> {
     try {
-      const blobUrl = await simulatorsApi.screenshotBlobUrl(dev.id, 'png');
+      const { id, name } = dev;
+      const blobUrl = await simulatorsApi.screenshotBlobUrl(id, 'png');
       downloadBlobUrl(
         blobUrl,
-        `otto-sim-${dev.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}.png`,
+        `otto-sim-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}.png`,
       );
-      toasts.success('Simulator screenshot saved', dev.name);
+      toasts.success('Simulator screenshot saved', name);
     } catch (e) {
       toastError('Couldn’t capture simulator screenshot', e);
     }
@@ -701,7 +734,7 @@
       status={logStatus}
       error={logError}
       onretry={() => (logRetrySeq += 1)}
-      onclear={() => (logs = [])}
+      onclear={clearLogs}
     />
   {/if}
 </section>

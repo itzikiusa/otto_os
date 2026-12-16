@@ -188,7 +188,7 @@ export function pageKeyOf(parts: readonly string[]): string | null {
   if (light && knownRoute(m) && !lightRouteAllowed(m)) return ROUTE_GATE;
   const key = m;
   // A known non-page route (`projects` redirects) keeps the old Agents fallback.
-  if (!(key in LOADERS) || key === ROUTE_GATE) return knownRoute(m) ? 'agents' : ROUTE_GATE;
+  if (!Object.hasOwn(LOADERS, key) || key === ROUTE_GATE) return knownRoute(m) ? 'agents' : ROUTE_GATE;
   return routeLocked(parts) ? ROUTE_GATE : key;
 }
 
@@ -224,7 +224,7 @@ export function loadPage(key: string): Promise<PageComponent> {
   let p = pending.get(key);
   if (!p) {
     const load = LOADERS[key];
-    if (!load) return Promise.reject(new Error(`no page "${key}"`));
+    if (!Object.hasOwn(LOADERS, key) || !load) return Promise.reject(new Error(`no page "${key}"`));
     failed.delete(key);
     const measured = startMeasurement('ui.chunk', key);
     p = load().then(
@@ -272,7 +272,7 @@ export function prepareRoute(parts: readonly string[]): Promise<void> | null {
 // ── background prefetch ─────────────────────────────────────────────────────
 
 export function canPrefetch(key: string): boolean {
-  return key in LOADERS && key !== 'snip' && key !== 'plugin';
+  return Object.hasOwn(LOADERS, key) && key !== 'snip' && key !== 'plugin';
 }
 
 // Route rendering tolerates unknown capabilities while booting. Speculative

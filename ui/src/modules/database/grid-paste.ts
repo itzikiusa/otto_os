@@ -23,6 +23,8 @@ export function parseTsv(text: string, quoting = true): (string | null)[][] {
   let quoted = false;
   let cells = 0;
   const endField = (): void => {
+    if (rows.length >= PASTE_MAX_ROWS || ++cells > PASTE_MAX_CELLS)
+      throw new RangeError(`The clipboard holds more than ${PASTE_MAX_ROWS.toLocaleString()} rows or ${PASTE_MAX_CELLS.toLocaleString()} cells`);
     row.push((f === '' || f === 'NULL') && !quoted ? null : f);
     [f, start, quoted] = ['', true, false];
   };
@@ -45,10 +47,7 @@ export function parseTsv(text: string, quoting = true): (string | null)[][] {
       if (ch === '\r' && text[i + 1] === '\n') i++;
       endField();
       rows.push(row);
-      cells += row.length;
       row = [];
-      if (rows.length > PASTE_MAX_ROWS || cells > PASTE_MAX_CELLS)
-        throw new RangeError(`The clipboard holds more than ${PASTE_MAX_ROWS.toLocaleString()} rows or ${PASTE_MAX_CELLS.toLocaleString()} cells`);
     } else [f, start] = [f + ch, false];
   }
   if (!start || row.length) {
@@ -61,6 +60,8 @@ export function parseTsv(text: string, quoting = true): (string | null)[][] {
 /** The grid's last single-cell copy (C-288): its clipboard text can't tell
  *  NULL from '' (both are empty), so the value is kept beside it. */
 let copied: { text: string; value: string | null } | null = null;
+/** A range may have the same text as an earlier single cell containing a tab. */
+export function forgetCopy(): void { copied = null; }
 export function rememberCopy(text: string, value: string | null): void {
   copied = { text, value };
 }
@@ -98,7 +99,8 @@ export function planPaste(
   for (let r = area.r0; r <= area.r1; r++) {
     if (r >= nRows) { plan.rowsLeft = area.r1 - r + 1; break; }
     const src = one ? block[0] : block[r - area.r0];
-    for (let c = area.c0; c <= area.c1; c++) {
+    const end = one ? area.c1 : area.c0 + src.length - 1;
+    for (let c = area.c0; c <= end; c++) {
       const value = one ? src[0] : src[c - area.c0];
       if (value === undefined) continue;
       if (c >= nCols) plan.clipped++;

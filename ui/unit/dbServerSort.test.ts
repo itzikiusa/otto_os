@@ -98,3 +98,12 @@ test('serverSortSql appends the primary key as a tie-breaker', () => {
   assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 0, 'asc', 'mysql', [], ['id']), 'SELECT * FROM t\nORDER BY `id` ASC', 'sorting on the key adds nothing');
   assert.equal(serverSortSql('SELECT * FROM t', 'SELECT * FROM t', cols, 1, 'asc', 'mysql', [], ['a b']), 'SELECT * FROM t\nORDER BY `status` ASC', 'an unusual key name drops only the tie-breaker');
 });
+
+test('server sort refuses compound or ambiguous statements and respects dollar quotes', () => {
+  for (const sql of [
+    'SELECT * FROM a EXCEPT SELECT * FROM b',
+    'SELECT * FROM a INTERSECT SELECT * FROM b',
+    'SELECT * FROM t ORDER /* existing */ BY a',
+    'SELECT * FROM t WHERE x = $$ ORDER BY y $$',
+  ]) assert.equal(withServerOrder(sql, 'a', 'asc', 'postgres'), null, sql);
+});

@@ -60,7 +60,7 @@ test('tail failures retain the buffer and cursors, clear new count and recover o
   let fail=true;
   const original={messages:[{partition:0,offset:10}],partitions:[],truncated:false};
   const context=componentFunctions('../src/modules/brokers/TopicDetail.svelte', ['consumeWithTail', 'readMessages'], {
-    reads:new AbortController(),tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
+    reads:new AbortController(),autoPoll:true,tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
     tailAdded:4,tailError:null,tailLastSuccess:123,tailSeq:0,
     consuming:false,partition:'',decode:true,maskPayloads:false,result:original,
     lastReq:null,keyFilter:'',valueFilter:'',updateTailOffsets(){},
@@ -93,7 +93,7 @@ test('a late tail response cannot revive another topic buffer or failure state',
   const pending=new Promise(resolve=>{release=resolve;});
   let url='/old';
   const context=componentFunctions('../src/modules/brokers/TopicDetail.svelte',['consumeWithTail', 'readMessages'],{
-    reads:new AbortController(),tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
+    reads:new AbortController(),autoPoll:true,tailOffsets:new Map([[0,10]]),tailSeededPartition:null,detail:null,tailPaused:false,tailCoversSelection,
     tailAdded:0,tailError:null,tailLastSuccess:null,tailSeq:0,
     consuming:false,partition:'',decode:true,maskPayloads:false,result:null,
     lastReq:null,keyFilter:'',valueFilter:'',updateTailOffsets(){},

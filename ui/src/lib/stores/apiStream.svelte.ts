@@ -162,6 +162,13 @@ class ApiStreamStore {
     this.activeTabId = tabId;
     this.currentKey = key;
 
+    this.openRelay({ workspaceId, tabId, kind, request });
+  }
+
+  /** Retry an existing slot without switching the foreground composer to it. */
+  private openRelay(last: LastConnect): void {
+    const { workspaceId, tabId, kind, request } = last;
+    const key = tabId ?? DEFAULT_TAB;
     // Tear down any previous socket owned by this same tab first.
     const prev = this.slots.get(key);
     if (prev) this.closeSocket(prev);
@@ -169,7 +176,6 @@ class ApiStreamStore {
     // Enforce bounded concurrency (max MAX_OPEN_STREAMS live streams).
     this.evictOldestActiveIfFull(key);
 
-    const last: LastConnect = { workspaceId, tabId, kind, request };
     const slot = new StreamSlot(workspaceId, key, kind, ++this.openSeq, last);
     this.slots.set(key, slot);
     this.touch();
@@ -364,7 +370,7 @@ class ApiStreamStore {
     if (!(await confirmNewHost(host))) return;
     // The person started, stopped, or closed this tab's stream meanwhile — don't revive it.
     if (this.slots.get(slot.tabId) !== slot || slot.last !== last) return;
-    this.connect(last.workspaceId, last.kind, { ...last.request, confirm_new_host: true }, last.tabId);
+    this.openRelay({ ...last, request: { ...last.request, confirm_new_host: true } });
   }
 
   private push(slot: StreamSlot, item: Omit<StreamItem, 't'>): void {

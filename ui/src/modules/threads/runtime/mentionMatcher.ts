@@ -2,6 +2,7 @@
 // unified file + agent list builder, and user-bubble context parser.
 // Zero Svelte/DOM runtime imports so `node --test` runs directly against it.
 
+import { unescapeHtml } from '../../../lib/html.ts';
 import type { AskOption } from './askAgents';
 
 export type MentionFilterMode = 'all' | 'files' | 'agents';
@@ -373,12 +374,10 @@ export function buildUnifiedMentionResults(opts: {
 }
 
 const IDE_CTX_BLOCK_RE = /<ide_context\b[^>]*>[\s\S]*?<\/ide_context>\s*/gi;
-const IDE_ITEM_TAG_RE = /<(item|selection|file|symbol|diagnostic|test_failure|debug_frame|run_output)\b([^>]*)>/gi;
+// Consume each IDE context body so markup in a code snippet cannot become a badge.
+const IDE_ITEM_TAG_RE = /<(context)\b([^>]*)>[\s\S]*?<\/context>|<(item|selection|file|symbol|diagnostic|test_failure|debug_frame|run_output)\b([^>]*)>/gi;
 const ATTR_KV_RE = /(\w+)="([^"]*)"/g;
 const FILE_CTX_SECTION_RE = /\n*---\s*(File|Folder)\s+context:\s*(.+?)\s*---\n(?:File|Folder)\s+path:\s*([^\n]+)(?:\n\n(?!---\s*(?:File|Folder|Diff|Review)\s+(?:context|conversation):)[\s\S]*?(?=\n+---\s*(?:File|Folder|Diff|Review)\s+(?:context|conversation):|$))?/g;
-
-const decodeXmlAttr = (s: string): string =>
-  s.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
 export interface ParsedUserMessageWithBadges {
   badges: ParsedContextBadge[];
@@ -402,11 +401,11 @@ function parseUserMessageUncached(raw: string): ParsedUserMessageWithBadges {
     let matchedAny = false;
     for (const itemMatch of block.matchAll(IDE_ITEM_TAG_RE)) {
       matchedAny = true;
-      const rawTag = itemMatch[1].toLowerCase();
+      const rawTag = (itemMatch[1] ?? itemMatch[3]).toLowerCase();
       const attrs: Record<string, string> = {};
-      for (const kv of itemMatch[2].matchAll(ATTR_KV_RE)) attrs[kv[1]] = decodeXmlAttr(kv[2]);
-      const kind = (rawTag === 'item' ? attrs.kind || 'file' : rawTag) as ParsedContextBadge['kind'];
-      const line = attrs.lines ? Number(attrs.lines.split('-')[0]) || undefined : Number(attrs.line) || undefined;
+      for (const kv of (itemMatch[2] ?? itemMatch[4]).matchAll(ATTR_KV_RE)) attrs[kv[1]] = unescapeHtml(kv[2]);
+      const kind = (rawTag === 'item' || rawTag === 'context' ? attrs.kind || 'file' : rawTag) as ParsedContextBadge['kind'];
+      const line = attrs.lines ? Number(attrs.lines.split('-')[0]) || undefined : Number(attrs.start_line ?? attrs.line) || undefined;
       const label =
         attrs.label ||
         (attrs.path ? `@${baseName(attrs.path)}${attrs.lines ? `:L${attrs.lines}` : ''}` : kind);

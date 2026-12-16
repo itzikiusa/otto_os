@@ -71,3 +71,45 @@ test('declining a commit prompt is neutral even after an earlier failure', async
   assert.equal(ctx.subject, 'feat: x');
   assert.deepEqual(errors, []);
 });
+
+test('changing checkout while materializing the virtual selection stops before commit', async () => {
+  const { ctx, errors } = harness(false);
+  ctx.virtualAll = true;
+  ctx.inStaged = [{ path: 'a' }];
+  ctx.git.stage = async () => ({ branch: 'other' });
+  let calls = 0;
+  ctx.git.commit = async () => { calls++; return { sha: 'abc', status: {} }; };
+  await ctx.commit();
+  assert.equal(calls, 0);
+  assert.ok(ctx.commitError || errors.length);
+});
+
+test('commit options are captured before virtual staging, including Undo eligibility', async () => {
+  const { ctx } = harness(false);
+  ctx.virtualAll = true;
+  ctx.inStaged = [{ path: 'a' }];
+  ctx.git.stage = async () => ({ branch: 'feature' });
+  let sent: any, undo: any;
+  ctx.git.commit = async (_id: string, body: unknown) => { sent = body; return { sha: 'abc', status: {} }; };
+  ctx.toasts.push = (...args: unknown[]) => { undo = args.at(-1); };
+  const pending = ctx.commit();
+  ctx.amend = true;
+  ctx.signOn = true;
+  await pending;
+  assert.equal(sent.amend, false);
+  assert.equal(sent.sign, undefined);
+  assert.equal(undo.action.label, 'Undo');
+});
+
+test('a late success preserves the new branch’s failure, selection and amend state', async () => {
+  const { ctx } = harness(false);
+  const pending = ctx.commit();
+  ctx.branchName = 'other';
+  ctx.selectedPath = 'b';
+  ctx.commitError = 'other failure';
+  ctx.amend = true;
+  await pending;
+  assert.equal(ctx.selectedPath, 'b');
+  assert.equal(ctx.commitError, 'other failure');
+  assert.equal(ctx.amend, true);
+});

@@ -686,6 +686,7 @@ export type TriggerKind = 'schedule' | 'webhook' | 'event' | 'chat';
 
 /** A workflow trigger row from the database. */
 export interface WorkflowTrigger {
+  revision?: number; // Settings revision for optimistic updates on supported daemons.
   id: Id;
   workflow_id: Id;
   kind: TriggerKind;

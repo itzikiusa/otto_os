@@ -99,3 +99,30 @@ test('local reading keeps styles and whitespace across soft wraps, omits conceal
     assert.equal(readingRuns(t, 2).map(r => r.text).join(''), 'last');
   } finally { t.dispose(); }
 });
+
+test('wide glyph wrapped to the next row leaves no artificial space in a transcript', async () => {
+  const t = new XTerm({ cols: 8, rows: 4, allowProposedApi: true });
+  try {
+    const text = '1234567中ABCDE\r\n1234567 中ABCDE';
+    await write(t, text);
+    assert.equal(terminalText(t), text.replace('\r\n', '\n'));
+  } finally { t.dispose(); }
+});
+
+test('selection after a wrapped wide glyph survives replay at a different column count', async () => {
+  const t = new XTerm({ cols: 8, rows: 4, allowProposedApi: true });
+  try {
+    const text = '1234567中ABCDE';
+    await write(t, text);
+    let selected = 'ABC';
+    t.getSelectionPosition = () => ({start: {x: 2, y: 1}, end: {x: 5, y: 1}});
+    t.getSelection = () => selected;
+    t.select = (x, y, length) => { selected = t.buffer.active.getLine(y)!.translateToString(true, x, x + length); };
+    t.clearSelection = () => { selected = ''; };
+    const restore = captureReading(t);
+    t.reset(); t.resize(16, 4); selected = '';
+    await write(t, text);
+    restore?.();
+    assert.equal(selected, 'ABC');
+  } finally { t.dispose(); }
+});

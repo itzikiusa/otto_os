@@ -238,7 +238,7 @@ export function enforceLogRetentionBudget<
 }
 
 function logLineKey(l: Pick<ContainerLogLine, 'stream' | 'timestamp' | 'text'>): string {
-  return `${l.timestamp ?? ''}\0${l.stream}\0${l.text}`;
+  return `${l.timestamp ?? ''}\0${l.stream}\0${clampLogLineText(l.text).text}`;
 }
 
 /** Linear-time O(N + M) KMP longest suffix-of-`existing` / prefix-of-`incoming`

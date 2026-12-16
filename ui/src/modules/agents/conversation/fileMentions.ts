@@ -140,12 +140,19 @@ export function extractMentionedFiles(text: string): string[] {
 
 /** Remove all `@relPath` occurrences from `text`, tidying adjacent spaces. */
 export function removeMentionFromDraft(text: string, relPath: string): string {
-  const escaped = relPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(^|\\s)@${escaped}(?=\\s|$|[.,;:!?])`, 'g');
-  return text
-    .replace(re, (_full, lead: string) => (lead === '\n' ? '\n' : ' '))
-    .replace(/ {2,}/g, ' ')
-    .replace(/^ +/, '');
+  // Use the same greedy path match as the chip strip. A dot can belong
+  // to a longer file name, and whitespace elsewhere may be pasted code.
+  let out = '', cursor = 0;
+  for (const match of text.matchAll(MENTION_CHIP_RE)) {
+    if (match[1] !== relPath) continue;
+    const end = match.index + match[0].length;
+    const start = end - relPath.length - 1;
+    out += text.slice(cursor, start);
+    cursor = end;
+    if (text[cursor] === ' ' && (!out || /\s$/.test(out))) cursor++;
+    else if (out.endsWith(' ') && (cursor === text.length || /[\n.,;:!?]/.test(text[cursor]))) out = out.slice(0, -1);
+  }
+  return out + text.slice(cursor);
 }
 
 /** Search workspace files/folders under `rootPath` for `@` typeahead. */

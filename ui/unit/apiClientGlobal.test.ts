@@ -146,7 +146,7 @@ test('a change in another workspace refreshes the shared lists', async () => {
 });
 
 test('upgrading keeps every workspace\'s open tabs and folded folders', async () => {
-  const tab = (tabId: string, requestId: string | null, url = '') => ({ tabId, requestId, url, name: requestId ?? 'Untitled' });
+  const tab = (tabId: string, requestId: string | null, url = '') => ({ tabId, requestId, url, name: requestId ?? '' });
   const storage = memoryStorage({
     'otto_api_tabs_v1:A': JSON.stringify({ tabs: [tab('t1', 'r-a')], active: 0 }),
     'otto_api_tabs_v1:B': JSON.stringify({ tabs: [tab('t2', 'r-b'), tab('t3', null), tab('t4', 'r-a')], active: 1 }),
@@ -170,4 +170,75 @@ test('only colliding names carry an origin label', () => {
     { id: 'c3', workspace_id: 'B', name: 'Billing' }, { id: 'c4', workspace_id: 'A', name: 'Dup' }, { id: 'c5', workspace_id: 'A', name: 'Dup' },
   ]);
   assert.equal(JSON.stringify([...labels]), JSON.stringify([['c1', 'Acme'], ['c2', 'Shop']]));
+});
+
+test('home migration keeps drafts with only a body, header, script or method', async () => {
+  const edits = [{name:'Untitled'},{body:'payload'},{headers:[{key:'X',value:'1'}]},{pre_request_script:'test()'},{method:'PUT'}];
+  const storage = memoryStorage({'otto_api_tabs_v1:B':JSON.stringify({tabs:edits.map((edit,i) => ({tabId:String(i),url:'',...edit}))})});
+  const {v} = setup(storage);
+  await v.loadAll();
+  assert.deepEqual(Array.from(v.tabs,(d:any) => d.tabId), ['0','1','2','3','4']);
+});
+
+test('removing the home before the debounce flush keeps the last edit', async () => {
+  const {v,ws} = setup();
+  await v.loadAll();
+  v.draft = {...v.draft,url:'https://api.test',body:'initial'};
+  v.tabSet.flush();
+  v.draft = {...v.draft,body:'latest'};
+  ws.currentId = 'B';
+  ws.workspaces = ws.workspaces.filter(w => w.id !== 'A');
+  await v.loadAll();
+  assert.equal(v.draft.body,'latest');
+});
+
+test('first open leaves the saved-tab slot absent for most-recent request selection', async () => {
+  const {v,storage} = setup();
+  await v.loadAll();
+  assert.equal(storage.getItem('otto_api_tabs_v1:A'),null);
+  v.tabSet.flush();
+  assert.equal(JSON.parse(storage.getItem('otto_api_tabs_v1:A')!).tabs.length,1);
+});
+
+test('adopting a new home retains large unsaved bodies for the session', async () => {
+  const {v,ws} = setup();
+  await v.loadAll();
+  v.draft = {...v.draft,url:'https://api.test',body_mode:'raw',body:'x'.repeat(210000)};
+  ws.currentId = 'B';
+  ws.workspaces = ws.workspaces.filter(w => w.id !== 'A');
+  await v.loadAll();
+  assert.equal(v.draft.body.length,210000);
+  assert.equal(v.replayIssue(),null);
+});
+
+test('a malformed legacy slot cannot suppress later valid workspace tabs', async () => {
+  const storage = memoryStorage({'otto_api_tabs_v1:B':'{',
+    'otto_api_tabs_v1:C':JSON.stringify({tabs:[{tabId:'keep',url:'https://api.test'}]})});
+  const {v} = setup(storage);
+  await v.loadAll();
+  assert.equal(v.draft.tabId,'keep');
+});
+
+test('moving the API home back to a legacy slot preserves the current edit and active tab', async () => {
+  const storage = memoryStorage({'otto_api_tabs_v1:B':JSON.stringify({tabs:[{tabId:'old',body:'original'}]})});
+  const {v,ws} = setup(storage);
+  await v.loadAll();
+  v.draft = {...v.draft,body:'latest'};
+  v.newDraft();
+  v.draft = {...v.draft,body:'active'};
+  ws.currentId = 'B'; ws.workspaces = ws.workspaces.filter(w => w.id !== 'A');
+  await v.loadAll();
+  assert.equal(v.tabs[0].body,'latest');
+  assert.equal(v.draft.body,'active');
+});
+
+test('same-slot duplicate legacy ids still restore independent response slots', async () => {
+  const storage = memoryStorage({'otto_api_tabs_v1:B':JSON.stringify({tabs:[{tabId:'same',body:'one'},{tabId:'same',body:'two'}]})});
+  const {v} = setup(storage);
+  await v.loadAll();
+  assert.equal(v.tabs.length,2);
+  v.lastResponse = {status:200};
+  v.switchTab(1);
+  assert.equal(v.draft.body,'two');
+  assert.equal(v.lastResponse,null);
 });

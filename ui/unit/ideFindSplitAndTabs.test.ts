@@ -185,3 +185,11 @@ test('WINDOW_COMMANDS routes save, reformat, rename, findUsages, and closeTab to
     ['toggleFocusedPane'],
   ]);
 });
+
+test('a selection ending at the next line start leaves that line out of fallback multi-line edits', async () => {
+  const { applyFallbackPrefixSuffix } = await import('../src/modules/ide/store/ideSelection.ts');
+  for (const [anchor, head] of [[0, 2], [2, 0]]) {
+    const info = { line: 1, col: 1, cursors: 1, selections: [{ anchor, head }] };
+    assert.equal(applyFallbackPrefixSuffix('a\nb\nc', info, '[', ']'), '[a]\nb\nc');
+  }
+});

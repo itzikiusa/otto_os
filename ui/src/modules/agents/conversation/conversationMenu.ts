@@ -28,18 +28,22 @@ export const UNAVAILABLE_TRANSCRIPT_COPY: Record<
 };
 
 export async function runApprovedPlanImplementation(sessionId: string): Promise<void> {
+  if (!transcript.tryBeginSend(sessionId)) return;
   const followUp = 'Implement the approved plan above step by step.';
   try {
-    await ws.updateSessionConfig(
+    const outcome = await ws.updateSessionConfig(
       sessionId,
       { interaction_mode: 'full' },
       { toastTitle: 'Switched to Full access' },
     );
+    if (outcome !== 'restart') return;
     transcript.recordOptimisticPrompt(sessionId, followUp);
     await submitPrompt(sessionId, followUp);
   } catch (e) {
     transcript.clearOptimisticPrompt(sessionId);
     toastError('Couldn’t start plan implementation', e);
+  } finally {
+    transcript.finishSend(sessionId);
   }
 }
 

@@ -68,6 +68,8 @@ pub(super) struct CollectedTailLogs {
 
 #[derive(Default)]
 struct LineAccumulator {
+    // Position of the last payload fragment, for merging partial lines at EOF.
+    order: usize,
     buf: Vec<u8>,
     clamped: bool,
 }
@@ -96,7 +98,8 @@ pub(super) struct TailLogCollector {
     max_lines: usize,
     max_total_bytes: usize,
     mode: StreamMode,
-    lines: VecDeque<ContainerLogLine>,
+    lines: VecDeque<(usize, ContainerLogLine)>,
+    order: usize,
     retained_bytes: usize,
     evicted: bool,
 }
@@ -109,6 +112,7 @@ impl TailLogCollector {
             max_total_bytes: max_total_bytes.max(1024),
             mode: StreamMode::Detecting(Vec::with_capacity(8)),
             lines: VecDeque::new(),
+            order: 0,
             retained_bytes: 0,
             evicted: false,
         }
@@ -151,10 +155,12 @@ impl TailLogCollector {
     }
 
     fn feed_detected(&mut self, mut chunk: &[u8]) {
-        let mut completed: Vec<(&'static str, Vec<u8>, bool)> = Vec::new();
+        let mut completed: Vec<DecodedLine> = Vec::new();
         match &mut self.mode {
             StreamMode::Detecting(_) => {}
             StreamMode::Tty { acc } => {
+                self.order += 1;
+                acc.order = self.order;
                 feed_lines(acc, "tty", chunk, &mut completed);
             }
             StreamMode::Mux {
@@ -191,17 +197,29 @@ impl TailLogCollector {
                         2 => ("stderr", &mut *stderr),
                         _ => ("stdin", &mut *stdin),
                     };
+                    self.order += 1;
+                    acc.order = self.order;
                     feed_lines(acc, stream_name, piece, &mut completed);
                 }
             }
         }
-        for (stream, bytes, clamped) in completed {
-            self.push_line_bytes(stream, &bytes, clamped);
+        for (order, stream, bytes, clamped) in completed {
+            self.push_line_bytes(order, stream, &bytes, clamped);
         }
     }
 
     pub(super) fn finish(mut self, eof_reached: bool) -> CollectedTailLogs {
-        let mut trailing: Vec<(&'static str, Vec<u8>, bool)> = Vec::new();
+        // HTTP EOF alone cannot certify a complete multiplexed frame.
+        let eof_reached = eof_reached
+            && match &self.mode {
+                StreamMode::Mux {
+                    hdr_len,
+                    payload_rem,
+                    ..
+                } => *hdr_len == 0 && *payload_rem == 0,
+                _ => true,
+            };
+        let mut trailing: Vec<DecodedLine> = Vec::new();
         match &mut self.mode {
             StreamMode::Detecting(buf) => {
                 if !buf.is_empty() {
@@ -209,13 +227,13 @@ impl TailLogCollector {
                     let mut acc = LineAccumulator::default();
                     feed_lines(&mut acc, "tty", &data, &mut trailing);
                     if eof_reached && !acc.buf.is_empty() {
-                        trailing.push(("tty", acc.buf, acc.clamped));
+                        trailing.push((acc.order, "tty", acc.buf, acc.clamped));
                     }
                 }
             }
             StreamMode::Tty { acc } => {
                 if eof_reached && !acc.buf.is_empty() {
-                    trailing.push(("tty", std::mem::take(&mut acc.buf), acc.clamped));
+                    trailing.push((acc.order, "tty", std::mem::take(&mut acc.buf), acc.clamped));
                 }
             }
             StreamMode::Mux {
@@ -225,41 +243,43 @@ impl TailLogCollector {
                 ..
             } => {
                 if eof_reached {
-                    if !stdout.buf.is_empty() {
-                        trailing.push(("stdout", std::mem::take(&mut stdout.buf), stdout.clamped));
-                    }
-                    if !stderr.buf.is_empty() {
-                        trailing.push(("stderr", std::mem::take(&mut stderr.buf), stderr.clamped));
-                    }
-                    if !stdin.buf.is_empty() {
-                        trailing.push(("stdin", std::mem::take(&mut stdin.buf), stdin.clamped));
+                    for (stream, acc) in [("stdout", stdout), ("stderr", stderr), ("stdin", stdin)]
+                    {
+                        if !acc.buf.is_empty() {
+                            trailing.push((
+                                acc.order,
+                                stream,
+                                std::mem::take(&mut acc.buf),
+                                acc.clamped,
+                            ));
+                        }
                     }
                 }
             }
         }
-        for (stream, bytes, clamped) in trailing {
-            self.push_line_bytes(stream, &bytes, clamped);
+        for (order, stream, bytes, clamped) in trailing {
+            self.push_line_bytes(order, stream, &bytes, clamped);
         }
 
         let next_since = if eof_reached {
             self.lines
                 .iter()
                 .rev()
-                .filter_map(|l| l.timestamp.as_deref().and_then(parse_rfc3339_unix_secs))
+                .filter_map(|(_, l)| l.timestamp.as_deref().and_then(parse_rfc3339_unix_secs))
                 .next()
         } else {
             None
         };
 
         CollectedTailLogs {
-            lines: self.lines.into_iter().collect(),
+            lines: self.lines.into_iter().map(|(_, line)| line).collect(),
             truncated: self.evicted || !eof_reached,
             next_since,
             boundary_unknown: !eof_reached,
         }
     }
 
-    fn push_line_bytes(&mut self, stream: &str, raw_bytes: &[u8], clamped: bool) {
+    fn push_line_bytes(&mut self, order: usize, stream: &str, raw_bytes: &[u8], clamped: bool) {
         let trimmed = raw_bytes
             .split_last()
             .filter(|(&last, _)| last == b'\r')
@@ -271,17 +291,23 @@ impl TailLogCollector {
         }
         let line = split_log_line(stream, &text, self.timestamps);
         let size = line_byte_cost(&line);
-        while !self.lines.is_empty()
-            && (self.lines.len() >= self.max_lines
-                || self.retained_bytes.saturating_add(size) > self.max_total_bytes)
+        // Normal completed lines append. Only the outstanding buffers flushed
+        // at EOF can precede already completed records on another stream.
+        if self.lines.back().is_some_and(|(n, _)| *n > order) {
+            let at = self.lines.partition_point(|(n, _)| *n <= order);
+            self.lines.insert(at, (order, line));
+        } else {
+            self.lines.push_back((order, line));
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(size);
+        while self.lines.len() > 1
+            && (self.lines.len() > self.max_lines || self.retained_bytes > self.max_total_bytes)
         {
-            if let Some(old) = self.lines.pop_front() {
+            if let Some((_, old)) = self.lines.pop_front() {
                 self.retained_bytes = self.retained_bytes.saturating_sub(line_byte_cost(&old));
                 self.evicted = true;
             }
         }
-        self.retained_bytes = self.retained_bytes.saturating_add(size);
-        self.lines.push_back(line);
     }
 }
 
@@ -289,16 +315,18 @@ fn line_byte_cost(line: &ContainerLogLine) -> usize {
     line.stream.len() + line.text.len() + line.timestamp.as_deref().map_or(0, str::len)
 }
 
+type DecodedLine = (usize, &'static str, Vec<u8>, bool);
+
 fn feed_lines(
     acc: &mut LineAccumulator,
     stream: &'static str,
     mut bytes: &[u8],
-    out: &mut Vec<(&'static str, Vec<u8>, bool)>,
+    out: &mut Vec<DecodedLine>,
 ) {
     while let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
         let piece = &bytes[..nl];
         append_capped(acc, piece);
-        out.push((stream, std::mem::take(&mut acc.buf), acc.clamped));
+        out.push((acc.order, stream, std::mem::take(&mut acc.buf), acc.clamped));
         acc.clamped = false;
         bytes = &bytes[nl + 1..];
     }
@@ -425,6 +453,40 @@ fn split_log_line(stream: &str, raw_line: &str, timestamps: bool) -> ContainerLo
 #[cfg(test)]
 mod tail_collector_tests {
     use super::*;
+
+    fn mux(stream: u8, payload: &str) -> Vec<u8> {
+        let mut frame = vec![stream, 0, 0, 0];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload.as_bytes());
+        frame
+    }
+
+    #[test]
+    fn mux_tail_preserves_order_across_unterminated_streams() {
+        for ending in ["", "\n"] {
+            let mut col = TailLogCollector::new(true, 1, 1024);
+            col.push_chunk(&mux(2, "2026-01-01T00:00:00Z old"));
+            let newer = mux(1, &format!("2026-01-01T00:00:03Z new{ending}"));
+            for piece in newer.chunks(3) {
+                col.push_chunk(piece);
+            }
+            let res = col.finish(true);
+            assert_eq!(res.lines[0].text, "new");
+            assert_eq!(res.next_since, Some(1_767_225_603));
+        }
+    }
+
+    #[test]
+    fn mux_eof_inside_a_frame_does_not_publish_a_resume_cursor() {
+        let mut col = TailLogCollector::new(true, 10, 1024);
+        col.push_chunk(&mux(1, "2026-01-01T00:00:01Z line\n"));
+        let frame = mux(2, "2026-01-01T00:00:02Z interrupted");
+        col.push_chunk(&frame[..frame.len() - 3]);
+        let res = col.finish(true);
+        assert!(res.boundary_unknown && res.truncated);
+        assert_eq!(res.next_since, None);
+        assert_eq!(res.lines.len(), 1);
+    }
 
     #[test]
     fn tail_collector_keeps_newest_records_under_byte_cap() {

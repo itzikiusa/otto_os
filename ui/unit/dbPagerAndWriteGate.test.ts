@@ -59,9 +59,15 @@ function setup(opts: { typed?: string | null; fastTimers?: boolean; ask?: boolea
     setItem: (k: string, v: string) => void store.set(k, v),
     removeItem: (k: string) => void store.delete(k),
   };
+  const library = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
+    '../api/client': { api }, './workspace.svelte': { ws: { currentId: 'w1' } },
+    '../rememberWork': { rememberWork: noop }, '../live': { appLive: { on: noop, onResync: noop } },
+    '../storage': { lsGet: () => null, lsSet: noop },
+  });
   const mod = loadSource(
     new URL('../src/lib/stores/database.svelte.ts', import.meta.url),
     withSrcKeys({
+      './connectionList.svelte': library,
       '../api/client': {
         api,
         ApiError,
@@ -131,6 +137,8 @@ function setup(opts: { typed?: string | null; fastTimers?: boolean; ask?: boolea
   );
   const db = mod.database;
   db.connections = [{ id: 'a', name: 'orders', kind: 'mysql', environment: 'dev' }];
+  library.connectionList.rows = db.connections;
+  db.selectedConn = db.connections[0]; // sourceHarness does not recompute Svelte derived fields
   db.selectedConnId = 'a';
   db.openConnIds = ['a'];
   // A tab showing page 1 of an auto-limited result.
@@ -140,7 +148,7 @@ function setup(opts: { typed?: string | null; fastTimers?: boolean; ask?: boolea
   t.ran_node = null;
   t.offset = 0;
   return {
-    db, t, toasts, prompts, queries, posts, asked,
+    db, t, toasts, prompts, queries, posts, asked, connectionList: library.connectionList,
     setNext: (fn: () => Promise<unknown>) => (nextQuery = fn),
     setPlan: (fn: () => Promise<unknown>) => (nextPlan = fn),
     setStatus: (fn: () => Promise<unknown>) => (nextStatus = fn),
@@ -329,4 +337,218 @@ test('continue on error rides the run request only when the tab asks for it', as
   h.t.continue_on_error = true;
   await h.db.runQuery('SELECT 1; SELECT 2');
   assert.equal(h.queries[1].continue_on_error, true);
+});
+
+test('editing the SQL buffer preserves paging for the displayed statement', async () => {
+  const h = setup();
+  h.t.offset = 100;
+  h.db.setStatement('SELECT * FROM customers');
+  await h.db.runPage(1);
+  assert.equal(h.queries[0].statement, 'SELECT * FROM orders');
+  assert.equal(h.queries[0].offset, 150);
+  assert.equal(h.t.statement, 'SELECT * FROM customers');
+});
+
+test('a failed fresh run leaves the displayed offset and a successful one resets it', async () => {
+  const h = setup();
+  h.t.offset = 100;
+  h.setNext(async () => { throw new ApiError('unavailable'); });
+  await h.db.runQuery(h.t.ran_statement);
+  assert.equal(h.t.offset, 100);
+  h.setNext(async () => ({ columns: ['id'], rows: [[1]] }));
+  await h.db.runQuery(h.t.ran_statement);
+  assert.equal(h.t.offset, 0);
+  assert.ok(h.queries.every((q) => q.offset === undefined));
+});
+
+test('a detached page restores its own offset through tab persistence', async () => {
+  const h = setup();
+  const query = deferred<unknown>();
+  h.setNext(() => query.promise);
+  const run = h.db.runPage(3);
+  h.db.persist.flushPersistTabs();
+  const restored = h.db.persist.restoreTabs('a').tabs[0];
+  query.resolve({ columns: ['id'], rows: [[151]] });
+  await run;
+  h.setStatus(async () => ({ status: 'done', result: { columns: ['id'], rows: [[151]] } }));
+  await h.db.runs.reattach(restored);
+  assert.equal(restored.offset, 150);
+  assert.equal(restored.result.rows[0][0], 151);
+});
+
+test('the pager cannot use a discard approval for a replacement result', async () => {
+  const h = setup();
+  h.db.livePendingEdits = 1;
+  const run = h.db.runPage(1);
+  h.t.result = { columns: ['id'], rows: [[5]], auto_limited: 10 };
+  h.t.ran_statement = 'SELECT * FROM customers';
+  await run;
+  assert.equal(h.queries.length, 0);
+});
+
+test('a lost query shows running until the status poll finishes', async () => {
+  const h = setup();
+  const poll = deferred<unknown>();
+  h.setNext(async () => { throw new TypeError('connection interrupted'); });
+  h.setStatus(() => poll.promise);
+  await h.db.runPage(1);
+  const during = { running: h.t.running, offset: h.t.offset };
+  poll.resolve({ status: 'unknown' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(during, { running: true, offset: 0 });
+  assert.equal(h.t.running, false);
+  assert.equal(h.t.offset, 0);
+});
+
+test('a replacement detached query gets its own status poll on the same tab', async () => {
+  const h = setup();
+  const first = deferred<unknown>();
+  h.t.pending = { queryId: 'old', connId: 'a' };
+  h.setStatus(() => first.promise);
+  const old = h.db.runs.reattach(h.t);
+  h.t.pending = { queryId: 'new', connId: 'a', sql: 'SELECT 2' };
+  h.setStatus(async () => ({ status: 'done', result: { columns: ['id'], rows: [[2]] } }));
+  await h.db.runs.reattach(h.t);
+  first.resolve({ status: 'done', result: { columns: ['id'], rows: [[1]] } });
+  await old;
+  assert.equal(h.t.ran_statement, 'SELECT 2');
+  assert.equal(h.t.result.rows[0][0], 2);
+  assert.equal(h.t.pending, null);
+});
+
+test('background completion clears the pending marker on the owning connection', async () => {
+  const h = setup();
+  const query = deferred<unknown>();
+  h.setNext(() => query.promise);
+  const run = h.db.runQuery('SELECT 1');
+  h.db.persist.flushPersistTabs();
+  h.db.conn.snapshots.set('a', { tabs: [h.t], activeTab: 0, activeDb: null });
+  h.db.selectedConnId = 'b';
+  h.db.tabs = [];
+  query.resolve({ columns: ['id'], rows: [[1]] });
+  await run;
+  h.db.persist.flushPersistTabs();
+  assert.equal(h.db.persist.restoreTabs('a').tabs[0].pending, null);
+});
+
+test('Next cannot run an old result on a reconfigured SSH destination', async () => {
+  const h = setup();
+  h.setNext(async () => ({ columns: ['id'], rows: [[1]], auto_limited: 50 }));
+  await h.db.runQuery('SELECT * FROM orders');
+  h.connectionList.upsert({ ...h.db.connections[0], params: { host: 'another', ssh: { host: 'bastion' } } }, true);
+  await h.db.runPage(1);
+  assert.equal(h.queries.length, 1);
+});
+
+test('failed plan never runs raw EXPLAIN after switching tab, scope, or endpoint', async () => {
+  for (const move of ['tab', 'schema', 'profile']) {
+    const h = setup();
+    h.db.capabilities = { sql: true, engine: 'mysql' };
+    const plan = deferred<unknown>();
+    h.setPlan(() => plan.promise);
+    const run = h.db.runs.explainPlan({ statement: 'SELECT * FROM orders' });
+    if (move === 'tab') h.db.newTab('SELECT 2');
+    if (move === 'schema') h.db.activeDb = 'other';
+    if (move === 'profile') h.connectionList.rows = [{ ...h.db.selectedConn, params: { host: 'other' } }];
+    plan.reject(new ApiError('no plan'));
+    await run;
+    assert.equal(h.queries.length, 0, move);
+  }
+});
+
+test('a slow plan cannot replace a newer plan, reopen a closed plan or cancel a newer query', async () => {
+  for (const action of ['explain', 'close', 'run']) {
+    const h = setup();
+    h.db.capabilities = { sql: true, engine: 'mysql' };
+    const old = deferred<unknown>();
+    h.setPlan(() => old.promise);
+    const pending = h.db.runs.explainPlan({ statement: 'SELECT 1' });
+    if (action === 'explain') {
+      h.setPlan(async () => ({ name: 'latest' }));
+      await h.db.runs.explainPlan({ statement: 'SELECT 2' });
+    } else if (action === 'close') h.db.closePlan();
+    else await h.db.runQuery('SELECT 3');
+    if (action === 'run') old.reject(new ApiError('no plan'));
+    else old.resolve({ name: 'old' });
+    await pending;
+    assert.equal(h.db.queryPlan?.name, action === 'explain' ? 'latest' : undefined, action);
+    assert.equal(h.queries.length, action === 'run' ? 1 : 0);
+  }
+});
+
+test('confirmed retries keep the issuing tab batch options and limit', async () => {
+  const h = setup({ typed: 'orders' });
+  h.db.rowLimit = 100;
+  h.setNext(async () => {
+    h.db.newTab('SELECT 2');
+    h.db.tab.continue_on_error = true;
+    h.db.rowLimit = 1000;
+    h.setNext(async () => ({ rows: [], columns: [] }));
+    throw new ApiError('write_blocked: read-only');
+  });
+  await h.db.runQuery('UPDATE t SET v=1; UPDATE t SET v=2');
+  assert.deepEqual(h.queries.map(q => [q.continue_on_error, q.max_rows]), [[undefined, 100], [undefined, 100]]);
+});
+
+test('Stop does not leave same-text results from a different database in place', async () => {
+  const h = setup();
+  h.t.ran_node = 'db:first';
+  const pending = h.db.runQuery(h.t.ran_statement, 'db:other');
+  h.db.abortQuery();
+  await pending;
+  assert.equal(h.t.result, null);
+});
+
+test('a transport AbortError without Stop still reattaches to the pending query', async () => {
+  const h = setup();
+  h.setNext(async () => { throw new DOMException('aborted', 'AbortError'); });
+  h.setStatus(async () => ({ status: 'done', result: { columns: ['id'], rows: [[42]] } }));
+  await h.db.runQuery('SELECT 42');
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(h.t.result.rows[0][0], 42);
+  assert.equal(h.t.pending, null);
+});
+
+test('absolute page jumps remain aligned after a byte-clipped result', async () => {
+  const h = setup();
+  h.t.offset = 20;
+  h.t.result = { ...h.t.result, truncated_reason: 'bytes', next_cursor: 'next' };
+  await h.db.runPage({ page: 2 });
+  assert.equal(h.queries[0]?.offset, 50);
+  assert.equal(h.queries[0]?.cursor, undefined);
+});
+
+test('normal and recovered background runs invalidate cached history while another history is visible', async () => {
+  for (const detached of [false, true]) {
+    const h = setup();
+    const db = h.db;
+    db.sideTab = 'history';
+    db.schemaRoot = [{ id: 'orders' }];
+    db.conn.ensureHistoryLoaded('a');
+    await new Promise(resolve => setImmediate(resolve));
+    const wait = deferred<unknown>();
+    h.setNext(() => wait.promise);
+    h.setStatus(async () => ({ status: 'done', result: { rows: [[1]], columns: ['id'] } }));
+    const run = db.runQuery('SELECT 1');
+    await db.openConnection('b');
+    db.sideTab = 'history';
+    if (detached) wait.reject(new Error('offline'));
+    else wait.resolve({ rows: [[1]], columns: ['id'] });
+    await run;
+    await new Promise(resolve => setImmediate(resolve));
+    const requested: string[] = [];
+    db.loadHistory = async (id: string) => { requested.push(id); };
+    await db.openConnection('a');
+    assert.deepEqual(requested, ['a']);
+  }
+});
+
+test('assistant Run stops when the editor changed between insert and dispatch', async () => {
+  const h = setup();
+  h.db.openAssist('nl');
+  h.db.assistProposedSql = 'SELECT 1';
+  const running = h.db.runAssistSql();
+  h.db.newTab('SELECT private FROM internal');
+  await running;
+  assert.deepEqual(h.queries, []);
 });

@@ -41,36 +41,53 @@
   );
 
   // "+ Add task" inline form.
-  let addingTask = $state(false);
-  let taskTitle = $state('');
-  let taskDesc = $state('');
-  let taskBusy = $state(false);
+  // A tab switch keeps this inspector mounted. Keep unsent text and pending
+  // requests with their own session until the inspector closes.
+  interface Draft {
+    addingTask: boolean; taskTitle: string; taskDesc: string; taskBusy: boolean;
+    note: string; adding: boolean;
+  }
+  const drafts = new Map<string, Draft>();
+  function draftFor(id: string): Draft {
+    const previous = drafts.get(id);
+    if (previous) return previous;
+    const value = $state({ addingTask: false, taskTitle: '', taskDesc: '', taskBusy: false, note: '', adding: false });
+    drafts.set(id, value);
+    return value;
+  }
+  const draft = $derived(draftFor(session?.id ?? ''));
   let taskTitleEl = $state<HTMLInputElement | null>(null);
 
   function openAddTask(): void {
     tasksFolded = false;
-    addingTask = true;
+    draft.addingTask = true;
     queueMicrotask(() => taskTitleEl?.focus());
   }
   function cancelAddTask(): void {
-    addingTask = false;
-    taskTitle = '';
-    taskDesc = '';
+    draft.addingTask = false;
+    draft.taskTitle = '';
+    draft.taskDesc = '';
   }
   async function submitTask(): Promise<void> {
+    const owner = draft;
+    const { taskTitle, taskDesc } = owner;
     const title = taskTitle.trim();
-    if (!title || !session || taskBusy) return;
-    taskBusy = true;
+    if (!title || !session || owner.taskBusy) return;
+    owner.taskBusy = true;
     try {
       await activity.addTask(session.id, title, taskDesc.trim() || undefined);
-      cancelAddTask();
+      if (taskTitle === owner.taskTitle && taskDesc === owner.taskDesc) {
+        owner.addingTask = false;
+        owner.taskTitle = owner.taskDesc = '';
+      }
     } catch (e) {
       toastError('Couldn’t add task', e);
     } finally {
-      taskBusy = false;
+      owner.taskBusy = false;
     }
   }
   function onTaskKeydown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void submitTask(); }
     else if (e.key === 'Escape') { e.preventDefault(); cancelAddTask(); }
   }
@@ -102,25 +119,26 @@
   const loadError = $derived(session ? (activity.loadErrorBySession[session.id] ?? null) : null);
   const firstLoad = $derived(!!session && !!activity.loadingBySession[session.id] && tasks.length === 0 && trail.length === 0);
 
-  let note = $state('');
-  let adding = $state(false);
   let expanded = $state<Record<string, boolean>>({});
   const toggle = (id: string): void => { expanded[id] = !expanded[id]; };
 
   async function addNote(): Promise<void> {
+    const owner = draft;
+    const note = owner.note;
     const text = note.trim();
-    if (!text || !session || !wsId || adding) return;
-    adding = true;
+    if (!text || !session || !wsId || owner.adding) return;
+    owner.adding = true;
     try {
       await activity.addNote(wsId, session.id, text);
-      note = '';
+      if (owner.note === note) owner.note = '';
     } catch (e) {
       toastError('Couldn’t add note', e);
     } finally {
-      adding = false;
+      owner.adding = false;
     }
   }
   function onNoteKeydown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void addNote(); }
   }
 
@@ -209,7 +227,7 @@
             </span>
           {/if}
           {#if tasks.length > 0}<span class="count" data-testid="task-count">{doneCount}/{tasks.length}</span>{/if}
-          {#if canEdit && !addingTask}
+          {#if canEdit && !draft.addingTask}
             <button
               type="button"
               class="add-task-btn"
@@ -230,12 +248,12 @@
       {/if}
 
       {#if !tasksFolded}
-        {#if addingTask}
+        {#if draft.addingTask}
           <form class="task-add" onsubmit={(e) => { e.preventDefault(); void submitTask(); }} data-testid="add-task-form">
             <input dir="auto"
               class="task-input"
               placeholder="Task title — the agent adds it to its list"
-              bind:value={taskTitle}
+              bind:value={draft.taskTitle}
               bind:this={taskTitleEl}
               onkeydown={onTaskKeydown}
               spellcheck="false"
@@ -244,7 +262,7 @@
             <textarea dir="auto"
               class="task-input desc"
               placeholder="Details (optional)"
-              bind:value={taskDesc}
+              bind:value={draft.taskDesc}
               onkeydown={onTaskKeydown}
               rows="2"
               spellcheck="false"
@@ -252,8 +270,8 @@
             ></textarea>
             <div class="task-add-row">
               <button type="button" class="btn small" onclick={cancelAddTask}>Cancel</button>
-              <button type="submit" class="btn small primary" disabled={taskTitle.trim() === '' || taskBusy}>
-                {taskBusy ? 'Adding…' : 'Add'}
+              <button type="submit" class="btn small primary" disabled={draft.taskTitle.trim() === '' || draft.taskBusy}>
+                {draft.taskBusy ? 'Adding…' : 'Add'}
               </button>
             </div>
           </form>
@@ -339,16 +357,16 @@
             class="note-input"
             placeholder="Add a note…"
             aria-label="Note"
-            bind:value={note}
+            bind:value={draft.note}
             onkeydown={onNoteKeydown}
             spellcheck="false"
           />
           <button
             type="button"
             class="note-btn"
-            title={note.trim() === '' ? 'Type a note first' : 'Add note'}
+            title={draft.note.trim() === '' ? 'Type a note first' : 'Add note'}
             aria-label="Add note"
-            disabled={note.trim() === '' || adding}
+            disabled={draft.note.trim() === '' || draft.adding}
             onclick={addNote}
           >
             <Icon name="plus" size={13} />

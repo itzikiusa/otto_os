@@ -74,7 +74,7 @@
     const rev = aws.accessRevision;
     loading = true;
     try {
-      const r = await awsApi.rdsInstances(account.id, rg || undefined);
+      const r = await awsApi.rdsInstances(account.id, rg || undefined, undefined, aws.inventorySignal(account.id));
       if (seq !== loadSeq || rev !== aws.accessRevision) return;
       aws.rds = { ...aws.rds, [`${account.id}:${rg}`]: r.instances };
       awsRegional.setErrors('rds', account.id, rg, r.region_errors);
@@ -118,7 +118,11 @@
   }
 
   let detailRequest = 0;
-  onDestroy(() => { detailRequest += 1; });
+  function dispose(): void {
+    loadSeq++;
+    detailRequest++;
+  }
+  onDestroy(dispose);
   async function openDetail(i: RdsInstance): Promise<void> {
     const request = ++detailRequest;
     const inst = { ...i, region: rowRegion(i) };

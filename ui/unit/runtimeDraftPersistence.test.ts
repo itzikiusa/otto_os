@@ -377,3 +377,35 @@ test('an old draft acknowledgement or read never replaces newer local text', asy
   await p.syncIfClean();
   assert.equal(current.text, 'Read the report');
 });
+
+test('a double Retry after a conflict cannot rewind an acknowledged draft revision', async () => {
+  const draft = emptyDraft();
+  const delayed = deferred<{revision: number; draft: null}>();
+  const writes: number[] = [];
+  let reads = 0;
+  let revision = 5;
+  const writer = new DraftPersistence(draft, {
+    load: async () => {
+      reads++;
+      if (reads === 1) return {revision: 0, draft: null};
+      return reads === 2 ? {revision, draft: null} : delayed.promise;
+    },
+    save: async (value, rev) => {
+      writes.push(rev);
+      if (rev !== revision) throw {status: 409};
+      return {revision: ++revision, draft: value};
+    },
+  }, () => true);
+  await writer.load();
+  draft.text = 'first';
+  await writer.save();
+  const first = writer.retry();
+  const second = writer.retry();
+  await first;
+  delayed.resolve({revision: 5, draft: null});
+  await second;
+  draft.text = 'second';
+  await writer.save();
+  assert.deepEqual(writes, [0, 5, 6]);
+  assert.equal(writer.canEvict(), true);
+});

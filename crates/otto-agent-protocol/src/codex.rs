@@ -93,11 +93,17 @@ pub struct CodexDriver {
     auto_turns: u64,
     queued: Option<RuntimePromptReq>,
     codex_turn: Option<String>,
+    /// A replayed notification can arrive while idle or before the next
+    /// turn/start response has pinned a new native id.
+    settled_turns: std::collections::VecDeque<String>,
     /// Last session totals and this turn's accumulated calls. The CLI may
     /// repeat the previous call verbatim after a tool finishes.
     turn_usage: Option<(TurnTokenUsage, TurnTokenUsage)>,
     interrupt_when_started: bool,
     items: HashMap<String, Item>,
+    /// Terminal items of this turn cannot start streaming again, even
+    /// after their accumulated text buffers have been released.
+    finished_items: std::collections::HashSet<String>,
     pending: HashMap<String, Pending>,
     failure: Option<ProviderFailure>,
     /// MCP servers that failed to start and are not shown yet: (name, error).
@@ -119,6 +125,8 @@ pub struct CodexDriver {
     /// The last turn ran in plan mode: the next one names `default` to leave.
     #[serde(default)]
     plan: bool,
+    /// A rejected turn/start never changed the provider's sticky mode.
+    plan_before_start: Option<bool>,
     /// Otto's `-c developer_instructions=…` (the context hook's): a
     /// `collaborationMode` replaces the thread's instructions, so leaving
     /// plan mode hands them back.
@@ -165,9 +173,11 @@ impl CodexDriver {
             auto_turns: 0,
             queued: None,
             codex_turn: None,
+            settled_turns: Default::default(),
             turn_usage: None,
             interrupt_when_started: false,
             items: HashMap::new(),
+            finished_items: Default::default(),
             pending: HashMap::new(),
             failure: None,
             mcp_failures: Vec::new(),
@@ -178,6 +188,7 @@ impl CodexDriver {
             bg_tasks: Vec::new(),
             thread_model: None,
             plan: false,
+            plan_before_start: None,
             developer_instructions: None,
             skills: HashMap::new(),
             skills_req: None,
@@ -199,11 +210,45 @@ impl CodexDriver {
         self.turn_id.clone().unwrap_or_default()
     }
 
+    fn stale_turn(&self, native: Option<&str>) -> bool {
+        match (native.filter(|s| !s.is_empty()), self.codex_turn.as_deref()) {
+            (Some(id), Some(active)) => id != active,
+            (Some(id), None) => self.settled_turns.iter().any(|old| old == id),
+            _ => false,
+        }
+    }
+
+    fn remember_settled(&mut self, id: String) {
+        self.settled_turns.push_back(id);
+        if self.settled_turns.len() > 32 {
+            self.settled_turns.pop_front();
+        }
+    }
+
+    fn clear_turn(&mut self, completed: Option<&str>) {
+        if let Some(id) = self
+            .codex_turn
+            .take()
+            .or_else(|| completed.filter(|s| !s.is_empty()).map(str::to_owned))
+        {
+            self.remember_settled(id);
+        }
+        self.turn_id = None;
+        self.turn_req = None;
+        self.plan_before_start = None;
+        self.steer_reqs.clear();
+        self.interrupt_when_started = false;
+        self.failure = None;
+        self.items.clear();
+        self.finished_items.clear();
+    }
+
     fn ensure_autonomous_turn(&mut self, step: &mut DriverStep, native: Option<&str>) {
         if !self.ready || self.turn_id.is_some() {
             return;
         }
         self.auto_turns += 1;
+        self.codex_turn = native.filter(|s| !s.is_empty()).map(str::to_owned);
         let id = native
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -213,6 +258,7 @@ impl CodexDriver {
         self.turn_usage = None;
         self.failure = None;
         self.items.clear();
+        self.finished_items.clear();
         step.push(DriverEvent::TurnStarted { turn_id: id });
     }
 
@@ -298,8 +344,20 @@ impl CodexDriver {
         input
     }
 
+    /// Collaboration mode requires a model, even for a prompt queued
+    /// before thread/start returned the provider default.
+    fn check_plan_model(&self, req: &RuntimePromptReq) -> Result<(), DriverError> {
+        if req.plan && req.model.is_none() && self.thread_model.is_none() && self.model.is_none() {
+            return Err(DriverError(
+                "Codex has not named its model yet; send again in a moment".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// `model` / `effort` / `access_mode` apply to this turn and the ones after it.
     fn send_turn(&mut self, step: &mut DriverStep, req: &RuntimePromptReq) {
+        self.plan_before_start = Some(self.plan);
         self.access = req.access_mode.unwrap_or(self.access);
         let mut params = json!({
             "threadId": self.thread_id,
@@ -408,7 +466,13 @@ impl CodexDriver {
     /// A Codex `ThreadItem` → an Otto item (`None` = not projected).
     fn project(&mut self, it: &Value, completed: bool) -> Option<TurnItem> {
         let prefix = format!("{}:codex", self.turn());
-        project_codex_item(&mut self.items, &prefix, it, completed)
+        project_codex_item(
+            &mut self.items,
+            &mut self.finished_items,
+            &prefix,
+            it,
+            completed,
+        )
     }
 
     /// Grow a streamed text item by `delta` (emits `TextDelta` on the runtime
@@ -611,13 +675,7 @@ impl CodexDriver {
             failure,
             reason: None,
         });
-        self.turn_id = None;
-        self.codex_turn = None;
-        self.turn_req = None;
-        self.steer_reqs.clear();
-        self.interrupt_when_started = false;
-        self.failure = None;
-        self.items.clear();
+        self.clear_turn(turn.get("id").and_then(Value::as_str));
         // Drop accumulated streaming text/output buffers for settled child
         // threads, and cap retained settled subagent cards over multi-hour runs.
         self.child_items.retain(|tid, _| {
@@ -965,6 +1023,22 @@ impl CodexDriver {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| self.resume.clone());
+            // A native resume starts a fresh driver. Seed the same replay
+            // guard used on holder adoption before releasing a queued turn.
+            if resuming {
+                if let Some(turns) = r.pointer("/thread/turns").and_then(Value::as_array) {
+                    for turn in turns.iter().rev().take(32).rev() {
+                        if matches!(
+                            turn["status"].as_str(),
+                            Some("completed" | "failed" | "interrupted")
+                        ) {
+                            if let Some(id) = turn["id"].as_str().filter(|id| !id.is_empty()) {
+                                self.remember_settled(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
             self.ready = true;
             if let Some(m) = r.get("model").and_then(Value::as_str) {
                 self.thread_model = Some(m.to_string());
@@ -984,6 +1058,20 @@ impl CodexDriver {
                 step.write(line);
             }
             if let Some(req) = self.queued.take() {
+                if let Err(e) = self.check_plan_model(&req) {
+                    self.clear_turn(None);
+                    step.push(DriverEvent::Terminal {
+                        status: TurnTerminalStatus::Failed,
+                        failure: Some(ProviderFailure {
+                            class: "provider_error".into(),
+                            message: e.0,
+                            code: None,
+                            retryable: Some(true),
+                        }),
+                        reason: None,
+                    });
+                    return;
+                }
                 self.send_turn(step, &req);
             }
         } else if Some(id) == self.goal_req {
@@ -1036,13 +1124,15 @@ impl CodexDriver {
             ));
         } else if Some(id) == self.turn_req {
             if let Some(e) = error {
-                self.turn_req = None;
+                if let Some(previous) = self.plan_before_start {
+                    self.plan = previous;
+                }
+                self.clear_turn(None);
                 step.push(DriverEvent::Terminal {
                     status: TurnTerminalStatus::Failed,
                     failure: Some(rpc_failure("provider_error", &e)),
                     reason: None,
                 });
-                self.turn_id = None;
                 return;
             }
             if let Some(t) = result
@@ -1102,22 +1192,34 @@ impl CodexDriver {
 /// stream state in `items` and formatting its ID as `{id_prefix}:{codex_id}`.
 pub(crate) fn project_codex_item(
     items: &mut HashMap<String, Item>,
+    finished: &mut std::collections::HashSet<String>,
     id_prefix: &str,
     it: &Value,
     completed: bool,
 ) -> Option<TurnItem> {
     let cid = it.get("id").and_then(Value::as_str)?.to_string();
     let ty = it.get("type").and_then(Value::as_str)?;
+    // A replayed completion with no aggregate no longer has a stream
+    // buffer to fall back to. Keep the already projected command.
+    let empty_command =
+        ty == "commandExecution" && it["aggregatedOutput"].as_str().is_none_or(str::is_empty);
+    if (!completed || empty_command) && finished.contains(&cid) {
+        return None;
+    }
     let empty_text = it
         .get("text")
         .and_then(Value::as_str)
         .is_none_or(str::is_empty);
     let streamed = items.get(&cid).is_some_and(|i| !i.text.is_empty());
-    let summary = it
-        .get("summary")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    if matches!(ty, "agentMessage" | "reasoning") && empty_text && !streamed && !summary {
+    let has_reasoning = ty == "reasoning"
+        && ["summary", "content"].iter().any(|key| {
+            it.get(*key).and_then(Value::as_array).is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|p| p.as_str().is_some_and(|s| !s.is_empty()))
+            })
+        });
+    if matches!(ty, "agentMessage" | "reasoning") && empty_text && !streamed && !has_reasoning {
         // Shown from its first delta, never as an empty bubble; record its
         // start timestamp now so summary-only reasoning keeps real duration.
         if completed {
@@ -1140,7 +1242,7 @@ pub(crate) fn project_codex_item(
     };
     let (kind, title) = match ty {
         "agentMessage" => {
-            if let Some(t) = s("text").filter(|t| !t.is_empty() || completed) {
+            if let Some(t) = s("text").filter(|t| !t.is_empty()) {
                 st.text = t;
             }
             (
@@ -1159,6 +1261,7 @@ pub(crate) fn project_codex_item(
                     .map(|a| {
                         a.iter()
                             .filter_map(Value::as_str)
+                            .filter(|part| !part.is_empty())
                             .collect::<Vec<_>>()
                             .join("\n\n")
                     })
@@ -1176,7 +1279,7 @@ pub(crate) fn project_codex_item(
             )
         }
         "commandExecution" => {
-            if let Some(o) = s("aggregatedOutput") {
+            if let Some(o) = s("aggregatedOutput").filter(|o| !o.is_empty()) {
                 st.output = o;
             }
             (
@@ -1308,6 +1411,9 @@ pub(crate) fn project_codex_item(
         items.remove(&cid);
     }
     let mut out = item(format!("{id_prefix}:{cid}"), status, title, kind);
+    if completed && !status.is_open() {
+        finished.insert(cid);
+    }
     out.started_at = Some(started_at);
     out.error = error;
     Some(out)
@@ -1399,15 +1505,8 @@ impl StructuredDriver for CodexDriver {
         if self.turn_id.is_some() {
             return Err(DriverError("a prompt is already running".into()));
         }
-        if req.plan
-            && !self.plan
-            && self.thread_model.is_none()
-            && self.model.is_none()
-            && self.ready
-        {
-            return Err(DriverError(
-                "Codex has not named its model yet; send again in a moment".into(),
-            ));
+        if self.ready {
+            self.check_plan_model(req)?;
         }
         self.turn_id = Some(turn_id.to_string());
         self.turn_usage = None;
@@ -1444,6 +1543,11 @@ impl StructuredDriver for CodexDriver {
         let Some(expected_turn_id) = self.codex_turn.clone() else {
             return Err(DriverError("turn has not started on the server yet".into()));
         };
+        if req.plan != self.plan {
+            return Err(DriverError(
+                "plan mode changes wait for the next turn".into(),
+            ));
+        }
         // `turn/steer` carries no effort: a message at another effort waits
         // for the next turn (the runtime queues it) instead of running at
         // the old one.
@@ -1489,8 +1593,7 @@ impl StructuredDriver for CodexDriver {
         if self.queued.take().is_some()
             || (self.turn_req.is_none() && self.codex_turn.is_none() && self.turn_id.is_some())
         {
-            self.turn_id = None;
-            self.items.clear();
+            self.clear_turn(None);
             step.push(DriverEvent::Terminal {
                 status: TurnTerminalStatus::Interrupted,
                 failure: None,
@@ -1618,6 +1721,7 @@ impl StructuredDriver for CodexDriver {
         self.steer_reqs.clear();
         self.pending.clear();
         self.items.clear();
+        self.finished_items.clear();
         self.subagents.clear();
         self.child_thread_to_key.clear();
         self.child_items.clear();
@@ -1660,6 +1764,8 @@ impl CodexDriver {
             thread_id: Option<std::borrow::Cow<'a, str>>,
             #[serde(rename = "thread_id", default, borrow)]
             thread_id_snake: Option<std::borrow::Cow<'a, str>>,
+            #[serde(rename = "turnId", default, borrow)]
+            turn_id: Option<std::borrow::Cow<'a, str>>,
             #[serde(rename = "itemId", default, borrow)]
             item_id: Option<std::borrow::Cow<'a, str>>,
             #[serde(default, borrow)]
@@ -1736,7 +1842,15 @@ impl CodexDriver {
                             );
                             return step;
                         }
-                        self.ensure_autonomous_turn(&mut step, None);
+                        if self.stale_turn(dp.turn_id.as_deref())
+                            || dp
+                                .item_id
+                                .as_deref()
+                                .is_some_and(|id| self.finished_items.contains(id))
+                        {
+                            return step;
+                        }
+                        self.ensure_autonomous_turn(&mut step, dp.turn_id.as_deref());
                         if self.turn_id.is_some() {
                             if m == "item/commandExecution/outputDelta" {
                                 if let (Some(cid), Some(d)) =
@@ -1807,6 +1921,7 @@ impl CodexDriver {
                             | "item/commandExecution/outputDelta"
                             | "thread/tokenUsage/updated"
                             | "thread/name/updated"
+                            | "error"
                     ) {
                         tracing::debug!(
                             method = %m,
@@ -1816,9 +1931,29 @@ impl CodexDriver {
                         return step;
                     }
                 }
+                let native = match m {
+                    "turn/started" | "turn/completed" => {
+                        params.pointer("/turn/id").and_then(Value::as_str)
+                    }
+                    "item/started" | "item/completed"
+                        if params.pointer("/item/type").and_then(Value::as_str)
+                            == Some("subAgentActivity") =>
+                    {
+                        None
+                    }
+                    "item/started"
+                    | "item/completed"
+                    | "turn/plan/updated"
+                    | "thread/tokenUsage/updated"
+                    | "error" => params.get("turnId").and_then(Value::as_str),
+                    _ => None,
+                }
+                .filter(|s| !s.is_empty());
+                if self.stale_turn(native) {
+                    return step;
+                }
                 match m {
                     "turn/started" => {
-                        let native = params.pointer("/turn/id").and_then(Value::as_str);
                         self.ensure_autonomous_turn(&mut step, native);
                         if let Some(t) = native {
                             self.codex_turn = Some(t.to_string());
@@ -1834,7 +1969,7 @@ impl CodexDriver {
                             self.on_subagent_activity(&mut step, &params["item"]);
                             return step;
                         }
-                        self.ensure_autonomous_turn(&mut step, None);
+                        self.ensure_autonomous_turn(&mut step, native);
                         if self.turn_id.is_some() {
                             if let Some(item) = params.get("item") {
                                 let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1855,7 +1990,7 @@ impl CodexDriver {
                         self.on_subagent_activity(&mut step, &params);
                     }
                     "turn/plan/updated" => {
-                        self.ensure_autonomous_turn(&mut step, None);
+                        self.ensure_autonomous_turn(&mut step, native);
                         if self.turn_id.is_some() {
                             self.on_plan(&mut step, &params);
                         }
@@ -2002,6 +2137,147 @@ mod tests {
             &s.events[0],
             DriverEvent::Ready { native_thread_id: Some(t), .. } if t == "th1"
         ));
+    }
+
+    #[test]
+    fn native_resume_history_does_not_end_the_waiting_prompt() {
+        let mut d = CodexDriver::default();
+        d.start(&ctx(Some("old"), false));
+        feed(&mut d, json!({"id":1,"result":{}}));
+        d.prompt("t", &RuntimePromptReq::of("continue")).unwrap();
+        feed(
+            &mut d,
+            json!({"id":2,"result":{"thread":{"id":"old","turns":[
+                {"id":"done","status":"completed"},{"id":"next","status":"inProgress"}
+            ]}}}),
+        );
+        let finish = |id| json!({"method":"turn/completed","params":{"threadId":"old","turn":{"id":id,"status":"completed"}}});
+        assert!(feed(&mut d, finish("done")).events.is_empty());
+        assert_eq!(d.turn_id.as_deref(), Some("t"));
+        assert!(matches!(
+            feed(&mut d, finish("next")).events[..],
+            [DriverEvent::Terminal { .. }]
+        ));
+    }
+
+    #[test]
+    fn replayed_item_delta_after_adoption_cannot_reopen_a_completed_answer() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        feed(
+            &mut d,
+            json!({"method":"item/completed","params":{"turnId":"a","item":{"id":"m","type":"agentMessage","text":"done"}}}),
+        );
+        let mut restored = CodexDriver::default();
+        restored.restore_state(&d.snapshot_state()).unwrap();
+        let delta = |turn| {
+            json!({"method":"item/agentMessage/delta","params":{"turnId":turn,"itemId":"m","delta":"done"}}).to_string()
+        };
+        assert!(restored.on_line_streaming(&delta("a")).events.is_empty());
+        feed(
+            &mut restored,
+            json!({"method":"turn/completed","params":{"turn":{"id":"a","status":"completed"}}}),
+        );
+        restored
+            .prompt("u", &RuntimePromptReq::of("again"))
+            .unwrap();
+        assert!(
+            matches!(&restored.on_line_streaming(&delta("b")).events[..], [DriverEvent::TextDelta{delta,..}] if delta=="done")
+        );
+    }
+
+    #[test]
+    fn empty_completion_keeps_streamed_answer() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        d.on_line_streaming(
+            &json!({"method":"item/agentMessage/delta","params":{"itemId":"a","delta":"answer"}})
+                .to_string(),
+        );
+        let s = feed(
+            &mut d,
+            json!({"method":"item/completed","params":{"item":{"id":"a","type":"agentMessage","text":""}}}),
+        );
+        assert!(
+            matches!(&s.events[..], [DriverEvent::TurnItem(i)] if matches!(&i.kind, TurnItemKind::AssistantMessage{text,streaming:false,..} if text=="answer"))
+        );
+    }
+
+    #[test]
+    fn empty_reasoning_parts_do_not_hide_content() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        let s = feed(
+            &mut d,
+            json!({"method":"item/completed","params":{"item":{"id":"r","type":"reasoning","summary":["",""],"content":["why"]}}}),
+        );
+        assert!(
+            matches!(&s.events[..], [DriverEvent::TurnItem(i)] if matches!(&i.kind, TurnItemKind::Reasoning{text,..} if text=="why"))
+        );
+    }
+
+    #[test]
+    fn codex_plan_change_waits_for_the_next_prompt() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        let normal = RuntimePromptReq::of("go");
+        let plan = RuntimePromptReq {
+            plan: true,
+            ..RuntimePromptReq::of("plan")
+        };
+        d.prompt("t", &normal).unwrap();
+        feed(
+            &mut d,
+            json!({"method":"turn/started","params":{"turn":{"id":"a"}}}),
+        );
+        assert!(d.steer(&plan).is_err());
+        assert!(d.steer(&normal).is_ok());
+        feed(
+            &mut d,
+            json!({"method":"turn/completed","params":{"turn":{"id":"a","status":"completed"}}}),
+        );
+        d.prompt("u", &plan).unwrap();
+        feed(
+            &mut d,
+            json!({"method":"turn/started","params":{"turn":{"id":"b"}}}),
+        );
+        assert!(d.steer(&normal).is_err());
+        assert!(d.steer(&plan).is_ok());
+    }
+
+    #[test]
+    fn plan_requested_before_handshake_never_sends_a_normal_turn_without_model() {
+        let mut d = CodexDriver::default();
+        d.start(&ctx(None, false));
+        feed(&mut d, json!({"id":1,"result":{}}));
+        let plan = RuntimePromptReq {
+            plan: true,
+            ..RuntimePromptReq::of("plan")
+        };
+        d.prompt("t", &plan).unwrap();
+        let step = feed(&mut d, json!({"id":2,"result":{"thread":{"id":"th"}}}));
+        assert!(step
+            .writes
+            .iter()
+            .all(|w| parse(w)["method"] != "turn/start"));
+        assert!(step.events.iter().any(|e| matches!(
+            e,
+            DriverEvent::Terminal {
+                status: TurnTerminalStatus::Failed,
+                ..
+            }
+        )));
+        let explicit = RuntimePromptReq {
+            model: Some("chosen".into()),
+            ..plan
+        };
+        let retry = d.prompt("u", &explicit).unwrap();
+        let mode = &parse(&retry.writes[0])["params"]["collaborationMode"];
+        assert_eq!(mode["mode"], "plan");
+        assert_eq!(mode["settings"]["model"], "chosen");
     }
 
     #[test]
@@ -2198,7 +2474,7 @@ mod tests {
         d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
         let s = feed(
             &mut d,
-            json!({"method":"error","params":{"error":{"message":"Reconnecting... 2/5"},"willRetry":true,"threadId":"th","turnId":"u1"}}),
+            json!({"method":"error","params":{"error":{"message":"Reconnecting... 2/5"},"willRetry":true,"threadId":"th1","turnId":"u1"}}),
         );
         let DriverEvent::TurnItem(row) = &s.events[0] else {
             panic!("{:?}", s.events)
@@ -2276,12 +2552,12 @@ mod tests {
                 access_mode: Some(mode),
                 ..RuntimePromptReq::of("go")
             };
-            let p = parse(&d.prompt("t1", &req).unwrap().writes[0])["params"].clone();
+            let p = parse(&d.prompt(approval, &req).unwrap().writes[0])["params"].clone();
             assert_eq!(p["approvalPolicy"], approval);
             assert_eq!(p["sandboxPolicy"]["type"], sandbox);
             feed(
                 &mut d,
-                json!({"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": "x", "items": [], "status": "completed"}}}),
+                json!({"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": approval, "items": [], "status": "completed"}}}),
             );
         }
         // Seatbelt-confined: always the external sandbox.
@@ -2615,6 +2891,121 @@ mod tests {
         );
         let s = d.prompt("t2", &RuntimePromptReq::of("again")).unwrap();
         assert!(s.events.is_empty(), "{:?}", s.events);
+    }
+
+    #[test]
+    fn completed_reasoning_without_summary_or_deltas_uses_content() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        let step = feed(
+            &mut d,
+            json!({"method":"item/completed","params":{"item":{
+                "type":"reasoning","id":"r","summary":[],"content":["first","second"]
+            }}}),
+        );
+        assert!(
+            matches!(&step.events[..], [DriverEvent::TurnItem(i)] if matches!(&i.kind,TurnItemKind::Reasoning{text,streaming:false} if text=="first\n\nsecond"))
+        );
+    }
+
+    #[test]
+    fn rejected_start_does_not_interrupt_the_next_prompt() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t1", &RuntimePromptReq::of("first")).unwrap();
+        assert!(d.interrupt().writes.is_empty());
+        let id = d.turn_req.unwrap();
+        feed(
+            &mut d,
+            json!({"id":id,"error":{"message":"start rejected"}}),
+        );
+        d.prompt("t2", &RuntimePromptReq::of("second")).unwrap();
+        let id = d.turn_req.unwrap();
+        let start = feed(&mut d, json!({"id":id,"result":{"turn":{"id":"b"}}}));
+        assert!(start.writes.is_empty(), "{:?}", start.writes);
+    }
+
+    #[test]
+    fn stale_turn_notifications_do_not_corrupt_an_active_turn() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t2", &RuntimePromptReq::of("second")).unwrap();
+        feed(
+            &mut d,
+            json!({"method":"turn/started","params":{"turn":{"id":"b"}}}),
+        );
+        for method in [
+            "item/agentMessage/delta",
+            "item/commandExecution/outputDelta",
+            "item/completed",
+            "turn/plan/updated",
+            "turn/started",
+        ] {
+            let step = d.on_line_streaming(
+                &json!({"method":method,"params":{
+                "threadId":"th1","turnId":"a","turn":{"id":"a"},"itemId":"m",
+                "delta":"old","item":{"id":"m","type":"agentMessage","text":"old"}}})
+                .to_string(),
+            );
+            assert!(step.events.is_empty(), "{method}: {:?}", step.events);
+        }
+        let stop = d.interrupt();
+        assert_eq!(parse(&stop.writes[0])["params"]["turnId"], "b");
+    }
+
+    #[test]
+    fn foreign_thread_error_does_not_become_the_active_failure() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        let err = |thread| json!({"method":"error","params":{"threadId":thread,"error":{"message":thread}}});
+        feed(&mut d, err("th1"));
+        feed(&mut d, err("foreign"));
+        let end = feed(
+            &mut d,
+            json!({"method":"turn/completed","params":{"turn":{"status":"failed","id":"a"}}}),
+        );
+        assert!(
+            matches!(&end.events[0], DriverEvent::Terminal{failure:Some(f),..} if f.message=="th1"),
+            "{:?}",
+            end.events
+        );
+    }
+
+    #[test]
+    fn resumed_completed_turn_cannot_reopen_or_settle_a_new_prompt() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t1", &RuntimePromptReq::of("first")).unwrap();
+        let done =
+            json!({"method":"turn/completed","params":{"turn":{"id":"a","status":"completed"}}});
+        feed(&mut d, done.clone());
+        let mut restored = CodexDriver::default();
+        restored.restore_state(&d.snapshot_state()).unwrap();
+        let late = feed(
+            &mut restored,
+            json!({"method":"item/agentMessage/delta","params":{"turnId":"a","itemId":"m","delta":"late"}}),
+        );
+        assert!(late.events.is_empty(), "{:?}", late.events);
+        restored
+            .prompt("t2", &RuntimePromptReq::of("second"))
+            .unwrap();
+        assert!(feed(&mut restored, done).events.is_empty());
+        assert_eq!(restored.turn_id.as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn autonomous_item_before_started_is_interruptible_by_native_turn() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        feed(
+            &mut d,
+            json!({"method":"item/agentMessage/delta","params":{"turnId":"b","itemId":"m","delta":"go"}}),
+        );
+        let stop = d.interrupt();
+        assert_eq!(stop.writes.len(), 1);
+        assert_eq!(parse(&stop.writes[0])["params"]["turnId"], "b");
     }
 
     #[test]
@@ -3072,6 +3463,168 @@ mod tests {
             d,
             json!({"method": "turn/started", "params": {"threadId": "th-sub-1", "turn": {"id": "ct-sub-1", "status": "inProgress"}}}),
         );
+    }
+
+    #[test]
+    fn replayed_child_turn_cannot_revive_a_worker_or_retarget_stop() {
+        let mut d = CodexDriver::default();
+        with_running_child(&mut d);
+        feed(
+            &mut d,
+            json!({"method":"turn/completed","params":{"threadId":"th-sub-1","turn":{"id":"ct-sub-1","status":"completed"}}}),
+        );
+        let mut restored = CodexDriver::default();
+        restored.restore_state(&d.snapshot_state()).unwrap();
+        let start =
+            |id| json!({"method":"turn/started","params":{"threadId":"th-sub-1","turn":{"id":id}}});
+        assert!(feed(&mut restored, start("ct-sub-1")).events.is_empty());
+        assert!(restored.bg_tasks.is_empty());
+        feed(&mut restored, start("ct-sub-2"));
+        assert_eq!(restored.bg_tasks.len(), 1);
+        feed(&mut restored, start("ct-sub-1"));
+        let TaskStop::Native(stop) = restored.stop_task("th-sub-1") else {
+            panic!()
+        };
+        assert_eq!(parse(&stop.writes[0])["params"]["turnId"], "ct-sub-2");
+        let old = feed(
+            &mut restored,
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"th-sub-1","turnId":"ct-sub-1","itemId":"m","delta":"old"}}),
+        );
+        assert!(old.events.is_empty());
+    }
+
+    #[test]
+    fn late_child_delta_cannot_replace_final_output_before_settlement() {
+        let mut d = CodexDriver::default();
+        with_running_child(&mut d);
+        feed(
+            &mut d,
+            json!({"method":"item/completed","params":{"threadId":"th-sub-1","turnId":"ct-sub-1",
+            "item":{"type":"agentMessage","id":"m","text":"complete answer"}}}),
+        );
+        let mut restored = CodexDriver::default();
+        restored.restore_state(&d.snapshot_state()).unwrap();
+        let delta = |id| {
+            json!({"method":"item/agentMessage/delta","params":{
+            "threadId":"th-sub-1","turnId":id,"itemId":"m","delta":"fragment"}})
+        };
+        let stale = feed(&mut restored, delta("ct-sub-1"));
+        feed(
+            &mut restored,
+            json!({"method":"turn/completed","params":{"threadId":"th-sub-1","turn":{"id":"ct-sub-1","status":"completed"}}}),
+        );
+        assert_eq!(
+            restored.subagents["col-1"].output.as_deref(),
+            Some("complete answer")
+        );
+        assert!(stale.events.is_empty());
+        feed(
+            &mut restored,
+            json!({"method":"turn/started","params":{"threadId":"th-sub-1","turn":{"id":"new"}}}),
+        );
+        assert!(!feed(&mut restored, delta("new")).events.is_empty());
+    }
+
+    #[test]
+    fn child_output_before_started_keeps_stop_available() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        feed(
+            &mut d,
+            json!({"method":"item/completed","params":{"item":{
+                "type":"collabAgentToolCall","tool":"spawnAgent","id":"col-1","receiverThreadIds":["th-sub-1"],"status":"completed"
+            }}}),
+        );
+        feed(
+            &mut d,
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"th-sub-1","turnId":"a","itemId":"m","delta":"hello"}}),
+        );
+        let TaskStop::Native(stop) = d.stop_task("th-sub-1") else {
+            panic!("child turn is known")
+        };
+        assert_eq!(parse(&stop.writes[0])["params"]["turnId"], "a");
+        feed(
+            &mut d,
+            json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"root","status":"interrupted"}}}),
+        );
+        assert_eq!(d.bg_tasks.len(), 1);
+    }
+
+    #[test]
+    fn wait_settles_child_stream_buffers_before_follow_up() {
+        let mut d = CodexDriver::default();
+        with_running_child(&mut d);
+        let delta = |id, text| json!({"method":"item/agentMessage/delta","params":{"threadId":"th-sub-1","turnId":id,"itemId":"m","delta":text}});
+        feed(&mut d, delta("ct-sub-1", "old"));
+        feed(
+            &mut d,
+            json!({"method":"item/completed","params":{"item":{
+                "type":"collabAgentToolCall","tool":"wait","id":"wait","agentsStates":{"th-sub-1":{"status":"completed"}}
+            }}}),
+        );
+        assert!(d.bg_tasks.is_empty());
+        feed(
+            &mut d,
+            json!({"method":"turn/started","params":{"threadId":"th-sub-1","turn":{"id":"new"}}}),
+        );
+        let s = feed(&mut d, delta("new", "second"));
+        assert!(
+            matches!(&s.events[..], [DriverEvent::TurnItem(i)] if matches!(&i.kind, TurnItemKind::AssistantMessage{text,..} if text=="second")),
+            "{:?}",
+            s.events
+        );
+    }
+
+    #[test]
+    fn retry_after_rejected_plan_exit_still_restores_default_mode() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt(
+            "t",
+            &RuntimePromptReq {
+                plan: true,
+                ..RuntimePromptReq::of("plan")
+            },
+        )
+        .unwrap();
+        feed(
+            &mut d,
+            json!({"method":"turn/completed","params":{"turn":{"id":"a","status":"completed"}}}),
+        );
+        let normal = RuntimePromptReq::of("execute");
+        d.prompt("u", &normal).unwrap();
+        let id = d.turn_req.unwrap();
+        let mut restored = CodexDriver::default();
+        restored.restore_state(&d.snapshot_state()).unwrap();
+        feed(
+            &mut restored,
+            json!({"id":id,"error":{"message":"rejected"}}),
+        );
+        let retry = restored.prompt("v", &normal).unwrap();
+        assert_eq!(
+            parse(&retry.writes[0])["params"]["collaborationMode"]["mode"],
+            "default"
+        );
+    }
+
+    #[test]
+    fn failed_command_keeps_streamed_diagnostics_on_empty_completion() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        feed(
+            &mut d,
+            json!({"method":"item/commandExecution/outputDelta","params":{"itemId":"c","delta":"error: missing file"}}),
+        );
+        let end = json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c","command":"cat missing","status":"failed","aggregatedOutput":"","exitCode":1}}});
+        let s = feed(&mut d, end.clone());
+        assert!(
+            matches!(&s.events[..], [DriverEvent::TurnItem(i)] if i.error.is_some() && matches!(&i.kind, TurnItemKind::CommandExecution{output:Some(text),..} if text=="error: missing file")),
+            "{:?}",
+            s.events
+        );
+        assert!(feed(&mut d, end).events.is_empty());
     }
 
     #[test]

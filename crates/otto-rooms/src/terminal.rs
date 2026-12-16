@@ -107,12 +107,22 @@ pub enum Frame {
     /// as `/ws/term` (`search_result`). Read-only: any admitted member.
     Search {
         query: String,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        regex: bool,
     },
 }
 /// Longest find query the relay will scan for.
 pub const MAX_SEARCH_QUERY: usize = 256;
 /// Matches returned per search (same cap as `/ws/term`).
 pub const MAX_SEARCH_RESULTS: usize = 200;
+/// Never scan a truncated query (particularly a regex). The reply must echo
+/// the original query for the find bar to remove it from its pending list.
+pub fn searchable_query(query: &str) -> bool {
+    !query.trim().is_empty() && query.chars().nth(MAX_SEARCH_QUERY).is_none()
+}
+
 /// The `search_result` frame the terminal find bar consumes.
 pub fn search_result_frame(query: &str, matches: Vec<(usize, String)>) -> String {
     let matches: Vec<serde_json::Value> = matches
@@ -195,7 +205,7 @@ mod tests {
     fn search_frame_parses_and_replies_in_the_find_bar_shape() {
         assert!(matches!(
             serde_json::from_str::<Frame>(r#"{"type":"search","query":"err"}"#),
-            Ok(Frame::Search { query }) if query == "err"
+            Ok(Frame::Search { query, case_sensitive:false, regex:false }) if query == "err"
         ));
         let reply: serde_json::Value =
             serde_json::from_str(&search_result_frame("a\tb", vec![(3, "x\u{1b}y".into())]))
@@ -203,6 +213,36 @@ mod tests {
         assert_eq!(reply["type"], "search_result");
         assert_eq!(reply["query"], "a\tb");
         assert_eq!(reply["matches"][0]["line"], 3);
+    }
+
+    #[test]
+    fn room_find_accepts_the_terminal_flags() {
+        for (case, regex) in [(false, false), (true, false), (false, true), (true, true)] {
+            let wire = serde_json::json!({"type":"search","query":"Error","case_sensitive":case,"regex":regex});
+            let Frame::Search {
+                query,
+                case_sensitive,
+                regex: pattern,
+            } = serde_json::from_value::<Frame>(wire).unwrap()
+            else {
+                panic!("expected search")
+            };
+            assert_eq!(query, "Error");
+            assert_eq!((case_sensitive, pattern), (case, regex));
+        }
+    }
+
+    #[test]
+    fn room_find_skips_partial_queries_and_echoes_the_full_key() {
+        let mut query = "ø".repeat(MAX_SEARCH_QUERY);
+        assert!(searchable_query(&query));
+        query.push('$');
+        assert!(!searchable_query(&query));
+        assert!(!searchable_query("   "));
+        let reply: serde_json::Value =
+            serde_json::from_str(&search_result_frame(&query, vec![])).unwrap();
+        assert_eq!(reply["query"], query);
+        assert_eq!(reply["matches"], serde_json::json!([]));
     }
 
     #[test]

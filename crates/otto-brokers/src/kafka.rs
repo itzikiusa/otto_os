@@ -822,6 +822,18 @@ fn key_matches_filter(key: Option<&[u8]>, filter: &str) -> bool {
     })
 }
 
+// A peek snapshots each partition at its high watermark. Later writes
+// must not displace selected records, including from a zero-quota partition.
+fn in_peek_range(
+    start_of: &HashMap<i32, i64>,
+    high_of: &HashMap<i32, i64>,
+    part: i32,
+    offset: i64,
+) -> bool {
+    start_of.get(&part).is_some_and(|&s| offset >= s)
+        && high_of.get(&part).is_some_and(|&h| offset < h)
+}
+
 fn advance_partition_cursor(
     next_offset_of: &mut HashMap<i32, i64>,
     done: &mut HashSet<i32>,
@@ -1585,7 +1597,11 @@ impl KafkaClient {
             messages: Vec::new(),
             bytes: 0,
             over_budget: false,
-            done: HashSet::new(),
+            done: parts
+                .iter()
+                .copied()
+                .filter(|p| start_of.get(p) == high_of.get(p))
+                .collect(),
             next_offset_of: start_of.clone(),
         };
 
@@ -1617,7 +1633,7 @@ impl KafkaClient {
                     let offset = m.offset();
                     // Defensive with a pooled consumer: ignore anything that
                     // isn't from this assignment (stale prefetch).
-                    if m.topic() != topic || start_of.get(&part).is_none_or(|&s| offset < s) {
+                    if m.topic() != topic || !in_peek_range(&start_of, &high_of, part, offset) {
                         continue;
                     }
                     scanned += 1;
@@ -3116,6 +3132,18 @@ mod tests {
             // SAFETY: created in `new`, destroyed exactly once, before `_owner`.
             unsafe { rdkafka::bindings::rd_kafka_mock_cluster_destroy(self.mock) };
         }
+    }
+
+    #[test]
+    fn peek_excludes_later_writes_and_partitions_with_no_quota() {
+        let start_of = HashMap::from([(0, 5), (1, 10)]);
+        let high_of = HashMap::from([(0, 7), (1, 10)]);
+        let received = [(0, 4), (1, 10), (0, 5), (0, 6), (0, 7), (2, 0)];
+        let accepted: Vec<_> = received
+            .into_iter()
+            .filter(|&(p, o)| in_peek_range(&start_of, &high_of, p, o))
+            .collect();
+        assert_eq!(accepted, vec![(0, 5), (0, 6)]);
     }
 
     #[test]

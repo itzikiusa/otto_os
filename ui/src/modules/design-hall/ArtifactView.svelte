@@ -73,7 +73,6 @@
     return m ? decodeURIComponent(m[1]) : null;
   });
 
-  // ── State ─────────────────────────────────────────────────────────────────
   let detail = $state<DesignArtifactDetail | null>(null);
   let phase = $state<'loading' | 'ready' | 'error' | 'gone'>('loading');
   let loadError = $state<string | null>(null);
@@ -82,7 +81,7 @@
   let baseSource = $state<string | null>(null);
   let baseVersionId = $state<string | null>(null);
   let blobUrl = $state<string | null>(null);
-  let saving = $state(false);
+  let saving: Promise<void> | null = null;
   /** A newer head arrived while there were unsaved edits. */
   let newerHead = $state<string | null>(null);
   /** A write was refused as `mirrored` (the meta we hold may be stale). */
@@ -154,11 +153,8 @@
   async function load(target: string): Promise<void> {
     const my = ++loadSeq;
     const same = detail?.artifact.id === target;
-    // Snapshot the editor: a live >64 KB `content` event or a resync reloads
-    // while the user may keep typing. If the text moved during the fetch, the
-    // fetched head must NOT replace it — flag it as a newer version instead
-    // (S18-09). An explicit discard/"load theirs" sets `source` BEFORE calling,
-    // so its snapshot matches and the load applies.
+    // A live resync or restore must not replace edits typed during the read.
+    // Pin a second fetch to the same head that labels the stage and approvals.
     const typedAt = same ? source : null;
     phase = same ? phase : 'loading';
     try {
@@ -167,11 +163,11 @@
       let text: string | null = null;
       if (isTextFormat(d.artifact.format)) {
         if (d.content != null && !d.content_truncated) text = d.content;
-        else if (d.head) text = (await api.fetchContent(target, { asText: true })).text;
+        else if (d.head) text = (await api.fetchContent(target, { version: d.head.id, asText: true })).text;
         if (my !== loadSeq) return;
         setBlob(null);
       } else if (d.head) {
-        const c = await api.fetchContent(target, { asText: false });
+        const c = await api.fetchContent(target, { version: d.head.id, asText: false });
         if (my !== loadSeq) {
           if (c.blobUrl) URL.revokeObjectURL(c.blobUrl);
           return;
@@ -194,6 +190,7 @@
       loadError = null;
     } catch (e) {
       if (my !== loadSeq) return;
+      if (same && dirty) { toasts.warn('Couldn’t reload the design', loadErrorText(e)); return; }
       if (e instanceof ApiError && e.status === 404) phase = 'gone';
       else {
         phase = 'error';
@@ -329,17 +326,15 @@
       if (reloadLinks) void loadLinks();
     });
   });
+  function resync(): void {
+    void vlist.load();
+    if (!dirty) void load(id);
+    void loadLinks();
+  }
   $effect(() => {
-    const t = designBus.resyncTick;
-    if (t === 0) return;
-    untrack(() => {
-      if (dirty) void vlist.load();
-      else void load(id);
-      void loadLinks();
-    });
+    if (designBus.resyncTick) untrack(resync);
   });
 
-  // ── Saving ────────────────────────────────────────────────────────────────
   // Autosave: ~1.5 s after the last edit; never for a mirror, an archived or
   // read-only design, or while an older version is shown.
   const autosaver = new Autosaver(() => save());
@@ -354,11 +349,17 @@
 
   /** Throws when the save failed (the autosaver shows it beside Retry). */
   async function save(message?: string, named = false): Promise<void> {
-    if (!artifact || readonly || saving || source === null) return;
+    // Serialize explicit checkpoints with the autosave already on its way.
+    while (saving) await saving;
+    if (!alive || !artifact || readonly || source === null) return;
     if (!dirty && !named) return;
+    saving = write(source, message, named);
+    try { await saving; } finally { saving = null; }
+  }
+
+  async function write(content: string, message: string | undefined, named: boolean): Promise<void> {
     const target = id;
-    saving = true;
-    const body = { content: source, base_version: baseVersionId ?? '', ...(message ? { message } : {}) };
+    const body = { content, base_version: baseVersionId ?? '', ...(message ? { message } : {}) };
     try {
       const res = named ? await api.commitVersion(target, { ...body, message: message ?? '' }) : await api.putContent(target, body);
       if (!alive || id !== target) return;
@@ -369,12 +370,11 @@
       if (isMirroredError(e)) { mirrorRefused = true; void refreshMeta(); throw e; }
       if (e instanceof ApiError && e.status === 409) await resolveConflict(named ? message : undefined);
       else throw e;
-    } finally {
-      if (alive && id === target) saving = false;
     }
   }
 
   function applySaved(res: import('../../lib/api/types').DesignSaveResult, savedText = source): void {
+    ++loadSeq; // Older full and metadata reads predate this acknowledged head.
     baseSource = savedText;
     baseVersionId = res.version.id;
     newerHead = null;
@@ -390,12 +390,7 @@
     void loadLinks();
   }
 
-  /**
-   * The head moved since this copy was loaded. Show who wrote the newer
-   * version and let the person pick: take theirs (drop local edits) or keep
-   * theirs in history and save these edits on top. Both paths lose nothing
-   * that was committed; the choice vs an AGENT version is a learning signal.
-   */
+  /** A conflict with an agent version also records the person's explicit choice. */
   async function resolveConflict(namedMessage?: string): Promise<void> {
     let latest: DesignVersion | null = null;
     try {
@@ -496,25 +491,26 @@
       toasts.warn('Your latest edits are still saving', 'Wait for “Saved”, then restore.');
       return;
     }
-    const next = (versions[0]?.seq ?? head.seq) + 1;
+    const base = head, next = (versions[0]?.seq ?? head.seq) + 1;
     const ok = await confirmer.ask(
       `Restore v${seq}? Its content is saved as a new version v${next}. v${head.seq} and every other version stay in history — nothing is lost.`,
       { title: 'Restore version', confirmLabel: `Restore v${seq}`, danger: false },
     );
-    if (!ok) return;
+    if (!ok || !alive) return;
+    if (dirty || head?.id !== base.id) { toasts.warn('The design changed. Review it before restoring.'); return; }
     try {
-      // Server-side: the old blob is re-committed as-is (no download +
-      // base64 re-upload of the bytes through the webview).
-      const res = await api.restoreVersion(id, versionId, { base_version: head.id, message: `Restored v${seq}` });
+      const res = await api.restoreVersion(id, versionId, { base_version: base.id, message: `Restored v${seq}` });
       api.captureSignal({
         artifact_id: id,
         kind: 'restored',
         version_id: res.version.id,
-        payload: { from_version_id: versionId, from_seq: seq, over_version_id: head.id, over_seq: head.seq, new_seq: res.version.seq },
+        payload: { from_version_id: versionId, from_seq: seq, over_version_id: base.id, over_seq: base.seq, new_seq: res.version.seq },
       });
+      if (!alive) return;
       compare = null;
       void view(null);
-      await load(id);
+      if (dirty) newerHead ??= res.version.id;
+      else await load(id);
       void vlist.load();
       toasts.success(`Restored v${seq} as v${res.version.seq}`);
     } catch (e) {
@@ -652,18 +648,19 @@
   }
 
   async function discard(): Promise<void> {
+    const reviewed = source;
     const ok = await confirmer.ask('Discard your unsaved edits? The design goes back to the last saved version.', {
       title: 'Discard edits',
       danger: true, confirmLabel: 'Discard',
     });
-    if (ok) {
-      autosaver.cancel();
-      source = baseSource;
-      if (newerHead) void load(id);
-    }
+    if (!ok || !alive || source !== reviewed) return;
+    autosaver.cancel();
+    await saving?.catch(() => {});
+    if (!alive || source !== reviewed) return;
+    source = baseSource;
+    if (newerHead) void load(id);
   }
 
-  // ── Compare ───────────────────────────────────────────────────────────────
   /** `v` against the current version (default: the one before it). */
   function openCompare(v?: DesignVersion): void {
     if (!artifact || !head || !versions.length) return;

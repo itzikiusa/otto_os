@@ -267,7 +267,13 @@ function mappedRow(buffer: Buffer, y: number, keepPadding = false): MappedRow {
   const line = buffer.getLine(y);
   if (!line) return result;
   let last = line.length;
-  if (!keepPadding) while (last > 0 && !line.getCell(last - 1)?.getChars()) last--;
+  if (!keepPadding) {
+    while (last > 0 && !line.getCell(last - 1)?.getChars()) last--;
+  } else if (last && !line.getCell(last - 1)?.getChars() && buffer.getLine(y + 1)?.getCell(0)?.getWidth() === 2) {
+    // A wide glyph wrapping with one column left leaves a null filler.
+    // Keep an actual typed space, which has getChars() === ' '.
+    last--;
+  }
   for (let x = 0; x < last; x++) {
     const cell = line.getCell(x),
       width = cell?.getWidth() ?? 1;
@@ -420,7 +426,7 @@ const hardWrapCache = new WeakMap<Buffer, Map<number, { sig: string; links: Term
 
 /** Build a fast raw-text signature of the surrounding physical lines [row-4..row+3]
  *  that `hardWrappedLinks` can inspect, so repeated hovers hit cache cleanly. */
-function hardWrapWindowSig(buffer: Buffer, row: number): string {
+function hardWrapWindowSig(buffer: Buffer, row: number): string | null {
   const lo = Math.max(0, row - 5);
   const hi = Math.min(buffer.length - 1, row + 3);
   let sig = '';
@@ -430,15 +436,21 @@ function hardWrapWindowSig(buffer: Buffer, row: number): string {
       sig += '\x1e';
       continue;
     }
-    sig += (line.isWrapped ? 'W' : 'N') + line.length + ':';
+    // Soft wrapping can put the start or end beyond this physical window.
+    if (line.isWrapped) return null;
+    sig += line.length + ':';
     let last = line.length;
     while (last > 0 && !line.getCell(last - 1)?.getChars()) last--;
+    let previousStyle = 0;
     for (let x = 0; x < last; x++) {
       const c = line.getCell(x);
-      if (c && c.getWidth() !== 0) sig += c.getChars() || ' ';
+      if (!c || !c.getWidth()) continue;
+      // Every style transition matters to hardWrappedLinks' uniform check.
+      const style = cellStyle(c);
+      if (style !== previousStyle) sig += `\x1f${x}:${style}\x1f`;
+      previousStyle = style;
+      sig += c.getChars() || ' ';
     }
-    // Include boundary style of first/last non-empty cells to detect style edits.
-    if (last > 0) sig += `\x1f${cellStyle(line.getCell(0))},${cellStyle(line.getCell(last - 1))}`;
     sig += '\x1e';
   }
   return sig;
@@ -447,6 +459,7 @@ function hardWrapWindowSig(buffer: Buffer, row: number): string {
 function cachedHardWrappedLinks(buffer: Buffer, row: number): TerminalBufferLink[] {
   let cache = hardWrapCache.get(buffer);
   const sig = hardWrapWindowSig(buffer, row);
+  if (sig === null) return hardWrappedLinks(buffer, row);
   const hit = cache?.get(row);
   if (hit && hit.sig === sig) return hit.links;
   const links = hardWrappedLinks(buffer, row);

@@ -84,6 +84,7 @@ class SplitLayoutStore {
    *  under the workspace being selected — not under the previous key — or the
    *  `restore()` that follows reads an empty payload and drops the pane. */
   bindKey(wsKey: string): void {
+    this.flush();
     this.wsKey = wsKey;
     this.hydrated = false;
     this.pendingSession = null;
@@ -162,6 +163,7 @@ class SplitLayoutStore {
 
   /** Forget the tree (removeWorkspace). Does NOT persist. */
   reset(): void {
+    this.flush(); // Persist a just-dragged gutter before changing workspaces.
     this.tree = null;
     this.focusedKey = null;
     this.tileOrder = [];

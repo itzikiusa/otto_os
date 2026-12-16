@@ -26,8 +26,8 @@ export interface AssistHost {
   connName(id: Id): string;
   /** The active database/node, sent with each turn. */
   activeDb(): string | null;
-  /** The active query tab's text — inserting asks before replacing it. */
-  currentStatement(): string;
+  /** Inserting asks before replacing this specific query tab's text. */
+  currentTab(): { id: number; statement: string };
   /** Put `sql` in the active query tab and show the Query view. */
   insertIntoQuery(sql: string): void;
   /** Run the active tab READ-ONLY with an attributed write confirm. */
@@ -125,6 +125,10 @@ export class DbAssistStore {
       toasts.error('No connection selected');
       return;
     }
+    if (id !== this.host.selectedConnId()) {
+      toasts.error(`Switch back to ${this.host.connName(id)} to ask this assistant`);
+      return;
+    }
     const q = question.trim();
     if (!q || this.assistBusy) return;
     this.assistBusy = true;
@@ -170,8 +174,10 @@ export class DbAssistStore {
       }
       if (!ac.signal.aborted) toastError('Couldn’t run the DB assistant', e);
     } finally {
-      if (this.assistAbort === ac) this.assistAbort = null;
-      if (gen === this.gen) this.assistBusy = false;
+      if (this.assistAbort === ac) {
+        this.assistAbort = null;
+        this.assistBusy = false;
+      }
     }
   }
 
@@ -266,6 +272,14 @@ export class DbAssistStore {
     return false;
   }
 
+  /** A pending confirmation belongs to one draft and editor. */
+  private captureDraft(): () => boolean {
+    const gen = this.gen, sql = this.assistProposedSql;
+    const id = this.host.currentTab().id, conn = this.host.selectedConnId(), node = this.host.activeDb();
+    return () => gen === this.gen && sql === this.assistProposedSql && conn === this.host.selectedConnId()
+      && node === this.host.activeDb() && id === this.host.currentTab().id;
+  }
+
   /** Insert the agent's proposed SQL into the active query tab. Replaces the
    *  editor's text, so a non-empty, different buffer asks first — the person's
    *  own SQL is never overwritten silently. Resolves false when kept. */
@@ -279,13 +293,14 @@ export class DbAssistStore {
       toasts.error(`This query was written for ${this.host.connName(target)}`, 'Switch back to that connection to insert or run it.');
       return false;
     }
-    const current = this.host.currentStatement();
+    const current = this.host.currentTab().statement;
     if (current.trim() && current.trim() !== sql.trim()) {
+      const stillCurrent = this.captureDraft();
       const ok = await confirmer.ask(
         'The agent’s query will replace what is in the editor now. Your current text is not saved anywhere else.',
         { title: 'Replace the current query?', confirmLabel: 'Replace', cancelLabel: 'Keep mine', danger: false },
       );
-      if (!ok) return false;
+      if (!ok || !stillCurrent() || this.host.currentTab().statement !== current) return false;
     }
     this.host.insertIntoQuery(sql);
     return true;
@@ -296,7 +311,8 @@ export class DbAssistStore {
    *  only goes ahead after an attributed confirm (guarded connections take the
    *  typed confirm) — agent SQL can never silently write. */
   async runAssistSql(): Promise<void> {
-    if (!(await this.insertAssistSql())) return;
+    const stillCurrent = this.captureDraft();
+    if (!(await this.insertAssistSql()) || !stillCurrent() || this.host.currentTab().statement !== this.assistProposedSql) return;
     const who = this.assistProvider || 'Agent';
     await this.host.runReadOnly(`${who} · DB assistant`, () =>
       confirmer.ask(`${who} proposed a query that writes to this database. Run it anyway?`, {

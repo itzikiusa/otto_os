@@ -142,28 +142,22 @@
 
   let failedTargets = $state<string[]>([]);
   let failedDraft = $state<string | null>(null);
-  const retryMissedTargets = $derived(
-    failedTargets.length > 0 && failedDraft !== null && broadcastText.trim() === failedDraft
-      ? failedTargets.filter((id) => broadcastTargets.includes(id))
-      : [],
-  );
+  const retryMissedTargets = $derived(failedTargets.filter((id) => broadcastTargets.includes(id)));
+  const retryHidden = $derived(failedTargets.length > 0 && retryMissedTargets.length === 0);
 
   // Auto-disable broadcast mode when visible panes collapse to 1 or 0, or when
   // the targets stop being broadcastable (panes from different workspaces).
   $effect(() => {
     if (broadcastTargets.length < 2 || !broadcastable) {
       broadcastMode = false;
-      failedTargets = [];
-      failedDraft = null;
     }
   });
 
-  async function sendBroadcast(retryIds?: string[]): Promise<void> {
+  async function sendBroadcast(): Promise<void> {
     const text = broadcastText.trim();
-    const missedRetry = retryIds ?? (retryMissedTargets.length > 0 ? retryMissedTargets : undefined);
-    const targets = missedRetry?.length
-      ? missedRetry.filter((id) => broadcastTargets.includes(id))
-      : [...broadcastTargets];
+    // Zooming or switching panes must never turn a retry into a fresh broadcast.
+    const intended = failedDraft === text ? [...failedTargets] : [...broadcastTargets];
+    const targets = intended.filter((id) => broadcastTargets.includes(id));
     if (!text || broadcastBusy || !targetWorkspace || targets.length === 0) return;
     const scope = targetWorkspace;
     broadcastBusy = true;
@@ -173,12 +167,12 @@
         { text, session_ids: targets },
       );
       const delivered = new Set(resp.session_ids);
-      const missed = targets.filter((id) => !delivered.has(id));
+      const missed = intended.filter((id) => !delivered.has(id));
       const n = resp.session_ids.length;
       if (missed.length > 0) {
         failedTargets = missed;
         failedDraft = text;
-        toasts.warn('Broadcast partially delivered', `Delivered to ${n} of ${targets.length} sessions. Draft kept so you can retry the remaining ${plural(missed.length, 'session')}.`);
+        toasts.warn('Broadcast partially delivered', `Delivered to ${n} of ${intended.length} sessions. Draft kept so you can retry the remaining ${plural(missed.length, 'session')}.`);
       } else {
         failedTargets = [];
         failedDraft = null;
@@ -214,7 +208,8 @@
   const mountedKeys = $derived(paneMounts.mounted);
 
   function onBroadcastKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void sendBroadcast();
     }
@@ -260,9 +255,9 @@
         <button
           type="button"
           class="btn small primary"
-          disabled={broadcastBusy || broadcastText.trim() === ''}
+          disabled={broadcastBusy || retryHidden || broadcastText.trim() === ''}
           onclick={() => void sendBroadcast()}
-        >{broadcastBusy ? 'Sending…' : retryMissedTargets.length > 0 ? `Resend to ${retryMissedTargets.length} missed` : `Send to ${broadcastTargets.length}`}</button>
+        >{broadcastBusy ? 'Sending…' : retryHidden ? 'Show a missed session to retry' : retryMissedTargets.length > 0 ? `Resend to ${retryMissedTargets.length} missed` : `Send to ${broadcastTargets.length}`}</button>
       {:else}
         <span class="bar-grow"></span>
         <button

@@ -144,15 +144,15 @@
   }
 
   async function saveEdit(id: string): Promise<void> {
-    if (draft.editSaving) return;
+    if (draft.editSaving || !draft.editTitle.trim()) return;
     draft.editSaving = true;
     try {
       const refsVal = checkLearningRefs(draft.editRefs).rows;
       const req: UpdateLearningReq = {
         kind: draft.editKind,
-        title: draft.editTitle.trim() || null,
-        body: draft.editBody.trim() || null,
-        tags: draft.editTags.trim() || null,
+        title: draft.editTitle.trim(),
+        body: draft.editBody.trim(),
+        tags: draft.editTags.trim(),
         refs: refsVal,
       };
       const previous = draft.filter;
@@ -334,7 +334,7 @@
                 </div>
                 <LearningReferences bind:value={draft.editRefs} />
                 <div class="form-actions">
-                  <button class="btn primary small" onclick={() => saveEdit(l.id)} disabled={draft.editSaving || !!checkLearningRefs(draft.editRefs).error}>{draft.editSaving ? 'Saving…' : 'Save'}</button>
+                  <button class="btn primary small" onclick={() => saveEdit(l.id)} disabled={draft.editSaving || !draft.editTitle.trim() || !!checkLearningRefs(draft.editRefs).error}>{draft.editSaving ? 'Saving…' : 'Save'}</button>
                   <button class="btn ghost small" onclick={cancelEdit}>Cancel</button>
                 </div>
               </fieldset>
@@ -456,7 +456,7 @@
                 </div>
                 <LearningReferences bind:value={draft.editRefs} />
                 <div class="form-actions">
-                  <button class="btn primary small" onclick={() => saveEdit(l.id)} disabled={draft.editSaving || !!checkLearningRefs(draft.editRefs).error}>{draft.editSaving ? 'Saving…' : 'Save'}</button>
+                  <button class="btn primary small" onclick={() => saveEdit(l.id)} disabled={draft.editSaving || !draft.editTitle.trim() || !!checkLearningRefs(draft.editRefs).error}>{draft.editSaving ? 'Saving…' : 'Save'}</button>
                   <button class="btn ghost small" onclick={cancelEdit}>Cancel</button>
                 </div>
               </fieldset>

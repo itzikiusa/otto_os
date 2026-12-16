@@ -12,7 +12,7 @@ import { scanTopLevel, splitStatement, stripSqlComments } from '../../lib/stores
 /** Clauses that follow ORDER BY: the new ORDER BY goes before the first. */
 const AFTER_ORDER = new Set(['limit', 'settings', 'format']);
 /** Clauses the rewrite does not attempt. */
-const REFUSE = new Set(['union', 'union all', 'into', 'prewhere']);
+const REFUSE = new Set(['union', 'union all', 'except', 'intersect', 'into', 'prewhere']);
 
 /** `sql` with its top-level ORDER BY replaced by `ORDER BY <column> <dir>`
  *  (then each of `more`, C-218), or null when the statement isn't a single
@@ -30,6 +30,10 @@ export function withServerOrder(
   if (!keys.every((k) => /^[A-Za-z_][A-Za-z0-9_$]*$/.test(k.name))) return null;
   const core = sql.trim().replace(/;\s*$/, '');
   if (!/^select\b/i.test(stripSqlComments(core).trim())) return null;
+  // The simple scanner doesn't understand dollar quotes or comments between
+  // ORDER and BY. Either could make it cut a literal or emit a second ORDER BY.
+  if (engine === 'postgres' && /\$(?:[a-z_]\w*)?\$/i.test(core)) return null;
+  if (/\border\s*(?:\/\*|--)/i.test(core)) return null;
   if (!splitStatement(core)) return null;
   const hits = scanTopLevel(core);
   if (hits.some((h) => REFUSE.has(h.kw))) return null;

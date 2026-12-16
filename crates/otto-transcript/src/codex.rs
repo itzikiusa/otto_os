@@ -65,6 +65,7 @@ impl<'a> CodexFolder<'a> {
                 has_user_msg_events: false,
                 turns_by_id: HashMap::new(),
                 cur_asst: None,
+                completed_asst: None,
                 last_tokens: None,
                 pending_patch_calls: Vec::new(),
                 cli_version: None,
@@ -315,6 +316,8 @@ struct CodexState<'a> {
     turns_by_id: HashMap<String, usize>,
     /// Old era: the assistant turn currently being appended to.
     cur_asst: Option<usize>,
+    /// Old-era replay of a completion before the next prompt.
+    completed_asst: Option<usize>,
     /// Last cumulative snapshot: (model, input, output, cached).
     last_tokens: Option<(String, u64, u64, u64)>,
     /// Old era: `apply_patch` function calls awaiting a `patch_apply_end`.
@@ -413,11 +416,13 @@ impl CodexState<'_> {
                 );
             }
             Some("token_usage_record") => {
-                let u = payload
-                    .get("thread_token_usage")
-                    .or_else(|| payload.get("usage"))
-                    .unwrap_or(&NULL);
-                self.tokens(u);
+                if let Some(total) = payload.get("thread_token_usage") {
+                    self.tokens(total);
+                    // A following token_count repeats the same cumulative values.
+                    self.turn_tokens(idx, total, payload.get("usage"));
+                } else if let Some(usage) = payload.get("usage") {
+                    self.tokens(usage);
+                }
             }
             Some("event_msg") => self.event(idx, v, payload),
             Some("response_item") => self.response_item(idx, v, payload),
@@ -502,6 +507,8 @@ impl CodexState<'_> {
             .f
             .new_turn(format!("r{idx}"), Role::User, ts, None, idx);
         self.cur_asst = None;
+        self.completed_asst = None;
+        self.pending_patch_calls.clear();
         if self.f.first_prompt.is_none() {
             self.f.first_prompt = Some(clip(text, 300));
         }
@@ -548,36 +555,53 @@ impl CodexState<'_> {
                 if !self.new_era {
                     // A fresh turn begins: whatever assistant turn was open is done.
                     self.cur_asst = None;
+                    self.completed_asst = None;
+                    self.pending_patch_calls.clear();
                 }
             }
             Some("task_complete") | Some("turn_aborted") => {
                 let ms = u64_of(p, "duration_ms");
+                let aborted = str_of(p, "type") == Some("turn_aborted");
+                let last = str_of(p, "last_agent_message").filter(|s| !s.trim().is_empty());
+                // A completion can be the first visible response. Never borrow
+                // the assistant from an earlier prompt, or leave pending usage
+                // from an aborted turn for the next response.
+                let needs_reply = aborted || last.is_some() || self.f.pending_usage.is_some();
                 let t = if self.new_era {
-                    str_of(p, "turn_id")
-                        .and_then(|tid| self.turns_by_id.get(&format!("{tid}:a")).copied())
+                    str_of(p, "turn_id").and_then(|tid| {
+                        self.turns_by_id
+                            .get(&format!("{tid}:a"))
+                            .copied()
+                            .or_else(|| {
+                                needs_reply
+                                    .then(|| self.turn_for(tid, Role::Assistant, ts.clone(), idx))
+                            })
+                    })
                 } else {
                     self.cur_asst
-                        .or_else(|| self.f.last_turn_with_role(Role::Assistant))
+                        .or(self.completed_asst)
+                        .or_else(|| needs_reply.then(|| self.asst_turn(ts.clone(), idx)))
                 };
-                // Old era fallback: a turn that ended with no agent_message at all
-                // still gets its final text.
-                if let (Some(t), Some(last)) = (t, str_of(p, "last_agent_message")) {
+                if let (Some(t), Some(last)) = (t, last) {
                     let has_text = self.f.turns[t]
                         .turn
                         .blocks
                         .iter()
                         .any(|b| matches!(b, Block::Text { .. }));
-                    if !has_text && !last.trim().is_empty() {
+                    if !has_text {
                         self.text_block(t, last, &ts, idx);
                     }
                 }
                 if let Some(t) = t {
                     if let Some(ms) = ms {
-                        self.f.turns[t].turn.duration_ms = Some(ms);
+                        if let Some(old) = self.f.turns[t].turn.duration_ms.replace(ms) {
+                            self.f.stats.duration_ms =
+                                self.f.stats.duration_ms.map(|n| n.saturating_sub(old));
+                        }
                         self.f.add_duration(ms);
                     }
                     self.f.touch(t, idx);
-                    if str_of(p, "type") == Some("turn_aborted") {
+                    if aborted {
                         let reason = str_of(p, "reason").unwrap_or("interrupted").to_string();
                         self.f.note(
                             Some(t),
@@ -592,6 +616,7 @@ impl CodexState<'_> {
                 }
                 if !self.new_era {
                     self.cur_asst = None;
+                    self.completed_asst = t;
                 }
             }
             Some("user_message") => {
@@ -626,12 +651,13 @@ impl CodexState<'_> {
                 // apply_patch shares it), else the last pending function_call
                 // apply_patch, else a block of its own.
                 let call_id = str_of(p, "call_id").unwrap_or("").to_string();
-                let target = self
-                    .f
-                    .tool_calls
-                    .get(&call_id)
-                    .copied()
-                    .or_else(|| self.pending_patch_calls.pop());
+                let target = if let Some(&r) = self.f.tool_calls.get(&call_id) {
+                    self.pending_patch_calls
+                        .retain(|p| p.turn != r.turn || p.block != r.block);
+                    Some(r)
+                } else {
+                    self.pending_patch_calls.pop()
+                };
                 match target {
                     Some(r) => {
                         if let Some(slot) = self.f.result_mut(r) {
@@ -704,7 +730,7 @@ impl CodexState<'_> {
                 );
             }
             Some("image_generation_end") => {
-                let t = self.asst_turn_any(ts.clone(), idx);
+                let t = self.asst_turn_any(str_of(p, "turn_id"), ts.clone(), idx);
                 self.f.push_tool_call(
                     t,
                     str_of(p, "call_id").unwrap_or("").to_string(),
@@ -786,9 +812,18 @@ impl CodexState<'_> {
         }
     }
 
-    /// Either era's "current assistant turn" for records that carry no turn id.
-    fn asst_turn_any(&mut self, ts: Option<String>, idx: usize) -> usize {
+    /// An image can be the first response, before the assistant's text item.
+    fn asst_turn_any(&mut self, tid: Option<&str>, ts: Option<String>, idx: usize) -> usize {
         if self.new_era {
+            let tid = tid
+                .or_else(|| {
+                    let turn = &self.f.turns[self.f.last_turn()?].turn;
+                    turn.id.strip_suffix(":u")
+                })
+                .map(str::to_owned);
+            if let Some(tid) = tid {
+                return self.turn_for(&tid, Role::Assistant, ts, idx);
+            }
             match self.f.last_turn_with_role(Role::Assistant) {
                 Some(t) => {
                     self.f.touch(t, idx);
@@ -1326,11 +1361,12 @@ fn mcp_result(r: &Value) -> (bool, String) {
 
 /// Codex `exec_command` outputs say `Process exited with code N`.
 fn exit_code_failed(text: &str) -> bool {
-    text.lines().take(8).any(|l| {
-        l.trim()
-            .strip_prefix("Process exited with code ")
-            .is_some_and(|c| c.trim() != "0")
-    })
+    text.lines()
+        .take(8)
+        .map(str::trim)
+        .take_while(|line| *line != "Output:")
+        .find_map(|line| line.strip_prefix("Process exited with code "))
+        .is_some_and(|c| c.trim() != "0")
 }
 
 fn is_injected_context(text: &str) -> bool {
@@ -1429,6 +1465,59 @@ mod tests {
 {"timestamp":"2026-09-25T18:29:06Z","type":"event_msg","payload":{"type":"token_count","info":null}}
 {"timestamp":"2026-09-25T18:29:07Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"T1","duration_ms":6000}}
 "##;
+
+    #[test]
+    fn final_usage_record_reaches_the_turn_without_double_counting_paired_events() {
+        let f = fold(include_str!(
+            "../fixtures/codex-new/02-file-change-token-usage.jsonl"
+        ));
+        let output: u64 = f
+            .turns
+            .iter()
+            .filter_map(|t| t.turn.usage.map(|u| u.output_tokens))
+            .sum();
+        assert_eq!(f.stats.output_tokens, Some(6534));
+        assert_eq!(output, 6534);
+    }
+
+    #[test]
+    fn completion_only_reply_belongs_to_its_own_prompt() {
+        let f = fold(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"one"}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"first"}}
+{"type":"event_msg","payload":{"type":"task_complete","duration_ms":100}}
+{"type":"event_msg","payload":{"type":"user_message","message":"two"}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"second","duration_ms":20}}
+"#,
+        );
+        assert_eq!(f.turns[1].turn.duration_ms, Some(100));
+        assert_eq!(f.turns.len(), 4);
+        assert!(matches!(&f.turns[3].turn.blocks[0], Block::Text{md} if md == "second"));
+        assert_eq!(f.turns[3].turn.duration_ms, Some(20));
+    }
+
+    #[test]
+    fn abort_before_first_item_keeps_tokens_and_notice_with_aborted_prompt() {
+        let f = fold(
+            r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"a","item":{"type":"UserMessage","content":[{"type":"text","text":"one"}]}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":7}}}}
+{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"a","reason":"interrupted"}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"b","item":{"type":"UserMessage","content":[{"type":"text","text":"two"}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"b","item":{"type":"AgentMessage","content":[{"type":"Text","text":"done"}]}}}
+"#,
+        );
+        assert_eq!(f.turns.last().unwrap().turn.usage, None);
+        let aborted = &f.turns[1].turn;
+        assert_eq!(aborted.id, "a:a");
+        assert_eq!(aborted.usage.unwrap().output_tokens, 7);
+        assert_eq!(aborted.system[0].title, "Turn aborted (interrupted)");
+    }
+
+    #[test]
+    fn repeated_completion_only_counts_duration_once() {
+        let f = fold(&format!("{TOKENS}{}\n", TOKENS.lines().last().unwrap()));
+        assert_eq!(f.stats.duration_ms, Some(6000));
+    }
 
     #[test]
     fn per_turn_usage_is_the_growth_of_the_totals() {
@@ -1560,6 +1649,56 @@ mod tests {
 "##;
 
     #[test]
+    fn failed_patch_stays_failed_when_plain_output_follows() {
+        let f = fold(
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"a"}}
+{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"a","success":false}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"a","output":"patch rejected"}}
+"#,
+        );
+        let Block::ToolCall {
+            result: Some(r), ..
+        } = &f.turns[0].turn.blocks[0]
+        else {
+            panic!()
+        };
+        assert!(!r.ok);
+        assert_eq!(r.text.as_deref(), Some("patch rejected"));
+    }
+
+    #[test]
+    fn unrelated_patch_end_does_not_overwrite_a_resolved_patch() {
+        let f = fold(
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"a"}}
+{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"a","success":true,"changes":{"one":{"type":"add","content":"first"}}}}
+{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"b","success":true,"changes":{"two":{"type":"add","content":"second"}}}}
+"#,
+        );
+        let Block::ToolCall {
+            result: Some(r), ..
+        } = &f.turns[0].turn.blocks[0]
+        else {
+            panic!()
+        };
+        assert_eq!(r.file_path.as_deref(), Some("one"));
+        assert_eq!(f.stats.tool_calls, 2);
+    }
+
+    #[test]
+    fn image_generation_belongs_to_latest_prompt_even_before_its_reply() {
+        let f = fold(
+            r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"a","item":{"type":"AgentMessage","content":[{"type":"Text","text":"first"}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"b","item":{"type":"UserMessage","content":[{"type":"text","text":"draw"}]}}}
+{"type":"event_msg","payload":{"type":"image_generation_end","call_id":"img","status":"completed"}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"b","item":{"type":"AgentMessage","content":[{"type":"Text","text":"done"}]}}}
+"#,
+        );
+        assert_eq!(f.turns[0].turn.blocks.len(), 1);
+        assert_eq!(f.turns.len(), 3);
+        assert!(matches!(&f.turns[2].turn.blocks[0],Block::ToolCall{id,..} if id=="img"));
+    }
+
+    #[test]
     fn old_era_reads_events_and_function_calls() {
         let f = fold(OLD);
         assert_eq!(f.session_id.as_deref(), Some("sid-old"));
@@ -1671,6 +1810,9 @@ mod tests {
 
     #[test]
     fn exit_code_detection() {
+        assert!(!exit_code_failed(
+            "Process exited with code 0\nOutput:\nProcess exited with code 1"
+        ));
         assert!(exit_code_failed(
             "Chunk ID: x\nProcess exited with code 1\nOutput:"
         ));

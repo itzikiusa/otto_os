@@ -43,9 +43,9 @@ test('review stop confirmation never targets a newly selected review', async () 
 
 test('review fixer completion cannot replace a newly selected review', async () => {
   const response = deferred<unknown>();
-  const state = componentFunctions(new URL('../src/modules/skills-lab/SkillReviewPanel.svelte', import.meta.url), ['applyFixes'], {
-    selected: { id: 'original' }, wsId: 'workspace', disposed: false, detailGeneration: 1,
-    applying: false, fixProvider: 'fixture', fixInstructions: '', fixTermOpen: false,
+  const state = componentFunctions(new URL('../src/modules/skills-lab/SkillReviewPanel.svelte', import.meta.url), ['applyFixes', 'hasFixes', 'acceptUpdate'], {
+    selected: { id: 'original', static_report: { findings: [{}] } }, wsId: 'workspace', disposed: false, detailGeneration: 1,
+    applying: false, detailLoadingId: null, fixProvider: 'fixture', fixInstructions: '', fixTermOpen: false,
     skillReviewApi: { apply: () => response.promise }, toasts: quiet, toastError() {},
   });
   const fixing = state.applyFixes(); state.selected = { id: 'replacement' }; state.detailGeneration++;
@@ -58,7 +58,7 @@ for (const file of ['skills-eval/SkillsEvalPage', 'skills-lab/SkillReviewPanel']
     const response = deferred<any>();
     const state = componentFunctions(new URL(`../src/modules/${file}.svelte`, import.meta.url), ['loadList'], {
       ws: { currentId: 'A' }, wsId: 'A', loadedWs: 'A', disposed: false, listGeneration: 0,
-      loading: false, loadError: null, listLoading: false, listError: null, runs: [], reviews: [], nextCursor: null,
+      loading: false, loadingMore: false, loadError: null, listLoading: false, listError: null, runs: [], reviews: [], nextCursor: null,
       selectedId: null, formSkill: null, PAGE: 50, mode: 'form',
       skillsEvalApi: { listSummaries: () => response.promise }, skillReviewApi: { list: () => response.promise }, loadErrorText: String,
     });
@@ -88,7 +88,7 @@ test('provider comparison cannot cache old text under a different selected skill
   const response=deferred<any>();let published=0;
   const state=componentFunctions(new URL('../src/modules/skills-lab/SkillDetail.svelte',import.meta.url),['compare'],{
     group:{name:'original',reference:'library'},selectionKey:'library:original',disposed:false,loadGeneration:1,
-    comparing:null,tab:'overview',compareError:null,bodyOf:()=>undefined,skillLabApi:{getProvider:()=>response.promise},
+    comparing:null,comparisonRead:null,tab:'overview',compareError:null,bodyOf:()=>undefined,skillLabApi:{getProvider:()=>response.promise},
     onbody(){published++;},sourceLabel:String,loadErrorText:String,
   });
   const pending=state.compare('codex');state.group={name:'replacement',reference:'library'};state.selectionKey='library:replacement';state.loadGeneration++;
@@ -129,8 +129,8 @@ test('matrix stop confirmation cannot cancel the next matrix',async()=>{
 
 test('creating golden task after workspace switch cannot close the new form or publish old task',async()=>{
   const response=deferred<any>();let closed=0;
-  const state=componentFunctions(new URL('../src/modules/skills-eval/GoldenTasksView.svelte',import.meta.url),['submit'],{
-    ws:{currentId:'A'},saving:false,editingId:null,formGeneration:0,fName:'Old',fPrompt:'Old prompt',fSkill:'',fTest:'',fLint:'',fRubric:'',tasks:[],
+  const state=componentFunctions(new URL('../src/modules/skills-eval/GoldenTasksView.svelte',import.meta.url),['submit','currentSnapshot'],{
+    ws:{currentId:'A'},saving:false,editingId:null,formGeneration:0,fName:'Old',fPrompt:'Old prompt',fSkill:'',fTest:'',fLint:'',fRubric:'',fTags:'',fBuild:'',fEnabled:true,tasks:[],
     skillsEvalApi:{createGolden:()=>response.promise},closeForm(){closed++;},toasts:quiet,toastError(){},
   });
   const pending=state.submit();state.ws.currentId='B';response.resolve({id:'foreign',name:'Old'});await pending;

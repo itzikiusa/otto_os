@@ -236,17 +236,12 @@ export function upgradeOttoRefsInDom(host: HTMLElement): void {
   }
 }
 
-/** Parse `#/vault/<vaultId>/<encodedNotePath>` deep links (used by Product → Promote to Vault). */
+/** The hash router has decoded each segment once. Literal percent escapes are filenames. */
 export function parseVaultDeepLink(parts: readonly string[]): { vaultId: number; path: string } | null {
   if (parts[0] !== 'vault' || !parts[1] || !parts[2]) return null;
   const vaultId = Number(parts[1]);
   if (!Number.isInteger(vaultId) || vaultId <= 0) return null;
-  let path: string;
-  try {
-    path = decodeURIComponent(parts.slice(2).join('/'));
-  } catch {
-    return null;
-  }
+  const path = parts.slice(2).join('/');
   const clean = path.replace(/^\/+/, '');
   if (!clean || clean.split('/').some((seg) => seg === '..')) return null;
   return { vaultId, path: clean };
@@ -269,6 +264,7 @@ export async function consumeVaultDeepLink(
   if (!target || !store.vaults.some((v) => v.id === target.vaultId)) return false;
   nav.replace('vault');
   if (store.current?.id !== target.vaultId) await store.select(target.vaultId);
+  if (store.current?.id !== target.vaultId) return false;
   await store.open(target.path);
   return true;
 }

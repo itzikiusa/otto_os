@@ -137,7 +137,7 @@
       region: region.trim(),
       environment,
       color,
-      role_arn: roleArn.trim() || null,
+      role_arn: roleArn.trim(), // PATCH treats null as keep and an empty string as clear.
       endpoint_url: endpointUrl.trim(),
     };
     if (mode === 'profile') {

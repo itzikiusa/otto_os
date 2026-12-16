@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedShellSession } from './seed';
 
 // Terminal copy: drag-select in the terminal, then ⌘C/Ctrl+C must put THAT text
@@ -46,6 +46,18 @@ test.beforeEach(async ({ page, context, browserName }) => {
   }, workspaceId);
 });
 
+// Login shells can print several rows before the command. Drag over the
+// actual output so a startup warning isn't mistaken for a broken clipboard.
+async function selectOutput(page: Page): Promise<void> {
+  const row = page.locator('.xterm-rows > div').filter({ hasText: 'OTTOCOPY-5' }).first();
+  const box = await row.boundingBox();
+  if (!box) throw new Error('no rendered output row');
+  await page.mouse.move(box.x + 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width - 40, box.y + box.height * 3.5, { steps: 25 });
+  await page.mouse.up();
+}
+
 test.describe('desktop terminal copy', () => {
   test('drag-select registers an xterm selection and ⌘C copies it', async ({ page }) => {
     await page.goto(`/#/agents/${sessionId}`);
@@ -56,12 +68,7 @@ test.describe('desktop terminal copy', () => {
     });
 
     // Drag across several rows, the way a user selects output.
-    const box = await page.locator('.xterm-screen').boundingBox();
-    if (!box) throw new Error('no .xterm-screen box');
-    await page.mouse.move(box.x + 8, box.y + 20);
-    await page.mouse.down();
-    await page.mouse.move(box.x + box.width - 40, box.y + 120, { steps: 25 });
-    await page.mouse.up();
+    await selectOutput(page);
 
     // STEP 1 — did xterm register a selection? `Terminal.svelte` mirrors it into
     // xterm's hidden textarea on every selection change, so a populated mirror
@@ -103,12 +110,7 @@ test.describe('desktop terminal copy', () => {
       timeout: 20_000,
     });
 
-    const box = await page.locator('.xterm-screen').boundingBox();
-    if (!box) throw new Error('no .xterm-screen box');
-    await page.mouse.move(box.x + 8, box.y + 20);
-    await page.mouse.down();
-    await page.mouse.move(box.x + box.width - 40, box.y + 120, { steps: 25 });
-    await page.mouse.up();
+    await selectOutput(page);
 
     // Keep the selection across the delayed post-resize compact (900 ms after
     // resize confirmation). It must not reset the terminal under a user who
@@ -156,12 +158,7 @@ test.describe('desktop terminal copy', () => {
       timeout: 20_000,
     });
 
-    const box = await page.locator('.xterm-screen').boundingBox();
-    if (!box) throw new Error('no .xterm-screen box');
-    await page.mouse.move(box.x + 8, box.y + 20);
-    await page.mouse.down();
-    await page.mouse.move(box.x + box.width - 40, box.y + 120, { steps: 25 });
-    await page.mouse.up();
+    await selectOutput(page);
 
     const forced = await page.evaluate(() => {
       (window as unknown as Record<string, unknown>).__ottoCopied = '';

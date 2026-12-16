@@ -1,6 +1,7 @@
 <script lang="ts">
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { announceShown } from '../../lib/announce.svelte';
+  import { tick } from 'svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
   import { sectionLabel } from './sections';
   import PageBody from '../../lib/components/PageBody.svelte';
@@ -67,7 +68,7 @@
   });
 
   async function save(next: string): Promise<void> {
-    if (saving !== null) return;
+    if (loading || unavailable || saving !== null) return;
     saveError = '';
     saving = next;
     try {
@@ -82,18 +83,26 @@
     }
   }
 
+  let changeBtn = $state<HTMLButtonElement | null>(null);
+  async function restoreFocus(): Promise<void> {
+    await tick();
+    if (document.activeElement === document.body) changeBtn?.focus();
+  }
+
   function onRecordKey(e: KeyboardEvent): void {
+    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.key === 'Escape') {
       recording = false;
+      void restoreFocus();
       return;
     }
     // Wait for a non-modifier key with at least one modifier (lib/chords).
     const chord = chordFromKey(e);
     if (!chord) return;
     recording = false;
-    void save(chord);
+    void save(chord).then(restoreFocus);
   }
 </script>
 
@@ -141,16 +150,16 @@
             <span class="row-desc">This version of the app can’t change the shortcut — update Otto.</span>
           {:else}
             <kbd class="chord" data-accel={accel} title={accel || 'No shortcut'}>{loading ? '…' : accel ? pretty(accel) : 'Off'}</kbd>
-            <button class="btn small" disabled={saving !== null} onclick={() => (recording = true)}>
+            <button bind:this={changeBtn} class="btn small" disabled={loading || saving !== null} onclick={() => (recording = true)}>
               {saving !== null && saving !== '' && saving !== DEFAULT_ACCEL ? 'Saving…' : accel ? 'Change…' : 'Set…'}
             </button>
-            {#if accel !== DEFAULT_ACCEL}
-              <button class="btn small ghost" disabled={saving !== null} onclick={() => void save(DEFAULT_ACCEL)}>
+            {#if !loading && accel !== DEFAULT_ACCEL}
+              <button class="btn small ghost" disabled={loading || saving !== null} onclick={() => void save(DEFAULT_ACCEL)}>
                 {saving === DEFAULT_ACCEL ? 'Resetting…' : `Reset to ${pretty(DEFAULT_ACCEL)}`}
               </button>
             {/if}
             {#if accel}
-              <button class="btn small ghost" disabled={saving !== null} onclick={() => void save('')}>{saving === '' ? 'Turning off…' : 'Turn off'}</button>
+              <button class="btn small ghost" disabled={loading || saving !== null} onclick={() => void save('')}>{saving === '' ? 'Turning off…' : 'Turn off'}</button>
             {/if}
           {/if}
         </div>

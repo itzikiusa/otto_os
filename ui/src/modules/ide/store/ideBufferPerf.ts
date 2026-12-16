@@ -4,8 +4,7 @@
 import { tick } from 'svelte';
 import { api, ApiError } from '../../../lib/api/client';
 import {
-  readIdeUndoDraft,
-  removeIdeUndoDraft,
+  ideHistoryKey, readIdeUndoDraft, removeIdeUndoDraft,
   writeIdeUndoDraftImmediate,
 } from '../../../lib/components/cm-ide-drafts';
 import { readIdePreferences } from '../../../lib/components/cm-ide-prefs';
@@ -18,7 +17,7 @@ import { findContainingRoot, isPathExternal } from '../shell/ideProjectHelpers';
 import {
   detectIdeLanguage, detectTextEol, diskEolsOf, ideBasename, ideTabLanguage, isReadOnlySdkOrCachePath,
   normalizeEditorLf, serializeTabDiskContent, sha256HexOfText,
-  type IdeDiagnostic, type IdeEditorHandle, type IdeEditorSelectionRange, type IdeFileReadResp,
+  type IdeDiagnostic, type IdeEditorHandle, type IdeFileReadResp,
   type IdeGutterItem, type IdeOpenTab, type IdeProjectRoot, type IdeSymbolNode, type IdeTargetSpec,
 } from './ideTypes';
 
@@ -41,7 +40,8 @@ const AUTO_SAVE_IDLE_MS = 1000;
 const DRAFT_PERSIST_IDLE_MS = 2000;
 const BG_ANALYZE_DEBOUNCE_MS = 280;
 const HISTORY_SNAPSHOT_IDLE_MS = 4000;
-const OPEN_TABS_KEY_PREFIX = 'otto.ide.openTabs.v1:';
+type StripTarget = { root: string; kind?: string; connection_id?: string | null };
+const stripKey = (t: StripTarget) => 'otto.ide.openTabs.v1:' + (t.kind === 'ssh' ? JSON.stringify([t.connection_id, t.root]) : t.root);
 interface PendingJob { timer: ReturnType<typeof setTimeout> | null; ctl: AbortController | null; seq: number; resolve: () => void }
 
 let lruAccessClock = 0;
@@ -60,22 +60,22 @@ export const ideTabRestore = { active: false };
  *  reading it back, and never empty unless the person closed every tab (a switch, reset or page
  *  leave before the restore ran would save the not-yet-restored strip over it). Past the cap it
  *  keeps only the tabs that must come back: pinned, active, split. */
-export function saveWorkspaceOpenTabs(host: { target: { root: string }; tabs: readonly Pick<IdeOpenTab, 'path' | 'projectScoped' | 'pinned'>[]; activePath: string | null; splitPath: string | null; hasClosedAllTabs: boolean }): void {
+export function saveWorkspaceOpenTabs(host: { target: StripTarget; tabs: readonly Pick<IdeOpenTab, 'path' | 'projectScoped' | 'pinned'>[]; activePath: string | null; splitPath: string | null; hasClosedAllTabs: boolean }): void {
   const { target: { root }, tabs, activePath, splitPath } = host;
   if (!root || ideTabRestore.active || (tabs.length === 0 && !host.hasClosedAllTabs) || typeof localStorage === 'undefined') return;
   const cap = Math.max(15, Math.min(40, readIdePreferences().maxOpenTabs || 20));
   const open = tabs.filter((t, i) => i < cap || t.pinned || t.path === activePath || t.path === splitPath);
   const where = (keep: (t: (typeof open)[number]) => unknown): string[] => open.flatMap((t) => (keep(t) ? [t.path] : []));
   try {
-    localStorage.setItem(`${OPEN_TABS_KEY_PREFIX}${root}`, JSON.stringify({ paths: where(() => true), activePath, splitPath, projectScoped: where((t) => t.projectScoped), pinned: where((t) => t.pinned) }));
+    localStorage.setItem(stripKey(host.target), JSON.stringify({ paths: where(() => true), activePath, splitPath, projectScoped: where((t) => t.projectScoped), pinned: where((t) => t.pinned) }));
   } catch { /* quota */ }
 }
 
-export function loadWorkspaceOpenTabs(root: string): { paths: string[]; activePath: string | null; splitPath: string | null; projectScoped: string[]; pinned: string[] } | null {
+export function loadWorkspaceOpenTabs(root: string, target: StripTarget = { root }): { paths: string[]; activePath: string | null; splitPath: string | null; projectScoped: string[]; pinned: string[] } | null {
   if (!root) return null;
   try {
     if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(`${OPEN_TABS_KEY_PREFIX}${root}`);
+    const raw = localStorage.getItem(stripKey(target));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as { paths?: string[]; activePath?: string | null; splitPath?: string | null; projectScoped?: string[]; pinned?: string[] };
     if (!Array.isArray(parsed.paths) || parsed.paths.length === 0) return null;
@@ -143,15 +143,11 @@ function contentFingerprint(text: string): string {
   const len = text.length;
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b1;
-  const step = len > 4096 ? Math.floor(len / 2048) : 1;
-  for (let i = 0; i < len; i += step) {
+  // A single-character replacement can be anywhere, including in a long line.
+  for (let i = 0; i < len; i++) {
     const c = text.charCodeAt(i);
     h1 = Math.imul(h1 ^ c, 0x01000193);
     h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
-  }
-  const tailStart = Math.max(0, len - 64);
-  for (let i = tailStart; i < len; i++) {
-    h2 = Math.imul(h2 ^ text.charCodeAt(i), 0x01000193);
   }
   return `${len}:${h1 >>> 0}:${h2 >>> 0}`;
 }
@@ -218,19 +214,17 @@ export class IdeBufferPerfController {
     const dirtyTabs = host.tabs.filter(
       (t) => (!targetFilter || t.path === targetFilter) && !t.readOnly && this.isTabDirty(t) && !this.conflictedPaths.has(t.path),
     );
-    for (let i = 0; i < dirtyTabs.length; i++) {
-      await host.saveFile(dirtyTabs[i].path, false, { silent: true });
-    }
+    for (const tab of dirtyTabs) if (host.tabs.includes(tab) && this.isTabDirty(tab)) await host.saveFile(tab.path, false, { silent: true });
   }
-  private scheduleDraftPersist(fullPath: string, savedContent: string, draftContent: string): void {
+  private scheduleDraftPersist({ path: fullPath, historyKey = fullPath }: IdeOpenTab, savedContent: string, draftContent: string): void {
     this.clearDraftTimer(fullPath);
     if (savedContent === draftContent) {
-      removeIdeUndoDraft(fullPath);
+      removeIdeUndoDraft(historyKey);
       return;
     }
     this.draftTimers.set(fullPath, setTimeout(() => {
       this.draftTimers.delete(fullPath);
-      writeIdeUndoDraftImmediate(fullPath, savedContent, draftContent);
+      writeIdeUndoDraftImmediate(historyKey, savedContent, draftContent);
     }, DRAFT_PERSIST_IDLE_MS));
   }
   pushHistorySnapshot(host: IdeBufferHost, fullPath: string, content: string, label = 'Change'): void {
@@ -269,13 +263,16 @@ export class IdeBufferPerfController {
     if (tab.dirty !== d) tab.dirty = d;
     if (immediateDraft) {
       this.clearDraftTimer(tab.path);
-      writeIdeUndoDraftImmediate(tab.path, tab.savedContent, text);
+      writeIdeUndoDraftImmediate(tab.historyKey ?? tab.path, tab.savedContent, text);
     } else {
-      this.scheduleDraftPersist(tab.path, tab.savedContent, text);
+      this.scheduleDraftPersist(tab, tab.savedContent, text);
     }
   }
-  // A tab not read yet holds an empty placeholder: its saved draft (from before a reload) is what it holds.
-  isTabDirty(tab: IdeOpenTab): boolean { return tab.loading ? readIdeUndoDraft(tab.path) !== null : (this.liveBuffers.get(tab.path) ?? tab.content) !== tab.savedContent; }
+  // A placeholder, failed read, read-only preview or unresolved comparison can still own a draft.
+  isTabDirty(tab: IdeOpenTab): boolean {
+    return (this.liveBuffers.get(tab.path) ?? tab.content) !== tab.savedContent || !!tab.crashRecovery
+      || (!!(tab.loading || tab.error || tab.readOnly) && readIdeUndoDraft(tab.historyKey ?? tab.path) !== null);
+  }
   getBuffer(host: IdeBufferHost, fullPath: string): string {
     return this.liveBuffers.get(fullPath) ?? host.tabs.find((t) => t.path === fullPath)?.content ?? '';
   }
@@ -328,7 +325,7 @@ export class IdeBufferPerfController {
     for (let i = 0; i < host.tabs.length; i++) {
       const t = host.tabs[i];
       // Neither a placeholder nor the disk side of an unresolved comparison is the person's draft.
-      if (!t.loading && !t.error && !t.readOnly && !t.crashRecovery) writeIdeUndoDraftImmediate(t.path, t.savedContent, t.content);
+      if (!t.loading && !t.error && !t.readOnly && !t.crashRecovery) writeIdeUndoDraftImmediate(t.historyKey ?? t.path, t.savedContent, t.content);
     }
     saveWorkspaceOpenTabs(host);
   }
@@ -336,7 +333,7 @@ export class IdeBufferPerfController {
     this.flushHistorySnapshot(host);
     for (const t of this.draftTimers.values()) clearTimeout(t);
     this.draftTimers.clear();
-    for (let i = 0; i < host.tabs.length; i++) removeIdeUndoDraft(host.tabs[i].path);
+    for (let i = 0; i < host.tabs.length; i++) removeIdeUndoDraft(host.tabs[i].historyKey ?? host.tabs[i].path);
     saveWorkspaceOpenTabs(host);
   }
   markClean(tab: IdeOpenTab, content: string, sha256?: string, preserveDraft = false): void {
@@ -344,7 +341,7 @@ export class IdeBufferPerfController {
     this.liveBuffers.delete(tab.path); this.conflictedPaths.delete(tab.path);
     tab.content = content; tab.savedContent = content; tab.dirty = false; tab.crashRecovery = null;
     this.lastSnapshotted.set(tab.path, contentFingerprint(content));
-    if (!preserveDraft) removeIdeUndoDraft(tab.path);
+    if (!preserveDraft) removeIdeUndoDraft(tab.historyKey ?? tab.path);
     if (sha256 !== undefined) tab.sha256 = sha256;
   }
   private cancelJob(map: Map<string, PendingJob>, path: string): number {
@@ -368,7 +365,7 @@ export class IdeBufferPerfController {
       this.clearSync(p); this.clearAutoSaveTimer(p); this.clearDraftTimer(p); this.clearHistoryTimer(p); this.clearCollabEditTimer(p);
       this.liveBuffers.delete(p); this.lastSnapshotted.delete(p); this.conflictedPaths.delete(p);
       this.cancelJob(this.gutterJobs, p); this.cancelJob(this.symbolJobs, p);
-      if (clearProblems) removeIdeUndoDraft(p);
+      if (clearProblems) removeIdeUndoDraft(host.target.kind === 'ssh' ? ideHistoryKey(p, host.target.connection_id) : p);
     }
     if (Object.keys(host.gutterByPath).some((k) => closed.has(k))) host.gutterByPath = Object.fromEntries(Object.entries(host.gutterByPath).filter(([k]) => !closed.has(k)));
     if (Object.keys(host.symbolsByPath).some((k) => closed.has(k))) host.symbolsByPath = Object.fromEntries(Object.entries(host.symbolsByPath).filter(([k]) => !closed.has(k)));
@@ -466,7 +463,7 @@ export async function enforceTabCap(
 
   while (host.tabs.length > cap) {
     const candidates = host.tabs
-      .filter((t) => !t.pinned && !t.crashRecovery && !keep.has(t.path) && (autoSave || !perf.isTabDirty(t)))
+      .filter((t) => !t.pinned && !t.crashRecovery && t.path !== host.activePath && t.path !== host.splitPath && !keep.has(t.path) && (autoSave || !perf.isTabDirty(t)))
       .sort((a, b) => (a.lastAccessedAt ?? 0) - (b.lastAccessedAt ?? 0));
     const victim = candidates[0];
     if (!victim) break;
@@ -476,8 +473,11 @@ export async function enforceTabCap(
         continue;
       }
       const saved = await host.saveFile(victim.path, false, { silent: true });
-      const latestVictim = host.tabs.find((t) => t.path === victim.path);
-      if (!saved || !latestVictim || perf.isTabDirty(latestVictim)) { keep.add(victim.path); continue; }
+      if (!host.tabs.includes(victim) || host.tabs.length <= cap) break;
+      if (!saved || victim.pinned || victim.path === host.activePath || victim.path === host.splitPath || perf.isTabDirty(victim)) {
+        keep.add(victim.path);
+        continue;
+      }
     }
     host.tabs = host.tabs.filter((t) => t.path !== victim.path);
     evicted.push(victim.path);
@@ -486,22 +486,21 @@ export async function enforceTabCap(
   return evicted;
 }
 
-export async function performCloseTab(host: IdeBufferHost, perf: IdeBufferPerfController, path: string): Promise<void> {
+export async function performCloseTab(host: IdeBufferHost, perf: IdeBufferPerfController, path: string): Promise<boolean> {
   perf.flush(host, path);
-  const tab = host.tabs.find((t) => t.path === path);
-  if (!tab) return;
+  const tab = host.tabs.find((t) => t.path === path); if (!tab) return false;
   if (perf.isTabDirty(tab)) {
     const prefs = readIdePreferences();
     if (prefs.autoSave && !tab.readOnly && host.canEditCollab && !perf.conflictedPaths.has(path)) { await host.saveFile(path, false, { silent: true }); perf.flush(host, path); }
     const afterAuto = host.tabs.find((t) => t.path === path);
-    if (!afterAuto) return;
+    if (afterAuto !== tab) return false;
     if (perf.isTabDirty(afterAuto)) {
       const res = await confirmer.choose(`“${afterAuto.name}” has unsaved changes.`, { title: 'Unsaved changes', options: [{ label: 'Save', value: 'save', kind: 'primary' }, { label: 'Discard changes', value: 'discard', kind: 'danger' }] });
-      if (!res.value) return;
+      if (!res.value || !host.tabs.includes(tab)) return false;
       if (res.value === 'save') {
         const saved = await host.saveFile(path); perf.flush(host, path);
         const latest = host.tabs.find((t) => t.path === path);
-        if (!saved || !latest || perf.isTabDirty(latest)) return; // `#45`: keep tab open if newer keystrokes arrived during save
+        if (!saved || latest !== tab || perf.isTabDirty(latest)) return false; // `#45`: keep tab open if newer keystrokes arrived during save
       }
     }
   }
@@ -511,8 +510,11 @@ export async function performCloseTab(host: IdeBufferHost, perf: IdeBufferPerfCo
   if (host.tabs.length === 0) host.hasClosedAllTabs = true;
   if (host.activePath === path) host.activePath = host.tabs[Math.min(idx, host.tabs.length - 1)]?.path ?? null;
   if (host.splitPath === path) host.closeSplit();
+  return true;
 }
 
+const tabReads = new WeakMap<IdeOpenTab, symbol>();
+const latestOpen = new WeakMap<IdeBufferHost, symbol>();
 export async function performOpenFile(
   host: IdeBufferHost & {
     readonly projectRoots: IdeProjectRoot[];
@@ -529,6 +531,8 @@ export async function performOpenFile(
   opts: IdeOpenFileOpts = {},
 ): Promise<void> {
   const fullPath = host.resolvePath(rawPath);
+  const request = Symbol();
+  if (!opts.background) latestOpen.set(host, request);
   if (!opts.background && !isNavigatingHistory && host.activePath) host.pushNavLocation(host.activePath, host.cursorInfo.line, host.cursorInfo.col);
   host.recentPaths = [fullPath, ...host.recentPaths.filter((p) => p !== fullPath)].slice(0, 20);
   const isGuest = host.collabIsGuest;
@@ -540,9 +544,7 @@ export async function performOpenFile(
   const containingRoot = host.target.kind === 'local' ? findContainingRoot(fullPath, host.projectRoots) : null;
   const wantWarmLsp = opts.lane !== 'bg' && !opts.background;
   const readFileUrl = () => {
-    // Keep critical GET /ide/fs/file free of synchronous gutter/symbols computation;
-    // pass include=warm_lsp so the daemon starts warming up the LSP in the background
-    // while returning file bytes immediately, then fetch gutter & symbols asynchronously.
+    // Warm the LSP without waiting for gutter or symbols on the critical file read.
     const include = wantWarmLsp ? 'warm_lsp' : undefined;
     if (external && !sdkReadOnly && host.target.kind === 'local' && fullPath.startsWith('/')) {
       const q = new URLSearchParams({ kind: 'local', root: parentDir, path: fullPath }); if (include) q.set('include', include);
@@ -551,42 +553,49 @@ export async function performOpenFile(
     if (containingRoot && !containingRoot.isPrimary && host.target.kind === 'local') return `/ide/fs/file?${host.targetQuery({ root: containingRoot.path, path: fullPath, include })}`;
     return `/ide/fs/file?${host.targetQuery({ path: fullPath, include })}`;
   };
-  const readTab = (): Promise<void> => { const p = read().finally(() => { if (perf.reads.get(fullPath) === p) perf.reads.delete(fullPath); }); perf.reads.set(fullPath, p); return p; };
-  const read = async (): Promise<void> => { // the file, with the unsaved draft a page reload left behind (unless reloading)
+  let tab: IdeOpenTab;
+  const readTab = (): Promise<void> => {
+    const p = read().finally(() => { if (perf.reads.get(fullPath) === p) perf.reads.delete(fullPath); });
+    perf.reads.set(fullPath, p);
+    return p;
+  };
+  // Reads belong to the original tab. A newer reload on it also supersedes this one.
+  const read = async (): Promise<void> => {
+    const ticket = Symbol();
+    tabReads.set(tab, ticket);
+    const current = () => host.tabs.includes(tab) && tabReads.get(tab) === ticket;
     try {
       const res = opts.prefetched?.path === fullPath ? opts.prefetched : await (opts.lane === 'bg' ? api.bg : api).get<IdeFileReadResp>(readFileUrl());
       const eol = detectTextEol(res.content); const normContent = normalizeEditorLf(res.content);
       const isReadOnly = Boolean(res.read_only) || Boolean(res.truncated) || sdkReadOnly;
-      const tab = host.tabs.find((t) => t.path === fullPath);
-      if (tab) {
-        tab.eol = eol; tab.diskEols = diskEolsOf(res.content);
-        const persisted = !opts.reload ? readIdeUndoDraft(fullPath) : null;
-        const persistedSaved = persisted && typeof persisted.savedContent === 'string' ? normalizeEditorLf(persisted.savedContent) : null;
-        const persistedDraft = persisted && typeof persisted.draftContent === 'string' ? normalizeEditorLf(persisted.draftContent) : null;
-        if (persistedSaved !== null && persistedDraft !== null && persistedSaved === normContent && persistedDraft !== normContent && !isReadOnly) {
-          tab.savedContent = normContent; tab.content = persistedDraft; tab.dirty = true; tab.sha256 = res.sha256; tab.crashRecovery = null;
-        } else if (persistedSaved !== null && persistedDraft !== null && persistedSaved !== normContent && persistedDraft !== normContent && !isReadOnly) {
-          perf.markClean(tab, normContent, res.sha256, true);
-          tab.crashRecovery = { draftContent: persistedDraft, savedContent: persistedSaved, diskContent: normContent, diskSha: res.sha256 };
-        } else perf.markClean(tab, normContent, res.sha256, isReadOnly && !!persisted);
-        tab.language = ideTabLanguage(res.language, fullPath, normContent); tab.truncated = Boolean(res.truncated);
-        tab.binary = Boolean(res.binary); tab.readOnly = isReadOnly; tab.loading = false;
-        saveWorkspaceOpenTabs(host);
-      }
+      if (!current()) return;
+      tab.eol = eol; tab.diskEols = diskEolsOf(res.content);
+      const persisted = !opts.reload ? readIdeUndoDraft(tab.historyKey ?? fullPath) : null;
+      const persistedSaved = persisted && typeof persisted.savedContent === 'string' ? normalizeEditorLf(persisted.savedContent) : null;
+      const persistedDraft = persisted && typeof persisted.draftContent === 'string' ? normalizeEditorLf(persisted.draftContent) : null;
+      if (persistedSaved !== null && persistedDraft !== null && persistedSaved === normContent && persistedDraft !== normContent && !isReadOnly) {
+        tab.savedContent = normContent; tab.content = persistedDraft; tab.dirty = true; tab.sha256 = res.sha256; tab.crashRecovery = null;
+      } else if (persistedSaved !== null && persistedDraft !== null && persistedSaved !== normContent && persistedDraft !== normContent && !isReadOnly) {
+        perf.markClean(tab, normContent, res.sha256, true);
+        tab.crashRecovery = { draftContent: persistedDraft, savedContent: persistedSaved, diskContent: normContent, diskSha: res.sha256 };
+      } else perf.markClean(tab, normContent, res.sha256, isReadOnly && !!persisted);
+      tab.language = ideTabLanguage(res.language, fullPath, normContent); tab.truncated = Boolean(res.truncated);
+      tab.binary = Boolean(res.binary); tab.readOnly = isReadOnly; tab.loading = false;
+      saveWorkspaceOpenTabs(host);
       if (host.activePath === fullPath || host.splitPath === fullPath) {
-        const isMake = MAKEFILE_PATH.test(fullPath), cfgKind = configOutlineKind(fullPath, tab?.language);
-        const effectiveContent = tab ? tab.content : normContent, useBundled = !tab?.dirty;
+        const isMake = MAKEFILE_PATH.test(fullPath), cfgKind = configOutlineKind(fullPath, tab.language);
+        const effectiveContent = tab.content, useBundled = !tab.dirty;
         if (useBundled && Array.isArray(res.gutter) && (!isMake || res.gutter.length > 0)) host.gutterByPath = { ...host.gutterByPath, [fullPath]: res.gutter };
         else void host.loadGutter(fullPath, effectiveContent, true);
         if (useBundled && Array.isArray(res.symbols) && ((!isMake && !cfgKind) || res.symbols.length > 0)) host.symbolsByPath = { ...host.symbolsByPath, [fullPath]: res.symbols };
         else void host.loadSymbols(fullPath, effectiveContent, true);
       }
     } catch (e) {
-      const tab = host.tabs.find((t) => t.path === fullPath);
-      if (tab) { tab.loading = false; tab.error = loadErrorText(e); }
+      if (current()) { tab.loading = false; tab.error = loadErrorText(e); }
     }
   };
   if (existing) {
+    tab = existing;
     // Clear deferred before activation to avoid starting two reads.
     const unread = Boolean(existing.deferred);
     existing.deferred = false;
@@ -602,28 +611,30 @@ export async function performOpenFile(
       existing.error = null; existing.loading = true;
       await readTab();
     }
-    if (!opts.background && opts.line) host.jumpTo(fullPath, opts.line, opts.col ?? 1);
-    if (!opts.background && !isNavigatingHistory) host.pushNavLocation(fullPath, opts.line ?? 1, opts.col ?? 1);
+    if (!host.tabs.includes(tab) || latestOpen.get(host) !== request) return;
+    if (opts.line) host.jumpTo(fullPath, opts.line, opts.col ?? 1);
+    if (!isNavigatingHistory) host.pushNavLocation(fullPath, opts.line ?? 1, opts.col ?? 1);
     return;
   }
   const rawShared = host.sharedBuffers[fullPath]?.content ?? '';
   const sharedEol = detectTextEol(rawShared);
   const buf = normalizeEditorLf(rawShared);
+  const historyKey = host.target.kind === 'ssh' ? ideHistoryKey(fullPath, host.target.connection_id) : undefined;
   const placeholder: IdeOpenTab = {
-    path: fullPath, name: ideBasename(fullPath), content: buf, savedContent: buf, dirty: Boolean(opts.defer && readIdeUndoDraft(fullPath)), eol: sharedEol, sha256: '',
+    path: fullPath, historyKey, name: ideBasename(fullPath), content: buf, savedContent: buf, dirty: Boolean(opts.defer && readIdeUndoDraft(historyKey ?? fullPath)), eol: sharedEol, sha256: '',
     language: detectIdeLanguage(fullPath), readOnly: sdkReadOnly, truncated: false, loading: !isGuest, error: null,
     preview: false, pinned: false, external, projectScoped, lastAccessedAt: nextTabAccessStamp(),
     ...(opts.defer && !isGuest ? { deferred: true } : {}),
   };
   host.tabs = [...host.tabs, placeholder];
+  tab = host.tabs[host.tabs.length - 1]; // use the reactive tab, not its unwrapped initializer
   if (opts.inSplit && host.activePath && host.tabs.some((t) => t.path === host.activePath)) host.openInSplit(fullPath, host.splitDirection ?? 'right'); else if (!opts.background) host.activePath = fullPath;
   // A restored strip was capped when saved; a cap lowered since applies on the next open.
   if (!opts.defer) await enforceTabCap(host, perf, readIdePreferences().maxOpenTabs, [fullPath]);
-  if (!opts.background && !isNavigatingHistory) host.pushNavLocation(fullPath, opts.line ?? 1, opts.col ?? 1);
-  if (isGuest) { if (!opts.background && opts.line) host.jumpTo(fullPath, opts.line, opts.col ?? 1); return; }
-  if (opts.defer) return;
-  await readTab();
-  if (!opts.background && opts.line) host.jumpTo(fullPath, opts.line, opts.col ?? 1);
+  if (latestOpen.get(host) === request && host.tabs.includes(tab) && !isNavigatingHistory) host.pushNavLocation(fullPath, opts.line ?? 1, opts.col ?? 1);
+  if (opts.defer || !host.tabs.includes(tab)) return;
+  if (!isGuest) await readTab();
+  if (latestOpen.get(host) === request && opts.line && host.tabs.includes(tab)) host.jumpTo(fullPath, opts.line, opts.col ?? 1);
 }
 
 export function performSaveFile(
@@ -634,31 +645,33 @@ export function performSaveFile(
   opts: { silent?: boolean } = {},
 ): Promise<boolean> {
   const key = (path ? host.resolvePath(path) : host.activePath) ?? '';
-  return perf.enqueuePathOp(key, () => saveFileNow(host, perf, key || undefined, forceOverwrite, opts));
+  const tab = host.tabs.find((t) => t.path === key);
+  return tab ? perf.enqueuePathOp(key, () => saveFileNow(host, perf, tab, forceOverwrite, opts)) : Promise.resolve(false);
 }
 
 async function saveFileNow(
   host: IdeBufferHost,
   perf: IdeBufferPerfController,
-  path: string | undefined,
+  tab: IdeOpenTab,
   forceOverwrite: boolean,
   opts: { silent?: boolean },
 ): Promise<boolean> {
-  const targetPath = path ? host.resolvePath(path) : host.activePath;
-  if (targetPath && host.tabs.find((t) => t.path === targetPath)?.deferred) await host.openFile(targetPath, { background: true }); await perf.reads.get(targetPath ?? ''); // read it (it may hold a draft), then save
-  const tab = targetPath ? host.tabs.find((t) => t.path === targetPath) : null;
-  // Check before flushing. Never save a placeholder or the unmodified disk side of a recovery.
-  if (!targetPath || !tab || tab.loading || tab.error) return false;
-  if (tab.crashRecovery && !perf.isTabDirty(tab)) return false;
+  const targetPath = tab.path;
+  if (!host.tabs.includes(tab)) return false;
+  if (tab.deferred) await host.openFile(targetPath, { background: true });
+  await perf.reads.get(targetPath);
+  if (!host.tabs.includes(tab) || tab.loading || tab.error) return false;
+  if (tab.crashRecovery && perf.getBuffer(host, targetPath) === tab.savedContent) return false;
   const rawFlushed = perf.flush(host, targetPath);
   const contentToSave = normalizeEditorLf(rawFlushed);
   if (tab.readOnly || tab.truncated || !host.canEditCollab) return false;
   if (host.collabIsGuest) {
     const ok = await host.sendCollabEdit(targetPath, contentToSave, true);
-    if (!ok) return false;
+    if (!ok || !host.tabs.includes(tab)) return false;
     tab.savedContent = contentToSave; tab.dirty = perf.getBuffer(host, targetPath) !== contentToSave;
     perf.conflictedPaths.delete(targetPath);
-    removeIdeUndoDraft(targetPath);
+    if (tab.dirty) { perf.flush(host, targetPath); perf.scheduleAutoSave(host, targetPath); }
+    else removeIdeUndoDraft(tab.historyKey ?? targetPath);
     notifySaved(targetPath, contentToSave);
     if (!opts.silent) toasts.success('Saved to shared session', tab.name);
     return true;
@@ -672,21 +685,27 @@ async function saveFileNow(
       ? { ...host.targetPayload, additional_roots: [...(host.targetPayload.additional_roots ?? []), parentDir] }
       : host.targetPayload;
     const diskContent = serializeTabDiskContent(tab, contentToSave);
+    const expected_sha256 = forceOverwrite ? undefined : await expectedDiskSha(tab);
+    if (!host.tabs.includes(tab)) return false;
     const resp = await api.put<{ path: string; size: number; sha256: string }>('/ide/fs/file', {
-      target: saveTarget, path: targetPath, content: diskContent,
-      expected_sha256: forceOverwrite ? undefined : await expectedDiskSha(tab),
+      target: saveTarget, path: targetPath, content: diskContent, expected_sha256,
       local_history_enabled: prefs.localHistoryEnabled,
       local_history_retention_days: prefs.localHistoryRetentionDays,
     });
+    if (!host.tabs.includes(tab)) return false;
     tab.savedContent = contentToSave; tab.sha256 = resp.sha256; tab.diskEols = diskEolsOf(diskContent);
     perf.conflictedPaths.delete(targetPath);
     const latest = perf.getBuffer(host, targetPath);
     tab.dirty = latest !== tab.savedContent;
-    if (!tab.dirty) removeIdeUndoDraft(targetPath);
+    // Undo to the previous disk version during a save cancelled its draft and autosave.
+    // Rebase any remaining edit on the text that actually reached the disk.
+    if (tab.dirty) { perf.flush(host, targetPath); perf.scheduleAutoSave(host, targetPath); }
+    else removeIdeUndoDraft(tab.historyKey ?? targetPath);
     notifySaved(targetPath, contentToSave);
     void host.loadGutter(targetPath, latest); void host.loadSymbols(targetPath, latest);
     return true;
   } catch (e) {
+    if (!host.tabs.includes(tab)) return false;
     if (e instanceof ApiError && e.status === 409) {
       perf.conflictedPaths.add(targetPath);
       if (opts.silent) {
@@ -704,7 +723,8 @@ async function saveFileNow(
             { label: 'Overwrite disk', value: 'overwrite', kind: 'danger' },
           ],
         });
-        if (choice.value === 'overwrite') return saveFileNow(host, perf, targetPath, true, {});
+        if (!host.tabs.includes(tab)) return false;
+        if (choice.value === 'overwrite') return saveFileNow(host, perf, tab, true, {});
         if (choice.value === 'reload') { await host.openFile(targetPath, { reload: true }); return false; }
         if (choice.value === 'compare' && typeof window !== 'undefined') {
           try {
@@ -752,20 +772,23 @@ export async function reloadTabsFromDisk(host: IdeBufferHost, perf: IdeBufferPer
     matching.map(async (tab) => {
       perf.flush(host, tab.path);
       if (tab.crashRecovery || perf.isTabDirty(tab)) { kept.push(tab.path); return; }
-      const before = perf.getBuffer(host, tab.path);
+      const before = perf.getBuffer(host, tab.path), baseSha = tab.sha256;
       const containing = host.target.kind === 'local' && host.projectRoots
         ? findContainingRoot(tab.path, host.projectRoots)
         : null;
       const query = containing && !containing.isPrimary && host.target.kind === 'local'
         ? host.targetQuery({ root: containing.path, path: tab.path })
         : host.targetQuery({ path: tab.path });
-      const fresh = await api.get<IdeFileReadResp>(`/ide/fs/file?${query}`);
+      let fresh: IdeFileReadResp;
+      try { fresh = await api.get<IdeFileReadResp>(`/ide/fs/file?${query}`); }
+      catch (error) { if (host.tabs.includes(tab)) toastError(`Couldn’t reload ${tab.name}`, error); return; }
+      if (!host.tabs.includes(tab) || tab.sha256 !== baseSha || tab.loading || tab.crashRecovery) return;
       // Typed into while the read was in flight: those keystrokes win over the disk copy.
-      if (!host.tabs.includes(tab) || perf.getBuffer(host, tab.path) !== before) { kept.push(tab.path); return; }
+      if (perf.getBuffer(host, tab.path) !== before) { kept.push(tab.path); return; }
       const eol = detectTextEol(fresh.content);
       const normContent = normalizeEditorLf(fresh.content);
       tab.eol = eol; tab.diskEols = diskEolsOf(fresh.content);
-      tab.truncated = Boolean(fresh.truncated);
+      tab.truncated = Boolean(fresh.truncated); tab.binary = Boolean(fresh.binary);
       tab.readOnly = Boolean(fresh.read_only) || Boolean(fresh.truncated) || Boolean(tab.external && tab.projectScoped) || isReadOnlySdkOrCachePath(tab.path);
       tab.error = null;
       host.replaceBufferContent?.(tab.path, normContent);
@@ -780,44 +803,21 @@ export async function reloadTabsFromDisk(host: IdeBufferHost, perf: IdeBufferPer
   return kept;
 }
 
-export function computeFallbackSelection(content: string, cursorInfo: IdeBufferHost['cursorInfo']): IdeEditorSelectionRange {
-  const first = cursorInfo.selections[0];
-  if (first && first.anchor !== first.head) {
-    const from = Math.max(0, Math.min(content.length, Math.min(first.anchor, first.head)));
-    const to = Math.max(from, Math.min(content.length, Math.max(first.anchor, first.head)));
-    const startLine = content.slice(0, from).split('\n').length;
-    const slice = content.slice(from, to);
-    return { from, to, startLine, endLine: startLine + Math.max(0, (slice.endsWith('\n') ? slice.slice(0, -1) : slice).split('\n').length - 1), text: slice };
-  }
-  const lines = content.split('\n');
-  const ln = Math.max(1, Math.min(lines.length, cursorInfo.line || 1));
-  let from = 0;
-  for (let i = 0; i < ln - 1; i++) from += lines[i].length + 1;
-  const text = lines[ln - 1] ?? '';
-  return { from, to: from + text.length, startLine: ln, endLine: ln, text };
-}
-
-export function applyFallbackPrefixSuffix(cur: string, cursorInfo: IdeBufferHost['cursorInfo'], prefix: string, suffix: string): string {
-  const lines = cur.split('\n');
-  const selectedLines = new Set<number>();
-  if (cursorInfo.selections.length > 0) {
-    for (const sel of cursorInfo.selections) {
-      for (let ln = cur.slice(0, Math.min(sel.anchor, sel.head)).split('\n').length - 1, e = cur.slice(0, Math.max(sel.anchor, sel.head)).split('\n').length - 1; ln <= e; ln++) selectedLines.add(ln);
-    }
-  } else selectedLines.add(Math.max(0, cursorInfo.line - 1));
-  return lines.map((txt, idx) => (selectedLines.has(idx) ? `${prefix}${txt}${suffix}` : txt)).join('\n');
-}
-
 export async function performAgentEdit(
   host: IdeBufferHost, perf: IdeBufferPerfController, handleForPath: (resolvedPath: string) => IdeEditorHandle | null,
   rawPath: string, nextContent: string, range?: { from: number; to: number },
 ): Promise<boolean> {
   const fullPath = host.resolvePath(rawPath);
-  const wasMounted = (host.activePath === fullPath || host.splitPath === fullPath) && host.tabs.some((t) => t.path === fullPath && !t.loading);
-  if (host.splitPath !== fullPath) await host.openFile(fullPath, { preview: false });
-  const tab = host.tabs.find((t) => t.path === fullPath);
-  if (!tab || tab.readOnly || !host.canEditCollab) return false;
+  const existing = host.tabs.find((t) => t.path === fullPath);
+  const before = existing && !existing.loading && !existing.error ? perf.getBuffer(host, fullPath) : undefined;
+  const wasMounted = (host.activePath === fullPath || host.splitPath === fullPath) && before !== undefined;
+  const opening = host.splitPath !== fullPath || existing?.deferred ? host.openFile(fullPath, { preview: false, background: host.splitPath === fullPath }) : null;
+  const tab = existing ?? host.tabs.find((t) => t.path === fullPath);
+  await opening;
+  if (tab?.loading) await perf.reads.get(fullPath);
   if (!wasMounted) await tick();
+  if (!tab || !host.tabs.includes(tab) || tab.loading || tab.error || tab.crashRecovery || tab.binary || tab.readOnly || tab.truncated || !host.canEditCollab) return false;
+  if (before !== undefined && perf.getBuffer(host, fullPath) !== before) return false;
   if (handleForPath(fullPath)?.applyAgentEdit?.(nextContent, range)) { perf.flush(host, fullPath); return true; }
   const cur = perf.getBuffer(host, fullPath);
   const from = range ? Math.max(0, Math.min(cur.length, range.from)) : 0;

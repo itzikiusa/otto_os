@@ -113,13 +113,19 @@ pub fn person_only_change(is_person: bool, changed: &[&str]) -> Result<()> {
 fn run_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| {
-        let n = std::env::var("OTTO_PERSONAL_MAX_CONCURRENT")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(2);
+        let n = personal_concurrency(
+            std::env::var("OTTO_PERSONAL_MAX_CONCURRENT")
+                .ok()
+                .as_deref(),
+        );
         Arc::new(Semaphore::new(n))
     })
+}
+
+fn personal_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=Semaphore::MAX_PERMITS).contains(n))
+        .unwrap_or(2)
 }
 
 fn emit(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &str, status: &str) {
@@ -1167,7 +1173,7 @@ async fn complete_agent_run(
                 }
             }
         }
-        let status = record_finish(
+        let outcome = record_finish(
             &repo,
             &run_id,
             FinishAgentRun {
@@ -1183,7 +1189,8 @@ async fn complete_agent_run(
         .await;
         advance_cursor(ctx, schedule, trigger, served).await;
         prune(ctx, &agent.id).await;
-        emit(ctx, agent, &run_id, &status);
+        emit(ctx, agent, &run_id, &outcome.status);
+        agent_notice(ctx, agent, &outcome).await;
         crate::personal_agent_feed::post_run_result(ctx, agent, &run_id);
         return Ok(run_id);
     };
@@ -1238,7 +1245,7 @@ async fn complete_agent_run(
                 (d, e, false)
             };
 
-            let status = record_finish(
+            let outcome = record_finish(
                 &repo,
                 &run_id,
                 FinishAgentRun {
@@ -1246,9 +1253,9 @@ async fn complete_agent_run(
                     summary: out.summary.clone(),
                     report_path,
                     report_rel: report_rel_opt,
-                    error: report_error.clone(),
+                    error: report_error,
                     delivered,
-                    delivery_error: derr.clone(),
+                    delivery_error: derr,
                     session_id: out.session_id.clone(),
                     report_hash: Some(hash),
                     attempts: out.attempts,
@@ -1261,20 +1268,20 @@ async fn complete_agent_run(
             // every tick or drift forward on slow runs.
             advance_cursor(ctx, schedule, trigger, served).await;
             prune(ctx, &agent.id).await;
-            emit(ctx, agent, &run_id, &status);
-            agent_notice(ctx, agent, report_error.as_deref(), derr.as_deref()).await;
+            emit(ctx, agent, &run_id, &outcome.status);
+            agent_notice(ctx, agent, &outcome).await;
             crate::personal_agent_feed::post_run_result(ctx, agent, &run_id);
             Ok(run_id)
         }
         Err(e) => {
             let msg = e.to_string();
             warn!(agent = %agent.id, "personal agent run failed: {msg}");
-            let status = record_finish(
+            let outcome = record_finish(
                 &repo,
                 &run_id,
                 FinishAgentRun {
                     status: "error".into(),
-                    error: Some(msg.clone()),
+                    error: Some(msg),
                     ..Default::default()
                 },
             )
@@ -1283,8 +1290,8 @@ async fn complete_agent_run(
             // Failed runs count against the history cap too (an always-failing
             // agent used to grow its run list without bound).
             prune(ctx, &agent.id).await;
-            emit(ctx, agent, &run_id, &status);
-            agent_notice(ctx, agent, Some(&msg), None).await;
+            emit(ctx, agent, &run_id, &outcome.status);
+            agent_notice(ctx, agent, &outcome).await;
             crate::personal_agent_feed::post_run_result(ctx, agent, &run_id);
             Ok(run_id)
         }
@@ -1294,23 +1301,16 @@ async fn complete_agent_run(
 /// Notification-center notice for an unattended agent run (review 08 · N1):
 /// once per failure streak (a failed run or a failed delivery); a clean run
 /// ends the streak. Clicking it opens the agent's Runs tab.
-async fn agent_notice(
-    ctx: &dyn AssistantCtx,
-    agent: &PersonalAgent,
-    error: Option<&str>,
-    delivery_error: Option<&str>,
-) {
+async fn agent_notice(ctx: &dyn AssistantCtx, agent: &PersonalAgent, outcome: &FinishAgentRun) {
+    // A user Stop neither starts nor clears a failure streak. The proactive
+    // budget uses the same shutdown path but settles as a real failure.
+    if outcome.status == "canceled" {
+        return;
+    }
     let key = ctx.run_streak_key("personal_agent", &agent.id);
-    let (title, body) = match (error, delivery_error) {
-        (Some(e), _) => (format!("{}’s run failed", agent.name), e.to_string()),
-        (None, Some(d)) => (
-            format!("{} couldn’t deliver its report", agent.name),
-            d.to_string(),
-        ),
-        (None, None) => {
-            ctx.clear_run_streak(&key);
-            return;
-        }
+    let Some((title, body)) = failure_notice(&agent.name, outcome) else {
+        ctx.clear_run_streak(&key);
+        return;
     };
     ctx.notify_run_failure(RunFailureNotice {
         key,
@@ -1323,17 +1323,37 @@ async fn agent_notice(
     .await;
 }
 
+fn failure_notice(name: &str, outcome: &FinishAgentRun) -> Option<(String, String)> {
+    if outcome.status == "error" {
+        return outcome
+            .error
+            .as_ref()
+            .map(|e| (format!("{name}’s run failed"), e.clone()));
+    }
+    let error = outcome.delivery_error.as_ref()?;
+    let title = if outcome.delivered {
+        format!("{name} sent the message but couldn’t attach the report")
+    } else {
+        format!("{name} couldn’t deliver its report")
+    };
+    Some((title, error.clone()))
+}
+
 /// Settle a run row, never leaving it `running`: every way of starting a run
 /// (tick, Run now, proactive, delegation) refuses while a row of the agent
 /// says `running`, and the cancel route no longer knows the run, so one failed
 /// `finish_run` (a busy/locked database) wedged the agent until a daemon
 /// restart. Retry the full write briefly, then fall back to a minimal `error`
 /// row (the scheduled-tasks engine's `record_finish`).
-async fn record_finish(repo: &PersonalAgentsRepo, run_id: &str, f: FinishAgentRun) -> String {
+async fn record_finish(
+    repo: &PersonalAgentsRepo,
+    run_id: &str,
+    f: FinishAgentRun,
+) -> FinishAgentRun {
     let mut last_err = None;
     for attempt in 0..3u64 {
         match repo.finish_run(run_id, f.clone()).await {
-            Ok(()) => return f.status,
+            Ok(()) => return f,
             Err(e) => {
                 warn!(run = %run_id, "personal agent: finish_run attempt {} failed: {e}", attempt + 1);
                 last_err = Some(e);
@@ -1352,7 +1372,7 @@ async fn record_finish(repo: &PersonalAgentsRepo, run_id: &str, f: FinishAgentRu
     let mut delay = Duration::from_secs(1);
     loop {
         match repo.finish_run(run_id, minimal.clone()).await {
-            Ok(()) => return minimal.status,
+            Ok(()) => return minimal,
             Err(e) => warn!(run = %run_id, "retrying run settlement: {e}"),
         }
         tokio::time::sleep(delay).await;
@@ -1622,6 +1642,47 @@ pub(crate) fn is_run_thread(meta: Option<&serde_json::Value>, run_id: &str) -> b
 mod tests {
     use super::*;
 
+    #[test]
+    fn personal_run_cap_always_fits_the_semaphore() {
+        let max = Semaphore::MAX_PERMITS;
+        assert_eq!(personal_concurrency(Some(&max.to_string())), max);
+        let cap = personal_concurrency(Some(&(max + 1).to_string()));
+        assert_eq!(Semaphore::new(cap).available_permits(), 2);
+    }
+
+    #[test]
+    fn a_budget_timeout_is_a_failure_but_stop_is_quiet() {
+        let mut outcome = FinishAgentRun {
+            status: "error".into(),
+            error: Some("time budget".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            failure_notice("Scout", &outcome),
+            Some(("Scout’s run failed".into(), "time budget".into()))
+        );
+        outcome.status = "canceled".into();
+        assert!(failure_notice("Scout", &outcome).is_none());
+    }
+
+    #[test]
+    fn partial_delivery_notice_distinguishes_the_sent_message() {
+        let mut outcome = FinishAgentRun {
+            status: "ok".into(),
+            delivery_error: Some("upload failed".into()),
+            delivered: true,
+            ..Default::default()
+        };
+        let (title, body) = failure_notice("Scout", &outcome).unwrap();
+        assert!(title.contains("sent the message"));
+        assert_eq!(body, "upload failed");
+        outcome.delivered = false;
+        assert!(failure_notice("Scout", &outcome)
+            .unwrap()
+            .0
+            .contains("couldn’t deliver"));
+    }
+
     /// A full result write that keeps failing still leaves the row settled
     /// (`error`), never `running` — which would refuse every later run.
     #[tokio::test]
@@ -1659,7 +1720,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        record_finish(
+        let outcome = record_finish(
             &repo,
             &run.id,
             FinishAgentRun {
@@ -1671,6 +1732,8 @@ mod tests {
         .await;
         let settled = repo.get_run(&run.id).await.unwrap();
         assert_eq!(settled.status, "error");
+        // Notice input must reflect the fallback, even after a successful execution.
+        assert_eq!(outcome.error, settled.error);
         assert!(settled
             .error
             .as_deref()

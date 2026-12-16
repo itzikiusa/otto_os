@@ -185,7 +185,7 @@
     // completion popup or search panel on Escape, a nested picker — bubbles
     // here with defaultPrevented set. Closing the sheet on top of that throws
     // away the user's edit (same rule as lib/dialogFocus.ts).
-    if (e.defaultPrevented) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     // Nested pickers are separate sheets. Only the top sheet may trap keys;
     // otherwise an underlying New Session modal steals focus on every Tab.
     const sheets = document.querySelectorAll<HTMLElement>('.sheet[role="dialog"][aria-modal="true"]');

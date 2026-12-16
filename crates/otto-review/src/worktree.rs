@@ -378,7 +378,12 @@ pub async fn sweep_orphaned_worktrees_in(
             let Some(rest) = name.strip_prefix(WT_DIR_PREFIX) else {
                 continue;
             };
-            if live_snapshot.contains_key(&name) || matches_active_review(rest, active_review_ids) {
+            // The temp directory is shared. Apply the same review-id check
+            // as branch cleanup before treating a directory as ours.
+            if !looks_like_review_id(rest)
+                || live_snapshot.contains_key(&name)
+                || matches_active_review(rest, active_review_ids)
+            {
                 continue;
             }
             let path = entry.path();
@@ -707,7 +712,7 @@ mod tests {
             ],
         );
         // 4. Corrupt/detached orphan dir (invalid .git pointer)
-        let corrupt_wt = sweep_base.join("otto-review-wt-corrupt");
+        let corrupt_wt = sweep_base.join("otto-review-wt-01JAAAAAAAAAAAAAAAAAAAAAA4");
         std::fs::create_dir_all(&corrupt_wt).unwrap();
         std::fs::write(corrupt_wt.join(".git"), "not a valid gitdir").unwrap();
         // 5. Unrelated user directory that must never be touched
@@ -777,6 +782,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sweep_preserves_personal_directories_sharing_the_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("otto-review-wt-notes");
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::write(notes.join("notes.txt"), "keep").unwrap();
+        let report = sweep_orphaned_worktrees_in(tmp.path(), &HashSet::new(), &[]).await;
+        assert_eq!(report, OrphanSweepReport::default());
+        assert_eq!(
+            std::fs::read_to_string(notes.join("notes.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[tokio::test]
     async fn sweep_handles_missing_dir_and_skips_symlinks_safely() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("does-not-exist");
@@ -794,7 +813,11 @@ mod tests {
             std::fs::create_dir_all(&outside).unwrap();
             let marker = outside.join("precious.txt");
             std::fs::write(&marker, "keep").unwrap();
-            std::os::unix::fs::symlink(&outside, sweep_base.join("otto-review-wt-sym")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside,
+                sweep_base.join("otto-review-wt-01JAAAAAAAAAAAAAAAAAAAAAA5"),
+            )
+            .unwrap();
 
             let report = sweep_orphaned_worktrees_in(&sweep_base, &empty, &[]).await;
             assert_eq!(report, OrphanSweepReport::default());

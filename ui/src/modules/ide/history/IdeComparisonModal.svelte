@@ -403,7 +403,8 @@
       const rawPath = res.path || entry.path;
       const restoredPath = await refreshTreeForRestoredPath(root, rawPath, entry.rel_path);
       if (ide.tabs.some((t) => t.path === restoredPath)) {
-        await ideGit.reloadIdeTabIfOpen(restoredPath);
+        const confirmedDraft = openTab && ide.tabs.includes(openTab) && live !== null && live !== openTab.savedContent ? live : undefined;
+        await ideGit.reloadIdeTabIfOpen(restoredPath, { confirmedDraft });
       } else {
         await ide.openFile(restoredPath, { preview: false });
       }

@@ -8,14 +8,16 @@
 // getter/`$derived` (the table reads `filteredRows`, a pure derived); every
 // mutation happens in a method the page calls from an effect or a handler.
 
+import { latestOnly } from '../latest';
 import { auth } from './auth.svelte';
 import { pollWhileVisible, type Poller } from '../poll';
 import { resourceAccess, type ResourceAccessChange } from './resource-access.svelte';
 import { ApiError } from '../api/client';
 import { providerErrorText } from '../loadError';
-import { formatBytes, formatMillicores } from '../k8s/kinds';
+import { nodeToRow } from '../k8s/kinds';
 import { k8sApi } from '../api/k8s';
-import { ClusterReads } from '../k8s/clusterReads';
+export { nodeToRow } from '../k8s/kinds';
+import { ClusterReads, targetKey } from '../k8s/clusterReads';
 import { resourcesPollMs, resourcesValidator } from '../k8s/resourcePoll';
 import { TickCoalescer, browserTickEnv } from '../k8s/monitor/tickCoalescer';
 import { parseClusterUi, type K8sClusterUi, type K8sDrawerTab, type K8sMonitorUi } from '../k8s/viewState';
@@ -26,7 +28,6 @@ import type {
   K8sCluster,
   K8sInstallJob,
   K8sNamespace,
-  K8sNode,
   K8sResourceKind,
   K8sRow,
   K8sStatus,
@@ -87,29 +88,6 @@ function knownNamespaces(clusterId: string): string[] {
   } catch {
     return [];
   }
-}
-
-/** Nodes come from their own endpoint; fold them into the shared row shape so
- *  the table renders every kind the same way. */
-export function nodeToRow(n: K8sNode): K8sRow {
-  const ready = n.status === 'Ready';
-  return {
-    name: n.name,
-    namespace: '',
-    kind: 'Node',
-    status: n.status,
-    age_seconds: n.age_seconds,
-    cpu: n.cpu_usage ?? null,
-    mem: n.mem_usage ?? null,
-    labels: {},
-    extra: {
-      roles: n.roles,
-      version: n.version,
-      cpu_capacity: formatMillicores(n.cpu_capacity),
-      mem_capacity: formatBytes(n.mem_capacity),
-    },
-    health: ready ? 'ok' : n.status === 'Unknown' ? 'warn' : 'bad',
-  };
 }
 
 /** The lowercased text a filter matches against: the columns a user would
@@ -252,9 +230,7 @@ class K8sStore {
   private uiDirty = new Set<string>();
 
   readonly cluster = $derived(this.clusters.find((c) => c.id === this.clusterId) ?? null);
-  readonly caps = $derived(
-    (this.clusterId ? this.capabilities[this.clusterId] : undefined) ?? null,
-  );
+  readonly caps = $derived((this.clusterId ? this.capabilities[this.clusterId] : undefined) ?? null);
   readonly currentKey = $derived(`${this.clusterId ?? ''}|${this.kind}|${this.namespace}`);
   /** Rows for the CURRENT selection only, narrowed by the free-text filter. */
   /** Lowercased filter haystack per row — built once per load, not per row
@@ -283,15 +259,21 @@ class K8sStore {
 
   // --- status / install ------------------------------------------------------------
 
+  private readonly statusReads = latestOnly();
   private statusLoadedAt = 0;
   private clustersLoadedAt = 0;
   private clustersLoadedRev = -1;
   async loadStatus(force = false): Promise<void> {
-    if (!force && this.status && !this.statusError && Date.now() - this.statusLoadedAt < 30_000) return;
+    if (!force && this.status && !this.statusError && !this.unavailable && Date.now() - this.statusLoadedAt < 30_000
+      && !Object.values(this.status.install).some(job => job.state === 'running')) return;
+    const request = this.statusReads.begin();
     try {
-      this.status = await k8sApi.status();
+      const status = await k8sApi.status(request.signal);
+      if (!request.current) return;
+      this.status = status;
       this.statusError = ''; this.unavailable = false; this.statusLoadedAt = Date.now();
     } catch (e) {
+      if (!request.current) return;
       if (e instanceof ApiError && e.status === 404) this.unavailable = true;
       else this.statusError = providerErrorText(e);
     }
@@ -299,21 +281,27 @@ class K8sStore {
 
   async install(tool: K8sTool): Promise<K8sInstallJob> {
     const job = await k8sApi.install(tool);
+    this.statusReads.cancel();
     if (this.status) this.status = { ...this.status, install: { ...this.status.install, [tool]: job } };
     return job;
   }
 
-  // --- clusters ---------------------------------------------------------------------
-
   private clusterReads = new ClusterReads();
   async loadClusters(force = false): Promise<void> {
     if (!force && this.clustersLoaded && !this.clustersError && this.clustersLoadedRev === this.accessRevision && Date.now() - this.clustersLoadedAt < 30_000) return;
+    if (force) this.clusterReads.invalidate('');
     const signal = this.clusterReads.signal();
     const revision = this.accessRevision;
     try {
       const list = await k8sApi.listClusters(signal);
       if (signal.aborted || revision !== this.accessRevision) return;
+      const previous = new Map(this.clusters.map(c => [c.id, targetKey(c)]));
       this.clusters = list; this.clustersError = ''; this.clustersLoadedAt = Date.now(); this.clustersLoadedRev = revision;
+      for (const c of list) {
+        if (previous.has(c.id) && previous.get(c.id) !== targetKey(c)) this.invalidateTarget(c.id, true);
+        previous.delete(c.id);
+      }
+      for (const id of previous.keys()) this.invalidateTarget(id, false);
       // Seed capability chips from the cached probe on each row.
       const seeded = { ...this.capabilities };
       for (const c of list) if (c.capabilities && !seeded[c.id]) seeded[c.id] = c.capabilities;
@@ -326,8 +314,9 @@ class K8sStore {
   }
 
   async loadCapabilities(id: string, refresh = false): Promise<K8sCapabilities | null> {
-    const revision=this.accessRevision;
-    const signal = this.clusterReads.signal(id);
+    const revision = this.accessRevision;
+    const signal = this.clusterReads.beginProbe(id, refresh);
+    if (!signal) return this.capabilities[id] ?? null;
     try {
       const caps = await k8sApi.capabilities(id, refresh, signal);
       if (signal.aborted || revision !== this.accessRevision) return null;
@@ -335,7 +324,7 @@ class K8sStore {
       return caps;
     } catch {
       return this.capabilities[id] ?? null;
-    }
+    } finally { this.clusterReads.endProbe(id, signal); }
   }
 
   async createCluster(body: UpsertK8sClusterReq): Promise<K8sCluster> {
@@ -345,28 +334,38 @@ class K8sStore {
     return this.upsertRow(await k8sApi.importCluster(body));
   }
   async updateCluster(id: string, body: Partial<UpsertK8sClusterReq>): Promise<K8sCluster> {
-    return this.upsertRow(await k8sApi.updateCluster(id, body));
-  }
-  // The same ID can now point at a different cluster. Discard old responses and
-  // cached resources before returning to it, retaining namespace and UI preferences.
-  applyKubeconfig(c: K8sCluster): void {
-    this.clusterReads.invalidate(c.id);
-    if (this.clusterId === c.id) {
-      this.rowsAbort?.abort();
-      this.selectCluster(null);
-    }
-    for (const key of this.rowsCache.keys()) if (key.startsWith(c.id + '|')) this.rowsCache.delete(key);
-    if (c.id in this.capabilities) { const { [c.id]: _drop, ...rest } = this.capabilities; this.capabilities = rest; }
+    const c = await k8sApi.updateCluster(id, body);
+    const old = this.clusters.find(row => row.id === id);
     this.upsertRow(c);
+    if (old && targetKey(old) !== targetKey(c)) this.invalidateTarget(id, true);
+    return c;
+  }
+  // A changed target invalidates responses and resources but keeps UI preferences.
+  applyKubeconfig(c: K8sCluster): void {
+    this.invalidateTarget(c.id, false);
+    this.upsertRow(c);
+  }
+  private invalidateTarget(id: string, resume: boolean): void {
+    this.clusterReads.invalidate(id);
+    for (const key of this.rowsCache.keys()) if (key.startsWith(id + '|')) this.rowsCache.delete(key);
+    const { [id]: _drop, ...rest } = this.capabilities;
+    this.capabilities = rest;
+    if (this.clusterId !== id) return;
+    this.rowsAbort?.abort();
+    this.selectCluster(null);
+    if (resume) this.selectCluster(id);
   }
   async deleteCluster(id: string): Promise<void> {
     await k8sApi.deleteCluster(id);
-    this.clusters = this.clusters.filter((c) => c.id !== id);
-    if (this.k9sSession?.clusterId === id) this.k9sSession = null;
-    if (this.clusterId === id) this.clusterId = null;
+    this.dropCluster(id);
   }
-
+  private dropCluster(id: string): void {
+    this.clusterReads.invalidate('');
+    this.invalidateTarget(id, false);
+    this.clusters = this.clusters.filter((c) => c.id !== id);
+  }
   private upsertRow(c: K8sCluster): K8sCluster {
+    this.clusterReads.invalidate('');
     const i = this.clusters.findIndex((x) => x.id === c.id);
     this.clusters = i < 0 ? [...this.clusters, c] : this.clusters.map((x) => (x.id === c.id ? c : x));
     if (c.capabilities) this.capabilities = { ...this.capabilities, [c.id]: c.capabilities };
@@ -522,12 +521,12 @@ class K8sStore {
     const key = this.currentKey;
     if (this.rowsKey === key) return;
     const hit = this.rowsCache.get(key);
-    if (!hit) return;
-    this.rows = hit.rows;
-    this.hasMetrics = hit.hasMetrics;
-    this.rowsKey = key;
+    // A cache miss must retire same-named rows of the previous resource kind.
+    this.rows = hit?.rows ?? [];
+    this.hasMetrics = hit?.hasMetrics ?? false;
+    this.rowsKey = hit ? key : '';
     this.rowsError = '';
-    this.rowsLoadedAt = hit.loadedAt;
+    this.rowsLoadedAt = hit?.loadedAt ?? null;
   }
 
   private cacheRows(key: string, rows: K8sRow[], hasMetrics: boolean, loadedAt: number, validator: string | null = null): void {
@@ -733,6 +732,7 @@ class K8sStore {
     this.stopAutoRefresh();
     this.rowsAbort?.abort();
     this.rowsAbort = null;
+    this.rowsLoading = false;
     this.rememberConsoleUi();
     this.flushUi();
   }
@@ -772,9 +772,7 @@ class K8sStore {
     }
     if (ev.type === 'k8s_cluster_updated') {
       if (ev.deleted) {
-        this.clusters = this.clusters.filter((c) => c.id !== ev.cluster_id);
-        if (this.k9sSession?.clusterId === ev.cluster_id) this.k9sSession = null;
-        if (this.clusterId === ev.cluster_id) this.clusterId = null;
+        this.dropCluster(ev.cluster_id);
       } else {
         // perf K8s R5: a burst of updates (bulk import, a probe refresh per
         // cluster) becomes ONE list reload, not one per event.

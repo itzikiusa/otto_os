@@ -100,6 +100,9 @@
     busy = p.slug;
     try {
       const updated = await api.post<PluginAdminRow>(`/plugins/${encodeURIComponent(p.slug)}/restart`);
+      // A refresh started before the restart finished can still carry the old PID.
+      loadSeq++;
+      loading = false;
       list = list.map((row) => (row.slug === p.slug ? { ...row, ...updated } : row));
       toasts.success(`Restarted ${p.name}`);
       await plugins.load();
@@ -227,7 +230,7 @@
         <button
           class="icon-btn"
           onclick={() => void load()}
-          disabled={loading}
+          disabled={loading || busy !== null}
           aria-label="Refresh plugins"
           title="Refresh plugin health and status"
         >

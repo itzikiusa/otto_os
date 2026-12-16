@@ -73,7 +73,7 @@
     void tick().then(() => inputEl?.focus());
   }
   function onDraftKey(event: KeyboardEvent): void {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing) {
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       submit();
     }

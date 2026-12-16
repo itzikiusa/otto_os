@@ -85,6 +85,13 @@ function loadViews(): HomeView[] {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const views: HomeView[] = [];
+    // Keyed lists and agent lookups require unique ids across the layout.
+    const seen = new Set<string>();
+    function recoverId(id: unknown): string {
+      const key = typeof id === 'string' && id && !seen.has(id) ? id : uid();
+      seen.add(key);
+      return key;
+    }
     for (const v of parsed.slice(0, MAX_VIEWS)) {
       if (!v || typeof v !== 'object') continue;
       const o = v as Partial<HomeView>;
@@ -95,15 +102,15 @@ function loadViews(): HomeView[] {
         if (!isHomeKind(bo.kind)) continue;
         const def = kindDef(bo.kind);
         boxes.push({
-          id: typeof bo.id === 'string' && bo.id ? bo.id : uid(),
+          id: recoverId(bo.id),
           kind: bo.kind,
-          w: clamp(Number(bo.w) || def.w, MIN_W, COLS),
-          h: clamp(Number(bo.h) || def.h, MIN_H, MAX_H),
+          w: clamp(Math.round(Number(bo.w) || def.w), MIN_W, COLS),
+          h: clamp(Math.round(Number(bo.h) || def.h), MIN_H, MAX_H),
           config: bo.config && typeof bo.config === 'object' ? { ...bo.config } : {},
         });
       }
       views.push({
-        id: typeof o.id === 'string' && o.id ? o.id : uid(),
+        id: recoverId(o.id),
         name: typeof o.name === 'string' && o.name.trim() ? o.name : `View ${views.length + 1}`,
         boxes,
       });
@@ -214,8 +221,11 @@ class HomeStore {
   removeView(id: string): void {
     const idx = this.views.findIndex((v) => v.id === id);
     if (idx < 0) return;
+    const active = this.activeIndex;
+    if (idx === active) this.zoomedId = null;
     this.views = this.views.filter((v) => v.id !== id);
-    if (this.activeIndex >= this.views.length) this.activeIndex = Math.max(0, this.views.length - 1);
+    // activeIndex already clamps to the shorter list. Sync the bar as well.
+    if (idx <= active) this.activeIndex = clamp(idx < active ? active - 1 : active, 0, Math.max(0, this.views.length - 1));
     this.persist();
   }
 
@@ -314,7 +324,8 @@ class HomeStore {
     const from = this.views.find((v) => v.id === fromViewId);
     const to = this.views.find((v) => v.id === toViewId);
     const box = from?.boxes.find((b) => b.id === boxId);
-    if (!from || !to || !box || to.boxes.length >= MAX_BOXES) return false;
+    if (!from || !to || from === to || !box || to.boxes.length >= MAX_BOXES) return false;
+    if (this.zoomedId === boxId) this.zoomedId = null;
     this.views = this.views.map((v) => {
       if (v.id === fromViewId) return { ...v, boxes: v.boxes.filter((b) => b.id !== boxId) };
       if (v.id === toViewId) return { ...v, boxes: [...v.boxes, box] };

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { router } from '../../lib/router.svelte';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
   // Questions tab — filters by status/category; inline edit, answer/discard,
@@ -32,30 +33,28 @@
   // A failed load shows inline with Retry — never as "No questions yet".
   let loadError = $state<string | null>(null);
   async function load(): Promise<void> {
+    const owns = product.captureSelection();
     loadError = null;
     try {
       await product.loadQuestions();
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (owns()) loadError = loadErrorText(e);
     }
   }
   $effect(() => {
-    // Track selectedId reactively so we reload on story change.
-    product.selectedId;
-    if (product.selectedId) {
-      void load();
-    }
+    if (product.selectedId) void load();
   });
 
-  // ── Filter state ───────────────────────────────────────────────────────────
   let filterStatus = $state<StatusFilter>('all');
   let filterCat = $state<CatFilter>('all');
 
-  // ── Derived filtered list ──────────────────────────────────────────────────
   const filtered = $derived(filterQuestions(product.questions, filterStatus, filterCat));
 
   // ── Multi-select ───────────────────────────────────────────────────────────
   let selectedIds = $state<Set<string>>(new Set());
+
+  const visible = $derived(filtered.filter((q) => q.status !== 'answered' && q.status !== 'discarded'));
+  const checked = $derived(visible.filter((q) => selectedIds.has(q.id)).length);
 
   function toggleSelect(id: string): void {
     const next = new Set(selectedIds);
@@ -65,11 +64,13 @@
   }
 
   function toggleSelectAll(): void {
-    if (selectedIds.size === filtered.length && filtered.length > 0) {
-      selectedIds = new Set();
-    } else {
-      selectedIds = new Set(filtered.map((q) => q.id));
+    const next = new Set(selectedIds);
+    const all = visible.every((q) => next.has(q.id));
+    for (const q of visible) {
+      if (all) next.delete(q.id);
+      else next.add(q.id);
     }
+    selectedIds = next;
   }
 
   // Clear selection and in-progress edit/answer/add state when story changes.
@@ -77,49 +78,53 @@
     product.selectedId;
     selectedIds = new Set();
     postingIds = false;
-    editingId = null;
-    editText = '';
-    editRationale = '';
-    editCategory = '';
-    answeringId = null;
-    answerText = '';
-    addOpen = false;
-    newText = '';
-    newRationale = '';
+    editingId = answeringId = savingId = deletingId = null;
+    editText = editRationale = editCategory = answerText = '';
+    addWorking = addOpen = false;
+    newText = newRationale = '';
     newCategory = 'scope';
-    savingId = null;
-    deletingId = null;
   });
 
   // ── Inline edit state ──────────────────────────────────────────────────────
-  // editingId = which question is in edit mode; null = none.
   let editingId = $state<string | null>(null);
   let editText = $state('');
   let editRationale = $state('');
   let editCategory = $state('');
 
-  function startEdit(q: ProductQuestion): void {
+  let editInitial = '';
+  let answeringId = $state<string | null>(null);
+  let answerText = $state('');
+  let answerInitial = '';
+
+  async function approveQuestionLeave(): Promise<boolean> {
+    if (savingId || addWorking) return false;
+    const owns = product.captureSelection();
+    const dirty = (editingId && editInitial !== JSON.stringify([editText, editRationale, editCategory])) ||
+      (answeringId && answerInitial !== answerText) || (addOpen && (newText || newRationale || newCategory !== 'scope'));
+    if (dirty && !(await confirmer.ask('Discard your unsaved question changes?', {
+      title: 'Discard changes?', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true,
+    }))) return false;
+    if (!owns()) return false;
+    editingId = answeringId = null;
+    addOpen = false;
+    return true;
+  }
+  $effect(() => product.registerDraftLeave(approveQuestionLeave));
+  $effect(() => router.guard(approveQuestionLeave));
+
+  async function startEdit(q: ProductQuestion): Promise<void> {
+    if (!(await approveQuestionLeave())) return;
     editingId = q.id;
     editText = q.text;
     editRationale = q.rationale ?? '';
     editCategory = q.category ?? '';
+    editInitial = JSON.stringify([editText, editRationale, editCategory]);
   }
 
-  function cancelEdit(): void {
-    editingId = null;
-  }
-
-  // ── Answer modal state ─────────────────────────────────────────────────────
-  let answeringId = $state<string | null>(null);
-  let answerText = $state('');
-
-  function startAnswer(q: ProductQuestion): void {
+  async function startAnswer(q: ProductQuestion): Promise<void> {
+    if (!(await approveQuestionLeave())) return;
     answeringId = q.id;
-    answerText = q.answer ?? '';
-  }
-
-  function cancelAnswer(): void {
-    answeringId = null;
+    answerInitial = answerText = q.answer ?? '';
   }
 
   // ── Add question form ──────────────────────────────────────────────────────
@@ -136,7 +141,7 @@
     newCategory = 'scope';
   }
   function closeAdd(): void {
-    addOpen = false;
+    if (!addWorking) addOpen = false;
   }
 
   // ── Busy flags ─────────────────────────────────────────────────────────────
@@ -146,94 +151,78 @@
 
   // ── Actions ─────────────────────────────────────────────────────────────────
 
-  async function saveEdit(): Promise<void> {
-    if (!editingId) return;
-    const req: UpdateQuestionReq = {
-      text: editText.trim() || undefined,
-      rationale: editRationale.trim() || undefined,
-      category: editCategory.trim() || undefined,
-    };
-    savingId = editingId;
+  async function saveQuestion(id: string, req: UpdateQuestionReq, failure: string): Promise<boolean> {
+    if (savingId) return false;
+    const owns = product.captureSelection();
+    savingId = id;
     try {
-      await product.updateQuestion(editingId, req);
-      editingId = null;
+      await product.updateQuestion(id, req);
+      if (!owns()) return false;
+      if (req.status === 'answered' || req.status === 'discarded') {
+        selectedIds = new Set([...selectedIds].filter((key) => key !== id));
+      }
+      return true;
     } catch (e) {
-      toastError('Couldn’t save question', e);
+      if (owns()) toastError(failure, e);
+      return false;
     } finally {
-      savingId = null;
+      if (owns()) savingId = null;
+    }
+  }
+
+  async function saveEdit(): Promise<void> {
+    const id = editingId, text = editText.trim();
+    if (!id || !text) return;
+    const snapshot = JSON.stringify([editText, editRationale, editCategory]);
+    const req = { text, rationale: editRationale.trim(), category: editCategory.trim() || undefined };
+    if (await saveQuestion(id, req, 'Couldn’t save question') && id === editingId) {
+      editInitial = snapshot;
+      if (snapshot === JSON.stringify([editText, editRationale, editCategory])) editingId = null;
     }
   }
 
   async function saveAnswer(): Promise<void> {
-    if (!answeringId) return;
-    const req: UpdateQuestionReq = {
-      answer: answerText.trim() || undefined,
-      status: 'answered',
-    };
-    savingId = answeringId;
-    try {
-      await product.updateQuestion(answeringId, req);
-      answeringId = null;
-    } catch (e) {
-      toastError('Couldn’t save answer', e);
-    } finally {
-      savingId = null;
+    const id = answeringId, snapshot = answerText;
+    if (!id || !snapshot.trim()) return;
+    if (await saveQuestion(id, { answer: snapshot.trim(), status: 'answered' }, 'Couldn’t save answer') && id === answeringId) {
+      answerInitial = snapshot;
+      if (snapshot === answerText) answeringId = null;
     }
   }
 
-  async function discard(q: ProductQuestion): Promise<void> {
-    savingId = q.id;
-    try {
-      await product.updateQuestion(q.id, { status: 'discarded' });
-    } catch (e) {
-      toastError('Couldn’t discard question', e);
-    } finally {
-      savingId = null;
-    }
-  }
-
-  /** Reopen a discarded question (the undo for Discard). */
-  async function reopen(q: ProductQuestion): Promise<void> {
-    savingId = q.id;
-    try {
-      await product.updateQuestion(q.id, { status: 'open' });
-    } catch (e) {
-      toastError('Couldn’t reopen question', e);
-    } finally {
-      savingId = null;
-    }
-  }
-
-  /** The row's ⋯ menu: everything past the one inline verb (Answer) —
-   *  guidelines: more than two row actions go into a menu. */
   function rowMenu(e: MouseEvent, q: ProductQuestion): void {
+    const owns = product.captureSelection();
     ctxMenu.showAt(
       e.currentTarget as HTMLElement,
       buildQuestionRowMenu(q, {
-        onEdit: () => startEdit(q),
-        onReopen: () => void reopen(q),
-        onDiscard: () => void discard(q),
-        onDelete: () => void deleteQ(q),
+        onEdit: () => { if (owns()) void startEdit(q); },
+        onReopen: () => { if (owns()) void saveQuestion(q.id, { status: 'open' }, 'Couldn’t reopen question'); },
+        onDiscard: () => { if (owns()) void saveQuestion(q.id, { status: 'discarded' }, 'Couldn’t discard question'); },
+        onDelete: () => { if (owns()) void deleteQ(q); },
       }),
     );
   }
 
   async function deleteQ(q: ProductQuestion): Promise<void> {
+    const owns = product.captureSelection();
     if (!(await confirmer.ask(`Delete question?\n\n“${q.text}”`, { title: 'Delete question', confirmLabel: 'Delete', danger: true }))) return;
+    if (!owns()) return;
     deletingId = q.id;
     try {
       await product.deleteQuestion(q.id);
+      if (!owns()) return;
       selectedIds = new Set([...selectedIds].filter((id) => id !== q.id));
     } catch (e) {
-      toastError('Couldn’t delete question', e);
+      if (owns()) toastError('Couldn’t delete question', e);
     } finally {
-      deletingId = null;
+      if (owns()) deletingId = null;
     }
   }
 
   async function addQuestion(): Promise<void> {
     const text = newText.trim();
-    if (!text) return;
+    if (!text || addWorking) return;
+    const owns = product.captureSelection();
     addWorking = true;
     try {
       const req: NewQuestionReq = {
@@ -242,12 +231,13 @@
         category: newCategory || null,
       };
       await product.addQuestion(req);
+      if (!owns()) return;
       addOpen = false;
       toasts.success('Question added');
     } catch (e) {
-      toastError('Couldn’t add question', e);
+      if (owns()) toastError('Couldn’t add question', e);
     } finally {
-      addWorking = false;
+      if (owns()) addWorking = false;
     }
   }
 
@@ -255,15 +245,17 @@
   // an outward action says where it goes, what is sent and who sees it).
   const story = $derived(product.detail?.story ?? null);
   const isJira = $derived(story?.source_kind === 'jira');
+  const canPost = $derived(isJira || story?.source_kind === 'confluence');
   const postTarget = $derived(isJira ? (story?.source_key ?? 'Jira') : 'Confluence');
 
   async function postSelected(): Promise<void> {
     const current = product.captureSelection();
-    const ids = [...selectedIds];
+    if (postingIds || (!isJira && story?.source_kind !== 'confluence')) return;
+    const rows = () => product.questions.filter((q) => selectedIds.has(q.id) && q.status !== 'answered' && q.status !== 'discarded');
+    const selection = rows(), ids = selection.map((q) => q.id);
     if (ids.length === 0) return;
-    const texts = product.questions.filter((q) => selectedIds.has(q.id)).map((q) => `• ${q.text}`);
+    const texts = selection.map((q) => `• ${q.text}`);
     const n = ids.length;
-    // The full list (confirmOutward capped it at 400 characters) and the site.
     const ok = await publishReview.ask({
       verb: 'Post comment', owner: 'questions', url: story?.url,
       title: `Post ${plural(n, 'question')} to ${postTarget}?`,
@@ -272,12 +264,19 @@
       who: 'Everyone who can see it; Jira/Confluence notify its watchers.',
     });
     if (!ok || !current()) return;
+    const latest = rows();
+    if (latest.length !== ids.length || latest.some((q, i) => q.id !== ids[i] || texts[i] !== `• ${q.text}`)) {
+      toasts.warn('The questions changed. Review them again before posting.');
+      return;
+    }
     postingIds = true;
     try {
-      await product.postQuestions({ ids });
+      const posted = await product.postQuestions({ ids });
       if (!current()) return;
       selectedIds = new Set();
-      toasts.success(`Posted ${plural(ids.length, 'question')}`);
+      if (posted === n) toasts.success(`Posted ${plural(posted, 'question')}`);
+      else toasts.warn(`Posted ${posted} of ${n} questions`, 'Answered or discarded questions are skipped.');
+      await load();
     } catch (e) {
       if (current()) toastError('Couldn’t post the questions', e);
     } finally {
@@ -321,11 +320,11 @@
       <span class="grow"></span>
 
       <!-- Post selected -->
-      {#if selectedIds.size > 0}
+      {#if canPost && selectedIds.size > 0}
         <button
           class="btn small primary"
           onclick={postSelected}
-          disabled={postingIds}
+          disabled={postingIds || !!savingId || !!deletingId || !!editingId || !!answeringId}
         >
           {postingIds ? 'Posting…' : `Post ${selectedIds.size} to ${postTarget}…`}
         </button>
@@ -335,23 +334,19 @@
       <button class="btn small" onclick={openAdd}><Icon name="plus" size={12} /> Add question</button>
     </div>
 
-    <!-- ── Loading state ────────────────────────────────────────────────────── -->
-    {#if (product.loadingQuestions || loadError) && product.questions.length === 0}
-      <LoadState what="questions" loading={product.loadingQuestions} error={loadError} empty onretry={() => void load()} />
-    {:else if filtered.length === 0}
-      <div class="muted">
-        {product.questions.length === 0
-          ? 'No questions yet. Use Add question to create one.'
-          : 'No questions match the current filters.'}
-      </div>
+    <LoadState what="questions" loading={product.loadingQuestions} error={loadError} empty={product.questions.length === 0} onretry={() => void load()}>
+      {#snippet emptyView()}<div class="muted">No questions yet. Use Add question to create one.</div>{/snippet}
+    {#if filtered.length === 0}
+      <div class="muted">No questions match the current filters.</div>
     {:else}
       <!-- Select-all row -->
       <div class="select-all-row">
         <label class="cb-label" title="Select / deselect all visible">
           <input
             type="checkbox"
-            checked={selectedIds.size === filtered.length && filtered.length > 0}
-            indeterminate={selectedIds.size > 0 && selectedIds.size < filtered.length}
+            checked={checked === visible.length && checked > 0}
+            disabled={!canPost || postingIds || !visible.length}
+            indeterminate={checked > 0 && checked < visible.length}
             onchange={toggleSelectAll}
           />
           <span class="sel-count">
@@ -370,6 +365,7 @@
               <input
                 type="checkbox"
                 class="q-cb"
+                disabled={!canPost || postingIds || q.status === 'answered' || q.status === 'discarded'}
                 checked={selectedIds.has(q.id)}
                 onchange={() => toggleSelect(q.id)}
                 aria-label="Select question"
@@ -403,11 +399,11 @@
                     <button
                       class="btn small primary"
                       onclick={saveEdit}
-                      disabled={savingId === q.id}
+                      disabled={!!savingId || !editText.trim()}
                     >
                       {savingId === q.id ? 'Saving…' : 'Save'}
                     </button>
-                    <button class="btn small ghost" onclick={cancelEdit} disabled={savingId === q.id}>
+                    <button class="btn small ghost" onclick={() => (editingId = null)} disabled={savingId === q.id}>
                       Cancel
                     </button>
                   </div>
@@ -445,13 +441,13 @@
                   <button
                     class="btn small ghost q-act"
                     onclick={() => startAnswer(q)}
-                    disabled={savingId === q.id || deletingId === q.id}
+                    disabled={!!savingId || !!deletingId || postingIds}
                     title="Answer / add context"
                   >{q.answer ? 'Edit answer' : 'Answer'}</button>
                   <button
                     class="icon-btn q-more"
                     onclick={(e) => rowMenu(e, q)}
-                    disabled={savingId === q.id || deletingId === q.id}
+                    disabled={!!savingId || !!deletingId || postingIds}
                     aria-label="More actions for this question"
                     title="More actions"
                     aria-haspopup="menu"
@@ -474,11 +470,11 @@
                   <button
                     class="btn small primary"
                     onclick={saveAnswer}
-                    disabled={savingId === q.id}
+                    disabled={!!savingId || !answerText.trim()}
                   >
                     {savingId === q.id ? 'Saving…' : 'Save answer'}
                   </button>
-                  <button class="btn small ghost" onclick={cancelAnswer} disabled={savingId === q.id}>
+                  <button class="btn small ghost" onclick={() => (answeringId = null)} disabled={savingId === q.id}>
                     Cancel
                   </button>
                 </div>
@@ -488,6 +484,7 @@
         {/each}
       </div>
     {/if}
+    </LoadState>
 
     <!-- ── Add question dialog ───────────────────────────────────────────── -->
     {#if addOpen}

@@ -118,6 +118,8 @@ export interface IdeCrashRecoveryNotice {
 }
 
 export interface IdeOpenTab {
+  /** SSH draft and undo key. Local files use their path. */
+  historyKey?: string;
   path: string; name: string; content: string; savedContent: string; dirty?: boolean;
   eol?: '\r\n' | '\n';
   /** Per-line terminators of the file as last read/written, kept only when it MIXES
@@ -257,6 +259,10 @@ export interface IdeCodeAction {
   command?: string | null;
   edit_preview?: string | null;
   replacement_content?: string | null;
+  /** The source document still matches the one used for this menu entry. */
+  stillCurrent?: () => boolean;
+  /** Closed files have no tab to check. Compare the next read to this snapshot. */
+  closedSource?: { path: string; content: string };
   /** A live language server's refactor or source action (edits resolved, or its command run, on apply). */
   lsp?: PooledLspAction;
 }

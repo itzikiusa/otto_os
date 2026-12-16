@@ -450,3 +450,59 @@ test('enforceLiveJournalBudget evicts oldest clean entries while preserving all 
   assert.equal('/ws/dirty-draft.ts' in map, true, 'dirty draft must never be evicted');
   assert.equal('/ws/current.ts' in map, true, 'protected current entry stays');
 });
+
+test('a saved single edit keeps its undo after restart in the runtime journal', () => {
+  const path = '/repo/one';
+  const extensions = [history()];
+  const edited = EditorState.create({ doc: 'old', extensions }).update({ changes: { from: 0, to: 3, insert: 'new' } }).state;
+  persistIdeUndoJournal(path, edited, 'new');
+  const result = restoreIdeStateFromJournal(path, 'new', extensions);
+  assert.ok(result);
+  assert.equal(runUndoOnState(result.state).doc.toString(), 'old');
+  forgetIdeUndoJournal(path);
+});
+
+test('journal deduplication preserves same-size middle edits and a new save baseline', () => {
+  const extensions = [history()];
+  const path = '/repo/edit';
+  const first = 'x'.repeat(1024);
+  const next = first.slice(0, 512) + 'z' + first.slice(513);
+  persistIdeUndoJournal(path, EditorState.create({ doc: first, extensions }), 'original');
+  persistIdeUndoJournal(path, EditorState.create({ doc: next, extensions }), 'original');
+  assert.equal(restoreIdeStateFromJournal(path, 'original', extensions)?.restoredDraft, next);
+  persistIdeUndoJournal(path, EditorState.create({ doc: next, extensions }), 'second base');
+  assert.equal(restoreIdeStateFromJournal(path, 'second base', extensions)?.restoredDraft, next);
+  forgetIdeUndoJournal(path);
+});
+
+test('reopening a saved tab after a disk change keeps the new contents over the parked editor', async () => {
+  const m = await import('../src/lib/components/cm-ide-history.ts');
+  const path = '/repo/parked';
+  const extensions = [history()];
+  const state = EditorState.create({ doc: 'old', extensions });
+  m.setSingletonIdeState(path, { stateJson: state.toJSON(), chars: 3, updatedAt: 0, scroll: null, scrollTop: 0, language: undefined, langReady: false });
+  const result = m.restoreDurableIdeState(path, 'changed', 'changed', extensions);
+  m.evictSingletonIdeState([path]);
+  assert.equal(result?.restoredDraft, null);
+  assert.equal(result?.state.doc.toString(), 'changed');
+});
+
+test('SSH history keys isolate undo and recovery without changing secret-path exclusions', async () => {
+  const { ideHistoryKey, readIdeUndoDraft } = await import('../src/lib/components/cm-ide-drafts.ts');
+  const a = ideHistoryKey('/repo/one', 'A');
+  const b = ideHistoryKey('/repo/one', 'B');
+  const disk = createMemoryStorage();
+  const extensions = [history()];
+  const state = EditorState.create({ doc: 'mine', extensions });
+  persistIdeUndoJournal(a, state, 'base', 0, disk);
+  assert.equal(readIdeUndoDraft(a, disk)?.draftContent, 'mine');
+  assert.equal(readIdeUndoDraft(b, disk), null);
+  assert.equal(restoreIdeStateFromJournal('/repo/one', 'base', extensions, disk), null);
+  assert.equal(restoreIdeStateFromJournal(b, 'base', extensions, disk), null);
+  for (const path of ['/repo/.env', '/home/user/.ssh/config', '/etc/hosts']) {
+    const key = ideHistoryKey(path, 'A');
+    assert.ok(isSecretIdePath(key));
+    persistIdeUndoJournal(key, state, 'base', 0, disk);
+    assert.equal(restoreIdeStateFromJournal(key, 'base', extensions, disk), null);
+  }
+});

@@ -122,10 +122,13 @@
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
+    const { ambient, ambientPhoto } = ui;
     photoBusy = true;
     try {
       const { processWallpaper } = await import('../../lib/wallpaper');
       const photo = await processWallpaper(file);
+      // Decoding can outlive a later change or removal in any pane.
+      if (ui.ambient !== ambient || ui.ambientPhoto !== ambientPhoto) return;
       if (ui.setAmbientPhoto(photo)) toasts.success('Wallpaper set', 'Stored on this device only.');
       else toasts.error('Couldn’t store the photo', 'This browser refused the storage — try a smaller image.');
     } catch (err) {

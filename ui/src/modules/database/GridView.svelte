@@ -26,7 +26,7 @@
   import { buildCell, editorCell, hpadCell, sameSig, widthStyle } from './grid-cells';
   import { cellRange, describeActiveCell, navTarget, nextCell, paintFocus, paintRange, rangeStats, rangeTsv, type GridPos } from './grid-range';
   import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
-  import { catchPaste, clipboardBlock, pasteNote, planPaste, rememberCopy, type PastePlan } from './grid-paste';
+  import { catchPaste, clipboardBlock, forgetCopy, pasteNote, planPaste, rememberCopy, type PastePlan } from './grid-paste';
   import { registerSelectAll } from '../../lib/selectall';
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
@@ -840,7 +840,7 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v' && flow.editable && scrollEl) return catchPaste(scrollEl, pasteText);
     if ((e.key === 'Delete' || e.key === 'Backspace') && flow.editable) return void (e.preventDefault(), flow.selected.size ? flow.deleteSelected() : flow.parkCells(selCells().map((c) => ({ ...c, value: null })))); // C-280
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && range) {
-      e.preventDefault();
+      e.preventDefault(); forgetCopy();
       const n = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1);
       void copyWithToast(rangeTsv(range, (r) => viewRows[r]?.row, cols, cellStr), ['Copied', `${n} cells copied as TSV`]);
       return;

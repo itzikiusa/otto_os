@@ -146,3 +146,69 @@ test('a "working" plain shell is not mid-turn: close <name> archives at once', a
   assert.equal(out.kind, 'closed');
   assert.deepEqual(archived, ['z']);
 });
+
+test('out-of-bounds close requests never archive a provider or execute a spawn', async () => {
+  const { mod, calls } = engine();
+  const archived: string[] = [];
+  const context = { ...ctx([sess('a', 'Example')], archived), aiFallback: false };
+  for (const request of ['close claude session 0', 'close 99 claude sessions']) {
+    await mod.runEnglish(request, context);
+  }
+  assert.deepEqual(archived, []);
+  assert.deepEqual(calls, []);
+});
+
+test('explicit position addresses take precedence over commands in the message', async () => {
+  for (const address of ['session 2:', '#2:', 'tell pane 2:']) {
+    const { mod, calls } = engine();
+    const out = await mod.runEnglish(address + ' open claude', ctx([sess('a', 'first'), sess('b', 'second')]));
+    assert.equal(out.kind, 'sent', address);
+    same(calls.at(-1)!.body, { text: 'open claude', session_ids: ['b'] });
+  }
+});
+
+test('a colon after a whole title quotes a message containing a spawn command', async () => {
+  const { mod, calls } = engine();
+  await mod.runEnglish('fix login: open codex', ctx([sess('a', 'Fix login')]));
+  same(calls.at(-1)!.body, { text: 'open codex', session_ids: ['a'] });
+});
+
+test('an explicit message retains its leading words after the colon', async () => {
+  const { mod, calls } = engine();
+  await mod.runEnglish('messi: to be sure', ctx([sess('a', 'Messi')]));
+  same(calls.at(-1)!.body, { text: 'to be sure', session_ids: ['a'] });
+});
+
+test('unresolved addressees cannot turn private requests into broadcasts or instant spawns', async () => {
+  for (const text of ['tell missing to open codex', 'send to missing: check all tests']) {
+    const { mod, calls } = engine();
+    await mod.runEnglish(text, { ...ctx([sess('a', 'Messi')]), aiFallback: false });
+    same(calls, []);
+  }
+});
+
+test('closing by name ignores the imperative verb even with a session named Close', async () => {
+  const { mod } = engine();
+  const archived: string[] = [];
+  await mod.runEnglish('close messi', ctx([sess('c', 'Close'), sess('a', 'Messi')], archived));
+  assert.deepEqual(archived, ['a']);
+});
+
+test('a provider-qualified close with an unresolved filter never closes every match', async () => {
+  const { mod } = engine();
+  const archived: string[] = [];
+  const context = { ...ctx([sess('c', 'Important')], archived), aiFallback: false };
+  for (const text of ['close claude session eleven', 'close claude session named Missing', 'close idle claude sessions']) {
+    await mod.runEnglish(text, context);
+  }
+  assert.deepEqual(archived, []);
+});
+
+test('a compound spawn and message goes intact to the planner for confirmation', async () => {
+  const text = 'spawn 3 claude agents and tell them to fix the failing tests';
+  const { mod, calls } = engine();
+  const out = await mod.runEnglish(text, ctx([]));
+  assert.equal(out.kind, 'plan');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.text, text);
+});

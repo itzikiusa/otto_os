@@ -4,6 +4,7 @@
   // delegates readiness diagnostics, 1-click installation, and device creation
   // to the shared `lib/simulators/*` primitives, and lets the user boot,
   // shut down, mirror inside Browser, or open the active tab URL on a device.
+  import { onDestroy } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { toasts } from '../../../lib/toast.svelte';
@@ -64,18 +65,23 @@
   });
   const installDisabled = $derived(simInstaller.busy || simInstaller.running);
 
+  let loadSeq = 0;
+  let alive = true;
+  onDestroy(() => { alive = false; loadSeq++; });
   async function load(refresh = false): Promise<void> {
+    const seq = ++loadSeq;
     loading = true;
     error = '';
     try {
       const resp = await simulatorsApi.devices({ refresh });
+      if (seq !== loadSeq) return;
       devices = resp.devices;
       status = resp.status;
       platformErrors = { ios: resp.ios_error ?? undefined, android: resp.android_error ?? undefined };
     } catch (e) {
-      error = loadErrorText(e);
+      if (seq === loadSeq) error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
@@ -96,6 +102,13 @@
     void load(true);
   }
 
+  function updateDevice(updated: SimDevice): void {
+    // A discovery started before the action can still report its old state.
+    loadSeq++;
+    loading = false;
+    devices = devices.map((x) => (x.id === updated.id ? updated : x));
+  }
+
   async function boot(d: SimDevice): Promise<void> {
     if (busyId) return;
     busyId = d.id;
@@ -103,9 +116,9 @@
       // Embedded-first: boot headlessly (no external emulator/Simulator window)
       // and open the in-app mirror stage automatically once booted.
       const updated = await simulatorsApi.boot(d.id, { wait: true });
-      devices = devices.map((x) => (x.id === updated.id ? updated : x));
+      updateDevice(updated);
       toasts.success('Simulator ready', updated.name);
-      onmirror(updated, true);
+      if (alive) onmirror(updated, true);
     } catch (e) {
       toastError(`Couldn’t boot ${d.name}`, e);
     } finally {
@@ -118,7 +131,7 @@
     busyId = d.id;
     try {
       const updated = await simulatorsApi.shutdown(d.id);
-      devices = devices.map((x) => (x.id === updated.id ? updated : x));
+      updateDevice(updated);
       toasts.info('Simulator shut down', updated.name);
     } catch (e) {
       toastError(`Couldn’t shut down ${d.name}`, e);
@@ -135,12 +148,12 @@
       let target = d;
       if (target.state !== 'booted' && target.capabilities.boot) {
         target = await simulatorsApi.boot(target.id, { wait: true });
-        devices = devices.map((x) => (x.id === target.id ? target : x));
+        updateDevice(target);
       }
       const resp = await simulatorsApi.openUrl(target.id, { url: targetUrl, auto_forward_localhost: true });
       const fwd = resp.forwarded_ports.length > 0 ? ` · forwarded port ${resp.forwarded_ports.join(', ')}` : '';
       toasts.success('Opened URL', `${target.name}${fwd}`);
-      onmirror(target, true);
+      if (alive) onmirror(target, true);
     } catch (e) {
       toastError(`Couldn’t open URL on ${d.name}`, e);
     } finally {

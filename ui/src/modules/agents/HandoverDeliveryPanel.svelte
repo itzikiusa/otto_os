@@ -20,7 +20,13 @@
     busy = true;
     try {
       const updated = await api.post<Session>(`/sessions/${targetId}/handover/${action}`, { delivery_id: deliveryId });
-      ws.sessions = ws.sessions.map((s) => s.id === targetId ? updated : s);
+      // A live event can advance the retry before its POST returns.
+      // Patch only delivery metadata while the original action still owns it.
+      ws.sessions = ws.sessions.map((s) => {
+        const current = s.meta?.handover as HandoverDelivery | undefined;
+        if (s.id !== targetId || current?.id !== deliveryId) return s;
+        return { ...s, meta: { ...s.meta, handover: updated.meta.handover, handover_pending: updated.meta.handover_pending } };
+      });
       toasts.success(action === 'retry' ? 'Handover retry started' : 'Receipt confirmed');
     } catch (e) {
       toastError('Couldn’t update the handover', e);

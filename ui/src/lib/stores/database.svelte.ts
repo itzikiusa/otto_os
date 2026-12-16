@@ -327,7 +327,7 @@ export class DatabaseStore {
     newTab: (statement) => this.newTab(statement),
   });
   get history(): DbHistoryEntry[] { return this.hist.history; }
-  set history(v: DbHistoryEntry[]) { this.hist.history = v; }
+  set history(v: DbHistoryEntry[]) { this.hist.restore(v); }
   get historyLoading(): boolean { return this.hist.historyLoading; }
   get historyError(): string | null { return this.hist.historyError; }
   set historyError(v: string | null) { this.hist.historyError = v; }
@@ -363,7 +363,7 @@ export class DatabaseStore {
     selectedConnId: () => this.selectedConnId,
     connName: (id) => this.connections.find((c) => c.id === id)?.name ?? 'another connection',
     activeDb: () => this.activeDb,
-    currentStatement: () => this.tab?.statement ?? '',
+    currentTab: () => this.tab,
     insertIntoQuery: (sql) => {
       this.mainTab = 'query';
       this.setStatement(sql);
@@ -717,7 +717,6 @@ export class DatabaseStore {
     const t = this.tab;
     if (t) {
       t.statement = value;
-      t.offset = 0; // editing the statement resets the pager to the first page
     }
     this.persist.persistTabs();
   }

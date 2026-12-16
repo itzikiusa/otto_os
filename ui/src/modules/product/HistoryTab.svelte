@@ -53,12 +53,14 @@
   /** A failed load — inline with Retry, never as "No events yet". */
   let loadError = $state<string | null>(null);
   async function doLoad(section: SectionFilter): Promise<void> {
+    const owns = product.captureSelection();
     try {
       await product.loadEvents(section === 'all' ? undefined : section);
+      if (!owns()) return;
       loaded = true;
       loadError = null;
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (owns()) loadError = loadErrorText(e);
     }
   }
 

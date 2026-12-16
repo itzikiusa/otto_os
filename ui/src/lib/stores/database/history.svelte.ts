@@ -42,6 +42,15 @@ export class DbHistoryStore {
   /** True while a "Load more" fetch is in flight (disables the button). */
   historyLoadingMore = $state(false);
 
+  /** Switching connections retires all work on the previous history window,
+   *  including loads that would otherwise stay busy when their result is dropped. */
+  restore(rows: DbHistoryEntry[]): void {
+    this.historyRequest++;
+    this.historyLoading = this.historyLoadingMore = false;
+    this.historyError = null;
+    this.history = rows;
+  }
+
   private connBase(id: Id): string {
     return `/connections/${id}/db`;
   }
@@ -62,20 +71,16 @@ export class DbHistoryStore {
     } catch (e) {
       if (current()) this.historyError = loadErrorText(e);
     } finally {
-      if (current()) this.historyLoading = false;
+      if (request === this.historyRequest) this.historyLoading = this.historyLoadingMore = false;
     }
   }
 
   /** Fetch a larger history window (100 → up to the API's 1000 cap). */
   async loadMoreHistory(): Promise<void> {
-    if (this.historyLoadingMore || this.historyLimit >= HISTORY_MAX) return;
+    if (!this.host.selectedConnId() || this.historyLoadingMore || this.historyLimit >= HISTORY_MAX) return;
     this.historyLimit = Math.min(HISTORY_MAX, this.historyLimit + HISTORY_STEP);
     this.historyLoadingMore = true;
-    try {
-      await this.loadHistory();
-    } finally {
-      this.historyLoadingMore = false;
-    }
+    await this.loadHistory();
   }
 
   /** Whether more history rows may exist (window is full and under the cap). */
@@ -87,7 +92,8 @@ export class DbHistoryStore {
    *  preview of big statements (`statement_len` set); fetch the full text by
    *  id first so a re-run never runs the clipped preview. */
   async openHistory(h: DbHistoryEntry): Promise<void> {
-    if (h.statement_len === undefined || h.statement_len <= h.statement.length) {
+    // Presence signals clipping. SQLite counts code points, JS counts UTF-16 units.
+    if (h.statement_len == null) {
       this.host.newTab(h.statement);
       return;
     }

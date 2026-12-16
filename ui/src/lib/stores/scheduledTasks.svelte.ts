@@ -22,13 +22,22 @@ class ScheduledTasksStore {
   /** Per-task run-history ordering: a run's start and finish events each fire
    *  `loadRuns`; the START snapshot landing last stuck the row on "Running". */
   private runsSeq = latestByKey<string>();
+  private pendingRuns = new Set<string>();
   private listGeneration = 0;
   private workspaceGeneration = 0;
 
   async loadList(workspaceId: string): Promise<void> {
     // Another workspace's tasks are not "stale data" for this one.
     // Run histories are per workspace too: drop them (expanding reloads).
-    if (this.wsId !== workspaceId) { this.list = []; this.listError = null; this.runsByTask = {}; this.runsError = {}; this.workspaceGeneration++; }
+    if (this.wsId !== workspaceId) {
+      this.list = [];
+      this.listError = null;
+      this.runsByTask = {};
+      this.runsError = {};
+      this.pendingRuns.clear();
+      this.missedRuns.clear();
+      this.workspaceGeneration++;
+    }
     const generation = ++this.listGeneration;
     this.wsId = workspaceId;
     this.loadingList = true;
@@ -54,17 +63,26 @@ class ScheduledTasksStore {
     }
   }
 
+  /** A reconnect can race the very first history request or follow its failure. */
+  get historyTaskIds(): Set<string> {
+    return new Set([...Object.keys(this.runsByTask), ...Object.keys(this.runsError), ...this.pendingRuns]);
+  }
+
   async loadRuns(taskId: string): Promise<void> {
+    this.pendingRuns.add(taskId);
+    const generation = this.workspaceGeneration;
     const t = this.runsSeq.begin(taskId);
     try {
       const runs = await scheduledTasksApi.runs(taskId);
-      if (!t.current) return;
+      if (!t.current || generation !== this.workspaceGeneration) return;
       this.runsByTask = { ...this.runsByTask, [taskId]: runs };
       const { [taskId]: _drop, ...rest } = this.runsError;
       this.runsError = rest;
     } catch (e) {
-      if (!t.current) return;
+      if (!t.current || generation !== this.workspaceGeneration) return;
       this.runsError = { ...this.runsError, [taskId]: loadErrorText(e) };
+    } finally {
+      if (t.current && generation === this.workspaceGeneration) this.pendingRuns.delete(taskId);
     }
   }
 
@@ -75,10 +93,11 @@ class ScheduledTasksStore {
     return t;
   }
 
-  async update(id: string, body: Partial<ScheduledTaskInput>): Promise<void> {
+  async update(id: string, body: Partial<ScheduledTaskInput>): Promise<ScheduledTask> {
     const workspaceId = this.wsId, generation = this.workspaceGeneration;
-    await scheduledTasksApi.update(id, body);
+    const updated = await scheduledTasksApi.update(id, body);
     if (workspaceId && this.wsId === workspaceId && generation === this.workspaceGeneration) await this.loadList(workspaceId);
+    return updated;
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<void> {
@@ -86,16 +105,24 @@ class ScheduledTasksStore {
   }
 
   async remove(id: string): Promise<void> {
+    const generation = this.workspaceGeneration;
     await scheduledTasksApi.remove(id);
+    if (generation !== this.workspaceGeneration) return;
     this.runsSeq.cancel(id);
-    if (this.wsId) await this.loadList(this.wsId);
+    this.pendingRuns.delete(id);
+    this.missedRuns.delete(id);
+    const { [id]: _drop, ...rest } = this.runsError;
+    this.runsError = rest;
     const next = { ...this.runsByTask };
     delete next[id];
     this.runsByTask = next;
+    if (this.wsId) await this.loadList(this.wsId);
   }
 
   async runNow(id: string): Promise<void> {
+    const generation = this.workspaceGeneration;
     await scheduledTasksApi.run(id);
+    if (generation !== this.workspaceGeneration) return;
     // One round trip: the run's events refresh both again as it moves.
     await Promise.all([this.loadRuns(id), this.wsId ? this.loadList(this.wsId) : null]);
   }
@@ -111,7 +138,7 @@ class ScheduledTasksStore {
   watch(): () => void {
     this.viewers += 1;
     if (this.missedList && this.wsId) void this.loadList(this.wsId);
-    for (const id of this.missedRuns) if (id in this.runsByTask) void this.loadRuns(id);
+    for (const id of this.missedRuns) void this.loadRuns(id);
     this.missedList = false;
     this.missedRuns.clear();
     let released = false;
@@ -130,12 +157,13 @@ class ScheduledTasksStore {
    *  B6 / SE-23). */
   applyEvent(ev: Extract<OttoEvent, { type: 'scheduled_task_run_updated' }>): void {
     if (this.wsId && ev.workspace_id !== this.wsId) return;
+    const watching = ev.task_id in this.runsByTask || ev.task_id in this.runsError || this.pendingRuns.has(ev.task_id);
     if (this.viewers === 0) {
       this.missedList = true;
-      if (ev.task_id in this.runsByTask) this.missedRuns.add(ev.task_id);
+      if (watching) this.missedRuns.add(ev.task_id);
       return;
     }
-    if (ev.task_id in this.runsByTask) void this.loadRuns(ev.task_id);
+    if (watching) void this.loadRuns(ev.task_id);
     if (!this.wsId || this.listReload) return;
     this.listReload = setTimeout(() => {
       this.listReload = null;

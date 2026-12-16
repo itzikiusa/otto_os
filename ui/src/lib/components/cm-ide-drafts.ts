@@ -1,5 +1,16 @@
 // Pure Web Storage draft & undo-journal map helpers for IDE buffers (no CodeMirror imports).
 
+// Accessing the storage property itself can fail in a restricted webview.
+export function ideWebStorage(key: 'localStorage' | 'sessionStorage' = 'localStorage'): Storage | null {
+  try { return globalThis[key] ?? null; } catch { return null; }
+}
+
+// A NUL cannot occur in a real path. Keep the path before '?' so the existing
+// secret-file checks receive the original name, and preserve local draft keys.
+export function ideHistoryKey(path: string, connection?: string | null): string {
+  return path && connection ? `${path}?\0ssh:${connection}` : path;
+}
+
 export const IDE_UNDO_JOURNAL_KEY = 'otto.ide.undoJournal.v1';
 export const IDE_UNDO_DRAFT_PREFIX = 'otto.ide.undoDraft:';
 export const IDE_UNDO_DRAFT_INDEX_KEY = 'otto.ide.undoDraftIndex.v1';
@@ -189,7 +200,7 @@ export function clearIdeSensitiveWebStorage(
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'> | null,
   sessionStore?: Pick<Storage, 'removeItem'> | null,
 ): void {
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   if (store) {
     removeIdeUndoDraft('all', store);
     for (let i = 0; i < SENSITIVE_EXACT_KEYS.length; i++) {
@@ -216,7 +227,7 @@ export function clearIdeSensitiveWebStorage(
       }
     } catch { /* ignore */ }
   }
-  const ss = sessionStore ?? (typeof sessionStorage !== 'undefined' ? sessionStorage : null);
+  const ss = sessionStore ?? ideWebStorage('sessionStorage');
   if (ss) {
     try {
       ss.removeItem(IDE_CURSOR_POS_KEY);
@@ -244,7 +255,7 @@ export type UndoJournalMap = Record<string, IdeUndoJournalEntry>;
 type UndoDraftIndexMap = Record<string, number>;
 
 export function readJournalMap(storage?: Pick<Storage, 'getItem'> | null): UndoJournalMap {
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   if (!store) return {};
   try {
     const raw = store.getItem(IDE_UNDO_JOURNAL_KEY);
@@ -257,7 +268,7 @@ export function readJournalMap(storage?: Pick<Storage, 'getItem'> | null): UndoJ
 }
 
 export function writeJournalMap(map: UndoJournalMap, storage?: Pick<Storage, 'setItem'> | null): void {
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   if (!store) return;
   const entries = Object.entries(map).sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0)).slice(0, MAX_JOURNAL_FILES);
   const trimmed: UndoJournalMap = {};
@@ -314,7 +325,7 @@ function evictOldDrafts(
 }
 
 function readDraftIndex(storage?: Pick<Storage, 'getItem'> | null): UndoDraftIndexMap {
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   if (!store) return {};
   try {
     const raw = store.getItem(IDE_UNDO_DRAFT_INDEX_KEY);
@@ -332,7 +343,7 @@ export function writeIdeUndoDraftImmediate(
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null,
 ): void {
   if (!filePath || isSecretIdePath(filePath)) return;
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   if (!store) return;
   // Too large to keep: drop any older (now stale) draft of this file rather than leave it
   // to resurrect an earlier version on the next open.
@@ -368,7 +379,7 @@ export function readIdeUndoDraft(
   storage?: Pick<Storage, 'getItem'> | null,
 ): IdeUndoDraftRecord | null {
   if (!filePath || isSecretIdePath(filePath)) return null;
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   if (!store) return null;
   try {
     const raw = store.getItem(`${IDE_UNDO_DRAFT_PREFIX}${filePath}`);
@@ -400,7 +411,7 @@ export function removeIdeUndoDraft(
   filePath: string | 'all',
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null,
 ): void {
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   if (!store) return;
   try {
     const idx = readDraftIndex(store);

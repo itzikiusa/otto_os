@@ -33,6 +33,7 @@ export function installRuntimeDraftRecovery(): void {
     }, () => active && (runtimeDrafts.owns(id, draft) || (draining && runtimeDrafts.epoch === epoch)), (status, error) => {
       if (status === 'saved' || status === 'saving') draft.recovered = true;
       draft.saveStatus = status; draft.saveError = error ?? null;
+      if (status === 'saved') runtimeDrafts.saved(id);
     });
     draft.retrySave = () => { void persistence.retry(); };
     // A draft evicted a moment ago may still be saving: read after that lands.
@@ -72,6 +73,9 @@ export function installRuntimeDraftRecovery(): void {
             initialized = true;
             if (JSON.stringify(wire) === initialJson) return;
           }
+          // A conflict requires explicit Retry. An automatic save is a no-op
+          // until then, so never hide the button when typing continues.
+          if (persistence.needsConflictRetry) return;
           if (draft.saveStatus !== 'saving') draft.saveStatus = 'saving';
           clearTimeout(timer);
           timer = setTimeout(flush, draft.recovered ? 450 : 0);
@@ -84,6 +88,7 @@ export function installRuntimeDraftRecovery(): void {
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
     return {
+      canEvict: () => persistence.canEvict(),
       activate: () => {
         if (typeof window !== 'undefined') window.addEventListener('focus', sync);
         // A turn's events come in bursts (session + turn + queue updates at its

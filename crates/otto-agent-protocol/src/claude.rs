@@ -167,9 +167,14 @@ pub struct ClaudeDriver {
     #[serde(deserialize_with = "blocks_compat")]
     blocks: HashMap<u64, Block>,
     message_id: Option<String>,
-    /// Messages whose text arrived as stream events (their final `assistant`
-    /// frame then carries nothing new for text / thinking).
+    /// Only suppress the type of content actually emitted for a message.
     streamed: Vec<String>,
+    streamed_thinking: Vec<String>,
+    /// Recent root frame identifiers survive adoption. A repeated assistant
+    /// frame or result must not open a new turn or end a subsequent prompt.
+    recent_frames: std::collections::VecDeque<String>,
+    /// Token deltas must not evict the result or assistant replay guard.
+    recent_stream_frames: std::collections::VecDeque<String>,
     /// The root reply shown last, while nothing has followed it (a tool
     /// call, a new message): an `aborted_streaming` result cut it off.
     last_reply: Option<Block>,
@@ -192,6 +197,7 @@ pub struct ClaudeDriver {
     /// as `MODEL_SWITCH_REFUSED` (the runtime rolls the thread back).
     #[serde(default)]
     model_switch: Option<String>,
+    effort_switch: Option<String>,
     /// CLI tasks by task id (see `claude_tasks.rs`).
     tasks: HashMap<String, tasks::Task>,
     /// Subagent cards by their `Agent` / `Task` tool_use id.
@@ -239,6 +245,9 @@ impl ClaudeDriver {
             blocks: HashMap::new(),
             message_id: None,
             streamed: Vec::new(),
+            streamed_thinking: Vec::new(),
+            recent_frames: Default::default(),
+            recent_stream_frames: Default::default(),
             last_reply: None,
             last_usage: None,
             tools: HashMap::new(),
@@ -249,6 +258,7 @@ impl ClaudeDriver {
             bypass_allowed: false,
             switches: Vec::new(),
             model_switch: None,
+            effort_switch: None,
             tasks: HashMap::new(),
             agents: HashMap::new(),
             sub_tools: HashMap::new(),
@@ -336,6 +346,7 @@ impl ClaudeDriver {
             let settings = json!({"effortLevel": req.effort});
             let (id, line) = self
                 .control_request(json!({"subtype": "apply_flag_settings", "settings": settings}));
+            self.effort_switch = Some(id.clone());
             self.switches.push(id);
             step.write(line);
         }
@@ -446,6 +457,13 @@ impl ClaudeDriver {
         let Ok(ev) = serde_json::from_str::<StreamEv<'_>>(ev_raw.get()) else {
             return;
         };
+        // A trailing stop, ping or orphan delta has no output of its own.
+        if matches!(
+            ev.kind.as_deref(),
+            Some("message_start" | "content_block_start")
+        ) {
+            self.open_auto_turn(step);
+        }
         let index = ev.index.unwrap_or(0);
         match ev.kind.as_deref().unwrap_or_default() {
             "message_start" => {
@@ -469,9 +487,6 @@ impl ClaudeDriver {
                     _ => return,
                 };
                 let mid = self.message_id.clone().unwrap_or_else(|| self.turn());
-                if !self.streamed.contains(&mid) {
-                    self.streamed.push(mid.clone());
-                }
                 self.blocks.insert(
                     index,
                     Block {
@@ -501,6 +516,15 @@ impl ClaudeDriver {
                 let Some(b) = self.blocks.get_mut(&index) else {
                     return;
                 };
+                if b.text.is_empty() {
+                    let streamed = match b.kind {
+                        BlockKind::Text => &mut self.streamed,
+                        BlockKind::Thinking => &mut self.streamed_thinking,
+                    };
+                    if !streamed.contains(&b.message_id) {
+                        streamed.push(b.message_id.clone());
+                    }
+                }
                 b.text.push_str(&text);
                 if emit_deltas {
                     step.push(DriverEvent::TextDelta {
@@ -608,6 +632,7 @@ impl ClaudeDriver {
             .unwrap_or_default()
             .to_string();
         let streamed = self.streamed.contains(&mid);
+        let thought = self.streamed_thinking.contains(&mid);
         if let Some(u) = msg.pointer("/message/usage").filter(|u| u.is_object()) {
             let model = msg.pointer("/message/model").and_then(Value::as_str);
             self.last_usage = Some((model.map(str::to_string), u.clone()));
@@ -619,7 +644,9 @@ impl ClaudeDriver {
             .unwrap_or_default();
         for (n, block) in content.iter().enumerate() {
             match block.get("type").and_then(Value::as_str) {
-                Some(kind @ ("text" | "thinking")) if !streamed => {
+                Some("text") if streamed => continue,
+                Some("thinking") if thought => continue,
+                Some(kind @ ("text" | "thinking")) => {
                     let (bk, key) = if kind == "text" {
                         (BlockKind::Text, "text")
                     } else {
@@ -996,7 +1023,9 @@ impl ClaudeDriver {
             reason,
         });
         self.turn_id = None;
+        self.message_id = None;
         self.streamed.clear();
+        self.streamed_thinking.clear();
         // Prune multi-hour driver bookkeeping once no background tasks/agents
         // remain open, and cap the finished-task deduplication ring.
         if self.tasks.is_empty() && self.agents.is_empty() {
@@ -1047,6 +1076,7 @@ impl ClaudeDriver {
         let id = otto_core::new_id();
         self.turn_id = Some(id.clone());
         self.streamed.clear();
+        self.streamed_thinking.clear();
         self.last_reply = None;
         step.push(DriverEvent::TurnStarted { turn_id: id });
     }
@@ -1059,6 +1089,12 @@ impl ClaudeDriver {
             let was_model = id.is_some() && self.model_switch.as_deref() == id;
             if was_model {
                 self.model_switch = None;
+            }
+            if self.effort_switch.as_deref() == id {
+                self.effort_switch = None;
+                if error {
+                    self.effort = None;
+                }
             }
             if error {
                 // Not applied: the process still runs what it ran; the next
@@ -1353,6 +1389,11 @@ impl StructuredDriver for ClaudeDriver {
         if self.turn_id.is_none() {
             return Err(DriverError("no turn is running".into()));
         }
+        if req.plan != self.plan {
+            return Err(DriverError(
+                "plan mode changes wait for the next turn".into(),
+            ));
+        }
         let mut step = DriverStep::default();
         self.switch_selection(&mut step, req);
         self.send_user(&mut step, req);
@@ -1550,6 +1591,8 @@ impl ClaudeDriver {
             #[serde(rename = "type", default, borrow)]
             kind: Option<std::borrow::Cow<'a, str>>,
             #[serde(default, borrow)]
+            uuid: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
             parent_tool_use_id: Option<&'a serde_json::value::RawValue>,
             #[serde(default, borrow)]
             event: Option<&'a serde_json::value::RawValue>,
@@ -1566,8 +1609,20 @@ impl ClaudeDriver {
         let root = env.parent_tool_use_id.is_none_or(|r| r.get() == "null");
         if env.kind.as_deref() == Some("stream_event") {
             if root {
-                self.open_auto_turn(&mut step);
                 if let Some(ev) = env.event {
+                    if let Some(id) = env.uuid.filter(|id| !id.is_empty()) {
+                        if self
+                            .recent_stream_frames
+                            .iter()
+                            .any(|old| old == id.as_ref())
+                        {
+                            return step;
+                        }
+                        self.recent_stream_frames.push_back(id.into_owned());
+                        if self.recent_stream_frames.len() > 128 {
+                            self.recent_stream_frames.pop_front();
+                        }
+                    }
                     self.on_stream_event_raw(&mut step, ev, emit_deltas);
                 }
             }
@@ -1576,7 +1631,24 @@ impl ClaudeDriver {
         let Ok(mut msg) = serde_json::from_str::<Value>(line) else {
             return step;
         };
-        match msg.get("type").and_then(Value::as_str).unwrap_or_default() {
+        let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
+        if root && matches!(kind, "assistant" | "result" | "user") {
+            if let Some(uuid) = msg
+                .get("uuid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let key = format!("{kind}:{uuid}");
+                if self.recent_frames.contains(&key) {
+                    return step;
+                }
+                self.recent_frames.push_back(key);
+                if self.recent_frames.len() > 128 {
+                    self.recent_frames.pop_front();
+                }
+            }
+        }
+        match kind {
             "control_request" => {
                 let rid = msg
                     .get("request_id")
@@ -1652,7 +1724,8 @@ impl ClaudeDriver {
                 self.on_assistant(&mut step, &msg);
             }
             "user" if root => {
-                self.open_auto_turn(&mut step);
+                // Echoes are not agent output. Tool results still update
+                // any existing background task without claiming a new turn.
                 self.on_user(&mut step, &msg);
             }
             "assistant" | "user" => {
@@ -1750,6 +1823,125 @@ mod tests {
             json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{}}}),
         );
         assert!(matches!(s.events[0], DriverEvent::Ready { .. }));
+    }
+
+    #[test]
+    fn claude_plan_change_waits_for_the_next_prompt() {
+        let mut d = ClaudeDriver::new();
+        ready(&mut d);
+        let normal = RuntimePromptReq::of("go");
+        let plan = RuntimePromptReq {
+            plan: true,
+            ..RuntimePromptReq::of("plan")
+        };
+        d.prompt("t", &normal).unwrap();
+        assert!(d.steer(&plan).is_err());
+        assert!(d.steer(&normal).is_ok());
+        feed(&mut d, json!({"type":"result","subtype":"success"}));
+        d.prompt("u", &plan).unwrap();
+        assert!(d.steer(&normal).is_err());
+        assert!(d.steer(&plan).is_ok());
+    }
+
+    #[test]
+    fn replayed_root_frames_after_adoption_do_not_reopen_or_end_a_turn() {
+        let mut d = ClaudeDriver::new();
+        ready(&mut d);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        let msg = json!({"type":"assistant","uuid":"first","message":{"id":"m","content":[{"type":"text","text":"hello"}]}});
+        let result = json!({"type":"result","uuid":"end","subtype":"success"});
+        assert_eq!(items(&feed(&mut d, msg.clone())).len(), 1);
+        feed(&mut d, result.clone());
+        let mut restored = ClaudeDriver::new();
+        restored.restore_state(&d.snapshot_state()).unwrap();
+        assert!(feed(&mut restored, msg).events.is_empty());
+        restored
+            .prompt("u", &RuntimePromptReq::of("again"))
+            .unwrap();
+        assert!(feed(&mut restored, result).events.is_empty());
+        assert_eq!(restored.turn_id.as_deref(), Some("u"));
+    }
+
+    #[test]
+    fn trailing_stop_and_user_echo_cannot_open_an_empty_turn() {
+        let mut d = ClaudeDriver::new();
+        ready(&mut d);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        feed(&mut d, json!({"type":"result","subtype":"success"}));
+        for frame in [
+            json!({"type":"stream_event","event":{"type":"message_stop"}}),
+            json!({"type":"user","message":{"content":"go"}}),
+        ] {
+            assert!(feed(&mut d, frame).events.is_empty());
+        }
+        assert!(d.prompt("u", &RuntimePromptReq::of("next")).is_ok());
+    }
+
+    #[test]
+    fn replayed_stream_frames_after_adoption_cannot_duplicate_or_reopen_text() {
+        let mut d = ClaudeDriver::new();
+        ready(&mut d);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        let start = json!({"type":"stream_event","uuid":"s","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}});
+        let delta = json!({"type":"stream_event","uuid":"d","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}});
+        feed(&mut d, start.clone());
+        feed(&mut d, delta.clone());
+        let mut restored = ClaudeDriver::new();
+        restored.restore_state(&d.snapshot_state()).unwrap();
+        assert!(feed(&mut restored, delta).events.is_empty());
+        let step = feed(
+            &mut restored,
+            json!({"type":"result","uuid":"end","subtype":"success"}),
+        );
+        assert!(
+            matches!(&items(&step)[..], [i] if matches!(&i.kind, TurnItemKind::AssistantMessage{text,..} if text=="hello"))
+        );
+        assert!(feed(&mut restored, start).events.is_empty());
+        assert!(restored.prompt("u", &RuntimePromptReq::of("next")).is_ok());
+    }
+
+    #[test]
+    fn rejected_effort_is_sent_again_when_reselected() {
+        let mut d = ClaudeDriver::new();
+        ready(&mut d);
+        let req = RuntimePromptReq {
+            effort: Some("high".into()),
+            ..RuntimePromptReq::of("first")
+        };
+        d.prompt("t", &req).unwrap();
+        let id = d.switches[0].clone();
+        feed(
+            &mut d,
+            json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"refused"}}),
+        );
+        feed(&mut d, json!({"type":"result","subtype":"success"}));
+        let retry = d.prompt("u", &req).unwrap();
+        let first: Value = serde_json::from_str(&retry.writes[0]).unwrap();
+        assert_eq!(first["request"]["settings"]["effortLevel"], "high");
+    }
+
+    #[test]
+    fn streamed_thinking_does_not_suppress_the_final_answer() {
+        let mut d = ClaudeDriver::new();
+        ready(&mut d);
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            json!({"type":"content_block_start","content_block":{"type":"thinking"}}),
+            json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"why"}}),
+            json!({"type":"content_block_stop"}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text"}}),
+            json!({"type":"content_block_stop","index":1}),
+        ] {
+            feed(&mut d, json!({"type":"stream_event","event":event}));
+        }
+        let s = feed(
+            &mut d,
+            json!({"type":"assistant","message":{"id":"m","content":[{"type":"thinking","thinking":"why"},{"type":"text","text":"answer"}]}}),
+        );
+        assert!(
+            matches!(&items(&s)[..],[i] if matches!(&i.kind, TurnItemKind::AssistantMessage{text,..} if text=="answer"))
+        );
     }
 
     #[test]

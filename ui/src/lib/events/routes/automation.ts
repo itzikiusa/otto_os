@@ -13,12 +13,12 @@ export const automationRoutes: EventRoutes = {
  *  no client was connected stayed "running" until the next event. Only a
  *  store someone already loaded (`peek()`) refetches, for the current
  *  workspace: reloads the list and the runs of every task whose history is
- *  loaded (expanded). */
+ *  loaded or requested. */
 export function resyncAutomation(workspaceId: string | null): void {
   if (!workspaceId) return;
   const tasks = scheduledTasksStore.peek();
   if (tasks) {
     void tasks.loadList(workspaceId);
-    for (const taskId of Object.keys(tasks.runsByTask)) void tasks.loadRuns(taskId);
+    for (const taskId of tasks.historyTaskIds) void tasks.loadRuns(taskId);
   }
 }

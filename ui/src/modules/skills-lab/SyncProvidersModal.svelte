@@ -3,10 +3,10 @@
   // and its diff against the Otto Library copy before syncing. Writing the
   // library copy triggers `refresh_provider_copies` on the daemon, backing up
   // hand-edited Otto-managed copies to `provider-skills-backup/` first.
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { ApiError } from '../../lib/api/client';
   import { skillLabApi } from '../../lib/api/skillLab';
-  import { sha256Hex } from './sha256';
+  import { checkSkillText, sha256Hex } from './sha256';
   import { loadErrorText } from '../../lib/loadError';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
@@ -54,6 +54,7 @@
   async function loadDiffs(keepConflictNotice = false): Promise<void> {
     const my = ++seq;
     loading = true;
+    libraryBody = null;
     loadError = null;
     if (!keepConflictNotice && typeof conflictNotice !== 'undefined') conflictNotice = null;
     try {
@@ -62,6 +63,7 @@
         ...providers.map((p) => skillLabApi.getProvider(p, name).then((r) => [p, r.body] as const)),
       ]);
       if (disposed || my !== seq) return;
+      if (lib.hash || lib.binary) checkSkillText(lib);
       libraryBody = lib.content;
       if (typeof libraryHash !== 'undefined') {
         libraryHash = lib.hash ?? (typeof sha256Hex === 'function' ? sha256Hex(lib.content) : null);
@@ -83,31 +85,45 @@
   $effect(() => {
     void name;
     void providers;
-    void loadDiffs();
+    untrack(() => void loadDiffs());
   });
 
   async function syncAll(): Promise<void> {
-    if (syncing || libraryBody == null) return;
+    if (syncing || loading || loadError || libraryBody == null) return;
     syncing = true;
     if (typeof conflictNotice !== 'undefined') conflictNotice = null;
+    const owner = name;
+    const expected = libraryBody;
+    const targets = [...providers];
     const hash = typeof libraryHash !== 'undefined' ? libraryHash : null;
     try {
-      const res = await skillLabApi.putFile(name, {
+      const res = await skillLabApi.putFile(owner, {
         path: 'SKILL.md',
-        content: libraryBody,
+        content: expected,
         ...(hash ? { if_hash: hash } : {}),
       });
       noteKeptCopies(res.kept_copies);
-      if (disposed) return;
-      const labels = providers.map(sourceLabel).join(', ');
-      toasts.success(`Synced “${name}” to ${plural(providers.length, 'provider')}`, labels);
+      if (disposed || owner !== name) return;
+      // The daemon commits the Library write even if copying failed or
+      // skipped a personal skill. Verify SKILL.md before reporting success.
+      const checked = await Promise.allSettled(targets.map(p => skillLabApi.getProvider(p, owner)));
+      if (disposed || owner !== name) return;
+      const missing = targets.filter((_, i) => {
+        const result = checked[i];
+        return result.status !== 'fulfilled' || result.value.body !== expected;
+      });
+      if (missing.length) {
+        toasts.info(`Couldn’t verify every copy of “${owner}”`, `Check SKILL.md in ${missing.map(sourceLabel).join(', ')}. Personal skills stay unchanged.`);
+      } else {
+        toasts.success(`Synced “${owner}” to ${plural(targets.length, 'provider')}`, targets.map(sourceLabel).join(', '));
+      }
       onsynced();
       onclose();
     } catch (e) {
       if (disposed) return;
       if (typeof ApiError !== 'undefined' && e instanceof ApiError && e.status === 409) {
         if (typeof conflictNotice !== 'undefined') {
-          conflictNotice = 'The Library copy changed since this preview loaded. Reloaded the latest diff — review it before syncing.';
+          conflictNotice = 'The Library copy changed. Review the latest diff before syncing.';
         }
         await loadDiffs(true);
       } else {

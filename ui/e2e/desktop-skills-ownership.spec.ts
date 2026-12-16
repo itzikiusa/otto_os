@@ -1,10 +1,9 @@
 import {test, expect} from '@playwright/test';
-import {mkdirSync} from 'node:fs';
 import {apiCtx, seedWorkspace} from './seed';
 import {expectNoHorizontalOverflow} from './helpers';
 
 test.use({viewport:{width:1440,height:900}});
-test('saving one skill cannot overwrite the next skill after navigation',async({page})=>{
+test('saving one skill cannot overwrite the next skill after navigation',async({page},testInfo)=>{
   const {ctx,base}=await apiCtx();const workspace=await seedWorkspace(ctx,base);
   const names=['r14-original','r14-current'];
   for (const name of names) {
@@ -41,14 +40,13 @@ test('saving one skill cannot overwrite the next skill after navigation',async({
   await expect(editor).toContainText('Original instructions for r14-current');
   await expect(editor).not.toContainText('Submitted original');
   await expect(page.getByTestId('save-skill')).toBeDisabled();
-  const evidence='../docs/reviews/quality-20261008/evidence/R14-skills';mkdirSync(evidence,{recursive:true});
   await expect(page.locator('html')).toHaveAttribute('data-scheme','light');
-  await page.screenshot({path:`${evidence}/skills-light.png`,animations:'disabled'});
+  await page.screenshot({path:testInfo.outputPath('skills-light.png'),animations:'disabled'});
   await page.evaluate(()=>localStorage.setItem('otto_scheme','dark'));await page.reload();
   await expect(page.getByTestId('skill-name')).toHaveText('r14-current');
   await expect(page.locator('html')).toHaveAttribute('data-scheme','dark');
-  await page.screenshot({path:`${evidence}/skills-dark.png`,animations:'disabled'});
+  await page.screenshot({path:testInfo.outputPath('skills-dark.png'),animations:'disabled'});
   await page.setViewportSize({width:390,height:844});await expectNoHorizontalOverflow(page);
-  await page.screenshot({path:`${evidence}/skills-phone.png`,animations:'disabled'});
+  await page.screenshot({path:testInfo.outputPath('skills-phone.png'),animations:'disabled'});
   await ctx.dispose();
 });

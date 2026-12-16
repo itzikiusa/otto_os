@@ -8,6 +8,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { toastError } from '../../../lib/toastError';
   import { toasts } from '../../../lib/toast.svelte';
+  import { transcript } from '../../../lib/stores/transcript.svelte';
   import { sendRawInput, submitPrompt } from './api';
   import { askQuestions, toolLine, type ToolCallBlock } from './format';
 
@@ -28,7 +29,7 @@
     onopenterminal,
   }: Props = $props();
 
-  let busyAction = $state<string | null>(null);
+  const sending = $derived(transcript.sending(sessionId));
   let showDetails = $state(false);
 
   const line = $derived(pendingCall ? toolLine(pendingCall) : null);
@@ -55,29 +56,29 @@
     !!pendingCall && !firstQuestion && provider !== '' && !provider.toLowerCase().startsWith('claude'),
   );
 
-  async function sendDecision(key: string, raw: string, label: string): Promise<void> {
-    if (busyAction) return;
-    busyAction = key;
+  async function sendDecision(raw: string, label: string): Promise<void> {
+    const owner = sessionId;
+    if (!transcript.tryBeginSend(owner)) return;
     try {
-      await sendRawInput(sessionId, raw);
+      await sendRawInput(owner, raw);
       toasts.info(label, `Sent to ${agentName}`);
     } catch (e) {
       toastError('Couldn’t send the response', e);
     } finally {
-      busyAction = null;
+      transcript.finishSend(owner);
     }
   }
 
   async function pickOption(option: string): Promise<void> {
-    if (busyAction) return;
-    busyAction = option;
+    const owner = sessionId;
+    if (!transcript.tryBeginSend(owner)) return;
     try {
-      await submitPrompt(sessionId, option);
+      await submitPrompt(owner, option);
       toasts.info('Reply sent', option);
     } catch (e) {
       toastError('Couldn’t send the reply', e);
     } finally {
-      busyAction = null;
+      transcript.finishSend(owner);
     }
   }
 </script>
@@ -117,7 +118,7 @@
         <button
           type="button"
           class="btn small"
-          disabled={busyAction !== null}
+          disabled={sending}
           onclick={() => void pickOption(opt)}
         >
           {opt}
@@ -132,8 +133,8 @@
       <button
         type="button"
         class="btn small"
-        disabled={busyAction !== null}
-        onclick={() => void sendDecision('no', 'n\r', 'Denied')}
+        disabled={sending}
+        onclick={() => void sendDecision('n\r', 'Denied')}
         title="Send n + Enter to deny"
       >
         <Icon name="x" size={12} /> Deny (n)
@@ -141,8 +142,8 @@
       <button
         type="button"
         class="btn small primary"
-        disabled={busyAction !== null}
-        onclick={() => void sendDecision('yes', 'y\r', 'Approved')}
+        disabled={sending}
+        onclick={() => void sendDecision('y\r', 'Approved')}
         title="Send y + Enter to approve this step"
       >
         <Icon name="check" size={12} /> Approve (y)
@@ -151,7 +152,7 @@
         <button
           type="button"
           class="btn small ghost"
-          disabled={busyAction !== null}
+          disabled={sending}
           onclick={onopenterminal}
           title="Open the terminal to see all prompt options"
         >
@@ -161,7 +162,7 @@
       <button
         type="button"
         class="btn small ghost"
-        disabled={busyAction !== null}
+        disabled={sending}
         onclick={oncustomreply}
         title="Type a custom answer in the composer below"
       >

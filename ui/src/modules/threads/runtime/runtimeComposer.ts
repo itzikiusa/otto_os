@@ -32,7 +32,7 @@ export const MAX_TOTAL_ATTACHMENT_BYTES = 16 * 1024 * 1024;
 export const MAX_DRAFT_IMAGES = 20;
 let optimisticSeq = 0;
 
-import { runtimeDrafts, type ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
+import { runtimeDrafts, type ComposerFile, type RuntimeComposerDraft } from '../../../lib/stores/runtimeDrafts.svelte';
 export type { ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
 
 export interface OptimisticMessageState {
@@ -84,11 +84,13 @@ export async function readAttachments(
       refuse(why);
       continue;
     }
-    used += f.size;
-    const data = new Uint8Array(await f.arrayBuffer());
-    let bin = '';
-    for (let i = 0; i < data.length; i += 0x8000) bin += String.fromCharCode(...data.subarray(i, i + 0x8000));
-    out.push({ name, mime: f.type, data_base64: btoa(bin) });
+    try {
+      const data = new Uint8Array(await f.arrayBuffer());
+      out.push({ name, mime: f.type, data_base64: uint8ToBase64(data) });
+      used += f.size;
+    } catch {
+      refuse(`Couldn’t read ${name}. Check the file and try again.`);
+    }
   }
   return out;
 }
@@ -142,7 +144,7 @@ export async function hydrateRetryAttachments(
 
 /** Add files to a thread's composer. What doesn't fit (count or size) is
  *  named inline under the composer (`draft.attachError`, RuntimeDraftStatus). */
-export async function appendDraftAttachments<TDraft extends { images: ComposerFile[]; attachError?: string | null }>(
+export async function appendDraftAttachments<TDraft extends Pick<RuntimeComposerDraft, 'images' | 'pendingAttachments'> & { attachError?: string | null }>(
   ownerId: string,
   draft: TDraft,
   files: Iterable<File>,
@@ -157,32 +159,40 @@ export async function appendDraftAttachments<TDraft extends { images: ComposerFi
     if (no) refused = `${no.name || 'That file'} not added: ${no.type || 'this file type'} can’t be attached here — this agent takes ${accepts}.`;
     files = list;
   }
-  const read = await readAttachments(files, takes, {
-    usedBytes: attachmentBytes(draft.images),
-    refuse: (m) => (refused ??= m),
-  });
-  if (!runtimeDrafts.owns(ownerId, draft as never)) return;
-  // Another paste may have landed while these were read: re-check the total.
-  let used = attachmentBytes(draft.images);
+  draft.pendingAttachments = (draft.pendingAttachments ?? 0) + 1;
+  try {
+    const read = await readAttachments(files, takes, {
+      usedBytes: attachmentBytes(draft.images),
+      refuse: (m) => (refused ??= m),
+    });
+    if (!runtimeDrafts.owns(ownerId, draft as never)) return;
+    draft.images = appendReadAttachments(draft.images, read, (m) => (refused ??= m));
+    draft.attachError = refused;
+  } finally {
+    draft.pendingAttachments--;
+  }
+}
+
+/** A second picker or paste can land during the read. Re-check both caps
+ *  against the current draft before adding the new files. */
+export function appendReadAttachments(current: ComposerFile[], read: ComposerFile[], refuse: (message: string) => void): ComposerFile[] {
+  let used = attachmentBytes(current);
   const kept: ComposerFile[] = [];
   for (const f of read) {
+    if (current.length + kept.length >= MAX_DRAFT_IMAGES) {
+      refuse(`At most ${MAX_DRAFT_IMAGES} images or PDFs per message.`);
+      break;
+    }
     const size = attachmentBytes([f]);
     const why = attachmentRefusal(f.name, size, used);
     if (why) {
-      refused ??= why;
+      refuse(why);
       continue;
     }
     used += size;
     kept.push(f);
   }
-  const combined = [...draft.images, ...kept];
-  if (combined.length > MAX_DRAFT_IMAGES) {
-    refused ??= `At most ${MAX_DRAFT_IMAGES} images or PDFs per message.`;
-    draft.images = combined.slice(0, MAX_DRAFT_IMAGES);
-  } else if (kept.length) {
-    draft.images = combined;
-  }
-  draft.attachError = refused;
+  return kept.length ? [...current, ...kept] : current;
 }
 
 export function pasteDraftAttachments<TDraft extends { images: ComposerFile[] }>(
@@ -311,14 +321,14 @@ export function restoreOptimisticDraft(
   sent: RuntimeDraftContent,
 ): void {
   if (!draft.text) draft.text = sent.text;
-  else if (sent.text && draft.text !== sent.text) draft.text = `${sent.text}\n${draft.text}`;
+  else if (sent.text) draft.text = `${sent.text}\n${draft.text}`;
   if (sent.images.length > 0) draft.images = [...sent.images, ...draft.images];
   if (sent.context.length > 0) {
     const existing = new Set(draft.context.map((c) => c.id));
     draft.context = [...sent.context.filter((c) => !existing.has(c.id)), ...draft.context];
   }
   if (sent.fresh_context) draft.freshContext = true;
-  if (sent.provider) draft.provider = sent.provider;
+  if (sent.provider && !draft.provider) draft.provider = sent.provider;
 }
 
 /** A slash command that acts on the view; `false` = send it to the agent. */
@@ -430,7 +440,8 @@ export function buildRuntimeBanners(opts: {
     // What the NEXT message will do — continue on another provider, or start
     // fresh — with its Cancel: never folded either.
     // A usage limit's line (resume at reset / continue elsewhere) is one too.
-    ...(opts.switchTo ? [{ key: 'switch', label: 'provider switch', urgent: true }] : opts.limited ? [{ key: 'limit', label: 'usage limit', urgent: true }] : opts.freshContext ? [{ key: 'fresh', label: 'fresh context', urgent: true }] : []),
+    ...(opts.switchTo ? [{ key: 'switch', label: 'provider switch', urgent: true }] : opts.freshContext ? [{ key: 'fresh', label: 'fresh context', urgent: true }] : []),
+    ...(opts.limited && !opts.switchTo ? [{ key: 'limit', label: 'usage limit', urgent: true }] : []),
     // The record of settled questions is the least pressing notice.
     ...(opts.hasQuestions ? [{ key: 'questions', label: 'previous questions' }] : []),
   ];

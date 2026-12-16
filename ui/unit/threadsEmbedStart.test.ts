@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 
-function loadStore(handler: (method: string, path: string, body?: unknown) => unknown) {
+function loadStore(handler: (method: string, path: string, body?: unknown) => unknown, drafts = {}) {
   const calls: { method: string; path: string; body?: unknown }[] = [];
   const call = async (method: string, path: string, body?: unknown) => {
     calls.push({ method, path, body: body === undefined ? undefined : JSON.parse(JSON.stringify(body)) });
@@ -22,7 +22,7 @@ function loadStore(handler: (method: string, path: string, body?: unknown) => un
     '../../../lib/stores/runtimeAttention.svelte': { noteRuntimeWaiting: () => {}, syncRuntimeWaiting: () => {} },
     '../../../lib/stores/uiControl.svelte': { uiControl: { addSource: () => {} } },
     '../threadsStore.svelte': { threads: {} },
-    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {} } },
+    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {}, ...drafts } },
     './childThreads': { inWatchedFamily: () => false, isEngineThread: () => false },
     '../../../lib/loadError': { loadErrorText: (e: unknown) => String(e) },
     '../../../lib/providers': { isRuntimeProvider: () => true, RUNTIME_PROVIDERS: ['claude'], sessionProviderSlug: (r: { provider: string }) => r.provider },
@@ -217,4 +217,60 @@ test('rejected reasoning levels and an old create without a prompt never silentl
     assert.equal(calls.length, 1);
     assert.equal((calls[0].body as { account_id: string }).account_id, 'work');
   }
+});
+
+test('findByOrigin skips deleted results and ranks a live close before choosing an open thread', async () => {
+  const rows = [
+    tagged('deleted', '2026-11-12', 'r#1'),
+    tagged('closed', '2026-11-11', 'r#1'),
+    tagged('open', '2026-11-10', 'r#1'),
+  ];
+  const { runtimeThreads } = loadStore(() => rows);
+  runtimeThreads.byId = Object.fromEntries(rows.map(r => [r.id, r]));
+  const pending = runtimeThreads.findByOrigin('w', 'pr-agent', 'r#1');
+  runtimeThreads.markGone('deleted');
+  runtimeThreads.onEvent({ type: 'session.closed', session_id: 'closed', ts: '2026-11-13', sequence: 3 });
+  assert.equal((await pending).id, 'open');
+  assert.equal(runtimeThreads.byId.deleted, undefined);
+  assert.equal(runtimeThreads.byId.closed.status, 'closed');
+});
+
+test('a late Close response cannot undo a newer Revive or reinsert a deleted thread', async () => {
+  const { runtimeThreads } = loadStore(() => row('t', 'before', { status: 'closed', last_sequence: 2 }));
+  const closing = runtimeThreads.close('t');
+  runtimeThreads.put(row('t', 'after', { last_sequence: 4 }));
+  await closing;
+  assert.equal(runtimeThreads.get('t').status, 'idle');
+  const second = runtimeThreads.close('t');
+  runtimeThreads.markGone('t');
+  await second;
+  assert.equal(runtimeThreads.byId.t, undefined);
+});
+
+test('a failed opening prompt preserves edits in the already visible new thread', async () => {
+  const first = { name: 'first', mime: 'image/png', data_base64: 'AQ==' };
+  const draft = { text: '', images: [] as typeof first[], effort: '', pickedMode: '' };
+  const { runtimeThreads } = loadStore((_method, path) => {
+    if (!path.endsWith('/prompt')) return row('t', 'now');
+    assert.equal(runtimeThreads.get('t').id, 't');
+    Object.assign(draft, { text: 'also', images: [{ ...first, name: 'second', data_base64: 'Ag==' }], effort: 'low', pickedMode: 'approval-required' });
+    throw new Error('offline');
+  }, { for: () => draft });
+  await runtimeThreads.start('w', {
+    provider: 'claude', prompt: 'first', title: 't', attachments: [first], effort: 'high', accessMode: 'full-access',
+  });
+  assert.equal(draft.text, 'first\nalso');
+  assert.deepEqual(Array.from(draft.images, f => f.name), ['first', 'second']);
+  assert.equal(draft.effort, 'low');
+  assert.equal(draft.pickedMode, 'approval-required');
+});
+
+test('an approval with a provider RPC string id reaches exactly one request path segment', async () => {
+  const { runtimeThreads, calls } = loadStore(() => ({}));
+  const id = 'opaque:acp-job/42?x#done';
+  await runtimeThreads.respond('t', id, 'decline');
+  const url = new URL(calls[0].path, 'http://localhost');
+  assert.equal(url.pathname.split('/').length, 5);
+  assert.equal(decodeURIComponent(url.pathname.split('/').at(-1)!), id);
+  assert.deepEqual(calls[0].body, { decision: 'decline' });
 });

@@ -116,7 +116,7 @@
   }
 
   function loadOlderReports(): Promise<void> {
-    return s.loadOlderReports(shownRows.length, filtered.length);
+    return s.loadOlderReports(windowEnd, filtered.length);
   }
 
   // ---------------------------------------------------------------------------
@@ -151,7 +151,13 @@
 
   const ROW_WINDOW = 200;
   const selectedIndex = $derived(s.selectedKey ? filtered.findIndex((r) => keyOf(r) === s.selectedKey) : -1);
-  const windowEnd = $derived(Math.min(filtered.length, Math.max(s.listShown, selectedIndex + 1)));
+  // Reveal a changed selection once. Paging back to newer reports must
+  // remain possible while the older selection is still open.
+  $effect(() => {
+    const i = selectedIndex;
+    untrack(() => s.revealReport(i));
+  });
+  const windowEnd = $derived(Math.min(filtered.length, s.listShown));
   const windowStart = $derived(Math.max(0, windowEnd - ROW_WINDOW));
   const shownRows = $derived(filtered.slice(windowStart, windowEnd));
   /** Phone: list/detail is push navigation — the report is pushed ("‹ Reports"). */
@@ -203,7 +209,7 @@
   $effect(() => {
     const r = selected;
     if (!r) return;
-    const prev = untrack(() => previousOf(r));
+    const prev = previousOf(r);
     untrack(() => s.loadSummaries([r, ...(prev ? [prev] : [])]));
   });
 
@@ -354,10 +360,6 @@
       toastError('Couldn’t open the report window', e);
     }
   }
-
-  // ---------------------------------------------------------------------------
-  // Run now — delegated to singleton insightsStore
-  // ---------------------------------------------------------------------------
 
   const RUN_OPTIONS: { value: string; label: string }[] = [
     { value: 'day:1', label: 'Yesterday' },
@@ -630,7 +632,7 @@
               {/each}
               {#if s.olderError}
                 <LoadState what="older reports" variant="compact" loading={s.loadingMore} error={s.olderError} empty onretry={loadOlderReports} />
-              {:else if filtered.length > shownRows.length || s.hasMoreReports}
+              {:else if filtered.length > windowEnd || s.hasMoreReports}
                 <button class="btn small ghost more-reports" onclick={loadOlderReports} disabled={s.loadingMore}>
                   {s.loadingMore ? 'Loading older reports…' : 'Show older reports'}
                 </button>

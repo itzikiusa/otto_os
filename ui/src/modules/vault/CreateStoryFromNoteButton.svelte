@@ -63,6 +63,7 @@
     creating = true;
     error = null;
     try {
+      const bodyMd = buildStoryBodyFromNote({ vaultId, notePath, raw, includeBody });
       let storyId = createdWsId === wsId ? createdStoryId : null;
       if (!storyId) {
         const detail = await api.post<ProductStoryDetail>(
@@ -73,7 +74,6 @@
         createdStoryId = storyId;
         createdWsId = wsId;
       }
-      const bodyMd = buildStoryBodyFromNote({ vaultId, notePath, raw, includeBody });
       await api.patch<ProductStoryDetail>(
         `/product/stories/${encodeURIComponent(storyId)}/draft`,
         { title: trimmedTitle, body_md: bodyMd },

@@ -122,6 +122,14 @@ export function acknowledgeDraft(current: RuntimeDraftContent, sent: RuntimeDraf
 export const MAX_DRAFT_JSON_BYTES = 24 * 1024 * 1024;
 const TOO_LARGE = 'Draft too large to save (24 MB limit). Remove an attachment.';
 
+/** The transport wraps the draft in { revision, draft } and sends UTF-8.
+ *  Base64 is ASCII, so avoid allocating a second upload-sized buffer. */
+function requestBytes(json: string, revision: number): number {
+  const envelope = JSON.stringify({ revision, draft: null }).length - 'null'.length;
+  if (!/[^\x00-\x7f]/.test(json)) return envelope + json.length;
+  return envelope + new TextEncoder().encode(json).byteLength;
+}
+
 /** A save the daemon refused for its content (413 size, 400 invalid): the
  *  person-facing reason, or null for a failure worth retrying. */
 export function refusedSaveText(e: unknown): string | null {
@@ -144,6 +152,7 @@ export class DraftPersistence {
   private revision = 0;
   private loaded = false;
   private loading: Promise<void> | null = null;
+  private retrying: Promise<void> | null = null;
   private syncing: Promise<void> | null = null;
   private writing: Promise<void> | null = null;
   private inSaveCall = false;
@@ -254,6 +263,12 @@ export class DraftPersistence {
     this.writing = this.drain().finally(() => { this.writing = null; });
     return this.writing;
   }
+  get needsConflictRetry(): boolean { return this.conflicted; }
+  /** Recheck the wire content too. A synchronous edit can precede its
+   *  save-status effect, or revert to the old value during a PUT. */
+  canEvict(): boolean {
+    return this.loaded && !this.inSaveCall && !this.conflicted && JSON.stringify(this.current) === this.saved;
+  }
   private async drain(): Promise<void> {
     if (this.syncing) await this.syncing;
     if (!this.loaded) await this.load();
@@ -262,13 +277,14 @@ export class DraftPersistence {
       const currentJson = JSON.stringify(this.current);
       if (currentJson === this.saved) break;
       const r = this.refused;
-      if (r && (r.shrinkOnly ? currentJson.length >= r.json : currentJson === r.at)) {
+      const bytes = requestBytes(currentJson, this.revision);
+      if (r && (r.shrinkOnly ? bytes >= r.json : currentJson === r.at)) {
         this.status('error', r.msg);
         return;
       }
       this.refused = null;
-      if (currentJson.length > MAX_DRAFT_JSON_BYTES) {
-        this.refused = { json: currentJson.length, shrinkOnly: true, at: '', msg: TOO_LARGE };
+      if (bytes > MAX_DRAFT_JSON_BYTES) {
+        this.refused = { json: bytes, shrinkOnly: true, at: '', msg: TOO_LARGE };
         this.status('error', TOO_LARGE);
         return;
       }
@@ -291,7 +307,7 @@ export class DraftPersistence {
         const refusal = refusedSaveText(e);
         if (refusal) {
           const tooLarge = (e as { status?: number }).status === 413;
-          this.refused = { json: currentJson.length, shrinkOnly: tooLarge, at: tooLarge ? '' : currentJson, msg: refusal };
+          this.refused = { json: bytes, shrinkOnly: tooLarge, at: tooLarge ? '' : currentJson, msg: refusal };
           this.status('error', refusal);
           return;
         }
@@ -305,16 +321,22 @@ export class DraftPersistence {
     if (this.owns()) this.status('saved');
   }
   /** Explicit Retry keeps local work, refreshing only the revision after a conflict. */
-  async retry(): Promise<void> {
+  retry(): Promise<void> {
+    // Two views may both retry while the conflict GET is pending. Only one
+    // refresh can own the revision used by the next PUT.
+    return this.retrying ??= this.retryOnce().finally(() => { this.retrying = null; });
+  }
+  private async retryOnce(): Promise<void> {
     if (!this.owns()) return;
     this.refused = null;
     if (this.conflicted) {
+      this.status('saving');
       try {
         const record = await this.transport.load();
         if (!this.owns()) return;
         this.revision = record.revision; this.conflicted = false;
         this.saved = JSON.stringify(record.draft ?? emptyDraft());
-      } catch { this.status('error', 'Retry when connected.'); return; }
+      } catch { if (this.owns()) this.status('error', 'Retry when connected.'); return; }
     }
     await this.save();
   }

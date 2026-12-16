@@ -6,7 +6,8 @@
   // draft, no agent), how many variants, whether to offer the team's closest
   // past designs as references, and the project to file it in. A small line
   // under the box says what non-default options are set, so nothing hides.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
@@ -41,17 +42,22 @@
   let refHits = $state<DesignSearchHit[]>([]);
   let refCtl: AbortController | null = null;
   let refTimer: ReturnType<typeof setTimeout> | null = null;
+  const isPageActive = usePageActive();
+  let alive = true;
+  onDestroy(() => {
+    alive = false;
+    if (refTimer) clearTimeout(refTimer);
+    refCtl?.abort();
+  });
   $effect(() => {
     const p = prompt.trim();
     const on = useRefs;
     const wsId = ws.currentId;
     untrack(() => {
       if (refTimer) clearTimeout(refTimer);
-      if (!on || p.length < 4 || !wsId) {
-        refCtl?.abort();
-        refHits = [];
-        return;
-      }
+      refCtl?.abort();
+      refHits = [];
+      if (!on || p.length < 4 || !wsId) return;
       refTimer = setTimeout(() => void loadRefs(p, wsId), 450);
     });
   });
@@ -61,7 +67,7 @@
     refCtl = mine;
     try {
       const hits = await suggestReferences(p, wsId, mine.signal);
-      if (refCtl === mine) refHits = hits;
+      if (refCtl === mine && !mine.signal.aborted && ws.currentId === wsId && useRefs && prompt.trim() === p) refHits = hits;
     } catch {
       /* no preview; Otto still searches the library itself */
     }
@@ -76,6 +82,7 @@
   async function generate(): Promise<void> {
     const wsId = workspace();
     if (!wsId || !ready) return;
+    const brief = prompt;
     creating = true;
     try {
       const r = await generateFromBrief({
@@ -88,6 +95,7 @@
         variants,
         references: useRefs ? refHits.map(referenceOf) : [],
       });
+      if (!alive || !isPageActive() || ws.currentId !== wsId || brief !== prompt) return;
       prompt = '';
       if (r.assistError) toasts.warn('Draft created, but Otto couldn’t start', r.assistError);
       router.go(`design/a/${encodeURIComponent(r.artifactId)}/otto`);
@@ -101,6 +109,7 @@
   async function draftOnly(): Promise<void> {
     const wsId = workspace();
     if (!wsId || !ready) return;
+    const brief = prompt;
     creating = true;
     try {
       const id = await createDesign({
@@ -111,6 +120,7 @@
         projectId: projectId || null,
         brief: prompt,
       });
+      if (!alive || !isPageActive() || ws.currentId !== wsId || brief !== prompt) return;
       prompt = '';
       router.go(`design/a/${encodeURIComponent(id)}`);
     } catch (e) {

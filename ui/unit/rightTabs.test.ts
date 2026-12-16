@@ -88,8 +88,7 @@ test('picks of workspaces that no longer exist are pruned (same object when noth
 });
 
 test('RightPanel flushNotes clears earlier failed draft A when newer save B succeeds (I3 Medium)', async () => {
-  const failedNotesDrafts = new Map<string, { text: string; error: string; token: string | null; rev: number }>();
-  const lastSavedNotesRev = new Map<string, number>();
+  const notesDrafts = new Map<string, { text: string; error?: string; token: string | null; rev: number }>();
   const notesKey = (wsId: string, tok: string | null) => `${tok ?? ''}\0${wsId}`;
   let failNext = true;
   const ctx = componentFunctions(
@@ -101,12 +100,9 @@ test('RightPanel flushNotes clears earlier failed draft A when newer save B succ
       notesLoadedFor: 'ws1',
       saveState: 'idle',
       notesError: '',
-      notesRevision: 0,
       notesSaveSeq: 0,
-      notesQueue: Promise.resolve(),
       pendingNotes: null,
-      failedNotesDrafts,
-      lastSavedNotesRev,
+      notesDrafts,
       notesKey,
       getToken: () => 'tok1',
       loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
@@ -119,19 +115,18 @@ test('RightPanel flushNotes clears earlier failed draft A when newer save B succ
     },
   );
   // Save A fails -> recorded under (ws1, tok1, rev 1).
-  ctx.onNotesInput();
+  ctx.onNotesInput('draft A');
   await ctx.flushNotes();
   assert.equal(ctx.saveState, 'error');
-  assert.equal(failedNotesDrafts.get(notesKey('ws1', 'tok1'))?.text, 'draft A');
+  assert.equal(notesDrafts.get(notesKey('ws1', 'tok1'))?.text, 'draft A');
   // Another auth identity never collides with tok1's failed draft.
-  assert.equal(failedNotesDrafts.get(notesKey('ws1', 'tok2')), undefined);
+  assert.equal(notesDrafts.get(notesKey('ws1', 'tok2')), undefined);
   // Edit to B and save succeeds -> clears earlier failed draft A even though text differs.
   failNext = false;
-  ctx.notes = 'draft B';
-  ctx.onNotesInput();
+  ctx.onNotesInput('draft B');
   await ctx.flushNotes();
   assert.equal(ctx.saveState, 'saved');
-  assert.equal(failedNotesDrafts.has(notesKey('ws1', 'tok1')), false, 'newer successful save B must clear failed draft A');
+  assert.equal(notesDrafts.has(notesKey('ws1', 'tok1')), false, 'newer successful save B must clear failed draft A');
 });
 
 test('on-demand open tabs: parseOpenTabs deduplicates and ignores malformed input', () => {

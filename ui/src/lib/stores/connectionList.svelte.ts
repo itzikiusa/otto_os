@@ -74,12 +74,12 @@ class ConnectionListStore {
 
   /** An opaque edit counter also catches a password replacement behind the
    *  same secret reference, or moving away from a target and back again. */
-  captureRevision(c: Connection): () => boolean {
+  captureRevision(c: Connection, scope: 'workspace' | 'global' = 'workspace'): () => boolean {
     const id = c.id, revision = this.revisions.get(id), initial = settings(c);
     const workspace = ws.currentId;
     return () => {
       const row = this.rows.find((r) => r.id === id);
-      return workspace === ws.currentId && revision === this.revisions.get(id) && !!row && settings(row) === initial;
+      return (scope === 'global' || workspace === ws.currentId) && revision === this.revisions.get(id) && !!row && settings(row) === initial;
     };
   }
 

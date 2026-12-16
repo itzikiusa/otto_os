@@ -12,7 +12,7 @@
     CommitConfig, CommitInfo, DiffResp, DiscardReq, DraftCommitMessageResp, FileChange, HeadRemotesResp, RepoStatusResp, StageHunkResp,
   } from '../../lib/api/types';
   import { amendPublishedAt } from './refTracking';
-  import { wipDiffUrl } from './wip/wipDiffUrl';
+  import { wipDiffUrl, wipFileLoader } from './wip/wipDiffUrl';
   import { toasts } from '../../lib/toast.svelte';
   import { claimCommit } from '../../lib/stores/gitBusy.svelte';
   import { CommitCanceled } from '../../lib/gitCommit';
@@ -20,7 +20,6 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import { repoDiffFileLoader } from '../../lib/diff/diff-load';
   import WipConflicts from './wip/WipConflicts.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
@@ -31,7 +30,7 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, bucketChanges, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, splitCommitMessage, treeRows, wipCountInputs,
+    AUTO_COLLAPSE_FILES, bucketChanges, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, splitCommitMessage, treeRows, wipCountInputs, wipTarget,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
@@ -216,129 +215,92 @@
    * synthesised untracked diffs) is neither — untracked files keep it and
    * simply get no hunk buttons.
    */
-  const selTarget: 'working' | 'worktree' | 'staged' = $derived.by(() => {
-    const p = selectedPath;
-    if (p === null) return 'working';
-    const ch = status.changes.find((c) => c.path === p);
-    // Untracked has no index/worktree pair to diff, conflicted is the
-    // resolver's business — both keep `working` and get no hunk buttons.
-    if (!ch || ch.kind === 'untracked' || ch.kind === 'conflicted') return 'working';
-    if (ch.staged && ch.unstaged) return stagedView ? 'staged' : 'worktree';
-    if (ch.unstaged) return 'worktree';
-    if (ch.staged) return 'staged';
-    return 'working';
-  });
+  const selTarget = $derived(wipTarget(status.changes, selectedPath, stagedView));
 
-
-  $effect(() => {
-    const path = selectedPath;
-    const target = selTarget;
-    void diffRetry;
-    if (path === null) {
-      diff = null;
-      diffError = null;
-      diffRefreshError = null;
-      diffLoading = false;
-      return;
-    }
-    // Keep the previous file's diff mounted while the next file loads to avoid
-    // a blank flash; hunk actions (`wip` prop) are disabled while `diffLoading`
-    // is true so buttons can never act on the stale file's hunks.
-    diffLoading = true;
-    diffError = null;
-    diffRefreshError = null;
-    // A newer selection aborts this fetch (effect cleanup) and the stale
-    // guard drops a response that still lands — file A's slow diff used to
-    // overwrite the diff of file B selected after it.
-    const ctl = new AbortController();
-    const stale = () => ctl.signal.aborted;
-    void api
-      .get<DiffResp>(wipDiffUrl(repoId, target, path, untrack(() => status.changes)), ctl.signal)
-      .then((d) => {
-        if (!stale()) diff = d;
-      })
-      .catch((e) => {
-        if (stale() || isAbortError(e)) return;
-        diff = { files: [] };
-        diffError = loadErrorText(e);
-      })
-      .finally(() => {
-        if (!stale()) diffLoading = false;
-      });
-    return () => ctl.abort();
-  });
-  // A live on-disk change (`repo_status_changed`) re-reads the open file's
-  // diff in place: the change list can stay identical (the file was already
-  // modified) while its content moved on. No blanking — the old diff stays
-  // until the new one lands. Only when the change touched THIS file (the
-  // event's `paths`; unknown → yes), and only while the window is visible —
-  // a visible-but-unfocused window (the diff beside an editor) refreshes
-  // live too; a hidden one marks the diff stale and catches up once when it
-  // shows again instead of re-reading per save.
+  // Selection, Retry, focus catch-up and live reads share one owner. An
+  // unrelated save must not cancel the selected file’s in-flight refresh.
+  let diffRead: AbortController | null = null;
   let diffLiveStale = false;
   const diffLiveAllowed = (): boolean => typeof document === 'undefined' || !document.hidden;
-  function refetchOpenDiff(path: string, target: typeof selTarget): () => void {
-    const ctl = new AbortController();
-    void api
-      .get<DiffResp>(wipDiffUrl(repoId, target, path, untrack(() => status.changes)), ctl.signal)
+  /** Paths whose stage request is in flight (their boxes wait, G-091); `waiting`: it took over 400 ms (G-090). */
+  let busy = $state.raw(new Set<string>());
+  let waiting = $state(false);
+  const selectedBusy = $derived(selectedPath !== null && busy.has(selectedPath));
+  function refetchOpenDiff(path: string, target: typeof selTarget, loading = diffLoading): void {
+    diffRead?.abort();
+    const ctl = diffRead = new AbortController();
+    const current = () => !ctl.signal.aborted && selectedPath === path && selTarget === target;
+    void api.get<DiffResp>(wipDiffUrl(repoId, target, path, status.changes), ctl.signal)
       .then((d) => {
-        if (!ctl.signal.aborted && selectedPath === path && selTarget === target) {
-          diff = d;
-          diffError = null;
-          diffRefreshError = null;
-        }
+        if (!current()) return;
+        // Working includes staged deletions under an untracked replacement.
+        // Only the new-file half belongs to this row, including its totals.
+        if (target === 'working' && d.files.some(f => f.status === 'deleted') &&
+          status.changes.some(c => c.path === path && c.kind === 'untracked')) {
+          diff = { ...d, files: d.files.filter(f => f.status !== 'deleted'), total_deleted: 0 };
+        } else diff = d;
+        diffError = diffRefreshError = null;
       })
       .catch((e) => {
-        if (ctl.signal.aborted || isAbortError(e)) return;
-        if (selectedPath === path && selTarget === target) {
-          diffRefreshError = loadErrorText(e) || 'Couldn’t refresh this diff';
-        }
-      });
-    return () => ctl.abort();
+        if (!current() || isAbortError(e)) return;
+        if (loading) {
+          diff = { files: [] };
+          diffError = loadErrorText(e);
+        } else diffRefreshError = loadErrorText(e) || 'Couldn’t refresh this diff';
+      })
+      .finally(() => { if (current()) diffLoading = false; });
   }
   $effect(() => {
+    const path = selectedPath, target = selTarget;
+    void repoId;
+    void diffRetry;
+    diffLiveStale = false;
+    diffRead?.abort();
+    diffError = diffRefreshError = null;
+    diffLoading = path !== null;
+    if (path === null) diff = null;
+    // Optimistic staging moves the row before the index changes. Wait for
+    // the write to settle before asking git for that side of the diff.
+    else if (!selectedBusy) untrack(() => refetchOpenDiff(path, target, true));
+    return () => diffRead?.abort();
+  });
+  $effect(() => {
     const rev = git.liveRev[repoId] ?? 0;
-    if (rev === 0) return;
-    const path = untrack(() => selectedPath);
-    const target = untrack(() => selTarget);
-    if (path === null || !untrack(() => git.liveTouches(repoId, path))) return;
-    if (!diffLiveAllowed()) {
-      diffLiveStale = true;
-      return;
-    }
-    diffLiveStale = false;
-    return refetchOpenDiff(path, target);
+    if (!rev) return;
+    untrack(() => {
+      if (!selectedPath || selectedBusy || !git.liveTouches(repoId, selectedPath)) return;
+      diffLiveStale = !diffLiveAllowed();
+      if (!diffLiveStale) refetchOpenDiff(selectedPath, selTarget);
+    });
   });
   $effect(() => {
-    // Picking another file loads it fresh, so a pending catch-up is moot.
-    void selectedPath;
-    diffLiveStale = false;
-  });
-  $effect(() => {
-    let cancel: (() => void) | null = null;
     const catchUp = (): void => {
       if (!diffLiveStale || !diffLiveAllowed()) return;
       diffLiveStale = false;
-      const path = selectedPath;
-      if (path === null) return;
-      cancel?.();
-      cancel = refetchOpenDiff(path, selTarget);
+      if (selectedPath && !selectedBusy) refetchOpenDiff(selectedPath, selTarget);
     };
     window.addEventListener('focus', catchUp);
     document.addEventListener('visibilitychange', catchUp);
     return () => {
       window.removeEventListener('focus', catchUp);
       document.removeEventListener('visibilitychange', catchUp);
-      cancel?.();
     };
   });
   /** Over-cap files ("Load anyway") re-fetch through the same target. */
-  const loadWipFile = $derived(repoDiffFileLoader(repoId, selTarget));
+  const loadWipFile = $derived(wipFileLoader(repoId, selTarget, status.changes));
   const DiffPane = lazyComponent(() => import('./wip/WipDiffPane.svelte'));
   /** A hunk staged / unstaged / discarded from the diff. */
-  function onapplied(r: StageHunkResp): void {
+  let hunkBusy = $state(false);
+  function onapplied(r: StageHunkResp, shown: DiffResp, path: string, target: string): void {
+    if (target === 'staged') materialized = true;
     onstatus(r.status);
-    diff = r.diff;
+    if (alive && selectedPath === path && selTarget === target) {
+      if (diff === shown && !diffLoading) {
+        diffRead?.abort();
+        diff = r.diff;
+        diffRefreshError = null;
+      } else diffRetry++; // the user or a live reload advanced this same file
+    }
     indexRev++;
     if (r.backup_stash) toasts.info('Backup kept in Recovery', r.backup_stash.slice(0, 8));
   }
@@ -405,46 +367,64 @@
     (boxes.find((b) => b.dataset.rowKey === key) ?? boxes.at(-1) ?? head)?.focus();
   }
 
-  const pathsLabel = (paths: string[]): string => (paths.length === 1 ? paths[0] : plural(paths.length, 'file'));
+  const pathsLabel = (paths: string[]): string => (paths.length === 1 ? paths[0] : plural(paths.length, paths.some(p => p.endsWith('/')) ? 'path' : 'file'));
 
-  /** Paths whose stage request is in flight (their boxes wait, G-091); `waiting`: it took over 400 ms (G-090). */
-  let busy = $state.raw(new Set<string>());
-  let waiting = $state(false);
   // The file list updates optimistically. The commit and draft endpoints
   // read the real index, so wait for its write before enabling either.
-  const staging = $derived(busy.size > 0);
+  const staging = $derived(busy.size > 0 || hunkBusy);
   const draftable = $derived(!staging && changeBuckets.draftable);
+  let stageWave = 0, stageWrites = 0;
+  let overlappingStage = false;
   async function stagePaths(paths: string[], stage: boolean, origin?: Origin): Promise<void> {
-    if (paths.length === 0 || paths.some((p) => busy.has(p))) return;
+    if (committing || hunkBusy || paths.length === 0 || paths.some((p) => busy.has(p))) return;
     const virtual = virtualAll && !stage;
     // Materializing the virtual selection changes the meaning of every
     // checkbox, including the unchecked path omitted from the write.
     const affected = virtual ? inStaged.map((c) => c.path) : paths;
+    if (!stage) materialized = true; // Unchecking the final real row must not bring back “include all”.
     if (virtual) {
       // Leaving a file out of the virtual "all included" stages the rest (read before materializing empties inStaged).
       const excluded = new Set(paths);
       paths = affected.filter((p) => !excluded.has(p));
-      materialized = true;
       if (paths.length === 0) {
         await settleFocus(origin, 0, 'No files included');
         return;
       }
       stage = true;
     }
-    const before = indexOf(origin), prev = status;
+    const before = indexOf(origin), prev = status, id = repoId, branch = branchName;
+    const active = () => alive && repoId === id && branchName === branch;
     // The row moves now (G-088); the daemon's status replaces the guess, a failure restores the old one.
     const guess = optimisticStage(status, paths, stage);
+    if (++stageWrites > 1) overlappingStage = true;
+    const wave = ++stageWave;
     busy = new Set([...busy, ...affected]);
     const slow = setTimeout(() => (waiting = true), 400);
     onstatus(guess);
     void settleFocus(origin, before, `${stage ? 'Staged' : 'Unstaged'} ${pathsLabel(paths)}`);
     try {
-      onstatus(await api.post<RepoStatusResp>(`/repos/${repoId}/${stage ? 'stage' : 'unstage'}`, { paths }));
+      const fresh = await api.post<RepoStatusResp>(`/repos/${id}/${stage ? 'stage' : 'unstage'}`, { paths });
+      if (active() && !overlappingStage) onstatus(fresh);
     } catch (e) {
+      if (!active()) return;
       if (virtual) materialized = false;
-      onstatus(await gitApi.status(repoId).catch(() => prev)); // the truth, not the guess
+      if (!overlappingStage) {
+        const fresh = await gitApi.status(id, { fresh: true }).catch(() => prev);
+        if (active() && wave === stageWave) onstatus(fresh);
+      }
       toastError(`Couldn’t ${stage ? 'stage' : 'unstage'} ${pathsLabel(paths)}`, e);
     } finally {
+      // The daemon releases the repo lock before reading status. Responses
+      // may arrive in either order. Reconcile once when the last write lands.
+      if (--stageWrites === 0 && overlappingStage) {
+        overlappingStage = false;
+        const last = stageWave;
+        const fresh = await gitApi.status(id, { fresh: true }).catch(() => null);
+        if (active() && last === stageWave) {
+          if (fresh) onstatus(fresh);
+          else void git.refreshStatus(id, { force: true });
+        }
+      }
       indexRev++; // An optimistic row can have the same path and kind as the final index.
       clearTimeout(slow);
       const remaining = new Set(busy);
@@ -454,44 +434,39 @@
     }
   }
 
-  /** Discard `paths`. From the Unstaged / Untracked lists only the unstaged
-   *  side goes (`keep_staged`): staged hunks of a partially staged file
-   *  survive, untracked files are deleted. From the Staged list the whole
-   *  change is reverted to HEAD. */
-  async function discardPaths(
-    paths: string[],
-    label: string,
-    section: Section = 'staged',
-    origin?: Origin,
-  ): Promise<void> {
+  async function discardPaths(paths: string[], label: string, section: Section = 'staged', origin?: Origin): Promise<void> {
     if (paths.length === 0) return;
-    const before = indexOf(origin);
+    const before = indexOf(origin), id = repoId, branch = branchName;
+    const active = () => alive && repoId === id && branchName === branch;
+    const publish = (s: RepoStatusResp) => {
+      if (active()) onstatus(s);
+      else git.setStatus(id, s);
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('otto:git-worktree-discarded', { detail: { repoId: id, paths } }));
+    };
     const keepStaged = section !== 'staged';
     const { message, ...ask } = discardConfirm(section, label, paths, status.changes);
     const ok = await confirmer.ask(message, { ...ask, danger: true });
-    if (!ok) return;
+    if (!ok || !active()) return;
     try {
       const req: DiscardReq = keepStaged ? { paths, keep_staged: true } : { paths };
-      const s = await api.post<RepoStatusResp>(`/repos/${repoId}/discard`, req);
-      onstatus(s);
-      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('otto:git-worktree-discarded', { detail: { repoId, paths } }));
-      // Trust the fresh status, not the 200: a discard that left a file
-      // changed must never toast "Discarded". (Unstaged discard: a path may
-      // stay listed for its STAGED half — only an unstaged remainder counts.)
+      const s = await api.post<RepoStatusResp>(`/repos/${id}/discard`, req);
+      publish(s);
+      // An unstaged discard can leave a staged change on the same path.
       const stillChanged = new Set(s.changes.filter((c) => !keepStaged || c.unstaged).map((c) => c.path));
       const left = paths.filter((p) => stillChanged.has(p));
-      await settleFocus(
-        origin,
-        before,
-        left.length > 0 ? `Discard incomplete for ${pathsLabel(left)}` : `Discarded ${pathsLabel(paths)}`,
-      );
+      if (active()) await settleFocus(origin, before, left.length ? `Discard incomplete for ${pathsLabel(left)}` : `Discarded ${pathsLabel(paths)}`);
       if (left.length > 0) {
         toasts.error(
           'Discard incomplete',
           `${left.length} file${left.length === 1 ? ' still has' : 's still have'} changes: ${left.slice(0, 3).join(', ')}${left.length > 3 ? '…' : ''}`,
         );
       } else {
-        toasts.push('info', `Discarded ${plural(paths.length, 'file')}`, undefined, 8000, { action: s.backup_stash ? { label: 'Undo', run: () => api.post<RepoStatusResp>(`/repos/${repoId}/stash`, { op: 'apply', sha: s.backup_stash }).then(onstatus, (e) => void toastError('Couldn’t undo the discard', e)) } : undefined });
+        const action = s.backup_stash ? {
+          label: 'Undo',
+          run: () => api.post<RepoStatusResp>(`/repos/${id}/stash`, { op: 'apply', sha: s.backup_stash })
+            .then(publish, (e) => void toastError('Couldn’t undo the discard', e)),
+        } : undefined;
+        toasts.push('info', `Discarded ${plural(paths.length, paths.some(p => p.endsWith('/')) ? 'path' : 'file')}`, undefined, 8000, { action });
       }
     } catch (e) {
       toastError('Couldn’t discard the changes', e);
@@ -780,25 +755,36 @@
     const target = preview.target, branch = branchName;
     let pushed: { branch: string; upstream: string | null; sha: string } | null = null;
     const submitted = { subject, body, draftedAt };
-    const rewrote = amend && amendPublished !== null;
+    const ownsDraft = () => alive && composerRepo === repoId && branchName === branch;
+    const options = { amend, sign: signCfg || signOn ? signOn : undefined };
+    const rewrote = options.amend && amendPublished !== null;
     try {
       const message = composerMessage(submitted.subject, submitted.body);
-      if (virtualAll) await git.stage(repoId, inStaged.map((c) => c.path));
-      const r = await git.commit(repoId, { message, amend, sign: signCfg || signOn ? signOn : undefined });
-      toasts.push('success', 'Committed', r.sha.slice(0, 8), 10_000, amend ? {} : { action: {
+      if (virtualAll) {
+        const staged = await git.stage(repoId, inStaged.map((c) => c.path));
+        if (staged.status_error || staged.branch !== branch || branchName !== branch) {
+          throw new Error('Couldn’t verify the original branch after staging. Check the branch and included files before retrying.');
+        }
+      }
+      const r = await git.commit(repoId, { message, ...options });
+      toasts.push('success', 'Committed', r.sha.slice(0, 8), 10_000, options.amend ? {} : { action: {
         label: 'Undo', run: async () => {
-          onstatus(await undoCommit(repoId, r.sha, submitted));
-          if (alive && !subject && !body) ({ subject, body, draftedAt } = readComposer(repoId));
+          const restored = await undoCommit(repoId, r.sha, submitted, branch);
+          git.bumpRefs(repoId);
+          if (!ownsDraft()) { void git.refreshStatus(repoId, { force: true }); return; }
+          onstatus(restored);
+          if (!subject && !body) ({ subject, body, draftedAt } = readComposer(repoId));
         },
       } });
-      commitError = null;
-      amend = false;
+      if (ownsDraft()) {
+        commitError = null;
+        amend = false;
+        selectedPath = null;
+      }
       onstatus(r.status);
-      selectedPath = null;
       if (push && r.status.branch) pushed = { branch, upstream: r.status.upstream, sha: r.sha };
-      oncommitted(r.sha);
+      if (branchName === branch && (!r.status.branch || r.status.branch === branch)) oncommitted(r.sha);
     } catch (e) {
-      const ownsDraft = () => alive && composerRepo === repoId && branchName === branch;
       if (e instanceof CommitCanceled) { if (ownsDraft()) commitError = null; return; }
       const report = loadErrorText(e);
       if (ownsDraft()) { commitError = report; await tick(); }
@@ -812,7 +798,7 @@
 </script>
 
 {#snippet section(id: Section, title: string, changes: FileChange[], rows: Row[], lw: ListWindow, empty: string, counts: LineCounts | null)}
-  <WipSection section={id} {title} count={changes.length} included={includeAll && id === 'staged' ? inStaged : undefined} {rows} {lw} {empty} tree={treeView} {partial} {counts} {diffId} {busy} {waiting}
+  <WipSection section={id} {title} count={changes.length} included={includeAll && id === 'staged' ? inStaged : undefined} {rows} {lw} {empty} tree={treeView} {partial} {counts} {diffId} {busy} locked={committing || hunkBusy} {waiting}
     bind:open={() => sectionOpen[id], (v) => (sectionOpen[id] = v)}
     all={changes.map((c) => c.path)}
     selected={isSelected(id)}
@@ -907,7 +893,7 @@
           count: remaining.length, onnext: () => nextChange(), onready: finishReview,
           oninclude: selTarget !== 'staged' && !staging && !conflicted.length ? () => void stagePaths([path], true) : undefined,
         } : undefined} id={diffId} both={partial.has(path)} bind:stagedView {diff} loading={diffLoading} error={diffError} refreshError={diffRefreshError} {repoId}
-          loadFile={loadWipFile} wip={selTarget === 'working' || virtualAll || diffRefreshError || diffLoading ? undefined : { target: selTarget, onapplied }}
+          loadFile={loadWipFile} wip={selTarget === 'working' || virtualAll || diffRefreshError || diffLoading || committing || staging ? undefined : { target: selTarget, onapplied, onbusy: (v: boolean) => (hunkBusy = v) }}
           onretry={() => { diffRefreshError = null; diffRetry++; }} onclose={() => (selectedPath = null)} onpickhunks={virtualAll && selTarget !== 'working' ? () => (materialized = true) : undefined} />
       {/snippet}</LazyMount>
     {/if}

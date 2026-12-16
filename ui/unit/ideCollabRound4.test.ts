@@ -142,3 +142,65 @@ test('format: a deliberate "skipped" answer leaves the buffer alone, is no error
   assert.equal(edits, 0, 'the buffer is left untouched');
   assert.deepEqual(notes, ["info:Formatting skipped: this project's Prettier config runs code.|Allow it in the project's environment settings (OTTO_IDE_TRUST_FORMATTER_CONFIG=1)"], 'one quiet notice with its hint, no error');
 });
+
+test('collab: a refused save cannot resend the original text to the next room', async () => {
+  const calls: string[] = [];
+  const { lsp, sync } = collabModules(async p => {
+    calls.push(p);
+    return calls.length === 1 ? json(409, { error: 'not keeping up' }) : json(200, { version: 7 });
+  });
+  const h = guestHost('old');
+  const recover = sync.recoverRefusedEdit;
+  sync.recoverRefusedEdit = (host: unknown, resend: () => Promise<void>) => recover(host, resend, async () => {
+    h.collabRoom = { ...h.collabRoom, id: 'r2' };
+    h.collabPeerId = 'p2';
+  });
+  assert.equal(await lsp.runSendCollabEdit(h, { flush: () => '' }, '/repo/a.ts', 'old', true), false);
+  assert.deepEqual(calls, ['/ide/collab/guest/r1/edit']);
+});
+
+test('collab: a late edit receipt cannot rewind a newer shared version', async () => {
+  const { lsp } = collabModules(async () => json(200, { version: 4 }));
+  const h = guestHost('original');
+  const pending = lsp.runSendCollabEdit(h, { flush: () => '' }, '/repo/a.ts', 'mine');
+  h.sharedBuffers['/repo/a.ts'] = { version: 5, content: 'newer' };
+  assert.equal(await pending, true);
+  assert.deepEqual(h.sharedBuffers['/repo/a.ts'], { version: 5, content: 'newer' });
+});
+
+test('collab: sharing cannot seed the previous room with files of the next project', async () => {
+  const h = guestHost('old');
+  h.collabIsGuest = false;
+  const room = h.collabRoom;
+  const sent: string[] = [];
+  const ctl = loadSource(new URL('../src/modules/ide/store/ideCollabController.ts', import.meta.url), {
+    '../../../lib/api/client': { api: { post: async () => ({ room, invite_token: 't', host_peer_id: 'h', host_peer_secret: 's' }) } },
+    '../../../lib/loadError': { loadErrorText: String },
+    '../../../lib/toast.svelte': { toasts: {} },
+    '../../../lib/toastError': { toastError() {} },
+    './ideCollabNotices.svelte': { ideCollabNotices: {} },
+    './ideCollabSync': {},
+    './ideTypes': { collabGuestPost: async (_url: string, _token: string, body: { content: string }) => {
+      sent.push(body.content);
+      return { version: 1 };
+    }, streamIdeSse: async () => {} },
+  });
+  const pending = ctl.startCollabSession(h, 'editor', 'Session', null);
+  h.target = { kind: 'local', root: '/new' };
+  h.tabs = guestHost('new project').tabs;
+  assert.equal(await pending, null);
+  assert.deepEqual(sent, []);
+});
+
+test('collab: a resync snapshot cannot rewind a newer shared version while peers keep editing', async () => {
+  const path = '/repo/a.ts';
+  const { sync } = collabModules(async () => json(200, {
+    shared_buffers: { [path]: { version: 4, content: 'earlier' } },
+  }));
+  const h = guestHost('base');
+  const pending = sync.resyncCollabRoom(h);
+  h.sharedBuffers[path] = { version: 5, content: 'newer' };
+  assert.equal(await pending, true);
+  assert.equal(h.sharedBuffers[path].version, 5);
+  assert.equal(h.sharedBuffers[path].content, 'newer');
+});

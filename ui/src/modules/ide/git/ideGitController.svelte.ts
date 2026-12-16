@@ -25,13 +25,13 @@ import {
   type IdeProjectRoot,
 } from '../ideStore.svelte';
 import { onIdeTargetReset } from '../store/ideStateSlices.svelte';
-import { detectTextEol, diskEolsOf, normalizeEditorLf } from '../store/ideTypes';
+import { detectTextEol, diskEolsOf, isReadOnlySdkOrCachePath, normalizeEditorLf } from '../store/ideTypes';
 import { buildIdeTreeGitOverlay, type IdeTreeGitOverlay } from './ideGitTreeOverlay';
 
 export type { IdeGitLetter, IdeTreeGitOverlay } from './ideGitTreeOverlay';
 
 /** The one answer every IDE discard confirm gives (G-016): the daemon backs the files up first. */
-export const DISCARD_UNDO = 'Otto keeps a backup stash first: Undo in the notice afterwards restores it.';
+export const DISCARD_UNDO = 'When available, the backup appears in Recovery. Use Undo in the notice to restore it.';
 
 export interface IdeGitHistoryTab {
   key: string;
@@ -87,16 +87,7 @@ class IdeGitController {
           ...git.allRepos,
         ].find((r) => r?.id === det.repoId);
         if (!repo) return;
-        const base = normSlash(repo.path);
-        if (det.paths && det.paths.length > 0) {
-          for (let i = 0; i < det.paths.length; i++) {
-            const abs = `${base}/${det.paths[i].replace(/^\/+/, '')}`;
-            const tab = ide.tabs.find((t) => normSlash(t.path) === normSlash(abs));
-            if (tab && !tab.dirty) void this.reloadIdeTabIfOpen(tab.path, { onlyIfChangedOnDisk: true });
-          }
-        } else {
-          void this.reloadCleanOpenTabsForRepo(repo.path);
-        }
+        void this.reloadCleanOpenTabsForRepo(repo.path, det.paths);
       });
     }
   }
@@ -626,13 +617,20 @@ class IdeGitController {
   }
 
   /** Reload clean open tabs inside `repoPath` after checkout / pull / stash operations. */
-  async reloadCleanOpenTabsForRepo(repoPath: string): Promise<void> {
+  async reloadCleanOpenTabsForRepo(repoPath: string, paths?: string[]): Promise<void> {
+    if (ide.target.kind !== 'local') return;
     const base = normSlash(repoPath);
-    for (let i = 0; i < ide.tabs.length; i++) {
-      const t = ide.tabs[i];
-      const tp = normSlash(t.path);
-      if (!isOpenTabDirty(t) && (tp === base || tp.startsWith(`${base}/`))) {
-        await this.reloadIdeTabIfOpen(t.path, { onlyIfClean: true });
+    const changed = paths?.length ? new Set(paths.map((p) => normSlash(p.replace(/^\/+/, '')))) : null;
+    // A discard may list a directory once. Test each open file and its parents,
+    // taking a snapshot because a missing file closes its tab during this loop.
+    for (const tab of [...ide.tabs]) {
+      if (!ide.tabs.includes(tab) || isOpenTabDirty(tab)) continue;
+      const abs = normSlash(tab.path);
+      if (!abs.startsWith(`${base}/`)) continue;
+      let rel = abs.slice(base.length + 1);
+      while (changed && !changed.has(rel) && rel.includes('/')) rel = rel.slice(0, rel.lastIndexOf('/'));
+      if (!changed || changed.has(rel)) {
+        await this.reloadIdeTabIfOpen(tab.path, { onlyIfChangedOnDisk: true, onlyIfClean: true });
       }
     }
   }
@@ -654,13 +652,9 @@ class IdeGitController {
       ...git.repos,
       ...git.allRepos,
     ].find((r) => r?.id === repoId);
-    if (repo) {
-      const base = normSlash(repo.path);
+    if (repo && ide.target.kind === 'local') {
       await ide.loadTree();
-      for (let i = 0; i < paths.length; i++) {
-        // G-003: a tab with unsaved edits keeps them; its next save asks about the disk change.
-        await this.reloadIdeTabIfOpen(`${base}/${paths[i].replace(/^\/+/, '')}`, { onlyIfClean: true });
-      }
+      await this.reloadCleanOpenTabsForRepo(repo.path, paths);
     }
     const sha = s.backup_stash;
     toasts.push('info', title, undefined, 8000, {
@@ -676,18 +670,21 @@ class IdeGitController {
   }
 
   /** Refresh an open IDE tab in place from disk (or close it if deleted by discard).
-   *  `onlyIfClean`: a background reload (repo watcher, checkout/pull) never replaces unsaved
-   *  edits. Whatever the caller, keystrokes typed while the read was in flight win: the tab
+   *  Only an explicit Local History revert may replace the draft the user approved.
+   *  Whatever the caller, keystrokes typed while the read was in flight win: the tab
    *  keeps them and its old sha, so the next save asks about the disk change. */
   async reloadIdeTabIfOpen(
     absPath: string,
-    opts: { onlyIfChangedOnDisk?: boolean; onlyIfClean?: boolean } = {},
+    opts: { onlyIfChangedOnDisk?: boolean; onlyIfClean?: boolean; confirmedDraft?: string } = {},
   ): Promise<void> {
     const clean = normSlash(ide.resolvePath(absPath));
     const existing = ide.tabs.find((t) => normSlash(t.path) === clean);
-    if (!existing) return;
-    if (opts.onlyIfClean && isOpenTabDirty(existing)) return;
+    if (!existing || existing.loading || existing.crashRecovery) return;
     const before = ide.getBuffer(existing.path);
+    if (isOpenTabDirty(existing) && (opts.onlyIfClean || opts.confirmedDraft !== before)) return;
+    const sha = existing.sha256;
+    const current = () => ide.tabs.includes(existing) && existing.sha256 === sha && !existing.loading
+      && !existing.crashRecovery && ide.getBuffer(existing.path) === before;
     let fresh: IdeFileReadResp;
     try {
       const root =
@@ -698,7 +695,7 @@ class IdeGitController {
         `/ide/fs/file?${ide.targetQuery({ root, path: clean })}`,
       );
     } catch (e) {
-      if (!ide.tabs.includes(existing) || ide.getBuffer(existing.path) !== before) return;
+      if (!current()) return;
       if (e instanceof ApiError && e.status === 404) {
         existing.dirty = false;
         existing.savedContent = existing.content;
@@ -710,8 +707,12 @@ class IdeGitController {
       return;
     }
 
-    if (!ide.tabs.includes(existing) || ide.getBuffer(existing.path) !== before) return;
+    if (!current()) return;
     if (opts.onlyIfClean && isOpenTabDirty(existing)) return;
+    existing.binary = Boolean(fresh.binary);
+    existing.truncated = Boolean(fresh.truncated);
+    existing.readOnly = Boolean(fresh.read_only || fresh.truncated || fresh.binary || existing.projectScoped)
+      || isReadOnlySdkOrCachePath(existing.path);
     const detectedEol = detectTextEol(fresh.content);
     const lfContent = normalizeEditorLf(fresh.content);
     if (
@@ -728,7 +729,7 @@ class IdeGitController {
     existing.diskEols = diskEolsOf(fresh.content);
     try {
       if (ide.activePath === existing.path || ide.splitPath === existing.path) {
-        const applied = await ide.replaceBufferContent(existing.path, lfContent);
+        const applied = ide.replaceBufferContent(existing.path, lfContent);
         if (!applied) ide.updateBuffer(existing.path, lfContent);
       } else {
         ide.updateBuffer(existing.path, lfContent);

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
 import { loadErrorText } from '../src/lib/loadError.ts';
 
@@ -72,4 +73,21 @@ test('summary retains fetch provenance and clears it when leaving the page', asy
   assert.equal(browser.summary, '');
   assert.equal(browser.summaryEngine, '');
   assert.equal(browser.summaryDegraded, false);
+});
+
+test('finishing an address-bar navigation cannot clear a summary from another tab', async () => {
+  const old = deferred<void>();
+  const browser = fixture(async () => ({ summary: 'Summary B' }));
+  await browser.loadTabs('A');
+  browser.navigate = () => old.promise;
+  const view = componentFunctions(new URL('../src/modules/browser/BrowserView.svelte', import.meta.url), ['go'], {
+    browser, URL, urlInput: 'https://next.test', startLive: false, recordReaderVisit() {},
+  });
+  const opening = view.go();
+  browser.tabs.push({ id: 'B', url: 'https://other.test', mode: 'reader' });
+  browser.select('B');
+  await browser.runSummarize('https://other.test');
+  old.resolve();
+  await opening;
+  assert.equal(browser.summary, 'Summary B');
 });

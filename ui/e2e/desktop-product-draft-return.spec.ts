@@ -68,11 +68,16 @@ test('a hidden case draft survives a visit to Stories', async ({ page }) => {
   await expect(page.locator('#add-kind')).toHaveValue('avoid');
   const switcher = page.getByRole('button', { name: /switch workspace$/ });
   await switcher.click();
+  await expect(page.getByRole('menu', { name: 'Context menu' })).toBeVisible();
+  const filter = page.getByRole('textbox', { name: 'Switch workspace…' });
+  if (await filter.isVisible()) await filter.fill('Other drafts');
   await page.getByRole('menuitemcheckbox', { name: 'Other drafts' }).click();
-  await expect(switcher).toHaveAccessibleName(/^Other drafts,/);
+  await expect(switcher).toHaveAccessibleName(/^Other drafts\s*,/);
   await expect(page.getByRole('button', { name: 'Add learning' })).toBeVisible();
   await expect(title).toHaveCount(0);
   await switcher.click();
+  await expect(page.getByRole('menu', { name: 'Context menu' })).toBeVisible();
+  if (await filter.isVisible()) await filter.fill('Product drafts');
   await page.getByRole('menuitemcheckbox', { name: 'Product drafts' }).click();
   await expect(title).toHaveValue('Keep this case');
 });

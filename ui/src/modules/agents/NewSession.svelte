@@ -307,7 +307,7 @@
   // modal (unless a nested surface like FolderPicker or ContextPreview owns focus).
   let previewBoxEl = $state<HTMLDivElement | null>(null);
   function onGlobalKeydown(e: KeyboardEvent): void {
-    if (e.defaultPrevented || e.isComposing || confirmer.open || browsing !== null || pickingModel) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || confirmer.open || browsing !== null || pickingModel) return;
     const t = e.target as HTMLElement | null;
     if (optionsOpen && showPreview && previewBoxEl && t && previewBoxEl.contains(t)) return;
     if (t?.contains(gridEl) && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) return providerKeys(e, provider);
@@ -329,9 +329,7 @@
     }
   }
 
-  /** The radiogroup's own keys: only on a focused provider CARD (a radio). Keys
-   *  on a card's ± buttons bubble here too, and arrows there used to re-select
-   *  (wiping the batch) while +/- bumped the primary instead of that card. */
+  // Steppers also bubble here. Only a focused radio should change the selection.
   function onProviderKeydown(e: KeyboardEvent): void {
     const card = (e.target as HTMLElement | null)?.closest('[role="radio"]');
     if (!card) return;
@@ -365,12 +363,12 @@
       case '+':
       case '=':
         e.preventDefault();
-        bump(providers[idx], 1);
+        if (kind === 'terminal') bump(providers[idx], 1);
         return;
       case '-':
       case '_':
         e.preventDefault();
-        bump(providers[idx], -1);
+        if (kind === 'terminal') bump(providers[idx], -1);
         return;
       default:
         return; // let other keys (Tab, Enter, Space) behave normally
@@ -378,7 +376,7 @@
     e.preventDefault();
     if (kind === 'terminal' && total > 1) {
       // Preserve a configured multi-session batch while moving keyboard focus across providers.
-      selectPrimary(nextProvider);
+      if (countOf(nextProvider) > 0) selectPrimary(nextProvider);
       const nextIdx = providers.indexOf(nextProvider);
       queueMicrotask(() => cardEls[nextIdx]?.focus());
     } else {
@@ -473,7 +471,6 @@
         model,
         prompt: prompt.trim(),
       };
-      if (checkingCwd) return;
       const seq = typeof submitSeq === 'number' ? ++submitSeq : 0;
       if (chatDir !== '') {
         checkingCwd = true;
@@ -498,7 +495,10 @@
       return void startChat(chatSnap);
     }
     if (pendingSpawns.length) { await retryFailed(); return; }
-    if (total === 0) return;
+    if (!total) return;
+    if (Object.keys(counts).some(p => !chosen.includes(p))) {
+      toasts.error('A selected provider is no longer available', 'Select the providers again before starting.'); return;
+    }
     const unavailable = chosen.find((p) => !providerReadiness(p).available);
     if (unavailable) { toasts.error(`Couldn’t start ${unavailable}`, providerReadiness(unavailable).message); return; }
     // Snapshot form fields BEFORE async folder check so edits during checkFolder cannot race.

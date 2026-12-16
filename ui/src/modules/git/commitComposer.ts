@@ -228,12 +228,16 @@ export function watchComposer(repoId: string, oncommit: CommitListener = () => {
 /** G-139: Undo of a commit just made — a soft reset to its parent that keeps
  *  the changes staged; the daemon refuses (409) once the commit is on a
  *  remote or when HEAD moved since. */
-export async function undoCommit(repoId: string, sha: string, submitted: ComposerText): Promise<RepoStatusResp> {
+export async function undoCommit(repoId: string, sha: string, submitted: ComposerText, branch: string): Promise<RepoStatusResp> {
+  // expected_head alone cannot distinguish a new branch made at the same tip.
+  const current = await api.get<RepoStatusResp>(`/repos/${repoId}/status?fresh=true`, undefined, { noDedupe: true });
+  if (!branch || current.branch !== branch || current.status_error) throw new Error('Return to the original branch before undoing this commit.');
   const r = await api.post<ResetResp>(`/repos/${repoId}/reset`, { sha: `${sha}~1`, mode: 'soft', expected_head: sha, unpublished_only: true });
   // The panel normally unmounted when History selected the new commit.
   // A new message or a draft that started in the meantime takes precedence.
-  const saved = read(repoId);
-  if (!saved.subject && !saved.body && !saved.pending && !inflight.has(repoId)) write(repoId, submitted);
+  const saved = read(repoId, branch);
+  const drafting = active.get(repoId) === branch && inflight.has(repoId);
+  if (!saved.subject && !saved.body && !saved.pending && !drafting) write(repoId, submitted, branch);
   toasts.info('Commit undone', 'Its changes are staged again.');
   return r.status;
 }

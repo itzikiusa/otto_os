@@ -62,6 +62,7 @@ export function mergeReportsSorted(existing: InsightReport[], incoming: InsightR
 }
 
 class CapabilitiesStore {
+  private request = 0;
   caps: ModuleCapability[] = $state([]);
   loading = $state(true);
   loadedOnce = $state(false);
@@ -69,19 +70,22 @@ class CapabilitiesStore {
   expanded = $state<Set<string>>(new Set());
 
   async load(force = false): Promise<void> {
+    const request = ++this.request;
     const background = !force && this.loadedOnce;
     if (!background) {
       this.loading = true;
       this.loadErr = '';
     }
     try {
-      this.caps = await capabilitiesApi.list();
+      const caps = await capabilitiesApi.list();
+      if (request !== this.request) return;
+      this.caps = caps;
       this.loadErr = '';
       this.loadedOnce = true;
     } catch (e) {
-      if (!background || this.caps.length === 0) this.loadErr = insightsReadError('health', e);
+      if (request === this.request && (!background || this.caps.length === 0)) this.loadErr = insightsReadError('health', e);
     } finally {
-      if (!background) this.loading = false;
+      if (request === this.request) this.loading = false;
     }
   }
 
@@ -93,6 +97,7 @@ class CapabilitiesStore {
   }
 
   resetForTests(): void {
+    this.request++;
     this.caps = [];
     this.loading = true;
     this.loadedOnce = false;
@@ -149,6 +154,11 @@ class InsightsStore {
   private pollVisHandler: (() => void) | null = null;
   private fallbackLoadTimer: ReturnType<typeof setTimeout> | null = null;
   private pollGoneTicks = 0;
+  private reportsRequest = 0;
+  private archiveRevision = 0;
+  private archiveHead: string[] = [];
+  private restoreRequest = 0;
+  private scheduleRequest = 0;
   private indexRequest = 0;
   private routeLookupSeq = 0;
   private routeChecked = new Set<string>();
@@ -157,6 +167,13 @@ class InsightsStore {
     if (this.filter === next) return;
     this.filter = next;
     this.listShown = INSIGHTS_LIST_PAGE;
+  }
+
+  revealReport(index: number): void {
+    if (index < 0) return;
+    if (index >= this.listShown || index < Math.min(this.reports.length, this.listShown) - INSIGHTS_LIST_PAGE) {
+      this.listShown = (Math.floor(index / INSIGHTS_LIST_PAGE) + 1) * INSIGHTS_LIST_PAGE;
+    }
   }
 
   private reportRevisionKey(r: InsightReport): string {
@@ -184,45 +201,60 @@ class InsightsStore {
   }
 
   async load(routeKey: string | null = null, forceSpinner = false, refreshSchedule = true): Promise<void> {
+    const request = ++this.reportsRequest;
     const background = !forceSpinner && this.loadedOnce;
     if (!background) {
       this.loading = true;
       this.loadError = null;
     }
-    if (refreshSchedule) void insightsApi
-      .getConfig()
-      .then((c) => {
-        this.schedule = c;
-      })
-      .catch(() => {
-        this.schedule = null;
-      });
+    if (refreshSchedule) {
+      const schedule = ++this.scheduleRequest;
+      void insightsApi.getConfig().then(
+        (c) => { if (schedule === this.scheduleRequest) this.schedule = c; },
+        () => { if (schedule === this.scheduleRequest) this.schedule = null; },
+      );
+    }
     try {
       const next = await insightsApi.listReports();
+      if (request !== this.reportsRequest) return;
       this.loadError = null;
-      if (background && this.archiveOffset > next.length) {
-        const freshKeys = new Set(next.map((r) => periodKey(r)));
-        const retainedOlder = this.reports.filter((r) => !freshKeys.has(periodKey(r)));
-        this.reports = [...next, ...retainedOlder];
-        this.archiveOffset = Math.max(this.archiveOffset, next.length);
+      // Page offsets and completed deep-link lookups belong to this
+      // archive snapshot. A shortened or reordered first page resets the tail.
+      this.archiveRevision++;
+      this.loadingMore = false;
+      this.olderError = null;
+      this.routeChecked.clear();
+      this.routeLookupSeq++;
+      this.routeLoadingKey = null;
+      // Preserve an already loaded tail when the only change is newly
+      // published reports at the front. Count them in the next offset.
+      const keys = next.map(r => periodKey(r));
+      const added = keys.indexOf(this.archiveHead[0]);
+      const keepTail = background && this.archiveOffset > this.archiveHead.length &&
+        keys.length >= this.archiveHead.length && added >= 0 &&
+        keys.slice(added).every((key, i) => key === this.archiveHead[i]);
+      this.archiveHead = keys;
+      if (keepTail) {
+        this.archiveOffset += added;
+        this.reports = mergeReportsSorted(this.reports, next);
       } else {
-        this.reports = next;
+        this.reports = mergeReportsSorted([], next);
         this.archiveOffset = next.length;
         this.hasMoreReports = next.length === INSIGHTS_LIST_PAGE;
+        this.listShown = INSIGHTS_LIST_PAGE;
       }
       if (routeKey && !this.reports.some((r) => periodKey(r) === routeKey)) {
-        const linked = await insightsApi.reportStatus(routeKey);
-        if (linked.report) this.reports = mergeReportsSorted(this.reports, [linked.report]);
-      } else {
-        this.reports = mergeReportsSorted([], this.reports);
+        // The archive succeeded. A separate linked report may need its own Retry.
+        await this.ensureRouteReport(routeKey);
+        if (request !== this.reportsRequest) return;
       }
       this.invalidateChangedSummaries(this.reports);
       this.loadedOnce = true;
       void this.loadIndex();
     } catch (e) {
-      if (!background || this.reports.length === 0) this.loadError = insightsReadError('reports', e);
+      if (request === this.reportsRequest && (!background || this.reports.length === 0)) this.loadError = insightsReadError('reports', e);
     } finally {
-      if (!background) this.loading = false;
+      if (request === this.reportsRequest) this.loading = false;
     }
   }
 
@@ -236,26 +268,30 @@ class InsightsStore {
     if (!this.pollRunId) void this.restoreActiveRun();
   }
 
-  async loadOlderReports(shownLen: number, filteredLen: number): Promise<void> {
+  async loadOlderReports(windowEnd: number, filteredLen: number): Promise<void> {
     if (this.loadingMore) return;
-    if (shownLen < filteredLen) {
+    if (windowEnd < filteredLen) {
       this.olderError = null;
-      this.listShown = shownLen + INSIGHTS_LIST_PAGE;
+      this.listShown = windowEnd + INSIGHTS_LIST_PAGE;
       return;
     }
+    const revision = this.archiveRevision;
+    const filter = this.filter;
+    const shown = this.listShown;
     this.loadingMore = true;
     this.olderError = null;
     try {
       const page = await insightsApi.listReports(this.archiveOffset);
+      if (revision !== this.archiveRevision) return;
       this.archiveOffset += page.length;
       this.hasMoreReports = page.length === INSIGHTS_LIST_PAGE;
       this.reports = mergeReportsSorted(this.reports, page);
       this.invalidateChangedSummaries(page);
-      this.listShown += INSIGHTS_LIST_PAGE;
+      if (this.filter === filter && this.listShown === shown) this.listShown = windowEnd + INSIGHTS_LIST_PAGE;
     } catch (e) {
-      this.olderError = loadErrorText(e);
+      if (revision === this.archiveRevision) this.olderError = loadErrorText(e);
     } finally {
-      this.loadingMore = false;
+      if (revision === this.archiveRevision) this.loadingMore = false;
     }
   }
 
@@ -274,7 +310,8 @@ class InsightsStore {
       const linked = await insightsApi.reportStatus(routeKey, true);
       if (seq !== this.routeLookupSeq) return;
       this.routeChecked.add(routeKey);
-      if (linked.report) {
+      // Paging may have loaded a newer copy while this lookup ran.
+      if (linked.report && !this.reports.some(r => periodKey(r) === routeKey)) {
         this.reports = mergeReportsSorted(this.reports, [linked.report]);
       }
     } catch (e) {
@@ -302,6 +339,7 @@ class InsightsStore {
       const rev = this.reportRevisionKey(x);
       const path = x.html_path ? siblingPath(x.html_path, 'summary') : null;
       const read = path ? insightsApi.readText(path) : insightsApi.reportStatus(k, true).then(({ report }) => report?.summary ?? '');
+      this.summaryRevision.set(k, rev);
       this.summaryReads.set(k, read);
       const mine = (): boolean => this.summaryReads.get(k) === read && this.summaryReads.delete(k);
       void read.then(
@@ -313,7 +351,6 @@ class InsightsStore {
             this.summaryError = rest;
           }
           const val = text.trim() ? text : x.summary;
-          this.summaryRevision.set(k, rev);
           this.fullMdMap.set(k, val);
           this.fullMd[k] = val;
         },
@@ -340,24 +377,27 @@ class InsightsStore {
     const request = ++this.indexRequest;
     const html = this.reports.find((r) => r.html_path)?.html_path;
     const path = html ? indexPathFrom(html) : null;
-    if (!path) return;
     try {
-      const next = parseIndex(JSON.parse(await insightsApi.readText(path)));
+      const next = parseIndex(path ? JSON.parse(await insightsApi.readText(path)) : null);
       if (request === this.indexRequest) this.index = next;
     } catch {
-      /* KPIs fall back to summaries */
+      if (request === this.indexRequest) this.index = parseIndex(null); // Fall back to summaries.
     }
   }
 
   private pollGen = 0;
 
   async restoreActiveRun(): Promise<void> {
+    const gen = this.pollGen;
+    const request = ++this.restoreRequest;
     try {
       const runs = await insightsApi.activeRuns();
       const r = runs[runs.length - 1];
-      if (!r || this.pollRunId) return;
+      if (!r || this.pollRunId || this.running || gen !== this.pollGen || request !== this.restoreRequest) return;
       this.pollGen++;
       this.pollRunId = r.run_id;
+      this.runFailKind = null;
+      this.runFailReason = this.endedRunId = this.pollError = null;
       this.pollGoneTicks = 0;
       this.pollReportKey = r.report_key;
       this.reportBeforeRun = r.report_revision;
@@ -387,10 +427,11 @@ class InsightsStore {
       'Stop generating this insights report? The agent session is ended; nothing already published is removed.',
       { title: 'Stop insights run', danger: true, confirmLabel: 'Stop run' },
     );
-    if (!ok) return;
+    if (!ok || this.pollRunId !== id || this.stoppingRun) return;
     this.stoppingRun = true;
     try {
       await insightsApi.cancelRun(id);
+      if (this.pollRunId !== id) return;
       // UX #118: invalidate any in-flight poll tick for the stopped run.
       this.pollGen++;
       this.clearPollTimers();
@@ -531,7 +572,9 @@ class InsightsStore {
         toasts.info('No activity in period', 'No agent sessions were found for this period.');
         return;
       }
-      if (!ready && this.pollRunId === runId) {
+      // A completed agent disappears from activeRuns too. Only a successful
+      // report-status check can count as evidence it ended without publishing.
+      if (!ready && !tickError && this.pollRunId === runId) {
         try {
           const active = await insightsApi.activeRuns();
           if (gen !== this.pollGen || this.pollRunId !== runId) return;
@@ -584,6 +627,9 @@ class InsightsStore {
     if (this.fallbackLoadTimer) clearTimeout(this.fallbackLoadTimer);
     this.fallbackLoadTimer = null;
     this.indexRequest++;
+    this.reportsRequest++;
+    this.archiveRevision++;
+    this.scheduleRequest++;
     this.routeLookupSeq++;
     this.routeChecked.clear();
     this.routeLoadingKey = null;
@@ -595,6 +641,7 @@ class InsightsStore {
     this.loadError = null;
     this.hasMoreReports = false;
     this.archiveOffset = 0;
+    this.archiveHead = [];
     this.loadingMore = false;
     this.olderError = null;
     this.index = { series: [], ledger: new Map() };

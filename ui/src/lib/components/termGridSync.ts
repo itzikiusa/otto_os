@@ -47,11 +47,15 @@ export const DESKTOP_RESIZE_SETTLE_MS = 60;
 export const PHONE_RESIZE_SETTLE_MS = 200;
 export const PHONE_RESIZE_CONFIRM_MS = 150;
 
-/** A phone keyboard animates through many heights: defer local xterm reflow
- *  until the final fit is confirmed. On desktop (`!phone`), resize xterm
- *  immediately on the next rAF so agent panes stay fluid during drags. */
-export function shouldDeferLocalResize(s: { preferDom: boolean; connected: boolean; phone: boolean }): boolean {
-  return s.connected && s.phone;
+/** A pane can briefly collapse as a tab leaves or returns. Halving the
+ * TUI's height in one layout pass can truncate its alternate buffer. Wait
+ * for a repeat measurement in this case, even on a forced adoption. Regular
+ * desktop drags still reflow on rAF with one trailing PTY resize. */
+export const COLLAPSE_CONFIRM_MS = 200;
+export function shouldDeferLocalResize(s: {
+  preferDom: boolean; connected: boolean; phone: boolean; lastRows?: number; rows?: number;
+}): boolean {
+  return s.connected && (s.phone || (s.preferDom && !!s.rows && s.rows * 2 <= (s.lastRows ?? 0)));
 }
 
 /** What one `sendResize` call does (architecture-2-01, the resize half):

@@ -739,8 +739,8 @@ export function parseDesignRoute(parts: string[]): DesignRoute {
 export function titleFromPrompt(prompt: string): string {
   const first = prompt.trim().split(/[\n.!?]/)[0]?.trim() ?? '';
   if (!first) return 'Untitled design';
-  const t = first.charAt(0).toUpperCase() + first.slice(1);
-  return t.length > 60 ? `${t.slice(0, 59).trimEnd()}…` : t;
+  const chars = Array.from(first.charAt(0).toUpperCase() + first.slice(1));
+  return chars.length > 60 ? `${chars.slice(0, 59).join('').trimEnd()}…` : chars.join('');
 }
 
 /** A minimal `otto-brand/1` kit (the Brand Kit page offers richer starter kits

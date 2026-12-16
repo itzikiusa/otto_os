@@ -61,3 +61,17 @@ test('ordinary cursor movement never scans the transcript for prompt history', (
   assert.equal(recallPrompt(key('ArrowUp'), box(''), prompts, st), 'hello');
   assert.equal(reads, 1);
 });
+
+test('↑ preserves user section dividers while cutting the generated context suffix', () => {
+  const prose = 'Compare both\n\n--- Version two ---\nKeep the second implementation';
+  assert.deepEqual(sentPrompts([user('1', prose + '\n\n--- Terminal output: selected ---\nlog')]), [prose]);
+});
+
+test('↑ skips messages made only of terminal, diff or review context', () => {
+  assert.deepEqual(sentPrompts([
+    user('1', 'previous'),
+    user('2', '--- Terminal output: selected ---\nlog'),
+    user('3', '--- Diff context: a.ts ---\n+x'),
+    user('4', '--- Review notes on the diff: file ---\nnotes'),
+  ]), ['previous']);
+});

@@ -45,6 +45,19 @@ const NOTHING_TO_COMMIT_RE = /nothing to commit|no changes|working tree clean/i;
 export class ApiCollectionsSync {
   constructor(private readonly host: CollectionsSyncHost) {}
 
+  /** Folder deletion orphans requests throughout the subtree. */
+  removedFolders(id: Id): Set<Id> {
+    const children = new Map<Id, Id[]>();
+    for (const folder of this.host.collections) {
+      if (!folder.parent_id) continue;
+      if (!children.has(folder.parent_id)) children.set(folder.parent_id, []);
+      children.get(folder.parent_id)!.push(folder.id);
+    }
+    const removed = new Set([id]);
+    for (const parent of removed) for (const child of children.get(parent) ?? []) removed.add(child);
+    return removed;
+  }
+
   /** File reads outlive the import sheet; keep their destination workspace. */
   async importFile(file: Pick<File, 'name' | 'text'>): Promise<void> {
     const current = this.host.workspaceOwner();
@@ -90,19 +103,24 @@ export class ApiCollectionsSync {
     // reload below covers them (see noteClientChanged).
     this.host.bulkWrites++;
     try {
-      const resolvedParents: Id[] = new Array(parsed.requests.length);
-      for (let i = 0; i < parsed.requests.length; i++) {
+      const resolvedParents = new Array<Id | null>(parsed.requests.length).fill(null);
+      requests: for (let i = 0; i < parsed.requests.length; i++) {
         const req = parsed.requests[i];
         let parentId: Id = root.id;
-        let pathKey = '';
+        const path: string[] = [];
         for (const folder of req.folderPath) {
-          pathKey += '/' + folder;
+          path.push(folder);
+          const pathKey = JSON.stringify(path);
           if (!folderCache.has(pathKey)) {
             try {
               folderCache.set(pathKey, (await api.post<ApiCollection>(`${base}/collections`, { name: folder, parent_id: parentId })).id);
-            } catch (e) { note(e); }
+            } catch (e) {
+              // A failed ancestor must never flatten children into its parent.
+              note(e);
+              continue requests;
+            }
           }
-          parentId = folderCache.get(pathKey) ?? parentId;
+          parentId = folderCache.get(pathKey)!;
         }
         resolvedParents[i] = parentId;
       }
@@ -113,7 +131,8 @@ export class ApiCollectionsSync {
         while (cursor < parsed.requests.length) {
           const idx = cursor++;
           const req = parsed.requests[idx];
-          const parentId = resolvedParents[idx] ?? root.id;
+          const parentId = resolvedParents[idx];
+          if (!parentId) continue;
           try {
             await api.post<ApiRequest>(`${base}/requests`, {
               collection_id: parentId, name: req.name, method: req.method, url: req.url,
@@ -135,7 +154,7 @@ export class ApiCollectionsSync {
     if (failed > 0) {
       toasts.error(`Couldn’t import ${plural(failed, 'item')} of “${parsed.name}”`, firstError);
     }
-    if (!quiet) {
+    if (!quiet && !failed) {
       toasts.success('Imported', `${parsed.name} · ${parsed.requests.length} request(s) (${parsed.format})`);
     }
     return { created: true, failed };
@@ -253,7 +272,8 @@ export class ApiCollectionsSync {
         continue;
       }
       try {
-        if ((await this.importParsed(doc, false, targetWid)).created) imported++;
+        const result = await this.importParsed(doc, false, targetWid);
+        if (result.created && !result.failed) imported++;
         else failed++;
       } catch {
         failed++;

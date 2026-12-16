@@ -139,7 +139,7 @@ test('SyncProvidersModal loads diffs with stale-sequence guard and syncs library
       disposed: false,
       skillLabApi: {
         getFile: () => (++getCalls === 1 ? slowLib.promise : fastLib.promise),
-        getProvider: async (p: string) => ({ body: `# ${p} old copy` }),
+        getProvider: async (p: string) => ({ body: putPayload ? '# Fresh library copy' : `# ${p} old copy` }),
         putFile: async (_name: string, body: unknown) => {
           putPayload = body;
           return { files: [], kept_copies: [{ provider: 'claude', backup_path: '/tmp/bak' }] };

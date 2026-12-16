@@ -2140,24 +2140,32 @@ impl VaultEngine {
         if !abs.exists() {
             return Err(Error::NotFound(format!("note {rel}")));
         }
-        let mut dest = Path::new(&v.root_path).join(".trash").join(&rel);
-        if dest.exists() {
-            let stamp = otto_core::new_id();
-            dest = dest.with_file_name(format!(
-                "{}-{stamp}",
-                dest.file_name().unwrap_or_default().to_string_lossy()
-            ));
-        }
+        // Never put a later deletion inside an earlier trashed folder:
+        // restoring that folder would silently take both manifest entries.
+        let entry_id = otto_core::new_id().to_string();
+        let top = rel.split('/').next().unwrap_or(&rel);
+        let stored_path = if Path::new(&v.root_path)
+            .join(".trash")
+            .join(top)
+            .symlink_metadata()
+            .is_ok()
+        {
+            let leaf = rel.rsplit('/').next().unwrap_or(&rel);
+            let name = format!("{leaf}-{entry_id}");
+            if name.len() <= 255 {
+                name
+            } else {
+                entry_id.clone()
+            }
+        } else {
+            rel.clone()
+        };
         // Write the manifest before moving: a crash after the move still leaves
         // the original destination and deletion timestamp recoverable.
         let entry = VaultTrashEntry {
-            id: otto_core::new_id().to_string(),
+            id: entry_id,
             original_path: rel.clone(),
-            stored_path: dest
-                .strip_prefix(Path::new(&v.root_path).join(".trash"))
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
+            stored_path,
             deleted_at: chrono::Utc::now().to_rfc3339(),
             kind: if abs.is_dir() { "dir" } else { "file" }.into(),
         };
@@ -2173,6 +2181,7 @@ impl VaultEngine {
             rustix::fs::RenameFlags::NOREPLACE,
         )
         .map_err(|e| Error::Internal(format!("trash move: {e}")))?;
+        Self::end_autosaves(&v.root_path, &rel);
         let is_dir = entry.kind == "dir";
         let (removed_notes, removed_files) = {
             let guard = state.cache.read().unwrap();
@@ -2438,6 +2447,8 @@ impl VaultEngine {
             crate::created_dirs::remove_created(&created);
             return Err(error);
         }
+        Self::end_autosaves(&root, &from_rel);
+        Self::end_autosaves(&root, &to_rel);
         #[cfg(test)]
         {
             let pause = self.rename_pause.lock().unwrap().take();

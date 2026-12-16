@@ -515,7 +515,7 @@
         message: `Optimized for web from v${head?.seq ?? '?'} (${r.compression})`,
       });
       toasts.success('Saved the web GLB', `${res.artifact.title} — embed it as otto://design/${res.artifact.id}@approved`);
-      opt = null;
+      if (opt?.result === r) opt = null;
     } catch (e) {
       toastError('Couldn’t save the GLB', e);
     } finally {

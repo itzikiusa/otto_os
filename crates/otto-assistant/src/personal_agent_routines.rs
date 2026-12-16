@@ -197,18 +197,29 @@ pub(crate) fn local_tz() -> chrono_tz::Tz {
     })
 }
 
-const DAY_NAMES: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-
 /// Cron day-of-week (0 = Sunday) for a day name or number.
 fn day_num(v: &Value) -> Option<u32> {
     if let Some(n) = v.as_u64() {
         return (n <= 7).then_some((n % 7) as u32);
     }
-    let s = v.as_str()?.trim().to_ascii_lowercase();
-    DAY_NAMES
-        .iter()
-        .position(|d| s.starts_with(d))
-        .map(|i| i as u32)
+    // Match whole names. A prefix would turn "monthly" into Monday and
+    // silently discard the second half of a malformed range.
+    match v
+        .as_str()?
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "sun" | "sunday" => Some(0),
+        "mon" | "monday" => Some(1),
+        "tue" | "tues" | "tuesday" => Some(2),
+        "wed" | "weds" | "wednesday" => Some(3),
+        "thu" | "thur" | "thurs" | "thursday" => Some(4),
+        "fri" | "friday" => Some(5),
+        "sat" | "saturday" => Some(6),
+        _ => None,
+    }
 }
 
 /// Days from `days`: a list (`["sun","thu"]`, `[0,4]`) or a range / alias
@@ -230,25 +241,20 @@ fn days_of(v: &Value) -> Result<Vec<u32>> {
                 "weekdays" | "workdays" => vec![1, 2, 3, 4, 5],
                 "weekend" | "weekends" => vec![0, 6],
                 "everyday" | "daily" | "all" => (0..7).collect(),
-                _ => match s.split_once('-') {
-                    Some((a, b)) => {
-                        let (a, b) = (
-                            day_num(&json!(a)).ok_or_else(bad)?,
-                            day_num(&json!(b)).ok_or_else(bad)?,
-                        );
-                        let mut d = a;
-                        let mut v = vec![d];
-                        while d != b {
-                            d = (d + 1) % 7;
-                            v.push(d);
+                _ => {
+                    let mut days = Vec::new();
+                    for part in s.split(',') {
+                        let (first, last) = part.split_once('-').unwrap_or((part, part));
+                        let mut day = day_num(&json!(first)).ok_or_else(bad)?;
+                        let end = day_num(&json!(last)).ok_or_else(bad)?;
+                        days.push(day);
+                        while day != end {
+                            day = (day + 1) % 7;
+                            days.push(day);
                         }
-                        v
                     }
-                    None => s
-                        .split(',')
-                        .map(|d| day_num(&json!(d)).ok_or_else(bad))
-                        .collect::<Result<_>>()?,
-                },
+                    days
+                }
             }
         }
         _ => return Err(bad()),
@@ -269,7 +275,11 @@ pub fn normalize_schedule(spec: &Value) -> Result<Value> {
     if !matches!(cadence, "days" | "weekdays") {
         return Ok(spec.clone());
     }
-    let at = spec.get("at").and_then(Value::as_str).unwrap_or("09:00");
+    let at = match spec.get("at") {
+        None => "09:00",
+        Some(Value::String(at)) => at.as_str(),
+        Some(_) => return Err(Error::Invalid("schedule.at must be HH:MM".into())),
+    };
     let (h, m) = at
         .split_once(':')
         .and_then(|(h, m)| Some((h.trim().parse::<u32>().ok()?, m.trim().parse::<u32>().ok()?)))
@@ -705,27 +715,41 @@ pub async fn update(
         destination = Some(delivery);
         directive = Some(text);
     }
-    let cadence_changed = spec.is_some() || req.timezone.is_some();
-    let resumed = !cur.enabled && req.enabled == Some(true);
-    let updated = repo
-        .update_schedule(
-            id,
-            AgentSchedulePatch {
-                schedule: spec,
-                timezone: req.timezone,
-                directive,
-                enabled: req.enabled,
-                rearm_at: (cadence_changed || resumed).then(|| Utc::now().to_rfc3339()),
-                reset_once: cadence_changed,
-                permission: req.permission,
-                delivery: destination,
-                expected_admission_generation: Some(cur.admission_generation),
-            },
-        )
-        .await?;
+    let mut patch = routine_patch(&cur, req, spec);
+    patch.directive = directive;
+    patch.delivery = destination;
+    let updated = repo.update_schedule(id, patch).await?;
     crate::personal_agent_admin::refresh_next_run_inner(&repo, &updated).await;
     pa_engine::emit_changed(ctx, &agent.workspace_id, &agent.id, "schedules");
     Ok(routine_view(agent, &repo.get_schedule(id).await?))
+}
+
+fn routine_patch(
+    cur: &PersonalAgentSchedule,
+    req: RoutineIn,
+    spec: Option<Value>,
+) -> AgentSchedulePatch {
+    // Like the REST editor, compare the normalized schedule to the stored
+    // one. An agent may echo the whole schedule while editing the directive.
+    let rearm = otto_core::cadence::rearms(
+        cur.enabled,
+        req.enabled,
+        &cur.schedule,
+        spec.as_ref(),
+        &cur.timezone,
+        req.timezone.as_deref(),
+    );
+    let reset_once = otto_core::cadence::rearms_once(&cur.schedule, spec.as_ref());
+    AgentSchedulePatch {
+        schedule: spec,
+        timezone: req.timezone,
+        enabled: req.enabled,
+        rearm_at: (rearm || reset_once).then(|| Utc::now().to_rfc3339()),
+        reset_once,
+        permission: req.permission,
+        expected_admission_generation: Some(cur.admission_generation),
+        ..Default::default()
+    }
 }
 
 fn slack_as_me_channel(directive: &str) -> Option<String> {
@@ -847,6 +871,33 @@ pub async fn undo_instructions(ctx: &dyn AssistantCtx, agent: &PersonalAgent) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routine_days_never_silently_expand_or_drop_parts_of_a_list() {
+        let days = |v: Value| normalize_schedule(&json!({"cadence":"days","days":v}));
+        for invalid in [json!("monthly"), json!(["mon-fri"]), json!("tue-thu-sat")] {
+            assert!(days(invalid).is_err());
+        }
+        assert_eq!(
+            days(json!("mon,wed-fri")).unwrap()["expr"],
+            "0 9 * * 1,3,4,5"
+        );
+        assert_eq!(
+            days(json!("fri-mon,wed")).unwrap()["expr"],
+            "0 9 * * 0,1,3,5,6"
+        );
+    }
+
+    #[test]
+    fn malformed_routine_time_cannot_silently_schedule_a_morning_run() {
+        for at in [json!(9), json!(false), json!({"hour": 15})] {
+            assert!(normalize_schedule(&json!({"cadence":"weekdays","at":at})).is_err());
+        }
+        assert_eq!(
+            normalize_schedule(&json!({"cadence":"weekdays"})).unwrap()["expr"],
+            "0 9 * * 1,2,3,4,5"
+        );
+    }
 
     #[test]
     fn weekday_routines_become_crons_on_the_right_days() {
@@ -1004,6 +1055,77 @@ mod tests {
             "created_at": "2026-11-12T00:00:00Z", "updated_at": "2026-11-12T00:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn routine_edit_preserves_the_fired_cursor_until_retimed() {
+        let pool = otto_state::db::test_pool().await;
+        sqlx::query(
+            "INSERT INTO workspaces (id, name, root_path, created_at) \
+             VALUES ('ws', 'ws', '/tmp/ws', '2026-10-16T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = otto_state::PersonalAgentsRepo::new(pool.clone());
+        let agent = repo
+            .create(otto_state::NewPersonalAgent::defaults(
+                "ws".into(),
+                "Agent".into(),
+            ))
+            .await
+            .unwrap();
+        let once = json!({"cadence":"once","run_at":"2026-11-01T01:30:42-05:00"});
+        let s = repo
+            .create_schedule(NewAgentSchedule {
+                agent_id: agent.id,
+                schedule: once.clone(),
+                timezone: "America/New_York".into(),
+                directive: "Recap".into(),
+                enabled: false,
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE personal_agent_schedules SET last_run_at = ? WHERE id = ?")
+            .bind("2026-11-01T06:31:00Z")
+            .bind(&s.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cur = repo.get_schedule(&s.id).await.unwrap();
+        let resume = RoutineIn {
+            enabled: Some(true),
+            timezone: Some(cur.timezone.clone()),
+            ..Default::default()
+        };
+        let patch = routine_patch(&cur, resume, Some(once));
+        let resumed = repo.update_schedule(&s.id, patch).await.unwrap();
+        assert!(resumed.enabled);
+        assert_eq!(resumed.last_run_at.as_deref(), Some("2026-11-01T06:31:00Z"));
+
+        let later = json!({"cadence":"once","run_at":"2026-11-02T01:30:42-05:00"});
+        let patch = routine_patch(&resumed, RoutineIn::default(), Some(later));
+        assert!(repo
+            .update_schedule(&s.id, patch)
+            .await
+            .unwrap()
+            .last_run_at
+            .is_none());
+    }
+
+    #[test]
+    fn resending_normalized_days_does_not_postpone_the_next_occurrence() {
+        let mut cur = stored("Recap", None);
+        cur.schedule = json!({"cadence":"cron","expr":"0 9 * * 1,2"});
+        let days = normalize_schedule(&json!({"cadence":"days","days":["tue","mon"],"at":"09:00"}))
+            .unwrap();
+        let req = RoutineIn {
+            timezone: Some(cur.timezone.clone()),
+            ..Default::default()
+        };
+        let patch = routine_patch(&cur, req, Some(days));
+        assert!(patch.rearm_at.is_none());
+        assert!(!patch.reset_once);
     }
 
     #[test]

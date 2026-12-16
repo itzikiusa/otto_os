@@ -156,7 +156,7 @@
     pick(selectedId === hit.id ? null : hit);
   }
 
-  function prepare(message: string, targetWorkspaceId: string, attachments: readonly PromptImage[] = []): ((dir: string) => Promise<boolean>) | null {
+  function prepare(message: string, targetWorkspaceId: string, attachments: readonly PromptImage[] = [], current: () => boolean = () => true): ((dir: string) => Promise<boolean>) | null {
     const p = selected;
     if (!p || !check(message)) return null;
     const prompt = stripShortcut(message, p.shortcut);
@@ -180,14 +180,14 @@
           config_override,
           ...(attachments.length ? { attachments: attachments.map(({ mime, data_base64, name }) => ({ mime, data_base64, name })) } : {}),
         });
-        if (selectedId === p.id) pick(null);
+        if (current() && selectedId === p.id) pick(null);
         const sid = snap.run.root_session_id;
         if (sid) await runtimeThreads.loadOne(sid).catch(() => undefined);
         const phone = viewport.isPhone || viewport.isShort;
         setTimeout(() => {
           // Only take over navigation if this draft stage is still mounted,
           // active, and on the workspace + folder the flow started from.
-          if (!mounted || !threads.newDraftMode || workspaceId !== targetWorkspaceId || (draftKey ?? threads.stageCwd) !== startKey) return;
+          if (!mounted || !current() || !threads.newDraftMode || workspaceId !== targetWorkspaceId || (draftKey ?? threads.stageCwd) !== startKey) return;
           if (sid) threads.selectThread(sid);
           if (!phone) threads.setInspectorTab('flow');
         });

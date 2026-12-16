@@ -34,7 +34,9 @@
   import { loadErrorText } from '../../lib/loadError';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import SkillDetail, { type DetailTab } from './SkillDetail.svelte';
-  import NewSkillModal from './NewSkillModal.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const NewSkillLazy = lazyComponent(() => import('./NewSkillModal.svelte'));
   import {
     bodyKey,
     categoryCounts,
@@ -77,7 +79,8 @@
   };
   let failedSources = $state<CatalogSource[]>([]);
   let sourceErrorMsg = $state<Record<string, string>>({});
-  let loadSeq = 0;
+  // A partial retry only supersedes the reads it actually repeats.
+  const sourceSeq: Record<CatalogSource, number> = { library: 0, provider: 0, bundled: 0 };
 
   function syncLoadStatus(): void {
     if (failedSources.length === 3 && library.length === 0 && bundled.length === 0 && providerSkills.length === 0) {
@@ -94,44 +97,53 @@
   }
 
   async function loadAll(targets: CatalogSource[] = ALL_SOURCES): Promise<void> {
-    const seq = ++loadSeq;
     loadError = null;
     failedSources = failedSources.filter((s) => !targets.includes(s));
     syncLoadStatus();
+    // On a cold return, a faster bundled response must not pick its first
+    // skill and overwrite a saved library or provider selection.
+    const restoring = loading && !!recallSelection('skills-lab');
     let settledCount = 0;
     const tasks = targets.map(async (src) => {
+      const seq = ++sourceSeq[src];
       try {
         if (src === 'library') {
           const v = await skillLabApi.listLibrary();
-          if (seq !== loadSeq) return;
+          if (seq !== sourceSeq[src]) return;
           library = v;
           skillsLabState.browser.library = v;
         } else if (src === 'bundled') {
           const v = await skillLabApi.listBundled();
-          if (seq !== loadSeq) return;
+          if (seq !== sourceSeq[src]) return;
           bundled = v;
           skillsLabState.browser.bundled = v;
         } else {
           const v = await skillLabApi.listProvider();
-          if (seq !== loadSeq) return;
+          if (seq !== sourceSeq[src]) return;
           providerSkills = v;
           skillsLabState.browser.providerSkills = v;
         }
-        skillsLabState.browser.loaded = true;
-        loading = false;
+        if (!restoring) {
+          skillsLabState.browser.loaded = true;
+          loading = false;
+        }
       } catch (e) {
-        if (seq !== loadSeq) return;
+        if (seq !== sourceSeq[src]) return;
         sourceErrorMsg = { ...sourceErrorMsg, [src]: loadErrorText(e) };
         if (!failedSources.includes(src)) failedSources = [...failedSources, src];
       } finally {
         settledCount += 1;
-        if (seq === loadSeq) {
+        if (seq === sourceSeq[src]) {
           syncLoadStatus();
           if (settledCount === targets.length) loading = false;
         }
       }
     });
     await Promise.all(tasks);
+    if (restoring && targets.length === ALL_SOURCES.length) {
+      skillsLabState.browser.loaded = !loadError;
+      loading = false;
+    }
   }
   let retrying = $state(false);
   async function retryLoad(): Promise<void> {
@@ -356,6 +368,7 @@
     await loadAll();
     const g = groups.find((x) => x.name === s.name);
     if (g && (await confirmLeave())) {
+      if (!shown.some(x => x.name === s.name)) clearFilters();
       select(g, 'library');
       tab = 'edit';
       toasts.success('Skill created', `${s.name} is in your library`);
@@ -365,8 +378,9 @@
   }
 
   async function changed(next?: { name: string; source: VariantSource }): Promise<void> {
+    const name = selName, source = selSource;
     await loadAll();
-    if (next) {
+    if (next && !disposed && !editorDirty && name === selName && source === selSource) {
       selName = next.name;
       selSource = next.source;
     }
@@ -375,7 +389,9 @@
     // Reload FIRST, then clear: the open-on-a-skill effect above re-runs on the
     // cleared selection against the fresh list and lands on a neighbour instead
     // of re-picking the skill that was just deleted (or leaving a blank pane).
+    const name = selName;
     await loadAll();
+    if (disposed || name !== selName || editorDirty) return;
     selName = null;
     phoneDetail = false;
   }
@@ -585,14 +601,15 @@
 </div>
 
 {#if newOpen}
-  <NewSkillModal
-    {bundled}
-    categories={cats.map(([c]) => c).filter((c) => c !== 'uncategorized')}
-    taken={new Set(library.map((l) => l.name))}
-    initial={newTemplate}
-    onclose={() => (newOpen = false)}
-    oncreated={created}
-  />
+  <LazyMount lazy={NewSkillLazy} what="the new skill form" quiet onerror={() => (newOpen = false)}
+    props={{
+      bundled,
+      categories: cats.map(([c]) => c).filter((c) => c !== 'uncategorized'),
+      taken: new Set(library.map((l) => l.name)),
+      initial: newTemplate,
+      onclose: () => (newOpen = false),
+      oncreated: created,
+    }} />
 {/if}
 
 <style>

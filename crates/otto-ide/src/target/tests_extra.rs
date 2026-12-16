@@ -489,3 +489,107 @@ fn local_search_lists_a_file_once_across_overlapping_roots_and_keeps_every_line_
         assert!(resp.items.iter().all(|i| i.path.ends_with("sub/a.rs")));
     }
 }
+
+#[tokio::test]
+async fn text_search_inline_budget_counts_all_files_once() {
+    let ws = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(ws.path().join(name), "needle\n").unwrap();
+    }
+    let mgr = TargetManager::new();
+    let spec = IdeTargetSpec::local(ws.path().to_string_lossy().into_owned());
+    let target = mgr.resolve_local(&spec, true).unwrap();
+    for regex in [false, true] {
+        for limit in [2, 3, 4] {
+            let hits = mgr
+                .search(
+                    &target,
+                    &IdeSearchReq {
+                        target: spec.clone(),
+                        query: "needle".into(),
+                        mode: IdeSearchMode::Text,
+                        case_sensitive: true,
+                        regex,
+                        whole_word: false,
+                        file_glob: None,
+                        scope_path: None,
+                        limit: Some(limit),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.items.len(), limit.min(3));
+            assert_eq!(hits.truncated, limit < 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_search_uses_document_context_for_multiline_matches_and_anchors() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("a.txt"), "A\n😀B\nC\nB\nC").unwrap();
+    let mgr = TargetManager::new();
+    let spec = IdeTargetSpec::local(ws.path().to_string_lossy().into_owned());
+    let target = mgr.resolve_local(&spec, true).unwrap();
+    for (regex, query, expected) in [
+        (false, "B\nC", vec![(2, 3), (4, 1)]),
+        (true, r"B\nC", vec![(2, 3), (4, 1)]),
+        (true, r"\AB", vec![]),
+        (true, r"C\z", vec![(5, 1)]),
+    ] {
+        let hits = mgr
+            .search(
+                &target,
+                &IdeSearchReq {
+                    target: spec.clone(),
+                    query: query.into(),
+                    mode: IdeSearchMode::Text,
+                    case_sensitive: true,
+                    regex,
+                    whole_word: false,
+                    file_glob: None,
+                    scope_path: None,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap();
+        let positions: Vec<_> = hits
+            .items
+            .iter()
+            .map(|i| (i.line.unwrap(), i.column.unwrap()))
+            .collect();
+        assert_eq!(positions, expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn replace_counts_aliased_paths_once() {
+    let ws = tempfile::tempdir().unwrap();
+    let file = ws.path().join("a.txt");
+    std::fs::write(&file, "before").unwrap();
+    let mgr = TargetManager::new();
+    let spec = IdeTargetSpec::local(ws.path().to_string_lossy().into_owned());
+    let target = mgr.resolve_local(&spec, true).unwrap();
+    for dry_run in [true, false] {
+        let resp = mgr
+            .replace(
+                &target,
+                &IdeReplaceReq {
+                    target: spec.clone(),
+                    query: "before".into(),
+                    replacement: "after".into(),
+                    paths: Some(vec!["a.txt".into(), file.to_string_lossy().into_owned()]),
+                    dry_run,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (resp.files_changed, resp.replacements, resp.previews.len()),
+            (1, 1, 1)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+}

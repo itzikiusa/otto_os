@@ -102,11 +102,15 @@ impl Tailer {
     /// Start from an already-consumed offset (e.g. the caller folded the whole
     /// file first and only wants what appears next).
     pub fn at(path: impl Into<PathBuf>, offset: u64) -> Self {
+        let path = path.into();
+        let last_stamp = std::fs::metadata(&path)
+            .ok()
+            .map(|meta| FileStamp::from_meta(&meta));
         Self {
-            path: path.into(),
+            path,
             offset,
             partial_line: Vec::new(),
-            last_stamp: None,
+            last_stamp,
         }
     }
 
@@ -187,7 +191,6 @@ impl Tailer {
                 Ok(meta) if self.is_unchanged(&meta) => return Ok(out),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    self.last_stamp = None;
                     return Ok(out);
                 }
                 Err(e) => return Err(e),
@@ -196,7 +199,6 @@ impl Tailer {
         let mut f = match std::fs::File::open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.last_stamp = None;
                 return Ok(out);
             }
             Err(e) => return Err(e),
@@ -208,29 +210,28 @@ impl Tailer {
             .last_stamp
             .as_ref()
             .is_some_and(|prev| prev.dev_ino != stamp.dev_ino);
-        if len < self.offset || replaced {
-            // Replaced or truncated: restart from the top.
-            self.offset = 0;
-            self.partial_line.clear();
-            self.last_stamp = None;
-            out.restarted = true;
-        }
-        if len == self.offset {
-            if self.offset == stamp.len {
-                self.last_stamp = Some(stamp);
-            }
+        // Commit a restart only after the read and budget checks succeed.
+        // Otherwise a retry would append the new file to the old fold.
+        out.restarted = len < self.offset || replaced;
+        let offset = if out.restarted { 0 } else { self.offset };
+        if len == offset && !out.restarted {
+            self.last_stamp = Some(stamp);
             return Ok(out);
         }
-        f.seek(SeekFrom::Start(self.offset))?;
-        let remaining = max_bytes.saturating_sub(self.partial_line.len());
-        if len - self.offset > remaining as u64 {
+        f.seek(SeekFrom::Start(offset))?;
+        let remaining = if out.restarted {
+            max_bytes
+        } else {
+            max_bytes.saturating_sub(self.partial_line.len())
+        };
+        if len - offset > remaining as u64 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::OutOfMemory,
                 "transcript tail byte budget",
             ));
         }
         let mut fresh = Vec::new();
-        f.take((len - self.offset).min(remaining.saturating_add(1) as u64))
+        f.take((len - offset).min(remaining.saturating_add(1) as u64))
             .read_to_end(&mut fresh)?;
         if fresh.len() > remaining || memchr::memchr_iter(b'\n', &fresh).count() > max_records {
             return Err(std::io::Error::new(
@@ -240,11 +241,15 @@ impl Tailer {
         }
         // Exact file offset of `buf[0]` (the start of the carried partial line,
         // or the first newly read byte when no partial line was buffered).
-        let buf_base = self.offset.saturating_sub(self.partial_line.len() as u64);
+        if out.restarted {
+            self.partial_line.clear();
+        }
+        let buf_base = offset.saturating_sub(self.partial_line.len() as u64);
         // The offset tracks every byte READ; the partial line is carried in
         // memory, not re-read.
-        self.offset += fresh.len() as u64;
-        self.last_stamp = (self.offset == stamp.len).then_some(stamp);
+        self.offset = offset + fresh.len() as u64;
+        // Keep identity on prefix reads too. is_unchanged also checks offset.
+        self.last_stamp = Some(stamp);
         let mut buf = std::mem::take(&mut self.partial_line);
         buf.extend_from_slice(&fresh);
         match memchr::memrchr(b'\n', &buf) {
@@ -292,6 +297,56 @@ impl Tailer {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    #[cfg(unix)]
+    fn replacement_after_admitted_prefix_restarts_even_across_a_missing_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("original");
+        for (i, cut) in [3, 5].into_iter().enumerate() {
+            std::fs::write(&p, b"{}\n{}").unwrap();
+            let mut t = Tailer::new(&p);
+            assert_eq!(t.poll_up_to(cut, 10).unwrap().records.len(), 1);
+            std::fs::rename(&p, dir.path().join(i.to_string())).unwrap();
+            if i == 1 {
+                assert!(t.poll().unwrap().records.is_empty());
+            }
+            std::fs::write(&p, b"32\n42\n").unwrap();
+            let d = t.poll().unwrap();
+            assert!(d.restarted, "cut at {cut}");
+            assert_eq!(d.records, vec![Value::from(32), Value::from(42)]);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn replacement_before_first_poll_after_refold_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("original");
+        std::fs::write(&p, b"{}\n").unwrap();
+        let mut t = Tailer::at(&p, 3);
+        std::fs::rename(&p, dir.path().join("old")).unwrap();
+        std::fs::write(&p, b"42\n").unwrap();
+        let d = t.poll().unwrap();
+        assert!(d.restarted);
+        assert_eq!(d.records, vec![Value::from(42)]);
+    }
+
+    #[test]
+    fn rejected_truncation_keeps_restart_signal_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("original");
+        std::fs::write(&p, b"{}\n{}").unwrap();
+        let mut t = Tailer::new(&p);
+        t.poll().unwrap();
+        std::fs::write(&p, b"42\n").unwrap();
+        assert!(t.poll_limited(2, 10).is_err());
+        assert_eq!(t.offset, 5);
+        assert_eq!(t.partial_line, b"{}");
+        let d = t.poll().unwrap();
+        assert!(d.restarted);
+        assert_eq!(d.records, vec![Value::from(42)]);
+    }
 
     #[test]
     fn admitted_prefix_defers_concurrent_append_without_skipping_it() {

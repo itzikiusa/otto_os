@@ -60,35 +60,38 @@
   const agentsLoadError = $derived(agentStateWs === wsId ? personalAgents.agentsError : null);
   // Tasks and routines have independent reads. A task alone isn't cached routine data.
   const hasCachedRoutine = $derived(upcoming.some((item) => item.kind === 'routine'));
-  const active = $derived(countActiveAutomations(tasks, agentsLoadError ? [] : wsAgents, personalAgents.schedulesByAgent));
+  const active = $derived(countActiveAutomations(scheduledTasks.listError ? [] : tasks, agentsLoadError ? [] : wsAgents, personalAgents.schedulesByAgent));
 
   async function pauseAll(): Promise<void> {
-    if (pausingAll || active.total === 0) return;
+    if (pausingAll || scheduledTasks.loadingList || active.total === 0) return;
     // Freeze exactly the scope we're confirming, even if a retry lands while the dialog is open.
     const id = wsId;
     const tasksOnly = !!agentsLoadError;
-    const taskIds = tasks.filter((t) => t.enabled).map((t) => t.id);
+    const agentsOnly = !!scheduledTasks.listError;
+    const taskIds = agentsOnly ? [] : tasks.filter((t) => t.enabled).map((t) => t.id);
     const agentIds = tasksOnly ? [] : wsAgents.filter((a) => a.enabled).map((a) => a.id);
     const parts: string[] = [];
     if (active.tasks > 0) parts.push(`${active.tasks} scheduled ${active.tasks === 1 ? 'task' : 'tasks'}`);
     if (active.agents > 0) parts.push(`${active.agents} personal ${active.agents === 1 ? 'agent' : 'agents'}`);
-    const ok = await confirmer.ask(
-      `Pause ${parts.join(' and ')} in this workspace? ${tasksOnly ? 'Personal agents couldn’t be loaded and are not included.' : 'Scheduled runs and agent routines will stop firing until you resume them individually.'}`,
-      { title: tasksOnly ? 'Pause scheduled tasks?' : 'Pause all automations?', confirmLabel: tasksOnly ? 'Pause tasks' : 'Pause all', danger: true },
-    );
-    if (!ok || id !== wsId) return;
     pausingAll = true;
-    // Every write is tried (one failure must not hide the rest), then the
-    // task list reloads ONCE; agents update in place from each PATCH reply.
-    const results = await Promise.allSettled([
-      ...taskIds.map((taskId) => scheduledTasksApi.update(taskId, { enabled: false })),
-      ...agentIds.map((agentId) => personalAgents.update(agentId, { enabled: false })),
-    ]);
-    if (id && id === wsId) void scheduledTasks.loadList(id);
-    pausingAll = false;
-    const failed = results.filter((r) => r.status === 'rejected').length;
-    if (failed === 0) toasts.success(tasksOnly ? 'Paused scheduled tasks' : 'Paused all automations', `${results.length} paused.`);
-    else toasts.error(`${failed} of ${results.length} couldn’t be paused`, 'They are still enabled. Try again, or pause them one by one.');
+    try {
+      const ok = await confirmer.ask(
+        `Pause ${parts.join(' and ')} in this workspace? ${tasksOnly ? 'Personal agents couldn’t be loaded and are not included.' : agentsOnly ? 'Scheduled tasks couldn’t be loaded and are not included.' : 'Scheduled runs and agent routines will stop firing until you resume them individually.'}`,
+        { title: tasksOnly ? 'Pause scheduled tasks?' : agentsOnly ? 'Pause personal agents?' : 'Pause all automations?', confirmLabel: tasksOnly ? 'Pause tasks' : agentsOnly ? 'Pause agents' : 'Pause all', danger: true },
+      );
+      if (!ok || id !== wsId) return;
+      // Every write is tried (one failure must not hide the rest), then the
+      // task list reloads ONCE; agents update in place from each PATCH reply.
+      const results = await Promise.allSettled([
+        ...taskIds.map((taskId) => scheduledTasksApi.update(taskId, { enabled: false })),
+        ...agentIds.map((agentId) => personalAgents.update(agentId, { enabled: false })),
+      ]);
+      if (id && id === wsId) void scheduledTasks.loadList(id);
+      if (id !== wsId) return;
+      const failed = results.filter((r) => r.status === 'rejected').length;
+      if (failed === 0) toasts.success(tasksOnly ? 'Paused scheduled tasks' : agentsOnly ? 'Paused personal agents' : 'Paused all automations', `${results.length} paused.`);
+      else toasts.error(`${failed} of ${results.length} couldn’t be paused`, 'They are still enabled. Try again, or pause them one by one.');
+    } finally { pausingAll = false; }
   }
   function openItem(item: (typeof upcoming)[number]): void {
     if (item.kind === 'task') onopentask(item.id.slice('task:'.length));
@@ -109,12 +112,12 @@
         <button
           type="button"
           class="btn small danger"
-          disabled={pausingAll || agentState === 'loading' || personalAgents.loadingAgents}
+          disabled={pausingAll || scheduledTasks.loadingList || agentState === 'loading' || personalAgents.loadingAgents}
           onclick={() => void pauseAll()}
-          title={agentsLoadError ? 'Pause every enabled scheduled task in this workspace' : 'Pause every enabled scheduled task and personal agent in this workspace'}
+          title={agentsLoadError ? 'Pause every enabled scheduled task in this workspace' : scheduledTasks.listError ? 'Pause every enabled personal agent in this workspace' : 'Pause every enabled scheduled task and personal agent in this workspace'}
           data-testid="pause-all-automations"
         >
-          <Icon name="pause" size={12} /> {pausingAll ? 'Pausing…' : agentsLoadError ? 'Pause scheduled tasks…' : 'Pause all automations…'}
+          <Icon name="pause" size={12} /> {pausingAll ? 'Pausing…' : agentsLoadError ? 'Pause scheduled tasks…' : scheduledTasks.listError ? 'Pause personal agents…' : 'Pause all automations…'}
         </button>
       {/if}
     </div>

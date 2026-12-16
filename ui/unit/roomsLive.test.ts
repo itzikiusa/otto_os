@@ -33,7 +33,9 @@ const ev = (m: Msg) => ({ type: 'agent_room_message', workspace_id: 'w', room_id
 
 test('closed Rooms view: an event bumps activity and fetches nothing', () => {
   const { store, calls } = setup();
+  const original = store.rooms;
   store.applyRoomEvent(ev(msg('m2')));
+  assert.notEqual(store.rooms, original, 'a raw Svelte list only publishes on replacement');
   assert.equal(store.rooms[0].message_count, 2);
   assert.equal(store.rooms[0].last_message_at, 't-m2');
   assert.deepEqual(calls, []);
@@ -82,4 +84,30 @@ test('unmount evicts all but the selected room; a resync re-reads the tail', asy
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(calls, ['before:r1']);
   again();
+});
+
+test('a message arriving during the first tail load is not lost', async () => {
+  const { store, setTail } = setup();
+  const release = store.watchRooms();
+  store.setActiveRoom('r1');
+  setTail([msg('m1')]);
+  const opened = store.loadMessages('r1');
+  setTail([msg('m1'), msg('m2')]);
+  store.applyRoomEvent(ev(msg('m2')));
+  await opened;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(store.messagesByRoom.r1.map((m: Msg) => m.id), ['m1', 'm2']);
+  release();
+});
+
+test('late feed loads cannot resurrect an evicted room', async () => {
+  const { store, setTail } = setup();
+  const release = store.watchRooms();
+  setTail([msg('m1')]);
+  const loading = store.loadMessages('r1');
+  store.setActiveRoom('r2');
+  release();
+  await loading;
+  assert.equal(store.messagesByRoom.r1, undefined);
+  assert.ok(!store.messagesLoading.r1);
 });

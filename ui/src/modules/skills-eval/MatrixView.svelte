@@ -1,8 +1,6 @@
 <script lang="ts">
-  // Eval-lab matrix: provider × skill × prompt comparison. A left list of
-  // matrices (+ a "New matrix" form), and a grid of scored cells for the
-  // selected matrix — one row per prompt, one column per provider·skill pair,
-  // the highest-scoring cell in each row highlighted as the winner.
+  // Matrix rows are prompts, columns are provider and skill pairs.
+  import { untrack } from 'svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -36,8 +34,6 @@
   let creating = $state(false);
   /** Phone: the open matrix / New form is pushed over the list. */
   let phoneOpen = $state(false);
-  // The selected matrix's own load: shown inline in the detail pane (a toast
-  // left the pane on the generic "Eval matrix" intro, as if nothing existed).
   let detailError: string | null = $state(null);
   let detailLoading = $state(false);
   let pollError: string | null = $state(null);
@@ -45,8 +41,6 @@
 
   // --- New-matrix form fields --------------------------------------------
   let fName = $state('');
-  // Providers are picked from the live registry (a typo'd free-text name used
-  // to fan out cells that could only fail).
   const providerOpts = $derived(agentProviders());
   let fProviders = $state<string[]>([defaultAgentProvider()]);
   function toggleProvider(p: string): void {
@@ -60,8 +54,8 @@
   // Load the workspace's matrices whenever the active workspace changes.
   let workspaceGen = 0;
   let listGeneration = 0;
-  $effect(() => {
-    const wsId = ws.currentId;
+  let detailGeneration = 0;
+  function switchWorkspace(wsId: string | null): void {
     ++workspaceGen;
     ++listGeneration;
     // A workspace switch drops the previous workspace's open matrix & rail immediately.
@@ -72,14 +66,16 @@
     showForm = false;
     selected = null;
     selectedId = null;
+    fName = fTestCmd = '';
+    fPrompts = [{ label: '', task: '' }];
+    fProviders = [untrack(defaultAgentProvider)];
+    fMode = 'generate';
     fSkills = [];
     phoneOpen = true;
-    if (wsId) {
-      void loadList(wsId);
-    } else {
-      loading = false;
-    }
-  });
+    if (wsId) void loadList(wsId);
+    else loading = false;
+  }
+  $effect(() => switchWorkspace(ws.currentId));
 
   async function loadList(wsId: string): Promise<void> {
     const generation = ++listGeneration;
@@ -100,6 +96,7 @@
 
   async function selectMatrix(id: string, wg = workspaceGen): Promise<void> {
     const wsId = ws.currentId;
+    const request = ++detailGeneration;
     selectedId = id;
     showForm = false;
     phoneOpen = true;
@@ -109,21 +106,22 @@
     detailLoading = true;
     try {
       const m = await skillsEvalApi.getMatrix(id);
-      if (wg !== workspaceGen || ws.currentId !== wsId) return;
+      if (wg !== workspaceGen || ws.currentId !== wsId || request !== detailGeneration) return;
       if (selectedId === id) selected = m;
       syncListEntry(m);
     } catch (e) {
-      if (wg !== workspaceGen || ws.currentId !== wsId) return;
+      if (wg !== workspaceGen || ws.currentId !== wsId || request !== detailGeneration) return;
       if (selectedId === id) detailError = loadErrorText(e);
     } finally {
-      if (wg === workspaceGen && ws.currentId === wsId && selectedId === id) detailLoading = false;
+      if (request === detailGeneration && wg === workspaceGen) detailLoading = false;
     }
   }
 
   /** Leave the form: back to the matrix that was open, else the newest one. */
   function closeForm(): void {
     showForm = false;
-    if (matrices.length > 0) void selectMatrix(matrices[0].id);
+    const id = selectedId ?? matrices[0]?.id;
+    if (id) void selectMatrix(id);
   }
 
   function syncListEntry(m: EvalMatrix): void {
@@ -146,17 +144,19 @@
   });
 
   async function refreshSelected(id: string): Promise<boolean> {
+    if (detailLoading || selectedId !== id || showForm) return true;
+    const request = ++detailGeneration;
     const wg = workspaceGen;
     const wsId = ws.currentId;
     try {
       const m = await skillsEvalApi.getMatrix(id);
-      if (wg !== workspaceGen || ws.currentId !== wsId) return true;
+      if (wg !== workspaceGen || ws.currentId !== wsId || request !== detailGeneration) return true;
       pollError = null;
       if (selectedId === id) selected = m;
       syncListEntry(m);
       return true;
     } catch (e) {
-      if (wg === workspaceGen && ws.currentId === wsId && selectedId === id) {
+      if (wg === workspaceGen && ws.currentId === wsId && request === detailGeneration) {
         pollError = loadErrorText(e);
       }
       return false;
@@ -167,19 +167,19 @@
     if (!selected) return;
     const id = selected.id;
     const workspace = ws.currentId;
-    if (
-      !(await confirmer.ask(`Stop the matrix “${selected.name}”? Cells still running are abandoned; scored cells are kept.`, {
-        title: 'Stop matrix',
-        confirmLabel: 'Stop matrix',
-        danger: true,
-      }))
-    )
-      return;
+    if (!(await confirmer.ask(`Stop the matrix “${selected.name}”? Cells still running are abandoned. Scored cells are kept.`, {
+      title: 'Stop matrix', confirmLabel: 'Stop matrix', danger: true,
+    }))) return;
     try {
       if (workspace !== ws.currentId || selected?.id !== id) return;
       const m = await skillsEvalApi.cancelMatrix(id);
       if (workspace !== ws.currentId) return;
-      if (selected?.id === id) selected = m;
+      if (selectedId === id && !showForm) {
+        ++detailGeneration;
+        detailLoading = false;
+        detailError = pollError = null;
+        selected = m;
+      }
       syncListEntry(m);
     } catch (e) {
       toastError('Couldn’t stop the matrix', e);
@@ -194,8 +194,8 @@
     fPrompts = fPrompts.filter((_, idx) => idx !== i);
   }
   function openForm(): void {
+    ++detailGeneration;
     showForm = true;
-    selectedId = null;
     selected = null;
     phoneOpen = true;
   }
@@ -274,15 +274,17 @@
       iterations: 1,
     };
 
+    const request = detailGeneration;
+    const workspace = workspaceGen;
     creating = true;
     try {
       const m = await skillsEvalApi.createMatrix(wsId, body);
-      if (ws.currentId !== wsId) return;
-      matrices = [m, ...matrices];
-      await selectMatrix(m.id);
+      if (ws.currentId !== wsId || workspace !== workspaceGen) return;
+      matrices = [m, ...matrices.filter(x => x.id !== m.id)];
+      if (showForm && request === detailGeneration) await selectMatrix(m.id);
       toasts.success(
         'Matrix created',
-        fMode === 'generate'
+        body.mode === 'generate'
           ? 'Cells are running selected agents and skills in isolated worktrees.'
           : 'Score-only cells are checking the current working tree (no agents run).',
       );

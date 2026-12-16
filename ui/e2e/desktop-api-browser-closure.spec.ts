@@ -15,12 +15,13 @@ test('phone request tabs name edits and completion reveals the response', async 
   } }));
   await openApiEditor(page);
   await page.getByLabel('Request URL', { exact: true }).fill('https://example.invalid/response');
-  await expect(page.locator('.req-tab-main').first()).toHaveAccessibleName(/unsaved changes/);
-  const close = page.locator('.req-tab-close').first();
+  const active = page.locator('.req-tab.active');
+  await expect(active.locator('.req-tab-main')).toHaveAccessibleName(/unsaved changes/);
+  const close = active.locator('.req-tab-close');
   await expect(close).toHaveAccessibleName(/Close tab .+/);
   expect((await close.boundingBox())!.height).toBeGreaterThanOrEqual(36);
   await page.getByRole('button', { name: 'Send', exact: true }).click();
-  await expect(page.locator('.req-tab-main').first()).toHaveAccessibleName(/last send succeeded/);
+  await expect(active.locator('.req-tab-main')).toHaveAccessibleName(/last send succeeded/);
   await expect(page.locator('.resp-pane')).toBeInViewport();
   await expectNoHorizontalOverflow(page);
 });

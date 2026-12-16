@@ -388,3 +388,30 @@ describe('I2-19 / I2-23 / I2-12 session-scoped state', () => {
     assert.equal(sync.runOutputSeqBase({ output: ['a', 'b'] }), 1);
   });
 });
+
+it('saving environment patches stays on the initiating target during fetch and PUT', async () => {
+  for (const stage of ['get', 'put']) {
+    const host = debugHost({ targetQuery: () => '', projectEnv: null, envState: {} });
+    const switched = { env_vars: [{ key: 'B' }] };
+    const change = () => Object.assign(host, { target: { kind: 'local', root: '/other' }, projectEnv: switched });
+    let writes = 0;
+    const m = modules({
+      get: async () => { if (stage === 'get') change(); return { env: {} }; },
+      put: async () => { writes++; if (stage === 'put') change(); return { env: { env_vars: [] } }; },
+    });
+    assert.equal(await m.ctl.persistEnvironment(host, { env_vars: [{ key: 'A' }] }), false);
+    assert.equal(writes, stage === 'get' ? 0 : 1);
+    assert.equal(host.projectEnv, switched);
+  }
+});
+
+it('a saved run configuration cannot select itself or return for launch after switching projects', async () => {
+  const host = debugHost({ targetQuery: () => '' });
+  const m = modules({
+    post: async () => { host.target = { ...host.target, root: '/other' }; return { config: saved }; },
+    get: async () => ({ env: {}, configs: [] }),
+  });
+  assert.equal(await m.ctl.upsertRunConfig(host, saved), null);
+  assert.equal(host.selectedConfigId, 'current-file');
+  assert.equal(m.target.loadLaunchMemory(host.target).selected, null);
+});

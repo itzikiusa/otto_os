@@ -36,7 +36,6 @@ fn tokenize(input: &str) -> Vec<String> {
             // Backslash: line continuation (\<newline>) is dropped; otherwise the
             // next char is taken literally.
             '\\' => {
-                has_token = true;
                 match chars.next() {
                     Some('\n') => {} // line continuation
                     Some('\r') => {
@@ -44,7 +43,10 @@ fn tokenize(input: &str) -> Vec<String> {
                             chars.next();
                         }
                     }
-                    Some(next) => cur.push(next),
+                    Some(next) => {
+                        has_token = true;
+                        cur.push(next);
+                    }
                     None => {}
                 }
             }
@@ -67,6 +69,9 @@ fn tokenize(input: &str) -> Vec<String> {
                         '\\' => match chars.next() {
                             Some(e @ ('"' | '\\' | '$' | '`')) => cur.push(e),
                             Some('\n') => {}
+                            Some('\r') if chars.peek() == Some(&'\n') => {
+                                chars.next();
+                            }
                             Some(other) => {
                                 cur.push('\\');
                                 cur.push(other);
@@ -240,7 +245,7 @@ fn expand_bundled_short(token: &str) -> Option<Vec<String>> {
     // `split_attached_short`.
     let mut chars = body.char_indices();
     let (_, first) = chars.next()?;
-    if is_short_value_char(first) {
+    if is_short_value_char(first) || chars.as_str().is_empty() {
         return None;
     }
     let mut out = Vec::new();
@@ -314,7 +319,9 @@ fn form_field(arg: &str, literal: bool) -> Option<Value> {
         if let Some(path) = value.strip_prefix('@') {
             let path = path.split(';').next().unwrap_or(path).trim_matches('"');
             let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
-            return Some(json!({ "key": key, "type": "file", "value": "", "filename": filename }));
+            return Some(
+                json!({ "key": key, "type": "file", "value": "", "filename": filename, "missing_content": true }),
+            );
         }
     }
     Some(json!({ "key": key, "type": "text", "value": value }))
@@ -324,21 +331,14 @@ fn form_field(arg: &str, literal: bool) -> Option<Value> {
 /// continuations and `$'...'`; ignores unknown flags. Returns an `Invalid`
 /// error only when no URL can be found.
 pub fn parse_curl(input: &str) -> Result<ParsedCurl> {
-    let raw_tokens = tokenize(input.trim());
-    let mut tokens = Vec::with_capacity(raw_tokens.len());
-    for tok in raw_tokens {
-        if let Some(expanded) = expand_bundled_short(&tok) {
-            tokens.extend(expanded);
-        } else {
-            tokens.push(tok);
-        }
-    }
-    let mut iter = tokens.iter().peekable();
+    let mut tokens = std::collections::VecDeque::from(tokenize(input.trim()));
 
     let mut method: Option<String> = None;
     let mut url: Option<String> = None;
     let mut headers: Vec<Value> = Vec::new();
     let mut data_parts: Vec<String> = Vec::new();
+    let mut url_query = Vec::new();
+    let mut shortcuts: Vec<(&str, String, usize)> = Vec::new();
     let mut form_fields: Vec<Value> = Vec::new();
     let mut is_urlencoded_data = false; // --data-urlencode used
     let mut is_json_flag = false; // --json used
@@ -349,11 +349,19 @@ pub fn parse_curl(input: &str) -> Result<ParsedCurl> {
     let mut auth: Value = json!({ "type": "none" });
 
     // Skip a leading "curl" token if present.
-    if iter.peek().map(|t| t.as_str()) == Some("curl") {
-        iter.next();
+    if tokens.front().map(String::as_str) == Some("curl") {
+        tokens.pop_front();
     }
 
-    while let Some(tok) = iter.next() {
+    while let Some(tok) = tokens.pop_front() {
+        // A flag argument may itself look like a bundle (e.g. -d '-123').
+        // Expand only when reading an option, never when consuming its value.
+        if let Some(bundle) = expand_bundled_short(&tok) {
+            for part in bundle.into_iter().rev() {
+                tokens.push_front(part);
+            }
+            continue;
+        }
         let t = tok.as_str();
 
         // `--flag=value` splits on the first '='; `-XPOST` splits after the
@@ -374,7 +382,7 @@ pub fn parse_curl(input: &str) -> Result<ParsedCurl> {
             if let Some(v) = inline {
                 Some(v.to_string())
             } else {
-                iter.next().map(|s| s.to_string())
+                tokens.pop_front()
             }
         };
         let mut push_header = |name: &str, value: &str| {
@@ -425,7 +433,13 @@ pub fn parse_curl(input: &str) -> Result<ParsedCurl> {
             "--json" => {
                 if let Some(v) = take_val(inline_val) {
                     is_json_flag = true;
-                    data_parts.push(v);
+                    // curl appends --json fragments verbatim, without the
+                    // form separator used between ordinary --data arguments.
+                    if let Some(previous) = data_parts.last_mut() {
+                        previous.push_str(&v);
+                    } else {
+                        data_parts.push(v);
+                    }
                 }
             }
             "-F" | "--form" | "--form-string" => {
@@ -445,18 +459,26 @@ pub fn parse_curl(input: &str) -> Result<ParsedCurl> {
                     auth = json!({ "type": "bearer", "token": v });
                 }
             }
-            "-A" | "--user-agent" => {
-                if let Some(v) = take_val(inline_val) {
-                    push_header("User-Agent", &v);
+            "-A" | "--user-agent" | "-e" | "--referer" => {
+                if let Some(value) = take_val(inline_val) {
+                    let (key, value) = if matches!(flag, "-e" | "--referer") {
+                        ("Referer", value.trim_end_matches(";auto").to_string())
+                    } else {
+                        ("User-Agent", value)
+                    };
+                    shortcuts.retain(|(k, _, _)| *k != key);
+                    shortcuts.push((key, value, headers.len()));
                 }
             }
-            "-e" | "--referer" => {
+            "--url-query" => {
                 if let Some(v) = take_val(inline_val) {
-                    // `;auto` is curl's own redirect-referer switch, not a value.
-                    let v = v.trim_end_matches(";auto");
-                    if !v.is_empty() {
-                        push_header("Referer", v);
-                    }
+                    // A leading '+' supplies pre-encoded pairs. Otherwise
+                    // curl applies --data-urlencode rules, even on a POST.
+                    let encoded = v
+                        .strip_prefix('+')
+                        .map(str::to_string)
+                        .unwrap_or_else(|| encode_data_urlencode(&v));
+                    url_query.extend(parse_form_pairs(&encoded));
                 }
             }
             // `-b name=value; other=x` is a cookie string; `-b file` reads a
@@ -494,13 +516,27 @@ pub fn parse_curl(input: &str) -> Result<ParsedCurl> {
             // Bare token → the URL (first one wins).
             _ => {
                 if url.is_none() {
-                    url = Some(tok.clone());
+                    url = Some(tok);
                 }
             }
         }
     }
 
     let raw_url = url.ok_or_else(|| Error::Invalid("no URL found in curl command".into()))?;
+
+    // Last option wins, but an explicit header overrides the shortcut
+    // regardless of where the option occurs on the command line.
+    for (key, value, index) in shortcuts.into_iter().rev() {
+        if !value.is_empty()
+            && !headers.iter().any(|h| {
+                h["key"]
+                    .as_str()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(key))
+            })
+        {
+            headers.insert(index, header_entry(key, &value));
+        }
+    }
 
     // Combine data parts. For --data-urlencode each part may be `name=value`.
     let combined_data = data_parts.join("&");
@@ -533,6 +569,8 @@ pub fn parse_curl(input: &str) -> Result<ParsedCurl> {
 
     // Split URL into base + query params.
     let (base_url, mut query) = split_url_query(&raw_url);
+
+    query.extend(url_query);
 
     // Resolve method.
     let method = method.unwrap_or_else(|| {
@@ -626,9 +664,11 @@ fn parse_auth_header(value: &str) -> Value {
 
 /// Split `url?a=1&b=2` into (`url`, `[{key,value,enabled}]`).
 fn split_url_query(raw: &str) -> (String, Vec<Value>) {
-    match raw.split_once('?') {
-        Some((base, qs)) if !qs.is_empty() => (base.to_string(), parse_form_pairs(qs)),
-        Some((base, _)) => (base.to_string(), Vec::new()),
+    // Keep the fragment on the base URL, as the address bar does. The
+    // request builder appends structured query fields before the fragment.
+    let (head, fragment) = raw.split_at(raw.find('#').unwrap_or(raw.len()));
+    match head.split_once('?') {
+        Some((base, qs)) => (format!("{base}{fragment}"), parse_form_pairs(qs)),
         None => (raw.to_string(), Vec::new()),
     }
 }
@@ -696,6 +736,7 @@ fn is_json(s: &str) -> bool {
 /// the saved request.
 pub fn collection_to_openapi(collection: &ApiCollection, requests: &[ApiRequest]) -> Value {
     let mut paths = Map::new();
+    let mut operation_ids = std::collections::HashSet::new();
 
     for req in requests {
         let (path, _host) = url_to_path(&req.url);
@@ -710,7 +751,15 @@ pub fn collection_to_openapi(collection: &ApiCollection, requests: &[ApiRequest]
 
         let mut operation = Map::new();
         operation.insert("summary".into(), json!(req.name));
-        operation.insert("operationId".into(), json!(operation_id(req)));
+        // Slugging folds punctuation, so /a-b and /a_b can collide.
+        let base = operation_id(req);
+        let mut id = base.clone();
+        let mut suffix = 1;
+        while !operation_ids.insert(id.clone()) {
+            suffix += 1;
+            id = format!("{base}_{suffix}");
+        }
+        operation.insert("operationId".into(), Value::String(id));
 
         // Durable extras: request docs become the operation description;
         // settings + GraphQL variables ride along as x-otto extensions.
@@ -734,36 +783,38 @@ pub fn collection_to_openapi(collection: &ApiCollection, requests: &[ApiRequest]
 
         // Parameters: query + headers.
         let mut params: Vec<Value> = Vec::new();
-        for entry in enabled_entries(&req.query) {
-            params.push(json!({
-                "name": entry.0,
-                "in": "query",
-                "required": false,
-                "schema": { "type": "string" },
-                "example": entry.1,
-            }));
-        }
-        for entry in enabled_entries(&req.headers) {
-            // Skip headers OpenAPI manages itself.
-            let lname = entry.0.to_lowercase();
-            if lname == "content-type" || lname == "accept" || lname == "authorization" {
-                continue;
-            }
-            params.push(json!({
-                "name": entry.0,
-                "in": "header",
-                "required": false,
-                "schema": { "type": "string" },
-                "example": entry.1,
-            }));
-        }
+        // The sender appends editor rows to any query already in the
+        // address. OpenAPI allows each parameter name only once per location.
+        let (_, inline) = split_url_query(&req.url);
+        let query = enabled_entries(&Value::Array(inline))
+            .into_iter()
+            .chain(enabled_entries(&req.query));
+        append_parameters(&mut params, "query", query);
+        let mut content_type = None;
+        let headers = enabled_entries(&req.headers)
+            .into_iter()
+            .filter(|(name, value)| {
+                if name.eq_ignore_ascii_case("content-type") {
+                    // Multipart generates its own boundary and ignores this header.
+                    if content_type.is_none() && req.body_mode != "multipart" {
+                        let mime = value.split(';').next().unwrap_or_default().trim();
+                        if mime.contains('/') {
+                            content_type = Some(mime.to_string());
+                        }
+                    }
+                    return false;
+                }
+                !name.eq_ignore_ascii_case("accept") && !name.eq_ignore_ascii_case("authorization")
+            });
+        append_parameters(&mut params, "header", headers);
         if !params.is_empty() {
             operation.insert("parameters".into(), Value::Array(params));
         }
 
         // Request body example from the saved body.
         if !req.body.trim().is_empty() && req.body_mode != "none" {
-            let (media_type, example) = body_example(&req.body_mode, &req.body);
+            let (default_type, example) = body_example(req);
+            let media_type = content_type.unwrap_or(default_type);
             operation.insert(
                 "requestBody".into(),
                 json!({
@@ -800,6 +851,42 @@ pub fn collection_to_openapi(collection: &ApiCollection, requests: &[ApiRequest]
     })
 }
 
+/// The sender appends repeated headers and query rows in order. Represent
+/// each group as one OpenAPI parameter, retaining the first header spelling.
+fn append_parameters(
+    params: &mut Vec<Value>,
+    location: &str,
+    rows: impl Iterator<Item = (String, String)>,
+) {
+    let mut groups = Vec::<(String, Vec<String>)>::new();
+    let mut positions = std::collections::HashMap::new();
+    for (name, value) in rows {
+        let key = if location == "header" {
+            name.to_ascii_lowercase()
+        } else {
+            name.clone()
+        };
+        let index = positions.entry(key).or_insert_with(|| {
+            groups.push((name, Vec::new()));
+            groups.len() - 1
+        });
+        groups[*index].1.push(value);
+    }
+    for (name, values) in groups {
+        let (schema, example) = if values.len() > 1 {
+            (
+                json!({"type":"array","items":{"type":"string"}}),
+                json!(values),
+            )
+        } else {
+            (json!({"type":"string"}), json!(values[0]))
+        };
+        params.push(
+            json!({"name":name, "in":location, "required":false,"schema":schema,"example":example}),
+        );
+    }
+}
+
 /// `[{key,value,enabled}]` → enabled `(key, value)` pairs.
 fn enabled_entries(v: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -822,10 +909,19 @@ fn enabled_entries(v: &Value) -> Vec<(String, String)> {
 
 /// Body example for OpenAPI: returns (media_type, example value). JSON bodies
 /// are parsed into a structured example when possible.
-fn body_example(body_mode: &str, body: &str) -> (String, Value) {
-    match body_mode {
-        "json" | "graphql" => {
-            // GraphQL-over-HTTP requests are JSON-encoded, same as `json`.
+fn body_example(req: &ApiRequest) -> (String, Value) {
+    let body = req.body.as_str();
+    match req.body_mode.as_str() {
+        "graphql" => {
+            let vars =
+                crate::engine::parse_graphql_variables(req.extras.as_ref().unwrap_or(&Value::Null))
+                    .unwrap_or_else(|_| json!({}));
+            (
+                "application/json".into(),
+                json!({"query":body,"variables":vars}),
+            )
+        }
+        "json" => {
             let media = "application/json";
             let example = serde_json::from_str::<Value>(body).unwrap_or_else(|_| json!(body));
             (media.to_string(), example)
@@ -839,33 +935,28 @@ fn body_example(body_mode: &str, body: &str) -> (String, Value) {
 /// the raw string when it isn't a recognisable absolute URL. `{{var}}`
 /// placeholders are preserved.
 fn url_to_path(url: &str) -> (String, String) {
-    let trimmed = url.trim();
-    // Strip scheme.
-    let after_scheme = trimmed
+    // A callback URL in the query is not the operation's scheme or host.
+    let address = url.trim().split(['?', '#']).next().unwrap_or_default();
+    let absolute = address
         .split_once("://")
         .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
-    // Strip query/fragment.
-    let no_query = after_scheme
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(after_scheme);
-    match no_query.split_once('/') {
-        Some((host, rest)) => (format!("/{rest}"), host.to_string()),
-        None => {
-            // No path component.
-            if trimmed.contains("://") {
-                ("/".to_string(), no_query.to_string())
-            } else {
-                // Relative URL — use it verbatim as the path.
-                let p = if no_query.starts_with('/') {
-                    no_query.to_string()
-                } else {
-                    format!("/{no_query}")
-                };
-                (p, String::new())
-            }
-        }
+        .or_else(|| address.strip_prefix("//"));
+    let first = address.split('/').next().unwrap_or_default();
+    if let Some(authority) = absolute.or_else(|| {
+        // The editor also stores URLs with a variable or bare hostname as base.
+        (first.starts_with("{{")
+            || first.contains('.')
+            || first.contains(':')
+            || first == "localhost")
+            .then_some(address)
+    }) {
+        let (host, path) = authority.split_once('/').unwrap_or((authority, ""));
+        (format!("/{path}"), host.to_string())
+    } else {
+        (
+            format!("/{}", address.trim_start_matches('/')),
+            String::new(),
+        )
     }
 }
 
@@ -898,7 +989,7 @@ fn operation_id(req: &ApiRequest) -> String {
 /// Never panics.
 pub fn json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = root;
-    for seg in parse_path_segments(path) {
+    for seg in parse_path_segments(path)? {
         match seg {
             PathSeg::Key(k) => {
                 cur = cur.as_object()?.get(&k)?;
@@ -919,7 +1010,7 @@ enum PathSeg {
 
 /// Tokenize a path string into key/index segments. Tolerant of a leading `$`,
 /// leading/trailing dots and empty fragments.
-fn parse_path_segments(path: &str) -> Vec<PathSeg> {
+fn parse_path_segments(path: &str) -> Option<Vec<PathSeg>> {
     let mut segs = Vec::new();
     let mut chars = path.chars().peekable();
     let mut cur = String::new();
@@ -943,31 +1034,57 @@ fn parse_path_segments(path: &str) -> Vec<PathSeg> {
             '.' => flush(&mut cur, &mut segs),
             '[' => {
                 flush(&mut cur, &mut segs);
-                let mut inner = String::new();
-                for b in chars.by_ref() {
-                    if b == ']' {
-                        break;
-                    }
-                    inner.push(b);
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
                 }
-                let trimmed = inner.trim();
-                // Quoted key: ["k"] or ['k'].
-                if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
-                    || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
-                {
-                    segs.push(PathSeg::Key(trimmed[1..trimmed.len() - 1].to_string()));
-                } else if let Ok(idx) = trimmed.parse::<usize>() {
-                    segs.push(PathSeg::Index(idx));
+                if let Some(quote @ ('"' | '\'')) = chars.peek().copied() {
+                    chars.next();
+                    let mut key = String::new();
+                    loop {
+                        match chars.next()? {
+                            c if c == quote => break,
+                            '\\' => {
+                                let escaped = chars.next()?;
+                                if escaped != quote && escaped != '\\' {
+                                    key.push('\\');
+                                }
+                                key.push(escaped);
+                            }
+                            c => key.push(c),
+                        }
+                    }
+                    if chars.find(|c| !c.is_whitespace())? != ']' {
+                        return None;
+                    }
+                    segs.push(PathSeg::Key(key));
                 } else {
-                    // Unquoted, non-numeric bracket content → treat as a key.
-                    segs.push(PathSeg::Key(trimmed.to_string()));
+                    let mut inner = String::new();
+                    loop {
+                        match chars.next()? {
+                            ']' => break,
+                            c => inner.push(c),
+                        }
+                    }
+                    let trimmed = inner.trim();
+                    if trimmed.is_empty()
+                        || trimmed
+                            .strip_prefix('-')
+                            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        return None;
+                    }
+                    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                        segs.push(PathSeg::Index(trimmed.parse().ok()?));
+                    } else {
+                        segs.push(PathSeg::Key(trimmed.to_string()));
+                    }
                 }
             }
             other => cur.push(other),
         }
     }
     flush(&mut cur, &mut segs);
-    segs
+    Some(segs)
 }
 
 // ===========================================================================
@@ -1074,6 +1191,23 @@ pub fn eval_assertion_with(assertion: &Value, o: &StepOutcome<'_>) -> AssertionR
     let phrase = op_phrase(op);
     let takes_value = !matches!(op, "exists" | "not_exists");
 
+    // A failed transport supplies empty placeholders. A real empty body
+    // or JSON null still counts as present on a successful response.
+    if o.status.is_none() && matches!(kind, "body_text" | "json_path") {
+        return AssertionResult {
+            desc: format!(
+                "{} {phrase}: no response",
+                match kind {
+                    "body_text" => "Body",
+                    _ if path.is_empty() => "$",
+                    _ => path,
+                }
+            ),
+            passed: op == "not_exists",
+            actual: Value::Null,
+        };
+    }
+
     // Fast path for `body_text`: evaluate directly against `o.body_text` (&str)
     // without cloning up to 512 KB into a `Value::String`, and store only a
     // 256-char preview in `AssertionResult.actual`.
@@ -1094,8 +1228,11 @@ pub fn eval_assertion_with(assertion: &Value, o: &StepOutcome<'_>) -> AssertionR
             "eq" => (loose_eq_str(o.body_text, &expected), None),
             "ne" => (!loose_eq_str(o.body_text, &expected), None),
             _ => {
-                let actual_preview = bound_actual(Value::String(o.body_text.to_string()));
-                (compare(&actual_preview, op, &expected), None)
+                // Compare the full scalar. Only the report is abbreviated.
+                (
+                    compare(&Value::String(o.body_text.to_string()), op, &expected),
+                    None,
+                )
             }
         };
         let actual = bound_actual(Value::String(
@@ -1124,7 +1261,7 @@ pub fn eval_assertion_with(assertion: &Value, o: &StepOutcome<'_>) -> AssertionR
         ),
         "duration_ms" => (
             "Response time (ms)".into(),
-            Some(Value::from(o.duration_ms)),
+            o.status.map(|_| Value::from(o.duration_ms)),
             "no response",
         ),
         "json_path" => (
@@ -1276,11 +1413,27 @@ fn regex_matches(actual: &Value, expected: &Value) -> std::result::Result<bool, 
     regex_matches_str(&hay, expected)
 }
 
+/// Resolve integer identifiers before any f64 conversion. Both signed and
+/// unsigned JSON integers fit in i128, as do their decimal string equivalents.
+fn exact_integer(value: &Value) -> Option<i128> {
+    match value {
+        Value::Number(n) => n
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 fn loose_eq_str(a: &str, b: &Value) -> bool {
     if let Value::String(bs) = b {
         if a == bs {
             return true;
         }
+    }
+    if let (Ok(x), Some(y)) = (a.trim().parse::<i128>(), exact_integer(b)) {
+        return x == y;
     }
     if let (Ok(x), Some(y)) = (a.trim().parse::<f64>(), as_number(b)) {
         return (x - y).abs() < f64::EPSILON;
@@ -1303,18 +1456,20 @@ fn actual_label(v: &Value) -> String {
 
 /// Apply a comparison operator between an actual and expected JSON value.
 fn compare(actual: &Value, op: &str, expected: &Value) -> bool {
-    let num = |f: fn(f64, f64) -> bool| match (as_number(actual), as_number(expected)) {
-        (Some(a), Some(b)) => f(a, b),
-        _ => false,
+    let ordering = || {
+        if let (Some(a), Some(b)) = (exact_integer(actual), exact_integer(expected)) {
+            return Some(a.cmp(&b));
+        }
+        as_number(actual)?.partial_cmp(&as_number(expected)?)
     };
     match op {
         "eq" => loose_eq(actual, expected),
         "ne" => !loose_eq(actual, expected),
         "contains" => contains(actual, expected),
-        "lt" => num(|a, b| a < b),
-        "gt" => num(|a, b| a > b),
-        "lte" => num(|a, b| a <= b),
-        "gte" => num(|a, b| a >= b),
+        "lt" => ordering().is_some_and(std::cmp::Ordering::is_lt),
+        "gt" => ordering().is_some_and(std::cmp::Ordering::is_gt),
+        "lte" => ordering().is_some_and(std::cmp::Ordering::is_le),
+        "gte" => ordering().is_some_and(std::cmp::Ordering::is_ge),
         _ => false,
     }
 }
@@ -1324,6 +1479,9 @@ fn compare(actual: &Value, op: &str, expected: &Value) -> bool {
 fn loose_eq(a: &Value, b: &Value) -> bool {
     if a == b {
         return true;
+    }
+    if let (Some(x), Some(y)) = (exact_integer(a), exact_integer(b)) {
+        return x == y;
     }
     if let (Some(x), Some(y)) = (as_number(a), as_number(b)) {
         return (x - y).abs() < f64::EPSILON;
@@ -1390,6 +1548,128 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn curl_continuations_do_not_supply_empty_arguments() {
+        for line_break in ["\n", "\r\n"] {
+            let command = format!(
+                "curl \\{line_break}  -H \\{line_break}  'X-Test: ok' https://example.test"
+            );
+            let p = parse_curl(&command).unwrap();
+            assert_eq!(p.url, "https://example.test");
+            assert_eq!(keys(&p.headers), vec![("X-Test".into(), "ok".into())]);
+        }
+        assert_eq!(tokenize("curl '' url"), ["curl", "", "url"]);
+    }
+
+    #[test]
+    fn curl_query_keeps_the_fragment_off_the_wire() {
+        let p = parse_curl("curl 'https://example.test/a?q=x%23y#tab?secret=1&more=2'").unwrap();
+        assert_eq!(keys(&p.query), vec![("q".into(), "x#y".into())]);
+        assert_eq!(p.url, "https://example.test/a#tab?secret=1&more=2");
+        let p = parse_curl("curl 'https://example.test/#anchor?q=1'").unwrap();
+        assert!(keys(&p.query).is_empty());
+    }
+
+    #[test]
+    fn curl_json_pieces_do_not_acquire_form_separators() {
+        let p = parse_curl(r#"curl --json '{"a":' --json '1}' https://example.test/"#).unwrap();
+        assert_eq!(p.body, r#"{"a":1}"#);
+        let p = parse_curl("curl -d a -d b https://example.test/").unwrap();
+        assert_eq!(p.body, "a&b");
+    }
+
+    #[test]
+    fn curl_keeps_dash_prefixed_argument_values_intact() {
+        assert!(expand_bundled_short("-é").is_none());
+        let p = parse_curl("curl -sSLd '-123' -A '-XPOST' https://example.test").unwrap();
+        assert_eq!(p.body, "-123");
+        assert_eq!(p.headers[0]["value"], "-XPOST");
+        assert_eq!(p.url, "https://example.test");
+    }
+
+    #[test]
+    fn curl_preserves_embedded_crlf_continuation_in_double_quotes() {
+        let p = parse_curl("curl -d \"a\\\r\nb\" https://example.test").unwrap();
+        assert_eq!(p.body, "ab");
+    }
+
+    #[test]
+    fn openapi_query_urls_do_not_replace_the_operation_path() {
+        assert_eq!(
+            url_to_path("/items?next=https://api.example/more").0,
+            "/items"
+        );
+        assert_eq!(url_to_path("v1/items#frag").0, "/v1/items");
+        assert_eq!(url_to_path("{{base}}/v1/items").0, "/v1/items");
+        assert_eq!(url_to_path("https://example.test/a?x=1").0, "/a");
+    }
+
+    #[test]
+    fn json_path_quoted_keys_can_include_brackets_and_escaped_quotes() {
+        let body = json!({"a]b": {"q\"": [3]}, "x'y": 4});
+        assert_eq!(json_path(&body, r#"$["a]b"]["q\""][0]"#), Some(&json!(3)));
+        assert_eq!(json_path(&body, r#"['x\'y']"#), Some(&json!(4)));
+    }
+
+    #[test]
+    fn json_path_rejects_incomplete_or_negative_subscripts() {
+        let body = json!({"items":[42], "nested":{"-1":"wrong"}});
+        assert!(json_path(&body, "items[0").is_none());
+        assert!(json_path(&body, "nested[-1]").is_none());
+        assert_eq!(json_path(&body, "nested['-1']"), Some(&json!("wrong")));
+    }
+
+    #[test]
+    fn no_response_has_no_body_root_or_duration() {
+        for kind in ["body_text", "json_path", "duration_ms"] {
+            for (op, passes) in [("exists", false), ("ne", false), ("not_exists", true)] {
+                let a = json!({"kind":kind, "op":op, "value":"data"});
+                let r = eval_assertion(&a, None, 0, &Value::Null);
+                assert_eq!(r.passed, passes);
+                assert_eq!(r.actual, Value::Null);
+            }
+            let a = json!({"kind":kind, "op":"exists"});
+            assert!(eval_assertion(&a, Some(200), 2, &Value::Null).passed);
+        }
+    }
+
+    #[test]
+    fn curl_url_query_orders_fields_without_stealing_url_or_post_body() {
+        let p = parse_curl("curl --url-query 'q=a+b & c' --url-query '+tag=b%2Bc&tag=d' -d payload 'https://example.test/items?id=2#tab'").unwrap();
+        assert_eq!(p.url, "https://example.test/items#tab");
+        assert_eq!(p.body, "payload");
+        assert_eq!(p.method, "POST");
+        assert_eq!(
+            keys(&p.query),
+            vec![
+                ("id".into(), "2".into()),
+                ("q".into(), "a+b & c".into()),
+                ("tag".into(), "b+c".into()),
+                ("tag".into(), "d".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn curl_user_agent_and_referer_obey_explicit_header_precedence() {
+        let p = parse_curl("curl -A first -A last -e old -e new https://example.test").unwrap();
+        assert_eq!(
+            keys(&p.headers),
+            vec![
+                ("User-Agent".into(), "last".into()),
+                ("Referer".into(), "new".into())
+            ]
+        );
+        let p = parse_curl("curl -A first -H 'user-agent: explicit' -H 'Referer: explicit' -e last https://example.test").unwrap();
+        assert_eq!(
+            keys(&p.headers),
+            vec![
+                ("user-agent".into(), "explicit".into()),
+                ("Referer".into(), "explicit".into())
+            ]
+        );
     }
 
     #[test]
@@ -1528,7 +1808,7 @@ mod tests {
         );
         assert_eq!(
             rows[1],
-            json!({"key":"file","type":"file","value":"","filename":"cat.png"})
+            json!({"key":"file","type":"file","value":"","filename":"cat.png","missing_content":true})
         );
         assert_eq!(
             rows[2],
@@ -1594,8 +1874,7 @@ mod tests {
         assert_eq!(p.auth["password"], "pass");
     }
 
-    #[test]
-    fn openapi_builds_paths_and_methods() {
+    fn openapi_fixture() -> (ApiCollection, ApiRequest) {
         use chrono::Utc;
         let col = ApiCollection {
             id: "c1".into(),
@@ -1629,6 +1908,86 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
+
+        (col, req)
+    }
+
+    #[test]
+    fn openapi_uses_the_enabled_content_type() {
+        let (col, req) = openapi_fixture();
+        let mut xml = req;
+        xml.headers = json!([{"key":"Content-Type","value":"text/plain","enabled":false},{"key":"content-type","value":"application/xml; charset=utf-8"}]);
+        xml.body_mode = "raw".into();
+        xml.body = "<item/>".into();
+        let doc = collection_to_openapi(&col, &[xml]);
+        assert_eq!(
+            doc["paths"]["/v1/items"]["post"]["requestBody"]["content"]["application/xml"]
+                ["example"],
+            "<item/>"
+        );
+    }
+
+    #[test]
+    fn openapi_groups_repeated_headers_case_insensitively() {
+        let (col, req) = openapi_fixture();
+        let mut repeated = req;
+        repeated.headers = json!([{"key":"X-Trace","value":"one"},{"key":"x-trace","value":"two"},{"key":"X-Trace","value":"three","enabled":false}]);
+        let doc = collection_to_openapi(&col, &[repeated]);
+        let headers: Vec<_> = doc["paths"]["/v1/items"]["post"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["in"] == "header")
+            .collect();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0]["example"], json!(["one", "two"]));
+    }
+
+    #[test]
+    fn openapi_operation_ids_survive_slug_collisions() {
+        let (col, req) = openapi_fixture();
+        let mut a = req.clone();
+        let mut b = req;
+        a.url = "/a-b".into();
+        b.url = "/a_b".into();
+        let doc = collection_to_openapi(&col, &[a, b]);
+        assert_ne!(
+            doc["paths"]["/a-b"]["post"]["operationId"],
+            doc["paths"]["/a_b"]["post"]["operationId"]
+        );
+    }
+
+    #[test]
+    fn openapi_builds_paths_and_methods() {
+        let (col, req) = openapi_fixture();
+        let mut gql = req.clone();
+        gql.body_mode = "graphql".into();
+        gql.body = "query Get { viewer { name } }".into();
+        gql.extras = Some(json!({"graphql_variables":r#"{"id":42}"#}));
+        let graphql = collection_to_openapi(&col, &[gql]);
+        assert_eq!(
+            graphql["paths"]["/v1/items"]["post"]["requestBody"]["content"]["application/json"]
+                ["example"],
+            json!({"query":"query Get { viewer { name } }", "variables":{"id":42}})
+        );
+
+        let mut filtered = req.clone();
+        filtered.url.push_str("?tag=a&lang=en%2BUS#not-sent");
+        filtered.query =
+            json!([{"key":"tag","value":"b"},{"key":"tag","value":"c","enabled":false}]);
+        let filtered = collection_to_openapi(&col, &[filtered]);
+        let params = filtered["paths"]["/v1/items"]["post"]["parameters"]
+            .as_array()
+            .unwrap();
+        assert!(params
+            .iter()
+            .any(|p| p["name"] == "lang" && p["example"] == "en+US"));
+        assert_eq!(params.iter().filter(|p| p["name"] == "tag").count(), 1);
+        assert_eq!(
+            params.iter().find(|p| p["name"] == "tag").unwrap()["example"],
+            json!(["a", "b"])
+        );
+
         let doc = collection_to_openapi(&col, &[req]);
         assert_eq!(doc["openapi"], "3.0.3");
         assert_eq!(doc["info"]["title"], "Test API");
@@ -1841,6 +2200,49 @@ mod tests {
             &Value::Null,
         );
         assert_eq!(r.desc, "Status code equals 200: no response");
+    }
+
+    #[test]
+    fn assertions_distinguish_neighboring_64_bit_identifiers() {
+        let large = json!({"id":9007199254740993_i64,"ids":[9007199254740993_i64]});
+        let smaller = "9007199254740992";
+        let response = StepOutcome {
+            status: Some(200),
+            duration_ms: 10,
+            body: &large,
+            body_text: "9007199254740993",
+            headers: &Value::Null,
+        };
+        let passes = |kind, path, op| {
+            eval_assertion_with(
+                &json!({"kind":kind,"path":path,"op":op,"value":smaller}),
+                &response,
+            )
+            .passed
+        };
+        assert!(!passes("json_path", "id", "eq"));
+        assert!(passes("json_path", "id", "gt"));
+        assert!(!passes("json_path", "ids", "contains"));
+        assert!(!passes("body_text", "", "eq"));
+        assert!(passes("body_text", "", "gt"));
+    }
+
+    #[test]
+    fn assertions_distinguish_full_numeric_bodies_from_report_previews() {
+        let body = format!("{}12", " ".repeat(MAX_ACTUAL_CHARS + 1));
+        let response = StepOutcome {
+            status: Some(200),
+            duration_ms: 10,
+            body: &Value::Null,
+            body_text: &body,
+            headers: &Value::Null,
+        };
+        let result = eval_assertion_with(
+            &json!({"kind":"body_text", "op":"gt", "value":10}),
+            &response,
+        );
+        assert!(result.passed);
+        assert!(result.actual.as_str().unwrap().ends_with('…'));
     }
 
     #[test]

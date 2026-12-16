@@ -62,7 +62,7 @@
   }
 
   async function applyQuestions(): Promise<void> {
-    if (applying || action.type !== 'add_questions') return;
+    if (applying || applied || action.type !== 'add_questions') return;
     const picked = action.questions.filter((_, i) => isChecked(i));
     if (picked.length === 0) return;
     applying = true;
@@ -72,9 +72,9 @@
         questions: picked,
       });
       createdQuestionIds = result.created_question_ids;
-      await product.loadQuestions();
       applied = true;
-      appliedLabel = `Added ${plural(picked.length, 'question')}`;
+      appliedLabel = `Added ${plural(createdQuestionIds.length, 'question')}`;
+      await product.loadQuestions().catch((e) => toastError('Couldn’t refresh questions', e));
       toasts.success(appliedLabel);
     } catch (e) {
       toastError('Couldn’t add questions', e);
@@ -84,7 +84,7 @@
   }
 
   async function applyNotes(): Promise<void> {
-    if (applying || action.type !== 'add_notes') return;
+    if (applying || applied || action.type !== 'add_notes') return;
     const picked = action.notes.filter((_, i) => isChecked(i));
     if (picked.length === 0) return;
     applying = true;
@@ -94,9 +94,9 @@
         notes: picked,
       });
       createdNoteIds = result.created_note_ids;
-      await product.loadNotes();
       applied = true;
-      appliedLabel = `Added ${plural(picked.length, 'note')}`;
+      appliedLabel = `Added ${plural(createdNoteIds.length, 'note')}`;
+      await product.loadNotes().catch((e) => toastError('Couldn’t refresh notes', e));
       toasts.success(appliedLabel);
     } catch (e) {
       toastError('Couldn’t add notes', e);
@@ -106,24 +106,26 @@
   }
 
   async function undoCreated(): Promise<void> {
-    if (undoing) return;
+    if (undoing || applying) return;
     undoing = true;
+    const questions = createdQuestionIds.length > 0, notes = createdNoteIds.length > 0;
     try {
-      for (const qid of createdQuestionIds) {
-        await api.del(`/product/questions/${qid}`);
+      // A retry must start at the failed DELETE, even if several rows landed.
+      while (createdQuestionIds.length) {
+        await api.del(`/product/questions/${createdQuestionIds[0]}`);
+        createdQuestionIds.shift();
       }
-      for (const nid of createdNoteIds) {
-        await api.del(`/product/notes/${nid}`);
+      while (createdNoteIds.length) {
+        await api.del(`/product/notes/${createdNoteIds[0]}`);
+        createdNoteIds.shift();
       }
-      if (createdQuestionIds.length) await product.loadQuestions();
-      if (createdNoteIds.length) await product.loadNotes();
-      createdQuestionIds = [];
-      createdNoteIds = [];
       applied = false;
       toasts.success('Undone');
     } catch (e) {
       toastError('Couldn’t undo', e);
     } finally {
+      if (questions) await product.loadQuestions().catch((e) => toastError('Couldn’t refresh questions', e));
+      if (notes) await product.loadNotes().catch((e) => toastError('Couldn’t refresh notes', e));
       undoing = false;
     }
   }
@@ -191,7 +193,7 @@
   <div class="action-card applied-row">
     <span class="applied-text"><Icon name="check" size={12} /> {appliedLabel}</span>
     {#if undoApplicable()}
-      <button class="btn small" onclick={() => void undoCreated()} disabled={undoing}>
+      <button class="btn small" onclick={() => void undoCreated()} disabled={undoing || applying}>
         {undoing ? 'Undoing…' : 'Undo'}
       </button>
     {/if}

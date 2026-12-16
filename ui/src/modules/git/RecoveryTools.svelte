@@ -42,6 +42,11 @@
   // svelte-ignore state_referenced_locally
   let onto = $state(initialOnto ?? '');
   let plan = $state<GitInteractivePlan | null>(null);
+  function firstKeptIndex(): number {
+    return plan?.commits.findIndex(c => c.action !== 'drop') ?? -1;
+  }
+  const firstKept = $derived(firstKeptIndex());
+  const invalidFold = $derived(firstKept >= 0 && ['squash', 'fixup'].includes(plan!.commits[firstKept].action));
   let bisect = $state<GitBisectState | null>(null);
   let good = $state(gitBridge.bisectTargets[id]?.good ?? '');
   let bad = $state(gitBridge.bisectTargets[id]?.bad ?? 'HEAD');
@@ -73,7 +78,7 @@
   }
 
   async function run(action: () => Promise<void>): Promise<void> {
-    if (busy) return;
+    if (!alive || busy) return;
     busy = true; error = '';
     try { await action(); }
     catch (e) { if (alive) error = loadErrorText(e); }
@@ -123,6 +128,7 @@
   function inspect(sha: string): void { gitBridge.focusCommit(id, sha); onclose(); }
   async function preview(): Promise<void> {
     await run(async () => {
+      plan = null;
       const result = await api.get<GitInteractivePlan>(`/repos/${id}/rebase/plan?onto=${encodeURIComponent(onto)}`);
       if (alive) plan = result;
     });
@@ -142,7 +148,8 @@
     if (!k) return;
     e.preventDefault();
     if ('action' in k) {
-      if (index > 0 || (k.action !== 'squash' && k.action !== 'fixup')) plan.commits[index].action = k.action;
+      const first = firstKeptIndex();
+      if ((first >= 0 && index > first) || (k.action !== 'squash' && k.action !== 'fixup')) plan.commits[index].action = k.action;
       return;
     }
     move(index, k.move);
@@ -150,7 +157,7 @@
     document.querySelector<HTMLElement>(`[data-plan-row="${index + k.move}"] select`)?.focus();
   }
   async function startRebase(): Promise<void> {
-    if (!plan) return;
+    if (!plan || invalidFold || firstKept < 0) return;
     const snapshot = $state.snapshot(plan);
     const st = git.statusById[id];
     const published = st ? rebasePublishedNote(snapshot.commits.length, st.upstream, st.ahead) : '';
@@ -258,7 +265,7 @@
               <div class="entry" data-plan-row={index}>
                 <span>{index + 1}</span>
                 <select aria-label="Action for {commit.subject}" title="p pick · e edit · s squash · f fixup · ⌥↑/⌥↓ move" bind:value={commit.action} disabled={busy} onkeydown={(e) => planKey(e, index)}>
-                  <option value="pick">Pick</option><option value="edit">Edit</option><option value="squash" disabled={index === 0}>Squash</option><option value="fixup" disabled={index === 0}>Fixup (keep the previous message)</option><option value="drop">Drop</option>
+                  <option value="pick">Pick</option><option value="edit">Edit</option><option value="squash" disabled={firstKept < 0 || index <= firstKept}>Squash</option><option value="fixup" disabled={firstKept < 0 || index <= firstKept}>Fixup (keep the previous message)</option><option value="drop">Drop</option>
                 </select>
                 <div><code>{commit.sha.slice(0, 10)}</code><p>{commit.subject}</p></div>
                 <button
@@ -273,8 +280,8 @@
               </div>
             {/each}
           </div>
-          {#if ['squash', 'fixup'].includes(plan.commits[0]?.action)}<p class="error">The first commit must be Pick, Edit or Drop.</p>{/if}
-          <button class="btn primary" disabled={busy || plan.commits.length === 0 || ['squash', 'fixup'].includes(plan.commits[0]?.action) || plan.commits.every((c) => c.action === 'drop')} onclick={startRebase}>Start rebase…</button>
+          {#if invalidFold}<p class="error">The first commit you keep must be Pick or Edit.</p>{/if}
+          <button class="btn primary" disabled={busy || firstKept < 0 || invalidFold} onclick={startRebase}>Start rebase…</button>
         {/if}
       {/if}
     {:else}

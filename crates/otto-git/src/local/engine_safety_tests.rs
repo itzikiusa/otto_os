@@ -368,3 +368,171 @@ async fn discard_backup_restores_modified_and_untracked_files() {
         "not discarded\n"
     );
 }
+
+#[tokio::test]
+async fn discard_collapsed_folder_roundtrips_through_recovery() {
+    let (_tmp, dir) = repo();
+    let git = LocalGit::new(&dir);
+    std::fs::create_dir_all(dir.join(".github/hooks/deep")).unwrap();
+    std::fs::write(dir.join(".github/tracked"), "keep").unwrap();
+    sh(&dir, &["add", ".github/tracked"]);
+    sh(&dir, &["commit", "-qm", "existing workflow"]);
+    let hook = dir.join(".github/hooks/impeccable.json");
+    let nested = dir.join(".github/hooks/deep/a [b].bin");
+    std::fs::write(&hook, "hook\r\n").unwrap();
+    std::fs::write(&nested, [0, 255, 1]).unwrap();
+    std::fs::create_dir_all(dir.join(".impeccable/surfaces")).unwrap();
+    std::fs::write(dir.join(".impeccable/surfaces/note.md"), "keep").unwrap();
+    let paths = vec![".github/hooks/".to_owned()];
+    let st = git.status().await.unwrap();
+    assert!(st.changes.iter().any(|c| c.path == paths[0]));
+    let sha = git
+        .discard_selected(&paths, false, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!hook.exists() && !nested.exists());
+    assert_eq!(sh(&dir, &["status", "--porcelain"]), "?? .impeccable/");
+    git.stash_apply(&sha).await.unwrap();
+    assert_eq!(std::fs::read(hook).unwrap(), b"hook\r\n");
+    assert_eq!(std::fs::read(nested).unwrap(), [0, 255, 1]);
+}
+
+#[tokio::test]
+async fn discard_folder_keeps_ignored_tracked_staged_and_sibling_files() {
+    for keep_staged in [false, true] {
+        let (_tmp, dir) = repo();
+        let git = LocalGit::new(&dir);
+        for folder in ["app/[id]", "app/i", "app/[id]-other"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("new"), "new").unwrap();
+        }
+        std::fs::write(dir.join(".gitignore"), "*.ignored\n").unwrap();
+        std::fs::write(dir.join("app/[id]/private.ignored"), "keep").unwrap();
+        std::fs::write(dir.join("app/[id]/tracked"), "base").unwrap();
+        sh(&dir, &["add", ".gitignore", "app/[id]/tracked"]);
+        sh(&dir, &["commit", "-qm", "tracked"]);
+        std::fs::write(dir.join("app/[id]/tracked"), "edit").unwrap();
+        std::fs::write(dir.join("app/[id]/staged"), "staged").unwrap();
+        sh(&dir, &["add", "app/[id]/staged"]);
+        let paths = vec!["app/[id]/".to_owned()];
+        git.discard_with(&paths, keep_staged).await.unwrap();
+        assert!(!dir.join("app/[id]/new").exists());
+        assert_eq!(sh(&dir, &["show", ":app/[id]/staged"]), "staged");
+        assert_eq!(
+            std::fs::read(dir.join("app/[id]/tracked")).unwrap(),
+            b"edit"
+        );
+        assert!(dir.join("app/[id]/private.ignored").exists());
+        assert!(dir.join("app/i/new").exists());
+        assert!(dir.join("app/[id]-other/new").exists());
+        assert!(matches!(
+            git.discard_with(&paths, keep_staged).await,
+            Err(Error::Conflict(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn discard_untracked_replacement_preserves_staged_deletion() {
+    let (_tmp, dir) = repo();
+    let git = LocalGit::new(&dir);
+    sh(&dir, &["rm", "a.txt"]);
+    std::fs::write(dir.join("a.txt"), "replacement").unwrap();
+    let sha = git
+        .discard_selected(&["a.txt".into()], true, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!dir.join("a.txt").exists());
+    assert_eq!(sh(&dir, &["diff", "--cached", "--name-status"]), "D\ta.txt");
+    git.stash_apply(&sha).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"replacement");
+}
+
+#[tokio::test]
+async fn discard_folder_batched_selection_handles_duplicates_and_literal_names() {
+    let (_tmp, dir) = repo();
+    let git = LocalGit::new(&dir);
+    for d in ["[id]", "i", "[id]-copy"] {
+        std::fs::create_dir(dir.join(d)).unwrap();
+        std::fs::write(dir.join(d).join("a?"), "hi").unwrap();
+    }
+    let mut paths: Vec<String> = (0..201).map(|i| format!("not-present-{i}")).collect();
+    paths.extend(["[id]/".into(), "[id]/a?".into(), "[id]/".into()]);
+    let sha = git
+        .discard_selected(&paths, true, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sh(&dir, &["ls-tree", "-r", "--name-only", &format!("{sha}^3")]),
+        "[id]/a?"
+    );
+    assert!(!dir.join("[id]/a?").exists());
+    assert!(dir.join("i/a?").exists());
+    assert!(dir.join("[id]-copy/a?").exists());
+    git.stash_apply(&sha).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("[id]/a?")).unwrap(), b"hi");
+}
+
+#[tokio::test]
+async fn discard_rejects_nested_repository_before_changing_other_paths() {
+    let (_tmp, dir) = repo();
+    let git = LocalGit::new(&dir);
+    std::fs::create_dir_all(dir.join("outer/inner")).unwrap();
+    sh(&dir, &["init", "-q", "outer/inner"]);
+    std::fs::write(dir.join("outer/inner/keep"), "private").unwrap();
+    std::fs::write(dir.join("outer/file"), "unchanged").unwrap();
+    std::fs::write(dir.join("a.txt"), "edit").unwrap();
+    let result = git
+        .discard_selected(&["outer/".into(), "a.txt".into()], false, true)
+        .await;
+    assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"edit");
+    assert!(dir.join("outer/file").exists() && dir.join("outer/inner/keep").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discard_folder_undo_restores_symlink_and_never_touches_its_target() {
+    let (tmp, dir) = repo();
+    let git = LocalGit::new(&dir);
+    let target = tmp.path().join("outside");
+    std::fs::write(&target, "private").unwrap();
+    std::fs::create_dir(dir.join("links")).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("links/current")).unwrap();
+    let sha = git
+        .discard_selected(&["links/".into()], false, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!dir.join("links/current").exists());
+    assert_eq!(std::fs::read(&target).unwrap(), b"private");
+    git.stash_apply(&sha).await.unwrap();
+    assert_eq!(
+        std::fs::read_link(dir.join("links/current")).unwrap(),
+        target
+    );
+}
+
+#[tokio::test]
+async fn discard_undo_never_replays_unrelated_staged_content() {
+    let (_tmp, dir) = repo();
+    std::fs::write(dir.join("a.txt"), "unrelated\n").unwrap();
+    sh(&dir, &["add", "a.txt"]);
+    std::fs::create_dir(dir.join("hooks")).unwrap();
+    std::fs::write(dir.join("hooks/x"), "restore me").unwrap();
+    let git = LocalGit::new(&dir);
+    let sha = git
+        .discard_selected(&["hooks/".into()], true, true)
+        .await
+        .unwrap()
+        .unwrap();
+    // Simulate the person later deciding to revert the independent edit
+    // before restoring the folder via Recovery.
+    git.discard(&["a.txt".into()]).await.unwrap();
+    git.stash_apply(&sha).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("hooks/x")).unwrap(), b"restore me");
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"a\n");
+}

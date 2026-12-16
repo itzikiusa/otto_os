@@ -12,7 +12,7 @@
   import { onMount, type Component } from 'svelte';
   import { router } from '../../lib/router.svelte';
   import { canvas } from '../../lib/stores/canvas.svelte';
-  import { findSceneHallCopy } from '../design-hall/nav'; // ui-guards: allow — the Canvas route forwards into Design Hall
+  import { findSceneHallCopy } from '../design-hall/sceneMirror'; // ui-guards: allow — the Canvas route forwards into Design Hall
   import { legacyEditorNote, opensInHall, type SceneHallCopy } from '../design-hall/mirrorSync'; // ui-guards: allow — why a board opens in the Canvas editor
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';

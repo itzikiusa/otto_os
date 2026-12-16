@@ -175,6 +175,8 @@
     const request = ++generation;
     loading = true; saving = false; cfg = null; error = ''; loadError = '';
     skillsError = ''; soulsError = '';
+    skillsLoading = false; soulsLoading = false; skills = []; souls = [];
+    materializing = null;
     try {
       const [cfgRes, skillsRes, soulsRes] = await Promise.allSettled([
         contextApi.getWorkspaceContext(id), contextApi.listSkills(), contextApi.listSouls(),
@@ -199,6 +201,7 @@
   // ---------------------------------------------------------------------------
 
   function toggleAllSkills(checked: boolean): void {
+    if (!checked && (skillsError || skillsLoading)) return;
     allSkills = checked;
     if (!checked && selectedSkills.size === 0) {
       // Switching to explicit selection: pre-select everything so the user
@@ -249,10 +252,13 @@
   // ---------------------------------------------------------------------------
 
   async function materialize(provider: string): Promise<void> {
-    if (!wsId || !canMaterialize) return;
+    const id = wsId;
+    if (!id || !canMaterialize || materializing) return;
+    const request = generation;
     materializing = provider;
     try {
-      const resp = await contextApi.materialize(wsId, provider);
+      const resp = await contextApi.materialize(id, provider);
+      if (generation !== request || wsId !== id) return;
       const result = resp.provider_results.find((r) => r.provider === provider);
       if (!result || result.skipped) {
         toasts.info(`${provider}: nothing to write`, 'Its context files were already up to date.');
@@ -265,9 +271,9 @@
         );
       }
     } catch (e) {
-      toastError(`Couldn’t materialize ${provider}`, e);
+      if (generation === request && wsId === id) toastError(`Couldn’t materialize ${provider}`, e);
     } finally {
-      materializing = null;
+      if (generation === request && wsId === id) materializing = null;
     }
   }
 
@@ -335,12 +341,12 @@
         <!-- Active skills -->
         <div class="field">
           <span class="lbl" id="cs-skills-lbl">Active skills</span>
-          <SettingToggle label="All library skills active" hint="Turn this off to choose which skills this workspace’s agents get." checked={allSkills} onchange={(v) => toggleAllSkills(v)} />
-          {#if !allSkills}
-            {#if skillsError}
-              <LoadState what="the skills list" variant="compact" loading={skillsLoading} error={skillsError} empty={skills.length === 0} onretry={() => void retrySkills()} />
-            {/if}
-            {#if skills.length === 0 && !skillsError}
+          <SettingToggle label="All library skills active" hint="Turn this off to choose which skills this workspace’s agents get." checked={allSkills}
+            disabled={!!skillsError || skillsLoading} onchange={(v) => toggleAllSkills(v)} />
+          {#if skillsError || skillsLoading}
+            <LoadState what="the skills list" variant="compact" loading={skillsLoading} error={skillsError} empty onretry={() => void retrySkills()} />
+          {:else if !allSkills}
+            {#if skills.length === 0}
               <span class="hint">The library has no skills yet. Add some in Settings → Context library.</span>
             {:else if skills.length > 0}
               <div class="skill-grid" role="group" aria-labelledby="cs-skills-lbl">
@@ -368,16 +374,20 @@
         <!-- Soul -->
         <div class="field">
           <label for="cs-soul">Soul</label>
-          {#if soulsError}
+          {#if soulsError || soulsLoading}
             <LoadState what="the souls list" variant="compact" loading={soulsLoading} error={soulsError} empty={false} onretry={() => void retrySouls()} />
           {/if}
           <select
             id="cs-soul"
+            disabled={!!soulsError || soulsLoading}
             class="input soul"
             value={cfg.soul ?? ''}
             onchange={(e) => cfg && (cfg.soul = e.currentTarget.value === '' ? null : e.currentTarget.value)}
           >
             <option value="">Global default</option>
+            {#if cfg.soul && !souls.some(s => s.name === cfg?.soul)}
+              <option value={cfg.soul}>{cfg.soul} (unavailable)</option>
+            {/if}
             {#each souls as s (s.name)}
               <option value={s.name}>{s.name}</option>
             {/each}

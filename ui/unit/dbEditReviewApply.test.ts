@@ -59,7 +59,7 @@ function setup(
     connectionId: 'c1', liveRows: Array.from({ length: n }, (_, i) => [i + 1, String.fromCharCode(97 + i)]),
   });
   for (let i = 0; i < n; i++) flow.parkValue(i, 1, `v${i}`);
-  return { flow, toasts, reruns, sent };
+  return { flow, toasts, reruns, sent, database };
 }
 
 /** One `UPDATE …;` per row — what the SQL adapter builds. */
@@ -284,4 +284,163 @@ test('written drafts stay shown during the refresh and are cleared after it', as
   assert.deepEqual(seen, [2, 2], 'both drafts still on screen, marked applied');
   assert.equal(h.flow.pending.size, 0);
   assert.equal(h.flow.applied, null);
+});
+
+test('a review does not follow the grid to a different database on the same connection', async () => {
+  const h = setup(() => ok('update'), { rows: 1, buildUpdate: perRowUpdate });
+  h.flow.reviewPending();
+  h.flow.ranNode = 'other';
+  await h.flow.runReview();
+  assert.deepEqual(h.sent, []);
+  assert.match(h.flow.reviewError, /changed/);
+});
+
+test('completing a write never reruns replacement results on the previous scope', async () => {
+  const h = setup(() => {
+    h.flow.resetForResult();
+    h.flow.statement = 'SELECT * FROM another';
+    h.flow.result = { columns: [{ name: 'other' }] };
+    return ok('update');
+  }, { rows: 1, buildUpdate: perRowUpdate });
+  h.flow.reviewPending();
+  await h.flow.runReview();
+  assert.deepEqual(h.reruns, []);
+});
+
+test('a Mongo zero-match update before a failing operation stays pending', async () => {
+  const h = setup(() => ({
+    ...counted('db.t.updateOne({"_id": 1}, {})', 0),
+    more_results: [counted('db.t.updateOne({"_id": 2}, {})', 1), failed('db.t.updateOne({"_id": 3}, {})')],
+  }), { engine: 'mongodb', rows: 3, buildUpdate: perRowUpdateOne });
+  h.flow.reviewPending();
+  await h.flow.runReview();
+  assert.deepEqual([...h.flow.pending.keys()], [0, 2]);
+  assert.match(h.flow.reviewError, /did not match/);
+});
+
+test('Redis review retains skipped drafts without refreshing away rows that lack keys', async () => {
+  const h = setup(() => ok('HSET'), { engine: 'redis', rows: 2,
+    buildUpdate: () => ({ title: 'Review Redis', sql: '# row 1: skipped\nHSET k name "new"', diff: [], stmtRows: [1] }) });
+  h.flow.reviewPending();
+  await h.flow.runReview();
+  assert.deepEqual([...h.flow.pending.keys()], [0]);
+  assert.deepEqual(h.reruns, []);
+});
+
+test('a Redis review containing only skipped edits never runs or reports success', async () => {
+  const h = setup(() => ok('none'), { engine: 'redis', rows: 1,
+    buildUpdate: () => ({ title: 'Review Redis', sql: '# row 1: skipped', diff: [], stmtRows: [] }) });
+  h.flow.reviewPending();
+  await h.flow.runReview();
+  assert.deepEqual(h.sent, []);
+  assert.equal(h.flow.pending.size, 1);
+});
+
+test('changing whitespace within a literal in a review keeps that draft', async () => {
+  const h = setup(() => ok('UPDATE'), { rows: 1, buildUpdate: () => ({
+    title: 'Edit', sql: "UPDATE t SET v = 'a  b' WHERE id = 1;", diff: [], stmtRows: [0],
+  }) });
+  h.flow.reviewPending();
+  h.flow.setReviewSql("UPDATE t SET v = 'a b' WHERE id = 1;");
+  await h.flow.runReview();
+  assert.equal(h.flow.pending.size, 1);
+});
+
+test('changing the query within a database invalidates the old review before it can refresh the new query', async () => {
+  const h = setup(() => ok('UPDATE'), { rows: 1, buildUpdate: perRowUpdate });
+  h.flow.reviewPending();
+  h.flow.resetForResult();
+  h.flow.statement = 'SELECT * FROM replacement';
+  await h.flow.runReview();
+  assert.deepEqual(h.sent, []);
+  assert.match(h.flow.reviewError, /changed/);
+});
+
+test('a manual command added to a skipped-only Redis review cannot clear unrelated drafts', async () => {
+  const h = setup(() => ok('PING'), { engine: 'redis', rows: 1,
+    buildUpdate: () => ({ title: 'Review Redis', sql: '# row 1: skipped', diff: [], stmtRows: [] }) });
+  h.flow.reviewPending();
+  h.flow.setReviewSql('PING');
+  await h.flow.runReview();
+  assert.equal(h.flow.pending.size, 1);
+  assert.deepEqual(h.reruns, []);
+});
+
+test('a review cannot send an UPDATE after the saved connection target changes in place', async () => {
+  const h = setup(() => ok('UPDATE'));
+  let current = true;
+  Object.assign(h.database.tab, { ranCurrent: () => current });
+  h.flow.reviewPending();
+  current = false;
+  await h.flow.runReview();
+  assert.deepEqual(h.sent, []);
+  assert.equal(h.flow.pending.size, 2);
+  assert.match(h.flow.reviewError, /changed/);
+});
+
+test('post-write refresh keeps the result page size even if the preference changed', async () => {
+  const h = setup(() => ok('UPDATE'));
+  h.flow.result.auto_limited = 50;
+  h.flow.reviewPending();
+  await h.flow.runReview();
+  const args = h.reruns[0] as [string, string, { keepOffset: boolean; maxRows: number }];
+  assert.equal(args[2].keepOffset, true);
+  assert.equal(args[2].maxRows, 50);
+});
+
+test('a clipped Mongo collection name does not hide a zero-match update', async () => {
+  const prefix = 'db.' + 'c'.repeat(80);
+  const first = prefix.slice(0, 79) + '…';
+  const h = setup(() => ({ ...counted(first, 0), more_results: [counted(first, 1)] }), {
+    engine: 'mongodb', rows: 2, buildUpdate: rows => ({
+      title: 'Edit', sql: rows.map(r => prefix + '.updateOne({"_id":' + (r.rowIdx + 1) + '}, {"$set":{"v":"x"}})').join(';\n'),
+      stmtRows: [0, 1], diff: [],
+    }),
+  });
+  h.flow.reviewPending();
+  await h.flow.runReview();
+  assert.deepEqual([...h.flow.pending.keys()], [0]);
+  assert.match(h.flow.reviewError, /_id 1/);
+});
+
+test('leading review comments cannot hide a zero-match SQL edit', async () => {
+  const h = setup(() => ({ columns: [], rows: [], rows_affected: 0 }), { rows: 1, buildUpdate: perRowUpdate });
+  h.flow.reviewPending();
+  h.flow.setReviewSql('-- checked\n' + h.flow.reviewSql.sql);
+  await h.flow.runReview();
+  assert.deepEqual(h.toasts, ['error:Did not match any row']);
+});
+
+test('Mongo grid cannot address literal dotted field names as nested paths', () => {
+  const h = setup(() => ({}), { engine: 'mongodb' });
+  h.flow.result.columns[1].name = 'nested.name';
+  assert.equal(h.flow.isEditableCell(1), false);
+});
+
+test('schema lookup for an older result cannot start an edit at the replacement index', async () => {
+  const h = setup(() => ({}));
+  const f = h.flow;
+  f.editable = false;
+  f.canModify = f.deferredTarget = true;
+  f.editTable = null;
+  f.resolveTarget = async () => {};
+  f.beginEdit(0, 1, 'old');
+  f.result = { columns: [{name:'id'}, {name:'v'}] };
+  f.editable = true;
+  f.editTable = 'other';
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(f.editing, null);
+});
+
+test('an edited SQL batch ending in a line comment keeps COMMIT as a separate statement', () => {
+  const { codeStatements } = loadSource(new URL('../src/lib/database/sql-util.ts', import.meta.url), {}, {}, { relative: true });
+  for (const engine of ['mysql', 'postgres']) {
+    const sql = 'UPDATE t SET v=1 WHERE id=1;\nUPDATE t SET v=2 WHERE id=2';
+    for (const suffix of [' -- corrected', ' -- corrected;', '; -- corrected']) {
+      const batch = reviewBatch.reviewBatchSql(engine, sql + suffix);
+      assert.equal(batch.atomic, true);
+      const parts = codeStatements(batch.sql, engine === 'postgres' ? 'pg' : 'sql');
+      assert.deepEqual(Array.from(parts, (s: { code: string }) => s.code.trim().split(/[;\s]/)[0]), ['BEGIN', 'UPDATE', 'UPDATE', 'COMMIT']);
+    }
+  }
 });

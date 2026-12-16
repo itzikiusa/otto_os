@@ -52,3 +52,9 @@ test('Bitbucket calls its "rebase" what it is: a fast-forward', () => {
   assert.equal(strategyMenuLabel('gitlab', 'rebase'), 'Rebase and merge');
   assert.equal(strategyMenuLabel('bitbucket', 'squash'), 'Squash and merge');
 });
+
+test('a truncated commit list or a shared short prefix cannot establish how many commits are unseen', () => {
+  const partial = [c('c1fac680', 30), c('a2222222', 5)];
+  assert.equal(unseenHead('a3333333', 'c1fac680', partial).count, null);
+  assert.equal(unseenHead('a2222222', 'c1fac68f', partial).count, null);
+});

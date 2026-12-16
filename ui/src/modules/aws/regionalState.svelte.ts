@@ -10,6 +10,13 @@ export function regionalKey(service: RegionalService, accountId: string, region:
   return `${service}:${accountId}:${region}`;
 }
 
+/** A token keeps the empty list navigable even without a local filter.
+ * All-regions fan-out has no single regional cursor. */
+export function regionalEmptyPage(token: string | null, allRegions: boolean, error: string) {
+  if (!token || allRegions) return 'empty';
+  return error ? 'retry' : 'more';
+}
+
 class AwsRegionalState {
   errors: Record<string, AwsRegionError[]> = $state({});
   nextTokens: Record<string, string | null> = $state({});

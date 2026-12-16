@@ -83,12 +83,13 @@ export function loadCharacterPresets(workspaceId: string | null): CharacterVoice
   }
 }
 
-export function saveCharacterPresets(workspaceId: string | null, presets: readonly CharacterVoicePreset[]): void {
-  if (typeof localStorage === 'undefined' || !workspaceId) return;
+export function saveCharacterPresets(workspaceId: string | null, presets: readonly CharacterVoicePreset[]): boolean {
+  if (!workspaceId) return false;
   try {
     localStorage.setItem(`${STORAGE_PREFIX}${workspaceId}`, JSON.stringify(presets));
+    return true;
   } catch {
-    /* ignore storage quota failures */
+    return false;
   }
 }
 
@@ -112,18 +113,19 @@ export function parseDialogueScript(script: string): ParsedDialogueLine[] {
   for (const raw of rawLines) {
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
-    const match = /^([A-Za-z][A-Za-z0-9 _-]{0,30}):\s+(.+)$/.exec(trimmed);
+    const match = /^([\p{L}][\p{L}\p{M}\p{N} _-]{0,30}):\s+(.+)$/u.exec(trimmed);
     const character = match ? match[1].trim() : null;
     const text = (match ? match[2] : trimmed).trim();
     if (!text) continue;
     const idx = out.length + 1;
     const prefix = character ? `${character} ` : '';
-    const snippet = text.slice(0, 32).trim();
+    const chars = Array.from(text);
+    const snippet = chars.slice(0, 32).join('').trim();
     out.push({
       index: idx,
       character,
       text,
-      suggestedTitle: `${prefix}${snippet}${text.length > 32 ? '…' : ''}`,
+      suggestedTitle: `${prefix}${snippet}${chars.length > 32 ? '…' : ''}`,
     });
   }
   return out;

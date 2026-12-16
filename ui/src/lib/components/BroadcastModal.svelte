@@ -15,6 +15,7 @@
   import { events } from '../events.svelte';
   import { sessionState } from '../status';
 
+  const workspaceId = ws.currentId;
   let text = $state('');
   let busy = $state(false);
   let textareaEl: HTMLTextAreaElement | null = $state(null);
@@ -54,13 +55,18 @@
 
   async function send(): Promise<void> {
     if (busy) return;
-    const msg = text.trim();
+    const draft = text;
+    const msg = draft.trim();
     if (msg === '') {
       toasts.warn('Nothing to broadcast', 'Type a message first.');
       return;
     }
     if (!ws.currentId) {
       toasts.error(NO_WORKSPACE, 'Broadcast sends to the sessions of one workspace.');
+      return;
+    }
+    if (workspaceId !== ws.currentId) {
+      toasts.warn('Workspace changed', 'Return to the original workspace or reopen Broadcast here.');
       return;
     }
     const ids = selected.map((s) => s.id);
@@ -77,7 +83,8 @@
       const n = resp.session_ids.length;
       if (n === 0) toasts.warn('Broadcast sent to nobody', 'No selected session was live.');
       else toasts.success('Broadcast sent', `Delivered to ${plural(n, 'session')}`);
-      close();
+      // Cancel may already have unmounted this modal, or a second draft is in progress.
+      if (n > 0 && text === draft) close();
     } catch (e) {
       toastError('Couldn’t send the broadcast', e);
     } finally {
@@ -87,7 +94,7 @@
 
   function onKey(e: KeyboardEvent): void {
     // Enter sends; Shift+Enter inserts a newline; ⌘/Ctrl+Enter also sends.
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       void send();
     }

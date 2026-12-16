@@ -121,10 +121,10 @@ let refreshPoll: Poller | null = null;
 /** One tick's decision. Waits while the page is hidden, the run is busy or the
  *  grid holds edits; an error (or no result to re-run) ends it. */
 export function refreshStep(
-  t: Pick<QueryTab, 'running' | 'error' | 'ran_statement' | 'refreshEvery'>,
+  t: Pick<QueryTab, 'running' | 'error' | 'ran_statement' | 'refreshEvery' | 'ranCurrent'>,
   env: { hidden: boolean; pendingEdits: number; sinceMs: number },
 ): 'run' | 'wait' | 'stop' {
-  if (!t.refreshEvery || t.error || !t.ran_statement) return 'stop';
+  if (!t.refreshEvery || t.error || !t.ran_statement || t.ranCurrent?.() === false) return 'stop';
   if (env.hidden || t.running || env.pendingEdits > 0 || env.sinceMs < t.refreshEvery * 1000) return 'wait';
   return 'run';
 }
@@ -147,6 +147,7 @@ export function refreshTick(): void {
   if (step === 'stop' && t.refreshEvery) {
     t.refreshEvery = null;
     if (t.error) toasts.info('Auto-refresh stopped', 'The query failed.');
+    else if (t.ranCurrent?.() === false) toasts.info('Auto-refresh stopped', 'The connection settings changed.');
     stopRefreshIfUnused();
   } else if (step === 'run' && t.ran_statement) {
     lastRefresh.set(t, Date.now());

@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, readFileSync, rmSync } from 'node:fs';
@@ -300,4 +301,31 @@ test('style-boundary slash splitting separates adjacent styled tokens in termina
   assert.deepEqual(hits.map((h) => h.path), ['Icon.svelte', 'keys.ts']);
   assert.deepEqual(hits[0].range, { start: { x: 7, y: 1 }, end: { x: 17, y: 1 } });
   assert.deepEqual(hits[1].range, { start: { x: 31, y: 1 }, end: { x: 37, y: 1 } });
+});
+
+test('a wide character at the wrap boundary preserves file and URL targets on both rows', async (t) => {
+  const { Terminal } = createRequire(import.meta.url)('@xterm/xterm') as typeof import('@xterm/xterm');
+  const term = new Terminal({cols: 8, rows: 6, allowProposedApi: true});
+  t.after(() => term.dispose());
+  for (const target of ['src/foo界.ts', '/ab/foo界.ts', 'https://ex.org/界.ts', '"/ab/foo 界.ts"']) {
+    term.reset();
+    await new Promise<void>(done => term.write(target, done));
+    const lastRow = term.buffer.active.cursorY + 1;
+    const expected = target.replaceAll('"', '');
+    for (let row = 1; row <= lastRow; row++) {
+      assert.equal(terminalLinkAt(term.buffer.active, 2, row, true)?.text, expected);
+    }
+  }
+});
+
+test('repainting only an interior cell style invalidates a hard-wrapped link on both rows', () => {
+  const b = buffer([{text: '/tmp/a-', color: 6}, {text: '  v.ts', color: 6}], 8);
+  for (const row of [1, 2]) assert.equal(terminalLinksForRow(b, row, true)[0]?.path, '/tmp/a-v.ts');
+  const getLine = b.getLine.bind(b);
+  b.getLine = (i) => {
+    const line = getLine(i);
+    if (line && i === 0) line.getCell(2).getFgColor = () => 3;
+    return line;
+  };
+  for (const row of [1, 2]) assert.ok(terminalLinksForRow(b, row, true).every(h => h.path !== '/tmp/a-v.ts'));
 });

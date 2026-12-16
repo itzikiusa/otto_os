@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { announce } from '../../lib/announce.svelte';
   import { loadErrorText } from '../../lib/loadError';
   // "New skill" sheet with a small template picker:
@@ -39,6 +40,8 @@
   let fromBundled = $state('');
   let file = $state<File | null>(null);
   let busy = $state(false);
+  let disposed = false;
+  onDestroy(() => { disposed = true; });
   let error = $state<string | null>(null);
   let touched = $state(false);
 
@@ -69,12 +72,13 @@
   );
 
   function pickBundled(n: string): void {
+    const previous = bundled.find((x) => x.name === fromBundled);
     fromBundled = n;
     const b = bundled.find((x) => x.name === n);
     if (b) {
-      if (!name.trim()) name = `${b.name}-custom`;
-      category = b.category || category;
-      if (!description.trim()) description = b.description;
+      if (!name.trim() || (previous && name === `${previous.name}-custom`)) name = `${b.name}-custom`;
+      if (!category.trim() || category === (previous?.category || 'development')) category = b.category || category;
+      if (!description.trim() || description === previous?.description) description = b.description;
     }
   }
 
@@ -92,10 +96,29 @@
     error = null;
   }
 
+  // The library reads one line per field. Keep prose in the method intact.
+  function scalar(text: string): string {
+    const line = text.trim().replace(/[\r\n]+/g, ' ');
+    if (/^[a-zA-Z]/.test(line) && !/^(true|false|null|yes|no|on|off)$/i.test(line) && !/:(?:\s|$)|\s#/.test(line)) return line;
+    return line.includes('"') && !line.includes("'") ? `'${line}'` : JSON.stringify(line);
+  }
+
+  function bundledBody(src: string): string {
+    const header = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(src);
+    let fields = header?.[1] ?? '';
+    for (const [key, value] of [['name', name], ['description', description], ['category', category]]) {
+      if (!value.trim()) continue;
+      const field = new RegExp(`^${key}:.*(?:\\r?\\n[ \\t]+.*)*`, 'm');
+      const line = `${key}: ${scalar(value)}`;
+      fields = field.test(fields) ? fields.replace(field, () => line) : `${line}\n${fields}`;
+    }
+    return `---\n${fields}\n---\n${src.slice(header?.[0].length ?? 0)}`;
+  }
+
   function blankBody(): string {
     const n = name.trim();
     const d = description.trim() || 'What this skill does and when an agent should use it.';
-    return `---\nname: ${n}\ndescription: ${d}\ncategory: ${category.trim() || 'development'}\nversion: 1\n---\n\n# ${n}\n\n## When to use\n\n${d}\n\n## Method\n\n1. \n2. \n3. \n\n## Output\n\nWhat the agent hands back, and in what shape.\n`;
+    return `---\nname: ${scalar(n)}\ndescription: ${scalar(d)}\ncategory: ${scalar(category.trim() || 'development')}\nversion: 1\n---\n\n# ${n}\n\n## When to use\n\n${d}\n\n## Method\n\n1. \n2. \n3. \n\n## Output\n\nWhat the agent hands back, and in what shape.\n`;
   }
 
   async function create(): Promise<void> {
@@ -110,18 +133,14 @@
         noteKeptCopies(imported.kept_copies); // re-importing a skill Otto copied to a CLI
         s = imported;
       } else if (template === 'bundled') {
-        const src = await skillLabApi.getBundled(fromBundled);
-        // Keep the method, rename it: rewrite `name:`/`description:` when present.
-        let body = src.body.replace(/^name:.*$/m, `name: ${name.trim()}`);
-        if (description.trim()) body = body.replace(/^description:.*$/m, `description: ${description.trim().replace(/\n/g, ' ')}`);
-        // The Overview reads the category from the frontmatter first, so a
-        // changed category must land there too or it looks ignored.
-        if (category.trim()) body = body.replace(/^category:.*$/m, `category: ${category.trim()}`);
-        s = await skillLabApi.create({ name: name.trim(), category: category.trim(), description: description.trim(), body });
+        const source = fromBundled;
+        const src = await skillLabApi.getBundled(source);
+        if (disposed || source !== fromBundled) return;
+        s = await skillLabApi.create({ name: name.trim(), category: category.trim(), description: description.trim(), body: bundledBody(src.body) });
       } else {
         s = await skillLabApi.create({ name: name.trim(), category: category.trim(), description: description.trim(), body: blankBody() });
       }
-      oncreated(s);
+      if (!disposed) oncreated(s);
     } catch (e) {
       const conflict = (e as { status?: unknown })?.status === 409 || /already exists/i.test(e instanceof Error ? e.message : '');
       error = conflict ? `A skill with that name already exists. Choose another name.` : loadErrorText(e);
@@ -138,6 +157,7 @@
   // Radiogroup keyboard: ←/→ (and ↑/↓) move the choice, as native radios do.
   let tplEl = $state<HTMLElement | null>(null);
   function onTplKey(e: KeyboardEvent): void {
+    if (busy) return;
     const i = TEMPLATES.findIndex((t) => t.id === template);
     let n = -1;
     if (e.key === 'ArrowRight' || e.key === 'ArrowDown') n = (i + 1) % TEMPLATES.length;
@@ -156,6 +176,7 @@
   <div class="templates" role="radiogroup" aria-label="Start from" tabindex="-1" bind:this={tplEl} onkeydown={onTplKey}>
     {#each TEMPLATES as t (t.id)}
       <button
+        disabled={busy}
         class="tpl"
         class:active={template === t.id}
         role="radio"
@@ -174,14 +195,14 @@
   {#if template === 'import'}
     <div class="field">
       <label for="ns-file">Skill package</label>
-      <input id="ns-file" class="input file" type="file" accept=".zip" onchange={(e) => (file = (e.currentTarget as HTMLInputElement).files?.[0] ?? null)} />
+      <input id="ns-file" disabled={busy} class="input file" type="file" accept=".zip" onchange={(e) => (file = (e.currentTarget as HTMLInputElement).files?.[0] ?? null)} />
       <span class="hint">The skill’s name comes from the package. Existing skills are never overwritten.</span>
     </div>
   {:else}
     {#if template === 'bundled'}
       <div class="field">
         <label for="ns-src">Bundled skill</label>
-        <select id="ns-src" class="input" value={fromBundled} onchange={(e) => pickBundled((e.currentTarget as HTMLSelectElement).value)}>
+        <select id="ns-src" disabled={busy} class="input" value={fromBundled} onchange={(e) => pickBundled((e.currentTarget as HTMLSelectElement).value)}>
           <option value="" disabled>Choose a skill…</option>
           {#each bundled as b (b.name)}<option value={b.name}>{b.name} · {b.category}</option>{/each}
         </select>
@@ -190,7 +211,7 @@
     <div class="field">
       <label for="ns-name">Name</label>
       <input dir="ltr"
-        id="ns-name"
+        id="ns-name" disabled={busy}
         class="input mono"
         bind:value={name}
         onblur={() => (touched = true)}
@@ -208,13 +229,13 @@
     <div class="row2">
       <div class="field">
         <label for="ns-cat">Category</label>
-        <input dir="auto" id="ns-cat" class="input" list="ns-cats" bind:value={category} placeholder="review" />
+        <input dir="auto" id="ns-cat" disabled={busy} class="input" list="ns-cats" bind:value={category} placeholder="review" />
         <datalist id="ns-cats">{#each categories as c (c)}<option value={c}></option>{/each}</datalist>
       </div>
     </div>
     <div class="field">
       <label for="ns-desc">Description</label>
-      <textarea dir="auto" id="ns-desc" class="input" rows="2" bind:value={description} placeholder="Draft release notes from the PRs merged since the last tag."></textarea>
+      <textarea dir="auto" id="ns-desc" disabled={busy} class="input" rows="2" bind:value={description} placeholder="Draft release notes from the PRs merged since the last tag."></textarea>
       <span class="hint">Agents read this to decide when to use the skill — say what it does and when.</span>
     </div>
   {/if}

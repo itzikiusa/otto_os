@@ -13,6 +13,10 @@ export interface ClosedTabPayload {
   timeout_ms: number | null;
   mask: boolean;
   savedQueryId?: string;
+  savedBase?: string;
+  mode?: QueryTab['mode'];
+  builder?: QueryTab['builder'];
+  continue_on_error?: boolean;
   viewMode: QueryTab['viewMode'];
   agent: QueryTab['agent'];
   uid: string;

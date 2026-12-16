@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildTree, countsOf, discardConfirm, filterChanges, listRows, splitPath, sumLines, treeRows, wipCountInputs, type TFolder,
+  bucketChanges, buildTree, countsOf, discardConfirm, filterChanges, listRows, splitPath, sumLines, treeRows, wipCountInputs, wipTarget, type TFolder,
 } from '../src/modules/git/wip/wipTree.ts';
 import type { FileChange, FileDiff } from '../src/lib/api/types';
 
@@ -111,9 +111,9 @@ test('the discard confirm names the count and the new files it deletes (G-002)',
   const paths = changes.map((c) => c.path);
   // The virtual "all included" list renders as the staged section: it must not say "staged".
   const all = discardConfirm('staged', 'all 4 included files', paths, changes);
-  assert.equal(all.message, 'Discard changes to all 4 included files? This reverts them to the last commit (2 new files will be deleted). A backup is kept in Stashes.');
+  assert.equal(all.message, 'Discard changes to all 4 included files? This reverts them to the last commit (2 new files will be deleted). When available, the backup appears in Recovery.');
   assert.doesNotMatch(all.message, /staged/);
-  assert.equal(discardConfirm('staged', 'a.ts', ['a.ts'], changes).message, 'Discard changes to a.ts? This reverts it to the last commit. A backup is kept in Stashes.');
+  assert.equal(discardConfirm('staged', 'a.ts', ['a.ts'], changes).message, 'Discard changes to a.ts? This reverts it to the last commit. When available, the backup appears in Recovery.');
   assert.match(discardConfirm('staged', 'new2.ts', ['new2.ts'], changes).message, /it is a new file and will be deleted/);
   assert.equal(discardConfirm('untracked', 'all 1 new file', ['new1.ts'], changes).confirmLabel, 'Delete');
   assert.match(discardConfirm('unstaged', 'all 2 files', ['a.ts', 'b.ts'], changes).message, /^Discard unstaged changes to all 2 files\? .*staged changes are kept/);
@@ -133,4 +133,24 @@ test('the Changes filter matches a path substring or a kind word (G-095)', () =>
   assert.deepEqual(filterChanges(list, ' TEST ').map((c) => c.path), ['src/test/a.ts']);
   assert.deepEqual(filterChanges(list, 'untracked').map((c) => c.path), ['notes.txt']);
   assert.equal(filterChanges(list, ''), list, 'no filter: the same list');
+});
+
+test('discard warns what a whole folder removes and points to Recovery', () => {
+  for (const section of ['staged', 'untracked'] as const) {
+    const confirm = discardConfirm(section, 'app/', ['app/'], [ch('app/', 'untracked')]);
+    assert.match(confirm.message, /untracked files/i);
+    assert.match(confirm.message, /ignored files/i);
+    assert.match(confirm.message, /Recovery/);
+    assert.doesNotMatch(confirm.message, /Stashes|a new file/);
+  }
+});
+
+test('a staged deletion and untracked replacement can be selected separately, in either status order', () => {
+  const deleted = { ...ch('f', 'deleted'), staged: true, unstaged: false };
+  const added = ch('f', 'untracked');
+  for (const pair of [[deleted, added], [added, deleted]]) {
+    assert.equal(bucketChanges(pair).partial.has('f'), true);
+    assert.equal(wipTarget(pair, 'f', true), 'staged');
+    assert.equal(wipTarget(pair, 'f', false), 'working');
+  }
 });

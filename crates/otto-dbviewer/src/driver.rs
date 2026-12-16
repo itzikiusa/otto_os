@@ -337,6 +337,13 @@ pub trait Driver: Send + Sync {
                  rows) — it has no streaming export path; narrow the query or add an explicit LIMIT"
             )));
         }
+        // The interactive Redis result can hit display limits even under
+        // the row cap. Never publish a preview as a complete export.
+        if result.cells_truncated || result.truncated_reason.is_some() {
+            return Err(otto_core::Error::Invalid(
+                "export exceeds the buffered cell or byte limit. Narrow the query to export complete values".into(),
+            ));
+        }
         let masked = w.is_masked();
         let counts =
             crate::export::write_buffered_result_to_masked(&mut w, format, &result, masked)
@@ -626,6 +633,10 @@ mod tests {
                     crate::types::Column::new("id"),
                     crate::types::Column::new("name"),
                 ],
+                cells_truncated: req.statement == "cell clipped",
+                truncated: n < self.rows || req.statement == "byte budget",
+                truncated_reason: (req.statement == "byte budget")
+                    .then_some(crate::types::TruncatedReason::Bytes),
                 rows,
                 ..QueryResult::empty()
             })
@@ -638,6 +649,44 @@ mod tests {
         ) -> Result<CompletionResponse> {
             unreachable!()
         }
+    }
+
+    #[tokio::test]
+    async fn empty_export_to_path_stages_zero_bytes_for_publication() {
+        let d = BufferedExportDriver { rows: 0 };
+        let dir = tempfile::tempdir().unwrap();
+        for format in [ExportFormat::Ndjson, ExportFormat::Csv, ExportFormat::Tsv] {
+            let dest = dir.path().join(format!("empty.{}", format.extension()));
+            let stage = crate::export::export_staging_path(&dest);
+            let counts = d
+                .export_to_path(&cfg(), "GET k", None, format, None, &stage)
+                .await;
+            let published =
+                crate::export::finalize_staged_export_with_overwrite(counts, &stage, &dest, false)
+                    .await
+                    .unwrap();
+            assert_eq!(published, ExportCounts::default());
+            assert_eq!(std::fs::read(&dest).unwrap(), b"");
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_export_refuses_display_truncation_but_honors_requested_cap() {
+        let d = BufferedExportDriver { rows: 2 };
+        for statement in ["cell clipped", "byte budget"] {
+            let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let w: Box<dyn std::io::Write + Send> = Box::new(SharedWriter(buf.clone()));
+            d.export_to_writer(&cfg(), statement, None, ExportFormat::Csv, None, w.into())
+                .await
+                .unwrap_err();
+            assert!(buf.lock().unwrap().is_empty());
+        }
+        let w: Box<dyn std::io::Write + Send> = Box::new(std::io::sink());
+        let counts = d
+            .export_to_writer(&cfg(), "GET k", None, ExportFormat::Csv, Some(1), w.into())
+            .await
+            .unwrap();
+        assert_eq!(counts.rows, 1);
     }
 
     /// The buffered fallback refuses a result larger than the cap (a full export

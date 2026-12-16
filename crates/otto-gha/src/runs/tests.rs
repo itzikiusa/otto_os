@@ -271,6 +271,88 @@ fn a_running_job_has_no_log_yet() {
 }
 
 #[test]
+fn history_averages_the_middle_pair() {
+    let a = summary(1, Some("success"), "main", "a", 60);
+    let b = summary(2, Some("failure"), "main", "b", 120);
+    assert_eq!(stats(&[], &[&a, &b]).median_duration_ms, Some(90_000));
+}
+
+#[test]
+fn history_failed_includes_timeouts_and_startup_errors() {
+    let f = HistoryFilter {
+        status: Some("failure".into()),
+        ..Default::default()
+    };
+    for conclusion in ["failure", "timed_out", "startup_failure"] {
+        assert!(
+            f.keeps(&summary(1, Some(conclusion), "main", "a", 60)),
+            "{conclusion}"
+        );
+    }
+}
+
+#[test]
+fn history_search_matches_part_of_a_run_number() {
+    let f = HistoryFilter {
+        q: Some("23".into()),
+        ..Default::default()
+    };
+    let mut r = summary(1, Some("success"), "main", "a", 60);
+    r.run_number = 1234;
+    assert!(f.keeps(&r));
+}
+
+#[test]
+fn graph_does_not_promote_neutral_or_stale_jobs_to_success() {
+    for c in ["neutral", "stale"] {
+        let mut jobs = [j(1, "build", "completed", Some(c))];
+        let g = graph(Ok(FILE), &mut jobs, true);
+        assert_eq!(g.nodes[0].conclusion.as_deref(), Some(c));
+    }
+}
+
+#[test]
+fn literal_job_name_beats_equal_length_dynamic_prefix() {
+    let mut jobs = [j(1, "Build", "completed", Some("success"))];
+    graph(
+        Ok("jobs:\n  base: {name: Build}\n  matrix:\n    name: Build ${{ matrix.os }}"),
+        &mut jobs,
+        true,
+    );
+    assert_eq!(jobs[0].node.as_deref(), Some("base"));
+}
+
+#[test]
+fn dispatch_rejects_nonfinite_numbers() {
+    let (_, decl) = dispatch_inputs(FILE).unwrap();
+    for invalid in ["NaN", "inf", "1e999"] {
+        let input = json!({"env":"prod","count":invalid});
+        assert!(
+            check_inputs(&decl, input.as_object().unwrap()).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_jobs_do_not_dilute_failure_rate() {
+    let reads = vec![
+        Ok(vec![j(1, "test", "completed", Some("failure"))]),
+        Err(Error::Invalid("unavailable".into())),
+    ];
+    assert_eq!(most_failing_job(reads), Some(("test".into(), 1, 1)));
+}
+
+#[test]
+fn repeated_job_names_count_once_per_run() {
+    let reads = vec![Ok(vec![
+        j(1, "test", "completed", Some("failure")),
+        j(2, "test", "completed", Some("timed_out")),
+    ])];
+    assert_eq!(most_failing_job(reads), Some(("test".into(), 1, 1)));
+}
+
+#[test]
 fn pending_deployments_mark_production() {
     let p = pending(
         &json!([{"environment":{"id":9,"name":"production"},"wait_timer":0,"current_user_can_approve":true,

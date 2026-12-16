@@ -21,7 +21,7 @@
   import { graphSideEffects } from '../sideEffects';
   import { resultDestinations } from '../runInput';
   import { issueBlocks } from '../editor/stepRules';
-  import { buildInput, chatOrigin, EXTERNAL_ROUTING_KEYS, fromJson, prefill as prefillState, startFields, startProblem, stripExternalRouting, type FormState } from './startForm';
+  import { buildInput, chatOrigin, EXTERNAL_ROUTING_KEYS, fieldValue, fromJson, prefill as prefillState, startFields, startProblem, stripExternalRouting, type FormState } from './startForm';
 
   interface RecentInputEntry {
     label: string;
@@ -108,9 +108,14 @@
   let form = $state<FormState>({ values: {}, extra: {} });
   let validationFailed = $state(false);
   const recentInputs = $derived(wf ? loadRecentInputs(wf.id) : []);
-  $effect.pre(() => {
+  let restoredId: string | undefined;
+  function restoreSelection(): void {
     const f = fields;
     const id = wf?.id;
+    // Save before Run and list refreshes can replace the graph while the
+    // modal stays open. Restore once per selection, never over typed edits.
+    if (id && id === restoredId) return;
+    restoredId = id;
     const p = prefill;
     if (untrack(() => fromRun) && p) {
       form = prefillState(f, p.input);
@@ -119,7 +124,8 @@
     } else {
       form = { values: {}, extra: {} };
     }
-  });
+  }
+  $effect.pre(restoreSelection);
   const origin = $derived(fromRun && prefill ? chatOrigin(prefill.input) : null);
   /** "Only this page" (default, also on Run again) or the original thread. */
   let sendTo = $state<'page' | 'origin'>('page');
@@ -211,6 +217,9 @@
 
   /** Picking another workflow: the effect loads that workflow's kept draft. */
   function resetChoices(): void {
+    reviewMode = '';
+    tried = validationFailed = false;
+    error = '';
     fromRun = false;
     sendTo = 'page';
     jsonDraft = null;
@@ -296,6 +305,7 @@
           // The parent swaps dialogs. Closing first discards the picker props,
           // including the handoff callback, before we can read them.
           if (e.currentTarget.value === '__goal') { ongoal?.(); return; }
+          unresolved = undefined;
           pickedId = e.currentTarget.value;
           resetChoices();
         }}>
@@ -312,10 +322,10 @@
       <label class="sr-field">
         <span class="sr-label">{f.label}{#if (anyRequired && !f.required) || f.hint}<span class="sr-opt">{' · '}{[anyRequired && !f.required ? 'optional' : '', f.hint ?? ''].filter(Boolean).join(', ')}</span>{/if}</span>
         {#if f.multiline}
-          <textarea dir="auto" rows="3" data-testid="wf-start-field-{f.key}" placeholder={f.placeholder ?? ''} value={form.values[f.key] ?? ''}
+          <textarea dir="auto" rows="3" data-testid="wf-start-field-{f.key}" placeholder={f.placeholder ?? ''} value={fieldValue(form, f.key)}
             oninput={(e) => { form.values[f.key] = e.currentTarget.value; jsonDraft = null; jsonError = ''; }}></textarea>
         {:else}
-          <input dir="auto" type="text" data-testid="wf-start-field-{f.key}" placeholder={f.placeholder ?? ''} value={form.values[f.key] ?? ''}
+          <input dir="auto" type="text" data-testid="wf-start-field-{f.key}" placeholder={f.placeholder ?? ''} value={fieldValue(form, f.key)}
             required={f.required} oninput={(e) => { form.values[f.key] = e.currentTarget.value; jsonDraft = null; jsonError = ''; }} />
         {/if}
       </label>

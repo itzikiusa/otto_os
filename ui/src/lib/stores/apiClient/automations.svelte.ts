@@ -59,10 +59,18 @@ export class ApiAutomations {
   /** When the list last loaded for which base (stale-while-revalidate). */
   automationsLoadedAt: { base: string; at: number } | null = null;
 
+  private listGeneration = 0;
+  private runsGeneration = 0;
+  private runsFor: Id | undefined;
+  private saves = new Map<Id, Promise<ApiAutomation | null>>();
+
   constructor(private readonly host: AutomationsHost) {}
 
   /** A workspace switch: forget the previous workspace's run state. */
   resetRuns(): void {
+    this.runsFor = undefined;
+    this.runsLoading = false;
+    this.automationsLoading = false;
     this.running = false; this.lastRun = null; this.currentRun = null; this.automationRuns = [];
     this.runLost = null; this.runsError = null; this.automationsError = null;
   }
@@ -74,18 +82,19 @@ export class ApiAutomations {
     if (!base) return;
     const last = this.automationsLoadedAt;
     if (!opts.force && last?.base === base && Date.now() - last.at < RELOAD_FRESH_MS) return;
+    const generation = ++this.listGeneration, before = this.automations;
     this.automationsLoading = true;
     try {
-      const rows = await api.get<ApiAutomation[]>(`${base}/automations`);
-      if (!current()) return;
+      const rows = await api.get<ApiAutomation[]>(`${base}/automations`, undefined, { noDedupe: !!opts.force });
+      if (!current() || generation !== this.listGeneration || before !== this.automations) return;
       this.automations = rows;
       this.automationsError = null;
       this.automationsLoadedAt = { base, at: Date.now() };
     } catch (e) {
-      if (!current()) return;
+      if (!current() || generation !== this.listGeneration || before !== this.automations) return;
       this.automationsError = loadErrorText(e);
     } finally {
-      if (current()) this.automationsLoading = false;
+      if (current() && generation === this.listGeneration) this.automationsLoading = false;
     }
   }
 
@@ -96,11 +105,24 @@ export class ApiAutomations {
     const current = this.host.workspaceOwner();
     const base = this.host.base();
     if (!base) return null;
+    if (!id) return this.persistAutomation(base, current, req);
+    // PATCH replaces every step. Keep writes from repeated saves in order.
+    const previous = this.saves.get(id);
+    const persist = () => current() ? this.persistAutomation(base, current, req, id) : null;
+    const pending = previous ? previous.then(persist) : this.persistAutomation(base, current, req, id);
+    this.saves.set(id, pending);
+    try { return await pending; }
+    finally { if (this.saves.get(id) === pending) this.saves.delete(id); }
+  }
+
+  private async persistAutomation(base: string, current: () => boolean, req: UpsertApiAutomationReq, id?: Id): Promise<ApiAutomation | null> {
+    const editing = id && this.automations.some(a => a.id === id);
     try {
       const saved = id
         ? await api.patch<ApiAutomation>(`${base}/automations/${id}`, req)
         : await api.post<ApiAutomation>(`${base}/automations`, req);
       if (!current()) return saved;
+      if (editing && !this.automations.some(a => a.id === id)) return null;
       this.automations = this.automations.some((a) => a.id === saved.id)
         ? this.automations.map((a) => (a.id === saved.id ? saved : a))
         : [...this.automations, saved];
@@ -112,18 +134,20 @@ export class ApiAutomations {
     }
   }
 
-  async deleteAutomation(id: Id): Promise<void> {
+  async deleteAutomation(id: Id): Promise<boolean> {
     const current = this.host.workspaceOwner();
     const base = this.host.base();
-    if (!base) return;
+    if (!base) return false;
     try {
       await api.del(`${base}/automations/${id}`);
-      if (!current()) return;
+      if (!current()) return false;
       this.automations = this.automations.filter((a) => a.id !== id);
       if (this.lastRun?.automation_id === id) this.lastRun = null;
+      return true;
     } catch (e) {
-      if (!current()) return;
+      if (!current()) return false;
       toasts.error('Couldn’t delete automation', loadErrorText(e));
+      return false;
     }
   }
 
@@ -183,8 +207,29 @@ export class ApiAutomations {
     catch (e) {toasts.error('Couldn’t load run',loadErrorText(e)); return null;}
   }
 
+  /** Paginate older runs while distinguishing fetch failure from end-of-history (UX #72). */
+  async loadOlderAutomationRuns(automationId: Id, before: Id): Promise<{ ok: boolean; count: number; error: string | null }> {
+    const current = this.host.workspaceOwner(), base = this.host.base();
+    if (!base) return { ok: false, count: 0, error: 'No workspace selected' };
+    const history = this.runsGeneration;
+    try {
+      const page = await api.get<ApiAutomationRun[]>(`${base}/automation-runs?${new URLSearchParams({ automation_id: automationId, before })}`);
+      if (!current() || history !== this.runsGeneration) return { ok: false, count: 0, error: null };
+      const seen = new Set(this.automationRuns.map((r) => r.id));
+      const fresh = page.filter((r) => !seen.has(r.id));
+      if (fresh.length > 0) this.automationRuns = [...this.automationRuns, ...fresh];
+      return { ok: true, count: page.length, error: null };
+    } catch (e) {
+      return { ok: false, count: 0, error: current() && history === this.runsGeneration ? loadErrorText(e) : null };
+    }
+  }
+
   async loadAutomationRuns(automationId?: Id, before?: Id): Promise<void> {
     const base = this.host.base(); if (!base) return;
+    const ownsWorkspace = this.host.workspaceOwner();
+    if (!before) this.runsFor = automationId;
+    const generation = before ? this.runsGeneration : ++this.runsGeneration;
+    const current = () => ownsWorkspace() && generation === this.runsGeneration && this.runsFor === automationId;
     const query = new URLSearchParams();
     if (automationId) query.set('automation_id',automationId);
     if (before) query.set('before',before);
@@ -192,19 +237,24 @@ export class ApiAutomations {
     // the inline loading / error state.
     if (!before) this.runsLoading = true;
     try {
-      const runs = await api.get<ApiAutomationRun[]>(`${base}/automation-runs?${query}`);
-      if (base === this.host.base()) {
+      const runs = await api.get<ApiAutomationRun[]>(`${base}/automation-runs?${query}`, undefined, { noDedupe: true });
+      if (current()) {
         this.automationRuns = before ? [...this.automationRuns,...runs] : runs;
         if (!before) this.runsError = null;
       }
     } catch (e) {
-      if (base !== this.host.base()) return;
+      if (!current()) return;
       if (before) toasts.error('Couldn’t load older runs',loadErrorText(e));
       else this.runsError = loadErrorText(e);
     } finally {
-      if (!before && base === this.host.base()) this.runsLoading = false;
+      if (!before && current()) this.runsLoading = false;
     }
   }
+
+  private refreshRunHistory(id: Id): void {
+    if (!this.runsFor || this.runsFor === id) void this.loadAutomationRuns(id);
+  }
+
   async cancelAutomationRun(id: Id): Promise<void> {
     const base = this.host.base(); if (!base) return;
     try {await api.post(`${base}/automation-runs/${id}/cancel`,{});}
@@ -226,7 +276,7 @@ export class ApiAutomations {
       let lastFetch = 0;
       let pollFailures = 0;
       while (current()) {
-        if (run.status !== 'running') {void this.loadAutomationRuns(id); return run.report;}
+        if (run.status !== 'running') {this.refreshRunHistory(id); return run.report;}
         await this.waitRunProgress(run.id, lastFetch);
         if (!current()) break;
         // Delta poll: only the steps after the ones we have (+ status); the
@@ -245,7 +295,7 @@ export class ApiAutomations {
           if (++pollFailures >= RUN_POLL_MAX_FAILURES) {
             this.runLost = run.id;
             toasts.error('Lost track of this run', `It may still be running. Refresh run history to see how it ended. (${loadErrorText(e)})`);
-            void this.loadAutomationRuns(id);
+            this.refreshRunHistory(id);
             return null;
           }
           await new Promise<void>((resolve) => setTimeout(resolve, RUN_POLL_RETRY_MS * 2 ** (pollFailures - 1)));

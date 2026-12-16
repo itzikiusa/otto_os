@@ -85,14 +85,11 @@
   );
   // Keep the fallback poll alive while the fixer runs, not just the review.
   const activeReview = $derived(selected && (selected.status === 'running' || fixRunning));
-  const canApply = $derived(
-    !!selected &&
-      selected.status === 'done' &&
-      !fixRunning &&
-      ((selected.summary?.findings.length ?? 0) > 0 ||
-        (selected.summary?.patch_plan.length ?? 0) > 0 ||
-        (selected.static_report?.findings.length ?? 0) > 0),
-  );
+  // The daemon falls back to static findings only when no summary exists.
+  function hasFixes(review: SkillReview): boolean {
+    return review.summary ? !!(review.summary.findings.length || review.summary.patch_plan.length) : !!review.static_report?.findings.length;
+  }
+  const canApply = $derived(!!selected && selected.status === 'done' && !fixRunning && hasFixes(selected));
 
   /** Skill sources that failed on the last load ("Library", "Bundled",
    *  "Provider") — named under the picker with Retry instead of a picker that
@@ -148,10 +145,7 @@
   async function loadList(background = false): Promise<void> {
     const workspace = wsId;
     const generation = ++listGeneration;
-    if (!wsId) {
-      listLoading = false;
-      return;
-    }
+    if (!wsId) { listLoading = false; return; }
     if (!background) listLoading = true;
     try {
       const next = await skillReviewApi.list(workspace);
@@ -163,7 +157,7 @@
         listError = loadErrorText(e);
       }
     } finally {
-      if (!background && !disposed && generation === listGeneration && workspace === wsId) listLoading = false;
+      if (!disposed && generation === listGeneration && workspace === wsId) listLoading = false;
     }
   }
 
@@ -194,11 +188,11 @@
     try {
       const review = await skillReviewApi.get(id);
       if (generation === detailGeneration && workspace === wsId) {
+        if (review.workspace_id !== workspace) throw new Error('This review belongs to another workspace.');
+        if (selected?.id !== id) resetFixer();
         selected = review;
         if (!quiet) {
-          detailLoadingId = null;
-          detailError = null;
-          detailErrorId = null;
+          detailLoadingId = detailError = detailErrorId = null;
         }
       }
     } catch (e) {
@@ -216,6 +210,18 @@
         if (detailLoadingId === id) detailLoadingId = null;
       }
     }
+  }
+
+  function resetFixer(): void {
+    fixTermOpen = false;
+    fixInstructions = '';
+    fixProvider = defaultAgentProvider();
+  }
+  // Mutation replies supersede polls of the same review, never a later selection.
+  function acceptUpdate(next: SkillReview): void {
+    if (disposed || selected?.id !== next.id || next.workspace_id !== wsId || detailLoadingId) return;
+    detailGeneration++;
+    selected = next;
   }
 
   async function start(): Promise<void> {
@@ -237,6 +243,7 @@
       instructions: fInstructions.trim(),
     });
     if (!rev || disposed || workspace !== wsId || generation !== detailGeneration) return;
+    resetFixer();
     selected = rev;
     detailLoadingId = null;
     detailError = null;
@@ -246,7 +253,7 @@
   }
 
   async function applyFixes(): Promise<void> {
-    if (!selected || applying) return;
+    if (!selected || applying || detailLoadingId || !hasFixes(selected)) return;
     const id = selected.id;
     const workspace = wsId;
     const generation = detailGeneration;
@@ -257,7 +264,7 @@
         instructions: fixInstructions.trim(),
       });
       if (disposed || workspace !== wsId || generation !== detailGeneration || selected?.id !== id) return;
-      selected = updated;
+      acceptUpdate(updated);
       fixTermOpen = true;
       toasts.info('Fixer agent starting…');
     } catch (e) {
@@ -289,7 +296,7 @@
       const updated = await skillReviewApi.cancel(id);
       if (disposed || workspace !== wsId) return;
       // Another review may have been opened while the stop was in flight.
-      if (selected?.id === id) selected = updated;
+      acceptUpdate(updated);
       await loadList(true);
     } catch (e) {
       toastError('Couldn’t stop the review', e);
@@ -315,7 +322,10 @@
     try {
       await skillReviewApi.remove(rev.id);
       if (disposed || workspace !== wsId) return;
-      if (selected?.id === rev.id) selected = null;
+      if (selected?.id === rev.id) {
+        if (!detailLoadingId || detailLoadingId === rev.id) { detailGeneration++; detailLoadingId = null; }
+        selected = null;
+      }
       await loadList(true);
     } catch (e) {
       toastError('Couldn’t delete the review', e);
@@ -360,39 +370,32 @@
   onDestroy(() => { detailGeneration++; if (poll) poll.stop(); });
 
   // Load on workspace change (restoring cached state on remount within the same workspace).
-  let loadedWs = initialReviewState.loaded ? untrack(() => wsId) : '';
-  if (loadedWs) {
+  let loadedWs: string | undefined;
+  function switchWorkspace(workspace: string): void {
+    const cached = skillsLabState.reviewFor(workspace);
+    const generation = ++detailGeneration;
+    const cold = !cached.loaded;
+    loadedWs = workspace;
+    detailLoadingId = detailError = detailErrorId = listError = null;
+    phoneOpen = false;
+    resetFixer();
+    reviews = cached.reviews;
+    selected = cached.selected;
+    fSkill = cached.fSkill;
+    fMode = cached.fMode;
+    fProviders = new Set(cached.fProviders ?? [defaultAgentProvider()]);
+    fInstructions = cached.fInstructions;
+    listLoading = cold;
     void loadSkills();
-    void loadList(true);
-    const initialSelectedId = untrack(() => selected?.id ?? null);
-    if (initialSelectedId) void openReview(initialSelectedId, true);
+    if (cached.selected) void openReview(cached.selected.id, true);
+    void loadList(cached.loaded).then(() => {
+      if (generation !== detailGeneration || !cold || disposed || wsId !== workspace) return;
+      if (!selected && !fSkill && !fInstructions && reviews.length) void openReview(reviews[0].id);
+    });
   }
   $effect(() => {
-    if (wsId && wsId !== loadedWs) {
-      detailGeneration++;
-      detailLoadingId = null;
-      detailError = null;
-      detailErrorId = null;
-      const cached = untrack(() => skillsLabState.reviewFor(wsId));
-      loadedWs = wsId;
-      void loadSkills();
-      if (cached.loaded) {
-        reviews = cached.reviews;
-        selected = cached.selected;
-        fSkill = cached.fSkill;
-        fMode = cached.fMode;
-        if (cached.fProviders) fProviders = new Set(cached.fProviders);
-        fInstructions = cached.fInstructions;
-        listLoading = false;
-        void loadList(true);
-        if (cached.selected) void openReview(cached.selected.id, true);
-        return;
-      }
-      selected = null;
-      void loadList().then(() => {
-        if (!selected && !fSkill && reviews.length > 0) void openReview(reviews[0].id);
-      });
-    }
+    const workspace = wsId;
+    if (workspace !== loadedWs) untrack(() => switchWorkspace(workspace));
   });
   $effect(() => {
     if (!wsId || loadedWs !== wsId) return;
@@ -625,7 +628,7 @@
         {#if selected.agents.length > 0}
           <section class="lr-agents-sec">
             <h4>Review agents</h4>
-            <SkillReviewAgents review={selected} view={selected.status === 'running' ? 'running' : 'done'} onretried={(r) => (selected = r)} />
+            <SkillReviewAgents review={selected} view={selected.status === 'running' ? 'running' : 'done'} onretried={acceptUpdate} />
           </section>
         {/if}
 

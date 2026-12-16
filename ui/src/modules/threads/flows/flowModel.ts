@@ -178,7 +178,7 @@ export interface FlowBarHandle {
   /** The message has work in it beyond the shortcut (else it says so). */
   check(message: string): boolean;
   /** Capture workspace + preset + options BEFORE async worktree/folder checks. */
-  prepare?(message: string, workspaceId: string, attachments?: readonly PromptImage[]): ((dir: string) => Promise<boolean>) | null;
+  prepare?(message: string, workspaceId: string, attachments?: readonly PromptImage[], current?: () => boolean): ((dir: string) => Promise<boolean>) | null;
   launch(message: string, dir: string, attachments?: readonly PromptImage[]): Promise<boolean>;
 }
 

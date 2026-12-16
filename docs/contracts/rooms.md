@@ -151,6 +151,15 @@ without a driver grant. Pause stops output to that terminal socket only; it
 does not stop the PTY or change driver authority. Resume sends one full
 scrollback snapshot if output was skipped, otherwise streaming simply continues.
 A repeated pause renews the two-second auto-resume deadline.
+
+An admitted viewer can search the scrollback available to that viewer with
+`{"type":"search","query":"Error","case_sensitive":true,"regex":false}`.
+Both flags are optional and default to false. The response uses the
+[`search_result` frame](./ws.md#server-side-search-typesearch).
+A guest search stays within the history shared with that guest.
+A blank query or one exceeding 256 Unicode characters returns the complete
+original query and an empty match list. Other replies contain up to 200 matches.
+
 Viewers may also opt into credit flow control exactly as on `/ws/term`
 (docs/contracts/ws.md): `{type:"credit",window?:number}` is answered with
 `{type:"credit",window}`, after which the server sends at most `window`

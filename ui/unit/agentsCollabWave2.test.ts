@@ -8,7 +8,8 @@ test('ShareModal.revoke ignores concurrent duplicate clicks for the same shareId
   const del = deferred<void>();
   let delCalls = 0;
   let askCalls = 0;
-  const state = componentFunctions(new URL('../src/modules/agents/ShareModal.svelte', import.meta.url), ['revoke'], {
+  const state = componentFunctions(new URL('../src/modules/agents/ShareModal.svelte', import.meta.url), ['revoke', 'removeShare'], {
+    revokingAll: false, revokedIds: new Set(),
     revoking: {} as Record<string, boolean>,
     shares: [{ id: 'sh-1' }],
     mintedShareId: null,
@@ -145,6 +146,7 @@ test('SkillsEvalPage.loadCompareRun guards workspace switch and onRunDeleted evi
     disposed: false,
     ws: { currentId: 'ws-a' },
     runs: [{ id: 'r1' }, { id: 'r2' }],
+    listGeneration: 0, loading: false, loadingMore: false,
     selectedId: 'r1',
     mode: 'detail',
     compareSel: new Set(['r1', 'r2']),

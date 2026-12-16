@@ -5,6 +5,7 @@
 
 import { api } from '../api/client';
 import { confirmer } from '../confirm.svelte';
+import { connectionList } from './connectionList.svelte';
 import { database } from './database.svelte';
 import { workbenchOpenState } from './workbenchOpenState.svelte';
 import type { Connection, Session, SessionStatus } from '../api/types';
@@ -34,8 +35,16 @@ class SshTabs {
   /** Spawn a session for `c`: a new tab, or — on an existing tab (Reconnect)
    *  — swapped into that tab in place, retiring the ended session. */
   async open(c: Connection, workspaceId: string): Promise<void> {
+    const current = connectionList.captureRevision(c, 'global');
+    const expected = database.sshTabs.find((t) => t.connId === c.id)?.sessionId;
     const session = await api.long.post<Session>(`/connections/${c.id}/open`, { workspace_id: workspaceId });
     const tab = database.sshTabs.find((t) => t.connId === c.id);
+    // A close or another reconnect can win while the remote shell starts.
+    // Only retire the unclaimed new session, never the winner.
+    if (tab?.sessionId !== expected || !current()) {
+      await api.del(`/sessions/${session.id}`).catch(() => {});
+      return;
+    }
     if (!tab) {
       // Deliberately NOT registered via `ws.addSession` — that would navigate
       // to the Agents view. The session is killed when the tab closes.
@@ -56,6 +65,7 @@ class SshTabs {
     if (!tab) return;
     const question = sshCloseQuestion(tab, this.liveness(tab.sessionId));
     if (question && !(await confirmer.ask(question, { title: 'Close session', confirmLabel: 'Close', danger: true }))) return;
+    if (!database.sshTabs.some(t => t.connId === connId && t.sessionId === tab.sessionId)) return;
     database.closeSshTab(connId);
     this.live.delete(tab.sessionId);
     try {

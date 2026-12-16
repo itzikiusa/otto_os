@@ -164,10 +164,16 @@ class UsageStore {
     this.status = status;
   }
 
+  // After opting out, even a different range can still have a GET in flight
+  // from before the save. Never join such a read for display or export.
+  private get requireFreshRead(): boolean {
+    return this.saving || this.installing || this.status?.retain_session_titles === false;
+  }
+
   async loadStatus(): Promise<void> {
     const mine = ++this.statusSeq;
     try {
-      const status = await api.get<UsageStatus>('/usage/status');
+      const status = await api.get<UsageStatus>('/usage/status', undefined, { noDedupe: this.requireFreshRead });
       if (mine !== this.statusSeq) return;
       this.acceptStatus(status);
       this.statusError = null;
@@ -188,7 +194,8 @@ class UsageStore {
       const summaryFresh = !!cached && Date.now() - cached.at < UsageStore.SUMMARY_SWR_MS;
       const budgetsFresh = !this.admin || (this.budgetsAt !== null && Date.now() - this.budgetsAt < UsageStore.SUMMARY_SWR_MS);
       if (this.status?.available && summaryFresh && budgetsFresh) {
-        if (this.summary !== cached.value) this.acceptSummary(key, cached.value, cached.at);
+        ++this.summarySeq; // retire a range read started before returning to this cached view
+        if (this.summary !== cached.value || this.summaryError) this.acceptSummary(key, cached.value, cached.at);
         this.loading = false;
         return;
       }
@@ -201,7 +208,7 @@ class UsageStore {
     // Keep status + summary concurrent. An early scope click while status
     // is unknown cannot issue its own read, so re-check the query afterwards.
     const pending = this.status?.available !== false
-      ? api.get<UsageSummary>(`/usage/summary?${key}`, undefined, { noDedupe: force })
+      ? api.get<UsageSummary>(`/usage/summary?${key}`, undefined, { noDedupe: force || this.requireFreshRead })
           .then((value) => ({ ok: true as const, value }), (err: unknown) => ({ ok: false as const, err }))
       : null;
     try {
@@ -241,7 +248,7 @@ class UsageStore {
   private acceptSummary(key: string, value: UsageSummary, at = Date.now()): void {
     this.summaries.set(key, { value, at });
     this.summaryAt = at;
-    this.summaryOttoOnly = this.admin ? this.ottoOnly : true;
+    this.summaryOttoOnly = this.admin ? key.endsWith('&otto_only=true') : true;
     this.summary = value;
     ++this.summaryRevision;
     this.summaryError = null;
@@ -276,7 +283,8 @@ class UsageStore {
     this.budgetHistory = undefined;
     if (!budget?.rows?.some(row => row.scope === 'provider') || budget.spend_unavailable || !this.status?.available) return;
     const days = budget.config.window_days;
-    if (this.summary && this.summaryOttoOnly && !this.summaryError && this.summary.days >= days) {
+    const fresh = this.summaryAt !== null && Date.now() - this.summaryAt < UsageStore.AUTO_REFRESH_MS;
+    if (fresh && this.summary && this.summaryOttoOnly && !this.summaryError && this.summary.days >= days) {
       this.budgetHistory = this.summary.daily_models;
       return;
     }
@@ -350,7 +358,7 @@ class UsageStore {
     this.reportLoading = true;
     const shape = full ? `sessions_limit=${REPORT_FULL_SESSIONS}&include=daily_models` : `sessions_limit=${REPORT_PAGE_SESSIONS}`;
     try {
-      const r = await api.get<UsageReport>(`/usage/report?${this.summaryQuery()}&${shape}`);
+      const r = await api.get<UsageReport>(`/usage/report?${this.summaryQuery()}&${shape}`, undefined, { noDedupe: this.requireFreshRead });
       if (mine !== this.reportSeq) return;
       this.report = r;
       this.reportFull = full;
@@ -484,7 +492,7 @@ class UsageStore {
     }
     this.loading = true;
     try {
-      const summary = await api.get<UsageSummary>(`/usage/summary?${key}`);
+      const summary = await api.get<UsageSummary>(`/usage/summary?${key}`, undefined, { noDedupe: this.requireFreshRead });
       if (mine === this.summarySeq) this.acceptSummary(key, summary);
     } catch (e) {
       if (mine === this.summarySeq) this.summaryError = loadErrorText(e);
@@ -618,7 +626,9 @@ class UsageStore {
       if (epoch !== this.authEpoch) return false;
       this.acceptStatus(next);
       toasts.success('Usage settings saved');
-      await this.loadAll();
+      // Opting out clears both views. A mounted Report does not remount
+      // to request its replacement, and automatic refresh can be off.
+      await Promise.all([this.loadAll(), this.reportReaders && next.available ? this.loadReport() : undefined]);
       return true;
     } catch (e) {
       toasts.error('Couldn’t save', loadErrorText(e));

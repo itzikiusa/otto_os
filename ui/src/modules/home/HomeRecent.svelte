@@ -104,7 +104,9 @@
   function refresh(ok: boolean) {
     if (!ok) { error = 'Couldn’t update Recent. Check device storage and try again.'; return; }
     error = '';
-    revision++;
+    // Storage events reach other windows only. Refresh Home and its open
+    // Work timeline here just as a new visit does.
+    window.dispatchEvent(new Event('otto:recent'));
     void tick().then(() => area?.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true }));
   }
   async function clear(device: boolean) {

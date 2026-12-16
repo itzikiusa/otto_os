@@ -6,31 +6,21 @@ export type RoomConnection = 'connecting' | 'connected' | 'disconnected' | 'ende
 export const JOIN_UNREACHABLE = 'Couldn’t reach the host. Check the link or ask the host to keep Otto open, then try again.';
 /** Intentionally independent of api/client: a remote guest must never read owner auth. */
 export async function joinRoom(origin: string, roomId: string, invite: string, name: string): Promise<RoomCredential> {
-  let response: Response;
-  try {
-    response = await fetch(new URL('/api/v1/room-join', origin), {
-      method: 'POST', credentials: 'omit', referrerPolicy: 'no-referrer',
-      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({room_id: roomId, invite, name}),
-    });
-  } catch {
-    // fetch rejects (TypeError "Load failed") only when the host is unreachable;
-    // the guest must never see that raw engine text.
-    throw new Error(JOIN_UNREACHABLE);
-  }
-  if (!response.ok) {
-    const problem = await response.json().catch(() => ({})) as {message?: string};
-    throw new Error(problem.message ?? 'Couldn’t join this room. Ask the host for a fresh invitation.');
-  }
-  return await response.json() as RoomCredential;
+  return roomRequest(origin, null, '/room-join', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({room_id: roomId, invite, name}),
+  }, r => r.json());
 }
-/** A request to the room host authenticated ONLY by the room capability
- *  (header, never the URL) — owner auth is never read or sent. */
-export async function roomFetch(
+type RoomRequestInit = RequestInit & { timeoutMs?: number };
+
+/** Keep the timeout and caller cancellation active until the response body
+ *  is read. A stalled transfer after headers otherwise blocks every poll. */
+async function roomRequest<T>(
   origin: string,
-  credential: RoomCredential,
+  credential: RoomCredential | null,
   path: string,
-  init: RequestInit & { timeoutMs?: number } = {},
-): Promise<Response> {
+  init: RoomRequestInit,
+  read: (response: Response) => Promise<T>,
+): Promise<T> {
   const { timeoutMs = 15_000, signal: callerSignal, ...rest } = init;
   const controller = new AbortController();
   let timedOut = false;
@@ -38,28 +28,35 @@ export async function roomFetch(
   if (callerSignal?.aborted) controller.abort(callerSignal.reason);
   callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
   const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : null;
-  let response: Response;
+  let response: Response | undefined;
   try {
     response = await fetch(new URL(`/api/v1${path}`, origin), {
       ...rest,
       signal: controller.signal,
       credentials: 'omit',
       referrerPolicy: 'no-referrer',
-      headers: {...(rest.headers as Record<string, string> | undefined), 'x-otto-room-token': credential.token},
+      headers: credential ? {...(rest.headers as Record<string, string> | undefined), 'x-otto-room-token': credential.token} : rest.headers,
     });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({})) as {message?: string};
+      const fallback = credential ? `The host refused this request (${response.status}).` : 'Couldn’t join this room. Ask the host for a fresh invitation.';
+      throw new Error(problem.message ?? fallback);
+    }
+    return await read(response);
   } catch (e) {
-    if (callerSignal?.aborted) throw e;
+    if (callerSignal?.aborted) throw callerSignal.reason ?? e;
     if (timedOut) throw new Error('The host took too long to respond. Try again.');
-    throw new Error(JOIN_UNREACHABLE);
+    if (!response) throw new Error(JOIN_UNREACHABLE);
+    throw e;
   } finally {
     if (timer) clearTimeout(timer);
     callerSignal?.removeEventListener('abort', onCallerAbort);
   }
-  if (!response.ok) {
-    const problem = await response.json().catch(() => ({})) as {message?: string};
-    throw new Error(problem.message ?? `The host refused this request (${response.status}).`);
-  }
-  return response;
+}
+/** A request to the room host authenticated ONLY by the room capability
+ *  (header, never the URL) — owner auth is never read or sent. */
+export function roomFetch(origin: string, credential: RoomCredential, path: string, init: RoomRequestInit = {}): Promise<Response> {
+  return roomRequest(origin, credential, path, init, async r => r);
 }
 /** Store a pasted image on the host and type its path (driver only). */
 export async function pasteRoomImage(origin: string, credential: RoomCredential, grantEpoch: number, png: Blob): Promise<void> {
@@ -76,13 +73,12 @@ export async function fetchRoomTranscript(
   const { limit = 80, before, signal } = typeof opts === 'number' ? { limit: opts } : opts;
   const params = new URLSearchParams({ limit: String(limit) });
   if (before) params.set('before', before);
-  const r = await roomFetch(origin, credential, `/room-transcript/${encodeURIComponent(credential.room_id)}?${params.toString()}`, { signal });
-  return await r.json() as Transcript;
+  return roomRequest(origin, credential, `/room-transcript/${encodeURIComponent(credential.room_id)}?${params.toString()}`, { signal }, r => r.json());
 }
 /** A transcript image as a revocable blob URL. */
 export async function roomImageUrl(origin: string, credential: RoomCredential, imageId: string): Promise<string> {
-  const r = await roomFetch(origin, credential, `/room-transcript/${encodeURIComponent(credential.room_id)}/images/${encodeURIComponent(imageId)}`);
-  return URL.createObjectURL(await r.blob());
+  const image = await roomRequest(origin, credential, `/room-transcript/${encodeURIComponent(credential.room_id)}/images/${encodeURIComponent(imageId)}`, {}, r => r.blob());
+  return URL.createObjectURL(image);
 }
 /** Submit a prompt (or, with `submit: false`, raw keys such as Esc) as the driver. */
 export async function roomPrompt(origin: string, credential: RoomCredential, grantEpoch: number, text: string, submit: boolean): Promise<void> {

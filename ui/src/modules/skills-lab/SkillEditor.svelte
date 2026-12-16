@@ -14,7 +14,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { skillLabApi } from '../../lib/api/skillLab';
   import { ApiError } from '../../lib/api/client';
-  import { sha256Hex } from './sha256';
+  import { checkSkillText, sha256Hex } from './sha256';
   import { announceShown } from '../../lib/announce.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { formatBytes } from '../../lib/metric-format';
@@ -121,6 +121,7 @@
       if (source === 'library') {
         const r = await skillLabApi.getFile(name, path);
         if (generation !== loadGeneration) return;
+        if (!r.binary) checkSkillText(r);
         content = original = r.content;
         originalHash = r.hash ?? null;
         binary = r.binary;
@@ -213,6 +214,7 @@
     try {
       const r = await skillLabApi.getFile(target, path);
       if (disposed || owner !== `${source}:${name}` || generation !== loadGeneration) return;
+      checkSkillText(r);
       conflict = { path, theirs: r.content, hash: r.hash ?? sha256Hex(r.content) };
     } catch (e) {
       if (disposed || owner !== `${source}:${name}` || generation !== loadGeneration) return;
@@ -247,7 +249,7 @@
     saving = true;
     try {
       // Based on THEIR version now: a third write in between conflicts again.
-      const r = await skillLabApi.putFile(target, { path: c.path, content: submitted, ...(c.hash ? { if_hash: c.hash } : {}) });
+      const r = await skillLabApi.putFile(target, { path: c.path, content: submitted, ...(c.deleted ? { create_only: true } : { if_hash: c.hash ?? sha256Hex(c.theirs ?? '') }) });
       noteKeptCopies(r.kept_copies);
       if (disposed || owner !== `${source}:${name}` || generation !== loadGeneration) return;
       original = submitted;

@@ -55,10 +55,15 @@ export class DbSchemaTreeStore {
     return serverVersion ? { root, serverVersion } : { root };
   }
 
+  private rootRequests = new Map<Id, symbol>();
+
   /** Load the root; true when it loaded. */
   async loadSchemaRoot(id: Id): Promise<boolean> {
     const epoch = this.db.epochs.of(id);
-    this.db.schemaLoading = true;
+    const request = Symbol();
+    this.rootRequests.set(id, request);
+    const current = () => this.rootRequests.get(id) === request && this.db.epochs.live(id, epoch);
+    if (this.db.selectedConnId === id) this.db.schemaLoading = true;
     // Preserve any prior serverVersion/latency across a refresh's connecting dip.
     this.db.conn.mergeConnStatus(id, { phase: 'connecting', error: undefined });
     const started =
@@ -67,7 +72,7 @@ export class DbSchemaTreeStore {
       const { root, ...version } = await this.readSchemaRoot(id);
       // Closed mid-fetch: write NOTHING (a status merge would resurrect the
       // connStatus entry closeConnection just deleted).
-      if (!this.db.epochs.live(id, epoch)) return false;
+      if (!current()) return false;
       // The singleton tree belongs to the SELECTED connection only — a
       // background load (tab switched away mid-fetch) must not clobber it; its
       // snapshot re-fetches on restore (see restoreSnapshot's empty-root path).
@@ -92,7 +97,7 @@ export class DbSchemaTreeStore {
       });
       return true;
     } catch (e) {
-      if (!this.db.epochs.live(id, epoch)) return false; // closed tab: no status, no toast
+      if (!current()) return false; // closed or superseded: no status, no toast
       // A hard failure drops any stale health data (replace, not merge).
       // SchemaTree renders this phase inline ("Couldn’t connect" + Retry) — no
       // toast on top of it.
@@ -100,7 +105,8 @@ export class DbSchemaTreeStore {
       return false;
     } finally {
       // The singleton loading flag tracks the selected connection's tree.
-      if (this.db.selectedConnId === id) this.db.schemaLoading = false;
+      if (current() && this.db.selectedConnId === id) this.db.schemaLoading = false;
+      if (this.rootRequests.get(id) === request) this.rootRequests.delete(id);
     }
   }
 

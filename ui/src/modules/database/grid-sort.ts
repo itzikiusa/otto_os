@@ -1,11 +1,11 @@
 // The results grid's in-memory sort over the filtered view (C-218: several
 // keys — Shift+click a header adds one). Type-aware per key: numeric compare
-// when both sides are numbers (exact for 64-bit digit strings), else one
+// within a numeric group (exact for plain decimal strings), then one
 // case-insensitive collator; NULL / undefined / complex values sort last in
 // either direction. Each value's key is computed ONCE per sort, not per
 // comparison (~1.7M comparisons at 100k rows). Pure, so node tests import it.
 import { bsonScalar } from '../../lib/jsonTree/bson.ts';
-import { exactIntTie } from './sort-keys.ts';
+import { exactNumericTie } from './sort-keys.ts';
 
 export type SortKey = { col: number; dir: 'asc' | 'desc' };
 
@@ -15,9 +15,13 @@ function numericVal(v: unknown): number | null {
   if (typeof v === 'string' && v.trim() !== '' && /^-?\d+(\.\d+)?$/.test(v.trim())) return Number(v);
   return null;
 }
-/** NULL / undefined / objects (not a BSON scalar) are "empty" → always last regardless of direction. */
-function isEmptyVal(v: unknown): boolean {
-  return v === null || v === undefined || (typeof v === 'object' && bsonScalar(v) === null);
+// BSON scalars travel as objects. Use their scalar keys, since String(v)
+// would tie every date, ObjectId and large integer as "[object Object]".
+function sortScalar(v: unknown): unknown {
+  if (!v || typeof v !== 'object') return v;
+  const display = bsonScalar(v);
+  if (display === null) return null;
+  return '$numberLong' in v ? v.$numberLong : display;
 }
 
 // ONE collator for every comparison: `localeCompare(…, { sensitivity })`
@@ -33,8 +37,8 @@ export function sortView<T extends { row: unknown[] }>(base: readonly T[], keys:
     const isNum = new Uint8Array(n);
     const strs: string[] = new Array(n);
     for (let i = 0; i < n; i++) {
-      const v = base[i].row[col];
-      if (isEmptyVal(v)) {
+      const v = sortScalar(base[i].row[col]);
+      if (v == null) {
         empty[i] = 1;
         strs[i] = '';
         continue;
@@ -44,9 +48,9 @@ export function sortView<T extends { row: unknown[] }>(base: readonly T[], keys:
         isNum[i] = 1;
         nums[i] = num;
       }
-      strs[i] = String(v);
+      strs[i] = num === null ? String(v) : String(v).trim();
     }
-    return { col, factor: dir === 'asc' ? 1 : -1, empty, nums, isNum, strs };
+    return { factor: dir === 'asc' ? 1 : -1, empty, nums, isNum, strs };
   });
   const order = new Array<number>(n);
   for (let i = 0; i < n; i++) order[i] = i;
@@ -57,8 +61,12 @@ export function sortView<T extends { row: unknown[] }>(base: readonly T[], keys:
         if (k.empty[a] && k.empty[b]) continue;
         return k.empty[a] ? 1 : -1;
       }
-      // Equal doubles may be distinct 64-bit ids (exact digit strings): order those exactly.
-      const cmp = k.isNum[a] && k.isNum[b] ? k.nums[a] - k.nums[b] || exactIntTie(base[a].row[k.col], base[b].row[k.col]) : SORT_COLLATOR.compare(k.strs[a], k.strs[b]);
+      // Mixing lexical and numeric comparisons pairwise is non-transitive
+      // (2 < 10 < "11a" < 2). Keep numbers together in either direction.
+      if (k.isNum[a] !== k.isNum[b]) return k.isNum[a] ? -k.factor : k.factor;
+      const cmp = k.isNum[a]
+        ? k.nums[a] - k.nums[b] || exactNumericTie(k.strs[a], k.strs[b])
+        : SORT_COLLATOR.compare(k.strs[a], k.strs[b]);
       if (cmp !== 0) return cmp * k.factor;
     }
     return a - b; // stable tiebreak

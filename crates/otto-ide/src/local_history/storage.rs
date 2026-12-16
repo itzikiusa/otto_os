@@ -28,6 +28,10 @@ pub(super) struct StoredEntry {
 pub(super) struct RootIndex {
     #[serde(default)]
     pub(super) next_seq: u64,
+    // Restore has no retention parameter. Keep the last explicit window
+    // so recording a before-image cannot silently shorten it to 14 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retention_days: Option<u32>,
     #[serde(default)]
     pub(super) entries: Vec<StoredEntry>,
 }
@@ -143,24 +147,16 @@ pub(super) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) fn read_index(root_dir: &Path) -> LoadedIndex {
+pub(super) fn read_index(root_dir: &Path) -> Result<LoadedIndex> {
     let path = root_dir.join("index.json");
-    match std::fs::read(&path) {
+    Ok(match std::fs::read(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => LoadedIndex {
             index: RootIndex::default(),
             allow_gc: true,
         },
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "local history index unreadable; preserving existing blobs"
-            );
-            LoadedIndex {
-                index: RootIndex::default(),
-                allow_gc: false,
-            }
-        }
+        // An I/O error does not mean this root has no snapshots. A caller
+        // about to append must not replace an unreadable index with an empty one.
+        Err(e) => return Err(Error::Internal(format!("read local history index: {e}"))),
         Ok(bytes) => match serde_json::from_slice::<RootIndex>(&bytes) {
             Ok(index) => LoadedIndex {
                 index,
@@ -168,7 +164,9 @@ pub(super) fn read_index(root_dir: &Path) -> LoadedIndex {
             },
             Err(e) => {
                 let backup = root_dir.join(format!("index.corrupt-{}.json", now_ms()));
-                let _ = std::fs::rename(&path, &backup);
+                std::fs::rename(&path, &backup).map_err(|e| {
+                    Error::Internal(format!("preserve corrupt local history index: {e}"))
+                })?;
                 tracing::warn!(
                     path = %path.display(),
                     backup = %backup.display(),
@@ -181,7 +179,7 @@ pub(super) fn read_index(root_dir: &Path) -> LoadedIndex {
                 }
             }
         },
-    }
+    })
 }
 
 pub(super) fn write_index(root_dir: &Path, idx: &RootIndex) -> Result<()> {
@@ -191,6 +189,10 @@ pub(super) fn write_index(root_dir: &Path, idx: &RootIndex) -> Result<()> {
 }
 
 pub(super) fn write_atomic_sync(dest: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(dest, bytes, false)
+}
+
+fn write_atomic(dest: &Path, bytes: &[u8], create_only: bool) -> Result<()> {
     use std::io::Write;
     let parent = dest
         .parent()
@@ -204,7 +206,15 @@ pub(super) fn write_atomic_sync(dest: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(perms) = existing_perms {
         let _ = std::fs::set_permissions(tmp.path(), perms);
     }
-    tmp.persist(dest).map_err(|e| {
+    let published = if create_only {
+        tmp.persist_noclobber(dest)
+    } else {
+        tmp.persist(dest)
+    };
+    published.map_err(|e| {
+        if create_only && e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Error::Conflict("Another file appeared during Local History restore".into());
+        }
         Error::Internal(format!(
             "commit atomic write '{}': {}",
             dest.display(),
@@ -220,8 +230,10 @@ pub(super) fn prune_entries(
     retention_days: Option<u32>,
 ) -> Vec<String> {
     let days = retention_days
+        .or(idx.retention_days)
         .unwrap_or(DEFAULT_HISTORY_RETENTION_DAYS)
         .clamp(1, 365) as u64;
+    idx.retention_days = Some(days as u32);
     let cutoff_ms = now.saturating_sub(days.saturating_mul(86_400_000));
     let mut removed_shas = Vec::new();
     idx.entries.retain(|s| {
@@ -281,7 +293,7 @@ impl LocalHistoryStore {
                 continue;
             }
             let _guard = self.lock_bucket(&bucket);
-            let idx = read_index(&root_dir).index;
+            let idx = read_index(&root_dir)?.index;
             if let Some(found) = idx
                 .entries
                 .into_iter()
@@ -305,6 +317,11 @@ impl LocalHistoryStore {
                 "local history blob for entry '{entry_id}' was pruned or missing"
             ))
         })?;
+        if crate::jsonrpc_framing::sha256_hex(&bytes) != found.sha256 {
+            return Err(Error::Conflict(
+                "Local History snapshot failed its checksum".into(),
+            ));
+        }
         let content = String::from_utf8(bytes)
             .map_err(|_| Error::Internal("stored local history blob is not UTF-8".into()))?;
 
@@ -360,21 +377,58 @@ impl LocalHistoryStore {
         }
         crate::target::enforce_control_path(&prospective, is_root_user)?;
 
-        let existed_before = prospective.is_file();
-        if existed_before {
-            let _ = self.record_existing_file_sync(
-                matched_root,
-                &prospective,
-                "external",
-                "Before restore",
-                true,
-            );
+        // Entries store canonical paths. A later link at that name or one of
+        // its parents must not redirect the restore to a different document.
+        if prospective != target_file {
+            return Err(Error::Conflict(
+                "Local History restore path has changed".into(),
+            ));
+        }
+        if let Some(current) = &detail.current_content {
+            if std::fs::metadata(&prospective).is_ok_and(|m| m.permissions().readonly()) {
+                return Err(Error::Conflict(
+                    "Cannot restore over a read-only file".into(),
+                ));
+            }
+            let backup = self
+                .record_bytes_sync(
+                    matched_root,
+                    &prospective,
+                    current.as_bytes(),
+                    "external",
+                    "Before restore",
+                    true,
+                )?
+                .ok_or_else(|| Error::Conflict("Cannot snapshot the file before restore".into()))?;
+            // A previously deduplicated blob must still hold the expected bytes.
+            if self
+                .get_entry(canon_root, additional_roots, is_root_user, &backup.id)?
+                .current_content
+                .as_ref()
+                != Some(current)
+            {
+                return Err(Error::Conflict(
+                    "File changed during Local History restore".into(),
+                ));
+            }
+        } else if detail.current_exists
+            || !std::fs::symlink_metadata(&prospective)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(Error::Conflict(
+                "Cannot restore over a file that Local History cannot back up".into(),
+            ));
         }
         if let Some(parent) = prospective.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Error::Internal(format!("create parent directories: {e}")))?;
         }
-        write_atomic_sync(&prospective, detail.content.as_bytes())?;
+        write_atomic(
+            &prospective,
+            detail.content.as_bytes(),
+            !detail.current_exists,
+        )?;
+        crate::target::invalidate_file_index_cache(&prospective);
         let _ = self.record_bytes_sync(
             matched_root,
             &prospective,
@@ -388,7 +442,22 @@ impl LocalHistoryStore {
             ok: true,
             path: prospective.to_string_lossy().into_owned(),
             content: detail.content,
-            recreated: !existed_before,
+            recreated: !detail.current_exists,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn recreate_never_overwrites_a_concurrently_created_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("note.md");
+        std::fs::write(&dest, "new").unwrap();
+        assert!(matches!(
+            super::write_atomic(&dest, b"old", true),
+            Err(otto_core::Error::Conflict(_))
+        ));
+        assert_eq!(std::fs::read(dest).unwrap(), b"new");
     }
 }

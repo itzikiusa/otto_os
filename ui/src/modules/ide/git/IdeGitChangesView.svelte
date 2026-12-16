@@ -11,7 +11,7 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { rowMenu as rowMenuAction } from '../../../lib/rowMenu';
   import { api, isAbortError } from '../../../lib/api/client';
-  import type { DiffResp, FileChange, Repo, RepoStatusResp } from '../../../lib/api/types';
+  import type { DiffResp, FileChange, Repo, RepoStatusResp, StageHunkResp } from '../../../lib/api/types';
   import { CommitCanceled } from '../../../lib/gitCommit';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { loadErrorText } from '../../../lib/loadError';
@@ -101,13 +101,19 @@
     return 'working';
   });
 
-  // Fetch per-file diff via Otto's `/repos/:id/diff`, refreshing live on `git.liveRev`.
-  $effect(() => {
+  // A live refresh can keep the current diff visible. Switching file, repo or side
+  // must remove the previous file’s actionable hunks before the new request settles.
+  let diffOwner = '';
+  $effect(() => loadSelectedDiff());
+  function loadSelectedDiff(): (() => void) | undefined {
     const repoId = repo.id;
     const path = selectedPath;
     const target = selTarget;
     void git.liveRev[repoId];
     void diffRetry;
+    const owner = JSON.stringify([repoId, path, target]);
+    if (owner !== diffOwner) diff = null;
+    diffOwner = owner;
     if (!path) {
       diff = null;
       diffError = null;
@@ -134,7 +140,17 @@
         if (!ctl.signal.aborted) diffLoading = false;
       });
     return () => ctl.abort();
-  });
+  }
+
+  function appliedHunk(source: Repo, path: string, target: 'worktree' | 'staged', shown: DiffResp) {
+    return (r: StageHunkResp): void => {
+      ideGit.applyStatus(source.id, r.status);
+      if (repo.id === source.id && selectedPath === path && selTarget === target && shown === diff) diff = r.diff;
+      if (target === 'worktree' && ide.target.kind === 'local') {
+        void ideGit.reloadIdeTabIfOpen(`${source.path.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`, { onlyIfChangedOnDisk: true });
+      }
+    };
+  }
 
   function badgeLetter(c: FileChange): string {
     if (c.kind === 'untracked') return '?';
@@ -160,8 +176,9 @@
   // A row's actions past its stage / unstage button (⋯, right-click, long-press).
   function rowMenu(c: FileChange, section: 'staged' | 'unstaged'): MenuItem[] {
     const items: MenuItem[] = [];
-    if (c.kind !== 'deleted') items.push({ label: 'Open in Editor', icon: 'external', action: () => openInEditor(c.path) });
-    items.push({ label: c.kind === 'untracked' ? 'Delete File…' : 'Discard Changes…', icon: 'undo', danger: true, disabled: busyAction, action: () => void confirmDiscard(c, section === 'staged') });
+    const repoId = repo.id;
+    if (c.kind !== 'deleted') items.push({ label: 'Open in Editor', icon: 'external', action: () => { if (repo.id === repoId) openInEditor(c.path); } });
+    items.push({ label: c.kind === 'untracked' ? 'Delete File…' : 'Discard Changes…', icon: 'undo', danger: true, disabled: busyAction, action: () => { if (repo.id === repoId) void confirmDiscard(c, section === 'staged'); } });
     return items;
   }
 
@@ -180,6 +197,7 @@
 
   async function confirmDiscard(c: FileChange, fromStaged: boolean): Promise<void> {
     if (busyAction) return;
+    const repoId = repo.id;
     busyAction = true;
     try {
       const isUntracked = c.kind === 'untracked';
@@ -196,8 +214,8 @@
           danger: true,
         },
       );
-      if (!ok) return;
-      await ideGit.discardPaths(repo.id, [c.path], keepStaged, `Discarded ${ideBasename(c.path)}`);
+      if (!ok || repo.id !== repoId) return;
+      await ideGit.discardPaths(repoId, [c.path], keepStaged, `Discarded ${ideBasename(c.path)}`);
       diffRetry += 1;
     } catch (e) {
       toastError('Couldn’t discard changes', e);
@@ -358,27 +376,17 @@
         {:else if diffLoading && !diff}
           <div class="gc-pad"><LoadState what="file diff" loading={true} variant="compact" rows={4} /></div>
         {:else if diff && diff.files.length > 0}
-          <DiffViewer
-            {diff}
-            repoId={repo.id}
-            loadFile={repoDiffFileLoader(repo.id, selTarget)}
-            stateKey={`${repo.id}:${selTarget}:${selectedPath}`}
-            wip={selTarget === 'worktree' || selTarget === 'staged'
-              ? {
-                  target: selTarget,
-                  onapplied: (r) => {
-                    ideGit.applyStatus(repo.id, r.status);
-                    diff = r.diff;
-                    if (selTarget === 'worktree' && selectedPath) {
-                      void ideGit.reloadIdeTabIfOpen(
-                        `${repo.path.replace(/\/+$/, '')}/${selectedPath.replace(/^\/+/, '')}`,
-                        { onlyIfChangedOnDisk: true },
-                      );
-                    }
-                  },
-                }
-              : undefined}
-          />
+          {#key JSON.stringify([repo.id, selectedPath, selTarget])}
+            <DiffViewer
+              {diff}
+              repoId={repo.id}
+              loadFile={repoDiffFileLoader(repo.id, selTarget)}
+              stateKey={`${repo.id}:${selTarget}:${selectedPath}`}
+              wip={selTarget === 'worktree' || selTarget === 'staged'
+                ? { target: selTarget, onapplied: appliedHunk(repo, selectedPath, selTarget, diff) }
+                : undefined}
+            />
+          {/key}
         {:else}
           <div class="gc-empty">
             <p class="dim">No textual diff lines (new empty, binary, or mode-only change).</p>

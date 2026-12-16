@@ -818,8 +818,8 @@ impl Driver for MongoDriver {
     /// delimited formats (CSV/TSV) the column set is the union of the first
     /// [`EXPORT_HEADER_SAMPLE`] documents (Mongo is schemaless and we can't
     /// pre-scan the whole result without buffering it); later documents are
-    /// projected onto those columns and a field first seen after the sample is
-    /// dropped. JSON / NDJSON carry each document's full shape.
+    /// checked against that header. Refuse to silently discard a late field.
+    /// JSON / NDJSON carry each document's full shape.
     async fn export_to_writer(
         &self,
         cfg: &ResolvedConfig,
@@ -911,22 +911,7 @@ impl Driver for MongoDriver {
                     .map_err(|e| otto_core::Error::Internal(format!("write export header: {e}")))?;
                 header_written = true;
             }
-            // JSON formats keep the full document and BSON sentinels; delimited
-            // formats retain their established readable scalar representation.
-            let row: Vec<Value> = columns
-                .iter()
-                .map(|c| {
-                    doc.get(c)
-                        .map(|value| {
-                            if matches!(format, ExportFormat::Json | ExportFormat::Ndjson) {
-                                bson_to_json_typed(value)
-                            } else {
-                                bson_to_json(value)
-                            }
-                        })
-                        .unwrap_or(Value::Null)
-                })
-                .collect();
+            let row = export_row(&doc, &columns, json, n)?;
             sink.write_row(&row)
                 .map_err(|e| otto_core::Error::Internal(format!("write export row: {e}")))?;
             // Wait for the consumer when a chunk is ready (bounded hand-off).
@@ -943,24 +928,6 @@ impl Driver for MongoDriver {
             .await
             .map_err(|e| otto_core::Error::Internal(format!("finish export file: {e}")))
     }
-}
-
-/// Documents a delimited Mongo export reads ahead to build its header.
-const EXPORT_HEADER_SAMPLE: usize = 200;
-
-/// Column order for the streaming Mongo export: the union of the documents'
-/// keys, `_id` first (when present), then each new key in first-seen order.
-fn doc_columns(docs: &[Document]) -> Vec<String> {
-    let mut cols: Vec<String> = Vec::new();
-    if docs.iter().any(|d| d.contains_key("_id")) {
-        cols.push("_id".to_string());
-    }
-    for key in docs.iter().flat_map(Document::keys) {
-        if !cols.contains(key) {
-            cols.push(key.clone());
-        }
-    }
-    cols
 }
 
 // --- statement execution -----------------------------------------------------
@@ -1167,13 +1134,19 @@ impl MongoDriver {
                 // EVERY page of an eligible walk — page 1 included — so an
                 // offset-paged "Prev" and a cursor-paged "Next" walk the same
                 // order. Not eligible ⇒ the offset/`skip` path, cursor ignored.
+                // Keep the same stable sort for offset pages, but never
+                // read or issue a cursor based on a transformed display key.
+                let original_id = parsed
+                    .projection
+                    .as_ref()
+                    .is_none_or(keyset::projects_original_id);
                 let keyset = keyset_filter(
                     parsed.filter.as_ref(),
                     parsed.sort.as_ref(),
                     parsed.limit.is_some() || parsed.skip.is_some(),
-                    req.cursor.as_ref(),
+                    req.cursor.as_ref().filter(|_| original_id),
                 )?;
-                let keyset_eligible = keyset.is_some();
+                let keyset_eligible = original_id && keyset.is_some();
                 let cursor_applied = keyset_eligible && req.cursor.is_some();
                 let (filter, sort) = match keyset {
                     Some((f, s)) => (f, Some(s)),
@@ -2960,8 +2933,10 @@ fn is_unauthorized(e: &impl std::fmt::Display) -> bool {
 }
 
 // --- submodules: completion catalog, lazy counts/search, keyset pagination, shorthand, TLS, the Processes panel
+use export_rows::{doc_columns, export_row, EXPORT_HEADER_SAMPLE};
 mod catalog;
 mod counts_search;
+mod export_rows;
 mod keyset;
 mod processes;
 mod shorthand;
@@ -3734,7 +3709,9 @@ fn row_to_doc(columns: &[String], row: &[Value]) -> Result<Document> {
             Error::Invalid(m) => types::invalid(format!("column {col}: {m}")),
             other => other,
         })?;
-        doc.insert(col.clone(), bson);
+        if doc.insert(col.clone(), bson).is_some() {
+            return Err(types::invalid(format!("duplicate import column {col}")));
+        }
     }
     Ok(doc)
 }

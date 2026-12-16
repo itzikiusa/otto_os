@@ -185,3 +185,36 @@ test('E-22: Insights Action-to-Automation stages and consumes drafts cleanly per
   assert.equal(takenTask?.title, 'Weekly dependency audit');
   assert.equal(takeStagedTaskDraft(), null);
 });
+
+test('Pause all waits for task discovery and does not claim a complete pause after a failed task load', async () => {
+  const prompts: string[] = [], reports: string[] = [], writes: string[] = [];
+  const radar = componentFunctions(new URL('../src/modules/scheduled-tasks/FiresNextRadar.svelte', import.meta.url), ['pauseAll'], {
+    wsId: 'one', agentsLoadError: null, pausingAll: false, active: { tasks: 0, agents: 1, total: 1 },
+    tasks: [], wsAgents: [{ enabled: true, id: 'agent' }],
+    scheduledTasks: { loadingList: true, listError: null, loadList() {} },
+    personalAgents: { update: async (id: string) => writes.push(id) },
+    toasts: { success: (title: string) => reports.push(title) },
+    confirmer: { ask: async (body: string) => { prompts.push(body); return true; } },
+  });
+  await radar.pauseAll();
+  assert.equal(prompts.length, 0);
+  radar.scheduledTasks.loadingList = false;
+  radar.scheduledTasks.listError = 'offline';
+  await radar.pauseAll();
+  assert.match(prompts[0], /Scheduled tasks couldn’t be loaded/);
+  assert.deepEqual(writes, ['agent']);
+  assert.deepEqual(reports, ['Paused personal agents']);
+});
+
+test('Pause all owns its pending confirmation and unlocks after cancel', async () => {
+  let prompts = 0;
+  const radar = componentFunctions(new URL('../src/modules/scheduled-tasks/FiresNextRadar.svelte', import.meta.url), ['pauseAll'], {
+    wsId: 'one', agentsLoadError: null, pausingAll: false, active: { tasks: 1, agents: 0, total: 1 },
+    tasks: [{ enabled: true, id: 'first' }], wsAgents: [], scheduledTasks: {},
+    confirmer: { ask: async () => { prompts++; return false; } },
+  });
+  await Promise.all([radar.pauseAll(), radar.pauseAll()]);
+  assert.equal(prompts, 1);
+  await radar.pauseAll();
+  assert.equal(prompts, 2);
+});

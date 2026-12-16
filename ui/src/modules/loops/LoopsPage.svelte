@@ -23,7 +23,7 @@
   // (Re)load the list when the workspace changes.
   $effect(() => {
     const id = ws.currentId;
-    if (id) void loops.loadList(id);
+    if (id) untrack(() => void loops.loadList(id));
   });
 
   // A workspace switch closes the open loop (it belongs to the previous workspace).
@@ -49,7 +49,9 @@
     selectedId = id;
   }
   // The history is read-only and Delete already drops the row locally: no refetch.
-  function back(): void {
+  function back(loopId = selectedId): void {
+    // A delete started in a previous keyed detail may still be finishing.
+    if (loopId !== selectedId) return;
     selectedId = null;
     loops.closeDetail();
   }

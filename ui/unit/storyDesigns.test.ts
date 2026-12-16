@@ -53,6 +53,7 @@ test('#/canvas forwards into Design Hall; the Canvas page is kept, unmounted', (
   assert.doesNotMatch(pages, /import\('\.\.\/modules\/canvas\/CanvasPage\.svelte'\)/);
   // The one door other modules use: the scene's Hall mirror, never the old page.
   const nav = src('modules/design-hall/nav.ts');
-  assert.match(nav, /source_kind: 'canvas_scene', source_id: sceneId/);
+  assert.match(nav, /findSceneHallCopy/);
+  assert.match(src('modules/design-hall/sceneMirror.ts'), /source_kind: 'canvas_scene', source_id: sceneId/);
   assert.doesNotMatch(nav, /router\.go\('canvas'\)|pendingOpenId/);
 });

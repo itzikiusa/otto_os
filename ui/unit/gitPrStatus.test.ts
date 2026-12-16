@@ -89,3 +89,11 @@ test('unreadable CI is never calm or ready (G-345)', () => {
   assert.deepEqual(prStatusLine(ok, unknown, null), { words: 'Checks couldn’t be read', tone: 'warning', next: 'review', failingUrl: null, blocked: 'Checks unknown' });
   assert.deepEqual(prRowWord({ ...(base as PrSummary), ci_status: 'unknown' }), { word: 'Checks unknown', tone: 'warning' });
 });
+
+test('an approved PR with a known CI state remains blocked while the per-check read is unavailable', () => {
+  const approved = { ...base, approved_by: ['Iris'] };
+  assert.equal(prStatusLine({ ...approved, ci_status: 'failure' }, null, null).next, 'fix-checks');
+  assert.equal(prStatusLine({ ...approved, ci_status: 'pending' }, null, null).next, 'review');
+  assert.equal(prStatusLine({ ...approved, ci_status: 'unknown' }, null, null).blocked, 'Checks unknown');
+  assert.equal(prStatusLine({ ...approved, ci_status: 'failure' }, checks(['success']), null).next, 'merge');
+});

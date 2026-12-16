@@ -10,6 +10,7 @@ import {
   triageBlockedReason,
   triageKeyIntent,
 } from '../src/shell/triageModel.ts';
+import { latestOnly } from '../src/lib/latest.ts';
 import { loadSource } from './sourceHarness.ts';
 
 test('buildTriageItems aggregates approvals and waiting sessions across ALL workspaces, approvals first', () => {
@@ -133,11 +134,7 @@ test('TriageStore decide & cross-workspace jumpTo work cleanly', async () => {
           },
         },
       },
-      '../lib/latest': {
-        latestOnly: () => ({
-          begin: () => ({ current: true, signal: new AbortController().signal }),
-        }),
-      },
+      '../lib/latest': { latestOnly },
       '../lib/router.svelte': { router: { go: (r: string) => routes.push(r) } },
       '../lib/poll': { pollWhileVisible: () => ({ stop: () => {}, now: () => {} }) },
       '../lib/stores/auth.svelte': {
@@ -209,6 +206,15 @@ test('TriageStore decide & cross-workspace jumpTo work cleanly', async () => {
     route: 'threads/t-7',
   });
   assert.deepEqual(routes, ['threads/t-7']);
+
+  // Scratch is always visible alongside the active workspace.
+  const [scratch] = buildTriageItems({
+    approvals: [], sessions: [{ id: 'loose', provider: 'codex', workspace_id: 'scratch' }],
+    otherWsSessions: [], needsYou: { loose: true }, runtimeWaiting: [], workspaces: [], currentWorkspaceId: 'ws-a',
+  });
+  await mod.triage.jumpTo(scratch);
+  assert.deepEqual(switched, ['ws-b', 'ws-a']);
+  assert.deepEqual(navSessions, ['s-2', 'loose']);
 });
 
 test('approvalAsk leads with the tool and its target, so two asks from one server differ', () => {
@@ -290,7 +296,7 @@ test('TriageStore surfaces failed session reads, coalesces concurrent refreshes,
         },
       },
       '../lib/api/mcp': { mcpCpApi: { cpPendingApprovals: async () => [] } },
-      '../lib/latest': { latestOnly: () => ({ begin: () => ({ current: true, signal: new AbortController().signal }) }) },
+      '../lib/latest': { latestOnly },
       '../lib/router.svelte': { router: { go: () => {} } },
       '../lib/poll': { pollWhileVisible: () => ({ stop: () => {}, now: () => {} }) },
       '../lib/stores/auth.svelte': { auth: { me: { id: 'u1' }, can: () => true } },
@@ -335,6 +341,19 @@ test('TriageStore surfaces failed session reads, coalesces concurrent refreshes,
   // Closing releases fetchedSessions snapshot.
   mod.triage.close();
   assert.equal(mod.triage.fetchedSessions.length, 0);
+
+  // Reopen during the old coalesce window. Both the store and the mounted
+  // live query ask for a read, which must restore the dropped rows once.
+  mod.triage.show();
+  await mod.triage.refresh();
+  assert.equal(mod.triage.fetchedSessions.length, 1);
+  assert.equal(sessionCalls, 2);
+
+  const late = mod.triage.refresh({ force: true });
+  mod.triage.close();
+  await late;
+  assert.equal(mod.triage.fetchedSessions.length, 0);
+  assert.equal(mod.triage.loading, false);
 });
 
 test('TriageStore runs one trailing refresh for an approval event inside the coalesce window / an in-flight read', async () => {
@@ -350,7 +369,7 @@ test('TriageStore runs one trailing refresh for an approval event inside the coa
           cpPendingApprovals: async () => { apprCalls++; await gate; return []; },
         },
       },
-      '../lib/latest': { latestOnly: () => ({ begin: () => ({ current: true, signal: new AbortController().signal }) }) },
+      '../lib/latest': { latestOnly },
       '../lib/router.svelte': { router: { go: () => {} } },
       '../lib/poll': { pollWhileVisible: () => ({ stop: () => {}, now: () => {} }) },
       '../lib/stores/auth.svelte': { auth: { me: { id: 'u1' }, can: () => true } },
@@ -383,4 +402,70 @@ test('TriageStore runs one trailing refresh for an approval event inside the coa
   await Promise.all([first, sibling]);
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(apprCalls, 4);
+});
+
+function projectedItems(...sessions: { id: string; meta: Record<string, unknown> }[]) {
+  return buildTriageItems({
+    approvals: [], sessions: [], runtimeWaiting: [], currentWorkspaceId: 'a', workspaces: [],
+    otherWsSessions: sessions.map(s => compactTriageSession({ ...s, provider: 'codex', workspace_id: 'b' } as any)),
+    needsYou: Object.fromEntries(sessions.map(s => [s.id, true])),
+  });
+}
+
+test('cross-workspace triage keeps hidden IDE terminals out unless explicitly shown', () => {
+  const items = projectedItems(
+    { id: 'hidden', meta: { ide_terminal: true } },
+    { id: 'visible', meta: { ide_terminal: true, show_in_agents: true } },
+  );
+  assert.deepEqual(items.map(i => i.sessionId), ['visible']);
+});
+
+test('triage uses the session surface and delegated parent, with terminal and explicit Agents exceptions', () => {
+  const items = projectedItems(
+    { id: 'parent', meta: { surface: 'threads' } },
+    { id: 'child', meta: { delegated_by: 'parent' } },
+    { id: 'terminal', meta: { surface: 'threads', threads_terminal: true } },
+    { id: 'moved', meta: { surface: 'agents', scope: 'threads' } },
+  );
+  assert.deepEqual(items.map(i => i.kind), ['thread', 'thread', 'session', 'session']);
+});
+
+test('invalid persisted waiting timestamps cannot take down triage', () => {
+  const items = buildTriageItems({
+    approvals: [], sessions: [], otherWsSessions: [], needsYou: {}, workspaces: [],
+    runtimeWaiting: [{ id: 'a', at: Number.MAX_VALUE }], currentWorkspaceId: 'a',
+  });
+  assert.equal(items[0].at, undefined);
+});
+
+test('IME candidate keys never activate triage commands in WebKit', () => {
+  const composing = { key: 'a', keyCode: 229 };
+  assert.equal(triageKeyIntent(composing), null);
+});
+
+test('closing triage while switching workspaces cancels navigation even after reopening', async () => {
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const nav: string[] = [];
+  const ws = {
+    currentId: 'a', sessions: [], otherWsSessions: [], needsYou: {}, workspaces: [],
+    select: async (id: string) => { ws.currentId = id; await waiting; return true; },
+    navigateToSession: (id: string) => nav.push(id),
+  };
+  const { triage } = loadSource(new URL('../src/shell/triage.svelte.ts', import.meta.url), {
+    '../lib/api/client': { api: { get: async () => [] } },
+    '../lib/api/mcp': { mcpCpApi: {} }, '../lib/latest': { latestOnly }, '../lib/poll': {},
+    '../lib/router.svelte': {}, '../lib/stores/auth.svelte': { auth: { can: () => false } },
+    '../lib/stores/resource-access.svelte': {}, '../lib/stores/runtimeAttention.svelte': { runtimeWaiting: () => [] },
+    '../lib/stores/workspace.svelte': { ws }, '../lib/toast.svelte': {}, './triageModel': { buildTriageItems },
+  });
+  triage.open = true;
+  const jump = triage.jumpTo({ kind: 'session', sessionId: 'old', workspaceId: 'b' });
+  triage.close();
+  triage.show();
+  release();
+  await jump;
+  assert.deepEqual(nav, []);
+  assert.equal(triage.open, true);
+  triage.close();
 });

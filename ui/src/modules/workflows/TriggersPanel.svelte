@@ -1,7 +1,4 @@
 <script lang="ts">
-  // Triggers configuration panel: list, add, toggle and delete workflow
-  // triggers (schedule / webhook / event).  Shown in the workflow inspector
-  // sidebar when the "Triggers" tab is active.
   import { onDestroy, untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import Icon from '../../lib/components/Icon.svelte';
@@ -25,6 +22,8 @@
     EVENT_KINDS,
     formFromTrigger,
     getTriggerDraft,
+    pendingTriggerSave,
+    saveTriggerOnce,
     setTriggerDraft,
     triggerFormSignature,
     validateTriggerForm,
@@ -93,6 +92,7 @@
   let adding = $state(initialDraft?.adding ?? false);
   let form = $state(initialDraft?.form ?? defaultTriggerForm());
   let editingId = $state<string | null>(initialDraft?.editingId ?? null);
+  let originalRevision = initialDraft?.originalRevision;
   let originalSpec: Record<string, unknown> = initialDraft?.originalSpec ?? {};
   let baselineSig = $state(initialDraft?.baselineSig ?? '');
   let preview = $state<string[] | null>(null);
@@ -108,7 +108,7 @@
   const draftDirty = $derived(adding && triggerFormSignature(form) !== baselineSig);
 
   $effect(() => {
-    setTriggerDraft(workflowId, adding ? { adding, editingId, originalSpec, form: $state.snapshot(form), baselineSig } : null);
+    setTriggerDraft(workflowId, adding ? { adding, editingId, originalRevision, originalSpec, form: $state.snapshot(form), baselineSig } : null);
     ondraftdirty?.(draftDirty);
   });
 
@@ -124,8 +124,10 @@
   }
 
   async function edit(t?: WorkflowTrigger): Promise<void> {
+    if (saving) return;
     if (draftDirty && !(await confirmer.ask('Discard the unsaved changes to this trigger?', { title: 'Discard changes', danger: true, confirmLabel: 'Discard' }))) return;
     editingId = t?.id ?? null;
+    originalRevision = t?.revision;
     originalSpec = t ? { ...(t.spec as Record<string, unknown>) } : {};
     const nextForm = t ? formFromTrigger(t) : defaultTriggerForm();
     form = nextForm;
@@ -135,6 +137,7 @@
     adding = true;
   }
   function cancelForm(): void {
+    if (saving) return;
     adding = false;
     clearServerErrors();
     clearTriggerDraft(workflowId);
@@ -243,24 +246,28 @@
     };
   });
 
-  let saving = $state(false);
+  const pending = untrack(() => pendingTriggerSave(workflowId));
+  let saving = $state(!!pending);
+  if (pending) void receiveTrigger(pending).finally(() => { saving = false; });
 
-  // A failed load is shown inline with Retry (never as "No triggers", which
-  // would claim the workflow only runs manually when we simply don't know).
   let loading = $state(true);
   let loadError = $state<string | null>(null);
+  // A refresh begun before a mutation cannot replace the committed list.
+  let mutationSeq = 0;
+  let loadSeq = 0;
   async function load(): Promise<void> {
+    const before = mutationSeq, seq = ++loadSeq;
     loading = true;
     try {
       const ts = await api.get<WorkflowTrigger[]>(`/workflows/${workflowId}/triggers`);
-      if (!alive) return;
+      if (!alive || before !== mutationSeq || seq !== loadSeq) return;
       triggers = ts;
       loadError = null;
       ontriggers?.(ts);
     } catch (e) {
-      if (alive) loadError = loadErrorText(e);
+      if (alive && before === mutationSeq && seq === loadSeq) loadError = loadErrorText(e);
     } finally {
-      if (alive) loading = false;
+      if (alive && seq === loadSeq) loading = false;
     }
   }
 
@@ -286,8 +293,10 @@
       minIntervalMs: 5_000,
       immediate: false,
       run: async (signal) => {
+        if (loading) return;
+        const before = mutationSeq, seq = loadSeq;
         const ts = await api.bg.get<WorkflowTrigger[]>(`/workflows/${id}/triggers`, signal);
-        if (signal.aborted || !alive) return;
+        if (signal.aborted || !alive || before !== mutationSeq || seq !== loadSeq) return;
         triggers = ts;
         ontriggers?.(ts);
       },
@@ -336,6 +345,10 @@
 
   async function addTrigger(): Promise<void> {
     if (saving) return;
+    saving = true;
+    try { await submitTrigger(); } finally { saving = false; }
+  }
+  async function submitTrigger(): Promise<void> {
     clearServerErrors();
     if (Object.keys(localErrors).length > 0) return;
     let spec: Record<string, unknown>;
@@ -372,49 +385,54 @@
       });
       if (!ok || !alive) return;
     }
-    saving = true;
+    await receiveTrigger(saveTriggerOnce(workflowId, () => editingId
+      ? api.patch<WorkflowTrigger>(`/workflow-triggers/${editingId}`, { spec, expected_revision: originalRevision })
+      : api.post<WorkflowTrigger>(`/workflows/${workflowId}/triggers`, { kind: form.kind, spec, enabled: true })));
+  }
+
+  async function receiveTrigger(request: Promise<WorkflowTrigger>): Promise<void> {
+    const markDirty = ondraftdirty;
     try {
-      const t = editingId
-        ? await api.patch<WorkflowTrigger>(`/workflow-triggers/${editingId}`, { spec })
-        : await api.post<WorkflowTrigger>(`/workflows/${workflowId}/triggers`, { kind: form.kind, spec, enabled: true });
+      const t = await request;
+      markDirty?.(false);
       if (!alive) return;
-      triggers = editingId ? triggers.map((old) => old.id === t.id ? t : old) : [...triggers, t];
+      mutationSeq++;
+      triggers = editingId || triggers.some((x) => x.id === t.id) ? triggers.map((old) => old.id === t.id ? t : old) : [...triggers, t];
       ontriggers?.(triggers);
       adding = false;
-      clearTriggerDraft(workflowId);
-      ondraftdirty?.(false);
       toasts.success(editingId ? 'Trigger updated' : 'Trigger added');
     } catch (e) {
       if (!alive) return;
       const msg = loadErrorText(e);
-      if (e instanceof ApiError && (e.status === 400 || e.status === 422)) {
+      if (e instanceof ApiError && e.status === 409) {
+        saveError = 'This trigger changed. Copy your edits, then reopen the trigger to review its latest settings.';
+        void load();
+      } else if (e instanceof ApiError && (e.status === 400 || e.status === 422)) {
         const mapped = mapServerValidationError(msg);
         serverFieldErrors = mapped;
         if (!Object.keys(mapped).length) saveError = msg;
       } else {
         saveTransportError = msg;
       }
-    } finally {
-      saving = false;
     }
   }
 
   async function toggle(t: WorkflowTrigger): Promise<void> {
     try {
       const updated = await api.patch<WorkflowTrigger>(`/workflow-triggers/${t.id}`, {
-        enabled: !t.enabled,
+        enabled: !t.enabled, expected_revision: t.revision,
       });
       if (!alive) return;
+      mutationSeq++;
       triggers = triggers.map((x) => (x.id === t.id ? updated : x));
       ontriggers?.(triggers);
     } catch (e) {
+      if (alive && e instanceof ApiError && e.status === 409) void load();
       toastError('Couldn’t update the trigger', e);
     }
   }
 
-  // Deleting is irreversible — a webhook trigger's token goes with it, so any
-  // external caller breaks — so it asks first, like deleting the workflow.
-  // (Pausing is the reversible option: the on/off toggle.)
+  // Deleting a webhook also retires its token.
   async function remove(t: WorkflowTrigger): Promise<void> {
     const ok = await confirmer.ask(
       `Delete this ${(KIND_LABEL[t.kind] ?? t.kind).toLowerCase()} trigger (${describeSpec(t)})?${t.kind === 'webhook' ? ' Its webhook URL stops working.' : ''} To pause it instead, switch it off.`,
@@ -424,6 +442,7 @@
     try {
       await api.del(`/workflow-triggers/${t.id}`);
       if (!alive) return;
+      mutationSeq++;
       triggers = triggers.filter((x) => x.id !== t.id);
       ontriggers?.(triggers);
       toasts.success('Trigger deleted');
@@ -439,7 +458,7 @@
 <div class="tp">
   <div class="tp-head">
     <span class="tp-title">Triggers</span>
-    <button class="btn ghost small" onclick={() => edit()}>
+    <button class="btn ghost small" disabled={saving} onclick={() => edit()}>
       <Icon name="plus" size={12} /> Add
     </button>
   </div>
@@ -476,7 +495,7 @@
         {#if form.cadence === 'interval'}
           <label class="fl">
             <span>Every (minutes, min 5)</span>
-            <input type="number" min="5" max="10080" aria-invalid={fieldErrors.everyMin ? 'true' : undefined} aria-describedby={errId('everyMin')} bind:value={form.everyMin} />
+            <input type="number" min="5" max="525600" aria-invalid={fieldErrors.everyMin ? 'true' : undefined} aria-describedby={errId('everyMin')} bind:value={form.everyMin} />
           </label>
           {#if fieldErrors.everyMin}<p class="field-err" id={errId('everyMin')}>{fieldErrors.everyMin}</p>{/if}
         {:else if form.cadence === 'once'}
@@ -577,8 +596,8 @@
         <LoadState what="saving the trigger" variant="compact" error={saveTransportError} empty onretry={() => void addTrigger()} />
       {/if}
       <div class="add-btns">
-        <button class="btn ghost small" onclick={cancelForm}>Cancel</button>
-        <button class="btn primary small" disabled={saving || Object.keys(localErrors).length > 0} onclick={addTrigger}>
+        <button class="btn ghost small" disabled={saving} onclick={cancelForm}>Cancel</button>
+        <button class="btn primary small" disabled={saving || loading || Object.keys(localErrors).length > 0} onclick={addTrigger}>
           {saving ? 'Saving…' : editingId ? 'Save trigger' : 'Add trigger'}
         </button>
       </div>
@@ -616,8 +635,8 @@
         <button class="icon-btn" title="Copy the webhook URL (POST a JSON body to start a run)" aria-label="Copy webhook URL" onclick={() => copyWebhook(t)}><Icon name="copy" size={12} /></button>
         <button class="icon-btn" title="Copy webhook curl command" aria-label="Copy webhook curl" onclick={() => copyWebhookCurl(t)}><Icon name="terminal" size={12} /></button>
       {/if}
-      <button class="icon-btn" title="Edit trigger" aria-label="Edit trigger" onclick={() => edit(t)}><Icon name="edit" size={12} /></button>
-      <button class="row-del" title="Delete trigger…" aria-label="Delete trigger…" onclick={() => remove(t)}>
+      <button class="icon-btn" title="Edit trigger" aria-label="Edit trigger" disabled={saving} onclick={() => edit(t)}><Icon name="edit" size={12} /></button>
+      <button class="row-del" title="Delete trigger…" aria-label="Delete trigger…" disabled={saving} onclick={() => remove(t)}>
         <Icon name="trash" size={12} />
       </button>
     </div>

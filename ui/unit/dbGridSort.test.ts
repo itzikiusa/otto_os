@@ -21,3 +21,23 @@ test('Shift+click adds, flips, then drops a secondary key', () => {
   assert.deepEqual(t, [{ col: 2, dir: 'desc' }, { col: 4, dir: 'asc' }]);
   assert.deepEqual(toggleThen(t, 2), [{ col: 4, dir: 'asc' }]);
 });
+
+test('Mongo scalar cells sort by the value they display', () => {
+  const asc = (values: unknown[]) => ids(sortView(rows(values.map(v => [v])), [{ col: 0, dir: 'asc' }]));
+  assert.deepEqual(asc([{ $date: '2026-03-01' }, { $date: '2026-01-01' }]), [1, 0]);
+  assert.deepEqual(asc([{ $numberLong: '9007199254740993' }, { $numberLong: '9007199254740992' }, 1]), [2, 1, 0]);
+  assert.deepEqual(asc([{ $numberDecimal: '10' }, { $numberDecimal: '2' }]), [1, 0]);
+  assert.deepEqual(asc([{ $oid: 'b'.repeat(24) }, { $oid: 'a'.repeat(24) }]), [1, 0]);
+});
+
+test('mixed text and numbers cannot form a sorting cycle', () => {
+  for (const data of [[10, '11a', 2], [2, 10, '11a'], ['11a', 2, 10]]) {
+    const base = rows(data.map(v => [v]));
+    assert.deepEqual(sortView(base, [{ col: 0, dir: 'asc' }]).map(r => r.row[0]), [2, 10, '11a']);
+  }
+});
+
+test('exact decimal digits order even when the floating-point keys coincide', () => {
+  const base = rows([['0.1234567890123456789'], ['0.1234567890123456788'], ['-2.000000000000000001'], ['-2.000000000000000002']]);
+  assert.deepEqual(ids(sortView(base, [{ col: 0, dir: 'asc' }])), [3, 2, 1, 0]);
+});

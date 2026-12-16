@@ -224,7 +224,7 @@ function gitModule(get: () => Promise<unknown>) {
     '../../../lib/toast.svelte': { toasts: { success() {}, error() {}, info() {} } },
     '../ideStore.svelte': { ide, ideBasename: (p: string) => p },
     '../store/ideStateSlices.svelte': { onIdeTargetReset: () => {} },
-    '../store/ideTypes': { detectTextEol: () => '\n', diskEolsOf: () => undefined, normalizeEditorLf: (s: string) => s },
+    '../store/ideTypes': { isReadOnlySdkOrCachePath: () => false, detectTextEol: () => '\n', diskEolsOf: () => undefined, normalizeEditorLf: (s: string) => s },
     './ideGitTreeOverlay': loadSource(new URL('../src/modules/ide/git/ideGitTreeOverlay.ts', import.meta.url), {}),
   });
   return { ideGit: mod.ideGit, tabs, live, replaced };
@@ -321,4 +321,21 @@ test('G10: an eviction with reason "shutdown" does not retry; it reattaches once
   assert.equal(unsubscribed, 1);
   (resume as unknown as () => void)();
   assert.equal(events.filter((e) => e.type === 'otto:ide-reconnect-lsp').length, 1, 'only once');
+});
+
+test('a Git refresh of a newly binary file transfers the read restrictions to the editor', async () => {
+  const { ideGit, tabs } = gitModule(async () => ({ content: '', sha256: 'binary', read_only: true, binary: true, truncated: true }));
+  await ideGit.reloadIdeTabIfOpen('/repo/a.ts', { onlyIfClean: true });
+  const t = tabs[0] as Record<string, unknown>;
+  assert.deepEqual([t.readOnly, t.truncated, t.binary], [true, true, true]);
+});
+
+test('the hunk and dependency refresh paths never overwrite an unsaved editor', async () => {
+  for (const opts of [{ onlyIfChangedOnDisk: true }, {}]) {
+    const { ideGit, tabs, live, replaced } = gitModule(async () => ({ content: 'disk', sha256: 'new' }));
+    live.set('/repo/a.ts', 'mine');
+    await ideGit.reloadIdeTabIfOpen('/repo/a.ts', opts);
+    assert.deepEqual(replaced, []);
+    assert.equal(tabs[0].savedContent, 'v1');
+  }
 });

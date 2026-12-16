@@ -54,3 +54,10 @@ test('the Tab trap counts contenteditable editors as focusable', () => {
   const focusable = /const FOCUSABLE =\s*'([^']+)'/.exec(src.replace(/'\s*\n\s*'/g, ''))?.[1] ?? '';
   assert.match(focusable, /\[contenteditable="true"\]/);
 });
+
+test('cancelling an IME candidate does not dismiss its sheet', () => {
+  const h = harness();
+  h.onKeydown({ ...key('Escape'), isComposing: true });
+  h.onKeydown({ ...key('Escape'), keyCode: 229 });
+  assert.equal(h.closed(), 0);
+});

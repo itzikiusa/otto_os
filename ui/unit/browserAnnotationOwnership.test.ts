@@ -62,3 +62,27 @@ test('navigating from A to B clears stale A marks when B listAnnotations fails, 
   assert.equal(browser.annotations.length, 0);
   assert.ok(browser.annotationsError.length > 0);
 });
+
+for (const loader of ['loadPage','loadAnnotations']) {
+  test(loader + ' merges mark additions, edits and removals made after the list snapshot', async () => {
+    const list = deferred<unknown>();
+    const url = 'https://a.test';
+    const browser = fixture({
+      getPage:async () => ({url}),
+      listAnnotations:() => list.promise,
+      updateAnnotation:async (id:string,comment:string) => ({id,url,comment}),
+      deleteAnnotation:async () => {},
+      createAnnotation:async () => ({id:'new',url}),
+    });
+    const old = [{id:'edit',url,comment:'old'},{id:'remove',url}];
+    browser.annotations = old;
+    browser.annotationsOwner = {wsId:'ws',url};
+    const pending = browser[loader](url);
+    await browser.updateAnnotationComment('edit','newer');
+    await browser.deleteAnnotation('remove');
+    await browser.createAnnotation({url,selector:'p',excerpt:'',text:'new'});
+    list.resolve([...old,{id:'remote',url}]); await pending;
+    assert.deepEqual(Array.from(browser.annotations,(mark:any) => mark.id).sort(),['edit','new','remote']);
+    assert.equal(browser.annotations.find((mark:any) => mark.id === 'edit').comment,'newer');
+  });
+}

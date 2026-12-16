@@ -38,7 +38,7 @@ export function worktreeFacts(w: WorktreeInfo): WorktreeFacts {
     ahead: w.ahead ?? 0,
     unmerged: w.unmerged ?? 0,
     localOnly: !!w.branch && !w.on_remote && !w.is_main && !w.prunable,
-    unknown: !w.prunable && w.dirty_known === false,
+    unknown: !w.prunable && !w.dirty_known,
   };
 }
 
@@ -53,8 +53,11 @@ export function worktreeSummary(w: WorktreeInfo): string {
   if (f.untracked) parts.push(plural(f.untracked, 'untracked file'));
   if (w.upstream) {
     if (w.upstream_gone) parts.push(`upstream ${w.upstream} is gone`);
-    else if (f.ahead) parts.push(`${plural(f.ahead, 'commit')} ahead of ${w.upstream}`);
-    else parts.push(`in sync with ${w.upstream}`);
+    else if (!f.ahead && !w.behind) parts.push(`in sync with ${w.upstream}`);
+    else {
+      if (f.ahead) parts.push(`${plural(f.ahead, 'commit')} ahead of ${w.upstream}`);
+      if (w.behind) parts.push(`${plural(w.behind, 'commit')} behind ${w.upstream}`);
+    }
   } else if (w.branch && !w.is_main) {
     parts.push(w.on_remote ? 'on the remote (no upstream set)' : 'branch not on any remote');
   }
@@ -82,7 +85,7 @@ export function worktreeRemovePlan(w: WorktreeInfo): WorktreeRemovePlan {
     return { blocked: false, force: false, title: 'Remove stale worktree entry', confirmLabel: 'Remove entry',
       message: `The folder of “${name}” is already gone. Remove its stale entry from the repo?` };
   }
-  if (w.dirty_known === false) {
+  if (!w.dirty_known) {
     const why = (w.risks ?? []).find((r) => /verify/.test(r)) ?? 'Otto couldn’t read its status (git status failed there)';
     return { blocked: true, force: false, title: 'Can’t remove this worktree', confirmLabel: '',
       message: `${why}. Nothing was deleted — inspect ${w.path} in a terminal, then retry.` };
@@ -121,8 +124,13 @@ export function splitPatch(patch: string): { path: string; text: string }[] {
   for (const chunk of patch.split(/^(?=diff --git )/m)) {
     if (!chunk.startsWith('diff --git ')) continue;
     const head = chunk.slice(0, chunk.indexOf('\n') === -1 ? chunk.length : chunk.indexOf('\n'));
-    const m = / b\/(.*)$/.exec(head);
-    out.push({ path: m ? m[1] : head.slice(11), text: chunk });
+    // Stash diffs disable renames. Both names are equal, even when a name
+    // contains the literal separator " b/". Retain --name-status quoting.
+    const pair = head.slice(11);
+    const mid = (pair.length - 1) / 2;
+    const name = pair.slice(mid + 1).replace(/^("?)b\//, '$1');
+    const same = pair[mid] === ' ' && pair.slice(0, mid).replace(/^("?)a\//, '$1') === name;
+    out.push({ path: same ? name : (/ b\/(.*)$/.exec(head)?.[1] ?? pair), text: chunk });
   }
   return out;
 }
@@ -175,7 +183,7 @@ export interface BranchDeletePlan {
  *  sends `-D` for the unmerged locals (the caller asked first). */
 export function planBranchDelete(
   selected: RefBranch[],
-  opts: { alsoRemote: boolean; forceUnmerged: boolean },
+  opts: { alsoRemote: boolean; forceUnmerged: boolean; liveRemotes?: ReadonlySet<string> },
 ): BranchDeletePlan {
   const items: BranchDeleteItem[] = [];
   const forced: string[] = [];
@@ -195,7 +203,7 @@ export function planBranchDelete(
       item.force = true;
       forced.push(b.name);
     }
-    if (opts.alsoRemote && b.upstream) {
+    if (opts.alsoRemote && b.upstream && !b.upstream_gone && (!opts.liveRemotes || opts.liveRemotes.has(b.upstream))) {
       const { remote, branch } = remoteParts(b.upstream);
       if (branch && addRemote(remote, branch)) {
         item.remote = remote;

@@ -68,6 +68,7 @@
   const forwardIndex = $derived(historyTarget(history, 1));
 
   async function load(path: string, index?: number): Promise<void> {
+    const previousFilter = filter;
     const restoreFocus = !!gridElement && (document.activeElement === gridElement || gridElement.contains(document.activeElement));
     const parkedOn = restoreFocus ? (filterElement ?? null) : null;
     let userMovedFocus = false;
@@ -94,7 +95,8 @@
       if (seq !== requestSeq) return;
       view = next;
       updateShortcuts(current => rememberFolder(current, next.path));
-      filter = ''; // A successful navigation starts with the full listing.
+      // The filter stays editable while browsing, including the initial load.
+      if (filter === previousFilter) filter = '';
       history = settleFolder(history, next.path, index);
       await tick();
       if (seq === requestSeq && crumbsElement) crumbsElement.scrollLeft = crumbsElement.scrollWidth;
@@ -156,10 +158,16 @@
     } catch { /* Private browsing may disable storage. */ }
   }
 
+  function setFavorite(path: string, wanted: boolean) {
+    // The button expresses an intent from this window. A concurrent update
+    // may have already applied it by the time we read the shared list.
+    updateShortcuts(current => current.favorites.includes(path) === wanted ? current : toggleFavorite(current, path));
+  }
+
   function favoriteCurrent() {
     if (!view || loading || error) return;
     const path = view.path;
-    updateShortcuts(current => toggleFavorite(current, path));
+    setFavorite(path, !shortcuts.favorites.includes(path));
   }
 
   onMount(() => {
@@ -244,7 +252,7 @@
             <div class="favorite-row">
               <button type="button" title={path} disabled={loading} class:current={path === view?.path} onclick={() => load(path)}>{folderName(path)}</button>
               <button type="button" class="remove-favorite" aria-label={`Remove ${folderName(path)} from favorites`} title="Remove favorite"
-                onclick={() => updateShortcuts(current => toggleFavorite(current, path))}><Icon name="x" size={12} /></button>
+                onclick={() => setFavorite(path, false)}><Icon name="x" size={12} /></button>
             </div>
           {:else}<p class="dim">Save a folder with Add favorite.</p>{/each}
         </div>

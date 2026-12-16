@@ -17,9 +17,9 @@
   import { freshness, poll, type Poller } from './poll';
   import LoadState from '../../../lib/components/LoadState.svelte';
 
-  const SHARED_USAGE_TTL_MS = 15_000;
+  const USAGE_TTL_MS = 15_000;
   type UsageBundle = { status: UsageStatus; summary: UsageSummary | null };
-  const sharedUsageCache = new Map<number, { ts: number; data?: UsageBundle; inflight?: Promise<UsageBundle> }>();
+  const usageCache = new Map<number, { ts: number; data: UsageBundle }>();
 
   interface Props {
     box: HomeBox;
@@ -78,30 +78,21 @@
     const bypass = forceRefresh;
     forceRefresh = false;
     try {
-      const entry = sharedUsageCache.get(span);
-      let bundle: UsageBundle;
-      if (!bypass && entry?.data && Date.now() - entry.ts < SHARED_USAGE_TTL_MS) {
-        bundle = entry.data;
-      } else if (!bypass && entry?.inflight) {
-        bundle = await entry.inflight;
-      } else {
-        const req = fetchUsageBundle(span, signal).then((data) => {
-          sharedUsageCache.set(span, { ts: Date.now(), data });
-          return data;
-        });
-        sharedUsageCache.set(span, { ts: entry?.ts ?? 0, data: entry?.data, inflight: req });
-        try {
-          bundle = await req;
-        } catch (err) {
-          const cur = sharedUsageCache.get(span);
-          if (cur?.inflight === req) {
-            if (cur.data) sharedUsageCache.set(span, { ts: cur.ts, data: cur.data });
-            else sharedUsageCache.delete(span);
-          }
-          throw err;
-        }
-      }
+      // The poller coalesces reads. A pending request belongs to that
+      // poller's signal and cannot be reused when switching ranges.
+      const entry = usageCache.get(span);
+      const cached = !bypass && entry && Date.now() - entry.ts < USAGE_TTL_MS;
+      const bundle = cached ? entry.data : await fetchUsageBundle(span, signal);
       if (signal?.aborted || mine !== seq) return false;
+      if (!bundle.status.available) {
+        usageCache.clear();
+        if (bundle.status.enabled && bundle.status.outage_since) {
+          error = 'Usage database unavailable. Otto is retrying.';
+          return false;
+        }
+      } else if (!cached) {
+        usageCache.set(span, { ts: Date.now(), data: bundle });
+      }
       status = bundle.status;
       summary = bundle.summary;
       settledDays = bundle.summary ? span : null;
@@ -109,6 +100,7 @@
       return true;
     } catch (e) {
       if (signal?.aborted || mine !== seq) return false;
+      usageCache.delete(span);
       error = loadErrorText(e);
       return false;
     } finally {

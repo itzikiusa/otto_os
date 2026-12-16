@@ -248,8 +248,12 @@
   let cachedThemeKey = '';
   let cachedThemeVars: Record<string, string> = {};
 
+  function themeKey(): string {
+    return [ui.theme, ui.resolvedScheme, ui.accent, ui.look.id, ui.palette, ui.corners].join('|');
+  }
+
   function themeVars(): Record<string, string> {
-    const key = `${ui.theme}|${ui.resolvedScheme}|${ui.accent}`;
+    const key = themeKey();
     if (key === cachedThemeKey) return cachedThemeVars;
     const cs = getComputedStyle(document.documentElement);
     const out: Record<string, string> = {};
@@ -355,10 +359,8 @@
   }
 
   $effect(() => {
-    void ui.resolvedScheme;
-    void ui.theme;
+    void themeKey();
     void ui.direction;
-    void ui.accent;
     if (!frameLoaded) return;
     untrack(() => postTheme('otto:theme'));
   });

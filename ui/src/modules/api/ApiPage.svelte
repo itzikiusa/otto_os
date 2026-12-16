@@ -1,16 +1,7 @@
 <script lang="ts">
   import { environmentLabel } from './environmentLabels.svelte';
-  // The API module page (workbench archetype).
-  //
-  //   PageHeader: API · [Environment: Staging ▾] [Quick look] [Import…] [Sync with Git…] [New request]
-  //   ┌ left pane ─────────────────┬ main ─────────────────────────────────────┐
-  //   │ Collections|Automations|History │ tabs: requests + Environments/automation │
-  //   │ (things you pick)          │ request editor ↕ response                 │
-  //   └────────────────────────────┴───────────────────────────────────────────┘
-  //
-  // The left pane only lists things; whatever you EDIT (a request, the
-  // environments, an automation) opens in the main area. An empty API client
-  // shows an onboarding empty state instead of an empty editor.
+  // The sidebar lists collections, automations and history. Open the
+  // corresponding editor in the main area only when the user selects it.
   import { paneResizer, RESIZE_TITLE, RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
@@ -30,7 +21,9 @@
   import CollectionsTree from './CollectionsTree.svelte';
   import HistoryList from './HistoryList.svelte';
   import AutomationsView from './AutomationsView.svelte';
-  import AutomationEditor from './AutomationEditor.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const AutomationEditorLazy = lazyComponent(() => import('./AutomationEditor.svelte'));
   import EnvironmentsView from './EnvironmentsView.svelte';
   import ImportDialog from './LazyImport.svelte';
   import { syncUrlToParams } from './urlParams';
@@ -152,16 +145,17 @@
   /** Protect unsent scratch work as well as changes to saved requests. */
   async function closeRequestTab(i: number): Promise<void> {
     const t = apiClient.tabs[i];
-    if (t && apiClient.isDirty(t)) {
-      const ok = await confirmer.ask(`“${apiClient.tabLabel(t)}” has unsaved changes. Close the tab and discard them?${t.requestId ? " The saved request is kept." : " This unsaved draft will be removed."}`, {
+    if (t && apiClient.isDirty(t, 'discard')) {
+      const uncertain = t.requestId && !apiClient.fullRequests.has(t.requestId);
+      const ok = await confirmer.ask(`“${apiClient.tabLabel(t)}” ${uncertain ? 'may have' : 'has'} unsaved changes. Close the tab and discard them?${t.requestId ? " The saved request is kept." : " This unsaved draft will be removed."}`, {
         title: 'Discard changes?',
         confirmLabel: 'Discard changes',
         danger: true,
       });
       if (!ok) return;
     }
-    // The tab list may have shifted while the dialog was open.
-    const at = t?.tabId ? apiClient.tabs.findIndex((x) => x.tabId === t.tabId) : i;
+    // Keep edits made while the dialog was open. Only this version was approved.
+    const at = apiClient.tabs.indexOf(t);
     if (at >= 0) apiClient.closeTab(at);
   }
   function cycleRequestTab(delta: 1 | -1): void {
@@ -588,7 +582,12 @@
               {/key}
             {:else if view.kind === 'automation'}
               {#key view.id}
-                <AutomationEditor bind:this={automationEditor} automationId={view.id} ondeleted={showRequest} />
+                {#if AutomationEditorLazy.component}
+                  <AutomationEditorLazy.component bind:this={automationEditor} automationId={view.id} ondeleted={showRequest} />
+                {:else}
+                  <LoadState what="the automation editor" variant="panel" empty loading={!AutomationEditorLazy.error}
+                    error={AutomationEditorLazy.error} onretry={() => AutomationEditorLazy.retry()} />
+                {/if}
               {/key}
             {:else if view.kind === 'automations'}
               <EmptyState icon="zap" title={apiClient.automationsLoading ? 'Loading automations…' : 'Automations'} body="Choose or create an automation in the list." />

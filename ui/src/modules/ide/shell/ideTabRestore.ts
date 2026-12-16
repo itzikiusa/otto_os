@@ -43,7 +43,7 @@ async function restoreTabs(
   host: Parameters<typeof restoreWorkspaceTabsOrInitial>[0],
   opts: { saved?: ReturnType<typeof loadWorkspaceOpenTabs>; waitForTree?: Promise<void> },
 ): Promise<void> {
-  const saved = opts.saved !== undefined ? opts.saved : loadWorkspaceOpenTabs(host.target.root);
+  const saved = opts.saved !== undefined ? opts.saved : loadWorkspaceOpenTabs(host.target.root, host.target);
   if (saved) {
     const key = ideTargetKey(host.target);
     await reopenSavedTabs(host, saved.paths, saved);
@@ -70,11 +70,12 @@ export async function reopenSavedTabs(
   o: { activePath?: string | null; splitPath?: string | null; projectScoped?: readonly string[]; pinned?: readonly string[] } = {},
 ): Promise<void> {
   if (paths.length === 0) return;
+  const target = host.target;
   for (const p of paths) void host.openFile(p, { preview: false, background: true, defer: true, projectScoped: o.projectScoped?.includes(p) });
   if (o.pinned) for (const t of host.tabs) if (o.pinned.includes(t.path)) t.pinned = true;
   const open = (p?: string | null): p is string => !!p && host.tabs.some((t) => t.path === p);
   await host.openFile(open(o.activePath) ? o.activePath : paths[0], { preview: false });
-  if (open(o.splitPath)) host.openInSplit?.(o.splitPath, 'right');
+  if (host.target === target && open(o.splitPath)) host.openInSplit?.(o.splitPath, 'right');
 }
 
 /** Read the tabs a restore left unread, two at a time on the background lane (the active

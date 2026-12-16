@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
+  import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { pluralNoun } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
@@ -60,6 +62,21 @@
     ondone,
     onclose,
   }: Props = $props();
+
+  // The dialog can stay mounted while a tab changes. The picker and the
+  // overwrite confirmation must still describe the source that opened it.
+  const source = untrack(() => {
+    const conn = database.connections.find((c) => c.id === connectionId);
+    return { id: connectionId, node: node === undefined ? database.activeDb : node,
+      statement, mask, current: conn && connectionList.captureRevision(conn) };
+  });
+  let closed = false;
+  onDestroy(() => { closed = true; });
+  function sourceCurrent(): boolean {
+    const scope = node === undefined ? database.activeDb : node;
+    return !closed && canExport && !writeVerb && connectionId === source.id && scope === source.node &&
+      statement === source.statement && mask === source.mask && source.current?.() !== false;
+  }
 
   type ExportFmtOpt = { value: DbExportFormat; label: string };
   const TEXT_FORMATS: ExportFmtOpt[] = [
@@ -124,24 +141,24 @@
   // and the default file name are seeded right here.
   let pickingDir = $state(false);
   // A prefill (initialFormat / initialMaxRows) is read once, at mount.
-  // svelte-ignore state_referenced_locally
-  let exportFormat = $state<DbExportFormat>(
-    mask && ['parquet', 'arrow', 'orc'].includes((initialFormat ?? loadFormat()))
-      ? 'csv_with_names'
-      : (initialFormat ?? loadFormat()),
-  );
+  function allowedFormat(wanted: DbExportFormat, options: ExportFmtOpt[]): DbExportFormat {
+    return options.some((f) => f.value === wanted) ? wanted : 'csv_with_names';
+  }
+  const seedFormat = untrack(() => allowedFormat(initialFormat ?? loadFormat(), EXPORT_FORMATS));
+  let exportFormat = $state<DbExportFormat>(seedFormat);
   let exportDir = $state<string>(loadDir());
   let exportName = $state(defaultExportName());
   // svelte-ignore state_referenced_locally
   let exportLimit = $state(initialMaxRows ? String(initialMaxRows) : '');
   /** Inline row-limit problem. `bind:value` on a number input yields a number
    *  (or null when cleared), so normalise before reading it. */
-  const limitError = $derived.by(() => {
-    const raw = String(exportLimit ?? '').trim();
+  function rowLimitError(limit: unknown): string | null {
+    const raw = String(limit ?? '').trim();
     if (!raw) return null;
     const n = Number(raw);
-    return Number.isFinite(n) && n > 0 ? null : 'Leave blank for all rows, or enter a positive number.';
-  });
+    return Number.isSafeInteger(n) && n > 0 ? null : 'Leave blank for all rows, or enter a positive whole number.';
+  }
+  const limitError = $derived(rowLimitError(exportLimit));
   let exportingPath = $state(false);
   // Live progress for the streaming export (bytes written so far). Null when no
   // export is running; drives the dialog's progress bar.
@@ -181,29 +198,30 @@
       }
     ).showSaveFilePicker;
     let writable: WritableStream<Uint8Array> | null = null;
-    if (typeof savePicker === 'function') {
-      try {
-        const handle = await savePicker({ suggestedName: name });
-        writable = await handle.createWritable();
-      } catch (e) {
-        if (e instanceof DOMException && e.name === 'AbortError') {
-          toasts.info('Export canceled');
-          return;
-        }
-        writable = null;
-      }
-    }
+    const format = exportFormat;
     exportingPath = true;
     exportProgress = { bytes: 0 };
     exportAbort = new AbortController();
     let totalBytes = 0;
     try {
+      if (!sourceCurrent()) throw new Error('The export source changed. Reopen the dialog.');
+      if (typeof savePicker === 'function') {
+        try {
+          const handle = await savePicker({ suggestedName: name });
+          writable = await handle.createWritable();
+        } catch (e) {
+          if (e instanceof DOMException && e.name === 'AbortError') throw e;
+          writable = null;
+        }
+      }
+      exportAbort.signal.throwIfAborted();
+      if (!sourceCurrent()) throw new Error('The export source changed. Reopen the dialog.');
       const resp = await rawRequest('long', `/connections/${connectionId}/db/export`, {
         method: 'POST',
         body: JSON.stringify({
           statement,
           node: (node === undefined ? database.activeDb : node) ?? undefined,
-          format: exportFormat,
+          format,
           max_rows: rawLimit ? Number(rawLimit) : undefined,
           mask: mask || undefined,
         }),
@@ -240,7 +258,7 @@
         totalBytes = blob.size;
         downloadBlobUrl(URL.createObjectURL(blob), name, true);
       }
-      lsSet(LS_FORMAT, exportFormat);
+      lsSet(LS_FORMAT, format);
       onclose();
       toasts.success('Exported', `${fmtBytes(totalBytes)} → ${name}`);
     } catch (e) {
@@ -267,11 +285,13 @@
     if (limitError) return;
     const rawLimit = String(exportLimit ?? '').trim();
     const maxRows = rawLimit ? Number(rawLimit) : undefined;
+    const format = exportFormat;
     const exportNode = (node === undefined ? database.activeDb : node) ?? undefined;
     exportingPath = true;
     exportProgress = { bytes: 0 };
     exportAbort = new AbortController();
     const runAttempt = async (overwrite: boolean): Promise<{ done: ExportToPathResp | null; failed: string | null }> => {
+      if (!sourceCurrent() || !auth.isRoot) throw new Error('The export source changed. Reopen the dialog.');
       let attemptDone: ExportToPathResp | null = null;
       let attemptFailed: string | null = null;
       exportProgress = { bytes: 0 };
@@ -280,7 +300,7 @@
         {
           statement,
           node: exportNode,
-          format: exportFormat,
+          format,
           local_path: localPath,
           max_rows: maxRows,
           overwrite,
@@ -300,7 +320,7 @@
       // First pass checks whether `localPath` already exists without truncating it (#63).
       let attempt = await runAttempt(false);
       if (attempt.failed?.startsWith('file_exists:')) {
-        if (exportAbort?.signal.aborted) return;
+        if (closed || exportAbort?.signal.aborted) return;
         const ok = await confirmer.ask(
           `“${name}” already exists at ${localPath}. Exporting replaces it once the query completes.`,
           { title: 'Replace the existing file?', confirmLabel: 'Replace', danger: true },
@@ -312,17 +332,16 @@
         attempt = await runAttempt(true);
       }
       if (attempt.failed) throw new Error(attempt.failed);
-      if (attempt.done) {
-        const r: ExportToPathResp = attempt.done;
-        lsSet(LS_FORMAT, exportFormat);
-        lsSet(LS_DIR, dir);
-        ondone?.(r);
-        onclose();
-        toasts.success(
-          'Exported',
-          `${r.rows.toLocaleString()} ${pluralNoun(r.rows, 'row')} · ${fmtBytes(r.bytes)} → ${r.local_path}`,
-        );
-      }
+      if (!attempt.done) throw new Error('The export stream ended without a final status. Check the file before retrying.');
+      const r: ExportToPathResp = attempt.done;
+      lsSet(LS_FORMAT, format);
+      lsSet(LS_DIR, dir);
+      ondone?.(r);
+      onclose();
+      toasts.success(
+        'Exported',
+        `${r.rows.toLocaleString()} ${pluralNoun(r.rows, 'row')} · ${fmtBytes(r.bytes)} → ${r.local_path}`,
+      );
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') {
         toasts.info('Export canceled');

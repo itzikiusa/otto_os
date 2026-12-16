@@ -1,4 +1,12 @@
-import type { IBuffer, IBufferCell, ITheme, Terminal } from '@xterm/xterm';
+import type { IBuffer, IBufferCell, IBufferLine, ITheme, Terminal } from '@xterm/xterm';
+
+// xterm leaves one null cell before a double-width glyph that wouldn't
+// fit. It occupies a column on screen but no space in the logical line.
+function wrapPadding(line: IBufferLine | undefined, next: IBufferLine | undefined): number {
+  if (!line || !next?.isWrapped || next.getCell(0)?.getWidth() !== 2) return 0;
+  const last = line.getCell(line.length - 1);
+  return last?.getWidth() === 1 && last.getCode() === 0 ? 1 : 0;
+}
 
 /** A saved point within a logical line, in terminal cells. Wrapped rows
  * change when a different viewer takes control. A physical Y alone cannot
@@ -13,10 +21,12 @@ function point(b: IBuffer, cols: number, y: number, x = 0): Point {
   let first = y;
   while (first > 0 && b.getLine(first)?.isWrapped) first--;
   let text = b.getLine(first)?.translateToString(true) ?? '';
+  let cells = x;
   for (let i = first + 1; i < b.length && b.getLine(i)?.isWrapped; i++) {
+    if (i <= y) cells += cols - wrapPadding(b.getLine(i - 1), b.getLine(i));
     text += b.getLine(i)?.translateToString(true);
   }
-  return { text, cells: (y - first) * cols + x, distance: b.length - first };
+  return { text, cells, distance: b.length - first };
 }
 
 function locate(b: IBuffer, cols: number, p: Point) {
@@ -25,7 +35,14 @@ function locate(b: IBuffer, cols: number, p: Point) {
     for (const y of d ? [guess + d, guess - d] : [guess]) {
       if (y < 0 || y >= b.length || b.getLine(y)?.isWrapped) continue;
       if (point(b, cols, y).text === p.text) {
-        return { y: y + Math.floor(p.cells / cols), x: p.cells % cols };
+        let row = y, x = p.cells;
+        while (b.getLine(row + 1)?.isWrapped) {
+          const width = cols - wrapPadding(b.getLine(row), b.getLine(row + 1));
+          if (x < width) break;
+          x -= width;
+          row++;
+        }
+        return { y: row, x };
       }
     }
   }
@@ -107,7 +124,7 @@ export function readingRuns(t: Terminal, limit: number, styled = true) {
     const row = b.getLine(y);
     if (!row) continue;
     if (y > start && !row.isWrapped) append('', '\n');
-    let end = row.length;
+    let end = row.length - wrapPadding(row, b.getLine(y + 1));
     if (!b.getLine(y + 1)?.isWrapped) {
       while (end && !row.getCell(end - 1, cell)?.getChars()) end--;
     }

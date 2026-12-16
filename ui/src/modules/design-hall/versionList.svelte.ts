@@ -26,6 +26,7 @@ export class VersionList {
   error = $state<string | null>(null);
   #id = '';
   #seq = 0;
+  #lastReadHead: string | null = null;
 
   /** More versions exist on the server than are held. */
   get hasOlder(): boolean {
@@ -34,6 +35,7 @@ export class VersionList {
 
   reset(id: string): void {
     this.#id = id;
+    this.#lastReadHead = null;
     this.#seq++;
     this.items = [];
     this.total = null;
@@ -46,12 +48,26 @@ export class VersionList {
   async load(): Promise<void> {
     const my = ++this.#seq;
     const id = this.#id;
+    const newest = this.items[0]?.seq ?? 0;
     this.loading = true;
     try {
       const page = await listVersionsPage(id, 0);
       if (my !== this.#seq) return;
-      this.items = page.items;
-      this.total = page.total;
+      // A local save may have landed since this page was requested.
+      const floor = Math.max(newest, page.items[0]?.seq ?? 0);
+      const saved = this.items.filter(v => v.seq > floor);
+      const next = [...saved, ...page.items];
+      const total = page.total == null ? null : page.total + saved.length;
+      // A reconnect keeps an already paged tail only with an unbroken
+      // overlap and a matching count. Autosaves can be pruned between reads.
+      const overlap = next.findIndex(v => v.id === this.#lastReadHead);
+      const heldStart = this.items.findIndex(v => v.id === this.#lastReadHead);
+      const keep = overlap >= 0 && heldStart >= 0 && this.total != null
+        && total === this.total + overlap - heldStart
+        && next.slice(overlap).every((v, i) => v.id === this.items[heldStart + i]?.id);
+      this.items = keep ? [...next.slice(0, overlap), ...this.items.slice(heldStart)] : next;
+      this.#lastReadHead = page.items[0]?.id ?? null;
+      this.total = total;
       this.error = null;
     } catch (e) {
       if (my === this.#seq) this.error = loadErrorText(e);
@@ -66,16 +82,18 @@ export class VersionList {
    * No overlap with what is held (a gap, or nothing loaded yet) → full reload.
    */
   async loadNew(): Promise<void> {
-    if (this.items.length === 0) return this.load();
+    if (this.loading || !this.#lastReadHead) return this.load();
     const my = ++this.#seq;
     try {
       const v = await listVersions(this.#id, { limit: 10 });
       if (my !== this.#seq) return;
+      // A local prepend alone says nothing about continuity with older rows.
+      if (!v.some(row => row.id === this.#lastReadHead)) return this.load();
+      this.#lastReadHead = v[0].id;
       const have = new Set(this.items.map((x) => x.id));
       const fresh = v.filter((x) => !have.has(x.id));
-      if (fresh.length === v.length) return this.load();
       if (fresh.length) {
-        this.items = [...fresh, ...this.items];
+        this.items = [...fresh, ...this.items].sort((a, b) => b.seq - a.seq);
         if (this.total != null) this.total += fresh.length;
       }
       this.error = null;
@@ -89,14 +107,14 @@ export class VersionList {
 
   /** "Load older": the next page after the ones held. */
   async loadOlder(): Promise<void> {
-    if (this.loadingOlder) return;
-    const my = this.#seq;
+    if (this.loading || this.loadingOlder) return;
+    const my = this.#seq, before = this.items;
     this.loadingOlder = true;
     try {
       const page = await listVersionsPage(this.#id, this.items.length);
       if (my !== this.#seq) return;
+      if (page.total != null) this.total = this.items === before ? page.total : Math.max(this.total ?? 0, page.total);
       this.items = mergeOlder(this.items, page.items);
-      if (page.total != null) this.total = page.total;
       this.error = null;
     } catch (e) {
       if (my === this.#seq) this.error = loadErrorText(e);
@@ -108,7 +126,7 @@ export class VersionList {
   /** A save just made this version: hold it at the top without a refetch. */
   prepend(v: DesignVersion): void {
     if (this.items.some((x) => x.id === v.id)) return;
-    this.items = [v, ...this.items];
+    this.items = [v, ...this.items].sort((a, b) => b.seq - a.seq);
     if (this.total != null) this.total += 1;
   }
 }

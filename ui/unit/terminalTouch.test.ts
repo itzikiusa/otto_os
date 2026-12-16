@@ -139,3 +139,48 @@ test('a press held still selects instead of tapping; a drag then extends, never 
   assert.equal(taps, 1);
   assert.equal(holds.length, 2);
 });
+
+test('a swipe coalesced into pointerup still scrolls without tapping a link', () => {
+  const s = setup();
+  s.touch.start(s.point(30, 30));
+  s.touch.end(s.point(30, 95, 30));
+  assert.deepEqual(s.moves, [[0, -65]]);
+  assert.equal(s.taps(), 0);
+});
+
+test('tapping the empty margin outside a scaled terminal cannot activate its edge link', async () => {
+  const { createTerminalTouch } = await import('../src/lib/components/termTouch.ts');
+  let focused = 0;
+  const links: number[][] = [];
+  const term = { rows: 5, cols: 10, buffer: { active: { viewportY: 0 } }, focus() { focused++; },
+    element: { querySelector: () => ({ getBoundingClientRect: () => ({left: 10, top: 10, width: 100, height: 100}) }) } };
+  const touch = createTerminalTouch(() => term as any, () => false, (x, y) => { links.push([x, y]); return true; });
+  for (const [clientX, clientY] of [[110, 30], [5, 30], [80, 120], [109, 30]]) {
+    const point = {pointerId: 1, clientX, clientY, timeStamp: 0};
+    touch.start(point); touch.end(point);
+  }
+  assert.deepEqual(links, [[10, 2]]);
+  assert.equal(focused, 3);
+});
+
+test('a release after pointermove applies the final scroll distance without duplicating it', () => {
+  const s = setup();
+  s.touch.start(s.point(30, 40));
+  s.touch.move(s.point(20, 60, 30));
+  s.touch.end(s.point(15, 90, 50));
+  assert.deepEqual(s.moves, [[10, -20], [5, -30]]);
+});
+
+test('a held selection extends to a release beyond the last move', async () => {
+  const rows: number[] = [];
+  const touch = new TerminalTouch({
+    scroll: () => assert.fail('unexpected scroll'), tap: () => assert.fail('unexpected tap'), canCoast: () => false,
+    hold: (_x, y) => rows.push(y),
+  });
+  const { point } = setup();
+  touch.start(point(20, 40));
+  await new Promise(resolve => setTimeout(resolve, 550));
+  touch.move(point(20, 90, 600));
+  touch.end(point(20, 110, 610));
+  assert.deepEqual(rows, [40, 90, 110]);
+});

@@ -32,14 +32,15 @@ restart. To try preview builds, turn on **Settings → Updates → Include relea
 candidates**. See the [update guide](docs/features/updates.md) for what happens
 to running sessions.
 
-### What's new in 0.8.1
+### What's new in 0.8.2
 
-- **Git** counts new files and whole folders in **Included**. Filter the list without changing the commit total, preview another branch without checking it out, and jump back to HEAD.
-- **Connections and Database Explorer** keep saved names, environments and open sessions easy to find. Column summaries cover the entire filtered result, and exports respect **Changed rows only**.
-- **Workflows and Home** distinguish queued, paused and active runs. Find a workflow by step and trace a failure back to its run.
-- **Usage and API** show daily cost breakdowns, plan reset times and the size of a saved response preview. Unsaved request edits stay with their original environment.
+- **Git** can discard a collapsed folder of untracked files. Ignored files and tracked edits stay in place. If Otto made a backup, [undo the discard](#undo-a-discard) from the notification or Recovery.
+- **Threads and Agents** keep unsent text and attachments when a send fails, including edits made while the first message was on its way.
+- **The IDE** respects the selected folder and file list during Replace. Clearing the selection leaves every file untouched.
+- **API and Database Explorer** keep drafts and results with the request or connection that started them when you switch tabs.
+- **Workspace notes** save the last character you typed, even when you leave the page immediately.
 
-Read the [0.8.1 release notes](CHANGELOG.md#whats-new-in-081) or browse [all releases](https://github.com/itzikiusa/otto_os/releases).
+Read the [0.8.2 release notes](CHANGELOG.md#whats-new-in-082) or browse the [review and test results](docs/reviews/2026-12-16-reliability/README.md).
 
 ## Your first workspace
 
@@ -79,6 +80,14 @@ you have already included. Binary files add no lines. If Otto cannot read a
 file or a new file exceeds the 4 MiB summary limit, the header says
 **Incomplete line count**. See the [Git guide](docs/features/git.md) for
 staging, recovery, and limits on very large change lists.
+
+### Undo a discard
+
+In **Changes**, check the selection before confirming. Discarding a
+collapsed untracked folder removes its untracked files and leaves ignored
+files and tracked edits in place. When Otto saves a backup, choose **Undo**
+in the notification or open **Recovery** within 30 days. Git needs a first
+commit and a resolved index to save that backup.
 
 ## Features
 

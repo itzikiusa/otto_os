@@ -38,9 +38,8 @@
   import { toastError } from '../../lib/toastError';
   import { workflowsPagePort } from '../../lib/uiCommands/workflows';
   import GoalHost from './goal/GoalHost.svelte';
-  import OlderLoopsLink from './goal/OlderLoopsLink.svelte';
   import { openGoal } from './goal/goalLauncher.svelte';
-  import { EditorLazy, NewWorkflowLazy, OptimizeLazy, RunPageLazy, StartRunLazy, WorkflowListLazy } from './lazyViews';
+  import { EditorLazy, NewWorkflowLazy, OlderLoopsLazy, OptimizeLazy, RunPageLazy, StartRunLazy, WorkflowListLazy } from './lazyViews';
   import type { LibraryPosition } from './list/workflowRows';
   import type { RunQueuePosition, RunStatusFilter } from './runs/inboxFilter';
   import RunsInbox from './runs/RunsInbox.svelte';
@@ -185,10 +184,23 @@
     // A new or duplicated workflow may not match the old filter.
     if (route.view !== 'editor' || route.workflowId === position.focusId) library = position;
   }
+  // A list GET begun before a write must not replace the committed change.
+  function invalidateList(): void {
+    loadSeq++;
+    loadAc?.abort();
+    loading = false;
+    loadedAt = 0;
+  }
+  function workflowDeleted(id: string): void {
+    if (workflows.some(w => w.id === id)) invalidateList();
+    workflows = workflows.filter((w) => w.id !== id);
+    if (routeWorkflowId === id) router.go('workflows/all');
+  }
   function created(wf: Workflow): void {
     if (wf.workspace_id !== ws.currentId) return;
     creating = null;
     library = null;
+    invalidateList();
     workflows = [wf, ...workflows.filter((w) => w.id !== wf.id)];
     router.go(`workflows/${wf.id}`);
   }
@@ -234,10 +246,15 @@
       { label: 'Runs of this workflow', icon: 'clock', action: () => runsOf(wf.id) },
       { label: 'Optimize…', icon: 'zap', action: () => router.go(`workflows/${wf.id}/optimize`) },
       { separator: true },
-      { label: 'Rename…', icon: 'edit', action: async () => { const w = await (await actionsFor(wsId))?.renameWorkflow(wf); if (w) workflows = workflows.map((x) => (x.id === w.id ? { ...x, name: w.name } : x)); } },
+      { label: 'Rename…', icon: 'edit', action: async () => {
+        const w = await (await actionsFor(wsId))?.renameWorkflow(wf);
+        if (!w || ws.currentId !== wsId) return;
+        invalidateList();
+        workflows = workflows.map((x) => (x.id === w.id ? { ...x, name: w.name } : x));
+      } },
       { label: 'Duplicate', icon: 'copy', action: async () => { const c = await (await actionsFor(wsId))?.duplicateWorkflow(wsId, wf); if (c) created(c); } },
       { separator: true },
-      { label: 'Delete workflow…', icon: 'trash', danger: true, action: async () => { if (await (await actionsFor(wsId))?.deleteWorkflow(wf)) workflows = workflows.filter((x) => x.id !== wf.id); } },
+      { label: 'Delete workflow…', icon: 'trash', danger: true, action: async () => { if (await (await actionsFor(wsId))?.deleteWorkflow(wf)) workflowDeleted(wf.id); } },
     ];
   }
 
@@ -339,7 +356,7 @@
           onworkflow={(id) => router.go(`workflows/${id}`)} onagain={runAgain}
           menu={runMenu} onrun={() => startRun()} onnewworkflow={viewport.navDrawer ? undefined : () => (creating = 'new')} />
       {/key}
-      <div class="read-col wf-older"><OlderLoopsLink workspaceId={ws.currentId} /></div>
+      <div class="read-col wf-older"><LazyMount lazy={OlderLoopsLazy} what="older goal loops" quiet props={{ workspaceId: ws.currentId }} /></div>
     {:else}
       {#key ws.currentId}
         <LazyMount lazy={WorkflowListLazy} what="workflows" props={{
@@ -370,7 +387,7 @@
   {#key route.workflowId}<LazyMount lazy={OptimizeLazy} what="Optimize" props={{ workflowId: route.workflowId }} />{/key}
 {:else}
   {#key route.workflowId}
-    <LazyMount lazy={EditorLazy} what="the workflow" props={{ workflowId: route.workflowId, onrunsof: runsOf, ondeleted: () => { workflows = workflows.filter(w => w.id !== routeWorkflowId); router.go('workflows/all'); } }} />
+    <LazyMount lazy={EditorLazy} what="the workflow" props={{ workflowId: route.workflowId, onrunsof: runsOf, ondeleted: workflowDeleted }} />
   {/key}
 {/if}
 </div>

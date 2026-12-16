@@ -36,6 +36,8 @@ export interface BarTurn {
   source?: string;
   /** Planned actions awaiting a person (never persisted: a reload drops them). */
   plan?: unknown[];
+  /** Workspace when this turn was requested. Transient like the proposal. */
+  proposalWorkspace?: string | null;
   /** Sessions a close would end (confirm first; never persisted). */
   closeIds?: string[];
   /** That close deletes for good (else archives); never persisted. */
@@ -358,6 +360,7 @@ export interface KeyLike {
   altKey: boolean;
   shiftKey: boolean;
   isComposing?: boolean;
+  keyCode?: number;
 }
 
 export type BarKeyAction =
@@ -372,7 +375,7 @@ export type BarKeyAction =
 
 /** What a keydown in the bar input means. Everything else types. */
 export function barKeyAction(e: KeyLike): BarKeyAction | null {
-  if (e.isComposing) return null; // IME candidate selection owns the keys
+  if (e.isComposing || e.keyCode === 229) return null; // IME candidate selection owns the keys
   const mods = e.metaKey || e.ctrlKey || e.altKey || e.shiftKey;
   // ⌃1–⌃4 switch spaces (ctrl only: ⌘1 is the sidebar toggle).
   if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && /^[1-4]$/.test(e.key)) {

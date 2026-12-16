@@ -39,10 +39,15 @@ function parseCurlSettings(raw: string): ApiSettings | undefined {
 /** The store members `importCurl` reads and calls. */
 export type CurlHost = Pick<ApiClientStore, 'workspaceOwner' | 'placeDraft' | 'isDirty' | 'draft'>;
 
+const imports = new WeakMap<CurlHost, symbol>();
+
 /** Parse a curl command (daemon) and fill the draft with the result. */
 export async function importCurl(host: CurlHost, curl: string): Promise<boolean> {
   if (!curl.trim()) return false;
-  const current = host.workspaceOwner();
+  const owns = host.workspaceOwner(), tabId = host.draft.tabId;
+  const token = Symbol();
+  imports.set(host, token);
+  const current = () => owns() && imports.get(host) === token && host.draft.tabId === tabId;
   const req: ImportCurlReq = { curl };
   try {
     const p = await api.post<ParsedCurl>('/api-client/import-curl', req);
@@ -84,19 +89,25 @@ export function toCurl(draft: ApiDraft): string {
   if (draft.settings?.verify_ssl === false) parts.push('-k');
   if (draft.settings?.follow_redirects === true) parts.push('-L');
   if (draft.settings?.timeout_ms != null && draft.settings.timeout_ms > 0) {
-    parts.push('--max-time', String(Math.max(1, Math.round(draft.settings.timeout_ms / 1000))));
+    parts.push('--max-time', String(draft.settings.timeout_ms / 1000));
   }
-  if (draft.method && draft.method.toUpperCase() !== 'GET') {
+  const hasBody = draft.body_mode !== 'none' && draft.body.length > 0;
+  // curl infers POST for --data and -F unless the method is explicit.
+  if (draft.method && (draft.method.toUpperCase() !== 'GET' || hasBody)) {
     parts.push('-X', draft.method.toUpperCase());
   }
 
   // URL with enabled query params appended.
-  let url = draft.url;
-  const qs = liveKv(draft.query)
-    .map((q) => `${encodeURIComponent(q.key)}=${encodeURIComponent(q.value)}`)
-    .join('&');
-  if (qs) url += (url.includes('?') ? '&' : '?') + qs;
-  parts.push(sh(url));
+  const a = draft.auth;
+  const pairs = liveKv(draft.query).map((q) => `${encodeURIComponent(q.key)}=${encodeURIComponent(q.value)}`);
+  if (a.type === 'api_key' && a.in === 'query' && a.key) {
+    pairs.push(`${encodeURIComponent(a.key)}=${encodeURIComponent(secretMasked(a.value))}`);
+  }
+  const hash = draft.url.indexOf('#');
+  const head = hash < 0 ? draft.url : draft.url.slice(0, hash);
+  const fragment = hash < 0 ? '' : draft.url.slice(hash);
+  const sep = !head.includes('?') ? '?' : /[?&]$/.test(head) ? '' : '&';
+  parts.push(sh(pairs.length ? head + sep + pairs.join('&') + fragment : draft.url));
 
   // Headers (mask sensitive literal credentials unless templated with {{var}}).
   for (const h of liveKv(draft.headers)) {
@@ -106,26 +117,18 @@ export function toCurl(draft: ApiDraft): string {
 
   // Auth. Keychain-backed members render as `***` — a copied snippet must
   // never leak a resolved secret.
-  const a = draft.auth;
   if (a.type === 'bearer' && (isSecretRef(a.token) || a.token)) {
     parts.push('-H', sh(`Authorization: Bearer ${secretMasked(a.token)}`));
   } else if (a.type === 'oauth2' && (isSecretRef(a.access_token) || a.access_token)) {
     parts.push('-H', sh(`Authorization: ${a.token_type || 'Bearer'} ${secretMasked(a.access_token)}`));
   } else if (a.type === 'basic') {
     parts.push('-u', sh(`${a.username}:${secretMasked(a.password)}`));
-  } else if (a.type === 'api_key' && a.key) {
-    if (a.in === 'header') parts.push('-H', sh(`${a.key}: ${secretMasked(a.value)}`));
-    else {
-      const sep = url.includes('?') ? '&' : '?';
-      // already appended to url above only for query rows; add the api_key here
-      parts[parts.indexOf(sh(url))] = sh(
-        url + sep + `${encodeURIComponent(a.key)}=${encodeURIComponent(secretMasked(a.value))}`,
-      );
-    }
+  } else if (a.type === 'api_key' && a.key && a.in === 'header') {
+    parts.push('-H', sh(`${a.key}: ${secretMasked(a.value)}`));
   }
 
   // Body.
-  if (draft.body_mode !== 'none' && draft.body.trim()) {
+  if (hasBody) {
     if (draft.body_mode === 'json') {
       if (!liveKv(draft.headers).some((h) => h.key.toLowerCase() === 'content-type')) {
         parts.push('-H', sh('Content-Type: application/json'));

@@ -45,3 +45,75 @@ test('Reconnect swaps the session id in place, keeping the tab order', () => {
   assert.deepEqual(next.map((t: { connId: string; sessionId: string }) => `${t.connId}:${t.sessionId}`), ['a:s-a2', 'b:s-b']);
   assert.equal(tabs[0].sessionId, 's-a', 'the input list is not mutated');
 });
+
+function sessions() {
+  let current = true;
+  let complete!: (session: { id: string }) => void;
+  let confirm!: (ok: boolean) => void;
+  const deleted: string[] = [];
+  const database = {
+    sshTabs: [{ connId: 'a', sessionId: 's1', name: 'A', kind: 'ssh' }],
+    addSshTab(tab: { connId: string; sessionId: string; name: string; kind: string }) { this.sshTabs.push(tab); },
+    closeSshTab(id: string) { this.sshTabs = this.sshTabs.filter(t => t.connId !== id); },
+    focusSsh() {},
+  };
+  const { sshTabs } = loadSource(new URL('../src/lib/stores/sshTabs.svelte.ts', import.meta.url), {
+    '../api/client': { api: {
+      long: { post: () => new Promise<{ id: string }>(resolve => { complete = resolve; }) },
+      del: async (path: string) => { deleted.push(path); },
+    } },
+    '../confirm.svelte': { confirmer: { ask: () => new Promise<boolean>(resolve => { confirm = resolve; }) } },
+    './database.svelte': { database },
+    './connectionList.svelte': { connectionList: { captureRevision: () => () => current } },
+    './workbenchOpenState.svelte': { workbenchOpenState: { sshLiveness: new Map(), sshStatus: () => 'live' } },
+    '../database/sshTabRules': rules,
+  });
+  return { database, sshTabs, deleted, changeHost: () => { current = false; }, complete: () => complete({ id: 's2' }), approve: () => confirm(true) };
+}
+
+test('closing the original SSH tab during reconnect retires the late session', async () => {
+  const h = sessions();
+  const pending = h.sshTabs.open({ id: 'a', name: 'A', kind: 'ssh' }, 'w');
+  const close = h.sshTabs.close('a');
+  h.approve();
+  await close;
+  h.complete();
+  await pending;
+  assert.deepEqual(h.database.sshTabs, []);
+  assert.deepEqual(h.deleted, ['/sessions/s1', '/sessions/s2']);
+});
+
+test('closing a live SSH session cannot close a replacement after confirmation', async () => {
+  const h = sessions();
+  const close = h.sshTabs.close('a');
+  const pending = h.sshTabs.open({ id: 'a', name: 'A', kind: 'ssh' }, 'w');
+  h.complete();
+  await pending;
+  h.approve();
+  await close;
+  assert.equal(h.database.sshTabs[0]?.sessionId, 's2');
+  assert.deepEqual(h.deleted, ['/sessions/s1']);
+});
+
+test('the SSH pane cannot reconnect a different live tab after approval', async () => {
+  const { componentFunctions } = await import('./componentFunctions.ts');
+  let reconnects = 0;
+  const state = componentFunctions(new URL('../src/modules/database/SshPane.svelte', import.meta.url), ['reconnect'], {
+    tab: { name: 'A', kind: 'ssh' }, sessionId: 's1', liveness: 'live', sshCloseQuestion: rules.sshCloseQuestion,
+    confirmer: { ask: async () => true }, onreconnect: () => { reconnects++; },
+  });
+  const pending = state.reconnect();
+  state.sessionId = 's2';
+  await pending;
+  assert.equal(reconnects, 0);
+});
+
+test('a reconnect to a superseded profile never replaces a live SSH session', async () => {
+  const h = sessions();
+  const pending = h.sshTabs.open({ id: 'a', name: 'A', kind: 'ssh' }, 'w');
+  h.changeHost();
+  h.complete();
+  await pending;
+  assert.equal(h.database.sshTabs[0]?.sessionId, 's1');
+  assert.deepEqual(h.deleted, ['/sessions/s2']);
+});

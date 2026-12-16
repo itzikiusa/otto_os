@@ -2,7 +2,7 @@
 // mapping for the global `⌘⇧A` Cross-Workspace Triage Bar (`TriageBar.svelte`).
 
 import type { McpApproval, Session, WorkspaceWithRole } from '../lib/api/types';
-import { hiddenFromAgents } from '../lib/stores/sessionBuckets.ts';
+import { hiddenFromAgents, opensInThreads, SCRATCH_ID } from '../lib/stores/sessionBuckets.ts';
 
 export type TriageItemKind = 'approval' | 'session' | 'thread';
 
@@ -80,8 +80,11 @@ export function triageBlockedReason(
     : 'You don’t have approve access to this server';
 }
 
-function isThreadSession(s: Pick<TriageSessionSummary, 'meta'>): boolean {
-  const meta = s.meta as { scope?: string; ui_scope?: string } | null | undefined;
+function isThreadSession(s: TriageSessionSummary, pool: ReadonlyMap<string, Session>): boolean {
+  const meta = s.meta;
+  if (meta?.threads_terminal === true || meta?.surface === 'agents') return false;
+  if (opensInThreads(s as Session, pool)) return true;
+  // Older rows predate meta.surface.
   return meta?.scope === 'threads' || meta?.ui_scope === 'threads';
 }
 
@@ -91,7 +94,10 @@ export function compactTriageSession(s: Session): TriageSessionSummary {
   const meta = s.meta as Record<string, unknown> | null | undefined;
   const slimMeta: Record<string, unknown> = {};
   if (meta) {
-    for (const k of ['scope', 'ui_scope', 'hidden', 'kind', 'origin', 'source', 'automation', 'scheduled_task_id', 'workflow_run_id', 'loop_id', 'personal_agent_id']) {
+    for (const k of [
+      'surface', 'threads_terminal', 'ide_terminal', 'show_in_agents', 'delegated_by', 'parent_session_id', 'handover_from',
+      'scope', 'ui_scope', 'hidden', 'kind', 'origin', 'source', 'automation', 'scheduled_task_id', 'workflow_run_id', 'loop_id', 'personal_agent_id',
+    ]) {
       if (meta[k] !== undefined) slimMeta[k] = meta[k];
     }
   }
@@ -214,20 +220,25 @@ export function buildTriageItems(input: {
       };
     });
 
+  // Use the live row in preference to a possibly older catalog snapshot.
+  const pool = new Map<string, Session>();
+  for (const s of input.otherWsSessions) pool.set(s.id, s as Session);
+  for (const s of input.sessions) pool.set(s.id, s as Session);
   const seenSessions = new Set<string>();
   const waitingRows: TriageItem[] = [];
   const considerSession = (s: TriageSessionSummary) => {
-    if (seenSessions.has(s.id) || s.archived || hiddenFromAgents(s as Session)) return;
+    if (pool.get(s.id) !== s || seenSessions.has(s.id) || s.archived || hiddenFromAgents(s as Session)) return;
     if (input.needsYou[s.id] !== true) return;
     seenSessions.add(s.id);
-    const thread = isThreadSession(s);
+    const thread = isThreadSession(s, pool);
+    const scratch = s.workspace_id === SCRATCH_ID;
     waitingRows.push({
       id: `${thread ? 'thread' : 'session'}:${s.id}`,
       kind: thread ? 'thread' : 'session',
       title: s.title || (thread ? 'Untitled thread' : 'Untitled session'),
       detail: thread ? `Thread · ${s.provider} · waiting for your input` : `Agent · ${s.provider} · waiting for your input`,
-      workspaceId: s.workspace_id ?? input.currentWorkspaceId,
-      workspaceName: labelForWs(s.workspace_id ?? input.currentWorkspaceId),
+      workspaceId: scratch ? null : s.workspace_id ?? input.currentWorkspaceId,
+      workspaceName: scratch ? 'No workspace' : labelForWs(s.workspace_id ?? input.currentWorkspaceId),
       at: s.last_active_at,
       sessionId: s.id,
       provider: s.provider,
@@ -241,6 +252,7 @@ export function buildTriageItems(input: {
   for (const r of input.runtimeWaiting) {
     if (seenSessions.has(r.id)) continue;
     seenSessions.add(r.id);
+    const since = r.at ? new Date(r.at) : null;
     waitingRows.push({
       id: `thread:${r.id}`,
       kind: 'thread',
@@ -248,7 +260,7 @@ export function buildTriageItems(input: {
       detail: 'Thread · waiting for your approval or answer',
       workspaceId: input.currentWorkspaceId,
       workspaceName: labelForWs(input.currentWorkspaceId),
-      at: r.at ? new Date(r.at).toISOString() : undefined,
+      at: since && Number.isFinite(since.getTime()) ? since.toISOString() : undefined,
       sessionId: r.id,
       route: `threads/${encodeURIComponent(r.id)}`,
     });
@@ -285,8 +297,9 @@ export function triageKeyIntent(e: {
   ctrlKey?: boolean;
   altKey?: boolean;
   isComposing?: boolean;
+  keyCode?: number;
 }): TriageKeyIntent {
-  if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return null;
+  if (e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey || e.altKey) return null;
   switch (e.key) {
     case 'j':
     case 'J':

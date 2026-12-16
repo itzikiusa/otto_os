@@ -17,9 +17,10 @@ class ApiError extends Error { status = 409; }
 const warned: string[] = [];
 const stored: Array<[string, string]> = [];
 const note = (path: string, raw = `disk-${path}`) => ({raw, meta: {path, hash: raw}, outgoing: []});
-function setup(overrides: Record<string, unknown> = {}) {
+function setup(overrides: Record<string, unknown> = {}, ask = async () => false) {
   const api = {
     writeVaultNote: async (_ws: string, _id: number, body: {path: string; content: string}) => note(body.path, body.content).meta,
+    assetPath: (_ws: string, _id: number, path: string) => path,
     vaultNote: async (_ws: string, _id: number, p: string) => note(p),
     vaultStatus: async () => ({scan_state: 'idle', last_scan_at: 'new', notes: 1, links: 0, unresolved: 0}),
     vaultDir: async () => ({entries: []}), vaultTags: async () => [], vaultBacklinks: async () => [],
@@ -43,13 +44,14 @@ function setup(overrides: Record<string, unknown> = {}) {
       ['/backlinkPaging', backlinkPaging],
       ['/vaultNavigation', vaultNavigation],
       ['/api/vault', api],
-      ['/api/client', {ApiError, authedBlobUrl: unused('client.authedBlobUrl')}],
+      ['/api/client', {ApiError, authedBlobUrl: unused('client.authedBlobUrl'),
+        authedResponse: overrides.authedResponse ?? (async () => new Response('file contents'))}],
       ['/api/types', unused('/api/types')],
       ['/workspace.svelte', {ws: {current: {id: 'ws'}}}],
       ['/toast.svelte', {toasts: {error() {}, success() {}, push() {}, warn(t: string) { warned.push(t); }}}],
       ['/storage', {lsGet: () => null, lsSet(k: string, v: string) { stored.push([k, v]); }, lsRemove() {}}],
       ['/loadError', loadError],
-      ['/confirm.svelte', unused('/confirm.svelte')],
+      ['/confirm.svelte', {confirmer: {ask}}],
       ['/poll', unused('/poll')],
     ]),
     localStorage: {setItem() {}, getItem() {return null;}}, setTimeout, clearTimeout, setInterval, clearInterval, URL,
@@ -464,4 +466,219 @@ test('trashing the active tab skips the newly selected note in Back and Forward'
   assert.equal(v.notePath, 'a.md');
   assert.equal(v.canGoBack, false);
   assert.equal(v.canGoForward, false);
+});
+
+test('a slow disk reload cannot discard edits typed after confirming', async () => {
+  const disk = deferred<unknown>(), read = deferred<void>();
+  const v = setup({vaultNote: () => { read.resolve(); return disk.promise; }}, async () => true);
+  v.conflict = true;
+  const pending = v.conflictReload();
+  await read.promise;
+  v.onDraftChange('newer edit');
+  disk.resolve(note('a.md', 'external'));
+  await pending;
+  v.flushDraft();
+  assert.equal(v.draft, 'newer edit');
+  assert.equal(v.conflict, true);
+  assert.equal(v.dirty, true);
+  assert.equal(JSON.parse(stored.at(-1)![1]).content, 'newer edit');
+});
+
+test('a slow disk reload cannot replace the result of Keep my edits', async () => {
+  const disk = deferred<unknown>(), read = deferred<void>();
+  const v = setup({vaultNote: () => { read.resolve(); return disk.promise; }}, async () => true);
+  v.conflict = true;
+  const pending = v.conflictReload();
+  await read.promise;
+  await v.conflictOverwrite();
+  disk.resolve(note('a.md', 'external'));
+  await pending;
+  assert.equal(v.draft, 'local edit');
+  assert.equal(v.note.raw, 'local edit');
+  assert.equal(v.dirty, false);
+});
+
+test('a confirmed conflict reload still replaces the unchanged draft and clears recovery', async () => {
+  const v = setup({}, async () => true);
+  v.conflict = true;
+  await v.conflictReload();
+  assert.equal(v.draft, 'disk-a.md');
+  assert.equal(v.conflict, false);
+  assert.equal(v.dirty, false);
+  assert.deepEqual(stored.at(-1), ['otto_vault_draft:1:a.md', 'null']);
+});
+
+test('saving body edits before closing still asks about unapplied properties', async (t) => {
+  let prompts = 0;
+  const v = setup({}, async () => { prompts++; return false; });
+  vaultNavigation.setPropertyDraft(1, 'a.md', {base: v.draft, initialValues: {}, values: {title: 'Unapplied'}});
+  t.after(() => vaultNavigation.clearPropertyDraft(1, 'a.md'));
+  await v.closeTab(0);
+  assert.equal(v.dirty, false);
+  assert.equal(prompts, 1);
+  assert.equal(v.notePath, 'a.md');
+  assert.equal(v.tabs.length, 1);
+  assert.equal(vaultNavigation.hasDirtyPropertyDraft(1, 'a.md'), true);
+});
+
+test('a delayed read of a note in a removed folder cannot put it back in Recent or tabs', async () => {
+  const disk = deferred<unknown>(), read = deferred<void>();
+  const v = setup({vaultNote: () => { read.resolve(); return disk.promise; }, deleteVaultNote: async () => {}});
+  v.dirty = false;
+  const pending = v.open('dir/b.md');
+  await read.promise;
+  await v.trash('dir');
+  disk.resolve(note('dir/b.md'));
+  await pending;
+  assert.equal(v.notePath, 'a.md');
+  assert.equal(v.tabs[0].path, 'a.md');
+  assert.equal(v.recentPaths.includes('dir/b.md'), false);
+});
+
+test('unregistering the selected vault inside the list cache window selects a surviving vault', async () => {
+  const v = setup({listVaults: async () => [{id: 2}], deleteVault: async () => {}});
+  v.vaults = [{id: 1}, {id: 2}]; v.roots = [{}]; v.dirty = false;
+  v.lastLoadedWs = 'ws'; v.lastLoadedAt = Date.now();
+  await v.unregister(1);
+  assert.equal(v.current.id, 2);
+  assert.equal(v.notePath, null);
+});
+
+test('a late vault list cannot overwrite the latest selection or load error', async () => {
+  const stale = deferred<unknown>();
+  let calls = 0;
+  const v = setup({listVaults: () => ++calls === 1 ? stale.promise : Promise.resolve([{id: 2}])});
+  v.dirty = false;
+  const pending = v.load(true);
+  await v.load(true);
+  stale.resolve([{id: 1}]);
+  await pending;
+  assert.equal(v.current.id, 2);
+  assert.equal(v.vaults[0].id, 2);
+});
+
+test('a note read that loses to a file tab cannot take back the editor', async () => {
+  const disk = deferred<unknown>(), read = deferred<void>();
+  const v = setup({vaultNote: () => { read.resolve(); return disk.promise; }});
+  v.tabs.push({kind: 'note', path: 'b.md'}, {kind: 'file', path: 'file.txt'});
+  v.dirty = false;
+  const pending = v.activateTab(1);
+  await read.promise;
+  await v.activateTab(2);
+  disk.resolve(note('b.md'));
+  await pending;
+  assert.equal(v.activeTab, 2);
+  assert.equal(v.centerMode, 'file');
+  assert.equal(v.filePath, 'file.txt');
+});
+
+test('a slow file tab read cannot select its tab after a newer note opens', async () => {
+  const file = deferred<Response>(), read = deferred<void>();
+  const v = setup({authedResponse: () => { read.resolve(); return file.promise; }});
+  v.tabs.push({kind: 'file', path: 'file.txt'});
+  v.dirty = false;
+  const pending = v.activateTab(1);
+  await read.promise;
+  await v.open('b.md', {newTab: true});
+  file.resolve(new Response('old contents'));
+  await pending;
+  assert.equal(v.tabs[v.activeTab].path, 'b.md');
+  assert.equal(v.notePath, 'b.md');
+});
+
+for (const close of ['closeTab', 'closeOtherTabs', 'closeTabsToRight']) {
+  test(close + ' retains the open tab when its replacement fails to load', async () => {
+    const v = setup({vaultNote: async () => {throw new Error('offline');}});
+    v.tabs.unshift({kind: 'note', path: 'b.md'});
+    v.dirty = false; v.activeTab = 1;
+    await v[close](close === 'closeTab' ? 1 : 0);
+    assert.equal(v.noteOpenError.path, 'b.md');
+    assert.equal(v.notePath, 'a.md');
+    assert.equal(v.tabs[v.activeTab]?.path, 'a.md');
+  });
+}
+
+test('a closed background tab cannot complete an earlier activation', async () => {
+  const disk = deferred<unknown>(), read = deferred<void>();
+  const v = setup({vaultNote: () => {read.resolve(); return disk.promise;}});
+  v.tabs.push({kind: 'note', path: 'b.md'});
+  v.dirty = false;
+  const pending = v.activateTab(1);
+  await read.promise;
+  await v.closeTab(1);
+  disk.resolve(note('b.md'));
+  await pending;
+  assert.equal(v.tabs.length, 1);
+  assert.equal(v.notePath, 'a.md');
+  assert.equal(v.activeTab, 0);
+});
+
+test('a reopened file keeps its fresh text when an older request for that path arrives last', async () => {
+  const file = deferred<Response>(), read = deferred<void>();
+  let calls = 0;
+  const v = setup({authedResponse: () => {
+    if (++calls > 1) return Promise.resolve(new Response('latest'));
+    read.resolve();
+    return file.promise;
+  }});
+  v.dirty = false;
+  const pending = v.openFile('readme.txt');
+  await read.promise;
+  await v.open('b.md');
+  await v.openFile('readme.txt');
+  file.resolve(new Response('stale'));
+  await pending;
+  assert.equal(v.fileText, 'latest');
+});
+
+test('successful close activates the surviving tab and persists its new index', async () => {
+  const v = setup();
+  await v.open('b.md', {newTab: true});
+  await v.open('c.md', {newTab: true});
+  await v.closeTab(1);
+  assert.equal(v.activeTab, 1);
+  assert.equal(v.tabs[v.activeTab].path, 'c.md');
+  await v.closeTabsToRight(0);
+  assert.equal(v.notePath, 'a.md');
+  assert.equal(v.activeTab, 0);
+  assert.equal(v.tabs.length, 1);
+  const saved = JSON.parse(stored.filter(([k]) => k === 'otto_vault_tabs:1').at(-1)![1]);
+  assert.deepEqual(saved.tabs, [{kind: 'note', path: 'a.md'}]);
+  assert.equal(saved.active, 0);
+});
+
+test('a note read delayed across a folder move cannot reopen an obsolete path', async () => {
+  const read = deferred<unknown>();
+  const v = setup({renameVaultPath: async () => ({links_updated: 0}), vaultNote: () => read.promise});
+  v.dirty = false;
+  const opening = v.open('old/b.md');
+  await Promise.resolve();
+  await v.rename('old','moved');
+  read.resolve(note('old/b.md')); await opening;
+  assert.notEqual(v.notePath,'old/b.md');
+  assert.equal(v.tabs.some((t:any) => t.path === 'old/b.md'),false);
+});
+
+test('renaming a background note keeps the active file and its tab', async () => {
+  const v = setup({renameVaultPath: async () => ({links_updated: 0})});
+  v.dirty = false; v.centerMode = 'note';
+  await v.openFile('readme.txt');
+  await v.rename('a.md','b.md');
+  assert.equal(v.centerMode, 'file');
+  assert.equal(v.tabs[v.activeTab].path, 'readme.txt');
+  assert.equal(v.filePath,'readme.txt');
+  assert.notEqual(v.notePath,'a.md');
+});
+
+test('a failed read after a successful rename never sends edits to the old path', async () => {
+  const writes: string[] = [];
+  const v = setup({renameVaultPath: async () => ({links_updated: 0}), vaultNote: async () => { throw new Error('offline'); },
+    writeVaultNote: async (_: string, _id:number, body:{path:string}) => { writes.push(body.path); return note(body.path).meta; },
+  });
+  v.dirty = false; v.centerMode = 'note';
+  await v.rename('a.md','b.md');
+  assert.equal(v.noteOpenError.path,'b.md');
+  assert.equal(v.notePath,'b.md');
+  v.onDraftChange('more edits'); await v.saveNow();
+  assert.deepEqual(writes,['b.md']);
 });

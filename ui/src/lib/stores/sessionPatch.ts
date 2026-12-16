@@ -1,5 +1,35 @@
 // Session-list patching — the PURE half (no runes) so `node --test` can
 // exercise it; used by the workspace store's session events.
+import type { Id, Session, WorkspaceWithRole } from '../api/types';
+
+/** Events received after one session read started. A complete row may
+ *  create membership. A field update never creates or revives a session. */
+export type SessionChange = Session | Pick<Partial<Session>, 'status' | 'last_active_at' | 'prompt_waiting' | 'title' | 'meta'> | null;
+export type SessionUpdates = Map<Id, SessionChange>;
+
+export function recordSessionChange(updates: SessionUpdates, id: Id, change: SessionChange): void {
+  const prev = updates.get(id);
+  if (prev === null) return; // session_removed is final
+  updates.set(id, change === null || 'id' in change ? change : { ...prev, ...change });
+}
+
+/** Replay into the requested scope only. Newly arrived rows are absent
+ *  from older snapshots, and archive/restore can move a row between lists. */
+export function replaySessionChanges(rows: Session[], updates: SessionUpdates, admit: (row: Session) => boolean): Session[] {
+  if (!updates.size) return rows;
+  const remaining = new Map(updates);
+  const next: Session[] = [];
+  for (const row of rows) {
+    const change = remaining.get(row.id);
+    remaining.delete(row.id);
+    if (change === null || (change && 'id' in change && !admit(change))) continue;
+    next.push(change ? { ...row, ...change } : row);
+  }
+  for (const change of remaining.values()) {
+    if (change && 'id' in change && admit(change)) next.push(change);
+  }
+  return next;
+}
 
 /** `list` with the item `id` replaced by `patch(item)` — or the SAME array when
  *  the id isn't in it or the patch returns the item unchanged. Session events
@@ -62,4 +92,28 @@ export function staleStatusIds(statusMap: Record<string, string>, known: Readonl
  *  (`pinnedIds` skips them). */
 export function canDropExited(id: string, held: { tabs: readonly string[]; panes: readonly string[]; ensuring: ReadonlySet<string> }): boolean {
   return !held.tabs.includes(id) && !held.panes.includes(id) && !held.ensuring.has(id);
+}
+
+/** Accept discovery's current roles and remote edits, preserving the fields
+ *  changed and the workspaces created or removed here during that GET. */
+export function mergeWorkspaceDiscovery(
+  before: WorkspaceWithRole[], now: WorkspaceWithRole[], rows: WorkspaceWithRole[],
+): WorkspaceWithRole[] {
+  const previous = new Map(before.map(w => [w.id, w]));
+  const current = new Map(now.map(w => [w.id, w]));
+  const merged = new Map<Id, WorkspaceWithRole>();
+  for (const row of rows) {
+    const old = previous.get(row.id);
+    const local = current.get(row.id);
+    if (old && !local) continue;
+    const next = { ...row };
+    if (old && local) {
+      if (old.name !== local.name) next.name = local.name;
+      if (old.root_path !== local.root_path) next.root_path = local.root_path;
+      if (old.settings !== local.settings) next.settings = local.settings;
+    }
+    merged.set(row.id, next);
+  }
+  for (const w of now) if (!previous.has(w.id)) merged.set(w.id, w);
+  return [...merged.values()];
 }

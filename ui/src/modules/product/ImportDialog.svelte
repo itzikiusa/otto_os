@@ -117,6 +117,7 @@
     formError = '';
     try {
       await product.select(id);
+      if (product.selectedId !== id) return;
       product.tab = 'overview';
       onimported?.();
       onclose();
@@ -128,6 +129,7 @@
   }
 
   async function submit(): Promise<void> {
+    if (submitting) return;
     formError = '';
     const key = effectiveKey;
     if (!accountId) { formError = 'Pick an account.'; return; }
@@ -139,6 +141,7 @@
       return;
     }
 
+    const owns = product.captureSelection();
     submitting = true;
     try {
       const story = await product.importStory({
@@ -150,14 +153,7 @@
       });
       // Record immediately so a subsequent open failure never re-imports a duplicate.
       importedStory = { id: story.id, key, title: story.title || key };
-      try {
-        await product.select(story.id);
-        product.tab = 'overview';
-        onimported?.();
-        onclose();
-      } catch (openErr) {
-        formError = `Imported “${importedStory.title}”, but couldn’t open it: ${loadErrorText(openErr)}`;
-      }
+      if (owns()) await openImportedStory(story.id);
     } catch (e) {
       formError = loadErrorText(e);
     } finally {
@@ -166,7 +162,7 @@
   }
 </script>
 
-<Modal title="Import story" width={480} {onclose}>
+<Modal title="Import story" width={480} dismissable={!submitting} {onclose}>
   {#snippet children()}
     {#if accountsLoading || accountsError}
       <LoadState

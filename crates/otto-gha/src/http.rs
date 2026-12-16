@@ -263,6 +263,37 @@ fn arr<'a>(v: &'a Value, k: &str) -> &'a [Value] {
         .map_or(&[][..], Vec::as_slice)
 }
 
+/// Lists with no paging controls in the UI. Fetch each advertised page,
+/// keeping first-seen order when a new item shifts a page boundary.
+async fn collection(gh: &Gh, path: &str, field: &str) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for page in 1..=20 {
+        let mut query = vec![("per_page", "100".into())];
+        if page > 1 {
+            query.push(("page", page.to_string()));
+        }
+        let v = gh.get(path, &query).await?;
+        let batch = arr(&v, field);
+        rows.extend(
+            batch
+                .iter()
+                .filter(|row| {
+                    row.get("id")
+                        .and_then(Value::as_u64)
+                        .is_none_or(|id| seen.insert(id))
+                })
+                .cloned(),
+        );
+        if batch.len() < 100 || v["total_count"].as_u64().is_some_and(|n| n <= page * 100) {
+            return Ok(rows);
+        }
+    }
+    Err(Error::Upstream(format!(
+        "Too many {field} to list completely. Open the repository on GitHub."
+    )))
+}
+
 fn opt(v: &Option<String>) -> String {
     v.clone().unwrap_or_default()
 }
@@ -314,13 +345,8 @@ async fn workflows(
     Query(q): Query<Q>,
 ) -> ApiResult<Json<Vec<runs::Workflow>>> {
     let (_, gh, repo) = open(ctx.as_ref(), &user, &id, &q).await?;
-    let v = gh
-        .get(
-            &format!("repos/{repo}/actions/workflows"),
-            &[("per_page", "100".into())],
-        )
-        .await?;
-    let mut rows: Vec<runs::Workflow> = arr(&v, "workflows").iter().map(runs::workflow).collect();
+    let v = collection(&gh, &format!("repos/{repo}/actions/workflows"), "workflows").await?;
+    let mut rows: Vec<runs::Workflow> = v.iter().map(runs::workflow).collect();
     rows.sort_by_key(|w| w.name.to_lowercase());
     Ok(Json(rows))
 }
@@ -359,7 +385,7 @@ async fn list_runs(
         .and_then(Value::as_u64)
         .unwrap_or_default();
     let mut out = json!({ "runs": runs::run_rows(&repo, &v), "total": total, "page": page, "rate": gh.rate() });
-    if u64::from(page * per) < total {
+    if u64::from(page) * u64::from(per) < total && page < u32::MAX {
         out["next_page"] = (page + 1).into();
     }
     Ok(Json(out))
@@ -517,14 +543,15 @@ async fn annotations(
         .into_iter()
         .filter(|j| j.status == "completed")
         .collect();
-    let truncated = jobs.len() > JOBS_MAX;
+    const MAX_NOTES: usize = 50;
+    let mut truncated = jobs.len() > JOBS_MAX;
     let reads = jobs.iter().take(JOBS_MAX).map(|j| {
         let (gh, repo) = (gh.clone(), repo.clone());
         async move {
             let v = gh
                 .get(
                     &format!("repos/{repo}/check-runs/{}/annotations", j.id),
-                    &[("per_page", "50".into())],
+                    &[("per_page", (MAX_NOTES + 1).to_string())],
                 )
                 .await;
             (j, v)
@@ -533,8 +560,13 @@ async fn annotations(
     let clean = |s: &str| redact_data_text(s).value;
     let mut out: Vec<Value> = Vec::new();
     for (j, v) in join_all(reads).await {
-        let Ok(v) = v else { continue };
-        for a in v.as_array().map_or(&[][..], Vec::as_slice) {
+        let Ok(v) = v else {
+            truncated = true;
+            continue;
+        };
+        let notes = v.as_array().map_or(&[][..], Vec::as_slice);
+        truncated |= notes.len() > MAX_NOTES;
+        for a in notes.iter().take(MAX_NOTES) {
             let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or_default();
             let mut row = json!({
                 "job_id": j.id, "job_name": j.name, "level": s("annotation_level"),
@@ -568,13 +600,13 @@ async fn artifacts(
 ) -> ApiResult<Json<Value>> {
     let (_, gh, repo) = open(ctx.as_ref(), &user, &id, &q).await?;
     let run_id = Q::need(q.run_id, "run_id")?;
-    let v = gh
-        .get(
-            &format!("repos/{repo}/actions/runs/{run_id}/artifacts"),
-            &[("per_page", "100".into())],
-        )
-        .await?;
-    let rows: Vec<Value> = arr(&v, "artifacts")
+    let v = collection(
+        &gh,
+        &format!("repos/{repo}/actions/runs/{run_id}/artifacts"),
+        "artifacts",
+    )
+    .await?;
+    let rows: Vec<Value> = v
         .iter()
         .map(|a| {
             let mut row = json!({
@@ -691,7 +723,7 @@ async fn changes(
                 .await?;
             runs::run_rows(&repo, &v)
                 .into_iter()
-                .find(|x| x.run_number < r.summary.run_number && x.head_sha != head)
+                .find(|x| x.run_number < r.summary.run_number)
                 .map(|x| x.head_sha)
         }
         None => None,
@@ -715,6 +747,11 @@ async fn changes(
             json!({ "head_sha": head, "commits": commits, "truncated": false }),
         ));
     };
+    if base == head {
+        return Ok(Json(
+            json!({"head_sha":head,"base_sha":base,"commits":[],"truncated":false}),
+        ));
+    }
     let v = gh
         .get(&format!("repos/{repo}/compare/{base}...{head}"), &[])
         .await?;
@@ -750,6 +787,7 @@ async fn history(
     let wid = Q::need(q.workflow_id, "workflow_id")?;
     let limit = q.limit.unwrap_or(100).clamp(1, 300);
     let mut all: Vec<RunSummary> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for page in 1..=limit.div_ceil(100) {
         let v = gh
             .get(
@@ -759,7 +797,7 @@ async fn history(
             .await?;
         let rows = runs::run_rows(&repo, &v);
         let done = rows.len() < 100;
-        all.extend(rows);
+        all.extend(rows.into_iter().filter(|r| seen.insert(r.id)));
         if done {
             break;
         }
@@ -777,28 +815,19 @@ async fn history(
     // The job that fails most, over the newest 10 failed runs.
     let failed: Vec<&&RunSummary> = kept
         .iter()
-        .filter(|r| r.conclusion.as_deref() == Some("failure"))
+        .filter(|r| runs::failed(r.conclusion.as_deref()))
         .take(10)
         .collect();
     let reads = failed
         .iter()
         .map(|r| jobs_of(&gh, &repo, r.id, r.run_attempt));
-    let mut counts: std::collections::BTreeMap<String, u32> = Default::default();
-    for jobs in join_all(reads).await.into_iter().flatten() {
-        for j in jobs
-            .iter()
-            .filter(|j| matches!(j.conclusion.as_deref(), Some("failure" | "timed_out")))
-        {
-            *counts.entry(j.name.clone()).or_default() += 1;
-        }
-    }
-    let worst = counts.into_iter().max_by_key(|(_, n)| *n);
+    let worst = runs::most_failing_job(join_all(reads).await);
     let mut out = json!({ "runs": kept, "total": kept.len(), "scanned": all.len() });
     if let (Value::Object(o), Ok(Value::Object(s))) = (&mut out, serde_json::to_value(&stats)) {
         o.extend(s);
     }
-    if let Some((name, failures)) = worst {
-        out["most_failing_job"] = json!({ "name": name, "failures": failures, "of": failed.len() });
+    if let Some((name, failures, of)) = worst {
+        out["most_failing_job"] = json!({ "name": name, "failures": failures, "of": of });
     }
     Ok(Json(out))
 }
@@ -857,17 +886,13 @@ async fn dispatch_form(
     let (_, gh, repo) = open(ctx.as_ref(), &user, &id, &q).await?;
     let wid = Q::need(q.workflow_id, "workflow_id")?;
     let env_path = format!("repos/{repo}/environments");
-    let env_q = [("per_page", "100".to_string())];
     let (form_res, env_res) = tokio::join!(
         form_of(&gh, &repo, wid, q.git_ref.as_deref()),
-        gh.get(&env_path, &env_q),
+        collection(&gh, &env_path, "environments"),
     );
     let f = form_res?;
     let environments: Vec<Value> = match env_res {
-        Ok(v) => arr(&v, "environments")
-            .iter()
-            .filter_map(|e| e.get("name").cloned())
-            .collect(),
+        Ok(v) => v.iter().filter_map(|e| e.get("name").cloned()).collect(),
         Err(_) => Vec::new(),
     };
     let (dispatchable, inputs, error) = match f.parsed {

@@ -1,7 +1,7 @@
 // Shared saved-request actions used by both CollectionsTree and RequestBuilder:
 // Rename, Duplicate (in-collection), Move to… submenu/menu, and Copy as cURL.
 
-import { apiClient, type ApiDraft } from '../../lib/stores/apiClient.svelte';
+import { apiClient, extrasToDraft, type ApiDraft } from '../../lib/stores/apiClient.svelte';
 import { collectionPaths } from '../../lib/api/apiVars';
 import { forDuplicate } from '../../lib/api/apiSecretShapes';
 import { confirmer } from '../../lib/confirm.svelte';
@@ -115,7 +115,7 @@ export async function copySavedRequestCurl(r: ApiRequestItem): Promise<void> {
     auth: full.auth,
     ssh_connection_id: full.ssh_connection_id ?? null,
   };
-  await copyTabCurl(draft);
+  await copyTabCurl(extrasToDraft(draft, full.extras));
 }
 
 export async function copyTabCurl(draft: ApiDraft): Promise<void> {

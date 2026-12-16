@@ -287,7 +287,8 @@
         vars: Object.fromEntries(Object.entries(t.vars ?? {}).map(([k, v]) => [k, { ...v }])),
         timeout_ms: t.timeout_ms ?? null,
         mask: !!t.mask,
-        savedQueryId: t.savedQueryId,
+        savedQueryId: t.savedQueryId, savedBase: t.savedBase,
+        mode: t.mode, builder: t.builder, continue_on_error: t.continue_on_error,
         viewMode: t.viewMode ?? null,
         agent: t.agent ? { ...t.agent } : null,
         uid: t.uid,
@@ -318,43 +319,38 @@
     if (t && !t.pinned) rememberClosed([t]);
     database.closeTab(i);
   }
-  // Bulk closes from the tab strip menu: pinned tabs always survive.
-  async function closeOthersAt(i: number): Promise<void> {
-    const keep = database.tabs[i];
-    const closing = database.tabs.filter((x, idx) => idx !== i && !x.pinned);
+  // A confirmation covers exactly the tabs shown when it opened. A new tab,
+  // pin change or connection switch must never expand that discard set.
+  async function closeGroup(pick: (t: QueryTab, i: number) => boolean, apply: () => void): Promise<void> {
+    const conn = database.selectedConnId, strip = [...database.tabs];
+    const closing = strip.filter(pick);
     if (!(await okToDiscard(closing))) return;
-    const at = database.tabs.indexOf(keep);
-    if (at < 0) return;
-    rememberClosed(database.tabs.filter((x, idx) => idx !== at && !x.pinned));
-    database.closeOtherTabs(at);
+    const now = database.tabs.filter(pick);
+    if (conn !== database.selectedConnId || strip.length !== database.tabs.length ||
+        strip.some((t, i) => database.tabs[i] !== t) || now.length !== closing.length ||
+        closing.some((t, i) => now[i] !== t)) return;
+    rememberClosed(closing);
+    apply();
   }
-  async function closeRightAt(i: number): Promise<void> {
-    const keep = database.tabs[i];
-    const closing = database.tabs.filter((x, idx) => idx > i && !x.pinned);
-    if (!(await okToDiscard(closing))) return;
-    const at = database.tabs.indexOf(keep);
-    if (at < 0) return;
-    rememberClosed(database.tabs.filter((x, idx) => idx > at && !x.pinned));
-    database.closeTabsToRight(at);
+  function closeOthersAt(i: number) {
+    return closeGroup((t, idx) => idx !== i && !t.pinned, () => database.closeOtherTabs(i));
   }
-  async function closeAll(): Promise<void> {
-    if (!(await okToDiscard(database.tabs.filter((x) => !x.pinned)))) return;
-    rememberClosed(database.tabs.filter((x) => !x.pinned));
-    database.closeAllTabs();
+  function closeRightAt(i: number) {
+    return closeGroup((t, idx) => idx > i && !t.pinned, () => database.closeTabsToRight(i));
+  }
+  function closeAll() {
+    return closeGroup(t => !t.pinned, () => database.closeAllTabs());
   }
   function reopenClosedTab(): void {
     const payload = popClosedTab(database.selectedConnId ?? '');
     if (!payload) return;
     database.newTab(payload.statement);
     const nt = database.tab;
-    nt.name = payload.name;
-    nt.vars = Object.fromEntries(Object.entries(payload.vars ?? {}).map(([k, v]) => [k, { ...v }]));
-    nt.timeout_ms = payload.timeout_ms;
-    nt.mask = payload.mask;
-    nt.savedQueryId = payload.savedQueryId;
-    nt.viewMode = payload.viewMode;
-    nt.agent = payload.agent ? { ...payload.agent } : null;
-    if (payload.uid) nt.uid = payload.uid;
+    Object.assign(nt, payload, {
+      vars: Object.fromEntries(Object.entries(payload.vars ?? {}).map(([k, v]) => [k, { ...v }])),
+      agent: payload.agent ? { ...payload.agent } : null,
+      uid: payload.uid || nt.uid,
+    });
     database.switchTab(database.activeTab); // same-index no-op → persists tabs
   }
 
@@ -746,40 +742,40 @@
   }
 
   // ── Save query ──────────────────────────────────────────────────────────
-  let saving = $state(false);
+  let saving = $state.raw<QueryTab | null>(null);
   let saveName = $state('');
   let savePending = $state(false);
   const savedLinked = $derived(!!tab?.savedQueryId && database.savedQueries.some((q) => q.id === tab.savedQueryId));
   async function saveInPlace(): Promise<void> {
     if (savePending) return;
     savePending = true;
-    try { if (await database.saveActiveTab('')) { saving = false; saveName = ''; } } finally { savePending = false; }
+    try { if (await database.saveActiveTab('')) { saving = null; saveName = ''; } } finally { savePending = false; }
   }
   async function openSave(): Promise<void> {
     if (savePending) return;
     saveName = tab.name && tab.name !== 'Query' ? tab.name : '';
-    saving = true;
+    saving = tab;
     await tick();
   }
   /** Primary save: update the linked saved query in place, else create a new one
    *  (a name is required only for the create case). */
   async function confirmSave(): Promise<void> {
-    if (savePending || (!savedLinked && !saveName.trim())) return;
+    if (saving !== tab || savePending || (!savedLinked && !saveName.trim())) return;
     savePending = true;
     try {
       const saved = await database.saveActiveTab(saveName);
-      if (saved) { saving = false; saveName = ''; }
+      if (saved) { saving = null; saveName = ''; }
     } finally { savePending = false; }
   }
   /** Always create a fresh saved query from the current statement (a name is
    *  required). Lets the user fork a saved query without overwriting it. */
   async function confirmSaveAsNew(): Promise<void> {
     const name = saveName.trim();
-    if (savePending || !name) return;
+    if (saving !== tab || savePending || !name) return;
     savePending = true;
     try {
       const saved = await database.saveQuery(name, tab.statement);
-      if (saved) { saving = false; saveName = ''; }
+      if (saved) { saving = null; saveName = ''; }
     } finally { savePending = false; }
   }
 
@@ -1002,11 +998,13 @@
     // let CodeMirror handle it instead of killing the running query.
     if (e.key === 'Escape') {
       const completionOpen = !!rootEl?.querySelector('.cm-tooltip-autocomplete');
-      if (tab.running && !completionOpen) {
+      if (shortcutsOpen && !completionOpen) {
+        e.preventDefault();
+        shortcutsOpen = false;
+        kbdWrapEl?.querySelector<HTMLElement>('button')?.focus();
+      } else if (tab.running && !completionOpen) {
         e.preventDefault();
         database.abortQuery(undefined, { report: true });
-      } else if (shortcutsOpen && !completionOpen) {
-        shortcutsOpen = false;
       }
       return;
     }
@@ -1373,7 +1371,7 @@
     </div>
   {/if}
 
-  {#if saving}
+  {#if saving === tab}
     <div class="save-bar">
       <input dir="auto" aria-label="Query name"
         class="input grow"
@@ -1382,7 +1380,7 @@
         use:focusOnMount
         onkeydown={(e) => {
           if (e.key === 'Enter') confirmSave();
-          else if (e.key === 'Escape') saving = false;
+          else if (e.key === 'Escape') saving = null;
         }}
       />
       <button class="btn small primary" onclick={confirmSave} disabled={savePending || (!savedLinked && !saveName.trim())}>
@@ -1393,7 +1391,7 @@
           Save as new
         </button>
       {/if}
-      <button class="btn small" onclick={() => (saving = false)}>Cancel</button>
+      <button class="btn small" onclick={() => (saving = null)}>Cancel</button>
     </div>
   {/if}
 

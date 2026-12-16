@@ -237,22 +237,21 @@ pub fn next_proactive_goal(
     if runs_last_24h >= i64::from(per_day) {
         return None;
     }
-    let goals: Vec<_> = cfg
+    // Spacing belongs to the agent. Disabling a goal after it ran must
+    // not immediately open a slot for another goal.
+    let last_any = cfg
         .goals
-        .iter()
-        .filter(|g| g.enabled && !g.text.trim().is_empty())
-        .collect();
-    let last_any = goals
         .iter()
         .filter_map(|g| g.last_run_at.as_deref().and_then(parse_ts))
         .max();
-    let spacing = chrono::Duration::minutes(i64::from(24 * 60 / per_day));
+    let spacing = chrono::Duration::hours(24) / per_day as i32;
     if last_any.is_some_and(|t| now - t < spacing) {
         return None;
     }
     // Oldest-worked goal first; a never-worked goal before any worked one.
-    goals
-        .into_iter()
+    cfg.goals
+        .iter()
+        .filter(|g| g.enabled && !g.text.trim().is_empty())
         .min_by_key(|g| g.last_run_at.as_deref().and_then(parse_ts))
         .map(|g| g.id.clone())
 }
@@ -306,6 +305,46 @@ mod tests {
             ..goal("x", None)
         }];
         assert_eq!(next_proactive_goal(&cfg, 0, now), None);
+    }
+
+    #[test]
+    fn pausing_the_last_goal_keeps_agent_wide_spacing() {
+        let now = parse_ts("2026-12-01T12:00:00Z").unwrap();
+        let mut cfg = AgentAutonomy {
+            goals: vec![
+                goal("recent", Some("2026-12-01T11:30:00Z")),
+                goal("next", None),
+            ],
+            ..Default::default()
+        };
+        cfg.proactive.enabled = true;
+        cfg.proactive.runs_per_day = 4;
+        cfg.goals[0].enabled = false;
+        assert_eq!(next_proactive_goal(&cfg, 1, now), None);
+        assert_eq!(
+            next_proactive_goal(&cfg, 1, now + chrono::Duration::minutes(330)).as_deref(),
+            Some("next")
+        );
+    }
+
+    #[test]
+    fn proactive_spacing_keeps_fractional_minutes() {
+        let now = parse_ts("2026-12-01T12:00:00Z").unwrap();
+        let mut cfg = AgentAutonomy {
+            goals: vec![goal("a", Some("2026-12-01T08:35:00Z"))],
+            ..Default::default()
+        };
+        cfg.proactive.enabled = true;
+        cfg.proactive.runs_per_day = 7;
+        // 24 h / 7 = 205 min and just under 43 s.
+        assert_eq!(
+            next_proactive_goal(&cfg, 1, now + chrono::Duration::seconds(42)),
+            None
+        );
+        assert_eq!(
+            next_proactive_goal(&cfg, 1, now + chrono::Duration::seconds(43)).as_deref(),
+            Some("a")
+        );
     }
 
     #[test]

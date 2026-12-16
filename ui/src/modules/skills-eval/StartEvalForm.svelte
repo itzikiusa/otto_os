@@ -74,7 +74,7 @@
     const parts: string[] = [];
     const t = testCmd.trim() || testDefault;
     parts.push(t ? `Tests: ${t}` : 'No test command');
-    parts.push(`${Math.max(1, Math.floor(validatorPasses))} validation pass${Math.floor(validatorPasses) === 1 ? '' : 'es'}`);
+    if (Number.isInteger(validatorPasses)) parts.push(`${Math.max(1, Math.floor(validatorPasses))} validation pass${Math.floor(validatorPasses) === 1 ? '' : 'es'}`);
     parts.push(`improver ${improverProvider}`);
     if (baseRef.trim()) parts.push(`from ${baseRef.trim()}`);
     return parts.join(' · ');
@@ -183,8 +183,20 @@
     validations = validations.map((vv, idx) => (idx === i ? { ...vv, providers: next } : vv));
   }
 
+  // Match the daemon's admission limits before submitting a run.
+  function validationError(): string {
+    if (!Number.isInteger(iterations) || iterations < 1 || iterations > 10) return 'Choose 1 to 10 whole iterations.';
+    if (!Number.isInteger(validatorPasses) || validatorPasses < 1 || validatorPasses > 3) return 'Choose 1 to 3 whole validation passes in Advanced.';
+    const names = new Set(validations.map(v => v.name.trim()).filter(Boolean));
+    if (names.size < validations.filter(v => v.name.trim()).length) return 'Give each validation a different name.';
+    const count = validations.reduce((n, v) => n + Math.max(1, v.providers.length), 0);
+    return count > 16 ? 'Choose at most 16 validation agents across all validations.' : '';
+  }
+  const invalid = $derived(validationError());
+
   const canStart = $derived(
     !starting &&
+      !invalid &&
       loaded &&
       task.trim().length > 0 &&
       implCli.length > 0 &&
@@ -197,6 +209,7 @@
   // leaves the user hunting through the form).
   const blockReason = $derived.by(() => {
     if (starting) return 'Starting…';
+    if (invalid) return invalid;
     if (!loaded) return 'Loading the evaluator defaults…';
     if (sourceSel === 'custom' ? !customPath.trim() : sources.length === 0) return 'Choose the skill under test';
     if (!task.trim()) return 'Describe the task to implement';
@@ -219,6 +232,7 @@
   });
 
   function submit(): void {
+    if (validationError()) return;
     let source: StartSkillEvalReq['source'];
     if (sourceSel === 'custom') {
       source = { kind: 'path', reference: customPath.trim() };
@@ -430,9 +444,12 @@
     {/if}
   </section>
 
+  {#if invalid}
+    <p class="source-missing" use:announceShown={{ text: invalid, assertive: true }}>{invalid}</p>
+  {/if}
   <div class="actions">
     <span class="cost" title="Approximate — improver runs are skipped on a perfect score">
-      ≈ {plural(estAgents, 'agent session')}
+      {#if !invalid}≈ {plural(estAgents, 'agent session')}{/if}
     </span>
     <span class="grow"></span>
     <button class="btn primary" disabled={!canStart} onclick={submit} title={canStart ? undefined : blockReason}>

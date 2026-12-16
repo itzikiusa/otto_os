@@ -23,6 +23,9 @@ export interface RuntimeComposerDraft {
   /** null inherits the thread's effort, '' explicitly clears a pin. */
   effort: EffortLevel | '' | null;
   pickedMode: RuntimeAccessMode | null;
+  /** These operations can add content after the composer leaves the screen. */
+  pendingAttachments?: number;
+  restoringTurn?: boolean;
   sending: boolean;
   reopening: boolean;
   stopping: boolean;
@@ -34,6 +37,8 @@ export type ComposerContext = RuntimeComposerContext;
 
 /** What the installed writer (runtimeDraftRecovery) gives back for one draft. */
 export interface DraftRoot {
+  /** Keep this writer alive if losing its next PUT would lose local edits. */
+  canEvict?(): boolean;
   /** Stop everything. `flush`: save unsaved content first (an idle draft
    *  leaving memory); the returned promise settles when that is done. */
   dispose(flush?: boolean): void | Promise<void>;
@@ -165,6 +170,13 @@ export class RuntimeDrafts {
     this.evictIdle(id);
   }
 
+  /** A burst of switches may have left only pending writers in the cache.
+   *  Check again once a write lands, after the writer has finished. */
+  saved(id: string): void {
+    if (this.idle.length <= IDLE_DRAFTS_KEPT || !this.idle.includes(id)) return;
+    queueMicrotask(() => this.evictIdle(this.idle.at(-1) ?? ''));
+  }
+
   /** Drop the oldest idle drafts past {@link IDLE_DRAFTS_KEPT}, saving them
    *  first. One that is mid-send or failed to save stays: its content may
    *  exist nowhere else. */
@@ -174,7 +186,8 @@ export class RuntimeDrafts {
       if (excess <= 0) break;
       const d = this.byId[id];
       if (id === keep) continue;
-      if (d && (d.sending || d.reopening || d.stopping || d.saveStatus === 'error')) continue;
+      if (d && (d.pendingAttachments || d.restoringTurn || d.sending || d.reopening || d.stopping || d.saveStatus === 'error')) continue;
+      if (this.roots.get(id)?.canEvict?.() === false) continue;
       excess--;
       this.idle = this.idle.filter((x) => x !== id);
       if (this.hasContent(id)) this.evicted[id] = true;

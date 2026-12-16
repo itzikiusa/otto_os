@@ -28,16 +28,19 @@
   let loading = $state(true);
   let error = $state('');
 
-  async function load(): Promise<boolean> {
+  async function load(signal?: AbortSignal): Promise<boolean> {
     try {
-      reports = await insightsApi.latestReports();
+      const next = await insightsApi.latestReports();
+      if (signal?.aborted) return false;
+      reports = next;
       error = '';
       return true;
     } catch (e) {
+      if (signal?.aborted) return false;
       error = loadErrorText(e);
       return false;
     } finally {
-      loading = false;
+      if (!signal?.aborted) loading = false;
     }
   }
 
@@ -77,7 +80,7 @@
   function period(r: InsightReport): string {
     const s = new Date(r.period_start);
     const e = new Date(r.period_end);
-    const f = (d: Date): string => d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const f = (d: Date): string => d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
     return r.kind === 'daily' ? f(s) : `${f(s)} – ${f(e)}`;
   }
 </script>
@@ -96,7 +99,7 @@
       <LoadState what="Insights" variant="compact" {error} empty={false} onretry={() => poller?.now()} />
     {/if}
     <ul class="rows">
-      {#each shown as r (r.html_path)}
+      {#each shown as r (r.kind)}
         <li>
           <!-- Deep-link to THIS report (InsightsPage's `#/insights/r/<kind>/<start>/<end>`),
                not just the Insights page, which opens on whatever was last viewed. -->

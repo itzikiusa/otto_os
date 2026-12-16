@@ -46,6 +46,8 @@
       report = await api.get<StorageReport>(refresh ? '/admin/storage?refresh=true' : '/admin/storage');
       storageCache.report = report;
     } catch (e) {
+      // The stale notice is local to this view. A new mount must retry.
+      if (storageCache.report === report) storageCache.report = null;
       loadError = loadErrorText(e);
     } finally {
       loading = false;
@@ -133,6 +135,10 @@
 
   async function setRetention(c: StorageCategory, ev: Event): Promise<void> {
     const select = ev.currentTarget as HTMLSelectElement;
+    if (busy || loading) {
+      select.value = String(c.retention_days);
+      return;
+    }
     const days = Number(select.value);
     if (days > 0) {
       const ok = await confirmer.ask(
@@ -140,7 +146,7 @@
           'Deleted data can’t be recovered. You can switch it off here at any time.',
         { title: `Automatic clean-up of ${c.label}`, confirmLabel: `Keep ${days} days`, danger: true },
       );
-      if (!ok) {
+      if (!ok || busy || loading || !report?.categories.includes(c)) {
         select.value = String(c.retention_days);
         return;
       }
@@ -188,7 +194,7 @@
         {#if report.usage_store_note}<strong> · Partial breakdown. Usage tables are unavailable.</strong>{/if}
       </p>
       {#if loadError}
-        <LoadState what="storage sizes" error={loadError} onretry={() => load(true)} variant="compact" />
+        <LoadState what="storage sizes" error={loadError} onretry={() => !busy && load(true)} variant="compact" />
       {/if}
       {#each GROUPS as g (g.id)}
         <SettingsGroup title={`${g.label} · ${groupSummary(report, g.id)}`} testid={`storage-group-${g.id}`}>
@@ -227,10 +233,10 @@
                   {:else if c.cleanable}
                     <div class="controls">
                       <label for={`older-${c.id}`}>Clean up older than</label>
-                      <select id={`older-${c.id}`} class="input" value={String(daysFor(view, c.id))} disabled={busy} onchange={(e) => setDays(c, e)}>
+                      <select id={`older-${c.id}`} class="input" value={String(daysFor(view, c.id))} disabled={busy || loading} onchange={(e) => setDays(c, e)}>
                         {#each CLEAN_DAYS as d (d)}<option value={String(d)}>{d} days</option>{/each}
                       </select>
-                      <button class="btn" disabled={busy} onclick={() => runPreview(c)}>Preview</button>
+                      <button class="btn" disabled={busy || loading} onclick={() => runPreview(c)}>Preview</button>
                     </div>
                     {#if preview && preview.category === c.id}
                       <div class="preview" data-testid="storage-preview">
@@ -253,14 +259,14 @@
                             <p class="dim">…and {plural(preview.items.length - PREVIEW_ROWS, 'more item')}.</p>
                           {/if}
                           <div class="controls">
-                            <button class="btn danger" disabled={busy} onclick={() => apply(c)}>Delete…</button>
+                            <button class="btn danger" disabled={busy || loading} onclick={() => apply(c)}>Delete…</button>
                           </div>
                         {/if}
                       </div>
                     {/if}
                     <div class="controls">
                       <label for={`auto-${c.id}`}>Automatic clean-up</label>
-                      <select id={`auto-${c.id}`} class="input" value={String(c.retention_days)} disabled={busy} onchange={(e) => setRetention(c, e)}>
+                      <select id={`auto-${c.id}`} class="input" value={String(c.retention_days)} disabled={busy || loading} onchange={(e) => setRetention(c, e)}>
                         {#each RETENTION_DAYS as d (d)}<option value={String(d)}>{d === 0 ? 'Off' : `Keep ${d} days`}</option>{/each}
                       </select>
                     </div>

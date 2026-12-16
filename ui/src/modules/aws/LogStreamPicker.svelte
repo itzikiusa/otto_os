@@ -69,6 +69,13 @@
   function onPrefixInput(e: Event): void {
     prefix = (e.currentTarget as HTMLInputElement).value;
     if (prefixTimer) clearTimeout(prefixTimer);
+    // The old prefix's in-flight page and cursor expire on input, before
+    // the debounce elapses. A failed first page must not revive either.
+    seq++;
+    streams = [];
+    nextToken = null;
+    loading = true;
+    error = '';
     prefixTimer = setTimeout(() => {
       prefixTimer = null;
       void loadStreams(false);
@@ -133,7 +140,7 @@
 
       {#if error}
         <div class="sp-err">
-          <LoadState variant="compact" what="log streams" error={awsErrorText(error)} empty={false} onretry={() => void loadStreams(false)} />
+          <LoadState variant="compact" what="log streams" error={awsErrorText(error)} empty={false} onretry={() => void loadStreams(!!nextToken)} />
         </div>
       {/if}
 
@@ -162,7 +169,7 @@
         {/if}
       </div>
 
-      {#if nextToken || loading}
+      {#if !error && (nextToken || loading)}
         <div class="sp-foot">
           {#if nextToken}
             <button type="button" class="btn small" disabled={loading} onclick={() => void loadStreams(true)}>

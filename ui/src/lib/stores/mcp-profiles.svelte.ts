@@ -15,11 +15,19 @@ class McpProfilesStore {
   loading = $state(false);
   error = $state<string | null>(null);
   #inflight: Promise<void> | null = null;
+  #queued: Promise<void> | null = null;
 
-  /** Fetch once (or again with `force`); concurrent callers share one request. */
+  /** A forced read after a write must start after any older GET settles.
+   *  Concurrent forced callers share that next read. */
   load(force = false): Promise<void> {
     if (this.loaded && !force) return Promise.resolve();
-    if (this.#inflight) return this.#inflight;
+    if (this.#inflight) {
+      if (!force) return this.#inflight;
+      return this.#queued ??= this.#inflight.then(() => {
+        this.#queued = null;
+        return this.load(true);
+      });
+    }
     this.loading = true;
     this.error = null;
     this.#inflight = mcpCpApi

@@ -397,6 +397,7 @@ fn fold(jobs: &[&Job], run_done: bool) -> (String, Option<String>) {
         "startup_failure",
         "cancelled",
         "action_required",
+        "stale",
     ]
     .into_iter()
     .find(|c| has(c))
@@ -408,6 +409,8 @@ fn fold(jobs: &[&Job], run_done: bool) -> (String, Option<String>) {
                 .all(|j| j.conclusion.as_deref() == Some("skipped"))
             {
                 "skipped".into()
+            } else if has("neutral") && !has("success") {
+                "neutral".into()
             } else {
                 "success".into()
             },
@@ -485,7 +488,7 @@ pub fn graph(file: std::result::Result<&str, String>, jobs: &mut [Job], run_done
             .iter()
             .enumerate()
             .filter(|(_, (_, d, expr, _))| fits(d, *expr))
-            .max_by_key(|(_, (_, d, _, _))| d.len())
+            .max_by_key(|(_, (_, d, expr, _))| (d.len(), !*expr && j.name == *d))
             .map(|(i, _)| i);
         match best {
             Some(i) => members.entry(i).or_default().push(ji),
@@ -637,7 +640,7 @@ pub fn check_inputs(decl: &[Input], given: &Map<String, Value>) -> Result<Map<St
                     "Input \"{k}\" is true or false, not \"{text}\"."
                 )))
             }
-            "number" if text.parse::<f64>().is_err() => {
+            "number" if !text.parse::<f64>().is_ok_and(f64::is_finite) => {
                 return Err(Error::Invalid(format!(
                     "Input \"{k}\" is a number, not \"{text}\"."
                 )))
@@ -677,6 +680,34 @@ pub struct HistoryFilter {
     pub q: Option<String>,
 }
 
+pub(crate) fn failed(conclusion: Option<&str>) -> bool {
+    matches!(
+        conclusion,
+        Some("failure" | "timed_out" | "startup_failure")
+    )
+}
+
+/// Count runs where each job name failed. Unreadable runs provide no sample.
+pub(crate) fn most_failing_job(reads: Vec<Result<Vec<Job>>>) -> Option<(String, u32, usize)> {
+    let mut sampled = 0;
+    let mut counts = BTreeMap::new();
+    for jobs in reads.into_iter().flatten() {
+        sampled += 1;
+        let names: BTreeSet<_> = jobs
+            .into_iter()
+            .filter(|j| failed(j.conclusion.as_deref()))
+            .map(|j| j.name)
+            .collect();
+        for name in names {
+            *counts.entry(name).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(name, failures)| (name, failures, sampled))
+}
+
 impl HistoryFilter {
     pub fn keeps(&self, r: &RunSummary) -> bool {
         let eq = |want: &Option<String>, have: Option<&str>| {
@@ -687,6 +718,7 @@ impl HistoryFilter {
         let status_ok = match self.status.as_deref().unwrap_or("") {
             "" => true,
             "running" => r.status != "completed",
+            "failure" => failed(r.conclusion.as_deref()),
             c => r.conclusion.as_deref() == Some(c),
         };
         let q = self.q.as_deref().unwrap_or("").to_lowercase();
@@ -703,7 +735,10 @@ impl HistoryFilter {
                 ]
                 .iter()
                 .any(|f| f.to_lowercase().contains(&q))
-                || r.run_number.to_string() == q.trim_start_matches('#'))
+                || q.strip_prefix('#').map_or_else(
+                    || r.run_number.to_string().contains(&q),
+                    |number| r.run_number.to_string() == number,
+                ))
     }
 }
 
@@ -723,12 +758,7 @@ pub struct Stats {
 pub fn stats(all: &[RunSummary], kept: &[&RunSummary]) -> Stats {
     let finished: Vec<&&RunSummary> = kept
         .iter()
-        .filter(|r| {
-            matches!(
-                r.conclusion.as_deref(),
-                Some("success" | "failure" | "timed_out" | "startup_failure")
-            )
-        })
+        .filter(|r| r.conclusion.as_deref() == Some("success") || failed(r.conclusion.as_deref()))
         .collect();
     let ok = finished
         .iter()
@@ -745,10 +775,8 @@ pub fn stats(all: &[RunSummary], kept: &[&RunSummary]) -> Stats {
     };
     Stats {
         success_rate: (!finished.is_empty()).then(|| ok as f64 / finished.len() as f64),
-        median_duration_ms: durations
-            .get(durations.len() / 2)
-            .copied()
-            .filter(|_| !durations.is_empty()),
+        median_duration_ms: (!durations.is_empty())
+            .then(|| durations[(durations.len() - 1) / 2].midpoint(durations[durations.len() / 2])),
         branches: set(&|r| r.head_branch.clone()),
         actors: set(&|r| r.actor.as_ref().map(|a| a.login.clone())),
         events: set(&|r| Some(r.event.clone())),

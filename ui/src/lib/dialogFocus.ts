@@ -61,7 +61,7 @@ export function dialogFocusReturn(previous = dialogReturnTarget()): () => void {
     // The action can navigate just after closing the menu. Let an editor's
     // own autofocus win, otherwise offer the destination heading.
     requestAnimationFrame(() => {
-      if (path() !== origin && (document.activeElement === document.body || document.activeElement === previous)) focusDestination();
+      if (path() !== origin && (document.activeElement === document.body || document.activeElement === previous)) focusDestination(previous);
     });
     if (path() !== origin) return;
     if (previous && isUsableControl(previous)) {
@@ -104,10 +104,15 @@ export function trapDialogTab(event: KeyboardEvent, items: HTMLElement[]) {
   target?.focus();
 }
 
-function focusDestination(): void {
+function focusDestination(previous: HTMLElement | null): void {
   const root = document.querySelector<HTMLElement>('[data-shell-center]');
   if (!root) return;
+  // The hash changes before the router has loaded the destination. Focusing
+  // the outgoing heading here loses focus when its page becomes inert.
+  const destination = () => location.hash.replace(/^#\/?/, '').split(/[/?]/)[0] || 'agents';
+  const requested = destination();
   const place = () => {
+    if (root.dataset.shellModule && root.dataset.shellModule !== requested) return false;
     const target = Array.from(root.querySelectorAll<HTMLElement>('h1, [contenteditable="true"], [data-autofocus]')).find(isUsableControl);
     if (!target) return false;
     if (!target.hasAttribute('tabindex')) target.tabIndex = -1;
@@ -117,9 +122,10 @@ function focusDestination(): void {
   if (place()) return;
   // A lazily loaded page may still be showing its skeleton.
   const observer = new MutationObserver(() => {
-    if (document.activeElement !== document.body || place()) observer.disconnect();
+    const moved = document.activeElement !== document.body && document.activeElement !== previous;
+    if (moved || destination() !== requested || place()) observer.disconnect();
   });
-  observer.observe(root, { subtree: true, childList: true });
+  observer.observe(root, { subtree: true, childList: true, attributeFilter: ['data-shell-module', 'inert'] });
   setTimeout(() => observer.disconnect(), 2000);
 }
 

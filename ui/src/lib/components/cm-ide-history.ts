@@ -13,6 +13,7 @@ import type { MenuItem } from '../contextmenu.svelte.ts';
 import { editOffset } from './cm-ide-semantic-widgets.ts';
 import {
   clearIdeSensitiveWebStorage,
+  ideWebStorage,
   IDE_CURSOR_POS_KEY,
   IDE_UNDO_DRAFT_INDEX_KEY,
   IDE_UNDO_DRAFT_PREFIX,
@@ -201,7 +202,7 @@ function scheduleJournalFlush(): void {
 function hasUndoRedoSteps(stateJson: { history?: unknown }): boolean {
   const h = stateJson.history as { done?: unknown[]; undone?: unknown[] } | undefined;
   if (!h || typeof h !== 'object') return false;
-  return (Array.isArray(h.done) && h.done.length > 1) || (Array.isArray(h.undone) && h.undone.length > 0);
+  return (Array.isArray(h.done) && h.done.length > 0) || (Array.isArray(h.undone) && h.undone.length > 0);
 }
 
 export function persistIdeUndoJournal(
@@ -225,7 +226,9 @@ export function persistIdeUndoJournal(
       const serialized = JSON.stringify(stateJson);
       if (serialized.length > MAX_JOURNAL_ENTRY_CHARS) return;
       const sig = `${serialized.length}:${unsaved ? 1 : 0}:${Math.round(scrollTop)}:${serialized.slice(0, 64)}:${serialized.slice(-64)}`;
-      if (lastJournalSig.get(filePath) === sig && filePath in map) return;
+      const prev = map[filePath];
+      if (lastJournalSig.get(filePath) === sig && prev?.baseSavedContent === baseSavedContent &&
+          prev.scrollTop === scrollTop && JSON.stringify(prev.stateJson) === serialized) return;
       lastJournalSig.set(filePath, sig);
       const entry: IdeUndoJournalEntry = {
         stateJson,
@@ -316,7 +319,7 @@ export function forgetIdeUndoJournal(
       journalDirty = false;
       lastJournalSig.clear();
     }
-    const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    const store = storage ?? ideWebStorage();
     try {
       if (store && 'removeItem' in store && typeof store.removeItem === 'function') store.removeItem(IDE_UNDO_JOURNAL_KEY);
       else writeJournalMap({}, storage);
@@ -369,29 +372,27 @@ export function restoreDurableIdeState(
   savedContent: string | null | undefined,
   extensions: Extension[],
 ): { state: EditorState; scrollTop: number; restoredDraft: string | null } | null {
+  // The store already reconciled any draft with disk. A parked editor has
+  // no disk baseline, so its older text cannot identify a recoverable draft.
   const mem = getSingletonIdeState(filePath);
   if (mem) {
     try {
       const safeJson = sanitizeJournalStateJson(mem.stateJson);
       let st = EditorState.fromJSON(safeJson, { extensions }, { history: historyField });
-      let restoredDraft: string | null = null;
-      if (st.doc.toString() !== diskContent) {
-        if (savedContent != null && savedContent === diskContent) {
-          restoredDraft = st.doc.toString();
-        } else {
-          const prevSel = st.selection.main;
-          const anchor = Math.max(0, Math.min(diskContent.length, prevSel.anchor));
-          const head = Math.max(0, Math.min(diskContent.length, prevSel.head));
-          st = st.update({
-            changes: { from: 0, to: st.doc.length, insert: diskContent },
-            selection: { anchor, head },
-          }).state;
-        }
+      if (safeJson.doc !== diskContent) {
+        const prevSel = st.selection.main;
+        const anchor = Math.max(0, Math.min(diskContent.length, prevSel.anchor));
+        const head = Math.max(0, Math.min(diskContent.length, prevSel.head));
+        st = st.update({
+          changes: { from: 0, to: st.doc.length, insert: diskContent },
+          selection: { anchor, head },
+        }).state;
       }
-      return { state: st, scrollTop: mem.scrollTop, restoredDraft };
+      return { state: st, scrollTop: mem.scrollTop, restoredDraft: null };
     } catch { /* fall through */ }
   }
-  return restoreIdeStateFromJournal(filePath, diskContent, extensions);
+  const restored = restoreIdeStateFromJournal(filePath, diskContent, extensions);
+  return savedContent != null && restored?.restoredDraft != null ? null : restored;
 }
 
 // ── Persistent 30-Item Clipboard Ring (`localStorage['otto.ide.clipboardHistory.v1']`) ──
@@ -406,7 +407,7 @@ export interface IdeClipboardEntry {
 }
 
 export function readIdeClipboardHistory(storage?: Pick<Storage, 'getItem'> | null): IdeClipboardEntry[] {
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   if (!store) return [];
   try {
     const raw = store.getItem(IDE_CLIPBOARD_HISTORY_KEY);
@@ -437,13 +438,13 @@ export function recordIdeClipboardEntry(
     copiedAt: Date.now(),
   };
   const next = [entry, ...prev].slice(0, MAX_CLIPBOARD_ITEMS);
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   try { store?.setItem(IDE_CLIPBOARD_HISTORY_KEY, JSON.stringify(next)); } catch { /* ignore */ }
   return next;
 }
 
 export function clearIdeClipboardHistory(storage?: Pick<Storage, 'removeItem'> | null): void {
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   try { store?.removeItem(IDE_CLIPBOARD_HISTORY_KEY); } catch { /* ignore */ }
 }
 
@@ -458,7 +459,7 @@ export function clearIdeSensitiveStorage(
     journalDirty = false;
     lastJournalSig.clear();
   }
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  const store = storage ?? ideWebStorage();
   if (store) {
     forgetIdeUndoJournal('all', store);
     clearIdeClipboardHistory(store);

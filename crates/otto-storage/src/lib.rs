@@ -626,12 +626,13 @@ pub async fn clean(
                 )
                 .await?,
             );
-            if apply {
+            let removed = if apply {
                 let dir = ctx.data_dir().to_path_buf();
-                let gone = folders.clone();
-                blocking(move || files::remove(&dir, &gone)).await?;
-            }
-            items.extend(folders);
+                blocking(move || files::remove(&dir, folders, None)).await?
+            } else {
+                folders
+            };
+            items.extend(removed);
             items
         }
         Clean::ChPartitions => ch::partitions(ctx, ch_prefixes(cat), days, apply).await?,
@@ -647,9 +648,9 @@ pub async fn clean(
             let paths = paths_of(cat);
             let since = std::time::SystemTime::from(cutoff);
             blocking(move || {
-                let found = files::old_entries(&dir, &paths, since);
+                let mut found = files::old_entries(&dir, &paths, since);
                 if apply {
-                    files::remove(&dir, &found);
+                    found = files::remove(&dir, found, Some(since));
                     if logs {
                         otto_jenkins::joblog::cache::forget_removed();
                     }

@@ -16,8 +16,8 @@ use otto_rooms::{
     auth::socket_token,
     capability::TokenBucket,
     terminal::{
-        decode_input, flow_deadline, room_snapshot_lines, search_result_frame, FlowGate, Frame,
-        ResyncQueue, ACK_BURST, ACK_RATE, MAX_SEARCH_QUERY, MAX_SEARCH_RESULTS,
+        decode_input, flow_deadline, room_snapshot_lines, search_result_frame, searchable_query,
+        FlowGate, Frame, ResyncQueue, ACK_BURST, ACK_RATE, MAX_SEARCH_RESULTS,
     },
     SharedRoom, RATE_LIMITED,
 };
@@ -186,7 +186,7 @@ async fn serve(
     let mut output = handle.subscribe();
     // Guest-scoped search ring: captures only output emitted AFTER this guest
     // connected (plus the live viewport rows), so `Frame::Search` never scans
-    // pre-room scrollback from `handle.search_lines()`.
+    // pre-room scrollback from `handle.search_snapshot()`.
     let mut guest_ring = if is_guest {
         let mut ring = otto_pty::ring::RingBuffer::default();
         for row in handle.screen_rows() {
@@ -322,22 +322,19 @@ async fn serve(
                     },
                     // Routed above (before the general limiter).
                     Frame::Ack{..}=>Ok(()),
-                    Frame::Search{query}=>{
-                        let query: String=query.chars().take(MAX_SEARCH_QUERY).collect();
-                        if query.trim().is_empty(){Ok(())}else{
-                            // Over budget: an empty answer (the find bar still has its
-                            // local buffer matches) instead of an error painted into
-                            // the terminal and a spinner that never stops.
-                            let matches=if search_rate.take(4.0,8.0,RATE_LIMITED).is_ok(){
-                                let lines=match guest_ring.as_ref(){
-                                    Some(ring)=>ring.lines(),
-                                    None=>handle.search_lines(),
-                                };
-                                let q=query.clone();
-                                tokio::task::spawn_blocking(move||otto_pty::ring::search_lines(&lines,&q,MAX_SEARCH_RESULTS)).await.unwrap_or_default()
-                            }else{Vec::new()};
-                            send_frame(&mut socket,Message::Text(search_result_frame(&query,matches).into())).await
-                        }
+                    Frame::Search{query,case_sensitive,regex}=>{
+                        // Reply even for unsearchable or rate-limited requests so
+                        // the find bar can retire the original query.
+                        let matches=if searchable_query(&query) && search_rate.take(4.0,8.0,RATE_LIMITED).is_ok(){
+                            let scrollback=match guest_ring.as_ref(){
+                                Some(ring)=>ring.snapshot_chunks(),
+                                None=>handle.search_snapshot(),
+                            };
+                            let opts=otto_pty::ring::SearchOptions{case_sensitive,regex};
+                            let q=query.clone();
+                            tokio::task::spawn_blocking(move||scrollback.search_opts(&q,MAX_SEARCH_RESULTS,opts)).await.unwrap_or_default()
+                        }else{Vec::new()};
+                        send_frame(&mut socket,Message::Text(search_result_frame(&query,matches).into())).await
                     },
                 };
                 if let Err(error)=result {if send(&mut socket,&RoomEvent::Error{code:error.code().into(),message:error.to_string()}).await.is_err(){break;}}

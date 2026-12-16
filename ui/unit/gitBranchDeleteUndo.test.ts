@@ -45,3 +45,14 @@ test('no tip, no Undo', () => {
   h.report([row('feat/a')]);
   assert.equal(h.pushed[0].opts.action, undefined);
 });
+
+test('a remote rejection after a successful local deletion still offers recovery', async () => {
+  const h = harness();
+  h.report([{ ...row('wip', 'c'.repeat(40)), remote: 'origin', error: 'remote rejected' }]);
+  assert.ok(h.pushed[0]?.opts.action);
+  assert.doesNotMatch(h.pushed[0].title, /No branches deleted/);
+  await h.pushed[0].opts.action.run();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.posts)), [
+    { url: '/repos/r1/branch', body: { name: 'wip', start_point: 'c'.repeat(40), checkout: false } },
+  ]);
+});

@@ -31,6 +31,7 @@
   import { buildThreadMenu, relatedThreadsItem, reviveLegacyThread } from './threadMenu';
   import { TerminalDrawerView } from './threadLazy.svelte';
   import { harnessLabel, isPlainShellSession, sessionBranch } from './threadsHelpers';
+  import { threadTextPrefix } from './threadTitle';
   import { threadRepos } from './threadRepos.svelte';
   import { threads } from './threadsStore.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -228,7 +229,7 @@
         ? await ws.openSessionWithPrompt(
             {
               provider: session.provider,
-              title: firstMsg.replace(/\s+/g, ' ').slice(0, 56),
+              title: threadTextPrefix(firstMsg.replace(/\s+/g, ' '), 56),
               cwd: session.cwd,
               prompt: firstMsg,
               meta,

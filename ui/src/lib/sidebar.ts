@@ -636,13 +636,16 @@ export function insertFavorite(favorites: readonly string[], id: string, beforeI
  * move is visible even when an old saved flat order interleaves sections.
  * Returns null when there is no neighbour that way (already first / last).
  */
-export function moveWithinGroup(ordered: SidebarModule[], id: string, delta: -1 | 1): string[] | null {
+export function moveWithinGroup(
+  ordered: SidebarModule[], id: string, delta: -1 | 1, favorites: readonly string[] = [],
+): string[] | null {
   const ids = ordered.map((m) => m.id);
   const i = ids.indexOf(id);
   if (i < 0) return null;
   const group = ordered[i].group;
   let j = i + delta;
-  while (j >= 0 && j < ordered.length && ordered[j].group !== group) j += delta;
+  // Pinned rows now live in Favorites. Keep their original slots for unpin.
+  while (j >= 0 && j < ordered.length && (ordered[j].group !== group || favorites.includes(ordered[j].id))) j += delta;
   if (j < 0 || j >= ordered.length) return null;
   [ids[i], ids[j]] = [ids[j], ids[i]];
   return ids;

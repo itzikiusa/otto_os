@@ -26,5 +26,5 @@ export function readerHistory() {
     return tab && tab.mode === 'reader' ? (readerHistory.get(tab.id) ?? null) : null;
   });
   $effect(() => { const alive = new Set(browser.tabs.map((t) => t.id)); for (const id of readerHistory.keys()) if (!alive.has(id)) readerHistory.delete(id); });
-  return { recordReaderVisit, moved: () => readerHistoryTick++, activeEntry: () => activeReaderEntry };
+  return { moved: () => readerHistoryTick++, activeEntry: () => activeReaderEntry };
 }

@@ -1248,7 +1248,12 @@ impl PendingReply {
             return false;
         }
         let delay = reply_retry_delay(error).max(Duration::from_secs(1));
-        self.retry_at = now + delay;
+        let Some(deadline) = now.checked_add(delay) else {
+            // An unrepresentable hint can't be honored. Give up on this
+            // reply rather than losing the tailer and its entire queue.
+            return false;
+        };
+        self.retry_at = deadline;
         true
     }
 }
@@ -1393,6 +1398,22 @@ mod tests {
         assert!(!entry.cancel.load(Ordering::Relaxed));
         drop(guard);
         mirror.cancel(&sid).await;
+    }
+
+    #[test]
+    fn unrepresentable_retry_after_drops_only_the_pending_reply() {
+        let now = tokio::time::Instant::now();
+        let mut pending = PendingReply {
+            adapter: Arc::new(CountingAdapter::default()),
+            chat: "C1".into(),
+            thread: None,
+            delivery: ReplyDelivery::new("hello".into()),
+            retry_at: now,
+            rate_limit_retries: 0,
+        };
+        let err = anyhow::anyhow!("ratelimited (retry after {}s)", u64::MAX);
+        assert!(!pending.record_rate_limit(&err, now));
+        assert_eq!(pending.retry_at, now);
     }
 
     #[test]

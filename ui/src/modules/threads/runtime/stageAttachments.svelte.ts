@@ -2,9 +2,10 @@
 // thread's first message. A harness switch hides what the new one can't take.
 import { toasts } from '../../../lib/toast.svelte';
 import { attachmentSupport, takesFile, type TakesCaps } from './attachmentSupport';
-import { MAX_DRAFT_IMAGES, attachmentBytes, readAttachments, type ComposerFile } from './runtimeComposer';
+import { appendReadAttachments, attachmentBytes, readAttachments, type ComposerFile } from './runtimeComposer';
 
 export class StageAttachments {
+  pending = $state(0);
   picked = $state<ComposerFile[]>([]);
   constructor(
     /** The new thread's agent's capabilities (`MetaResp.runtime_capabilities`). */
@@ -21,16 +22,14 @@ export class StageAttachments {
     return this.can.images ? this.picked.filter((a) => takesFile(this.caps(), { type: a.mime })) : [];
   }
   async add(files: File[]): Promise<void> {
-    // The running total: several picks together stay inside the message budget.
-    const read = await readAttachments(files, (f) => takesFile(this.caps(), f), { usedBytes: attachmentBytes(this.picked) });
-    if (read.length === 0) return;
-    const combined = [...this.picked, ...read];
-    if (combined.length > MAX_DRAFT_IMAGES) {
-      toasts.error('Too many attachments', `At most ${MAX_DRAFT_IMAGES} images or PDFs per message.`);
-      this.picked = combined.slice(0, MAX_DRAFT_IMAGES);
-      return;
+    const caps = this.caps();
+    this.pending++;
+    try {
+      const read = await readAttachments(files, (f) => takesFile(caps, f), { usedBytes: attachmentBytes(this.picked) });
+      this.picked = appendReadAttachments(this.picked, read, (reason) => toasts.error('Attachment not added', reason));
+    } finally {
+      this.pending--;
     }
-    this.picked = combined;
   }
   paste(e: ClipboardEvent): void {
     const files = this.can.images ? [...(e.clipboardData?.files ?? [])].filter((f) => takesFile(this.caps(), f)) : [];

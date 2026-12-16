@@ -31,9 +31,12 @@ const TX_CONTROL = /^\s*(begin|start\s+transaction|commit|rollback|end|savepoint
 export function reviewBatchSql(engine: DbEngine | null, sql: string): { sql: string; atomic: boolean } {
   if (!engine || !TRANSACTIONAL.has(engine)) return { sql, atomic: false };
   // Each statement's code with strings blanked: a value like 'done; end' is data.
-  if (codeStatements(sql, splitModeFor(engine)).some((s) => TX_CONTROL.test(s.code))) return { sql, atomic: false };
+  const statements = codeStatements(sql, splitModeFor(engine));
+  if (statements.some((s) => TX_CONTROL.test(s.code))) return { sql, atomic: false };
   if (countStatements(sql, splitModeFor(engine)) < 2) return { sql, atomic: false };
-  const body = /;\s*$/.test(sql) ? sql : `${sql};`;
+  // A trailing line comment may contain or swallow the terminator. Check
+  // the last statement's code and put any missing delimiter on its own line.
+  const body = statements.at(-1)?.code.trimEnd().endsWith(';') ? sql : `${sql}\n;`;
   return { sql: `BEGIN;\n${body}\nCOMMIT;`, atomic: true };
 }
 
@@ -85,18 +88,21 @@ export function affectedCheck(
   let entries = [res, ...(res.more_results ?? [])];
   if (atomic) entries = entries.slice(1, -1);
   // The full statements (a batch entry carries only an 80-char preview).
-  const full = atomic ? [] : codeStatements(ranSql, splitModeFor(engine)).map((s) => s.text.trim());
+  const full = codeStatements(ranSql, splitModeFor(engine));
   const unmatched: number[] = [];
   const unmatchedStmts: string[] = [];
   const multi: number[] = [];
   entries.forEach((r, i) => {
-    // A single statement's result carries no preview: the review text is it.
-    const text = r.statement ?? (atomic || res.more_results?.length ? '' : ranSql);
-    if (!rowWrite.test(text) || typeof r.rows_affected !== 'number') return;
+    // A preview can end before the verb. Prefer the full statement when aligned,
+    // including the completed prefix of a batch that stopped at an error.
+    const source = full.length === entries.length || entries.at(-1)?.errored ? full[i] : undefined;
+    const text = source?.text.trim() ?? r.statement ?? (atomic || res.more_results?.length ? '' : ranSql);
+    const code = source?.code ?? text;
+    if (!rowWrite.test(code) || typeof r.rows_affected !== 'number') return;
     if (r.rows_affected === 0) {
       unmatched.push(i);
-      unmatchedStmts.push(full.length === entries.length ? full[i] : text);
-    } else if (r.rows_affected > 1 && /^\s*update\b/i.test(text)) multi.push(i);
+      unmatchedStmts.push(text);
+    } else if (r.rows_affected > 1 && /^\s*update\b/i.test(code)) multi.push(i);
   });
   return unmatched.length || multi.length ? { unmatched, unmatchedStmts, multi } : null;
 }
@@ -127,10 +133,11 @@ export function unmatchedReport(
 /** The rows whose EVERY statement completed, given the row each statement of
  *  the batch writes (`stmtRows`, in order) and how many completed. A row split
  *  over several statements (a Redis rename) counts only once all of them ran. */
-export function completedRows(stmtRows: readonly number[], completed: number): Set<number> {
+export function completedRows(stmtRows: readonly number[], completed: number, unmatched: readonly number[] = []): Set<number> {
   const done = new Set<number>();
   const open = new Set<number>();
   stmtRows.forEach((row, i) => (i < completed ? done : open).add(row));
+  for (const i of unmatched) done.delete(stmtRows[i]);
   for (const row of open) done.delete(row);
   return done;
 }

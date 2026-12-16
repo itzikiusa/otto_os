@@ -12,7 +12,7 @@
   import { confirmer } from '../../../lib/confirm.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { ghaApi } from '../../../lib/api/gha';
-  import type { GhaActionResult, GhaConnection, GhaDispatchForm } from '../../../lib/api/types';
+  import type { GhaActionResult, GhaConnection, GhaDispatchForm, GhaDispatchInput } from '../../../lib/api/types';
   import { sendGhaAction, sentAs } from './ghaActions';
   import { isProdName } from './ghaModel';
 
@@ -31,7 +31,13 @@
   let form = $state.raw<GhaDispatchForm | null>(null);
   let error = $state('');
   let ref = $state(untrack(() => initialRef ?? ''));
-  let values = $state<Record<string, string | boolean>>({});
+  let values = $state<Record<string, string | boolean | number | undefined>>({});
+  let previous: GhaDispatchForm | null = null;
+
+  function defaultInput(i: GhaDispatchInput): string | boolean {
+    if (i.type === 'boolean') return i.default === true || i.default === 'true';
+    return String(i.default ?? (i.type === 'choice' ? (i.options?.[0] ?? '') : ''));
+  }
   let busy = $state(false);
 
   let rev = 0;
@@ -43,8 +49,16 @@
       if (r !== rev) return;
       form = f;
       if (!ref.trim()) ref = f.ref;
-      // Keep what was typed for an input the new ref still declares.
-      values = Object.fromEntries(f.inputs.map((i) => [i.name, i.name in values ? values[i.name] : i.type === 'boolean' ? i.default === true || i.default === 'true' : String(i.default ?? (i.type === 'choice' ? (i.options?.[0] ?? '') : ''))]));
+      // Carry compatible edits across refs, never untouched defaults or a
+      // selection the new workflow can no longer display.
+      values = Object.fromEntries(f.inputs.map((i) => {
+        const prior = previous?.inputs.find((p) => p.name === i.name);
+        const v = values[i.name];
+        const options = i.type === 'choice' ? i.options ?? [] : i.type === 'environment' ? f.environments : null;
+        const edited = prior?.type === i.type && v != null && String(v) !== String(defaultInput(prior));
+        return [i.name, edited && (!options || options.includes(String(v))) ? v : defaultInput(i)];
+      }));
+      previous = f;
     } catch (e) {
       if (r === rev) error = loadErrorText(e);
     }
@@ -52,6 +66,10 @@
   void load();
   let refTimer: ReturnType<typeof setTimeout> | undefined;
   function refChanged(): void {
+    // Invalidate even during the debounce, including any pending reply.
+    rev++;
+    form = null;
+    error = '';
     clearTimeout(refTimer);
     refTimer = setTimeout(() => void load(), 400);
   }
@@ -59,18 +77,26 @@
 
   const missing = $derived(form?.inputs.filter((i) => i.required && i.type !== 'boolean' && String(values[i.name] ?? '').trim() === '').map((i) => i.name) ?? []);
   const prodEnv = $derived(form?.inputs.filter((i) => i.type === 'environment').map((i) => String(values[i.name] ?? '')).find((v) => isProdName(v, conn.prod_pattern)));
-  const canRun = $derived(!!form?.dispatchable && !busy && !missing.length && !!ref.trim());
+  const canRun = $derived(!!form?.dispatchable && !busy && !missing.length && form.ref === ref.trim());
 
   async function run(): Promise<void> {
     if (!form || !canRun) return;
-    const shown = form.inputs.map((i) => `${i.name}=${String(values[i.name])}`).join(', ');
+    const current = form;
+    const inputs: Record<string, string | boolean | number> = Object.create(null);
+    for (const i of form.inputs) {
+      const v = values[i.name];
+      // Empty optional numbers and choices must be absent. The daemon
+      // checks every supplied value against the workflow declaration.
+      if (v == null || (v === '' && !i.required && (i.type === 'number' || i.type === 'choice'))) continue;
+      inputs[i.name] = v;
+    }
+    const shown = Object.entries(inputs).map(([name, v]) => `${name}=${v}`).join(', ');
     const what = `${form.name} runs on ${repo} at ${ref.trim()}${shown ? ` with ${shown}` : ''}. ${sentAs(conn)}`;
     const ok = prodEnv
       ? (await confirmer.promptText(`${what}\n\nIt deploys to ${prodEnv}, a production environment. Type the workflow’s name to run it.`, { title: 'Run on production?', confirmLabel: 'Run workflow', mustMatch: form.name, danger: true, placeholder: form.name })) !== null
       : await confirmer.ask(what, { title: `Run ${form.name}?`, confirmLabel: 'Run workflow' });
-    if (!ok) return;
+    if (!ok || form !== current || !canRun) return;
     busy = true;
-    const inputs = Object.fromEntries(form.inputs.map((i) => [i.name, values[i.name]]));
     const res = await sendGhaAction(conn, { action: 'dispatch', repo, workflow_id: workflow, ref: ref.trim(), inputs, confirm_name: form.name }, 'Workflow started', 'Couldn’t run the workflow');
     busy = false;
     if (res) ondone(res);
@@ -81,7 +107,7 @@
   <div class="body" data-testid="gha-dispatch">
     <div class="field">
       <label for="{uid}-ref">Branch or tag</label>
-      <input id="{uid}-ref" class="input mono" dir="ltr" bind:value={ref} oninput={refChanged} placeholder={form?.default_branch ?? 'main'} autocapitalize="off" spellcheck={false} />
+      <input id="{uid}-ref" class="input mono" dir="ltr" bind:value={ref} disabled={busy} oninput={refChanged} placeholder={form?.default_branch ?? 'main'} autocapitalize="off" spellcheck={false} />
     </div>
     {#if error}
       <LoadState variant="compact" what="the workflow’s inputs" {error} onretry={() => void load()} empty />

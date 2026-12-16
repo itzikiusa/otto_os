@@ -38,12 +38,12 @@ export function confirmRoutineRun(name: string, s: RoutineLike, agentDelivery: D
 
 /** Resuming restarts unattended posts: name every outward destination of the
  *  enabled routines that will run again (none → true). */
-export function confirmResume(name: string, routines: readonly RoutineLike[], agentDelivery: DeliveryDestination): Promise<boolean> {
+export function confirmResume(name: string, routines: readonly RoutineLike[], agentDelivery: DeliveryDestination, verb: 'Resume' | 'Add routine' = 'Resume'): Promise<boolean> {
   const dests = routines.filter((s) => s.enabled !== false).map((s) => routineDest(s, agentDelivery)).filter((d) => d !== null);
   if (dests.length === 0) return Promise.resolve(true);
   return confirmOutward({
-    verb: 'Resume',
-    title: `Resume ${name}?`,
+    verb,
+    title: verb === 'Resume' ? `Resume ${name}?` : `Add a routine for ${name}?`,
     where: [...new Set(dests.map((d) => d.where))].join('; '),
     what: 'Each routine’s report, on its schedule, with no one watching.',
     who: [...new Set(dests.map((d) => d.who))].join(' '),

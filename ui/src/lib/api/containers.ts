@@ -50,7 +50,7 @@ export interface ContainerLogsOpts {
 
 export const containersApi = {
   // --- daemon status, embedded runtime & contexts --------------------------
-  status: (signal?: AbortSignal) => api.get<ContainersStatusResp>('/containers/status', signal),
+  status: (signal?: AbortSignal, fresh = false) => api.get<ContainersStatusResp>('/containers/status', signal, { noDedupe: fresh }),
   runtime: (signal?: AbortSignal) => api.get<RuntimeStatusResp>('/containers/runtime', signal),
   installRuntime: (body: InstallRuntimeReq = {}) =>
     api.post<RuntimeStatusResp>('/containers/runtime/install', body),

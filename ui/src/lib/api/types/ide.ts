@@ -146,6 +146,7 @@ export interface IdeReplaceReq {
   regex?: boolean;
   file_glob?: string | null;
   scope_path?: string | null;
+  /** Omit to search the scope. Explicit paths are restricted to scope_path. [] selects no files. */
   paths?: string[];
   dry_run?: boolean;
 }

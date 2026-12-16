@@ -13,7 +13,7 @@
   import { KIND_LABEL, NO_VALUE_OPS, OP_LABEL, RUN_STATUS } from './automationLabels';
   import { focusAfterRowRemoval, rowListOf } from '../../lib/rowFocus';
   import { announce, announceShown } from '../../lib/announce.svelte';
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -224,10 +224,20 @@
   }
 
   let datasetError = $state('');
+  let preparing = $state(false);
+  let disposed = false;
+  onDestroy(() => { disposed = true; });
   async function run(): Promise<void> {
+    if (preparing || apiClient.running || disposed) return;
+    preparing = true;
+    try { await startRun(); }
+    finally { preparing = false; }
+  }
+  async function startRun(): Promise<void> {
     if (!automation) return;
     if (!validateExtractions()) return;
     if (dirty && !(await save())) return; // never run a different persisted definition
+    if (disposed || !automation || apiClient.running) return;
     let dataset: Record<string, unknown>[] = [];
     datasetError = '';
     try {
@@ -264,7 +274,7 @@
         what: `Automation “${automation.name}” (${plural(steps.length, 'step')}${dataset.length ? ` × ${plural(dataset.length, 'dataset row')}` : ''})`,
         danger: true,
       });
-      if (!ok || automation.id !== automationId) return;
+      if (!ok || disposed || !automation || automation.id !== automationId || apiClient.running || dirty) return;
     }
     historyRunGen++;
     historyRun = null;
@@ -273,7 +283,7 @@
     // dispatch can never redirect the run to a different environment.
     const confirmedEnvId = targetEnv ? targetEnv.id : NO_ENV_SENTINEL;
     await apiClient.runAutomation(automation.id, { environment_id: confirmedEnvId, stop_on_failure: stopOnFailure, dataset });
-    showReport();
+    if (!disposed) showReport();
   }
 
   // Stop the in-flight run: the requests already sent stay sent, the remaining
@@ -311,7 +321,10 @@
   async function remove(): Promise<void> {
     if (!automation) return;
     if (!(await confirmer.ask(`Delete the automation “${automation.name}” and its run history? The saved requests it uses are kept.`, { title: 'Delete automation' }))) return;
-    await apiClient.deleteAutomation(automation.id);
+    if (disposed || !automation) return;
+    const deleted = await apiClient.deleteAutomation(automation.id);
+    if (!deleted || disposed) return;
+    dirty = false;
     ondeleted?.();
   }
   function menu(e: MouseEvent): void {
@@ -419,7 +432,7 @@
         {#if liveRunActive && liveRun}
           <button class="btn small" onclick={() => void stopRun(liveRun.id)} disabled={stopping} data-testid="automation-stop" title="Stop the active run — steps already sent stay sent"><Icon name="stop" size={12} />{stopping ? 'Stopping…' : 'Stop run'}</button>
         {/if}
-        <button class="btn small primary" onclick={run} disabled={!canEdit || steps.length === 0 || apiClient.running} title={steps.length === 0 ? 'Add a step first' : 'Save and run every step (⌘↵)'}>
+        <button class="btn small primary" onclick={run} disabled={!canEdit || steps.length === 0 || preparing || apiClient.running} title={steps.length === 0 ? 'Add a step first' : 'Save and run every step (⌘↵)'}>
           <Icon name="play" size={12} />{apiClient.running ? 'Running…' : 'Run'}
         </button>
         <button class="icon-btn" onclick={menu} aria-label="Automation options" title="Automation options"><Icon name="more" size={14} /></button>

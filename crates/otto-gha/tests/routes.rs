@@ -160,6 +160,28 @@ fn github(port: u16, m: &Method, uri: &str, inm: &str) -> Response {
     let path = uri.split('?').next().unwrap_or_default();
     let r = "/repos/acme/shop";
     match (m.as_str(), path) {
+        ("GET", p) if p == format!("{r}/actions/runs/104/artifacts") => {
+            let ids = if uri.ends_with("&page=2") { 101..=101 } else { 1..=100 };
+            let artifacts: Vec<_> = ids.map(|id| json!({"id":id,"name":format!("report-{id}")})).collect();
+            reply(200,json!({"total_count":101,"artifacts":artifacts}))
+        }
+        ("GET", p) if p == format!("{r}/actions/runs/104/attempts/1/jobs") => {
+            reply(200, json!({"jobs":[job_json(22,"checks","completed",Some("success"))]}))
+        }
+        ("GET", p) if p == format!("{r}/check-runs/22/annotations") => {
+            let count = if uri.ends_with("per_page=51") {51} else {50};
+            reply(200,json!(vec![json!({"annotation_level":"warning"});count]))
+        }
+        ("GET", p) if p == format!("{r}/actions/runs/104") => {
+            let mut current = run_json(104,"completed",Some("success"),1);
+            current["head_sha"] = json!("def456");
+            reply(200,current)
+        }
+        ("GET", p) if p == format!("{r}/actions/workflows/6/runs") => {
+            let ids = if uri.ends_with("&page=2") { 101..=102 } else { 102..=201 };
+            let rows: Vec<_> = ids.rev().map(|id|run_json(id,"completed",Some("success"),1)).collect();
+            reply(200,json!({"total_count":102,"workflow_runs":rows}))
+        }
         ("GET", p) if p == format!("{r}/actions/workflows") => reply(200, json!({"total_count":2,"workflows":[
             {"id":5,"name":"Deploy","path":".github/workflows/deploy.yml","state":"active","html_url":"x"},
             {"id":4,"name":"CI","path":".github/workflows/ci.yml","state":"active","html_url":"y"}]})),
@@ -962,4 +984,45 @@ async fn the_other_reads_ask_github_what_its_docs_say() {
         .get("/history?repo=acme/shop&workflow_id=4&status=success")
         .await;
     assert_eq!(f["total"], 1);
+}
+
+#[tokio::test]
+async fn complete_artifacts_and_bounded_annotations() {
+    let o = otto().await;
+    let (st, a) = o.get("/run/artifacts?repo=acme/shop&run_id=104").await;
+    assert_eq!(st, 200);
+    assert_eq!(a["artifacts"][100]["id"], 101);
+    let (st, n) = o.get("/run/annotations?repo=acme/shop&run_id=104").await;
+    assert_eq!(st, 200);
+    assert_eq!(n["annotations"].as_array().unwrap().len(), 50);
+    assert_eq!(n["truncated"], true);
+}
+
+#[tokio::test]
+async fn consecutive_runs_at_the_same_commit_have_no_changes() {
+    let o = otto().await;
+    let (st, c) = o.get("/run/changes?repo=acme/shop&run_id=104").await;
+    assert_eq!(st, 200);
+    assert_eq!(c["commits"], json!([]));
+    assert_eq!(c["base_sha"], "def456");
+}
+
+#[tokio::test]
+async fn history_deduplicates_overlapping_pages_before_limiting() {
+    let o = otto().await;
+    let (st, h) = o
+        .get("/history?repo=acme/shop&workflow_id=6&limit=101")
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(h["runs"][100]["id"], 101);
+}
+
+#[tokio::test]
+async fn runs_do_not_wrap_a_large_page_number() {
+    let o = otto().await;
+    let (st, list) = o
+        .get("/runs?repo=acme/shop&page=2147483648&per_page=30")
+        .await;
+    assert_eq!(st, 200);
+    assert!(list.get("next_page").is_none());
 }

@@ -67,14 +67,14 @@
   let attrStatus = $state<Record<string, { loading: boolean; error: string }>>({});
   const selectedAttrState = $derived(selectedUrl ? (attrStatus[selectedUrl] ?? null) : null);
   const attrMgr = new SqsAttrManager({
-    fetch: (id, url, rg) => awsApi.sqsAttributes(id, url, rg || undefined),
+    fetch: (id, url, rg) => awsApi.sqsAttributes(id, url, rg || undefined, aws.inventorySignal(id)),
     onCommit: (batch) => aws.commitSqsAttrs(batch, aws.accessRevision),
     onStatusChange: (url, st) => {
       attrStatus = { ...attrStatus, [url]: st };
     },
     formatError: awsLoadText,
   });
-  onDestroy(() => attrMgr.dispose());
+  onDestroy(() => { loadSeq++; attrMgr.dispose(); });
   type Tab = 'messages' | 'send' | 'attributes' | 'metrics' | 'redrive';
   let tab = $state<Tab>('messages');
   $effect(() => {
@@ -123,7 +123,7 @@
     loading = true;
     try {
       const list = await aws.loadSqsQueues(account.id, '', rg);
-      if (seq !== loadSeq) return;
+      if (seq !== loadSeq || rg !== rq) return;
       error = '';
       loading = false;
       autoSelect(list);
@@ -136,7 +136,7 @@
       const fan = attrMgr.fanOut(account.id, prioritized, rg, { force: opts.force });
       if (opts.awaitAttrs) await fan;
     } catch (e) {
-      if (seq !== loadSeq) return;
+      if (seq !== loadSeq || rg !== rq) return;
       error = awsLoadText(e);
     } finally {
       if (seq === loadSeq) loading = false;
@@ -147,6 +147,7 @@
   $effect(() => {
     if (selected || !queues?.length) return;
     untrack(() => {
+      keepDraft();
       selectedUrl = null;
       autoSelect(queues!);
     });
@@ -158,6 +159,9 @@
   $effect(() => {
     void rq;
     untrack(() => {
+      loadSeq++; // A cached region starts no new request to supersede the old one.
+      loading = false;
+      error = '';
       attrMgr.cancel();
       keepDraft();
       selectedUrl = null;
@@ -239,10 +243,14 @@
     if (!ok) return;
     try {
       await awsApi.sqsDeleteMessage(accountId, queue.url, m.receipt_handle, region || undefined, queue.name);
-      if (selected?.url === queue.url && account.id === accountId && rq === region)
+      if (selected?.url === queue.url && account.id === accountId && rq === region) {
+        peekVersion++;
+        peeking = false;
+        if (openMsg === m.message_id) openMsg = null;
         messages = messages.filter((x) => x.message_id !== m.message_id);
+      }
       toasts.success('Message deleted');
-      void attrMgr.loadOne(accountId, queue.url, region, { force: true });
+      void attrMgr.loadOne(accountId, queue.url, region, { force: true, afterWrite: true });
     } catch (e) {
       toastError('Couldn’t delete', e);
     }
@@ -308,7 +316,7 @@
         message_attributes: attrNames.length ? message_attributes : undefined,
       }, region || undefined);
       toasts.success('Message sent', r.message_id);
-      void attrMgr.loadOne(account.id, queue.url, region, { force: true });
+      void attrMgr.loadOne(account.id, queue.url, region, { force: true, afterWrite: true });
     } catch (e) {
       toastError('Couldn’t send', e);
     } finally {
@@ -328,7 +336,7 @@
     try {
       await awsApi.sqsPurge(accountId, q.url, q.name, region || undefined);
       toasts.success('Purge started', 'SQS empties the queue over the next ~60 s');
-      void attrMgr.loadOne(accountId, q.url, region, { force: true });
+      void attrMgr.loadOne(accountId, q.url, region, { force: true, afterWrite: true });
     } catch (e) { toastError('Couldn’t purge', e); }
   }
 

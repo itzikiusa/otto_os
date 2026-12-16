@@ -17,6 +17,7 @@
   //   Evals / Usage — SkillActivity
   import { onDestroy, tick, untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
+  import { checkSkillText } from './sha256';
   import { loadErrorText } from '../../lib/loadError';
   import Tabs from '../../lib/components/Tabs.svelte';
   import type { SkillFileEntry } from '../../lib/api/types';
@@ -107,12 +108,17 @@
 
   async function load(name: string, src: VariantSource): Promise<void> {
     const generation = ++loadGeneration;
+    comparing = null;
+    comparisonRead = compareError = bundledBody = null;
     loading = true;
     loadError = null;
+    body = '';
+    files = [];
     try {
       if (src === 'library') {
         const [fs, f] = await Promise.all([skillLabApi.listFiles(name), skillLabApi.getFile(name, 'SKILL.md')]);
         if (generation !== loadGeneration) return;
+        checkSkillText(f);
         files = fs;
         body = f.content;
       } else if (src === 'bundled') {
@@ -151,10 +157,14 @@
   // A copy that can’t be read ends the "Loading both copies…" wait with a
   // reason instead of leaving it up forever.
   let compareError = $state<string | null>(null);
+  let comparisonRead = $state<symbol | null>(null);
+  // Reading a provider body rebuilds the group. Keep the open comparison
+  // through that update, but retire it if the catalogue reports new files.
+  const copyVersions = $derived(JSON.stringify(group.variants.map(v => [v.source, v.hash, v.bundledVersion])));
   $effect(() => {
-    void group.name;
+    void copyVersions;
     comparing = null;
-    compareError = null;
+    comparisonRead = compareError = bundledBody = null;
   });
   const refBody = $derived(group.reference === 'library' ? libraryBody : bodyOf(group.reference));
   async function compare(s: VariantSource): Promise<void> {
@@ -165,29 +175,31 @@
     if (comparing !== s && tab === 'edit' && !(await confirmDiscard())) return;
     if (disposed || owner !== selectionKey || generation !== loadGeneration) return;
     comparing = comparing === s ? null : s;
+    const request = comparisonRead = Symbol();
     compareError = null;
     // The diff lives on Overview, above the rendered SKILL.md.
     if (comparing && tab !== 'overview') ontab('overview');
-    if (comparing && s !== 'library' && s !== 'bundled' && bodyOf(s) == null) {
+    if (comparing && s !== 'library' && s !== 'bundled') {
       try {
         const p = await skillLabApi.getProvider(s, name);
-        if (disposed || owner !== selectionKey || generation !== loadGeneration || comparing !== s) return;
+        if (disposed || owner !== selectionKey || generation !== loadGeneration || comparing !== s || comparisonRead !== request) return;
         onbody(s, p.body);
       } catch (e) {
-        if (disposed || owner !== selectionKey || generation !== loadGeneration || comparing !== s) return;
+        if (disposed || owner !== selectionKey || generation !== loadGeneration || comparing !== s || comparisonRead !== request) return;
         compareError = `Couldn’t read the ${sourceLabel(s)} copy: ${loadErrorText(e)}`;
       }
     }
-    if (comparing && group.reference !== 'library' && bodyOf(group.reference) == null) {
+    if (comparing && reference !== 'library' && reference !== 'bundled') {
       try {
         const p = await skillLabApi.getProvider(reference, name);
-        if (disposed || owner !== selectionKey || generation !== loadGeneration || comparing !== s) return;
+        if (disposed || owner !== selectionKey || generation !== loadGeneration || comparing !== s || comparisonRead !== request) return;
         onbody(reference, p.body);
       } catch (e) {
-        if (disposed || owner !== selectionKey || generation !== loadGeneration || comparing !== s) return;
+        if (disposed || owner !== selectionKey || generation !== loadGeneration || comparing !== s || comparisonRead !== request) return;
         compareError = `Couldn’t read the ${sourceLabel(reference)} copy: ${loadErrorText(e)}`;
       }
     }
+    if (comparisonRead === request) comparisonRead = null;
   }
   let bundledBody = $state<string | null>(null);
   $effect(() => {
@@ -201,10 +213,6 @@
         .catch((e) => { if (active && !disposed && owner === selectionKey) compareError = `Couldn’t read the bundled copy: ${loadErrorText(e)}`; });
       return () => { active = false; };
     }
-  });
-  $effect(() => {
-    void group.name;
-    bundledBody = null;
   });
   const compareAfter = $derived(comparing === 'bundled' ? bundledBody : comparing ? bodyOf(comparing) : null);
   const compareBefore = $derived(comparing === 'bundled' ? libraryBody : refBody);
@@ -237,10 +245,10 @@
     const name = group.name;
     const owner = selectionKey;
     const generation = loadGeneration;
-    if (hasLibrary) return;
+    if (hasLibrary || busy || loading || loadError) return;
     busy = true;
     try {
-      const src = bodyOf(variant.source) ?? body;
+      const src = body;
       await skillLabApi.create({ name: group.name, category: group.category === 'uncategorized' ? '' : group.category, description: group.description, body: src });
       if (disposed || owner !== selectionKey || generation !== loadGeneration) return;
       toasts.success('Copied to library', `Only SKILL.md was copied from the ${sourceLabel(variant.source)} copy.`);
@@ -277,7 +285,7 @@
   function more(e: MouseEvent): void {
     const items: MenuItem[] = [
       { label: 'Evaluate', icon: 'target', action: onevaluate },
-      ...(!hasLibrary && !isBundled ? [{ label: 'Copy to library', icon: 'copy' as const, action: () => void copyToLibrary() }] : []),
+      ...(!hasLibrary && !isBundled ? [{ label: 'Copy to library', icon: 'copy' as const, disabled: busy || loading || !!loadError, action: () => void copyToLibrary() }] : []),
       ...(hasLibrary && ['ahead', 'modified'].includes(bundled?.bundledState ?? '') ? [{ label: 'Replace with bundled…', icon: 'download' as const, action: () => void install() }] : []),
       ...(hasLibrary ? [{ separator: true }, { label: 'Delete from library…', icon: 'trash' as const, danger: true, action: () => void remove() }] : []),
     ];
@@ -316,7 +324,7 @@
             <button class="btn small" disabled={busy} onclick={install}>{hasLibrary ? 'Update library copy' : 'Install to library'}</button>
           {/if}
         {:else if !hasLibrary}
-          <button class="btn small" disabled={busy} onclick={copyToLibrary}>Copy to library</button>
+          <button class="btn small" disabled={busy || loading || !!loadError} onclick={copyToLibrary}>Copy to library</button>
         {/if}
         <button class="icon-btn" onclick={more} aria-label="More actions for {group.name}" title="More actions" aria-haspopup="menu"><Icon name="more" size={14} /></button>
       </div>
@@ -377,7 +385,7 @@
         </div>
         {#if compareError}
           <p class="compare-err">{compareError}</p>
-        {:else if compareBefore == null || compareAfter == null}
+        {:else if comparisonRead || compareBefore == null || compareAfter == null}
           <LoadState what="both copies" loading empty />
         {:else}
           <LazyMount lazy={DiffLazy} what="the diff" variant="panel" props={{ before: compareBefore, after: compareAfter, mode: 'word', contextLines: 3 }} />
@@ -443,6 +451,8 @@
           </article>
         </div>
       {/if}
+    {:else if tab === 'edit' && loading}
+      <LoadState what={group.name} loading empty rows={5} />
     {:else if tab === 'edit'}
       <LazyMount lazy={EditorLazy} what="the editor" variant="panel"
         props={{

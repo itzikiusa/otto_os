@@ -261,36 +261,36 @@
     syncFormBody();
   }
   const multipartActive = $derived(draft.body_mode === 'multipart');
+  const fileReads = new Map<number, File>();
   async function pickFile(i: number, input: HTMLInputElement): Promise<void> {
-    const file = input.files?.[0];
+    const file = input.files?.[0], rowId = formRows[i]?.id;
     input.value = '';
-    if (!file) return;
-    // Validate single-file and aggregate size BEFORE reading into webview memory.
-    const sizeErr = validateMultipartFile(file.size, formRows, i);
-    if (sizeErr) {
-      toasts.error('File too large for multipart body', sizeErr);
-      return;
-    }
-    // Scope completion to (workspace, tabId, rowId) rather than full draft object
-    // identity so editing an unrelated header/URL while reading never drops the file (UX #66).
-    const tabId = apiClient.draft.tabId;
-    const wid = apiClient.wsId();
-    const rowId = formRows[i]?.id;
-    if (rowId === undefined) return;
-    const findRowIndex = (): number => {
-      if (apiClient.wsId() !== wid || apiClient.draft.tabId !== tabId || apiClient.draft.body_mode !== 'multipart') return -1;
-      return formRows.findIndex((r) => r.id === rowId && r.type === 'file');
+    if (!file || rowId === undefined) return;
+    const wid = apiClient.wsId(), tabId = apiClient.draft.tabId;
+    // A newer selection or type change supersedes this read. Row ids
+    // survive unrelated edits and index changes within the same tab.
+    fileReads.set(rowId, file);
+    const current = () => fileReads.get(rowId) === file && apiClient.wsId() === wid &&
+      apiClient.draft.tabId === tabId && apiClient.draft.body_mode === 'multipart';
+    const fits = (idx: number) => {
+      const err = validateMultipartFile(file.size, formRows, idx);
+      if (err) toasts.error('File too large for multipart body', err);
+      return !err;
     };
     try {
+      if (!fits(i)) return;
       const value = await fileToBase64(file);
-      const idx = findRowIndex();
-      if (idx >= 0) updateFormRow(idx, { value, filename: file.name, missing_content: false, size: undefined });
+      const idx = formRows.findIndex(r => r.id === rowId && r.type === 'file');
+      if (current() && idx >= 0 && fits(idx)) updateFormRow(idx, { value, filename: file.name, missing_content: false, size: undefined });
     } catch {
-      if (findRowIndex() >= 0) toasts.error('Couldn’t read the file', file.name);
+      if (current() && formRows.some(r => r.id === rowId)) toasts.error('Couldn’t read the file', file.name);
+    } finally {
+      if (fileReads.get(rowId) === file) fileReads.delete(rowId);
     }
   }
   function setRowType(i: number, type: FieldType): void {
-    updateFormRow(i, { type, value: '', filename: undefined }); // text ⇄ file aren't interchangeable
+    fileReads.delete(formRows[i].id);
+    updateFormRow(i, { type, value: '', filename: undefined, missing_content: false, size: undefined });
   }
 
   // ── field setters ──────────────────────────────────────────────────────────
@@ -451,7 +451,7 @@
   });
 
   // ── gRPC state (cached per tabId so switching tabs keeps reflected methods) ─
-  let grpcCacheTick = $state(0);
+  let grpcCacheTick = $state(0), grpcGeneration = 0;
   const grpcServices = $derived((void grpcCacheTick, draft.tabId ? (grpcServicesCache.get(draft.tabId) ?? []) : []));
   const activeGrpcMethod = $derived(
     draft.kind === 'grpc' && draft.grpc_method
@@ -478,9 +478,8 @@
     const f = input.files?.[0];
     input.value = '';
     if (!f) return;
-    const owner = apiClient.draft;
-    const wid = apiClient.wsId();
-    const current = () => apiClient.wsId() === wid && apiClient.draft === owner;
+    const owner = apiClient.draft, wid = apiClient.wsId(), generation = ++grpcGeneration;
+    const current = () => generation === grpcGeneration && apiClient.wsId() === wid && apiClient.draft === owner;
     try {
       const text = await f.text();
       if (!current()) return;
@@ -495,8 +494,8 @@
     const wid = apiClient.wsId();
     if (!wid) return;
     if (!draft.proto?.trim()) { toasts.error('No .proto file', 'Upload a .proto file first.'); return; }
-    const owner = apiClient.draft;
-    const current = () => apiClient.wsId() === wid && apiClient.draft === owner;
+    const owner = apiClient.draft, generation = ++grpcGeneration;
+    const current = () => generation === grpcGeneration && apiClient.wsId() === wid && apiClient.draft === owner;
     grpcParsing = true;
     try {
       const res = await api.post<{ services: GrpcService[] }>(`/workspaces/${wid}/api-client/grpc/describe`, { proto: draft.proto });
@@ -516,13 +515,13 @@
     const wid = apiClient.wsId();
     if (!wid) return;
     if (!draft.url.trim()) { toasts.error('Enter the server URL first', 'Reflection asks the gRPC server for its services.'); return; }
-    // Stage reflection before touching any uploaded .proto so a failed reflection
-    // never discards the user's schema (UX #70).
-    const owner = apiClient.draft;
-    const current = () => apiClient.wsId() === wid && apiClient.draft === owner;
+    // Keep the uploaded .proto until reflection returns a usable method (UX #70).
+    const owner = apiClient.draft, env = apiClient.activeEnv, generation = ++grpcGeneration;
+    const vars = JSON.stringify(apiClient.runtimeVars);
+    const current = () => generation === grpcGeneration && apiClient.wsId() === wid && apiClient.draft === owner
+      && apiClient.activeEnv === env && JSON.stringify(apiClient.runtimeVars) === vars;
     grpcReflecting = true;
     try {
-      const env = apiClient.activeEnv;
       const body: GrpcReflectReq = {url:owner.url, headers:owner.headers.filter(h => h.enabled !== false && h.key.trim() !== ''),
         environment_id:env?.id ?? null,vars:{...apiClient.runtimeVars}};
       let res: {services:GrpcService[]};
@@ -535,10 +534,11 @@
         res = await api.long.post<{services:GrpcService[]}>(`/workspaces/${wid}/api-client/grpc/reflect`, {...body,confirm_new_host:true});
       }
       if (!current()) return;
+      const first = firstSupportedGrpcMethod(res.services);
+      if (!first) { toasts.error('The server has no supported gRPC methods'); return; }
       if (owner.proto?.trim()) apiClient.draft = { ...apiClient.draft, proto: '' };
       setGrpcServices(owner.tabId, res.services);
-      const first = firstSupportedGrpcMethod(res.services);
-      if (first) selectGrpcMethod(first);
+      selectGrpcMethod(first);
       toasts.success('Loaded services from the server', `${res.services.length} service(s)`);
     } catch (e) {
       if (current()) toastError('Couldn’t read server reflection', e);
@@ -702,9 +702,9 @@
   let newVarVal = $state('');
   function addVar(): void {
     if (!newVarKey.trim()) return;
+    if (Object.hasOwn(apiClient.runtimeVars, newVarKey.trim())) { toasts.error('Variable name already in use'); return; }
     apiClient.setRuntimeVar(newVarKey.trim(), newVarVal);
-    newVarKey = '';
-    newVarVal = '';
+    newVarKey = newVarVal = '';
   }
 
   let cookiesOpen = $state(false);
@@ -765,11 +765,11 @@
     saveOpen = true;
   }
   async function deleteSaved(): Promise<void> {
-    if (!saved) return;
-    if (!(await confirmer.ask(`Delete the saved request “${saved.name}”? Its stored credentials are removed from the Keychain. This tab stays open as an unsaved copy.`, { title: 'Delete request' }))) return;
-    await apiClient.deleteRequest(saved.id);
+    const target = saved;
+    if (!target) return;
+    if (!(await confirmer.ask(`Delete the saved request “${target.name}”? Its stored credentials are removed from the Keychain. This tab stays open as an unsaved copy.`, { title: 'Delete request' }))) return;
+    if (saved?.id === target.id) await apiClient.deleteRequest(target.id);
   }
-
   function openMoveMenu(e: MouseEvent): void {
     if (!saved || !canEdit) return;
     ctxMenu.show(
@@ -1336,7 +1336,7 @@
     <div class="kv-list">
       {#each varEntries as [k, v] (k)}
         <div class="kv-row">
-          <input dir="ltr" class="input kv-key mono" aria-label="Variable name" value={k} onchange={(e) => apiClient.renameRuntimeVar(k, (e.currentTarget as HTMLInputElement).value)} />
+          <input dir="ltr" class="input kv-key mono" aria-label="Variable name" value={k} onchange={(e) => { e.currentTarget.value = apiClient.renameRuntimeVar(k, e.currentTarget.value); }} />
           <input dir="ltr" class="input kv-val mono" aria-label="Value of {k}" value={v} oninput={(e) => apiClient.setRuntimeVar(k, (e.currentTarget as HTMLInputElement).value)} />
           <button class="icon-btn" title="Remove variable" aria-label="Remove variable" onclick={() => apiClient.removeRuntimeVar(k)}><Icon name="x" size={12} /></button>
         </div>

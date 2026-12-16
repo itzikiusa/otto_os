@@ -118,6 +118,8 @@ export interface PersonalAgentSchedule {
   next_run_at?: string | null;
   /** When the schedule (or its agent) was last (re)armed — see `ScheduledTask.armed_at`. */
   armed_at?: string | null;
+  /** Missing or null inherits the agent destination. */
+  delivery?: Record<string, unknown> | null;
   /** The schedule's own permission set: `read_only` runs can't change anything. */
   permission?: PersonalAgentPermission;
   created_at: string;
@@ -259,7 +261,7 @@ export interface PersonalAgentRoutines {
  *  proposal to change its own instructions (the user decides), and whether
  *  the last applied change can be undone. */
 export interface PersonalAgentInstructionsProposal {
-  proposal: { from: string; to: string; reason: string; proposed_at: string } | null;
+  proposal: { id: Id; from: string; to: string; reason: string; proposed_at: string } | null;
   can_undo: boolean;
 }
 

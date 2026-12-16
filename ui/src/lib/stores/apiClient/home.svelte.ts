@@ -7,7 +7,7 @@
 // state (open tabs, folded folders).
 import { ws } from '../workspace.svelte';
 import type { Id } from '../../api/types';
-import { foldsKey, tabsKey, type PersistedTabs } from './model';
+import { foldsKey, hasDraftInput, sanitizeDraft, tabsKey, type PersistedTabs } from './model';
 
 const HOME_KEY = 'otto_api_home_v1';
 /** `SCRATCH_WORKSPACE_ID` (lib/stores/sessionScope.ts). */
@@ -89,16 +89,27 @@ export function mergeWorkspaceSlots(home: Id, only: Id | null = null): void {
       let into: T = JSON.parse(localStorage.getItem(key(home)) ?? 'null') ?? empty;
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k?.startsWith(prefix) && k !== key(home) && (only === null || k === key(only))) into = join(into, JSON.parse(localStorage.getItem(k) ?? 'null') ?? empty);
+        if (!k?.startsWith(prefix) || k === key(home) || (only !== null && k !== key(only))) continue;
+        try { into = join(into, JSON.parse(localStorage.getItem(k) ?? 'null') ?? empty); }
+        catch { /* One malformed legacy slot must not suppress later workspaces. */ }
       }
-      localStorage.setItem(key(home), JSON.stringify(into));
+      // ApiPage distinguishes first launch from a persisted blank tab.
+      if (into !== empty) localStorage.setItem(key(home), JSON.stringify(into));
     } catch { /* unavailable / corrupt: the home's own slot stays */ }
   };
   merge<Partial<PersistedTabs>>(tabsKey, (into, from) => {
+    // The destination can still contain its pre-upgrade copy. The previous
+    // home is the current editor snapshot, including its active selection.
+    const migrated = only && Array.isArray(from.tabs) && from.tabs.length;
+    if (migrated) [into, from] = [from, into];
     const tabs = into.tabs ?? [];
     const seen = new Set(tabs.flatMap((t) => [t.tabId, t.requestId].filter(Boolean)));
-    const fresh = (from.tabs ?? []).filter((t) => (t.requestId || t.url) && !seen.has(t.tabId) && !(t.requestId && seen.has(t.requestId)));
-    return { tabs: [...tabs, ...fresh], active: into.active ?? 0 };
+    const fresh = (from.tabs ?? []).filter((t) => {
+      const draft = sanitizeDraft(t);
+      if (!draft || seen.has(draft.tabId) || (draft.requestId && seen.has(draft.requestId))) return false;
+      return draft.requestId || hasDraftInput(draft);
+    });
+    return fresh.length ? { tabs: [...tabs, ...fresh], active: into.active ?? 0 } : into;
   }, { tabs: [], active: 0 });
   merge<Record<string, boolean>>(foldsKey, (into, from) => ({ ...from, ...into }), {});
 }

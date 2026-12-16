@@ -1,10 +1,6 @@
 <script lang="ts">
-  // ⌘K palette. Two modes: fuzzy command list (registry) and plain-English
-  // orchestrator (⇥ toggles). English mode posts /orchestrate, shows the plan
-  // for confirmation, then /orchestrate/execute.
-  // Commands mode also fans out to GET /workspaces/{id}/search when the query
-  // is ≥ 2 chars and a workspace is active; cross-module hits appear as a
-  // second "Results" section below commands.
+  // ⌘K searches commands and workspace artifacts. Plain English runs
+  // literal commands directly and asks for confirmation on proposed plans.
   import { dialogFocus } from '../lib/dialogFocus';
   import { NO_WORKSPACE } from '../lib/labels';
   import { toastError } from '../lib/toastError';
@@ -61,6 +57,16 @@
   let plan: Action[] | null = $state(null);
   let planPrompt: string | null = $state(null);
   let optimizedText: string | null = $state(null);
+  let planWorkspace = $state<string | null>(null);
+  function clearPlan(): void {
+    plan = null;
+    planPrompt = null;
+    planWorkspace = null;
+    optimizedText = null;
+  }
+  $effect(() => {
+    if (planWorkspace && planWorkspace !== ws.currentId) clearPlan();
+  });
   const planMatchesPrompt = $derived(plan !== null && planPrompt !== null && englishText.trim() === planPrompt);
   /** Monotonic counters guarding async planner completion against reopen / mode switch / superseded request. */
   let paletteInstanceId = 0;
@@ -136,9 +142,7 @@
       englishText = `${hitContext(hit)}\n\n`;
       mode = 'english';
       ui.paletteMode = 'english';
-      plan = null;
-      planPrompt = null;
-      optimizedText = null;
+      clearPlan();
       await tick();
       if (ui.paletteOpen && paletteInstanceId === instanceId && mode === 'english' && textareaEl) {
         textareaEl.focus();
@@ -230,9 +234,7 @@
         threadPick.freeze();
         query = '';
         selected = 0;
-        plan = null;
-        planPrompt = null;
-        optimizedText = null;
+        clearPlan();
         searchHits = [];
         searchBusy = false;
         if (mode === 'english') englishText = ui.palettePrefill;
@@ -264,15 +266,14 @@
         plannerRequestSeq++;
         busy = false;
         mode = requested;
-        plan = null;
-        planPrompt = null;
-        optimizedText = null;
+        clearPlan();
         if (mode === 'english' && prefill) {
           englishText = prefill;
           ui.palettePrefill = '';
         }
         focusModeInput();
       } else if (mode === 'english' && prefill) {
+        onEnglishInput(prefill);
         englishText = prefill;
         ui.palettePrefill = '';
       }
@@ -319,9 +320,7 @@
     englishText = query;
     mode = 'english';
     ui.paletteMode = 'english';
-    plan = null;
-    planPrompt = null;
-    optimizedText = null;
+    clearPlan();
     void submitEnglish();
     void tick().then(() => {
       if (ui.paletteOpen && mode === 'english' && !plan) textareaEl?.focus();
@@ -339,8 +338,7 @@
     if (executing) return;
     plannerRequestSeq++;
     busy = false;
-    plan = null;
-    planPrompt = null;
+    clearPlan();
     void tick().then(() => {
       if (ui.paletteOpen && mode === 'english') textareaEl?.focus();
     });
@@ -352,20 +350,13 @@
     busy = false;
     mode = mode === 'commands' ? 'english' : 'commands';
     ui.paletteMode = mode;
-    plan = null;
-    planPrompt = null;
-    optimizedText = null;
+    clearPlan();
     focusModeInput();
   }
 
-  function onEnglishInput(): void {
+  function onEnglishInput(value: string): void {
     if (executing) return;
-    const trimmed = englishText.trim();
-    if (plan && trimmed !== planPrompt) {
-      plan = null;
-      planPrompt = null;
-      optimizedText = null;
-    }
+    if (plan && value.trim() !== planPrompt) clearPlan();
     if (busy) {
       plannerRequestSeq++;
       busy = false;
@@ -457,16 +448,16 @@
       return;
     }
     const instanceId = paletteInstanceId;
+    const workspace = ws.currentId;
     const requestSeq = ++plannerRequestSeq;
     const isCurrent = (): boolean =>
-      ui.paletteOpen
+      ui.paletteOpen && ws.currentId === workspace
       && paletteInstanceId === instanceId
       && mode === 'english'
       && plannerRequestSeq === requestSeq
       && englishText.trim() === promptSnapshot;
     busy = true;
-    plan = null;
-    planPrompt = null;
+    clearPlan();
     // Remember which sessions exist now, so we can OPEN whatever gets spawned.
     const before = new Set(ws.sessions.map((s) => s.id));
     try {
@@ -508,7 +499,7 @@
       case 'confirm-close': {
         if (!isCurrent()) return;
         const { message, ...opts } = closeConfirm(out);
-        if (!(await confirmer.ask(message, opts)) || !ws.currentId) return;
+        if (!(await confirmer.ask(message, opts)) || !isCurrent() || !ws.currentId) return;
         const count = await applyClose(storeContext(ws.currentId), out.ids, out.permanent);
         toasts.success(out.permanent ? 'Sessions deleted' : 'Sessions closed', `${plural(count, 'session')} ${out.permanent ? 'removed' : 'archived'}`);
         return done();
@@ -533,6 +524,7 @@
         return;
       case 'plan':
         if (!isCurrent()) return;
+        planWorkspace = ws.currentId;
         plan = out.plan;
         planPrompt = promptSnapshot ?? englishText.trim();
         optimizedText = out.optimizedText;
@@ -544,28 +536,33 @@
         if (out.fail === 0) toasts.success('Plan executed', `${plural(out.ok, 'action')} completed`);
         else toasts.warn('Plan partially executed', `${out.ok} ok, ${out.fail} failed`);
         await ws.refreshSessions();
-        const created = ws.sessions.filter((s) => !before.has(s.id) && !s.archived);
+        if (!isCurrent()) return;
+        // Recipients and concurrent spawns outside this plan must not take focus.
+        const affected = new Set(out.created);
+        const created = ws.sessions.filter(s => affected.has(s.id) && !before.has(s.id) && !s.archived);
         if (created.length > 1) ws.setViewMode('tiled');
         for (const s of created.slice(0, -1)) ws.openSession(s.id);
         if (created.length > 0) ws.navigateToSession(created[created.length - 1].id);
-        if (isCurrent()) { plan = null; planPrompt = null; }
+        clearPlan();
         return done();
       }
     }
   }
 
   async function executePlan(): Promise<void> {
-    if (!ws.currentId || !plan || !planMatchesPrompt || busy || executing) return;
+    if (!ws.currentId || ws.currentId !== planWorkspace || !plan || !planMatchesPrompt || busy || executing) return;
     const planToRun = plan;
     const instanceId = paletteInstanceId;
+    const workspace = ws.currentId;
     const requestSeq = ++plannerRequestSeq;
     const isCurrent = (): boolean =>
-      ui.paletteOpen && paletteInstanceId === instanceId && mode === 'english' && plannerRequestSeq === requestSeq;
+      ui.paletteOpen && ws.currentId === workspace && paletteInstanceId === instanceId && mode === 'english' && plannerRequestSeq === requestSeq;
     busy = true;
     executing = true;
     const before = new Set(ws.sessions.map((s) => s.id));
     try {
-      await applyOutcome(await runPlan(ws.currentId, planToRun), before, isCurrent);
+      const out = await runPlan(workspace, planToRun);
+      if (isCurrent()) await applyOutcome(out, before, isCurrent);
     } catch (e) {
       if (isCurrent()) toastError('Couldn’t run the plan', e);
     } finally {
@@ -718,7 +715,7 @@
             aria-label="Describe what you want Otto to do"
             bind:this={textareaEl}
             bind:value={englishText}
-            oninput={onEnglishInput}
+            oninput={(e) => onEnglishInput(e.currentTarget.value)}
             disabled={executing}
             placeholder="Describe what you want… e.g. 'spawn 3 claude agents and tell them to fix the failing tests'"
             onkeydown={onEnglishKey}

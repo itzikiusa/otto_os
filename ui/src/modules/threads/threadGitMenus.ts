@@ -30,11 +30,13 @@ export function middleEllipsis(text: string, max = 44): string {
 /** Local branches of `repo`, searchable, tagged current / default / worktree;
  *  picking one runs `git checkout`. A branch another worktree holds can't be
  *  checked out here, so its row says where it is instead. */
-export async function openBranchMenu(anchor: Element, repo: Repo): Promise<void> {
+export async function openBranchMenu(anchor: Element, repo: Repo, current: () => boolean): Promise<void> {
+  const seq = ctxMenu.seq;
   const [read, trees] = await Promise.all([
     gitApi.readRefs(repo.id),
     worktreeProjects.fetchLight(repo.id).catch(() => [] as WorktreeInfo[]),
   ]);
+  if (ctxMenu.seq !== seq || !current() || !anchor.isConnected || anchor.closest('[inert]')) return;
   if (!read.refs) {
     toasts.error('Couldn’t load branches', loadErrorText(read.error));
     return;
@@ -57,12 +59,12 @@ export async function openBranchMenu(anchor: Element, repo: Repo): Promise<void>
       hint: [tags, sync].filter(Boolean).join('  ') || undefined,
       checked: b.is_current,
       disabled: !!wt,
-      action: b.is_current || wt ? undefined : () => void checkoutBranch(repo, b.name),
+      action: b.is_current || wt ? undefined : () => { if (current()) void checkoutBranch(repo, b.name); },
     };
   });
   items.push(
     { separator: true, pinned: true },
-    { label: 'New branch…', icon: 'plus', pinned: true, action: () => void createBranch(repo) },
+    { label: 'New branch…', icon: 'plus', pinned: true, action: () => { if (current()) void createBranch(repo); } },
     { label: 'Open in Git', icon: 'external', pinned: true, action: () => router.go(`git/${encodeURIComponent(repo.id)}`) },
   );
   ctxMenu.showAt(anchor, items, { filter: true, filterPlaceholder: 'Search refs…', align: 'end' });
@@ -114,14 +116,18 @@ export async function openCheckoutMenu(
   onPick: (path: string, branch: string | null) => void,
   threadsHere: ((path: string) => number) | undefined,
   newWt: NewWorktreeChoice,
+  current: () => boolean,
 ): Promise<void> {
+  const seq = ctxMenu.seq;
+  const mayOpen = () => ctxMenu.seq === seq && current() && anchor.isConnected && !anchor.closest('[inert]');
   let list: WorktreeInfo[] = [];
   try {
     list = await worktreeProjects.fetchLight(repo.id);
   } catch (e) {
-    toastError('Couldn’t load worktrees', e);
+    if (mayOpen()) toastError('Couldn’t load worktrees', e);
     return;
   }
+  if (!mayOpen()) return;
   const home = ws.scratch?.root_path ?? null;
   const here = cwd.replace(/\/+$/, '');
   const items: MenuItem[] = list
@@ -133,13 +139,13 @@ export async function openCheckoutMenu(
         hint: [w.branch ?? 'detached', n > 0 ? `${n} ${n === 1 ? 'thread' : 'threads'} here` : ''].filter(Boolean).join(' · '),
         title: compactPath(w.path, home),
         checked: !newWt.pending && (here === w.path.replace(/\/+$/, '') || (w.is_main && here.startsWith(`${w.path.replace(/\/+$/, '')}/`))),
-        action: () => onPick(w.path, w.branch),
+        action: () => { if (current()) onPick(w.path, w.branch); },
       };
     });
   const base = list.find((w) => w.is_main)?.branch ?? git.statusById[repo.id]?.branch ?? null;
   items.push(
-    { label: 'New worktree', icon: 'plus', checked: newWt.pending, hint: base ? `from ${base}` : undefined, title: 'Made when you send: a new branch named from your message, in its own folder', action: () => newWt.onNew(base) },
-    ...(newWt.pending ? [{ label: 'Name the branch…', icon: 'edit', action: newWt.onName } satisfies MenuItem] : []),
+    { label: 'New worktree', icon: 'plus', checked: newWt.pending, hint: base ? `from ${base}` : undefined, title: 'Made when you send: a new branch named from your message, in its own folder', action: () => { if (current()) newWt.onNew(base); } },
+    ...(newWt.pending ? [{ label: 'Name the branch…', icon: 'edit', action: () => { if (current()) newWt.onName(); } } satisfies MenuItem] : []),
     { separator: true },
     { label: 'Manage worktrees in Git', icon: 'worktree', action: () => router.go(`git/${encodeURIComponent(repo.id)}`) },
   );

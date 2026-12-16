@@ -83,7 +83,7 @@ export async function createDesign(input: NewDesignInput): Promise<string> {
   };
   if (input.projectId) body.project_id = input.projectId;
   if (input.storyId) body.story_id = input.storyId;
-  if (input.brief?.trim()) body.meta = { brief: input.brief.trim().slice(0, 4000) };
+  if (input.brief?.trim()) body.meta = { brief: Array.from(input.brief.trim()).slice(0, 4000).join('') };
   const res = await design.createArtifact(body);
   return res.artifact.id;
 }

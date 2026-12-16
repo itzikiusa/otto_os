@@ -476,6 +476,24 @@ pub fn metrics_server_samples(containers: impl Iterator<Item = (i64, i64)>) -> V
     ]
 }
 
+fn pod_metric_samples(pm: &resources::PodMetrics) -> Vec<Sample> {
+    // The parser sums fractional CPU usage before rounding the pod total.
+    metrics_server_samples(std::iter::once((pm.cpu_millicores, pm.mem_bytes)))
+}
+
+// The audit includes reads, denials, failures and partly applied plans.
+fn action_applied(action: &str, detail: &Value) -> bool {
+    action.starts_with("k8s.action.")
+        && !matches!(
+            action,
+            "k8s.action.rollout_status" | "k8s.action.argocd_refresh"
+        )
+        && (detail.get("ok").and_then(Value::as_bool) == Some(true)
+            || arr(detail, "/steps")
+                .iter()
+                .any(|step| s(step, "/status") == Some("done")))
+}
+
 /// `kubectl get events -o json` → hints newer than `since`.
 pub fn parse_event_hints(list: &Value, since: Option<DateTime<Utc>>) -> Vec<EventHint> {
     arr(list, "/items")
@@ -485,8 +503,7 @@ pub fn parse_event_hints(list: &Value, since: Option<DateTime<Utc>>) -> Vec<Even
             if !EVENT_REASONS.contains(&reason) {
                 return None;
             }
-            let at = s(e, "/lastTimestamp")
-                .or_else(|| s(e, "/eventTime"))
+            let at = resources::event_last_seen(e)
                 .or_else(|| s(e, "/firstTimestamp"))
                 .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
                 .map(|t| t.with_timezone(&Utc))?;
@@ -532,11 +549,12 @@ async fn action_hints(ctx: &dyn K8sCtx, cluster_id: &Id, now: DateTime<Utc>) -> 
         }
     };
     rows.into_iter()
-        .filter(|r| {
-            r.action.starts_with("k8s.action.") && r.target.as_deref() == Some(cluster_id.as_str())
-        })
+        .filter(|r| r.target.as_deref() == Some(cluster_id.as_str()))
         .filter_map(|r| {
             let d = r.detail?;
+            if !action_applied(&r.action, &d) {
+                return None;
+            }
             let name = d.get("name")?.as_str()?.to_string();
             let kind = d.get("kind").and_then(Value::as_str).unwrap_or("");
             // Pod-level actions name the pod; strip the RS/pod suffixes so
@@ -743,7 +761,8 @@ pub async fn run_cycle(
 fn status_changed(p: &PodSnap, old: Option<&PodSnap>) -> bool {
     let Some(o) = old else { return true };
     let restarts = |x: &PodSnap| x.containers.values().map(|c| c.restarts).sum::<i64>();
-    restarts(p) != restarts(o)
+    p.uid != o.uid
+        || restarts(p) != restarts(o)
         || p.ready != o.ready
         || (p.phase == "Running") != (o.phase == "Running")
         || p.mem_limit != o.mem_limit
@@ -1155,7 +1174,7 @@ async fn resolve_namespace_transports(
 
 /// Populate each pod's display version from (1) this cycle's probe labels,
 /// (2) the previous cycle's probe-derived version for the exact same pod
-/// instance (matching `created` + `images`), or (3) pod labels / image tag.
+/// instance (matching `uid` + `created` + `images`), or (3) pod labels / image tag.
 fn apply_pod_versions(
     cur: &mut Snapshot,
     prev: &Snapshot,
@@ -1169,7 +1188,11 @@ fn apply_pod_versions(
     for (key, p) in cur.iter_mut() {
         if p.version.is_empty() {
             if let Some(old) = prev.get(key) {
-                if !old.version.is_empty() && old.created == p.created && old.images == p.images {
+                if !old.version.is_empty()
+                    && old.uid == p.uid
+                    && old.created == p.created
+                    && old.images == p.images
+                {
                     p.version = old.version.clone();
                 }
             }
@@ -1305,11 +1328,7 @@ pub async fn run_cycle_with(
                     // identity has no container, so write the pod total
                     // (container "") — a sidecar no longer turns the pod's
                     // memory into an average of its containers.
-                    let smp = metrics_server_samples(
-                        pm.containers
-                            .iter()
-                            .map(|c| (c.cpu_millicores, c.mem_bytes)),
-                    );
+                    let smp = pod_metric_samples(&pm);
                     let line = samples_ndjson(&cid, now, p, "", &smp, &BTreeMap::new());
                     samples_batch.push(&line).await;
                     wide_samples.entry(key).or_default().extend(smp);
@@ -2090,6 +2109,61 @@ mod tests {
         assert_eq!(detail["next_restarts"], 1);
         assert_eq!(lines[1]["kind"], "k8s_event");
         assert_eq!(lines[1]["reason"], "OOMKilling");
+    }
+
+    #[test]
+    fn monitor_observes_current_event_series() {
+        let now = Utc::now();
+        let list = json!({"items":[{"reason":"OOMKilling","eventTime":"2020-01-01T00:00:00Z",
+            "series":{"lastObservedTime":now.to_rfc3339()}}]});
+        let hints = parse_event_hints(&list, Some(now - chrono::Duration::minutes(1)));
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].at, now);
+    }
+
+    #[test]
+    fn replacement_pod_does_not_inherit_a_probe_version() {
+        let pod = PodSnap {
+            uid: "first".into(),
+            version: "old".into(),
+            images: vec!["api:new".into()],
+            ..Default::default()
+        };
+        let replacement = PodSnap {
+            uid: "second".into(),
+            version: String::new(),
+            ..pod.clone()
+        };
+        let prev = Snapshot::from([("ns/api-0".into(), pod)]);
+        let mut cur = Snapshot::from([("ns/api-0".into(), replacement)]);
+        apply_pod_versions(&mut cur, &prev, Vec::new());
+        assert_eq!(cur["ns/api-0"].version, "new");
+        assert!(status_changed(&cur["ns/api-0"], prev.get("ns/api-0")));
+    }
+
+    #[test]
+    fn monitoring_uses_the_same_pod_cpu_total_as_inventory() {
+        let metrics = resources::parse_pod_metrics(&json!({"items":[{"containers":[
+            {"usage":{"cpu":"400000n"}},{"usage":{"cpu":"400u"}}]}]}));
+        let samples = pod_metric_samples(&metrics[0]);
+        assert_eq!(samples[0].value, 1.0);
+    }
+
+    #[test]
+    fn only_applied_actions_explain_planned_churn() {
+        assert!(!action_applied(
+            "k8s.action.restart",
+            &json!({"ok":false,"steps":[]})
+        ));
+        assert!(!action_applied(
+            "k8s.action.rollout_status",
+            &json!({"ok":true})
+        ));
+        assert!(action_applied("k8s.action.restart", &json!({"ok":true})));
+        assert!(action_applied(
+            "k8s.action.rollout_promote",
+            &json!({"ok":false,"steps":[{"status":"done"},{"status":"failed"}]})
+        ));
     }
 
     #[test]

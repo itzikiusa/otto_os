@@ -49,6 +49,22 @@ function isNativeLive(tab: BrowserTab): boolean {
   return browserLive.supported !== false;
 }
 
+/** Accept remote changes without undoing local writes completed after a read began. */
+function reconcileRead<T extends { id: string }>(before: T[], now: T[], rows: T[]): T[] {
+  if (before === now) return rows;
+  const start = new Map(before.map(t => [t.id, t]));
+  const current = new Map(now.map(t => [t.id, t]));
+  const seen = new Set(rows.map(t => t.id));
+  return [
+    ...rows.flatMap(t => {
+      const local = current.get(t.id);
+      if (!local) return start.has(t.id) ? [] : [t];
+      return [local !== start.get(t.id) ? local : t];
+    }),
+    ...now.filter(t => !seen.has(t.id) && t !== start.get(t.id)),
+  ];
+}
+
 class BrowserStore {
   tabs: BrowserTab[] = $state.raw([]);
   loadingTabs = $state(false);
@@ -82,6 +98,15 @@ class BrowserStore {
   private workspaceGeneration = 0;
   private tabsSequence = 0;
   private navigationSequence = new Map<string, number>();
+  private navigationId = 0;
+  // Live in-page links stay local. A repeated server snapshot of the
+  // pre-redirect URL must not drive the webview back to that address.
+  private localLiveUrls = new WeakMap<BrowserTab, string>();
+  private mergeLive(tab: BrowserTab | undefined, incoming: BrowserTab): BrowserTab {
+    return tab && incoming.mode === 'live' && this.localLiveUrls.get(tab) === incoming.url ? tab : incoming;
+  }
+  // Local closes can beat a create reply or an earlier update broadcast.
+  private closedTabs = new Set<string>();
   // Client response guards cannot order writes at the server. Keep at most
   // one pending chain per tab; settled chains release their cache entry.
   private tabMutations = new Map<string, Promise<BrowserTab>>();
@@ -106,6 +131,7 @@ class BrowserStore {
       this.wsId = workspaceId;
       this.workspaceGeneration++;
       this.navigationSequence.clear();
+      this.closedTabs.clear();
       this.agentSessionId = lsGet(agentKey(workspaceId));
       // A workspace switch must not keep showing the previous workspace's
       // open page / marks (or let its in-flight page load land).
@@ -125,14 +151,21 @@ class BrowserStore {
     const current = () => generation === this.workspaceGeneration && sequence === this.tabsSequence;
     this.loadingTabs = true;
     this.tabsError = '';
+    const before = this.tabs;
+    const selection = this.selectionSeq;
     try {
       const tabs = await browserApi.listTabs(workspaceId);
       if (!current()) return;
-      this.tabs = tabs;
-      if (!this.tabs.some((tab) => tab.id === this.activeId)) {
+      const previous = this.activeTab;
+      const local = new Map(this.tabs.map(t => [t.id, t]));
+      this.tabs = reconcileRead(before, this.tabs, tabs.filter(t => !this.closedTabs.has(t.id))
+        .map(t => this.mergeLive(local.get(t.id), t)));
+      // Keep an explicit New Tab / local file selection across refresh.
+      if (!this.activeId && (before.length || selection !== this.selectionSeq)) return;
+      if (!this.activeTab) {
         if (this.tabs.length) this.select(this.tabs[0].id);
         else this.deselect();
-      }
+      } else this.syncActivePage(previous);
     } catch (e) {
       if (current()) this.tabsError = loadErrorText(e);
     } finally {
@@ -140,11 +173,34 @@ class BrowserStore {
     }
   }
 
+  /** Refreshes and broadcasts can change an active URL or mode without
+   *  selecting a different tab. A title-only change keeps all page state. */
+  private syncActivePage(previous: BrowserTab | null): void {
+    const tab = this.activeTab;
+    if (!tab || (previous?.url === tab.url && previous.mode === tab.mode)) return;
+    if (previous?.url !== tab.url) {
+      this.clearSummary();
+      if (!this.annotationsMatch(this.wsId, tab.url)) {
+        this.annotations = [];
+        this.annotationsOwner = null;
+        this.annotationsError = '';
+      }
+    }
+    if (isNativeLive(tab)) {
+      this.pageSeq++;
+      this.page = null;
+      this.loadingPage = false;
+      this.pageError = '';
+    } else if (this.page?.url !== tab.url || !previous || isNativeLive(previous)) {
+      void this.loadPage(tab.url);
+    }
+  }
+
   async openTab(url: string): Promise<BrowserTab> {
     const generation = this.workspaceGeneration;
     const selSeq = this.selectionSeq;
     const tab = await browserApi.createTab(this.wsId, url);
-    if (generation !== this.workspaceGeneration) return tab;
+    if (generation !== this.workspaceGeneration || this.closedTabs.has(tab.id)) return tab;
     // The server's own `browser_tab_updated` broadcast for this exact create
     // can beat the HTTP response back to the client (WS push vs. awaited
     // fetch aren't ordered) — `applyEvent` may have already appended it. Dedupe
@@ -156,6 +212,10 @@ class BrowserStore {
     if (selSeq === this.selectionSeq) {
       this.selectionSeq++;
       this.activeId = tab.id;
+      this.page = null;
+      this.annotations = [];
+      this.annotationsOwner = null;
+      this.annotationsError = '';
       this.clearSummary();
       await this.loadPage(url);
     }
@@ -181,6 +241,7 @@ class BrowserStore {
     this.selectionSeq++;
     // The summary panel belongs to the page it summarized.
     if (id !== this.activeId) {
+      this.page = null;
       this.clearSummary();
       this.annotations = [];
       this.annotationsOwner = null;
@@ -219,35 +280,35 @@ class BrowserStore {
   async setMode(id: string, mode: 'reader' | 'live'): Promise<void> {
     const tab = this.tabs.find((t) => t.id === id);
     if (!tab || tab.mode === mode) return;
-    const patched = await this.patchTab(id, { mode });
+    const generation = this.workspaceGeneration;
+    // Native links update the local URL only. Carry that address into reader
+    // unless a preceding explicit navigation is already writing a newer one.
+    const nav = mode === 'reader' && this.localLiveUrls.has(tab) && !this.tabMutations.has(id)
+      ? { url: tab.url, title: tab.title || tab.url } : {};
+    const patched = await this.patchTab(id, { mode, ...nav });
+    if (generation !== this.workspaceGeneration) return;
+    const previous = this.activeTab;
+    this.navigationSequence.delete(id);
     this.tabs = this.tabs.map((t) => (t.id === patched.id ? patched : t));
-    if (id !== this.activeId) return;
-    if (isNativeLive(patched)) {
-      this.pageSeq++;
-      this.page = null;
-      this.pageError = '';
-      this.loadingPage = false;
-    } else {
-      void this.loadPage(patched.url);
-    }
+    if (id === this.activeId) this.syncActivePage(previous);
   }
 
   /** Create a tab that opens directly in live mode (e.g. a `window.open()`
    *  fired from inside another live tab) — skips the reader fetch entirely. */
   async openLiveTab(url: string): Promise<BrowserTab> {
     const generation = this.workspaceGeneration;
+    const selSeq = this.selectionSeq;
     const tab = await browserApi.createTab(this.wsId, url);
+    if (generation !== this.workspaceGeneration || this.closedTabs.has(tab.id)) return tab;
     const patched = await this.patchTab(tab.id, { mode: 'live' });
-    if (generation !== this.workspaceGeneration) return patched;
+    if (generation !== this.workspaceGeneration || this.closedTabs.has(tab.id)) return patched;
+    const previous = this.activeTab;
     this.tabs = this.tabs.some((t) => t.id === patched.id)
-      ? this.tabs.map((t) => (t.id === patched.id ? patched : t))
+      ? this.tabs.map((t) => (t.id === patched.id ? this.mergeLive(t, patched) : t))
       : [...this.tabs, patched];
-    this.activeId = patched.id;
-    this.pageSeq++;
-    this.clearSummary();
-    this.page = null;
-    this.pageError = '';
-    this.loadingPage = false;
+    // Keep the tab in the strip if the user has since selected another tab.
+    if (selSeq === this.selectionSeq) this.select(patched.id);
+    else if (this.activeId === patched.id) this.syncActivePage(previous);
     return patched;
   }
 
@@ -255,9 +316,12 @@ class BrowserStore {
    *  on-navigation event) locally — no server round-trip per keystroke-level
    *  nav; `navigate()`/PATCH still persists explicit address-bar submits. */
   trackLiveNav(id: string, url: string, title?: string): void {
-    this.tabs = this.tabs.map((t) =>
-      t.id === id && (t.url !== url || (!!title && title !== t.title)) ? { ...t, url, title: title || t.title } : t,
-    );
+    const previous = this.tabs.find(t => t.id === id);
+    if (!previous || previous.mode !== 'live' || (previous.url === url && (!title || title === previous.title))) return;
+    const next = { ...previous, url, title: title || (previous.url === url ? previous.title : url) };
+    if (previous.url !== url || this.localLiveUrls.has(previous)) this.localLiveUrls.set(next, this.localLiveUrls.get(previous) ?? previous.url);
+    this.tabs = this.tabs.map(t => t.id === id ? next : t);
+    if (id === this.activeId) this.syncActivePage(previous);
   }
 
   async closeTab(id: string): Promise<void> {
@@ -297,12 +361,17 @@ class BrowserStore {
       }
       throw e;
     }
+    if (workspace !== this.workspaceGeneration) return;
+    this.closedTabs.add(id);
+    if (this.closedTabs.size > 128) this.closedTabs.delete(this.closedTabs.values().next().value!);
     const at = this.tabs.findIndex((t) => t.id === id);
     this.tabs = this.tabs.filter((t) => t.id !== id);
     if (this.activeId === id) {
       // Like any browser: the tab that slid into the closed one's place (or
       // the new last one), not a jump back to the first tab.
       const next = this.tabs[Math.min(Math.max(at, 0), this.tabs.length - 1)];
+      // A background tab can become active during the DELETE.
+      this.deselect();
       this.activeId = next ? next.id : null;
       if (this.activeId) {
         const tab = this.activeTab;
@@ -329,7 +398,7 @@ class BrowserStore {
       return;
     }
     const generation = this.workspaceGeneration;
-    const sequence = (this.navigationSequence.get(tab.id) ?? 0) + 1;
+    const sequence = ++this.navigationId;
     this.navigationSequence.set(tab.id, sequence);
     const current = () => generation === this.workspaceGeneration && this.navigationSequence.get(tab.id) === sequence;
     if (isNativeLive(tab)) {
@@ -338,17 +407,32 @@ class BrowserStore {
       // strip and a future reload reflect it — no reader fetch.
       const patched = await this.patchTab(tab.id, { url, title: url });
       if (!current()) return;
-      this.tabs = this.tabs.map((t) => (t.id === patched.id ? patched : t));
+      const previous = this.activeTab;
+      this.tabs = this.tabs.map((t) => (t.id === patched.id ? (t === tab ? patched : this.mergeLive(t, patched)) : t));
+      if (this.activeId === patched.id) this.syncActivePage(previous);
       return;
     }
+    const selection = this.selectionSeq;
     const page = await this.loadPage(url);
     if (!current()) return;
-    const patched = await this.patchTab(tab.id, {
-      url,
-      title: page?.title || url,
-    });
-    if (!current()) return;
-    this.tabs = this.tabs.map((t) => (t.id === patched.id ? patched : t));
+    try {
+      const patched = await this.patchTab(tab.id, { url, title: page?.title || url });
+      if (!current()) return;
+      const previous = this.activeTab;
+      this.tabs = this.tabs.map((t) => (t.id === patched.id ? patched : t));
+      // A re-selection may have restored the old URL from cache mid-fetch.
+      if (this.activeId === patched.id && this.selectionSeq !== selection) this.syncActivePage(previous);
+    } catch (error) {
+      // A failed PATCH leaves the old address in the strip. Restore the
+      // matching page instead of presenting the new content under that URL.
+      if (current() && this.activeId === tab.id && this.activeTab?.url === tab.url) {
+        this.page = null;
+        this.annotations = [];
+        this.annotationsOwner = null;
+        this.select(tab.id);
+      }
+      throw error;
+    }
   }
 
   /** Per-tab reader page cache, keyed `ws\nurl`, newest last (Map order) and
@@ -379,6 +463,8 @@ class BrowserStore {
    *  that's on screen (no spinner, no error swap) while revalidating. */
   async loadPage(url: string, opts: { fresh?: boolean; background?: boolean } = {}): Promise<BrowserPage | undefined> {
     const mine = ++this.pageSeq;
+    const marks = ++this.annotationSeq;
+    const before = this.annotations;
     const ws = this.wsId;
     const current = () => mine === this.pageSeq && ws === this.wsId;
     if (!opts.background) {
@@ -397,11 +483,13 @@ class BrowserStore {
           (err) => ({ ok: false as const, err }),
         ),
       ]);
-      this.rememberPage(ws, url, page);
       if (!current()) return page;
+      this.rememberPage(ws, url, page);
       this.page = page;
+      if (marks !== this.annotationSeq && this.activeTab?.url === url) return page;
       if (marksRes.ok) {
-        this.annotations = marksRes.items;
+        this.annotations = this.annotationsMatch(ws, url)
+          ? reconcileRead(before, this.annotations, marksRes.items) : marksRes.items;
         this.annotationsOwner = { wsId: ws, url };
         this.annotationsError = '';
       } else {
@@ -428,10 +516,11 @@ class BrowserStore {
   async loadAnnotations(url: string): Promise<void> {
     const ws = this.wsId, tab = this.activeId, page = this.pageSeq;
     const request = ++this.annotationSeq;
+    const before = this.annotations;
     try {
       const next = await browserApi.listAnnotations(ws, url);
       if (ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) {
-        this.annotations = next;
+        this.annotations = this.annotationsMatch(ws, url) ? reconcileRead(before, this.annotations, next) : next;
         this.annotationsOwner = { wsId: ws, url };
         this.annotationsError = '';
       }
@@ -566,13 +655,11 @@ class BrowserStore {
     if (this.wsId && ev.workspace_id !== this.wsId) return;
     if (ev.type === 'browser_tab_updated') {
       const tab = ev.tab as BrowserTab;
+      if (this.closedTabs.has(tab.id)) return;
       const prev = this.tabs.find((t) => t.id === tab.id);
-      this.tabs = prev ? this.tabs.map((t) => (t.id === tab.id ? tab : t)) : [...this.tabs, tab];
-      // Re-fetch only when the URL actually changed: this client's own
-      // navigate already loaded it, and the echo re-fetched the remote page.
-      if (tab.id === this.activeId && !isNativeLive(tab) && prev?.url !== tab.url) {
-        void this.loadPage(tab.url);
-      }
+      if (prev && prev.mode !== tab.mode) this.navigationSequence.delete(tab.id);
+      this.tabs = prev ? this.tabs.map((t) => (t.id === tab.id ? this.mergeLive(t, tab) : t)) : [...this.tabs, tab];
+      if (tab.id === this.activeId) this.syncActivePage(prev ?? null);
     } else {
       const ann = ev.annotation as BrowserAnnotation;
       if (this.activeTab && ann.url === this.activeTab.url) {

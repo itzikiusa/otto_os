@@ -19,6 +19,7 @@ import { runtimeViews } from './runtime/runtimeView.svelte';
 import { threadRepos } from './threadRepos.svelte';
 import { harnessLabel, isPlainShellSession, sideChatOf } from './threadsHelpers';
 import { threads } from './threadsStore.svelte';
+import { threadTextPrefix } from './threadTitle';
 import { offerUndo } from './threadUndo';
 
 /** The live side chat of `mainId`, newest first. */
@@ -79,9 +80,15 @@ export async function startSideChat(main: Session, question: string): Promise<Se
       ...(provider === main.provider && cfg.effort ? { effort: cfg.effort } : {}),
     };
     const prompt = buildSideChatPrompt(q, await mainContext(main));
+    // openSessionWithPrompt targets the current workspace unless scratch
+    // is explicit. Do not send the original transcript to a new workspace.
+    const scratch = main.workspace_id === SCRATCH_WORKSPACE_ID;
+    if (!scratch && ws.currentId !== main.workspace_id) {
+      throw new Error('Return to the original workspace to start this side chat.');
+    }
     const created = await ws.openSessionWithPrompt(
-      { provider, title: `Side: ${q.replace(/\s+/g, ' ').slice(0, 48)}`, cwd: main.cwd, prompt, meta },
-      { scratch: main.workspace_id === SCRATCH_WORKSPACE_ID && ws.currentId !== SCRATCH_WORKSPACE_ID },
+      { provider, title: `Side: ${threadTextPrefix(q.replace(/\s+/g, ' '), 48)}`, cwd: main.cwd, prompt, meta },
+      { scratch },
     );
     transcript.recordOptimisticPrompt(created.id, prompt);
     return created;

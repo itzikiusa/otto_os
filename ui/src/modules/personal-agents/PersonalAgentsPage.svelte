@@ -39,7 +39,8 @@
   import { confirmDeleteAgent } from './confirmDelete';
   import { confirmResume, confirmRoutineRun } from './routineDelivery';
   import AgentAvatar from './AgentAvatar.svelte';
-  import AgentCapabilityStrip from './AgentCapabilityStrip.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  const AgentCapabilityStripLazy = lazyComponent(() => import('./AgentCapabilityStrip.svelte'));
   import { MASCOT } from './characters';
   import type { PersonalAgent, PersonalAgentSchedule, RuntimeEvent } from '../../lib/api/types';
   import { onLive } from '../../lib/live';
@@ -369,9 +370,9 @@
               ontoggle={() => toggleRoutines(agent)}
               testid="pa-routines-pane"
             >
-              <AgentCapabilityStrip {agent} autonomy={personalAgents.autonomyById[agent.id]} schedules={personalAgents.schedulesByAgent[agent.id] ?? []} />
+              <LazyMount lazy={AgentCapabilityStripLazy} what="agent capabilities" variant="compact" props={{ agent, autonomy: personalAgents.autonomyById[agent.id], schedules: personalAgents.schedulesByAgent[agent.id] ?? [] }} />
               {#if SidePanelLazy.component}
-                <SidePanelLazy.component {agent} />
+                {#key agent.id}<SidePanelLazy.component {agent} />{/key}
               {:else}
                 <LoadState what="routines" error={SidePanelLazy.error} loading={!SidePanelLazy.error} empty onretry={() => SidePanelLazy.retry()} />
               {/if}
@@ -384,7 +385,7 @@
     {#if !rooms && deepTab && selected && !routinesOpen}
       <Modal title={`${historyOpen ? 'History' : 'Settings'} · ${selected.name}`} width={820} onclose={closeSheet}>
         {#if AgentPageLazy.component}
-          <AgentPageLazy.component agentId={selected.id} embedded />
+          {#key selected.id}<AgentPageLazy.component agentId={selected.id} embedded />{/key}
         {:else}
           <LoadState what="agent settings" error={AgentPageLazy.error} loading={!AgentPageLazy.error} empty onretry={() => AgentPageLazy.retry()} />
         {/if}

@@ -73,11 +73,8 @@ function setup(confirmAnswer: boolean | (() => boolean) = true) {
 
 test('closeOtherTabs closes clean tabs without prompting and focuses the kept tab', async () => {
   const { v, confirmCalls } = setup(true);
-  v.draft = { ...v.draft, name: 'Tab 1' };
   v.openTab();
-  v.draft = { ...v.draft, name: 'Tab 2' };
   v.openTab();
-  v.draft = { ...v.draft, name: 'Tab 3' };
   const keepId = v.tabs[1].tabId;
 
   const closed = await v.closeOtherTabs(1);
@@ -252,4 +249,52 @@ test('matching requests identify their safe destination in the preview, includin
   assert.match(confirmCalls[0].message, /Health check · GET \/status · staging.invalid:4040/);
   assert.match(confirmCalls[0].message, /Health check · GET \/status · \{\{production\}\}/);
   assert.doesNotMatch(confirmCalls[0].message, /private|password|secret|hidden|token/);
+});
+
+test('a fresh request with only editor choices is kept when opening a different request', async () => {
+  for (const edit of [{ name: 'Health check' }, { method: 'POST' }, { body_mode: 'json' }, { ssh_connection_id: 'tunnel' }]) {
+    const { v, confirmCalls } = setup(false);
+    v.draft = { ...v.draft, ...edit };
+    const first = v.draft;
+    v.loadRequestIntoDraft({ ...first, name: 'Saved', id: 'saved', url: 'https://example.test' });
+    assert.equal(v.tabs[0], first, JSON.stringify(edit));
+    assert.equal(await v.closeOtherTabs(1), false);
+    assert.equal(confirmCalls.length, 1);
+  }
+});
+
+test('closing restored tabs protects edits while their full saved rows are unavailable', async () => {
+  const { v, confirmCalls } = setup(false);
+  v.requests = [{ id: 'pending', name: 'Saved' }];
+  v.draft = { ...v.draft, name: 'Saved', requestId: 'pending', body: 'local edit' };
+  assert.equal(await v.closeAllTabs(), false);
+  assert.equal(confirmCalls.length, 1);
+  assert.equal(v.draft.body, 'local edit');
+});
+
+test('opening a request with reordered extras or provenance is clean until edited', async () => {
+  const { v, confirmCalls } = setup(false);
+  v.loadRequestIntoDraft({ ...v.draft, name: 'Saved', id: 'saved', url: 'https://example.test',
+    extras: { agent: { session_id: 'agent' }, docs_md: 'Intro', scripts: { post: 'test()', pre: 'setup()' }, v: 1 } });
+  assert.equal(v.isDirty(v.draft), false);
+  v.draft = { ...v.draft, post_response_script: '' };
+  assert.equal(await v.closeAllTabs(), false);
+  assert.equal(confirmCalls.length, 1);
+});
+
+test('a pending batch discard does not cover new edits in a previously blank tab', async () => {
+  const {v} = setup();
+  v.draft = {...v.draft,body:'before'};
+  v.openTab();
+  const pending = v.closeAllTabs();
+  v.draft = {...v.draft,body:'new edit'};
+  assert.equal(await pending,false);
+  assert.equal(v.draft.body,'new edit');
+});
+
+test('a stale close index cannot erase the last remaining draft', () => {
+  const {v} = setup();
+  v.draft = {...v.draft,body:'keep'};
+  v.closeTab(2);
+  assert.equal(v.draft.body,'keep');
 });

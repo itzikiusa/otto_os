@@ -12,7 +12,7 @@
   import { untrack } from 'svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
-  import { aws } from '../../lib/stores/aws.svelte';
+  import { accountTarget, aws } from '../../lib/stores/aws.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
@@ -27,7 +27,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
-  import InstallPanel from './InstallPanel.svelte';
+  const InstallPanelLazy = lazyComponent(() => import('./InstallPanel.svelte'));
   import AccountsOverview from './AccountsOverview.svelte';
   import AccountRail from './AccountRail.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -223,7 +223,7 @@
     <LoadState variant="page" what="the AWS console" error={aws.statusError} empty onretry={() => void aws.loadStatus()} />
   </PageBody>
 {:else if !aws.installed}
-  <PageBody><InstallPanel /></PageBody>
+  <PageBody><LazyMount lazy={InstallPanelLazy} what="AWS installation instructions" variant="page" /></PageBody>
 {:else}
   <PageBody fill padded={false}>
   <ListDetail module="aws" name="Accounts" open={phoneOpen} onback={() => (phoneOpen = false)} empty={noAccounts} legacy={{ w: 'aws.listW' }}>
@@ -277,7 +277,7 @@
           {#if !logsAllowed}
             <EmptyState variant="page" icon="lock" title="No access" body="Reading CloudWatch Logs needs the account’s CloudWatch (metrics) permission. Ask an administrator for a grant." />
           {:else}
-            {#key `${account.id}/logs`}
+            {#key `${accountTarget(account)}/logs`}
               <LazyMount lazy={VIEWS.logs} what="CloudWatch Logs" props={{ account, onsignin: () => void signIn(account) }} />
             {/key}
           {/if}
@@ -291,7 +291,7 @@
             body={`You don’t have View on ${routeService.toUpperCase()} for the AWS console. Ask an administrator for a grant.`}
           />
         {:else}
-          {#key `${account.id}/${routeService}`}
+          {#key `${accountTarget(account)}/${routeService}`}
             <LazyMount lazy={VIEWS[routeService]} what={`the ${SERVICE_LABEL[routeService]} view`} props={{ account, onsignin: () => void signIn(account) }} />
           {/key}
         {/if}

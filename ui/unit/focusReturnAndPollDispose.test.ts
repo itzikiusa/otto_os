@@ -13,6 +13,8 @@ test('a Logs Insights poll in flight at unmount does not re-arm itself', async (
   let armed = 0;
   const c = componentFunctions(src('modules/aws/LogsView.svelte'), ['pollResults'], {
     disposed: false,
+    insightsSeq: 1,
+    iPollFails: 0,
     qid: 'q1',
     iResult: undefined,
     iError: '',

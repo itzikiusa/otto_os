@@ -69,6 +69,11 @@ pub(crate) struct CodexSubagent {
     /// Stop can `turn/interrupt` it.
     #[serde(default)]
     pub child_turn_id: Option<String>,
+    /// A child can run multiple turns on a single background card.
+    #[serde(default)]
+    settled_turns: std::collections::VecDeque<String>,
+    #[serde(default)]
+    finished_items: HashSet<String>,
 }
 
 impl CodexSubagent {
@@ -243,6 +248,8 @@ impl CodexDriver {
                 settled: false,
                 settlement_seq: 0,
                 child_turn_id: None,
+                settled_turns: Default::default(),
+                finished_items: Default::default(),
             });
         // Replayed launch results must not re-add a settled background task.
         if card.settled {
@@ -398,6 +405,7 @@ impl CodexDriver {
             return;
         };
         card.settled = false;
+        card.finished_items.clear();
         card.status = TurnItemStatus::Running;
         card.completed_at = None;
         card.error = None;
@@ -432,13 +440,42 @@ impl CodexDriver {
         let Some(key) = self.child_thread_to_key.get(child_tid).cloned() else {
             return;
         };
+        // Child notifications bypass the root's native turn guard. Keep
+        // their identity separate, including on adoption and after a wait.
+        let native = match method {
+            "turn/started" | "turn/completed" => params.pointer("/turn/id"),
+            m if m.starts_with("item/") => params.get("turnId"),
+            _ => None,
+        }
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+        if let Some(id) = native {
+            let Some(card) = self.subagents.get_mut(&key) else {
+                return;
+            };
+            if card.settled_turns.iter().any(|old| old == id)
+                || card
+                    .child_turn_id
+                    .as_deref()
+                    .is_some_and(|active| active != id)
+            {
+                return;
+            }
+            // A first item can precede turn/started. Stop already has a
+            // usable target, but a late item alone cannot revive a worker.
+            if card.child_turn_id.is_none() && (!card.settled || method == "turn/started") {
+                card.child_turn_id = Some(id.to_owned());
+            }
+        }
+        if params["itemId"].as_str().is_some_and(|id| {
+            self.subagents
+                .get(&key)
+                .is_some_and(|card| card.finished_items.contains(id))
+        }) {
+            return;
+        }
         match method {
             "turn/started" => {
-                if let Some(card) = self.subagents.get_mut(&key) {
-                    if let Some(t) = params.pointer("/turn/id").and_then(Value::as_str) {
-                        card.child_turn_id = Some(t.to_string());
-                    }
-                }
                 self.resume_child(step, &key);
             }
             "item/started" | "item/completed" => {
@@ -456,9 +493,8 @@ impl CodexDriver {
                     self.on_collab_item(step, raw_item, is_completed, parent_id);
                     return;
                 }
-                let (card_item_id, card_turn_id) = match self.subagents.get(&key) {
-                    Some(c) => (c.item_id.clone(), c.turn_id.clone()),
-                    None => return,
+                let Some(card) = self.subagents.get_mut(&key) else {
+                    return;
                 };
                 let cid = raw_item
                     .get("id")
@@ -468,30 +504,29 @@ impl CodexDriver {
                 let child_map = self.child_items.entry(child_tid.to_string()).or_default();
                 let projected = project_codex_item(
                     child_map,
-                    &format!("{card_item_id}:child"),
+                    &mut card.finished_items,
+                    &format!("{}:child", card.item_id),
                     raw_item,
                     is_completed,
                 );
                 if let Some(mut ti) = projected {
-                    ti.parent_item_id = Some(card_item_id);
-                    ti.turn_id = card_turn_id;
+                    ti.parent_item_id = Some(card.item_id.clone());
+                    ti.turn_id = card.turn_id.clone();
 
                     let mut parent_updated = None;
-                    if let Some(card) = self.subagents.get_mut(&key) {
-                        if let TurnItemKind::AssistantMessage { text, .. } = &ti.kind {
-                            if !text.trim().is_empty() {
-                                card.last_message = Some(text.clone());
-                            }
-                        } else if !matches!(
-                            ti.kind,
-                            TurnItemKind::Reasoning { .. } | TurnItemKind::UserMessage { .. }
-                        ) && !cid.is_empty()
-                            && card.seen_child_tools.insert(cid)
-                        {
-                            card.tool_uses = card.tool_uses.saturating_add(1);
-                            card.last_tool = child_tool_label(raw_item, &ti);
-                            parent_updated = Some(card.to_turn_item());
+                    if let TurnItemKind::AssistantMessage { text, .. } = &ti.kind {
+                        if !text.trim().is_empty() {
+                            card.last_message = Some(text.clone());
                         }
+                    } else if !matches!(
+                        ti.kind,
+                        TurnItemKind::Reasoning { .. } | TurnItemKind::UserMessage { .. }
+                    ) && !cid.is_empty()
+                        && card.seen_child_tools.insert(cid)
+                    {
+                        card.tool_uses = card.tool_uses.saturating_add(1);
+                        card.last_tool = child_tool_label(raw_item, &ti);
+                        parent_updated = Some(card.to_turn_item());
                     }
                     step.push(DriverEvent::TurnItem(ti));
                     if let Some(parent_ti) = parent_updated {
@@ -582,19 +617,6 @@ impl CodexDriver {
                     ),
                     _ => return,
                 };
-                if let Some(active) = self
-                    .subagents
-                    .get(&key)
-                    .and_then(|c| c.child_turn_id.as_deref())
-                {
-                    if turn["id"].as_str().is_some_and(|id| id != active) {
-                        return;
-                    }
-                }
-                self.child_items.remove(child_tid);
-                if let Some(card) = self.subagents.get_mut(&key) {
-                    card.child_turn_id = None;
-                }
                 self.settle_subagent_by_key(step, &key, status, None, err);
             }
             "subAgentActivity" | "subagent/activity" => {
@@ -732,7 +754,15 @@ impl CodexDriver {
                 return;
             }
             card.settled = true;
-            card.child_turn_id = None;
+            if let Some(id) = card.child_turn_id.take() {
+                card.settled_turns.push_back(id);
+                if card.settled_turns.len() > 32 {
+                    card.settled_turns.pop_front();
+                }
+            }
+            if let Some(thread) = &card.child_thread_id {
+                self.child_items.remove(thread);
+            }
             card.settlement_seq = card.settlement_seq.saturating_add(1);
             let seq = card.settlement_seq;
             card.status = status;

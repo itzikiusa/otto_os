@@ -27,7 +27,25 @@ function load(): Record<string, PrTabs> {
   }
 }
 
+type TabEditor = { dirty: (n: number) => boolean; close: (n: number) => void };
+
 class PrWorkspaceStore {
+  // Keep keyboard closes and automatic eviction subject to the editor’s
+  // draft protection. No editor is mounted while the page loads.
+  #editors = new Map<string, TabEditor>();
+  bindEditor(repoId: string, editor: TabEditor): () => void {
+    this.#editors.set(repoId, editor);
+    return () => {
+      if (this.#editors.get(repoId) === editor) this.#editors.delete(repoId);
+    };
+  }
+
+  requestClose(repoId: string, n: number): void {
+    const editor = this.#editors.get(repoId);
+    if (editor) editor.close(n);
+    else this.close(repoId, n);
+  }
+
   byRepo: Record<string, PrTabs> = $state(load());
   /** A deep link asked for this PR: on a phone the workspace pushes it (once). */
   revealed = $state<string | null>(null);
@@ -47,7 +65,7 @@ class PrWorkspaceStore {
 
   /** Open PR `n` (a background open keeps the current tab in front). */
   open(repoId: string, n: number, background = false): void {
-    this.#set(repoId, prTabsAfterOpen(this.tabs(repoId), [n], background, MAX_PR_TABS));
+    this.#set(repoId, prTabsAfterOpen(this.tabs(repoId), [n], background, MAX_PR_TABS, this.#editors.get(repoId)?.dirty));
   }
 
   /** A deep link: open PR `n` and show it, not the list, on a phone. */
@@ -59,7 +77,7 @@ class PrWorkspaceStore {
   /** Open several at once; the first one comes to the front. */
   openMany(repoId: string, ns: number[]): void {
     if (ns.length === 0) return;
-    this.#set(repoId, prTabsAfterOpen(this.tabs(repoId), ns, false, MAX_PR_TABS));
+    this.#set(repoId, prTabsAfterOpen(this.tabs(repoId), ns, false, MAX_PR_TABS, this.#editors.get(repoId)?.dirty));
   }
 
   activate(repoId: string, n: number): void {

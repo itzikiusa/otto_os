@@ -55,6 +55,12 @@
     onOpenModeMenu,
     onTogglePlan,
   }: Props = $props();
+
+  // A folder switch can reuse this button while refs are still loading.
+  function menuOwner(): () => boolean {
+    const id = repo?.id, path = cleanCwd, choice = newWorktree;
+    return () => repo?.id === id && cleanCwd === path && newWorktree === choice;
+  }
 </script>
 
 <div class="nt-meta" role="group" aria-label="Thread destination">
@@ -82,7 +88,7 @@
           pending: !!newWorktree,
           onNew: (base) => onNewWorktree?.(base),
           onName: () => onNameBranch?.(),
-        })}
+        }, menuOwner())}
     >
       {#if newWorktree}
         <Icon name="worktree" size={13} />
@@ -120,7 +126,7 @@
       title="Git branch: {branch}"
       data-testid="new-thread-branch"
       disabled={onWorktree}
-      onclick={(e) => void openBranchMenu(e.currentTarget, repo)}
+      onclick={(e) => void openBranchMenu(e.currentTarget, repo, menuOwner())}
     >
       <Icon name="branch" size={13} />
       <span class="ellipsis">{branch}</span>

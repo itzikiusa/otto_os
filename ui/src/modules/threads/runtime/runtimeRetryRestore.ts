@@ -20,13 +20,17 @@ export async function restoreFailedTurnToDraft(opts: {
   draft: ReturnType<typeof runtimeDrafts.for>;
   text: string;
   attachments?: readonly MessageAttachment[];
+  canRestore?: () => boolean;
   transformText?: (text: string) => string;
   focusComposer: () => void;
 }): Promise<void> {
+  if (opts.draft.restoringTurn) return;
+  opts.draft.restoringTurn = true;
   try {
     const hydrated = await hydrateRetryAttachments(opts.attachments, (aid) =>
       fetchRuntimeSessionAttachmentBytes(opts.sessionId, aid),
     );
+    if (!runtimeDrafts.owns(opts.sessionId, opts.draft) || (opts.canRestore && !opts.canRestore())) return;
     const cleanText = opts.transformText ? opts.transformText(opts.text) : opts.text;
     if (cleanText) opts.draft.text = mergeQueuedEdit(opts.draft.text, cleanText);
     if (hydrated.length > 0) opts.draft.images = mergeQueuedAttachments(opts.draft.images, hydrated);
@@ -34,6 +38,8 @@ export async function restoreFailedTurnToDraft(opts: {
     opts.focusComposer();
   } catch (e) {
     toastError('Couldn’t restore message attachments', e);
+  } finally {
+    opts.draft.restoringTurn = false;
   }
 }
 
@@ -42,16 +48,13 @@ export async function buildFailedTurnResendDraft(opts: {
   draft: ReturnType<typeof runtimeDrafts.for>;
   text: string;
   attachments?: readonly MessageAttachment[];
-  transformText?: (text: string) => string;
-}): Promise<{ text: string; sent: RuntimeDraftContent }> {
-  const hydrated = await hydrateRetryAttachments(opts.attachments, (aid) =>
+}): Promise<RuntimeDraftContent> {
+  // History already contains the complete submitted prompt, including any IDE context.
+  const sent = snapshotDraft(opts.draft);
+  const images = await hydrateRetryAttachments(opts.attachments, (aid) =>
     fetchRuntimeSessionAttachmentBytes(opts.sessionId, aid),
   );
-  const text = opts.transformText ? opts.transformText(opts.text) : opts.text;
-  return {
-    text,
-    sent: { ...snapshotDraft(opts.draft), text, images: hydrated, context: [], fresh_context: false },
-  };
+  return { ...sent, text: opts.text, images, context: [], fresh_context: false };
 }
 
 export function restorePoppedQueuedMessageToDraft(opts: {

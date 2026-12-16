@@ -57,7 +57,7 @@ export function resolveProvider(tok: string, extra?: string[]): string | null {
       if (tok === name.toLowerCase()) return name;
     }
   }
-  if (PROVIDER_ALIASES[tok]) return PROVIDER_ALIASES[tok];
+  if (Object.hasOwn(PROVIDER_ALIASES, tok)) return PROVIDER_ALIASES[tok];
   if (tok.length < 4 || STOPWORDS.has(tok)) return null;
   // Tight fuzzy threshold (edit distance ≤ 1) so only real typos match —
   // unrelated nouns of similar length no longer resolve to a provider.
@@ -75,7 +75,7 @@ export function resolveProvider(tok: string, extra?: string[]): string | null {
   if (extra) {
     for (const name of extra) {
       const lower = name.toLowerCase();
-      if (lower.length < 4 || PROVIDER_ALIASES[lower]) continue;
+      if (lower.length < 4 || Object.hasOwn(PROVIDER_ALIASES, lower)) continue;
       const d = editDistance(tok, lower);
       if (d < bestDist) {
         bestDist = d;
@@ -88,12 +88,12 @@ export function resolveProvider(tok: string, extra?: string[]): string | null {
 
 const SPAWN_VERBS =
   /\b(open|spawn|launch|start|create|boot|add|fire up|spin up|give me|i want|i need|make|run)\b/;
-const BROADCAST_VERBS = /\b(broadcast|tell|send|ask|say|message|prompt)\b/;
-const ALL_TARGETS = /\b(all|everyone|every one|everybody|them|all of them|each)\b/;
+const SEND_VERB = /\b(?:broadcast|tell|send|ask|say|message|msg|prompt|relay|whisper)\b/;
+const BROADCAST = /^(?:please\s+)?(?:broadcast|tell|send|ask|say|message|prompt)\s+(?:to\s+)?(?:all(?:\s+of\s+them)?|everyone|every\s+one|everybody|them|each)(?::\s*|\s+(?:to\s+)?)([\s\S]+)$/i;
 
 function wordToCount(tok: string): number | null {
   if (/^\d+$/.test(tok)) return parseInt(tok, 10);
-  if (tok in NUMBER_WORDS) return NUMBER_WORDS[tok];
+  if (Object.hasOwn(NUMBER_WORDS, tok)) return NUMBER_WORDS[tok];
   return null;
 }
 
@@ -135,29 +135,29 @@ function extractSpawnItems(text: string, extra?: string[]): { provider: string; 
  */
 export function parseCommand(input: string, extra?: string[]): ActionPlan | null {
   const text = normalize(input);
-  if (text === '') return null;
+  if (text === '' || START_CLOSE.test(text)) return null;
 
+  // A message body may itself contain a command or "all". Only an
+  // explicit audience immediately after the verb authorizes a broadcast.
+  if (SEND_VERB.test(text)) {
+    const message = input.trim().match(BROADCAST)?.[1].trim();
+    return message ? [{ action: 'broadcast', text: message }] : null;
+  }
+
+  // Never run the command embedded in an unresolved address or negation.
+  if (text.startsWith('@') || text.includes(':') || /\b(?:not|never|don['’]?t|without|except)\b/.test(text)) return null;
   const hasSpawn = SPAWN_VERBS.test(text);
   const items = extractSpawnItems(text, extra);
 
   // Spawn: a verb + at least one provider, OR a provider with an explicit count.
   if (items.length > 0 && (hasSpawn || items.some((i) => i.count > 1))) {
+    // Reflect otto-orchestrator's validate_plan limits. Leave a request we
+    // cannot execute as written to the planner and its confirmation step.
+    if (/(?:^|[\s,])[-−]\d|\d\.\d/.test(text) || items.some(i => i.count > 8)) return null;
     const actions: Action[] = items
       .filter((i) => i.count > 0 && i.provider)
-      .map((i) => ({ action: 'spawn_sessions', provider: i.provider, count: Math.min(i.count, 12) }));
-    if (actions.length > 0) return actions;
-  }
-
-  // Broadcast: "tell/broadcast/send … <message>" to all sessions.
-  const bcast = text.match(BROADCAST_VERBS);
-  if (bcast && ALL_TARGETS.test(text)) {
-    // Take everything after the broadcast verb as the message, stripping a
-    // leading "all/everyone to" politely.
-    const idx = input.toLowerCase().indexOf(bcast[0]);
-    let msg = input.slice(idx + bcast[0].length).trim();
-    msg = msg.replace(/^(all|everyone|everybody|them|each)\s+(of them\s+)?(to\s+)?/i, '').trim();
-    msg = msg.replace(/^(to\s+)/i, '').trim();
-    if (msg !== '') return [{ action: 'broadcast', text: msg }];
+      .map((i) => ({ action: 'spawn_sessions', provider: i.provider, count: i.count }));
+    if (actions.length > 0) return actions.length <= 10 ? actions : null;
   }
 
   return null;
@@ -194,6 +194,10 @@ export function startsWithCloseVerb(input: string): boolean {
   return START_CLOSE.test(normalize(input));
 }
 
+export function closeTarget(input: string): string {
+  return normalize(input).replace(START_CLOSE, '').trim();
+}
+
 /** The first provider named anywhere in `input` (claude/codex/agy/shell, with
  *  alias + typo tolerance), or undefined. */
 export function firstProvider(input: string, extra?: string[]): string | undefined {
@@ -205,18 +209,34 @@ export function firstProvider(input: string, extra?: string[]): string | undefin
 }
 
 /** Collect 1-based positions from text: standalone numbers + ranges ("1-3"). */
-function extractPositions(text: string): number[] {
+function extractPositions(text: string, extra?: string[]): number[] | null {
+  // A provider can itself contain digits (gpt-5, a custom tool2). Skip the
+  // whole provider token before scanning for positions.
+  const withoutProviders = text.replace(/[^\s,]+/g, token => {
+    if (!/\d/.test(token) || !/[a-z]/.test(token)) return token;
+    const name = token.replace(/[^a-z0-9-]/g, '');
+    return Object.hasOwn(PROVIDER_ALIASES, name) || extra?.some(p => p.toLowerCase() === name) ? '' : token;
+  });
+  // Only interpret a number word as an index after the noun. “Close two
+  // sessions” is ambiguous, while “close session two” names a position.
+  const words = /\b(one|two|three|four|five|six|seven|eight|nine|ten)\b/g;
+  const noun = withoutProviders.search(SESSION_NOUN);
+  const firstWord = withoutProviders.search(words);
+  if (firstWord >= 0 && (noun < 0 || firstWord < noun)) return null;
+  if (noun >= 0 && /\d/.test(withoutProviders.slice(0, noun))) return null;
+  const targets = withoutProviders.replace(words, word => String(NUMBER_WORDS[word])).replace(/#(?=\d)/g, '');
   const out = new Set<number>();
-  const rangeRe = /(\d+)\s*(?:-|–|—|to|through|thru)\s*(\d+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = rangeRe.exec(text)) !== null) {
-    const a = parseInt(m[1], 10);
-    const b = parseInt(m[2], 10);
-    if (a >= 1 && b >= a && b - a < 64) for (let i = a; i <= b; i++) out.add(i);
-  }
-  for (const tok of text.match(/\d+/g) ?? []) {
-    const n = parseInt(tok, 10);
-    if (n >= 1 && n <= 64) out.add(n);
+  const positions = /(\d+)(?:\s*(?:-|–|—|to|through|thru)\s*(\d+))?/g;
+  // Reject the whole selection on invalid input. An empty list would mean
+  // ALL sessions of a provider, and a partial list can target the wrong one.
+  if (/\d\.\d/.test(targets) || /[-−–—]|\b(?:to|through|thru)\b/.test(
+    targets.replace(positions, '').replace(/\b[a-z]+(?:-[a-z]+)+\b/g, ''),
+  )) return null;
+  for (const m of targets.matchAll(positions)) {
+    const a = Number(m[1]);
+    const b = Number(m[2] ?? m[1]);
+    if (a < 1 || b < a || b > 64) return null;
+    for (let i = a; i <= b; i++) out.add(i);
   }
   return [...out].sort((a, b) => a - b);
 }
@@ -233,11 +253,24 @@ export function parseClose(input: string, extra?: string[]): CloseRequest | null
   // Only treat as a close command when it STARTS with a close verb — otherwise a
   // relayed message that merely contains "stop"/"close" would be hijacked.
   if (!START_CLOSE.test(text)) return null;
+  // Exclusions cannot be represented by the deterministic close request.
+  if (/\b(except|excluding|exclude|but|not|skip|other than)\b/.test(text)) return null;
   const hasNoun = SESSION_NOUN.test(text);
   const permanent = PERMANENT_VERBS.test(text);
   const provider = firstProvider(text, extra);
   const isAll = /\b(all|every|everything|everyone)\b/.test(text);
-  const positions = extractPositions(text);
+  const positions = extractPositions(text, extra);
+  if (!positions || (isAll && positions.length)) return null;
+  // A structured close cannot represent extra qualifiers ("idle",
+  // "named …"), unknown indices or multiple different providers. Never
+  // drop them and turn a restricted request into a provider-wide close.
+  for (const part of closeTarget(text).split(/[\s,]+/)) {
+    const word = part.replace(/[.!?]+$/, '');
+    if (!word || /^(?:the|of|and|&|all|every|everything|everyone|please|to|through|thru|[-–—])$/.test(word)) continue;
+    if (/^(?:#?\d+(?:[-–—]#?\d+)?|one|two|three|four|five|six|seven|eight|nine|ten)$/.test(word)) continue;
+    if (word.match(SESSION_NOUN)?.[0] === word || word.match(PLACE_WORDS)?.[0] === word) continue;
+    if (!provider || resolveProvider(word, extra) !== provider) return null;
+  }
 
   // "close all claude sessions" / "close all sessions"
   if (isAll && (hasNoun || provider)) {

@@ -15,7 +15,7 @@ export function textEditToOffsets(src: string, edit: IdeTextEdit): { from: numbe
     if (Math.floor(ln) > starts.length) return src.length; // past EOF: append (no trailing newline case)
     const idx = Math.max(0, Math.floor(ln) - 1);
     const lineStart = starts[idx];
-    const limit = idx + 1 < starts.length ? starts[idx + 1] : src.length;
+    const limit = idx + 1 < starts.length ? starts[idx + 1] - 1 : src.length;
     return Math.min(limit, Math.max(lineStart, lineStart + Math.max(0, Math.floor(col) - 1)));
   };
   const from = toOff(edit.start_line, edit.start_col);

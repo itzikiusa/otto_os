@@ -1,27 +1,16 @@
 // Inline-edit flow for results views (drafts, delete/duplicate, CellViewer, DocEditor, ReviewModal).
 // Plain prototype methods only — call as `() => flow.method()`.
+import { untrack } from 'svelte';
 import type { QueryResult, DbForeignKey, DbEngine, DbColumnDef } from '../../lib/api/types';
 import { loadErrorText } from '../../lib/loadError';
 import { toasts } from '../../lib/toast.svelte';
 import { database } from '../../lib/stores/database.svelte';
 import {
-  cellStr,
-  compactJson,
-  copyWithToast,
-  formatSql,
-  isComplex,
-  looksLikeSql,
-  prettyJson,
-  SET_EMPTY,
-  SET_NULL,
+  cellStr, compactJson, copyWithToast, formatSql, isComplex, looksLikeSql,
+  prettyJson, SET_EMPTY, SET_NULL,
 } from './results-format';
 import {
-  adapterFor,
-  type DiffLine,
-  type EditCtx, type CellView,
-  type EditTarget,
-  type RowPatch,
-  type TypedValue,
+  adapterFor, type DiffLine, type EditCtx, type CellView, type EditTarget, type RowPatch, type TypedValue,
 } from './edit-types';
 import { editKey, parseSimpleSelect, qid, scopeDatabase, typedCellDraft, valueLiteral, whereByPk } from './edit-sql';
 import { mongoCollectionForEdit, mongoStatementId } from './edit-mongo';
@@ -92,10 +81,6 @@ export class EditFlow {
     this.resultCount = i.resultCount;
   }
 
-  // ── Editability detection ──────────────────────────────────────────────────
-  // Editable iff: a connection id is present AND the statement is a plain
-  // single-table SELECT (no JOIN/GROUP BY/UNION/DISTINCT/aggregate) AND the
-  // table has exactly one primary-key column present in the result columns.
   editDb: string | null = $state(null);
   editTable: string | null = $state(null);
   editPkCols: string[] = $state([]); // pk column name(s) (when editable)
@@ -183,8 +168,9 @@ export class EditFlow {
       this.editReason = 'Editing is disabled because one or more values were shortened for display. Narrow the query or export the full values.';
       return;
     }
-    // Masked values are REDACTED placeholders — writing them back would destroy
-    // the real data, so a masked result is read-only.
+    // Never write masked placeholders or base64 Redis previews as literal data.
+    if (this.engine === 'redis' && cols.some(c => c.binary))
+      return void (this.editReason = 'Binary Redis values cannot be edited or deleted from the grid.');
     if (this.result?.masked) {
       this.editReason = 'Editing is disabled while server-side masking is applied.';
       return;
@@ -244,10 +230,10 @@ export class EditFlow {
   ensureTarget(): Promise<boolean> {
     if (this.editTable !== null) return Promise.resolve(true);
     if (!this.deferredTarget) return Promise.resolve(false);
-    return (this.ensuring ??= this.resolveTarget(true).then(() => this.editTable !== null).finally(() => { this.ensuring = null; }));
+    const result = this.result;
+    return (this.ensuring ??= this.resolveTarget(true).then(() => this.result === result && this.editTable !== null).finally(() => { this.ensuring = null; }));
   }
 
-  /** Adapter context over the given target and the current columns/rows. */
   ctx(target: EditTarget): EditCtx {
     return {
       engine: this.engine,
@@ -346,6 +332,7 @@ export class EditFlow {
   private canEditColumn(colIdx: number, blob: boolean): boolean {
     if (!this.editable) return false;
     const col = this.result?.columns[colIdx];
+    if (this.engine === 'mongodb' && (col?.name.includes('.') || col?.name.startsWith('$'))) return false;
     if (blob && (!textBlobColumn(col) || this.result?.masked || this.result?.cells_truncated || !['mysql', 'postgres'].includes(this.engine ?? ''))) return false;
     if (col?.name && this.editSchema.some((s) => s.name === col.name && isGenerated(s))) return false; // the engine computes it (C-275)
     return !!col?.name && (blob || !col.binary) && (!this.editPkCols.includes(col.name) || (this.engine === 'mongodb' && col.name === '_id'));
@@ -726,7 +713,7 @@ export class EditFlow {
   // ── Review-SQL modal (shared by cell edits + row duplication) ──────────────
   // The textarea is the source of truth for what runs.
   /** `undo`: the statement that puts the loaded values back (C-286) — offered for copying, never run by itself. */
-  reviewSql: { title: string; sql: string; diff?: DiffLine[]; target?: ReviewTargetInfo; undo?: string } | null = $state(null);
+  reviewSql: { title: string; sql: string; diff?: DiffLine[]; target?: ReviewTargetInfo; undo?: string; stale?: boolean } | null = $state(null);
   runningReview: boolean = $state(false);
   /** Drafts already written, shown until the refresh lands (see runReview). */
   applied: ReadonlySet<RowPatch> | null = null;
@@ -734,14 +721,8 @@ export class EditFlow {
   private reviewStmtRows: { sql: string; rows: readonly number[] } | null = null;
   reviewError: string | null = $state(null);
 
-  openReview(
-    title: string,
-    sql: string,
-    diff?: DiffLine[],
-    covers: ReadonlyMap<number, RowPatch> | null = null,
-    stmtRows: readonly number[] | null = null,
-    undo?: string | null,
-  ): void {
+  openReview(title: string, sql: string, diff?: DiffLine[], covers: ReadonlyMap<number, RowPatch> | null = null,
+    stmtRows: readonly number[] | null = null, undo?: string | null): void {
     const conn = database.connections?.find((c) => c.id === this.connectionId) ?? database.selectedConn;
     const target: ReviewTargetInfo = {
       connId: this.connectionId ?? null,
@@ -784,7 +765,7 @@ export class EditFlow {
   /** A batch that stopped on an error answered 200: name the statement, say
    *  what was (not) written, clear only the drafts whose statements completed,
    *  and keep the modal open for a fix and retry. */
-  private reportPartialReview(failure: BatchFailure, atomic: boolean, ranSql: string): void {
+  private reportPartialReview(failure: BatchFailure, atomic: boolean, ranSql: string, unmatched: number[] = []): void {
     const stmtRows = this.reviewStmtRows?.sql === ranSql ? this.reviewStmtRows.rows : null;
     const where = failure.statement ? `\nFailed statement: ${failure.statement}` : '';
     let written: string;
@@ -793,11 +774,12 @@ export class EditFlow {
     } else if (failure.completed === 0) {
       written = 'Nothing was written — the first statement failed.';
     } else {
-      const done = stmtRows ? completedRows(stmtRows, failure.completed) : new Set<number>();
+      const done = stmtRows ? completedRows(stmtRows, failure.completed, unmatched) : new Set<number>();
       if (done.size) this.clearCoveredDrafts(done);
       written =
-        `${plural(failure.completed, 'statement')} before it ran and stayed written` +
-        (done.size ? `; their ${plural(done.size, 'draft')} cleared.` : '.') +
+        `${plural(failure.completed, 'statement')} before it ran` +
+        (done.size ? `; ${plural(done.size, 'draft')} cleared.` : '.') +
+        (unmatched.length ? ` ${plural(unmatched.length, 'statement')} did not match a row.` : '') +
         ' The remaining drafts are still pending.';
     }
     this.reviewError = `${failure.message}${where}\n${written}`;
@@ -814,16 +796,20 @@ export class EditFlow {
   }
 
   async runReview(): Promise<void> {
-    if (!this.reviewSql || !this.connectionId) return;
+    if (!this.reviewSql || !this.connectionId || this.runningReview) return;
     const expectedConn = this.reviewSql.target?.connId ?? this.connectionId;
     if (expectedConn && database.selectedConnId !== expectedConn) {
       this.reviewError = 'Active connection changed — switch back to run against the original target.';
       return;
     }
+    if (database.tab?.ranCurrent?.() === false || this.reviewSql.stale || this.connectionId !== expectedConn || this.reviewSql.target?.scope !== this.scopeNode())
+      return void (this.reviewError = 'The database or result changed. Reopen the review from the original result.');
     const sql = this.reviewSql.sql.trim();
+    if (this.engine === 'redis' && !sql.split('\n').some(s => s.trim() && !s.trimStart().startsWith('#')))
+      return void (this.reviewError = 'There are no Redis commands to run. Check the skipped changes.');
     if (!sql) return;
     this.runningReview = true;
-    const tabId = database.tab?.id;
+    const tabId = database.tab?.id, result = this.result, statement = this.statement, engine = this.engine;
     const connId = database.selectedConnId;
     try {
       const scope = this.scopeNode();
@@ -835,8 +821,8 @@ export class EditFlow {
         return;
       }
       const failure = batchFailure(res, batch.atomic);
-      if (failure) return this.reportPartialReview(failure, batch.atomic, sql);
-      const miss = affectedCheck(this.engine, res, batch.atomic, sql);
+      const miss = affectedCheck(engine, res, batch.atomic, sql);
+      if (failure) return this.reportPartialReview(failure, batch.atomic, sql, miss?.unmatched);
       if (miss?.unmatched.length) return this.reportUnmatched(miss.unmatched, miss.unmatchedStmts, sql);
       toasts.success('Applied', 'Statement ran successfully');
       if (connId) {
@@ -844,13 +830,16 @@ export class EditFlow {
         if (/^\s*(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\b/i.test(sql)) database.objects?.invalidateCache?.(connId);
       }
       if (miss?.multi.length) toasts.warn('An edit changed more than one row', `${plural(miss.multi.length, 'UPDATE')} matched several rows — the key may not be unique.`);
-      const rec = reconcileReviewDrafts(this.engine, this.reviewStmtRows?.sql, this.reviewStmtRows?.rows, sql);
+      const rec = reconcileReviewDrafts(engine, this.reviewStmtRows?.sql, this.reviewStmtRows?.rows, sql, this.reviewCovers?.keys());
       const clear = () => this.clearCoveredDrafts(rec.appliedRows ?? undefined, true);
       if (rec.keptRows > 0) {
-        toasts.info('Kept un-applied edits', `${plural(rec.keptRows, 'edited row')} stayed pending because its SQL was modified or removed.`);
+        toasts.info('Kept un-applied edits', `${plural(rec.keptRows, 'edited row')} stayed pending because the statement changed or was skipped.`);
       }
       this.reviewSql = null;
-      if (database.tab?.id !== tabId || database.selectedConnId !== connId) {
+      // Flat Redis results have no primary key to carry skipped drafts through a refresh.
+      if (engine === 'redis' && rec.keptRows) return clear();
+      if (database.tab?.id !== tabId || database.selectedConnId !== connId ||
+          database.tab?.ranCurrent?.() === false || result !== this.result || scope !== this.scopeNode() || statement !== this.statement) {
         clear();
         toasts.info('Applied in another tab', 'Re-run that tab to see the change.');
         return;
@@ -859,7 +848,7 @@ export class EditFlow {
       // the old value); the carry to the new result leaves them out, and they are cleared after it.
       this.applied = new Set([...(this.reviewCovers ?? [])].filter(([r]) => !rec.appliedRows || rec.appliedRows.has(r)).map(([, p]) => p));
       try {
-        await database.runQuery(this.statement ?? undefined, scope, { transient: true, keepOffset: true });
+        await database.runQuery(this.statement ?? undefined, scope, { transient: true, keepOffset: true, maxRows: result?.auto_limited ?? undefined });
       } finally {
         this.applied = null;
         clear();
@@ -883,7 +872,17 @@ export class EditFlow {
    *  index, so a result change invalidates them too — cleared together. */
   resetForResult(): void {
     this.clearSelection();
-    [this.pending, this.undoStack, this.redoStack] = [new Map(), [], []]; this.editing = null; // an open editor's index means another row now (pending-carry parks it first)
+    [this.pending, this.undoStack, this.redoStack] = [new Map(), [], []];
+    this.cancelEdit();
+    // Keep drafts available to copy, but never rebind a modal to a replacement row.
+    untrack(() => {
+      if (this.docEditor) this.docEditor.stale = true;
+      if (this.reviewSql) this.reviewSql.stale = true;
+      if (this.viewer?.edit) {
+        this.viewer.edit = null;
+        this.viewerErr = 'The result changed. Copy your changes and reopen the cell.';
+      }
+    });
   }
 
   readonly allInViewSelected: boolean = $derived(
@@ -1101,11 +1100,11 @@ export class EditFlow {
   // ── Whole-document editor (JSON / Vertical views) ──────────────────────────
   // The full row as one JSON object; Save builds a Mongo updateOne / per-column
   // SQL UPDATE for review. `rowIdx === -1` is the INSERT editor (insertOne / INSERT).
-  docEditor: { rowIdx: number; draft: string; err: string | null } | null = $state(null);
+  docEditor: { rowIdx: number; draft: string; err: string | null; stale?: boolean } | null = $state(null);
 
   openDocEditor(rowIdx: number): void {
     if (!this.result || (rowIdx < 0 ? !this.insert.target : !this.editable)) return;
-    const o: Record<string, unknown> = rowIdx < 0 ? {} : this.rowObject(rowIdx);
+    const o: Record<string, unknown> = rowIdx < 0 ? Object.create(null) : this.rowObject(rowIdx);
     // Template of the shown columns; a single key / Mongo `_id` regenerates.
     const omit = this.engine === 'mongodb' ? ['_id'] : this.editPkCols.length === 1 ? this.editPkCols : [];
     if (rowIdx < 0) for (const c of this.result.columns) if (!omit.includes(c.name)) o[c.name] = null;
@@ -1115,7 +1114,7 @@ export class EditFlow {
   /** Row `rowIdx` as one `{ column: value }` object — the whole document the
    *  editor and the raw viewer show (Mongo values stay Extended JSON). */
   rowObject(rowIdx: number): Record<string, unknown> {
-    const o: Record<string, unknown> = {};
+    const o: Record<string, unknown> = Object.create(null);
     this.result?.columns.forEach((c, i) => (o[c.name] = this.liveRows[rowIdx]?.[i]));
     return o;
   }
@@ -1137,6 +1136,7 @@ export class EditFlow {
 
   saveDocEdit(): void {
     if (!this.docEditor || !this.result) return;
+    if (this.docEditor.stale) return void (this.docEditor.err = 'The result changed. Copy your changes and reopen the document.');
     const { rowIdx } = this.docEditor;
     const ins = this.insert.target;
     let doc: Record<string, unknown>;

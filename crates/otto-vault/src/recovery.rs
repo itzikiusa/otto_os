@@ -551,6 +551,14 @@ impl VaultEngine {
             .map_err(|e| Error::Internal(format!("list recovery directory: {e}")))?
     }
 
+    /// A path can refer to a different file after trash, restore or rename.
+    /// Close its autosave group even when the new bytes happen to match.
+    pub(crate) fn end_autosaves(root: &str, path: &str) {
+        if let Ok(mut revisions) = open_revisions().lock() {
+            revisions.retain(|(r, p), _| r != root || !Path::new(p).starts_with(path));
+        }
+    }
+
     /// Snapshot `before`/`after` for a write that is about to happen (F1).
     ///
     /// Layout: `before` lives content-addressed in `.otto-history/.blobs/<sha>`
@@ -1017,6 +1025,7 @@ impl VaultEngine {
             crate::created_dirs::remove_created(&created);
             return Err(e);
         }
+        Self::end_autosaves(&v.root_path, &dest);
         if !legacy {
             let (parent, name) = Self::text_parent(&v.root_path, &manifest)?;
             rustix::fs::unlinkat(parent, name, AtFlags::empty())

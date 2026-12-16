@@ -224,7 +224,7 @@ test('structured identity keeps one approval, queue and draft across Agents, Hom
   await expect(pane(page, parent)).toBeVisible({ timeout: 30_000 });
   await row(page, id).click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Open beside' }).click();
-  const embedded = page.getByTestId(`thread-pane-${id}`);
+  const embedded = page.getByTestId(`thread-pane-${id}`).filter({ visible: true });
   await expect(embedded).toBeVisible();
   await expect(embedded.getByTestId('pane-view')).toHaveCount(0);
   const thread = page.locator(`[data-testid="runtime-thread-${id}"]:visible`);

@@ -66,7 +66,10 @@ test('scripts/docs/settings persist with the saved request (server-side)', async
   // Settings tab: non-default timeout + redirects off.
   await builderTab(page, 'Settings').click();
   await page.locator('.set-num').fill('12345');
-  await page.locator('.set-row.toggle').first().locator('input[type=checkbox]').uncheck();
+  const redirects = page.getByRole('switch', { name: 'Follow redirects' });
+  await expect(redirects).toBeChecked();
+  await redirects.click();
+  await expect(redirects).not.toBeChecked();
 
   // Save (name prompt; no collections exist → no collection prompt).
   await page.getByRole('button', { name: 'Save', exact: true }).click();
@@ -101,14 +104,13 @@ test('scripts/docs/settings persist with the saved request (server-side)', async
   await page.getByText(name, { exact: true }).first().click();
 
   await expect(urlInput(page)).toHaveValue('https://example.com/durable');
-  await builderTab(page, 'Settings').click();
+  await builderTab(page, 'Settings custom').click();
   await expect(page.locator('.set-num')).toHaveValue('12345');
-  await expect(
-    page.locator('.set-row.toggle').first().locator('input[type=checkbox]'),
-  ).not.toBeChecked();
+  await expect(redirects).toBeVisible();
+  await expect(redirects).not.toBeChecked();
   await builderTab(page, 'Docs').click();
   await expect(page.locator('.docs-edit .cm-content')).toContainText('Durable docs');
-  await builderTab(page, 'Scripts').click();
+  await builderTab(page, 'Scripts 1').click();
   await expect(page.locator('.script-block').first().locator('.cm-content')).toContainText(
     'pm.environment.set',
   );

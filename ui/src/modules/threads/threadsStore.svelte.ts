@@ -424,6 +424,7 @@ class ThreadsStore {
   }
 
   openBeside(id: string, syncRoute = true): void {
+    threadsChrome.zoomedPaneId = null;
     this.newDraftMode = false;
     if (this.paneIds.includes(id)) {
       if (this.paneIds.length === 2) this.layoutMode = 'split';
@@ -447,6 +448,7 @@ class ThreadsStore {
   openGroup(ids: readonly string[]): void {
     const unique = [...new Set(ids)].slice(0, MAX_PANES);
     if (!unique.length) return;
+    threadsChrome.zoomedPaneId = null;
     this.newDraftMode = false;
     this.paneIds = unique;
     this.layoutMode = unique.length === 1 ? 'single' : unique.length === 2 ? 'split' : 'grid';
@@ -483,6 +485,7 @@ class ThreadsStore {
   }
 
   setLayout(mode: ThreadsLayoutMode, candidateIds: readonly string[] = []): void {
+    threadsChrome.zoomedPaneId = null;
     this.layoutMode = mode;
     this.newDraftMode = false;
     if (mode === 'single' && this.paneIds.length > 1) {

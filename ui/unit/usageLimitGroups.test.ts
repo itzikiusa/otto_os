@@ -157,3 +157,47 @@ test('two logins of one provider are told apart by their label', () => {
     ['Codex Default codex login', 'Codex Work'],
   );
 });
+
+test('a stale partial limit reports the known block without presenting old percentages as available', () => {
+  const summary = limitSummary(agyPartial, true, NOW);
+  assert.equal(summary.kind, 'partial');
+  assert.match(summary.text, /Claude and GPT models/);
+  assert.doesNotMatch(summary.text, /%|still available/);
+});
+
+test('an exhausted plan using credits still explains why turns continue when the CLI omits the balance', () => {
+  const row = acct('codex', [win('primary', 'Weekly', 0, 10080)], {
+    credits: { has_credits: true, unlimited: false, balance: null },
+  });
+  const meter = providerMeter([row], 'codex', 1800, NOW)!;
+  assert.ok(meter.lines.some(line => line.includes('now using credits')));
+  assert.ok(meter.lines.every(Boolean));
+});
+
+test('a reset model group is not proof that the model still has quota', () => {
+  const row = acct('agy', [
+    win('spent', 'Claude and GPT models · 5-hour', 0, 300),
+    { ...win('other', 'Gemini Models · Weekly', 85, 10080), reset_since_snapshot: true, used_percent: null, left_percent: null },
+  ]);
+  const summary = limitSummary(row, false, NOW);
+  assert.match(summary.text, /Claude and GPT/);
+  assert.doesNotMatch(summary.text, /still available|new turns wait/);
+  assert.equal(summary.available.length, 0);
+});
+
+test('available credit-backed logins explain why a zero plan allowance is still usable', () => {
+  const row = acct('codex', [win('secondary', 'Weekly', 0, 10080)], {
+    credits: { has_credits: true, unlimited: false, balance: '50' },
+  });
+  const b = limitsBreakdown([row], 1800, NOW);
+  assert.equal(b.atLimit.length, 0);
+  assert.match(b.available[0].detail, /credits/i);
+});
+
+test('a fraction of one percent remaining never reads as 0% left or a 100% used meter', () => {
+  const row = acct('agy', [win('left', 'Gemini Models · Weekly', 0.4, 10080), win('spent', 'Claude and GPT models · Weekly', 0, 10080)]);
+  const meter = providerMeter([row], 'agy', 1800, NOW)!;
+  assert.ok(meter.used < 100);
+  assert.match(meter.lines.join(' '), /<1% left/);
+  assert.match(limitsBreakdown([row], 1800, NOW).available[0].detail, /<1% weekly/);
+});

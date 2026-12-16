@@ -124,24 +124,29 @@
   // A runtime thread's attachments, plan mode and effort levels come from what
   // its agent reports (`MetaResp.runtime_capabilities`), never from its name.
   const stageCaps = $derived(capsOf(null, runtimeBaselineCaps(provider, auth.meta)));
-  const files = new StageAttachments(() => stageCaps, () => runtime && !councilOn);
+  function newAttachments(): StageAttachments {
+    return new StageAttachments(() => stageCaps, () => runtime && !councilOn);
+  }
+  let files = $state(newAttachments());
   const modeSupported = $derived(supportsInteractionMode(provider, auth.meta) && !runtime);
   const planSupported = $derived(runtime && !!stageCaps.plan);
   const takesEffort = $derived(runtime ? (stageCaps.efforts?.length ?? 0) > 0 : terminalTakesEffort(provider, auth.meta, supportsEffortSelection(provider, auth.meta)));
   const planShown = $derived(interactionMode === 'plan' && (modeSupported || planSupported));
   const viewStateArg = $derived({ key: draftKey, hasText: prompt.length > 0 });
-  const stageExtrasByKey = new Map<string, { context: ComposerContext[]; picked: typeof files.picked }>();
+  const stageExtrasByKey = new Map<string, { context: ComposerContext[]; files: StageAttachments }>();
   let hydratedKey = '';
-  $effect(() => {
-    const nextKey = draftKey;
+  $effect(() => hydrateDraft(draftKey));
+  function hydrateDraft(nextKey: string): void {
     if (nextKey !== hydratedKey) {
       const prevKey = hydratedKey;
       // Persist outgoing project draft, @file context chips, and attachments to its own key BEFORE switching (#25).
       if (prevKey) {
         saveTransientComposerDraft(prevKey, untrack(() => prompt));
-        const prevCtx = untrack(() => stageContext), prevPicked = untrack(() => files.picked);
-        if (prevCtx.length || prevPicked.length) stageExtrasByKey.set(prevKey, { context: prevCtx, picked: prevPicked });
-        else stageExtrasByKey.delete(prevKey);
+        // Keep the attachment owner, including any reads still in progress.
+        untrack(() => {
+          if (stageContext.length || files.picked.length || files.pending) stageExtrasByKey.set(prevKey, { context: stageContext, files });
+          else stageExtrasByKey.delete(prevKey);
+        });
       }
       hydratedKey = nextKey;
       const saved = getTransientComposerDraft(nextKey) ?? '';
@@ -149,10 +154,10 @@
       if (prevKey) {
         const extras = stageExtrasByKey.get(nextKey);
         stageContext = extras ? extras.context : [];
-        files.picked = extras ? extras.picked : [];
+        files = extras?.files ?? newAttachments();
       }
     }
-  });
+  }
   $effect(() => {
     const key = draftKey, val = prompt;
     if (key && key === hydratedKey) saveTransientComposerDraft(key, val);
@@ -247,12 +252,23 @@
   }
 
   /** Replace the composer draft and focus it (used by prompt starter chips). */
-  export function setDraft(text: string): void {
+  export function setDraft(text: string, restoreFrom?: string): void {
+    // A failed launch may have moved the stage into its new worktree.
+    // Keep its mentions and attachments together with the retry text.
+    if (restoreFrom && !stageContext.length && !files.pending && !files.picked.length) {
+      const extras = stageExtrasByKey.get(restoreFrom);
+      if (extras) {
+        stageContext = extras.context;
+        files = extras.files;
+        stageExtrasByKey.delete(restoreFrom);
+      }
+    }
     prompt = text;
     focus(true);
   }
 
   function handleDropFiles(dropped: File[]): void {
+    if (busy) return;
     if (!files.can.images) {
       ownError = `${harnessLabel(provider)} takes no file attachments here.`;
       return;
@@ -268,7 +284,7 @@
   }
 
   async function run(o: { withPrompt: boolean; message: string; titleSeed: string; raw: boolean; access?: RuntimeAccessMode; background: boolean }): Promise<boolean> {
-    if (busy) return false;
+    if (busy || files.pending) return false;
     const readiness = providerReadiness(provider);
     if (!provider || !readiness.available) {
       toasts.error(`Couldn’t start ${harnessLabel(provider)}`, readiness.message);
@@ -310,7 +326,7 @@
   }
 
   async function launch(withPrompt: boolean, overridePrompt?: string, background = false): Promise<void> {
-    if (busy) return;
+    if (busy || files.pending) return;
     const rawPrompt = overridePrompt ?? (withPrompt ? prompt.trim() : '');
     // A flow preset's shortcut is sent as typed, never read as a built-in.
     const slash = withPrompt && overridePrompt === undefined && !isFlowCommand(rawPrompt, flowSlash) ? parseInteractiveSlashInput(rawPrompt) : null;
@@ -337,11 +353,11 @@
       }
       case 'set-mode':
         interactionMode = slash.mode;
-        if (slash.prompt) await launch(true, slash.prompt);
+        if (slash.prompt) await launch(true, slash.prompt, background);
         else prompt = '';
         return;
       case 'send-prompt':
-        return launch(true, slash.prompt);
+        return launch(true, slash.prompt, background);
     }
     const rawTrimmed = rawPrompt.trim();
     if (withPrompt && !rawTrimmed && files.list.length === 0 && stageContext.length === 0) {
@@ -574,13 +590,13 @@
       type="button"
       class="nt-send"
       class:ask={asking}
-      aria-label={busy ? 'Starting thread' : flowActive ? 'Launch flow' : asking ? `Ask ${council.seats.length} agents` : 'Start thread'}
+      aria-label={files.pending ? 'Reading attachments' : busy ? 'Starting thread' : flowActive ? 'Launch flow' : asking ? `Ask ${council.seats.length} agents` : 'Start thread'}
       title={flowActive ? 'Launch the flow (↵)' : asking ? 'Ask every agent (↵) — ⌘↵ starts them in the background' : 'Start thread (↵) — ⌘↵ with no text opens an empty one'}
       data-testid="new-thread-send-btn"
-      disabled={busy || (!prompt.trim() && stageContext.length === 0 && files.list.length === 0)}
+      disabled={busy || !!files.pending || (!prompt.trim() && stageContext.length === 0 && files.list.length === 0)}
       onclick={() => void launch(true)}
     >
-      {#if busy}
+      {#if busy || files.pending}
         <span class="spinner" aria-hidden="true"></span>
       {:else if asking}
         Ask {council.seats.length}

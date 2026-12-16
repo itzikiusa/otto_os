@@ -287,11 +287,15 @@
       const tasks: Promise<void>[] = [load(true)];
       if (activeTab === 'describe') tasks.push(loadDescribe(true));
       else {
+        describeAbort?.abort();
+        describeLoading = false;
         describeLoaded = false;
         describeError = '';
       }
       if (activeTab === 'events') tasks.push(loadEvents(true));
       else {
+        eventsAbort?.abort();
+        eventsLoading = false;
         eventsLoaded = false;
         eventsError = '';
       }

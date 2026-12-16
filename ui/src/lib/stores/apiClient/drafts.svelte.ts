@@ -11,7 +11,7 @@ import { forDuplicate, unmaskHistory } from '../../api/apiSecretShapes';
 import type { ApiHistoryEntry, ApiKeyVal, ApiRequest, ExecuteApiReq, Id, UpsertApiRequestReq } from '../../api/types';
 import type { ApiClientStore } from '../apiClient.svelte';
 import {
-  blankDraft, defaultSettings, draftToExtras, extrasToDraft, FULL_REQUESTS_MAX, historyResponse, requestItem, type ApiDraft,
+  blankDraft, defaultSettings, draftToExtras, extrasToDraft, FULL_REQUESTS_MAX, hasDraftInput, historyResponse, requestItem, type ApiDraft,
 } from './model';
 import { RESTORE_SAVED_BODY_REASON } from './tabs.svelte';
 import { newId } from '../../id';
@@ -31,8 +31,12 @@ export type DraftsHost = Pick<
   | 'wsId'
 >;
 
+// extrasToDraft copies this template. Avoid generating a tab id per dirty check.
+const extrasBase = blankDraft();
+
 export class ApiDrafts {
   private fullInflight = new Map<Id, Promise<ApiRequest | null>>();
+  private refreshing = new Map<Id, symbol>();
   /** Generation counter so a slow fetch for click A never overrides a newer click B (UX #79). */
   private openGen = 0;
   /** tabId → environment id recorded when the history entry originally ran
@@ -61,16 +65,38 @@ export class ApiDrafts {
     return true;
   }
 
+  private revision(id: Id): string | undefined {
+    return this.host.requests.find(row => row.id === id)?.updated_at;
+  }
+
   async fetchChangedRequestBody(base: string, id: Id, onError: () => void): Promise<void> {
-    const known = this.host.fullRequests.get(id);
+    const known = this.host.fullRequests.get(id), start = this.revision(id);
+    const token = Symbol();
+    this.refreshing.set(id, token);
+    const current = () => this.host.base() === base && this.refreshing.get(id) === token && this.revision(id) === start;
     try {
-      const r = await api.get<ApiRequest>(`${base}/requests/${encodeURIComponent(id)}`);
-      if (this.host.base() !== base) return;
-      if (known && known.updated_at === r.updated_at) return;
+      const r = await api.get<ApiRequest>(`${base}/requests/${encodeURIComponent(id)}`, undefined, { noDedupe: true });
+      if (!current() || (known && known.updated_at === r.updated_at)) return;
       this.upsertRequest(r);
     } catch {
-      onError();
+      if (current()) onError();
+    } finally {
+      if (this.refreshing.get(id) === token) this.refreshing.delete(id);
     }
+  }
+
+  /** Reconcile a fresh summary snapshot even when no change event arrived
+   *  (e.g. reconnect). Never reuse an older revision for a later open/edit. */
+  reconcileSummaries(): void {
+    const revisions = new Map(this.host.requests.map(r => [r.id, r.updated_at]));
+    const next = new Map(this.host.fullRequests);
+    for (const [id, full] of next) {
+      if (!revisions.has(id) || full.updated_at !== revisions.get(id)) next.delete(id);
+    }
+    if (next.size !== this.host.fullRequests.size) this.host.fullRequests = next;
+    const linked = [...this.host.tabSet.tabs.map(t => t.requestId), ...this.fullInflight.keys(), ...this.refreshing.keys()];
+    const missing = new Set(linked.filter(id => id && !revisions.has(id)));
+    for (const id of missing) if (id) this.dropRequest(id);
   }
 
   /** Hydrate open tabs' saved rows and auto-restore clean >200 KB bodies
@@ -116,30 +142,6 @@ export class ApiDrafts {
       await this.fetchChangedRequestBody(base, changedIds[0], onError);
     } else if (changedIds.length > 0) {
       await loadRequests();
-      if (this.host.base() !== base) return;
-      await this.syncOpenRequestBodies(base, changedIds, onError);
-    }
-  }
-
-  async syncOpenRequestBodies(base: string, ids: readonly Id[], onError: () => void): Promise<void> {
-    const openIds = new Set(this.host.tabSet.tabs.map((t) => t.requestId).filter((id): id is Id => !!id));
-    const revById = new Map(this.host.requests.map((r) => [r.id, r.updated_at]));
-    const toFetch: Id[] = [];
-    const toEvict: Id[] = [];
-    for (const id of ids) {
-      const known = this.host.fullRequests.get(id);
-      const rev = revById.get(id);
-      if (known && rev && known.updated_at === rev) continue;
-      if (openIds.has(id)) toFetch.push(id);
-      else if (known) toEvict.push(id);
-    }
-    if (toEvict.length > 0) {
-      const next = new Map(this.host.fullRequests);
-      for (const id of toEvict) next.delete(id);
-      this.host.fullRequests = next;
-    }
-    if (toFetch.length > 0) {
-      await Promise.all(toFetch.map((id) => this.fetchChangedRequestBody(base, id, onError)));
     }
   }
 
@@ -153,12 +155,53 @@ export class ApiDrafts {
     if (tabId) this.historyEnvs.delete(tabId);
   }
 
+  private saves = new Map<string, Promise<ApiRequest | null>>();
+  private writes = new Map<Id, Set<symbol>>();
+
+  /** A completed delete revokes outstanding PATCH responses for that row. */
+  beginWrite(id: Id): () => boolean {
+    const token = Symbol();
+    const active = this.writes.get(id) ?? new Set<symbol>();
+    active.add(token);
+    this.writes.set(id, active);
+    return () => {
+      if (this.writes.get(id) !== active) return false;
+      active.delete(token);
+      if (!active.size) this.writes.delete(id);
+      return true;
+    };
+  }
+
   /** Persist the current draft into a collection. Returns the saved request. */
   async saveDraft(name: string, collectionId: Id | null): Promise<ApiRequest | null> {
     const d = this.host.draft;
     const issue = this.host.replayIssue(d);
-    if (issue) { toasts.error('Incomplete history request', issue); return null; }
+    if (issue) { toasts.error('Incomplete request', issue); return null; }
     const wid = this.host.wsId(), tabId = d.tabId;
+    // ⌘S remains usable during a PATCH. Serialize this tab's snapshots, so
+    // the daemon writes them in edit order, including after a tab switch.
+    const key = tabId && wid ? JSON.stringify([wid, tabId]) : '';
+    const previous = this.saves.get(key);
+    const persist = async () => {
+      let requestId = d.requestId;
+      if (previous) {
+        const prior = await previous;
+        const tab = this.host.tabSet.tabs.find(t => t.tabId === tabId);
+        requestId ??= prior?.id ?? null;
+        if (!tab || this.host.wsId() !== wid || tab.requestId !== requestId) return null;
+      }
+      return this.persistDraft(d, name, collectionId, requestId);
+    };
+    if (!key) return persist();
+    const pending = persist();
+    this.saves.set(key, pending);
+    try { return await pending; }
+    finally { if (this.saves.get(key) === pending) this.saves.delete(key); }
+  }
+
+  private async persistDraft(d: ApiDraft, name: string, collectionId: Id | null, requestId: Id | null): Promise<ApiRequest | null> {
+    const wid = this.host.wsId(), tabId = d.tabId;
+    const submittedName = d.name;
     const submittedAuth = JSON.stringify(d.auth);
     const body: UpsertApiRequestReq = {
       collection_id: collectionId,
@@ -175,7 +218,7 @@ export class ApiDrafts {
       // the request now — a reload no longer discards them.
       extras: draftToExtras(d),
     };
-    const saved = await this.host.saveRequest(body, d.requestId ?? undefined);
+    const saved = await this.host.saveRequest(body, requestId ?? undefined);
     if (saved) {
       // Re-adopt the SAVED auth: secret members the daemon just moved to the
       // Keychain come back as `$secret` markers, and the builder shows them
@@ -184,7 +227,8 @@ export class ApiDrafts {
       const index = this.host.tabSet.tabs.findIndex(t => t.tabId === tabId);
       if (index >= 0) {
         const current = this.host.tabSet.tabs[index];
-        this.host.tabSet.tabs[index] = { ...current, requestId: saved.id, name: saved.name,
+        this.host.tabSet.tabs[index] = { ...current, requestId: saved.id,
+          name: current.name === submittedName ? saved.name : current.name,
           auth: JSON.stringify(current.auth) === submittedAuth ? {...saved.auth} : current.auth };
         this.host.tabSet.persist();
       }
@@ -228,8 +272,7 @@ export class ApiDrafts {
     }
     // A tab with a send in flight is never repurposed — its result has a home.
     // Nor is one whose saved row isn't loaded yet (its dirtiness is unknown).
-    const unknown = !!this.host.draft.requestId && !this.host.fullRequests.has(this.host.draft.requestId);
-    if (unknown || this.isDirty(this.host.draft) || this.host.tabSet.slot(this.host.draft.tabId)?.sending) {
+    if (this.isDirty(this.host.draft, 'discard') || this.host.tabSet.slot(this.host.draft.tabId)?.sending) {
       this.host.tabSet.openTab(d);
       return;
     }
@@ -263,6 +306,9 @@ export class ApiDrafts {
     ));
   }
 
+  /** Choosing a history row supersedes a pending collection open. */
+  cancelOpen(): void { this.openGen++; }
+
   /** Open a saved request by id: its full row is fetched (or reused from
    *  `fullRequests`) first; a tab already showing it is focused at once. */
   async openRequest(id: Id): Promise<boolean> {
@@ -273,8 +319,9 @@ export class ApiDrafts {
       return true;
     }
     const wid = this.host.wsId();
+    const owner = this.host.draft;
     const full = await this.ensureRequest(id);
-    if (!full || this.host.wsId() !== wid || gen !== this.openGen) return false;
+    if (!full || this.host.wsId() !== wid || gen !== this.openGen || this.host.draft !== owner) return false;
     this.loadRequestIntoDraft(full);
     return true;
   }
@@ -288,17 +335,29 @@ export class ApiDrafts {
     if (!base) return null;
     let p = this.fullInflight.get(id);
     if (!p) {
+      const start = this.revision(id);
       p = api
         .get<ApiRequest>(`${base}/requests/${encodeURIComponent(id)}`)
         .then((r) => {
-          if (this.host.base() === base) this.cacheFull(r);
+          if (this.host.base() !== base) return null;
+          // A write or deletion can settle before an older hydration GET.
+          if (this.fullInflight.get(id) !== p) return this.host.fullRequests.get(id) ?? null;
+          // A newer summary can arrive before this full-row read completes.
+          const latest = this.revision(id);
+          if (latest !== start && latest !== r.updated_at) {
+            this.fullInflight.delete(id);
+            return this.ensureRequest(id);
+          }
+          this.cacheFull(r);
           return r;
         })
         .catch((e: unknown) => {
+          if (this.host.base() !== base) return null;
+          if (this.fullInflight.get(id) !== p) return this.host.fullRequests.get(id) ?? null;
           toasts.error('Couldn’t open the saved request', loadErrorText(e));
           return null;
         })
-        .finally(() => this.fullInflight.delete(id));
+        .finally(() => { if (this.fullInflight.get(id) === p) this.fullInflight.delete(id); });
       this.fullInflight.set(id, p);
     }
     return p;
@@ -307,6 +366,7 @@ export class ApiDrafts {
   /** Cache a full row; beyond FULL_REQUESTS_MAX the oldest entries not open
    *  in a tab are dropped. */
   cacheFull(r: ApiRequest): void {
+    this.fullInflight.delete(r.id);
     const next = new Map(this.host.fullRequests);
     next.delete(r.id);
     next.set(r.id, r);
@@ -322,6 +382,7 @@ export class ApiDrafts {
 
   /** A saved (or re-fetched) full request: cache it and patch its tree row. */
   upsertRequest(r: ApiRequest): void {
+    this.refreshing.delete(r.id);
     this.cacheFull(r);
     const item = requestItem(r);
     this.host.requests = this.host.requests.some((x) => x.id === r.id)
@@ -330,6 +391,19 @@ export class ApiDrafts {
   }
 
   dropRequest(id: Id): void {
+    this.writes.delete(id);
+    this.refreshing.delete(id);
+    this.fullInflight.delete(id);
+    // Any tab, including one in the background, can lose its saved row.
+    const tabs = this.host.tabSet;
+    if (tabs.tabs.some(t => t.requestId === id)) {
+      tabs.tabs = tabs.tabs.map(t => {
+        if (t.requestId !== id) return t;
+        const { blanked: _, ...copy } = forDuplicate(t);
+        return { ...copy, requestId: null };
+      });
+      tabs.persist();
+    }
     this.host.requests = this.host.requests.filter((r) => r.id !== id);
     if (this.host.fullRequests.has(id)) {
       const next = new Map(this.host.fullRequests);
@@ -341,18 +415,15 @@ export class ApiDrafts {
   /** True when a tab's draft differs from its saved request (or is a
    * non-empty unsaved draft) — includes the extras fields (scripts / docs /
    * settings / GraphQL variables / transport). Drives the tab's unsaved dot. */
-  isDirty(d: ApiDraft): boolean {
+  isDirty(d: ApiDraft, intent?: 'discard'): boolean {
     const saved = d.requestId ? this.host.fullRequests.get(d.requestId) : undefined;
-    // Saved row not fetched yet (a restored tab, loading): not dirty for the
-    // dot — `placeDraft` treats it as dirty so it never reuses the tab.
-    if (d.requestId && !saved && this.host.requests.some((r) => r.id === d.requestId)) return false;
-    if (!saved) {
-      // Unsaved draft: dirty once anything meaningful was entered.
-      return Boolean(
-        d.url.trim() || d.body.trim() || d.headers.length || d.query.length ||
-        d.auth.type !== 'none' || Object.keys(draftToExtras(d)).length > 1,
-      );
+    // A restored tab may contain edits while its saved row is unavailable.
+    // Protect it before replacement or close, but wait to show a dirty dot.
+    if (d.requestId && !saved) {
+      if (intent === 'discard') return true;
+      if (this.host.requests.some((r) => r.id === d.requestId)) return false;
     }
+    if (!saved) return hasDraftInput(d);
     // Fast-path scalar checks first before any JSON.stringify allocation.
     if (
       (d.name.trim() !== '' && d.name !== saved.name) ||
@@ -384,7 +455,8 @@ export class ApiDrafts {
       kvDiff(d.headers, saved.headers) ||
       kvDiff(d.query, saved.query) ||
       JSON.stringify(d.auth) !== JSON.stringify(saved.auth) ||
-      JSON.stringify(draftToExtras(d)) !== JSON.stringify(saved.extras ?? { v: 1 })
+      // Compare only editable fields, with defaults and key order normalized.
+      JSON.stringify(draftToExtras(d)) !== JSON.stringify(draftToExtras(extrasToDraft(extrasBase, saved.extras)))
     );
   }
 
@@ -393,7 +465,7 @@ export class ApiDrafts {
    *  saved request the entry ran (by `request_id`, else the one saved request
    *  with the same method + URL), otherwise blanked with a re-enter hint —
    *  the mask itself is never sent as a credential. */
-  async loadHistoryIntoDraft(h: ApiHistoryEntry): Promise<void> {
+  async loadHistoryIntoDraft(h: ApiHistoryEntry, current?: () => boolean): Promise<void> {
     const snap = (h.request ?? {}) as Partial<ExecuteApiReq> & {
       request_id?: Id | null;
       source?: unknown;
@@ -416,7 +488,8 @@ export class ApiDrafts {
     }
     const wid = this.host.wsId();
     const saved = savedId ? (await this.ensureRequest(savedId)) ?? undefined : undefined;
-    if (this.host.wsId() !== wid) return;
+    // Resolving the original request is a second, asynchronous part of selection.
+    if (this.host.wsId() !== wid || (current && !current())) return;
     const un = unmaskHistory(
       { auth: snap.auth ?? { type: 'none' }, headers: snap.headers ?? [], query: snap.query ?? [] },
       saved,

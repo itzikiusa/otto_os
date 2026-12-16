@@ -337,3 +337,85 @@ test('reveal opens the database and folder down to a table (C-335 Locate)', asyn
   assert.equal(await found, true);
   assert.deepEqual([...host.expanded].sort(), ['db:a', 'db:a/folder:tables']);
 });
+
+function queryStrip() {
+  const approval = deferred<boolean>();
+  const closes: string[] = [];
+  const a = { uid: 'a', name: 'A', statement: 'SELECT mine', savedBase: 'SELECT base', savedQueryId: 'q1',
+    mode: 'visual', builder: { v: 1, sql: 'SELECT mine' }, continue_on_error: true };
+  const b = { ...a, uid: 'b', name: 'B' };
+  const database: any = { tabs: [a, b], tab: a, selectedConnId: 'one', livePendingEdits: 0,
+    newTab: (statement: string) => { database.tab = { statement }; }, switchTab() {},
+    closeAllTabs: () => closes.push('all'), closeOtherTabs: () => closes.push('others'),
+    closeTabsToRight: () => closes.push('right'), closeTab: () => closes.push('one') };
+  let closed: unknown;
+  const ctx = componentFunctions(new URL('../src/modules/database/QueryEditor.svelte', import.meta.url),
+    ['pendingEditsFor', 'unappliedEdits', 'okToDiscard', 'rememberClosed', 'reopenClosedTab', 'closeTabAt',
+      'closeOthersAt', 'closeAll', 'closeRightAt', 'closeGroup'], {
+      database, isSavedDirty: () => true, parkedEditCount: () => 0, discardConfirmPrompt,
+      pushClosedTabs: (_: string, tabs: unknown[]) => { closed = tabs[0]; }, popClosedTab: () => closed,
+      confirmer: { ask: () => approval.promise },
+    });
+  return { ctx, approval, a, b, database, closes };
+}
+
+test('QueryEditor close all cannot discard the replacement connection after approval', async () => {
+  const h = queryStrip();
+  const close = h.ctx.closeAll();
+  h.database.selectedConnId = 'two';
+  h.database.tabs = [{ ...h.a, uid: 'other' }];
+  h.approval.resolve(true);
+  await close;
+  assert.deepEqual(h.closes, []);
+});
+
+test('QueryEditor close others and close right cannot include an unreviewed new tab', async () => {
+  for (const action of ['closeOthersAt', 'closeRightAt']) {
+    const h = queryStrip();
+    const close = h.ctx[action](0);
+    h.database.tabs.push({ ...h.a, uid: 'extra' });
+    h.approval.resolve(true);
+    await close;
+    assert.deepEqual(h.closes, []);
+  }
+});
+
+test('QueryEditor an unchanged close still reopens with the saved base, canvas and batch setting', async () => {
+  const h = queryStrip();
+  h.approval.resolve(true);
+  await h.ctx.closeTabAt(0);
+  assert.deepEqual(h.closes, ['one']);
+  h.ctx.reopenClosedTab();
+  assert.equal(h.database.tab.savedBase, h.a.savedBase);
+  assert.equal(h.database.tab.mode, 'visual');
+  assert.equal(h.database.tab.builder.sql, h.a.statement);
+  assert.equal(h.database.tab.continue_on_error, true);
+});
+
+test('QueryEditor Esc dismisses shortcuts before cancelling a running query', () => {
+  let stops = 0;
+  const h = componentFunctions(new URL('../src/modules/database/QueryEditor.svelte', import.meta.url), ['handleShortcut'],
+    { tab: { running: true }, shortcutsOpen: true, kbdWrapEl: null, rootEl: null, database: { abortQuery: () => { stops++; } } });
+  h.handleShortcut({ key: 'Escape', preventDefault() {} });
+  assert.equal(stops, 0);
+  assert.equal(h.shortcutsOpen, false);
+  h.handleShortcut({ key: 'Escape', preventDefault() {} });
+  assert.equal(stops, 1);
+});
+
+test('QueryEditor a save bar opened on A cannot rename B or fork B with A’s title', async () => {
+  const calls: string[] = [];
+  const ctx = componentFunctions(new URL('../src/modules/database/QueryEditor.svelte', import.meta.url),
+    ['openSave', 'confirmSave', 'confirmSaveAsNew'], {
+      database: { saveActiveTab: (name: string) => calls.push(name), saveQuery: (name: string) => calls.push(name) },
+      savePending: false, saving: false, saveName: '', tab: { name: 'Orders', statement: 'SELECT 1' },
+      savedLinked: true, tick: async () => {},
+    });
+  for (const action of ['confirmSave', 'confirmSaveAsNew']) {
+    ctx.tab = { name: 'Orders', statement: 'SELECT 1' };
+    await ctx.openSave();
+    ctx.tab = { name: 'Products', statement: 'SELECT 2' };
+    await ctx[action]();
+    assert.deepEqual(calls, []);
+  }
+});

@@ -57,6 +57,8 @@ export class TerminalTouch {
     const g = this.gesture;
     if (!g || g.pointerId !== p.pointerId) return;
     if (g.held) {
+      g.clientX = p.clientX;
+      g.clientY = p.clientY;
       this.actions.hold?.(p.clientX, p.clientY, true);
       return;
     }
@@ -76,6 +78,9 @@ export class TerminalTouch {
   end(p: TouchPoint): void {
     const g = this.gesture;
     if (!g || g.pointerId !== p.pointerId) return;
+    // The last movement may be coalesced into pointerup. A short swipe
+    // with no intervening pointermove is still a drag, never a link tap.
+    if (p.clientX !== g.clientX || p.clientY !== g.clientY) this.move(p);
     this.gesture = null;
     this.clearHold();
     if (g.held) return;
@@ -120,9 +125,10 @@ export class TerminalTouch {
 
 /** Map touch movement to scrollback or the active terminal application. */
 /** The buffer cell under a point: 1-based column, 0-based buffer row. */
-function cellAt(term: Terminal, x: number, y: number): { col: number; row: number } | null {
+function cellAt(term: Terminal, x: number, y: number, extend = false): { col: number; row: number } | null {
   const box = term.element?.querySelector('.xterm-screen')?.getBoundingClientRect();
-  if (!box || !term.rows || !term.cols) return null;
+  if (!box || !box.width || !box.height || !term.rows || !term.cols) return null;
+  if (!extend && (x < box.left || x >= box.left + box.width || y < box.top || y >= box.top + box.height)) return null;
   const clamp = (v: number, n: number): number => Math.min(n - 1, Math.max(0, Math.floor(v * n)));
   return { col: clamp((x - box.left) / box.width, term.cols) + 1, row: term.buffer.active.viewportY + clamp((y - box.top) / box.height, term.rows) };
 }
@@ -146,7 +152,7 @@ function prefersReducedMotion(): boolean {
  *  opens it — touch sends no mouse click to xterm's link layer. */
 export function createTerminalTouch(getTerminal: () => Terminal | null | undefined, readOnly: () => boolean, openLink?: (col: number, row: number) => boolean): TerminalTouch {
   let touchScrollAccum = 0;
-  let anchor = 0;
+  let anchor: number | null = null;
   let cachedTerm: Terminal | null = null;
   let cachedRows = 0;
   let cachedLineHeight = 0;
@@ -174,7 +180,8 @@ export function createTerminalTouch(getTerminal: () => Terminal | null | undefin
   return new TerminalTouch({
     reset: () => {
       touchScrollAccum = 0;
-      cachedLineHeightAt = 0;
+      anchor = null;
+      cachedTerm = null;
     },
     tap: (x, y) => {
       const term = getTerminal();
@@ -184,10 +191,11 @@ export function createTerminalTouch(getTerminal: () => Terminal | null | undefin
     },
     hold: (x, y, extend) => {
       const term = getTerminal();
-      const cell = term ? cellAt(term, x, y) : null;
+      const cell = term ? cellAt(term, x, y, extend) : null;
       if (!term || !cell) return;
       const row = cell.row;
       if (!extend) anchor = row;
+      if (anchor === null) return;
       term.selectLines(Math.min(anchor, row), Math.max(anchor, row));
     },
     canCoast: () => {

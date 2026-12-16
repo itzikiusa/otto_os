@@ -19,6 +19,7 @@ import type {
 import type { BadgeTone } from '../../lib/status';
 import { formatBytes } from '../../lib/metric-format.ts';
 import {
+  clampLogLineText,
   filterIndexedContainers,
   findLongestOverlapLinear,
   indexContainers,
@@ -586,7 +587,7 @@ export function extractIncrementalLogLines(
     const seenAtLastTs = new Map<string, number>();
     for (const l of boundarySuffix) {
       if (l.timestamp === lastExistingTs) {
-        const k = `${l.stream}\0${l.text}`;
+        const k = `${l.stream}\0${clampLogLineText(l.text).text}`;
         seenAtLastTs.set(k, (seenAtLastTs.get(k) ?? 0) + 1);
       }
     }
@@ -594,7 +595,7 @@ export function extractIncrementalLogLines(
     for (const line of incoming) {
       if (line.timestamp && line.timestamp < lastExistingTs) continue;
       if (line.timestamp === lastExistingTs) {
-        const k = `${line.stream}\0${line.text}`;
+        const k = `${line.stream}\0${clampLogLineText(line.text).text}`;
         const rem = seenAtLastTs.get(k) ?? 0;
         if (rem > 0) {
           seenAtLastTs.set(k, rem - 1);

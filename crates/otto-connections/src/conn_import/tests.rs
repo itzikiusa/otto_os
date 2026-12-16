@@ -8,6 +8,72 @@ use serde_json::json;
 // --- parse_jdbc_url ---------------------------------------------------------
 
 #[test]
+fn dbeaver_url_fallback_uses_engine_scheme_only() {
+    let (rows, _) = parse_dbeaver(
+        r#"{"connections":{"c":{"configuration":{"url":"jdbc:postgresql://redis.example.test/mysql"}}}}"#,
+    );
+    assert_eq!(rows[0].kind, Some(ConnectionKind::Postgres));
+}
+
+#[test]
+fn dbeaver_merges_missing_endpoint_parts_without_overwriting_explicit_ones() {
+    let (rows, _) = parse_dbeaver(
+        r#"{"connections":{"c":{"provider":"mysql","configuration":{"host":"db","url":"jdbc:mysql://db:3307/main"}}}}"#,
+    );
+    assert_eq!(rows[0].params, json!({"host":"db","port":3307,"db":"main"}));
+    let (rows, _) = parse_dbeaver(
+        r#"{"connections":{"c":{"provider":"mysql","configuration":{"port":"3308","database":"preferred","url":"jdbc:mysql://db:3307/main"}}}}"#,
+    );
+    assert_eq!(
+        rows[0].params,
+        json!({"host":"db","port":3308,"db":"preferred"})
+    );
+}
+
+#[test]
+fn nosqlbooster_encodes_mongo_uri_components() {
+    let (rows, _) = parse_nosqlbooster(
+        r#"{"connections":[{"uri":{"hosts":[{"host":"db"}],"database":"sales&ops","options":{"appName":"one & two"}}}]}"#,
+    );
+    assert_eq!(
+        rows[0].params["conn_string"],
+        "mongodb://db/sales%26ops?appName=one%20%26%20two"
+    );
+}
+
+#[test]
+fn nosqlbooster_brackets_ipv6_once_before_adding_the_port() {
+    let (rows, _) = parse_nosqlbooster(
+        r#"{"connections":[{"uri":{"hosts":[{"host":"::1","port":27017},{"host":"[::2]","port":27018}]}}]}"#,
+    );
+    assert_eq!(
+        rows[0].params["conn_string"],
+        "mongodb://[::1]:27017,[::2]:27018/"
+    );
+}
+
+#[test]
+fn datagrip_uses_jdbc_username_when_local_file_is_missing() {
+    let xml = r#"<data-source uuid="c"><jdbc-url>jdbc:postgresql://analyst@db/app</jdbc-url></data-source>"#;
+    let mut local = DatagripLocal::default();
+    let (rows, _) = parse_datagrip(xml, &local);
+    assert_eq!(rows[0].params["user"], "analyst");
+    assert!(rows[0].needs_password);
+    local.users.insert("c".into(), "writer".into());
+    let (rows, _) = parse_datagrip(xml, &local);
+    assert_eq!(rows[0].params["user"], "writer");
+}
+
+#[test]
+fn dbeaver_generic_provider_can_identify_a_supported_jdbc_driver() {
+    let (rows, _) = parse_dbeaver(
+        r#"{"connections":{"db":{"provider":"generic","driver":"redis","configuration":{"url":"jdbc:redis://db:6380/3"}}}}"#,
+    );
+    assert_eq!(rows[0].kind, Some(ConnectionKind::Redis));
+    assert_eq!(rows[0].params["db"], "3");
+}
+
+#[test]
 fn jdbc_mysql_full() {
     let j = parse_jdbc_url("jdbc:mysql://db.example.com:3306/appdb?useSSL=true").unwrap();
     assert_eq!(j.scheme, "mysql");
@@ -786,6 +852,18 @@ fn seven_kinds() -> Vec<crate::conn_export::ExportProfile> {
 }
 
 #[test]
+fn otto_profile_name_does_not_select_the_navicat_parser() {
+    for format in ["json", "csv"] {
+        let mut profile = export_profile("mysql", json!({"host":"db.example.test"}));
+        profile.record["name"] = json!("<Connections> staging");
+        let exported = crate::conn_export::render(format, vec![profile], false).unwrap();
+        let scan = parse_import_file(&exported.files[0].content);
+        assert_eq!(scan.source, ImportSource::Otto);
+        assert_eq!(scan.connections[0].name, "<Connections> staging");
+    }
+}
+
+#[test]
 fn otto_json_and_csv_exports_import_back_with_passwords_as_secrets() {
     for format in ["json", "csv"] {
         let profiles = seven_kinds();
@@ -974,4 +1052,29 @@ fn an_unreadable_config_is_a_warning_not_an_empty_tool() {
         scan.warnings
     );
     assert!(missing.warnings.is_empty());
+}
+
+#[test]
+fn imported_ports_must_be_whole_and_in_range() {
+    for value in [
+        json!("70000"),
+        json!(22.5),
+        json!("NaN"),
+        json!(-1),
+        json!("0"),
+    ] {
+        assert_eq!(json_port(Some(&value)), None);
+    }
+    assert_eq!(json_port(Some(&json!("65535.0"))), Some(65535));
+}
+
+#[test]
+fn malformed_otto_csv_records_are_reported_alongside_valid_profiles() {
+    let scan = parse_import_file(
+        "record_json\n\"{\"\"kind\"\":\"\"ssh\"\",\"\"name\"\":\"\"kept\"\"}\"\ntruncated\n",
+    );
+    assert_eq!(scan.connections.len(), 1);
+    assert_eq!(scan.connections[0].name, "kept");
+    assert_eq!(scan.warnings.len(), 1);
+    assert!(scan.warnings[0].contains("record 3"));
 }

@@ -166,10 +166,13 @@
   }
 
   function isActive(r: SkillEval): boolean {
-    return (
-      r.status === 'running' ||
-      r.iterations.some((it) => it.status !== 'done' && it.status !== 'error')
-    );
+    // Abandoned iterations retain their last phase. A validation retry
+    // changes the parent run back to running in the same transaction.
+    return r.status === 'running';
+  }
+
+  function canRetry(it: EvalIteration): boolean {
+    return !!it.worktree_path && (run?.status === 'done' || run?.status === 'error') && !retrying.size;
   }
 
   async function poll(id = evalId): Promise<boolean> {
@@ -232,10 +235,9 @@
     cancelling = true;
     try {
       const r = await skillsEvalApi.cancel(run.id);
-      run = r;
-      lastSig = runSignature(r);
-      onupdate?.(r);
-      toasts.info('Evaluation stopped');
+      if (disposed) return;
+      applySnapshot(r, ++nextSnapshotSeq);
+      toasts.info(r.status === 'cancelled' ? 'Evaluation stopped' : 'Evaluation already finished');
     } catch (e) {
       toastError('Couldn’t stop the evaluation', e);
     } finally {
@@ -267,15 +269,13 @@
 
   // --- per-validation retry -------------------------------------------------
   async function retry(it: EvalIteration, index: number): Promise<void> {
-    if (!run) return;
+    if (!run || !canRetry(it)) return;
     const key = `${it.id}:${index}`;
-    if (retrying.has(key)) return;
     retrying = new Set(retrying).add(key);
     try {
       const r = await skillsEvalApi.retryValidation(run.id, it.id, index);
-      run = r;
-      lastSig = runSignature(r);
-      onupdate?.(r);
+      if (disposed) return;
+      applySnapshot(r, ++nextSnapshotSeq);
       toasts.info('Re-running validation…');
     } catch (e) {
       toastError('Couldn’t re-run the validation', e);
@@ -596,7 +596,7 @@
                     {openTerminals.has(a.session_id ?? '') ? 'Hide session' : 'Open session'}
                   </button>
                 {/if}
-                <button class="btn small ghost" disabled={retrying.has(rk)} onclick={() => retry(it, ai)} title="Re-run this validation">
+                <button class="btn small ghost" disabled={!canRetry(it)} onclick={() => retry(it, ai)} title="Re-run this validation">
                   {retrying.has(rk) ? 'Re-running…' : 'Re-run'}
                 </button>
                 {#if a.findings.length > 0}
