@@ -391,8 +391,11 @@ for (const width of [375, 1440]) {
     await expect(page).toHaveURL(/#\/insights\/health$/);
     await expect(page.getByRole('tab', { name: 'Health' })).toHaveAttribute('aria-selected', 'true');
     const support = page.getByRole('button', { name: 'Download support bundle' });
-    if (await support.isVisible()) await expect(support).toBeEnabled();
+    // PageHeader measures overflow on the next frame after the tab changes.
+    // Assert the final placement at each width, not the pre-layout button.
+    if (width > 640) await expect(support).toBeEnabled();
     else {
+      await expect(support).toBeHidden();
       await page.getByRole('button', { name: 'More actions' }).click();
       await expect(page.getByRole('menuitem', { name: 'Download support bundle' })).toBeEnabled();
     }
