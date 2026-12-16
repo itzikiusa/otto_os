@@ -61,7 +61,7 @@
   import StatusChip from './StatusChip.svelte';
   import JsonTree from './JsonTree.svelte';
   import { snapshotFromResponse } from './responseDiff';
-  import { looksBinary, mimeOf } from './responseKind';
+  import { formatResponseTextSize, looksBinary, mimeOf } from './responseKind';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { isTouchFirst } from '../../lib/enterSends';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -503,7 +503,7 @@
 {#snippet historyBanner(h: { at: string; truncated: boolean })}
   <div class="history-banner" role="note">
     <Icon name="clock" size={12} />
-    <span><strong>From history</strong> · {historyWhen(h.at)} · Send to run it again{#if h.truncated} · only the first 64 KB of the body was stored{/if}</span>
+    <span><strong>From history</strong> · {historyWhen(h.at)} · Send to run it again{#if h.truncated} · only a partial response was stored{/if}</span>
   </div>
 {/snippet}
 
@@ -598,6 +598,12 @@
 
     <div class="rbody" role="tabpanel" id="api-resp-panel-{tab}" aria-labelledby="api-resp-tab-{tab}">
       {#if tab === 'body'}
+        {#if resp.truncated && !resp.too_large && !isBinary && !previewUrl}
+          <div class="notice warn">
+            <Icon name="info" size={14} />
+            <span>Partial response · {formatResponseTextSize(resp.body)} of text. {downloadHint}</span>
+          </div>
+        {/if}
         {#if resp.too_large}
           <div class="notice">
             <Icon name="box" size={16} />
@@ -627,18 +633,12 @@
           <!-- sandbox="" : no scripts, forms, or same-origin access -->
           <iframe class="html-preview" title="HTML preview of the response" sandbox="" srcdoc={resp.body}></iframe>
         {:else if bodyEmpty}
-          <p class="empty-line">The response has no body.</p>
+          <p class="empty-line">{resp.truncated ? 'No text to preview.' : 'The response has no body.'}</p>
         {:else}
-          {#if resp.truncated}
-            <div class="notice warn">
-              <Icon name="info" size={14} />
-              <span>Showing the first 512 KB of {formatBytes(resp.size_bytes)}. {downloadHint}</span>
-            </div>
-          {/if}
           {#if isLargeUnformattedJson}
             <div class="notice large-json">
               <Icon name="info" size={14} />
-              <span class="grow">Large JSON ({formatBytes(resp.body.length)}) — shown raw to stay responsive.</span>
+              <span class="grow">Large JSON ({formatResponseTextSize(resp.body)}) — shown raw to stay responsive.</span>
               <button type="button" class="btn small" onclick={formatLargeJson} disabled={formattingLarge}>
                 {formattingLarge ? 'Formatting…' : 'Format large JSON'}
               </button>

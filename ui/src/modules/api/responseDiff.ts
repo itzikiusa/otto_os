@@ -2,6 +2,8 @@
 // Formats JSON with canonical alphabetical key ordering so structural API
 // regressions stand out immediately without noisy key-order churn.
 
+import { formatResponseTextSize } from './responseKind.ts';
+
 export interface ResponseSnapshot {
   status: number;
   status_text: string;
@@ -187,8 +189,11 @@ export function formatForDiff(
   maxChars = DIFF_MAX_CHARS,
 ): { text: string; isJson: boolean; truncated: boolean } {
   if (body.length > maxChars) {
+    // The cap counts UTF-16 units. Back up if it cuts a surrogate pair in half.
+    const splitsPair = (body.codePointAt(maxChars - 1) ?? 0) > 0xffff;
+    const prefix = body.slice(0, splitsPair ? maxChars - 1 : maxChars);
     return {
-      text: `${body.slice(0, maxChars)}\n… (truncated at ${Math.round(maxChars / 1024)} KB for diff)`,
+      text: `${prefix}\n… (truncated at ${formatResponseTextSize(prefix)} for diff)`,
       isJson: false,
       truncated: true,
     };

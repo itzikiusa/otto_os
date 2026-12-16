@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  base64ByteLength,
   cloneProduceDraft,
+  formatHexDump,
   getProduceJsonState,
   isScopedProduceShortcut,
   mergeHydratedExportMessages,
@@ -68,6 +70,27 @@ test('truncatedExportCoords and mergeHydratedExportMessages hydrate exact displa
   assert.equal(merged.messages[0].value?.text, 'small');
   assert.equal(merged.messages[1].value?.text, '{"full":20}');
   assert.equal(merged.messages[2].value?.text, 'cut2...');
+});
+
+test('produce confirmation excludes Base64 padding from the decoded value size', () => {
+  for (const value of ['', 'YQ==', 'YWI=', 'YWJj', 'AAECAw==']) {
+    assert.equal(base64ByteLength(value), atob(value).length, value);
+  }
+});
+
+test('hex inspector counts source bytes when the daemon omits raw_base64 above 256 KiB', () => {
+  const string = '😊'.repeat(65537);
+  const size = new TextEncoder().encode(string).length;
+  const base64 = btoa('\xf0\x9f\x98\x8a'.repeat(65537));
+  const hex = 'f09f988a'.repeat(65537);
+  for (const [format, text] of Object.entries({ string, base64, hex })) {
+    const dump = formatHexDump({
+      partition: 0, offset: 1, timestamp_ms: null, key: null, headers: [],
+      value: { format, text }, size_bytes: size,
+    });
+    assert.ok(dump.startsWith('000000  f0 9f 98 8a'), format);
+    assert.ok(dump.endsWith(`… (${size - 4096} more bytes truncated in hex view)`), format);
+  }
 });
 
 test('produceDraftMatches prevents clearing next draft edited while send was in flight', () => {
