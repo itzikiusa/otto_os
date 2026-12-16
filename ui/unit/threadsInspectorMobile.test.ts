@@ -2,14 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 
-function store() {
+function store(chrome: { zoomedPaneId?: string | null } = {}) {
   return loadSource(new URL('../src/modules/threads/threadsStore.svelte.ts', import.meta.url), {
     '../../lib/win': { winKey: (key: string) => key },
     '../../lib/api/client': { api: {} }, '../../lib/live': { onLive: () => () => {} },
     '../../lib/plural': { plural: () => '' }, '../../lib/router.svelte': { router: {} },
-    '../../lib/stores/openfile.svelte': { openFile: {} }, '../../lib/stores/workspace.svelte': { ws: {} },
+    '../../lib/stores/openfile.svelte': { openFile: {} }, '../../lib/stores/workspace.svelte': { ws: { clearNeedsYou() {}, unread: {} } },
     '../../lib/toast.svelte': { toasts: {} }, '../../lib/toastError': { toastError: () => {} },
-    './threadsChrome.svelte': { threadsChrome: { addSurface: () => {} } }, './threadUndo': { offerUndo: () => {} }, './threadMeta.svelte': { threadMeta: { markSeen: () => {} } },
+    './threadsChrome.svelte': { threadsChrome: Object.assign(chrome, { addSurface: () => {} }) }, './threadUndo': { offerUndo: () => {} }, './threadMeta.svelte': { threadMeta: { markSeen: () => {} } },
     './worktreeProjects.svelte': { worktreeProjects: { root: (c: string | null | undefined) => (c ?? '').trim().replace(/\/+$/, ''), of: () => null } },
   }).threads;
 }
@@ -132,4 +132,20 @@ test('only tabs with colliding names gain the shortest unique parent path', () =
   const { fileTabLabels } = loadSource(new URL('../src/modules/threads/fileReading.ts', import.meta.url), {});
   const names = fileTabLabels(['/r/result/retry.md', '/r/b/archive/retry.md', '/r/c/archive/retry.md', '/r/notes.md'].map(path => ({ path })));
   assert.deepEqual([...names], ['result/retry.md', 'b/archive/retry.md', 'c/archive/retry.md', 'notes.md']);
+});
+
+test('explicit side-by-side actions leave zoom while ordinary pane navigation keeps it', () => {
+  for (const action of ['beside', 'group', 'layout']) {
+    const chrome = { zoomedPaneId: null as string | null };
+    const threads = store(chrome);
+    threads.openGroup(['A', 'B']);
+    chrome.zoomedPaneId = 'A';
+    threads.focusPane('B');
+    assert.equal(chrome.zoomedPaneId, 'B');
+    if (action === 'beside') threads.openBeside('C');
+    if (action === 'group') threads.openGroup(['C', 'A']);
+    if (action === 'layout') threads.setLayout('grid', ['C']);
+    assert.equal(chrome.zoomedPaneId, null, action);
+    assert.ok(threads.paneIds.includes('C'));
+  }
 });

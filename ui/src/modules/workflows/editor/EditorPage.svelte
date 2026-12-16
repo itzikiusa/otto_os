@@ -56,7 +56,7 @@
     workflowId: string;
     /** "Runs of this workflow": the Runs tab, filtered. */
     onrunsof?: (workflowId: string) => void;
-    ondeleted?: () => void;
+    ondeleted?: (workflowId: string) => void;
   }
   let { workflowId, onrunsof, ondeleted }: Props = $props();
 
@@ -471,9 +471,7 @@
   let versionsLoadingMore = $state(false);
   let versionsMore = $state(false);
   const VERSION_PAGE = 30;
-  /** Versions, newest first, a page at a time: `before` ("Show older")
-   *  appends the page below that version (an exclusive cursor, so a save
-   *  made meanwhile never shifts it). */
+  /** Versions page newest first using an exclusive cursor, stable across saves. */
   async function openVersions(before?: number): Promise<void> {
     panel = 'versions';
     versionsError = null;
@@ -509,7 +507,10 @@
     }
   }
   async function restore(v: number): Promise<void> {
-    const id = workflowId; // the version the person confirms, whatever opens meanwhile
+    if (saving) return;
+    const id = workflowId;
+    const draft = () => JSON.stringify([editSeq, instructions, rawDrafts, phoneDraft]);
+    const confirmed = draft();
     if (hasUnsaved) {
       const choice = await confirmer.choose(
         `You have unsaved edits. Save them first, or discard them before restoring version ${v}?`,
@@ -522,19 +523,23 @@
         },
       );
       if (!choice.value) return;
-      if (choice.value === 'save' && !(await save())) return;
+      if (choice.value === 'save' && (!(await save()) || hasUnsaved)) return;
     } else {
       if (!(await confirmer.ask(`The workflow goes back to version ${v}, saved as a new version. The current one stays in Versions.`, { title: `Restore version ${v}?`, confirmLabel: 'Restore' }))) return;
     }
+    if (id !== workflowId || saving || confirmed !== draft()) return;
+    saving = true;
     try {
       const w = await restoreWorkflowVersion(id, v);
       if (id === workflowId) {
+        // Keep the old base version so saving a newer edit goes through conflict recovery.
+        if (confirmed !== draft()) { toasts.warn('Version restored. Your newer edits are still open.'); return; }
         apply(w);
         void openVersions();
       }
     } catch (e) {
       toastError('Couldn’t restore that version', e);
-    }
+    } finally { saving = false; }
   }
   async function rename(): Promise<void> {
     const w = wf && (await renameWorkflow(wf, wf.version));
@@ -554,7 +559,7 @@
     { label: 'Rename…', action: () => void rename() },
     { label: 'Duplicate', icon: 'copy', action: () => void duplicate() },
     { separator: true },
-    { label: 'Delete workflow…', icon: 'trash', danger: true, action: async () => { if (wf && (await deleteWorkflow(wf))) { clearTriggerDraft(wf.id); dirty = false; phoneDraftDirty = false; triggerDraftDirty = false; rawDrafts = {}; ondeleted?.(); } } },
+    { label: 'Delete workflow…', icon: 'trash', danger: true, action: async () => { if (wf && (await deleteWorkflow(wf))) { clearTriggerDraft(wf.id); dirty = false; phoneDraftDirty = false; triggerDraftDirty = false; rawDrafts = {}; instructions = wf.instructions ?? ''; ondeleted?.(wf.id); } } },
   ];
   async function validate(): Promise<void> {
     const seq = ++validateSeq, id = workflowId;
@@ -708,7 +713,7 @@
                     {#if v.version !== wf.version}
                       <span class="ed-vacts">
                         <button type="button" class="btn small ghost" onclick={() => (compareVersion = v.version)}>Compare</button>
-                        <button type="button" class="btn small ghost" onclick={() => void restore(v.version)}>Restore</button>
+                        <button type="button" class="btn small ghost" disabled={saving} onclick={() => void restore(v.version)}>Restore</button>
                       </span>
                     {/if}
                   </li>

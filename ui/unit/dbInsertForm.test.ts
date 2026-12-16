@@ -166,3 +166,23 @@ test('fieldKind: arrays, ranges and ClickHouse containers are text', () => {
   }
   for (const t of ['Nullable(Int32)', 'bigint unsigned', 'numeric(10,2)']) assert.equal(fieldKind(t), 'number', t);
 });
+
+test('a delayed schema lookup cannot offer the INSERT on a replacement connection', async () => {
+  const { loadSource } = await import('./sourceHarness.ts');
+  const { InsertFlow } = loadSource(new URL('../src/modules/database/insert-flow.svelte.ts', import.meta.url), {
+    '../../lib/stores/database.svelte': { database: { fetchObject: async () => ({ columns: [mysqlUsers[1]] }) } },
+    './edit-sql': { tableRef: () => 'users' }, './edit-mongo': {},
+    './insert-form': { buildFormInsert, fieldsFromResult, fieldsFromSchema },
+  }, { $derived: { by: () => null } });
+  const reviews: string[] = [];
+  const flow = { connectionId: 'c1', engine: 'mysql', result: { columns: [] }, ctx: () => ({}),
+    openReview: (_: string, sql: string) => reviews.push(sql) };
+  const insert = new InsertFlow(flow);
+  insert.target = { db: 'shop', table: 'users' };
+  const pending = insert.open();
+  flow.connectionId = 'c2';
+  await pending;
+  insert.submit();
+  assert.deepEqual(reviews, []);
+  assert.match(insert.form.err, /changed/);
+});

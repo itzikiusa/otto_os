@@ -5,7 +5,7 @@
 
 import { loadErrorText } from '../../../lib/loadError';
 import { installRuntimeDraftRecovery } from '../../../lib/stores/runtimeDraftRecovery.svelte';
-import { runtimeDrafts, type ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
+import { runtimeDrafts, type ComposerFile, type RuntimeComposerDraft } from '../../../lib/stores/runtimeDrafts.svelte';
 import { api } from '../../../lib/api/client';
 import { appLive, onLive } from '../../../lib/live';
 import { router } from '../../../lib/router.svelte';
@@ -610,13 +610,14 @@ class RuntimeThreads {
         }, req.attachments);
       } catch (err) {
         this.checkIdentity(identity);
-        // Thread already created: seed its draft so the caller opens it and retries on this ID.
+        // The new row is visible before the prompt resolves. Keep any edits
+        // already made in that thread while restoring the opening message.
         if (typeof runtimeDrafts.for === 'function') {
           const draft = runtimeDrafts.for(created.id);
-          draft.text = req.prompt;
-          draft.images = (req.attachments ?? []).map((a) => ({ ...a }));
-          if (req.effort) draft.effort = req.effort as typeof draft.effort;
-          if (req.accessMode) draft.pickedMode = req.accessMode;
+          if (req.prompt) draft.text = draft.text ? `${req.prompt}\n${draft.text}` : req.prompt;
+          if (req.attachments?.length) draft.images = [...req.attachments.map(a => ({ ...a })), ...draft.images];
+          if (req.effort && !draft.provider) draft.effort ??= req.effort as RuntimeComposerDraft['effort'];
+          if (req.accessMode) draft.pickedMode ??= req.accessMode;
           draft.startError = loadErrorText(err);
           draft.flushSave?.();
         }
@@ -645,7 +646,7 @@ class RuntimeThreads {
       const o = r.meta?.origin as { id?: unknown } | undefined;
       return typeof o?.id === 'string' ? o.id : null;
     };
-    const mine = (Array.isArray(rows) ? rows : []).filter(
+    const mine = (Array.isArray(rows) ? rows : []).filter(r => !this.gone.has(r.id)).map(r => this.acceptRow(r)).filter(
       (r) => !r.parent_id && (r.id === rememberedId || (r.meta?.source === source && originOf(r) === originId)),
     );
     const closed = (r: RuntimeSession): number => (r.status === 'closed' ? 1 : 0);
@@ -711,15 +712,15 @@ class RuntimeThreads {
 
   /** Stop the running turn. `interrupted: false` = no turn ran (background work keeps running). */
   async interrupt(id: string): Promise<RuntimeInterruptResp | undefined> { return api.post<RuntimeInterruptResp | undefined>(`/runtime-sessions/${id}/interrupt`); }
-  async respond(id: string, requestId: string, decision: ApprovalDecision): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${requestId}`, { decision }); }
+  async respond(id: string, requestId: string, decision: ApprovalDecision): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${encodeURIComponent(requestId)}`, { decision }); }
   async respondQuestion(id: string, requestId: string, answers: QuestionAnswer[]): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${encodeURIComponent(requestId)}`, { answers }); }
   async dismissQuestion(id: string, requestId: string, action: 'decline' | 'cancel'): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${encodeURIComponent(requestId)}`, { question_action: action }); }
   private async updateRow(request: Promise<RuntimeSession>): Promise<RuntimeSession> {
     const identity = this.identity;
     const row = await request;
     this.checkIdentity(identity);
-    this.setRow(row);
-    return row;
+    this.put(row);
+    return this.rawGet(row.id) ?? row;
   }
   async rename(id: string, title: string): Promise<void> { await this.updateRow(api.patch<RuntimeSession>(`/runtime-sessions/${id}`, { title })); }
   async close(id: string): Promise<void> { await this.updateRow(api.post<RuntimeSession>(`/runtime-sessions/${id}/close`)); }

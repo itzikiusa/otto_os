@@ -431,7 +431,7 @@
   <div class="dc-group">
     {#if repo}
       <div class="dc-line">
-        <button bind:this={branchEl} type="button" class="dc-row dc-grow" aria-haspopup="menu" title="Switch branch" data-testid="details-branch" onclick={() => branchEl && void openBranchMenu(branchEl, repo)}>
+        <button bind:this={branchEl} type="button" class="dc-row dc-grow" aria-haspopup="menu" title="Switch branch" data-testid="details-branch" onclick={() => { const id = repo.id; if (branchEl) void openBranchMenu(branchEl, repo, () => repo?.id === id); }}>
           <Icon name="branch" size={14} />
           <span class="dc-label mono" dir="ltr">{branch ?? 'Detached HEAD'}</span>
           <Icon name="chevronDown" size={12} />

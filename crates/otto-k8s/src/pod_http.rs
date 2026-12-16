@@ -437,7 +437,7 @@ pub fn body_sha256(body: Option<&[u8]>) -> Option<String> {
 /// against controller UID ownership (`Pod → ReplicaSet → Deployment/Rollout`)
 /// when targeting a Deployment or Argo Rollout so co-existing migration
 /// workloads with identical labels never cross-target, and blue/green Rollout
-/// preview pods are included.
+/// preview pods are included. Other workload kinds must be the pod controller.
 pub async fn resolve_pods(k: &Kubectl, ns: &str, target: &Target) -> Result<Vec<String>> {
     let (kind, name) = match target {
         Target::Pod(p) => return Ok(vec![p.clone()]),
@@ -447,16 +447,11 @@ pub async fn resolve_pods(k: &Kubectl, ns: &str, target: &Target) -> Result<Vec<
     let item = k
         .json(["get", object.as_str(), "-n", ns, "-o", "json"])
         .await?;
-    let mut selector = crate::resources::WorkloadSelector::from_item(&item)
+    let selector = crate::resources::WorkloadSelector::from_workload(&item, kind == Kind::Rollouts)
         .ok_or_else(|| Error::Invalid(format!("{} {name} has no label selector", kind.as_str())))?;
-    // For Rollouts whose selector fell back to `status.selector`, Argo may
-    // include the active ReplicaSet's `rollouts-pod-template-hash` (which would
-    // exclude blue/green preview pods). Strip the hash from the pod list filter
-    // and rely on exact ReplicaSet controller-UID ownership below.
+    // The fallback selector may omit the active hash. Exact ownership
+    // below still restricts the results to this workload.
     let uses_rs_ownership = matches!(kind, Kind::Deployments | Kind::Rollouts);
-    if kind == Kind::Rollouts && item.pointer("/spec/selector").is_none() {
-        selector.match_labels.remove("rollouts-pod-template-hash");
-    }
     let sel = selector.to_selector_string();
     let pods = if sel.is_empty() {
         k.json(["get", "pods", "-n", ns, "-o", "json"]).await?
@@ -486,11 +481,19 @@ pub async fn resolve_pods(k: &Kubectl, ns: &str, target: &Target) -> Result<Vec<
     } else {
         None
     };
-    let mut names = running_pod_names_owned(
-        &pods,
-        (!sel.is_empty()).then_some(&selector),
-        owned_rs.as_ref(),
-    );
+    let selector = (!sel.is_empty()).then_some(&selector);
+    let mut names = if let Some(allowed) = &owned_rs {
+        running_pod_names_owned(&pods, selector, Some(allowed))
+    } else {
+        // StatefulSets, DaemonSets, ReplicaSets and Jobs own their pods
+        // directly. A label match alone can include another controller.
+        let uid = item
+            .pointer("/metadata/uid")
+            .and_then(Value::as_str)
+            .filter(|uid| !uid.is_empty())
+            .ok_or_else(|| Error::Invalid(format!("{} {name} has no UID", kind.as_str())))?;
+        running_pod_names_direct(&pods, selector, uid)
+    };
     names.sort();
     if names.is_empty() {
         return Err(Error::NotFound(format!(
@@ -579,38 +582,54 @@ pub fn running_pod_names_owned(
     selector: Option<&crate::resources::WorkloadSelector>,
     owned_rs: Option<&std::collections::HashSet<String>>,
 ) -> Vec<String> {
-    list.get("items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    running_pod_names_filtered(list, selector, |controller| {
+        let Some(allowed) = owned_rs else { return true };
+        let Some(owner) = controller else {
+            return false;
+        };
+        if owner.get("kind").and_then(Value::as_str) != Some("ReplicaSet") {
+            return false;
+        }
+        // A same-named ReplicaSet with a different UID must not match.
+        if let Some(uid) = owner.get("uid").and_then(Value::as_str) {
+            allowed.contains(uid)
+        } else {
+            owner
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| allowed.contains(&format!("name:{n}")))
+        }
+    })
+}
+
+fn running_pod_names_direct(
+    list: &Value,
+    selector: Option<&crate::resources::WorkloadSelector>,
+    uid: &str,
+) -> Vec<String> {
+    running_pod_names_filtered(list, selector, |controller| {
+        controller
+            .and_then(|owner| owner.get("uid"))
+            .and_then(Value::as_str)
+            == Some(uid)
+    })
+}
+
+fn running_pod_names_filtered(
+    list: &Value,
+    selector: Option<&crate::resources::WorkloadSelector>,
+    matches_owner: impl Fn(Option<&Value>) -> bool,
+) -> Vec<String> {
+    crate::resources::arr(list, "/items")
+        .iter()
         .filter(|p| p.pointer("/status/phase").and_then(Value::as_str) == Some("Running"))
-        .filter(|p| p.pointer("/metadata/deletionTimestamp").is_none())
+        .filter(|p| !crate::resources::is_terminating(p))
         .filter(|p| selector.is_none_or(|sel| sel.matches_pod(p)))
         .filter(|p| {
-            let Some(allowed) = owned_rs else {
-                return true;
-            };
-            p.pointer("/metadata/ownerReferences")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|oref| {
-                    if oref.get("controller").and_then(Value::as_bool) != Some(true)
-                        || oref.get("kind").and_then(Value::as_str) != Some("ReplicaSet")
-                    {
-                        return false;
-                    }
-                    // When the pod's controller ownerReference carries a UID,
-                    // require exact UID equality (never accept a same-named
-                    // ReplicaSet with a different UID).
-                    if let Some(u) = oref.get("uid").and_then(Value::as_str) {
-                        allowed.contains(u)
-                    } else {
-                        oref.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| allowed.contains(&format!("name:{n}")))
-                    }
-                })
+            let controller = crate::resources::arr(p, "/metadata/ownerReferences")
+                .iter()
+                .find(|owner| owner.get("controller").and_then(Value::as_bool) == Some(true));
+            matches_owner(controller)
         })
         .filter_map(|p| p.pointer("/metadata/name").and_then(Value::as_str))
         .map(str::to_string)
@@ -1220,6 +1239,29 @@ mod tests {
         assert_eq!(workload_kind("rollout").unwrap(), Kind::Rollouts);
         assert_eq!(workload_kind("rollouts").unwrap(), Kind::Rollouts);
         assert_eq!(workload_kind("ro").unwrap(), Kind::Rollouts);
+    }
+
+    #[test]
+    fn null_deletion_time_keeps_running_pod_in_http_targets() {
+        let pods = json!({"items":[{"metadata":{"name":"api","deletionTimestamp":null},"status":{"phase":"Running"}}]});
+        assert_eq!(running_pod_names(&pods), vec!["api"]);
+    }
+
+    #[test]
+    fn direct_workload_http_excludes_other_controllers_with_the_same_labels() {
+        let pod = |name: &str, uid: &str, controller: bool| {
+            json!({
+            "metadata":{"name":name,"labels":{"app":"api"},
+                "ownerReferences":[{"kind":"StatefulSet","uid":uid,"controller":controller}]},
+            "status":{"phase":"Running"}})
+        };
+        let pods = json!({"items":[pod("api-0","wanted",true),pod("other-0","other",true),pod("orphan","wanted",false)]});
+        let selector =
+            crate::resources::WorkloadSelector::parse_selector_string("app=api").unwrap();
+        assert_eq!(
+            running_pod_names_direct(&pods, Some(&selector), "wanted"),
+            vec!["api-0"]
+        );
     }
 
     #[test]

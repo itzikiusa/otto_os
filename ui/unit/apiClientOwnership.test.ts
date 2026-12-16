@@ -187,6 +187,97 @@ test('environment stays with the execution snapshot while pre-script is pending'
 const savedReq = (id: string, url: string, auth: unknown = {type:'none'}) =>
   ({id,name:id,method:'GET',url,headers:[],query:[],body_mode:'none',body:'',auth,extras:null});
 
+test('a completed save preserves a newer name entered in the same tab', async () => {
+  const pending = deferred<any>();
+  const {v} = setup({patch: () => pending.promise});
+  const full = savedReq('r1','https://example.test');
+  v.loadRequestIntoDraft(full);
+  v.draft = {...v.draft, name:'Submitted'};
+  const saving = v.saveDraft('Submitted', null);
+  v.draft = {...v.draft, name:'Still typing'};
+  pending.resolve({...full, name:'Submitted'});
+  await saving;
+  assert.equal(v.draft.name, 'Still typing');
+  assert.equal(v.isDirty(v.draft), true);
+});
+
+test('deleting a background request keeps its edits as a savable new draft', async () => {
+  const writes: string[] = [];
+  const {v} = setup({del: async () => {}, post: async (url: string) => {writes.push(url); return savedReq('copy','https://a.test');},
+    patch: async (url: string) => {writes.push(url); throw Error('no such request');}});
+  v.loadRequestIntoDraft(savedReq('r1','https://a.test'));
+  v.draft = {...v.draft, body:'unsaved'};
+  v.newDraft();
+  const active = v.draft;
+  await v.deleteRequest('r1');
+  assert.equal(v.draft, active);
+  v.switchTab(0);
+  assert.equal(v.draft.body, 'unsaved');
+  await v.saveDraft('Copy', null);
+  assert.deepEqual(writes, ['/workspaces/A/api-client/requests']);
+  assert.equal(v.draft.requestId, 'copy');
+});
+
+test('a full request read issued before a successful save cannot replace its saved baseline', async () => {
+  const pending = deferred<any>();
+  const full = savedReq('r1','https://a.test');
+  const saved = {...full, body:'saved now'};
+  const {v} = setup({get: () => pending.promise, patch: async () => saved});
+  v.draft = {...v.draft, requestId: 'r1', name:'r1', url:full.url, body:saved.body};
+  const hydrate = v.ensureRequest('r1');
+  await v.saveDraft('r1', null);
+  pending.resolve(full);
+  assert.equal((await hydrate).body, 'saved now');
+  assert.equal(v.isDirty(v.draft), false);
+});
+
+test('a websocket refresh issued before deletion cannot resurrect the request', async () => {
+  const slow = deferred<any>();
+  const {v} = setup({get: () => slow.promise, del: async () => {}});
+  const full = {...savedReq('r1','https://example.test'), updated_at:'t1'};
+  v.upsertRequest(full);
+  v.loadRequestIntoDraft(full);
+  const refresh = v.drafts.applyChangedRequests(v.base(), new Map([['r1', false]]), () => v.loadRequests(), assert.fail);
+  await v.deleteRequest('r1');
+  slow.resolve({...full, updated_at:'t2'});
+  await refresh;
+  assert.equal(v.requests.length, 0);
+  assert.equal(v.fullRequests.has('r1'), false);
+  assert.equal(v.draft.requestId, null);
+});
+
+test('switching tabs supersedes an earlier saved request open', async () => {
+  const slow = deferred<any>();
+  const {v} = setup({get: () => slow.promise});
+  v.newDraft();
+  const opening = v.openRequest('slow');
+  v.switchTab(0);
+  const selected = v.draft;
+  slow.resolve(savedReq('slow', 'https://old.test'));
+  assert.equal(await opening, false);
+  assert.equal(v.draft, selected);
+});
+
+test('a history replay still belongs to its original draft while fetching the saved request', async () => {
+  const slow = deferred<any>(), started = deferred<void>();
+  const full = savedReq('r1', 'https://old.test');
+  const {v} = setup({get: async (url: string) => {
+    if (url.endsWith('/history/h1')) return {id:'h1', method:'GET', url:full.url, request:{request_id:'r1'}};
+    started.resolve();
+    return slow.promise;
+  }});
+  v.requests = [full];
+  const opening = v.selectHistory('h1');
+  await started.promise;
+  v.newDraft();
+  const selected = v.draft;
+  slow.resolve(full);
+  await opening;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(v.draft, selected);
+  assert.equal(v.historyLoadingId, null);
+});
+
 test('curl import cannot land in a different workspace after parsing', async () => {
   const parsed = deferred<any>();
   const {v, ws} = setup({post: () => parsed.promise});
@@ -1111,4 +1202,461 @@ test('import in workspace A never suppresses events in workspace B, and own-writ
   reqGate.resolve(savedReq('ra1', 'https://a.test'));
   await importingA;
 });
+
+test('a slower forced reload cannot unlink a tab present in the newer list', async () => {
+  const old = deferred<any>();
+  const full = savedReq('live', 'https://api.test');
+  let reads = 0;
+  const { v } = setup({ get: async (url: string) => url.endsWith('/requests/summaries')
+    ? (++reads === 1 ? old.promise : [full]) : [] });
+  const first = v.loadAll();
+  v.loadRequestIntoDraft(full);
+  await v.loadAll({force:true});
+  old.resolve([]);
+  await first;
+  assert.equal(v.draft.requestId, 'live');
+  assert.equal(v.requests[0].id, 'live');
+});
+
+test('clear history wins over a late initial history snapshot', async () => {
+  const old = deferred<any>();
+  let reads = 0;
+  const { v } = setup({get: async (url: string) =>
+    url.endsWith('/history/summaries') && ++reads === 1 ? old.promise : [], del: async () => {}});
+  await v.loadAll();
+  await v.clearHistory();
+  old.resolve([{id:'deleted'}]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(v.history.length, 0);
+});
+
+test('a delayed request change notification cannot undo a newer summary refresh', async () => {
+  const old = deferred<any>();
+  const row = {...savedReq('r1','https://api.test'),updated_at:'1',body:'old'};
+  const next = {...row,updated_at:'3',body:'new'};
+  const {v} = setup({get:async (path:string) => path.endsWith('/requests/r1') ? old.promise : [next]});
+  v.upsertRequest(row);
+  const refresh = v.drafts.fetchChangedRequestBody(v.base(), 'r1', assert.fail);
+  await v.loadRequests();
+  old.resolve({...row,updated_at:'2'});
+  await refresh;
+  assert.equal(v.requests[0].updated_at,'3');
+  assert.equal(v.fullRequests.has('r1'),false);
+});
+
+test('a new request revision invalidates an older full-body read still in flight', async () => {
+  const old = deferred<any>();
+  const row = {...savedReq('r1','https://api.test'),updated_at:'1',body:'old'};
+  const next = {...row,updated_at:'2',body:'new'};
+  let full = 0, revision = row;
+  const {v} = setup({get:async (path:string) => path.endsWith('/requests/r1')
+    ? (++full === 1 ? old.promise : next) : path.endsWith('/requests/summaries') ? [revision] : []});
+  await v.loadAll();
+  const opening = v.openRequest('r1');
+  revision = next;
+  await v.loadAll({force:true});
+  old.resolve(row);
+  await opening;
+  await v.openRequest('r1');
+  assert.equal(v.draft.body,'new');
+  assert.equal(v.fullRequests.get('r1').updated_at,'2');
+});
+
+test('a summary-only refresh detaches deleted drafts and evicts obsolete closed bodies', async () => {
+  const deleted = savedReq('deleted','https://deleted.test');
+  const kept = {...savedReq('kept','https://api.test'),updated_at:'2',body:'new'};
+  const {v} = setup({get:async (path:string) => path.endsWith('/requests/summaries') ? [kept] : kept});
+  v.upsertRequest(deleted);
+  v.loadRequestIntoDraft(deleted);
+  v.draft = {...v.draft, body:'my changes'};
+  v.upsertRequest({...kept,updated_at:'1',body:'old'});
+  await v.loadRequests();
+  assert.equal(v.draft.requestId,null);
+  assert.equal(v.draft.body,'my changes');
+  await v.openRequest('kept');
+  assert.equal(v.draft.body,'new');
+});
+
+test('a force refresh evicts a closed request body when its summary revision changed', async () => {
+  const full = {...savedReq('r1', 'https://api.test'),updated_at:'t2',body:'current'};
+  const {v} = setup({get: async (url: string) => url.endsWith('/requests/summaries') ? [full]
+    : url.endsWith('/requests/r1') ? full : []});
+  await v.loadAll();
+  v.upsertRequest({...full, updated_at:'t1', body:'obsolete'});
+  await v.loadAll({force:true});
+  await v.openRequest('r1');
+  assert.equal(v.draft.body, 'current');
+});
+
+test('saving during an older list refresh keeps the new saved request linked', async () => {
+  const stale = deferred<any>();
+  const saved = savedReq('r1', 'https://api.test');
+  let reads = 0;
+  const {v} = setup({post: async () => saved, get: async (url: string) =>
+    url.endsWith('/requests/summaries') ? ++reads === 1 ? stale.promise : [saved] : []});
+  const loading = v.loadAll();
+  v.draft = {...v.draft, url: saved.url};
+  await v.saveDraft(saved.name, null);
+  stale.resolve([]);
+  await loading;
+  assert.equal(v.draft.requestId, 'r1');
+  assert.equal(v.requests[0]?.id, 'r1');
+});
+
+test('late list refresh cannot reactivate the old environment after activation', async () => {
+  const stale = deferred<any>();
+  const {v} = setup({get: () => stale.promise, post: async () => ({})});
+  const before = [{id:'dev',is_active:true}, {id:'stage',is_active:false}];
+  v.environments = before;
+  const load = v.loadEnvironments();
+  await v.activateEnvironment('stage');
+  stale.resolve(before);
+  await load;
+  assert.equal(v.environments.find((e:any) => e.is_active).id, 'stage');
+});
+
+test('consecutive saves persist each snapshot in order even after switching tabs', async () => {
+  const stale = deferred<any>(), writes: string[] = [];
+  const {v} = setup({patch: async (_url:string, body:any) => {
+    writes.push(body.body);
+    if (writes.length === 1) await stale.promise;
+    return {...body, id:'r1'};
+  }});
+  v.loadRequestIntoDraft({...savedReq('r1','https://api.test'),body:'first'});
+  const first = v.saveDraft('r1',null);
+  v.draft = {...v.draft, body:'second'};
+  const second = v.saveDraft('r1',null);
+  v.newDraft();
+  const dispatchedBeforeCompletion = [...writes];
+  stale.resolve(null);
+  await Promise.all([first,second]);
+  assert.deepEqual(dispatchedBeforeCompletion, ['first']);
+  assert.deepEqual(writes, ['first','second']);
+  assert.equal(v.fullRequests.get('r1').body,'second');
+  assert.equal(v.isDirty(v.tabs[0]),false);
+});
+
+test('a late save cannot reattach a request after deletion', async () => {
+  const stale = deferred<any>();
+  const {v} = setup({patch: () => stale.promise, del: async () => {}});
+  const request = savedReq('r1','https://api.test');
+  v.loadRequestIntoDraft(request);
+  const save = v.saveDraft('r1',null);
+  await v.deleteRequest('r1');
+  stale.resolve(request);
+  await save;
+  assert.equal(v.draft.requestId,null);
+  assert.equal(v.fullRequests.has('r1'),false);
+  assert.equal(v.requests.length,0);
+});
+
+test('loading a large saved body cannot overwrite a newer replacement', async () => {
+  const stale = deferred<any>();
+  const {v} = setup({get: () => stale.promise});
+  v.draft = {...v.draft, requestId:'r1', historyReplay:{requestId:'r1',body:'',reason:'omitted'}};
+  const reload = v.openHistorySavedRequest();
+  v.draft = {...v.draft,body:'replacement'};
+  stale.resolve({...savedReq('r1','https://api.test'),body:'server'});
+  await reload;
+  assert.equal(v.draft.body,'replacement');
+});
+
+test('import folders with literal slashes stay distinct from nested folders', async () => {
+  const parents: Record<string,string> = {};
+  let index = 0;
+  const {v} = setup({post: async (url:string,body:any) => {
+    if (url.endsWith('/requests')) parents[body.name] = body.collection_id;
+    return {id:'c'+index++};
+  }});
+  const req = (name:string,folderPath:string[]) => ({...savedReq(name,'https://api.test'),folderPath});
+  await v.importParsed({format:'postman',name:'Import',requests:[req('literal',['a/b']),req('nested',['a','b'])]},true);
+  assert.notEqual(parents.literal,parents.nested);
+});
+
+test('a failed folder creation cannot silently file child requests at the root', async () => {
+  const created: string[] = [];
+  const {v} = setup({post: async (url:string,body:any) => {
+    if (body.name === 'bad') throw Error('folder rejected');
+    if (url.endsWith('/requests')) created.push(body.name);
+    return {id:body.name};
+  }});
+  const req = (name:string,folderPath:string[]) => ({...savedReq(name,'https://api.test'),folderPath});
+  const out = await v.importParsed({format:'postman',name:'Import',requests:[req('lost',['bad','child']),req('ok',[])]},true);
+  assert.deepEqual(created,['ok']);
+  assert.equal(out.failed,1);
+});
+
+test('copied curl appends query and auth before the fragment', () => {
+  const {v} = setup();
+  const curl = v.toCurl({...v.draft,url:'https://api.test/items?x=1#fragment',query:[{key:'sort',value:'a b'}],
+    auth:{type:'api_key',in:'query',key:'key',value:'sample'}});
+  assert.match(curl,/items\?x=1&sort=a%20b&key=sample#fragment/);
+});
+
+test('copy as curl keeps an explicit GET with a body and a fractional timeout', () => {
+  const {v} = setup();
+  const curl = v.toCurl({...v.draft,url:'https://api.test',body_mode:'raw',body:'  ',settings:{timeout_ms:1250}});
+  assert.match(curl,/-X GET /);
+  assert.match(curl,/--data '  '/);
+  assert.match(curl,/--max-time 1\.25 /);
+});
+});
+
+test('a newer environment reload still wins when responses arrive in order', async () => {
+  const old = deferred<any>(), recent = deferred<any>();
+  let reads = 0;
+  const {v} = setup({get: () => ++reads === 1 ? old.promise : recent.promise});
+  const a = v.loadEnvironments(), b = v.loadEnvironments();
+  old.resolve([{id:'old'}]); await a;
+  recent.resolve([{id:'new'}]); await b;
+  assert.equal(v.environments[0]?.id,'new');
+});
+
+test('a delayed import refresh cannot undo a completed request deletion', async () => {
+  const old = deferred<any>();
+  const {v} = setup({get: () => old.promise,del:async () => {}});
+  const row = {id:'r1',name:'request',method:'GET',url:'https://api.test'};
+  v.requests = [row];
+  const load = v.loadRequests();
+  await v.deleteRequest('r1');
+  old.resolve([row]);
+  await load;
+  assert.equal(v.requests.length,0);
+});
+
+test('delayed curl parsing does not replace a tab selected after the paste', async () => {
+  const reply = deferred<any>();
+  const {v} = setup({post: () => reply.promise});
+  const pending = v.importCurl("curl 'https://api.test'");
+  v.newDraft();
+  const blank = v.draft;
+  reply.resolve({method:'GET',url:'https://api.test',headers:[],query:[],body:'',auth:{type:'none'},body_mode:'none'});
+  await pending;
+  assert.equal(v.draft,blank);
+});
+
+test('git pull reports a partial collection when the root succeeded but child writes failed', async () => {
+  const {v} = setup({post:async () => ({files:[{name:'test.json',content:'{"info":{"name":"Test"},"item":[]}'}]})});
+  v.sync.importParsed = async () => ({created:true,failed:1});
+  await assert.rejects(v.gitPullCollections('repo'),/Couldn’t import/);
+});
+
+test('a curl file placeholder requires an explicit file before send or save', async () => {
+  const calls: string[] = [];
+  const {v} = setup({post: async (path:string) => {
+    calls.push(path);
+    return {method:'POST',url:'https://api.test',headers:[],query:[],body_mode:'multipart',auth:{type:'none'},
+      body:JSON.stringify([{type:'file',key:'item',value:'',filename:'example.txt',missing_content:true}])};
+  }});
+  await v.importCurl("curl -F 'item=@example.txt' https://api.test");
+  await v.execute();
+  await v.saveDraft('copy',null);
+  assert.deepEqual(calls,['/api-client/import-curl']);
+  assert.match(v.replayIssue(),/cURL/);
+});
+
+test('collection create echo before POST response produces one folder', async () => {
+  const row = {id:'new', name:'Folder', parent_id:null};
+  const response = deferred<any>();
+  const {v} = setup({post: () => response.promise, get:async () => [row]});
+  const saving = v.saveCollection({name:'Folder'});
+  await v.loadCollections();
+  response.resolve(row);
+  await saving;
+  assert.equal(v.collections.length,1);
+});
+
+test('deleting a folder clears open New request here targets in its descendants', async () => {
+  const {v} = setup({del:async () => {}});
+  v.collections = [{id:'parent'}, {id:'child',parent_id:'parent'}];
+  v.draft = {...v.draft, collectionHint:'child', body:'unsaved'};
+  v.newDraft();
+  await v.deleteCollection('parent');
+  assert.equal(v.tabs[0].collectionHint,null);
+  assert.equal(v.tabs[0].body,'unsaved');
+});
+
+test('environment activations reach the daemon in selection order', async () => {
+  const first = deferred<void>();
+  const calls:string[] = [];
+  let active = '';
+  const {v} = setup({post:async (url:string) => {
+    const id = url.split('/').at(-2)!;
+    calls.push(id);
+    if (id === 'one') await first.promise;
+    active = id;
+  }});
+  v.environments = [{id:'one'},{id:'two'}];
+  const one = v.activateEnvironment('one');
+  const two = v.activateEnvironment('two');
+  first.resolve();
+  await Promise.all([one,two]);
+  assert.deepEqual(calls,['one','two']);
+  assert.equal(active,'two');
+  assert.equal(v.environments.find((e:any) => e.is_active)?.id,'two');
+});
+
+test('an older environment save cannot undo the active environment switch', async () => {
+  const response = deferred<any>();
+  const {v} = setup({patch:() => response.promise});
+  v.environments = [{id:'one',is_active:true},{id:'two',is_active:false}];
+  const save = v.saveEnvironment({name:'Renamed'},'one');
+  await v.activateEnvironment('two');
+  response.resolve({id:'one',name:'Renamed',is_active:true});
+  await save;
+  assert.equal(v.environments[0].name,'Renamed');
+  assert.deepEqual(Array.from(v.environments.filter((e:any) => e.is_active),(e:any) => e.id),['two']);
+});
+
+test('a late edit reply cannot restore a deleted folder or environment', async () => {
+  const response = deferred<any>();
+  const {v} = setup({patch:async (url:string) => { await response.promise; return {id:url.split('/').at(-1),name:'Renamed'}; },del:async () => {}});
+  v.collections = [{id:'folder'}]; v.environments = [{id:'env'}];
+  const env = v.saveEnvironment({name:'Renamed'},'env');
+  const col = v.saveCollection({name:'Renamed'},'folder');
+  await v.deleteEnvironment('env');
+  await v.deleteCollection('folder');
+  response.resolve({id:'renamed',name:'Renamed'});
+  await Promise.all([env,col]);
+  assert.equal(v.environments.length,0);
+  assert.equal(v.collections.length,0);
+});
+
+test('a post-script error after a passed test cannot report all tests green', async () => {
+  const {v} = setup({post:async () => ({status:200,headers:[]})},async () => ({
+    run:{logs:[],tests:[{name:'good',passed:true}],error:'Error: broken',writes:{bad:'yes'}},
+  }));
+  v.draft = {...v.draft,url:'https://example.test',post_response_script:'pm.test("good", () => {}); throw Error("broken")'};
+  await v.execute();
+  assert.equal(v.lastResponse.status,200);
+  assert.equal(v.testResults.length,2);
+  assert.equal(v.testResults[1].passed,false);
+  assert.match(v.testResults[1].error,/broken/);
+  assert.equal(v.runtimeVars.bad,undefined);
+});
+
+for (const method of ['execute','executeGrpc']) {
+  test('cancel retains the provenance of a history response in ' + method, async () => {
+    const reply = deferred<any>();
+    const {v} = setup({post:() => reply.promise});
+    v.draft = {...v.draft,url:'https://example.test',grpc_method:'/Test/Read'};
+    v.tabSet.patchSlot(v.draft.tabId,{resp:{status:201,headers:[]},history:{at:'then',truncated:true}});
+    const pending = v[method]();
+    v.cancelExecute();
+    reply.resolve(({status:200,headers:[]}));
+    await pending;
+    assert.equal(v.lastResponse.status,201);
+    assert.equal(v.responseFromHistory?.at,'then');
+  });
+}
+
+test('runtime variable rename cannot silently overwrite an existing key or erase a value', () => {
+  const {v} = setup();
+  v.setRuntimeVar('base','https://a.test');
+  v.setRuntimeVar('backup','https://b.test');
+  v.renameRuntimeVar('base','backup');
+  assert.equal(v.runtimeVars.backup,'https://b.test');
+  v.renameRuntimeVar('base','   ');
+  assert.equal(v.runtimeVars.base,'https://a.test');
+  v.renameRuntimeVar('base',' next ');
+  assert.equal(v.runtimeVars.next,'https://a.test');
+});
+
+test('GraphQL schema follows the resolved endpoint when runtime variables change during or after introspection', async () => {
+  const reply = deferred<any>();
+  const {v} = setup({post:()=>reply.promise});
+  v.draft = {...v.draft,url:'{{host}}/graphql'};
+  v.setRuntimeVar('host','https://a.test');
+  const first = v.graphqlIntrospect();
+  v.setRuntimeVar('host','https://b.test');
+  reply.resolve({body:JSON.stringify({data:{__schema:{types:[{name:'A',kind:'OBJECT'}]}}})});
+  await first;
+  assert.equal(v.graphqlSchema,null);
+  await v.graphqlIntrospect();
+  assert.equal(v.graphqlSchema[0].name,'A');
+  v.draft = {...v.draft,body:'query { id }'};
+  assert.equal(v.graphqlSchema[0].name,'A');
+  v.draft = {...v.draft,headers:[{key:'X-Tenant',value:'other'}]};
+  assert.equal(v.graphqlSchema,null);
+});
+
+test('cookie refresh completing after Clear cannot refill the empty jar or report an old failure', async () => {
+  for (const fail of [false,true]) {
+    const old = deferred<any>();
+    const {v} = setup({get:()=>old.promise,del:async()=>{}});
+    const refresh = v.loadCookies();
+    await v.clearCookies();
+    if (fail) old.reject(Error('offline'));
+    else old.resolve([{name:'gone'}]);
+    await refresh;
+    assert.equal(v.cookies.length,0);
+    assert.equal(v.cookiesError,null);
+    assert.equal(v.cookiesLoading,false);
+  }
+});
+
+test('a slow automation refresh cannot drop a newly created automation or restore a deleted one', async () => {
+  const old = deferred<any>();
+  const {v} = setup({get:()=>old.promise,post:async()=>({id:'new'}),del:async()=>{}});
+  v.automations = [{id:'gone'}];
+  const loading = v.loadAutomations();
+  await v.saveAutomation({name:'new',steps:[]});
+  await v.deleteAutomation('gone');
+  old.resolve([{id:'gone'}]);
+  await loading;
+  assert.deepEqual(Array.from(v.automations,(r:any)=>r.id),['new']);
+  assert.equal(v.automationsLoading,false);
+});
+
+test('automation edits are written in submission order through a slow first save', async () => {
+  const first = deferred<void>(), writes:string[] = [];
+  const {v} = setup({patch:async (_:string,req:any) => {
+    if (req.name === 'first') await first.promise;
+    writes.push(req.name);
+    return {id:'a',...req};
+  }});
+  v.automations = [{id:'a'}];
+  const a = v.saveAutomation({name:'first',steps:[]},'a');
+  const b = v.saveAutomation({name:'second',steps:[]},'a');
+  first.resolve();
+  await Promise.all([a,b]);
+  assert.deepEqual(writes,['first','second']);
+  assert.equal(v.automations[0].name,'second');
+});
+
+test('run history stays with the selected automation through late reads and background run completion', async () => {
+  const old = deferred<any>(), run = deferred<any>();
+  const {v} = setup({post:()=>run.promise,get:async (path:string) => path.includes('automation_id=b')
+    ? [{id:'new',automation_id:'b'}] : old.promise});
+  const history = v.loadAutomationRuns('a');
+  const pending = v.runAutomation('a');
+  await v.loadAutomationRuns('b');
+  old.resolve([{id:'old',automation_id:'a'}]);
+  await history;
+  assert.equal(v.automationRuns[0].id,'new');
+  run.resolve({id:'done',automation_id:'a',status:'completed',report:{steps:[]}});
+  await pending;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(v.automationRuns[0].id,'new');
+});
+
+test('older run pages cannot append after a refresh or automation switch', async () => {
+  const old = deferred<any>();
+  const {v} = setup({get:async (path:string) => path.includes('before=') ? old.promise : [{id:'new',automation_id:'b'}]});
+  const older = v.loadOlderAutomationRuns('a','cursor');
+  await v.loadAutomationRuns('b');
+  old.resolve([{id:'old',automation_id:'a'}]);
+  assert.equal((await older).ok,false);
+  assert.deepEqual(Array.from(v.automationRuns,(r:any)=>r.id),['new']);
+});
+
+test('automation deletion reports failures and only removes the row on success', async () => {
+  let fail = true;
+  const {v} = setup({del:async()=>{if (fail) throw Error('offline');}});
+  v.automations = [{id:'a'}];
+  assert.equal(await v.deleteAutomation('a'),false);
+  assert.equal(v.automations.length,1);
+  fail = false;
+  assert.equal(await v.deleteAutomation('a'),true);
+  assert.equal(v.automations.length,0);
 });

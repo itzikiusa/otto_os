@@ -4,7 +4,8 @@
   // "New design" sheet: title, studio (+ format where a studio has several),
   // an optional starter template, the project to file it in and the story it
   // implements. Creates a draft and hands its id back — nothing is generated.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
@@ -54,6 +55,9 @@
   let projectId = $state(seed.projectId);
   let storyId = $state(seed.storyId);
   let busy = $state(false);
+  const isPageActive = usePageActive();
+  let alive = true;
+  onDestroy(() => { alive = false; });
   let error = $state<string | null>(null);
   let errorDetail = $state('');
 
@@ -92,6 +96,7 @@
   }
 
   async function create(): Promise<void> {
+    if (busy) return;
     const wsId = ws.currentId;
     if (!wsId) {
       error = 'Pick a workspace first — new designs are filed under a workspace.';
@@ -109,6 +114,8 @@
         storyId: storyId || null,
         templateId: templateId || undefined,
       });
+      if (!alive) return;
+      if (!isPageActive() || ws.currentId !== wsId) { onclose(); return; }
       toasts.success('Draft created');
       oncreated(id);
     } catch (e) {
@@ -120,9 +127,10 @@
   }
 </script>
 
-<Modal title="New design" width={520} {onclose}>
+<Modal title="New design" width={520} dismissable={!busy} {onclose}>
   <form
     class="form"
+    inert={busy}
     onsubmit={(e) => {
       e.preventDefault();
       void create();
@@ -192,7 +200,7 @@
     {/if}
   </form>
   {#snippet footer()}
-    <button class="btn" onclick={onclose}>Cancel</button>
+    <button class="btn" onclick={onclose} disabled={busy}>Cancel</button>
     <button class="btn primary" onclick={create} disabled={busy} data-testid="design-new-create">
       {busy ? 'Creating…' : 'Create draft'}
     </button>

@@ -283,18 +283,20 @@ export class WriteQueue {
    *  `term.write()` call instead of scheduling dozens of separate callbacks. */
   private pump(): void {
     while (this.head < this.q.length && this.inflight < WRITE_INFLIGHT) {
+      // A small echo may already occupy part of the last available slice.
+      const limit = Math.min(WRITE_SLICE, WRITE_INFLIGHT - this.inflight);
       const rem = this.q.length - this.head;
       const head = this.q[this.head];
       const stream = head.stream;
       let slice: Uint8Array;
       let hook: (() => void) | undefined;
-      if (head.bytes.byteLength < WRITE_SLICE && rem > 1 && this.q[this.head + 1].stream === stream) {
+      if (head.bytes.byteLength < limit && rem > 1 && this.q[this.head + 1].stream === stream) {
         let total = head.bytes.byteLength;
         let count = 1;
         while (
           count < rem &&
           this.q[this.head + count].stream === stream &&
-          total + this.q[this.head + count].bytes.byteLength <= WRITE_SLICE
+          total + this.q[this.head + count].bytes.byteLength <= limit
         ) {
           total += this.q[this.head + count].bytes.byteLength;
           count++;
@@ -321,13 +323,13 @@ export class WriteQueue {
           slice = head.bytes;
           hook = head.onParsed;
         }
-      } else if (head.bytes.byteLength <= WRITE_SLICE) {
+      } else if (head.bytes.byteLength <= limit) {
         this.dequeueHead();
         slice = head.bytes;
         hook = head.onParsed;
       } else {
-        slice = head.bytes.subarray(0, WRITE_SLICE);
-        head.bytes = head.bytes.subarray(WRITE_SLICE);
+        slice = head.bytes.subarray(0, limit);
+        head.bytes = head.bytes.subarray(limit);
       }
       const n = slice.byteLength;
       this.queued -= n;

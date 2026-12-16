@@ -80,3 +80,24 @@ test('approvalTriageAction ignores key repeats and unrelated queue controls when
   assert.equal(approvalTriageAction({ key: 'd' }, pending, 'p1', { activeCardId: 'decided-1' }), null);
   assert.deepEqual(approvalTriageAction({ key: 'a' }, pending, 'p1', { activeCardId: 'p2' }), { kind: 'approve', id: 'p2' });
 });
+
+test('an in-flight tool stats read cannot overwrite a newer MCP refresh', async () => {
+  const { deferred } = await import('./sourceHarness.ts');
+  for (const outcome of ['success', 'failure']) {
+    const slow = deferred<unknown>();
+    let calls = 0;
+    const view = componentFunctions(new URL('../src/modules/mcp/StatsTab.svelte', import.meta.url), ['load'], {
+      generation: 0, stats: [], loading: false, loadError: null,
+      mcpCpApi: { cpStats: () => ++calls === 1 ? slow.promise : Promise.resolve([{ calls: 2 }]) },
+      loadErrorText: (e: Error) => e.message,
+    });
+    const older = view.load();
+    await view.load();
+    if (outcome === 'success') slow.resolve([{ calls: 1 }]);
+    else slow.reject(Error('old read failed'));
+    await older;
+    assert.equal(view.stats[0].calls, 2);
+    assert.equal(view.loadError, null);
+    assert.equal(view.loading, false);
+  }
+});

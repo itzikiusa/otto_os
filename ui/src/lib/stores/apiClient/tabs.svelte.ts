@@ -142,7 +142,14 @@ export class ApiTabs {
       this.persist();
     }
   }
+  clearCollectionHints(removed: ReadonlySet<Id>): void {
+    if (!this.tabs.some(t => t.collectionHint && removed.has(t.collectionHint))) return;
+    this.tabs = this.tabs.map(t => t.collectionHint && removed.has(t.collectionHint) ? { ...t, collectionHint: null } : t);
+    this.persist();
+  }
+
   closeTab(i: number): void {
+    if (!this.tabs[i]) return;
     const id = this.tabs[i]?.tabId;
     this.dropSlot(id);
     this.forgetSessionBody(id);
@@ -159,19 +166,20 @@ export class ApiTabs {
 
   /** Single batched dirty-tab confirmation for multi-tab close operations. */
   private async confirmCloseBatch(targets: readonly ApiDraft[]): Promise<boolean> {
-    const dirty = targets.filter((t) => this.host.isDirty(t));
+    const dirty = targets.filter((t) => this.host.isDirty(t, 'discard'));
+    const uncertain = dirty.some(t => t.requestId && !this.host.fullRequests.has(t.requestId));
     if (dirty.length === 0) return true;
     if (dirty.length === 1) {
       const t = dirty[0];
       return confirmer.ask(
-        `“${this.tabLabel(t)}” has unsaved changes. Close the tab and discard them?${t.requestId ? ' The saved request is kept.' : ' This unsaved draft will be removed.'}`,
+        `“${this.tabLabel(t)}” ${uncertain ? 'may have' : 'has'} unsaved changes. Close the tab and discard them?${t.requestId ? ' The saved request is kept.' : ' This unsaved draft will be removed.'}`,
         { title: 'Discard changes?', confirmLabel: 'Discard changes', danger: true },
       );
     }
     const preview = dirty.slice(0, 5).map((t) => `• ${this.tabLabel(t)}`);
     if (dirty.length > 5) preview.push(`• …and ${dirty.length - 5} more`);
     return confirmer.ask(
-      `${dirty.length} tabs have unsaved changes. Close them and discard their changes?\n\n${preview.join('\n')}`,
+      `${dirty.length} tabs ${uncertain ? 'may have' : 'have'} unsaved changes. Close them and discard their changes?\n\n${preview.join('\n')}`,
       { title: `Discard changes in ${dirty.length} tabs?`, confirmLabel: 'Discard changes', danger: true },
     );
   }
@@ -198,6 +206,12 @@ export class ApiTabs {
     this.persist();
   }
 
+  /** A save, import or another editor can change a target during confirmation. */
+  private stillCurrent(targets: readonly ApiDraft[]): boolean {
+    const current = new Set(this.tabs);
+    return targets.every(t => current.has(t));
+  }
+
   /** Close every tab except the one at index `i`, confirming all dirty tabs once. */
   async closeOtherTabs(i: number): Promise<boolean> {
     if (i < 0 || i >= this.tabs.length) return false;
@@ -205,7 +219,7 @@ export class ApiTabs {
     const targets = this.tabs.filter((_, idx) => idx !== i);
     if (targets.length === 0) return false;
     const dropIds = new Set(targets.map((t) => t.tabId));
-    if (!(await this.confirmCloseBatch(targets))) return false;
+    if (!(await this.confirmCloseBatch(targets)) || !this.stillCurrent(targets)) return false;
     this.removeTabsById(dropIds, keepId);
     return true;
   }
@@ -217,7 +231,7 @@ export class ApiTabs {
     const targets = this.tabs.slice(i + 1);
     if (targets.length === 0) return false;
     const dropIds = new Set(targets.map((t) => t.tabId));
-    if (!(await this.confirmCloseBatch(targets))) return false;
+    if (!(await this.confirmCloseBatch(targets)) || !this.stillCurrent(targets)) return false;
     this.removeTabsById(dropIds, activeId);
     return true;
   }
@@ -227,7 +241,7 @@ export class ApiTabs {
     if (this.tabs.length === 0) return false;
     const targets = [...this.tabs];
     const dropIds = new Set(targets.map((t) => t.tabId));
-    if (!(await this.confirmCloseBatch(targets))) return false;
+    if (!(await this.confirmCloseBatch(targets)) || !this.stillCurrent(targets)) return false;
     this.removeTabsById(dropIds);
     return true;
   }
@@ -297,6 +311,7 @@ export class ApiTabs {
   swapTo(wid: Id): void {
     this.flush();
     this.resetResponses();
+    const previousHome = this.wid;
     this.wid = wid;
     let next: ApiDraft[] = [];
     let active = 0;
@@ -304,12 +319,18 @@ export class ApiTabs {
       const raw = localStorage.getItem(tabsKey(wid));
       if (raw) {
         const p = JSON.parse(raw) as Partial<PersistedTabs>;
+        const seen = new Set<string>();
         next = (Array.isArray(p.tabs) ? p.tabs : [])
           .map(sanitizeDraft)
           .filter((d): d is ApiDraft => d !== null)
           .map((d) => {
+            if (!d.tabId || seen.has(d.tabId)) d.tabId = newId();
+            seen.add(d.tabId);
             if (d.body === '' && d.historyReplay?.body === '' && d.tabId) {
-              const cached = this.sessionBodies.get(`${wid}:${d.tabId}`);
+              // A home migration copies the persisted tab id but leaves
+              // oversized bodies in the previous home's session cache.
+              const cached = this.sessionBodies.get(`${wid}:${d.tabId}`) ??
+                (previousHome ? this.sessionBodies.get(`${previousHome}:${d.tabId}`) : undefined);
               if (cached !== undefined) return { ...d, body: cached, historyReplay: undefined };
             }
             return d;

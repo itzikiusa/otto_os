@@ -229,8 +229,8 @@
     commitsAbort?.abort(); const ctl = new AbortController(); commitsAbort = ctl;
     try {
       const next = await api.get<PrCommit[]>(`/repos/${rid}/prs/${num}/commits`, ctl.signal);
-      prCommitsCache.set(prKey(rid, num), next);
       if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return;
+      prCommitsCache.set(prKey(rid, num), next);
       commits = next; commitsError = null;
     } catch (e) {
       if (isAbortError(e) || ctl.signal.aborted) return;
@@ -239,11 +239,12 @@
   }
 
   let checksForKey = '', checksLoading = $state(false), checksError = $state<string | null>(null), checksSeq = 0;
-  const forRow = (p: PrDetail): PrDetail => ({ ...p, ci_status: checks?.ci.state ?? p.ci_status ?? null });
+  const forRow = (p: PrDetail): PrDetail => ({ ...p, ci_status: (checksForKey === `${repoId}#${p.number}@${p.head_sha ?? ''}` ? checks?.ci.state : null) ?? p.ci_status ?? null });
   async function loadChecks(rid: string, num: number, fresh = false): Promise<void> {
     const key = `${rid}#${num}@${pr?.head_sha ?? ''}`, hit = !fresh ? getCachedPrChecks(key) : null;
-    if (hit || (!fresh && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksError = null; return; }
-    const seq = ++checksSeq; checksLoading = true; checksError = null;
+    const seq = ++checksSeq; checksError = null;
+    if (hit || (!fresh && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksLoading = false; if (pr) onloaded?.(forRow(pr)); return; }
+    checksLoading = true; checks = null;
     try {
       const c = await api.bg.get<PrChecksResp>(`/repos/${rid}/prs/${num}/checks${fresh ? '?fresh=true' : ''}`);
       if (disposed || seq !== checksSeq || rid !== repoId || num !== number) return;
@@ -260,7 +261,6 @@
     untrack(() => void loadChecks(rid, num));
   });
 
-  // ── Background check for changes (never swaps content under the reader) ──
   const POLL_MS = 2 * 60_000;
   /** A fresher copy of the PR than the one on screen (head or activity moved). */
   let pending = $state.raw<PrDetail | null>(null);
@@ -307,7 +307,7 @@
     }
   }
   function refreshAll(): void {
-    checksForKey = ''; checks = null; checksError = null;
+    checks = null; checksError = null;
     void applyPending(); // drops the cached detail + commits too
     void loadChecks(repoId, number, true);
     toasts.info('Refreshing', `PR #${number}`);
@@ -593,34 +593,34 @@
   let commitSha = $state<string | null>(null);
   let commitDiff = $state.raw<DiffResp | null>(null);
   let commitError = $state<string | null>(null);
-  let commitLoading = $state(false);
+  let commitLoading = $state(false), pickSeq = 0;
   const selectedCommit = $derived(commitSha ? (commits ?? []).find((c) => c.sha === commitSha) ?? null : null);
   const commitLoader = $derived(commitSha ? repoDiffFileLoader(repoId, pickTarget(commitSha)) : undefined);
   /** "Changes since your review" (pr-since-review.ts), when you reviewed at an older head. */
   const sincePick = $derived(pr ? sinceReviewPick(reviewedHead(repoId, number), pr.head_sha) : null);
 
   async function pickCommit(sha: string | null): Promise<void> {
-    commitSha = sha;
-    commitDiff = null;
-    commitError = null;
+    const seq = ++pickSeq;
+    const active = () => !disposed && pickSeq === seq && commitSha === sha;
+    commitSha = sha; commitDiff = null; commitError = null; commitLoading = !!sha;
     if (!sha) return;
-    commitLoading = true;
     const url = `/repos/${repoId}/diff?target=${encodeURIComponent(pickTarget(sha))}&summary=true`;
     try {
       let d: DiffResp;
       try {
         d = await api.get<DiffResp>(url);
       } catch {
-        // The commit may not be local yet: fetch once, then retry.
-        await api.post(`/repos/${repoId}/fetch`);
+        if (!active()) return;
+        await api.post(`/repos/${repoId}/fetch`); // Not local yet: retry once.
+        if (!active()) return;
         d = await api.get<DiffResp>(url);
       }
-      if (disposed || commitSha !== sha) return;
+      if (!active()) return;
       commitDiff = d;
     } catch (e) {
-      if (!disposed && commitSha === sha) commitError = `${loadErrorText(e)} The commit isn’t in your local clone (a fork’s commit can’t be fetched from origin).`;
+      if (active()) commitError = `${loadErrorText(e)} The commit isn’t in your local clone (a fork’s commit can’t be fetched from origin).`;
     } finally {
-      if (!disposed && commitSha === sha) commitLoading = false;
+      if (active()) commitLoading = false;
     }
   }
 

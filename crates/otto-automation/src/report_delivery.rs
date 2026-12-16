@@ -26,14 +26,20 @@ pub fn extract_summary(report: &str) -> String {
         .nth(800)
         .map_or(trimmed.len(), |(i, _)| i);
     let prefix = &trimmed[..end];
-    if let Some(head) = ["\n---", "\n***"]
-        .into_iter()
-        .filter_map(|sep| prefix.find(sep))
-        .min()
-        .map(|cut| prefix[..cut].trim())
-        .filter(|head| !head.is_empty())
-    {
-        return head.to_string();
+    let mut cut = 0;
+    for line in prefix.split_inclusive('\n') {
+        let rule = line.trim();
+        // Only a whole rule separates the summary. A line starting with
+        // emphasis or a diff header can carry the most important finding.
+        let complete_line = line.ends_with('\n') || end == trimmed.len();
+        if cut > 0
+            && complete_line
+            && rule.len() >= 3
+            && (rule.bytes().all(|b| b == b'-') || rule.bytes().all(|b| b == b'*'))
+        {
+            return prefix[..cut].trim_end().to_string();
+        }
+        cut += line.len();
     }
     if end == trimmed.len() {
         trimmed.to_string()
@@ -342,6 +348,18 @@ async fn deliver_webhook_observed(
 #[cfg(test)]
 mod tests {
     use super::{augment_report_prompt, report_hash, report_hash_matches};
+
+    #[test]
+    fn summary_requires_a_standalone_rule_and_accepts_indentation() {
+        for text in ["***Critical*** incident", "--- a/file.rs"] {
+            let report = format!("Status\n{text}\n  ---  \nDetails");
+            assert_eq!(super::extract_summary(&report), format!("Status\n{text}"));
+        }
+        assert_eq!(
+            super::extract_summary("Summary\r\n***\r\nDetails"),
+            "Summary"
+        );
+    }
 
     #[test]
     fn recovery_report_prompt_publishes_atomically_as_last_action() {

@@ -1,6 +1,8 @@
 // Cadence form helpers shared by the Schedules tab — same schedule_json shape
 // as scheduled tasks (`{cadence:'interval'|'daily'|'weekly'|'cron'|'once', …}`).
 
+import { pickerTime } from '../../lib/cadenceFields.ts';
+export { intervalProblem } from '../../lib/cadenceFields.ts';
 import { cadenceLabel, runAtLocal } from '../../lib/cadence.ts';
 
 // The label and the `run_at` reader are shared with scheduled tasks and
@@ -30,7 +32,7 @@ export function loadCadence(s: Record<string, unknown>, timezone = 'UTC'): Caden
   return {
     cadence: ['daily', 'weekly', 'cron', 'once'].includes(cad) ? (cad as CadenceForm['cadence']) : 'interval',
     everyMin: (s.every_min as number) ?? 60,
-    at: (s.at as string) ?? '09:00',
+    at: pickerTime(s.at),
     weekday: (s.weekday as number) ?? 0,
     cronExpr: (s.expr as string) ?? '0 9 * * 1',
     runAt: typeof s.run_at === 'string' ? runAtLocal(s.run_at, timezone) : '',
@@ -69,7 +71,7 @@ export const DAY_CHIPS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 /** A stored schedule as "these days at HH:MM" (daily / weekly / a plain
  *  day-of-week cron), or null for anything else (interval, once, other cron). */
 export function daysOf(s: Record<string, unknown>): { days: number[]; at: string } | null {
-  const at = typeof s.at === 'string' ? s.at : '09:00';
+  const at = pickerTime(s.at);
   if (s.cadence === 'daily') return { days: [0, 1, 2, 3, 4, 5, 6], at };
   // weekly's weekday counts from Monday (0 = Mon).
   if (s.cadence === 'weekly') return { days: [((Number(s.weekday ?? 0) % 7) + 1) % 7], at };
@@ -83,6 +85,18 @@ export function daysOf(s: Record<string, unknown>): { days: number[]; at: string
     for (let d = a; d <= b; d++) days.add(d % 7);
   }
   return { days: [...days].sort((x, y) => x - y), at: `${m[2].padStart(2, '0')}:${m[1].padStart(2, '0')}` };
+}
+
+/** Compare saved and newly composed schedules independent of JSON key
+ *  order and the day picker’s choice of weekly, daily or simple cron. */
+export function routineTimingKey(s: Record<string, unknown>): string {
+  const days = daysOf(s);
+  if (days) return JSON.stringify(days);
+  return JSON.stringify(Object.entries(s).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+export function validRoutineTime(at: string): boolean {
+  return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(at);
 }
 
 /** The schedule for "these days at HH:MM": every day → daily, else a cron. */
@@ -137,7 +151,7 @@ export function nextForOnce(runAt: string, tz: string): Date | null {
 /** The next fire of "these days at HH:MM" in `tz` after `now` (a preview —
  *  the daemon's own next run is the truth once saved). */
 export function nextForDays(days: number[], at: string, tz: string, now = new Date()): Date | null {
-  if (days.length === 0) return null;
+  if (days.length === 0 || !validRoutineTime(at)) return null;
   const [h, m] = at.split(':').map(Number);
   try {
     const local = new Date(now.getTime() + tzOffset(now.getTime(), tz));

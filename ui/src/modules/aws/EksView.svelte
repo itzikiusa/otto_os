@@ -9,7 +9,7 @@
   // raw describe-cluster JSON. "Open in Kubernetes" [aws_eks Edit + kubernetes
   // Admin] imports a kubeconfig into an Otto-owned file (creates a k8s cluster
   // row) and navigates to `#/kubernetes/<clusterId>`.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { aws } from '../../lib/stores/aws.svelte';
   import { k8s } from '../../lib/stores/k8s.svelte';
   import { api } from '../../lib/api/client';
@@ -32,7 +32,7 @@
   import { ALL_REGIONS } from '../../lib/api/aws';
   import { fmtAgo, fmtDate, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
-  import { awsRegional } from './regionalState.svelte';
+  import { awsRegional, regionalEmptyPage } from './regionalState.svelte';
   import { findMatchingK8sCluster } from './crossLinks';
   import type { AwsAccount, AwsRegionError, EksClusterDetail, EksClusterSummary, K8sCluster } from '../../lib/api/types';
 
@@ -77,12 +77,14 @@
   // Region-scoped, latest-wins: a slow region-A reply (or error) that lands
   // after a switch to B must not overwrite B's error or end B's spinner.
   let loadSeq = 0;
+  let disposed = false;
   async function load(more = false): Promise<void> {
+    if (disposed) return;
     const seq = ++loadSeq;
     const rg = region;
     const rev = aws.accessRevision;
     loading = true;
-    if (more) moreError = '';
+    moreError = '';
     try {
       const qs = new URLSearchParams();
       if (rg) qs.set('region', rg);
@@ -95,7 +97,7 @@
         clusters: EksClusterSummary[];
         region_errors?: AwsRegionError[];
         next_token?: string | null;
-      }>(`/aws/accounts/${encodeURIComponent(account.id)}/eks/clusters?${qs}`);
+      }>(`/aws/accounts/${encodeURIComponent(account.id)}/eks/clusters?${qs}`, aws.inventorySignal(account.id));
       if (seq !== loadSeq || rev !== aws.accessRevision) return;
       const key = `${account.id}:${rg}`;
       const prev = more ? (aws.eks[key] ?? []) : [];
@@ -115,6 +117,7 @@
 
   /** Backfill a cluster row in the table when on-demand detail loads it. */
   function hydrateRow(name: string, targetRegion: string, raw: unknown): void {
+    if (disposed) return;
     const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
     if (!rec) return;
     const key = `${account.id}:${region}`;
@@ -163,6 +166,12 @@
 
   let detail = $state<{ c: EksClusterSummary; d: EksClusterDetail | null; error: string } | null>(null);
   let detailRequest = 0;
+  function dispose(): void {
+    disposed = true;
+    loadSeq++;
+    detailRequest++;
+  }
+  onDestroy(dispose);
   async function openDetail(c: EksClusterSummary): Promise<void> {
     const request = ++detailRequest;
     const target = { ...c, region: rowRegion(c) };
@@ -201,7 +210,7 @@
     importing = c.name;
     try {
       const k = await awsApi.eksImport(account.id, c.name, {}, rowRegion(c));
-      void k8s.loadClusters();
+      void k8s.loadClusters(true);
       toasts.success('Cluster imported', k.name);
       jumpToK8s(k.id);
     } catch (e) {
@@ -261,16 +270,20 @@
   {:else if error}
     <LoadState what="EKS clusters" error={awsErrorText(error)} empty onretry={() => void load()}>{#snippet errorActions()}{#if loginNeeded}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
   {:else if shown.length === 0}
-    {@const more = !!nextToken && !allRegions && !!filter}
-    <!-- The filter searches the loaded pages only: say so and offer the next page. -->
-    <EmptyState
-      icon="helm"
-      title={filter ? 'No matching clusters' : allRegions ? 'No EKS clusters in any enabled region' : `No EKS clusters in ${region}`}
-      body={more ? 'The filter searches loaded clusters only — more exist.' : undefined}
-      actionLabel={more ? (loading ? 'Loading more clusters…' : 'Load more clusters') : undefined}
-      onaction={more ? () => void load(true) : undefined}
-      actionKind="secondary"
-    />
+    {@const page = regionalEmptyPage(nextToken, allRegions, moreError)}
+    {#if page === 'retry'}
+      <LoadState what="more clusters" error={awsErrorText(moreError)} empty onretry={() => void load(true)} />
+    {:else}
+      {@const more = page === 'more'}
+      <EmptyState
+        icon="helm"
+        title={filter ? 'No matching clusters' : more ? 'No clusters on this page' : allRegions ? 'No EKS clusters in any enabled region' : `No EKS clusters in ${region}`}
+        body={more ? 'More pages are available in this region.' : undefined}
+        actionLabel={more ? (loading ? 'Loading more clusters…' : 'Load more clusters') : undefined}
+        onaction={more ? () => void load(true) : undefined}
+        actionKind="secondary"
+      />
+    {/if}
   {:else}
     <table class="tbl">
       <thead><tr><th>Cluster</th>{#if allRegions}<th>Region</th>{/if}<th>Status</th><th>Version</th><th class="hide-sm">Endpoint</th><th class="hide-sm">Created</th><th class="act"></th></tr></thead>

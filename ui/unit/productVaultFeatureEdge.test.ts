@@ -173,20 +173,20 @@ test('ottoRefs parses story/design URIs, renders safe clickable pills, and resol
   assert.ok(html.includes('href="#/design/a/art-7"'));
   assert.ok(html.includes('art-7@approved'));
 
-  assert.deepEqual(parseVaultDeepLink(['vault', '3', 'rfcs%2Fpay-128.md']), {
+  assert.deepEqual(parseVaultDeepLink(['vault', '3', 'rfcs%2Fpay-128.md'].map(decodeURIComponent)), {
     vaultId: 3,
     path: 'rfcs/pay-128.md',
   });
-  assert.equal(parseVaultDeepLink(['vault', '3', '..%2Fsecret.md']), null);
+  assert.equal(parseVaultDeepLink(['vault', '3', '..%2Fsecret.md'].map(decodeURIComponent)), null);
   assert.equal(parseVaultDeepLink(['vault', 'bad', 'a.md']), null);
 
   const calls: string[] = [];
   const consumed = await consumeVaultDeepLink(
-    ['vault', '3', 'rfcs%2Fpay-128.md'],
+    ['vault', '3', 'rfcs%2Fpay-128.md'].map(decodeURIComponent),
     {
       vaults: [{ id: 1 }, { id: 3 }],
       current: { id: 1 },
-      select: async (id) => { calls.push(`select:${id}`); },
+      async select(id) { this.current = { id }; calls.push(`select:${id}`); },
       open: async (path) => { calls.push(`open:${path}`); },
     },
     { replace: (r) => calls.push(`replace:${r}`) },

@@ -73,10 +73,10 @@ const mergeModal = new URL('../src/modules/git/PrMergeModal.svelte', import.meta
 function probeState(heads: string[], state = 'open') {
   const reads: string[] = [];
   const st = componentFunctions(mergeModal, ['probe'], {
-    probeTick: 0, headMoves: 0, liveHead: null, liveState: null, checks: null, readiness: null,
+    mergeAnyway: false, ackUnseen: false, unseenCommits: null, liveDetail: null, probeTick: 0, headMoves: 0, liveHead: null, liveState: null, checks: null, readiness: null,
     headLoading: true, checksLoading: true, readinessLoading: true, checksError: false, readinessError: false,
     api: { get: async (p: string) => {
-      reads.push(p.replace('/repos/r/prs/7', '') || 'pr');
+      reads.push(p.split('?')[0].replace('/repos/r/prs/7', '') || 'pr');
       if (p.endsWith('/checks')) return { ci: { state: 'success' }, checks: [] };
       if (p.endsWith('/readiness')) return { unpushed: 0 };
       return { head_sha: heads.shift(), state };
@@ -117,7 +117,7 @@ test('G-357: the fresh read keeps the state, so a PR merged meanwhile is not off
 test('G-354 / G-356: running checks and unpushed local commits are reasons that need "Merge anyway"', () => {
   const st = componentFunctions(mergeModal, ['mergeReasons'], {
     checks: { ci: { state: 'pending' }, checks: [{ state: 'pending' }, { state: 'success' }, { state: 'pending' }] },
-    readiness: { unpushed: 2 }, mergeable: true, blockers: 0, checksError: false, readinessError: false, pr: {},
+    readiness: { unpushed: 2 }, mergeable: true, blockers: 0, checksError: false, readinessError: false, detail: {},
     plural: (n: number, w: string) => `${n} ${n === 1 ? w : w + 's'}`, mergeCheckReasons: () => [],
   });
   assert.deepEqual([...st.mergeReasons()], ['2 checks still running', '2 unpushed local commits']);
@@ -192,4 +192,51 @@ test('G-268: a dirty tree with predicted conflicts says the changes are stashed 
   const st = componentFunctions(modal, ['stashNote'], { plural: (n: number, w: string) => `${n} ${n === 1 ? w : w + 's'}` });
   assert.match(st.stashNote(2, true), /2 uncommitted changes\. They’ll be stashed first, and come back when you resolve and commit the merge, or abort it/);
   assert.match(st.stashNote(1, false), /stashed, the merge applied, then restored/);
+});
+
+test('Retry of the merge checks renews acknowledgement and unseen commits for the new head', async () => {
+  const { st } = probeState(['bbb', 'bbb']);
+  Object.assign(st, { liveHead: 'aaa', mergeAnyway: true, ackUnseen: true, unseenCommits: [{ sha: 'aaa' }] });
+  await st.probe('r', 7, () => true);
+  assert.equal(st.liveHead, 'bbb');
+  assert.equal(st.mergeAnyway, false);
+  assert.equal(st.ackUnseen, false);
+  assert.equal(st.unseenCommits, null);
+});
+
+test('closing the merge dialog during a head read does not dispatch further probes', async () => {
+  const { st, reads } = probeState(['aaa', 'aaa']);
+  let live = true;
+  const pending = st.probe('r', 7, () => live);
+  live = false;
+  await pending;
+  assert.deepEqual(reads, ['pr']);
+});
+
+test('a retarget during the PR checks invalidates the probe even with a stable source SHA', async () => {
+  const { st } = probeState([]);
+  const targets = ['dev', 'main'];
+  st.api.get = async (p: string) => p.split('?')[0].endsWith('/7') ? { head_sha: 'aaa', target_branch: targets.shift(), state: 'open' } : {};
+  await st.probe('r', 7, () => true);
+  assert.equal(st.probeTick, 1);
+  assert.equal(st.headLoading, true);
+});
+
+test('the fresh PR read supplies merge destination and newly opened tasks', async () => {
+  const { st } = probeState([]);
+  const detail = { head_sha: 'aaa', target_branch: 'main', state: 'open', task_count: { open: 1 } };
+  st.api.get = async (p: string) => p.split('?')[0].endsWith('/7') ? detail : {};
+  await st.probe('r', 7, () => true);
+  assert.equal(st.liveDetail, detail);
+});
+
+test('both PR merge head reads bypass the provider TTL and requests in flight', async () => {
+  const { st } = probeState([]);
+  const heads: string[] = [];
+  st.api.get = async (p: string, _: unknown, opts: { noDedupe: boolean }) => {
+    if (!p.endsWith('/checks') && !p.endsWith('/readiness')) heads.push(opts?.noDedupe ? p : 'shared');
+    return { head_sha: 'aaa', state: 'open' };
+  };
+  await st.probe('r', 7, () => true);
+  assert.deepEqual(heads, ['/repos/r/prs/7?fresh=true', '/repos/r/prs/7?fresh=true']);
 });

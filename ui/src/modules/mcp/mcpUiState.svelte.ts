@@ -33,7 +33,9 @@ class McpUiState {
   }
 
   setTesterDraft(wsId: string, serverId: string, draft: SavedTesterInvocation): void {
-    this.testerDrafts = { ...this.testerDrafts, [`${wsId}:${serverId}`]: draft };
+    // The tester persists inside an effect. Spreading and replacing the
+    // entire reactive record would subscribe it to its own writes.
+    this.testerDrafts[`${wsId}:${serverId}`] = draft;
   }
 
   selectServer(id: string | null): void {

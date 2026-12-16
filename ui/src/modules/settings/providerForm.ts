@@ -49,6 +49,8 @@ export function formToProvider(f: ProviderFormValues, prev?: ProviderDef): Provi
   const def: ProviderDef = { ...(prev ?? {}), cmd: f.cmd.trim(), args: splitArgs(f.args) };
   const ra = splitArgs(f.resumeArgs);
   if (ra.length) def.resume_args = ra;
+  // An explicit [] suppresses the registry's inferred resume command.
+  else if (prev?.resume_args?.length === 0) def.resume_args = [];
   else delete def.resume_args;
   const uc = f.updateCmd.trim();
   if (uc !== '') def.update_command = uc;
@@ -91,7 +93,9 @@ export function previewProvider(
   const launch = [...args];
   const resumesById = family === 'claude' || family === 'gemini' || family === 'grok';
   if (!hasSession && (resumesById || family === 'pi')) launch.push('--session-id', '{sid}');
-  let resume = def.resume_args ? [...inline, ...def.resume_args] : undefined;
+  // Match prepend_missing_inline in the daemon's provider registry.
+  const explicit = def.resume_args;
+  let resume = explicit ? [...inline.filter(arg => !explicit.includes(arg)), ...explicit] : undefined;
   if (!resume) {
     const hasId = args.some(s => s.includes('{sid}'));
     if (resumesById) {

@@ -18,7 +18,7 @@ async function keepOthersOut(page: Page, ours?: RegExp): Promise<void> {
 /** The thread's access as the composer's "+" menu checks it (the chip shows only off the default). */
 async function expectAccess(page: Page, thread: Locator, label: string): Promise<void> {
   await thread.getByTestId('runtime-plus').click();
-  await expect(page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: `Access: ${label}`, exact: true })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: `Access: ${label} No prompts`, exact: true })).toHaveAttribute('aria-checked', 'true');
   await page.keyboard.press('Escape');
 }
 
@@ -72,7 +72,7 @@ test('thread drafts, attachments and permissions stay with their owner; mobile c
   await expect(alpha.getByTestId('runtime-images').getByRole('img', { name: 'alpha.png' })).toBeVisible();
   // Pick Full access from "+": it always shows its amber chip (the default or not).
   await alpha.getByTestId('runtime-plus').click();
-  await page.getByRole('menuitemcheckbox', { name: 'Access: Full access', exact: true }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'Access: Full access No prompts', exact: true }).click();
   await page.getByRole('button', { name: 'Allow full access', exact: true }).click();
   await expect(alpha.getByTestId('runtime-access')).toContainText('Full access');
   await expectAccess(page, alpha, 'Full access');
@@ -102,14 +102,29 @@ test('thread drafts, attachments and permissions stay with their owner; mobile c
   if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
   for (const width of [1024, 390]) {
+    if (width === 390) {
+      // Restore the wide layout and close the desktop preference. Toggling
+      // the tablet sidebar changes how much room the inspector has.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await expect(page.locator('.th-workspace.compact')).toHaveCount(0);
+      await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      await toggle.click();
+      await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    }
     await page.setViewportSize({ width, height: 844 });
     // The page switches to its compact layout (details as a drawer) a frame after the resize.
     await expect(page.locator('.th-workspace.compact')).toHaveCount(1);
-    await expect(page.getByRole('dialog', { name: 'Thread details', exact: true })).toHaveCount(0);
+    const details = page.getByRole('dialog', { name: 'Thread details', exact: true });
+    if (width === 1024) {
+      // The desktop inspector was open. Its contents carry into the tablet
+      // drawer on resize, and Escape dismisses it for this layout.
+      await expect(details).toBeVisible();
+      await page.keyboard.press('Escape');
+    }
+    await expect(details).toHaveCount(0);
     const composer = alpha.getByTestId('runtime-composer');
     await composer.fill('/files');
     await composer.press('Enter');
-    const details = page.getByRole('dialog', { name: 'Thread details', exact: true });
     await expect(details).toBeVisible();
     await expect(details.getByTestId('inspector-files-tab')).toBeVisible();
     await expectFullyInViewport(page, details);

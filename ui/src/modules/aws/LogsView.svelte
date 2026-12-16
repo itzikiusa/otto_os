@@ -80,12 +80,12 @@
   let groupsLoading = $state(false);
   let groupsError = $state('');
   let selected = $state<string>(linkIsPrefix ? '' : linkGroup);
-  // Phone: the groups are the page until one is opened ("‹ Log groups").
   let phoneOpen = $state(!!linkGroup && !linkIsPrefix);
   let groupSeq = 0;
 
   async function loadGroups(more = false): Promise<void> {
     const seq = ++groupSeq;
+    if (!more) { groups = null; groupsToken = null; groupsError = ''; }
     groupsLoading = true;
     try {
       const r = await awsApi.logGroups(account.id, groupPrefix.trim(), more ? groupsToken : null, region);
@@ -101,43 +101,36 @@
     } catch (e) {
       if (seq !== groupSeq) return;
       groupsError = awsLoadText(e);
-      if (!more) groups = null;
     } finally {
       if (seq === groupSeq) groupsLoading = false;
     }
   }
 
-  // Region change → regions list + groups; prefix typing → debounced reload.
-  // A REAL switch (not the first run) also drops everything that named the
-  // old region's groups — the selected group, its streams, the Insights group
-  // list and the loaded events — so nothing from region A is queried in B.
+  // A page token belongs to one prefix and region. Retire the old list
+  // immediately, even while debouncing the next search.
   let lastRegion: string | null = null;
   $effect(() => {
     const r = region;
-    untrack(() => {
-      if (lastRegion !== null && lastRegion !== r) {
-        selected = '';
-        stream = '';
+    void groupPrefix;
+    const typing = lastRegion === r;
+    if (!typing) {
+      if (lastRegion !== null) {
+        selected = stream = '';
         insightGroups = [];
         eventsAbort?.abort();
         resetEvents();
         eventsError = '';
       }
       lastRegion = r;
-      void aws.loadRegions();
-      void loadGroups();
-    });
-  });
-  let prefixTimer: ReturnType<typeof setTimeout> | null = null;
-  let firstPrefix = true;
-  $effect(() => {
-    void groupPrefix;
-    if (firstPrefix) {
-      firstPrefix = false;
+      untrack(() => { void aws.loadRegions(); void loadGroups(); });
       return;
     }
-    if (prefixTimer) clearTimeout(prefixTimer);
-    prefixTimer = setTimeout(() => void loadGroups(), 400);
+    groupSeq++;
+    groups = groupsToken = null;
+    groupsError = '';
+    groupsLoading = true;
+    const timer = setTimeout(() => void loadGroups(), 400);
+    return () => clearTimeout(timer);
   });
 
   function pickGroup(name: string): void {
@@ -148,7 +141,6 @@
     router.replace(logsRoute(account.id, name, region));
   }
 
-  // ── streams (managed by LogStreamPicker with searchable paging + inline retry) ──
   let stream = $state(''); // '' = all streams
 
   // ── events ──
@@ -184,10 +176,12 @@
 
   /** Append unseen events; returns how many were new. */
   function pushEvents(list: AwsLogEvent[]): number {
-    const fresh = list.filter((e) => !seen.has(e.id));
+    const fresh: AwsLogEvent[] = [];
+    for (const e of list) if (!seen.has(e.id)) { seen.add(e.id); fresh.push(e); }
     if (!fresh.length) return 0;
-    for (const e of fresh) seen.add(e.id);
+    // History can arrive after a live tick. Evict by timestamp, not arrival.
     let next = [...events, ...fresh];
+    if (events.length && fresh[0].timestamp < events[events.length - 1].timestamp) next.sort((a, b) => a.timestamp - b.timestamp);
     if (next.length > RING) {
       for (const e of next.slice(0, next.length - RING)) seen.delete(e.id);
       next = next.slice(next.length - RING);
@@ -394,6 +388,7 @@
   let iPollFails = $state(0);
   const MAX_INSIGHTS_POLL_FAILS = 5;
   let ranQuery = $state('');
+  let ranGroups: string[] = [];
   let iPoll: ReturnType<typeof setTimeout> | null = null;
   /** Region the running Insights query was started in — polls and Stop must
    *  follow it, not the picker (a switch would lose a still-billing query). */
@@ -421,10 +416,11 @@
   }
 
   async function pollResults(id: string): Promise<void> {
+    const seq = insightsSeq;
     try {
       const r = await awsApi.logsInsightsResults(account.id, id, iRegion);
-      if (disposed || qid !== id) return;
-      if (typeof iPollFails !== 'undefined') iPollFails = 0;
+      if (disposed || qid !== id || seq !== insightsSeq) return;
+      iPollFails = 0;
       iError = '';
       iResult = r;
       if (r.done) {
@@ -433,13 +429,12 @@
         return;
       }
     } catch (e) {
-      if (disposed || qid !== id) return;
+      if (disposed || qid !== id || seq !== insightsSeq) return;
       // Codex UX #105: keep qid + iRunning + Stop active on poll failures so
       // the user can still cancel or re-check a still-billing Insights query.
-      const fails = typeof iPollFails !== 'undefined' ? ++iPollFails : 1;
-      const limit = typeof MAX_INSIGHTS_POLL_FAILS !== 'undefined' ? MAX_INSIGHTS_POLL_FAILS : 5;
+      const fails = ++iPollFails;
       iError = awsLoadText(e);
-      if (fails < limit) {
+      if (fails < MAX_INSIGHTS_POLL_FAILS) {
         iPoll = setTimeout(
           () => void pollResults(id),
           Math.min(30_000, 2_000 * 2 ** (fails - 1)),
@@ -447,14 +442,12 @@
       }
       return;
     }
-    if (disposed) return;
-    // Same backoff as Athena: 1,1,2,2,3,5 s…, 15 s while the window is hidden
-    // (was a fixed 1.5 s — a long query burned a core in `aws` processes).
     iPoll = setTimeout(() => void pollResults(id), statusPollMs(iPollN++, document.visibilityState === 'hidden'));
   }
 
   function resumeInsightsPoll(): void {
-    if (!qid) return;
+    if (!qid || iStopping) return;
+    stopPolling();
     iPollFails = 0;
     iError = '';
     iRunning = true;
@@ -473,12 +466,13 @@
     iResult = null;
     iRunning = true;
     ranQuery = query;
+    ranGroups = [...insightGroups];
     const end = Date.now();
     const started = region;
     try {
       const r = await awsApi.logsInsightsStart(
         acctId,
-        { groups: insightGroups, query, start: end - rangeMs(), end },
+        { groups: ranGroups, query, start: end - rangeMs(), end },
         started,
       );
       if (disposed || seq !== insightsSeq) {
@@ -510,11 +504,12 @@
     }
     if (iStopping) return;
     iStopping = true;
+    insightsSeq++; // A failed stop resumes with a fresh poll for the same ID.
     stopPolling();
     try {
       await awsApi.logsInsightsStop(account.id, id, iRegion);
       if (disposed || qid !== id) return;
-      insightsSeq++;
+      qid = null;
       iRunning = false;
       iStopping = false;
       iError = '';
@@ -526,6 +521,7 @@
       iStopping = false;
       iRunning = true;
       iError = awsLoadText(e);
+      stopPolling();
       toastError('Couldn’t stop', e);
       void pollResults(id);
     }
@@ -546,6 +542,9 @@
     if (ok) writeSaved(saved.filter((x) => x.name !== s.name));
   }
 
+  function prepareInsightsPacket(): void {
+    if (iResult?.result.rows.length) agentPacket = buildAwsInsightsPacket({ account: account.name, environment: account.environment, region: iRegion || region, groups: ranGroups, query: ranQuery || query, columns: iResult.result.columns, rows: iResult.result.rows });
+  }
   function exportInsights(): void {
     const r = iResult?.result;
     if (!r) return;
@@ -563,7 +562,7 @@
     if (iRunning && qid) void awsApi.logsInsightsStop(account.id, qid, iRegion).catch(() => {});
     stopPolling();
     eventsAbort?.abort();
-    if (prefixTimer) clearTimeout(prefixTimer);
+    groupSeq++;
   });
 
   const groupsLogin = $derived(isLoginRequired(new Error(groupsError)));
@@ -607,7 +606,7 @@
   name="Log groups"
   open={phoneOpen}
   onback={() => (phoneOpen = false)}
-  empty={!!groups && groups.length === 0 && !groupPrefix.trim()}
+  empty={!!groups && groups.length === 0 && !groupsToken && !groupPrefix.trim()}
   legacy={{ w: 'aws.logs.groupsW' }}
 >
   {#snippet list()}
@@ -617,9 +616,10 @@
       loading={groupsLoading && !groups}
       testid="aws-log-groups"
     >
-      {#if groupsError && !groups}
-        <LoadState what="log groups" error={awsErrorText(groupsError)} empty variant="compact" onretry={() => void loadGroups()}>{#snippet errorActions()}{#if groupsLogin && onsignin}<button class="btn primary small" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
-      {:else if groups && groups.length === 0}
+      {#if groupsError}
+        <LoadState what="log groups" error={awsErrorText(groupsError)} empty={!groups?.length} variant="compact" onretry={() => void loadGroups(!!groupsToken)}>{#snippet errorActions()}{#if groupsLogin && onsignin}<button class="btn primary small" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
+      {/if}
+      {#if groups && groups.length === 0 && !groupsToken}
         <div class="no-match">
           No log groups start with “{groupPrefix.trim()}”. Group names are case-sensitive prefixes.
           <button class="btn ghost small" onclick={() => (groupPrefix = '')}>Clear filter</button>
@@ -643,7 +643,7 @@
             />
           {/if}
         {/each}
-        {#if groupsToken}
+        {#if groupsToken && !groupsError}
           <button class="btn small more" onclick={() => void loadGroups(true)} disabled={groupsLoading}>Load more</button>
         {/if}
       {/if}
@@ -655,7 +655,7 @@
       {#if !selected}
         <!-- A group opens automatically when the list has one; this is only
              the nothing-to-read case. -->
-        {#if groups && groups.length === 0}
+        {#if groups && groups.length === 0 && !groupsToken}
           <EmptyState icon="file" title={`No log groups in ${region}`} body="Group names are case-sensitive prefixes. Try another region." />
         {:else}
           <EmptyState icon="file" title="No log group open" body="Log groups in this region list on the left; their events show here." />
@@ -686,7 +686,7 @@
           {/if}
           <button class="icon-btn" onclick={exportEvents} disabled={!events.length} aria-label="Export events as CSV" title="Export events as CSV"><Icon name="download" size={13} /></button>
         </div>
-        {#if tailError && events.length}
+        {#if tailError}
           <div class="tail-stale">
             <LoadState variant="compact" what="live tail" error={awsErrorText(tailError)} empty={false} onretry={() => { tailError = ''; tailFails = 0; tailPoller?.now(); }}>
               {#snippet errorActions()}{#if isLoginRequired(new Error(tailError)) && onsignin}<button class="btn primary small" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}
@@ -789,7 +789,7 @@
             <button class="btn small primary" onclick={() => void runInsights()} disabled={!insightGroups.length || !query.trim()} title={!insightGroups.length ? 'Tick at least one log group' : 'Run the query (billed per GB scanned)'}><Icon name="play" size={12} /> Run</button>
           {/if}
           {#if ws.current}
-            <button class="icon-btn" onclick={() => iResult?.result.rows.length && (agentPacket = buildAwsInsightsPacket({ account: account.name, environment: account.environment, region: iRegion || region, groups: insightGroups, query: ranQuery || query, columns: iResult.result.columns, rows: iResult.result.rows }))} disabled={!iResult?.result.rows.length} aria-label="Send Insights results to agent" title="Send Insights results to a running agent (scrubbed & capped preview)"><Icon name="send" size={13} /></button>
+            <button class="icon-btn" onclick={prepareInsightsPacket} disabled={!iResult?.result.rows.length} aria-label="Send Insights results to agent" title="Send Insights results to a running agent (scrubbed & capped preview)"><Icon name="send" size={13} /></button>
           {/if}
           <button class="icon-btn" onclick={exportInsights} disabled={!iResult?.result.rows.length} aria-label="Export results as CSV" title="Export results as CSV"><Icon name="download" size={13} /></button>
         </div>

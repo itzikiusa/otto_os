@@ -25,11 +25,17 @@ export function prStatusLine(pr: PrDetail, checks: PrChecksResp | null, mine: 'a
   if (pr.state === 'declined') return none('Closed without merging');
   const failing = checks?.checks.filter((c) => c.state === 'failure') ?? [];
   const total = checks?.ci.total ?? 0;
+  // The detail already carries an aggregate. It remains authoritative when
+  // the per-check request is still pending or failed.
+  const ci = checks?.ci.state ?? pr.ci_status;
   if (failing.length > 0 || (checks?.ci.failed ?? 0) > 0) {
     const n = Math.max(failing.length, checks?.ci.failed ?? 0);
     // CI checks (the /checks probe) — not the forge's merge rules, which the
     // details card lists: one count, one word, on one line.
     return { words: `${n} of ${Math.max(total, n)} checks failing`, tone: 'danger', next: 'fix-checks', failingUrl: failing.find((c) => c.url)?.url ?? checks?.ci.url ?? null, blocked: 'Checks failing' };
+  }
+  if (ci === 'failure' || ci === 'failing') {
+    return { words: 'Checks failing', tone: 'danger', next: 'fix-checks', failingUrl: checks?.ci.url ?? null, blocked: 'Checks failing' };
   }
   if (pr.mergeable === false) return review(`Conflicts with ${pr.target_branch}`, 'danger');
   const requested = pr.reviewers.filter((r) => r.changes_requested).map((r) => r.name);
@@ -39,8 +45,9 @@ export function prStatusLine(pr: PrDetail, checks: PrChecksResp | null, mine: 'a
   if (pr.draft) return review('Draft', 'calm');
   const pending = checks?.checks.filter((c) => c.state === 'pending').length ?? 0;
   if (pending > 0) return review(`${pending} of ${total} checks running`, 'calm', 'Checks running');
+  if (ci === 'pending') return review('Checks running', 'calm', 'Checks running');
   // The forge could not be read: never calm, never "Ready to merge".
-  if (checks?.ci.state === 'unknown') return review('Checks couldn’t be read', 'warning', 'Checks unknown');
+  if (ci === 'unknown') return review('Checks couldn’t be read', 'warning', 'Checks unknown');
   // A forge rule that is not CI (CI is the line above) — "At least 2 approvals".
   const rule = (pr.merge_checks ?? []).find((c) => !c.passed && !isCiCheck(c));
   if (rule) return review(`Merge blocked · ${rule.label}`, 'warning', rule.label);

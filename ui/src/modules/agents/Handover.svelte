@@ -113,11 +113,12 @@
     briefLoading = true;
     briefNote = '';
     try {
-      const resp = await api.post<HandoverBriefResp>(`/sessions/${sessionId}/handover/brief`, {
-        focus: focus.trim() === '' ? null : focus.trim(),
-        include_git: includeGit,
-        fast,
-      });
+      const options = { focus: focus.trim() || null, include_git: includeGit, fast };
+      const resp = await api.post<HandoverBriefResp>(`/sessions/${sessionId}/handover/brief`, options);
+      if (options.focus !== (focus.trim() || null) || options.include_git !== includeGit || options.fast !== fast) {
+        toasts.info('Handover settings changed', 'Generate a new brief to review your latest changes.');
+        return;
+      }
       brief = resp.brief;
       briefNote = !resp.had_context
         ? 'No prior context was found — the agent will receive only your focus note.'
@@ -134,12 +135,16 @@
 
   async function send(briefText: string | null): Promise<void> {
     if (busy || !canSubmit) return;
+    // Null tells the daemon to generate fresh context. A cleared review
+    // must deliver only the focus note, or wait for the user to add text.
+    const focusOnly = briefText !== null && !briefText.trim();
+    if (focusOnly && !focus.trim()) return;
     busy = true;
     try {
       const req: HandoverReq = {
         target: buildTarget(),
-        focus: focus.trim() === '' ? null : focus.trim(),
-        brief: briefText && briefText.trim() !== '' ? briefText.trim() : null,
+        focus: focusOnly ? null : focus.trim() || null,
+        brief: focusOnly ? focus.trim() : briefText?.trim() ?? null,
         include_git: includeGit,
         fast,
         archive_source: archiveSource,
@@ -150,7 +155,7 @@
       const where = mode === 'new' ? `new ${provider} agent` : (session.title ?? 'the agent');
       toasts.success(
         'Handover started',
-        briefText
+        req.brief
           ? `Delivering your brief to ${where}.`
           : `Preparing the brief for ${where} — it’ll arrive shortly.`,
       );
@@ -166,7 +171,7 @@
     if (sending && archiveSource) {
       const title = source?.title ?? 'this session';
       const ok = await confirmer.ask(
-        `Hand over and archive “${title}”? The source session closes after the brief is delivered.`,
+        `Hand over and archive “${title}”? The source session closes when you confirm receipt.`,
         { title: 'Hand over and archive', confirmLabel: 'Hand over and archive', danger: true },
       );
       if (!ok) return;
@@ -290,7 +295,7 @@
         <input type="checkbox" bind:checked={archiveSource} />
         <span class="toggle-text">
           <span class="toggle-title">Archive {source?.provider ?? 'source'} after confirming receipt</span>
-          <span class="hint">Close out the source agent once the brief is delivered.</span>
+          <span class="hint">Close the source agent when you confirm receipt.</span>
         </span>
       </label>
     </div>
@@ -313,7 +318,7 @@
   {#snippet footer()}
     {#if phase === 'review'}
       <button class="btn" onclick={() => (phase = 'compose')} disabled={busy}><Icon name="chevronLeft" size={12} /> Back</button>
-      <button class="btn primary" disabled={busy || !canSubmit} onclick={primary}>
+      <button class="btn primary" disabled={busy || !canSubmit || (!brief.trim() && !focus.trim())} onclick={primary}>
         {busy ? 'Sending…' : archiveSource ? 'Send handover and archive' : 'Send handover'}
       </button>
     {:else}

@@ -233,6 +233,10 @@ impl TrigramIndex {
                             if scratch.len() < 3 {
                                 continue;
                             }
+                            if has_unicode_ascii_fold(&scratch) {
+                                local_unindexed.push(doc_id);
+                                continue;
+                            }
                             file_tris.clear();
                             let mut prev_tri = u32::MAX;
                             for w in scratch.windows(3) {
@@ -707,6 +711,7 @@ pub(crate) fn invalidate_file_index_cache_batch(paths: &[PathBuf]) {
                 || k.canon_root.starts_with(p)
         };
         let mut dirty_opt = None;
+        let mut ignore_matchers = None;
         for item in &prepared {
             if covers_root(item.raw) || item.canon.as_deref().is_some_and(covers_root) {
                 return false;
@@ -720,7 +725,16 @@ pub(crate) fn invalidate_file_index_cache_batch(paths: &[PathBuf]) {
             if !inside_raw && !inside_canon {
                 continue;
             }
-            if item.is_dir || item.is_symlink {
+            // Ignore rules affect every descendant, including paths absent
+            // from the current index. A one-file overlay cannot reconcile them.
+            if item.is_dir
+                || item.is_symlink
+                || matches!(
+                    item.raw.file_name().and_then(|s| s.to_str()),
+                    Some(".gitignore" | ".ignore")
+                )
+                || item.raw.ends_with(".git/info/exclude")
+            {
                 return false;
             }
             let canon_file = if let Some(ref c) = item.canon {
@@ -744,6 +758,20 @@ pub(crate) fn invalidate_file_index_cache_batch(paths: &[PathBuf]) {
                 } else if !is_ignored_path_component(&canon_file, &k.canon_root)
                     && (!entry.restricted || enforce_non_root_path(&canon_file).is_ok())
                 {
+                    // A watcher reports ignored files too. Reuse one matcher
+                    // per root and batch, with the same settings as the walk.
+                    let Ok(rel) = canon_file.strip_prefix(&k.canon_root) else {
+                        continue;
+                    };
+                    let rules = ignore_matchers.get_or_insert_with(|| {
+                        ignore::WalkBuilder::new(&k.canon_root)
+                            .hidden(false)
+                            .git_ignore(true)
+                            .build_matchers()
+                    });
+                    if rules[0].matched(rel, false).is_ignore() {
+                        continue;
+                    }
                     let full_str = if entry.restricted {
                         canon_file.to_string_lossy().into_owned()
                     } else {
@@ -989,16 +1017,20 @@ impl CompiledMask {
         let mut i = 0;
         while i < chars.len() {
             if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-                rx.push_str(".*");
-                i += 2;
-                if i < chars.len() && chars[i] == '/' {
-                    i += 1;
+                // A complete **/ component matches zero or more directories.
+                // It must not consume a partial basename (otherconfig.toml).
+                if (i == 0 || chars[i - 1] == '/') && chars.get(i + 2) == Some(&'/') {
+                    rx.push_str("(?:.*/)?");
+                    i += 3;
+                } else {
+                    rx.push_str(".*");
+                    i += 2;
                 }
             } else if chars[i] == '*' {
                 rx.push_str("[^/]*");
                 i += 1;
             } else if chars[i] == '?' {
-                rx.push('.');
+                rx.push_str("[^/]");
                 i += 1;
             } else {
                 rx.push_str(&regex::escape(&chars[i].to_string()));
@@ -1955,6 +1987,11 @@ pub(crate) fn extract_mandatory_literal(
                 i += 2;
                 continue;
             }
+            // A nested or POSIX class can contain a closing bracket that
+            // belongs to the inner class, not the end of this one.
+            if ch == '[' {
+                return None;
+            }
             if ch == ']' {
                 in_class = false;
             }
@@ -2105,6 +2142,12 @@ fn parse_regex_brace_quantifier(chars: &[char], start: usize) -> (Option<usize>,
     (saw_digit.then_some(num), end)
 }
 
+// Regex simple case folding maps the Kelvin sign to K and long s to S.
+// ASCII byte filtering and trigram postings cannot rule out a match here.
+fn has_unicode_ascii_fold(bytes: &[u8]) -> bool {
+    !bytes.is_ascii() && std::str::from_utf8(bytes).is_ok_and(|s| s.contains(['K', 'ſ']))
+}
+
 enum LiteralBytePrefilter {
     None,
     CaseSensitive(Vec<u8>),
@@ -2136,7 +2179,7 @@ impl LiteralBytePrefilter {
             Self::None => true,
             Self::CaseSensitive(needle) => bytes_contains(haystack, needle),
             Self::AsciiCaseInsensitive(needle_lower) => {
-                bytes_contains_ascii_ci(haystack, needle_lower)
+                bytes_contains_ascii_ci(haystack, needle_lower) || has_unicode_ascii_fold(haystack)
             }
         }
     }
@@ -2208,7 +2251,10 @@ fn bytes_contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
 /// and enforce `MAX_SEARCH_FILE_BYTES` during the read.
 #[allow(clippy::disallowed_methods)]
 #[inline]
-fn read_text_file_into_scratch<'a>(path: &Path, scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+pub(super) fn read_text_file_into_scratch<'a>(
+    path: &Path,
+    scratch: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
@@ -2227,7 +2273,7 @@ fn read_text_file_into_scratch<'a>(path: &Path, scratch: &'a mut Vec<u8>) -> Opt
         }
         let rem = MAX_SEARCH_FILE_BYTES.saturating_sub(scratch.len() as u64);
         f.take(rem + 1).read_to_end(scratch).ok()?;
-        if scratch.len() as u64 > MAX_SEARCH_FILE_BYTES {
+        if scratch.len() as u64 > MAX_SEARCH_FILE_BYTES || scratch[4096..].contains(&0) {
             return None;
         }
     }
@@ -2336,9 +2382,14 @@ impl CandidateFiles {
             Self::SingleRoot {
                 range, added, cap, ..
             } => (range.len() + added.len()).min(*cap),
-            Self::MultiRoot { roots, cap } => {
-                roots.iter().map(|r| r.files.len()).sum::<usize>().min(*cap)
-            }
+            Self::MultiRoot { roots, cap } => roots
+                .iter()
+                .map(|r| {
+                    let dirty = r.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                    r.files.len() + dirty.added_files.len()
+                })
+                .sum::<usize>()
+                .min(*cap),
             Self::Owned(v) => v.len(),
         }
     }
@@ -2591,7 +2642,6 @@ fn scan_text_paths_slice(
 
     let target = limit.saturating_add(1);
     let has_glob = !compiled_glob.positives.is_empty() || !compiled_glob.negatives.is_empty();
-    let fast_plain = !req.regex && !req.query.contains('\n') && !req.query.contains('\r');
 
     // Fast inline path for trigram-narrowed candidate sets (`<= 32` files): zero
     // thread-spawn or mutex overhead.
@@ -2625,18 +2675,12 @@ fn scan_text_paths_slice(
             if !req.regex && !prefilter.is_active() && !matcher.is_match(text) {
                 continue;
             }
-            let budget = target.saturating_sub(items.len());
-            if budget == 0 {
-                truncated = true;
-                break;
-            }
             let mut local_trunc = false;
-            scan_text_in_file_mode(
+            scan_text_in_file(
                 full_path,
                 text,
                 matcher,
-                fast_plain,
-                budget,
+                target,
                 &mut items,
                 &mut local_trunc,
             );
@@ -2714,11 +2758,10 @@ fn scan_text_paths_slice(
                         if budget == 0 {
                             return;
                         }
-                        scan_text_in_file_mode(
+                        scan_text_in_file(
                             full_path,
                             text,
                             matcher,
-                            fast_plain,
                             budget,
                             &mut local_hits,
                             &mut local_trunc,
@@ -3025,7 +3068,6 @@ pub(super) fn search_local_sync_cancellable(
     let want_files = matches!(req.mode, IdeSearchMode::Files | IdeSearchMode::All);
     let want_symbols = matches!(req.mode, IdeSearchMode::Symbols | IdeSearchMode::All);
     let want_text = matches!(req.mode, IdeSearchMode::Text | IdeSearchMode::All);
-    let fast_plain = !req.regex && !req.query.contains('\n') && !req.query.contains('\r');
     let q_lower_owned = if !req.case_sensitive && use_fuzzy {
         Some(req.query.to_lowercase())
     } else {
@@ -3278,11 +3320,10 @@ pub(super) fn search_local_sync_cancellable(
                         if need_text && literal_hit {
                             file_text.clear();
                             let mut file_trunc = false;
-                            scan_text_in_file_mode(
+                            scan_text_in_file(
                                 full_path,
                                 text,
                                 &matcher,
-                                fast_plain,
                                 text_quota,
                                 &mut file_text,
                                 &mut file_trunc,
@@ -3420,24 +3461,21 @@ fn scan_symbols_in_file(
     }
 }
 
-fn scan_text_in_file_mode(
+fn scan_text_in_file(
     full_path: &str,
     text: &str,
     matcher: &Regex,
-    fast_plain: bool,
     limit: usize,
     items: &mut Vec<IdeSearchItem>,
     truncated: &mut bool,
 ) {
-    if !fast_plain {
-        scan_text_in_file(full_path, text, matcher, limit, items, truncated);
-        return;
-    }
+    // Regex anchors and multiline patterns need the whole document, as in
+    // Replace. Keep one hit per starting line and show that line in the list.
     let bytes = text.as_bytes();
     let mut search_pos = 0usize;
     let mut line_no = 1u32;
     let mut last_counted_pos = 0usize;
-    while search_pos < text.len() {
+    while search_pos <= text.len() {
         let Some(m) = matcher.find_at(text, search_pos) else {
             break;
         };
@@ -3450,10 +3488,10 @@ fn scan_text_in_file_mode(
             .filter(|&&b| b == b'\n')
             .count() as u32;
         last_counted_pos = line_start;
-        let line_end = bytes[m.end()..]
+        let line_end = bytes[m.start()..]
             .iter()
             .position(|&b| b == b'\n')
-            .map_or(text.len(), |rel| m.end() + rel);
+            .map_or(text.len(), |rel| m.start() + rel);
         if items.len() >= limit {
             *truncated = true;
             return;
@@ -3474,36 +3512,7 @@ fn scan_text_in_file_mode(
         if line_end >= text.len() {
             break;
         }
-        search_pos = line_end + 1;
-    }
-}
-
-fn scan_text_in_file(
-    full_path: &str,
-    text: &str,
-    matcher: &Regex,
-    limit: usize,
-    items: &mut Vec<IdeSearchItem>,
-    truncated: &mut bool,
-) {
-    for (idx, line) in text.lines().enumerate() {
-        let Some(m) = matcher.find(line) else {
-            continue;
-        };
-        if items.len() >= limit {
-            *truncated = true;
-            return;
-        }
-        let col = (line[..m.start()].encode_utf16().count() + 1) as u32;
-        items.push(IdeSearchItem {
-            kind: IdeSearchItemKind::Text,
-            path: full_path.to_string(),
-            line: Some((idx + 1) as u32),
-            column: Some(col),
-            preview: line.trim().chars().take(200).collect(),
-            symbol_kind: None,
-            container: None,
-        });
+        search_pos = (line_end + 1).max(m.end());
     }
 }
 
@@ -3524,6 +3533,137 @@ mod tests {
             scope_path: None,
             limit: Some(limit),
         }
+    }
+
+    #[test]
+    fn text_search_does_not_require_literals_inside_nested_classes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sample.txt"), "1").unwrap();
+        let mut req = make_req(dir.path(), "[[:digit:]abc]", IdeSearchMode::Text, 10);
+        req.regex = true;
+        let hits = search_local_sync(dir.path(), &[], false, &req, 10).unwrap();
+        assert_eq!(hits.items.len(), 1);
+    }
+
+    #[test]
+    fn text_search_skips_binary_markers_after_the_first_block() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("file.txt"),
+            format!("{}\0needle", "a".repeat(5000)),
+        )
+        .unwrap();
+        let req = make_req(dir.path(), "needle", IdeSearchMode::Text, 10);
+        let hits = search_local_sync(dir.path(), &[], false, &req, 10).unwrap();
+        assert!(hits.items.is_empty());
+    }
+
+    #[test]
+    fn text_search_keeps_unicode_case_folds_before_and_after_indexing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("units.txt"), "Kelvin ſound").unwrap();
+        let index = cached_root_index_cancellable(&root, false, 15_000, 15_000, None).unwrap();
+        for query in ["kelvin", "sound"] {
+            let mut req = make_req(&root, query, IdeSearchMode::Text, 10);
+            assert!(LiteralBytePrefilter::new(query, false, false)
+                .matches_bytes("Kelvin ſound".as_bytes()));
+            index
+                .trigrams
+                .finish_build(Arc::new(TrigramIndex::build(&index.files)));
+            assert_eq!(
+                search_local_sync(&root, &[], false, &req, 10)
+                    .unwrap()
+                    .items
+                    .len(),
+                1
+            );
+            req.case_sensitive = true;
+            assert!(search_local_sync(&root, &[], false, &req, 10)
+                .unwrap()
+                .items
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn history_restore_refreshes_an_already_warm_search_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = crate::local_history::LocalHistoryStore::new(data.path().to_owned());
+        let entry = store
+            .record_bytes_sync(
+                &root,
+                &root.join("note.txt"),
+                b"recovered",
+                "deleted",
+                "Deleted",
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        for i in 0..=SMALL_ROOT_STAT_VERIFY_THRESHOLD {
+            std::fs::write(root.join(format!("{i}.txt")), "other").unwrap();
+        }
+        let index = cached_root_index_cancellable(&root, false, 15_000, 15_000, None).unwrap();
+        index
+            .trigrams
+            .finish_build(Arc::new(TrigramIndex::build(&index.files)));
+        store.restore_entry(&root, &[], true, &entry.id).unwrap();
+        let req = make_req(&root, "recovered", IdeSearchMode::Text, 10);
+        let hits = search_local_sync(&root, &[], false, &req, 10).unwrap();
+        assert_eq!(hits.items.len(), 1);
+        assert_eq!(hits.items[0].path, entry.path);
+    }
+
+    #[test]
+    fn replace_refreshes_an_already_warm_search_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for i in 0..=SMALL_ROOT_STAT_VERIFY_THRESHOLD {
+            std::fs::write(root.join(format!("{i}.txt")), "before").unwrap();
+        }
+        let index = cached_root_index_cancellable(&root, false, 15_000, 15_000, None).unwrap();
+        index
+            .trigrams
+            .finish_build(Arc::new(TrigramIndex::build(&index.files)));
+        let req = crate::types::IdeReplaceReq {
+            query: "before".into(),
+            replacement: "after".into(),
+            paths: Some(vec!["0.txt".into()]),
+            ..Default::default()
+        };
+        let resp = replace_local_sync(
+            &root,
+            &[],
+            false,
+            &req,
+            &Regex::new("before").unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resp.files_changed, 1);
+        let hits = search_local_sync(
+            &root,
+            &[],
+            false,
+            &make_req(&root, "after", IdeSearchMode::Text, 10),
+            10,
+        )
+        .unwrap();
+        assert_eq!(hits.items.len(), 1);
+    }
+
+    #[test]
+    fn file_mask_wildcards_respect_directory_boundaries() {
+        let glob = CompiledFileGlob::compile(Some("**/config.toml"));
+        assert!(glob.matches("config.toml"));
+        assert!(glob.matches("src/nested/config.toml"));
+        assert!(!glob.matches("src/otherconfig.toml"));
+        let single = CompiledFileGlob::compile(Some("src/a?b/*.rs"));
+        assert!(single.matches("src/axb/file.rs"));
+        assert!(!single.matches("src/a/b/file.rs"));
     }
 
     #[test]
@@ -3557,6 +3697,51 @@ mod tests {
             false
         )
         .is_some());
+    }
+
+    #[test]
+    fn multi_root_text_search_finds_first_added_file() {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let root = d1.path();
+        let attached = [d2.path().to_owned()];
+        let req = make_req(root, "needle", IdeSearchMode::Text, 10);
+        let search = || {
+            search_local_sync(root, &attached, false, &req, 10)
+                .unwrap()
+                .items
+        };
+        assert!(search().is_empty());
+        let file = d2.path().join("added.txt");
+        std::fs::write(&file, "needle").unwrap();
+        invalidate_file_index_cache(&file);
+        assert_eq!(search().len(), 1);
+    }
+
+    #[test]
+    fn updating_ignore_rules_refreshes_search_and_replacement_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("note.txt");
+        let ignore = root.join(".ignore");
+        std::fs::write(&file, "needle").unwrap();
+        let req = make_req(root, "needle", IdeSearchMode::Text, 10);
+        let search = || search_local_sync(root, &[], false, &req, 10).unwrap().items;
+        assert_eq!(search().len(), 1);
+        std::fs::write(&ignore, "note.txt\n").unwrap();
+        invalidate_file_index_cache(&ignore);
+        assert!(search().is_empty());
+        // Editing a now-ignored file must not reintroduce it as a new path.
+        std::fs::write(&file, "updated needle").unwrap();
+        invalidate_file_index_cache(&file);
+        assert!(search().is_empty());
+        assert!(!collect_local_files_multi(root, &[], false, None, 10)
+            .unwrap()
+            .iter()
+            .any(|p| Path::new(p) == file));
+        std::fs::remove_file(&ignore).unwrap();
+        invalidate_file_index_cache(&ignore);
+        assert_eq!(search().len(), 1);
     }
 
     #[test]

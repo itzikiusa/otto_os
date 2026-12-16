@@ -104,15 +104,18 @@ function lsGetStrings(key: string): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
 }
 
+// Keep the session stamp stable even when the storage write fails.
+let pendingClientId: string | undefined;
+
 /** Stable per-DEVICE id. Persisted once in localStorage and reused thereafter;
  *  identifies which browser/device started a session (see meta.client_id) so the
  *  optional session-isolation filter can show only this device's sessions. */
 export function clientId(): string {
   let id = lsGet(LS.clientId);
   if (!id) {
-    id = newId();
+    id = pendingClientId ??= newId();
     lsSet(LS.clientId, id);
-  }
+  } else pendingClientId = undefined;
   return id;
 }
 
@@ -121,6 +124,35 @@ function clampApiBuilder(px: number): number {
   const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
   return Math.max(180, Math.min(Math.round(vh * 0.8), Math.round(px)));
 }
+
+function savedPhoto(): { light: string; dark: string } | null {
+  const photo = lsGetJson<{ light?: unknown; dark?: unknown } | null>(LS.ambientPhoto, null);
+  return photo && typeof photo.light === 'string' && typeof photo.dark === 'string'
+    ? { light: photo.light, dark: photo.dark } : null;
+}
+
+function savedBrowserPanelVersion(): BrowserPanelVersion {
+  return lsGet(LS.browserPanelVersion) === 'v1' && isTauri && !isEmbedded ? 'v1' : 'v2';
+}
+
+function savedClosePref(): '' | 'archive' | 'delete' {
+  const v = lsGet(LS.closeTabPref);
+  return v === 'archive' || v === 'delete' ? v : '';
+}
+
+function savedAutoVertical(): AutoVerticalPrefs {
+  const { value, migrated } = resolveAutoVertical(lsGet(LS.dbAutoVertical), lsGet(LS.dbAutoVerticalCols));
+  if (migrated) {
+    // Only retire the legacy key after the larger write succeeds.
+    try {
+      localStorage.setItem(LS.dbAutoVertical, JSON.stringify(value));
+      localStorage.removeItem(LS.dbAutoVerticalCols);
+    } catch { /* Retry on next launch if storage is full. */ }
+  }
+  return value;
+}
+
+const sidebarPrefs = ['sidebarOrder', 'sidebarHidden', 'sidebarFavorites', 'sidebarCollapsedGroups', 'sidebarGroupOrder'] as const;
 
 class UiStore {
   private view = $state(savedLayout(taskLayout(ssGet(ACTIVE_TASK_LAYOUT)), lsGet));
@@ -163,9 +195,7 @@ class UiStore {
    *  explicitly chose the classic per-session panel (a stored 'v1') keeps it.
    *  Off the desktop app classic would be a third-party iframe most sites
    *  refuse, so the web always gets v2 (Otto's streamed Chromium). */
-  browserPanelVersion: BrowserPanelVersion = $state(
-    lsGet(LS.browserPanelVersion) === 'v1' && isTauri && !isEmbedded ? 'v1' : 'v2',
-  );
+  browserPanelVersion = $state(savedBrowserPanelVersion());
   /** Browser page: the agent (terminal + ask bar, the Detail pane's Agent view) is shown. */
   browserAgentOpen = $state(lsGet(LS.browserAgentOpen) === '1');
   // API client builder pane height (0 = unset → CSS default).
@@ -230,12 +260,7 @@ class UiStore {
   );
   /** The user's own wallpaper, already blurred + luminance-clamped per scheme
    *  (lib/wallpaper.ts) — stored on this device only, never uploaded. */
-  ambientPhoto: { light: string; dark: string } | null = $state(
-    ((v) =>
-      v && typeof v === 'object' && typeof (v as { light?: unknown }).light === 'string' && typeof (v as { dark?: unknown }).dark === 'string'
-        ? (v as { light: string; dark: string })
-        : null)(lsGetJson<unknown>(LS.ambientPhoto, null)),
-  );
+  ambientPhoto = $state(savedPhoto());
   /** Opaque chrome, no ambient backdrop (also follows the system's
    *  prefers-reduced-transparency in CSS). */
   reduceTransparency = $state(lsGet(LS.reduceTransparency) === '1');
@@ -270,12 +295,7 @@ class UiStore {
    *  remembered it are asked again under the new semantics). Set from the
    *  close-confirm dialog's "remember" checkbox; resettable in Settings →
    *  Appearance. */
-  closeTabPref: '' | 'archive' | 'delete' = $state(
-    ((): '' | 'archive' | 'delete' => {
-      const v = lsGet(LS.closeTabPref);
-      return v === 'archive' || v === 'delete' ? v : '';
-    })(),
-  );
+  closeTabPref = $state(savedClosePref());
 
   /** DB Explorer: per ENGINE, a result with MORE than N columns opens in the
    *  Vertical view unless the tab has an explicit pick (0 = never). MongoDB is
@@ -283,23 +303,7 @@ class UiStore {
    *  time — while the SQL engines and Redis stay on the grid however wide the
    *  result is. Per device (localStorage). The first read migrates the old
    *  single-threshold key (see `resolveAutoVertical`). */
-  dbAutoVertical = $state<AutoVerticalPrefs>(
-    ((): AutoVerticalPrefs => {
-      const { value, migrated } = resolveAutoVertical(
-        lsGet(LS.dbAutoVertical),
-        lsGet(LS.dbAutoVerticalCols),
-      );
-      if (migrated) {
-        lsSet(LS.dbAutoVertical, JSON.stringify(value));
-        try {
-          localStorage.removeItem(LS.dbAutoVerticalCols);
-        } catch {
-          /* private mode */
-        }
-      }
-      return value;
-    })(),
-  );
+  dbAutoVertical = $state(savedAutoVertical());
 
   /** The auto-Vertical threshold for one engine (0 = never). */
   dbAutoVerticalFor(engine: string | null | undefined): number {
@@ -419,16 +423,10 @@ class UiStore {
   /** Restore the shipped default: module and section order, everything
    *  visible and unfolded, no favorites. */
   resetSidebar(): void {
-    this.sidebarOrder = [];
-    this.sidebarHidden = [];
-    this.sidebarCollapsedGroups = [];
-    this.sidebarFavorites = [];
-    this.sidebarGroupOrder = [];
-    lsSet(LS.sidebarOrder, '[]');
-    lsSet(LS.sidebarHidden, '[]');
-    lsSet(LS.sidebarCollapsedGroups, '[]');
-    lsSet(LS.sidebarFavorites, '[]');
-    lsSet(LS.sidebarGroupOrder, '[]');
+    for (const prop of sidebarPrefs) {
+      this[prop] = [];
+      lsSet(LS[prop], '[]');
+    }
     persistKnownSidebarModules(lsSet);
   }
 
@@ -437,8 +435,13 @@ class UiStore {
   }
 
   setSessionIsolation(on: boolean): void {
-    this.sessionIsolation = on;
     lsSet(LS.sessionIsolation, on ? '1' : '0');
+    this.applySessionIsolation(on);
+  }
+
+  private applySessionIsolation(on: boolean): void {
+    if (this.sessionIsolation === on) return;
+    this.sessionIsolation = on;
     // Re-apply the filter immediately — the current workspace's list AND the
     // all-workspaces sidebar groups, which are loaded separately.
     void import('./workspace.svelte').then(({ ws }) => {
@@ -750,42 +753,44 @@ class UiStore {
    * Returns true when `key` was one of them (and was applied).
    */
   reloadAppearance(key: string | null): boolean {
-    const keys: string[] = [
-      this.layoutKey(LS.look),
-      LS.palette,
-      LS.corners,
-      LS.theme,
-      LS.scheme,
-      LS.direction,
-      LS.accent,
-      LS.ambient,
-      LS.ambientPhoto,
-      LS.reduceTransparency,
-      LS.termFont,
-      LS.termFontFamily,
-    ];
-    if (key !== null && !keys.includes(key)) return false;
-    this.palette = lsGet(LS.palette) ?? '';
-    this.corners = lsGet(LS.corners) ?? '';
-    const look = workspaceLook(lsGet(this.layoutKey(LS.look)) ?? this.taskLayout?.look ?? null);
-    if (look.id !== this.look.id) {
-      this.view.look = look;
-      this.view.preferredRail = savedRail(look, key => lsGet(this.layoutKey(key)));
+    // Only a full storage clear should replace unrelated in-memory choices.
+    const changed = (name: string) => key === null || key === name;
+    for (const prop of sidebarPrefs) {
+      if (changed(LS[prop])) this[prop] = lsGetStrings(LS[prop]);
+      if (key === LS[prop]) return true;
     }
-    this.theme = (lsGet(LS.theme) as ThemeName) ?? 'native';
-    this.scheme = (lsGet(LS.scheme) as SchemePref) ?? 'auto';
-    this.direction = (lsGet(LS.direction) as Direction) ?? 'ltr';
-    this.accent = lsGet(LS.accent) ?? '';
-    const amb = lsGet(LS.ambient);
-    this.ambient = isAmbientMode(amb) ? amb : 'subtle';
-    const photo = lsGetJson<unknown>(LS.ambientPhoto, null) as { light?: unknown; dark?: unknown } | null;
-    this.ambientPhoto =
-      photo && typeof photo.light === 'string' && typeof photo.dark === 'string'
-        ? { light: photo.light, dark: photo.dark }
-        : null;
-    this.reduceTransparency = lsGet(LS.reduceTransparency) === '1';
-    this.termFontSize = Number(lsGet(LS.termFont) ?? '13') || 13;
-    this.termFontFamily = (lsGet(LS.termFontFamily) as TermFontKey) ?? 'system';
+    if (changed(LS.dbAutoVertical)) this.dbAutoVertical = savedAutoVertical();
+    if (changed(LS.sessionIsolation)) this.applySessionIsolation(lsGet(LS.sessionIsolation) === '1');
+    if (changed(LS.browserPanelVersion)) this.browserPanelVersion = savedBrowserPanelVersion();
+    if (changed(LS.closeTabPref)) this.closeTabPref = savedClosePref();
+    if (changed(LS.rtlBidi)) this.rtlBidi = lsGet(LS.rtlBidi) === '1';
+    if (changed(LS.termCopyOnSelect)) this.termCopyOnSelect = lsGet(LS.termCopyOnSelect) === '1';
+    if (changed(LS.termOptionAsMeta)) this.termOptionAsMeta = lsGet(LS.termOptionAsMeta) !== '0';
+    if (changed(LS.termScreenReader)) this.termScreenReader = lsGet(LS.termScreenReader) === '1';
+    if (changed(LS.termToolbar)) this.termToolbar = lsGet(LS.termToolbar) !== '0';
+    if (changed(LS.termFont)) this.termFontSize = Number(lsGet(LS.termFont) ?? '13') || 13;
+    if (changed(LS.termFontFamily)) this.termFontFamily = (lsGet(LS.termFontFamily) as TermFontKey) ?? 'system';
+    if (key && [LS.dbAutoVertical, LS.sessionIsolation, LS.browserPanelVersion, LS.closeTabPref, LS.rtlBidi,
+      LS.termCopyOnSelect, LS.termOptionAsMeta, LS.termScreenReader, LS.termToolbar, LS.termFont, LS.termFontFamily].includes(key)) return true;
+    const lookKey = this.layoutKey(LS.look);
+    if (key !== null && ![lookKey, LS.palette, LS.corners, LS.theme, LS.scheme, LS.direction,
+      LS.accent, LS.ambient, LS.ambientPhoto, LS.reduceTransparency].includes(key)) return false;
+    if (changed(LS.palette)) this.palette = lsGet(LS.palette) ?? '';
+    if (changed(LS.corners)) this.corners = lsGet(LS.corners) ?? '';
+    if (changed(lookKey)) {
+      this.view.look = workspaceLook(lsGet(lookKey) ?? this.taskLayout?.look ?? null);
+      this.view.preferredRail = savedRail(this.look, key => lsGet(this.layoutKey(key)));
+    }
+    if (changed(LS.theme)) this.theme = (lsGet(LS.theme) as ThemeName) ?? 'native';
+    if (changed(LS.scheme)) this.scheme = (lsGet(LS.scheme) as SchemePref) ?? 'auto';
+    if (changed(LS.direction)) this.direction = (lsGet(LS.direction) as Direction) ?? 'ltr';
+    if (changed(LS.accent)) this.accent = lsGet(LS.accent) ?? '';
+    if (changed(LS.ambient)) {
+      const amb = lsGet(LS.ambient);
+      this.ambient = isAmbientMode(amb) ? amb : 'subtle';
+    }
+    if (changed(LS.ambientPhoto)) this.ambientPhoto = savedPhoto();
+    if (changed(LS.reduceTransparency)) this.reduceTransparency = lsGet(LS.reduceTransparency) === '1';
     this.applyTheme();
     return true;
   }

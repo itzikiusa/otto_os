@@ -259,6 +259,7 @@ test('SharePage loadSession opens terminal view without waiting on stalled whoam
     session: null,
     liveStatus: null,
     WHOAMI_TIMEOUT_MS: 8000,
+    RECHECK_TIMEOUT_MS: 15000,
     ApiError: FakeApiError,
     getSharedSession: async () => ({ id: 'sess-1', title: 'Live session', status: 'running' }),
     getShareWhoami: () => stalledWhoami,

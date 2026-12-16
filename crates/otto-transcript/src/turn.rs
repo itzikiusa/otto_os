@@ -939,10 +939,13 @@ pub fn feed_codex_line(s: &mut CodexScan, line: &str, after_ordinal: Option<u64>
         "task_started" => {
             s.latest_turn = turn_id.map(str::to_string);
             s.turn_complete = false;
+            s.last_agent_message = None;
             s.aborted_at = None;
         }
         "turn_aborted" if turn_id.is_some() && turn_id == s.latest_turn.as_deref() => {
             s.latest_turn = None;
+            s.turn_complete = false;
+            s.last_agent_message = None;
             s.aborted_at = w
                 .timestamp
                 .as_deref()
@@ -1227,7 +1230,9 @@ pub fn codex_baseline(path: &Path) -> CodexBaseline {
         }
     }
     if !saw_ord && tail_start > 0 && f.seek(SeekFrom::Start(0)).is_ok() {
-        let mut reader = BufReader::new(f.take(tail_start));
+        // The first line of the tail was skipped because it may straddle
+        // the split. Include its suffix here so the fallback can parse it.
+        let mut reader = BufReader::new(f.take(tail_start + first_complete_start as u64));
         let mut line = String::new();
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
             if let Some(o) = parse_line_ord(&line) {
@@ -1362,6 +1367,32 @@ mod tests {
         let scan = scan_claude(&format!("{USER}\n{skill}\n{compact}\n"));
         assert_eq!(scan.last_user_text.as_deref(), Some("go"));
         assert_eq!(scan.user_turns, 1);
+    }
+
+    #[test]
+    fn codex_baseline_includes_an_ordinal_spanning_the_tail_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rollout.jsonl");
+        let line = format!(
+            "{{\"ordinal\":42,\"type\":\"response_item\",\"payload\":\"{}\"}}\n",
+            "x".repeat(70000)
+        );
+        std::fs::write(&p, &line).unwrap();
+        assert_eq!(codex_baseline(&p).ordinal, codex_last_ordinal(&line));
+    }
+
+    #[test]
+    fn codex_abort_revokes_a_previously_observed_completion() {
+        let scan = scan_codex(
+            r#"{"ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}
+{"ordinal":2,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"answer"}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t"}}
+"#,
+            0,
+        );
+        assert!(scan.aborted_at.is_some());
+        assert!(!scan.turn_complete);
+        assert_eq!(scan.last_agent_message, None);
     }
 
     #[test]

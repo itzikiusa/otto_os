@@ -2479,8 +2479,9 @@ async fn repo_discard(
     let lock = repo_lock(&id);
     let _g = lock.lock().await;
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
-    let backup = git.discard_backup(&req.paths).await?;
-    git.discard_with(&req.paths, req.keep_staged).await?;
+    let backup = git
+        .discard_selected(&req.paths, req.keep_staged, true)
+        .await?;
     let mut st = status_after_release(&id, &git, _g).await?;
     st.0.backup_stash = backup;
     Ok(st)

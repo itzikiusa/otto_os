@@ -38,7 +38,9 @@ pub(crate) fn build_multipart(
             }
             if f.field_type == "file" {
                 if f.missing_content {
-                    return Err(format!("Reselect the file for multipart field '{key}': history does not retain file contents"));
+                    return Err(format!(
+                        "Reselect the file for multipart field '{key}'. File contents are missing."
+                    ));
                 }
                 let bytes = B64
                     .decode(f.value.trim())

@@ -3,6 +3,7 @@
 // Reads `ws.currentId` only (never mutates it), following the same
 // singleton-class + Svelte-5-runes pattern as database.svelte.ts.
 
+import { untrack } from 'svelte';
 import { api, authedBlobUrl, authedText, ApiError } from '../api/client';
 import { NO_WORKSPACE } from '../labels';
 import { loadErrorText } from '../loadError';
@@ -166,6 +167,21 @@ export function buildTree(stories: ProductStory[]): TreeNode[] {
   return nodes;
 }
 
+// Raw collections use immutable updates. Keep rows changed while a GET was
+// pending, but take unchanged and previously unseen rows from that response.
+function mergeRead<T extends { id: string }>(before: T[], live: T[], rows: T[], newestFirst = false): T[] {
+  if (before === live) return rows;
+  const previous = new Map(before.map((row) => [row.id, row]));
+  const changes = new Map(live.filter((row) => previous.get(row.id) !== row).map((row) => [row.id, row]));
+  const retained = new Set(live.map((row) => row.id));
+  const merged = rows.filter((row) => !previous.has(row.id) || retained.has(row.id)).map((row) => {
+    const change = changes.get(row.id);
+    changes.delete(row.id);
+    return change ?? row;
+  });
+  return newestFirst ? [...changes.values(), ...merged] : [...merged, ...changes.values()];
+}
+
 class ProductStore {
   // ── Story list ─────────────────────────────────────────────────────────────
   stories: ProductStory[] = $state.raw([]);
@@ -212,7 +228,6 @@ class ProductStore {
   private transcriptBodyOrder: string[] = [];
   private transcriptBodyRequests = new Map<string, Promise<void>>();
 
-  // ── UI state ───────────────────────────────────────────────────────────────
   view: 'stories' | 'learnings' = $state('stories');
   tab: string = $state('overview');
 
@@ -232,8 +247,6 @@ class ProductStore {
   error: string | null = $state(null);
   /** Last failed story-detail load (same contract; `loadDetail` rethrows). */
   detailError: string | null = $state(null);
-
-  // ── Private helpers ────────────────────────────────────────────────────────
 
   /** Return the current workspace id, or throw if none is active. */
   private wsId(): string {
@@ -320,10 +333,11 @@ class ProductStore {
   async loadStories(): Promise<void> {
     const wsId = this.wsId();
     const current = this.owner('loadStories', true);
+    const before = untrack(() => this.stories);
     this.loadingStories = true;
     try {
       const rows = await api.get<ProductStory[]>(`/workspaces/${wsId}/product/stories`);
-      if (current()) this.stories = rows;
+      if (current()) this.stories = mergeRead(before, this.stories, rows, true);
       if (current()) this.error = null;
     } catch (e) {
       if (current()) this.error = loadErrorText(e);
@@ -336,39 +350,36 @@ class ProductStore {
   async importStory(req: ImportStoryReq): Promise<ProductStory> {
     const sameWorkspace = this.owner(undefined, true);
     const wsId = this.wsId();
-    // The endpoint returns a ProductStoryDetail wrapper ({ story, source, counts }),
-    // not a bare ProductStory — same shape as the drafts endpoint. Unwrap `.story`
-    // so callers get a real id (reading `.id` off the wrapper yields undefined,
-    // which made the import dialog throw "No story selected" after a successful import).
     const detail = await api.post<ProductStoryDetail>(`/workspaces/${wsId}/product/stories`, req);
-    if (sameWorkspace()) this.stories = [detail.story, ...this.stories];
+    if (sameWorkspace()) this.stories = [detail.story, ...this.stories.filter((s) => s.id !== detail.story.id)];
     return detail.story;
   }
 
-  async select(id: string): Promise<void> {
+  async select(id: string, created?: ProductStoryDetail): Promise<void> {
     if (this.selectedId !== id) {
       if (!(await this.mayLeaveDraft())) return;
       this.revokeBlobCache();
       this.clearSelectionData();
     }
     this.selectedId = id;
-    await this.loadDetail();
+    if (created?.story.id === id) this.detail = created;
+    else await this.loadDetail();
   }
 
   async loadDetail(): Promise<void> {
     const id = this.storyId();
     const current = this.owner('loadDetail', false);
+    const before = untrack(() => this.detail);
     this.loadingDetail = true;
     try {
       const detail = await api.get<ProductStoryDetail>(`/product/stories/${id}`);
-      // A later select() (e.g. a click right after the page auto-selected its
-      // first story) owns `detail` now — drop this stale response.
-      if (current()) {
-        this.detail = detail;
-        this.detailError = null;
+      if (current() && this.detail === before) {
+        this.detail = detail; this.detailError = null;
+        // A Vault handoff can open a story created after the kept list loaded.
+        if (detail.story.workspace_id === ws.currentId && !this.stories.some(s => s.id === id)) this.stories = [detail.story, ...this.stories];
       }
     } catch (e) {
-      if (current()) this.detailError = loadErrorText(e);
+      if (current() && this.detail === before) this.detailError = loadErrorText(e);
       throw e;
     } finally {
       if (current()) this.loadingDetail = false;
@@ -376,13 +387,7 @@ class ProductStore {
   }
 
   async updateStory(patch: UpdateStoryReq): Promise<ProductStory> {
-    const current = this.owner();
-    const sameWorkspace = this.owner(undefined, true);
-    const id = this.storyId();
-    const updated = await api.patch<ProductStory>(`/product/stories/${id}`, patch);
-    if (sameWorkspace()) this.stories = this.stories.map((s) => (s.id === id ? updated : s));
-    if (current() && this.detail) this.detail = { ...this.detail, story: updated };
-    return updated;
+    return this.patchStory(this.storyId(), patch);
   }
 
   /** PATCH any story by id (not only the selected one) and sync local state. */
@@ -417,8 +422,8 @@ class ProductStore {
       `/product/stories/${parentId}/children`,
       req,
     );
-    if (sameWorkspace()) this.stories = [detail.story, ...this.stories];
-    if (current()) await this.select(detail.story.id);
+    if (sameWorkspace()) this.stories = [detail.story, ...this.stories.filter((s) => s.id !== detail.story.id)];
+    if (current()) await this.select(detail.story.id, detail);
     return detail.story;
   }
 
@@ -428,12 +433,7 @@ class ProductStore {
     return this.setTreeKind(story.id, 'epic');
   }
 
-  // Optimistically reflect a Jira title/description edit in local state without a
-  // full refresh round-trip. The write already succeeded upstream (Jira has the
-  // change); these keep the header/body in sync so the UI updates instantly.
-  /** Patch a story's title locally. `id` is the story the caller wrote to —
-   *  the list row is patched by id, the open detail only while it still
-   *  shows that story (a switch during the await must not retitle B). */
+  /** Patch a successful Jira edit by story id, even after a selection change. */
   patchLocalTitle(id: string, title: string): void {
     if (this.detail && this.detail.story.id === id) {
       this.detail = { ...this.detail, story: { ...this.detail.story, title } };
@@ -454,11 +454,12 @@ class ProductStore {
 
   async deleteStory(id: string): Promise<void> {
     await api.del(`/product/stories/${id}`);
-    this.stories = this.stories.filter((s) => s.id !== id);
+    const detach = (s: ProductStory) => s.parent_id === id ? { ...s, parent_id: null } : s;
+    this.stories = this.stories.filter((s) => s.id !== id).map(detach);
     if (this.selectedId === id) {
       this.selectedId = null;
-      this.detail = null;
-    }
+      this.clearSelectionData();
+    } else if (this.detail?.story.parent_id === id) this.detail = { ...this.detail, story: detach(this.detail.story) };
   }
 
   async refresh(): Promise<void> {
@@ -479,8 +480,8 @@ class ProductStore {
       `/workspaces/${wsId}/product/drafts`,
       req,
     );
-    if (sameWorkspace()) this.stories = [detail.story, ...this.stories];
-    if (current()) await this.select(detail.story.id);
+    if (sameWorkspace()) this.stories = [detail.story, ...this.stories.filter((s) => s.id !== detail.story.id)];
+    if (current()) await this.select(detail.story.id, detail);
     return detail.story;
   }
 
@@ -493,9 +494,7 @@ class ProductStore {
       req,
     );
     if (current()) this.detail = detail;
-    if (sameWorkspace()) this.stories = this.stories.map((s) =>
-      s.id === detail.story.id ? detail.story : s,
-    );
+    if (sameWorkspace()) this.stories = this.stories.map((s) => s.id === detail.story.id ? detail.story : s);
   }
 
   // ── Transcripts ────────────────────────────────────────────────────────────
@@ -685,15 +684,16 @@ class ProductStore {
       `/workspaces/${wsId}/product/stories/${id}/analyze`,
       req,
     );
-    if (current()) this.analyses = [analysis, ...this.analyses];
+    if (current()) this.analyses = [analysis, ...this.analyses.filter((row) => row.id !== analysis.id)];
     return analysis;
   }
 
   async loadAnalyses(): Promise<void> {
     const id = this.storyId();
     const current = this.owner('loadAnalyses', false);
+    const before = untrack(() => this.analyses);
     const rows = await api.get<ProductAnalysis[]>(`/product/stories/${id}/analyses`);
-    if (current()) this.analyses = rows;
+    if (current()) this.analyses = mergeRead(before, this.analyses, rows, true);
   }
 
   async getAnalysis(aid: string): Promise<ProductAnalysisDetail> {
@@ -715,14 +715,14 @@ class ProductStore {
   }
 
   // ── Questions ──────────────────────────────────────────────────────────────
-
   async loadQuestions(): Promise<void> {
     const id = this.storyId();
     const current = this.owner('loadQuestions', false);
+    const before = untrack(() => this.questions);
     this.loadingQuestions = true;
     try {
       const rows = await api.get<ProductQuestion[]>(`/product/stories/${id}/questions`);
-      if (current()) this.questions = rows;
+      if (current()) this.questions = mergeRead(before, this.questions, rows);
     } finally {
       if (current()) this.loadingQuestions = false;
     }
@@ -732,7 +732,7 @@ class ProductStore {
     const current = this.owner();
     const id = this.storyId();
     const q = await api.post<ProductQuestion>(`/product/stories/${id}/questions`, req);
-    if (current()) this.questions = [...this.questions, q];
+    if (current() && !this.questions.some((x) => x.id === q.id)) this.questions = [...this.questions, q];
     return q;
   }
 
@@ -749,11 +749,9 @@ class ProductStore {
     if (current()) this.questions = this.questions.filter((q) => q.id !== qid);
   }
 
-  async postQuestions(req: PostQuestionsReq): Promise<void> {
-    const current = this.owner();
-    const id = this.storyId();
-    await api.post(`/product/stories/${id}/questions/post`, req);
-    if (current()) await this.loadQuestions();
+  async postQuestions(req: PostQuestionsReq): Promise<number> {
+    const { posted } = await api.post<{ posted: { id: string }[] }>(`/product/stories/${this.storyId()}/questions/post`, req);
+    return posted.length;
   }
 
   // ── Notes ──────────────────────────────────────────────────────────────────
@@ -761,10 +759,11 @@ class ProductStore {
   async loadNotes(): Promise<void> {
     const id = this.storyId();
     const current = this.owner('loadNotes', false);
+    const before = untrack(() => this.notes);
     this.loadingNotes = true;
     try {
       const rows = await api.get<ProductNote[]>(`/product/stories/${id}/notes`);
-      if (current()) this.notes = rows;
+      if (current()) this.notes = mergeRead(before, this.notes, rows);
     } finally {
       if (current()) this.loadingNotes = false;
     }
@@ -774,7 +773,7 @@ class ProductStore {
     const current = this.owner();
     const id = this.storyId();
     const note = await api.post<ProductNote>(`/product/stories/${id}/notes`, req);
-    if (current()) this.notes = [...this.notes, note];
+    if (current() && !this.notes.some((x) => x.id === note.id)) this.notes = [...this.notes, note];
     return note;
   }
 
@@ -1224,13 +1223,14 @@ class ProductStore {
   async loadLearnings(activeOnly?: boolean): Promise<void> {
     const wsId = this.wsId();
     const current = this.owner('loadLearnings', true);
+    const before = untrack(() => this.learnings);
     this.loadingLearnings = true;
     try {
       const qs = activeOnly ? '?active=true' : '';
       const rows = await api.get<ProductLearning[]>(
         `/workspaces/${wsId}/product/learnings${qs}`,
       );
-      if (current()) this.learnings = rows;
+      if (current()) this.learnings = mergeRead(before, this.learnings, rows, true);
     } finally {
       if (current()) this.loadingLearnings = false;
     }
@@ -1240,7 +1240,7 @@ class ProductStore {
     const sameWorkspace = this.owner(undefined, true);
     const wsId = this.wsId();
     const l = await api.post<ProductLearning>(`/workspaces/${wsId}/product/learnings`, req);
-    if (sameWorkspace()) this.learnings = [l, ...this.learnings];
+    if (sameWorkspace()) this.learnings = [l, ...this.learnings.filter((row) => row.id !== l.id)];
     return l;
   }
 

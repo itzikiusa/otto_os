@@ -107,7 +107,7 @@
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         conflict = true;
-        if (!closed && k8s.accessRevision === revision) void k8s.loadClusters();
+        if (!closed && k8s.accessRevision === revision) void k8s.loadClusters(true);
         return;
       }
       error = eks

@@ -153,18 +153,20 @@
   async function discover(): Promise<void> {
     const id = selectedServerId;
     if (!id) return;
+    const generation = ++toolsGeneration;
+    const current = () => generation === toolsGeneration && selectedServerId === id;
     loading = true;
     try {
       const found = await mcpCpApi.cpDiscover(id);
-      // Switched servers meanwhile: never list server A's tools under B.
-      if (selectedServerId !== id) return;
+      if (!current()) return;
       tools = found;
+      loadError = null;
       toasts.success('Discovered tools', `${found.length} found`);
       ondiscovered?.();
     } catch (e) {
-      if (selectedServerId === id) toastError('Couldn’t discover tools', e);
+      if (current()) toastError('Couldn’t discover tools', e);
     } finally {
-      if (selectedServerId === id) loading = false;
+      if (current()) loading = false;
     }
   }
 
@@ -213,9 +215,15 @@
     });
   });
 
+  function clearTestResult(): void {
+    result = null;
+    argError = null;
+  }
+
   // Default the tester to the first tool whenever the tool set changes.
   $effect(() => {
     if (tools.length && !tools.some((t) => t.name === testToolName)) {
+      clearTestResult();
       testToolName = tools[0].name;
     }
   });
@@ -231,6 +239,9 @@
   async function run(): Promise<void> {
     const id = selectedServerId;
     if (!id || !testToolName || !can('invoke',testToolName)) return;
+    const workspace = wsId, tool = testToolName, input = argsText, preview = dryRun;
+    const current = () => workspace === wsId && id === selectedServerId
+      && tool === testToolName && input === argsText && preview === dryRun;
     let args: unknown = {};
     argError = null;
     if (argsText.trim()) {
@@ -244,13 +255,14 @@
     running = true;
     result = null;
     try {
-      result = await mcpCpApi.cpInvoke(id, testToolName, {
+      const response = await mcpCpApi.cpInvoke(id, testToolName, {
         arguments: args,
         dry_run: dryRun,
         workspace_id: wsId,
       });
+      if (current()) result = response;
     } catch (e) {
-      toastError('Couldn’t invoke the tool', e);
+      if (current()) toastError('Couldn’t invoke the tool', e);
     } finally {
       running = false;
     }
@@ -405,14 +417,14 @@
         <div class="tcontrols">
           <label class="picker">
             <span>Tool</span>
-            <select bind:value={testToolName}>
+            <select bind:value={testToolName} onchange={clearTestResult}>
               {#each tools as t (t.id)}
                 <option value={t.name}>{t.name}</option>
               {/each}
             </select>
           </label>
           <label class="check">
-            <input type="checkbox" bind:checked={dryRun} />
+            <input type="checkbox" bind:checked={dryRun} onchange={clearTestResult} />
             <span>Dry run (preview only)</span>
           </label>
           <span class="grow"></span>
@@ -422,7 +434,7 @@
         </div>
         <label class="field">
           <span>Arguments (JSON)</span>
-          <textarea dir="ltr" bind:value={argsText} rows="4" class="mono" spellcheck="false"></textarea>
+          <textarea dir="ltr" bind:value={argsText} oninput={clearTestResult} rows="4" class="mono" spellcheck="false"></textarea>
         </label>
         {#if argError}<p class="warn">{argError}</p>{/if}
 

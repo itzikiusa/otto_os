@@ -323,6 +323,9 @@ export const sqlAdapter: EditAdapter = {
       cols.push(ctx.qid(c.name));
       vals.push(valueLiteral(ctx.engine, ctx.liveRows[rowIdx][i], c.type_hint));
     });
+    if (!cols.length && ctx.engine === 'postgres') {
+      return { title: 'Review INSERT (duplicate row)', sql: `INSERT INTO ${tableRef(ctx)} DEFAULT VALUES;` };
+    }
     const sql = `INSERT INTO ${tableRef(ctx)} (${cols.join(', ')}) VALUES (${vals.join(', ')});`;
     return { title: 'Review INSERT (duplicate row)', sql };
   },
@@ -334,7 +337,7 @@ export const sqlAdapter: EditAdapter = {
     const cols: string[] = [];
     const vals: string[] = [];
     for (const c of ctx.columns) {
-      if (!(c.name in doc)) continue;
+      if (!Object.hasOwn(doc, c.name)) continue;
       cols.push(ctx.qid(c.name));
       vals.push(valueLiteral(ctx.engine, doc[c.name], c.type_hint));
     }
@@ -347,18 +350,21 @@ export const sqlAdapter: EditAdapter = {
   buildReplace(rowIdx, doc, ctx) {
     if (ctx.engine === 'clickhouse') return null; // Sorting keys do not enforce row uniqueness.
     const sets: string[] = [];
+    const predicates = [whereByPk(ctx, rowIdx)];
     const diff: DiffLine[] = [];
     ctx.columns.forEach((c, i) => {
       if (ctx.target.pkCols.includes(c.name)) return; // key is the row's identity
-      if (!(c.name in doc)) return;
+      if (!Object.hasOwn(doc, c.name)) return;
       const prev = ctx.liveRows[rowIdx]?.[i];
       const next = doc[c.name];
       if (compactJson(prev ?? null) === compactJson(next ?? null)) return;
       sets.push(`${ctx.qid(c.name)} = ${valueLiteral(ctx.engine, next, c.type_hint)}`);
+      const guard = loadedGuard(ctx, rowIdx, i);
+      if (guard) predicates.push(guard);
       diff.push({ row: rowIdx, path: c.name, op: 'cell', before: shown(prev), after: shown(next) });
     });
     if (sets.length === 0) return null;
-    const where = whereByPk(ctx, rowIdx);
+    const where = predicates.join(' AND ');
     const sql = `UPDATE ${tableRef(ctx)} SET ${sets.join(', ')} WHERE ${where};`;
     return {
       title: 'Review UPDATE',

@@ -5,7 +5,7 @@ import type { TtsClip, TtsFormat, TtsProvider, TtsVoice } from '../../../lib/api
 import { matchPresetByCharacter, parseDialogueScript, resolveVoiceId, type CharacterVoicePreset } from './ttsPresets';
 
 export const CLIP_PAGE = 50;
-export const MAX_CLIPS = 500;
+export const MAX_CLIPS = 200; // otto-media list_tts_clips clamps the requested limit.
 export const MAX_AUDIO_CACHE = 12;
 export const MAX_AUDIO_CACHE_BYTES = 32 * 1024 * 1024;
 
@@ -257,4 +257,34 @@ export async function resolveSpeakers(
     resolved.push({ ...preset, voice_id: id });
   }
   return resolved;
+}
+
+// A page is a larger prefix of newest-first history. Preserve local writes
+// since dispatch and never let a stale GET bring a deleted row back.
+export function mergeClips(before: TtsClip[], live: TtsClip[], page: TtsClip[], older = false): TtsClip[] {
+  const known = new Map(before.map(c => [c.id, c]));
+  const current = new Map(live.map(c => [c.id, c]));
+  if (older) return [...live, ...page.filter(c => !known.has(c.id) && !current.has(c.id))];
+  const fresh = live.filter(c => !known.has(c.id));
+  const rows: TtsClip[] = [...fresh];
+  for (const clip of page) {
+    const held = current.get(clip.id);
+    if (known.has(clip.id)) {
+      if (held) rows.push(held === known.get(clip.id) ? clip : held);
+    } else if (!held) rows.push(clip);
+  }
+  return rows;
+}
+
+// Resume and Retry run different subsets. A stopped retry may also leave
+// newly unprocessed lines alongside those paused on the previous attempt.
+export function outstandingLines(
+  lines: DialogueLine[], oldFailed: FailedBatchLine[], oldPaused: DialogueLine[],
+  failed: FailedBatchLine[], remaining: DialogueLine[],
+) {
+  const attempted = new Set(lines.map(l => l.index));
+  return {
+    failed: [...oldFailed.filter(f => !attempted.has(f.line.index)), ...failed].sort((a,b) => a.line.index - b.line.index),
+    paused: [...oldPaused.filter(l => !attempted.has(l.index)), ...remaining].sort((a,b) => a.index - b.index),
+  };
 }

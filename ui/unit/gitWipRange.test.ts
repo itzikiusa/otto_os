@@ -27,3 +27,26 @@ test('upwards, after the anchor left, the range stops at the row above it', () =
   s.shift = true;
   assert.deepEqual([...s.pick('f:2', ['2'])], ['2', '3', '4', '5', '6']);
 });
+
+test('a range ending inside an expanded folder excludes files below the clicked row', () => {
+  const s = section(['first']);
+  const folder = { key: 'd:src', depth: 0, node: { type: 'folder', files: [{ path: 'src/a' }, { path: 'src/b' }] } };
+  s.rows.push(folder, { ...file('src/a'), depth: 1 }, { ...file('src/b'), depth: 1 });
+  s.pick('f:first', ['first']);
+  s.rows.shift();
+  s.shift = true;
+  assert.deepEqual([...s.pick('f:src/a', ['src/a'])], ['src/a']);
+});
+
+test('a shift range still includes a whole collapsed folder and an explicit folder target', () => {
+  for (const key of ['f:last', 'd:src']) {
+    const s = section(['first']);
+    s.rows.push({ key: 'd:src', depth: 0, node: { type: 'folder', files: [{ path: 'src/a' }, { path: 'src/b' }] } });
+    if (key === 'd:src') s.rows.push({ ...file('src/a'), depth: 1 });
+    s.rows.push(file('last'));
+    s.pick('f:first', ['first']);
+    s.rows.shift();
+    s.shift = true;
+    assert.deepEqual([...s.pick(key, [])], ['src/a', 'src/b', ...(key === 'f:last' ? ['last'] : [])]);
+  }
+});

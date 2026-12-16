@@ -1,3 +1,4 @@
+import { componentFunctions } from './componentFunctions.ts';
 import { readIssue } from '../src/lib/readIssue.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -131,7 +132,7 @@ test('assist: inserting the agent’s SQL asks before replacing the editor text,
     selectedConnId: () => 'c1',
     connName: () => 'c1',
     activeDb: () => null,
-    currentStatement: () => 'SELECT mine',
+    currentTab: () => ({ id: 1, statement: 'SELECT mine' }),
     insertIntoQuery: (sql: string) => inserted.push(sql),
     runReadOnly: async () => {},
   });
@@ -175,4 +176,103 @@ test('saved queries: ⌘S asks before overwriting a newer version, and keeps it 
   assert.equal(await s.saveActiveTab(''), null);
   assert.equal(asked.length, 1);
   assert.deepEqual(patches, [], 'the newer version stays');
+});
+
+function savedEditor() {
+  const tab = { id: 7, name: 'Mine', statement: 'SELECT mine', savedQueryId: 'q1', savedBase: 'SELECT original' };
+  const row = { id: 'q1', name: 'Mine', statement: tab.savedBase };
+  const reads = deferred<unknown>();
+  const patches: string[] = [], persisted: string[] = [];
+  const approval = deferred<boolean>(), prompted = deferred<void>();
+  const { DbSavedQueriesStore } = loadSource(new URL('../src/lib/stores/database/savedQueries.svelte.ts', import.meta.url), {
+    ...common,
+    '../../confirm.svelte': { confirmer: { ask: () => { prompted.resolve(); return approval.promise; } } },
+    '../../api/client': { api: {
+      get: () => reads.promise,
+      patch: async (_url: string, body: { statement: string }) => {
+        patches.push(body.statement);
+        return { ...row, ...body, name: 'Mine' };
+      },
+      post: async () => ({ ...row, id: 'new' }),
+      del: async () => {},
+    } },
+  });
+  const host = {
+    wsBase: () => '/workspaces/w1/db', accessEpoch: () => 0, selectedConnId: () => 'c1',
+    tabs: () => [tab], activeTab: () => tab, locateTab: (): unknown => ({ connId: 'c1', tab }),
+    persistTabsNow: (id: string) => persisted.push(id), persistTabs: () => persisted.push(host.selectedConnId()),
+  };
+  const store = new DbSavedQueriesStore(host);
+  store.savedQueries = [row];
+  return { host, store, reads, patches, persisted, approval, prompted, row, tab };
+}
+
+test('saved queries: failed freshness check cannot PATCH over another editor', async () => {
+  const h = savedEditor();
+  const saving = h.store.saveActiveTab('');
+  h.reads.reject(new Error('offline'));
+  await saving;
+  assert.deepEqual(h.patches, []);
+  assert.match(h.store.savedQueriesError, /offline/);
+});
+
+test('saved queries: typing while checking for conflicts leaves later text unsaved', async () => {
+  const h = savedEditor();
+  const saving = h.store.saveActiveTab('');
+  h.tab.statement = 'SELECT half_written';
+  h.reads.resolve([h.row]);
+  await saving;
+  assert.deepEqual(h.patches, ['SELECT mine']);
+  assert.equal(h.tab.savedBase, 'SELECT mine');
+  assert.equal(h.tab.statement, 'SELECT half_written');
+});
+
+test('saved queries: overwrite approval is invalid after the tab closes', async () => {
+  const h = savedEditor();
+  const saving = h.store.saveActiveTab('');
+  h.reads.resolve([{ ...h.row, statement: 'SELECT theirs' }]);
+  await h.prompted.promise;
+  h.host.locateTab = () => null;
+  h.approval.resolve(true);
+  await saving;
+  assert.deepEqual(h.patches, []);
+});
+
+test('saved queries: the updated base persists on the parked connection', async () => {
+  const h = savedEditor();
+  const saving = h.store.saveActiveTab('');
+  h.host.selectedConnId = () => 'c2';
+  h.reads.resolve([h.row]);
+  await saving;
+  assert.deepEqual(h.persisted, ['c1']);
+});
+
+test('saved queries: an older list response cannot undo a new save or deletion', async () => {
+  const h = savedEditor();
+  const loading = h.store.loadSavedQueries();
+  await h.store.saveQuery('Mine', h.tab.statement);
+  await h.store.deleteSavedQuery('q1');
+  h.reads.resolve([h.row]);
+  await loading;
+  assert.equal(h.store.savedQueriesLoading, false);
+  assert.deepEqual(Array.from(h.store.savedQueries, (q: any) => q.id), ['new']);
+});
+
+test('history: supplementary characters in a clipped statement cannot hide a missing suffix', async () => {
+  const preview = 'SELECT "🍒' + 'a'.repeat(16375);
+  const full = preview + '"';
+  assert.equal(preview.length, [...full].length);
+  const rows: string[] = [];
+  const api = { get: async () => ({ statement: full }) };
+  const { DbHistoryStore } = loadSource(new URL('../src/lib/stores/database/history.svelte.ts', import.meta.url), {
+    ...common, '../../api/client': { api },
+  });
+  const database = { selectedConnId: 'b', newTab: (sql: string) => rows.push(sql) };
+  const h = new DbHistoryStore({ selectedConnId: () => 'b', accessEpoch: () => 0, newTab: database.newTab });
+  const row = { id: '1', connection_id: 'b', statement: preview, statement_len: [...full].length };
+  await h.openHistory(row);
+  await componentFunctions(new URL('../src/modules/database/HistoryAll.svelte', import.meta.url), ['open'], {
+    api, database,
+  }).open(row);
+  assert.deepEqual(rows.map(s => s.slice(-2)), ['a"', 'a"']);
 });

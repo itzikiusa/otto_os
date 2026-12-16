@@ -63,10 +63,19 @@
   /** Arm the switch and bring the limited turn's prompt back into an empty
    *  composer, so the person only presses Send (nothing is retyped). */
   async function continueElsewhere(to: string): Promise<void> {
+    if (busy || draft.sending || draft.reopening || draft.restoringTurn || draft.recovered === false) return;
     armSwitch(draft, provider, to);
-    if (!draft.text.trim() && (retryText || retryAttachments?.length)) {
-      await restoreFailedTurnToDraft({ sessionId, draft, text: retryText, attachments: retryAttachments, focusComposer: onfocus });
-    } else onfocus();
+    const empty = () => !draft.pendingAttachments && !draft.text.trim() && !draft.images.length && !draft.context.length;
+    if (!empty() || !(retryText || retryAttachments?.length)) return onfocus();
+    busy = true;
+    try {
+      await restoreFailedTurnToDraft({
+        sessionId, draft, text: retryText, attachments: retryAttachments, focusComposer: onfocus,
+        canRestore: () => empty() && !draft.sending && draft.provider === to,
+      });
+    } finally {
+      busy = false;
+    }
   }
 
   async function setResume(at: number | null): Promise<void> {
@@ -91,7 +100,7 @@
       <button type="button" class="btn small" disabled={busy} data-testid="runtime-resume-at-reset" onclick={() => void setResume(reset)}>Resume at reset</button>
     {/if}
     {#if other}
-      <button type="button" class="btn small ghost" data-testid="runtime-limit-switch" onclick={() => void continueElsewhere(other)}>Continue with {harnessLabel(other)}</button>
+      <button type="button" class="btn small ghost" disabled={busy || draft.sending || draft.reopening || draft.restoringTurn || !draft.recovered} data-testid="runtime-limit-switch" onclick={() => void continueElsewhere(other)}>Continue with {harnessLabel(other)}</button>
     {/if}
   {/if}
 </div>

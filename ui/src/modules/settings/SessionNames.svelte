@@ -33,6 +33,17 @@
   let newLabel = $state('');
   let newNames = $state('');
   let creating = $state(false);
+  let deleting = $state<string | null>(null);
+  let pendingDraft: { label: string; names: string } | null = null;
+
+  // Selecting, creating and deleting all replace the entire theme list.
+  function busy(): boolean {
+    return loading || saving || creating || deleting !== null;
+  }
+
+  function draftChanged(): boolean {
+    return pendingDraft?.label !== newLabel || pendingDraft.names !== newNames;
+  }
 
   const NONE_ID = 'none';
 
@@ -54,7 +65,7 @@
   }
 
   async function setActive(id: string): Promise<void> {
-    if (saving || resp?.active === id) return;
+    if (busy() || loadError || resp?.active === id) return;
     saving = true;
     const prev = resp?.active;
     if (resp) resp.active = id; // optimistic
@@ -70,31 +81,33 @@
   }
 
   async function createTheme(): Promise<void> {
+    if (busy() || loadError) return;
     const label = newLabel.trim();
     const names = newNames
       .split('\n')
       .map((n) => n.trim())
       .filter((n) => n.length > 0);
     if (!label || names.length === 0) return;
+    pendingDraft = { label: newLabel, names: newNames };
     creating = true;
     try {
       await api.post<CustomThemeResp>('/name-themes', { label, names });
-      newLabel = '';
-      newNames = '';
+      if (!draftChanged()) {
+        newLabel = '';
+        newNames = '';
+      }
       await load();
       toasts.success('Custom theme created', `${label} · ${names.length} names`);
     } catch (e) {
       toasts.error('Couldn’t create the theme', loadErrorText(e));
     } finally {
+      pendingDraft = null;
       creating = false;
     }
   }
 
-  /** Custom themes whose delete is in flight, by id — that row's button disables. */
-  let deleting = $state<Record<string, boolean>>({});
-
   async function deleteTheme(t: NameThemeInfo): Promise<void> {
-    if (deleting[t.id]) return;
+    if (busy() || loadError) return;
     const active = resp?.active === t.id;
     if (
       !(await confirmer.ask(
@@ -103,7 +116,8 @@
       ))
     )
       return;
-    deleting = { ...deleting, [t.id]: true };
+    if (busy() || loadError || !resp?.themes.some(theme => theme.id === t.id)) return;
+    deleting = t.id;
     try {
       await api.del(`/name-themes/${t.id}`);
       await load();
@@ -111,9 +125,7 @@
     } catch (e) {
       toasts.error('Couldn’t delete the theme', loadErrorText(e));
     } finally {
-      const next = { ...deleting };
-      delete next[t.id];
-      deleting = next;
+      deleting = null;
     }
   }
 
@@ -122,20 +134,20 @@
   const newNameCount = $derived(newNames.split('\n').filter((n) => n.trim()).length);
   const canCreate = $derived(newLabel.trim() !== '' && newNameCount > 0);
   // A half-typed custom theme isn't lost to a stray sidebar click.
-  $effect(() => guardUnsaved(() => !creating && (newLabel.trim() !== '' || newNames.trim() !== ''), { what: 'the new custom theme' }));
+  $effect(() => guardUnsaved(() => draftChanged() && (newLabel.trim() !== '' || newNames.trim() !== ''), { what: 'the new custom theme' }));
 </script>
 
 <div class="settings-section">
   <PageHeader title={sectionLabel('session-names')} subtitle="Auto-names for new agent sessions">
     {#snippet actions()}
       {#if !loadError}
-        <button class="btn small" disabled={loading || creating || saving} data-icon="refresh" onclick={() => void load()}>
+        <button class="btn small" disabled={busy()} data-icon="refresh" onclick={() => void load()}>
           <Icon name="refresh" size={12} /> Refresh
         </button>
       {/if}
     {/snippet}
   </PageHeader>
-  <PageBody width="readable" onrefresh={loading || saving || creating ? undefined : load}>
+  <PageBody width="readable" onrefresh={busy() ? undefined : load}>
   <SectionIntro>New sessions get a unique name from your active theme, which you can address in ⌘I or Broadcast.</SectionIntro>
 
   {#if loadError}
@@ -156,7 +168,7 @@
         class="theme-card"
         class:active={on}
         aria-pressed={on}
-        disabled={saving || loading || !!loadError}
+        disabled={busy() || !!loadError}
         onclick={() => setActive(id)}
       >
         <span class="theme-head">
@@ -195,13 +207,13 @@
             <span class="cl-names" title={t.sample.join(', ')}>{t.sample.join(', ')}{t.capacity > t.sample.length ? '…' : ''}</span>
             <button
               class="icon-btn"
-              title={deleting[t.id] ? `Deleting ${t.label}…` : `Delete ${t.label}`}
-              aria-label={deleting[t.id] ? `Deleting ${t.label}…` : `Delete ${t.label}`}
-              aria-busy={deleting[t.id] ? 'true' : undefined}
-              disabled={deleting[t.id]}
+              title={deleting === t.id ? `Deleting ${t.label}…` : `Delete ${t.label}`}
+              aria-label={deleting === t.id ? `Deleting ${t.label}…` : `Delete ${t.label}`}
+              aria-busy={deleting === t.id ? 'true' : undefined}
+              disabled={busy() || !!loadError}
               onclick={() => deleteTheme(t)}
             >
-              {#if deleting[t.id]}<span class="spinner" aria-hidden="true"></span>{:else}<Icon name="trash" size={14} />{/if}
+              {#if deleting === t.id}<span class="spinner" aria-hidden="true"></span>{:else}<Icon name="trash" size={14} />{/if}
             </button>
           </li>
         {/each}
@@ -229,7 +241,7 @@
       <div class="form-actions">
         <button
           class="btn primary"
-          disabled={creating || !canCreate}
+          disabled={busy() || !!loadError || !canCreate}
           title={canCreate ? undefined : 'Enter a theme name and at least one name'}
           onclick={createTheme}
         >

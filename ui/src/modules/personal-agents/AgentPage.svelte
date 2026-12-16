@@ -33,6 +33,7 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { formatModelLabel, modelsForProvider } from '../../lib/providerModels';
   import { harnessLabel } from '../../lib/providers';
+  import { confirmResume } from './routineDelivery';
   import { routineWhen } from './cadence';
   import type { PersonalAgentAutonomy, PersonalAgentRun } from '../../lib/api/types';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -177,13 +178,22 @@
   }
 
   async function toggleAgent(): Promise<void> {
-    if (!agent) return;
-    const was = agent.enabled;
+    if (!agent || busy) return;
+    const owner = agent;
+    const was = owner.enabled;
     busy = true;
     try {
-      await personalAgents.setEnabled(agentId, !was);
+      if (!was) {
+        const routines = await personalAgentsApi.schedules(owner.id);
+        if (!(await confirmResume(owner.name, routines, owner.delivery))) return;
+        if (owner.id !== agentId || owner.workspace_id !== ws.currentId || JSON.stringify(owner.delivery) !== JSON.stringify(agent?.delivery)) {
+          toasts.error('The agent changed', 'Check its current delivery settings and try again.');
+          return;
+        }
+      }
+      await personalAgents.setEnabled(owner.id, !was);
     } catch (e) {
-      toasts.error(was ? `Couldn’t pause ${agent.name}` : `Couldn’t enable ${agent.name}`, loadErrorText(e));
+      toasts.error(was ? `Couldn’t pause ${owner.name}` : `Couldn’t enable ${owner.name}`, loadErrorText(e));
     } finally {
       busy = false;
     }
@@ -268,6 +278,13 @@
   const modelChoices = $derived(agent ? currentModels(modelsForProvider(agent.provider, auth.meta), agent.model) : []);
   /** "What it does", edited in place: saved on blur (no Edit → dialog). */
   let soulDraft = $state('');
+  let soulDirty = false;
+  let soulQueued = false;
+  let soulClosed = false;
+  // The parent keys this page by agent. Keep the original recipient even
+  // when the selection changes during destruction or a delayed write.
+  // svelte-ignore state_referenced_locally
+  const soulOwner = agentId;
   let soulSave = $state<'' | 'saving' | 'saved'>('');
   let soulTimer: ReturnType<typeof setTimeout> | undefined;
   let setupSave = $state<'' | 'saving' | 'saved'>('');
@@ -276,37 +293,45 @@
   $effect(() => () => {
     clearTimeout(soulTimer);
     clearTimeout(setupTimer);
-    // Esc / closing the sheet unmounts the textarea without a blur: keep the edit.
-    if (agent && soulDraft !== agent.soul_md) {
-      const name = agent.name;
-      personalAgents.update(agent.id, { soul_md: soulDraft }).catch((e) => toasts.error(`Couldn’t save what ${name} does`, loadErrorText(e)));
-    }
+    soulClosed = true;
+    void saveSoul();
   });
-  // Follows the stored text — but never over what is being typed.
   $effect(() => {
     const stored = agent?.soul_md ?? '';
-    untrack(() => { if (document.activeElement?.id !== `pa-soul-${agentId}`) soulDraft = stored; });
+    if (!soulDirty) soulDraft = stored;
   });
   async function saveSoul(): Promise<void> {
-    if (!agent || soulDraft === agent.soul_md) return;
-    const id = agent.id;
-    soulSave = 'saving';
-    clearTimeout(soulTimer);
-    try {
-      await personalAgents.update(id, { soul_md: soulDraft });
-      if (agentId !== id) return;
-      soulSave = 'saved';
-      soulTimer = setTimeout(() => {
-        if (agentId === id) soulSave = '';
-      }, 2500);
-    } catch (e) {
-      if (agentId !== id) return;
-      soulSave = '';
-      toasts.error('Couldn’t save what it does', loadErrorText(e));
+    if (!soulDirty) return;
+    // Blur and teardown can arrive together. Serialize later edits, including
+    // a revert to the original text while the first PATCH is still in flight.
+    if (soulSave === 'saving') {
+      soulQueued = true;
+      return;
     }
+    clearTimeout(soulTimer);
+    soulSave = 'saving';
+    do {
+      soulQueued = false;
+      const text = soulDraft;
+      try {
+        await personalAgents.update(soulOwner, { soul_md: text });
+      } catch (e) {
+        if (soulQueued && text !== soulDraft) continue;
+        soulSave = '';
+        toasts.error('Couldn’t save what it does', loadErrorText(e));
+        return;
+      }
+      if (text === soulDraft) {
+        soulDirty = false;
+        soulSave = 'saved';
+        if (!soulClosed) soulTimer = setTimeout(() => (soulSave = ''), 2500);
+        return;
+      }
+    } while (soulQueued);
+    soulSave = '';
   }
-  async function setModel(model: string): Promise<void> {
-    if (!agent || model === '__other' || model === agent.model) return;
+  async function setModel(model: string, select: HTMLSelectElement): Promise<void> {
+    if (!agent || setupSave === 'saving' || model === '__other' || model === agent.model) return;
     const id = agent.id;
     setupSave = 'saving';
     clearTimeout(setupTimer);
@@ -320,6 +345,7 @@
     } catch (e) {
       if (agentId !== id) return;
       setupSave = '';
+      select.value = !agent.model || modelChoices.some((m) => m.id === agent.model) ? agent.model : '__other';
       toasts.error('Couldn’t change the model', loadErrorText(e));
     }
   }
@@ -466,7 +492,7 @@
                other setting on this page. -->
           <textarea id="pa-soul-{agent.id}" class="input soul-edit" rows={Math.min(14, Math.max(5, soulDraft.split('\n').length + 1))} dir="auto"
             placeholder="Who it is and how it works — or just tell {agent.name} in chat."
-            bind:value={soulDraft} onblur={() => void saveSoul()}></textarea>
+            bind:value={soulDraft} oninput={() => { soulDirty = true; if (soulSave === 'saved') soulSave = ''; }} onblur={() => void saveSoul()}></textarea>
         {:else if agent.soul_md.trim()}
           <pre class="soul" class:clamped={!soulOpen}>{agent.soul_md}</pre>
           {#if agent.soul_md.split('\n').length > 6}<button class="link" onclick={() => (soulOpen = !soulOpen)}>{soulOpen ? 'Show less' : 'Show all'}</button>{/if}
@@ -494,7 +520,7 @@
           <dd class="prov-dd">
             <ProviderIcon provider={agent.provider} size={12} />
             {#if canEditOwnerFields && modelChoices.length > 0}
-              <select class="input model-sel" aria-label="Model for {agent.name}" value={modelChoices.some((m) => m.id === agent.model) || !agent.model ? agent.model : '__other'} onchange={(e) => void setModel((e.currentTarget as HTMLSelectElement).value)}>
+              <select class="input model-sel" aria-label="Model for {agent.name}" value={modelChoices.some((m) => m.id === agent.model) || !agent.model ? agent.model : '__other'} disabled={setupSave === 'saving'} onchange={(e) => void setModel(e.currentTarget.value, e.currentTarget)}>
                 <option value="">{harnessLabel(agent.provider).replace(/ Code$/, '')} · default model</option>
                 {#each modelChoices as m (m.id)}<option value={m.id}>{m.label}</option>{/each}
                 {#if agent.model && !modelChoices.some((m) => m.id === agent.model)}<option value="__other">{modelLabel}</option>{/if}

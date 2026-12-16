@@ -481,6 +481,9 @@ impl<'a> Fold<'a> {
             let mut result = result;
             result.cap();
             if let Some(prev) = slot.take() {
+                if self.provider == Provider::Codex {
+                    result.ok &= prev.ok;
+                }
                 if result.patch.is_none() {
                     result.patch = prev.patch;
                 }

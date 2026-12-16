@@ -11,7 +11,7 @@
   import { events } from '../../lib/events.svelte';
   import { sessionState } from '../../lib/status';
   import { elapsed, sessionWord, type StatusWord } from '../../lib/statusWords';
-  import { loadPtyConversationView } from '../../lib/runtimeThreadPort';
+  import { loadPtyConversationView, type PtyConversationViewProps } from '../../lib/runtimeThreadPort';
   import { lsGet, lsRemove, lsSet } from '../../lib/storage';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -166,6 +166,9 @@
     viewTick++;
   }
 
+  function chatProps(workspaceId: string): PtyConversationViewProps {
+    return { sessionId, workspaceId, resumeOnOpen, surface: 'agents', readonly: readOnly, ontoggleterminal: () => setView('terminal') };
+  }
   /** True when this agent session can be resumed after exiting. */
   const resumable = $derived(
     session?.kind === 'agent' && session?.provider_session_id != null,
@@ -211,9 +214,10 @@
   // Lazy: ShareModal bundles the QR encoder (qrcode), kept out of the Agents chunk.
   let ShareModal = $state<typeof import('./ShareModal.svelte').default | null>(null);
   async function openShare(): Promise<void> {
+    const target = sessionId;
     try {
       ShareModal ??= (await import('./ShareModal.svelte')).default;
-      shareOpen = true;
+      if (target === sessionId) shareOpen = true;
     } catch (e) {
       toastError('Couldn’t open sharing', e);
     }
@@ -312,22 +316,28 @@
   // outranks another pane showing the same session.
   const findRank = $derived(focused ? 2 : ws.activeSessionId === sessionId ? 1 : 0);
   const findLabel = 'Find in terminal';
-  function openSessionFind(): void {
-    termRef?.openFind();
-  }
+  function openSessionFind(): void { termRef?.openFind(); }
   let dirsOpen = $state(false);
   let mcpOpen = $state(false); // ⋯ → MCP tools (the session's MCP profiles)
   const mcpToolsShown = $derived(isAgent && auth.can('mcp', 'view'));
   $effect(() => { if (mcpToolsShown) void mcpProfiles.load(); });
 
-  function openDirs(): void {
-    dirsOpen = true;
-  }
+  function openDirs(): void { dirsOpen = true; }
 
-  // /ws/term only sends status on attach. Re-adopting a parked terminal can
-  // replay that old sample, so only /ws/events and session reads own the dot.
+  // Split leaves can be reused without a route change. Dismiss the old
+  // session's actions before blur or a menu click can target its replacement.
+  let paneMenuSeq = -1, renameVersion = 0;
+  function resetPaneActions(): void {
+    renameVersion++;
+    renaming = attachIssueOpen = attachProductOpen = handoverOpen = shareOpen = false;
+    roomOpen = dirsOpen = mcpOpen = netOpen = false;
+    if (ctxMenu.seq === paneMenuSeq) ctxMenu.close();
+  }
+  $effect.pre(() => { void sessionId; return resetPaneActions; });
+
   function startRename(): void {
     if (readOnly) return;
+    renameVersion++;
     draftTitle = session?.title ?? '';
     renaming = true;
   }
@@ -338,14 +348,14 @@
   async function commitRename(): Promise<void> {
     if (!renaming) return;
     renaming = false;
-    const targetId = sessionId, next = draftTitle.trim();
+    const targetId = sessionId, next = draftTitle.trim(), version = renameVersion;
     if (!next || next === session?.title) { void tick().then(() => titleBtnEl?.focus()); return; }
     try {
       await ws.renameSession(targetId, next);
-      if (sessionId === targetId) void tick().then(() => titleBtnEl?.focus());
+      if (sessionId === targetId && version === renameVersion) void tick().then(() => titleBtnEl?.focus());
     } catch (e) {
       toastError('Couldn’t rename the session', e);
-      if (sessionId === targetId) { draftTitle = next; renaming = true; }
+      if (sessionId === targetId && version === renameVersion) { draftTitle = next; renaming = true; }
     }
   }
 
@@ -359,8 +369,9 @@
 
   async function toggleKeepAlive(): Promise<void> {
     try {
-      await ws.updateSessionMeta(sessionId, { keep_alive: !keepAlive });
-      toasts.info(keepAlive ? 'Keep-alive disabled' : 'Keep-alive enabled', keepAlive ? 'Session may auto-suspend.' : 'Session will not be auto-suspended.');
+      const enabled = !keepAlive;
+      await ws.updateSessionMeta(sessionId, { keep_alive: enabled });
+      toasts.info(enabled ? 'Keep-alive enabled' : 'Keep-alive disabled', enabled ? 'Session will not be auto-suspended.' : 'Session may auto-suspend.');
     } catch (e) {
       toastError('Couldn’t change keep-alive', e);
     }
@@ -388,17 +399,11 @@
     }
   }
 
-  function openAttachIssue(): void {
-    attachIssueOpen = true;
-  }
+  function openAttachIssue(): void { attachIssueOpen = true; }
 
-  function openAttachProductStory(): void {
-    attachProductOpen = true;
-  }
+  function openAttachProductStory(): void { attachProductOpen = true; }
 
-  function openHandover(): void {
-    handoverOpen = true;
-  }
+  function openHandover(): void { handoverOpen = true; }
 
   /** Agent sessions open the Canvas panel beside the terminal; other session
    *  kinds (connections) have no right panel, so open Design Hall's Whiteboard
@@ -509,7 +514,9 @@
     }
     if (!readOnly) items.push({ label: 'Rename', icon: 'edit', action: startRename });
     if (isAgent) {
-      items.push({ label: 'Copy transcript (Markdown)', icon: 'copy', action: () => void import('./conversation/exportMarkdown').then((m) => m.copySessionTranscriptMarkdown(sessionId, { title: session?.title, provider: session?.provider, cwd: session?.cwd })) });
+      const id = sessionId, fallback = { title: session?.title, provider: session?.provider, cwd: session?.cwd };
+      items.push({ label: 'Copy transcript (Markdown)', icon: 'copy', action: () => void import('./conversation/exportMarkdown')
+        .then((m) => m.copySessionTranscriptMarkdown(id, fallback)).catch((e) => toastError('Couldn’t copy the transcript', e)) });
     }
     if (!readOnly) {
       items.push(...sessionHandoffItems(session));
@@ -566,7 +573,7 @@
     const before = usageLabel;
     const read = isAgent && canUsage ? sessionUsage.loadSession(sessionId) : null;
     ctxMenu.show(e, sessionMenuItems());
-    const seq = ctxMenu.seq;
+    const seq = paneMenuSeq = ctxMenu.seq;
     void read?.then(() => {
       if (ctxMenu.open && ctxMenu.seq === seq && usageLabel !== before) ctxMenu.items = sessionMenuItems();
     });
@@ -744,7 +751,7 @@
   <div class="pane-body" data-view={view}>
     {#if view === 'chat' && session}
       <div class="pane-chat" data-testid="pane-chat">
-      {#key sessionId}<LazyMount lazy={ChatView} what="the conversation" variant="panel" props={{ sessionId, workspaceId: session.workspace_id, surface: 'agents', readonly: readOnly, ontoggleterminal: () => setView('terminal') }} />{/key}
+      {#key sessionId}<LazyMount lazy={ChatView} what="the conversation" variant="panel" props={chatProps(session.workspace_id)} />{/key}
       </div>
     {:else}
     <div class="pane-term">

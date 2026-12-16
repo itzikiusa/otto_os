@@ -15,7 +15,7 @@
 
 import { api } from './api/client';
 import type { Action, BroadcastResp, ExecuteResult, Id, OrchestrateResp, Session } from './api/types';
-import { parseCommand, parseClose, startsWithCloseVerb, type CloseRequest } from './commandParser';
+import { closeTarget, parseCommand, parseClose, startsWithCloseVerb, type CloseRequest } from './commandParser';
 import { allProviders } from './providers';
 import { plural } from './plural';
 import { isForeground } from './stores/sessionBuckets';
@@ -53,7 +53,7 @@ export type EnglishOutcome =
   | { kind: 'sent'; count: number; broadcast: boolean; message: string }
   | { kind: 'not-delivered' }
   | { kind: 'no-session' }
-  | { kind: 'executed'; ok: number; fail: number; results: ExecuteResult[] }
+  | { kind: 'executed'; ok: number; fail: number; created: Id[]; results: ExecuteResult[] }
   | { kind: 'plan'; plan: Action[]; optimizedText: string | null }
   | { kind: 'unparsed' };
 
@@ -204,7 +204,7 @@ async function handleClose(
   } else {
     // Name-based ("close ronaldo"). If nothing matches, fall through — the text
     // may be a free-form request ("delete the temp files") for the AI.
-    ids = resolveCloseNames(ctx.nameable, text);
+    ids = resolveCloseNames(ctx.nameable, closeTarget(text));
     if (ids.length === 0) return null;
     // "stop messi" / "end messi" / "remove messi" may as well mean "tell messi
     // to stop" — only an explicit close/kill/delete closes by name unasked.
@@ -244,38 +244,36 @@ function resolveAddress(
   }
   s = s.trim();
   const tokens = s.split(/\s+/).filter(Boolean);
+  // A colon ends the address. Everything following it is literal message
+  // text, including a leading "to" or another command.
+  function messageAfter(n: number): string {
+    const body = stripLeadingWords(s, n);
+    return tokens[n - 1]?.endsWith(':') ? body : body.replace(/^[:,]\s*/, '').replace(/^to\s+/i, '').trim();
+  }
   const order = ctx.order;
   const first = (tokens[0] ?? '').toLowerCase().replace(/[:,]+$/, '');
 
   // Broadcast: "all/everyone …" or the "broadcast" verb.
   if (forceBroadcast || /^(all|everyone|everybody)$/.test(first)) {
     const consumed = /^(all|everyone|everybody)$/.test(first) ? 1 : 0;
-    const message = stripLeadingWords(s, consumed).replace(/^to\s+/i, '').trim();
+    const message = messageAfter(consumed);
     return { ids: [], broadcast: true, message };
   }
 
   // Position: "session 1", "pane 2", "#3".
   let pos: number | null = null;
   let consumed = 0;
-  if (/^(session|sessions|pane|panes|tab|tabs|window|windows|number|no)$/.test(first) && /^\d+$/.test(tokens[1] ?? '')) {
+  if (/^(session|sessions|pane|panes|tab|tabs|window|windows|number|no)$/.test(first) && /^\d+:?$/.test(tokens[1] ?? '')) {
     pos = parseInt(tokens[1], 10);
     consumed = 2;
-  } else if (/^#\d+$/.test(tokens[0] ?? '')) {
+  } else if (/^#\d+:?$/.test(tokens[0] ?? '')) {
     pos = parseInt(tokens[0].slice(1), 10);
     consumed = 1;
   }
   if (pos !== null) {
     const id = order[pos - 1];
-    const message = stripLeadingWords(s, consumed).replace(/^to\s+/i, '').trim();
+    const message = messageAfter(consumed);
     return { ids: id ? [id] : [], broadcast: false, message };
-  }
-
-  // Bare (unverbed, un-colon'd) addressing must never shadow a command the
-  // deterministic parser understands: "open claude session" is a spawn even
-  // when some session's title happens to contain the word "open". Explicit
-  // forms — a send verb ("tell messi …") or a colon ("messi: …") — still win.
-  if (!hadVerb && !(tokens[0] ?? '').endsWith(':') && parseCommand(s, allProviders()) !== null) {
-    return null;
   }
 
   // By WHOLE name, greedily from the start ("ronaldo …", "ronaldo, messi: …",
@@ -286,7 +284,6 @@ function resolveAddress(
   for (let i = 0; i < tokens.length; ) {
     const bare = tokens[i].toLowerCase().replace(/[:,]+$/, '');
     if ((bare === 'and' || bare === '&') && matched.length > 0) {
-      consumedN = i + 1;
       i += 1;
       continue;
     }
@@ -298,7 +295,10 @@ function resolveAddress(
     if (tokens[i - 1].endsWith(':')) break;
   }
   if (matched.length === 0) return null; // not addressed → fall through
-  const message = stripLeadingWords(s, consumedN).replace(/^[:,]\s*/, '').replace(/^to\s+/i, '').trim();
+  // Bare names never shadow deterministic commands. Check the end of the
+  // matched title (which may span several tokens) for explicit addressing.
+  if (!hadVerb && !s.startsWith('@') && !tokens[consumedN - 1].endsWith(':') && parseCommand(s, allProviders())) return null;
+  const message = messageAfter(consumedN);
   return { ids: matched, broadcast: false, message };
 }
 
@@ -328,7 +328,13 @@ export async function executePlan(workspaceId: string, plan: Action[]): Promise<
     { plan },
   );
   const ok = resp.results.filter((r) => r.ok).length;
-  return { kind: 'executed', ok, fail: resp.results.length - ok, results: resp.results };
+  // Message recipients also appear in session_ids. Open only newly created
+  // sessions, including successful spawns in a partially failed action.
+  const created = resp.results.flatMap(r => {
+    const action = plan[r.action_index]?.action;
+    return action === 'spawn_sessions' || action === 'open_connection' ? r.session_ids : [];
+  });
+  return { kind: 'executed', ok, created, fail: resp.results.length - ok, results: resp.results };
 }
 
 /** Resolve one plain-English request. Throws on transport errors (the caller

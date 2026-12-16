@@ -27,6 +27,17 @@
   let error = $state<string | null>(null);
   let conflictExists = $state(false);
 
+  function editPath(path: string): void {
+    if (busy) return;
+    relativePath = path;
+    overwrite = conflictExists = false;
+    error = null;
+  }
+
+  function cancel(): void {
+    if (!busy) onclose();
+  }
+
   async function submit(): Promise<void> {
     const clean = relativePath.trim();
     if (!clean || busy) return;
@@ -50,7 +61,7 @@
   }
 </script>
 
-<Modal {title} width={480} {onclose}>
+<Modal {title} width={480} onclose={cancel} dismissable={!busy}>
   <form
     class="we"
     onsubmit={(e) => {
@@ -66,7 +77,9 @@
         dir="ltr"
         type="text"
         class="input"
-        bind:value={relativePath}
+        value={relativePath}
+        oninput={(event) => editPath(event.currentTarget.value)}
+        disabled={busy}
         placeholder="assets/models/hero.glb"
         required
         data-testid="workspace-export-path"
@@ -75,7 +88,7 @@
     </div>
 
     <label class="we-check">
-      <input type="checkbox" bind:checked={overwrite} />
+      <input type="checkbox" bind:checked={overwrite} disabled={busy} />
       <span>Overwrite existing file if present</span>
     </label>
 
@@ -90,7 +103,7 @@
   </form>
 
   {#snippet footer()}
-    <button type="button" class="btn" onclick={onclose}>Cancel</button>
+    <button type="button" class="btn" onclick={cancel} disabled={busy}>Cancel</button>
     <button
       type="button"
       class="btn primary"

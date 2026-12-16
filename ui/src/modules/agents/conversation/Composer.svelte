@@ -153,7 +153,7 @@
     return patchComposerEffort(ownerId, eff);
   });
   const applyModeChange = (mode: InteractionMode) =>
-    mode === threadCfg.interactionMode ? Promise.resolve(true) : runCfg(() => patchComposerMode(ownerId, mode));
+    mode === threadCfg.interactionMode && !ws.pendingModeRestart.has(ownerId) ? Promise.resolve(true) : runCfg(() => patchComposerMode(ownerId, mode));
 
   function restoreComposerFocus(): void {
     const focused = document.activeElement;
@@ -268,11 +268,12 @@
   let cmdsFor = '';
   let cmdIdx = $state(0);
   let cmdDismissed = $state(false);
-  // `/btw` is interactive only where a host opens side chats (Threads); elsewhere
-  // a CLI's own command of that name (if any) shows instead.
-  const allSlashCmds = $derived(
-    mergeSlashCommands(cmds, onsidechat ? {} : { omitInteractive: HOST_ONLY_SLASH_COMMANDS }),
-  );
+  function composerCommands() {
+    const omitInteractive = new Set(onsidechat ? [] : HOST_ONLY_SLASH_COMMANDS);
+    if (!onnewthread) for (const c of ['clear', 'new', 'new-beside']) omitInteractive.add(c);
+    return mergeSlashCommands(cmds, { omitInteractive });
+  }
+  const allSlashCmds = $derived(composerCommands());
   const cmdPrefix = $derived.by(() => {
     const m = /^\/([\w:-]*)$/.exec(text);
     return m ? m[1].toLowerCase() : null;
@@ -306,6 +307,7 @@
     if (!m || !root) { fileHits = []; fileSearching = false; fileError = null; return; }
     const ctrl = new AbortController();
     fileSearching = true;
+    fileHits = [];
     fileError = null;
     const run = (): void => {
       void searchWorkspaceFiles(root, m.query, ctrl.signal)
@@ -343,6 +345,15 @@
   });
 
   async function executeSlashIntent(intent: ParsedSlashIntent, submitted = text): Promise<void> {
+    // Config writes can restart this PTY. Reserve it even across a remount.
+    const writes = intent.kind === 'set-mode' || intent.kind === 'set-model' || intent.kind === 'set-effort'
+      || intent.kind === 'send-prompt' || (intent.kind === 'side-chat' && !onsidechat);
+    if (writes && (uploading > 0 || !transcript.tryBeginSend(ownerId))) return;
+    try { await runSlashIntent(intent, submitted); }
+    finally { if (writes) transcript.finishSend(ownerId); }
+  }
+
+  async function runSlashIntent(intent: ParsedSlashIntent, submitted: string): Promise<void> {
     const snap = submitted.replace(/\s+$/, '');
     cmdDismissed = true;
     const ok = await runComposerSlashIntent(intent, {
@@ -368,7 +379,7 @@
   }
 
   function acceptCmd(c: ComposerSlashCommand): void {
-    if (c.source === 'interactive' && isImmediateSlashCommand(c.name)) {
+    if (!attachments.length && c.source === 'interactive' && isImmediateSlashCommand(c.name)) {
       const intent = parseInteractiveSlashInput(`/${c.name}`);
       if (intent) {
         void executeSlashIntent(intent);
@@ -418,11 +429,11 @@
   }
 
   async function sendDirectPrompt(promptText: string): Promise<boolean> {
-    if (!promptText || uploading > 0 || !transcript.tryBeginSend(ownerId)) return false;
+    if (!promptText || uploading > 0) return false;
     transcript.recordOptimisticPrompt(ownerId, promptText);
     try { await submitPrompt(ownerId, promptText); return true; }
     catch (e) { transcript.clearOptimisticPrompt(ownerId); toastError('Couldn’t send the message', e); return false; }
-    finally { transcript.finishSend(ownerId); restoreComposerFocus(); }
+    finally { restoreComposerFocus(); }
   }
 
   async function send(): Promise<void> {
@@ -452,14 +463,13 @@
   }
 
   async function submitOrSlash(): Promise<void> {
-    const typed = text.replace(/\s+$/, '');
     if (attachments.length === 0) {
-      const slashIntent = parseInteractiveSlashInput(typed);
+      const slashIntent = parseInteractiveSlashInput(text);
+      if (!onnewthread && (slashIntent?.kind === 'fresh-context' || slashIntent?.kind === 'new-thread')) return send();
       if (slashIntent) { await executeSlashIntent(slashIntent); return; }
     }
     await send();
   }
-
   async function steer(): Promise<void> {
     const typed = text.replace(/\s+$/, '');
     if ((!typed && !attachments.length) || uploading > 0 || steering || !transcript.tryBeginSend(ownerId)) return;
@@ -475,7 +485,7 @@
 
   let emojiEl = $state<{ onKey: (e: KeyboardEvent) => boolean } | null>(null);
   function onKeydown(e: KeyboardEvent): void {
-    if (e.isComposing || emojiEl?.onKey(e)) return;
+    if (e.isComposing || e.keyCode === 229 || emojiEl?.onKey(e)) return;
     if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === 'P' || e.key === 'p' || e.code === 'KeyP') && !mentionOpen && !cmdOpen) {
       if (supportsInteractionMode(provider)) {
         e.preventDefault();
@@ -490,6 +500,7 @@
     }
     if (mentionOpen) {
       if (e.key === 'Escape') { e.preventDefault(); mentionDismissed = true; return; }
+      if (fileSearching) { if (e.key === 'Enter' && !e.shiftKey) e.preventDefault(); return; }
       if (fileHits.length > 0) {
         if (e.key === 'ArrowDown') { e.preventDefault(); fileIdx = (fileIdx + 1) % fileHits.length; return; }
         if (e.key === 'ArrowUp') { e.preventDefault(); fileIdx = (fileIdx - 1 + fileHits.length) % fileHits.length; return; }

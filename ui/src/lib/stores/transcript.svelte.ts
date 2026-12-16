@@ -174,6 +174,8 @@ export class Conversation {
   /** Something this conversation could not apply happened while it was not
    *  on screen (an oversized/rewound delta, a socket gap, a hidden window). */
   missed = true;
+  private invalidation = 0;
+  markMissed(): void { this.missed = true; this.invalidation++; }
   /** Current without a re-read: loaded, error-free, nothing missed, and
    *  released less than {@link WARM_MS} ago. */
   warm(now = Date.now()): boolean {
@@ -215,23 +217,28 @@ export class Conversation {
     const abort = () => ac.abort();
     signal?.addEventListener('abort', abort, {once: true});
     this.inflight = ac;
+    const tick = this.tailTick, generation = this.invalidation;
     this.loading = this.transcript == null;
     this.error = null;
     try {
       const t = await fetchTranscript(this.src, {limit: PAGE_TURNS}, ac.signal);
-      if (ac.signal.aborted || !this.isActive()) return false;
+      if (ac.signal.aborted || !this.isActive() || (this.transcript && generation !== this.invalidation)) return false;
+      // A delta beat this page back. Keep its ordering and growing turn, then
+      // read again through the scheduler to cover any gap before the delta.
+      if (tick !== this.tailTick) { this.needRead(); return false; }
       this.setTranscriptMetaBytes(t);
-      const overlaps = t.turns.some((turn) => this.turnIndexById.has(turn.id));
-      // A disconnected interval can exceed one page. Keep a single continuous
-      // window so its cursor always reaches every preceding turn on disk.
-      if (replace || this.transcript == null || this.transcript.unavailable_reason || !overlaps) {
+      // Keep only history strictly before the page. A replaced file can
+      // share turn ids while dropping the old tail entirely.
+      const start = t.has_earlier && t.turns.length ? this.turnIndexById.get(t.turns[0].id) : undefined;
+      if (replace || !this.transcript || this.transcript.unavailable_reason || !start) {
         this.setTurns(t.turns);
         this.transcript = {...t, turns: []};
         this.headBounds.clear();
         this.holdCap = false;
       } else {
         const ids = new Set(t.turns.map((turn) => turn.id));
-        this.setTurns([...this.turns.filter((turn) => !ids.has(turn.id)), ...t.turns]);
+        this.setTurns([...this.turns.slice(0, start).filter((turn) => !ids.has(turn.id)), ...t.turns]);
+        for (const id of this.headBounds.keys()) if (!this.turnIndexById.has(id)) this.headBounds.delete(id);
         this.transcript = {...t, turns: [], cursor: this.transcript.cursor, has_earlier: this.transcript.has_earlier};
       }
       // A page's cursor is the exact first record of its oldest turn.
@@ -239,10 +246,11 @@ export class Conversation {
       if (!this.holdCap) this.followLive();
       this.tailCursor = null;
       this.tailTick++;
-      this.missed = false;
+      // Publish even a slow first page, but never mark a queued refresh clean.
+      this.missed = generation !== this.invalidation;
       return true;
     } catch (e) {
-      if (!ac.signal.aborted && this.isActive()) this.error = loadErrorText(e);
+      if (!ac.signal.aborted && this.isActive() && generation === this.invalidation) this.error = loadErrorText(e);
       return false;
     } finally {
       signal?.removeEventListener('abort', abort);
@@ -265,7 +273,7 @@ export class Conversation {
       if (page.turns.length) this.headBounds.set(page.turns[0].id, page.cursor);
       this.holdCap = true;
     } catch (e) {
-      if (epoch === this.readEpoch && this.isActive()) this.error = loadErrorText(e);
+      if (epoch === this.readEpoch && this.isActive() && this.transcript?.cursor === t.cursor) this.error = loadErrorText(e);
     } finally {
       if (epoch === this.readEpoch) this.loadingEarlier = false;
     }
@@ -293,7 +301,7 @@ export class Conversation {
       this.headDropped += trimmed.dropped;
     }
   }
-  private needRead(): void { if (this.isActive()) this.requestRead(); else this.missed = true; }
+  private needRead(): void { this.markMissed(); if (this.isActive()) this.requestRead(); }
 
   /** Apply a `transcript_appended` delta. A turn whose id we already hold is
    *  REPLACED (the agent's response grew); new ids are appended. Frames the
@@ -609,7 +617,7 @@ class TranscriptStore {
     if (visible) for (const c of this.convs.values()) c.activate();
     else {
       this.flushDrafts();
-      for (const c of this.convs.values()) { c.dispose(); c.missed = true; }
+      for (const c of this.convs.values()) { c.dispose(); c.markMissed(); }
       for (const retry of this.retries.values()) clearTimeout(retry);
       this.retries.clear(); this.retryAttempts.clear();
     }
@@ -670,7 +678,7 @@ class TranscriptStore {
   /** Recover only mounted, document-visible conversations. */
   resyncVisible(): void {
     // A socket gap: deltas may have been lost for every released view too.
-    for (const c of this.convs.values()) c.missed = true;
+    for (const c of this.convs.values()) c.markMissed();
     this.setVisible(typeof document === 'undefined' || !document.hidden);
     this.lifecycle.request();
   }

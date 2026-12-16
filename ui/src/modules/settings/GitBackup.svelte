@@ -35,7 +35,10 @@
   });
   onDestroy(() => { generation++; });
 
-  function reset() { busy = false; status = null; preview = null; exported = false; restorePreview = null; reviewed = false; error = ''; notice = ''; }
+  function reset() {
+    busy = false; status = null; preview = null; exported = false; restorePreview = null;
+    reviewed = false; error = ''; notice = ''; message = ''; remote = '';
+  }
   function chooseRepo(path: string) { repoPath = path; browsing = false; generation++; reset(); }
   function useStatus(next: GitBackupStatus) {
     status = next; repoPath = next.repo_path;
@@ -61,6 +64,7 @@
   }
   async function previewExport() {
     const seq = generation;
+    preview = null; exported = false;
     await perform('preview the snapshot', async () => {
       const next = await api.post<GitBackupPreview>('/state/git/preview', { repo_path: repoPath });
       if (seq !== generation) return;
@@ -84,11 +88,14 @@
         repo_path: repoPath, expected_head: status!.head, snapshot_digest: preview!.snapshot_digest, message: message.trim(),
       });
       if (seq !== generation) return;
-      useStatus(next.status); exported = false; preview = null; restorePreview = null; reviewed = false; notice = 'Snapshot committed. Other staged changes were preserved.';
+      useStatus(next.status); message = ''; exported = false; preview = null; restorePreview = null; reviewed = false; notice = 'Snapshot committed. Other staged changes were preserved.';
     });
   }
   async function sync(action: 'fetch' | 'pull' | 'push') {
     if (!status || !remote) return;
+    const seq = generation;
+    const target = status;
+    const destination = remote;
     // Pushing leaves this Mac: say where it goes and what is sent first.
     if (
       action === 'push' &&
@@ -98,7 +105,7 @@
       ))
     )
       return;
-    const seq = generation;
+    if (seq !== generation || target !== status || destination !== remote || busy) return;
     await perform(action === 'fetch' ? 'fetch from the remote' : action === 'pull' ? 'pull from the remote' : 'push to the remote', async () => {
       const next = await api.post<{ status: GitBackupStatus }>('/state/git/sync', { repo_path: repoPath, expected_head: status!.head, action, remote });
       if (seq !== generation) return;
@@ -108,10 +115,11 @@
   }
   async function previewRestore() {
     const seq = generation;
+    restorePreview = null; reviewed = false;
     await perform('preview the Git restore', async () => {
       const next = await api.post<RestorePreview>('/state/git/restore/preview', { repo_path: repoPath, conflicts });
       if (seq !== generation) return;
-      restorePreview = next; reviewed = false;
+      restorePreview = next;
     });
   }
   async function restoreSnapshot() {

@@ -7,6 +7,7 @@
   interface Mem {
     status?: GhaStatusResp;
     pins?: GhaPin[];
+    pinWrite?: Promise<void>;
     workflows: Map<string, WorkflowsState>;
     runs?: { wf: string; page: GhaRunList };
     view?: { key: string; view: GhaRunView };
@@ -49,7 +50,7 @@
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { ghaApi } from '../../../lib/api/gha';
   import type { GhaActionResult, GhaConnection } from '../../../lib/api/types';
-  import { isLive, landing, landingJob, paneRows, runUrl, wfKey, type PaneRow } from './ghaModel';
+  import { ghaStatus, isLive, landing, landingJob, paneRows, runUrl, wfKey, type PaneRow } from './ghaModel';
   import { runCancel, runRerun } from './ghaActions';
   import { getGhaViewState, NO_HISTORY_FILTER, selectGha, setGhaViewState, type GhaHistoryFilter, type GhaSel, type GhaTab, type GhaViewState } from './ghaViewState';
   import GhaPane from './GhaPane.svelte';
@@ -145,7 +146,7 @@
   async function loadStatus(id: string, signal?: AbortSignal): Promise<boolean> {
     try {
       const s = await ghaApi.status(id, signal);
-      if (id !== connId) return true;
+      if (id !== connId || signal?.aborted) return true;
       status = s;
       statusError = '';
       memFor(id).status = s;
@@ -157,15 +158,18 @@
     }
   }
 
+  const pinsRev = new Map<string, number>();
   async function loadPins(id: string): Promise<void> {
+    const rev = pinsRev.get(id);
     let list: GhaPin[] = [];
     try {
       list = await ghaApi.pins(id);
+      if (rev !== pinsRev.get(id)) return;
       memFor(id).pins = list;
     } catch {
       // No pins read: the groups show without them (Pin again from a row's menu).
     }
-    if (id !== connId) return;
+    if (id !== connId || rev !== pinsRev.get(id)) return;
     pins = list;
     land();
   }
@@ -219,17 +223,23 @@
     if (!k) return;
     untrack(() => void loadRuns(connId, sel!));
   });
+  let runsRev = 0;
   async function loadRuns(id: string, s: GhaSel): Promise<void> {
+    const rev = ++runsRev;
     const k = wfKey(s.repo, s.workflow);
     try {
       const page = await ghaApi.runs(id, { repo: s.repo, workflow_id: s.workflow, per_page: 30 });
+      if (rev !== runsRev || connId !== id || wf !== k) return;
       memFor(id).runs = { wf: k, page };
-      if (id === connId && wf === k) {
-        runs = page;
-        runsError = '';
+      if (sel?.run === null && view && view.run.id !== page.runs[0]?.id) {
+        reviewOpen = false;
+        view = null;
+        viewError = '';
       }
+      runs = page;
+      runsError = '';
     } catch (e) {
-      if (id === connId && wf === k) runsError = loadErrorText(e);
+      if (rev === runsRev && id === connId && wf === k) runsError = loadErrorText(e);
     }
   }
 
@@ -268,7 +278,7 @@
   async function loadRun(id: string, repo: string, rid: number, attempt: number | null, k: string, signal: AbortSignal): Promise<boolean> {
     try {
       const v = await ghaApi.run(id, repo, rid, attempt ?? undefined, signal);
-      if (k !== runKey) return true;
+      if (k !== runKey || signal.aborted) return true;
       view = v;
       viewError = '';
       memFor(id).view = { key: k, view: v };
@@ -297,7 +307,10 @@
       runs = null;
       runsError = '';
     }
-    if (!same || sel?.run !== s.run || sel?.attempt !== s.attempt) {
+    // Switching from newest to that exact run leaves the poll key
+    // unchanged. Nothing will reload a view cleared on that transition.
+    if (!same || runId !== (s.run ?? runs?.runs[0]?.id ?? null) || sel?.attempt !== s.attempt) {
+      reviewOpen = false;
       view = null;
       viewError = '';
     }
@@ -324,7 +337,7 @@
     statusPoller?.now();
     if (res.action === 'dispatch') {
       dispatchFor = null;
-      if (res.run_id && sel) pick({ ...sel, run: res.run_id, attempt: null, job: null }, false);
+      if (res.run_id && res.workflow_id) pick({ repo: res.repo, workflow: res.workflow_id, run: res.run_id, attempt: null, job: null }, false);
       // GitHub lists a dispatched run a few seconds later.
       clearTimeout(later);
       later = setTimeout(() => {
@@ -337,12 +350,23 @@
   $effect(() => () => clearTimeout(later));
 
   async function togglePin(repo: string, id: number, on: boolean): Promise<void> {
-    try {
-      pins = await ghaApi.setPin(connId, repo, id, on);
-      memFor(connId).pins = pins;
-    } catch (e) {
+    const owner = connId;
+    // Each write returns the full pin list. Serialize per connection so
+    // the last response represents all the writes that preceded it.
+    const mem = memFor(owner);
+    const prior = mem.pinWrite;
+    const write = async () => {
+      if (prior) await prior;
+      const list = await ghaApi.setPin(owner, repo, id, on);
+      pinsRev.set(owner, (pinsRev.get(owner) ?? 0) + 1);
+      mem.pins = list;
+      if (owner === connId) { pins = list; land(); }
+    };
+    const pending = mem.pinWrite = write().catch((e) => {
       toastError(on ? 'Couldn’t pin the workflow' : 'Couldn’t unpin the workflow', e);
-    }
+    });
+    await pending;
+    if (mem.pinWrite === pending) delete mem.pinWrite;
   }
   const pinned = (repo: string, id: number) => !!pins?.some((p) => p.repo === repo && p.workflow_id === id);
   const wfUrl = (repo: string, id: number) => {
@@ -366,8 +390,18 @@
     const out: MenuItem[] = [];
     const run = view?.run;
     if (canEdit && sel && waiting) out.push({ label: 'Run workflow…', icon: 'play', action: startRun });
-    if (canEdit && run && !isLive(run)) out.push({ label: 'Re-run…', icon: 'refresh', action: () => void runRerun(conn, run, !!view?.jobs.some((j) => j.conclusion === 'failure'), job).then(acted) });
-    if (canEdit && run && isLive(run)) out.push({ label: 'Cancel run…', icon: 'stop', danger: true, action: () => void runCancel(conn, run).then(acted) });
+    if (canEdit && run) {
+      const owner = conn, pickedJob = job;
+      const failed = !!view?.jobs.some((j) => ghaStatus(j).key === 'failed');
+      const current = () => conn.id === owner.id && conn.account_id === owner.account_id
+        && view?.run.id === run.id && view.run.run_attempt === run.run_attempt && isLive(view.run) === isLive(run);
+      if (isLive(run)) {
+        out.push({ label: 'Cancel run…', icon: 'stop', danger: true, action: () => current() && void runCancel(owner, run, current).then(acted) });
+      } else {
+        const sameJob = () => current() && job?.id === pickedJob?.id;
+        out.push({ label: 'Re-run…', icon: 'refresh', action: () => sameJob() && void runRerun(owner, run, failed, pickedJob, sameJob).then(acted) });
+      }
+    }
     if (sel) {
       const s = sel;
       const on = pinned(s.repo, s.workflow);
@@ -390,6 +424,7 @@
     statusPoller?.now();
     runNonce++;
     if (sel) void loadRuns(connId, sel);
+    for (const repo of wanted) if (workflows.get(repo) !== 'loading') void loadWorkflows(connId, repo);
   }
   const paneMenu = (): MenuItem[] => [{ label: 'Refresh', icon: 'refresh', action: refresh }];
   const rate = $derived(view?.rate?.low ? view.rate : status?.rate);

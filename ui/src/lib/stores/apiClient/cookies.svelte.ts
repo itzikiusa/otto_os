@@ -16,19 +16,24 @@ export class ApiCookies {
   cookiesLoading = $state(false);
   cookiesError: string | null = $state(null);
 
+  private generation = 0;
+
   constructor(private readonly host: CookiesHost) {}
 
   async loadCookies(): Promise<void> {
     const base = this.host.base();
     if (!base) return;
+    const generation = ++this.generation;
     this.cookiesLoading = true;
     try {
-      this.cookies = await api.get<ApiCookie[]>(`${base}/cookies`);
+      const rows = await api.get<ApiCookie[]>(`${base}/cookies`, undefined, { noDedupe: true });
+      if (generation !== this.generation) return;
+      this.cookies = rows;
       this.cookiesError = null;
     } catch (e) {
-      this.cookiesError = loadErrorText(e);
+      if (generation === this.generation) this.cookiesError = loadErrorText(e);
     } finally {
-      this.cookiesLoading = false;
+      if (generation === this.generation) this.cookiesLoading = false;
     }
   }
 
@@ -39,6 +44,9 @@ export class ApiCookies {
     if (!base) return;
     try {
       await api.del(`${base}/cookies`);
+      this.generation++;
+      this.cookiesLoading = false;
+      this.cookiesError = null;
       this.cookies = [];
       toasts.success('Cookies cleared');
     } catch (e) {

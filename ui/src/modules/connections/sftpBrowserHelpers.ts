@@ -25,10 +25,9 @@ const rememberedCwds = new Map<string, string>();
 /** Remember only the last working directory string for a connection (bounded LRU)
  *  so reopening SFTP returns to the same folder without retaining entry arrays. */
 export function rememberSftpCwd(connId: string, cwd: string, cap = DEFAULT_CWD_CAP): void {
-  const clean = cwd.trim();
-  if (!connId || !clean) return;
+  if (!connId || !cwd) return;
   if (rememberedCwds.has(connId)) rememberedCwds.delete(connId);
-  rememberedCwds.set(connId, clean);
+  rememberedCwds.set(connId, cwd);
   while (rememberedCwds.size > Math.max(1, cap)) {
     const oldest = rememberedCwds.keys().next().value;
     if (oldest === undefined) break;
@@ -53,8 +52,8 @@ export function clearRememberedSftpCwd(connId?: string): void {
 
 /** Join an absolute parent directory and a child/relative name safely. */
 export function joinRemotePath(parentDir: string, name: string): string {
-  const base = parentDir.trim() || '/';
-  const child = name.trim().replace(/^\/+/, '');
+  const base = parentDir || '/';
+  const child = name.replace(/^\/+/, '');
   if (!child) return base;
   return base.endsWith('/') ? `${base}${child}` : `${base}/${child}`;
 }

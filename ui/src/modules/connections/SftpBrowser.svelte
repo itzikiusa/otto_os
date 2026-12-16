@@ -10,6 +10,7 @@
   import { sftpEntryActions } from './sftpEntryActions';
   import { toastError } from '../../lib/toastError';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
+  import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { sftp } from '../../lib/stores/sftp.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -118,6 +119,7 @@
   }
   async function refreshDir(): Promise<void> {
     readGate.invalidate();
+    lastRequestedPath = view.cwd || null;
     await sftp.refresh(conn.id);
   }
   function retryFolder(): void {
@@ -133,9 +135,8 @@
     pathInputEl?.select();
   }
   function submitPathEdit(): void {
-    const next = pathDraft.trim();
     pathEditOpen = false;
-    if (next) navigateTo(next);
+    if (pathDraft) navigateTo(pathDraft);
   }
   let listRowsEl = $state<HTMLDivElement | null>(null);
   const selectedIndex = $derived(selectedName ? shownEntries.findIndex((x) => x.name === selectedName) : -1);
@@ -333,7 +334,8 @@
   async function doDownload(localDir: string): Promise<void> {
     const target = downloadFor;
     downloadFor = null;
-    if (!target) return;
+    if (!target || uploadAbort.signal.aborted) return;
+    if (!targetCurrent()) return void toasts.info('Connection settings changed. Reopen the file browser.');
     const { entry: e, path } = target;
     busy = { ...busy, [e.name]: true };
     try {
@@ -361,24 +363,28 @@
     });
   }
 
+  const targetCurrent = untrack(() => {
+    const id = conn.id, current = connectionList.captureRevision(conn);
+    return () => conn.id === id && current();
+  });
+  function writeReady(): boolean {
+    if (uploadAbort.signal.aborted || !canWrite || !view.cwd) return false;
+    if (targetCurrent()) return true;
+    toasts.info('Connection settings changed. Reopen the file browser.');
+    return false;
+  }
   async function doUpload(localPath: string): Promise<void> {
     uploadOpen = false;
-    // Freeze the confirmed remote target BEFORE any confirmation dialog so a
-    // directory change while the modal is open can never redirect the upload.
-    const frozenDir = view.cwd || '/';
+    if (!auth.isRoot || !writeReady()) return;
+    const frozenDir = view.cwd;
     const base = localPath.split(/[\\/]/).pop() ?? '';
     const frozenRemotePath = joinRemotePath(frozenDir, base);
-    const targetHostLabel = `${conn.name}${frozenDir ? ` · ${frozenDir}` : ''}`;
-    let confirmedOverwrite = false;
-    if (!isProd && base && view.entries.some((e) => e.name === base)) {
-      const ok = await confirmer.ask(`“${base}” already exists in ${frozenDir} on ${targetHostLabel}. Uploading replaces it.`, {
-        title: 'Replace the existing file?',
-        confirmLabel: 'Replace',
-        danger: true,
-      });
-      if (!ok) return;
-      confirmedOverwrite = true;
-    }
+    const targetHostLabel = `${conn.name} · ${frozenDir}`;
+    const askOverwrite = () => confirmer.ask(`“${base}” already exists in ${frozenDir} on ${targetHostLabel}. Uploading replaces it.`, {
+      title: 'Replace the existing file?', confirmLabel: 'Replace', danger: true,
+    });
+    const existing = view.entries.some((e) => e.name === base);
+    if (!isProd && existing && !(await askOverwrite())) return;
     if (isProd) {
       const ok = await confirmProd({
         env: conn.environment,
@@ -387,44 +393,38 @@
         what: `${localPath} → ${frozenRemotePath} (an existing file with the same name is overwritten)`,
       });
       if (!ok) return;
-      confirmedOverwrite = true;
     }
     try {
-      if (confirmedOverwrite) {
+      if (!auth.isRoot || !writeReady()) return;
+      if (isProd || existing) {
         await runOverwriteUpload(localPath, frozenRemotePath);
       } else {
         try {
-          if ((sftp.state(conn.id).cwd || '/') === frozenDir) {
-            await sftp.upload(conn.id, localPath);
-          } else {
-            await sftp.uploadTo(conn.id, localPath, frozenRemotePath);
-          }
+          await sftp.uploadTo(conn.id, localPath, frozenRemotePath);
         } catch (err) {
           if (!isConflictError(err)) throw err;
-          const ok = await confirmer.ask(`“${base}” already exists in ${frozenDir} on ${targetHostLabel}. Uploading replaces it.`, {
-            title: 'Replace the existing file?',
-            confirmLabel: 'Replace',
-            danger: true,
-          });
-          if (!ok) return;
+          if (!auth.isRoot || !writeReady()) return;
+          if (!(await askOverwrite()) || !auth.isRoot || !writeReady()) return;
           await runOverwriteUpload(localPath, frozenRemotePath);
         }
       }
+      if (uploadAbort.signal.aborted) return;
       toasts.success('Uploaded', `${localPath} → ${frozenRemotePath}`);
-      if ((sftp.state(conn.id).cwd || '/') === frozenDir) await refreshDir();
+      if (targetCurrent() && sftp.state(conn.id).cwd === frozenDir) await refreshDir();
     } catch (err) {
       toastError('Couldn’t upload the file', err);
     }
   }
 
   async function newFolder(): Promise<void> {
-    const frozenDir = view.cwd || '/';
+    if (!writeReady()) return;
+    const frozenDir = view.cwd;
     const targetHostLabel = `${conn.name} · ${frozenDir}`;
     const name = await confirmer.promptText(`New folder name in ${frozenDir}`, {
       title: `New folder · ${frozenDir}`,
       confirmLabel: 'Create',
     });
-    if (!name) return;
+    if (!name || !writeReady()) return;
     const targetPath = joinRemotePath(frozenDir, name);
     if (isProd) {
       const ok = await confirmProd({
@@ -433,11 +433,11 @@
         where: `SFTP ${targetHostLabel}`,
         what: `Create folder “${name}” (${targetPath})`,
       });
-      if (!ok) return;
+      if (!ok || !writeReady()) return;
     }
     try {
       await api.post(`/connections/${conn.id}/sftp/mkdir`, { path: targetPath });
-      if ((sftp.state(conn.id).cwd || '/') === frozenDir) await refreshDir();
+      if (targetCurrent() && sftp.state(conn.id).cwd === frozenDir) await refreshDir();
     } catch (err) {
       toastError('Couldn’t create the item', err);
     }
@@ -509,10 +509,10 @@
       >
         <Icon name="refresh" size={13} />
       </button>
-      <button class="btn small" disabled={!canWrite} title={canWrite ? undefined : WRITE_DENIED} onclick={newFolder}>
+      <button class="btn small" disabled={!canWrite || !view.cwd} title={canWrite ? undefined : WRITE_DENIED} onclick={newFolder}>
         <Icon name="plus" size={12} /> New folder
       </button>
-      <button class="btn small" class:primary={!pathEditOpen} disabled={!canWrite || !auth.isRoot} title={!auth.isRoot ? HOST_PATH_DENIED : canWrite ? undefined : WRITE_DENIED} onclick={() => (uploadOpen = true)}>
+      <button class="btn small" class:primary={!pathEditOpen} disabled={!canWrite || !view.cwd || !auth.isRoot} title={!auth.isRoot ? HOST_PATH_DENIED : canWrite ? undefined : WRITE_DENIED} onclick={() => (uploadOpen = true)}>
         <Icon name="arrowUp" size={12} /> Upload
       </button>
       <button

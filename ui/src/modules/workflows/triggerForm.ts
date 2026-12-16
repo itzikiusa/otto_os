@@ -1,4 +1,5 @@
 import type { TriggerKind, WorkflowTrigger } from '../../lib/api/types';
+import { pickerTime } from '../../lib/cadenceFields.ts';
 import { runAtLocal } from '../../lib/cadence.ts';
 
 /** The event kinds a workflow trigger can fire on, with their UI labels. The
@@ -39,13 +40,14 @@ export type TriggerForm = ReturnType<typeof defaultTriggerForm>;
 export function formFromTrigger(trigger: WorkflowTrigger): TriggerForm {
   const spec = trigger.spec as Record<string, unknown>;
   const form = defaultTriggerForm();
-  const fields = { cadence: 'cadence', atTime: 'at', timezone: 'timezone', cron: 'expr', prompt: 'prompt',
+  const fields = { cadence: 'cadence', timezone: 'timezone', cron: 'expr', prompt: 'prompt',
     eventKind: 'event_kind', chatChannel: 'channel', chatId: 'chat', chatThread: 'thread', chatUpdates: 'chat_updates',
     resultChannel: 'result_channel', resultChat: 'result_chat', resultThread: 'result_thread', resultWebhook: 'result_webhook' } as const;
   for (const [field, key] of Object.entries(fields)) if (typeof spec[key] === 'string') {
     (form as unknown as Record<string, unknown>)[field] = spec[key];
   }
   form.kind = trigger.kind;
+  form.atTime = pickerTime(spec.at);
   form.timezone = typeof spec.timezone === 'string' ? spec.timezone : 'UTC';
   form.everyMin = typeof spec.every_min === 'number' ? spec.every_min : 60;
   form.weekday = typeof spec.weekday === 'number' ? spec.weekday : 0;
@@ -62,8 +64,22 @@ export function buildTriggerSpec(form: TriggerForm, original: Record<string, unk
     Object.assign(spec, { cadence: form.cadence, timezone: form.timezone.trim() || 'UTC', enabled: true, prompt: form.prompt });
     if (form.cadence === 'interval') spec.every_min = form.everyMin;
     else if (form.cadence === 'cron') spec.expr = form.cron.trim();
-    else if (form.cadence === 'once') spec.run_at = form.runAt;
-    else { spec.at = form.atTime; if (form.cadence === 'weekly') spec.weekday = form.weekday; }
+    else if (form.cadence === 'once') {
+      // The minute picker cannot represent seconds or the second occurrence
+      // of an ambiguous time. Changing any schedule key resets a spent once.
+      const raw = original.run_at;
+      const zone = typeof original.timezone === 'string' && original.timezone || 'UTC';
+      const unchanged = original.cadence === 'once' && zone === spec.timezone &&
+        typeof raw === 'string' && form.runAt === runAtLocal(raw, zone);
+      spec.run_at = unchanged ? raw : form.runAt;
+    } else {
+      if (original.cadence !== form.cadence || form.atTime !== pickerTime(original.at)) spec.at = form.atTime;
+      if (form.cadence === 'weekly') spec.weekday = form.weekday;
+    }
+    if (original.cadence && spec.timezone === 'UTC') {
+      if (!('timezone' in original)) delete spec.timezone;
+      else if (original.timezone === '') spec.timezone = '';
+    }
   } else if (form.kind === 'event') {
     const filter: unknown = JSON.parse(form.filter || '{}');
     if (!filter || typeof filter !== 'object' || Array.isArray(filter)) throw new Error('Event filter must be a JSON object of field/value pairs.');
@@ -117,8 +133,8 @@ export function validateTriggerForm(form: TriggerForm): TriggerFieldErrors {
         errors.cron = 'Enter 5 space-separated cron fields (minute hour day month weekday).';
       }
     } else if (form.cadence === 'interval') {
-      if (!Number.isFinite(form.everyMin) || form.everyMin < 5 || form.everyMin > 10080) {
-        errors.everyMin = 'Interval must be between 5 and 10,080 minutes.';
+      if (!Number.isInteger(form.everyMin) || form.everyMin < 5 || form.everyMin > 525_600) {
+        errors.everyMin = 'Enter a whole number of minutes from 5 to 525,600.';
       }
     } else if (form.cadence === 'once') {
       if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(form.runAt)) errors.runAt = 'Pick the date and time to run once.';
@@ -148,6 +164,7 @@ export function validateTriggerForm(form: TriggerForm): TriggerFieldErrors {
 export interface TriggerDraftSnapshot {
   adding: boolean;
   editingId: string | null;
+  originalRevision?: number;
   originalSpec: Record<string, unknown>;
   form: TriggerForm;
   baselineSig: string;
@@ -170,4 +187,23 @@ export function setTriggerDraft(workflowId: string, draft: TriggerDraftSnapshot 
 
 export function clearTriggerDraft(workflowId: string): void {
   triggerDrafts.delete(workflowId);
+}
+
+// The inspector unmounts on a tab switch. Keep the submission alongside
+// its draft so a reopened panel can join it instead of adding a second trigger.
+const pendingSaves = new Map<string, Promise<WorkflowTrigger>>();
+
+export function pendingTriggerSave(id: string): Promise<WorkflowTrigger> | undefined {
+  return pendingSaves.get(id);
+}
+
+export function saveTriggerOnce(id: string, send: () => Promise<WorkflowTrigger>): Promise<WorkflowTrigger> {
+  const active = pendingSaves.get(id);
+  if (active) return active;
+  const result = send().then(t => {
+    clearTriggerDraft(id);
+    return t;
+  }).finally(() => pendingSaves.delete(id));
+  pendingSaves.set(id, result);
+  return result;
 }

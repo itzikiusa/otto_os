@@ -557,3 +557,19 @@ test('RowLinkCache bounds entries and evicts oldest on overflow', () => {
   cache.clear();
   assert.equal(cache.get('b'), undefined);
 });
+
+test('WriteQueue keeps the inflight bound across uneven frame sizes and a coalesced tail', () => {
+  const { q, inside, parse, flow } = queueHarness();
+  const hooks: number[] = [];
+  const lengths = [1, WRITE_SLICE, WRITE_SLICE, 45_000, 20_000];
+  lengths.forEach((n, i) => q.push(new Uint8Array(n).fill(i), () => hooks.push(i)));
+  let parsed = 0;
+  while (inside.length) {
+    assert.ok(q.inflight <= WRITE_INFLIGHT, `handed ${q.inflight} bytes`);
+    parsed += inside[0].bytes.length;
+    parse();
+  }
+  assert.equal(parsed, lengths.reduce((n, m) => n + m));
+  assert.equal(flow.pending, 0);
+  assert.deepEqual(hooks, [0, 1, 2, 3, 4]);
+});

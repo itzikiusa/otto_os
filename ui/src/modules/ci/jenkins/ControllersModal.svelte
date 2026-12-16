@@ -47,6 +47,7 @@
   let busy = $state(false);
   let error = $state('');
 
+  const testRev = new Map<string, number>();
   let tests = $state<Record<string, JenkinsTestResp | 'running'>>({});
 
   function openForm(c: JenkinsController | 'new'): void {
@@ -88,13 +89,16 @@
   );
 
   async function test(c: JenkinsController): Promise<void> {
+    const rev = (testRev.get(c.id) ?? 0) + 1;
+    testRev.set(c.id, rev);
     tests = { ...tests, [c.id]: 'running' };
     try {
       // Await first: `{ ...tests, [id]: await … }` would spread a snapshot
       // taken before the await and drop the other rows' concurrent results.
       const r = await jenkinsApi.testController(c.id);
-      tests = { ...tests, [c.id]: r };
+      if (rev === testRev.get(c.id)) tests = { ...tests, [c.id]: r };
     } catch (e) {
+      if (rev !== testRev.get(c.id)) return;
       tests = {
         ...tests,
         [c.id]: { ok: false, latency_ms: 0, message: loadErrorText(e), permissions: { read: 'unknown', build: 'unknown', replay: 'unknown', administer: 'unknown' }, plugins: { graph_view: 'unknown', stage_view: 'unknown' } },

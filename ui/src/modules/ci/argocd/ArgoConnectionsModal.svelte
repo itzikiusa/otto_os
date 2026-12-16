@@ -45,6 +45,7 @@
   let busy = $state(false);
   let error = $state('');
 
+  const testRev = new Map<string, number>();
   let tests = $state<Record<string, ArgoCdTestResp | 'running'>>({});
 
   function openForm(c: ArgoCdConnection | 'new'): void {
@@ -81,12 +82,15 @@
   const canSave = $derived(!busy && name.trim() !== '' && url.trim() !== '' && (editing !== 'new' || token.trim() !== '') && !needsToken);
 
   async function test(c: ArgoCdConnection): Promise<void> {
+    const rev = (testRev.get(c.id) ?? 0) + 1;
+    testRev.set(c.id, rev);
     tests = { ...tests, [c.id]: 'running' };
     try {
       // Await first: a spread of `tests` taken before the await would drop other rows' results.
       const r = await argocdApi.testConnection(c.id);
-      tests = { ...tests, [c.id]: r };
+      if (rev === testRev.get(c.id)) tests = { ...tests, [c.id]: r };
     } catch (e) {
+      if (rev !== testRev.get(c.id)) return;
       tests = { ...tests, [c.id]: { ok: false, latency_ms: 0, message: loadErrorText(e), can_sync: 'unknown' } };
     }
   }

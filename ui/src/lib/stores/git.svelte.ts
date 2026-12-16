@@ -61,7 +61,6 @@ class GitStore {
   // A→B used to let A's slower status / repo list land last and show repo
   // A's branch under repo B's name.
   private reposGen = latestOnly();
-  private primaryGen = latestOnly();
   private detectGen = latestOnly();
 
   // ── Git page top-level repo tabs (GitKraken-style, workspace-independent) ──
@@ -334,20 +333,14 @@ class GitStore {
    *  cache still takes it — it is keyed by repo). The PR tab and FocusView
    *  fetch their own PR lists. */
   async selectPrimary(repo: Repo): Promise<void> {
-    const t = this.primaryGen.begin();
     this.primary = repo;
     this.primaryStatus = this.statusById[repo.id] ?? null; // G-075: never A's status under B's name
     if (!this.repos.some((r) => r.id === repo.id)) this.repos = [...this.repos, repo];
-    try {
-      const ov = recentOverview(repo.id);
-      const cached = this.freshFetchStatus(repo.id) ?? (ov ? (await ov.catch(() => null))?.status : undefined);
-      // A cached overview can prefill an empty tab, never replace a newer branch.
-      const start = cached ? 0 : ++this.statusSeq;
-      this.setStatus(repo.id, cached ?? await gitApi.status(repo.id), start);
-    } catch {
-      if (!t.current || this.primary?.id !== repo.id) return;
-      this.primaryStatus = null;
-    }
+    const ov = recentOverview(repo.id);
+    const cached = this.freshFetchStatus(repo.id) ?? (ov ? (await ov.catch(() => null))?.status : undefined);
+    // A cached overview can prefill an empty tab, never replace a newer branch.
+    if (cached) this.setStatus(repo.id, cached, 0);
+    else await this.refreshStatus(repo.id);
   }
 
   /** Detect (and register, idempotently) the git repo containing `cwd` and make it primary. */
@@ -389,13 +382,10 @@ class GitStore {
 
   async refreshPrimary(): Promise<void> {
     const repo = this.primary;
-    if (!repo) return;
-    try {
-      const start = ++this.statusSeq;
-      this.setStatus(repo.id, this.freshFetchStatus(repo.id) ?? await gitApi.status(repo.id), start);
-    } catch {
-      /* keep stale status */
-    }
+    // A fetch already published its status. Re-stamping that cached value
+    // would supersede a real read started by the conflict resolver on exit.
+    if (!repo || this.freshFetchStatus(repo.id)) return;
+    await this.refreshStatus(repo.id);
   }
 
   // ── Per-repo status cache + auto-fetch ─────────────────────────────────────
@@ -411,6 +401,10 @@ class GitStore {
     const at = readStart ?? ++this.statusSeq;
     if (at < (this.statusAt[repoId] ?? 0)) return false;
     this.statusAt[repoId] = at;
+    if (repoId in this.statusErrorById) {
+      const { [repoId]: _cleared, ...rest } = this.statusErrorById;
+      this.statusErrorById = rest;
+    }
     const prev = this.statusById[repoId];
     if (prev && statusEq(prev, s)) return false;
     if (!s.changes.some((c) => c.staged || c.kind !== 'untracked')) wipEnded(repoId);
@@ -446,8 +440,8 @@ class GitStore {
   }
 
   private async readStatus(repoId: string, fresh = false): Promise<void> {
+    const start = ++this.statusSeq;
     try {
-      const start = ++this.statusSeq;
       const s = await gitApi.status(repoId, fresh ? { fresh: true } : undefined);
       this.setStatus(repoId, s, start);
       if (fresh) {
@@ -455,11 +449,11 @@ class GitStore {
         this.liveChanged = { ...this.liveChanged, [repoId]: null };
         this.liveRev = { ...this.liveRev, [repoId]: (this.liveRev[repoId] ?? 0) + 1 };
       }
-      if (repoId in this.statusErrorById) {
-        const { [repoId]: _cleared, ...rest } = this.statusErrorById;
-        this.statusErrorById = rest;
-      }
     } catch (e) {
+      // Order failures with successes. An old walk must neither raise an
+      // obsolete warning nor clear a newer failure by returning stale data.
+      if (start < (this.statusAt[repoId] ?? 0)) return;
+      this.statusAt[repoId] = start;
       this.statusErrorById = { ...this.statusErrorById, [repoId]: loadErrorText(e) };
     }
   }

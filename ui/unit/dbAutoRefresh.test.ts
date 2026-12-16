@@ -31,3 +31,7 @@ test('auto-refresh stops on an error, when turned off, or with nothing to re-run
   assert.equal(refreshStep({ ...tab, refreshEvery: null }, env), 'stop');
   assert.equal(refreshStep({ ...tab, ran_statement: null }, env), 'stop');
 });
+
+test('automatic refresh stops when the result belongs to an older connection revision', () => {
+  assert.equal(refreshStep({ ...tab, ranCurrent: () => false }, env), 'stop');
+});

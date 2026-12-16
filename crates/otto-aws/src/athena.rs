@@ -424,19 +424,21 @@ pub fn results_to_query_result(
     bytes_read: u64,
 ) -> (QueryResult, Option<String>) {
     let rs = v.get("ResultSet");
-    let columns: Vec<Column> = rs
+    let info = rs
         .and_then(|r| r.get("ResultSetMetadata"))
         .and_then(|m| m.get("ColumnInfo"))
-        .and_then(|c| c.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|c| Column {
-                    name: s(c, "Name").or_else(|| s(c, "Label")).unwrap_or_default(),
-                    type_hint: s(c, "Type"),
-                })
-                .collect()
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let columns: Vec<Column> = info
+        .iter()
+        .map(|c| Column {
+            name: s(c, "Label")
+                .filter(|label| !label.is_empty())
+                .or_else(|| s(c, "Name"))
+                .unwrap_or_default(),
+            type_hint: s(c, "Type"),
         })
-        .unwrap_or_default();
+        .collect();
     let mut rows: Vec<Vec<Value>> = rs
         .and_then(|r| r.get("Rows"))
         .and_then(|r| r.as_array())
@@ -457,17 +459,21 @@ pub fn results_to_query_result(
         })
         .unwrap_or_default();
     if first_page && !rows.is_empty() {
-        // Header row: every cell equals the column name.
+        // Accept a header using either the display label or the underlying name.
         let is_header = rows[0].len() == columns.len()
             && rows[0]
                 .iter()
-                .zip(&columns)
-                .all(|(cell, col)| cell.as_str() == Some(col.name.as_str()));
+                .zip(columns.iter().zip(info))
+                .all(|(cell, (col, meta))| {
+                    cell.as_str().is_some_and(|text| {
+                        text == col.name || meta.get("Name").and_then(Value::as_str) == Some(text)
+                    })
+                });
         if is_header {
             rows.remove(0);
         }
     }
-    let next_token = s(v, "NextToken");
+    let next_token = s(v, "NextToken").filter(|t| !t.is_empty());
     let row_count = rows.len();
     (
         QueryResult {
@@ -860,7 +866,11 @@ pub async fn status(
                         input["NextToken"] = tok.into();
                     }
                     let mut r = athena("GetQueryResults", input).await?;
-                    if let Some(next) = r.get("NextToken").and_then(|n| n.as_str()) {
+                    if let Some(next) = r
+                        .get("NextToken")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty())
+                    {
                         r["NextToken"] = format!("{}{next}", crate::native::TOKEN_PREFIX).into();
                     }
                     let (result, next) = results_to_query_result(
@@ -1097,6 +1107,31 @@ mod tests {
         let (r2, next2) = results_to_query_result(&page2, false, 0, 0);
         assert_eq!(r2.rows.len(), 1);
         assert!(next2.is_none() && !r2.truncated);
+    }
+
+    #[test]
+    fn aliased_columns_use_the_display_label_and_drop_the_first_header_only() {
+        let page = serde_json::json!({"ResultSet":{"Rows":[{"Data":[{"VarCharValue":"alias"}]}],
+            "ResultSetMetadata":{"ColumnInfo":[{"Name":"raw","Label":"alias"}]}}});
+        let (first, _) = results_to_query_result(&page, true, 0, 0);
+        assert!(first.rows.is_empty());
+        assert_eq!(first.columns[0].name, "alias");
+        let (next, _) = results_to_query_result(&page, false, 0, 0);
+        assert_eq!(next.rows[0][0], "alias");
+        let mut raw_header = page;
+        raw_header["ResultSet"]["Rows"][0]["Data"][0]["VarCharValue"] = "raw".into();
+        assert!(results_to_query_result(&raw_header, true, 0, 0)
+            .0
+            .rows
+            .is_empty());
+    }
+
+    #[test]
+    fn empty_query_cursor_is_terminal() {
+        let page = serde_json::json!({"NextToken":""});
+        let (result, next) = results_to_query_result(&page, false, 0, 0);
+        assert!(next.is_none());
+        assert!(!result.truncated);
     }
 
     #[test]

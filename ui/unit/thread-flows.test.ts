@@ -434,7 +434,7 @@ function stage(flowBar: unknown, calls: string[]) {
     targetWs: 'ws-A', scratchActive: false, stageDraftKey: 'k', cwd: '/repo', homePath: '/Users/me', composer: null,
     newWt: { repo: { id: 'r' }, base: 'main', branch: null }, flowBar, cwdError: '', openInBeside: false,
     auth: { meta: null }, ws: { currentId: 'ws-A' }, api: { get: async () => ({}) },
-    makeWorktree: async () => { calls.push('worktree'); return '/repo-wt'; },
+    makeWorktree: async () => { calls.push('worktree'); return { path: '/repo-wt', draftKey: 'k' }; },
     checkFolder: async (dir: string) => { calls.push(`folder:${dir}`); return { ok: true }; },
     placeholderTitle: (s: string) => s, harnessLabel: (p: string) => p, isRuntimeProvider: () => true,
     runtimeThreads: { start: async () => { calls.push('plain-thread'); return { id: 't' }; } },
@@ -956,7 +956,7 @@ test('new worktree + failed flow start: the prompt comes back to the box; a good
   // makeWorktree moves the stage onto the worktree: its draft is empty.
   const cleared: string[] = [];
   s.saveTransientComposerDraft = (key: string, text: string) => { if (!text) cleared.push(key); };
-  s.makeWorktree = async () => { box = ''; s.stageDraftKey = 'worktree-draft'; return '/repo-wt'; };
+  s.makeWorktree = async () => { box = ''; s.stageDraftKey = 'worktree-draft'; return { path: '/repo-wt', draftKey: s.stageDraftKey }; };
   assert.equal(await s.launch({ ...REQ, message: '/feat add SSO', titleSeed: '/feat add SSO' }), false);
   assert.equal(box, '/feat add SSO', 'never vanishes');
   assert.deepEqual(cleared, ['k'], 'the draft moves to the worktree');
@@ -1103,4 +1103,59 @@ test('ten planning jobs are independent of linked slots and parallelism; preserv
   assert.deepEqual(plainOf(override.extra_planners[0]), pinned);
   assert.deepEqual(plainOf(override.extra_planners[8]), ROLE);
   assert.equal(base.extra_planners.length, 1);
+});
+
+test('folder errors cannot move the prompt to another folder in the same workspace', async () => {
+  const s = stage(null, []);
+  const check = deferred<{ok: boolean; message: string}>();
+  let box = 'private prompt';
+  s.newWt = null;
+  s.checkFolder = () => check.promise;
+  s.composer = { draftText: () => box, setDraft: (t: string) => { box = t; } };
+  const cleared: string[] = [];
+  s.saveTransientComposerDraft = (key: string) => cleared.push(key);
+  const sending = s.launch({ ...REQ, message: box, titleSeed: box });
+  s.stageDraftKey = 'another-folder';
+  s.cwd = '/elsewhere';
+  box = '';
+  check.resolve({ ok: false, message: 'A unavailable' });
+  assert.equal(await sending, false);
+  assert.equal(box, '');
+  assert.equal(s.cwdError, '');
+  assert.deepEqual(cleared, []);
+});
+
+test('an old start can finish without replacing the new workspace pane, seed or last project', async () => {
+  const s = stage(null, []);
+  s.newWt = null;
+  const call = deferred<{id: string}>();
+  const actions: string[] = [];
+  s.runtimeThreads.start = () => call.promise;
+  s.threads.selectThread = (x: string) => actions.push(x);
+  s.threads.rememberProject = (x: string) => actions.push(x);
+  const pending = s.launch({ ...REQ, message: 'a', titleSeed: 'a' });
+  await tick();
+  s.stageDraftKey = 'b';
+  s.targetWs = 'ws-B';
+  s.threads.draftCwd = '/b';
+  call.resolve({ id: 'made' });
+  assert.equal(await pending, true);
+  assert.deepEqual(actions, []);
+  assert.equal(s.threads.draftCwd, '/b');
+});
+
+test('flow started after a deferred folder check stays in the background if the folder already changed', async () => {
+  const { c, opened } = bar();
+  const s = stage({ active: () => true, prepare: c.prepare }, []);
+  s.targetWs = 'ws1';
+  s.stageDraftKey = c.draftKey;
+  s.newWt = null;
+  const check = deferred<{ok: boolean}>();
+  s.checkFolder = () => check.promise;
+  const sending = s.launch({ ...REQ, message: '/feat add SSO', titleSeed: '/feat add SSO' });
+  c.draftKey = s.stageDraftKey = 'threads-stage:ws1:/elsewhere';
+  check.resolve({ ok: true });
+  assert.equal(await sending, true);
+  await tick();
+  assert.deepEqual(opened, []);
 });

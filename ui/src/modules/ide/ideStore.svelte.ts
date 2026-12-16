@@ -17,9 +17,11 @@ import {
   confirmDiscardOnSwitch, mutatePathBreakpoints, normalizeRootPath, performCloseAllTabs, pushNavigationHistory,
   restoreWorkspaceTabsOrInitial, revealPathInTree, saveActiveProjectIdLocal, saveBuildToolPrefsLocal, saveLastIdeRoot, loadLastSshTarget, shouldSkipLocalTargetSwitch,
 } from './shell/ideProjectHelpers';
+import { queueFormat, saveEditorFile } from './editor/ideSavePrep';
+import { applyFallbackPrefixSuffix, computeFallbackSelection } from './store/ideSelection';
 import {
-  applyFallbackPrefixSuffix, computeFallbackSelection, IdeBufferPerfController, loadWorkspaceOpenTabs, nextTabAccessStamp,
-  performAgentEdit, performCloseTab, performOpenFile, performSaveFile, saveWorkspaceOpenTabs, type IdeOpenFileOpts,
+  IdeBufferPerfController, loadWorkspaceOpenTabs, nextTabAccessStamp,
+  performAgentEdit, performCloseTab, performOpenFile, saveWorkspaceOpenTabs, type IdeOpenFileOpts,
 } from './store/ideBufferPerf';
 import {
   computeIdeProjectRoots, sortedProjectFolders, fetchIdeWorkspaceTree, loadIdeWorkspaceTree, persistIdeTreeExpansion, relistIdeTreeDir, toggledExpansion, withoutAutoExpandingNewRoots, IdeCollabState, IdeDebugState, IdeTargetEnvState,
@@ -33,6 +35,7 @@ import { restartRun as restartRunFlow, showIdeRun, stopIdeRun } from './store/id
 import { debugEnvLoaded, lspRequested, loadCollabMod, loadDebugEnvMod, loadLspMod, loadProjMod, loadRepoActionsMod } from './store/ideLazyModules';
 import { resolveRepoGoBuildTags, resolveRepoRootForPath, type RepoTestExecutionMode } from './store/ideRepoTestAndBuildTags';
 import type * as DebugEnvMod from './store/ideDebugAndEnvController';
+import { prepareLaunch } from './store/ideLaunchGuard';
 import { IdeDebugHub } from './store/ideDebugHub';
 import type {
   IdeBottomTab, IdeBreakpoint, IdeCodeAction, IdeCollabRole, IdeCollabRoom, IdeDebugSessionSnapshot,
@@ -42,7 +45,6 @@ import type {
   IdeRunConfig, IdeRunState, IdeSearchItem, IdeSearchMode, IdeShellEnvResp, IdeSymbolNode, IdeTargetSpec,
   IdeTextEdit, IdeVariable,
 } from './store/ideTypes';
-
 
 import { newPickerDraft } from './shell/pickerDraft';
 
@@ -220,8 +222,7 @@ class IdeStore {
   private revealSeq = 0;
   private termSeq = 0;
   private isNavigatingHistory = false;
-  private runPoller: Poller | null = null;
-  private runSseCtl: AbortController | null = null;
+  private runPoller: Poller | null = null; private runSseCtl: AbortController | null = null;
   private jobsPoller: Poller | null = null;
   private collabSseCtl: AbortController | null = null;
   private cursorSendTimer: ReturnType<typeof setTimeout> | null = null;
@@ -513,7 +514,8 @@ class IdeStore {
   jumpTo(path: string, line: number, col = 1): void { this.jumpSeq += 1; this.jumpRequest = { path, line, col, seq: this.jumpSeq }; }
   consumeJumpRequest(seq: number): void { if (this.jumpRequest && this.jumpRequest.seq === seq) this.jumpRequest = null; }
   async closeTab(path: string): Promise<void> {
-    await performCloseTab(this, this.bufPerf, path);
+    const target = this.target;
+    if (!(await performCloseTab(this, this.bufPerf, path)) || target !== this.target) return;
     if (!this.tabs.some((t) => t.path === path)) { this.forgetClosedTabs([path]); saveWorkspaceOpenTabs(this); }
     this.syncWorkspacePort();
   }
@@ -563,16 +565,15 @@ class IdeStore {
   }
 
   async saveFile(path?: string, forceOverwrite = false, opts: { silent?: boolean } = {}): Promise<boolean> {
-    if (!opts.silent && (!path || path === this._activePath)) await import('./editor/ideSavePrep').then((m) => m.prepareActiveSave(this));
-    const ok = await performSaveFile(this, this.bufPerf, path, forceOverwrite, opts);
-    this.syncWorkspacePort();
-    return ok;
+    return saveEditorFile(this, this.bufPerf, path, forceOverwrite, opts);
   }
 
-  async saveAll(): Promise<void> {
+  async saveAll(): Promise<boolean> {
     this.bufPerf.flushAll(this);
     const dirty = this.tabs.filter((t) => this.bufPerf.isTabDirty(t) && !t.readOnly);
-    for (let i = 0; i < dirty.length; i++) await this.saveFile(dirty[i].path);
+    let saved = true;
+    for (const tab of dirty) if (!this.tabs.includes(tab) || !await this.saveFile(tab.path)) saved = false;
+    return saved && !this.tabs.some(t => !t.readOnly && this.bufPerf.isTabDirty(t));
   }
 
   getSelectionRange(): IdeEditorSelectionRange | null {
@@ -599,21 +600,22 @@ class IdeStore {
 
   applyPrefixSuffix(prefix: string, suffix: string): void {
     if ((!prefix && !suffix) || !this.canEditCollab) return;
-    if (this.editorHandles.primary) { this.editorHandles.primary.applyPrefixSuffix(prefix, suffix); return; }
-    const tab = this.activeTab;
+    const handle = this.editorHandles[this.focusedPane];
+    if (handle) { handle.applyPrefixSuffix(prefix, suffix); return; }
+    const tab = this.focusedTab;
     if (!tab || tab.readOnly) return;
     this.updateBuffer(tab.path, applyFallbackPrefixSuffix(this.getBuffer(tab.path), this.cursorInfo, prefix, suffix));
     this.bufPerf.flush(this, tab.path);
   }
 
-  splitSelectionToLines(): void { this.editorHandles.primary?.splitSelectionToLines(); }
+  splitSelectionToLines(): void { this.editorHandles[this.focusedPane]?.splitSelectionToLines(); }
   loadGutter(path: string, content?: string, immediate = false): Promise<void> { return this.bufPerf.scheduleGutter(this, path, content, immediate); }
   loadSymbols(path: string, content?: string, immediate = false): Promise<void> { return this.bufPerf.scheduleSymbols(this, path, content, immediate); }
   setDiagnostics(path: string, items: readonly IncomingIdeDiagnostic[], source?: string): void {
     this.problems = [...this.problems.filter((d) => d.path !== path || (source === 'eslint') !== (d.source === 'eslint')), ...normalizePathDiagnostics(path, items)];
   }
 
-  findReferences(path: string, line: number, column: number, symbol?: string): Promise<void> { return loadLspMod().then((m) => m.runFindReferences(this, path, line, column, symbol, this.bufPerf)); }
+  findReferences(path: string, line: number, column: number, symbol?: string, textOnly = false): Promise<void> { return loadLspMod().then((m) => m.runFindReferences(this, path, line, column, symbol, this.bufPerf, textOnly)); }
   async openRenameModal(path: string, line: number, column: number, symbol = '', initialNewName?: string): Promise<void> {
     const startName = initialNewName ?? symbol;
     this.renameState = { open: true, path, line, column, symbol, newName: startName, edits: [], source: 'text', previewedName: '', loading: Boolean(startName), error: null };
@@ -622,16 +624,16 @@ class IdeStore {
   lspRenameEdits(path: string, line: number, column: number, name: string): Promise<IdeTextEdit[] | null> { return this.editorHandleForPath(path)?.lspRenameEdits?.(line, column, name) ?? Promise.resolve(null); }
   previewRename(newName?: string): Promise<void> { return loadLspMod().then((m) => m.runPreviewRename(this, newName, this.bufPerf)); }
   applyRename(): Promise<boolean> { return loadLspMod().then((m) => m.runApplyRename(this, this.bufPerf)); }
-  formatActiveFile(path?: string): Promise<void> { return this.bufPerf.enqueuePathOp((path ? this.resolvePath(path) : this._activePath) ?? '', () => loadLspMod().then((m) => m.runFormatActiveFile(this, this.bufPerf, path ? { path } : {}))); }
-  organizeImportsActiveFile(path?: string): Promise<void> { return this.bufPerf.enqueuePathOp((path ? this.resolvePath(path) : this._activePath) ?? '', () => loadLspMod().then((m) => m.runFormatActiveFile(this, this.bufPerf, path ? { path, organizeImports: true } : { organizeImports: true }))); }
+  formatActiveFile(path?: string): Promise<void> { return queueFormat(this, this.bufPerf, path); }
+  organizeImportsActiveFile(path?: string): Promise<void> { return queueFormat(this, this.bufPerf, path, true); }
   switchHeaderSource(path?: string): Promise<boolean> { return import('./editor/ideHeaderSwitchAction').then((m) => m.runSwitchHeaderSource(this, path)); }
-  fetchCodeActions(path: string, line: number, column: number): Promise<IdeCodeAction[]> { return loadLspMod().then((m) => m.runFetchCodeActions(this, this.bufPerf, path, line, column)); }
-  applyCodeAction(path: string, action: IdeCodeAction | IdeQuickFix): Promise<boolean> { return loadLspMod().then((m) => m.runApplyCodeAction(this, this.bufPerf, path, action)); }
-  applyQuickFixEdits(edits: IdeTextEdit[], title?: string): Promise<boolean> { return loadLspMod().then((m) => m.runApplyQuickFixEdits(this, this.bufPerf, edits, title)); }
+  fetchCodeActions(path: string, line: number, column: number): Promise<IdeCodeAction[]> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runFetchCodeActions(this, this.bufPerf, path, line, column) : []); }
+  applyCodeAction(path: string, action: IdeCodeAction | IdeQuickFix): Promise<boolean> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runApplyCodeAction(this, this.bufPerf, path, action) : false); }
+  applyQuickFixEdits(edits: IdeTextEdit[], title?: string): Promise<boolean> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runApplyQuickFixEdits(this, this.bufPerf, edits, title) : false); }
   searchWorkspace(query: string, mode: IdeSearchMode = 'all', opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; fileGlob?: string; scopePath?: string | null; limit?: number } = {}): Promise<void> {
-    return loadLspMod().then((m) => m.runSearchWorkspace(this, query, mode, opts));
+    const target = this.target; return loadLspMod().then((m) => target === this.target ? m.runSearchWorkspace(this, query, mode, opts) : undefined);
   }
-  replaceInWorkspace(query: string, replacement: string, dryRun: boolean, opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; fileGlob?: string; scopePath?: string | null; paths?: string[] } = {}): Promise<IdeReplaceResp | null> { return loadLspMod().then((m) => m.runReplaceInWorkspace(this, this.bufPerf, query, replacement, dryRun, opts)); }
+  replaceInWorkspace(query: string, replacement: string, dryRun: boolean, opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; fileGlob?: string; scopePath?: string | null; paths?: string[] } = {}): Promise<IdeReplaceResp | null> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runReplaceInWorkspace(this, this.bufPerf, query, replacement, dryRun, opts) : null); }
 
   async loadToolchains(opts: { includeCatalog?: boolean } = {}): Promise<void> {
     if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchToolchains(this, () => this.ensureJobsPoller(), opts);
@@ -641,14 +643,14 @@ class IdeStore {
   async loadShellEnv(reload = false): Promise<IdeShellEnvResp | null> { return this.collabIsGuest ? null : (await loadDebugEnvMod()).fetchShellEnv(this, reload); }
   reloadShellEnv(): Promise<IdeShellEnvResp | null> { return this.loadShellEnv(true); }
   async loadEnvironments(opts: { mode?: 'fast' | 'full' } = {}): Promise<void> { if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchEnvironments(this, opts); }
-  saveEnvironment(patch: Partial<IdeProjectEnvironment> & { env_vars?: IdeEnvVar[]; confirm_prod_targets?: boolean }): Promise<boolean> { return loadDebugEnvMod().then((m) => m.persistEnvironment(this, patch)); }
+  saveEnvironment(patch: Partial<IdeProjectEnvironment> & { env_vars?: IdeEnvVar[]; confirm_prod_targets?: boolean }): Promise<boolean> { const target = this.target; return loadDebugEnvMod().then((m) => target === this.target && m.persistEnvironment(this, patch)); }
   getRepoGoBuildTags(pathOrRoot?: string | null): string[] {
     const repo = resolveRepoRootForPath(this.target.root, this.projectRoots, pathOrRoot ?? this._activePath);
     return resolveRepoGoBuildTags(this.projectEnv, this.target.root, repo.path);
   }
   setRepoGoBuildTags(pathOrRoot: string, tags: readonly string[] | string): Promise<boolean> { return loadRepoActionsMod().then((m) => m.performSetRepoGoBuildTags(this, pathOrRoot, tags)); }
   runRepoTests(pathOrRoot?: string | null, mode: RepoTestExecutionMode = 'run'): Promise<void> { return loadRepoActionsMod().then((m) => m.performRunRepoTests(this, pathOrRoot, mode)); }
-  saveRunConfig(cfg: Partial<IdeRunConfig> & { name: string; runner: string }): Promise<IdeRunConfig | null> { return loadDebugEnvMod().then((m) => m.upsertRunConfig(this, cfg)); }
+  saveRunConfig(cfg: Partial<IdeRunConfig> & { name: string; runner: string }): Promise<IdeRunConfig | null> { const target = this.target; return loadDebugEnvMod().then((m) => target === this.target ? m.upsertRunConfig(this, cfg) : null); }
   recordRunLaunch(runId: string, memo: IdeRunLaunchMemo): void {
     this.envState.lastRunLaunch = memo;
     this.envState.runLaunchById[runId] = memo;
@@ -663,17 +665,14 @@ class IdeStore {
     return this.startRun({ ...memo, rerunFailedOf: runId });
   }
   async startRun(opts: { configId?: string; adhoc?: Partial<IdeRunConfig>; keepTestcontainers?: boolean; coverage?: boolean; skipProdConfirm?: boolean; rerunFailedOf?: string; stayOnTab?: boolean } = {}): Promise<void> {
-    const k = `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}`;
-    const gate = await (await loadRepoActionsMod()).confirmIdeTargetProdLaunch(this.target, this.projectEnv, opts.skipProdConfirm);
-    if (!gate.allowed || `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}` !== k) return;
-    if (idePreferences.current.autoSave) await this.flushAutoSave();
-    const { poller, sseCtl } = await (await loadDebugEnvMod()).launchIdeRun(this, { ...opts, confirmProdTargets: gate.confirmProdTargets }, this.runPoller, this.runSseCtl);
-    if (`${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}` === k) { this.runPoller = poller; this.runSseCtl = sseCtl; }
+    const target = this.target, gate = await prepareLaunch(this, opts);
+    if (!gate?.current()) return;
+    const { poller, sseCtl } = await gate.controller.launchIdeRun(this, { ...opts, confirmProdTargets: gate.confirmProdTargets }, this.runPoller, this.runSseCtl);
+    if (this.target === target) { this.runPoller = poller; this.runSseCtl = sseCtl; }
   }
   runFromGutter(item: IdeGutterItem, mode: 'run' | 'debug' | 'run_keep_tc'): void {
-    void loadDebugEnvMod().then((m) =>
-      m.launchGutterAction(this, item, mode, (adhoc, keepTc) => void this.startRun({ adhoc, keepTestcontainers: keepTc }), (opts) => void this.startDebug(opts)),
-    );
+    const target = this.target;
+    void loadDebugEnvMod().then((m) => target === this.target && m.launchGutterAction(this, item, mode, (adhoc, keepTc) => void this.startRun({ adhoc, keepTestcontainers: keepTc }), (opts) => void this.startDebug(opts)));
   }
   installToolchain(ecosystem: string, component: 'sdk' | 'lsp' | 'dap' | 'unity_dap' | 'all', version?: string): Promise<IdeInstallJob | null> {
     return loadDebugEnvMod().then((m) => m.installToolchainJob(this, ecosystem, component, version, () => this.ensureJobsPoller()));
@@ -681,11 +680,14 @@ class IdeStore {
   createPythonVenv(venvDir = '.venv', pythonVersion?: string, moduleRoot?: string): Promise<{ path: string; interpreter_path: string; version: string } | null> {
     return loadDebugEnvMod().then((m) => m.createProjectPythonVenv(this, venvDir, pythonVersion, moduleRoot));
   }
-  deleteRunConfig(id: string): Promise<void> { return loadDebugEnvMod().then((m) => m.removeSavedRunConfig(this, id)); }
+  deleteRunConfig(id: string): Promise<void> { const target = this.target; return loadDebugEnvMod().then((m) => target === this.target ? m.removeSavedRunConfig(this, id) : undefined); }
   /** Stop (SIGTERM, 30 s grace); `force` (Stop pressed again) kills now. */
-  stopRun(runId?: string, force = false): Promise<IdeRunState | null> { return stopIdeRun(this, runId ?? this.activeRun?.id, force, () => { this.runSseCtl?.abort(); this.runSseCtl = null; this.runPoller?.stop(); this.runPoller = null; }); }
+  stopRun(runId?: string, force = false, restarting = false): Promise<IdeRunState | null> { return stopIdeRun(this, runId ?? this.activeRun?.id, force, () => { this.runSseCtl?.abort(); this.runSseCtl = null; this.runPoller?.stop(); this.runPoller = null; }, restarting); }
   /** Restart: a live run stops, then `start` (pressed again while it stops: kill now). */
-  restartRun(runId: string, start: () => Promise<void> = () => this.rerunRun(runId)): Promise<void> { return restartRunFlow(runId, (force) => this.stopRun(runId, force), start); }
+  restartRun(runId: string, start: () => Promise<void> = () => this.rerunRun(runId)): Promise<void> {
+    const target = this.target;
+    return restartRunFlow(runId, (force) => this.stopRun(runId, force, true), async () => { if (this.target === target) await start(); });
+  }
   /** Show a run (a Services row) in the Run panel and follow it live. */
   async showRun(runId: string): Promise<void> {
     const w = await showIdeRun(this, runId, this.runPoller, this.runSseCtl, loadDebugEnvMod);
@@ -714,18 +716,16 @@ class IdeStore {
   toggleMuteBreakpoints(): void { this.breakpointsMuted = !this.breakpointsMuted; void this.syncBreakpointsToSession(); }
   async syncBreakpointsToSession(): Promise<void> { await this.debugHub.syncBreakpoints(); }
   async startDebug(opts: { configId?: string; language?: string; skipProdConfirm?: boolean; launch?: IdeDebugLaunchMemo['launch'] } = {}): Promise<void> {
-    const k = `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}`;
-    const gate = await (await loadRepoActionsMod()).confirmIdeTargetProdLaunch(this.target, this.projectEnv, opts.skipProdConfirm);
-    if (!gate.allowed || `${this.target.kind}:${this.target.connection_id ?? ''}:${this.target.root}` !== k) return;
-    if (idePreferences.current.autoSave) await this.flushAutoSave();
-    // Another session keeps running; only a second run of the same launch asks first.
-    await (await loadDebugEnvMod()).launchDebugSession(this, { ...opts, confirmProdTargets: gate.confirmProdTargets }, (s, launched) => this.applyDebugSnapshot(s, { launched }), () => this.startDebug(opts));
+    const gate = await prepareLaunch(this, opts);
+    if (!gate?.current()) return;
+    await gate.controller.launchDebugSession(this, { ...opts, confirmProdTargets: gate.confirmProdTargets }, (s, launched) => this.applyDebugSnapshot(s, { launched }), async () => { if (gate.current()) await this.startDebug(opts); });
   }
   /** Every snapshot of every debug session comes here (`IdeDebugHub.apply`). */
   applyDebugSnapshot(raw: IdeDebugSessionSnapshot, opts: { launched?: boolean; background?: boolean } = {}): void { this.debugHub.apply(raw, opts); }
 
   async debugCommand(action: 'continue' | 'pause' | 'step_over' | 'step_into' | 'step_out' | 'run_to_cursor' | 'select_frame' | 'restart' | 'stop' | 'kill' | 'skip_step', extra: { thread_id?: number; frame_id?: number; path?: string; line?: number } = {}): Promise<void> {
-    await (await loadDebugEnvMod()).sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
+    const id = this.activeDebug?.id, controller = await loadDebugEnvMod();
+    if (id && id === this.activeDebug?.id) await controller.sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
   }
   stepOver = () => this.debugCommand('step_over');
   stepInto = () => this.debugCommand('step_into');
@@ -742,9 +742,9 @@ class IdeStore {
   stopDebug = async (): Promise<void> => { if (this.activeDebug) await this.debugHub.stop(this.activeDebug.id); };
   runToCursor = (path?: string, line?: number) => this.debugCommand('run_to_cursor', { path: path ?? this._activePath ?? undefined, line: line ?? this.cursorInfo.line });
   selectFrame = (frameId: number, threadId?: number) => this.debugCommand('select_frame', { frame_id: frameId, thread_id: threadId });
-  expandVariables(variablesRef: number): Promise<IdeVariable[]> { return loadLspMod().then((m) => m.runExpandVariables(this, variablesRef)); }
-  evaluateDebug(expression: string, context: 'watch' | 'repl' | 'hover' = 'repl', frameId?: number): Promise<string> { return loadLspMod().then((m) => m.runEvaluateDebug(this, expression, context, frameId)); }
-  setDebugVariable(variablesRef: number, name: string, value: string): Promise<boolean> { return loadLspMod().then((m) => m.runSetDebugVariable(this, variablesRef, name, value)); }
+  expandVariables(variablesRef: number): Promise<IdeVariable[]> { const owner = this.activeDebug?.id; return loadLspMod().then((m) => owner === this.activeDebug?.id ? m.runExpandVariables(this, variablesRef) : []); }
+  evaluateDebug(expression: string, context: 'watch' | 'repl' | 'hover' = 'repl', frameId?: number): Promise<string> { const owner = this.activeDebug?.id; return loadLspMod().then((m) => owner === this.activeDebug?.id ? m.runEvaluateDebug(this, expression, context, frameId) : ''); }
+  setDebugVariable(variablesRef: number, name: string, value: string): Promise<boolean> { const owner = this.activeDebug?.id; return loadLspMod().then((m) => owner === this.activeDebug?.id ? m.runSetDebugVariable(this, variablesRef, name, value) : false); }
   addWatch(expression: string): void {
     const expr = expression.trim(); if (!expr) return;
     this.watches = [...this.watches, { id: `w-${Date.now()}-${this.watches.length}`, expression: expr, value: '…' }];
@@ -752,12 +752,12 @@ class IdeStore {
   }
   removeWatch(id: string): void { this.watches = this.watches.filter((w) => w.id !== id); }
   async refreshWatches(force = false): Promise<void> { await (await loadDebugEnvMod()).refreshWatchValues(this, force); }
-  async loadCollabRooms(): Promise<void> {
-    if (!this.collabIsGuest) try { this.collabRooms = (await api.get<{ rooms: IdeCollabRoom[] }>('/ide/collab/rooms')).rooms ?? []; } catch { /* ignore */ }
-  }
+  async loadCollabRooms(): Promise<void> { if (!this.collabIsGuest) try { this.collabRooms = (await api.get<{ rooms: IdeCollabRoom[] }>('/ide/collab/rooms')).rooms ?? []; } catch { /* ignore */ } }
   async startCollabRoom(defaultRole: IdeCollabRole = 'editor', title?: string): Promise<void> {
-    this.bufPerf.flushAll(this);
-    this.collabSseCtl = await (await loadCollabMod()).startCollabSession(this, defaultRole, title, this.collabSseCtl);
+    this.bufPerf.flushAll(this); const target = this.target, controller = await loadCollabMod();
+    if (target !== this.target) return;
+    const stream = await controller.startCollabSession(this, defaultRole, title, this.collabSseCtl);
+    if (stream && this.target === target) this.collabSseCtl = stream;
   }
   setCollabPeerRole(peerId: string, role: IdeCollabRole): Promise<boolean> { return loadLspMod().then((m) => m.runSetCollabPeerRole(this, peerId, role)); }
   async stopCollabRoom(): Promise<boolean> {
@@ -776,7 +776,7 @@ class IdeStore {
   }
   followPeer(peerId: string | null): void { void loadCollabMod().then((m) => m.followCollabPeer(this, peerId)); }
   sendCursorUpdate(path: string, selections: { anchor: number; head: number }[], activeLine: number): Promise<void> { return loadLspMod().then((m) => m.runSendCursorUpdate(this, path, selections, activeLine)); }
-  sendCollabEdit(path: string, content: string, save = false): Promise<boolean> { return loadLspMod().then((m) => m.runSendCollabEdit(this, this.bufPerf, path, content, save)); }
+  sendCollabEdit(path: string, content: string, save = false): Promise<boolean> { const owner = this.collabPeerId; return loadLspMod().then((m) => owner === this.collabPeerId ? m.runSendCollabEdit(this, this.bufPerf, path, content, save) : false); }
   async loadPlugins(): Promise<void> { await (await loadCollabMod()).loadIdePlugins(this); }
   installPlugin(source: string): Promise<boolean> { return loadCollabMod().then((m) => m.installIdePlugin(this, source)); }
   togglePlugin(slug: string, enabled: boolean): Promise<boolean> { return loadLspMod().then((m) => m.runTogglePlugin(this, slug, enabled)); }

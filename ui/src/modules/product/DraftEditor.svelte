@@ -66,10 +66,13 @@
     isDraft && !!story && (draftTitle !== story.title || draftBody !== (source?.body_md ?? '')),
   );
   async function approveDraftLeave(): Promise<boolean> {
+    if (draftSaving) return false;
     if (!draftDirty) return true;
+    const title = draftTitle, text = draftBody;
     const allowed = await confirmer.ask('You have unsaved changes to this draft. Leaving now discards them.', {
       title: 'Discard unsaved changes?', danger: true, confirmLabel: 'Discard', cancelLabel: 'Keep editing',
     });
+    if (draftSaving || draftTitle !== title || draftBody !== text) return false;
     if (allowed) { draftTitle = story?.title ?? ''; draftBody = source?.body_md ?? ''; }
     return allowed;
   }
@@ -89,7 +92,7 @@
   // user's unsaved draft and collapsed the transcripts. Plain (non-reactive)
   // bookkeeping: the story id + the values last seeded into each field.
   let seeded: DraftSeed = { id: null, title: '', body: '' };
-  $effect(() => {
+  function seedForm(): void {
     const s = story;
     const src = source;
     const draft = isDraft;
@@ -100,18 +103,22 @@
         return;
       }
       const next: DraftSeed = { id, title: s.title, body: src?.body_md ?? '' };
+      // Even a return to the old seed is a new edit after Save was pressed.
+      if (draftSaving && seeded.id === id) { seeded = next; return; }
       const form = reseedDraft(seeded, { title: draftTitle, body: draftBody }, next);
       draftTitle = form.title;
       draftBody = form.body;
       seeded = next;
     });
-  });
+  }
+  $effect(() => seedForm());
 
   async function saveDraft(): Promise<boolean> {
     if (draftSaving) return false;
     draftSaving = true;
     try {
       await product.updateDraft({ title: draftTitle, body_md: draftBody });
+      await tick(); // Let the acknowledged detail reseed while the snapshot is protected.
       toasts.success('Draft saved');
       return true;
     } catch (e) {

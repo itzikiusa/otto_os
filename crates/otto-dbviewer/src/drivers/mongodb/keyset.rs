@@ -115,12 +115,30 @@ fn sort_is_id_asc(sort: &Document) -> bool {
         })
 }
 
+/// A find projection may replace the displayed `_id` or select only part
+/// of a document key. Neither value can position the next page.
+pub(super) fn projects_original_id(projection: &Document) -> bool {
+    !projection.keys().any(|name| name.starts_with("_id."))
+        && projection.get("_id").is_none_or(|v| {
+            matches!(
+                v,
+                Bson::Boolean(true) | Bson::Int32(1) | Bson::Int64(1) | Bson::Double(1.0)
+            )
+        })
+}
+
 /// The `_id` cell of the LAST row (already the typed Extended-JSON projection
 /// the wire carries, so it round-trips through [`json_to_bson`] unchanged) —
 /// the keyset cursor for the next page. `None` when the result has no `_id`
 /// column (a projection dropped it) or no rows, in which case the client keeps
 /// paging by offset.
 pub(super) fn last_row_id(r: &QueryResult) -> Option<Value> {
+    // Truncation is recorded per result, including nested values. The
+    // displayed _id may no longer be the sort key. The pager also supplies
+    // an offset, so fall back to it whenever a cell was shortened.
+    if r.cells_truncated {
+        return None;
+    }
     let idx = r.columns.iter().position(|c| c.name == "_id")?;
     r.rows.last()?.get(idx).filter(|v| !v.is_null()).cloned()
 }

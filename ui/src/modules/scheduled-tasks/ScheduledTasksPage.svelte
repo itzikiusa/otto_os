@@ -33,10 +33,11 @@
   import type { ScheduledTask, ScheduledTaskRun } from '../../lib/api/types';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { api } from '../../lib/api/client';
+  import { taskDefinition } from './taskEdits';
   import { convertOutcome } from './convertOutcome';
   import { runReason, runSummary } from './runRow';
   import { destLabel, destTitle } from './destLabel';
-  import FiresNextRadar from './FiresNextRadar.svelte';
+  const FiresNextRadarLazy = lazyComponent(() => import('./FiresNextRadar.svelte'));
   import Notice from '../../lib/components/Notice.svelte';
   import TaskForm from './TaskForm.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -134,6 +135,7 @@
   // load that silently replaced a failed load's "Couldn’t load" + Retry.
   $effect(() => {
     const id = ws.currentId;
+    convertedWfId = null;
     if (!id) { listSettledWs = null; return; }
     untrack(() => {
       listSettledWs = null;
@@ -181,26 +183,49 @@
     taskForm?.startCreate();
   }
 
+  // The list only receives run events. Another window can edit the task
+  // while the row or its confirmation is open, even without a run.
+  async function taskCurrent(t: ScheduledTask): Promise<boolean> {
+    if (ws.currentId !== t.workspace_id) return false;
+    const latest = await scheduledTasksApi.get(t.id);
+    if (ws.currentId !== t.workspace_id) return false;
+    if (latest.name === t.name && taskDefinition(latest) === taskDefinition(t)) return true;
+    void scheduledTasks.loadList(t.workspace_id);
+    toasts.error('This task changed elsewhere', 'Review its current settings and try again.');
+    return false;
+  }
+
+  const toggling = new Set<string>();
   async function toggle(t: ScheduledTask): Promise<void> {
-    if (!t.enabled) {
-      const where = savedDestWhere(t.destination);
-      if (where && !(await confirmOutward({
-        verb: 'Resume and deliver', title: 'Resume scheduled delivery?', where,
-        what: `The report of every run of “${t.name}” on its schedule, starting with the next run.`, who: destWho(t.destination),
-      }))) return;
+    if (toggling.has(t.id) || ws.currentId !== t.workspace_id) return;
+    toggling.add(t.id);
+    try {
+      if (!t.enabled) {
+        const where = savedDestWhere(t.destination);
+        if (where && !(await confirmOutward({
+          verb: 'Resume and deliver', title: 'Resume scheduled delivery?', where,
+          what: `The report of every run of “${t.name}” on its schedule, starting with the next run.`, who: destWho(t.destination),
+        }))) return;
+        if (!await taskCurrent(t)) return;
+      }
+      if (ws.currentId === t.workspace_id) await scheduledTasks.setEnabled(t.id, !t.enabled);
+    } catch (e) {
+      toastError(t.enabled ? `Couldn’t pause “${t.name}”` : `Couldn’t resume “${t.name}”`, e);
+    } finally {
+      toggling.delete(t.id);
     }
-    try { await scheduledTasks.setEnabled(t.id, !t.enabled); }
-    catch (e) { toastError(t.enabled ? `Couldn’t pause “${t.name}”` : `Couldn’t resume “${t.name}”`, e); }
   }
 
   async function runNow(t: ScheduledTask): Promise<void> {
     // Outward-facing: a run with a delivery destination posts its report
     // right now — say where before it goes.
-    if (!await confirmRunAndDeliver(t.name, t.destination)) return;
+    const previous = expandedId;
+    if (ws.currentId !== t.workspace_id || runningIds[t.id]) return;
     runningIds = { ...runningIds, [t.id]: true };
     try {
+      if (!await confirmRunAndDeliver(t.name, t.destination) || !await taskCurrent(t) || ws.currentId !== t.workspace_id) return;
       await scheduledTasks.runNow(t.id);
-      expandedId = t.id;
+      if (ws.currentId === t.workspace_id && previous === expandedId) expandedId = t.id;
     } catch (e) {
       toastError(`Couldn’t start “${t.name}”`, e);
     } finally {
@@ -213,24 +238,27 @@
     // The new workflow gets a schedule trigger on the SAME cadence. Keeping the
     // task running too doubles every run — and every delivery — so pausing it
     // is the default; keeping both is an explicit choice.
-    let disableTask = false;
-    if (t.enabled) {
-      const { value } = await confirmer.choose(
-        `“${t.name}” becomes a workflow with a schedule trigger on the same cadence. If the task keeps running too, it runs twice — and delivers twice.`,
-        {
-          title: 'Convert to workflow',
-          options: [
-            { label: 'Convert and pause the task', value: 'pause', kind: 'primary' },
-            { label: 'Convert, keep both running', value: 'keep', kind: 'normal' },
-          ],
-        },
-      );
-      if (!value) return;
-      disableTask = value === 'pause';
-    }
+    if (converting || ws.currentId !== t.workspace_id) return;
     converting = true;
     try {
+      let disableTask = false;
+      if (t.enabled) {
+        const { value } = await confirmer.choose(
+          `“${t.name}” becomes a workflow with a schedule trigger on the same cadence. If the task keeps running too, it runs twice — and delivers twice.`,
+          {
+            title: 'Convert to workflow',
+            options: [
+              { label: 'Convert and pause the task', value: 'pause', kind: 'primary' },
+              { label: 'Convert, keep both running', value: 'keep', kind: 'normal' },
+            ],
+          },
+        );
+        if (!value) return;
+        disableTask = value === 'pause';
+      }
+      if (!await taskCurrent(t) || ws.currentId !== t.workspace_id) return;
       const res = await scheduledTasksApi.convertToWorkflow(t.id, disableTask);
+      if (ws.currentId !== t.workspace_id) return;
       convertedWfId = res.workflow_id;
       if (disableTask && ws.currentId) void scheduledTasks.loadList(ws.currentId);
       // A missing trigger_id means the workflow has no schedule: say so
@@ -251,9 +279,10 @@
       confirmLabel: 'Delete',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || ws.currentId !== t.workspace_id) return;
     try {
       await scheduledTasks.remove(t.id);
+      if (ws.currentId !== t.workspace_id) return;
       if (expandedId === t.id) expandedId = null;
       void focusAppContent(); // the row and its ⋯ trigger are gone
       toasts.success('Scheduled task deleted', t.name);
@@ -292,20 +321,23 @@
       `Stop this run of “${t.name}”? Its agent session (or shell command / workflow run) is stopped and nothing is delivered. The next scheduled run is unaffected.`,
       { title: 'Stop run', confirmLabel: 'Stop run', cancelLabel: 'Keep running', danger: true },
     );
-    if (!ok) return;
+    if (!ok || ws.currentId !== t.workspace_id) return;
     try {
       await scheduledTasksApi.cancelRun(r.id);
       toasts.info('Stopping the run…', t.name);
     } catch (e) {
       toastError('Couldn’t stop the run', e);
     }
-    void scheduledTasks.loadRuns(t.id);
+    if (ws.currentId === t.workspace_id) void scheduledTasks.loadRuns(t.id);
   }
 
   /** "Workflow run" opens THAT run — not the task's current workflow (which
    *  may have been re-pointed since). The run names its own workflow. */
-  async function openWorkflowRun(runId: string, fallbackWorkflowId: string | null | undefined): Promise<void> {
-    let workflowId = fallbackWorkflowId ?? null;
+  let runOpenSeq = 0;
+  async function openWorkflowRun(runId: string): Promise<void> {
+    const workspace = ws.currentId, seq = ++runOpenSeq;
+    const current = () => ws.currentId === workspace && seq === runOpenSeq;
+    let workflowId: string | undefined;
     try {
       // The summary projection (no node bodies / checkpoints): only the run's
       // workflow id is needed — the task may have been re-targeted since —
@@ -313,10 +345,12 @@
       const p = await api.get<{ run?: { workflow_id?: string } | null }>(
         `/workflow-runs/${encodeURIComponent(runId)}/progress`,
       );
-      workflowId = p.run?.workflow_id || workflowId;
-    } catch {
-      /* fall back to the task's workflow */
+      workflowId = p.run?.workflow_id;
+    } catch (e) {
+      if (current()) toastError('Couldn’t open the workflow run', e);
+      return;
     }
+    if (!current()) return;
     if (!workflowId) {
       toasts.error('Couldn’t open the workflow run', 'This run did not name a workflow.');
       return;
@@ -325,7 +359,7 @@
     try {
       const { workflowsPagePort } = await import('../../lib/uiCommands/workflows');
       const page = await workflowsPagePort.get(new AbortController().signal);
-      if (await page.open(workflowId)) await page.openRun(workflowId, runId);
+      if (current() && await page.open(workflowId) && current()) await page.openRun(workflowId, runId);
     } catch (e) {
       toastError('Couldn’t open the workflow run', e);
     }
@@ -335,7 +369,7 @@
   function runMenu(e: MouseEvent, r: ScheduledTaskRun, t: ScheduledTask): void {
     const items: MenuItem[] = [];
     if (r.session_id) items.push({ label: 'Open session', icon: 'terminal', action: () => ws.navigateToSession(r.session_id!) });
-    if (r.workflow_run_id) items.push({ label: 'Open workflow run', icon: 'split', action: () => void openWorkflowRun(r.workflow_run_id!, t.workflow_id) });
+    if (r.workflow_run_id) items.push({ label: 'Open workflow run', icon: 'split', action: () => void openWorkflowRun(r.workflow_run_id!) });
     if (r.status === 'running' && canEdit) items.push({ label: 'Stop run…', icon: 'stop', danger: true, action: () => void stopRun(r, t) });
     ctxMenu.show(e, items);
   }
@@ -370,7 +404,7 @@
     if (!id) return;
     await scheduledTasks.loadList(id);
     const open = expandedId;
-    if (open) await scheduledTasks.loadRuns(open);
+    if (open && ws.currentId === id && list.some(t => t.id === open)) await scheduledTasks.loadRuns(open);
   }
 </script>
 
@@ -420,7 +454,7 @@
         <EmptyState variant="panel" icon="calendar" title="Scheduled task not found" body="The linked task may have been deleted, or it belongs to another workspace." actionLabel="Show all tasks" onaction={() => { expandedId = null; router.replace('scheduled-tasks'); }} />
       {/if}
 
-      <FiresNextRadar wsId={ws.currentId} tasks={list} onopentask={expandLinked} />
+      <LazyMount lazy={FiresNextRadarLazy} what="upcoming tasks" variant="compact" props={{ wsId: ws.currentId, tasks: list, onopentask: expandLinked }} />
       <LoadState what="scheduled tasks" variant="page" loading={scheduledTasks.loadingList} error={scheduledTasks.listError} empty={list.length === 0} onretry={() => ws.currentId && void scheduledTasks.loadList(ws.currentId)}>
         {#snippet emptyView()}
           <EmptyState variant="page" icon="calendar" title="No scheduled tasks yet" body="Choose when to run a prompt and where to send the report." actionLabel={canEdit ? 'New task' : undefined} actionIcon="plus" onaction={startCreate}>

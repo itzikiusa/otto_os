@@ -29,20 +29,22 @@ class LoopsStore {
   private detailSeq = latestOnly();
 
   /** The workspace the list was last loaded for. */
-  listWs = '';
+  listWs = $state('');
+  private deletedDuringRead = new Set<string>();
   private listGeneration = 0;
 
   async loadList(workspaceId: string): Promise<void> {
     // Another workspace's loops are not "stale data" for this one.
     if (this.listWs !== workspaceId) { this.list = []; this.listError = null; }
     const generation = ++this.listGeneration;
+    this.deletedDuringRead.clear();
     this.listWs = workspaceId;
     this.loadingList = true;
     try {
       const list = await api.get<GoalLoop[]>(`/workspaces/${workspaceId}/goal-loops`);
       // A slower load for a workspace we've since left must not land here.
       if (this.listWs !== workspaceId || generation !== this.listGeneration) return;
-      this.list = list;
+      this.list = list.filter(l => !this.deletedDuringRead.has(l.id));
       this.listError = null;
     } catch (e) {
       if (this.listWs === workspaceId && generation === this.listGeneration) this.listError = loadErrorText(e);
@@ -115,8 +117,9 @@ class LoopsStore {
 
   async remove(id: string): Promise<void> {
     await api.del(`/goal-loops/${id}`);
+    if (this.loadingList) this.deletedDuringRead.add(id);
     this.list = this.list.filter((l) => l.id !== id);
-    if (this.detail?.loop.id === id) this.closeDetail();
+    if (this.detailId === id) this.closeDetail();
   }
 }
 

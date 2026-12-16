@@ -3,6 +3,7 @@
 // and the last few turns — so the side agent can answer without asking, and
 // without touching the work the main thread is doing. Pure: unit-tested.
 import type { Turn } from '../../lib/api/types';
+import { threadTextPrefix } from './threadTitle.ts';
 
 export interface SideChatContext {
   title: string;
@@ -20,7 +21,7 @@ const MAX_CONTEXT_CHARS = 6000;
 
 function clip(text: string, max: number): string {
   const t = text.replace(/\s+/g, ' ').trim();
-  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+  return t.length > max ? `${threadTextPrefix(t, max - 1)}…` : t;
 }
 
 /** One line per turn: its prose, plus the tools it ran (by title). */

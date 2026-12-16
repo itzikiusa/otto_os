@@ -33,6 +33,7 @@ import type {
   UpsertAwsAccountReq,
 } from '../api/types';
 import { announceModule } from '../lazyModule';
+import { latestByKey, latestOnly } from '../latest';
 
 /** Athena catalog for one account (databases → tables → columns). */
 export interface AthenaCatalog {
@@ -55,7 +56,30 @@ const INSTALL_POLL_MS = 1500;
 /** SQS attribute replies merged per store write ({@link AwsStore.fanOutSqsAttrs}). */
 const SQS_ATTR_FLUSH = 8;
 
+/** Changes that repoint the same saved account ID to a different target. */
+export function accountTarget(a: AwsAccount): string {
+  return JSON.stringify([a.id, a.auth_mode, a.profile, a.access_key_id, a.role_arn, a.endpoint_url, a.region]);
+}
+
 class AwsStore {
+  private readonly targets = new Map<Id, AbortController>();
+  inventorySignal(id: Id): AbortSignal {
+    let ctl = this.targets.get(id);
+    if (!ctl) {
+      ctl = new AbortController();
+      this.targets.set(id, ctl);
+    }
+    return ctl.signal;
+  }
+
+  private reconcileAccounts(accounts: AwsAccount[]): void {
+    const next = new Map(accounts.map(a => [a.id, accountTarget(a)]));
+    for (const a of this.accounts) {
+      if (accountTarget(a) !== next.get(a.id)) this.forgetAccount(a.id);
+    }
+    this.accounts = accounts;
+  }
+
   accessRevision = $state(0);
   onAccessChange(change: ResourceAccessChange): void {
     if (
@@ -70,7 +94,6 @@ class AwsStore {
     this.accessRevision++;
     if (change.type === 'decision') {
       this.forgetAccount(change.id);
-      this.accounts = this.accounts.filter((a) => a.id !== change.id);
       // Queue attributes are keyed by URL, so their account cannot be proven.
       this.sqsAttrs = {};
     } else {
@@ -155,17 +178,22 @@ class AwsStore {
 
   // ── status / install ─────────────────────────────────────────────────────
 
+  private readonly statusReads = latestOnly();
   async loadStatus(): Promise<void> {
+    const request = this.statusReads.begin();
     try {
-      this.status = await awsApi.status();
+      const status = await awsApi.status(request.signal);
+      if (!request.current) return;
+      this.status = status;
       this.statusError = '';
     } catch (e) {
+      if (!request.current) return;
       this.statusError =
         e instanceof ApiError && e.status === 404
           ? 'The running daemon has no AWS console routes (update Otto).'
           : providerErrorText(e);
     } finally {
-      this.statusLoaded = true;
+      if (request.current) this.statusLoaded = true;
     }
     this.scheduleInstallPoll();
   }
@@ -196,23 +224,28 @@ class AwsStore {
 
   // ── accounts ─────────────────────────────────────────────────────────────
 
+  private readonly accountReads = latestOnly();
   async loadAccounts(): Promise<void> {
-    const revision=this.accessRevision;
+    const revision = this.accessRevision;
+    const request = this.accountReads.begin();
+    const current = () => request.current && revision === this.accessRevision;
     this.accountsLoading = true;
     try {
-      const accounts = await awsApi.listAccounts();
-      if(revision!==this.accessRevision)return;
-      this.accounts=accounts;
+      const accounts = await awsApi.listAccounts(request.signal);
+      if (!current()) return;
+      this.reconcileAccounts(accounts);
       this.accountsError = '';
       // Seed the permission cache from the rows (server caches 10 min).
       const next = { ...this.permissions };
       for (const a of this.accounts) if (a.permissions && !next[a.id]) next[a.id] = a.permissions;
       this.permissions = next;
     } catch (e) {
-      this.accountsError = providerErrorText(e);
+      if (current()) this.accountsError = providerErrorText(e);
     } finally {
-      this.accountsLoading = false;
-      this.accountsLoaded = true;
+      if (current()) {
+        this.accountsLoading = false;
+        this.accountsLoaded = true;
+      }
     }
   }
 
@@ -225,19 +258,22 @@ class AwsStore {
     }
   }
 
+  private readonly permissionReads = latestByKey();
   async loadPermissions(id: Id, refresh = false): Promise<AwsPermissions | null> {
-    const revision=this.accessRevision;
-    if (this.permLoading[id]) return this.permissions[id] ?? null;
+    const revision = this.accessRevision;
+    if (!refresh && this.permLoading[id]) return this.permissions[id] ?? null;
+    const request = this.permissionReads.begin(id);
+    const current = () => request.current && revision === this.accessRevision;
     this.permLoading = { ...this.permLoading, [id]: true };
     try {
-      const p = await awsApi.permissions(id, refresh);
-    if(revision!==this.accessRevision)return null;
+      const p = await awsApi.permissions(id, refresh, request.signal);
+      if (!current()) return null;
       this.permissions = { ...this.permissions, [id]: p };
       return p;
     } catch {
       return this.permissions[id] ?? null;
     } finally {
-      this.permLoading = { ...this.permLoading, [id]: false };
+      if (current()) this.permLoading = { ...this.permLoading, [id]: false };
     }
   }
 
@@ -248,7 +284,9 @@ class AwsStore {
   }
 
   async updateAccount(id: Id, body: Partial<UpsertAwsAccountReq>): Promise<AwsAccount> {
+    const revision = this.accessRevision;
     const a = await awsApi.updateAccount(id, body);
+    if (revision === this.accessRevision) this.reconcileAccounts(this.accounts.map(row => row.id === id ? a : row));
     await this.loadAccounts();
     return a;
   }
@@ -260,8 +298,19 @@ class AwsStore {
   }
 
   private forgetAccount(id: Id): void {
+    this.accounts = this.accounts.filter((a) => a.id !== id);
     const drop = <T>(rec: Record<string, T>): Record<string, T> =>
       Object.fromEntries(Object.entries(rec).filter(([k]) => k !== id && !k.startsWith(`${id}:`)));
+    this.targets.get(id)?.abort();
+    this.targets.delete(id);
+    this.permissionReads.cancel(id);
+    // Queue attributes are URL keyed. Discard entries for the retiring inventory.
+    const attrs = { ...this.sqsAttrs };
+    for (const [key, queues] of Object.entries(this.sqsQueues)) {
+      if (key.startsWith(`${id}:`)) for (const q of queues) delete attrs[q.url];
+    }
+    this.sqsAttrs = attrs;
+    this.permLoading = drop(this.permLoading);
     this.permissions = drop(this.permissions);
     this.s3Buckets = drop(this.s3Buckets);
     this.sqsQueues = drop(this.sqsQueues);
@@ -289,28 +338,35 @@ class AwsStore {
   // ── service caches ───────────────────────────────────────────────────────
 
   async loadS3Buckets(id: Id): Promise<S3Bucket[]> {
-    const revision=this.accessRevision;
-    const r = await awsApi.s3Buckets(id);
-    if(revision!==this.accessRevision)return [];
+    const revision = this.accessRevision;
+    const signal = this.inventorySignal(id);
+    const r = await awsApi.s3Buckets(id, signal);
+    if (revision !== this.accessRevision || signal.aborted) return [];
     // A command's first page must not replace pages already loaded in the browser.
     if (!this.s3Buckets[id]) this.s3Buckets = { ...this.s3Buckets, [id]: r };
     return r.buckets;
   }
 
-  /** Queues are cached per `${account}:${region}`. */
+  // Only full inventories belong in the shared list used by Send. Prefix
+  // searches are command-local and cannot supersede a full refresh.
+  private readonly queueReads = latestByKey();
   async loadSqsQueues(id: Id, prefix = '', region = ''): Promise<SqsQueue[]> {
-    const revision=this.accessRevision;
-    const r = await awsApi.sqsQueues(id, prefix, region || undefined);
-    if(revision!==this.accessRevision)return [];
-    this.sqsQueues = { ...this.sqsQueues, [`${id}:${region}`]: r.queues };
+    const revision = this.accessRevision;
+    const signal = this.inventorySignal(id);
+    const key = `${id}:${region}`;
+    const request = prefix ? null : this.queueReads.begin(key);
+    const r = await awsApi.sqsQueues(id, prefix, region || undefined, signal);
+    if (revision !== this.accessRevision || signal.aborted) return [];
+    if (request?.current) this.sqsQueues = { ...this.sqsQueues, [key]: r.queues };
     return r.queues;
   }
 
   async loadSqsAttrs(id: Id, url: string, region = ''): Promise<SqsQueueAttributesResp | null> {
-    const revision=this.accessRevision;
+    const revision = this.accessRevision;
+    const signal = this.inventorySignal(id);
     try {
-      const a = await awsApi.sqsAttributes(id, url, region || undefined);
-    if(revision!==this.accessRevision)return null;
+      const a = await awsApi.sqsAttributes(id, url, region || undefined, signal);
+      if (revision !== this.accessRevision || signal.aborted) return null;
       this.sqsAttrs = { ...this.sqsAttrs, [url]: a };
       return a;
     } catch {
@@ -323,7 +379,7 @@ class AwsStore {
    *  to 40 replies cost a handful of map copies / list re-renders, not 40. */
   async fetchSqsAttrs(id: Id, url: string, region = ''): Promise<SqsQueueAttributesResp | null> {
     try {
-      return await awsApi.sqsAttributes(id, url, region || undefined);
+      return await awsApi.sqsAttributes(id, url, region || undefined, this.inventorySignal(id));
     } catch {
       return null;
     }
@@ -344,14 +400,15 @@ class AwsStore {
    *  started a newer load). Never rejects. */
   async fanOutSqsAttrs(id: Id, urls: readonly string[], region: string, live: () => boolean): Promise<void> {
     const revision = this.accessRevision;
+    const signal = this.inventorySignal(id);
     const queue = [...urls];
     let batch: Record<string, SqsQueueAttributesResp> = {};
     const flush = (): void => {
-      if (live()) this.commitSqsAttrs(batch, revision);
+      if (!signal.aborted && live()) this.commitSqsAttrs(batch, revision);
       batch = {};
     };
     const worker = async (): Promise<void> => {
-      for (let url = queue.shift(); url !== undefined && live(); url = queue.shift()) {
+      for (let url = queue.shift(); url !== undefined && !signal.aborted && live(); url = queue.shift()) {
         const a = await this.fetchSqsAttrs(id, url, region);
         if (a) batch[url] = a;
         if (Object.keys(batch).length >= SQS_ATTR_FLUSH) flush();
@@ -362,55 +419,65 @@ class AwsStore {
   }
 
   async loadEc2(id: Id, region: string, state?: string, q?: string): Promise<Ec2Instance[]> {
-    const revision=this.accessRevision;
-    const r = await awsApi.ec2Instances(id, region || undefined, state, q);
-    if(revision!==this.accessRevision)return [];
-    this.ec2 = { ...this.ec2, [`${id}:${region}`]: r.instances };
-    this.regionErrors = { ...this.regionErrors, [`${id}:${region}`]: r.region_errors ?? [] };
+    const revision = this.accessRevision;
+    const signal = this.inventorySignal(id);
+    const r = await awsApi.ec2Instances(id, region || undefined, state, q, signal);
+    if (revision !== this.accessRevision || signal.aborted) return [];
+    // A command response has no association with the EC2 view's cursor.
+    // The view publishes its own pages, including the regional warnings.
     return r.instances;
   }
 
   async loadEks(id: Id, region: string): Promise<EksClusterSummary[]> {
-    const revision=this.accessRevision;
-    const r = await awsApi.eksClusters(id, region || undefined);
-    if(revision!==this.accessRevision)return [];
+    const revision = this.accessRevision;
+    const signal = this.inventorySignal(id);
+    const r = await awsApi.eksClusters(id, region || undefined, signal);
+    if (revision !== this.accessRevision || signal.aborted) return [];
     this.eks = { ...this.eks, [`${id}:${region}`]: r.clusters };
     this.regionErrors = { ...this.regionErrors, [`${id}:${region}`]: r.region_errors ?? [] };
     return r.clusters;
   }
 
   async loadRds(id: Id, region: string): Promise<RdsInstance[]> {
-    const revision=this.accessRevision;
-    const r = await awsApi.rdsInstances(id, region || undefined);
-    if(revision!==this.accessRevision)return [];
+    const revision = this.accessRevision;
+    const signal = this.inventorySignal(id);
+    const r = await awsApi.rdsInstances(id, region || undefined, undefined, signal);
+    if (revision !== this.accessRevision || signal.aborted) return [];
     this.rds = { ...this.rds, [`${id}:${region}`]: r.instances };
     this.regionErrors = { ...this.regionErrors, [`${id}:${region}`]: r.region_errors ?? [] };
     return r.instances;
   }
 
+  private readonly catalogReads = latestByKey();
+  private readonly tableReads = latestByKey();
   async loadAthenaCatalog(id: Id, region = ''): Promise<AthenaCatalog> {
-    const revision=this.accessRevision;
+    const revision = this.accessRevision;
+    const signal = this.inventorySignal(id);
     const key = `${id}:${region}`;
     const rg = region || undefined;
+    const request = this.catalogReads.begin(key);
     const [wg, dbs] = await Promise.all([
-      awsApi.athenaWorkgroups(id, rg),
-      awsApi.athenaDatabases(id, 'AwsDataCatalog', rg),
+      awsApi.athenaWorkgroups(id, rg, signal),
+      awsApi.athenaDatabases(id, 'AwsDataCatalog', rg, signal),
     ]);
-    if(revision!==this.accessRevision)return {workgroups:[],databases:[],tables:{}};
+    if (revision !== this.accessRevision || signal.aborted) return {workgroups:[],databases:[],tables:{}};
     const cat: AthenaCatalog = {
       workgroups: wg.workgroups,
       databases: dbs.databases,
       tables: this.athena[key]?.tables ?? {},
     };
-    this.athena = { ...this.athena, [key]: cat };
+    if (request.current) this.athena = { ...this.athena, [key]: cat };
     return cat;
   }
 
   async loadAthenaTables(id: Id, database: string, region = ''): Promise<AthenaTable[]> {
-    const revision=this.accessRevision;
+    const revision = this.accessRevision;
+    const signal = this.inventorySignal(id);
     const key = `${id}:${region}`;
-    const r = await awsApi.athenaTables(id, database, 'AwsDataCatalog', region || undefined);
-    if(revision!==this.accessRevision)return [];
+    const request = this.tableReads.begin(`${key}:${database}`);
+    const r = await awsApi.athenaTables(id, database, 'AwsDataCatalog', region || undefined, signal);
+    if (revision !== this.accessRevision || signal.aborted) return [];
+    if (!request.current) return r.tables;
     const cur = this.athena[key] ?? { workgroups: [], databases: [], tables: {} };
     this.athena = {
       ...this.athena,

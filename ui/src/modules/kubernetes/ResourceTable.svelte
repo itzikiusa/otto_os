@@ -120,6 +120,11 @@
     });
   });
 
+  /** Workspace shortcuts use the same order as the arrow keys. */
+  export function orderedRows(): readonly K8sRow[] {
+    return sortedRows;
+  }
+
   // Roving tabindex: one tab stop for the whole listbox. VirtualList pins
   // `activeIdx` so scrolling never removes the sole keyboard tab stop.
   const activeIdx = $derived.by(() => {

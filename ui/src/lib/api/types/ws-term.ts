@@ -5,6 +5,15 @@
 // WS /ws/term/{id} — frame types (docs/contracts/ws.md)
 // ---------------------------------------------------------------------------
 
+/** Read-only room terminal search. Both options default to false. */
+export interface RoomSearchFrame {
+  type: 'search';
+  /** Blank or over 256 characters returns an empty result with this query. */
+  query: string;
+  case_sensitive?: boolean;
+  regex?: boolean;
+}
+
 /** One match returned by a server-side ring-buffer search. */
 export interface TermSearchMatch {
   /** Absolute ring-buffer line index (oldest = 0, newest = ringLen-1). */

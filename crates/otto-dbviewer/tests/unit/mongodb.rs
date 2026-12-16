@@ -235,6 +235,24 @@ fn export_header_is_the_union_of_sampled_documents() {
     assert!(doc_columns(&[]).is_empty());
 }
 
+#[test]
+fn mongo_import_rejects_duplicate_unmapped_headers() {
+    let mut table =
+        crate::import::parse_rows(crate::import::ImportFormat::Csv, b"name,name\nA,B\n").unwrap();
+    let err = row_to_doc(&table.columns, &table.rows[0]).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate import column name"),
+        "{err}"
+    );
+    table
+        .apply_mapping(&[Some("given".into()), Some("family".into())])
+        .unwrap();
+    assert_eq!(
+        row_to_doc(&table.columns, &table.rows[0]).unwrap(),
+        doc! {"given":"A","family":"B"}
+    );
+}
+
 /// An import cell with an invalid typed value fails naming its column instead of becoming null.
 #[test]
 fn import_row_with_an_invalid_typed_value_is_an_error() {
@@ -668,6 +686,31 @@ fn keyset_filter_with_cursor_ands_a_typed_gt_on_id() {
     // A cursor that cannot be decoded is the caller's error, not a silent skip.
     let bad = json!({ "$oid": "nope" });
     assert!(keyset_filter(None, None, false, Some(&bad)).is_err());
+}
+
+#[test]
+fn computed_or_partial_id_does_not_supply_a_keyset_cursor() {
+    for projection in [
+        doc! {"_id":"$n"},
+        doc! {"_id.part":1},
+        doc! {"_id": {"$literal": 1}},
+    ] {
+        assert!(!keyset::projects_original_id(&projection));
+    }
+    for projection in [doc! {"_id":1}, doc! {"n":1}, doc! {"_id":true}] {
+        assert!(keyset::projects_original_id(&projection));
+    }
+}
+
+#[test]
+fn last_row_id_never_uses_a_truncated_display_key_as_a_cursor() {
+    let r = docs_to_result(
+        vec![doc! { "_id": "x".repeat(types::MAX_CELL_CHARS + 1) }],
+        true,
+        Instant::now(),
+    );
+    assert!(r.cells_truncated);
+    assert!(last_row_id(&r).is_none());
 }
 
 #[test]
@@ -1567,4 +1610,20 @@ fn show_helpers_run_their_db_method_and_strings_print_bare() {
     assert_eq!(shell_helper("db.show.find()"), None);
     assert_eq!(shell_helper("show users"), None);
     assert!(mongosh_expression("db.x()", 10).contains("typeof item === 'string' ? item"));
+}
+
+#[test]
+fn sparse_document_past_the_export_sample_cannot_lose_a_field() {
+    let columns = doc_columns(&[doc! {"_id": 1, "early": true}]);
+    let doc = doc! {"_id": 201, "late": 7};
+    let err = export_row(&doc, &columns, false, EXPORT_HEADER_SAMPLE).unwrap_err();
+    assert!(err.to_string().contains("NDJSON"));
+    assert_eq!(
+        export_row(&doc, &doc_columns(std::slice::from_ref(&doc)), true, 0).unwrap(),
+        vec![json!(201), json!(7)]
+    );
+    assert_eq!(
+        export_row(&doc! {"_id": 202}, &columns, false, 201).unwrap(),
+        vec![json!(202), Value::Null]
+    );
 }

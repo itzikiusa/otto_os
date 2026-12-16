@@ -79,6 +79,11 @@ export function statusEq(a: RepoStatusResp, b: RepoStatusResp): boolean {
   ) {
     return false;
   }
+  if (a.large_files !== b.large_files) {
+    const paths = Object.keys(a.large_files ?? {});
+    if (paths.length !== Object.keys(b.large_files ?? {}).length ||
+        paths.some(path => a.large_files?.[path] !== b.large_files?.[path])) return false;
+  }
   for (let i = 0; i < a.changes.length; i++) {
     const x = a.changes[i];
     const y = b.changes[i];
@@ -86,6 +91,7 @@ export function statusEq(a: RepoStatusResp, b: RepoStatusResp): boolean {
       x.path !== y.path ||
       x.orig_path !== y.orig_path ||
       x.kind !== y.kind ||
+      x.xy !== y.xy ||
       x.staged !== y.staged ||
       x.unstaged !== y.unstaged
     ) {
@@ -120,7 +126,7 @@ export function pullReport(r: PullResp): { tone: 'warn' | 'success'; title: stri
 
 export const gitApi = {
   status: (repoId: string, opts?: { fresh?: boolean }): Promise<RepoStatusResp> =>
-    api.get<RepoStatusResp>(`${repo(repoId)}/status${opts?.fresh ? '?fresh=true' : ''}`),
+    api.get<RepoStatusResp>(`${repo(repoId)}/status${opts?.fresh ? '?fresh=true' : ''}`, undefined, { noDedupe: opts?.fresh }),
   fileAtRev: (
     repoId: string,
     path: string,

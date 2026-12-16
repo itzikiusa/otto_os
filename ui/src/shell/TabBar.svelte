@@ -40,7 +40,7 @@
 
   let renamingId: string | null = $state(null);
   let draft = $state('');
-  let renameSaving = $state(false);
+  let renameSaving = $state.raw<object | null>(null);
   let renameError = $state('');
   let renameInputEl: HTMLInputElement | null = $state(null);
 
@@ -224,21 +224,24 @@
         ? [{
             label: 'Close others',
             icon: 'x',
-            action: () => closeMany(ws.openTabs.filter((t) => t !== id)),
+            action: () => { if (ws.openTabs.includes(id)) closeMany(ws.openTabs.filter((t) => t !== id)); },
           }]
         : []),
       ...(tabIdx < ws.openTabs.length - 1
         ? [{
             label: 'Close tabs after',
             icon: 'x',
-            action: () => closeMany(ws.openTabs.slice(tabIdx + 1)),
+            action: () => {
+              const index = ws.openTabs.indexOf(id);
+              if (index >= 0) closeMany(ws.openTabs.slice(index + 1));
+            },
           }]
         : []),
       ...(ws.openTabs.length > 1
         ? [{
             label: 'Close all tabs',
             icon: 'x',
-            action: () => closeMany([...ws.openTabs]),
+            action: () => { if (ws.openTabs.includes(id)) closeMany([...ws.openTabs]); },
           }]
         : []),
       ...(ws.recentlyClosed.length > 0
@@ -277,7 +280,7 @@
     renamingId = id;
     draft = title(id);
     renameError = '';
-    renameSaving = false;
+    renameSaving = null;
   }
 
   function focusTab(id: string): void {
@@ -289,7 +292,7 @@
     const id = renamingId;
     renamingId = null;
     renameError = '';
-    renameSaving = false;
+    renameSaving = null;
     if (id) focusTab(id);
   }
   async function commitRename(fromBlur = false): Promise<void> {
@@ -304,11 +307,12 @@
       if (!fromBlur && ws.activeSessionId === activeBefore) focusTab(id);
       return;
     }
-    renameSaving = true;
+    const request = {};
+    renameSaving = request;
     renameError = '';
     try {
       await ws.renameSession(id, next);
-      if (renamingId === id) {
+      if (renameSaving === request && renamingId === id) {
         const wrap = renameInputEl?.closest('.tab-rename-wrap') ?? null;
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
         const keepFocus = !fromBlur && ws.activeSessionId === activeBefore && (
@@ -319,7 +323,7 @@
         if (keepFocus) focusTab(id);
       }
     } catch (e) {
-      if (renamingId === id) {
+      if (renameSaving === request && renamingId === id) {
         renameError = loadErrorText(e);
         if (!fromBlur && ws.activeSessionId === activeBefore) {
           void tick().then(() => {
@@ -329,7 +333,7 @@
         }
       }
     } finally {
-      renameSaving = false;
+      if (renameSaving === request) renameSaving = null;
     }
   }
 
@@ -477,7 +481,7 @@
               class="tab-rename"
               class:has-error={!!renameError}
               bind:value={draft}
-              disabled={renameSaving}
+              disabled={!!renameSaving}
               use:focusOnMount
               aria-label="Session name"
               aria-invalid={renameError ? 'true' : undefined}
@@ -490,6 +494,7 @@
                 void commitRename(true);
               }}
               onkeydown={(e) => {
+                if (e.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter') { e.preventDefault(); void commitRename(false); }
                 else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
               }}
@@ -499,7 +504,7 @@
               <button
                 type="button"
                 class="tab-rename-retry"
-                disabled={renameSaving}
+                disabled={!!renameSaving}
                 onmousedown={(e) => e.preventDefault()}
                 onclick={() => void commitRename(false)}
                 title={`Save rename again (${renameError})`}

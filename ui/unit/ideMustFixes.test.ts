@@ -483,7 +483,7 @@ test('Fix 4: IdeBufferPerfController debounces collab edits independently per pa
 
   // Evicting A cancels A's pending timer while B still fires.
   sent.length = 0;
-  const fakeHost = { gutterByPath: {}, symbolsByPath: {}, problems: [] };
+  const fakeHost = { target: { kind: 'local' }, gutterByPath: {}, symbolsByPath: {}, problems: [] };
   perf.scheduleCollabEdit('/repo/a.ts', () => sent.push('a-evicted'), 25);
   perf.scheduleCollabEdit('/repo/b.ts', () => sent.push('b-kept'), 25);
   perf.evictPaths(fakeHost, ['/repo/a.ts']);

@@ -298,7 +298,7 @@ pub const DEFAULT_REVIEWER_CONCURRENCY: usize = 8;
 
 pub fn reviewer_concurrency(env: Option<&str>) -> usize {
     env.and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
+        .filter(|n| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(n))
         .unwrap_or(DEFAULT_REVIEWER_CONCURRENCY)
 }
 
@@ -1377,6 +1377,12 @@ mod reviewer_slot_tests {
 
     #[test]
     fn concurrency_env_parses_with_a_floor_of_one() {
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        assert_eq!(reviewer_concurrency(Some(&max.to_string())), max);
+        assert_eq!(
+            reviewer_concurrency(Some(&(max + 1).to_string())),
+            DEFAULT_REVIEWER_CONCURRENCY
+        );
         assert_eq!(reviewer_concurrency(None), DEFAULT_REVIEWER_CONCURRENCY);
         assert_eq!(reviewer_concurrency(Some("2")), 2);
         assert_eq!(reviewer_concurrency(Some(" 7 ")), 7);

@@ -19,6 +19,9 @@ export class JenkinsStatusStore {
   firstRead: Promise<void> = Promise.resolve();
   private settleFirst: (() => void) | null = null;
 
+  private revision = 0;
+  private detailRevision = 0;
+
   get queueCount(): number {
     return this.status ? (this.status.queue_count ?? this.status.queue.length) : 0;
   }
@@ -34,6 +37,8 @@ export class JenkinsStatusStore {
   }
 
   reset(): void {
+    this.revision++;
+    this.settleFirst?.();
     this.status = null;
     this.loading = false;
     this.loadingMore = false;
@@ -42,7 +47,11 @@ export class JenkinsStatusStore {
   }
 
   async load(ctrlId: string, detailed: boolean, isCurrent: () => boolean, signal?: AbortSignal): Promise<void> {
-    if (detailed) this.loading = true;
+    const rev = ++this.revision;
+    if (detailed) {
+      this.detailRevision = rev;
+      this.loading = true;
+    }
     try {
       // A detailed refresh re-reads as many rows as "More" has loaded, so the
       // popover's 15 s refresh doesn't drop them back to the first page.
@@ -55,7 +64,7 @@ export class JenkinsStatusStore {
             signal,
           })
         : await jenkinsExtApi.statusSummary(ctrlId, signal);
-      if (!isCurrent() || signal?.aborted) return;
+      if (rev !== this.revision || !isCurrent() || signal?.aborted) return;
       if (!detailed && this.status && !this.status.summary_only) {
         this.status = {
           ...this.status,
@@ -74,18 +83,21 @@ export class JenkinsStatusStore {
       }
       this.error = '';
     } catch (e) {
-      if (isCurrent() && !signal?.aborted && !isAbortError(e)) {
+      if (rev === this.revision && isCurrent() && !signal?.aborted && !isAbortError(e)) {
         this.error = loadErrorText(e);
       }
     } finally {
-      if (isCurrent() && detailed) this.loading = false;
-      this.settleFirst?.();
-      this.settleFirst = null;
+      if (detailed && rev === this.detailRevision && isCurrent()) this.loading = false;
+      if (rev === this.revision && isCurrent()) {
+        this.settleFirst?.();
+        this.settleFirst = null;
+      }
     }
   }
 
   async loadMore(ctrlId: string, which: 'queue' | 'agents', isCurrent: () => boolean): Promise<void> {
     if (!this.status || this.loadingMore) return;
+    const rev = this.revision;
     this.loadingMore = true;
     try {
       const next =
@@ -100,7 +112,7 @@ export class JenkinsStatusStore {
               agent_offset: this.status.agents.agents.length,
               agent_limit: PAGE_SIZE,
             });
-      if (!isCurrent() || !this.status) return;
+      if (rev !== this.revision || !isCurrent() || !this.status) return;
       if (which === 'queue') {
         const seen = new Set(this.status.queue.map((q) => q.id));
         this.status = {
@@ -123,7 +135,7 @@ export class JenkinsStatusStore {
         };
       }
     } catch (e) {
-      if (isCurrent()) this.error = loadErrorText(e);
+      if (rev === this.revision && isCurrent()) this.error = loadErrorText(e);
     } finally {
       if (isCurrent()) this.loadingMore = false;
     }

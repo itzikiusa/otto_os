@@ -20,6 +20,16 @@ function findStage(list: JenkinsStage[], id: string): JenkinsStage | null {
 }
 
 export class JenkinsBuildStore {
+  private revision = 0;
+  private detailsRevision = 0;
+  private activeTab: JenkinsBuildTab | null = null;
+
+  private resetDetails(): void {
+    this.detailsRevision++;
+    this.testsLoading = this.testsLoadingMore = this.extrasLoading = this.stagesRetrying = false;
+    this.extrasError = '';
+  }
+
   number = $state<number | null>(null);
   view = $state<JenkinsBuildViewExt | null>(null);
   viewError = $state('');
@@ -40,16 +50,14 @@ export class JenkinsBuildStore {
   pendingStageId: string | null | undefined = undefined;
 
   resetAll(tabStageId?: string | null | undefined): void {
+    this.revision++;
     this.number = null;
     this.view = null;
     this.viewError = '';
     this.missing = false;
     this.stage = null;
-    this.stagesRetrying = false;
-    this.testsLoading = false;
-    this.testsLoadingMore = false;
-    this.extrasLoading = false;
-    this.extrasError = '';
+    this.resetDetails();
+    this.activeTab = null;
     this.missed = 0;
     this.quiet = 0;
     this.missedError = '';
@@ -57,15 +65,13 @@ export class JenkinsBuildStore {
   }
 
   prepareOpen(ctrlId: string, job: string | null, n: number | null, restoring: boolean): void {
+    this.revision++;
     this.number = n;
     this.view = null;
     this.viewError = '';
     this.missing = false;
-    this.extrasError = '';
-    this.extrasLoading = false;
-    this.testsLoading = false;
-    this.testsLoadingMore = false;
-    this.stagesRetrying = false;
+    this.resetDetails();
+    this.activeTab = null;
     this.missed = 0;
     this.quiet = 0;
     this.stage = null;
@@ -106,6 +112,7 @@ export class JenkinsBuildStore {
     job: string,
     isCurrent: () => boolean,
   ): void {
+    this.activeTab = tab;
     if (!this.view || this.number === null) return;
     if (
       tab === 'tests' &&
@@ -134,14 +141,18 @@ export class JenkinsBuildStore {
     isCurrent: () => boolean,
     onFinished: () => void,
   ): Promise<void> {
+    const rev = ++this.revision;
     const apply = (v: JenkinsBuildViewExt, land: boolean): void => {
+      // A saved header may still say running after the live poll ended.
+      if (rev !== this.revision || (this.view && !this.view.detail.building && v.detail.building)) return;
       const finished = !!this.view?.detail.building && !v.detail.building;
+      this.resetDetails();
       this.view = v;
       this.viewError = '';
       this.missed = 0;
       setJenkinsViewState(ctrlId, { job, number: v.detail.number });
       this.applyStagesUpdate(v, land, finished);
-      this.ensureTabData(tab, ctrlId, job, isCurrent);
+      this.ensureTabData(this.activeTab ?? tab, ctrlId, job, isCurrent);
       if (finished) onFinished();
     };
     // A saved copy paints at once; Jenkins' answer swaps in place (the stage
@@ -152,10 +163,10 @@ export class JenkinsBuildStore {
     };
     try {
       const v = await jenkinsExtApi.buildHeader(ctrlId, job, n, undefined, follow);
-      if (!isCurrent()) return;
+      if (rev !== this.revision || !isCurrent()) return;
       apply(v, land);
     } catch (e) {
-      if (!isCurrent()) return;
+      if (rev !== this.revision || !isCurrent()) return;
       if (this.view) {
         this.missedError = loadErrorText(e);
         this.missed++;
@@ -175,9 +186,10 @@ export class JenkinsBuildStore {
     onFinished: () => void,
   ): Promise<void> {
     if (!this.view) return;
+    const rev = ++this.revision;
     try {
       const live = await jenkinsExtApi.buildLive(ctrlId, job, n);
-      if (!isCurrent() || !this.view) return;
+      if (rev !== this.revision || !isCurrent() || !this.view) return;
       const finished = !!this.view.detail.building && !live.detail.building;
       const same = live.detail.result === this.view.detail.result && JSON.stringify(live.stages) === JSON.stringify(this.view.stages);
       this.quiet = same ? this.quiet + 1 : 0;
@@ -199,11 +211,12 @@ export class JenkinsBuildStore {
       this.missed = 0;
       this.applyStagesUpdate(merged, false, finished);
       if (finished) {
+        this.resetDetails();
         void this.loadBuild(ctrlId, job, n, tab, false, isCurrent, () => {});
         onFinished();
       }
     } catch (e) {
-      if (!isCurrent()) return;
+      if (rev !== this.revision || !isCurrent()) return;
       this.missedError = loadErrorText(e);
       this.missed++;
     }
@@ -211,20 +224,22 @@ export class JenkinsBuildStore {
 
   async retryStages(ctrlId: string, job: string, n: number, isCurrent: () => boolean): Promise<void> {
     if (!this.view || this.stagesRetrying) return;
+    const rev = this.detailsRevision;
+    const current = () => rev === this.detailsRevision && isCurrent();
     this.stagesRetrying = true;
     try {
       const r = await jenkinsExtApi.buildStages(ctrlId, job, n);
-      if (!isCurrent() || !this.view) return;
+      if (!current() || !this.view) return;
       this.view = { ...this.view, stages: r.stages, stages_error: r.stages_error };
       if (!r.stages_error && !this.view.detail.building && r.stages.source === 'graph_view' && !this.stage) {
         this.stage = landingStage(r.stages.stages);
       }
     } catch (e) {
-      if (isCurrent() && this.view) {
+      if (current() && this.view) {
         this.view = { ...this.view, stages_error: loadErrorText(e) };
       }
     } finally {
-      if (isCurrent()) this.stagesRetrying = false;
+      if (current()) this.stagesRetrying = false;
     }
   }
 
@@ -237,11 +252,13 @@ export class JenkinsBuildStore {
     isCurrent: () => boolean,
   ): Promise<void> {
     if (!this.view) return;
+    const rev = this.detailsRevision;
+    const current = () => rev === this.detailsRevision && isCurrent();
     if (append) this.testsLoadingMore = true;
     else this.testsLoading = true;
     try {
       const r = await jenkinsExtApi.buildTests(ctrlId, job, n, suiteOffset);
-      if (!isCurrent() || !this.view) return;
+      if (!current() || !this.view) return;
       if (r.tests_error) {
         this.view = { ...this.view, tests_error: r.tests_error };
       } else if (append && this.view.tests && r.tests) {
@@ -254,11 +271,11 @@ export class JenkinsBuildStore {
         this.view = { ...this.view, tests: r.tests ?? null, tests_error: undefined };
       }
     } catch (e) {
-      if (isCurrent() && this.view) {
+      if (current() && this.view) {
         this.view = { ...this.view, tests_error: loadErrorText(e) };
       }
     } finally {
-      if (isCurrent()) {
+      if (current()) {
         this.testsLoading = false;
         this.testsLoadingMore = false;
       }
@@ -267,19 +284,21 @@ export class JenkinsBuildStore {
 
   async loadExtras(ctrlId: string, job: string, n: number, isCurrent: () => boolean): Promise<void> {
     if (!this.view || this.extrasLoading) return;
+    const rev = this.detailsRevision;
+    const current = () => rev === this.detailsRevision && isCurrent();
     this.extrasLoading = true;
     this.extrasError = '';
     try {
       const r = await jenkinsExtApi.buildExtras(ctrlId, job, n);
-      if (!isCurrent() || !this.view) return;
+      if (!current() || !this.view) return;
       this.view = {
         ...this.view,
         detail: { ...this.view.detail, changes: r.changes, artifacts: r.artifacts, extras_loaded: true },
       };
     } catch (e) {
-      if (isCurrent()) this.extrasError = loadErrorText(e);
+      if (current()) this.extrasError = loadErrorText(e);
     } finally {
-      if (isCurrent()) this.extrasLoading = false;
+      if (current()) this.extrasLoading = false;
     }
   }
 }

@@ -68,7 +68,7 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
 
 export const k8sApi = {
   // --- plumbing ---------------------------------------------------------------
-  status: () => api.get<K8sStatus>('/k8s/status'),
+  status: (signal?: AbortSignal) => api.get<K8sStatus>('/k8s/status', signal),
   install: (tool: K8sTool) => api.post<K8sInstallJob>('/k8s/install', { tool }),
   discover: () => api.get<K8sDiscoverResp>('/k8s/discover'),
 

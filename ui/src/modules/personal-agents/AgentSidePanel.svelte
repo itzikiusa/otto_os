@@ -112,56 +112,97 @@
   const isOwner = $derived(canEdit && (auth.isRoot || myRole === 'admin' || !agent.created_by || agent.created_by === auth.me?.id));
   let prop = $state<PersonalAgentInstructionsProposal | null>(null);
   let editText = $state<string | null>(null);
+  let proposalGen = 0;
+  let proposalSaving = $state(false);
   $effect(() => {
-    const id = agent.id;
     void agent.soul_md;
-    void personalAgents.autonomyById[id];
-    // Optional card: a failed read shows nothing, but is logged.
-    personalAgentsApi
-      .proposal(id)
-      .then((p) => { if (id === agent.id) prop = p; })
-      .catch((e) => console.warn('instruction proposal unavailable', e));
+    void personalAgents.autonomyById[agent.id];
+    void refreshProposal(agent.id);
   });
-  async function applyProposal(): Promise<void> {
+  async function refreshProposal(id: string): Promise<void> {
+    const gen = ++proposalGen;
     try {
-      await personalAgentsApi.applyProposal(agent.id, editText ?? undefined);
-      editText = null;
+      const next = await personalAgentsApi.proposal(id);
+      if (id !== agent.id || gen !== proposalGen) return;
+      if (prop?.proposal?.id !== next.proposal?.id) editText = null;
+      prop = next;
+    } catch (e) {
+      console.warn('instruction proposal unavailable', e);
+    }
+  }
+  async function applyProposal(): Promise<void> {
+    const proposal = prop?.proposal;
+    if (!proposal || proposalSaving) return;
+    proposalSaving = true;
+    try {
+      await personalAgentsApi.applyProposal(agent.id, proposal.id, editText ?? undefined);
+      if (prop?.proposal?.id === proposal.id) {
+        proposalGen++;
+        prop = { proposal: null, can_undo: true };
+        editText = null;
+      }
       toasts.success('Instructions updated', 'Applies from its next session. You can undo it here.');
     } catch (e) {
       toasts.error('Couldn’t update the instructions', loadErrorText(e));
-    }
+      void refreshProposal(agent.id);
+    } finally { proposalSaving = false; }
   }
   async function dismissProposal(): Promise<void> {
+    const proposal = prop?.proposal;
+    if (!proposal || proposalSaving) return;
+    proposalSaving = true;
     try {
       await personalAgentsApi.dismissProposal(agent.id);
-      prop = prop ? { ...prop, proposal: null } : prop;
+      if (prop?.proposal?.id === proposal.id) {
+        proposalGen++;
+        prop = { proposal: null, can_undo: !!prop.can_undo };
+        editText = null;
+      }
     } catch (e) {
       toasts.error('Couldn’t dismiss it', loadErrorText(e));
-    }
+    } finally { proposalSaving = false; }
   }
   async function undoInstructions(): Promise<void> {
+    if (proposalSaving) return;
+    proposalSaving = true;
     try {
       await personalAgentsApi.undoInstructions(agent.id);
+      if (prop && !prop.proposal) {
+        proposalGen++;
+        prop = { proposal: null, can_undo: false };
+      }
       toasts.success('Restored the previous instructions');
     } catch (e) {
       toasts.error('Couldn’t undo', loadErrorText(e));
-    }
+    } finally { proposalSaving = false; }
   }
 
   // --- Routine actions ---------------------------------------------------------
   const when = (s: PersonalAgentSchedule): string => routineWhen(s);
 
   async function toggleRoutine(s: PersonalAgentSchedule): Promise<void> {
-    if (!s.enabled && !(await confirmResume(routineLabel(s.directive), [s], agent.delivery))) return;
+    const owner = agent;
+    if (!s.enabled && !(await confirmResume(routineLabel(s.directive), [{ ...s, enabled: true }], owner.delivery))) return;
+    if (!routineCurrent(owner, s)) return;
     try {
       await personalAgents.updateSchedule(agent.id, s.id, { enabled: !s.enabled });
     } catch (e) {
       toasts.error(s.enabled ? 'Couldn’t pause the routine' : 'Couldn’t resume the routine', loadErrorText(e));
     }
   }
+  function routineCurrent(owner: PersonalAgent, s: PersonalAgentSchedule): boolean {
+    const current = schedules.find((row) => row.id === s.id);
+    if (owner.id === agent.id && owner.workspace_id === ws.currentId && current?.agent_id === owner.id &&
+        current.updated_at === s.updated_at && current.directive === s.directive &&
+        JSON.stringify(current.delivery) === JSON.stringify(s.delivery) && JSON.stringify(owner.delivery) === JSON.stringify(agent.delivery)) return true;
+    toasts.error('The agent or routine changed', 'Check the current routine and try again.');
+    return false;
+  }
   async function runRoutine(s: PersonalAgentSchedule): Promise<void> {
     if (!canEdit) return;
+    const owner = agent;
     if (!(await confirmRoutineRun(`${agent.name} · ${routineLabel(s.directive)}`, s, agent.delivery))) return;
+    if (!routineCurrent(owner, s)) return;
     try {
       await personalAgents.runNow(agent.id, s.id);
       toasts.success(`${routineLabel(s.directive)} is running`, 'Its result is posted into the chat when it finishes.');
@@ -170,7 +211,9 @@
     }
   }
   async function deleteRoutine(s: PersonalAgentSchedule): Promise<void> {
+    const owner = agent;
     if (!(await confirmer.ask(`Delete the routine “${routineLabel(s.directive)}” (${when(s)})? Past runs stay.`, { title: 'Delete routine', danger: true, confirmLabel: 'Delete' }))) return;
+    if (!routineCurrent(owner, s)) return;
     try {
       await personalAgents.deleteSchedule(agent.id, s.id);
     } catch (e) {
@@ -258,7 +301,7 @@
         <h3>Update instructions?</h3>
         <p class="sp-dim">{agent.name} suggests a change{prop.proposal.reason ? `: ${prop.proposal.reason}` : '.'}</p>
         {#if editText !== null}
-          <textarea class="input" rows="8" dir="auto" aria-label="Edit the new instructions" bind:value={editText}></textarea>
+          <textarea disabled={proposalSaving} class="input" rows="8" dir="auto" aria-label="Edit the new instructions" bind:value={editText}></textarea>
         {:else}
           <div class="sp-diff">
             <span class="sp-dim">From</span>
@@ -269,16 +312,16 @@
         {/if}
         {#if isOwner}
           <div class="sp-row">
-            <button type="button" class="btn small primary" onclick={() => void applyProposal()}>{editText !== null ? 'Apply edited' : 'Apply'}</button>
-            {#if editText === null}<button type="button" class="btn small" onclick={() => (editText = prop?.proposal?.to ?? '')}>Edit first</button>{/if}
-            <button type="button" class="btn small ghost" onclick={() => void dismissProposal()}>Dismiss</button>
+            <button type="button" disabled={proposalSaving} class="btn small primary" onclick={() => void applyProposal()}>{editText !== null ? 'Apply edited' : 'Apply'}</button>
+            {#if editText === null}<button type="button" disabled={proposalSaving} class="btn small" onclick={() => (editText = prop?.proposal?.to ?? '')}>Edit first</button>{/if}
+            <button type="button" disabled={proposalSaving} class="btn small ghost" onclick={() => void dismissProposal()}>Dismiss</button>
           </div>
         {:else}
           <p class="sp-dim">Only its owner can change its instructions.</p>
         {/if}
       </section>
     {:else if prop?.can_undo && isOwner}
-      <p class="sp-dim">Instructions were updated. <button type="button" class="linklike" onclick={() => void undoInstructions()}>Undo</button></p>
+      <p class="sp-dim">Instructions were updated. <button type="button" disabled={proposalSaving} class="linklike" onclick={() => void undoInstructions()}>Undo</button></p>
     {/if}
 
     <section class="sp-sec" data-testid="pa-routines">

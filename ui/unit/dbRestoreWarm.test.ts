@@ -407,3 +407,86 @@ test('keepAliveTick pings only ready tabs, skips idle/error tabs, and ignores ov
   assert.equal(db.connStatus.get('a')?.latencyMs, 19);
   assert.equal(db.connStatus.get('a')?.serverVersion, '8.0.36');
 });
+
+async function openPair() {
+  const h = setup(['a', 'b'], 'a');
+  for (const id of ['a', 'b']) {
+    const opening = h.db.openConnection(id);
+    h.schema.get('int:' + id)!.resolve([{ id: 'db0', kind: 'keyspace' }]);
+    await opening;
+  }
+  return h;
+}
+
+test('history interrupted by switching connections reloads even within the freshness window', async () => {
+  const { db, calls } = await openPair();
+  db.sideTab = 'history';
+  db.conn.ensureHistoryLoaded('b');
+  assert.equal(db.historyLoading, true);
+  await db.openConnection('a');
+  await flush();
+  await db.openConnection('b');
+  await flush();
+  assert.equal(db.historyLoading, false);
+  assert.equal(calls.filter(c => c.path.includes('/b/db/history')).length, 2);
+});
+
+test('a parked history window retains its own Load more limit', async () => {
+  const { db } = await openPair();
+  db.history = Array.from({ length: 100 }, () => ({ statement: 'SELECT 1' }));
+  await db.openConnection('a');
+  await db.loadMoreHistory();
+  assert.equal(db.historyLimit, 200);
+  await db.openConnection('b');
+  assert.equal(db.canLoadMoreHistory, true);
+  await db.openConnection('a');
+  assert.equal(db.historyLimit, 200);
+});
+
+test('Redis keyspace filters return with their own connection and cached rows', async () => {
+  const { db } = await openPair();
+  await db.tree.applyNodeFilter(db.schemaRoot[0], 'beta:');
+  await db.openConnection('a');
+  assert.equal(db.tree.nodeFilter('db0'), '');
+  await db.tree.applyNodeFilter(db.schemaRoot[0], 'alpha:');
+  await db.openConnection('b');
+  assert.equal(db.tree.nodeFilter('db0'), 'beta:');
+});
+
+test('a late schema error cannot replace the newer successful retry', async () => {
+  const { db, schema } = await openPair();
+  const first = db.tree.loadSchemaRoot('b');
+  const old = schema.get('int:b')!;
+  const second = db.tree.loadSchemaRoot('b');
+  schema.get('int:b')!.resolve([{ id: 'fresh' }]);
+  assert.equal(await second, true);
+  old.reject(new Error('obsolete'));
+  assert.equal(await first, false);
+  assert.equal(db.connStatus.get('b').phase, 'ready');
+  assert.equal(db.schemaRoot[0].id, 'fresh');
+});
+
+test('a late schema success cannot stop the newer spinner or repopulate stale rows', async () => {
+  const { db, schema } = await openPair();
+  const first = db.tree.loadSchemaRoot('b');
+  const old = schema.get('int:b')!;
+  const second = db.tree.loadSchemaRoot('b');
+  old.resolve([{ id: 'old' }]);
+  await first;
+  assert.equal(db.schemaLoading, true);
+  assert.equal(db.schemaRoot[0].id, 'db0');
+  schema.get('int:b')!.resolve([{ id: 'fresh' }]);
+  await second;
+  assert.equal(db.schemaRoot[0].id, 'fresh');
+});
+
+test('DB assistant replacement approval is bound to the original tab even with identical text', async () => {
+  const { db } = await openPair();
+  db.setStatement('mine');
+  db.openAssist('nl');
+  db.assistProposedSql = 'SELECT 1';
+  const pending = db.insertAssistSql();
+  db.newTab('mine');
+  assert.equal(await pending, false);
+  assert.equal(db.tab.statement, 'mine');
+});

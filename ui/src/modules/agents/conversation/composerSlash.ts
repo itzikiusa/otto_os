@@ -53,12 +53,12 @@ export async function steerComposerTurn(opts: {
 export async function patchComposerModel(sessionId: string, provider: string, nextModel: string | null, clearEffort = false): Promise<boolean> {
   try {
     const label = formatModelLabel(provider, nextModel, auth.meta);
-    await ws.updateSessionConfig(
+    const outcome = await ws.updateSessionConfig(
       sessionId,
       { model: nextModel, ...(clearEffort ? { effort: null } : {}) },
       { toastTitle: nextModel ? `Model set to ${label}` : 'Using default model' },
     );
-    return true;
+    return outcome !== 'cancel';
   } catch (e) {
     toastError('Couldn’t switch model', e);
     return false;
@@ -68,12 +68,12 @@ export async function patchComposerModel(sessionId: string, provider: string, ne
 export async function patchComposerEffort(sessionId: string, nextEffort: EffortLevel | null): Promise<boolean> {
   try {
     const label = formatEffortLabel(nextEffort);
-    await ws.updateSessionConfig(
+    const outcome = await ws.updateSessionConfig(
       sessionId,
       { effort: nextEffort },
       { toastTitle: nextEffort ? `Effort set to ${label}` : 'Using default effort' },
     );
-    return true;
+    return outcome !== 'cancel';
   } catch (e) {
     toastError('Couldn’t update effort', e);
     return false;
@@ -83,12 +83,12 @@ export async function patchComposerEffort(sessionId: string, nextEffort: EffortL
 export async function patchComposerMode(sessionId: string, nextMode: InteractionMode): Promise<boolean> {
   try {
     const label = formatInteractionModeLabel(nextMode);
-    await ws.updateSessionConfig(
+    const outcome = await ws.updateSessionConfig(
       sessionId,
       { interaction_mode: nextMode },
       { toastTitle: `${label} active` },
     );
-    return true;
+    return outcome === 'restart';
   } catch (e) {
     toastError('Couldn’t switch execution mode', e);
     return false;

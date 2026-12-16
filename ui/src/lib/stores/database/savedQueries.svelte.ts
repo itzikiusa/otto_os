@@ -58,10 +58,23 @@ export class DbSavedQueriesStore {
   private savedQueriesScope: string | null = null;
   private savedQueriesRequest = 0;
 
+  // A list started before a completed mutation may still contain the old
+  // row. Overlay those completions without losing unrelated rows on first load.
+  private changesDuringLoad = new Map<Id, DbSavedQuery | null>();
+
+  private mergeChanges(queries: DbSavedQuery[]): DbSavedQuery[] {
+    const changes = this.changesDuringLoad;
+    if (!changes.size) return queries;
+    const seen = new Set(queries.map(q => q.id));
+    const added = [...changes.values()].filter((q): q is DbSavedQuery => !!q && !seen.has(q.id));
+    return [...added, ...queries.flatMap(q => changes.has(q.id) ? changes.get(q.id) ?? [] : q)];
+  }
+
   async loadSavedQueries(): Promise<void> {
     const accessEpoch = this.host.accessEpoch();
     const base = this.host.wsBase();
     const request = ++this.savedQueriesRequest;
+    this.changesDuringLoad.clear();
     if (this.savedQueriesScope !== base) {
       this.savedQueries = [];
       this.savedQueriesIssue = null;
@@ -73,11 +86,14 @@ export class DbSavedQueriesStore {
     this.savedQueriesLoading = true;
     try {
       const queries = await api.get<DbSavedQuery[]>(`${base}/saved-queries`);
-      if (current()) { this.savedQueries = queries; this.savedQueriesIssue = null; }
+      if (current()) { this.savedQueries = this.mergeChanges(queries); this.savedQueriesIssue = null; }
     } catch (e) {
       if (current()) this.savedQueriesIssue = readIssue('saved_queries', e);
     } finally {
-      if (current()) this.savedQueriesLoading = false;
+      if (request === this.savedQueriesRequest) {
+        this.savedQueriesLoading = false;
+        this.changesDuringLoad.clear();
+      }
     }
   }
 
@@ -96,6 +112,7 @@ export class DbSavedQueriesStore {
         builder: builderOf(tab, statement),
       });
       if (accessEpoch !== this.host.accessEpoch() || base !== this.host.wsBase()) return saved;
+      if (this.savedQueriesLoading) this.changesDuringLoad.set(saved.id, saved);
       this.savedQueries = [saved, ...this.savedQueries.filter((q) => q.id !== saved.id)];
       // The initiating tab may be parked in another connection's snapshot.
       // Update and persist its owner without changing the visible connection.
@@ -121,7 +138,10 @@ export class DbSavedQueriesStore {
     patch: { name?: string; statement?: string; builder?: QueryTab['builder'] },
   ): Promise<DbSavedQuery | null> {
     try {
+      const base = this.host.wsBase(), epoch = this.host.accessEpoch();
       const updated = await api.patch<DbSavedQuery>(`/db/saved-queries/${id}`, patch);
+      if (base !== this.host.wsBase() || epoch !== this.host.accessEpoch()) return null;
+      if (this.savedQueriesLoading) this.changesDuringLoad.set(updated.id, updated);
       this.savedQueries = this.savedQueries.map((q) => (q.id === updated.id ? updated : q));
       return updated;
     } catch (e) {
@@ -158,9 +178,23 @@ export class DbSavedQueriesStore {
     if (existing) {
       // Re-read the list: a newer version saved elsewhere must not be
       // overwritten by a tab that never saw it (C-144).
+      const { statement, savedBase } = t;
+      const builder = builderOf(t, statement);
+      const base = this.host.wsBase(), epoch = this.host.accessEpoch();
+      const request = this.savedQueriesRequest + 1;
       await this.loadSavedQueries();
+      const fresh = () => !!base && base === this.host.wsBase() && epoch === this.host.accessEpoch()
+        && request === this.savedQueriesRequest && !this.savedQueriesIssue;
+      if (!fresh()) {
+        toasts.error('Couldn’t check the latest saved query. Try saving again.');
+        return null;
+      }
       const current = this.savedQueries.find((q) => q.id === existing)?.statement;
-      if (current !== undefined && savedQuerySaveDecision(t.savedBase, current, t.statement) === 'ask') {
+      if (current === undefined) {
+        toasts.error('This saved query is gone. Save a new copy.');
+        return null;
+      }
+      if (savedQuerySaveDecision(savedBase, current, statement) === 'ask') {
         const ok = await confirmer.ask('This saved query was changed elsewhere after this tab opened it. Saving replaces that newer version with this tab’s text.', {
           title: 'Overwrite the newer version?',
           confirmLabel: 'Overwrite',
@@ -169,15 +203,17 @@ export class DbSavedQueriesStore {
         });
         if (!ok) return null;
       }
+      const owner = this.host.locateTab(t.id);
+      if (!fresh() || owner?.tab !== t || t.savedQueryId !== existing || t.savedBase !== savedBase
+        || this.savedQueries.find(q => q.id === existing)?.statement !== current) return null;
       const updated = await this.updateSavedQuery(existing, {
         name: name.trim() || undefined,
-        statement: t.statement,
-        builder: builderOf(t, t.statement),
+        statement, builder,
       });
-      if (updated) {
+      if (updated && this.host.locateTab(t.id)?.tab === t && t.savedQueryId === existing) {
         t.name = updated.name;
         t.savedBase = updated.statement;
-        this.host.persistTabs();
+        this.host.persistTabsNow(owner.connId);
         toasts.success('Query updated', updated.name);
       }
       return updated;
@@ -187,7 +223,10 @@ export class DbSavedQueriesStore {
 
   async deleteSavedQuery(id: Id): Promise<void> {
     try {
+      const base = this.host.wsBase(), epoch = this.host.accessEpoch();
       await api.del(`/db/saved-queries/${id}`);
+      if (base !== this.host.wsBase() || epoch !== this.host.accessEpoch()) return;
+      if (this.savedQueriesLoading) this.changesDuringLoad.set(id, null);
       this.savedQueries = this.savedQueries.filter((q) => q.id !== id);
       // Detach any open tab that pointed at it (its "Save" reverts to create).
       for (const t of this.host.tabs()) if (t.savedQueryId === id) t.savedQueryId = undefined;

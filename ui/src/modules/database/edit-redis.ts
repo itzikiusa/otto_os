@@ -40,39 +40,45 @@ type Layout =
   | 'list' // LRANGE: one element per row, index = start + row
   | 'members'; // SMEMBERS / ZRANGE: one member per row — delete only
 
-/** JS port of the driver's `split_args` (`redis.rs`): whitespace-separated
- *  tokens, a double-quoted run keeps its spaces, and `\"` / `\\` are the only
- *  escapes (inside quotes). Mirrors the Rust byte for byte so a statement the
- *  adapter parses here is the one the daemon runs. */
+/** Mirror the daemon's try_split_args. A key may be written as a quoted
+ *  token or as escaped bytes. Never edit a lossy decoding of a binary key. */
 export function splitArgs(line: string): string[] {
   const args: string[] = [];
-  let cur = '';
-  let inQuotes = false;
+  const escapes = new Map([['n', '\n'], ['r', '\r'], ['t', '\t'], ['b', '\b'], ['a', '\x07']]);
+  let cur = '', quote = '';
   let hasToken = false;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
-    if (c === '"') {
-      inQuotes = !inQuotes;
+    if (quote && c === quote) {
+      if (i + 1 < line.length && !/\p{White_Space}/u.test(line[i + 1])) return [];
+      quote = '';
+    } else if (quote === '"' && c === '\\') {
+      const n = line[++i];
+      if (n === 'x' && /^[\da-f]{2}$/i.test(line.slice(i + 1, i + 3))) {
+        // A UTF-8 scalar can span several consecutive hex escapes.
+        let bytes = '%' + line.slice(i + 1, i + 3);
+        i += 2;
+        while (/^\\x[\da-f]{2}$/i.test(line.slice(i + 1, i + 5))) {
+          bytes += '%' + line.slice(i + 3, i + 5);
+          i += 4;
+        }
+        try { cur += decodeURIComponent(bytes); } catch { return []; }
+      } else cur += escapes.get(n) ?? n;
+    } else if (quote === "'" && c === '\\' && line[i + 1] === "'") {
+      cur += line[++i];
+    } else if (!quote && (c === '"' || c === "'")) {
+      quote = c;
       hasToken = true;
-    } else if (c === '\\' && inQuotes) {
-      const n = line[i + 1];
-      if (n === '"' || n === '\\') {
-        cur += n;
-        i++;
-      } else {
-        cur += '\\';
-      }
-    } else if (/\s/.test(c) && !inQuotes) {
-      if (hasToken) {
-        args.push(cur);
-        cur = '';
-        hasToken = false;
-      }
+    } else if (!quote && /\p{White_Space}/u.test(c)) {
+      if (hasToken) args.push(cur);
+      cur = '';
+      hasToken = false;
     } else {
       cur += c;
       hasToken = true;
     }
   }
+  if (quote) return [];
   if (hasToken) args.push(cur);
   return args;
 }
@@ -81,7 +87,7 @@ export function splitArgs(line: string): string[] {
  *  unchanged (no whitespace, quotes — the daemon also opens a span on `'` —
  *  or backslashes, non-empty), else quoted. */
 export function redisQuote(s: string): string {
-  return s !== '' && !/[\s"'\\]/.test(s) ? s : redisString(s);
+  return s !== '' && !/[\s\p{White_Space}"'\\]/u.test(s) ? s : redisString(s);
 }
 /** A value token: ALWAYS `"…"` with `\` and `"` escaped. */
 export function redisString(s: string): string {
@@ -118,7 +124,7 @@ export function redisTarget(statement: string): RedisTarget | null {
   const args = splitArgs(lines[0]);
   const cmd = (args[0] ?? '').toUpperCase();
   const key = args[1];
-  if (!key) return null;
+  if (!key || !args.every(redisLineSafe)) return null;
   switch (cmd) {
     case 'GET':
     case 'HGETALL':
@@ -164,6 +170,7 @@ function layoutOf(t: RedisTarget, columns: string[]): Layout | null {
 /** Recover the parsed command + layout from an adapter ctx (`target.db` holds
  *  the source line — see the header). */
 function resolve(ctx: EditCtx): { t: RedisTarget; layout: Layout } | null {
+  if (ctx.columns.some((c) => c.binary)) return null; // base64 previews are not Redis names
   const t = ctx.target.db ? redisTarget(ctx.target.db) : null;
   if (!t) return null;
   const layout = layoutOf(t, ctx.columns.map((c) => c.name));
@@ -210,13 +217,6 @@ function cellCommands(
   if (!redisLineSafe(after)) {
     return { stmts: [note(rowIdx, 'the value contains a line break, which a one-line Redis command cannot carry')], diff: line('value') };
   }
-  // A rename writes the new name BEFORE removing the old one (a failure in
-  // between leaves a duplicate, never a lost entry), so it must not land on a
-  // name another loaded row holds — that write would replace its value.
-  // `step` 2 = the flat layout, where only even rows are names.
-  const renameOnto = (step: number): boolean =>
-    pending.some((r, i) => i !== rowIdx && i % step === 0 && text(r?.[0]) === after);
-  const taken = () => ({ stmts: [note(rowIdx, `"${after}" already exists; renaming onto it would overwrite it`)], diff: line(before, 'rename') });
   const add = (s: string): string => {
     verbs.add(s.split(' ')[0]);
     return s;
@@ -230,7 +230,7 @@ function cellCommands(
       const field = text(pending[rowIdx]?.[0]);
       if (colIdx === 0) {
         // Renaming a field: no HRENAME in Redis — set the new, then drop the old.
-        if (renameOnto(1)) return taken();
+        if (before === after) return { stmts: [], diff: line(before, 'rename') };
         const value = text(pending[rowIdx]?.[1]);
         return {
           stmts: [add(`HSET ${key} ${redisQuote(after)} ${redisString(value)}`), add(`HDEL ${key} ${redisQuote(before)}`)],
@@ -259,7 +259,7 @@ function cellCommands(
       if (pending[rowIdx + 1] === undefined) {
         return { stmts: [note(rowIdx, 'its value was not loaded (the result is capped)')], diff: line(before, 'rename') };
       }
-      if (renameOnto(2)) return taken();
+      if (before === after) return { stmts: [], diff: line(before, 'rename') };
       const value = text(pending[rowIdx + 1][0]);
       return {
         stmts: hash
@@ -283,6 +283,52 @@ function namesOf(layout: Layout, rows: unknown[][], idxs: number[]): string[] {
     if (!out.includes(name)) out.push(name);
   }
   return out;
+}
+
+/** Move occupants before their dependents (a → b, b → c must start with b).
+ *  Never use a skipped rename's destination for its companion value edit.
+ *  A cycle cannot be expressed by these commands without overwriting data. */
+function planRenames(
+  r: { t: RedisTarget; layout: Layout }, ctx: EditCtx, pending: unknown[][],
+  edits: { rowIdx: number; patch: RowPatch }[],
+): { order: typeof edits; blocked: Map<number, string> } {
+  const blocked = new Map<number, string>();
+  if (r.layout !== 'pairs' && r.layout !== 'kv') return { order: edits, blocked };
+  const step = r.layout === 'pairs' ? 2 : 1;
+  const occupied = new Set<string>();
+  const moves = new Map<number, string>();
+  const wants = new Map<string, number>();
+  for (let i = 0; i < pending.length; i += step) {
+    const old = text(ctx.liveRows[i][0]), name = text(pending[i][0]);
+    occupied.add(old);
+    if (old === name) continue;
+    moves.set(i, name);
+    const collision = wants.get(name);
+    if (collision !== undefined) {
+      blocked.set(i, 'another rename has the same destination');
+      blocked.set(collision, 'another rename has the same destination');
+    }
+    wants.set(name, i);
+    const valueRow = pending[i + step - 1];
+    const value = text(valueRow?.[step === 2 ? 0 : 1]);
+    if (!valueRow) blocked.set(i, 'its value was not loaded (the result is capped)');
+    else if (![old, name, value].every(redisLineSafe)) blocked.set(i, 'a field, member or value contains a line break');
+    else if (r.t.cmd === 'ZRANGE' && !isScore(value)) blocked.set(i, 'the score is not numeric');
+  }
+  const ready: number[] = [];
+  for (const [i, name] of moves) if (!occupied.has(name) && !blocked.has(i)) ready.push(i);
+  const rank = new Map<number, number>();
+  for (const i of ready) {
+    rank.set(i, rank.size);
+    const next = wants.get(text(ctx.liveRows[i][0]));
+    if (next !== undefined && !blocked.has(next)) ready.push(next);
+  }
+  for (const [i, name] of moves) {
+    if (!rank.has(i) && !blocked.has(i)) blocked.set(i, `"${name}" already exists; renaming onto it would overwrite it`);
+  }
+  const position = (i: number) => rank.get(i - i % step) ?? rank.size;
+  const order = [...edits].sort((a, b) => position(a.rowIdx) - position(b.rowIdx) || a.rowIdx - b.rowIdx);
+  return { order, blocked };
 }
 
 export const redisAdapter: EditAdapter = {
@@ -320,7 +366,13 @@ export const redisAdapter: EditAdapter = {
       pending[rowIdx] = [...pending[rowIdx]];
       for (const [ci, raw] of patch.cells) pending[rowIdx][ci] = draft(raw);
     }
-    for (const { rowIdx, patch } of rows) {
+    const { order, blocked } = planRenames(r, ctx, pending, rows);
+    for (const { rowIdx, patch } of order) {
+      const reason = blocked.get(r.layout === 'pairs' ? rowIdx - rowIdx % 2 : rowIdx);
+      if (reason) {
+        stmts.push(note(rowIdx, reason));
+        continue;
+      }
       for (const [ci, raw] of [...patch.cells.entries()].sort((a, b) => a[0] - b[0])) {
         const built = cellCommands(r, ctx, pending, rowIdx, ci, draft(raw), verbs);
         // The typed value is checked up front, but a rename / value-row edit

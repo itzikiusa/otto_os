@@ -15,6 +15,7 @@ use tokio::process::Command;
 mod askpass;
 pub(crate) mod cancel;
 pub(crate) mod diff_flags;
+mod discard;
 mod display_patch;
 mod errors;
 mod spawn_io;
@@ -575,6 +576,12 @@ impl GitCmd {
         } else {
             self.paths(paths.iter().copied())
         }
+    }
+
+    pub(crate) fn with_index(mut self, path: &Path) -> Self {
+        self.envs
+            .push(("GIT_INDEX_FILE".into(), path.to_string_lossy().into_owned()));
+        self
     }
 
     fn argv(&self) -> Vec<&str> {
@@ -2955,127 +2962,6 @@ impl LocalGit {
             .await,
             Ok((true, ..))
         )
-    }
-
-    /// Discard all working-tree + staged changes for `paths`, reverting them to
-    /// their HEAD state. New files (untracked/added) are removed entirely;
-    /// everything else (modified/deleted/renamed/conflicted) is restored from
-    /// HEAD. Destructive and irreversible — the UI confirms first.
-    pub async fn discard(&self, paths: &[String]) -> Result<()> {
-        self.discard_with(paths, false).await
-    }
-
-    /// [`Self::discard`], or with `keep_staged` only the UNSTAGED side: a
-    /// tracked path's worktree goes back to its INDEX version (`restore
-    /// --worktree`, staged hunks kept), an untracked file is removed, and a
-    /// path with nothing unstaged is left alone. This is what "Discard" means
-    /// in the Unstaged list — reverting a partially staged file to HEAD there
-    /// threw away the hunks the user had deliberately staged.
-    pub async fn discard_with(&self, paths: &[String], keep_staged: bool) -> Result<()> {
-        if paths.is_empty() {
-            return Err(Error::Invalid("no paths to discard".into()));
-        }
-        Self::guard_paths(paths)?;
-        let want: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
-        // Scope status to `-- <paths>` for normal per-file/small-batch discards
-        // (avoids an uncapped whole-tree `status_full()` walk for 1 file). Pair
-        // staged renames separately since `-- <dest>` alone cannot see `<orig>`.
-        let (status, renames) = if paths.len() <= 200 {
-            let status_cmd = GitCmd::read(&[
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--untracked-files=all",
-                STATUS_IGNORE_SUBMODULES,
-            ])
-            .paths(paths);
-            let (out, renames) = tokio::join!(self.exec_text(&status_cmd), async {
-                if keep_staged {
-                    Ok(Vec::new())
-                } else {
-                    self.staged_renames().await
-                }
-            });
-            let st = crate::parse::parse_status_capped(&out?, usize::MAX);
-            let rmap: std::collections::HashMap<String, String> = renames?.into_iter().collect();
-            (st, rmap)
-        } else {
-            (self.status_full().await?, std::collections::HashMap::new())
-        };
-        let mut restore: Vec<String> = Vec::new(); // tracked → revert to HEAD
-        let mut remove: Vec<String> = Vec::new(); // new → delete
-        let mut worktree: Vec<String> = Vec::new(); // keep_staged → revert to index
-        for c in &status.changes {
-            if !want.contains(c.path.as_str()) {
-                continue;
-            }
-            if keep_staged {
-                // Conflicted paths are the resolver's business, never a
-                // worktree-only discard.
-                match c.kind.as_str() {
-                    "untracked" => remove.push(c.path.clone()),
-                    "conflicted" => {}
-                    _ if c.unstaged => worktree.push(c.path.clone()),
-                    _ => {}
-                }
-                continue;
-            }
-            if let Some(orig) = renames.get(&c.path) {
-                restore.push(c.path.clone());
-                restore.push(orig.clone());
-                continue;
-            }
-            match c.kind.as_str() {
-                "untracked" | "added" => remove.push(c.path.clone()),
-                "renamed" => {
-                    // Restore BOTH sides: the new name is absent at HEAD, so
-                    // restoring it alone REMOVES the file (index + worktree)
-                    // while the old name stays staged-deleted — i.e. "discard"
-                    // would delete the user's file. Restoring old + new undoes
-                    // the rename and brings the content back at the old path.
-                    restore.push(c.path.clone());
-                    if let Some(orig) = &c.orig_path {
-                        restore.push(orig.clone());
-                    }
-                }
-                _ => restore.push(c.path.clone()),
-            }
-        }
-        if restore.is_empty() && remove.is_empty() && worktree.is_empty() {
-            // Nothing the caller named has a change any more (a stale list, or
-            // a name status never reported). Saying "Discarded" for a no-op is
-            // how a silently-failed discard used to look like success.
-            return Err(Error::Conflict(
-                "nothing to discard — none of these files has changes any more; refresh".into(),
-            ));
-        }
-        // Every path below is a LITERAL name ([`GitCmd::paths`]): as a
-        // pathspec, `app/[id]/page.tsx` also matched `app/d/page.tsx` (whose
-        // edits `restore` reverted) and `app/i/page.tsx` (which `clean` deleted).
-        if !restore.is_empty() {
-            self.exec_locked(
-                &GitCmd::write(&["restore", "--staged", "--worktree", "--source=HEAD"])
-                    .paths_stdin(&restore),
-            )
-            .await?;
-        }
-        if !worktree.is_empty() {
-            self.exec_locked(&GitCmd::write(&["restore", "--worktree"]).paths_stdin(&worktree))
-                .await?;
-        }
-        if !remove.is_empty() {
-            // Unstage first (a staged-new file → untracked), then `clean` removes
-            // the untracked files/dirs. `reset` is a no-op for already-untracked.
-            let _ = self
-                .exec_locked(&GitCmd::write(&["reset", "-q"]).paths_stdin(&remove))
-                .await;
-            // `clean` has no `--pathspec-from-file`: bounded argv batches.
-            for batch in argv_batches(&remove, CLEAN_ARGV_BYTES) {
-                self.exec_locked(&GitCmd::write(&["clean", "-fdq"]).paths(batch))
-                    .await?;
-            }
-        }
-        Ok(())
     }
 
     /// Commit staged changes; returns the new HEAD sha.

@@ -116,7 +116,10 @@ test('‹ steps back to the list; the system Back then leaves Agents', async ({ 
   await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/agents');
   await page.goBack();
   await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/^#\/settings/);
-  await expect(pane).toHaveCount(0);
+  // The shell retains the Agents page across navigation. Only Settings
+  // should be visible and the parked thread must not hold focus.
+  await expect(pane).toBeHidden();
+  await expect(pane.locator(':focus')).toHaveCount(0);
 });
 
 // A terminal agent session's conversation is reachable on a phone: the

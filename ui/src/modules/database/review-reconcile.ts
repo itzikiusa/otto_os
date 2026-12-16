@@ -18,7 +18,8 @@ export interface ReconcileResult {
 }
 
 function normalizeStmt(sql: string): string {
-  return sql.trim().replace(/;+\s*$/, '').replace(/\s+/g, ' ');
+  // Whitespace inside literals is data. Keep formatting-only edits conservatively.
+  return sql.trim().replace(/;+\s*$/, '');
 }
 
 /**
@@ -32,25 +33,33 @@ export function reconcileReviewDrafts(
   originalSql: string | null | undefined,
   stmtRows: readonly number[] | null | undefined,
   ranSql: string,
+  coveredRows?: Iterable<number>,
 ): ReconcileResult {
-  if (!originalSql || !stmtRows || stmtRows.length === 0) {
+  if (!originalSql || !stmtRows) {
     return { appliedRows: null, keptRows: 0 };
   }
-  if (normalizeStmt(originalSql) === normalizeStmt(ranSql)) {
+  const redis = engine === 'redis';
+  // A skipped Redis row is a comment with no corresponding statement.
+  const skipped = new Set(coveredRows);
+  for (const row of stmtRows) skipped.delete(row);
+  if (originalSql.trim() === ranSql.trim()) {
+    if (skipped.size) return { appliedRows: new Set(stmtRows), keptRows: skipped.size };
     return { appliedRows: null, keptRows: 0 };
   }
 
   const mode = splitModeFor(engine);
-  const origStmts = codeStatements(originalSql, mode).map((s) => normalizeStmt(s.text));
+  const statements = (sql: string) => redis
+    ? sql.split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('#'))
+    : codeStatements(sql, mode).map((s) => normalizeStmt(s.text));
+  const origStmts = statements(originalSql);
   if (origStmts.length !== stmtRows.length) {
     // Unknown mapping (e.g. wrapper/comments changed statement split): keep drafts safely.
     const uniqueRows = new Set(stmtRows);
-    return { appliedRows: new Set<number>(), keptRows: uniqueRows.size };
+    return { appliedRows: new Set<number>(), keptRows: uniqueRows.size + skipped.size };
   }
 
   const ranCounts = new Map<string, number>();
-  for (const s of codeStatements(ranSql, mode)) {
-    const norm = normalizeStmt(s.text);
+  for (const norm of statements(ranSql)) {
     if (!norm) continue;
     ranCounts.set(norm, (ranCounts.get(norm) ?? 0) + 1);
   }
@@ -64,7 +73,7 @@ export function reconcileReviewDrafts(
   }
 
   const appliedRows = new Set<number>();
-  let keptRows = 0;
+  let keptRows = skipped.size;
   for (const [row, needed] of rowToStmts) {
     let ok = true;
     const temp = new Map<string, number>();

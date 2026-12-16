@@ -46,6 +46,7 @@
   import PhoneBack from '../../lib/components/side/PhoneBack.svelte';
   import { listNav } from '../../lib/components/side/listNav';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import { latestOnly } from '../../lib/latest';
   import { api } from '../../lib/api/client';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import type { RepoStatusResp, StashDetail, StashInfo } from '../../lib/api/types';
@@ -93,7 +94,13 @@
         (s.branch?.toLowerCase().includes(q) ?? false),
     );
   });
-  const current = $derived(stashes.find((s) => s.sha === selected) ?? null);
+  const current = $derived(listError ? null : filteredStashes.find((s) => s.sha === selected) ?? null);
+  // Never keep Apply / Drop pointing at a stash hidden by the search.
+  $effect(() => {
+    if (listLoading || listError || current) return;
+    const next = filteredStashes[0]?.sha ?? null;
+    if (next !== selected) untrack(() => void select(next));
+  });
   const fileDiffs = $derived(detail ? splitPatch(detail.patch) : []);
   const visibleDiffs = $derived(
     openFile === null ? fileDiffs : fileDiffs.filter((d) => d.path === openFile),
@@ -106,19 +113,25 @@
     void copyWithToast(text, openFile ? `patch for ${openFile}` : 'stash patch');
   }
 
+  const listReads = latestOnly();
   async function loadList(keep?: string | null): Promise<void> {
+    const ticket = listReads.begin();
     listLoading = true;
     listError = null;
     try {
-      stashes = await api.get<StashInfo[]>(`/repos/${repoId}/stashes`);
+      const rows = await api.get<StashInfo[]>(`/repos/${repoId}/stashes`, ticket.signal);
+      if (!ticket.current) return;
+      stashes = rows;
       gitBridge.stashCount[repoId] = stashes.length; // the header's Pop follows a pop/drop here
       const want = keep ?? selected ?? initialSha;
-      const next = stashes.find((s) => s.sha === want)?.sha ?? stashes[0]?.sha ?? null;
+      const next = filteredStashes.find((s) => s.sha === want)?.sha ?? filteredStashes[0]?.sha ?? null;
       if (next !== selected || !detail) void select(next);
     } catch (e) {
+      if (!ticket.current) return;
       listError = loadErrorText(e);
+      phoneOpen = false;
     } finally {
-      listLoading = false;
+      if (ticket.current) listLoading = false;
     }
   }
 
@@ -150,6 +163,7 @@
   $effect(() => {
     const sha = initialSha;
     untrack(() => void loadList(sha));
+    return () => listReads.cancel();
   });
 
   async function run(op: 'apply' | 'pop' | 'drop'): Promise<void> {
@@ -202,7 +216,7 @@
 <Modal title="Stashes" width={960} height={620} {onclose} dismissable={busy === ''}>
   <div class="browser" class:phone class:open={phoneOpen}>
     <div class="list" aria-label="Stashes" use:listNav>
-      {#if stashes.length > 8}
+      {#if stashes.length > 8 || filter}
         <div class="stash-filter-wrap">
           <input
             class="stash-filter"

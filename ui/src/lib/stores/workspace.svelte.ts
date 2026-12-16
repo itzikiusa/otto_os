@@ -7,17 +7,17 @@ import { router } from '../router.svelte';
 import type { ActiveWorkflowRun, AttachedIssue, CreateSessionReq, Id, OpenAgentSessionReq, OpenAgentSessionResp, OttoEvent, Session, SessionStatus, Workspace, WorkspaceSettings, WorkspaceWithRole } from '../api/types';
 import { toasts } from '../toast.svelte';
 import { confirmer } from '../confirm.svelte';
-import { respawnChoice } from '../freshRestart';
+import { respawnChoice, type RestartChoice } from '../freshRestart';
 import { ui, clientId } from './ui.svelte';
 import { winKey } from '../win';
-import { lsGet, lsSet } from '../storage';
+import { lsGet, lsRemove, lsSet } from '../storage';
 import { layout, type Axis } from './splitLayout.svelte';
 import { MAX_PANES, LS_PANES, keepPane, parseTabRefs, sessionRef, storeTabs, type PaneKind, type PaneRef } from './splitLayout';
 import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
 import type { WorkspaceBootPrefetch } from './workspaceBootPrefetch';
 import { runtimeFlagged } from './runtimeAttention.svelte';
-import { applyStatusPatches, canDropExited, patchSessionIn, staleStatusIds, type StatusPatch } from './sessionPatch';
+import { applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
 import { bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
@@ -37,10 +37,6 @@ const EXITED_BACKGROUND_GRACE_MS = 30_000;
 // window's label so two windows never clobber each other's workspace/tabs/view.
 // The main window keeps the legacy unprefixed keys.
 const LS_CURRENT = 'otto_workspace';
-
-/** WS changes since one list request started, even after the frame batch
- *  flushed. Scoped to that request so a later reconnect can repair gaps. */
-type SessionUpdates = Map<Id, Pick<Partial<Session>, 'status' | 'last_active_at' | 'prompt_waiting'> | null>;
 
 /** Boot-time shown-list requests for the saved workspace (perf G3). */
 interface BootSessions {
@@ -99,6 +95,8 @@ const DELETE_UNDO_MS = 8000;
 
 export type SplitAxis = Axis;
 
+class SupersededSession extends Error {}
+
 class WorkspaceStore {
   workspaces: WorkspaceWithRole[] = $state([]);
   currentId: Id | null = $state(null);
@@ -133,6 +131,7 @@ class WorkspaceStore {
   listSettled = $state(false);
   private selectionGeneration = 0;
   private loadGeneration = 0;
+  private removedWorkspaces = new Set<Id>();
   private loadedToken: string | null | undefined;
   private sessionsGeneration = 0;
   private sessionsInFlight: Promise<void> | null = null;
@@ -141,7 +140,8 @@ class WorkspaceStore {
   private sessionsInFlightKey = '';
   private sessionsTrailing: Promise<void> | null = null;
   /** In-flight fetch-by-id per session id ({@link ensureSession}). */
-  private ensuring = new Map<Id, Promise<Session | null>>();
+  private ensuring = new Map<Id, { promise: Promise<Session | null>; updates: SessionUpdates; selection: number }>();
+  private archiveUpdates: SessionUpdates | null = null;
   /** The saved workspace's shown-list requests, started WITH `/workspaces`
    *  on boot (perf G3) and taken once by the first {@link loadSessions} whose
    *  workspace + query + token match; dropped when the saved id isn't the one
@@ -342,20 +342,16 @@ class WorkspaceStore {
     );
   });
 
-  private recordListUpdate(id: Id, change: Partial<Session> | null): void {
-    for (const updates of [this.ownUpdates, this.otherUpdates, this.bootSessions?.updates]) {
-      if (updates) updates.set(id, change ? { ...updates.get(id), ...change } : null);
+  private recordListUpdate(id: Id, change: SessionChange): void {
+    for (const updates of [this.ownUpdates, this.otherUpdates, this.bootSessions?.updates, this.archiveUpdates, this.ensuring.get(id)?.updates, ...this.lifecycleUpdates]) {
+      if (updates) recordSessionChange(updates, id, change);
     }
   }
 
   /** Merge each in-flight event exactly once into the fetched rows. A
    *  pre-request queued stamp, in contrast, must not undo the snapshot. */
-  private adoptSnapshot(rows: Session[], updates: SessionUpdates, unknown?: Set<Id>): Session[] {
-    const next = updates.size ? rows.flatMap(row => {
-      const delta = updates.get(row.id);
-      if (delta === null) return []; // removed during the request
-      return delta ? { ...row, ...delta } : row;
-    }) : rows;
+  private adoptSnapshot(rows: Session[], updates: SessionUpdates, admit: (s: Session) => boolean, unknown?: Set<Id>): Session[] {
+    const next = replaySessionChanges(rows, updates, s => !s.archived && admit(s) && visibleOnThisDevice(s));
     for (const s of next) {
       if (unknown?.has(s.id)) continue; // kept only because the by-id fetch failed
       this.pendingStatus.delete(s.id);
@@ -373,9 +369,8 @@ class WorkspaceStore {
     if (!this.allWorkspaces && !this.otherWsWanted) return;
     const token = getToken();
     const selection = this.selectionGeneration;
-    const others = new Set(this.workspaces.filter((w) => w.id !== this.currentId).map((w) => w.id));
     this.otherUpdates = null;
-    if (others.size === 0) { this.otherWsSessions = []; this.otherWsLoaded = true; this.otherWsStale = false; this.otherWsLoadedAt = Date.now(); return; }
+    if (!this.workspaces.some(w => w.id !== this.currentId)) { this.otherWsSessions = []; this.otherWsLoaded = true; this.otherWsStale = false; this.otherWsLoadedAt = Date.now(); return; }
     // Only rows the grouped view can show (foreground agents): background
     // engine sessions of every workspace used to ride along. A failure keeps the old groups.
     const updates: SessionUpdates = new Map();
@@ -390,8 +385,9 @@ class WorkspaceStore {
     }
     if (!rows) return;
     if (token !== getToken() || selection !== this.selectionGeneration || (!this.allWorkspaces && !this.otherWsWanted)) return;
+    const others = new Set(this.workspaces.filter(w => w.id !== this.currentId).map(w => w.id));
     const flat = rows.filter((s) => others.has(s.workspace_id) && !s.archived && visibleOnThisDevice(s));
-    this.otherWsSessions = this.adoptSnapshot(flat, updates);
+    this.otherWsSessions = this.adoptSnapshot(flat, updates, s => others.has(s.workspace_id) && s.kind === 'agent' && isForeground(s));
     // Prune statusMap entries for sessions no longer present anywhere (left
     // workspaces, reaped sessions) so the map doesn't grow without bound.
     this.pruneStatusMap();
@@ -529,8 +525,13 @@ class WorkspaceStore {
       this.loadedToken = token;
       this.attention.resetLive();
       this.pendingStatus.clear();
+      this.pendingDeletes.clear();
+      this.pendingEdits.clear();
       this.statusMap = {};
       ++this.selectionGeneration;
+      this.removedWorkspaces.clear();
+      this.tabsHydrated = true; // discard pending gestures on an identity change
+      this.listSettled = false;
       this.workspaces = [];
       this.currentId = null;
       this.scratch = null;
@@ -541,6 +542,7 @@ class WorkspaceStore {
       workflowRuns.clear();
       this.resetArchived();
     }
+    const previous = this.workspaces;
     const selection = this.selectionGeneration;
     // `fresh`: this is still the newest load for this identity — its LIST is
     // valid. `current`: nobody selected a workspace meanwhile either (the side
@@ -565,10 +567,12 @@ class WorkspaceStore {
       workspaces = await (prefetched?.workspaces ?? api.get<WorkspaceWithRole[]>('/workspaces'));
     } catch (e) {
       dropBoot();
-      this.listSettled = true;
+      if (fresh()) this.listSettled = true;
       throw e;
     }
     if (!fresh()) return;
+    // The list may predate a local create, restore or archive.
+    if (previous !== this.workspaces) workspaces = mergeWorkspaceDiscovery(previous, this.workspaces, workspaces);
     this.workspaces = workspaces;
     // Hydrate best-effort scratch metadata async under the generation fence.
     void scratchReq.then((scratch) => { if (fresh()) this.scratch = scratch; });
@@ -618,8 +622,11 @@ class WorkspaceStore {
   }
 
   async select(id: Id): Promise<boolean> {
+    const listed = this.workspaces.some(w => w.id === id);
+    if (!listed && this.removedWorkspaces.has(id)) return false;
     const decision = this.maySelectWorkspace(id);
     if (decision !== true && !(await decision)) return false;
+    if (listed && !this.workspaces.some(w => w.id === id)) return false;
     return this.selectApproved(id);
   }
 
@@ -631,25 +638,18 @@ class WorkspaceStore {
       if (this.sessions.length > 0 || this.otherWsSessions.length > 0) {
         const others = this.workspaces.length > 0 ? new Set(this.workspaces.filter((w) => w.id !== id).map((w) => w.id)) : null;
         ({ sessions: this.sessions, otherWsSessions: this.otherWsSessions } = partitionSessionsForWorkspace(this.sessions, this.otherWsSessions, id, others, visibleOnThisDevice));
-      } else {
-        this.sessions = []; this.otherWsSessions = []; this.otherWsLoaded = false; this.otherWsStale = false; this.otherWsLoadedAt = 0;
-      }
-      this.tabRefs = [];
+      } else { this.otherWsLoaded = false; this.otherWsStale = false; }
+      this.otherWsLoadedAt = 0;
       workflowRuns.clear(id); // clear old workspace's runs immediately; late refreshes drop against `id`
     }
     const generation = ++this.selectionGeneration;
     this.currentId = id;
     this.resetArchived();
     lsSet(winKey(LS_CURRENT), id);
-    // Pin both persistence keys NOW, before the await below: the route→store
-    // effect may `openSession` while sessions are still loading, and that
-    // persist must land under this workspace so `restoreLayout` sees it.
-    this.tabsKey = id;
+    // Bind before awaiting. The route may open a tab while loading.
     this.bindTabsKey(id);
     void this.refreshActiveWorkflowRuns(); void this.refreshOtherSessions();
-    // No phantom-tab reconcile on a switch: it would prune the OLD workspace's
-    // tabs against the NEW session list and persist that under the new key,
-    // clobbering this workspace's saved layout before `restoreLayout` reads it.
+    // Restore the new layout only after loading its rows.
     await this.refreshSessions({ reconcile: false });
     await this.waitForSessions(generation);
     if (generation !== this.selectionGeneration || this.currentId !== id) return false;
@@ -681,7 +681,8 @@ class WorkspaceStore {
     this.resetArchived();
     workflowRuns.clear();
     this.otherWsSessions = [];
-    this.tabsKey = SCRATCH_WORKSPACE_ID;
+    this.sessions = this.sessions.filter(s => s.workspace_id === SCRATCH_WORKSPACE_ID);
+    lsRemove(winKey(LS_CURRENT));
     this.bindTabsKey(SCRATCH_WORKSPACE_ID);
     await this.refreshSessions({ reconcile: false });
     await this.waitForSessions(generation);
@@ -691,17 +692,22 @@ class WorkspaceStore {
     return true;
   }
 
-  /** Point both persistence keys at `key` and stop writing under it until
-   *  {@link restoreLayout} has READ it — `select()` awaits the session refresh
-   *  in between, and an `openSession` landing in that window (the route→store
-   *  effect replaying `#/agents/<id>` on a reload) would otherwise persist a
-   *  one-tab / one-pane state over the very payload we are about to restore.
-   *  What it opened is not lost: both halves replay it after the read. */
+  /** Pause persistence until restoreLayout reads the new key and replays
+   *  opens, splits and closes that landed during the list request. */
   private bindTabsKey(key: string): void {
+    // A retry for the same unhydrated key must keep pending gestures and focus.
+    if (this.tabsKey === key && !this.tabsHydrated) return;
+    if (this.tabsKey !== key || !this.currentId) {
+      this.tabRefs = [];
+      this.maximizedId = null;
+      if (layout.panes.length) layout.reset();
+    }
     this.tabsKey = key;
     this.tabsHydrated = false;
     this.layoutReady = false;
     this.pendingTabs = [];
+    this.pendingClosed.clear();
+    this.pendingSplits.clear();
     layout.bindKey(key);
   }
 
@@ -709,14 +715,10 @@ class WorkspaceStore {
    *  id, or `SCRATCH_WORKSPACE_ID` with no workspace selected). Runs after
    *  {@link refreshSessions} so only ids that still exist survive. */
   private restoreLayout(key: string): void {
-    // Pin the tabs key here, exactly like `layout.restore(key)` pins `wsKey`:
-    // `select()` sets `currentId` and then AWAITS `refreshSessions`, so a
-    // `persistTabs()` in between (a `session_removed` event → `closeTab`) would
-    // otherwise write the OLD workspace's tabs under the NEW id.
     this.tabsKey = key;
     const refs = parseTabRefs(lsGet(winKey(LS_TABS + key)));
     // Keep live sessions, threads and the DB-Explorer pane sentinel (it has no session row).
-    const valid = refs.filter((t) => this.tabbable(t));
+    const valid = refs.filter((t) => !this.pendingClosed.has(t.id) && (this.tabbable(t) || this.unknownPins.has(t.id)));
     // Tabs opened while this key was still un-hydrated (see {@link bindTabsKey})
     // are appended — the route→store effect's session must survive the restore.
     const pendingAll = this.pendingTabs.filter((t) => !valid.some((v) => v.id === t.id));
@@ -727,11 +729,16 @@ class WorkspaceStore {
     this.pendingTabs = [];
     this.tabsHydrated = true;
     this.tabRefs = [...valid, ...pending];
-    if (pending.length > 0) this.persistTabs();
+    if (pending.length || this.pendingClosed.size) this.persistTabs();
+    this.pendingClosed.clear();
     // Restore the split layout persisted alongside the tabs (v2 tree, or a v1
     // {panes, axis} payload migrated through the old window fractions).
     const open = new Set(this.openTabs);
     layout.restore(key, (ref) => open.has(ref.id), this.tabRefs[0] ?? null);
+    for (const { ref, focus } of this.pendingSplits.values()) {
+      if (open.has(ref.id) && (focus || layout.panes.length < MAX_PANES)) layout.addBeside(ref, { focus });
+    }
+    this.pendingSplits.clear();
     this.layoutReady = true;
   }
 
@@ -759,11 +766,13 @@ class WorkspaceStore {
       this.sessionsTrailing ??= this.sessionsInFlight
         .catch(() => {})
         .then(() => {
+          if (this.sessionsInFlightKey !== key) return;
           this.sessionsTrailing = null;
           return this.refreshSessions(opts);
         });
       return this.sessionsTrailing;
     }
+    this.sessionsTrailing = null;
     this.sessionsInFlightKey = key;
     const run: Promise<void> = this.loadSessions(opts).finally(() => {
       if (this.sessionsInFlight === run) this.sessionsInFlight = null;
@@ -778,7 +787,7 @@ class WorkspaceStore {
     // Ref-counted: two mounted panels asking for the same source share it.
     const fresh = sources.filter((src) => !this.extraSources.has(src));
     for (const src of sources) this.extraSources.set(src, (this.extraSources.get(src) ?? 0) + 1);
-    if (fresh.length > 0 && this.layoutReady) void this.refreshSessions().catch(() => {});
+    if (fresh.length > 0 && (this.layoutReady || this.sessionsLoading)) void this.refreshSessions().catch(() => {});
     let released = false;
     return () => {
       if (released) return;
@@ -796,25 +805,32 @@ class WorkspaceStore {
    *  background agent opened from its panel, a notification, a handover
    *  source. Deduped per id; null when missing / not visible. */
   ensureSession(id: Id): Promise<Session | null> {
+    return this.readSession(id).catch(() => null);
+  }
+
+  private readSession(id: Id): Promise<Session | null> {
     const have = this.sessionById.get(id);
     if (have) return Promise.resolve(have);
     const inflight = this.ensuring.get(id);
-    if (inflight) return inflight;
     const selection = this.selectionGeneration;
+    if (inflight?.selection === selection) return inflight.promise;
+    const updates: SessionUpdates = new Map();
     const p = api
       .get<Session[]>(`/sessions?ids=${encodeURIComponent(id)}`)
       .then((rows) => {
-        const s = rows.find((r) => r.id === id) ?? null;
-        if (!s || selection !== this.selectionGeneration) return s;
+        if (selection !== this.selectionGeneration) return null;
+        const s = replaySessionChanges(rows, updates, () => true).find((r) => r.id === id) ?? null;
+        if (!s) return null;
         if (this.belongsHere(s.workspace_id) && visibleOnThisDevice(s) && !this.sessionById.has(id)) {
+          // The ongoing list took its pinned ids before this panel opened.
+          if (!s.archived && !isShownKind(s)) this.recordListUpdate(id, s);
           this.sessions = [...this.sessions, s];
           if (!(s.id in this.statusMap)) this.statusMap[s.id] = s.status;
         }
         return s;
       })
-      .catch(() => null)
-      .finally(() => this.ensuring.delete(id));
-    this.ensuring.set(id, p);
+      .finally(() => { if (this.ensuring.get(id)?.updates === updates) this.ensuring.delete(id); });
+    this.ensuring.set(id, { promise: p, updates, selection });
     return p;
   }
 
@@ -829,6 +845,7 @@ class WorkspaceStore {
 
   private resetArchived(): void {
     ++this.archivedGeneration;
+    this.archiveUpdates = null;
     this.archivedSessions = [];
     this.archivedLoaded = false;
     this.archivedPages = 0;
@@ -845,6 +862,8 @@ class WorkspaceStore {
   async loadArchived(more = false): Promise<void> {
     if (this.archivedLoading || (more && !this.archivedHasMore) || (!more && this.archivedLoaded)) return;
     const generation = this.archivedGeneration;
+    const updates: SessionUpdates = new Map();
+    this.archiveUpdates = updates;
     const scopes = [this.currentId, SCRATCH_WORKSPACE_ID].filter((w, i, a): w is Id => !!w && a.indexOf(w) === i);
     const todo = scopes.filter((w) => !more || this.archivedCursor[w] != null);
     this.archivedLoading = true;
@@ -872,18 +891,18 @@ class WorkspaceStore {
           next.push(s);
         }
       }
-      next.sort((a, b) => b.created_at.localeCompare(a.created_at));
-      this.archivedSessions = next;
+      const archived = replaySessionChanges(next, updates, s => s.archived && this.belongsHere(s.workspace_id) && visibleOnThisDevice(s));
+      this.archivedSessions = archived.sort((a, b) => b.created_at.localeCompare(a.created_at));
       this.archivedLoaded = true;
       this.archivedPages++;
       this.archivedHasMore = scopes.some((w) => this.archivedCursor[w] != null);
-      if (next.length > 0) this.hasArchived = true;
+      this.hasArchived = this.archivedKnown = archived.length > 0 || this.archivedHasMore;
     } catch (error) {
       if (generation !== this.archivedGeneration) return;
       this.archivedError = loadErrorText(error);
       throw error;
     } finally {
-      if (generation === this.archivedGeneration) this.archivedLoading = false;
+      if (generation === this.archivedGeneration) { this.archivedLoading = false; this.archiveUpdates = null; }
     }
   }
 
@@ -925,17 +944,9 @@ class WorkspaceStore {
     this.sessionsLoading = true;
     this.sessionsError = null;
     try {
-      // The current workspace's sessions (when one is selected) plus the
-      // scratch workspace's — always, best-effort (a daemon without the
-      // scratch row answers 403, which leaves workspace-less sessions empty
-      // and everything else unchanged). Deduped by id defensively.
-      //
-      // ONLY the rows the sidebar shows (F1): live connections, foreground
-      // agents and channel tickets (+ sources a mounted panel asked for). A
-      // main workspace with 1.9 k hidden review agents used to ship ~1.2 MB
-      // per refresh. Open tabs / panes and live background rows ride along by
-      // id (in parallel), and anything else is fetched on demand
-      // ({@link ensureSession}). Archived rows load lazily ({@link loadArchived}).
+      // The shown list includes foreground agents, channels, connections and
+      // requested background sources. Tabs, panes and live background sessions
+      // are fetched by id in parallel. Archive history is lazy.
       const q = shownListQuery(this.extraSources.keys());
       // Not once rows are known (G7, which also covers R4's "once per selection"
       // for any workspace that has archived rows); "none yet" is re-asked so an
@@ -961,7 +972,13 @@ class WorkspaceStore {
         boot ? boot.own : wsId ? api.get<Session[]>(`/workspaces/${wsId}/sessions${q}`) : Promise.resolve([]),
         boot
           ? boot.scratch
-          : api.get<Session[]>(`/workspaces/${SCRATCH_WORKSPACE_ID}/sessions${q}`).catch(() => [] as Session[]),
+          : api.get<Session[]>(`/workspaces/${SCRATCH_WORKSPACE_ID}/sessions${q}`).catch((error) => {
+              if (!wsId && error?.status !== 403) throw error;
+              // A transient scratch outage says nothing about previously listed sessions.
+              return error instanceof TypeError || error?.status >= 500
+                ? this.sessions.filter(s => s.workspace_id === SCRATCH_WORKSPACE_ID && isShownKind(s) && !s.archived)
+                : [];
+            }),
         Promise.all(
           idChunks(this.pinnedIds()).map((chunk) =>
             api
@@ -986,33 +1003,23 @@ class WorkspaceStore {
         all.push(s);
       }
       this.hasArchived = this.archivedKnown || this.archivedSessions.length > 0;
-      // Once a page is loaded the section knows on its own; until then a
-      // 1-row probe decides whether the folded header shows at all; archiving
-      // here flips `hasArchived` locally. Off the boot path (idle): it only
-      // gates a folded header, and on a cold boot its two requests went out
-      // before first paint (desktop-boot-perf's request budget).
+      // Defer the folded header probe until after first paint.
       if (probeArchived) {
         whenIdle(() => {
           if (!current()) return;
           void Promise.all([...(wsId ? [probe(wsId)] : []), probe(SCRATCH_WORKSPACE_ID)]).then((r) => {
-            if (!current() || !r.some(Boolean)) return;
+            if (!current() || this.archivedLoaded || !r.some(Boolean)) return;
             this.archivedKnown = true;
             this.hasArchived = true;
           });
         }, 2000, 'read');
       }
-      // Background engine sessions that ARE here (open tabs, live ones this
-      // document saw created, `includeSources` panels) stay in `this.sessions`
-      // so their owning panels can look them up / open them; every
-      // user-facing list still filters them via `isForeground` — one shared
-      // blacklist (`BACKGROUND_SOURCES`) rather than per-list drift.
-      // Per-device session isolation (opt-in, default off): show only sessions
-      // this device started. When off, leave the list unchanged so every device
-      // sees every session. Drives tabs/Navigator/agents list consistently since
-      // they all derive from `this.sessions`. The setter re-runs this so flips
-      // apply live.
-      this.sessions = this.adoptSnapshot(all.filter(visibleOnThisDevice), updates, unknown);
+      // Filter by device at admission, including pinned rows. Background
+      // engine sessions stay available to their owning panels.
+      this.sessions = this.adoptSnapshot(all.filter(visibleOnThisDevice), updates, s => this.belongsHere(s.workspace_id), unknown);
       this.pruneStatusMap();
+      for (const [id, change] of updates) if (change === null || 'id' in change) unknown.delete(id);
+      this.unknownPins = unknown;
       if (opts.reconcile !== false) this.reconcileTabs(unknown);
     } catch (e) {
       if (current()) this.sessionsError = loadErrorText(e);
@@ -1038,10 +1045,7 @@ class WorkspaceStore {
     if (layout.panes.length === 0 && tabs.length > 0) layout.setFocusedSession(tabs[0]);
   }
 
-  /** Storage-key suffix for the open tabs: whatever {@link restoreLayout} last
-   *  restored — the current workspace, or the scratch id when none is selected
-   *  (workspace-less sessions still keep their tabs). NOT derived from
-   *  `currentId`: it must not move until the new workspace's tabs are loaded. */
+  /** Workspace or scratch key, bound before the corresponding list read. */
   private tabsKey: string = SCRATCH_WORKSPACE_ID;
   /** Mirrors the layout store's own gate: false between {@link bindTabsKey} and
    *  the {@link restoreLayout} that reads the key. */
@@ -1052,6 +1056,9 @@ class WorkspaceStore {
   layoutReady = $state(false);
   /** Tabs opened during that window, replayed by {@link restoreLayout}. */
   private pendingTabs: PaneRef[] = [];
+  private unknownPins = new Set<Id>();
+  private pendingClosed = new Set<Id>();
+  private pendingSplits = new Map<Id, { ref: PaneRef; focus: boolean }>();
 
   private persistTabs(): void {
     if (!this.tabsHydrated) return;
@@ -1145,19 +1152,52 @@ class WorkspaceStore {
   /** Best agent session to receive injected input: the focused pane if it's an
    *  agent, else the most-recently-active agent in this workspace (or null). */
   get targetAgentId(): Id | null {
-    const active = this.activeSessionId;
-    const cur = active ? this.sessions.find((s) => s.id === active) : null;
-    if (cur && cur.kind === 'agent' && !cur.archived) return cur.id;
-    const agents = this.sessions.filter((s) => !s.archived && s.kind === 'agent');
-    return agents.length ? agents[agents.length - 1].id : null;
+    let recent: Session | undefined;
+    for (const s of this.plainAgentSessions) {
+      if (s.workspace_id !== this.currentId || (this.statusMap[s.id] ?? s.status) === 'exited') continue;
+      if (s.id === this.activeSessionId) return s.id;
+      if (!recent || Date.parse(s.last_active_at) > Date.parse(recent.last_active_at)) recent = s;
+    }
+    return recent?.id ?? null;
+  }
+
+  /** Lifecycle POSTs can return an old row after a status, rename or removal.
+   * Capture only events received during the request, including for a new id
+   * that we don't know until the launch returns. */
+  private lifecycleUpdates = new Set<SessionUpdates>();
+  private async lifecycle(request: Promise<Session>, archived = false): Promise<Session> {
+    const token = getToken();
+    const updates: SessionUpdates = new Map();
+    this.lifecycleUpdates.add(updates);
+    try {
+      const session = await request;
+      const change = updates.get(session.id);
+      if (token !== getToken() || change === null || (change && 'id' in change && change.archived !== archived))
+        throw new SupersededSession('The session is no longer available.');
+      return change ? { ...session, ...change } : session;
+    } finally {
+      this.lifecycleUpdates.delete(updates);
+    }
+  }
+
+  private grouped(s: Session): boolean {
+    return (this.allWorkspaces || this.otherWsWanted > 0) && s.kind === 'agent' && isForeground(s)
+      && (!this.removedWorkspaces.has(s.workspace_id) || this.workspaces.some(w => w.id === s.workspace_id));
+  }
+
+  private rememberCreated(s: Session, fromEvent = false): void {
+    this.statusMap[s.id] ??= s.status;
+    const existing = this.getAnySession(s.id);
+    const row = { ...(existing ?? s), status: this.statusMap[s.id] };
+    this.recordListUpdate(s.id, row);
+    if (existing || (fromEvent && !visibleOnThisDevice(row))) return;
+    if (this.belongsHere(row.workspace_id)) this.sessions = [...this.sessions, row];
+    else if (this.grouped(row)) this.otherWsSessions = [...this.otherWsSessions, row];
   }
 
   /** Add a freshly created session object and navigate to it. */
   addSession(s: Session): void {
-    if (this.belongsHere(s.workspace_id) && !this.sessionById.has(s.id)) {
-      this.sessions = [...this.sessions, s];
-    }
-    this.statusMap[s.id] = s.status;
+    this.rememberCreated(s);
     if (this.belongsHere(s.workspace_id)) this.navigateToSession(s.id);
   }
 
@@ -1170,50 +1210,26 @@ class WorkspaceStore {
     return target;
   }
 
-  /**
-   * Like {@link createSession} but does NOT route to the new session — for
-   * hosts that embed the session where they are (the Browser page's agent
-   * dock) and must stay put. Same device stamp + list/status bookkeeping.
-   * `opts.scratch` starts a workspace-less session (scratch workspace).
-   */
+  /** Create a device-stamped session without navigating away from its host. */
   async createSessionQuiet(req: CreateSessionReq, opts?: { scratch?: boolean }): Promise<Session> {
     const target = this.createTarget(opts);
     const stamped: CreateSessionReq = {
       ...req,
       meta: { ...(req.meta ?? {}), client_id: clientId() },
     };
-    const s = await api.post<Session>(`/workspaces/${target}/sessions`, stamped);
-    if (this.belongsHere(s.workspace_id) && !this.sessionById.has(s.id)) {
-      this.sessions = [...this.sessions, s];
-    }
-    this.statusMap[s.id] = s.status;
+    const s = await this.lifecycle(api.post<Session>(`/workspaces/${target}/sessions`, stamped));
+    this.rememberCreated(s);
     return s;
   }
 
   async createSession(req: CreateSessionReq, opts?: { scratch?: boolean }): Promise<Session> {
-    const target = this.createTarget(opts);
-    // Stamp the device that started this session (preserving any caller meta,
-    // e.g. {origin:'manual'}) so the opt-in per-device isolation filter can
-    // recognize its own sessions.
-    const stamped: CreateSessionReq = {
-      ...req,
-      meta: { ...(req.meta ?? {}), client_id: clientId() },
-    };
-    const s = await api.post<Session>(`/workspaces/${target}/sessions`, stamped);
-    this.addSession(s);
+    const s = await this.createSessionQuiet(req, opts);
+    if (this.belongsHere(s.workspace_id)) this.navigateToSession(s.id);
     return s;
   }
 
-  /**
-   * Start an agent session WITH an opening prompt (`POST …/sessions/open`): the
-   * daemon waits for the CLI to be ready (trust dialog / cold start), pastes
-   * the prompt, verifies the echo and presses Enter — no client-side timer
-   * racing the spawn (A6). Always stamps `meta.work = {origin: 'manual'}`: the
-   * route otherwise marks the session a delegation, which makes it
-   * engine-owned (5-minute idle grace, hidden from foreground counts). Same
-   * device stamp + list/status bookkeeping as {@link createSessionQuiet};
-   * `opts.route` also navigates to it like {@link createSession}.
-   */
+  /** The daemon queues prompt handoff after CLI readiness.
+   * Stamp manual origin so the engine won't reap the session as delegated. */
   async openSessionWithPrompt(
     req: OpenAgentSessionReq,
     opts?: { scratch?: boolean; route?: boolean },
@@ -1223,15 +1239,9 @@ class WorkspaceStore {
       ...req,
       meta: { ...(req.meta ?? {}), client_id: clientId(), work: { origin: 'manual' } },
     };
-    const { session: s } = await api.post<OpenAgentSessionResp>(`/workspaces/${target}/sessions/open`, body);
-    if (opts?.route) {
-      this.addSession(s);
-    } else {
-      if (this.belongsHere(s.workspace_id) && !this.sessionById.has(s.id)) {
-        this.sessions = [...this.sessions, s];
-      }
-      this.statusMap[s.id] = s.status;
-    }
+    const s = await this.lifecycle(api.post<OpenAgentSessionResp>(`/workspaces/${target}/sessions/open`, body).then(r => r.session));
+    if (opts?.route) this.addSession(s);
+    else this.rememberCreated(s);
     return s;
   }
 
@@ -1240,13 +1250,16 @@ class WorkspaceStore {
    * switch to it. The creator becomes its admin, so we add it locally as such.
    */
   async createWorkspace(name: string, rootPath: string): Promise<WorkspaceWithRole> {
+    const selection = this.workspaceSelectionRequest;
+    const token = getToken();
     const w = await api.post<Workspace>('/workspaces', {
       name: name.trim(),
       root_path: rootPath.trim(),
     });
+    if (token !== getToken()) throw new Error('Your account changed while creating the workspace.');
     const withRole: WorkspaceWithRole = { ...w, my_role: 'admin' };
-    this.workspaces = [...this.workspaces, withRole];
-    await this.select(w.id);
+    this.workspaces = [...this.workspaces.filter(x => x.id !== w.id), withRole];
+    if (selection === this.workspaceSelectionRequest) await this.select(w.id);
     return withRole;
   }
 
@@ -1256,7 +1269,9 @@ class WorkspaceStore {
     patch: { name?: string; root_path?: string },
   ): Promise<void> {
     const w = await api.patch<Workspace>(`/workspaces/${id}`, patch);
-    this.workspaces = this.workspaces.map((x) => (x.id === id ? { ...x, ...w } : x));
+    this.workspaces = this.workspaces.map(x => x.id !== id ? x : { ...x,
+      ...(patch.name !== undefined && { name: w.name }), ...(patch.root_path !== undefined && { root_path: w.root_path }),
+    });
   }
 
   /** Archive (soft-delete) a workspace: it leaves the sidebar; its sessions and
@@ -1267,12 +1282,12 @@ class WorkspaceStore {
       const decision = this.maySelectWorkspace(null);
       if (decision !== true && !(await decision)) return false;
     }
-    const generation = this.selectionGeneration;
     await api.del(`/workspaces/${id}`);
+    this.removedWorkspaces.add(id);
     this.workspaces = this.workspaces.filter((x) => x.id !== id);
     this.otherWsSessions = this.otherWsSessions.filter((s) => s.workspace_id !== id);
-    // A switch that completed during DELETE owns the current context.
-    if (this.currentId === id && generation === this.selectionGeneration) {
+    // Follow a newer selection unless it too names the removed workspace.
+    if (this.currentId === id) {
       const next = this.workspaces[0];
       if (next) await this.selectApproved(next.id);
       else await this.selectNoneApproved();
@@ -1283,13 +1298,18 @@ class WorkspaceStore {
   /** Remove the tab (local bookkeeping only — the session keeps running).
    *  For user-facing close gestures use {@link requestCloseTab}, which adds the
    *  live-session confirm / archive-instead flow in front of this. */
-  closeTab(id: Id): void {
+  closeTab(id: Id, remember = true): void {
     const closedIdx = this.openTabs.indexOf(id);
+    if (!this.tabsHydrated) {
+      this.pendingClosed.add(id);
+      this.pendingSplits.delete(id);
+      this.pendingTabs = this.pendingTabs.filter(t => t.id !== id);
+    }
     if (this.threadPanesSet.has(id)) this.closedThreads.add(id);
     this.tabRefs = this.tabRefs.filter((t) => t.id !== id);
     this.persistTabs();
     // Remember for ⌘⇧T "reopen closed tab" (close is non-destructive).
-    this.recentlyClosed = [...this.recentlyClosed.filter((t) => t !== id), id].slice(-10);
+    if (remember) this.recentlyClosed = [...this.recentlyClosed.filter((t) => t !== id), id].slice(-10);
     // Fall back to the closed tab's NEIGHBOR (the one that slid into its slot,
     // else the new last tab) — matching every mainstream tabbed UI, instead of
     // jumping to the far end of the strip.
@@ -1319,18 +1339,20 @@ class WorkspaceStore {
    * The DB pane and already-archived rows just close.
    */
   async requestCloseTab(id: Id): Promise<void> {
-    const action = await this.resolveCloseAction([id]);
-    if (action === null) return;
-    await this.endSession(id, action);
+    await this.requestCloseTabs([id]);
   }
 
   /** Bulk variant (Close Others / Close to the Right / Close All): ONE dialog
    *  covering all sessions in the set — never N prompts. */
   async requestCloseTabs(ids: Id[]): Promise<void> {
     if (ids.length === 0) return;
-    const action = await this.resolveCloseAction(ids);
+    const ending = new Set(ids.filter(id => this.isEndable(id)));
+    const action = await this.resolveCloseAction([...ending]);
     if (action === null) return;
-    for (const id of ids) await this.endSession(id, action);
+    for (const id of new Set(ids)) {
+      // A pending tab may have loaded during confirmation or earlier requests.
+      if (ending.has(id) || !this.isEndable(id)) await this.endSession(id, action);
+    }
   }
 
   /** Apply a resolved close action to one id: end the session (archive or
@@ -1347,6 +1369,7 @@ class WorkspaceStore {
       else if (action === 'delete') await this.killSession(id);
       else await this.archiveSession(id);
     } catch (e) {
+      if (e instanceof SupersededSession) return;
       toastError(action === 'archive' ? 'Couldn’t archive the session' : 'Couldn’t delete the session', e);
       this.closeTab(id);
     }
@@ -1380,8 +1403,7 @@ class WorkspaceStore {
    *  one** session (Close others / to the right / all) always confirms once.
    *  Neither remembered choice asks about a working agent: archive keeps the
    *  conversation resumable and "Always delete" keeps its Undo window. */
-  private async resolveCloseAction(ids: Id[]): Promise<CloseAction | null> {
-    const ending = ids.filter((id) => this.isEndable(id));
+  private async resolveCloseAction(ending: Id[]): Promise<CloseAction | null> {
     if (ending.length === 0) return 'close';
     const n = ending.length;
     const many = n > 1;
@@ -1446,22 +1468,26 @@ class WorkspaceStore {
    *  reopened; one that is gone for good (deleted — {@link killSession} also
    *  drops it from the list) is skipped. */
   async reopenClosedTab(): Promise<void> {
+    const selection = this.selectionGeneration;
     while (this.recentlyClosed.length > 0) {
       const id = this.recentlyClosed[this.recentlyClosed.length - 1];
       this.recentlyClosed = this.recentlyClosed.slice(0, -1);
       if (this.closedThreads.delete(id)) this.openSession(id, 'thread');
-      if (id === DB_PANE_ID || this.sessionById.has(id) || this.threadPanesSet.has(id)) {
+      if (id === DB_PANE_ID || this.threadPanesSet.has(id)) {
         this.navigateToSession(id);
         return;
       }
-      const row = await this.ensureSession(id);
-      if (!row) continue; // deleted (or no longer visible) — try the next one
       try {
-        if (row.archived) await this.unarchiveSession(id);
-        if (row.workspace_id !== this.currentId && !this.belongsHere(row.workspace_id)) await this.openInWorkspace(row.workspace_id, id);
-        else this.navigateToSession(id);
+        const row = await this.readSession(id);
+        if (selection !== this.selectionGeneration) return;
+        if (!row || (!this.belongsHere(row.workspace_id) && !this.workspaces.some(w => w.id === row.workspace_id))) continue;
+        if (row.archived) await this.unarchiveAndOpen(id);
+        else if (this.belongsHere(row.workspace_id)) this.navigateToSession(id);
+        else await this.openInWorkspace(row.workspace_id, id);
         return;
       } catch (e) {
+        if (selection !== this.selectionGeneration) return;
+        if (!this.recentlyClosed.includes(id)) this.recentlyClosed = [...this.recentlyClosed, id].slice(-10);
         toastError('Couldn’t reopen the session', e);
         return;
       }
@@ -1470,8 +1496,11 @@ class WorkspaceStore {
 
   /** Undo an archive: bring the session back to the live list and open it. */
   async unarchiveAndOpen(id: Id): Promise<void> {
-    await this.unarchiveSession(id);
-    this.navigateToSession(id);
+    const selection = this.selectionGeneration;
+    const row = await this.unarchiveSession(id);
+    if (selection !== this.selectionGeneration) return;
+    if (this.belongsHere(row.workspace_id)) this.navigateToSession(id);
+    else if (this.workspaces.some(w => w.id === row.workspace_id)) await this.openInWorkspace(row.workspace_id, id);
   }
 
   /** Move tab `id` to `targetIndex` in `openTabs` and persist the order. */
@@ -1519,28 +1548,20 @@ class WorkspaceStore {
     if (layout.splitFocused(axis)) this.persistPanes();
   }
 
-  /**
-   * Open a session **beside** the current one(s): insert it as a new leaf next
-   * to the focused pane (respecting the MAX_PANES (15) cap) and focus it, so it
-   * sits side by side with the existing panes rather than replacing the active
-   * tab. Used to attach an opened connection terminal next to an agent.
-   *
-   * Returns `true` if it landed in a pane, or `false` when the cap is hit (the
-   * caller can surface a toast). Unlike `openSession`, this never replaces the
-   * focused pane — except when at the cap, where the focused pane is reused.
-   */
+  /** Focus or add a pane beside the focused one. At MAX_PANES the focused
+   *  leaf is reused and false tells the caller the cap was reached. */
   openInSplit(id: Id, kind: PaneKind = 'session'): boolean {
-    // Keep tab bookkeeping consistent (same as openSession).
+    const ref = { kind, id };
+    if (!this.tabsHydrated) this.pendingSplits.set(id, { ref, focus: true });
     if (!this.openTabsSet.has(id)) {
-      this.tabRefs = [...this.tabRefs, { kind, id }];
+      this.tabRefs = [...this.tabRefs, ref];
+      if (!this.tabsHydrated) this.pendingTabs.push(ref);
       this.persistTabs();
     }
-    // Panes only render side by side in the split (tabs) view; tiled view shows
-    // every session and ignores `panes`. Switch so the new pane is actually seen.
     if (this.viewMode !== 'tabs') this.setViewMode('tabs');
     this.maximizedId = null;
 
-    const ok = layout.addBeside({ kind, id }); // existing leaf → focus; at MAX_PANES → focused leaf reused + false
+    const ok = layout.addBeside(ref);
     this.persistPanes();
     return ok;
   }
@@ -1575,7 +1596,11 @@ class WorkspaceStore {
    * prunes any that never materialize; `session_created` events fill the rest in.
    */
   tileSessions(ids: Id[]): void {
-    const fresh = ids.filter((id) => !this.openTabs.includes(id));
+    const fresh = [...new Set(ids)].filter((id) => !this.openTabsSet.has(id));
+    if (!this.tabsHydrated) {
+      this.pendingTabs.push(...fresh.map(sessionRef));
+      for (const id of ids) if (!this.pendingSplits.has(id)) this.pendingSplits.set(id, { ref: sessionRef(id), focus: false });
+    }
     if (fresh.length > 0) {
       this.tabRefs = [...this.tabRefs, ...fresh.map(sessionRef)];
       this.persistTabs();
@@ -1625,19 +1650,27 @@ class WorkspaceStore {
 
   async killSession(id: Id): Promise<void> {
     await api.del(`/sessions/${id}`);
-    this.closeTab(id);
-    // Gone for good: ⌘⇧T / "Reopen closed tab" must not offer it.
-    this.recentlyClosed = this.recentlyClosed.filter((t) => t !== id);
-    this.sessions = this.sessions.filter((s) => s.id !== id);
-    this.otherWsSessions = this.otherWsSessions.filter((s) => s.id !== id);
-    this.dropArchived(id);
+    this.sessionRemoved(id);
+  }
+
+  private sessionRemoved(id: Id): void {
+    this.cancelPendingDelete(id);
+    this.recentlyClosed = this.recentlyClosed.filter(t => t !== id);
+    this.recordListUpdate(id, null);
     delete this.statusMap[id];
     this.forgetAttention(id);
+    delete this.unread[id];
+    this.dropArchived(id);
+    // By id, whatever workspace the event names: a tab or pane never outlives its session.
+    this.sessions = this.sessions.filter((s) => s.id !== id);
+    this.otherWsSessions = this.otherWsSessions.filter((s) => s.id !== id);
+    if (this.openTabs.includes(id) || layout.panes.includes(id)) this.closeTab(id, false);
   }
 
   private dropArchived(id: Id): void {
     if (this.archivedSessions.some((s) => s.id === id)) {
       this.archivedSessions = this.archivedSessions.filter((s) => s.id !== id);
+      if (this.archivedLoaded && !this.archivedHasMore && !this.archivedSessions.length) this.hasArchived = this.archivedKnown = false;
     }
   }
 
@@ -1653,6 +1686,7 @@ class WorkspaceStore {
 
   /** HTTP responses and events share the same idempotent membership update. */
   private applyArchiveState(s: Session): void {
+    this.recordListUpdate(s.id, s);
     this.pendingStatus.delete(s.id);
     // Back from the archive by any route: a pending "Always delete" must not
     // fire on the restored session (S13-301).
@@ -1660,17 +1694,18 @@ class WorkspaceStore {
     this.statusMap[s.id] = s.status;
     this.clearNeedsYou(s.id);
     if (s.archived) {
-      this.closeTab(s.id);
+      if (this.openTabsSet.has(s.id) || layout.panes.includes(s.id)) this.closeTab(s.id);
       if (this.belongsHere(s.workspace_id) && visibleOnThisDevice(s)) this.moveToArchived(s);
       else this.otherWsSessions = this.otherWsSessions.filter(x => x.id !== s.id);
       return;
     }
-    this.dropArchived(s.id);
-    this.archivedKnown = false;
-    this.hasArchived = this.archivedSessions.length > 0 || this.archivedHasMore || !this.archivedLoaded;
     if (!visibleOnThisDevice(s)) return;
-    if (this.belongsHere(s.workspace_id)) this.sessions = [...this.sessions.filter(x => x.id !== s.id), s];
-    else if (this.allWorkspaces && s.kind === 'agent' && isForeground(s))
+    if (this.belongsHere(s.workspace_id)) {
+      this.dropArchived(s.id);
+      this.archivedKnown = false;
+      if (this.archivedLoaded) this.hasArchived = this.archivedSessions.length > 0 || this.archivedHasMore;
+      this.sessions = [...this.sessions.filter(x => x.id !== s.id), s];
+    } else if (this.grouped(s))
       this.otherWsSessions = [...this.otherWsSessions.filter(x => x.id !== s.id), s];
   }
 
@@ -1680,7 +1715,7 @@ class WorkspaceStore {
     const failures: { title: string; cause: string }[] = [];
     for (const id of ids) {
       try {
-        const s = await api.post<Session>(`/sessions/${id}/archive`);
+        const s = await this.lifecycle(api.post<Session>(`/sessions/${id}/archive`), true);
         this.applyArchiveState(s);
       } catch (e) {
         failures.push({ title: this.bulkTitle(id), cause: loadErrorText(e) });
@@ -1715,17 +1750,15 @@ class WorkspaceStore {
 
   /** Archive: kill the PTY but keep the row + history in the Archived section. */
   async archiveSession(id: Id): Promise<void> {
-    const s = await api.post<Session>(`/sessions/${id}/archive`);
+    const s = await this.lifecycle(api.post<Session>(`/sessions/${id}/archive`), true);
     this.applyArchiveState(s);
     toasts.push('info', 'Session archived', s.title, 8000, {
       action: { label: 'Undo', run: () => this.unarchiveAndOpen(id) },
     });
   }
 
-  /** Pending "Always delete" closes: ids whose Undo toast is still up. The
-   *  toast's own expiry commits the delete (see {@link deleteWithUndo}); an
-   *  id leaving this set cancels it. */
-  private pendingDeletes = new Set<Id>();
+  /** A toast can commit only its own close, even after a restore and re-close. */
+  private pendingDeletes = new Map<Id, symbol>();
 
   /** Forget a pending "Always delete" — the session came back (Undo, ⌘⇧T,
    *  Archived ▸ Restore, another window's unarchive). Idempotent. */
@@ -1733,59 +1766,40 @@ class WorkspaceStore {
     this.pendingDeletes.delete(id);
   }
 
-  /**
-   * A remembered "Always delete" close (S13-01): no dialog, but not silently
-   * irreversible either. The session is ARCHIVED now (it stops, its tab
-   * closes, its history is kept) and permanently deleted only once the Undo
-   * toast has gone away (S13-301):
-   * - the delete hangs off the toast's `onClose`, not a parallel timer, so a
-   *   toast held open by hover/focus holds the delete too;
-   * - ANY way of bringing the session back cancels it — the toast's Undo,
-   *   ⌘⇧T, Archived ▸ Restore, or another window's unarchive all pass through
-   *   {@link applyArchiveState}, which calls {@link cancelPendingDelete};
-   * - before the DELETE the row is re-read and must still be archived, so a
-   *   restore this window never heard about still wins.
-   * If the window goes away inside the grace period, the session simply stays
-   * archived — the failure mode is "kept", never "lost".
-   */
+  /** Archive immediately. Only the Undo toast's expiry commits a delete
+   *  (hover/focus pauses it). Any restore cancels the pending close and
+   *  the final GET protects against a missed restore from another window. */
   async deleteWithUndo(id: Id, graceMs = DELETE_UNDO_MS): Promise<void> {
-    const s = await api.post<Session>(`/sessions/${id}/archive`);
+    const close = Symbol();
+    this.pendingDeletes.set(id, close);
+    const s = await this.lifecycle(api.post<Session>(`/sessions/${id}/archive`), true).catch(error => {
+      if (this.pendingDeletes.get(id) === close) this.cancelPendingDelete(id);
+      throw error;
+    });
+    if (this.pendingDeletes.get(id) !== close) return;
     this.applyArchiveState(s);
-    this.pendingDeletes.add(id);
     toasts.push('info', 'Session deleted', s.title, graceMs, {
       action: {
         label: 'Undo',
         run: async () => {
-          if (!this.pendingDeletes.has(id)) throw new Error('The session was already deleted.');
+          if (this.pendingDeletes.get(id) !== close) throw new Error('This undo has expired.');
           this.cancelPendingDelete(id);
           await this.unarchiveAndOpen(id);
         },
       },
       onClose: (reason) => {
-        if (reason !== 'action') void this.commitPendingDelete(id);
+        if (reason !== 'action') void this.commitPendingDelete(id, close);
       },
     });
   }
 
-  /** The deferred half of {@link deleteWithUndo}: delete only if the close is
-   *  still pending AND the server still has the row archived. */
-  private async commitPendingDelete(id: Id): Promise<void> {
-    if (!this.pendingDeletes.has(id)) return;
-    let row: Session;
-    try {
-      row = await api.get<Session>(`/sessions/${id}`);
-    } catch {
-      // Gone already, or unreadable: never DELETE blind — it stays archived.
-      this.pendingDeletes.delete(id);
-      return;
-    }
-    // Restored meanwhile (a cancel may also have landed during the read).
-    if (!row.archived || !this.pendingDeletes.has(id)) {
-      this.pendingDeletes.delete(id);
-      return;
-    }
+  private async commitPendingDelete(id: Id, close: symbol): Promise<void> {
+    if (this.pendingDeletes.get(id) !== close) return;
+    const row = await api.get<Session>(`/sessions/${id}`).catch(() => null);
+    // A restore and another close can both land while this read is pending.
+    if (this.pendingDeletes.get(id) !== close) return;
     this.pendingDeletes.delete(id);
-    await this.killSession(id).catch((e) => toastError('Couldn’t delete the session', e));
+    if (row?.archived) await this.killSession(id).catch((e) => toastError('Couldn’t delete the session', e));
   }
 
   /** User-facing archive (session menu, History, Classrooms' detention).
@@ -1817,30 +1831,34 @@ class WorkspaceStore {
     return true;
   }
 
-  async unarchiveSession(id: Id): Promise<void> {
-    const s = await api.post<Session>(`/sessions/${id}/unarchive`);
+  async unarchiveSession(id: Id): Promise<Session> {
+    this.cancelPendingDelete(id); // Restore wins even if its response outlasts the Undo window.
+    const s = await this.lifecycle(api.post<Session>(`/sessions/${id}/unarchive`));
     this.applyArchiveState(s);
+    return s;
   }
 
-  /** Bumped per session on every successful restart. The embedded Terminal
-   *  watches it to drop its exited overlay and reconnect to the respawned PTY
-   *  (the session id is unchanged, so this is the only signal). Kept here so
-   *  EVERY restart path — pane header, sidebar, ⌘K, native menu, directories
-   *  save — reconnects the terminal, not just the pane header's button. */
+  /** Bumped on every restart path so Terminal drops its exited overlay
+   *  and reconnects even though the PTY's session id stays unchanged. */
   restartNonces: Record<Id, number> = $state({});
 
-  /** Open/resume preserves an already-live process, even from a stale row. */
-  async resumeSession(id: Id): Promise<Session> {
-    const s = await api.post<Session>(`/sessions/${id}/resume`);
-    this.sessions = this.sessions.map((x) => (x.id === id ? s : x));
+  private async resumeProcess(id: Id, action: 'restart' | 'resume'): Promise<Session> {
+    const s = await this.lifecycle(api.post<Session>(`/sessions/${id}/${action}`));
+    this.pendingStatus.delete(id);
+    this.recordListUpdate(id, s);
+    this.patchSession(id, () => s);
     this.statusMap[id] = s.status;
     return s;
   }
 
+  /** Open/resume preserves an already-live process, even from a stale row. */
+  resumeSession(id: Id): Promise<Session> {
+    return this.resumeProcess(id, 'resume');
+  }
+
   async restartSession(id: Id, opts?: { quiet?: boolean }): Promise<void> {
-    const s = await api.post<Session>(`/sessions/${id}/restart`);
-    this.sessions = this.sessions.map((x) => (x.id === id ? s : x));
-    this.statusMap[id] = s.status;
+    const s = await this.resumeProcess(id, 'restart');
+    this.pendingModeRestart.delete(id);
     this.restartNonces[id] = (this.restartNonces[id] ?? 0) + 1;
     if (!opts?.quiet) toasts.info('Session restarted', s.title);
   }
@@ -1872,20 +1890,42 @@ class WorkspaceStore {
     );
   }
 
-  async renameSession(id: Id, title: string): Promise<void> {
-    const s = await api.patch<Session>(`/sessions/${id}`, { title });
-    this.sessions = this.sessions.map((x) => (x.id === id ? s : x));
-    this.otherWsSessions = this.otherWsSessions.map((x) => (x.id === id ? s : x));
+  private pendingEdits = new Map<string, symbol>();
+
+  /** PATCH returns the entire row. Commit only the edited fields, preserving
+   *  intervening status events, transient PTY fields and independent edits. */
+  private async saveEdit(id: Id, field: 'title' | 'meta', request: Promise<Session>): Promise<Session> {
+    const key = `${field}:${id}`;
+    const edit = Symbol();
+    this.pendingEdits.set(key, edit);
+    try {
+      const s = await request;
+      if (this.pendingEdits.get(key) === edit) {
+        const change = field === 'title' ? { title: s.title } : { meta: s.meta };
+        this.recordListUpdate(id, change);
+        this.patchSession(id, row => ({ ...row, ...change, ...(field === 'title' && s.meta?.title_source === 'user'
+          ? {meta: {...row.meta, title_source: 'user'}} : {}) }));
+      }
+      return s;
+    } finally {
+      if (this.pendingEdits.get(key) === edit) this.pendingEdits.delete(key);
+    }
   }
 
-  async updateSessionConfig(id: Id, metaPatch: Record<string, unknown>, opts?: { restartIfIdle?: boolean; toastTitle?: string }): Promise<Session> {
-    const choice = await respawnChoice(this.getSession(id), this.statusMap[id], opts?.restartIfIdle !== false, confirmer); if (choice === 'cancel') return this.getSession(id)!;
-    const updated = await api.patch<Session>(`/sessions/${id}`, { meta: metaPatch }); this.patchSession(id, () => updated);
+  async renameSession(id: Id, title: string): Promise<void> {
+    await this.saveEdit(id, 'title', api.patch<Session>(`/sessions/${id}`, { title }));
+  }
+
+  readonly pendingModeRestart = new Set<Id>(); // Saved CLI flags take effect only on respawn.
+  async updateSessionConfig(id: Id, metaPatch: Record<string, unknown>, opts?: { restartIfIdle?: boolean; toastTitle?: string }): Promise<RestartChoice> {
+    const choice = await respawnChoice(this.getSession(id), this.statusMap[id], opts?.restartIfIdle !== false, confirmer); if (choice === 'cancel') return choice;
+    const updated = await this.saveEdit(id, 'meta', api.patch<Session>(`/sessions/${id}`, { meta: metaPatch }));
+    if ('interaction_mode' in metaPatch) this.pendingModeRestart.add(id);
     const st = this.statusMap[id] ?? updated.status;
     const canRespawn = choice === 'restart' && opts?.restartIfIdle !== false && !updated.archived && updated.kind === 'agent' && updated.provider !== 'shell';
-    if (canRespawn && (st === 'running' || st === 'idle')) { await this.restartSession(id, { quiet: true }); if (opts?.toastTitle) toasts.info(opts.toastTitle); return this.getSession(id) ?? updated; }
-    if (opts?.toastTitle) toasts.info(opts.toastTitle, choice === 'save' ? 'Saved — applies to the next session' : canRespawn && st === 'working' ? 'Saved — restart session after this turn to apply new CLI flags' : undefined);
-    return updated;
+    if (canRespawn && (st === 'running' || st === 'idle')) { await this.restartSession(id, { quiet: true }); if (opts?.toastTitle) toasts.info(opts.toastTitle); return 'restart'; }
+    if (opts?.toastTitle) toasts.info('Settings saved', st === 'working' ? 'Restart after this turn to apply the change.' : 'The change applies on the next start.');
+    return 'save';
   }
 
   /** Patch one session in whichever list holds it; a list without it (or an
@@ -1895,6 +1935,8 @@ class WorkspaceStore {
     if (mine !== this.sessions) this.sessions = mine;
     const other = patchSessionIn(this.otherWsSessions, id, patch);
     if (other !== this.otherWsSessions) this.otherWsSessions = other;
+    const archived = patchSessionIn(this.archivedSessions, id, patch);
+    if (archived !== this.archivedSessions) this.archivedSessions = archived;
   }
 
   /** Drop an exited background row unless it came back to life or a tab,
@@ -2013,58 +2055,22 @@ class WorkspaceStore {
         }
         break;
       }
-      case 'session_created': {
-        const s = ev.session;
-        this.statusMap[s.id] = s.status;
-        // Another device's session under isolation: not ours to list.
-        if (!visibleOnThisDevice(s)) break;
-        if (this.belongsHere(s.workspace_id)) {
-          // Background rows too: WipPanel / CreatePr watch their draft agent
-          // appear here (exited ones leave again — `session_status`).
-          if (!this.sessionById.has(s.id)) this.sessions = [...this.sessions, s];
-        } else if (
-          this.allWorkspaces &&
-          // The grouped view renders foreground agents only (R2): background
-          // review/workflow agents of other workspaces never belonged here.
-          s.kind === 'agent' &&
-          isForeground(s) &&
-          !this.otherWsSessions.some((x) => x.id === s.id)
-        ) {
-          this.otherWsSessions = [...this.otherWsSessions, s];
-        }
+      case 'session_created':
+        this.rememberCreated(ev.session, true);
         break;
-      }
       case 'session_meta_updated': {
-        // Replace the cached session's meta in place (e.g. live handover flags).
-        // Mirrors session_renamed: BOTH lists, so cross-workspace sidebar rows
-        // (issue chips, handover flags) don't go stale.
+        this.recordListUpdate(ev.session_id, { meta: ev.meta });
         this.patchSession(ev.session_id, (s) => ({ ...s, meta: ev.meta }));
         break;
       }
       case 'session_renamed': {
-        // A session's title changed — user PATCH or the background auto-namer
-        // adopting the CLI's own session title. `session_meta_updated` only
-        // carries meta, so this is the only event that refreshes `title` live;
-        // pane header and sidebar re-render off `session.title` reactively.
+        this.recordListUpdate(ev.session_id, { title: ev.title });
         this.patchSession(ev.session_id, (s) => (s.title === ev.title ? s : { ...s, title: ev.title }));
         break;
       }
-      case 'session_removed': {
-        this.recordListUpdate(ev.session_id, null);
-        delete this.statusMap[ev.session_id];
-        this.forgetAttention(ev.session_id);
-        if (this.unread[ev.session_id]) {
-          const next = { ...this.unread };
-          delete next[ev.session_id];
-          this.unread = next;
-        }
-        this.dropArchived(ev.session_id);
-        // By id, whatever workspace the event names: a tab or pane never outlives its session.
-        if (this.sessionById.has(ev.session_id)) this.sessions = this.sessions.filter((s) => s.id !== ev.session_id);
-        this.otherWsSessions = this.otherWsSessions.filter((s) => s.id !== ev.session_id);
-        if (this.openTabs.includes(ev.session_id) || layout.panes.includes(ev.session_id)) this.closeTab(ev.session_id);
+      case 'session_removed':
+        this.sessionRemoved(ev.session_id);
         break;
-      }
       case 'notice': {
         // The side-by-side pane gets the same event stream: the main window
         // toasts it once.
@@ -2077,30 +2083,20 @@ class WorkspaceStore {
   }
 
   async attachIssue(sessionId: Id, issue: AttachedIssue): Promise<void> {
-    const s = await api.patch<Session>(`/sessions/${sessionId}`, { meta: { issue } });
-    this.sessions = this.sessions.map((x) => (x.id === sessionId ? s : x));
+    await this.updateSessionMeta(sessionId, { issue });
   }
 
   async detachIssue(sessionId: Id): Promise<void> {
-    const s = await api.patch<Session>(`/sessions/${sessionId}`, { meta: { issue: null } });
-    this.sessions = this.sessions.map((x) => (x.id === sessionId ? s : x));
+    await this.updateSessionMeta(sessionId, { issue: null });
   }
 
   async attachProductStory(sessionId: Id, storyId: Id): Promise<void> {
-    const s = await api.post<Session>(`/sessions/${sessionId}/attach-product`, {
-      story_id: storyId,
-    });
-    this.sessions = this.sessions.map((x) => (x.id === sessionId ? s : x));
+    await this.saveEdit(sessionId, 'meta', api.post<Session>(`/sessions/${sessionId}/attach-product`, { story_id: storyId }));
   }
 
-  /**
-   * Shallow-merge a patch into a session's `meta` (server-side merge), then sync
-   * the returned session locally. Use for e.g. `{ extra_dirs }`. Does not restart
-   * — launch-time meta (like `--add-dir`) only takes effect on the next restart.
-   */
+  /** Shallow-merge session metadata. Launch-time options apply on the next restart. */
   async updateSessionMeta(sessionId: Id, patch: Record<string, unknown>): Promise<void> {
-    const s = await api.patch<Session>(`/sessions/${sessionId}`, { meta: patch });
-    this.sessions = this.sessions.map((x) => (x.id === sessionId ? s : x));
+    await this.saveEdit(sessionId, 'meta', api.patch<Session>(`/sessions/${sessionId}`, { meta: patch }));
   }
 
   private settingsWrites = new Map<Id, Promise<void>>();
@@ -2114,7 +2110,7 @@ class WorkspaceStore {
       if (token !== getToken()) throw new Error('Identity changed; retry saving workspace settings.');
       const updated = await api.patch<Workspace>(`/workspaces/${wsId}`, { settings_patch: patch });
       if (token !== getToken()) return;
-      this.workspaces = this.workspaces.map(w => w.id === updated.id ? { ...w, ...updated } : w);
+      this.workspaces = this.workspaces.map(w => w.id === updated.id ? { ...w, settings: updated.settings } : w);
     });
     this.settingsWrites.set(wsId, write);
     const cleanup = () => { if (this.settingsWrites.get(wsId) === write) this.settingsWrites.delete(wsId); };

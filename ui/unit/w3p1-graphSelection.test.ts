@@ -253,3 +253,21 @@ test('G-546: paging keys move a viewport at a time, Home/End reach the ends, oth
   for (let i = 0; i < 20; i++) at = vp.keyTarget('PageDown', at)!;
   assert.ok(at >= 299, String(at));
 });
+
+test('a direct pick supersedes a branch jump waiting for the phone graph to mount', async () => {
+  const { sel, commits, log } = selection({ mobile: true });
+  const pending = sel.selectBranchRow({ name: 'topic', sha: 's4' });
+  sel.selectCommit(commits[8]);
+  await pending;
+  await Promise.resolve();
+  assert.equal(sel.selectedSha, 's8');
+  assert.ok(!log.includes('scroll s4'));
+});
+
+test('a deliberate jump to the landing HEAD opens the full diff', async () => {
+  const { sel, commits } = selection();
+  sel.selectCommit(commits[0], { landing: true });
+  await sel.revealSha('s0', 'HEAD');
+  assert.equal(sel.summaryOnly, false);
+  assert.equal(sel.selectedSha, 's0');
+});

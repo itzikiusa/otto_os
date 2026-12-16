@@ -97,7 +97,7 @@
   // replaced wholesale on every peek or tail tick.
   let result = $state.raw<BrokersConsumeResp | null>(null);
   let peekError = $state<string | null>(null);
-  let failedPeekArgs = $state<{ preview: boolean; startOffsets?: { partition: number; offset: number }[] } | null>(null);
+  let failedPeekArgs = $state.raw<ConsumeReq | null>(null);
   let selected = $state.raw<KafkaMessage | null>(null);
   type InspectorView = 'pretty' | 'tree' | 'raw' | 'hex';
   let viewMode = $state<InspectorView>('pretty');
@@ -198,7 +198,7 @@
     ),
   );
   /** The request behind `result` (exports re-read it in full when previews were cut). */
-  let lastReq: ConsumeReq | null = null;
+  let lastReq = $state.raw<ConsumeReq | null>(null);
   /** Full-value fetch for a selected message whose list preview was truncated. */
   let fullLoading = $state(false);
   let fullErr = $state<string | null>(null);
@@ -559,17 +559,21 @@
   let cfgValue = $state('');
   let cfgSaving = $state(false);
 
+  let detailSeq = 0, configSeq = 0;
   /** `keep` refreshes in place (after a produce) instead of blanking the
    *  header counts, the partitions table and the partition pickers. */
   function loadDetail(keep = false) {
+    const seq = ++detailSeq, config = configSeq;
     if (!keep) detail = null;
     detailErr = null;
     detailLoading = true;
     void api
       .get<TopicDetail>(`/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}`)
-      .then((d) => (detail = d))
-      .catch((e) => (detailErr = loadErrorText(e)))
-      .finally(() => (detailLoading = false));
+      .then((d) => {
+        if (seq === detailSeq) detail = config !== configSeq && detail ? { ...d, configs: detail.configs } : d;
+      })
+      .catch((e) => { if (seq === detailSeq) detailErr = loadErrorText(e); })
+      .finally(() => { if (seq === detailSeq) detailLoading = false; });
   }
 
   let openingPeek: Promise<void> | null = null;
@@ -607,10 +611,7 @@
     }
   });
 
-  // Incremental live-tail: on each tick, request only messages past the max
-  // offset seen per partition (forward consume). New messages are appended to
-  // the existing result (or buffered while paused); the ring buffer is capped
-  // at TAIL_CAP so memory is bounded.
+  // Each tick appends past each partition cursor, buffering while paused.
   $effect(() => {
     if (!autoPoll) {
       tailPaused = false;
@@ -691,7 +692,7 @@
       for (const p of partitions) {
         const latestExisting = (resume?.get(p.partition) ?? p.high) - 1;
         const prev = tailOffsets.get(p.partition) ?? -1;
-        if (latestExisting > prev) tailOffsets.set(p.partition, latestExisting);
+        if (!tailOffsets.has(p.partition) || latestExisting > prev) tailOffsets.set(p.partition, latestExisting);
       }
     }
     // Trigger reactivity: reassign the map reference.
@@ -703,28 +704,15 @@
     return msgs.length > TAIL_CAP ? msgs.slice(msgs.length - TAIL_CAP) : msgs;
   }
 
-  /**
-   * Consume messages.
-   *
-   * When `incremental` is true and tailOffsets has entries, issue per-partition
-   * requests from (maxOffset + 1) and append new messages instead of replacing,
-   * preserving the applied key/value filters.
-   */
+  /** Append from each partition cursor using the filters of the last successful Peek. */
   async function consumeWithTail(incremental: boolean) {
+    if (consuming) return;
     const { signal } = reads;
     const scope = consumeUrl();
     const active = () => !signal.aborted && scope === consumeUrl();
     const covered = tailCoversSelection(partition, tailOffsets, tailSeededPartition, detail?.partitions);
 
-    if (!incremental || tailOffsets.size === 0) {
-      // Seed pass: normal peek, then seed offsets from what comes back (including high watermarks so filtered empty seeds still establish cursors).
-      await consume();
-      if (active() && result && !tailError) {
-        tailSeededPartition = partition;
-        updateTailOffsets(result.messages, result.partitions, !result.truncated && !result.scan_capped && !result.next_offsets?.length);
-      }
-      return;
-    }
+    if (!incremental || tailOffsets.size === 0) return consume();
     if (!covered) return;
 
     // Incremental pass: ONE request for every partition with a known cursor,
@@ -737,13 +725,13 @@
         return cursor === undefined ? [] : [{ partition: p, offset: cursor + 1 }];
       });
       if (starts.length === 0) return;
-      const appliedKeyFilter = lastReq?.key_filter ?? (keyFilter.trim() || null);
-      const appliedValueFilter = lastReq?.value_filter ?? (valueFilter.trim() || null);
+      const appliedKeyFilter = lastReq ? lastReq.key_filter : (keyFilter.trim() || null);
+      const appliedValueFilter = lastReq ? lastReq.value_filter : (valueFilter.trim() || null);
       const reqLimit = Math.min(5000, 50 * starts.length);
       const req: ConsumeReq = {
         start_offsets: starts,
         limit: reqLimit,
-        decode,
+        decode: lastReq?.decode ?? decode,
         preview: true,
         key_filter: appliedKeyFilter,
         value_filter: appliedValueFilter,
@@ -753,12 +741,12 @@
       try {
         r = await readMessages(req, signal);
       } catch (e) {
-        if (!active()) return;
+        if (!active() || !autoPoll) return;
         tailError = loadErrorText(e);
         tailAdded = 0;
         return; // Preserve the last good buffer; polling retries automatically.
       }
-      if (!active()) return;
+      if (!active() || !autoPoll) return;
       tailError = null;
       tailLastSuccess = Date.now();
       // Advance cursors even when filters match 0 rows so non-matching messages aren't re-scanned.
@@ -785,10 +773,10 @@
     }
   }
 
-  async function consume(preview = true, startOffsets?: { partition: number; offset: number }[]) {
-    if (consuming || consumeError) return;
+  async function consume(preview = true, startOffsets?: ConsumeReq['start_offsets'], retry?: ConsumeReq) {
+    if (consuming || (!retry && !startOffsets && consumeError)) return;
     const { signal } = reads;
-    const req: ConsumeReq = {
+    const req: ConsumeReq = retry ?? (startOffsets && lastReq ? { ...lastReq, start_offsets: startOffsets } : {
       partition: partition === '' ? null : Number(partition),
       start: buildStart(),
       limit: Number(limit),
@@ -802,7 +790,7 @@
       ...(maskPayloads ? { mask: true } : {}),
       // The list renders one-line snippets; big values are fetched on open.
       ...(preview ? { preview: true } : {}),
-    };
+    });
     consuming = true;
     const prev = selected;
     tailAdded = 0;
@@ -819,15 +807,18 @@
       tw.reset(msgListEl);
       // Reset tail cursors: a manual peek replaces the view and reseeds offsets.
       tailOffsets = new Map();
-      tailSeededPartition = partition;
+      tailSeededPartition = req.partition ?? '';
+      pausedBuffer = [];
+      pausedPartitions = [];
+      updateTailOffsets(next.messages, next.partitions, !next.truncated && !next.scan_capped, next.next_offsets);
       // Never land on an empty "Pick a message" pane when there are messages
       // (layout.md): keep the previous message if it is still in range, else
       // open the first — only while the Detail pane sits inline.
       if (!msgSheet && next.messages.length) {
         const keep = prev && next.messages.find((m) => m.partition === prev.partition && m.offset === prev.offset);
         selectMessage(keep ?? next.messages[0]);
-      } else if (next.messages.length === 0) {
-        selected = null;
+      } else {
+        selected = lastMsg = null;
       }
       // An empty range renders inline ("No messages in the selected range.");
       // no toast for what is already on screen.
@@ -838,15 +829,14 @@
       if (autoPoll) tailError = msg;
       else {
         peekError = msg;
-        failedPeekArgs = { preview, startOffsets };
+        failedPeekArgs = req;
       }
     } finally {
       if (!signal.aborted) consuming = false;
     }
   }
   function retryFailedPeek() {
-    const args = failedPeekArgs;
-    void consume(args?.preview ?? true, args?.startOffsets);
+    if (failedPeekArgs) void consume(true, undefined, failedPeekArgs);
   }
 
   function addHeader() {
@@ -856,8 +846,17 @@
     pHeaders = pHeaders.filter((_, idx) => idx !== i);
   }
 
+  function captureTopic() {
+    const { signal } = reads;
+    const key = () => JSON.stringify([topic, cluster.id, cluster.bootstrap_servers, cluster.ssh,
+      cluster.security_protocol, cluster.sasl_mechanism, cluster.sasl_username, cluster.environment, cluster.read_only]);
+    const reviewed = key();
+    return () => !signal.aborted && key() === reviewed;
+  }
+
   async function produce() {
-    if (producing) return;
+    if (producing || cluster.read_only) return;
+    const current = captureTopic();
     produceError = null;
     if (pValueMode === 'payload' && !pValue) {
       pValueErr = 'Enter a value, or switch to Empty (0 bytes) or Tombstone (null).';
@@ -926,13 +925,14 @@
         ].join(' · '),
         danger: true,
       });
-      if (!ok) return;
+      if (!ok || !current() || producing) return;
     }
 
     producing = true;
     try {
       const r = await api.post<{ partition: number; offset: number }>(frozenUrl, frozenReq);
       toasts.success(`Produced to partition ${r.partition} @ offset ${r.offset}`);
+      if (!current()) return;
       if (!pKeepInputs && produceDraftMatches(submittedDraft, currentDraftSnapshot())) {
         pValue = '';
         pKey = '';
@@ -949,30 +949,28 @@
   }
 
   async function setConfig() {
-    if (cluster.read_only || !cfgName.trim()) return;
+    if (cfgSaving || cluster.read_only || !cfgName.trim()) return;
+    const current = captureTopic(), name = cfgName.trim(), value = cfgValue, id = cluster.id, target = topic;
     if (guarded) {
       const ok = await confirmProd({
         env: cluster.environment,
         verb: 'Apply config',
         title: cluster.environment === 'prod' ? 'Alter config on production?' : 'Alter config on guarded cluster?',
         where: `Topic ${topic} · ${cluster.name}`,
-        what: `${cfgName.trim()} = ${cfgValue}`,
+        what: `${name} = ${value}`,
         danger: true,
       });
-      if (!ok) return;
+      if (!ok || !current() || cluster.read_only || cfgName.trim() !== name || cfgValue !== value) return;
     }
     cfgSaving = true;
     try {
-      detail = {
-        ...detail!,
-        configs: await api.put(
-          `/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}/configs`,
-          { configs: [{ name: cfgName.trim(), value: cfgValue }], confirm: guarded },
-        ),
-      };
-      toasts.success(`Set ${cfgName.trim()}`);
-      cfgName = '';
-      cfgValue = '';
+      const configs = await api.put<TopicDetail['configs']>(`/brokers/clusters/${id}/topics/${encodeURIComponent(target)}/configs`,
+        { configs: [{ name, value }], confirm: guarded });
+      if (!current()) return;
+      configSeq++;
+      if (detail) detail = { ...detail, configs };
+      toasts.success(`Set ${name}`);
+      if (cfgName.trim() === name && cfgValue === value) [cfgName, cfgValue] = ['', ''];
     } catch (e) {
       toastError("Couldn’t update the config", e);
     } finally {
@@ -981,7 +979,7 @@
   }
 
   async function deleteTopic() {
-    const targetClusterId = cluster.id;
+    const current = captureTopic(), targetClusterId = cluster.id;
     const targetClusterName = cluster.name;
     const targetEnv = cluster.environment;
     const targetTopic = topic;
@@ -995,13 +993,13 @@
       typed: targetTopic,
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !current() || cluster.read_only) return;
     try {
       await api.del(
         `/brokers/clusters/${targetClusterId}/topics/${encodeURIComponent(targetTopic)}?confirm=${targetGuarded}`,
       );
       toasts.success(`Deleted ${targetTopic}`);
-      if (cluster.id === targetClusterId && topic === targetTopic) ondeleted();
+      if (current()) ondeleted();
     } catch (e) {
       toastError("Couldn’t delete the topic", e);
     }
@@ -1324,7 +1322,7 @@
         {/if}
         <ConsumeScanNote
           {result}
-          fromStart={keyFromBeginning}
+          fromStart={lastReq?.find_from_beginning ?? false}
           continuing={consuming}
           oncontinue={(nextOffsets) => void consume(true, nextOffsets)}
         />

@@ -142,7 +142,7 @@
   async function loadApps(id: string, signal?: AbortSignal): Promise<boolean> {
     try {
       const list = await argocdApi.apps(id, signal);
-      if (id !== connId) return true;
+      if (id !== connId || signal?.aborted) return true;
       apps = list;
       appsError = '';
       memory.set(id, { ...memory.get(id), apps: list });
@@ -152,7 +152,7 @@
       if (id === connId && !signal?.aborted) appsError = loadErrorText(e);
       return false;
     } finally {
-      if (id === connId) appsLoading = false;
+      if (id === connId && !signal?.aborted) appsLoading = false;
     }
   }
 
@@ -167,6 +167,8 @@
       if (push) setPhone(true);
       return;
     }
+    syncOpen = false;
+    sheetOpen = false;
     selKey = key;
     detail = null;
     tree = null;
@@ -210,9 +212,10 @@
   });
 
   async function loadApp(r: ArgoAppRef, key: string, signal: AbortSignal): Promise<boolean> {
-    const still = () => r.connection === connId && key === selKey;
+    const still = () => !signal.aborted && r.connection === connId && key === selKey;
     try {
       const d = await argocdApi.app(r, signal);
+      if (!still()) return true;
       const [t, ro] = await Promise.all([
         argocdApi.tree(r, signal),
         d.resources.some((x) => x.kind === 'Rollout') ? argocdApi.rollouts(r, signal) : Promise.resolve([]),
@@ -247,16 +250,22 @@
   });
 
   /** After an action: read the application and the list again now. */
-  function acted(res: ArgoCdActionResult | null): void {
+  function acted(res: ArgoCdActionResult | null, owner: string): void {
     if (!res) return;
     forgetArgoLinks();
+    if (owner !== connId) return;
     if (res.app) apps = apps.map((a) => (appKey(a) === appKey(res.app!) ? res.app! : a));
     appPoller?.now();
   }
 
-  const appAction = (id: 'refresh' | 'hard_refresh' | 'stop') => ref && void runAppAction(conn, ref, id).then(acted);
-  const resourceAction = (action: string, target: ArgoTarget) => ref && void runResourceAction(conn, ref, action, target).then(acted);
-  const rollback = (e: ArgoCdHistoryEntry) => ref && void runRollback(conn, ref, e).then(acted);
+  function trackAction(action: Promise<ArgoCdActionResult | null>): void {
+    const owner = connId;
+    void action.then(res => acted(res, owner));
+  }
+
+  const appAction = (id: 'refresh' | 'hard_refresh' | 'stop') => ref && trackAction(runAppAction(conn, ref, id));
+  const resourceAction = (action: string, target: ArgoTarget) => ref && trackAction(runResourceAction(conn, ref, action, target));
+  const rollback = (e: ArgoCdHistoryEntry) => ref && trackAction(runRollback(conn, ref, e));
   const setTab = (t: ArgoTab) => {
     tab = t;
     setArgoViewState(connId, { tab: t });
@@ -405,9 +414,9 @@
     r={ref}
     {detail}
     onclose={() => (syncOpen = false)}
-    ondone={(res: ArgoCdActionResult) => {
-      syncOpen = false;
-      acted(res);
+    ondone={(res: ArgoCdActionResult, target: ArgoAppRef) => {
+      if (ref === target) syncOpen = false;
+      acted(res, target.connection);
     }}
   />
 {/if}

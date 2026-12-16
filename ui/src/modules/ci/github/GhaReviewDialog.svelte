@@ -31,7 +31,7 @@
   let typed = $state('');
   let busy = $state(false);
 
-  const chosen = $derived(pending.filter((p) => picked.includes(p.environment.id)));
+  const chosen = $derived(pending.filter((p) => p.current_user_can_approve && picked.includes(p.environment.id)));
   const production = $derived(chosen.some((p) => p.production));
   const typedOk = $derived(!production || typed.trim() === run.name);
   const done = $derived(jobs.filter((j) => j.status === 'completed'));
@@ -41,6 +41,13 @@
 
   async function answer(state: 'approved' | 'rejected'): Promise<void> {
     if (!can || (state === 'approved' && !typedOk)) return;
+    // Polls continue during confirmation. An empty environment_ids array
+    // means all eligible environments at the daemon, so never recompute it
+    // from a selection that has changed under the prompt.
+    const target = () => JSON.stringify([conn.id, run.repo, run.id, run.run_attempt, run.name, production,
+      chosen.map((p) => [p.environment.id, p.environment.name])]);
+    const before = target();
+    const environment_ids = chosen.map((p) => p.environment.id);
     const where = `${runLabel(run)} in ${run.repo}`;
     const ok = await confirmer.ask(
       state === 'approved'
@@ -48,11 +55,11 @@
         : `${where} will not deploy to ${names}; GitHub fails the waiting jobs. ${sentAs(conn)}`,
       state === 'approved' ? { title: `Approve ${names}?`, confirmLabel: 'Approve and deploy', danger: production } : { title: `Reject ${names}?`, confirmLabel: 'Reject', danger: true },
     );
-    if (!ok) return;
+    if (!ok || !can || before !== target() || (state === 'approved' && !typedOk)) return;
     busy = true;
     const res = await sendGhaAction(
       conn,
-      { action: 'review', repo: run.repo, run_id: run.id, state, environment_ids: chosen.map((p) => p.environment.id), comment: comment.trim(), confirm_name: run.name },
+      { action: 'review', repo: run.repo, run_id: run.id, state, environment_ids, comment: comment.trim(), confirm_name: run.name },
       state === 'approved' ? 'Approval sent' : 'Rejection sent',
       state === 'approved' ? 'Couldn’t approve' : 'Couldn’t reject',
     );
@@ -85,7 +92,7 @@
         <legend>Environments</legend>
         {#each pending as p (p.environment.id)}
           <label class="env" class:prod={p.production}>
-            <input type="checkbox" checked={picked.includes(p.environment.id)} disabled={!canAnswer || busy || !p.current_user_can_approve} onchange={(e) => toggle(p.environment.id, e.currentTarget.checked)} />
+            <input type="checkbox" checked={p.current_user_can_approve && picked.includes(p.environment.id)} disabled={!canAnswer || busy || !p.current_user_can_approve} onchange={(e) => toggle(p.environment.id, e.currentTarget.checked)} />
             <span class="env-name">{p.environment.name}{p.production && p.environment.name.toLowerCase() !== 'production' ? ' · production' : ''}</span>
             <span class="hint">{p.current_user_can_approve ? (p.reviewers.length ? `Reviewers: ${p.reviewers.map((r) => r.name).join(', ')}` : '') : 'Your account can’t approve this one'}</span>
           </label>

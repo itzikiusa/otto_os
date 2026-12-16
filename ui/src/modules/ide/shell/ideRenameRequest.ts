@@ -33,7 +33,9 @@ export async function renameBody(
     line,
     column,
     symbol: symbol || undefined,
-    content: content || undefined,
+    // Apply follows the save barrier. Let the daemon use the actual disk bytes
+    // (including CRLF) instead of overwriting them with a normalized snapshot.
+    content: apply ? undefined : content || undefined,
     new_name: newName,
     lsp_edits: lspEdits?.length ? lspEdits : undefined,
     apply,

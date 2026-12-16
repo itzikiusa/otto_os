@@ -69,12 +69,15 @@ where
             }
         }
     }
-    on_start(replay_id.clone()).await;
     let mut guard = Interrupted {
         ops: ops.filter(|_| tracked).cloned(),
         replay_id: replay_id.clone(),
         evidence: std::mem::take(&mut evidence),
+        status: "interrupted",
     };
+    // The intent row already exists during the audit await. Cancellation
+    // here must mark it interrupted even with no sends to checkpoint yet.
+    on_start(replay_id.clone()).await;
     for mut m in messages {
         let key_preview = m.key.as_deref().and_then(|k| {
             std::str::from_utf8(k).ok().map(|s| {
@@ -135,19 +138,17 @@ where
         }
     }
 
-    // The loop finished (sent all, or stopped on an error): disarm the guard
-    // and record the final status below.
-    let evidence = std::mem::take(&mut guard.evidence);
-    guard.ops = None;
+    // The driver can be cancelled while waiting for the final write. Keep
+    // the guard armed with the same terminal status so either write wins.
+    guard.status = if error.is_some() { "failed" } else { "done" };
     let mut evidence_saved = false;
     if let (true, Some(ops)) = (tracked, ops) {
-        let status = if error.is_some() { "failed" } else { "done" };
         match ops
             .update_replay(
                 &replay_id,
-                evidence.len() as i64,
-                serde_json::to_value(&evidence).unwrap_or_default(),
-                status,
+                guard.evidence.len() as i64,
+                serde_json::to_value(&guard.evidence).unwrap_or_default(),
+                guard.status,
             )
             .await
         {
@@ -161,6 +162,8 @@ where
             }
         }
     }
+    guard.ops = None;
+    let evidence = std::mem::take(&mut guard.evidence);
     ReplayResp {
         replay_id,
         source_topic: req.source_topic.clone(),
@@ -173,12 +176,13 @@ where
 }
 
 /// Drop guard over the publish loop: while armed (`ops` is `Some`), dropping
-/// it writes the acknowledged evidence with status `interrupted` from a
-/// spawned task (a `Drop` can't await).
+/// it writes the acknowledged evidence with the last known status from a
+/// spawned task (a `Drop` cannot await).
 struct Interrupted {
     ops: Option<BrokerOpsRepo>,
     replay_id: Id,
     evidence: Vec<ReplayEvidence>,
+    status: &'static str,
 }
 
 impl Drop for Interrupted {
@@ -189,10 +193,11 @@ impl Drop for Interrupted {
         };
         let id = std::mem::take(&mut self.replay_id);
         let evidence = std::mem::take(&mut self.evidence);
+        let status = self.status;
         rt.spawn(async move {
             let count = evidence.len() as i64;
             let json = serde_json::to_value(&evidence).unwrap_or_default();
-            if let Err(e) = ops.update_replay(&id, count, json, "interrupted").await {
+            if let Err(e) = ops.update_replay(&id, count, json, status).await {
                 tracing::warn!(replay = %id, error = %e, "interrupted replay not recorded");
             }
         });
@@ -275,6 +280,116 @@ mod tests {
         let evidence: serde_json::Value = serde_json::from_str(&saved.evidence_json).unwrap();
         assert_eq!(evidence[0]["offset"], 0);
         assert_eq!(evidence[0]["target_offset"], 100);
+    }
+
+    #[tokio::test]
+    async fn replay_dropped_during_the_start_callback_is_interrupted() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE broker_replays (id TEXT PRIMARY KEY, cluster_id TEXT, source_topic TEXT, target_topic TEXT, count INTEGER, evidence_json TEXT, status TEXT NOT NULL DEFAULT 'done', created_at TEXT)")
+            .execute(&pool).await.unwrap();
+        let ops = BrokerOpsRepo::new(pool);
+        let req: ReplayReq = serde_json::from_value(serde_json::json!({
+            "source_topic":"source", "target_topic":"target", "selector":{"type":"latest", "count":1}
+        })).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cluster = "isolated".to_string();
+        let replay = publish(
+            Some(&ops),
+            &cluster,
+            &req,
+            vec![],
+            |id| async move {
+                tx.send(id).unwrap();
+                std::future::pending().await
+            },
+            |_| std::future::pending(),
+        );
+        let id = tokio::select! {
+            _ = replay => panic!("start callback cannot complete"),
+            id = rx => id.unwrap(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let saved = ops.get_replay(&id).await.unwrap();
+                if saved.status != "running" {
+                    assert_eq!(saved.status, "interrupted");
+                    assert_eq!(saved.count, 0);
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("intent left running after cancellation");
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_saving_final_evidence_preserves_the_outcome() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE broker_replays (id TEXT PRIMARY KEY, cluster_id TEXT, source_topic TEXT, target_topic TEXT, count INTEGER, evidence_json TEXT, status TEXT NOT NULL DEFAULT 'done', created_at TEXT)")
+            .execute(&pool).await.unwrap();
+        let ops = BrokerOpsRepo::new(pool.clone());
+        let req: ReplayReq = serde_json::from_value(serde_json::json!({
+            "source_topic":"source", "target_topic":"target", "selector":{"type":"latest", "count":1}
+        })).unwrap();
+        let message = RawMessage {
+            partition: 0,
+            offset: 42,
+            timestamp_ms: None,
+            key: None,
+            value: Some(vec![1]),
+            headers: vec![],
+            size: 1,
+            decoded_value: None,
+        };
+        let cluster = String::from("isolated");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let replay = publish(
+            Some(&ops),
+            &cluster,
+            &req,
+            vec![message],
+            |id| async move {
+                // Keep the only connection checked out. The first await
+                // that can yield after the send is the final UPDATE.
+                assert!(tx.send((id, pool.acquire().await.unwrap())).is_ok());
+            },
+            |_| {
+                std::future::ready(Ok(ProduceResp {
+                    partition: 0,
+                    offset: 73,
+                }))
+            },
+        );
+        let (id, held) = tokio::select! {
+            _ = replay => panic!("final save should be blocked"),
+            result = rx => result.unwrap(),
+        };
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let saved = ops.get_replay(&id).await.unwrap();
+                if saved.status != "running" {
+                    assert_eq!(saved.status, "done");
+                    assert_eq!(saved.count, 1);
+                    let evidence: serde_json::Value =
+                        serde_json::from_str(&saved.evidence_json).unwrap();
+                    assert_eq!(evidence[0]["target_offset"], 73);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("final write lost on cancellation");
     }
 
     /// concurrency-async-5-01 / data-integrity-5-04: a replay future dropped

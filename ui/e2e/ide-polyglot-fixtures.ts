@@ -499,6 +499,10 @@ export async function bootPolyglotIde(
 export async function openPolyglotFile(page: Page, ...segments: string[]): Promise<void> {
   const tree = page.getByTestId('ide-project-tree');
   await expect(tree).toBeVisible({ timeout: 15_000 });
+  // The IDE can restore a file while the project root is collapsed.
+  const root = tree.getByTestId('ide-tree-root-node').getByRole('treeitem');
+  await expect(root).toBeVisible();
+  if (await root.getAttribute('aria-expanded') === 'false') await root.click();
   for (let i = 0; i < segments.length; i++) {
     const rel = segments.slice(0, i + 1).join('/');
     const item = tree.locator(`button.tree-item[title="${rel}"], button.tree-item[title$="/${rel}"]`).first();

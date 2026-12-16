@@ -80,7 +80,14 @@
 
   let attachOpen = $state(false);
   let folderPickerOpen = $state(false);
-  let editingTitle = $state(false);
+  let editingTitle = $state<string | null>(null);
+  const activeId = $derived(session?.id);
+  $effect.pre(() => {
+    void activeId;
+    editingTitle = null;
+    attachOpen = false;
+    folderPickerOpen = false;
+  });
   let titleDraft = $state('');
   let titleSaving = $state(false);
   let titleInput = $state<HTMLInputElement | null>(null);
@@ -88,16 +95,16 @@
   async function startRename(): Promise<void> {
     if (!session || !canEdit) return;
     titleDraft = session.title;
-    editingTitle = true;
+    editingTitle = session.id;
     await tick();
     titleInput?.focus();
     titleInput?.select();
   }
 
   async function commitRename(): Promise<void> {
-    if (!session || titleSaving) return;
+    if (!session || editingTitle !== session.id || titleSaving) return;
     const next = titleDraft.trim();
-    editingTitle = false;
+    editingTitle = null;
     if (!next || next === session.title) return;
     titleSaving = true;
     try {
@@ -111,8 +118,9 @@
   }
 
   function onTitleKey(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') { e.preventDefault(); void commitRename(); }
-    else if (e.key === 'Escape') { e.preventDefault(); editingTitle = false; }
+    else if (e.key === 'Escape') { e.preventDefault(); editingTitle = null; }
   }
 
   async function copyVal(val: string, label: string): Promise<void> {
@@ -125,14 +133,14 @@
 
   async function archiveCurrent(): Promise<void> {
     if (!session || !canEdit) return;
+    const id = session.id;
     const ok = await confirmer.ask(
       `Archive “${session.title}”? Its process stops and its conversation moves to History.`,
       { title: 'Archive session?', confirmLabel: 'Archive session', danger: true },
     );
-    if (!ok) return;
+    if (!ok || session?.id !== id || !canEdit) return;
     try {
-      await ws.archiveSession(session.id);
-      toasts.info('Session archived', session.title);
+      await ws.archiveSession(id); // Store owns the Undo toast and advances focus.
     } catch (e) {
       toastError('Couldn’t archive session', e);
     }
@@ -167,10 +175,10 @@
         `“${session.title}” is working right now. Changing its folders restarts it, which stops its current turn (it resumes its saved conversation where it can).`,
         { title: 'Restart working session?', confirmLabel: `Restart and ${verb === 'added' ? 'add' : 'remove'} folder`, danger: true },
       );
-      if (!ok) return;
+      if (!ok || session?.id !== id) return;
     }
     const choice = await confirmFreshRestart(session, confirmer, { canSaveOnly: true });
-    if (choice === 'cancel') return;
+    if (choice === 'cancel' || session?.id !== id) return;
     try {
       await ws.updateSessionMeta(id, { extra_dirs: dirs });
       if (choice === 'save') {

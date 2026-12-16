@@ -39,7 +39,7 @@ export const askTargets = new AskTargets();
 
 /** Send the composer's message to the picked agents instead of this
  *  thread's own agent. The draft clears only once they started. */
-export async function askFromComposer(parentId: string, draft: RuntimeComposerDraft, text: string, access: RuntimeAccessMode | null): Promise<void> {
+export async function askFromComposer(parentId: string, draft: RuntimeComposerDraft, text: string, access: RuntimeAccessMode | null, onConsumed?: () => void): Promise<void> {
   const targets = askTargets.for(parentId);
   if (targets.length === 0 || draft.sending) return;
   const nonImages = draft.images.filter((f) => !f.mime.startsWith('image/'));
@@ -73,6 +73,7 @@ export async function askFromComposer(parentId: string, draft: RuntimeComposerDr
     draft.context = draft.context.filter((ctx) => !submittedCtx.has(ctx));
     draft.startError = null;
     draft.flushSave();
+    onConsumed?.();
     const submittedSet = new Set(submittedTargets);
     const remainingTargets = askTargets.for(parentId).filter((t) => !submittedSet.has(t));
     if (remainingTargets.length === 0) askTargets.clear(parentId);

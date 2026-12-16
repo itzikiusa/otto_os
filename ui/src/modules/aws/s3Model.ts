@@ -104,8 +104,14 @@ export async function downloadS3BlobCapped(
     throw new Error(`Object exceeds the ${Math.round(maxBytes / 1_048_576)} MB in-browser download cap.`);
   }
   const disp = resp.headers.get('content-disposition') ?? '';
-  const fnMatch = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disp);
-  const filename = fnMatch ? decodeURIComponent(fnMatch[1]) : null;
+  // The daemon quotes the literal key leaf. Percent decoding applies only
+  // to an RFC 5987 extended value, never to the ordinary filename parameter.
+  const extended = /(?:^|;)\s*filename\*=UTF-8''([^;]+)/i.exec(disp);
+  const plain = /(?:^|;)\s*filename=(?:"([^"]*)"|([^;]+))/i.exec(disp);
+  let filename = plain?.[1] ?? plain?.[2]?.trim() ?? null;
+  if (extended) {
+    try { filename = decodeURIComponent(extended[1].trim()); } catch { /* keep the literal fallback */ }
+  }
   if (!resp.body) {
     const blob = await resp.blob();
     if (blob.size > maxBytes) {

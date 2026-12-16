@@ -105,8 +105,12 @@ test('a closed tab stays closed after reload', async ({ page }) => {
   await openApiEditor(page);
 
   await expect(tabs(page)).toHaveCount(2);
-  await expect(tabs(page).first()).toContainText('keep-1');
-  await expect(tabs(page).nth(1)).toContainText('keep-2');
+  // A restored named request keeps its name when its URL is edited.
+  // Verify the persisted addresses, including their order.
+  for (const [index, slug] of ['keep-1', 'keep-2'].entries()) {
+    await tabs(page).nth(index).locator('.req-tab-main').click();
+    await expect(urlInput(page)).toHaveValue('https://example.com/' + slug);
+  }
 });
 
 test('a workspace switch keeps the open tabs (app-wide)', async ({ page }) => {

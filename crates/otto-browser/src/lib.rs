@@ -384,11 +384,12 @@ impl BrowserService {
             let newer_than = fresh.then_some(asked_at);
             match self.cache.get(&key, newer_than) {
                 Some(page) => Ok(page),
-                None => self.page(url).await.map(|page| {
-                    let page = Arc::new(page);
-                    self.cache.put(key.clone(), page.clone());
-                    page
-                }),
+                None => {
+                    let started = Instant::now();
+                    let page = Arc::new(self.page(url).await?);
+                    self.cache.put(key, page.clone(), started);
+                    Ok(page)
+                }
             }
         }
     }
@@ -783,12 +784,14 @@ fn cache_key(scope: &str, url: &str) -> String {
 
 struct CachedPage {
     page: Arc<Page>,
+    started: Instant,
     at: Instant,
     bytes: usize,
 }
 
 #[derive(Default)]
 struct PageCacheInner {
+    invalidated_at: Option<Instant>,
     entries: HashMap<String, CachedPage>,
     bytes: usize,
 }
@@ -834,7 +837,7 @@ impl PageCache {
         let ttl = self.ttl();
         let hit = inner.entries.get(key).and_then(|e| {
             let live = e.at.elapsed() < ttl;
-            let new_enough = newer_than.is_none_or(|t| e.at >= t);
+            let new_enough = newer_than.is_none_or(|t| e.started >= t);
             (live && new_enough).then(|| e.page.clone())
         });
         if hit.is_none() {
@@ -849,12 +852,17 @@ impl PageCache {
         hit
     }
 
-    fn put(&self, key: String, page: Arc<Page>) {
+    fn put(&self, key: String, page: Arc<Page>, started: Instant) {
         let bytes = page.html.len() + page.markdown.len();
         if bytes > PAGE_CACHE_MAX_BYTES {
             return;
         }
         let mut inner = self.inner.lock().expect("page cache poisoned");
+        // In-flight redirects can end on any host. Across an invalidation,
+        // let the caller read its result but never repopulate a stale cache.
+        if inner.invalidated_at.is_some_and(|at| started <= at) {
+            return;
+        }
         if let Some(old) = inner.entries.remove(&key) {
             inner.bytes -= old.bytes;
         }
@@ -881,6 +889,7 @@ impl PageCache {
             key,
             CachedPage {
                 page,
+                started,
                 at: Instant::now(),
                 bytes,
             },
@@ -889,6 +898,7 @@ impl PageCache {
 
     fn invalidate_host(&self, host: &str) {
         let mut inner = self.inner.lock().expect("page cache poisoned");
+        inner.invalidated_at = Some(Instant::now());
         // Match the requested URL (in the key) as well as the final one: a
         // page asked for on the login host that redirected elsewhere still
         // reflects the pre-login session.
@@ -1643,6 +1653,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reader_reload_waiting_on_an_older_render_gets_a_new_page() {
+        let (count, svc) = counting_svc(Duration::from_millis(5));
+        let url = "https://example.test/";
+        let (old, fresh) = tokio::join!(
+            biased;
+            svc.page_shared("ws", url, false),
+            svc.page_shared("ws", url, true)
+        );
+        let fresh = fresh.unwrap();
+        assert!(!Arc::ptr_eq(&old.unwrap(), &fresh));
+        assert!(Arc::ptr_eq(
+            &svc.page_shared("ws", url, false).await.unwrap(),
+            &fresh
+        ));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn reader_invalidation_during_render_prevents_stale_cache_repopulation() {
+        let (count, svc) = counting_svc(Duration::from_millis(5));
+        let url = "https://example.test/";
+        let (page, ()) = tokio::join!(
+            biased;
+            svc.page_shared("ws", url, false),
+            async { svc.invalidate_host("example.test"); }
+        );
+        assert!(page.is_ok());
+        svc.page_shared("ws", url, false).await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn concurrent_page_shared_calls_share_one_render() {
         let (n, svc) = counting_svc(Duration::from_millis(80));
         let svc = Arc::new(svc);
@@ -1733,6 +1775,7 @@ mod tests {
                     degraded: false,
                     engine: "mock".into(),
                 }),
+                Instant::now(),
             );
         }
         assert_eq!(cache.len(), PAGE_CACHE_MAX_ENTRIES);
@@ -1753,7 +1796,11 @@ mod tests {
             degraded: false,
             engine: "mock".into(),
         };
-        cache.put(cache_key("ws", "https://e.com/start"), Arc::new(page));
+        cache.put(
+            cache_key("ws", "https://e.com/start"),
+            Arc::new(page),
+            Instant::now(),
+        );
         cache.invalidate_host("e.com");
         assert_eq!(cache.len(), 0, "requested-host entry dropped");
 

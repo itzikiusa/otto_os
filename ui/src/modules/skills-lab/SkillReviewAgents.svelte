@@ -43,8 +43,12 @@
   }
 
   let retrying: Record<number, boolean> = $state({});
+  function canRetry(): boolean {
+    return ['done', 'error'].includes(review.status) &&
+      (!review.fix_agent || ['done', 'error', 'cancelled'].includes(review.fix_agent.status));
+  }
   async function retryAgent(index: number): Promise<void> {
-    if (retrying[index]) return;
+    if (!canRetry() || Object.values(retrying).some(Boolean)) return;
     retrying = { ...retrying, [index]: true };
     try {
       const r = await skillReviewApi.retryAgent(review.id, index);
@@ -76,8 +80,8 @@
             {openTerminals.has(agent.session_id) ? 'Hide session' : 'Open session'}
           </button>
         {/if}
-        {#if i < lastRetryable && agent.name !== 'summarizer'}
-          <button class="btn small ghost" disabled={retrying[i]} onclick={() => retryAgent(i)} title="Re-run this agent">
+        {#if i < lastRetryable && agent.name !== 'summarizer' && canRetry()}
+          <button class="btn small ghost" disabled={Object.values(retrying).some(Boolean)} onclick={() => retryAgent(i)} title="Re-run this agent">
             {retrying[i] ? 'Re-running…' : 'Re-run'}
           </button>
         {/if}

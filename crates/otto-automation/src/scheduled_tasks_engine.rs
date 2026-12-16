@@ -42,6 +42,7 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::cadence;
+use crate::cancel_signal::CancelSignal;
 // Report + delivery mechanics are shared with the personal-agents engine; the
 // old `scheduled_tasks_engine::*` paths remain valid via these re-exports.
 use crate::agent::{FailReason, RunOutcome};
@@ -469,6 +470,20 @@ async fn complete_run(
     complete_run_with(ctx, task, run, cancel, execute(ctx, task, &run.id, signal)).await
 }
 
+/// Stop may already be set by the time a background run gets polled, or
+/// arrive while execution is waiting on a permit. Never poll the execution
+/// branch first when both are ready.
+async fn execute_until_stopped<T>(
+    signal: &CancelSignal,
+    exec: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = until_cancelled(signal) => None,
+        result = exec => Some(result),
+    }
+}
+
 /// [`complete_run`] over a given execution future — boot's re-attached
 /// workflow waiter ([`resume_workflow_handoff`]) settles through the same
 /// report / delivery / cursor path as a live run.
@@ -490,9 +505,9 @@ async fn complete_run_with(
     let served = served_for(task, started);
     // A user's Stop drops the execution future (its permit, its shell's
     // process group, its wait) and stops what it started — see `stop_run`.
-    let result = tokio::select! {
-        r = exec => r,
-        _ = until_cancelled(&cancel.signal) => Err(stop_run(ctx, &run_id).await),
+    let result = match execute_until_stopped(&cancel.signal, exec).await {
+        Some(result) => result,
+        None => Err(stop_run(ctx, &run_id).await),
     };
     drop(cancel);
 
@@ -529,8 +544,7 @@ async fn complete_run_with(
                 (d, e, false)
             };
 
-            let derr_for_notice = derr.clone();
-            let status = record_finish(
+            let outcome = record_finish(
                 repo,
                 &run_id,
                 FinishRun {
@@ -538,9 +552,9 @@ async fn complete_run_with(
                     summary: out.summary.clone(),
                     report_path: saved.path,
                     report_rel: saved.rel,
-                    error: saved.error.clone(),
+                    error: saved.error,
                     delivered,
-                    delivery_error: derr.clone(),
+                    delivery_error: derr,
                     session_id: out.session_id.clone(),
                     report_hash: Some(hash),
                     attempts: out.attempts,
@@ -550,18 +564,25 @@ async fn complete_run_with(
             )
             .await;
             if settles_schedule(trigger, false) {
-                settle_with_retry(repo, task, &status, served).await;
+                settle_with_retry(repo, task, &outcome.status, served).await;
             } else {
                 // A manual run's outcome is the task's latest status too — a
                 // failed "Run now" used to leave the row saying "Succeeded".
-                set_status_logged(repo, task, &status).await;
+                set_status_logged(repo, task, &outcome.status).await;
             }
             prune(ctx, &task.id).await;
-            emit(ctx, task, &run_id, &status);
+            emit(ctx, task, &run_id, &outcome.status);
             // The body already went out. An attachment error stays on the row
             // and must not read as "the report was not delivered".
-            let notice_delivery = derr_for_notice.as_deref().filter(|_| !delivered);
-            task_notice(ctx, task, &run_id, saved.error.as_deref(), notice_delivery).await;
+            let notice_delivery = outcome.delivery_error.as_deref().filter(|_| !delivered);
+            task_notice(
+                ctx,
+                task,
+                &run_id,
+                outcome.error.as_deref(),
+                notice_delivery,
+            )
+            .await;
             Ok(run_id)
         }
         Err(fail) => {
@@ -569,7 +590,6 @@ async fn complete_run_with(
             // Neither a user's Stop nor a skipped overlap is a failure to
             // notify about.
             let quiet = fail.canceled || fail.skipped;
-            let msg_for_notice = msg.clone();
             if fail.skipped {
                 info!(task = %task.id, "scheduled task run skipped: {msg}");
             } else {
@@ -595,7 +615,7 @@ async fn complete_run_with(
                 None => (None, None, String::new()),
             };
             let skipped = fail.skipped;
-            let status = record_finish(
+            let outcome = record_finish(
                 repo,
                 &run_id,
                 failure_finish(fail, msg, summary, report_path, report_rel_opt),
@@ -604,16 +624,16 @@ async fn complete_run_with(
             // A skipped overlap did not run this occurrence. Settling would
             // spend `once` and hide the slot. Status only; the cursor stays due.
             if settles_schedule(trigger, skipped) {
-                settle_with_retry(repo, task, &status, served).await;
+                settle_with_retry(repo, task, &outcome.status, served).await;
             } else {
-                set_status_logged(repo, task, &status).await;
+                set_status_logged(repo, task, &outcome.status).await;
             }
             // Failed runs count against the history cap too — a task that
             // always fails used to grow its run list without bound.
             prune(ctx, &task.id).await;
-            emit(ctx, task, &run_id, &status);
+            emit(ctx, task, &run_id, &outcome.status);
             if !quiet {
-                task_notice(ctx, task, &run_id, Some(&msg_for_notice), None).await;
+                task_notice(ctx, task, &run_id, outcome.error.as_deref(), None).await;
             }
             Ok(run_id)
         }
@@ -630,11 +650,11 @@ async fn record_finish(
     repo: &otto_state::ScheduledTasksRepo,
     run_id: &str,
     f: FinishRun,
-) -> String {
+) -> FinishRun {
     let mut last_err = None;
     for attempt in 0..3u64 {
         match repo.finish_run(run_id, f.clone()).await {
-            Ok(()) => return f.status,
+            Ok(()) => return f,
             Err(e) => {
                 warn!(run = %run_id, "scheduled task: finish_run attempt {} failed: {e}", attempt + 1);
                 last_err = Some(e);
@@ -653,7 +673,7 @@ async fn record_finish(
     let mut delay = Duration::from_secs(1);
     loop {
         match repo.finish_run(run_id, minimal.clone()).await {
-            Ok(()) => return minimal.status,
+            Ok(()) => return minimal,
             Err(e) => warn!(run = %run_id, "retrying run settlement: {e}"),
         }
         tokio::time::sleep(delay).await;
@@ -2258,7 +2278,7 @@ mod tests {
         // minimal fallback carries none).
         sqlx::query("CREATE TRIGGER reject_full_finish BEFORE UPDATE ON scheduled_task_runs WHEN NEW.summary != '' BEGIN SELECT RAISE(ABORT, 'injected finish failure'); END")
             .execute(&pool).await.unwrap();
-        record_finish(
+        let outcome = record_finish(
             &repo,
             &run.id,
             FinishRun {
@@ -2270,6 +2290,8 @@ mod tests {
         .await;
         let got = repo.get_run(&run.id).await.unwrap();
         assert_eq!(got.status, "error");
+        // Notice input must reflect the fallback, even after a successful execution.
+        assert_eq!(outcome.error, got.error);
         let err = got.error.unwrap_or_default();
         assert!(err.contains("couldn’t be saved"), "{err}");
         assert!(err.contains("injected finish failure"), "{err}");
@@ -2574,6 +2596,19 @@ mod tests {
             sessions_to_stop(Some("sid-same".into()), Some("sid-same".into())),
             vec!["sid-same".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn stop_before_first_poll_never_starts_scheduled_work() {
+        let signal = CancelSignal::new();
+        let mut starts = 0;
+        assert_eq!(execute_until_stopped(&signal, async { 42 }).await, Some(42));
+        signal.cancel();
+        for _ in 0..64 {
+            let result = execute_until_stopped(&signal, async { starts += 1 }).await;
+            assert_eq!(result, None);
+        }
+        assert_eq!(starts, 0);
     }
 
     #[test]

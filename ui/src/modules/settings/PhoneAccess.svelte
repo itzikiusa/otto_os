@@ -118,7 +118,7 @@
     if (!trimmed || trimmed === d.name) return;
     mark(d.id, true);
     try {
-      const upd = await phoneApi.rename(d.id, trimmed.slice(0, 80));
+      const upd = await phoneApi.rename(d.id, Array.from(trimmed).slice(0, 80).join(''));
       devices = devices.map((x) => (x.id === d.id ? upd : x));
     } catch (e) {
       toasts.error('Couldn’t rename the phone', loadErrorText(e));

@@ -152,6 +152,7 @@
 
   function saveLabel(): string {
     if (busy) return 'Saving…';
+    if (createdAgent) return 'Retry schedule';
     if (deliversReports()) return 'Save and deliver reports';
     return 'Save';
   }
@@ -191,16 +192,8 @@
       error = 'Add or select a workspace before saving. Your changes are kept in this form.';
       return;
     }
-    if (deliversReports()) {
-      const ok = await confirmOutward({
-        verb: 'Save and deliver',
-        title: 'Deliver run reports?',
-        where: savedDestWhere(buildDelivery()),
-        what: 'Every run’s report, after each run. Unchanged reports aren’t re-sent.',
-        who: destWho(fDestType),
-      });
-      if (!ok) return;
-    }
+    const workspace = ws.currentId;
+    const outward = !createdAgent && deliversReports();
     const full = {
       name: fName.trim(),
       avatar: fAvatar.trim(),
@@ -214,12 +207,34 @@
     };
     busy = true;
     try {
+      if (outward) {
+        const ok = await confirmOutward({
+          verb: 'Save and deliver',
+          title: 'Deliver run reports?',
+          where: savedDestWhere(full.delivery),
+          what: 'Every run’s report, after each run. Unchanged reports aren’t re-sent.',
+          who: destWho(fDestType),
+        });
+        if (!ok || workspace !== ws.currentId) return;
+        if (JSON.stringify(full.delivery) !== JSON.stringify(buildDelivery())) {
+          error = 'The delivery destination changed. Check it and save again.';
+          return;
+        }
+      }
       if (agent) {
-        // Only this section's fields: a name edit never rewrites setup (or a
-        // pause, model or instructions changed meanwhile), and vice versa.
-        await personalAgents.update(agent.id, section === 'about'
-          ? { name: full.name, avatar: full.avatar }
-          : { provider: full.provider, cwd: full.cwd, browser: full.browser, delivery: full.delivery, ...(full.provider !== agent.provider ? { model: full.model } : {}) });
+        if (!init || agent.id !== init.id) return;
+        // Compare to the opened form. A concurrent edit can change the live
+        // agent while this sheet is open, including where reports are sent.
+        const patch = section === 'about' ? {
+          ...(full.name !== init.name.trim() ? { name: full.name } : {}),
+          ...(full.avatar !== init.avatar.trim() ? { avatar: full.avatar } : {}),
+        } : {
+          ...(full.provider !== init.provider ? { provider: full.provider, model: full.model } : {}),
+          ...(full.cwd !== init.cwd.trim() ? { cwd: full.cwd } : {}),
+          ...(full.browser !== init.browser ? { browser: full.browser } : {}),
+          ...(outward || initialDestType !== fDestType ? { delivery: full.delivery } : {}),
+        };
+        if (Object.keys(patch).length) await personalAgents.update(init.id, patch);
         toasts.success(`Saved ${full.name}`);
       } else if (createdAgent || ws.currentId) {
         if (!createdAgent) {
@@ -234,8 +249,6 @@
             directive: t.directive, enabled: true, idempotency_key: newId(),
           } : null;
           createdAgent = await personalAgents.create(ws.currentId!, { ...full, ...(t?.primary ? { primary: true } : {}) });
-        } else {
-          createdAgent = await personalAgents.update(createdAgent.id, full);
         }
         if (pendingSchedule) {
           await personalAgents.createSchedule(createdAgent.id, pendingSchedule);
@@ -259,6 +272,7 @@
     if (agent) return;
     return paSheetPort.bind({
       fill(f: PaCreateFill) {
+        if (busy || createdAgent) return;
         if (f.template !== undefined) applyTemplate(f.template);
         if (f.name !== undefined) fName = f.name;
         if (f.avatar !== undefined) fAvatar = f.avatar;
@@ -279,9 +293,10 @@
   });
 </script>
 
-<Modal title={agent ? (section === 'setup' ? `${agent.name} · Setup` : `Edit ${agent.name}`) : 'New agent'} width={620} {onclose}>
+<Modal title={agent ? (section === 'setup' ? `${agent.name} · Setup` : `Edit ${agent.name}`) : 'New agent'} width={620} dismissable={!busy} {onclose}>
   <div class="sheet" data-pa-sheet>
     {#if error}<div class="err" id="{uid}-err" use:announceShown={{ text: error, assertive: true }} bind:this={errorEl}>{error}</div>{/if}
+    <fieldset class="sheet fields" disabled={busy || !!createdAgent}>
     {#if !agent && !ws.currentId}
       <button class="btn" onclick={() => (ui.newWorkspaceOpen = true)}>Add workspace</button>
     {/if}
@@ -404,6 +419,7 @@
       </label>
     </div>
     {/if}
+    </fieldset>
   </div>
 
   {#snippet footer()}
@@ -413,6 +429,7 @@
 </Modal>
 
 <style>
+  .fields { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
   .sheet { display: flex; flex-direction: column; gap: 12px; }
   .err {
     background: var(--danger-soft); color: var(--danger); padding: 8px 12px;

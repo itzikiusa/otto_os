@@ -125,6 +125,7 @@ export class DbWorkbenchPersistStore {
               ? {
                   queryId: t.pending.queryId,
                   connId: t.pending.connId,
+                  ...(t.pending.offset ? { offset: t.pending.offset } : {}),
                   ...(t.pending.startedAt ? { startedAt: t.pending.startedAt } : {}),
                   ...(t.pending.sql !== undefined && t.pending.sql.length <= PENDING_SQL_MAX
                     ? { sql: t.pending.sql, node: t.pending.node ?? null }
@@ -230,6 +231,7 @@ export class DbWorkbenchPersistStore {
             connId?: string;
             sql?: unknown;
             node?: unknown;
+            offset?: unknown;
             startedAt?: unknown;
           } | null;
           timeout_ms?: number;
@@ -265,6 +267,9 @@ export class DbWorkbenchPersistStore {
             ? {
                 queryId: t.pending.queryId,
                 connId: t.pending.connId,
+                ...(typeof t.pending.offset === 'number' && Number.isSafeInteger(t.pending.offset) && t.pending.offset > 0
+                  ? { offset: t.pending.offset }
+                  : {}),
                 ...(typeof t.pending.startedAt === 'number' && t.pending.startedAt > 0
                   ? { startedAt: t.pending.startedAt }
                   : {}),

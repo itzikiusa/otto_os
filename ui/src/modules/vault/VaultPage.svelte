@@ -228,19 +228,25 @@
     if (id === 'tags') void vault.loadTags();
   }
 
+  function returnToTab(): void {
+    const active = vault.tabs[vault.activeTab];
+    if (active && (active.kind === 'file' ? vault.filePath : vault.notePath) !== active.path) {
+      void vault.activateTab(vault.activeTab);
+      return;
+    }
+    vault.centerMode = active?.kind ?? 'empty';
+    if (active) vault.openIntentSeq += 1;
+    vault.persistView();
+  }
   function toggleGraph(): void {
-    vault.centerMode = vault.centerMode === 'graph' ? (vault.note ? 'note' : 'empty') : 'graph';
-    if (vault.centerMode !== 'empty') vault.openIntentSeq += 1;
+    if (vault.centerMode === 'graph') return returnToTab();
+    vault.centerMode = 'graph';
+    vault.openIntentSeq += 1;
     vault.persistView();
   }
   function toggleDocsAgents(): void {
-    if (vault.centerMode === 'docs-agents') {
-      vault.centerMode = vault.note ? 'note' : 'empty';
-      if (vault.centerMode !== 'empty') vault.openIntentSeq += 1;
-      vault.persistView();
-    } else {
-      vault.openDocsAgents('');
-    }
+    if (vault.centerMode === 'docs-agents') returnToTab();
+    else vault.openDocsAgents('');
   }
 
   const INDEX_NAMES = ['index.md', 'readme.md', '_index.md'];

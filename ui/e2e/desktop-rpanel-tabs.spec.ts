@@ -306,7 +306,7 @@ test('Files follows the panel folder: a pick re-roots a browsed tree; a vanished
   const menu = page.locator('.ctx-menu');
   const find = menu.getByPlaceholder('Find a repository or workspace');
   if (await find.count()) await find.fill(otherWs);
-  await menu.getByRole('menuitemcheckbox', { name: new RegExp(otherWs) }).click();
+  await menu.getByRole('menuitemcheckbox', { name: new RegExp(otherWs) }).and(page.getByTitle(root2, { exact: true })).click();
   await expect(panel.locator('.folder-btn')).toContainText(otherName);
   await page.getByTestId('rpanel-tab-files').click();
   await expect(current).toHaveText(otherName);
@@ -437,6 +437,21 @@ test.describe('drawer focus', () => {
     await page.getByTestId('rpanel-more').tap();
     await page.getByRole('menuitem', { name: 'Open Git full page' }).tap();
     await expect(page).toHaveURL(/#\/git/);
-    await expect(page.locator('[data-shell-center] h1').first()).toBeFocused();
+    await expect(page.locator('[data-shell-center]').getByRole('heading', { name: 'Git', level: 1, exact: true })).toBeFocused();
   });
+});
+
+test('workspace notes save the final input before a reload', async ({ page }) => {
+  await openPage(page, 'home');
+  await toggle(page).click();
+  await pick(page, 'Notes');
+  const panel = page.locator('.rpanel');
+  const notes = panel.getByRole('textbox', { name: 'Workspace notes' });
+  const text = 'Saved on the last input ' + Date.now();
+  await notes.fill(text);
+  await notes.press('End');
+  await notes.pressSequentially('!');
+  await expect(panel.getByText('Saved', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(notes).toHaveValue(text + '!');
 });

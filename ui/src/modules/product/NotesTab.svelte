@@ -2,6 +2,7 @@
   // Notes tab — list, add, edit, delete internal notes for the selected story.
   import { rel } from '../../lib/stores/now.svelte';
   import { toastError } from '../../lib/toastError';
+  import { router } from '../../lib/router.svelte';
   import { product } from '../../lib/stores/product.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { renderMarkdown } from '../../lib/md';
@@ -17,11 +18,12 @@
   // A failed load shows inline with Retry — never as "No notes yet".
   let loadError = $state<string | null>(null);
   async function load(): Promise<void> {
+    const owns = product.captureSelection();
     try {
       await product.loadNotes();
-      loadError = null;
+      if (owns()) loadError = null;
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (owns()) loadError = loadErrorText(e);
     }
   }
   $effect(() => {
@@ -37,12 +39,17 @@
   let newSection = $state('');
   let addWorking = $state(false);
 
+  let addOwner: (() => boolean) | null = null;
   function openAdd(): void {
+    addOwner = product.captureSelection();
+    addWorking = false;
     addOpen = true;
     newBody = '';
     newSection = '';
   }
   function closeAdd(): void {
+    if (addWorking) return;
+    addOwner = null;
     addOpen = false;
   }
 
@@ -53,15 +60,34 @@
 
   $effect(() => {
     product.selectedId;
+    loadError = null;
+    addWorking = false;
+    addOpen = false;
+    addOwner = null;
     editingId = null;
     editBody = '';
     editInitial = '';
   });
 
+  async function approveNoteLeave(): Promise<boolean> {
+    if (addWorking || (savingId && savingId === editingId)) return false;
+    if (!(editingId && editBody !== editInitial) && !(addOpen && (newBody || newSection))) return true;
+    const owns = product.captureSelection();
+    const discard = await confirmer.ask('Discard your unsaved note changes?', {
+      title: 'Discard note edits?', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true,
+    });
+    if (!discard || !owns()) return false;
+    editingId = null;
+    closeAdd();
+    return true;
+  }
+  $effect(() => product.registerDraftLeave(approveNoteLeave));
+  $effect(() => router.guard(approveNoteLeave));
+
   async function startEdit(n: ProductNote): Promise<void> {
-    if (editingId && editingId !== n.id && editBody !== editInitial) {
-      if (!(await confirmer.ask('Discard your unsaved changes to the current note?', { title: 'Discard note edits?', confirmLabel: 'Discard', danger: true }))) return;
-    }
+    const owns = product.captureSelection();
+    if (editingId !== n.id && !(await approveNoteLeave())) return;
+    if (!owns()) return;
     editingId = n.id;
     editBody = n.body;
     editInitial = n.body;
@@ -82,8 +108,8 @@
   // ── Actions ─────────────────────────────────────────────────────────────────
 
   async function addNote(): Promise<void> {
-    const body = newBody.trim();
-    if (!body) return;
+    const body = newBody.trim(), owns = addOwner;
+    if (!body || addWorking || !owns?.()) return;
     addWorking = true;
     try {
       const req: NewNoteReq = {
@@ -91,12 +117,13 @@
         section: newSection.trim() || null,
       };
       await product.addNote(req);
+      if (!owns() || addOwner !== owns) return;
       addOpen = false;
       toasts.success('Note added');
     } catch (e) {
-      toastError('Couldn’t add note', e);
+      if (owns() && addOwner === owns) toastError('Couldn’t add note', e);
     } finally {
-      addWorking = false;
+      if (addOwner === owns) addWorking = false;
     }
   }
 
@@ -119,15 +146,17 @@
   }
 
   async function deleteNote(n: ProductNote): Promise<void> {
+    const owns = product.captureSelection();
     const preview = n.body.length > 80 ? n.body.slice(0, 80) + '…' : n.body;
     if (!(await confirmer.ask(`Delete this note?\n\n“${preview}”`, { title: 'Delete note', confirmLabel: 'Delete', danger: true }))) return;
+    if (!owns()) return;
     deletingId = n.id;
     try {
       await product.deleteNote(n.id);
     } catch (e) {
       toastError('Couldn’t delete note', e);
     } finally {
-      deletingId = null;
+      if (deletingId === n.id) deletingId = null;
     }
   }
 

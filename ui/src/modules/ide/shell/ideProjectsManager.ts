@@ -3,7 +3,7 @@
 
 import { api } from '../../../lib/api/client';
 import {
-  readIdeUndoDraft,
+  ideHistoryKey, readIdeUndoDraft,
   removeIdeUndoDraft,
   writeIdeUndoDraftImmediate,
 } from '../../../lib/components/cm-ide-drafts';
@@ -326,7 +326,7 @@ export async function performMutateFs(
     activePath: string | null;
     splitPath: string | null;
     loadTree(dirPath?: string): Promise<void>;
-    openFile(rawPath: string, opts?: { preview?: boolean }): Promise<void>;
+    openFile(rawPath: string, opts?: { preview?: boolean; background?: boolean }): Promise<void>;
     closeSplit(): void;
     resolvePath(p: string): string;
   },
@@ -342,6 +342,7 @@ export async function performMutateFs(
   if (destPath) destPath = host.resolvePath(destPath);
   try {
     const prefs = readIdePreferences();
+    const target = host.target;
     const containing = findContainingRoot(path, host.projectRoots);
     const targetSpec = containing && !containing.isPrimary && host.target.kind === 'local'
       ? { ...host.targetPayload, root: containing.path }
@@ -354,11 +355,15 @@ export async function performMutateFs(
       local_history_enabled: prefs.localHistoryEnabled,
       local_history_retention_days: prefs.localHistoryRetentionDays,
     });
+    // A successful mutation belongs to the previous target even if paths coincide.
+    if (host.target !== target) return true;
     const parentOf = (p: string) => (p.lastIndexOf('/') > 0 ? p.slice(0, p.lastIndexOf('/')) : (containing?.path ?? host.target.root));
     await host.loadTree(containing && !containing.isPrimary ? containing.path : undefined);
     for (const dir of Object.keys(host.expandedDirs)) {
+      if (host.target !== target) return true;
       if (host.expandedDirs[dir] && (dir === parentOf(path) || (destPath && dir === parentOf(destPath)))) await host.loadTree(dir);
     }
+    if (host.target !== target) return true;
     if (op === 'delete') {
       const deleted = host.tabs.filter((t) => t.path === path || t.path.startsWith(`${path}/`)).map((t) => t.path);
       host.tabs = host.tabs.filter((t) => t.path !== path && !t.path.startsWith(`${path}/`));
@@ -366,6 +371,7 @@ export async function performMutateFs(
       if (host.activePath && deleted.includes(host.activePath)) host.activePath = host.tabs[0]?.path ?? null;
       if (host.splitPath && deleted.includes(host.splitPath)) host.closeSplit();
     } else if (op === 'rename' && destPath) {
+      const historyKey = (p: string) => target.kind === 'ssh' ? ideHistoryKey(p, target.connection_id) : undefined;
       const mapRenamed = (p: string): string =>
         p === path ? destPath : p.startsWith(`${path}/`) ? `${destPath}${p.slice(path.length)}` : p;
       const affected = host.tabs
@@ -374,16 +380,20 @@ export async function performMutateFs(
       for (let i = 0; i < affected.length; i++) {
         const oldPath = affected[i];
         flushBuf(oldPath);
-        const draft = readIdeUndoDraft(oldPath);
+        const draft = readIdeUndoDraft(historyKey(oldPath) ?? oldPath);
         if (draft) {
-          writeIdeUndoDraftImmediate(mapRenamed(oldPath), draft.savedContent, draft.draftContent);
-          removeIdeUndoDraft(oldPath);
+          const nextPath = mapRenamed(oldPath);
+          writeIdeUndoDraftImmediate(historyKey(nextPath) ?? nextPath, draft.savedContent, draft.draftContent);
+          removeIdeUndoDraft(historyKey(oldPath) ?? oldPath);
         }
       }
+      // A read belongs to the old tab object. Reissue it at the new path and leave
+      // genuinely deferred restore tabs unread until activated.
+      const restart = host.tabs.filter((t) => t.loading && !t.deferred && mapRenamed(t.path) !== t.path);
       evict(affected, false);
       host.tabs = host.tabs.map((t) => {
         const nextPath = mapRenamed(t.path);
-        return nextPath === t.path ? t : { ...t, path: nextPath, name: ideBasename(nextPath) };
+        return nextPath === t.path ? t : { ...t, path: nextPath, historyKey: historyKey(nextPath), name: ideBasename(nextPath), deferred: t.loading || t.deferred };
       });
       if (host.activePath) {
         const nextActive = mapRenamed(host.activePath);
@@ -393,6 +403,7 @@ export async function performMutateFs(
         const nextSplit = mapRenamed(host.splitPath);
         if (nextSplit !== host.splitPath) host.splitPath = nextSplit;
       }
+      for (const tab of restart) void host.openFile(mapRenamed(tab.path), { background: true });
     } else if ((op === 'create_file' || op === 'duplicate') && resp.path) {
       await host.openFile(resp.path, { preview: false });
     }

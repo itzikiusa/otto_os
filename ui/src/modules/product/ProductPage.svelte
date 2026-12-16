@@ -93,7 +93,7 @@
     if (!(await product.mayLeaveDraft())) return;
     draftCreating = true;
     try {
-      await product.createEpic();
+      if ((await product.createEpic()).id !== product.selectedId) return;
       product.tab = 'overview';
       mobileSection = 'content';
     } catch (e) {
@@ -133,7 +133,7 @@
     );
     if (folder === null) return;
     try {
-      await product.createChild(epic.id, { title, tree_kind: kind, folder });
+      if ((await product.createChild(epic.id, { title, tree_kind: kind, folder })).id !== product.selectedId) return;
       collapsedEpics = { ...collapsedEpics, [epic.id]: false };
       product.tab = 'overview';
       mobileSection = 'content';
@@ -228,7 +228,7 @@
     if (!(await product.mayLeaveDraft())) return;
     draftCreating = true;
     try {
-      await product.createDraft();
+      if ((await product.createDraft()).id !== product.selectedId) return;
       product.tab = 'overview';
       // On mobile, reveal the new draft's content panel right away.
       mobileSection = 'content';
@@ -429,7 +429,7 @@
       toastError(`Couldn’t delete “${s.title}”`, e);
       return;
     }
-    if (wasOpen && next && product.stories.some((x) => x.id === next.id)) {
+    if (wasOpen && !product.selectedId && next && product.stories.some((x) => x.id === next.id)) {
       product.tab = 'overview';
       rememberSelection('product', next.id);
       void openStory(next.id);

@@ -183,7 +183,11 @@ impl DbViewerService {
         }
         let mut bytes = Vec::new();
         let mut body = std::pin::pin!(body);
-        while let Some(chunk) = body.next().await {
+        // A dropped response cancels even if the sender has stopped
+        // supplying bytes before we can reach the first batch.
+        while let Some(chunk) =
+            race_import_cancel(cancel.as_ref(), async { Ok(body.next().await) }).await?
+        {
             let chunk = chunk.map_err(|e| Error::Invalid(format!("read upload: {e}")))?;
             if (bytes.len() + chunk.len()) as u64 > IMPORT_MAX_BYTES {
                 return Err(Error::Invalid(format!(

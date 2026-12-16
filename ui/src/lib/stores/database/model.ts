@@ -196,6 +196,8 @@ export interface QueryTab {
    * the active database since. Transient, like `ran_statement`.
    */
   ran_node: string | null;
+  /** The global profile that produced these rows is still the same target. */
+  ranCurrent?: () => boolean;
   /** Auto-refresh period in seconds (query settings, C-214). Transient. */
   refreshEvery?: number | null;
   running: boolean;
@@ -243,8 +245,7 @@ export interface QueryTab {
   /**
    * Zero-based row offset for the footer pager. Only meaningful when the last
    * result was auto-limited (a single paginatable SELECT / Mongo find). Reset to
-   * 0 whenever the statement changes; advanced by `runPage`. Transient (not
-   * persisted).
+   * 0 when a new first page lands. Editing the buffer leaves the result intact.
    */
   offset: number;
   /**
@@ -306,6 +307,10 @@ export interface PendingRun {
   connId: Id;
   sql?: string;
   node?: string | null;
+  /** Offset requested by this run, applied only when its result lands. */
+  offset?: number;
+  /** In memory only, like the profile itself. */
+  targetCurrent?: () => boolean;
   /**
    * When the run started (epoch ms). Drives the running timer, so it keeps
    * counting across tab / connection / view switches and reloads instead of
@@ -353,6 +358,39 @@ export interface ManagedWriteCanceled {
 export interface RunOutcome {
   status?: 'ok' | 'cancelled' | 'aborted' | 'failed' | 'detached' | 'invalid';
   error?: string;
+}
+
+/** Options shared by database runs, pagination and the agent control surface. */
+export interface QueryRunOptions {
+  transient?: boolean;
+  keepOffset?: boolean;
+  pageOffset?: number;
+  cursor?: unknown;
+  /**
+   * Run READ-ONLY (`QueryRequest.read_only`): the server refuses a write/DDL
+   * before touching the driver. What an agent's UI-control run always sends —
+   * the human's token must never quietly upgrade the agent to writes.
+   */
+  readOnly?: boolean;
+  /**
+   * Asked when a `readOnly` run was refused as a write on an UNGUARDED
+   * connection (the attributed "‹agent› wants to write" confirm). True
+   * re-runs it normally. A guarded (prod / read-only) connection skips this
+   * and goes straight to the typed confirm, attributed with `agentLabel`.
+   */
+  confirmWrite?: () => Promise<boolean>;
+  /** Who asked, for the typed guarded-write confirm ("Claude · fix-orders"). */
+  agentLabel?: string;
+  /** Filled with how the run ended (see {@link RunOutcome}). */
+  outcome?: RunOutcome;
+  /** Called right before a confirm waits on the person (an agent command
+   *  extends its deadline to the human-wait cap). */
+  awaitingHuman?: (note: string) => void;
+  /** Row cap for THIS run instead of the persisted default (`rowLimit`) —
+   *  an agent's `row_limit` must not rewrite the person's preference. */
+  maxRows?: number;
+  /** Return the query plan instead of running it (Mongo's `explain`). */
+  explain?: boolean;
 }
 
 /** Normalize a persisted vars blob — legacy `Record<string,string>` (bare value)
@@ -487,6 +525,9 @@ export interface ConnSnapshot {
   activeTab: number;
   savedQueries: DbSavedQuery[];
   history: DbHistoryEntry[];
+  // Absent for a freshly warmed or agent-created snapshot.
+  historyLimit?: number;
+  nodeFilters?: Map<string, string>;
   mainTab: DbMainTab;
   sideTab: DbSideTab;
   connView: ViewMode | null;

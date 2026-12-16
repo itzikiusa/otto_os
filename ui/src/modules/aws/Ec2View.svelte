@@ -32,7 +32,7 @@
   import { ALL_REGIONS } from '../../lib/api/aws';
   import { fmtAgo, fmtDate, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
-  import { awsRegional } from './regionalState.svelte';
+  import { awsRegional, regionalEmptyPage } from './regionalState.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import type { AwsAccount, AwsRegionError, Ec2Action, Ec2Instance, Ec2InstanceDetail } from '../../lib/api/types';
 
@@ -83,12 +83,14 @@
   // Region-scoped, latest-wins: a slow region-A reply (or error) that lands
   // after a switch to B must not overwrite B's error or end B's spinner.
   let loadSeq = 0;
-  async function load(more = false): Promise<void> {
+  let disposed = false;
+  async function load(more = false, afterAction = false): Promise<void> {
+    if (disposed) return;
     const seq = ++loadSeq;
     const rg = region;
     const rev = aws.accessRevision;
     loading = true;
-    if (more) moreError = '';
+    moreError = '';
     try {
       const qs = new URLSearchParams();
       if (rg) qs.set('region', rg);
@@ -101,7 +103,7 @@
         instances: Ec2Instance[];
         region_errors?: AwsRegionError[];
         next_token?: string | null;
-      }>(`/aws/accounts/${encodeURIComponent(account.id)}/ec2/instances?${qs}`);
+      }>(`/aws/accounts/${encodeURIComponent(account.id)}/ec2/instances?${qs}`, aws.inventorySignal(account.id), { noDedupe: afterAction });
       if (seq !== loadSeq || rev !== aws.accessRevision) return;
       const key = `${account.id}:${rg}`;
       const prev = more ? (aws.ec2[key] ?? []) : [];
@@ -153,7 +155,7 @@
     try {
       const r = await awsApi.ec2Action(accountId, i.instance_id, action, targetRegion);
       toasts.success(`${verb} sent`, `${i.instance_id}: ${r.previous_state} → ${r.current_state}`);
-      await load();
+      await load(false, true);
     } catch (e) {
       toastError(`Couldn’t ${action} ${label}`, e);
     } finally {
@@ -191,7 +193,12 @@
     return 'neutral';
   }
   let detailCtrl: AbortController | null = null;
-  onDestroy(() => { detailCtrl?.abort(); });
+  function dispose(): void {
+    disposed = true;
+    loadSeq++;
+    detailCtrl?.abort();
+  }
+  onDestroy(dispose);
   async function openDetail(i: Ec2Instance): Promise<void> {
     if (detail?.inst.instance_id !== i.instance_id) drawerTab = 'overview';
     detailCtrl?.abort();
@@ -288,16 +295,20 @@
   {:else if error}
     <LoadState what="instances" error={awsErrorText(error)} empty onretry={() => void load()}>{#snippet errorActions()}{#if loginNeeded}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
   {:else if shown.length === 0}
-    {@const more = !!nextToken && !allRegions && !!(filter || stateFilter)}
-    <!-- Filters search the loaded pages only: say so and offer the next page. -->
-    <EmptyState
-      icon="box"
-      title={filter || stateFilter ? 'No matching instances' : allRegions ? 'No instances in any enabled region' : `No instances in ${region}`}
-      body={more ? 'The filter searches loaded instances only — more exist.' : undefined}
-      actionLabel={more ? (loading ? 'Loading more instances…' : 'Load more instances') : undefined}
-      onaction={more ? () => void load(true) : undefined}
-      actionKind="secondary"
-    />
+    {@const page = regionalEmptyPage(nextToken, allRegions, moreError)}
+    {#if page === 'retry'}
+      <LoadState what="more instances" error={awsErrorText(moreError)} empty onretry={() => void load(true)} />
+    {:else}
+      {@const more = page === 'more'}
+      <EmptyState
+        icon="box"
+        title={filter || stateFilter ? 'No matching instances' : more ? 'No instances on this page' : allRegions ? 'No instances in any enabled region' : `No instances in ${region}`}
+        body={more ? 'More pages are available in this region.' : undefined}
+        actionLabel={more ? (loading ? 'Loading more instances…' : 'Load more instances') : undefined}
+        onaction={more ? () => void load(true) : undefined}
+        actionKind="secondary"
+      />
+    {/if}
   {:else}
     <table class="tbl">
       <thead>

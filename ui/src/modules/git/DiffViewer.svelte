@@ -94,7 +94,8 @@
      */
     wip?: {
       target: 'worktree' | 'staged';
-      onapplied: (r: StageHunkResp) => void;
+      onapplied: (r: StageHunkResp, shown: DiffResp, path: string, target: string) => void;
+      onbusy?: (busy: boolean) => void;
     };
     /**
      * Lazy hunks (see `diff-load.ts`): files the server sent without hunks
@@ -834,10 +835,7 @@
 
   async function applyHunk(file: FileDiff, hi: number, hunk: Hunk, op: HunkOp): Promise<void> {
     if (!wip || !repoId || applying) return;
-    // Capture the line pick BEFORE any await: a re-fetch while the confirm is
-    // open swaps `diff`, which drops `sel` — reading it afterwards silently
-    // widened "Discard 2 lines" into a whole-hunk discard.
-    const shown = diff;
+    const shown = diff, owner = wip, id = repoId;
     const picked =
       sel !== null && sel.path === file.path && sel.hunk === hi && sel.lines.size > 0
         ? [...sel.lines].sort((a, b) => a - b)
@@ -853,12 +851,13 @@
         if (!ok) return;
         // The diff changed under the dialog: the pick and the hunk index may no
         // longer mean what the user confirmed. Re-pick instead of guessing.
-        if (diff !== shown) {
+        if (diff !== shown || !wip || repoId !== id || wip.target !== owner.target) {
           toasts.info('Diff changed', 'The file changed while you were confirming — nothing was discarded. Pick the lines again.');
           return;
         }
       }
-      const r = await api.post<StageHunkResp>(`/repos/${repoId}/stage-hunk`, {
+      owner.onbusy?.(true);
+      const r = await api.post<StageHunkResp>(`/repos/${id}/stage-hunk`, {
         path: file.path,
         hunk_index: hi,
         hunk_header: hunk.header,
@@ -867,12 +866,13 @@
         op,
         confirm: op === 'discard' ? true : undefined,
       });
-      selRaw = { for: null, s: null };
-      wip.onapplied(r);
-      if (op === 'discard' && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('otto:git-worktree-discarded', { detail: { repoId, paths: [file.path] } }));
+      if (diff === shown) selRaw = { for: null, s: null };
+      owner.onapplied(r, shown, file.path, owner.target);
+      if (op === 'discard' && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('otto:git-worktree-discarded', { detail: { repoId: id, paths: [file.path] } }));
     } catch (e) {
       stageErrorToast(e);
     } finally {
+      owner.onbusy?.(false);
       applying = false;
     }
   }

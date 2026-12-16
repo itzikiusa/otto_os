@@ -14,7 +14,7 @@ import { deferred as sourceDeferred, loadSource } from './sourceHarness.ts';
 const src = (file: string) => readFileSync(new URL(`../src/modules/product/${file}`, import.meta.url), 'utf8');
 
 function analysisTab(getAnalysis: (id: string) => Promise<any>) {
-  const product = { selectedId: 'story', getAnalysis, captureSelection() {
+  const product = { selectedId: 'story', analyses: [], getAnalysis, captureSelection() {
     const id = this.selectedId; return () => this.selectedId === id;
   } };
   const toasts: string[] = [];

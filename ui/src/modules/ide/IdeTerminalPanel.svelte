@@ -244,11 +244,13 @@
 
   async function toggleSplit(): Promise<void> {
     if (!savedSplit && targetTabs.length === 1 && ide.hasTarget) {
+      const owner = targetKey;
       const keepId = activeTab?.id ?? null;
       savedSplit = true;
       await spawnTerminal();
-      if (keepId) {
-        savedActiveByTarget[targetKey] = keepId;
+      if (keepId && savedTabs.some((t) => t.targetKey === owner && t.id === keepId)) {
+        savedActiveByTarget[owner] = keepId;
+        if (targetKey !== owner) return;
         focusedPane = 'secondary';
       }
       return;

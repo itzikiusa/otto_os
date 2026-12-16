@@ -220,7 +220,7 @@
   import type { SessionStatus, TermSearchMatch, WsSearchResultFrame, WsTermFlowFrame, WsTermProbeFrame, WsTermResyncFrame, WsTermScrollbackRequestFrame } from '../api/types';
   import type { CompactClient } from './termCompactQueue';
   import { createTerminalTouch } from './termTouch';
-  import { TermGridSync, DESKTOP_RESIZE_SETTLE_MS, PHONE_RESIZE_CONFIRM_MS, PHONE_RESIZE_SETTLE_MS, resizeSendStep, shouldDeferLocalResize } from './termGridSync';
+  import { TermGridSync, COLLAPSE_CONFIRM_MS, DESKTOP_RESIZE_SETTLE_MS, PHONE_RESIZE_CONFIRM_MS, PHONE_RESIZE_SETTLE_MS, resizeSendStep, shouldDeferLocalResize } from './termGridSync';
   import { EMBED_SCROLLBACK, QuietRepaint, RowLinkCache, TermFlow, WEBGL_HIDE_GRACE_MS, WriteQueue, hasCursorOrErase, inspectPasteSafety, resizeDecision } from './termFlow';
   import { isLoopbackOrigin, reconnectDelay } from './guestReconnect';
   import { cancelFitBatch, scheduleFitBatch, stabilizeAutoFontSize } from './termFitBatch';
@@ -561,7 +561,7 @@
   let serverMatchIdx = $state(-1);
   let serverSearchPending = $state(false);
   let serverSearchTimer: ReturnType<typeof setTimeout> | null = null;
-  let serverSearchQueue: { query: string; caseSensitive: boolean; regex: boolean }[] = [];
+  let serverSearchQueue: { query: string; caseSensitive: boolean; regex: boolean; repeat?: boolean }[] = [];
 
   /** Send the current query to the daemon ring-buffer search. */
   function sendServerSearch(query: string): void {
@@ -570,8 +570,13 @@
       return;
     }
     const cs = findCaseSensitive, rx = findRegex;
-    serverSearchQueue.push({ query, caseSensitive: cs, regex: rx });
-    if (serverSearchQueue.length > 32) serverSearchQueue.splice(0, serverSearchQueue.length - 32);
+    // The daemon cancels superseded searches and echoes only the query.
+    // Serialize same-text mode changes so we can identify the sole reply.
+    if (serverSearchQueue[0]?.query === query) {
+      serverSearchQueue[0]!.repeat = true;
+      return;
+    }
+    serverSearchQueue = [{ query, caseSensitive: cs, regex: rx }];
     serverSearchPending = true;
     sendJson({ type: 'search', query, case_sensitive: cs, regex: rx });
   }
@@ -579,11 +584,11 @@
   /** Debounced wrapper so we don't flood the WS on every keystroke. */
   function scheduleServerSearch(query: string): void {
     if (serverSearchTimer !== null) clearTimeout(serverSearchTimer);
+    serverMatches = []; serverMatchIdx = -1; serverSearchPending = !!query.trim();
     serverSearchTimer = setTimeout(() => { serverSearchTimer = null; sendServerSearch(query); }, 300);
   }
 
-  function onFindModeToggle(): void {
-    serverMatches = []; serverMatchIdx = -1; serverSearchPending = !!findQuery.trim();
+  function refreshFind(): void {
     scheduleLocalFind(); scheduleServerSearch(findQuery);
   }
 
@@ -609,7 +614,10 @@
     // the text isn't in the buffer at all; the coarse jump is the best we can
     // show.
     const needle = m.text.trim();
-    if (needle && search) {
+    // A cached findNext starts AFTER the selection. At column zero that
+    // would skip the chosen line and jump to a different copy of its text.
+    if (needle && buf.getLine?.(row)?.translateToString(true) === needle) term.select(0, row, term.cols);
+    else if (needle && search) {
       term.select(0, row, 1);
       // Re-anchor on the server hit's exact literal text (never parsing hit text as regex)
       // while preserving case sensitivity so case-sensitive hits never jump to a wrong-case row.
@@ -637,12 +645,15 @@
     // A draft can be submitted immediately after rotating the phone, before
     // the deferred resize settles. Sample only at the handoff, never on
     // ordinary keystrokes while the keyboard is animating.
-    if (gridSync.owner !== 'self' && safeFit(false) && measuredGrid) preferredGrid = measuredGrid;
+    if (gridSync.owner !== 'self' && safeFit(false) && measuredGrid && (viewport.navDrawer || !deferLocalResize())) preferredGrid = measuredGrid;
+  }
+  function stableGrid() {
+    return preferredGrid ?? (lastRows && deferLocalResize() ? { cols: lastCols, rows: lastRows } : measuredGrid);
   }
   function inputAtGrid(frame: WsTermInputFrame): WsTermInputFrame {
     if (frame.user !== false && !readOnly && !socketFactory && claimOnAttach) {
       prepareTakeover();
-      const grid = preferredGrid ?? measuredGrid;
+      const grid = stableGrid();
       if (!grid) return frame;
       if (!inputGridSupported && (gridSync.owner !== 'self' || gridSync.differs())) gridSync.claim();
       return { ...frame, cols: grid.cols, rows: grid.rows };
@@ -761,7 +772,7 @@
       sock = null;
     }
     closedByUs = false;
-    disconnected = false;
+    connected = disconnected = false;
     connectedSid = sessionId;
     engineIdentity = parkIdentity;
     compactPending = false;
@@ -772,9 +783,7 @@
     inputGridSupported = false;
     // The snapshot this socket requests on open rebuilds the screen anyway.
     localReflowed = false;
-    compactDeferred = false;
-    compactGrid = null;
-    compactQueue.cancel(compactClient);
+    cancelResizeCompact(true);
     keyLat?.reset();
     // A fresh server stream starts unpaused. Bytes still queued in front of
     // xterm belong to the old stream and are superseded by the snapshot this
@@ -879,16 +888,13 @@
         if (f.status !== 'exited' && f.status !== 'reconnectable') {
           exitCode = null;
           dormantView = false;
-        } else if (
-          (f.status === 'reconnectable' || resumable) &&
-          viewAttach &&
-          (exitCode === null || probingAfterExit) &&
-          !socketFactory
-        ) {
-          // View-only attach to a suspended session: nothing was spawned, so
-          // show the exited overlay (Resume) — typing wakes it too.
-          exitCode = 0;
-          dormantView = true;
+        } else if (!socketFactory) {
+          // Already ended at attach or a failed wake: there may never be
+          // an exit frame. Preserve any real failure code we already saw.
+          if (viewAttach && (f.status === 'reconnectable' || resumable) && (exitCode === null || probingAfterExit)) {
+            exitCode = 0;
+            dormantView = true;
+          } else exitCode ??= 0;
         }
         probingAfterExit = false;
         exitProbes = 0;
@@ -911,21 +917,15 @@
         echoStats = f.echo ?? null;
         break;
       case 'search_result': {
-        // Match server reply by (query, caseSensitive, regex) so toggling search modes
-        // never accepts a stale in-flight reply for the same query string.
-        const rf = f as typeof f & { case_sensitive?: boolean; regex?: boolean };
-        const qIdx = serverSearchQueue.findIndex(
-          (e) => e.query === rf.query && (rf.case_sensitive === undefined || e.caseSensitive === rf.case_sensitive) && (rf.regex === undefined || e.regex === rf.regex),
-        );
-        const sent = qIdx >= 0 ? serverSearchQueue.splice(0, qIdx + 1)[qIdx] : undefined;
-        const rCase = rf.case_sensitive ?? sent?.caseSensitive;
-        const rRegex = rf.regex ?? sent?.regex;
-        serverSearchPending = serverSearchTimer !== null || serverSearchQueue.some((e) => e.query === findQuery && e.caseSensitive === findCaseSensitive && e.regex === findRegex);
-        if (rf.query === findQuery && (rCase === undefined || rCase === findCaseSensitive) && (rRegex === undefined || rRegex === findRegex)) {
+        const sent = serverSearchQueue[0];
+        if (!sent || sent.query !== f.query) break;
+        serverSearchQueue = [];
+        serverSearchPending = serverSearchTimer !== null;
+        if (sent.query === findQuery && sent.caseSensitive === findCaseSensitive && sent.regex === findRegex) {
           serverMatches = f.matches;
           serverMatchIdx = -1;
           if (f.matches.length > 0 && localMiss && localFindTimer === null) goToServerMatch(f.matches.length - 1);
-        }
+        } else if (sent.repeat && sent.query === findQuery && !serverSearchPending) sendServerSearch(findQuery);
         onsearchresult?.(f);
         break;
       }
@@ -937,6 +937,7 @@
   function wireSocket(s: WebSocket): void {
     let opened = s.readyState === WebSocket.OPEN;
     s.onopen = () => {
+      if (s !== sock) return;
       opened = true;
       guestRefusals = 0;
       guestFirstRefusalAt = null;
@@ -957,7 +958,7 @@
       // plain shell can't reflow stale output later — so fit here (forced resize
       // guarantees the freshly-(re)attached PTY gets our real grid, not the
       // server's spawn-time 80×24), then verify again as layout settles.
-      safeFit();
+      safeFit(true);
       // Attach WITH our grid (perf F1): a viewer that may resize has the
       // daemon resize the PTY + emulator BEFORE it captures the snapshot, so
       // the snapshot already matches this xterm and the TUI's SIGWINCH
@@ -978,9 +979,12 @@
       sendJson(req);
       sendResize(true);
       verifyFitSoon();
+      serverSearchQueue = []; // discard searches attempted before the socket opened
+      if (findOpen && findQuery) scheduleServerSearch(findQuery);
     };
 
     s.onmessage = (ev: MessageEvent) => {
+      if (s !== sock) return;
       const f = decodeTermFrame(ev, s);
       if (!f) return;
       // Binary frames apply outside the guard (as they always did); a
@@ -996,6 +1000,7 @@
     };
 
     s.onclose = () => {
+      if (s !== sock) return;
       connected = false;
       compactQueue.cancel(compactClient);
       if (closedByUs) return;
@@ -1016,7 +1021,7 @@
   }
 
   // Desktop uses a single 60 ms trailing PTY resize debounce (local xterm fits on rAF);
-  // phone keyboards keep the 2-stage settle + confirmation cadence.
+  // abrupt TUI collapses and phone keyboards keep the 2-stage settle + confirmation cadence.
   let resizeSendTimer: ReturnType<typeof setTimeout> | null = null;
   let resizeForcePending = false;
   let confirmGrid: { cols: number; rows: number } | null = null;
@@ -1025,7 +1030,7 @@
   let localReflowed = false;
 
   function deferLocalResize(): boolean {
-    return shouldDeferLocalResize({ preferDom, connected, phone: viewport.navDrawer });
+    return shouldDeferLocalResize({ preferDom, connected, phone: viewport.navDrawer, lastRows, rows: measuredGrid?.rows });
   }
 
   function cancelResizeTimer(): void {
@@ -1043,11 +1048,11 @@
       resizeForcePending = false;
       return;
     }
+    const measured = safeFit() ? measuredGrid : null;
     const defer = deferLocalResize();
-    const measured = safeFit(!defer) ? measuredGrid : null;
     const cols = measured?.cols ?? term.cols;
     const rows = measured?.rows ?? term.rows;
-    if (!viewport.navDrawer || (confirmGrid && confirmGrid.cols === cols && confirmGrid.rows === rows)) {
+    if (!defer || (confirmGrid && confirmGrid.cols === cols && confirmGrid.rows === rows)) {
       confirmGrid = null;
       const force = resizeForcePending;
       resizeForcePending = false;
@@ -1059,14 +1064,14 @@
       if (d.send) {
         lastCols = term.cols;
         lastRows = term.rows;
-        compactGrid = null;
+        if (sentChanged) cancelResizeCompact();
         sendJson({ type: 'resize', cols: lastCols, rows: lastRows });
       }
       if (d.compact) scheduleResizeCompact();
       return;
     }
     confirmGrid = { cols, rows };
-    resizeSendTimer = setTimeout(confirmResizeStep, PHONE_RESIZE_CONFIRM_MS);
+    resizeSendTimer = setTimeout(confirmResizeStep, viewport.navDrawer ? PHONE_RESIZE_CONFIRM_MS : COLLAPSE_CONFIRM_MS);
   }
 
   const RESIZE_COMPACT_MS = 300;
@@ -1113,14 +1118,13 @@
   }
   /** A compact was due while the pane was hidden / off-screen. */
   let compactDeferred = false;
-  /** Grid riding on the queued compact instead of a `resize` (perf 01 N6). */
-  let compactGrid: { cols: number; rows: number } | null = null;
-  /** The queued compact will not carry its grid after all (declined, pane
-   *  hidden, parked): the PTY still needs the size — send it as a `resize`. */
-  function flushCompactGrid(): void {
-    const g = compactGrid;
-    compactGrid = null;
-    if (g && connected) sendJson({ type: 'resize', cols: g.cols, rows: g.rows });
+  // A full redraw or a newer PTY resize supersedes a pending short replay.
+  // Leave a request that already went on the wire in its slot until it lands.
+  function cancelResizeCompact(replacingSocket = false): void {
+    if (resizeCompactTimer !== null) clearTimeout(resizeCompactTimer);
+    resizeCompactTimer = null;
+    compactDeferred = false;
+    if (replacingSocket || compactQueue.active !== compactClient) compactQueue.cancel(compactClient);
   }
   const compactClient: CompactClient = {
     lastFocus: () => gpuClient.lastFocus,
@@ -1128,13 +1132,11 @@
       const ok = compactEligible();
       if (!ok && connected) {
         compactDeferred = true;
-        flushCompactGrid();
       }
       return ok;
     },
     run: () => {
       if (!term || compactPending) {
-        flushCompactGrid();
         return false;
       }
       const buf = term.buffer.active;
@@ -1143,16 +1145,10 @@
       // Skip also when the user is CLEARLY reading scrollback — a TUI repaint
       // routinely leaves the viewport a row or two shy of the bottom.
       if (buf.baseY - buf.viewportY > 3 || term.hasSelection()) {
-        flushCompactGrid();
         return false;
       }
       compactPending = true;
       const req: WsTermScrollbackRequestFrame = { type: 'scrollback', lines: Math.min(64, term.options.scrollback ?? scrollback) };
-      if (compactGrid) {
-        req.cols = compactGrid.cols;
-        req.rows = compactGrid.rows;
-        compactGrid = null;
-      }
       sendJson(req);
       return true;
     },
@@ -1189,7 +1185,7 @@
   let exactGrid = $state(false);
   const localView = $derived(!!foreignGrid && !viewport.navDrawer && !exactGrid && !findOpen && connected && exitCode === null);
   const gridSync = new TermGridSync({
-    term: () => preferredGrid ?? measuredGrid ?? term,
+    term: () => stableGrid() ?? term,
     readOnly: () => readOnly,
     primary: () => claimOnAttach,
     connected: () => connected,
@@ -1242,7 +1238,7 @@
     verifyTimers = [200, 650].map((ms) => setTimeout(() => {
       if (!term || !connected || !container) return;
       if (measuredGrid && container.clientWidth === lastFitBoxW && container.clientHeight === lastFitBoxH && (term.options.fontSize ?? effFontSize) === lastFitFont && ui.termFontSize === lastFitZoom && viewport.navDrawer === lastFitPhone) return;
-      if (safeFit(!deferLocalResize())) sendResize();
+      if (safeFit()) sendResize();
     }, ms));
   }
 
@@ -1319,13 +1315,13 @@
     container.scrollTop = Math.max(0, top + h - container.clientHeight);
   }
 
-  function safeFit(apply = true): boolean {
+  function safeFit(apply?: boolean): boolean {
     if (!term || !fit || !container) return false;
     const boxW = container.clientWidth, boxH = container.clientHeight;
     if (boxW < 1 || boxH < 1) return false;
     const curFont = term.options.fontSize ?? effFontSize;
     if (measuredGrid && boxW === lastFitBoxW && boxH === lastFitBoxH && curFont === lastFitFont && ui.termFontSize === lastFitZoom && viewport.navDrawer === lastFitPhone) {
-      if (apply && (term.cols !== measuredGrid.cols || term.rows !== measuredGrid.rows)) applyGrid(measuredGrid, 'fit');
+      if ((apply ?? !deferLocalResize()) && (term.cols !== measuredGrid.cols || term.rows !== measuredGrid.rows)) applyGrid(measuredGrid, 'fit');
       return true;
     }
     let dims: { cols: number; rows: number } | undefined;
@@ -1343,6 +1339,7 @@
     // Preserve its existing grid entirely, as before, while keeping those
     // columns reachable inside the host rather than repainting at 80 columns.
     if (dims.cols < 20) {
+      invalidateFitCache(); // undo this width override even if the previous box returns exactly
       horizontalOverflow = true;
       const screen = term.element?.querySelector<HTMLElement>('.xterm-screen');
       if (term.element && screen) {
@@ -1364,7 +1361,7 @@
     try {
       const grid = measureTerminalGrid(term, container, dims, viewport.navDrawer);
       measuredGrid = grid; lastFitBoxW = boxW; lastFitBoxH = boxH; lastFitFont = target; lastFitZoom = ui.termFontSize; lastFitPhone = viewport.navDrawer;
-      if (apply) applyGrid(grid, 'fit');
+      if (apply ?? !deferLocalResize()) applyGrid(grid, 'fit');
     } catch {
       return false; // detached mid-fit
     }
@@ -1556,6 +1553,7 @@
   /** Open (or re-focus) the find bar — ⌘F, the pane header's search button.
    *  Re-opening selects the query so typing replaces it. */
   export function openFind(): void {
+    if (!findOpen && findQuery) refreshFind();
     findOpen = true;
     queueMicrotask(() => {
       findInput?.focus();
@@ -1608,18 +1606,26 @@
       ...(decorate ? { decorations: searchDecorations } : {}),
     };
   }
+  function clearLocalHighlights(): void {
+    // xterm's clearDecorations leaves a pending onWriteParsed refresh alive.
+    // It would search an empty query 200 ms later and clear a new selection.
+    (search as { _highlightTimeout?: { clear?: () => void } } | null)?._highlightTimeout?.clear?.();
+    search?.clearDecorations();
+  }
   function runLocalSearch(q: string, newer: boolean, decorate: boolean): boolean {
     if (!search || !q) return false;
     try {
       return newer ? search.findNext(q, searchOpts(decorate)) : search.findPrevious(q, searchOpts(decorate));
     } catch {
-      return false; // incomplete regex while typing
+      // Invalid regexes throw before xterm clears the previous match.
+      term?.clearSelection();
+      return false;
     }
   }
   function scheduleLocalFind(): void {
     cancelLocalFind();
     if (!findQuery) {
-      search?.clearDecorations();
+      clearLocalHighlights();
       localIdx = -1;
       localCount = 0;
       localMiss = false;
@@ -1629,14 +1635,13 @@
       localFindTimer = null;
       const q = findQuery;
       if (!search || !q) return;
-      let found: boolean;
-      if (q.length >= 2) found = runLocalSearch(q, false, true);
-      else {
-        search.clearDecorations();
-        localIdx = -1;
-        localCount = 0;
-        found = runLocalSearch(q, false, false);
-      }
+      // xterm caches highlights by text even when the same text now
+      // means a different regex/case mode, or a preview had no highlights.
+      clearLocalHighlights();
+      localIdx = -1;
+      localCount = 0;
+      const found = runLocalSearch(q, false, q.length >= 2);
+      if (q.length === 1) clearLocalHighlights();
       localMiss = !found;
       if (!found && serverMatches.length > 0 && serverMatchIdx < 0) goToServerMatch(serverMatches.length - 1);
     }, LOCAL_FIND_DEBOUNCE_MS);
@@ -1655,11 +1660,11 @@
 
   /** Drop the find bar's state and highlights; `parkFor` keeps its open/query for that session. */
   function resetFind(parkFor: string | null = null): void {
-    parkFind(parkFor, { open: findOpen, query: findQuery });
+    parkFind(parkFor, { open: findOpen, query: findQuery, caseSensitive: findCaseSensitive, regex: findRegex });
     findOpen = false;
     if (keyContext.openFind === openFind && document.activeElement === findInput) keyContext.openFind = null;
     cancelLocalFind();
-    search?.clearDecorations();
+    clearLocalHighlights();
     localIdx = -1;
     localCount = 0;
     localMiss = false;
@@ -1675,9 +1680,11 @@
     // onTermSelection skipped the textarea mirror while find drove the
     // selection; restore it so Edit ▸ Copy (native ⌘C) takes the last hit.
     const ta = term?.textarea;
-    if (term && ta && !composing && term.hasSelection()) {
-      ta.value = term.getSelection();
-      ta.select();
+    const text = term?.hasSelection() ? term.getSelection() : '';
+    onselection?.(text);
+    if (ta && !composing) {
+      ta.value = text;
+      if (text) ta.select();
     }
   }
 
@@ -1707,6 +1714,7 @@
 
   function findNext(newer = false): void {
     if (findQuery === '') return;
+    if (localFindTimer !== null) clearLocalHighlights();
     cancelLocalFind();
     const found = runLocalSearch(findQuery, newer, true);
     localMiss = !found;
@@ -1718,15 +1726,18 @@
   function clearFindQuery(): void {
     findQuery = '';
     cancelLocalFind();
-    search?.clearDecorations();
+    clearLocalHighlights();
     localIdx = -1;
     localCount = 0;
     localMiss = false;
     serverMatches = []; serverMatchIdx = -1; serverSearchPending = false; serverSearchQueue = [];
+    if (serverSearchTimer !== null) clearTimeout(serverSearchTimer);
+    serverSearchTimer = null;
     findInput?.focus();
   }
 
   function onFindKey(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       findNext(e.shiftKey);
@@ -1794,14 +1805,14 @@
       })
       .then((ok) => { if (ok && canDeliver()) targetTerminal?.paste(pastedText); });
   }
-  function pasteFromClipboard(hintOnDeny: boolean): void {
+  function pasteFromClipboard(): void {
     if (readOnly) return;
     const targetTerminal = term, targetSession = sessionId, targetSocket = sock, targetTransform = transformFrame;
     const read = navigator.clipboard?.readText;
-    if (!read) { if (hintOnDeny) toasts.info('Paste with ⌘V', 'Clipboard read isn’t available in this browser context.'); return; }
+    if (!read) { toasts.info('Paste with ⌘V', 'Clipboard read isn’t available in this browser context.'); return; }
     read.call(navigator.clipboard).then((t) => {
       if (t) pasteTextWithGuard(t, targetTerminal, targetSession, targetSocket, targetTransform);
-    }).catch(() => { if (hintOnDeny) toasts.info('Paste with ⌘V', 'Allow clipboard access or press ⌘V to paste.'); });
+    }).catch(() => { toasts.info('Paste with ⌘V', 'Allow clipboard access or press ⌘V to paste.'); });
   }
   function onLinkMenu(e: MouseEvent): void {
     if (hoveredLink?.kind === 'file' && localFileContext().allowed) { showPathLinkMenu(e, hoveredLink, localFileContext().target); return; }
@@ -1811,7 +1822,7 @@
     const items: MenuItem[] = [
       ...(url ? [{ label: 'Open link', icon: 'external', action: () => { if (socketFactory) void copyWithToast(url, 'the link'); else void openExternal(url); } }, { label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'the link') }, { separator: true }] : []),
       { label: 'Copy', icon: 'copy', hint: '⌘C', disabled: !hasSel, action: () => { const s = term?.getSelection(); if (s) void copyText(s); } },
-      ...(!readOnly ? [{ label: 'Paste', icon: 'note', hint: '⌘V', action: () => pasteFromClipboard(true) }] : []),
+      ...(!readOnly ? [{ label: 'Paste', icon: 'note', hint: '⌘V', action: () => pasteFromClipboard() }] : []),
       { separator: true },
       { label: 'Select all', hint: '⌘A', action: () => term?.selectAll() },
       ...(hasSel ? [{ label: 'Clear selection', icon: 'x', action: () => term?.clearSelection() }] : []),
@@ -1935,6 +1946,8 @@
   };
 
   function termKeyHandler(e: KeyboardEvent): boolean {
+    // Keep Enter with the IME, including WebKit's compatibility key.
+    if (e.isComposing || e.keyCode === 229) return e.key !== 'Enter';
     if (!readOnly) noteTerminalKey(e, optionMetaHintDeps);
     if (
       e.type === 'keydown' &&
@@ -1996,7 +2009,7 @@
     if (e.type === 'keydown' && e.key.toLowerCase() === 'v' && e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       e.stopPropagation();
-      pasteFromClipboard(false);
+      pasteFromClipboard();
       return false;
     }
     return true;
@@ -2063,8 +2076,9 @@
     }
   }
   function onTermBlur(): void {
+    if (keyContext.openFind !== openFind) return;
     keyContext.terminalFocused = false;
-    if (keyContext.openFind === openFind) keyContext.openFind = null;
+    keyContext.openFind = null;
   }
 
   /** Attach this instance's handlers to the current xterm. */
@@ -2115,7 +2129,7 @@
     };
   }
 
-  function unbindTerm(): void { termBindings?.(); termBindings = null; }
+  function unbindTerm(): void { termBindings?.(); termBindings = null; composing = false; }
 
   /** Close the socket and dispose the xterm (the non-parking teardown). */
   function disposeEngine(): void {
@@ -2145,18 +2159,15 @@
     // minutes, and at the wrong size they land on the wrong cells (G1).
     let needsCompact = localReflowed || compactDeferred;
     compactDeferred = false;
-    // A widen whose grid was riding on a queued compact (N6) still owes the
-    // PTY its size; the adopter compacts if the parked xterm needs it.
-    if (compactGrid) needsCompact = true;
-    flushCompactGrid();
     compactQueue.cancel(compactClient);
     // A parked engine keeps parsing what arrives but stops acknowledging it
     // (perf F9): the daemon sends at most one credit window, and a session
     // that overflowed meanwhile is caught up with ONE snapshot on adopt.
     flow.hold(true);
-    if (lastCols > 0 && lastRows > 0 && (t.cols !== lastCols || t.rows !== lastRows)) {
+    const parked = mirroring() && gridSync.pty ? gridSync.pty : { cols: lastCols, rows: lastRows };
+    if (parked.cols > 0 && parked.rows > 0 && (t.cols !== parked.cols || t.rows !== parked.rows)) {
       try {
-        t.resize(lastCols, lastRows);
+        t.resize(parked.cols, parked.rows);
         needsCompact = true;
       } catch {
         /* disposed mid-park */
@@ -2263,11 +2274,12 @@
    *  PTY to THIS host's box once it has laid out. No snapshot request. */
   function afterAdopt(): void {
     const memo = takeFind(connectedSid); // the find bar parked with this engine
-    if (memo) [findOpen, findQuery] = [memo.open, memo.query];
+    if (memo) [findOpen, findQuery, findCaseSensitive, findRegex] = [memo.open, memo.query, !!memo.caseSensitive, !!memo.regex];
     if (memo?.open) { scheduleLocalFind(); scheduleServerSearch(memo.query); }
     if (claimOnAttach && !readOnly) sendJson({ type: 'claim' });
+    const adoptedTerm = term;
     requestAnimationFrame(() => {
-      if (!term || !connected) return;
+      if (!term || term !== adoptedTerm || !connected) return;
       // The DOM renderer xterm fell back to when the WebGL addon was dropped
       // for parking may have painted a frame while detached, caching glyph
       // widths measured as 0 (offsetWidth of a detached node). When DOM is
@@ -2280,7 +2292,7 @@
           /* private API moved — worst case is uneven glyph spacing until a font change */
         }
       }
-      safeFit(!deferLocalResize());
+      safeFit();
       const sameGrid = !!measuredGrid && measuredGrid.cols === lastCols && measuredGrid.rows === lastRows && !localReflowed && !gridSync.differs();
       if (!sameGrid) sendResize(true);
       else { container?.setAttribute('data-cols', String(term.cols)); container?.setAttribute('data-rows', String(term.rows)); }
@@ -2301,6 +2313,7 @@
     const hadFocus = !!term?.textarea && document.activeElement === term.textarea;
     // The find bar's hits (and its ring-buffer list) belong to the old session: park them with it.
     resetFind(canPark() ? connectedSid : null);
+    findQuery = ''; findCaseSensitive = findRegex = false;
     unbindTerm();
     tuiCleanup.cancel();
     if (tuiRefreshRaf !== null) {
@@ -2465,7 +2478,7 @@
       },
       write: () => {
         if (!isPageActive()) return;
-        const ok = safeFit(!deferLocalResize());
+        const ok = safeFit();
         if (!ok) return;
         sendResize();
         if (!didFirstFit) { didFirstFit = true; termDidInit = true; untrack(connect); }
@@ -2587,7 +2600,7 @@
     untrack(() => {
       if (!active) { onTermBlur(); flow.hold(true); if (webglAddon) disposeWebglAfterIdle(); return; }
       syncAckHold(); cancelWebglIdle(); if (onScreen && webglWanted && !webglAddon) retryWebglNow(); onCompactWake();
-      requestAnimationFrame(() => { if (!term || !isPageActive()) return; safeFit(!deferLocalResize()); sendResize(); forceViewportRefresh(); syncViewportScroll(term); wheelCtl?.syncScrollbar(); });
+      requestAnimationFrame(() => { if (!term || !isPageActive()) return; safeFit(); sendResize(); forceViewportRefresh(); syncViewportScroll(term); wheelCtl?.syncScrollbar(); });
     });
   });
   // Effect 2: reactive session-switch — retarget the WS when sessionId changes.
@@ -2613,6 +2626,8 @@
       untrack(() => switchEngine(sid));
       return;
     }
+    resetFind();
+    findQuery = ''; findCaseSensitive = findRegex = false;
     closedByUs = true;
     sock?.close();
     sock = null;
@@ -2629,7 +2644,7 @@
   // comes back, if we're sitting disconnected or probing after an exit.
   $effect(() => {
     const retryNow = (): void => {
-      if (closedByUs || (exitCode !== null && !probingAfterExit) || connected) return;
+      if (!termDidInit || closedByUs || (exitCode !== null && !probingAfterExit) || connected || sock?.readyState === WebSocket.CONNECTING) return;
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -2730,7 +2745,7 @@
    *  guest whose retries gave up during a long daemon restart comes back on
    *  its own (S14-303). A no-op while connected or mid-connect. */
   export function reconnect(): void {
-    if (connected || exitCode !== null || closedByUs) return;
+    if (connected || exitCode !== null || closedByUs || sock?.readyState === WebSocket.CONNECTING) return;
     if (!disconnected && !reconnecting) return;
     resetRetries();
     connect({ view: false });
@@ -2750,7 +2765,7 @@
     if (!term || !connected) return;
     cancelResizeTimer();
     resizeForcePending = false;
-    safeFit();
+    safeFit(true);
     // A deliberate "this pane": take the size back WITH our grid. A bare
     // resize from a non-owner is ignored server-side, so the snapshot used to
     // come back at the other viewer's grid and the pane stayed broken.
@@ -2774,10 +2789,7 @@
   function rebuildFromServer(): void {
     if (!term || !connected) return;
     localReflowed = false;
-    if (resizeCompactTimer !== null) {
-      clearTimeout(resizeCompactTimer);
-      resizeCompactTimer = null;
-    }
+    cancelResizeCompact();
     // Explicit redraws may be requested even while reading scrollback.
     compactPending = false;
     gridSync.snapshotAsked = true;
@@ -2794,17 +2806,14 @@
       <div class="find-bar" role="search" aria-label="Find in terminal">
         <input dir="auto"
           bind:this={findInput}
-          bind:value={findQuery}
+          value={findQuery}
           placeholder="Find in terminal"
           aria-label="Find in terminal"
           aria-controls={serverMatches.length > 0 ? `${findId}-results` : undefined}
           aria-activedescendant={serverMatches.length > 0 && serverMatchIdx >= 0 ? `${findId}-match-${serverMatchIdx}` : undefined}
           onfocus={onFindFocus}
           onblur={onFindBlur}
-          oninput={() => {
-            scheduleLocalFind();
-            scheduleServerSearch(findQuery);
-          }}
+          oninput={(e) => { findQuery = e.currentTarget.value; refreshFind(); }}
           onkeydown={onFindKey}
         />
         {#if findQuery}
@@ -2816,7 +2825,7 @@
           class="btn small ghost find-opt"
           class:active={findCaseSensitive}
           aria-pressed={findCaseSensitive}
-          onclick={() => { findCaseSensitive = !findCaseSensitive; onFindModeToggle(); }}
+          onclick={() => { findCaseSensitive = !findCaseSensitive; refreshFind(); }}
           title="Match case"
           aria-label="Match case"
         >Aa</button>
@@ -2824,7 +2833,7 @@
           class="btn small ghost find-opt"
           class:active={findRegex}
           aria-pressed={findRegex}
-          onclick={() => { findRegex = !findRegex; onFindModeToggle(); }}
+          onclick={() => { findRegex = !findRegex; refreshFind(); }}
           title="Use regular expression"
           aria-label="Use regular expression"
         >.*</button>

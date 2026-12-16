@@ -160,8 +160,7 @@
     );
 
     try {
-      const sessionPromise = getSharedSession(id, t);
-      const loaded = await sessionPromise;
+      const loaded = await withDeadline(getSharedSession(id, t), RECHECK_TIMEOUT_MS);
       if (!isCurrent(seq, id, t)) return;
       session = loaded;
       viewState = 'ok';
@@ -240,12 +239,13 @@
     try {
       // The link answers again: a terminal whose reconnects gave up during
       // a long daemon restart picks back up on its own (S14-303).
-      await getSharedSession(id, t);
+      await withDeadline(getSharedSession(id, t), RECHECK_TIMEOUT_MS, signal);
       if (!signal?.aborted && isCurrent(seq, id, t) && viewState === 'ok') termView?.reconnect();
     } catch (e: unknown) {
       if (signal?.aborted || !isCurrent(seq, id, t) || viewState !== 'ok') return;
       if (e instanceof ApiError && e.status === 403 && isOtpPending(e)) {
         otpReason = 'lapsed';
+        extendSent = false;
         otpInput = '';
         otpError = null;
         viewState = 'otp';
@@ -265,7 +265,7 @@
     if (viewState !== 'ok') return;
     // Pause background rechecks while the tab is hidden; run one catch-up check on return.
     const poller = pollWhileVisible(
-      (signal) => withDeadline(recheckAccess(signal), RECHECK_TIMEOUT_MS, signal).catch(() => {}),
+      (signal) => recheckAccess(signal),
       { ms: 60_000, immediate: false },
     );
     const onFocus = (): void => poller.now({ background: true });
@@ -290,7 +290,7 @@
     otpBusy = true;
     otpError = null;
     try {
-      const resp = await verifyShareOtp(t, code);
+      const resp = await withDeadline(verifyShareOtp(t, code), RECHECK_TIMEOUT_MS);
       if (!isCurrent(seq, id, t)) return;
       if (resp.verified) {
         // OTP accepted — reload the session (now unblocked).
@@ -326,7 +326,7 @@
     extendSent = false;
     otpError = null;
     try {
-      await extendShare(t);
+      await withDeadline(extendShare(t), RECHECK_TIMEOUT_MS);
       if (!isCurrent(seq, id, t)) return;
       extendSent = true;
       announce('A fresh access code has been sent to your email.');

@@ -313,3 +313,112 @@ test('opting out cannot expose an old title through a stale summary or report if
   assert.equal(usage.summary, null);
   assert.equal(usage.report, null);
 });
+
+test('a pending overview reply does not adopt a later Report scope', async () => {
+  const req = deferred<any>();
+  const usage = store(async path => path.includes('/report') ? { days: 90, otto_only: false } : req.promise);
+  usage.status = { available: true };
+  const pending = usage.setDays(90);
+  const close = usage.watchReport();
+  await usage.setOttoOnly(false);
+  req.resolve(summary(90, 'otto'));
+  await pending;
+  close();
+  assert.equal(usage.summaryOttoOnly, true);
+  assert.match(usage.exportName('summary'), /-otto-/);
+});
+
+test('returning to a cached dashboard selection retires a pending different range', async () => {
+  const req = deferred<any>();
+  const usage = store(async path => path.includes('/status') ? { available: true }
+    : path.includes('days=30') ? summary(30, 'cached') : req.promise);
+  usage.admin = false;
+  await usage.loadAll();
+  const pending = usage.setDays(90);
+  usage.days = 30;
+  await usage.loadAll({ force: false });
+  req.resolve(summary(90, 'old'));
+  await pending;
+  assert.equal(usage.summary.days, 30);
+});
+
+test('saving title retention while viewing Report reloads the open table even with auto refresh off', async () => {
+  const status = { available: true, retain_session_titles: false };
+  let reads = 0;
+  const usage = store(async path => {
+    if (path === '/usage/status') return status;
+    if (path.startsWith('/usage/report')) return { days: 30, revision: ++reads };
+    return summary(30, 'totals');
+  }, { put: async () => status });
+  usage.status = { available: true, retain_session_titles: true };
+  usage.setAutoRefresh(false);
+  const close = usage.watchReport();
+  await flush();
+  assert.equal(usage.report.revision, 1);
+  await usage.saveConfig({ retain_session_titles: false });
+  await flush();
+  assert.equal(usage.report?.revision, 2);
+  close();
+});
+
+test('fresh budget measurements do not reuse an expired provider history from a previous day', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  let cost = 1;
+  const usage = store(async path => {
+    if (path === '/usage/status') return { available: true };
+    if (path === '/usage/budgets') return { rows: [{ scope: 'provider', key: 'a' }], config: { window_days: 30 } };
+    return { ...summary(30, 'confirmed'), daily_models: [{ provider: 'a', cost_usd: cost }] };
+  });
+  await usage.loadAll();
+  assert.equal(usage.budgetHistory[0].cost_usd, 1);
+  t.mock.timers.tick(86_400_000);
+  cost = 9;
+  await usage.loadBudgets();
+  await flush();
+  assert.equal(usage.budgetHistory[0].cost_usd, 9);
+});
+
+test('settings refresh cannot join report or status reads started before the title opt-out', async () => {
+  const pending = new Map<string, ReturnType<typeof deferred<any>>>();
+  const optedIn = { available: true, retain_session_titles: true };
+  const optedOut = { available: true, retain_session_titles: false };
+  let saved = false;
+  const usage = store(async (path, _signal?: AbortSignal, options?: { noDedupe?: boolean }) => {
+    if (!saved) {
+      const request = deferred<any>();
+      pending.set(path, request);
+      return request.promise;
+    }
+    if (!options?.noDedupe && pending.has(path)) return pending.get(path)!.promise;
+    return path === '/usage/status' ? optedOut : summary(30, 'updated');
+  }, { put: async () => { saved = true; return optedOut; } });
+  usage.status = optedIn;
+  const close = usage.watchReport();
+  const old = usage.loadStatus();
+  const saving = usage.saveConfig({ retain_session_titles: false });
+  await flush();
+  for (const [path, req] of pending) req.resolve(path === '/usage/status' ? optedIn : summary(30, 'old title'));
+  await Promise.all([old, saving]);
+  close();
+  assert.equal(usage.report?.tag, 'updated');
+  assert.equal(usage.status.retain_session_titles, false);
+});
+
+test('returning to a previous range after opting out cannot rejoin a pre-save summary', async () => {
+  const pending = deferred<any>();
+  const status = { available: true, retain_session_titles: false };
+  let saved = false;
+  const usage = store(async (path, _signal?: AbortSignal, options?: { noDedupe?: boolean }) => {
+    if (path === '/usage/status') return status;
+    if (path.includes('days=7') && (!saved || !options?.noDedupe)) return pending.promise;
+    return summary(path.includes('days=7') ? 7 : 30, 'updated');
+  }, { put: async () => { saved = true; return status; } });
+  usage.status = { available: true, retain_session_titles: true };
+  const old = usage.setDays(7);
+  await usage.setDays(30);
+  await usage.saveConfig({ retain_session_titles: false });
+  const back = usage.setDays(7);
+  pending.resolve(summary(7, 'old title'));
+  await Promise.all([old, back]);
+  assert.equal(usage.summary.tag, 'updated');
+});

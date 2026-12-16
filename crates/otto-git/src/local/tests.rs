@@ -3303,11 +3303,19 @@ async fn stage_unstage_discard_a_path_list_past_arg_max() {
         .unwrap();
     assert_eq!(nul_records(&staged).count(), 0);
 
-    git.discard(&paths).await.unwrap();
+    let backup = git
+        .discard_selected(&paths, false, true)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         paths.iter().all(|p| !dir.join(p).exists()),
         "every untracked file cleaned"
     );
+    git.stash_apply(&backup).await.unwrap();
+    assert!(paths
+        .iter()
+        .all(|p| std::fs::read(dir.join(p)).unwrap() == b"g\n"));
 }
 
 #[test]

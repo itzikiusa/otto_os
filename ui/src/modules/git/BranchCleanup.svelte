@@ -67,7 +67,7 @@
 
   const ctx = $derived<ProtectContext>({ current: currentBranch, base: refs.base_branch ?? null, inWorktree });
   const remoteNames = $derived(new Set(refs.remote.map((b) => b.name)));
-  const isGone = (b: RefBranch): boolean => !b.remote && !!b.upstream && !remoteNames.has(b.upstream);
+  const isGone = (b: RefBranch): boolean => !b.remote && !!b.upstream_gone;
   const rows = $derived(tab === 'local' ? refs.local : refs.remote);
   const visible = $derived(
     rows.filter((b) => !filter.trim() || b.name.toLowerCase().includes(filter.trim().toLowerCase())),
@@ -83,7 +83,7 @@
   const selected = $derived(allBranches.filter((b) => picked.has(branchKey(b)) && protectionReason(b, ctx) === null));
   const selLocal = $derived(selected.filter((b) => !b.remote));
   const selRemote = $derived(selected.filter((b) => b.remote));
-  const withUpstream = $derived(selLocal.filter((b) => !!b.upstream).length);
+  const withUpstream = $derived(selLocal.filter((b) => b.upstream && !isGone(b) && remoteNames.has(b.upstream)).length);
   const allVisiblePicked = $derived(selectable.length > 0 && selectable.every((b) => picked.has(branchKey(b))));
 
   function toggle(key: string): void {
@@ -147,7 +147,11 @@
     const back = rs.filter((r) => r.local_deleted && r.tip);
     const action = back.length > 0 ? { label: rs.some((r) => r.remote_deleted) ? 'Restore local' : 'Undo', run: () => restore(back) } : undefined;
     if (s.failed.length === 0) toasts.push('success', `Deleted ${plural(s.okCount, 'branch', 'branches')}`, undefined, 8000, { action });
-    else if (s.okCount > 0) toasts.warn(`Deleted ${s.okCount} of ${rs.length}`, `${plural(s.failed.length, 'branch', 'branches')} failed — see the list`);
+    else if (rs.some((r) => r.local_deleted || r.remote_deleted)) {
+      const partial = s.failed.some((r) => r.local_deleted || r.remote_deleted);
+      toasts.push('warn', partial ? 'Branch deletion partially completed' : `Deleted ${s.okCount} of ${rs.length}`,
+        `${plural(s.failed.length, 'branch', 'branches')} had errors — see the list`, 8000, { action });
+    }
     else toasts.error('No branches deleted', `${plural(s.failed.length, 'branch', 'branches')} failed — see the list`);
   }
 
@@ -162,7 +166,7 @@
       );
       if (!forceUnmerged) return;
     }
-    const plan = planBranchDelete(selected, { alsoRemote, forceUnmerged });
+    const plan = planBranchDelete(selected, { alsoRemote, forceUnmerged, liveRemotes: remoteNames });
     const remoteCount = [...plan.remoteTargets.values()].reduce((n, l) => n + l.length, 0);
     if (remoteCount > 0) {
       const ok = await confirmOutward({
@@ -310,7 +314,7 @@
       {#if selLocal.length > 0}
         <label class="chk opt">
           <input type="checkbox" bind:checked={alsoRemote} disabled={withUpstream === 0 || busy} />
-          Also delete their remote branches ({withUpstream} of {selLocal.length} have an upstream)
+          Also delete their remote branches ({withUpstream} of {selLocal.length} have a live remote upstream)
         </label>
       {/if}
     </div>

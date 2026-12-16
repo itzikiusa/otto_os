@@ -314,6 +314,14 @@ pub async fn settle_after_restart_with_threads(
 /// review.
 pub async fn sweep_orphaned_worktrees_after_restart(reviews: &otto_state::ReviewsRepo) {
     let cwds = crate::worktree::drain_boot_sweep_cwds();
+    sweep_after_restart_in(reviews, &std::env::temp_dir(), cwds).await;
+}
+
+async fn sweep_after_restart_in(
+    reviews: &otto_state::ReviewsRepo,
+    base: &std::path::Path,
+    cwds: Vec<std::path::PathBuf>,
+) {
     let mut repo_paths = Vec::with_capacity(cwds.len());
     for p in cwds {
         if let Some(parent_repo) = crate::worktree::repo_path_from_worktree(&p).await {
@@ -322,14 +330,19 @@ pub async fn sweep_orphaned_worktrees_after_restart(reviews: &otto_state::Review
             repo_paths.push(p);
         }
     }
-    let active: std::collections::HashSet<String> = reviews
-        .list_running()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    let swept = crate::worktree::sweep_orphaned_worktrees(&active, &repo_paths).await;
+    // Holders may still be using worktrees from the previous daemon.
+    // An unavailable database cannot establish which are orphaned.
+    let running = match reviews.list_running().await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(
+                "review recovery: skipping orphan sweep, cannot list active reviews: {e}"
+            );
+            return;
+        }
+    };
+    let active = running.into_iter().map(|r| r.id).collect();
+    let swept = crate::worktree::sweep_orphaned_worktrees_in(base, &active, &repo_paths).await;
     if swept.worktrees_removed > 0 || swept.branches_deleted > 0 || swept.refs_deleted > 0 {
         tracing::info!(
             worktrees = swept.worktrees_removed,

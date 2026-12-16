@@ -26,6 +26,11 @@ export class HistoryRefresh<T extends {id:string}> {
     for(const done of [...this.waiters,...this.activeWaiters])done();this.waiters=[];this.activeWaiters=[];
     this.workspace=this.options.workspace();
   }
+  /** Initial and forced reads publish through the same owner as refreshes. */
+  refreshNow():void {
+    this.reset();
+    void this.run();
+  }
   request(entryId?:string):Promise<void> {
     if(this.workspace!==this.options.workspace())this.reset();
     if(!this.workspace || (entryId && this.seen.has(entryId)))return Promise.resolve();
@@ -68,7 +73,7 @@ export interface HistoryOwner {workspace:string|null;tab:string|undefined;draft:
 interface DetailOptions<T> {
   owner:()=>HistoryOwner;
   fetch:(id:string,signal:AbortSignal)=>Promise<T>;
-  publish:(entry:T)=>void;
+  publish:(entry:T,current:()=>boolean)=>unknown;
   pending:(id:string|null)=>void;
   error:(error:unknown)=>void;
 }
@@ -81,7 +86,7 @@ export class HistoryDetail<T> {
     this.cancel();const controller=new AbortController();this.controller=controller;
     const owner=this.options.owner();this.options.pending(id);
     const current=()=>{const now=this.options.owner();return this.controller===controller&&!controller.signal.aborted&&owner.workspace===now.workspace&&owner.tab===now.tab&&owner.draft===now.draft;};
-    try {const entry=await this.options.fetch(id,controller.signal);if(current())this.options.publish(entry);}
+    try {const entry=await this.options.fetch(id,controller.signal);if(current())await this.options.publish(entry,current);}
     catch(error){if(current())this.options.error(error);}
     finally {if(this.controller===controller){this.controller=null;this.options.pending(null);}}
   }

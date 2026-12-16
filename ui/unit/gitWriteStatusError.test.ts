@@ -48,3 +48,22 @@ test('a write answer carrying status_error keeps the shown status and re-reads',
   assert.equal(f.git.statusById.r1.changes.length, 3);
   assert.deepEqual(f.gets, ['/repos/r1/status?fresh=true']);
 });
+
+test('same-path edits that add, resize or remove a large file update the WIP warning', () => {
+  const { git } = fixture();
+  git.setStatus('r1', status(1));
+  for (const size of [7000000, 8000000, undefined]) {
+    const next = size ? { ...status(1), large_files: { 'f0.ts': size } } : status(1);
+    assert.equal(git.setStatus('r1', next), true);
+    assert.equal(git.statusById.r1.large_files?.['f0.ts'], size);
+    assert.equal(git.setStatus('r1', structuredClone(next)), false);
+  }
+});
+
+test('switching which side deleted a conflicted path updates its WIP label', () => {
+  const { git } = fixture();
+  const conflict = (xy: string) => ({ ...status(0), changes: [{ path: 'f', kind: 'conflicted', staged: false, unstaged: true, xy }] });
+  git.setStatus('r1', conflict('UD'));
+  git.setStatus('r1', conflict('DU'));
+  assert.equal(git.statusById.r1.changes[0].xy, 'DU');
+});

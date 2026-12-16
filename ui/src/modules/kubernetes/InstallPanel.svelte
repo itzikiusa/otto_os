@@ -104,7 +104,7 @@
         {#if !canInstall}
           <span class="dim">Ask an Otto admin to install {label} (needs the Kubernetes admin grant).</span>
         {/if}
-        <button class="btn ghost small" onclick={() => void k8s.loadStatus()} title="Re-check">
+        <button class="btn ghost small" onclick={() => void k8s.loadStatus(true)} title="Re-check">
           <Icon name="refresh" size={13} /> Re-check
         </button>
         {#if !compact && oncontinue}
@@ -123,7 +123,7 @@
       {:else}
         <span class="dim">Ask an Otto admin to install {label} (needs the Kubernetes admin grant).</span>
       {/if}
-      <button class="btn ghost" onclick={() => void k8s.loadStatus()} title="Re-check">
+      <button class="btn ghost" onclick={() => void k8s.loadStatus(true)} title="Re-check">
         <Icon name="refresh" size={13} /> Re-check
       </button>
       {#if !compact && oncontinue}

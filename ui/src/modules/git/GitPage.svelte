@@ -323,7 +323,7 @@
         if (git.subTabFor(activeRepo.id) === 'prs') {
           const prTabs = prWorkspace.tabs(activeRepo.id);
           if (prTabs.active !== null) {
-            prWorkspace.close(activeRepo.id, prTabs.active);
+            prWorkspace.requestClose(activeRepo.id, prTabs.active);
             return true;
           }
         }

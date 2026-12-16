@@ -310,3 +310,15 @@ test('discoverIdeProjects & groupThreadsByIdeProject unify single-repo and multi
   assert.equal(aliases['go_utilities'], '/Users/dev/go_utilities');
   assert.equal(aliases['solo-rust-ide'], '/Users/dev/solo-rust-ide');
 });
+
+test('the IDE composer emits clickable selection badges without treating snippet markup as another attachment', async () => {
+  const { buildIdeAgentPrompt } = await import('../src/modules/ide/store/ideDiffApplier.ts');
+  const path = "/project/it's & here.ts";
+  const raw = buildIdeAgentPrompt('Explain', [{
+    id: 'a', key: 'a', label: 'Selection', kind: 'selection', path, startLine: 31, endLine: 39,
+    snippet: '<file path="example" />',
+  }]);
+  assert.deepEqual(parseUserMessageWithBadges(raw), {
+    prose: 'Explain', badges: [{ label: 'Selection', kind: 'selection', path, line: 31 }],
+  });
+});

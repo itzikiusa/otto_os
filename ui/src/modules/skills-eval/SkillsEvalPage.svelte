@@ -116,6 +116,9 @@
   // mount the detail immediately, and reconcile the rail in parallel.
   async function openRunById(id: string): Promise<void> {
     if (!(await confirmLeaveForm())) return;
+    compareMode = false;
+    compareSel = new Set();
+    compareErrors = {};
     selectedId = id;
     mode = 'detail';
     phoneOpen = true;
@@ -288,6 +291,7 @@
   let loadedWs = $state<string | null>(initialLoadedWs);
   let runsTabLoadedWs = $state<string | null>(null);
   let listGeneration = 0;
+  let formRequested = false;
   function reconcileCompareWithRail(): void {
     if (!compareMode) return;
     for (const id of compareSel) {
@@ -308,6 +312,7 @@
   }
   async function loadList(wsId: string, background = false): Promise<void> {
     const generation = ++listGeneration;
+    loadingMore = false;
     if (!background) {
       loading = true;
       loadError = null;
@@ -316,7 +321,7 @@
       const page = await skillsEvalApi.listSummaries(wsId, { limit: PAGE });
       if (generation !== listGeneration || ws.currentId !== wsId) return;
       loadError = null;
-      if (background && runs.length > page.items.length) {
+      if (background && page.next_cursor && runs.length > page.items.length) {
         const freshIds = new Set(page.items.map((r) => r.id));
         runs = [...page.items, ...runs.filter((r) => !freshIds.has(r.id))];
       } else {
@@ -324,7 +329,7 @@
         nextCursor = page.next_cursor;
       }
       // Default to the newest run's detail if one exists; else the start form.
-      if (runs.length > 0 && selectedId === null && !formSkill) {
+      if (runs.length > 0 && selectedId === null && !formSkill && !formDirty && !formRequested) {
         selectedId = runs[0].id;
         mode = 'detail';
       }
@@ -334,7 +339,7 @@
         loadError = loadErrorText(e);
       }
     } finally {
-      if (!background && generation === listGeneration && ws.currentId === wsId) loading = false;
+      if (generation === listGeneration && ws.currentId === wsId) loading = false;
     }
   }
 
@@ -342,14 +347,20 @@
     runsTabLoadedWs = initialLoadedWs;
     void loadList(initialLoadedWs, true);
   }
-  $effect(() => {
-    const wsId = ws.currentId;
-    const isRuns = tab === 'runs';
+  function switchWorkspace(wsId: string | null, isRuns: boolean): void {
+    if (!wsId || wsId !== loadedWs) {
+      ++listGeneration;
+      loadingMore = false;
+      loadError = null;
+      nextCursor = null;
+      runs = [];
+      formRequested = false;
+      if (loadedWs || !wsId) formSkill = null;
+    }
     if (!wsId) {
       loadedWs = null;
       runsTabLoadedWs = null;
       loading = false;
-      runs = [];
       return;
     }
     if (wsId !== loadedWs) {
@@ -386,6 +397,11 @@
       runsTabLoadedWs = wsId;
       void loadList(wsId, runs.length > 0);
     }
+  }
+  $effect(() => {
+    const wsId = ws.currentId;
+    const isRuns = tab === 'runs';
+    untrack(() => switchWorkspace(wsId, isRuns));
   });
   $effect(() => {
     const wsId = ws.currentId;
@@ -393,7 +409,7 @@
     skillsLabState.syncEval(wsId, {
       runs,
       nextCursor,
-      loaded: !loading && !loadError,
+      loaded: runsTabLoadedWs === wsId && !loading && !loadError,
       mode,
       selectedId,
       formSkill,
@@ -406,21 +422,26 @@
   async function loadMore(): Promise<void> {
     const wsId = ws.currentId;
     if (!wsId || !nextCursor || loadingMore) return;
+    const generation = listGeneration;
     loadingMore = true;
     try {
       const page = await skillsEvalApi.listSummaries(wsId, { limit: PAGE, cursor: nextCursor });
-      if (ws.currentId !== wsId) return;
+      if (generation !== listGeneration || ws.currentId !== wsId) return;
       const have = new Set(runs.map((r) => r.id));
       runs = [...runs, ...page.items.filter((r) => !have.has(r.id))];
       nextCursor = page.next_cursor;
     } catch (e) {
-      toastError("Couldn’t load more evaluations", e);
+      if (generation === listGeneration) toastError("Couldn’t load more evaluations", e);
     } finally {
-      loadingMore = false;
+      if (generation === listGeneration) loadingMore = false;
     }
   }
 
   function newRun(): void {
+    formRequested = true;
+    compareMode = false;
+    compareSel = new Set();
+    compareErrors = {};
     formSkill = null;
     selectedId = null;
     mode = 'form';
@@ -439,7 +460,10 @@
     const wsId = ws.currentId;
     if (!wsId || starting) return;
     const created = await skillsLabState.startEval(wsId, req);
-    if (!created || ws.currentId !== wsId) return;
+    if (!created || ws.currentId !== wsId || disposed) return;
+    ++listGeneration;
+    loadingMore = false;
+    if (loading) void loadList(wsId, true);
     runs = [toSummary(created), ...runs.filter((r) => r.id !== created.id)];
     formDirty = false;
     formSkill = null;
@@ -463,6 +487,9 @@
   }
 
   function onRunDeleted(id: string): void {
+    ++listGeneration;
+    loadingMore = false;
+    if (loading && ws.currentId) void loadList(ws.currentId, true);
     runs = runs.filter((r) => r.id !== id);
     if (compareSel.has(id)) {
       const next = new Set(compareSel);

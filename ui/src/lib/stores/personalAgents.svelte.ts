@@ -21,6 +21,7 @@ import type {
 import { loadErrorText } from '../loadError';
 import { personalAgentOf } from '../personalAgentBadges';
 import { announceModule } from '../lazyModule';
+import { latestByKey } from '../latest';
 import { mapLimit } from '../poll';
 import { agentRunsWorking } from './agentRunsWorking.svelte';
 
@@ -93,6 +94,11 @@ class PersonalAgentsStore {
   /** Rooms whose reader loaded older history: live appends stop trimming. */
   private pagedBack = new Set<string>();
   private messageRequests = new Map<string, number>();
+  private olderRequests = latestByKey<string>();
+  private agentReads = latestByKey<string>();
+  private agentRevision = 0;
+  private detailsRequest = 0;
+  private autonomyRequests = new Map<string, number>();
   private scheduleRequests = new Map<string, number>();
   private runRequests = new Map<string, number>();
   /** Rooms whose held feed may have a hole (a WS gap, or events skipped while
@@ -105,6 +111,7 @@ class PersonalAgentsStore {
   private agentsRequest = 0;
   private roomsWs = '';
   private roomsRequest = 0;
+  private roomsRevision = 0;
 
   agent(id: string): PersonalAgent | undefined {
     return this.agents.find((a) => a.id === id);
@@ -144,12 +151,21 @@ class PersonalAgentsStore {
     return 'idle';
   }
 
+  private threadsRequest = 0;
   async loadThreads(workspaceId: string): Promise<void> {
+    const request = ++this.threadsRequest;
     try {
       const rows = await personalAgentsApi.threads(workspaceId);
-      if (this.wsId && this.wsId !== workspaceId) return;
-      this.threads = rows.filter((r) => personalAgentOf(r.meta) !== null);
-      for (const id of new Set(this.threads.map((t) => personalAgentOf(t.meta) as string))) {
+      if (request !== this.threadsRequest || (this.wsId && this.wsId !== workspaceId)) return;
+      const held = new Map(this.threads.map(t => [t.id, t]));
+      const affected = new Set<string>();
+      for (const row of this.threads) affected.add(personalAgentOf(row.meta) as string);
+      this.threads = rows.filter(r => personalAgentOf(r.meta) !== null).map(row => {
+        affected.add(personalAgentOf(row.meta) as string);
+        const live = held.get(row.id);
+        return live && live.last_sequence > row.last_sequence && row.status !== 'closed' ? live : row;
+      });
+      for (const id of affected) {
         agentRunsWorking.set(id, this.threadsOf(id, false).some((t) => t.status === 'working' || t.status === 'starting'), 'chat');
       }
     } catch {
@@ -157,7 +173,7 @@ class PersonalAgentsStore {
     }
   }
 
-  private adopting = new Set<string>();
+  private adopting = new Map<string, RuntimeEvent>();
   /** Sessions already fetched and found not to be agent threads (bounded):
    *  ordinary Threads traffic must not re-fetch them on every event burst. */
   private notAgentThreads = new Set<string>();
@@ -168,15 +184,25 @@ class PersonalAgentsStore {
   applyThreadEvent(ev: RuntimeEvent): void {
     const i = this.threads.findIndex((t) => t.id === ev.session_id);
     if (i < 0) {
-      if (this.adopting.has(ev.session_id) || this.notAgentThreads.has(ev.session_id)) return;
-      this.adopting.add(ev.session_id);
+      if (this.notAgentThreads.has(ev.session_id)) return;
+      const pending = this.adopting.get(ev.session_id);
+      // Retain the latest status even when the initial GET is still pending.
+      if (!pending || (ev.type === 'provider_session.updated' && ev.sequence > pending.sequence)) this.adopting.set(ev.session_id, ev);
+      if (pending) return;
       void personalAgentsApi
         .thread(ev.session_id)
         .then((r) => {
-          if (!personalAgentOf(r.meta)) {
+          if (this.wsId && r.workspace_id !== this.wsId) return;
+          const agent = personalAgentOf(r.meta);
+          if (!agent) {
             if (this.notAgentThreads.size >= 1000) this.notAgentThreads.clear();
             this.notAgentThreads.add(r.id);
-          } else if (!this.threads.some((t) => t.id === r.id)) this.threads = [...this.threads, r];
+            return;
+          }
+          if (!this.threads.some((t) => t.id === r.id)) this.threads = [...this.threads, r];
+          const last = this.adopting.get(r.id);
+          if (last) this.applyThreadEvent(last);
+          agentRunsWorking.set(agent, this.threadsOf(agent, false).some(t => t.status === 'working' || t.status === 'starting'), 'chat');
         })
         .catch(() => {})
         .finally(() => this.adopting.delete(ev.session_id));
@@ -184,10 +210,10 @@ class PersonalAgentsStore {
     }
     if (ev.type !== 'provider_session.updated' && ev.type !== 'provider_turn.updated') return;
     const row = this.threads[i];
-    if (row.status === 'closed') return;
+    if (row.status === 'closed' || ev.sequence <= row.last_sequence) return;
     const status = ev.type === 'provider_session.updated' ? THREAD_STATUS[ev.provider_session.status] : row.status;
     const next = [...this.threads];
-    next[i] = { ...row, status, last_active_at: ev.ts };
+    next[i] = { ...row, status, last_sequence: ev.sequence, last_active_at: ev.ts };
     this.threads = next;
     const agentId = personalAgentOf(row.meta);
     if (agentId) {
@@ -197,7 +223,10 @@ class PersonalAgentsStore {
 
   async loadAutonomy(agentId: string): Promise<void> {
     try {
+      const request = ++this.detailsRequest;
+      this.autonomyRequests.set(agentId, request);
       const a = await personalAgentsApi.autonomy(agentId);
+      if (this.autonomyRequests.get(agentId) !== request) return;
       this.autonomyById = { ...this.autonomyById, [agentId]: a };
     } catch {
       /* Badges are best-effort; the Autonomy tab shows its own state. */
@@ -240,6 +269,8 @@ class PersonalAgentsStore {
 
   async loadAgents(workspaceId: string): Promise<void> {
     const request = ++this.agentsRequest;
+    const revision = this.agentRevision;
+    const details = ++this.detailsRequest;
     const current = () => request === this.agentsRequest && this.agentsWs === workspaceId;
     if (this.agentsWs !== workspaceId) this.agents = [];
     this.wsId = workspaceId;
@@ -249,17 +280,23 @@ class PersonalAgentsStore {
     try {
       const list = await personalAgentsApi.list(workspaceId, { includeDetails: true });
       if (!current()) return;
+      if (revision !== this.agentRevision) return this.loadAgents(workspaceId);
       const nextSchedules = { ...this.schedulesByAgent };
       const nextAutonomy = { ...this.autonomyById };
       let hydratedSchedules = false;
       let hydratedAutonomy = false;
       this.agents = list.map((item) => {
         const { schedules, autonomy, ...agent } = item;
-        if (schedules !== undefined) {
+        // A list with details and a dedicated GET write to the same slots.
+        if (schedules !== undefined && (this.scheduleRequests.get(agent.id) ?? 0) < details) {
+          this.scheduleRequests.set(agent.id, details);
+          this.schedulesLoading[agent.id] = false;
+          delete this.schedulesError[agent.id];
           nextSchedules[agent.id] = schedules;
           hydratedSchedules = true;
         }
-        if (autonomy !== undefined) {
+        if (autonomy !== undefined && (this.autonomyRequests.get(agent.id) ?? 0) < details) {
+          this.autonomyRequests.set(agent.id, details);
           nextAutonomy[agent.id] = autonomy;
           hydratedAutonomy = true;
         }
@@ -296,7 +333,7 @@ class PersonalAgentsStore {
   private staleDetails = new Set<string>();
 
   async loadSchedules(agentId: string): Promise<void> {
-    const request = (this.scheduleRequests.get(agentId) ?? 0) + 1;
+    const request = ++this.detailsRequest;
     this.scheduleRequests.set(agentId, request);
     this.schedulesLoading = { ...this.schedulesLoading, [agentId]: true };
     try {
@@ -323,7 +360,9 @@ class PersonalAgentsStore {
       if (this.runRequests.get(agentId) !== request) return;
       this.runsByAgent = { ...this.runsByAgent, [agentId]: runs };
       // A run already going when this window opened counts as working too.
-      agentRunsWorking.set(agentId, runs.some((r) => r.status === 'running'));
+      const working = runs.some(r => r.status === 'running');
+      this.runningByAgent[agentId] = working;
+      agentRunsWorking.set(agentId, working);
       if (agentId in this.runsError) {
         const { [agentId]: _cleared, ...rest } = this.runsError;
         this.runsError = rest;
@@ -336,22 +375,36 @@ class PersonalAgentsStore {
 
   async create(workspaceId: string, body: PersonalAgentInput & { name: string }): Promise<PersonalAgent> {
     const a = await personalAgentsApi.create(workspaceId, body);
-    await this.loadAgents(workspaceId);
+    if (!this.wsId || this.wsId === workspaceId) await this.loadAgents(workspaceId);
     return a;
   }
 
   async update(id: string, body: PersonalAgentInput): Promise<PersonalAgent> {
     const updated = await personalAgentsApi.update(id, body);
+    this.agentRevision++;
+    this.agentReads.cancel(id);
     this.agents = this.agents.map((a) => (a.id === id ? updated : a));
     return updated;
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<void> {
     await this.update(id, { enabled });
+    if (enabled) await this.loadSchedules(id);
   }
 
   async remove(id: string): Promise<void> {
     await personalAgentsApi.remove(id);
+    this.forgetAgent(id);
+  }
+
+  private forgetAgent(id: string): void {
+    this.agentRevision++;
+    this.agentReads.cancel(id);
+    this.scheduleRequests.delete(id);
+    this.autonomyRequests.delete(id);
+    this.runRequests.delete(id);
+    delete this.runningByAgent[id];
+    agentRunsWorking.set(id, false);
     this.agents = this.agents.filter((a) => a.id !== id);
     const sch = { ...this.schedulesByAgent };
     delete sch[id];
@@ -387,14 +440,18 @@ class PersonalAgentsStore {
   // -- Rooms ----------------------------------------------------------------
 
   async loadRooms(workspaceId: string): Promise<void> {
-    const request = ++this.roomsRequest;
+    const revision = this.roomsRevision, request = ++this.roomsRequest;
     if (this.roomsWs !== workspaceId) this.rooms = [];
     this.wsId = workspaceId;
     this.roomsWs = workspaceId;
     this.roomsError = null;
     try {
       const rooms = await personalAgentsApi.rooms(workspaceId);
-      if (request === this.roomsRequest) this.rooms = rooms;
+      if (request !== this.roomsRequest) return;
+      // Preserve unrelated updates (e.g. a rename) without rolling back a
+      // local membership change or deletion made while this list was loading.
+      if (revision !== this.roomsRevision && this.wsId === workspaceId) return this.loadRooms(workspaceId);
+      this.rooms = rooms;
     } catch (e) {
       if (request === this.roomsRequest) this.roomsError = loadErrorText(e);
     }
@@ -414,7 +471,11 @@ class PersonalAgentsStore {
 
   async deleteRoom(roomId: string): Promise<void> {
     await personalAgentsApi.deleteRoom(roomId);
+    this.roomsRevision++;
     this.rooms = this.rooms.filter((r) => r.room.id !== roomId);
+    this.invalidateFeed(roomId);
+    this.tailReload.delete(roomId);
+    this.pagedBack.delete(roomId);
     const msgs = { ...this.messagesByRoom };
     delete msgs[roomId];
     this.messagesByRoom = msgs;
@@ -432,12 +493,25 @@ class PersonalAgentsStore {
 
   /** Apply a membership delta locally (no full channel-list reload). */
   private setMembers(roomId: string, next: (members: string[]) => string[]): void {
+    this.roomsRevision++;
     this.rooms = this.rooms.map((r) => (r.room.id === roomId ? { ...r, members: next(r.members) } : r));
+  }
+
+  private invalidateOlder(roomId: string): void {
+    this.olderRequests.cancel(roomId);
+    this.olderLoading[roomId] = false;
+  }
+
+  private invalidateFeed(roomId: string): void {
+    this.invalidateOlder(roomId);
+    this.messageRequests.set(roomId, (this.messageRequests.get(roomId) ?? 0) + 1);
+    delete this.messagesLoading[roomId];
+    delete this.messagesError[roomId];
   }
 
   /** Fetch messages after the cached cursor and append. A room with nothing
    *  cached opens on its TAIL (newest ROOM_PAGE); after that it pages
-   *  forward (ULID ids are chronological) until a short page, bounded, and
+   *  forward in insertion order until a short page, bounded, and
    *  keeps only the newest ROOM_KEEP in memory. */
   async loadMessages(roomId: string): Promise<void> {
     const PAGE = ROOM_PAGE;
@@ -449,6 +523,7 @@ class PersonalAgentsStore {
     let have = this.messagesByRoom[roomId] ?? [];
     try {
       if (have.length === 0 || this.tailReload.has(roomId)) {
+        this.invalidateOlder(roomId);
         const tail = await personalAgentsApi.messagesBefore(roomId, undefined, PAGE);
         if (this.messageRequests.get(roomId) !== request) return;
         this.tailReload.delete(roomId);
@@ -482,9 +557,11 @@ class PersonalAgentsStore {
   async loadOlder(roomId: string): Promise<void> {
     const have = this.messagesByRoom[roomId] ?? [];
     if (this.olderLoading[roomId] || have.length === 0) return;
+    const request = this.olderRequests.begin(roomId);
     this.olderLoading[roomId] = true;
     try {
       const page = await personalAgentsApi.messagesBefore(roomId, have[0].id, ROOM_PAGE);
+      if (!request.current) return;
       const cur = this.messagesByRoom[roomId] ?? [];
       // A reset/delete in between: don't resurrect the room.
       if (cur.length === 0 || cur[0].id !== have[0].id) return;
@@ -500,9 +577,9 @@ class PersonalAgentsStore {
       this.messagesByRoom = { ...this.messagesByRoom, [roomId]: next };
       this.olderByRoom[roomId] = page.length >= ROOM_PAGE;
     } catch (e) {
-      this.messagesError[roomId] = loadErrorText(e);
+      if (request.current) this.messagesError[roomId] = loadErrorText(e);
     } finally {
-      this.olderLoading[roomId] = false;
+      if (request.current) this.olderLoading[roomId] = false;
     }
   }
 
@@ -523,12 +600,12 @@ class PersonalAgentsStore {
   private appendMessage(msg: AgentRoomMessage): void {
     const roomId = msg.room_id;
     const have = this.messagesByRoom[roomId];
-    if (!have || this.detachedByRoom[roomId]) return;
+    if ((!have && !this.messagesLoading[roomId]) || this.detachedByRoom[roomId]) return;
     if (this.messagesLoading[roomId] || this.tailReload.has(roomId)) {
       void this.loadMessages(roomId);
       return;
     }
-    if (have.some((m) => m.id === msg.id)) return;
+    if (!have || have.some((m) => m.id === msg.id)) return;
     let next = have.concat(msg);
     if (this.pagedBack.has(roomId)) {
       if (next.length > ROOM_WINDOW) {
@@ -573,7 +650,7 @@ class PersonalAgentsStore {
       if (ev.agent_id in this.schedulesByAgent) this.staleDetails.add(ev.agent_id);
       return;
     }
-    if (ev.agent_id in this.runsByAgent) void this.loadRuns(ev.agent_id);
+    if (this.runRequests.has(ev.agent_id) || ev.agent_id in this.runsByAgent) void this.loadRuns(ev.agent_id);
     if (ev.agent_id in this.schedulesByAgent) void this.loadSchedules(ev.agent_id);
   }
 
@@ -585,7 +662,7 @@ class PersonalAgentsStore {
     if (!this.wsId || ev.workspace_id !== this.wsId) return;
     const id = ev.agent_id;
     if (ev.what === 'deleted') {
-      this.agents = this.agents.filter((a) => a.id !== id);
+      this.forgetAgent(id);
       return;
     }
     if (ev.what === 'schedules') {
@@ -604,15 +681,17 @@ class PersonalAgentsStore {
       return;
     }
     // "agent": a create, edit or autonomy save — refetch THAT agent only.
+    const read = this.agentReads.begin(id);
     void personalAgentsApi
       .get(id)
       .then(async (a) => {
-        if (a.workspace_id !== this.wsId) return;
-        const known = this.agents.some((x) => x.id === id);
+        if (!read.current || a.workspace_id !== this.wsId) return;
+        this.agentRevision++;
+        const known = this.agent(id);
         this.agents = known ? this.agents.map((x) => (x.id === id ? a : x)) : [...this.agents, a];
-        if (!known) void this.loadSchedules(id);
+        if (!known || (!known.enabled && a.enabled)) void this.loadSchedules(id);
         await this.loadAutonomy(id);
-        if (this.autonomyById[id]?.primary) this.clearOtherPrimaries(a);
+        if (read.current && this.autonomyById[id]?.primary) this.clearOtherPrimaries(a);
       })
       .catch(() => {});
   }
@@ -646,6 +725,8 @@ class PersonalAgentsStore {
       released = true;
       this.roomViewers = Math.max(0, this.roomViewers - 1);
       if (this.roomViewers > 0) return;
+      for (const [id, pending] of Object.entries(this.messagesLoading)) if (pending) this.invalidateFeed(id);
+      for (const [id, pending] of Object.entries(this.olderLoading)) if (pending) this.invalidateOlder(id);
       const keep = this.activeRoom;
       const kept: Record<string, AgentRoomMessage[]> = {};
       if (keep && this.messagesByRoom[keep]) {
@@ -667,9 +748,18 @@ class PersonalAgentsStore {
     // Agents' schedules / autonomy may have moved too: refetch them on the
     // next list load (now, if a page shows them).
     for (const id of Object.keys(this.schedulesByAgent)) this.staleDetails.add(id);
-    if (this.viewers > 0 && this.agentsWs) void this.loadAgents(this.agentsWs);
+    if (this.viewers > 0 && this.agentsWs) {
+      void this.loadAgents(this.agentsWs);
+      void this.loadThreads(this.agentsWs);
+      // A missed completion would leave both the rail and status bar busy.
+      const active = this.agents.filter(a => this.runRequests.has(a.id) || this.runningByAgent[a.id] || a.id in this.runsByAgent);
+      const workspace = this.agentsWs;
+      void mapLimit(active, 2, async a => {
+        if (this.viewers && this.agentsWs === workspace) await this.loadRuns(a.id);
+      });
+    }
     for (const id of Object.keys(this.messagesByRoom)) this.tailReload.add(id);
-    if (this.roomViewers > 0 && this.activeRoom && this.activeRoom in this.messagesByRoom) {
+    if (this.roomViewers > 0 && this.activeRoom && (this.activeRoom in this.messagesByRoom || this.messagesLoading[this.activeRoom])) {
       void this.loadMessages(this.activeRoom);
     }
   }
@@ -683,10 +773,10 @@ class PersonalAgentsStore {
     // (one event per persisted message, so the count stays exact).
     const r = this.rooms.find((x) => x.room.id === ev.room_id);
     if (r) {
-      r.message_count = (r.message_count ?? 0) + 1;
-      r.last_message_at = ev.created_at ?? new Date().toISOString();
+      const updated = { ...r, message_count: (r.message_count ?? 0) + 1, last_message_at: ev.created_at ?? new Date().toISOString() };
+      this.rooms = this.rooms.map(row => row === r ? updated : row);
     }
-    if (this.roomViewers === 0 || !(ev.room_id in this.messagesByRoom)) return;
+    if (this.roomViewers === 0 || (!(ev.room_id in this.messagesByRoom) && !this.messagesLoading[ev.room_id])) return;
     // An older daemon sends ids only — fall back to the cursor fetch.
     if (typeof ev.text !== 'string' || !ev.created_at) {
       void this.loadMessages(ev.room_id);

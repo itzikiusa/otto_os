@@ -375,6 +375,7 @@ export interface PushOutlook {
 /** `POST /repos/{id}/discard` body. `keep_staged` reverts only the unstaged
  *  side (worktree → index), keeping staged hunks; absent = revert to HEAD. */
 export interface DiscardReq {
+  /** A trailing slash selects non-ignored untracked descendants only. */
   paths: string[];
   keep_staged?: boolean;
 }

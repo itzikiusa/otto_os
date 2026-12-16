@@ -104,3 +104,67 @@ test('JSON types (boolean, number, object, array) are preserved when round-tripp
   assert.deepEqual(rebuilt.opts, { strict: false, tags: ['a', 'b'] });
   assert.deepEqual(rebuilt.goals, ['g1', 'g2']);
 });
+
+test('a declared constructor input is a blank field until filled, including typed JSON', () => {
+  const fields = startFields({ inputs: [{ key: 'constructor', required: true }] });
+  const empty = { values: {}, extra: {} };
+  assert.deepEqual(buildInput(fields, empty), {});
+  assert.match(startProblem(fields, empty, {})!, /constructor/);
+  assert.deepEqual(buildInput(fields, prefill(fields, { constructor: 0 })), { constructor: 0 });
+});
+
+test('repeated declarations yield one keyed control and retain required validation', () => {
+  const fields = startFields({ inputs: [{ key: 'ticket', label: 'Ticket' }, { key: 'ticket', required: true }] });
+  assert.deepEqual(fields, [{ key: 'ticket', label: 'Ticket', required: true }]);
+});
+
+test('an explicit prompt distinct from msg survives JSON and Run again', () => {
+  const fields = startFields({ inputs: [{ key: 'msg' }, { key: 'prompt' }] });
+  const input = { msg: 'description', prompt: 'instructions' };
+  const parsed = fromJson(fields, JSON.stringify(input));
+  assert.ok(!('error' in parsed));
+  assert.deepEqual(buildInput(fields, parsed), input);
+  assert.deepEqual(buildInput(DEFAULT_FIELDS, prefill(DEFAULT_FIELDS, input)), input);
+});
+
+test('declared routing fields cannot override Only this page or add recipients to a chosen thread', () => {
+  const fields = startFields({ inputs: [{ key: 'ticket' }, { key: 'result_webhook' }, { key: 'result_thread' }] });
+  const parsed = fromJson(fields, JSON.stringify({ ticket: 'T-1', result_webhook: 'https://example.invalid', result_thread: 'old' }));
+  assert.ok(!('error' in parsed));
+  assert.deepEqual(buildInput(fields, parsed), { ticket: 'T-1' });
+  assert.deepEqual(buildInput(fields, parsed, { channel: 'slack', chat: 'C' }), { ticket: 'T-1', result_channel: 'slack', result_chat: 'C' });
+});
+
+test('workflow picker and Clear drop the previous review override and validation state', async () => {
+  const { componentFunctions } = await import('./componentFunctions.ts');
+  const ctx = componentFunctions(new URL('../src/modules/workflows/runs/StartRunModal.svelte', import.meta.url), ['resetChoices'], {
+    reviewMode: "orchestrator", error: "workflow A failed", tried: true, validationFailed: true,
+    fromRun: true, sendTo: "page", jsonDraft: null, jsonError: "", routingStrippedNotice: false,
+  });
+  ctx.resetChoices();
+  assert.equal(ctx.reviewMode, '');
+  assert.equal(ctx.error, '');
+  assert.equal(ctx.tried, false);
+  assert.equal(ctx.validationFailed, false);
+});
+
+test('Run again preserves a declared manual name but discards the chat sender', () => {
+  const fields = startFields({ inputs: [{ key: 'name', required: true }] });
+  assert.deepEqual(buildInput(fields, prefill(fields, { name: 'Release' })), { name: 'Release' });
+  assert.equal(prefill(fields, chatInput).values.name, undefined);
+});
+
+test('refreshing a workflow while Start is open preserves edits, switching workflows restores its draft', async () => {
+  const { componentFunctions } = await import('./componentFunctions.ts');
+  const c = componentFunctions(new URL('../src/modules/workflows/runs/StartRunModal.svelte', import.meta.url), ['restoreSelection'], {
+    untrack: (f: () => any) => f(),
+    form: null, fields: DEFAULT_FIELDS, wf: { id: 'a' }, prefill: null, fromRun: false, restoredId: undefined,
+    loadDraft: (id: string) => ({ values: { msg: id }, extra: {} }),
+  });
+  c.restoreSelection();
+  c.form.values.msg = 'typed';
+  c.fields = [...DEFAULT_FIELDS]; c.wf = { id: 'a' }; c.restoreSelection();
+  assert.equal(c.form.values.msg, 'typed');
+  c.wf = { id: 'b' }; c.restoreSelection();
+  assert.equal(c.form.values.msg, 'b');
+});

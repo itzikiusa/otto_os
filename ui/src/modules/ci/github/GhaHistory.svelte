@@ -76,6 +76,11 @@
     clearTimeout(timer);
     timer = setTimeout(() => set({ q: v.trim() }), 300);
   }
+  function clearFilters(): void {
+    clearTimeout(timer);
+    search = '';
+    onfilter({ ...NO_HISTORY_FILTER });
+  }
   $effect(() => () => clearTimeout(timer));
 
   function menu(e: MouseEvent, field: 'branch' | 'actor' | 'event', values: string[], label: string): void {
@@ -116,7 +121,7 @@
     <button type="button" class="btn small" class:on={!!filter.branch} aria-haspopup="menu" onclick={(e) => menu(e, 'branch', data?.branches ?? [], 'branch')}>{filter.branch || 'Branch'}<Icon name="chevronDown" size={12} /></button>
     <button type="button" class="btn small" class:on={!!filter.actor} aria-haspopup="menu" onclick={(e) => menu(e, 'actor', data?.actors ?? [], 'person')}>{filter.actor || 'Who'}<Icon name="chevronDown" size={12} /></button>
     <button type="button" class="btn small" class:on={!!filter.event} aria-haspopup="menu" onclick={(e) => menu(e, 'event', data?.events ?? [], 'event')}>{filter.event || 'Event'}<Icon name="chevronDown" size={12} /></button>
-    {#if active}<button type="button" class="btn link small" onclick={() => { search = ''; onfilter({ ...NO_HISTORY_FILTER }); }}>Clear</button>{/if}
+    {#if active}<button type="button" class="btn link small" onclick={clearFilters}>Clear</button>{/if}
     {#if data}<span class="count">{data.runs.length} of {data.scanned} runs</span>{/if}
   </div>
 

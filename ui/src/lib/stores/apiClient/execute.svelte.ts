@@ -12,7 +12,7 @@ import { loadErrorText, providerErrorText } from '../../loadError';
 import { mergeVariableWrites, type PreRequestReq } from '../../api/scripts';
 import { runScript } from '../../api/scriptRunner';
 import { parseGraphqlVariables } from '../../api/graphqlVars';
-import type { ApiAuth, ApiResponse, ExecuteApiReq, GrpcInvokeReq, Id } from '../../api/types';
+import type { ApiResponse, ExecuteApiReq, GrpcInvokeReq, Id } from '../../api/types';
 import type { ApiClientStore } from '../apiClient.svelte';
 import { confirmNewHost, draftSecrets, liveKv, type ApiDraft } from './model';
 
@@ -48,13 +48,17 @@ export class ApiExecute {
   setRuntimeVar(key: string, value: string): void {
     this.runtimeVars = { ...this.runtimeVars, [key]: value };
   }
-  renameRuntimeVar(oldKey: string, newKey: string): void {
-    if (oldKey === newKey) return;
-    const next = { ...this.runtimeVars };
-    const v = next[oldKey] ?? '';
+  renameRuntimeVar(oldKey: string, newKey: string): string {
+    const key = newKey.trim();
+    if (oldKey === key || !Object.hasOwn(this.runtimeVars, oldKey)) return oldKey;
+    if (!key || Object.hasOwn(this.runtimeVars, key)) {
+      toasts.error(key ? 'Variable name already in use' : 'Enter a variable name');
+      return oldKey;
+    }
+    const next = { ...this.runtimeVars, [key]: this.runtimeVars[oldKey] };
     delete next[oldKey];
-    if (newKey.trim()) next[newKey] = v;
     this.runtimeVars = next;
+    return key;
   }
   removeRuntimeVar(key: string): void {
     const next = { ...this.runtimeVars };
@@ -75,7 +79,7 @@ export class ApiExecute {
       try {
         const rows = JSON.parse(draft.body);
         if (Array.isArray(rows) && rows.some(r => r.type === 'file' && (r.missing_content || (r.size !== undefined && !r.value)))) {
-          issue = 'History does not retain uploaded files. Reselect each missing file before sending or saving.';
+          issue = 'History entries and cURL imports omit file contents. Select each missing file before sending or saving.';
         }
       } catch { /* Request validation reports malformed input. */ }
     }
@@ -94,7 +98,9 @@ export class ApiExecute {
       const full = await this.host.ensureRequest(id);
       if (!full || this.host.wsId() !== wid) return;
       const idx = this.host.tabSet.tabs.findIndex((t) => t.tabId === tabId);
-      if (idx >= 0) {
+      if (idx >= 0 && this.host.tabSet.tabs[idx].requestId === id
+          && this.host.tabSet.tabs[idx].body === draft.body
+          && this.host.tabSet.tabs[idx].historyReplay?.requestId === id) {
         this.host.tabSet.tabs[idx] = { ...this.host.tabSet.tabs[idx], body: full.body, historyReplay: undefined };
         this.host.tabSet.persist();
       }
@@ -114,7 +120,7 @@ export class ApiExecute {
     const tabId = draft.tabId;
     this.host.tabSet.cancelExecute(tabId);
     const controller = new AbortController(), signal = controller.signal;
-    this.host.tabSet.patchSlot(tabId, {ctrl:controller, sending:true, error:null, tests:[], logs:[], history:null});
+    this.host.tabSet.patchSlot(tabId, {ctrl:controller, sending:true, error:null, tests:[], logs:[]});
     const current = () => this.host.tabSet.slot(tabId)?.ctrl === controller && !signal.aborted
       && this.host.wsId() === wid && this.host.tabSet.tabs.some(t => t.tabId === tabId);
     const env = this.host.activeEnv;
@@ -131,10 +137,10 @@ export class ApiExecute {
         resp = await api.long.post<ApiResponse>(`${base}/grpc/invoke`, {...body,confirm_new_host:true}, signal);
       }
       if (!current()) return null;
-      this.host.tabSet.patchSlot(tabId, {resp,error:null});
+      this.host.tabSet.patchSlot(tabId, {resp,error:null,history:null});
       return resp;
     } catch (e) {
-      if (current() && !isAbortError(e)) this.host.tabSet.patchSlot(tabId, {resp:null,error:providerErrorText(e)});
+      if (current() && !isAbortError(e)) this.host.tabSet.patchSlot(tabId, {resp:null,error:providerErrorText(e),history:null});
       return null;
     } finally {
       if (this.host.tabSet.slot(tabId)?.ctrl === controller) this.host.tabSet.patchSlot(tabId, {sending:false,ctrl:null});
@@ -157,7 +163,7 @@ export class ApiExecute {
     // Only this tab's previous send is replaced; other tabs keep theirs.
     this.host.tabSet.cancelExecute(tabId);
     const controller = new AbortController();
-    this.host.tabSet.patchSlot(tabId, { ctrl: controller, sending: true, tests: [], logs: [], error: null, history: null });
+    this.host.tabSet.patchSlot(tabId, { ctrl: controller, sending: true, tests: [], logs: [], error: null });
     const { signal } = controller;
     // The result belongs to the initiating tab's slot whether or not that tab
     // is still in front — a background tab's response is kept, not dropped.
@@ -223,7 +229,7 @@ export class ApiExecute {
         resp = await api.long.post<ApiResponse>(`${base}/execute`, { ...body, confirm_new_host: true }, signal);
       }
       checkCurrent();
-      if (ownsView()) this.host.tabSet.patchSlot(tabId, { resp, error: null });
+      if (ownsView()) this.host.tabSet.patchSlot(tabId, { resp, error: null, history: null });
       // Skip redundant history fetch ONLY while the live WS is actively connected
       // and delivering `api_history_appended` updates (reconciled on reconnect).
       if (!(appLive.connected() && this.host.isHistoryWsLive?.())) void this.host.loadHistory();
@@ -235,7 +241,10 @@ export class ApiExecute {
             response:{code:resp.status,status:resp.status_text,responseTime:resp.duration_ms,headers,bodyText:resp.body}, vars:scriptVars}, signal, undefined, { reuse: true });
           checkCurrent();
           logs.push(...post.run.logs.map(l => `[test] ${l}`));
-          if (ownsView()) this.host.tabSet.patchSlot(tabId, { tests: post.run.tests });
+          const tests = post.run.error
+            ? [...post.run.tests, { name: 'Post-response script', passed: false, error: post.run.error }]
+            : post.run.tests;
+          if (ownsView()) this.host.tabSet.patchSlot(tabId, { tests });
           if (post.run.error) logs.push(`[test] error: ${post.run.error}`);
           else this.runtimeScopes = {...this.runtimeScopes, [wid]: mergeVariableWrites(this.runtimeScopes[wid] ?? {}, post.run.writes ?? {})};
         } catch (postErr) {
@@ -258,7 +267,7 @@ export class ApiExecute {
         // The tab's response pane shows the failure in place (with the
         // reason); a send failing on a background tab also toasts, since
         // nobody is looking at that pane.
-        this.host.tabSet.patchSlot(tabId, { error: providerErrorText(e), resp: null });
+        this.host.tabSet.patchSlot(tabId, { error: providerErrorText(e), resp: null, history: null });
         if (this.host.draft.tabId !== tabId) toasts.error('Couldn’t send the request', providerErrorText(e));
       }
       return null;
@@ -269,14 +278,24 @@ export class ApiExecute {
 
   /** Introspected GraphQL schema (types + fields), or null. */
   private graphqlLoaded: {
-    wid: Id | null; tabId?: string; url: string; auth: ApiAuth; environmentId: Id | null;
+    matches: () => boolean;
     types: { name: string; kind: string; fields: string[] }[];
   } | null = $state.raw(null);
   get graphqlSchema(): { name: string; kind: string; fields: string[] }[] | null {
     const loaded = this.graphqlLoaded;
-    return loaded && loaded.wid === this.host.wsId() && loaded.tabId === this.host.draft.tabId
-      && loaded.url === this.host.draft.url && loaded.auth === this.host.draft.auth
-      && loaded.environmentId === (this.host.activeEnv?.id ?? null) ? loaded.types : null;
+    return loaded?.matches() ? loaded.types : null;
+  }
+  /** Keep the schema across query body edits, never across routing or
+   *  credential changes, including a different value for {{host}}. */
+  private schemaOwner(): () => boolean {
+    const { tabId, url, auth, headers, query, ssh_connection_id } = this.host.draft;
+    const wid = this.host.wsId(), env = this.host.activeEnv, vars = this.runtimeScopes[wid ?? ''];
+    return () => {
+      const draft = this.host.draft;
+      return this.host.wsId() === wid && this.host.activeEnv === env && this.runtimeScopes[wid ?? ''] === vars
+        && draft.tabId === tabId && draft.url === url && draft.auth === auth && draft.headers === headers
+        && draft.query === query && draft.ssh_connection_id === ssh_connection_id;
+    };
   }
   graphqlIntrospecting = $state(false);
   private graphqlGeneration = 0;
@@ -291,9 +310,10 @@ export class ApiExecute {
     const ownsWorkspace = this.host.workspaceOwner();
     const draft = this.host.draft;
     const environmentId = this.host.activeEnv?.id ?? null;
+    const matches = this.schemaOwner();
     const generation = ++this.graphqlGeneration;
     const current = () => ownsWorkspace() && this.host.draft === draft
-      && (this.host.activeEnv?.id ?? null) === environmentId && this.graphqlGeneration === generation;
+      && matches() && this.graphqlGeneration === generation;
     const q = `query{__schema{queryType{name}mutationType{name}types{name kind fields{name}}}}`;
     this.graphqlIntrospecting = true;
     try {
@@ -350,7 +370,7 @@ export class ApiExecute {
       const types = schemaTypes
         .filter((t) => !t.name.startsWith('__') && (t.kind === 'OBJECT' || t.kind === 'INPUT_OBJECT' || t.kind === 'ENUM' || t.kind === 'INTERFACE'))
         .map((t) => ({ name: t.name, kind: t.kind, fields: (t.fields ?? []).map((f) => f.name) }));
-      this.graphqlLoaded = {wid: this.host.wsId(), tabId: draft.tabId, url: draft.url, auth: draft.auth, environmentId, types};
+      this.graphqlLoaded = { matches, types };
       toasts.success('Schema introspected', `${types.length} types`);
     } catch (e) {
       if (current()) toasts.error('Couldn’t introspect the schema', loadErrorText(e));

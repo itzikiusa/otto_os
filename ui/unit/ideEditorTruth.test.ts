@@ -243,6 +243,26 @@ describe('a file you are editing changes on disk (I1-12)', () => {
     assert.equal(w.has(t.path), false);
   });
 
+  it('an empty edit matching a binary placeholder cannot adopt its SHA and bypass the save conflict', async () => {
+    const w = new mod.IdeDiskChangeWatch();
+    const t = tab(), conflicts = new Set<string>();
+    await w.check(host(t, ''), conflicts, async () => ({ content: '', sha256: 'binary', binary: true, truncated: true, read_only: true }));
+    assert.equal(t.sha256, 'S0');
+    assert.equal(conflicts.has(t.path), true);
+  });
+
+  it('a stale disk probe cannot raise a conflict after a completed save', async () => {
+    const w = new mod.IdeDiskChangeWatch();
+    const t = tab(), conflicts = new Set<string>();
+    await w.check(host(t), conflicts, async () => {
+      t.savedContent = 'base\nmine\n';
+      t.sha256 = 'saved';
+      return { content: 'base\n', sha256: 'S0' };
+    });
+    assert.equal(w.has(t.path), false);
+    assert.equal(conflicts.size, 0);
+  });
+
   it('disk now holds exactly the unsaved text: no banner, and the sha is adopted', async () => {
     const w = new mod.IdeDiskChangeWatch();
     const t = tab();

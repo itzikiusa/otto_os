@@ -9,3 +9,4 @@ export const OptimizeLazy = lazyComponent(() => import('./optimize/OptimizePage.
 export const StartRunLazy = lazyComponent(() => import('./runs/StartRunModal.svelte'));
 export const NewWorkflowLazy = lazyComponent(() => import('./list/NewWorkflowModal.svelte'));
 export const WorkflowListLazy = lazyComponent(() => import('./list/WorkflowList.svelte'));
+export const OlderLoopsLazy = lazyComponent(() => import('./goal/OlderLoopsLink.svelte'));

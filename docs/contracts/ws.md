@@ -33,9 +33,11 @@ never counted.
 **Attach intent — `?view=1` (optional).** By default an attach that may type
 resumes an exited-but-resumable agent session (`ensure_live`: the provider CLI
 is respawned with `--resume` so the terminal comes back live). A client that
-only *shows* the session — a grid tile, an embedded agent-output viewer, an
-automatic reconnect after a dropped socket — adds `view=1`: the attach never
-spawns the CLI. The initial `status` frame then reports the dormant value
+only *shows* the session, such as a grid tile or embedded agent-output
+viewer, adds `view=1` to avoid spawning the CLI. Automatic reconnects use
+the pane's current `resumeOnOpen` setting. Passive panes keep `view=1`,
+while a focused pane configured to resume can wake the session. For a dormant session opened with `view=1`, the
+initial `status` frame reports the dormant value
 (`reconnectable`) and the `scrollback` reply is empty (`epoch` 0). The first
 `input` frame with `user: true` on such a socket is the resume: the server
 resumes the session, moves the socket onto the new process (`status` + an
@@ -45,8 +47,8 @@ never wake it. Read-only viewers never resume either way.
 
 **Daemon restarts.** A session running in a PTY holder (setting
 `session_persistence`, default on for sessions you start) keeps its process
-across a daemon restart: the socket drops, the client re-attaches (view-only,
-as for any dropped socket) and gets `status: running` plus a full `scrollback`
+across a daemon restart: the socket drops, the client re-attaches with the
+same intent as on a dropped socket and gets `status: running` plus a full `scrollback`
 snapshot with a NEW `epoch` (the re-adopted PTY is a new incarnation on this
 daemon), so it rebuilds from the snapshot exactly as after a respawn — same
 process, same screen and history. Other sessions report `reconnectable` /

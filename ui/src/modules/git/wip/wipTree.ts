@@ -173,20 +173,46 @@ export function optimisticStage<S extends { changes: FileChange[] }>(s: S, paths
     if (stage) return { ...c, kind: c.kind === 'untracked' ? 'added' : c.kind, staged: true, unstaged: false };
     return c.kind === 'added' && !c.unstaged ? { ...c, kind: 'untracked', staged: false } : { ...c, staged: false, unstaged: true };
   };
-  return { ...s, changes: s.changes.map(move) };
+  // D + ?? for a replacement name one path. Once moved into the same
+  // section they would mount two rows with the same key until git replies.
+  const moved = new Map<string, number>();
+  const changes: FileChange[] = [];
+  for (const c of s.changes) {
+    if (want.has(c.path)) {
+      const index = moved.get(c.path);
+      if (index !== undefined) {
+        changes[index] = { path: c.path, orig_path: null, kind: 'modified', staged: stage, unstaged: !stage };
+        continue;
+      }
+      moved.set(c.path, changes.length);
+    }
+    changes.push(move(c));
+  }
+  return { ...s, changes };
 }
 
 /** The discard confirm (G-002): from the Unstaged / Untracked lists only the
  *  unstaged side goes, from Included the whole change reverts to HEAD — and
  *  it says how many new files that deletes. */
 export function discardConfirm(section: WipSection, label: string, paths: readonly string[], changes: readonly FileChange[]) {
+  const backup = 'When available, the backup appears in Recovery.';
+  const folders = paths.filter(p => p.endsWith('/')).length;
+  if (folders) {
+    const other = paths.length === folders ? '' : ' Other selected changes revert to the last commit, deleting any new files.';
+    const action = section === 'untracked' ? 'Delete' : 'Discard';
+    return {
+      message: `${action} ${label}? This deletes the untracked files inside the selected ${folders === 1 ? 'folder' : 'folders'}. Ignored files stay in place.${section === 'staged' ? other : ''} ${backup}`,
+      title: action === 'Delete' ? 'Delete untracked files' : 'Discard changes',
+      confirmLabel: action,
+    };
+  }
   const them = paths.length === 1 ? 'it' : 'them';
   const want = new Set(paths);
   const born = changes.filter((c) => want.has(c.path) && (c.kind === 'untracked' || c.kind === 'added')).length;
   const deleted = born === 0 ? '' : born === paths.length && born === 1 ? ' (it is a new file and will be deleted)' : ` (${born} new ${born === 1 ? 'file' : 'files'} will be deleted)`;
-  if (section === 'untracked') return { message: `Delete ${label}? A backup is kept in Stashes.`, title: 'Delete untracked files', confirmLabel: 'Delete' };
-  if (section === 'unstaged') return { message: `Discard unstaged changes to ${label}? This reverts ${them} to the staged version (or the last commit) — staged changes are kept. A backup is kept in Stashes.`, title: 'Discard unstaged changes', confirmLabel: 'Discard' };
-  return { message: `Discard changes to ${label}? This reverts ${them} to the last commit${deleted}. A backup is kept in Stashes.`, title: 'Discard changes', confirmLabel: 'Discard' };
+  if (section === 'untracked') return { message: `Delete ${label}? ${backup}`, title: 'Delete untracked files', confirmLabel: 'Delete' };
+  if (section === 'unstaged') return { message: `Discard unstaged changes to ${label}? This reverts ${them} to the staged version (or the last commit). All staged changes are kept. ${backup}`, title: 'Discard unstaged changes', confirmLabel: 'Discard' };
+  return { message: `Discard changes to ${label}? This reverts ${them} to the last commit${deleted}. ${backup}`, title: 'Discard changes', confirmLabel: 'Discard' };
 }
 
 export function splitCommitMessage(t: string): { s: string; b: string } {
@@ -292,6 +318,7 @@ export function bucketChanges(changes: readonly FileChange[]): WipChangeBuckets 
   let draftable = false;
   for (let i = 0; i < changes.length; i++) {
     const c = changes[i];
+    if (paths.has(c.path)) partial.add(c.path); // staged deletion + untracked replacement
     paths.add(c.path);
     const slash = c.path.lastIndexOf('/', c.path.length - 2);
     folderSet.add(slash > 0 ? c.path.slice(0, slash) : '');
@@ -309,4 +336,15 @@ export function bucketChanges(changes: readonly FileChange[]): WipChangeBuckets 
     if (c.staged && c.unstaged) partial.add(c.path);
   }
   return { conflicted, unstaged, untracked, staged, partial, draftable, folders: folderSet.size, paths };
+}
+
+/** Git can report both a staged deletion and a new untracked file at
+ * the same path. Prefer the clicked side even when they are two rows. */
+export function wipTarget(changes: readonly FileChange[], path: string | null, staged: boolean): 'working' | 'worktree' | 'staged' {
+  if (path === null) return 'working';
+  const row = changes.find(c => c.path === path && (staged ? c.staged : c.unstaged || c.kind === 'untracked'))
+    ?? changes.find(c => c.path === path);
+  if (!row || row.kind === 'untracked' || row.kind === 'conflicted') return 'working';
+  if (row.staged && (staged || !row.unstaged)) return 'staged';
+  return row.unstaged ? 'worktree' : 'working';
 }

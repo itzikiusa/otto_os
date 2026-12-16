@@ -4,6 +4,7 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Terminal from '../../lib/components/Terminal.svelte';
+  import type { RoomSearchFrame } from '../../lib/api/types';
   import { PRIMARY_SCROLLBACK } from '../../lib/components/termFlow';
   import Modal from '../../lib/components/Modal.svelte';
   import RoomRecap from './RoomRecap.svelte';
@@ -14,6 +15,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   // The Chat view pulls in the conversation renderer — load it on first use.
+  import { RoomComposer } from './roomComposer.svelte';
   const RoomConversationLazy = lazyComponent(() => import('./RoomConversation.svelte'));
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
@@ -67,7 +69,7 @@
     e.preventDefault();
   }
   let client = $state<RoomClient | null>(null), joining = $state(false), name = $state(''), error = $state(''), ended = $state('');
-  let chatDraft = $state('');
+  const composer = new RoomComposer();
   let roomChatDraft = $state('');
   let roomChatPending = $state<{ text: string; nonce: string } | null>(null);
   let waitingForRecap = $state(false);
@@ -85,6 +87,8 @@
   let finishing = $state(false), needsName = $state(false), inviteOpen = $state(false), inviteRole = $state<'viewer' | 'editor'>('viewer');
   let invitation = $state<RoomInvite | null>(null), invitationRole = $state<'viewer' | 'editor' | null>(null), inviting = $state(false), copied = $state(false);
   let inviteError = $state('');
+  let inviteVersion = 0;
+  let destroyed = false;
   /** People & chat: a Detail pane beside the session (a right sheet without
    *  the room for both); open on arrival where it fits inline (desktop). */
   let peopleOpen = $state(viewport.isDesktop);
@@ -136,18 +140,35 @@
       if (to === `${guest ? 'room' : 'rooms'}/${roomId}` || connection === 'ended' || needsName) return true;
       return confirmer.ask('You will disconnect from this room. The underlying session keeps running.', {title: 'Leave this room view?', confirmLabel: 'Leave view'});
     });
-    return () => { unguard(); client?.dispose(); };
+    return () => { destroyed = true; unguard(); client?.dispose(); };
   });
   function attach() {
     const stored = recallRoom(roomId); if (!stored) return;
     client?.dispose();
-    client = new RoomClient(stored.origin, stored.credential, receive, (status) => { connection = status; if (status !== 'connected' && waitingForRecap) { waitingForRecap = false; finishing = false; } });
+    client = new RoomClient(stored.origin, stored.credential, receive, (status) => {
+      connection = status;
+      // End may have been queued on a socket that closed before delivery.
+      if (status !== 'connected') { waitingForRecap = false; finishing = false; }
+    });
     client.connect();
   }
   async function join() {
-    const invite = roomInvite(roomId); if (!invite || !name.trim()) return;
+    if (destroyed || joining || !name.trim()) return;
+    const invite = roomInvite(roomId);
+    if (!invite) {
+      // A join from the previous mount may have completed after this form opened.
+      if (recallRoom(roomId)) { needsName = false; attach(); }
+      return;
+    }
     joining = true; error = '';
-    try { rememberRoom(location.origin, await joinRoom(location.origin, roomId, invite, name.trim())); needsName = false; attach(); }
+    try {
+      const credential = await joinRoom(location.origin, roomId, invite, name.trim());
+      if (roomInvite(roomId) !== invite) return;
+      rememberRoom(location.origin, credential); // single-use invite, keep for reopen
+      if (destroyed) return;
+      needsName = false;
+      attach();
+    }
     catch (e) { error = e instanceof Error ? e.message : 'Couldn’t join. Ask the host for a fresh invitation.'; }
     finally { joining = false; }
   }
@@ -177,7 +198,7 @@
     if (data.type === 'scrollback' || data.type === 'resync') return {type: data.type, lines: data.lines};
     // Find-bar scrollback search: read-only, any admitted member (propagate case/regex flags).
     if (data.type === 'search') {
-      const s = frame as {query?: string; case_sensitive?: boolean; regex?: boolean};
+      const s = frame as Partial<RoomSearchFrame>;
       return {type: 'search', query: s.query ?? '', ...(s.case_sensitive !== undefined ? {case_sensitive: s.case_sensitive} : {}), ...(s.regex !== undefined ? {regex: s.regex} : {})};
     }
     if (!canType || room?.grant_epoch === undefined) return null;
@@ -204,6 +225,7 @@
     if (host) {
       finishing = true;
       await recapPanel?.finishCapture();
+      if (!finishing) return;
       if (room?.recap?.state === 'capturing' || room?.recap?.state === 'finalizing') {
         waitingForRecap = true;
         if (room.recap.state !== 'finalizing' && !send({type: 'recap_stop'})) { waitingForRecap = false; finishing = false; }
@@ -211,16 +233,30 @@
       return;
     }
     if (!send({type: 'leave'})) return;
-    chatDraft = '';
+    composer.draft = '';
     roomChatDraft = '';
     roomChatPending = null;
     client?.dispose(); room = null; connection = 'ended'; ended = host ? 'The room has ended. The session is still running.' : 'You left the room.'; forgetRoom(roomId);
   }
+  function resetInvite() {
+    inviteVersion++;
+    invitation = null; invitationRole = null; copied = false; inviteError = '';
+  }
   async function makeInvite() {
+    if (inviting) return;
     inviting = true; inviteError = ''; copied = false;
     const roleForInvite = inviteRole;
-    try { const { api } = await import('../../lib/api/client'); invitation = await api.post<RoomInvite>(`/rooms/${encodeURIComponent(roomId)}/invites`, {role: roleForInvite}); invitationRole = roleForInvite; }
-    catch (e) { inviteError = e instanceof Error ? e.message : 'Couldn’t create an invitation. Try again.'; }
+    const version = inviteVersion;
+    const current = () => inviteOpen && version === inviteVersion && roleForInvite === inviteRole;
+    try {
+      const { api } = await import('../../lib/api/client');
+      if (!current()) return;
+      const link = await api.post<RoomInvite>(`/rooms/${encodeURIComponent(roomId)}/invites`, {role: roleForInvite});
+      if (!current()) return;
+      invitation = link;
+      invitationRole = roleForInvite;
+    }
+    catch (e) { if (current()) inviteError = e instanceof Error ? e.message : 'Couldn’t create an invitation. Try again.'; }
     finally { inviting = false; }
   }
   let roomPageEl = $state<HTMLDivElement | null>(null);
@@ -236,7 +272,13 @@
   }
   async function copyInvite() {
     if (!invitation) return;
-    try { await copyTextOrThrow(invitation.url); copied = true; } catch { inviteError = 'Couldn’t copy. Select and copy the invitation link below.'; }
+    const link = invitation;
+    try {
+      await copyTextOrThrow(link.url);
+      if (link === invitation) { copied = true; inviteError = ''; }
+    } catch {
+      if (link === invitation) inviteError = 'Couldn’t copy. Select and copy the invitation link below.';
+    }
   }
 </script>
 <svelte:window onkeydown={onKeydown} />
@@ -248,7 +290,7 @@
       <button class="icon-btn" class:on={peopleOpen} data-keep aria-pressed={peopleOpen} aria-keyshortcuts="Alt+Meta+B" title="{peopleOpen ? 'Hide' : 'Show'} people & chat (⌥⌘B)" aria-label={host && requests.total ? `People & chat, ${requests.total} ${requests.total === 1 ? 'request' : 'requests'}` : 'People & chat'} onclick={() => (peopleOpen = !peopleOpen)}><Icon name="people" size={14} />{#if host && requests.total}<span class="count" aria-hidden="true">{requests.total}</span>{/if}</button>
       {#if host}
         <button class="icon-btn" data-keep aria-haspopup="menu" title="More room actions" aria-label="More room actions" onclick={(e) => moreMenu(e.currentTarget)}><Icon name="more" size={14} /></button>
-        <button class="btn small primary" disabled={!connected} onclick={() => { invitation = null; invitationRole = null; inviteError = ''; inviteOpen = true; }}>Invite someone…</button>
+        <button class="btn small primary" disabled={!connected} onclick={() => { resetInvite(); inviteOpen = true; }}>Invite someone…</button>
       {:else}
         {#if room.session_id && connected}<button class="icon-btn" data-keep aria-haspopup="menu" title="Terminal options" aria-label="Terminal options" onclick={(e) => moreMenu(e.currentTarget)}><Icon name="more" size={14} /></button>{/if}
         <button class="btn small" disabled={finishing} onclick={leave}>{endLabel()}</button>
@@ -280,7 +322,7 @@
       {#if error}<div class="error">{error}<button class="btn small" onclick={dismissError}>Dismiss</button></div>{/if}
       <RoomRecap bind:this={recapPanel} {room} {connected} {send} audioSources={() => mediaPanel?.getRecapAudioSources() ?? new Map()} screenStreams={() => mediaPanel?.getPresentationStreams() ?? new Map()} />
 <div class="room-workspace"><main><RoomMedia bind:this={mediaPanel} {room} {send} {connected} />{#if room.session_id && client && connected}<div class="view-switch" role="group" aria-label="Session view"><button class="btn small" aria-pressed={view === 'terminal'} onclick={() => view = 'terminal'}>Terminal</button><button class="btn small" aria-pressed={view === 'chat'} onclick={() => view = 'chat'}>Chat</button></div>{/if}
-          <div class="session-area">{#if view === 'chat' && room.session_id && client && connected}<div class="chat-pane"><LazyMount lazy={RoomConversationLazy} what="the conversation" variant="panel" props={{ origin: client.origin, credential: client.credential, sessionId: room.session_id, grantEpoch: canType && room.grant_epoch !== undefined ? room.grant_epoch : null, draft: chatDraft, ondraft: (next: string) => (chatDraft = next) }} /></div>{/if}
+          <div class="session-area">{#if view === 'chat' && room.session_id && client && connected}<div class="chat-pane"><LazyMount lazy={RoomConversationLazy} what="the conversation" variant="panel" props={{ origin: client.origin, credential: client.credential, sessionId: room.session_id, grantEpoch: canType && room.grant_epoch !== undefined ? room.grant_epoch : null, composer }} /></div>{/if}
           <div class="terminal-pane" aria-hidden={view === 'chat' ? 'true' : undefined} inert={view === 'chat'}>{#if room.session_id && client && connected}<Terminal bind:this={termRef} sessionId={room.session_id} socketFactory={() => client!.terminal()} transformFrame={terminalFrame} onImagePaste={pasteImage} readOnly={!canType} readOnlyReason={self?.role === 'viewer' ? 'View only. The host decides who can control the terminal.' : `${driver?.name ?? 'The host'} currently controls the terminal.`} showToolbar={false} scrollback={PRIMARY_SCROLLBACK} preferDom />{/if}</div></div></main>
         <DetailPane module="rooms" pane="people" title="People & chat" open={peopleOpen} onclose={() => (peopleOpen = false)} ontoggle={() => (peopleOpen = !peopleOpen)} testid="room-people">
           <div class="people"><RoomParticipants {room} {send} disabled={!connected} /></div>
@@ -301,7 +343,7 @@
 </div>
 {#if inviteOpen}<Modal title="Invite someone" onclose={() => inviteOpen = false}>
   <p>A single-use invitation expires after ten minutes. You still approve admission and terminal control.</p>
-  <label>Maximum access <select bind:value={inviteRole} onchange={() => { invitation = null; invitationRole = null; copied = false; inviteError = ''; }}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>
+  <label>Maximum access <select bind:value={inviteRole} onchange={resetInvite}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>
   {#if invitation}<label>Invitation link ({invitationRole === 'editor' ? 'May be granted control' : 'View only'}) <input dir="ltr" readonly value={invitation.url} aria-label="Invitation link" /></label><p>Expires {new Date(invitation.expires_at).toLocaleTimeString()}.</p>{/if}
   {#if inviteError}<p class="alert-text">{inviteError}<button class="btn small" type="button" onclick={dismissInviteError}>Dismiss</button></p>{/if}
   {#snippet footer()}<button class="btn" bind:this={inviteDoneEl} onclick={() => inviteOpen = false}>Done</button>{#if invitation}<button class="btn primary" onclick={copyInvite}>{copied ? 'Copied' : 'Copy invitation'}</button>{:else}<button class="btn primary" disabled={inviting} onclick={makeInvite}>{inviting ? 'Creating…' : 'Create invitation'}</button>{/if}{/snippet}

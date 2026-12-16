@@ -18,12 +18,13 @@ export type IdeDiskVerdict =
   | { kind: 'changed'; notice: IdeDiskNotice };
 
 /** What a fresh disk read means for a dirty tab whose buffer is `buffer`. */
-export function classifyDiskRead(tab: Pick<IdeOpenTab, 'sha256' | 'savedContent'>, buffer: string, fresh: Pick<IdeFileReadResp, 'sha256' | 'content'>): IdeDiskVerdict {
+export function classifyDiskRead(tab: Pick<IdeOpenTab, 'sha256' | 'savedContent'>, buffer: string, fresh: Pick<IdeFileReadResp, 'sha256' | 'content'> & Partial<Pick<IdeFileReadResp, 'binary' | 'truncated' | 'read_only'>>): IdeDiskVerdict {
   // `I13`: Fast-path SHA equality BEFORE normalizing up-to-4 MiB line endings.
   if (tab.sha256 && fresh.sha256 && fresh.sha256 === tab.sha256) return { kind: 'unchanged' };
   const lf = normalizeEditorLf(fresh.content);
-  if (!tab.sha256 && lf === tab.savedContent) return { kind: 'unchanged' };
-  if (lf === buffer) return { kind: 'matches-buffer' };
+  const complete = !fresh.binary && !fresh.truncated && !fresh.read_only;
+  if (complete && !tab.sha256 && lf === tab.savedContent) return { kind: 'unchanged' };
+  if (complete && lf === buffer) return { kind: 'matches-buffer' };
   return { kind: 'changed', notice: { diskContent: lf, diskSha: fresh.sha256, raw: fresh.content } };
 }
 
@@ -115,9 +116,10 @@ export class IdeDiskChangeWatch {
             continue;
           }
           const root = findContainingRoot(tab.path, host.projectRoots)?.path ?? host.target.root;
+          const baseSha = tab.sha256;
           let fresh: IdeFileReadResp;
           try { fresh = await doRead(`/ide/fs/file?${host.targetQuery({ root, path: tab.path })}`); } catch { continue; }
-          if (!host.tabs.includes(tab)) continue;
+          if (!host.tabs.includes(tab) || tab.sha256 !== baseSha || tab.loading || tab.error || host.getBuffer(tab.path) === tab.savedContent) continue;
           if (meta?.mtime) this.metaByPath.set(tab.path, { sha: fresh.sha256, size: meta.size ?? fresh.size ?? 0, mtime: meta.mtime });
           const v = classifyDiskRead(tab, host.getBuffer(tab.path), fresh);
           if (v.kind === 'changed') this.set(tab.path, v.notice, conflicts);

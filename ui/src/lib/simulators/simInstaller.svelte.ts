@@ -3,6 +3,7 @@
 // Polls via `pollWhileVisible` (never raw setInterval/setTimeout) so hidden
 // tabs pause cleanly and catch up immediately on return.
 
+import { latestOnly } from '../latest';
 import { simulatorsApi } from '../api/simulators';
 import { pollWhileVisible, type Poller } from '../poll';
 import { toasts } from '../toast.svelte';
@@ -43,6 +44,7 @@ class SimInstallerStore {
   startingTarget: SimInstallTarget | null = $state(null);
   dismissedAt = $state('');
 
+  private readonly reads = latestOnly();
   private poller: Poller | null = null;
   private wasRunning = false;
   private listeners = new Set<CompleteListener>();
@@ -98,22 +100,19 @@ class SimInstallerStore {
     }
   }
 
-  private async pollOnce(): Promise<void> {
-    try {
-      const next = await simulatorsApi.installStatus();
-      this.applyStatus(next);
-    } catch {
-      /* transient poll error — pollWhileVisible backs off automatically */
-    }
+  private async pollOnce(): Promise<boolean> {
+    return (await this.load()) !== null;
   }
 
   async load(): Promise<SimInstallStatus | null> {
+    const request = this.reads.begin();
     try {
-      const next = await simulatorsApi.installStatus();
+      const next = await simulatorsApi.installStatus(request.signal);
+      if (!request.current) return this.status;
       this.applyStatus(next);
       return next;
     } catch {
-      return null;
+      return request.current ? null : this.status;
     }
   }
 
@@ -131,6 +130,7 @@ class SimInstallerStore {
           ? { create_default_avds: opts?.create_default_avds ?? true }
           : {}),
       });
+      this.reads.cancel();
       this.dismissedAt = '';
       this.wasRunning = next.running;
       this.applyStatus(next);
@@ -158,6 +158,7 @@ class SimInstallerStore {
     this.busy = true;
     try {
       const next = await simulatorsApi.cancelInstall();
+      this.reads.cancel();
       this.applyStatus(next);
       return next;
     } catch (e) {

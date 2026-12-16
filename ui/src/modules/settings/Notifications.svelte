@@ -155,13 +155,25 @@
     }
   }
 
+  // Serialize each toggle independently. If it flips again while saving, the
+  // next write carries the latest choice, even when that's the original value.
+  const savingFlags = new Set<string>();
   async function toggleFlag(key: string, checked: boolean): Promise<void> {
+    let saved = flagValues[key];
     flagValues[key] = checked;
+    if (savingFlags.has(key)) return;
+    savingFlags.add(key);
     try {
-      await api.put('/settings', { [key]: checked });
+      while (flagValues[key] !== saved) {
+        const next = flagValues[key];
+        await api.put('/settings', { [key]: next });
+        saved = next;
+      }
     } catch (e) {
-      flagValues[key] = !checked; // revert
+      flagValues[key] = saved;
       toasts.error('Couldn’t save the channel notification', loadErrorText(e));
+    } finally {
+      savingFlags.delete(key);
     }
   }
 </script>

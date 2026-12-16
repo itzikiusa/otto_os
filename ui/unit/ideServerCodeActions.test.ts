@@ -157,3 +157,9 @@ test('the preview says which files go straight to disk, which are new, and that 
   assert.equal(diskWriteNote(['/p/a.go', '/p/b.go'], [], false), 'Written to disk: a.go, b.go. ⌘Z undoes only the open tabs.', 'no Local History (off, or SSH): it claims none');
   assert.equal(diskWriteNote([], [], true), undefined, 'only open tabs: nothing to say');
 });
+
+test('a language-server end column past line end clamps before the newline', () => {
+  const edit = { path: 'a', start_line: 1, end_line: 1, start_col: 2, end_col: 999, new_text: '' };
+  assert.equal(applyTextEditsToString('abc\ndef', [edit]), 'a\ndef');
+  assert.equal(applyTextEditsToString('abc\ndef', [{ ...edit, end_line: 2, end_col: 1 }]), 'adef');
+});

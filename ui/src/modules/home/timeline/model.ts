@@ -209,8 +209,8 @@ export function buildTimeline(input: TimelineInput): TimelineBuildResult {
       if (!at) continue;
       const tasks = tasksByEntity.get(`session:${s.id}`) ?? [];
       const status = s.status;
-      const action = s.live === false || status === 'exited' ? 'Stopped' : status === 'working' ? 'Working'
-        : status === 'reconnectable' ? 'Can reconnect' : status === 'idle' ? 'Idle' : 'Running';
+      const action = status === 'reconnectable' ? 'Can reconnect' : s.live === false || status === 'exited' ? 'Stopped' : status === 'working' ? 'Working'
+        : status === 'idle' ? 'Idle' : 'Running';
       mergeEvent(map, {
         id: `session:${s.id}`,
         workspaceId: wsId,
@@ -345,7 +345,7 @@ export function buildTimeline(input: TimelineInput): TimelineBuildResult {
         sourceKind: 'review',
         sourceLabel: 'AI review',
         action: item.review.status === 'error' ? 'Review failed' : item.review.status === 'running' ? 'Reviewing'
-          : item.review.verdict === 'changes_requested' ? 'Requested changes' : 'Reviewed',
+          : item.review.verdict === 'incomplete' ? 'Review incomplete' : item.review.verdict === 'changes_requested' ? 'Requested changes' : 'Reviewed',
         title: `Review · ${item.repo.name}`,
         detail: item.review.summary_md?.trim() || `Status: ${item.review.status}`,
         at,
@@ -356,8 +356,9 @@ export function buildTimeline(input: TimelineInput): TimelineBuildResult {
         repo: item.repo.name,
         repoId: item.repo.id,
         tasks: tasksByEntity.get(id) ?? [],
-        tone: item.review.status === 'error' ? 'bad' : item.review.verdict === 'changes_requested' ? 'warn' : 'ok',
-        target: { kind: 'route', route: `git/${encodeURIComponent(item.repo.id)}/review`, feature: 'git' },
+        tone: item.review.status === 'error' ? 'bad' : item.review.status === 'running' ? 'info'
+          : item.review.verdict === 'incomplete' || item.review.verdict === 'changes_requested' ? 'warn' : 'ok',
+        target: { kind: 'route', route: `git/${encodeURIComponent(item.repo.id)}/review/${encodeURIComponent(item.review.id)}`, feature: 'git' },
       });
     }
   }

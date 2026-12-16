@@ -55,11 +55,8 @@
   let saving = $state(false);
   let updating = $state(false);
   let custom: Record<string, ProviderDef> = $state({});
-  // Latest full settings object (the PUT response). Saves send ONLY the keys
-  // they change: PUT /settings upserts exactly the keys in the body, so
-  // spreading this page-load snapshot reverted keys written since (auto-update
-  // last-run, MCP/PR-review settings, another window) and wrote false
-  // skip-permissions / network-listener audit entries on every save.
+  // PUT upserts exactly its payload. Send and acknowledge only the changed
+  // keys, since concurrent replies can carry older snapshots of other fields.
   let allSettings: Record<string, unknown> = $state({});
   let defaultProvider = $state('');
   /** Model for the PR / commit DRAFT turns (`pr_draft_model`). Deliberately
@@ -178,17 +175,26 @@
     formOpen = true;
   }
 
-  async function persist(next: Record<string, ProviderDef>): Promise<void> {
+  function providerDraft() {
+    return JSON.stringify([name, cmd, args, resumeArgs, updateCmd, modelArgs, modelFamily]);
+  }
+
+  async function persist(next: Record<string, ProviderDef>, submitted?: string): Promise<void> {
+    if (saving) return;
+    const draft = providerDraft();
     saving = true;
     try {
-      allSettings = await api.put<Record<string, unknown>>('/settings', {
+      const saved = await api.put<Record<string, unknown>>('/settings', {
         providers: next,
       });
-      custom = (allSettings['providers'] as Record<string, ProviderDef>) ?? {};
+      custom = (saved['providers'] as Record<string, ProviderDef>) ?? {};
       await auth.refreshMeta();
       void loadCatalog();
       toasts.success('Providers saved', 'Available immediately for new sessions');
-      formOpen = false;
+      if (submitted && formOpen) {
+        if (draft === providerDraft()) formOpen = false;
+        else editing = submitted; // Continue editing the newly saved entry.
+      }
     } catch (e) {
       toasts.error('Couldn’t save providers', settingsSaveErrorText(e, loadErrorText));
     } finally {
@@ -199,9 +205,10 @@
   async function saveDraftModel(): Promise<void> {
     saving = true;
     try {
-      allSettings = await api.put<Record<string, unknown>>('/settings', {
+      const saved = await api.put<Record<string, unknown>>('/settings', {
         pr_draft_model: draftModel,
       });
+      allSettings.pr_draft_model = saved.pr_draft_model;
       draftModel = (allSettings['pr_draft_model'] as string | undefined) ?? '';
       toasts.success(
         'Draft model saved',
@@ -210,6 +217,7 @@
           : `PR and commit drafts use ${draftModel}`,
       );
     } catch (e) {
+      draftModel = (allSettings['pr_draft_model'] as string | undefined) ?? '';
       toasts.error('Couldn’t save the draft model', settingsSaveErrorText(e, loadErrorText));
     } finally {
       saving = false;
@@ -219,9 +227,10 @@
   async function saveDefaultProvider(): Promise<void> {
     saving = true;
     try {
-      allSettings = await api.put<Record<string, unknown>>('/settings', {
+      const saved = await api.put<Record<string, unknown>>('/settings', {
         default_provider: defaultProvider,
       });
+      allSettings.default_provider = saved.default_provider;
       defaultProvider = (allSettings['default_provider'] as string | undefined) ?? '';
       await auth.refreshMeta();
       toasts.success(
@@ -231,18 +240,15 @@
           : `New sessions and channel replies default to ${defaultProvider}`,
       );
     } catch (e) {
+      defaultProvider = (allSettings['default_provider'] as string | undefined) ?? '';
       toasts.error('Couldn’t save the default agent', settingsSaveErrorText(e, loadErrorText));
     } finally {
       saving = false;
     }
   }
 
-  // Exclude / re-include a provider. Optimistic; reverts on failure.
-  // Each PUT carries the WHOLE list, so the writes are SERIALIZED and each one
-  // sends the latest `disabled` at send time (S17-308): ordering only the
-  // responses still let two concurrent PUTs be applied out of order, leaving
-  // the server on the older list. A toggle superseded while queued sends
-  // nothing — the newer one carries its change.
+  // Each PUT carries the whole list. Serialize writes and read the latest
+  // optimistic state at send time, even when an earlier reply arrives first.
   const saveDisabled = serialLatest(() =>
     api.put<Record<string, unknown>>('/settings', { disabled_providers: [...disabled] }),
   );
@@ -254,8 +260,8 @@
     try {
       const r = await saveDisabled();
       if (!r.ok) return; // a newer toggle's write carries this change
-      allSettings = r.value;
-      disabled = new Set((allSettings['disabled_providers'] as string[] | undefined) ?? []);
+      allSettings.disabled_providers = r.value.disabled_providers;
+      if (disabled === next) disabled = new Set((allSettings.disabled_providers as string[] | undefined) ?? []);
       await auth.refreshMeta();
       void loadCatalog();
       toasts.success(
@@ -265,30 +271,32 @@
           : 'Hidden from every picker; existing sessions keep working',
       );
     } catch (e) {
-      // Undo THIS toggle only: a newer toggle queued behind it still sends
-      // the (now reverted for this provider) latest list.
-      const revert = new Set(disabled);
-      if (enable) revert.add(nameOfProvider);
-      else revert.delete(nameOfProvider);
-      disabled = revert;
+      // A queued write carries all pending changes. If the last one fails,
+      // restore the whole acknowledged list (including coalesced toggles).
+      if (disabled !== next) return;
+      disabled = new Set((allSettings.disabled_providers as string[] | undefined) ?? []);
       toasts.error(`Couldn’t ${enable ? 'enable' : 'hide'} ${nameOfProvider}`, settingsSaveErrorText(e, loadErrorText));
     }
   }
 
-  // Applies on change (like every other control on this page — no separate
-  // Save for one section). The time field commits on `change` (blur / Enter),
-  // so half-typed values never save; an invalid one is flagged inline.
+  // An incomplete time must never prevent turning off scheduled updates.
   async function saveAutoUpdate(): Promise<void> {
-    if (!/^\d{1,2}:\d{2}$/.test(autoUpdate.time_of_day)) {
+    const valid = /^(?:[01]?\d|2[0-3]):[0-5]\d$/;
+    if (!autoUpdate.enabled && !valid.test(autoUpdate.time_of_day)) {
+      const prior = (allSettings.cli_auto_update as CliAutoUpdate | undefined)?.time_of_day;
+      autoUpdate.time_of_day = prior && valid.test(prior) ? prior : AUTO_UPDATE_DEFAULTS.time_of_day;
+    }
+    if (!valid.test(autoUpdate.time_of_day)) {
       timeError = 'Use HH:MM, for example 03:00.';
       return;
     }
     timeError = '';
     savingAuto = true;
     try {
-      allSettings = await api.put<Record<string, unknown>>('/settings', {
+      const saved = await api.put<Record<string, unknown>>('/settings', {
         cli_auto_update: { ...autoUpdate },
       });
+      allSettings.cli_auto_update = saved.cli_auto_update;
       autoUpdate = {
         ...AUTO_UPDATE_DEFAULTS,
         ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}),
@@ -324,10 +332,10 @@
     }
     savingSkip = true;
     try {
-      allSettings = await api.put<Record<string, unknown>>('/settings', {
+      const saved = await api.put<Record<string, unknown>>('/settings', {
         agent_skip_permissions: skipPermissions,
       });
-      skipPermissions = (allSettings['agent_skip_permissions'] as boolean | undefined) ?? true;
+      skipPermissions = (saved['agent_skip_permissions'] as boolean | undefined) ?? true;
       await auth.refreshMeta();
       toasts.success(
         skipPermissions ? 'Permission prompts skipped' : 'Permission prompts enabled',
@@ -364,7 +372,7 @@
     const next = { ...custom };
     if (editing && editing !== n) delete next[editing];
     next[n] = def;
-    await persist(next);
+    await persist(next, n);
   }
 
   async function remove(n: string): Promise<void> {
@@ -567,7 +575,7 @@
 
     <SettingsGroup title="Custom">
       {#snippet actions()}
-        <button class="btn small" data-icon="plus" onclick={openNew}><Icon name="plus" size={12} /> Add provider…</button>
+        <button class="btn small" data-icon="plus" disabled={saving} onclick={openNew}><Icon name="plus" size={12} /> Add provider…</button>
       {/snippet}
       {#each Object.entries(custom) as [n, p] (n)}
         <div class="item" class:off={disabled.has(n)}>
@@ -580,7 +588,7 @@
           {#if p.update_command}<Badge label="Update" title={`Update command: ${p.update_command}`} />{/if}
           {#if p.model_args?.length}<Badge label="Model" title={`Model flag: ${joinArgs(p.model_args)}`} />{/if}
           {@render enableToggle(n)}
-          <button class="btn small ghost" onclick={() => openEdit(n)}>Edit…</button>
+          <button class="btn small ghost" disabled={saving} onclick={() => openEdit(n)}>Edit…</button>
           <button class="btn small danger" onclick={() => remove(n)} disabled={saving}>Remove…</button>
         </div>
       {:else}

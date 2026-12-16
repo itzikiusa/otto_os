@@ -90,9 +90,13 @@ export function windowText(w: WindowLimit, stale: boolean, takenAt: string | nul
   return w.active === false ? `${line} · not in effect now` : line;
 }
 
+function leftText(n: number): string {
+  return n > 0 && n < 1 ? '<1%' : `${Math.round(n)}%`;
+}
+
 function percentLine(w: WindowLimit, stale: boolean, takenAt: string | null, now: number): string {
   if (w.left_percent === null) return '';
-  const left = `${Math.round(w.left_percent)}% left`;
+  const left = `${leftText(w.left_percent)} left`;
   const reset = resetText(w, now);
   if (stale) {
     const age = ageText(takenAt, now);
@@ -128,7 +132,7 @@ export function creditsText(c: AccountLimits['credits']): string {
   if (c.unlimited) return 'Credits: unlimited';
   if (!c.has_credits) return '';
   const n = Number(c.balance);
-  if (c.balance === null || !Number.isFinite(n)) return '';
+  if (c.balance === null || !Number.isFinite(n)) return 'Credits available';
   return `Credits: ${n.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
 }
 
@@ -194,7 +198,8 @@ export function providerMeter(
   const live = pool.filter((w) => w.active !== false && !windowReset(w, now) && w.used_percent !== null);
   if (live.length === 0) return null;
   const top = live.reduce((x, y) => ((y.used_percent ?? 0) > (x.used_percent ?? 0) ? y : x));
-  const used = Math.round(top.used_percent ?? 0);
+  const raw = top.used_percent ?? 0;
+  const used = raw >= 99.5 && raw < 100 ? Math.min(99.9, Math.round(raw * 10) / 10) : Math.round(raw);
   const tone = used >= 95 ? 'danger' : used >= 80 || partial ? 'warning' : 'ok';
   const lines = [`${providerName(a.provider)} · ${a.label}`, ...(summary.text ? [summary.text] : []), ...(usingCredits(a, now) ? [creditsLine(a, false, now)] : []), ...a.windows.map((w) => `${w.name}: ${windowText(w, false, a.taken_at, now)}`)];
   return { short: windowShort(top), used, tone, lines, partial, atLimit: summary.blocked.map((g) => g.name) };
@@ -259,7 +264,7 @@ export function limitGroups(a: Pick<AccountLimits, 'windows'>, now: number): Lim
     const live = windows.filter((w) => w.active !== false && !windowReset(w, now) && w.left_percent !== null);
     const reset = resetAt === null ? '' : `resets in ${formatSpan(resetAt - now)}`;
     const hitNames = hit.map((w) => shortLen(w)).join(', ');
-    const remaining = live.filter((w) => !isExhausted(w, now)).map((w) => `${Math.round(w.left_percent ?? 0)}% ${shortLen(w)}`).join(', ');
+    const remaining = live.filter((w) => !isExhausted(w, now)).map((w) => `${leftText(w.left_percent ?? 0)} ${shortLen(w)}`).join(', ');
     const head = hitNames ? `${hitNames} at limit${reset ? ` (${reset})` : ''}` : reset || 'waiting for the reset';
     return {
       name: groupName(g),
@@ -267,7 +272,7 @@ export function limitGroups(a: Pick<AccountLimits, 'windows'>, now: number): Lim
       resetAt,
       reset,
       blockedDetail: remaining ? `${head} · ${remaining}` : head,
-      left: live.map((w) => `${Math.round(w.left_percent ?? 0)}% ${shortLen(w)}`).join(', '),
+      left: live.map((w) => `${leftText(w.left_percent ?? 0)} ${shortLen(w)}`).join(', '),
       windows,
     };
   });
@@ -295,9 +300,9 @@ export function limitSummary(
   }
   const groups = limitGroups(a, now);
   const blocked = groups.filter((g) => g.exhausted);
-  const available = groups.filter((g) => !g.exhausted);
+  const available = groups.filter((g) => !g.exhausted && !!g.left);
   const mainHit = blocked.find((g) => g.name === groupName(''));
-  if (blocked.length === 0 || available.length === 0 || mainHit) {
+  if (blocked.length === 0 || blocked.length === groups.length || mainHit) {
     // Independent model groups can resume separately, in any order. A
     // shared limit always has to clear before any model can run.
     const first = mainHit ?? blocked.reduce<LimitGroup | undefined>((best, g) =>
@@ -311,6 +316,8 @@ export function limitSummary(
     };
   }
   const who = blocked.map((g) => (g.reset ? `${g.name} (${g.reset})` : g.name)).join(', ');
+  if (stale) return { kind: 'partial', blocked, available, text: `Last reading showed a limit for ${who}.` };
+  if (!available.length) return { kind: 'partial', blocked, available, text: `Limit reached for ${who}.` };
   const still = available.map((g) => (g.left ? `${g.name} (${g.left})` : g.name)).join(', ');
   return { kind: 'partial', blocked, available, text: `Limit reached for ${who} — ${still} still available.` };
 }
@@ -355,7 +362,9 @@ export function limitsBreakdown(
     }
     if (s.kind === 'full') continue;
     for (const g of s.kind === 'partial' ? s.available : groups) {
-      if (g.left) available.push({ who: one ? base : `${base} · ${g.name}`, detail: g.left });
+      if (!g.left) continue;
+      const detail = g.name === groupName('') && usingCredits(a, now) ? 'Using credits' : g.left;
+      available.push({ who: one ? base : `${base} · ${g.name}`, detail });
     }
   }
   return { atLimit, available, stale };

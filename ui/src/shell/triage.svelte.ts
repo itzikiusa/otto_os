@@ -38,6 +38,7 @@ class TriageStore {
   decideErrors: Record<string, string> = $state({});
 
   private seq = latestOnly();
+  private jumpSeq = 0;
   private approvalsPoll: Poller | null = null;
   private liveWired = false;
   private liveConnected = () => false;
@@ -68,9 +69,14 @@ class TriageStore {
   }
 
   close(): void {
+    this.jumpSeq++;
     this.open = false;
     // Drop the cross-workspace session snapshot once triage closes so we don't
     // keep an extra session projection resident while closed.
+    this.seq.cancel();
+    this.inFlight = null;
+    this.lastRefreshAt = 0;
+    this.loading = this.sessionsLoading = false;
     this.fetchedSessions = [];
     this.sessionsError = '';
   }
@@ -89,6 +95,7 @@ class TriageStore {
         if (!this.approvalsDirty) return prior;
         // The read in flight began before this approval event: run one trailing read after it.
         await prior;
+        if (!this.open) return false;
         if (this.inFlight && this.inFlight !== prior) return this.inFlight; // a sibling already trails
         if (!this.approvalsDirty) return !this.error;
       } else if (
@@ -258,6 +265,7 @@ class TriageStore {
   }
 
   async jumpTo(item: TriageItem): Promise<boolean> {
+    const jump = ++this.jumpSeq;
     if (item.workspaceId && item.workspaceId !== ws.currentId) {
       let switched = false;
       try {
@@ -268,7 +276,7 @@ class TriageStore {
       }
       // Keep triage open when the workspace switch was declined or failed —
       // never close and navigate from the old workspace.
-      if (!switched) return false;
+      if (!switched || jump !== this.jumpSeq) return false;
     }
     this.close();
     if (item.kind === 'session' && item.sessionId) {

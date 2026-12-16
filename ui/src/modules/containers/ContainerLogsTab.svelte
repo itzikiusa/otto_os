@@ -133,6 +133,7 @@
   async function loadLogs(opts: { background?: boolean; signal?: AbortSignal } = {}): Promise<boolean> {
     const targetId = containerId;
     const isBg = !!opts.background;
+    if (isBg && activeAbort) return true; // An explicit tail load owns the window.
     if (!isBg) {
       activeAbort?.abort();
     }
@@ -159,6 +160,7 @@
       if (seq !== loadSeq || signal?.aborted || containerId !== targetId) return true;
       const unknownBoundary = Boolean(resp.boundary_unknown);
       boundaryUnknown = unknownBoundary;
+      if (!isBg || sinceSec === null) lastKnownSince = null;
       if (!unknownBoundary) {
         const nextCursor = resp.next_since ?? lastLogSinceSeconds(resp.lines);
         if (nextCursor !== null) lastKnownSince = nextCursor;
@@ -221,6 +223,7 @@
       }
       return false;
     } finally {
+      if (activeAbort === ac) activeAbort = null;
       if (seq === loadSeq) loading = false;
     }
   }

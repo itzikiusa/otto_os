@@ -50,10 +50,11 @@
     includeTabs = false;
     links = [];
     snapshot = readTasks(scope);
+    const atStart = selected;
     if (!snapshot) error = 'Couldn’t read the saved tasks. The local copy is unchanged.';
     try {
       links = await currentLinks(scope);
-      if (links.length) {
+      if (links.length && selected === atStart) {
         const match = tasks.find(t => t.links.some(l => linkIdentity(l) === linkIdentity(links[0])));
         selected = match?.id ?? selected;
       }
@@ -104,15 +105,20 @@
 
   async function open(t: WorkspaceTask, link: TaskLink) {
     if (busy) return;
-    if (!snapshot || snapshot.raw !== readTasks(scope)?.raw) {
-      error = 'The saved task changed in another window. Reload to view the latest links.';
+    const original = snapshot;
+    const unchanged = () => !!original && original.raw === readTasks(scope)?.raw;
+    const stale = 'The saved task changed in another window. Reload to view the latest links.';
+    if (!unchanged()) {
+      error = stale;
       return;
     }
     error = '';
     busy = true;
     try {
-      if (await openTaskLink(scope, link, t.links, current)) {
+      if (await openTaskLink(scope, link, t.links, () => current() && unchanged())) {
         close();
+      } else if (!unchanged()) {
+        error = stale;
       } else {
         error = link.kind === 'database'
           ? 'Select the original database connection and check that the saved query still exists in this workspace. Then try the link again.'

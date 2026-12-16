@@ -117,6 +117,39 @@ fn the_unread_cursor_sits_one_microsecond_before_the_message() {
 }
 
 #[test]
+fn slack_relative_durations_clamp_before_overflow() {
+    let now = Utc.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).unwrap();
+    for unit in ["h", "d", "w"] {
+        assert_eq!(
+            parse_when(&format!("{}{unit}", i64::MAX), now),
+            parse_when("366d", now)
+        );
+    }
+}
+
+#[test]
+fn relative_slack_windows_keep_the_clock_fraction() {
+    let now = Utc.timestamp_opt(1_800_000_000, 987_654_321).unwrap();
+    assert_eq!(parse_when("1h", now).unwrap(), "1799996400.987654");
+}
+
+#[test]
+fn slack_history_preserves_fractional_rfc3339_bounds() {
+    let now = Utc.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).unwrap();
+    assert_eq!(
+        parse_when("2026-11-05T14:00:00.123456+02:00", now).unwrap(),
+        format!("{}.123456", now.timestamp())
+    );
+}
+
+#[test]
+fn malformed_message_timestamps_do_not_become_epoch_events() {
+    assert_eq!(ts_time("bad"), "");
+    assert_eq!(ts_time(""), "");
+    assert_eq!(ts_time("0"), "1970-01-01T00:00:00Z");
+}
+
+#[test]
 fn times_parse_as_ts_relative_rfc3339_or_day() {
     let now = Utc.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).unwrap();
     let base = now.timestamp();

@@ -178,3 +178,36 @@ test('G-216: stale branches by tip time; unmerged ones need an explicit tick', (
   assert.deepEqual(staleQuickPick(rows, now).map((r) => r.name), ['old-merged']);
   assert.equal(isStale({ ...rows[0], remote: true } as RefBranch, now), false);
 });
+
+test('worktree summary reports behind and both halves of a divergence', () => {
+  const behind = worktreeSummary(wt({ behind: 2 }));
+  assert.doesNotMatch(behind, /in sync/);
+  assert.match(behind, /2 commits behind origin\/feat/);
+  const divergent = worktreeSummary(wt({ ahead: 1, behind: 2 }));
+  assert.match(divergent, /1 commit ahead/);
+  assert.match(divergent, /2 commits behind/);
+});
+
+test('absent dirty_known is unknown and never force-safe', () => {
+  const w = wt({ dirty_known: undefined, risks: ['uncommitted files'] });
+  assert.equal(worktreeRemovePlan(w).blocked, true);
+  assert.match(worktreeSummary(w), /changes unknown/);
+});
+
+test('stash patch maps ambiguous and quoted names to the exact --name-status keys', () => {
+  const parts = [
+    'diff --git a/dir b/file b/dir b/file\n--- a/dir b/file\t\n+++ b/dir b/file\t\n+first\n',
+    'diff --git "a/name\\twith tab" "b/name\\twith tab"\n+second\n',
+  ];
+  assert.deepEqual(splitPatch(parts.join('')), [
+    { path: 'dir b/file', text: parts[0] },
+    { path: '"name\\twith tab"', text: parts[1] },
+  ]);
+});
+
+test('branch cleanup never plans a push for a gone upstream', () => {
+  const local = br('old', { upstream: 'origin/old', upstream_gone: true });
+  const plan = planBranchDelete([local], { alsoRemote: true, forceUnmerged: false });
+  assert.deepEqual(plan.items, [{ name: 'old' }]);
+  assert.equal(plan.remoteTargets.size, 0);
+});

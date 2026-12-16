@@ -4,7 +4,7 @@
 use super::{
     catch_up_allowed, ctx, due_period, insights_dir, local_today, period_done, period_key,
     period_no_activity, read_config, read_schedule_status, requested_period, run_alive,
-    InsightsConfig, InsightsConfigView, InsightsCtx, Kind, ACTIVE_RUNS,
+    InsightsConfig, InsightsConfigView, InsightsCtx, Kind, ScheduleAttempt, ACTIVE_RUNS,
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde::Serialize;
@@ -72,6 +72,17 @@ fn project(
         .collect()
 }
 
+fn visible_attempts(dir: &Path) -> std::collections::BTreeMap<String, ScheduleAttempt> {
+    // A manual Run can resolve the failed period without another scheduler
+    // tick. Keep history on disk and hide only superseded rows in the UI.
+    let mut attempts = read_schedule_status(dir);
+    attempts.retain(|_, attempt| {
+        !crate::report_status_checked(dir, &attempt.period, false, true)
+            .is_ok_and(|status| status.complete && !(status.no_activity && attempt.no_activity))
+    });
+    attempts
+}
+
 pub(super) async fn config_view(
     ctx: &dyn InsightsCtx,
     saved: Option<InsightsConfig>,
@@ -91,7 +102,7 @@ pub(super) async fn config_view(
         let schedule_preview = project(&dir, &config, Utc::now(), &chrono::Local, &active);
         InsightsConfigView {
             config,
-            schedule_status: read_schedule_status(&dir),
+            schedule_status: visible_attempts(&dir),
             schedule_preview,
         }
     })
@@ -101,6 +112,57 @@ pub(super) async fn config_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manually_completed_period_clears_only_its_own_failure_in_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let daily = dir.join("daily");
+        std::fs::create_dir(&daily).unwrap();
+        for (word, period) in [
+            ("daily", "daily:20261201_20261201"),
+            ("weekly", "weekly:20261123_20261129"),
+        ] {
+            crate::write_schedule_status(
+                dir,
+                word,
+                Some(ScheduleAttempt {
+                    period: period.into(),
+                    attempts: 3,
+                    last_error: Some("failed".into()),
+                    gave_up: true,
+                    no_activity: false,
+                    at: Utc::now(),
+                }),
+            );
+        }
+        let manifest = daily.join("completion-daily-20261201_20261201.json");
+        std::fs::write(&manifest, r#"{"complete":false}"#).unwrap();
+        assert_eq!(visible_attempts(dir).len(), 2);
+        std::fs::write(&manifest, r#"{"complete":true,"no_activity":true}"#).unwrap();
+        assert!(!visible_attempts(dir).contains_key("daily"));
+        std::fs::write(
+            dir.join("index.json"),
+            r#"{"series":[{"period_key":"daily:20261201_20261201"}]}"#,
+        )
+        .unwrap();
+        for (prefix, ext) in [("report", "html"), ("metrics", "json"), ("summary", "md")] {
+            std::fs::write(
+                daily.join(format!("{prefix}-daily-20261201_20261201.{ext}")),
+                "data",
+            )
+            .unwrap();
+        }
+        std::fs::write(&manifest, r#"{"complete":true}"#).unwrap();
+        let attempts = visible_attempts(dir);
+        assert!(attempts.contains_key("weekly"));
+        assert!(!attempts.contains_key("daily"));
+        assert_eq!(
+            read_schedule_status(dir).len(),
+            2,
+            "projection is read-only"
+        );
+    }
 
     #[test]
     fn preview_matches_local_rollover_without_admitting_a_run() {

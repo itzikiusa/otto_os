@@ -13,6 +13,7 @@
   // (contract §5).
   import { untrack } from 'svelte';
   import { router } from '../../lib/router.svelte';
+  import { targetKey } from '../../lib/k8s/clusterReads';
   import { k8s } from '../../lib/stores/k8s.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -65,8 +66,11 @@
   $effect(() => {
     if (!isPageActive()) { k8s.suspend(); return; }
     void k8s.accessRevision;
-    void k8s.loadStatus();
-    void k8s.loadClusters();
+    // Loader cache reads must not subscribe this cleanup to their replies.
+    untrack(() => {
+      void k8s.loadStatus();
+      void k8s.loadClusters();
+    });
     return () => k8s.suspend();
   });
 
@@ -157,7 +161,7 @@
     {/if}
   {:else if isMonitor && monitorClusterId}
     {#if monitorCluster}
-      {#key monitorCluster.id}
+      {#key targetKey(monitorCluster)}
         {#if MonitorClusterLazy.component}
           <MonitorClusterLazy.component cluster={monitorCluster} tab={monitorTab} />
         {:else}
@@ -190,7 +194,7 @@
     {/if}
   {:else if routeClusterId}
     {#if cluster}
-      {#key `${cluster.id}/${k8s.accessRevision}`}<ClusterWorkspace {cluster} />{/key}
+      {#key `${targetKey(cluster)}/${k8s.accessRevision}`}<ClusterWorkspace {cluster} />{/key}
     {:else if k8s.clustersLoaded}
       <PageHeader title="Kubernetes" />
       <PageBody padded={false}>

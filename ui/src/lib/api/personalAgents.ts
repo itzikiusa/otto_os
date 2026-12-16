@@ -83,8 +83,8 @@ export const personalAgentsApi = {
   proposal: (agentId: string) =>
     api.get<PersonalAgentInstructionsProposal>(`/personal-agents/${agentId}/instructions-proposal`),
   /** Apply the agent's proposed instructions (optionally edited first). Owner-only. */
-  applyProposal: (agentId: string, text?: string) =>
-    api.post<{ ok: boolean; soul_md: string }>(`/personal-agents/${agentId}/instructions-proposal/apply`, text === undefined ? {} : { text }),
+  applyProposal: (agentId: string, proposalId: string, text?: string) =>
+    api.post<{ ok: boolean; soul_md: string }>(`/personal-agents/${agentId}/instructions-proposal/apply`, { proposal_id: proposalId, text }),
   dismissProposal: (agentId: string) =>
     api.post<{ ok: boolean }>(`/personal-agents/${agentId}/instructions-proposal/dismiss`, {}),
   /** Restore the instructions the last applied proposal replaced. Owner-only. */

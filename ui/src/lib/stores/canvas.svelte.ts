@@ -72,6 +72,7 @@ class CanvasStore {
   loadErrorId = $state<string | null>(null);
 
   #openSequence = 0;
+  #listSequence = 0;
   // File-backed editors retain unsaved snapshots across scene/workspace changes.
   // A per-scene queue keeps delayed older PUTs from overwriting newer edits.
   #drafts = new Map<string, CanvasDoc>();
@@ -79,7 +80,13 @@ class CanvasStore {
   /** A save refused with 409: the scene changed since this tab read it (an
    *  agent, another tab or person). Its draft is kept until the person picks
    *  "Reload theirs" or "Keep mine as a copy" — never dropped silently. */
-  conflict = $state<{ id: string; doc: CanvasDoc } | null>(null);
+  #conflicts = $state.raw<{ id: string; doc: CanvasDoc }[]>([]);
+  get conflict() {
+    return this.#conflicts.find(c => c.id === this.currentId) ?? this.#conflicts[0] ?? null;
+  }
+  #clearConflict(id: string): void {
+    if (this.#conflicts.some(c => c.id === id)) this.#conflicts = this.#conflicts.filter(c => c.id !== id);
+  }
   /** Scene id → the `updated_at` this tab last saw (the PUT's guard). */
   #stamps = new Map<string, string>();
   #writes = new Map<string, Promise<void>>();
@@ -97,7 +104,7 @@ class CanvasStore {
     this.closeScene();
     this.#drafts.clear();
     this.#stamps.clear();
-    this.conflict = null;
+    this.#conflicts = [];
     this.docSaveErrors = {};
     this.scenes = [];
     this.rawDoc = null;
@@ -116,6 +123,9 @@ class CanvasStore {
   stageDoc(id: string, doc: CanvasDoc, context = this.#saveContext): void {
     if (context !== this.#saveContext) return;
     this.#drafts.set(id, doc);
+    if (this.#conflicts.some(c => c.id === id && c.doc !== doc)) {
+      this.#conflicts = this.#conflicts.map(c => c.id === id ? { id, doc } : c);
+    }
     if (this.currentId === id) this.dirty = true;
   }
 
@@ -149,6 +159,7 @@ class CanvasStore {
       if (row?.updated_at) this.#stamps.set(id, row.updated_at);
       if (this.#drafts.get(id) !== doc) return;
       this.#drafts.delete(id);
+      this.#clearConflict(id);
       delete this.docSaveErrors[id];
       // The board update follows the scene that is open now. The assist guard
       // follows the visit + turn captured when this write was queued, so a
@@ -163,8 +174,11 @@ class CanvasStore {
     try { await write; }
     catch (e) {
       if (context !== this.#saveContext) return false;
-      if ((e as { status?: number } | null)?.status === 409) this.conflict = { id, doc: this.#drafts.get(id) ?? doc };
-      else this.docSaveErrors[id] = loadErrorText(e);
+      if ((e as { status?: number } | null)?.status === 409) {
+        this.#clearConflict(id);
+        this.#conflicts = [{ id, doc: this.#drafts.get(id) ?? doc }, ...this.#conflicts];
+        delete this.docSaveErrors[id];
+      } else this.docSaveErrors[id] = loadErrorText(e);
       throw e;
     }
     finally { if (this.#writes.get(id) === write) this.#writes.delete(id); }
@@ -181,14 +195,11 @@ class CanvasStore {
   async reloadTheirs(): Promise<void> {
     const c = this.conflict;
     if (!c) return;
-    this.conflict = null;
+    if (this.currentId === c.id) return this.open(c.id, c.doc);
+    this.#clearConflict(c.id);
     this.#drafts.delete(c.id);
     this.#stamps.delete(c.id);
     delete this.docSaveErrors[c.id];
-    if (this.currentId === c.id) {
-      this.dirty = false;
-      await this.open(c.id);
-    }
   }
 
   /** Conflict: save this tab's board as a new scene FIRST (a failure keeps the
@@ -200,10 +211,15 @@ class CanvasStore {
     const wsId = row?.workspace_id ?? ws.currentId;
     if (!wsId) throw new Error(NO_WORKSPACE);
     const title = `${row?.title ?? this.scene?.title ?? 'Canvas'} (my copy)`;
+    const context = this.#saveContext, visit = this.#openSequence;
     const copy = await api.post<CanvasScene>(`/workspaces/${wsId}/canvas/scenes`, { title, doc: c.doc });
-    await this.reloadTheirs();
+    if (context !== this.#saveContext) return null;
     await this.loadScenes().catch(() => {});
-    await this.open(copy.id);
+    if (this.conflict !== c || this.#openSequence !== visit) return copy;
+    const reload = this.reloadTheirs();
+    const sequence = this.#openSequence;
+    await reload;
+    if (this.#openSequence === sequence && !this.#drafts.has(c.id)) await this.open(copy.id);
     return copy;
   }
 
@@ -211,18 +227,19 @@ class CanvasStore {
   // Canvas is a GLOBAL tool: list the user's scenes across all workspaces (no
   // active-workspace requirement). Creating a scene still uses the current ws.
   async loadScenes(): Promise<void> {
-    const context = this.#saveContext;
+    const context = this.#saveContext, seq = ++this.#listSequence;
+    const current = () => context === this.#saveContext && seq === this.#listSequence;
     this.listLoading = true;
     this.listError = null;
     try {
       const scenes = await api.get<CanvasSceneSummary[]>(`/canvas/scenes`);
-      if (context === this.#saveContext) this.scenes = scenes;
+      if (current()) this.scenes = scenes;
     } catch (e) {
-      if (context !== this.#saveContext) return;
+      if (!current()) return;
       this.listError = loadErrorText(e);
       throw e;
     } finally {
-      if (context === this.#saveContext) this.listLoading = false;
+      if (current()) this.listLoading = false;
     }
   }
 
@@ -238,7 +255,7 @@ class CanvasStore {
     return created;
   }
 
-  async open(id: string): Promise<void> {
+  async open(id: string, discard?: CanvasDoc): Promise<void> {
     const sequence = ++this.#openSequence;
     this.loadError = null;
     this.loadErrorId = null;
@@ -247,6 +264,14 @@ class CanvasStore {
       // the board fetches each once (immutable) instead of a multi-MB doc.
       const row = await api.get<CanvasScene>(`/canvas/scenes/${id}?files=ref`);
       if (sequence !== this.#openSequence) return;
+      // Reload theirs commits the discard only after a successful read, and
+      // only for the exact draft the person chose to discard.
+      if (discard) {
+        if (this.#drafts.get(id) !== discard) return;
+        this.#drafts.delete(id);
+        this.#clearConflict(id);
+        delete this.docSaveErrors[id];
+      }
       this.#resetSceneGuard();
       this.currentId = row.id;
       this.scene = parseScene(row.doc_json, row.title);
@@ -271,6 +296,7 @@ class CanvasStore {
       this.rev += 1;
     } catch (e) {
       if (sequence !== this.#openSequence) return;
+      if (discard) throw e;
       this.loadError = loadErrorText(e);
       this.loadErrorId = id;
       throw e;
@@ -292,7 +318,7 @@ class CanvasStore {
     await api.del(`/canvas/scenes/${id}`);
     this.#drafts.delete(id);
     this.#stamps.delete(id);
-    if (this.conflict?.id === id) this.conflict = null;
+    this.#clearConflict(id);
     delete this.docSaveErrors[id];
     if (this.currentId === id) this.closeScene();
     await this.loadScenes().catch(() => {});
@@ -336,13 +362,12 @@ class CanvasStore {
    *  wrote scene A's drawing into scene B on the next autosave. (The server
    *  already committed it to its own scene; opening that scene shows it.) */
   ingestDoc(doc: CanvasDoc, sceneId?: string | null): boolean {
-    // An agent wrote this scene: its stamp is unknown, and the turn's own
-    // guard (above) arbitrates, so the next save goes unguarded and re-stamps.
-    this.#stamps.delete(sceneId ?? this.currentId ?? '');
     if (sceneId !== undefined && sceneId !== this.currentId) return false;
     if (typeof doc.source !== 'string') return false;
     if (this.dirty) return false;
     if (!this.serverDocAllowed(doc.source)) return false;
+    // Only accepting an agent document changes the editor's write base.
+    this.#stamps.delete(this.currentId ?? '');
     this.source = doc.source;
     if (doc.format) this.format = doc.format;
     this.rawDoc = doc;
@@ -471,7 +496,6 @@ class CanvasStore {
   ingestPush(tick: number, sceneId: string, doc: unknown): boolean {
     if (!tick || tick <= this.#consumedPushTick) return false;
     this.#consumedPushTick = tick;
-    this.#stamps.delete(sceneId);
     if (sceneId !== this.currentId) return false;
     const d = doc as CanvasDoc | null;
     if (!d || typeof d.source !== 'string' || this.dirty) return false;
@@ -509,7 +533,9 @@ class CanvasStore {
     }
     if (context !== this.#saveContext) return;
     // A newer draft was staged during the restore: its save is queued behind
-    // the restore and wins on disk, so it must win on screen too.
+    // the restore and must use the stamp from that write.
+    if (restored.updated_at) this.#stamps.set(id, restored.updated_at);
+    this.#clearConflict(id);
     const draft = this.#drafts.get(id);
     if (draft !== undefined && draft !== dropped) return;
     this.#drafts.delete(id);
@@ -522,7 +548,11 @@ class CanvasStore {
       doc = null;
     }
     this.dirty = false;
-    if (doc) this.ingestDoc(doc);
+    if (doc && typeof doc.source === 'string') {
+      // Restore is an explicit edit. Supersede any completed turn's pin.
+      if (this.#guardSceneId === id && this.#pinnedSource !== null) this.#pinnedSource = doc.source;
+      this.ingestDoc(doc);
+    }
     if (restored.updated_at) this.#stamps.set(id, restored.updated_at);
     this.savedAt = Date.parse(restored.updated_at) || Date.now();
   }
@@ -540,14 +570,26 @@ class CanvasStore {
     id: string,
     patch: { title?: string; section?: string | null; provider?: string; story_id?: string },
   ): Promise<void> {
-    // A metadata write bumps `updated_at` too: adopt it, or the next doc save 409s.
-    const row = await api.put<{ updated_at?: string } | null>(`/canvas/scenes/${id}?summary=true`, patch);
-    if (row?.updated_at && this.#stamps.has(id)) this.#stamps.set(id, row.updated_at);
-    if (this.currentId === id) {
-      if (patch.title != null && this.scene) this.scene = { ...this.scene, title: patch.title };
-      if (patch.provider != null) this.provider = patch.provider;
-    }
-    await this.loadScenes().catch(() => {});
+    // Metadata writes advance the same stamp as a document. Queue both so
+    // renaming never adopts a concurrent external edit as our write base.
+    const context = this.#saveContext, previous = this.#writes.get(id);
+    const write = (async () => {
+      await previous?.catch(() => {});
+      if (context !== this.#saveContext) return;
+      const guard = this.#stamps.get(id);
+      const body = guard ? { ...patch, expect_updated_at: guard } : patch;
+      const row = await api.put<{ updated_at?: string } | null>(`/canvas/scenes/${id}?summary=true`, body);
+      if (context !== this.#saveContext) return;
+      if (row?.updated_at && guard && this.#stamps.get(id) === guard) this.#stamps.set(id, row.updated_at);
+      if (this.currentId === id) {
+        if (patch.title != null && this.scene) this.scene = { ...this.scene, title: patch.title };
+        if (patch.provider != null) this.provider = patch.provider;
+      }
+    })();
+    this.#writes.set(id, write);
+    try { await write; }
+    finally { if (this.#writes.get(id) === write) this.#writes.delete(id); }
+    if (context === this.#saveContext) await this.loadScenes().catch(() => {});
   }
 
   /** Flush the open scene's staged draft now (phone back-nav). The

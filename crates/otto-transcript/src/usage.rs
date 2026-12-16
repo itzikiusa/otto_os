@@ -22,7 +22,8 @@
 //!     `message.model`. Per-turn (one line per API call). Append-only.
 //!   * **Codex** — `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`.
 //!     Usage on `type=="event_msg"` + `payload.type=="token_count"` lines, read
-//!     from cumulative `payload.info.total_token_usage` and differenced by a
+//!     from cumulative `payload.info.total_token_usage` or a
+//!     `token_usage_record`'s `thread_token_usage` and differenced by a
 //!     persisted per-session counter store. Codex's `input_tokens` is
 //!     cache-inclusive, so we subtract `cached_input_tokens` to keep `input`
 //!     disjoint from `cache_read`. Model/session id come from `session_meta`.
@@ -665,9 +666,8 @@ pub fn merge_max(a: &mut ClaudeLine, b: &ClaudeLine) {
 
 /// Parse a single Codex rollout transcript line.
 ///
-/// Returns `Some` only for `type=="event_msg"` lines whose
-/// `payload.type=="token_count"`. Reads the cumulative counts from
-/// `payload.info.total_token_usage`; callers must pass snapshots through
+/// Reads cumulative counts from `token_count` or `token_usage_record`;
+/// callers must pass snapshots through
 /// [`CodexCounterStore`] before recording them. `reasoning_output_tokens` is a
 /// subset of `output_tokens`, so it is deliberately not added again. Codex has
 /// no cache-creation concept, so `cache_write` is always 0.
@@ -758,6 +758,8 @@ struct CodexWirePayload<'a> {
     model: Option<Value>,
     #[serde(default, deserialize_with = "lenient_map")]
     info: Option<CodexWireInfo>,
+    #[serde(default, deserialize_with = "lenient_map")]
+    thread_token_usage: Option<CodexWireTotal>,
 }
 
 #[derive(Deserialize)]
@@ -780,6 +782,7 @@ struct CodexFinders {
     type_key: memchr::memmem::Finder<'static>,
     event_msg: memchr::memmem::Finder<'static>,
     token_count: memchr::memmem::Finder<'static>,
+    token_usage_record: memchr::memmem::Finder<'static>,
     turn_context: memchr::memmem::Finder<'static>,
     session_meta: memchr::memmem::Finder<'static>,
     payload_key: memchr::memmem::Finder<'static>,
@@ -791,6 +794,7 @@ fn codex_finders() -> &'static CodexFinders {
         type_key: memchr::memmem::Finder::new(b"\"type\""),
         event_msg: memchr::memmem::Finder::new(b"\"event_msg\""),
         token_count: memchr::memmem::Finder::new(b"\"token_count\""),
+        token_usage_record: memchr::memmem::Finder::new(b"\"token_usage_record\""),
         turn_context: memchr::memmem::Finder::new(b"\"turn_context\""),
         session_meta: memchr::memmem::Finder::new(b"\"session_meta\""),
         payload_key: memchr::memmem::Finder::new(b"\"payload\""),
@@ -840,7 +844,7 @@ pub fn parse_codex_record(line: &str) -> Option<CodexRecord> {
             && head.len() < bytes.len()
             && f.payload_key.find(head).is_none()
             && f.token_count.find(bytes).is_some());
-    if !maybe_usage && !maybe_model {
+    if !maybe_usage && !maybe_model && f.token_usage_record.find(head).is_none() {
         return None;
     }
     let wire: CodexWire<'_> = serde_json::from_str(line).ok()?;
@@ -851,22 +855,25 @@ pub fn parse_codex_record(line: &str) -> Option<CodexRecord> {
     } else {
         None
     };
-    let usage = if kind == "event_msg" && payload.kind.as_deref() == Some("token_count") {
-        payload.info.and_then(|i| i.total_token_usage).map(|total| {
-            let output = total.output_tokens.0;
-            let cache_read = total.cached_input_tokens.0;
-            let input = total.input_tokens.0.saturating_sub(cache_read);
-            ParsedUsage {
-                model: "codex".to_string(),
-                input,
-                output,
-                cache_read,
-                cache_write: 0,
-            }
-        })
-    } else {
-        None
+    // These can occur in pairs or the rollout can end after the first
+    // snapshot. Only thread totals can share the persistent delta counter.
+    let total = match kind {
+        "event_msg" if payload.kind.as_deref() == Some("token_count") => {
+            payload.info?.total_token_usage
+        }
+        "token_usage_record" => payload.thread_token_usage,
+        _ => None,
     };
+    let usage = total.map(|total| ParsedUsage {
+        model: "codex".to_string(),
+        input: total
+            .input_tokens
+            .0
+            .saturating_sub(total.cached_input_tokens.0),
+        output: total.output_tokens.0,
+        cache_read: total.cached_input_tokens.0,
+        cache_write: 0,
+    });
     if model.is_none() && usage.is_none() {
         return None;
     }
@@ -900,42 +907,9 @@ pub fn parse_codex_model_line(line: &str) -> Option<String> {
 }
 
 pub fn parse_codex_line(line: &str, fallback_model: &str) -> Option<ParsedUsage> {
-    let line = line.trim();
-    if line.is_empty() {
-        return None;
-    }
-    let f = codex_finders();
-    let bytes = line.as_bytes();
-    let head = codex_header_slice(bytes, f);
-    f.event_msg.find(head)?;
-    if f.token_count.find(head).is_none()
-        && !(head.len() < bytes.len()
-            && f.payload_key.find(head).is_none()
-            && f.token_count.find(bytes).is_some())
-    {
-        return None;
-    }
-    let wire: CodexWire<'_> = serde_json::from_str(line).ok()?;
-    if wire.kind.as_deref() != Some("event_msg") {
-        return None;
-    }
-    let payload = wire.payload?;
-    if payload.kind.as_deref() != Some("token_count") {
-        return None;
-    }
-    let total = payload.info?.total_token_usage?;
-    let output = total.output_tokens.0;
-    let cache_read = total.cached_input_tokens.0;
-    // `saturating_sub` guards against schema drift where cached briefly exceeds
-    // the reported input; codex's input is cache-inclusive (see doc above).
-    let input = total.input_tokens.0.saturating_sub(cache_read);
-    Some(ParsedUsage {
-        model: fallback_model.to_string(),
-        input,
-        output,
-        cache_read,
-        cache_write: 0,
-    })
+    let mut usage = parse_codex_record(line)?.usage?;
+    usage.model = fallback_model.to_string();
+    Some(usage)
 }
 
 /// Parse a Codex `session_meta` line, extracting the working directory and (if
@@ -2383,6 +2357,31 @@ mod tests {
             cache_read,
             cache_write: 0,
         }
+    }
+
+    #[test]
+    fn codex_tailer_and_restart_baseline_include_final_thread_snapshot() {
+        let lines = include_str!("../fixtures/codex-new/02-file-change-token-usage.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = CodexCounterStore::load(dir.path().join("codex.json"), 100);
+        let output: u64 = lines
+            .lines()
+            .filter_map(parse_codex_record)
+            .filter_map(|r| store.apply("test", &r.usage?))
+            .map(|u| u.output)
+            .sum();
+        assert_eq!(output, 6534);
+        let baseline = lines
+            .lines()
+            .rev()
+            .find_map(|line| parse_codex_line(line, "gpt-5-codex"))
+            .unwrap();
+        assert_eq!(baseline, codex_total(266180 - 234496, 6534, 234496));
+        assert_eq!(store.apply("test", &baseline), None);
+        assert!(parse_codex_record(
+            r#"{"type":"token_usage_record","payload":{"usage":{"output_tokens":10}}}"#
+        )
+        .is_none());
     }
 
     #[test]

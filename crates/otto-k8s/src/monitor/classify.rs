@@ -185,7 +185,10 @@ pub fn snapshot_pod(item: &Value) -> PodSnap {
     let name = s(item, "/metadata/name").unwrap_or("").to_string();
     let (workload_kind, workload) = workload_of(&owner_kind, &owner, &name, &labels);
     let mut containers = BTreeMap::new();
-    for st in arr(item, "/status/containerStatuses") {
+    for st in arr(item, "/status/containerStatuses")
+        .iter()
+        .chain(arr(item, "/status/initContainerStatuses"))
+    {
         containers.insert(s(st, "/name").unwrap_or("").to_string(), container_snap(st));
     }
     let specs = arr(item, "/spec/containers");
@@ -227,7 +230,7 @@ pub fn snapshot_pod(item: &Value) -> PodSnap {
         created: s(item, "/metadata/creationTimestamp")
             .unwrap_or("")
             .to_string(),
-        deleting: item.pointer("/metadata/deletionTimestamp").is_some(),
+        deleting: crate::resources::is_terminating(item),
         first_port,
         pod_reason: s(item, "/status/reason").unwrap_or("").to_string(),
         version: String::new(),
@@ -576,7 +579,7 @@ pub fn classify(
     }
 
     // Churn: pods gone / new (including same-named pods whose UID changed,
-    // e.g. recreated StatefulSet pods), grouped per (ns, workload).
+    // e.g. recreated StatefulSet pods), grouped per (ns, workload, kind).
     let uid_changed = |k: &String, a: &PodSnap, other: &Snapshot| -> bool {
         match other.get(k) {
             None => true,
@@ -593,25 +596,25 @@ pub fn classify(
         .filter(|(k, p)| uid_changed(k, p, prev))
         .map(|(_, p)| p)
         .collect();
-    let mut groups: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut groups = BTreeSet::new();
     for p in gone.iter().chain(new.iter()) {
-        groups.insert((p.namespace.clone(), p.workload.clone()));
+        groups.insert((
+            p.namespace.clone(),
+            p.workload.clone(),
+            p.workload_kind.clone(),
+        ));
     }
-    for (ns, wl) in groups {
+    for (ns, wl, wl_kind) in groups {
         let g: Vec<&PodSnap> = gone
             .iter()
             .copied()
-            .filter(|p| p.namespace == ns && p.workload == wl)
+            .filter(|p| p.namespace == ns && p.workload == wl && p.workload_kind == wl_kind)
             .collect();
         let n: Vec<&PodSnap> = new
             .iter()
             .copied()
-            .filter(|p| p.namespace == ns && p.workload == wl)
+            .filter(|p| p.namespace == ns && p.workload == wl && p.workload_kind == wl_kind)
             .collect();
-        let sample = g.first().or(n.first()).copied();
-        let Some(sample) = sample else { continue };
-        let wl_kind = sample.workload_kind.clone();
-
         // Jobs finishing are completions, not churn.
         if matches!(wl_kind.as_str(), "job" | "cronjob")
             && g.iter()
@@ -644,9 +647,8 @@ pub fn classify(
             e.namespace == ns
                 && e.reason == "ScalingReplicaSet"
                 && e.at >= now - Duration::minutes(10)
-                && (e.involved_name == wl
-                    || e.message.contains(&format!(" {wl}-"))
-                    || e.message.contains(&format!(" {wl} ")))
+                && e.involved_name == wl
+                && e.involved_kind.eq_ignore_ascii_case(&wl_kind)
         });
 
         for (is_gone, p) in g
@@ -724,39 +726,47 @@ fn dominant_version<'a>(pods: impl Iterator<Item = &'a PodSnap>) -> String {
         .unwrap_or_default()
 }
 
-/// "A new version came up": per (namespace, workload) the dominant version
+/// "A new version came up": per (namespace, workload, kind) the dominant version
 /// changed between cycles. Emitted as `kind: "version"`, class `planned`,
 /// `reason: "<from> → <to>"`. Both sides must be known (a workload seen for
 /// the first time, or one whose probes never report a version, is skipped).
 pub fn version_changes(prev: &Snapshot, cur: &Snapshot, now: DateTime<Utc>) -> Vec<Classified> {
-    let mut groups: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut groups = BTreeSet::new();
     for p in cur.values() {
-        groups.insert((p.namespace.clone(), p.workload.clone()));
+        groups.insert((
+            p.namespace.clone(),
+            p.workload.clone(),
+            p.workload_kind.clone(),
+        ));
     }
     let now_s = now.to_rfc3339();
     let mut out = Vec::new();
-    for (ns, wl) in groups {
+    for (ns, wl, wl_kind) in groups {
         let before = dominant_version(
             prev.values()
-                .filter(|p| p.namespace == ns && p.workload == wl),
+                .filter(|p| p.namespace == ns && p.workload == wl && p.workload_kind == wl_kind),
         );
         let after = dominant_version(
             cur.values()
-                .filter(|p| p.namespace == ns && p.workload == wl),
+                .filter(|p| p.namespace == ns && p.workload == wl && p.workload_kind == wl_kind),
         );
         if before.is_empty() || after.is_empty() || before == after {
             continue;
         }
-        let sample = cur.values().find(|p| p.namespace == ns && p.workload == wl);
         let pods = cur
             .values()
-            .filter(|p| p.namespace == ns && p.workload == wl && p.version == after)
+            .filter(|p| {
+                p.namespace == ns
+                    && p.workload == wl
+                    && p.workload_kind == wl_kind
+                    && p.version == after
+            })
             .count();
         out.push(Classified {
             kind: "version",
             class: Class::Planned,
             namespace: ns,
-            workload_kind: sample.map(|p| p.workload_kind.clone()).unwrap_or_default(),
+            workload_kind: wl_kind,
             workload: wl,
             pod: String::new(),
             container: String::new(),
@@ -848,6 +858,62 @@ mod tests {
             involved_uid: String::new(),
             involved_container: String::new(),
         }
+    }
+
+    #[test]
+    fn null_deletion_time_keeps_monitor_probes_active() {
+        let pod = snapshot_pod(
+            &json!({"metadata":{"deletionTimestamp":null},"status":{"phase":"Running"}}),
+        );
+        assert!(!pod.deleting);
+    }
+
+    #[test]
+    fn monitor_tracks_sidecar_restarts() {
+        let cycle = |restarts| {
+            super::snapshot_from_pod_json(
+                &json!({"items":[{"metadata":{"name":"api"},
+            "status":{"initContainerStatuses":[{"name":"proxy","restartCount":restarts,
+                "lastState":{"terminated":{"reason":"OOMKilled"}}}]}}]})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let out = classify(&cycle(1), &cycle(2), &[], &[], Utc::now());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].container, "proxy");
+        assert_eq!(out[0].class, Class::Oom);
+    }
+
+    #[test]
+    fn scaling_a_prefixed_sibling_does_not_explain_a_disappearance() {
+        let now = Utc::now();
+        let prev = snaps(vec![snap("api-a", "api-1111111111", 0, "", 0)]);
+        let mut event = ev(
+            "api-admin",
+            "ScalingReplicaSet",
+            "Scaled down replica set api-admin-1111111111 to 1",
+            now,
+        );
+        event.involved_kind = "Deployment".into();
+        let out = classify(&prev, &Snapshot::new(), &[event], &[], now);
+        assert_eq!(out[0].class, Class::Unknown);
+    }
+
+    #[test]
+    fn different_workload_kinds_do_not_form_a_rollout() {
+        let mut before = snap("api-a", "api-1111111111", 0, "", 0);
+        before.version = "v1".into();
+        let mut after = snap("api-b", "api-2222222222", 0, "", 0);
+        after.workload_kind = "rollout".into();
+        after.version = "v2".into();
+        let (prev, cur) = (snaps(vec![before]), snaps(vec![after]));
+        assert!(version_changes(&prev, &cur, Utc::now()).is_empty());
+        let out = classify(&prev, &cur, &[], &[], Utc::now());
+        assert_eq!(out.len(), 2);
+        assert!(out
+            .iter()
+            .all(|e| e.class == Class::Unknown && e.churn_action != "replaced"));
     }
 
     #[test]

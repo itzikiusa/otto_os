@@ -286,11 +286,16 @@ export interface IdeTreeTabsHost extends ProjectHelperHost {
   gutterByPath: Record<string, IdeGutterItem[]>;
   symbolsByPath: Record<string, IdeSymbolNode[]>;
   problems: IdeDiagnostic[];
+  focusedPane: 'primary' | 'split';
+  renameState: { open: boolean; loading: boolean };
+  usagesLoading: boolean;
+  usagesSymbol: string;
   usages: IdeReferenceLocation[];
   searchResults: IdeSearchItem[];
   replacePreview: IdeReplaceResp | null;
   navHistory: IdeNavLocation[];
   navIndex: number;
+  pendingTerminalCwd?: { cwd: string; seq: number } | null;
   jumpRequest?: { path: string; line: number; col: number; seq: number } | null;
   collabState: IdeCollabState;
   debugState: IdeDebugState;
@@ -357,12 +362,17 @@ export function resetTargetLifecycleState(
   host.gutterByPath = {};
   host.symbolsByPath = {};
   host.problems = [];
+  host.focusedPane = 'primary';
+  if (host.renameState) host.renameState = { ...host.renameState, open: false, loading: false };
+  host.usagesLoading = false;
+  host.usagesSymbol = '';
   host.usages = [];
   host.searchResults = [];
   host.replacePreview = null;
   host.navHistory = [];
   host.navIndex = -1;
   host.jumpRequest = null;
+  host.pendingTerminalCwd = null;
   host.syncWorkspacePort();
   enterIdeTarget(host);
 }
@@ -654,13 +664,13 @@ export function performCloseTabBatch(
   const closing = host.tabs.filter((t) => !keepPred(t)).map((t) => t.path);
   host.tabs = host.tabs.filter(keepPred);
   evictClosed(closing);
+  if (host.splitPath && closing.includes(host.splitPath)) host.closeSplit();
   if (keepPath !== undefined) {
     host.activePath = keepPath;
-    if (host.splitPath && !host.tabs.some((t) => t.path === host.splitPath)) host.closeSplit();
   } else if (host.tabs.length === 0) {
     host.hasClosedAllTabs = true;
     host.activePath = null;
-    host.closeSplit();
+    if (host.splitPath) host.closeSplit();
   } else if (!host.tabs.some((t) => t.path === host.activePath)) {
     host.activePath = host.tabs[0].path;
   }

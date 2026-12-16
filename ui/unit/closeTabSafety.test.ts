@@ -1,7 +1,7 @@
 import * as splitLayoutPure from '../src/lib/stores/splitLayout.ts';
 import { test, describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadSource } from './sourceHarness.ts';
+import { deferred, loadSource } from './sourceHarness.ts';
 import * as sessionScope from '../src/lib/stores/sessionScope.ts';
 import * as sessionPatch from '../src/lib/stores/sessionPatch.ts';
 import * as sessionBuckets from '../src/lib/stores/sessionBuckets.ts';
@@ -35,7 +35,7 @@ function store(module: string, pref: '' | 'archive' | 'delete', confirmAnswer = 
   // Toasts mirror the real store's contract: the timer can be held (hover /
   // focus), and onClose reports 'expired' when it runs out, 'action' on Undo.
   const undo: (() => Promise<void>)[] = [];
-  const held: { pause: () => void; resume: () => void }[] = [];
+  const held: { expire: () => void; pause: () => void; resume: () => void }[] = [];
   const toasts = {
     info() {}, success() {}, error() {},
     push(_l: string, _t: string, _b: string, ms: number, o: any) {
@@ -49,7 +49,7 @@ function store(module: string, pref: '' | 'archive' | 'delete', confirmAnswer = 
         activeTimers.add(handle);
       };
       arm();
-      held.push({ pause: clear, resume: arm });
+      held.push({ expire: () => close('expired'), pause: clear, resume: arm });
       if (o?.action) undo.push(async () => { close('action'); await o.action.run(); });
       return 1;
     },
@@ -68,7 +68,7 @@ function store(module: string, pref: '' | 'archive' | 'delete', confirmAnswer = 
   ws.statusMap = { s1: 'idle' };
   ws.activeSessionId = 's1';
   ws.tabRefs = ['s1'].map((id: string) => ({ kind: 'session', id }));
-  return { ws, deleted, posted, asked, undo, held, row };
+  return { ws, deleted, posted, asked, undo, held, row, api };
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -215,6 +215,7 @@ test('"Always delete": bulk close still confirms once and Cancel preserves every
 // S13-301: every way back from the archive cancels the pending delete.
 test('"Always delete" then ⌘⇧T: the reopened session is never deleted', async () => {
   const { ws, deleted, posted } = store('agents', 'delete');
+  ws.currentId = 'w'; // the fake daemon's row belongs to this workspace
   ws.closeTab = (id: string) => { ws.tabRefs = ws.tabRefs.filter((t: { id: string }) => t.id !== id); ws.recentlyClosed = [...ws.recentlyClosed, id]; };
   await ws.deleteWithUndo('s1', 20);
   assert.ok(ws.recentlyClosed.includes('s1'));
@@ -251,6 +252,79 @@ test('a toast held open past the grace period still lets Undo win', async () => 
   assert.deepEqual(posted, ['/sessions/s1/archive', 'unarchive']);
   await new Promise((r) => setTimeout(r, 40));
   assert.deepEqual(deleted, []);
+});
+
+test('an expired Undo from an earlier close never commits a later close of the same session', async () => {
+  const { ws, deleted, held, undo } = store('agents', 'delete');
+  ws.currentId = 'w';
+  await ws.deleteWithUndo('s1');
+  await ws.unarchiveSession('s1');
+  await ws.deleteWithUndo('s1');
+  held[0].expire();
+  await tick();
+  assert.deepEqual(deleted, []);
+  await undo[1]();
+  assert.deepEqual(deleted, []);
+});
+
+test('bulk deletion never includes a tab loaded after the confirmation was shown', async () => {
+  const { ws, deleted, asked } = store('agents', 'delete');
+  ws.sessions = [ws.sessions[0], {...ws.sessions[0], id: 's2'}];
+  ws.tabRefs = ['s1','s2','pending'].map(id => ({kind:'session', id}));
+  const close = ws.requestCloseTabs(['s1','s2','pending']);
+  ws.sessions = [...ws.sessions, {...ws.sessions[0], id: 'pending'}];
+  await close;
+  assert.match(asked[0], /deletes 2 sessions/);
+  assert.deepEqual(deleted, ['/sessions/s1','/sessions/s2']);
+});
+
+test('Restore requested before toast expiry protects the transcript while the daemon is slow', async () => {
+  const { ws, api, row, deleted, held } = store('agents', 'delete');
+  ws.currentId = 'w';
+  await ws.deleteWithUndo('s1');
+  const pending = deferred<typeof row>();
+  api.post = () => pending.promise;
+  const restore = ws.unarchiveSession('s1');
+  held[0].expire();
+  await tick();
+  pending.resolve({...row, archived: false});
+  await restore;
+  assert.deepEqual(deleted, []);
+});
+
+test('a delayed close acknowledgement cannot supersede a second close and its Undo', async () => {
+  const { ws, api, row, undo, held, deleted } = store('agents', 'delete');
+  ws.currentId = 'w';
+  const original = api.post;
+  const first = deferred<typeof row>();
+  api.post = () => first.promise;
+  const oldClose = ws.deleteWithUndo('s1');
+  ws.applyEvent({type:'session_archive_changed', session: {...row, archived: true}});
+  api.post = original;
+  await ws.unarchiveSession('s1');
+  await ws.deleteWithUndo('s1');
+  first.resolve({...row, archived: true});
+  await oldClose;
+  assert.equal(undo.length, 1);
+  await undo[0]();
+  for (const toast of held) toast.expire();
+  await tick();
+  assert.deepEqual(deleted, []);
+});
+
+test('a late close reply does not close a newly restored tab through the fallback', async () => {
+  const { ws, api, row } = store('agents', 'archive');
+  ws.currentId = 'w';
+  const first = deferred<typeof row>();
+  api.post = () => first.promise;
+  const close = ws.requestCloseTab('s1');
+  await tick();
+  ws.applyEvent({type:'session_archive_changed', session: {...row, archived: true}});
+  ws.applyEvent({type:'session_archive_changed', session: {...row, archived: false}});
+  ws.tabRefs = [{kind: 'session', id: 's1'}];
+  first.resolve({...row, archived: true});
+  await close;
+  assert.deepEqual([...ws.openTabs], ['s1']);
 });
 
 test('sessionVerbsApply is Agents-only', () => {

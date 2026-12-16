@@ -555,7 +555,7 @@ export function askQuestions(input: unknown): AgentQuestion[] {
           .map((o) => (typeof o === 'string' ? o : o && typeof o === 'object' ? (o as { label?: unknown }).label : null))
           .filter((l): l is string => typeof l === 'string' && !!l.trim())
       : [];
-    out.push({ question: text.trim(), options });
+    out.push({ question: text.trim(), options: [...new Set(options)] });
   }
   return out;
 }

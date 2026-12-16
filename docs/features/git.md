@@ -547,6 +547,12 @@ the list when the pane is at least 760 px wide, below it otherwise.
   so hunks you staged survive); in **Untracked** it deletes the files (the
   confirm says so); in the **Staged** list it reverts the whole change to the
   last commit.
+  A collapsed untracked folder such as `.github/hooks/` selects the untracked
+  files inside it. Ignored files and tracked edits stay in place. An embedded
+  repository stops the operation before any files are removed.
+  When a backup is available, use **Undo** in the confirmation toast or open
+  **Recovery** within 30 days. Git needs a first commit and a resolved index
+  to create this backup.
 - A **partially staged** file (some hunks staged, some not) is listed in
   **both** trees with a *partial* chip, so "Stage all" picks up its unstaged
   rest; clicking it in either list opens that side's diff.
@@ -615,8 +621,7 @@ markers, so CRLF and newline-less files stage byte-exact with no phantom
 follow-up diff. If the file changed since the diff was drawn the header no
 longer matches and the call is a 409 with nothing applied ("The hunk no longer
 applies — …; refresh and retry"); renamed and binary files can only be staged
-whole. **Discard** confirms first and records a backup stash
-(`otto: backup before hunk discard`, visible under Stashes) before rewriting the
+whole. **Discard** confirms first and records a backup in **Recovery** before rewriting the
 file. A path that ends up in both trees shows a **partial** badge, and its diff
 gets an *Unstaged | Staged* toggle so the hunk buttons act on the side you are
 looking at.

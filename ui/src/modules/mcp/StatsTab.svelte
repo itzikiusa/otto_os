@@ -16,15 +16,19 @@
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
 
+  let generation = 0;
   async function load(): Promise<void> {
+    const gen = ++generation;
     loading = true;
     try {
-      stats = await mcpCpApi.cpStats();
+      const next = await mcpCpApi.cpStats();
+      if (gen !== generation) return;
+      stats = next;
       loadError = null;
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (gen === generation) loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (gen === generation) loading = false;
     }
   }
 

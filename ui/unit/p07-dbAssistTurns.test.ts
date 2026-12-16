@@ -34,7 +34,7 @@ function setup(selected = 'c1') {
     selectedConnId: () => selected,
     connName: (id: string) => `conn ${id}`,
     activeDb: () => null,
-    currentStatement: () => '',
+    currentTab: () => ({ id: 1, statement: inserted.at(-1) ?? '' }),
     insertIntoQuery: (sql: string) => { inserted.push(sql); },
     runReadOnly: async () => { ran.push('run'); },
   });
@@ -138,4 +138,27 @@ test('Insert / Run refuse while another connection than the assistant’s is sel
   await same.a.runAssistSql();
   assert.deepEqual(same.inserted, ['SELECT 1']);
   assert.deepEqual(same.ran, ['run']);
+});
+
+test('starting a turn from another connection cannot send its schema to the original assistant', async () => {
+  const h = setup('c2');
+  h.a.assistConnId = 'c1';
+  const pending = h.a.startAssist('which tables?');
+  h.posts[0]?.resolve({ assist_id: 'wrong' });
+  await pending;
+  assert.equal(h.posts.length, 0);
+});
+
+test('Stop and immediate retry do not let the cancelled turn release the retry', async () => {
+  const h = setup();
+  h.a.openAssist('nl');
+  const old = h.a.startAssist('first');
+  h.a.stopAssist();
+  const retry = h.a.startAssist('retry');
+  await old;
+  assert.equal(h.a.assistBusy, true);
+  h.posts[1].resolve({ assist_id: 'a2', session_id: 's2' });
+  await retry;
+  assert.equal(h.a.assistBusy, false);
+  assert.equal(h.a.assistSessionId, 's2');
 });

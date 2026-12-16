@@ -74,7 +74,9 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
     const det = (e as CustomEvent<{ op?: 'move' | 'copy' | 'safe-delete'; path?: string }>).detail;
     const targetPath = det?.path || ide.activePath;
     if (!targetPath || !det?.op) return;
+    const owner = ide.target;
     void import('../../../lib/confirm.svelte').then(async ({ confirmer }) => {
+      if (owner !== ide.target) return;
       if (det.op === 'move' || det.op === 'copy') {
         const isCopy = det.op === 'copy';
         const initial = isCopy ? targetPath.replace(/(\.[^./]+)$/, '_copy$1') : targetPath;
@@ -82,7 +84,7 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
           isCopy ? `Create a copy of ${ide.relativePath(targetPath)} at:` : `Move or rename ${ide.relativePath(targetPath)} to:`,
           { title: isCopy ? 'Copy file' : 'Move file', confirmLabel: isCopy ? 'Copy' : 'Move', initial },
         );
-        if (dest?.trim() && ide.resolvePath(dest.trim()) !== targetPath) {
+        if (owner === ide.target && dest?.trim() && ide.resolvePath(dest.trim()) !== targetPath) {
           await ide.mutateFs(isCopy ? 'duplicate' : 'rename', targetPath, dest.trim());
         }
       } else if (det.op === 'safe-delete') {
@@ -91,13 +93,16 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
         if (baseSym) {
           ide.usages = [];
           ide.usagesSymbol = '';
-          await ide.findReferences(targetPath, 1, 1, baseSym);
+          // The filename gives us a symbol, not its source position. A lookup
+          // at 1:1 may answer for a comment or an unrelated package declaration.
+          await ide.findReferences(targetPath, 1, 1, baseSym, true);
+          if (owner !== ide.target || ide.usagesLoading || ide.usagesSymbol !== baseSym) return;
           checked = true;
         }
         const externalRefs = checked ? ide.usages.filter((u) => u.path !== targetPath).length : 0;
         const warn = formatSafeDeleteMessage({ relPath: ide.relativePath(targetPath), symbol: baseSym, checked, externalRefs });
         const ok = await confirmer.ask(warn, { title: 'Safe delete file', confirmLabel: 'Delete', danger: true });
-        if (ok) await ide.mutateFs('delete', targetPath);
+        if (ok && ide.target === owner) await ide.mutateFs('delete', targetPath);
       }
     });
   };

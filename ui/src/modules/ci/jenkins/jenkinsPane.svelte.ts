@@ -31,6 +31,8 @@ export class JenkinsPane {
   readonly waiting = $derived.by<GroupEntry[]>(() =>
     (this.status()?.waiting_input ?? []).map((w) => ({ job: w.job, number: w.number, note: 'Waiting for input' })),
   );
+  private pinRevision = 0;
+  private pinWrites = new Map<string, Promise<void>>();
   /** Settles when the pins read started by `loadPins` has answered. */
   pinsReady: Promise<void> = Promise.resolve();
 
@@ -82,10 +84,11 @@ export class JenkinsPane {
    *  labelled); `refresh` on the strip's existing 15 s tick refreshes the
    *  pinned jobs' facts in the daemon. */
   loadPins(refresh = false): Promise<void> {
+    const revision = ++this.pinRevision;
     this.pinsReady = jenkinsApi
       .pins(undefined, refresh)
       .then((p) => {
-        this.pins = pinMemory.pins = p;
+        if (revision === this.pinRevision && !this.pinWrites.size) this.pins = pinMemory.pins = p;
       })
       .catch(() => {
         /* keep the last list; the group is a convenience */
@@ -95,17 +98,31 @@ export class JenkinsPane {
 
   async togglePin(full: string, on: boolean): Promise<void> {
     const { id, name } = this.ctrl();
-    const before = this.pins;
-    this.pins = pinMemory.pins = on
-      ? [...this.pins, { controller_id: id, controller_name: name, job: full, created_at: new Date().toISOString() }]
-      : this.pins.filter((p) => !(p.controller_id === id && p.job === full));
-    try {
-      if (on) await jenkinsApi.pin(id, full);
-      else await jenkinsApi.unpin(id, full);
-    } catch (e) {
-      this.pins = pinMemory.pins = before;
-      toastError(`Couldn’t ${on ? 'pin' : 'unpin'} ${jobLabel(full)}`, e);
-    }
+    const key = JSON.stringify([id, full]);
+    const prior = this.pinWrites.get(key);
+    const write = async () => {
+      if (prior) await prior;
+      this.pinRevision++;
+      const matches = (p: JenkinsPin) => p.controller_id === id && p.job === full;
+      const before = this.pins.find(matches);
+      if (on === !!before) return;
+      this.pins = pinMemory.pins = on
+        ? [...this.pins, { controller_id: id, controller_name: name, job: full, created_at: new Date().toISOString() }]
+        : this.pins.filter((p) => !matches(p));
+      try {
+        if (on) await jenkinsApi.pin(id, full);
+        else await jenkinsApi.unpin(id, full);
+      } catch (e) {
+        // Restore only this job, preserving other pins changed meanwhile.
+        this.pins = pinMemory.pins = before ? [...this.pins, before] : this.pins.filter((p) => !matches(p));
+        toastError(`Couldn’t ${on ? 'pin' : 'unpin'} ${jobLabel(full)}`, e);
+      }
+      this.pinRevision++;
+    };
+    const pending = write();
+    this.pinWrites.set(key, pending);
+    await pending;
+    if (this.pinWrites.get(key) === pending) this.pinWrites.delete(key);
   }
 
   /** The groups above the tree, from the pins, the recents and the tree. */

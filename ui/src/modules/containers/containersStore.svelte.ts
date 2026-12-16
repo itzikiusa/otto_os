@@ -106,14 +106,12 @@ export class ContainersController {
   switchingContext = $state(false);
   detailRefreshTick = $state(0);
 
-  private bootSeq = 0;
   private statusSeq = 0;
   private contextEpoch = 0;
   private containersSeq = 0;
   private imagesSeq = 0;
   private volumesSeq = 0;
   private networksSeq = 0;
-  private bootAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
   private containersAbort: AbortController | null = null;
   private imagesAbort: AbortController | null = null;
@@ -134,14 +132,30 @@ export class ContainersController {
     this.imagesSeq += 1;
     this.volumesSeq += 1;
     this.networksSeq += 1;
-    this.containersLoading = false;
-    this.imagesLoading = false;
-    this.volumesLoading = false;
-    this.networksLoading = false;
+    this.containersLoading = this.imagesLoading = this.volumesLoading = this.networksLoading = false;
+  }
+
+  // Container creation/removal changes image and volume usage and network
+  // membership. Retire even in-flight reads before reloading the container list.
+  invalidateUsage(refresh = true): void {
+    this.abortResourceLoads();
+    this.imagesLoaded = this.volumesLoaded = this.networksLoaded = false;
+    if (refresh && this.activeTab !== 'containers') void this.loadActiveInventory();
+  }
+
+  // Docker lists active endpoints, so network membership can change even
+  // when no container is created or removed.
+  private invalidateNetworks(): void {
+    this.networksAbort?.abort();
+    this.networksSeq++;
+    this.networksLoading = this.networksLoaded = false;
+    if (this.activeTab === 'networks') void this.loadNetworks();
   }
 
   private clearContextResources(): void {
     this.contextEpoch += 1;
+    this.busyIds = new Set();
+    this.busyStacks = new Set();
     this.abortResourceLoads();
     this.pullAbort?.abort();
     this.pullAbort = null;
@@ -160,19 +174,14 @@ export class ContainersController {
     this.networks = [];
     this.networksLoaded = false;
     this.networksError = null;
-    this.selectedId = null;
-    savedViewState.selectedId = null;
-    this.phoneDetailOpen = false;
-    savedViewState.phoneDetailOpen = false;
+    this.selectedId = savedViewState.selectedId = null;
+    this.setPhoneDetailOpen(false);
     this.detailRefreshTick += 1;
   }
 
   dispose(): void {
-    this.bootSeq += 1;
     this.statusSeq += 1;
     this.contextEpoch += 1;
-    this.bootAbort?.abort();
-    this.bootAbort = null;
     this.statusAbort?.abort();
     this.statusAbort = null;
     this.pullAbort?.abort();
@@ -227,47 +236,31 @@ export class ContainersController {
     if (st.available) this.runtimeError = null;
   }
 
-  async refreshStatusOnly(): Promise<boolean> {
+  refreshStatusOnly(): Promise<boolean> {
+    return this.loadStatusAndContexts(false);
+  }
+
+  // Full and status-only reads share ownership of the active Docker context.
+  async loadStatusAndContexts(includeContexts = true): Promise<boolean> {
     this.statusAbort?.abort();
     const ac = new AbortController();
     this.statusAbort = ac;
     const seq = ++this.statusSeq;
-    try {
-      const st = await containersApi.status(ac.signal);
-      if (seq !== this.statusSeq || ac.signal.aborted) return false;
-      this.applyStatus(st);
-      return st.available;
-    } catch (e) {
-      if (seq !== this.statusSeq || ac.signal.aborted) return false;
-      if (e instanceof ApiError && e.status === 404) {
-        this.unavailable = true;
-      } else {
-        this.statusError = loadErrorText(e);
-      }
-      return false;
-    }
-  }
-
-  async loadStatusAndContexts(): Promise<boolean> {
-    this.bootAbort?.abort();
-    const ac = new AbortController();
-    this.bootAbort = ac;
-    const seq = ++this.bootSeq;
     this.statusError = null;
     this.unavailable = false;
     try {
       const [st, ctxResp, rtResp] = await Promise.all([
         containersApi.status(ac.signal),
-        containersApi.contexts(ac.signal).catch(() => null),
-        containersApi.runtime(ac.signal).catch(() => null),
+        includeContexts ? containersApi.contexts(ac.signal).catch(() => null) : null,
+        includeContexts ? containersApi.runtime(ac.signal).catch(() => null) : null,
       ]);
-      if (seq !== this.bootSeq || ac.signal.aborted) return false;
+      if (seq !== this.statusSeq || ac.signal.aborted) return false;
       this.applyStatus(st);
       if (ctxResp) this.contexts = ctxResp.contexts;
       if (rtResp) this.runtime = rtResp;
       return st.available;
     } catch (e) {
-      if (seq !== this.bootSeq || ac.signal.aborted) return false;
+      if (seq !== this.statusSeq || ac.signal.aborted) return false;
       if (e instanceof ApiError && e.status === 404) {
         this.unavailable = true;
       } else {
@@ -399,10 +392,8 @@ export class ContainersController {
   }
 
   switchTab(tab: ContainersMainTab): void {
-    this.activeTab = tab;
-    savedViewState.activeTab = tab;
-    this.phoneDetailOpen = false;
-    savedViewState.phoneDetailOpen = false;
+    this.setActiveTab(tab);
+    this.setPhoneDetailOpen(false);
     if (!this.status?.available) return;
     if (tab === 'containers' && this.containers.length === 0 && !this.containersLoading) {
       void this.loadContainers();
@@ -419,14 +410,8 @@ export class ContainersController {
     this.selectedId = id;
     savedViewState.selectedId = id;
     rememberSelection(SELECTION_KEY, id);
-    if (tab) {
-      this.detailTab = tab;
-      savedViewState.detailTab = tab;
-    }
-    if (isPhone) {
-      this.phoneDetailOpen = true;
-      savedViewState.phoneDetailOpen = true;
-    }
+    if (tab) this.setDetailTab(tab);
+    if (isPhone) this.setPhoneDetailOpen(true);
   }
 
   async handleContainerAction(
@@ -470,12 +455,15 @@ export class ContainersController {
         const isRunning = c.state.toLowerCase() === 'running';
         await containersApi.remove(c.id, { force: isRunning });
         toasts.success('Container removed', c.name);
+        if (epoch !== this.contextEpoch) return;
+        this.invalidateUsage();
         if (this.selectedId === c.id) {
           this.phoneDetailOpen = false;
           savedViewState.phoneDetailOpen = false;
         }
       }
       if (epoch === this.contextEpoch) {
+        if (action !== 'remove') this.invalidateNetworks();
         await Promise.all([this.refreshStatusOnly(), this.loadContainers()]);
       }
     } catch (e) {
@@ -483,9 +471,11 @@ export class ContainersController {
         toastError(`Couldn’t ${action} container`, e);
       }
     } finally {
-      const done = new Set(this.busyIds);
-      done.delete(c.id);
-      this.busyIds = done;
+      if (epoch === this.contextEpoch) {
+        const done = new Set(this.busyIds);
+        done.delete(c.id);
+        this.busyIds = done;
+      }
     }
   }
 
@@ -516,6 +506,7 @@ export class ContainersController {
             ? await containersApi.stackStop(project)
             : await containersApi.stackRestart(project);
       if (epoch !== this.contextEpoch) return;
+      this.invalidateNetworks();
       if (res.failed.length > 0) {
         toasts.warn(
           `Stack “${project}” ${action} finished with ${plural(res.failed.length, 'error')}`,
@@ -533,9 +524,11 @@ export class ContainersController {
         toastError(`Couldn’t ${action} stack`, e);
       }
     } finally {
-      const done = new Set(this.busyStacks);
-      done.delete(project);
-      this.busyStacks = done;
+      if (epoch === this.contextEpoch) {
+        const done = new Set(this.busyStacks);
+        done.delete(project);
+        this.busyStacks = done;
+      }
     }
   }
 
@@ -586,15 +579,16 @@ export class ContainersController {
         toasts.error('Couldn’t pull image', done.error ?? done.summary);
         return;
       }
-      if (done && done.status === 'running') {
-        this.pullJob = { ...done, status: 'done', summary: 'Image pulled' };
+      if (done?.status !== 'done') {
+        ac.signal.throwIfAborted();
+        throw new Error('The pull stream ended before Docker confirmed completion. Refresh Images and try again.');
       }
       const dig = this.pullJob?.digest;
       toasts.success('Image pulled', dig ? `${reference} (${dig.slice(0, 19)})` : reference);
       await Promise.all([this.refreshStatusOnly(), this.loadImages()]);
     } catch (e) {
       if (epoch !== this.contextEpoch) return;
-      if (isAbortError(e)) {
+      if (ac.signal.aborted || isAbortError(e)) {
         if (this.pullJob) {
           this.pullJob = { ...this.pullJob, status: 'canceled', summary: 'Pull canceled', error: null };
         }
@@ -621,6 +615,7 @@ export class ContainersController {
           await Promise.all([this.refreshStatusOnly(), this.loadImages()]);
           return;
         } catch (fallbackErr) {
+          if (epoch !== this.contextEpoch) return;
           e = fallbackErr;
         }
       }
@@ -630,8 +625,10 @@ export class ContainersController {
       }
       toastError('Couldn’t pull image', e);
     } finally {
-      if (this.pullAbort === ac) this.pullAbort = null;
-      this.pulling = false;
+      if (this.pullAbort === ac) {
+        this.pullAbort = null;
+        this.pulling = false;
+      }
     }
   }
 
@@ -686,10 +683,11 @@ export class ContainersController {
       }
     } finally {
       if (epoch === this.contextEpoch) {
-        this.imagesLoaded = false;
-        this.volumesLoaded = false;
-        this.networksLoaded = false;
-        await this.refreshActiveTab();
+        this.invalidateUsage(false);
+        // The container tab reuses any nonempty list on return. A prune
+        // elsewhere can remove stopped containers even on a partial failure.
+        const containers = this.activeTab !== 'containers' ? this.loadContainers() : null;
+        await Promise.all([containers, this.refreshActiveTab()]);
       }
     }
   }
@@ -701,9 +699,7 @@ export class ContainersController {
     try {
       const rt = await containersApi.installRuntime({ start_after_install: startAfterInstall });
       this.runtime = rt;
-      this.imagesLoaded = false;
-      this.volumesLoaded = false;
-      this.networksLoaded = false;
+      this.invalidateUsage(false);
       if (rt.install_error) {
         this.runtimeError = rt.install_error;
         toasts.error('Couldn’t install Kiri runtime', rt.install_error);
@@ -729,9 +725,7 @@ export class ContainersController {
     try {
       const rt = await containersApi.startRuntime();
       this.runtime = rt;
-      this.imagesLoaded = false;
-      this.volumesLoaded = false;
-      this.networksLoaded = false;
+      this.invalidateUsage(false);
       toasts.success('Kiri runtime started', rt.socket_path);
       await this.refreshActiveTab();
     } catch (e) {
@@ -787,6 +781,7 @@ export class ContainersController {
     try {
       const updated = await containersApi.selectContext({ name: ctx.name });
       this.contexts = updated.contexts;
+      this.status = null; // Wait for the new engine before rendering its inventory.
       this.clearContextResources();
       toasts.info('Switched Docker context', `${ctx.name} (${ctx.socket_path})`);
       await this.refreshActiveTab();

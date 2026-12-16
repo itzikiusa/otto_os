@@ -36,7 +36,7 @@ const { SqsAttrManager } = loadSource(new URL('../src/modules/aws/sqsAttrs.ts', 
 const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
 test('S3 bucket pagination survives a remount and an empty permission-filtered page', async () => {
-  const aws = { accessRevision: 0, s3Buckets: {} as Record<string, any> };
+  const aws = { inventorySignal: () => undefined, accessRevision: 0, s3Buckets: {} as Record<string, any> };
   const tokens: (string | null)[] = [];
   const mount = () => componentFunctions(new URL('../src/modules/aws/S3Browser.svelte', import.meta.url),
     ['loadBuckets'], {

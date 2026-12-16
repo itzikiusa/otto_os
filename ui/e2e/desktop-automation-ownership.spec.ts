@@ -1,7 +1,5 @@
 import { test, expect } from '@playwright/test';
 import { expectNoHorizontalOverflow } from './helpers';
-import { mkdir } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 
 function loop(id: string) {
   return { id, name: `Loop ${id}`, workspace_id: 'ws', status: 'paused', phase: 'done', current_iteration: 1,
@@ -33,17 +31,16 @@ test('older goal loop Delete history remains bound to the loop confirmed before 
 });
 
 for (const scheme of ['light', 'dark'] as const) {
-  test(`goal-loop loaded state ${scheme} remains usable at desktop and phone widths`, async ({ page }) => {
+  test(`goal-loop loaded state ${scheme} remains usable at desktop and phone widths`, async ({ page }, testInfo) => {
     await page.addInitScript((scheme) => { localStorage.setItem('otto_base', location.origin); localStorage.setItem('otto_token', 'fixture'); localStorage.setItem('otto_scheme', scheme); localStorage.setItem('otto_theme', 'native'); }, scheme);
     await page.route('**/api/v1/**', (route) => route.fulfill({ json: { loop: loop('A'), iterations: [] } }));
     await page.goto('/e2e/fixtures/automation-ownership.html');
     await expect(page.getByRole('heading', { name: 'Loop A', exact: true })).toBeVisible();
     await page.evaluate((scheme) => { document.documentElement.dataset.scheme = scheme; document.documentElement.dataset.theme = 'native'; }, scheme);
     await expect(page.locator('html')).toHaveAttribute('data-scheme', scheme);
-    const dir = fileURLToPath(new URL('../../docs/reviews/quality-20261008/evidence/', import.meta.url)); await mkdir(dir, { recursive: true });
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 }); await expectNoHorizontalOverflow(page);
-      await page.screenshot({ path: `${dir}/r08-loop-${width}-${scheme}.png`, fullPage: true });
+      await page.screenshot({ path: testInfo.outputPath(`r08-loop-${width}-${scheme}.png`), fullPage: true });
     }
   });
 }

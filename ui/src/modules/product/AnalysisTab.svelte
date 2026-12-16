@@ -120,8 +120,8 @@
   /** Why polling stopped for analysis `id` (403/404, or the overall bound). */
   let pollStopped = $state<{ id: string; text: string } | null>(null);
 
-  function clearPoll(): void {
-    ++viewGeneration;
+  function clearPoll(invalidate = true): void {
+    if (invalidate) ++viewGeneration;
     polling = false;
     if (pollTimer !== null) {
       pollTimer.stop();
@@ -134,7 +134,7 @@
   }
 
   async function pollOnce(): Promise<void> {
-    if (!activeId) return;
+    if (!activeId || detailLoading) return;
     const id = activeId;
     if (polling && Date.now() - pollStartedAt > POLL_MAX_MS) {
       const cause = pollFailures > 0 ? lastPollError : null;
@@ -149,11 +149,13 @@
       const detail = await product.getAnalysis(id);
       if (!owned() || generation !== viewGeneration || id !== activeId || request !== readSequence) return;
       activeDetail = detail;
+      product.analyses = product.analyses.map((a) => a.id === id ? detail.analysis : a);
       pollFailures = 0;
       lastPollError = null;
-      if (isTerminal(detail.analysis.status)) clearPoll();
+      pollStopped = null;
+      if (isTerminal(detail.analysis.status)) clearPoll(false);
     } catch (e) {
-      if (!owned() || generation !== viewGeneration || id !== activeId || !polling) return;
+      if (!owned() || generation !== viewGeneration || id !== activeId || request !== readSequence || !polling) return;
       pollFailures++;
       lastPollError = loadErrorText(e);
       // Gone (404) or no longer readable (403): re-polling can't recover — stop
@@ -168,7 +170,9 @@
 
   function startPolling(id: string): void {
     clearPoll();
+    if (activeId !== id) activeDetail = null;
     activeId = id;
+    detailLoading = false;
     detailError = null;
     polling = true;
     pollStartedAt = Date.now();
@@ -196,10 +200,6 @@
     return () => { clearPoll(); };
   });
 
-  $effect(() => {
-    if (activeDetail && isTerminal(activeDetail.analysis.status)) clearPoll();
-  });
-
   // ── Story / derived ────────────────────────────────────────────────────────────
   const story = $derived(product.detail?.story ?? null);
 
@@ -214,6 +214,7 @@
     untrack(() => {
       activeDetail = null;
       activeId = null;
+      pollStopped = null;
       detailLoading = false;
       detailError = null;
       running = false;
@@ -228,8 +229,6 @@
       void loadHistory();
     });
   });
-
-  // ── Helpers ───────────────────────────────────────────────────────────────────
 
   function toggleLens(skill: string): void {
     lensEnabled[skill] = !lensEnabled[skill];
@@ -250,8 +249,6 @@
       (l) => lensEnabled[l.skill] && (lensProviders[l.skill]?.length ?? 0) > 0
     )
   );
-
-  // ── Actions ────────────────────────────────────────────────────────────────────
 
   async function runAnalysis(): Promise<void> {
     if (running || !canRun) return;
@@ -293,7 +290,7 @@
       if (!owned()) return;
       historyLoaded = true;
       // Open on the latest run, not on an empty "select a past run" pane.
-      if (!activeId && product.selectedId === sid && product.analyses.length > 0) {
+      if (!activeId && !running && product.selectedId === sid && product.analyses.length > 0) {
         const latest = [...product.analyses].sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))[0];
         void selectHistory(latest);
       }
@@ -314,6 +311,7 @@
     if (id === activeId && activeDetail) return;
     clearPoll();
     activeId = id;
+    pollStopped = null;
     activeDetail = null;
     detailError = null;
     detailLoading = true;
@@ -325,6 +323,7 @@
       const detail = await product.getAnalysis(id);
       if (!current()) return;
       activeDetail = detail;
+      product.analyses = product.analyses.map((a) => a.id === id ? detail.analysis : a);
       if (!isTerminal(detail.analysis.status)) startPolling(id);
     } catch (e) {
       if (current()) detailError = loadErrorText(e);
@@ -881,9 +880,9 @@
       <!-- A picked past run that is loading or failed to load: never the
            "start a new run" invitation below. -->
       <LoadState what="this analysis run" loading={detailLoading} error={detailError} empty onretry={retrySelect} />
-    {:else if !running}
+    {:else if !running && !polling && !pollStopped}
       <div class="muted">Configure lenses above and click Run analysis.</div>
-    {:else}
+    {:else if !pollStopped}
       <div class="muted">Starting analysis…</div>
     {/if}
 

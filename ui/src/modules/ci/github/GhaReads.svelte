@@ -17,6 +17,7 @@
   import type { GhaAnnotations, GhaArtifact, GhaArtifacts, GhaChanges, GhaJob, GhaRun } from '../../../lib/api/types';
   import { formatBytes, streamArtifactDownload } from '../jenkins/artifactDownload';
   import { keepScroll } from '../argocd/keepScroll';
+  import { ghaStatus } from './ghaModel';
   import type { GhaTab } from './ghaViewState';
 
   interface Props {
@@ -66,7 +67,7 @@
   const changes = $derived(data && 'commits' in data ? data : null);
   const fileUrl = (path: string, line: number) => `https://github.com/${run.repo}/blob/${run.head_sha}/${path}#L${line}`;
   const LEVEL = { failure: { icon: 'x', tone: 'danger', word: 'Error' }, warning: { icon: 'warning', tone: 'warning', word: 'Warning' }, notice: { icon: 'info', tone: 'info', word: 'Notice' } } as const;
-  const failedJobs = $derived(jobs.filter((j) => j.conclusion === 'failure'));
+  const failedJobs = $derived(jobs.filter((j) => ghaStatus(j).key === 'failed'));
 
   let busy = $state<Record<number, number>>({});
   async function download(a: GhaArtifact): Promise<void> {

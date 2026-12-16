@@ -89,3 +89,17 @@ test('a Stop during the rebuild ends it without an error toast', async () => {
   await applyCodeChanges(host);
   assert.ok(!shown.some((s) => s.startsWith('error:')), shown.join('|'));
 });
+
+test('Apply code changes stops if the save failed or the selected session changed', async () => {
+  for (const switchSession of [true, false]) {
+    let posts = 0;
+    const { applyCodeChanges, hotSwapRun } = load(async () => { posts++; return { session: session() }; });
+    const host = { activeDebug: session(), saveAll: async () => {
+      if (switchSession) host.activeDebug = session({ id: 'new' });
+      return switchSession;
+    }, applyDebugSnapshot: () => {} };
+    await applyCodeChanges(host);
+    assert.equal(posts, 0);
+    assert.equal(hotSwapRun.busy, false);
+  }
+});

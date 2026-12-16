@@ -39,6 +39,7 @@
   const ctrl = new ContainersController();
   const isPageActive = usePageActive();
 
+  let runContextKey = $state('');
   let runModalOpen = $state(false);
   let runInitialImage = $state('');
 
@@ -56,6 +57,7 @@
   const showPhoneDetail = $derived(viewport.navDrawer && ctrl.activeTab === 'containers' && phoneOpen);
 
   function openRunModal(initialImage = ''): void {
+    runContextKey = ctrl.activeContextKey;
     runInitialImage = initialImage;
     runModalOpen = true;
   }
@@ -67,7 +69,9 @@
 
   function onRunCreated(resp: RunContainerResp): void {
     closeRunModal();
+    if (ctrl.activeContextKey !== runContextKey) return;
     ctrl.setActiveTab('containers');
+    ctrl.invalidateUsage();
     ctrl.selectContainer(resp.id, viewport.navDrawer);
     void Promise.all([ctrl.refreshStatusOnly(), ctrl.loadContainers()]);
   }
@@ -493,7 +497,7 @@
     what="the Run dialog"
     quiet
     onerror={closeRunModal}
-    props={{ initialImage: runInitialImage, onclose: closeRunModal, oncreated: onRunCreated }}
+    props={{ contextKey: runContextKey, initialImage: runInitialImage, onclose: closeRunModal, oncreated: onRunCreated }}
   />
 {/if}
 

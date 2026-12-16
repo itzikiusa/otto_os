@@ -50,13 +50,14 @@
     footer?: Snippet;
     /** Paths whose stage request is in flight: their box waits; `waiting` once it is slow. */
     busy?: Set<string>;
+    locked?: boolean;
     waiting?: boolean;
     /** Changed files over 5 MiB, path → bytes (G-096). */
     large?: Record<string, number>;
   }
   let {
     section, title, count, included, rows, lw, open = $bindable(), empty, tree, selected, partial, counts,
-    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer, busy, waiting = false, large,
+    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer, busy, locked = false, waiting = false, large,
   }: Props = $props();
 
   const isStaged = $derived(section === 'staged');
@@ -74,7 +75,7 @@
         : 'Discard all included changes…',
   );
   // The confirm names the count (G-002); Included may hold unstaged files ("include all").
-  const bulkLabel = $derived(`all ${plural(all.length, section === 'untracked' ? 'new file' : section === 'staged' ? 'included file' : 'file')}`);
+  const bulkLabel = $derived(`all ${plural(all.length, all.some(p => p.endsWith('/')) ? 'path' : section === 'untracked' ? 'new file' : section === 'staged' ? 'included file' : 'file')}`);
 
   /** The right-click menu without a `oncontextmenu` attribute on a div
    *  (`use:rowMenu` is the row's keyboard and touch way into it). */
@@ -93,8 +94,15 @@
     anchor = { key, i: to };
     shift = false;
     if (from < 0) return paths;
-    const span = rows.slice(Math.min(from, to), Math.max(from, to) + 1);
-    return [...new Set(span.flatMap((r) => (r.node.type === 'folder' ? r.node.files.map((f) => f.path) : [r.node.change.path])))];
+    const first = Math.min(from, to);
+    const span = rows.slice(first, Math.max(from, to) + 1);
+    return [...new Set(span.flatMap((r, i) => {
+      if (r.node.type === 'file') return [r.node.change.path];
+      // Expanded folders already contribute their visible children. Only
+      // an explicit folder click or a collapsed row means its whole tree.
+      if (r.key !== key && rows[first + i + 1]?.depth > r.depth) return [];
+      return r.node.files.map((f) => f.path);
+    }))];
   }
 
   const fmt = (n: number): string => n.toLocaleString();
@@ -122,7 +130,7 @@
       type="checkbox"
       class="wp-check"
       checked={isStaged}
-      disabled={busy?.has(path)}
+      disabled={locked || busy?.has(path)}
       data-row-key={key}
       onclick={(e) => (shift = e.shiftKey)}
       onchange={(e) => { e.currentTarget.checked = isStaged; onstage(pick(key, [path]), { section, key }); }}
@@ -185,7 +193,7 @@
       type="checkbox"
       class="wp-check"
       checked={isStaged}
-      disabled={!!busy?.size && node.files.some((file) => busy?.has(file.path))}
+      disabled={locked || (!!busy?.size && node.files.some((file) => busy?.has(file.path)))}
       data-row-key={key}
       onclick={(e) => (shift = e.shiftKey)}
       onchange={(e) => { e.currentTarget.checked = isStaged; onstage(pick(key, node.files.map((f) => f.path)), { section, key }); }}
@@ -231,6 +239,7 @@
         class="icon-btn wp-sec-btn"
         title="{verb} {bulkLabel}"
         aria-label="{verb} {bulkLabel}"
+        disabled={locked}
         onclick={() => onstage(all)}
       >
         <Icon name={isStaged ? 'minus' : 'plus'} size={14} />

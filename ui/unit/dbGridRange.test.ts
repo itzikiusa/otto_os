@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { componentFunctions } from './componentFunctions.ts';
 import { cellRange, navTarget, rangeTsv } from '../src/modules/database/grid-range.ts';
-import { clipboardBlock, parseTsv as pasteTsv, pasteNote, planPaste, rememberCopy } from '../src/modules/database/grid-paste.ts';
+import { clipboardBlock, forgetCopy, parseTsv as pasteTsv, pasteNote, planPaste, rememberCopy } from '../src/modules/database/grid-paste.ts';
 
 // C-193 / C-187: the grid's anchor + cursor rectangle and its ⌘C TSV.
 test('the range is the rectangle between anchor and cursor, in either direction', () => {
@@ -120,4 +121,29 @@ test('NULL survives copy → paste: single cell, range, literal NULL text', () =
   assert.equal(tsv, '\t"NULL"\t""');
   assert.deepEqual(clipboardBlock(tsv), [[null, 'NULL', '']], 'a range keeps NULL, the text NULL and the empty string apart');
   assert.deepEqual(clipboardBlock('x\tNULL'), [['x', null]], 'a bare NULL from a spreadsheet is NULL');
+});
+
+test('a copied single column ending in NULL pastes both rows without filling the selection', () => {
+  const rows = [['a'], [null]];
+  const tsv = rangeTsv({ r0: 0, r1: 1, c0: 0, c1: 0 }, (r) => rows[r], [0], String);
+  const pasted = clipboardBlock(tsv);
+  assert.deepEqual(pasted, rows);
+  assert.deepEqual(planPaste(pasted, { r: 0, c: 0 }, { r0: 0, r1: 4, c0: 0, c1: 0 }, 5, 1, () => true).cells.map(x => x.value), ['a', null]);
+});
+
+test('TSV row and cell caps also cover the last unterminated line', () => {
+  assert.throws(() => pasteTsv('x\n'.repeat(100_000) + 'x'), RangeError);
+  assert.throws(() => pasteTsv('\t'.repeat(1_000_000)), RangeError);
+});
+
+test('copying a range replaces an identical-looking earlier single cell', () => {
+  rememberCopy('A\tB', 'A\tB');
+  let text = '';
+  const grid = componentFunctions(new URL('../src/modules/database/GridView.svelte', import.meta.url), ['onGridKeydown'], {
+    navTarget, rangeTsv, forgetCopy, mini: false, result: {}, flow: {}, focusCell: { r: 0, c: 1 },
+    range: { r0: 0, r1: 0, c0: 0, c1: 1 }, viewRows: [{ row: ['A', 'B'] }], cols: [0, 1],
+    viewportH: 600, HEAD_H: 20, ROW_H: 18, cellStr: String, copyWithToast: (s: string) => { text = s; },
+  });
+  grid.onGridKeydown({ key: 'c', metaKey: true, preventDefault() {} });
+  assert.deepEqual(clipboardBlock(text), [['A', 'B']]);
 });

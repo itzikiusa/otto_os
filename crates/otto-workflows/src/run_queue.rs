@@ -43,7 +43,7 @@ pub fn max_parallel_runs() -> usize {
 /// else the default (unset, blank, zero and garbage all mean "default").
 fn parse_cap(raw: Option<&str>) -> usize {
     raw.and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
+        .filter(|n| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(n))
         .unwrap_or(DEFAULT_MAX_PARALLEL_RUNS)
 }
 
@@ -347,6 +347,15 @@ mod tests {
             origin: None,
             origin_ref: None,
         }
+    }
+
+    #[test]
+    fn workflow_cap_cannot_overflow_the_run_gate() {
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        assert_eq!(parse_cap(Some(&max.to_string())), max);
+        let cap = parse_cap(Some(&(max + 1).to_string()));
+        let gate = tokio::sync::Semaphore::new(cap);
+        assert_eq!(gate.available_permits(), DEFAULT_MAX_PARALLEL_RUNS);
     }
 
     #[test]

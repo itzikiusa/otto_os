@@ -17,7 +17,7 @@ function harness(post: () => Promise<unknown>, extra: Record<string, unknown> = 
   const toasted: string[] = [];
   let ctx: Record<string, any> = {};
   const state: Record<string, any> = {
-    repoId: 'r1', indexRev: 0, virtualAll: false, materialized: false, inStaged: [], busy: new Set(), waiting: false,
+    repoId: 'r1', hunkBusy: false, committing: false, stageWave: 0, stageWrites: 0, overlappingStage: false, alive: true, branchName: 'main', indexRev: 0, virtualAll: false, materialized: false, inStaged: [], busy: new Set(), waiting: false,
     status: { changes: [ch('a.ts', false), ch('b.ts', false)] },
     optimisticStage, indexOf: () => 0, settleFocus: async () => {}, pathsLabel: (p: string[]) => p.join(', '),
     onstatus: (s: any) => { statuses.push(s); ctx.status = s; },
@@ -80,4 +80,91 @@ test('the guess: untracked becomes added, unstaging an added file makes it untra
   const s = { changes: [ch('n.ts', false, 'untracked'), ch('m.ts', true, 'added')] };
   assert.deepEqual(optimisticStage(s, ['n.ts'], true).changes[0], { ...s.changes[0], kind: 'added', staged: true, unstaged: false });
   assert.equal(optimisticStage(s, ['m.ts'], false).changes[1].kind, 'untracked');
+});
+
+test('late stage responses and retries never replace the newly active checkout', async () => {
+  for (const fail of [true, false]) {
+    const h = harness(async () => {
+      if (fail) throw new Error('old checkout busy');
+      return { changes: [] };
+    });
+    const done = h.stagePaths(['a.ts'], true);
+    h.state.repoId = 'r2';
+    await done;
+    assert.equal(h.statuses.length, 1, 'only the optimistic result reached the original checkout');
+  }
+});
+
+test('overlapping stage responses reconcile against the final index in either response order', async () => {
+  for (const newestFirst of [true, false]) {
+    const both = { changes: [ch('a.ts', true), ch('b.ts', true)] };
+    const onlyA = { changes: [ch('a.ts', true), ch('b.ts', false)] };
+    const answer: ((value: unknown) => void)[] = [];
+    const h = harness(() => new Promise(r => answer.push(r)), {
+      gitApi: { status: async (_repo: string, opts: any) => opts?.fresh ? both : onlyA },
+    });
+    const a = h.stagePaths(['a.ts'], true);
+    const b = h.stagePaths(['b.ts'], true);
+    if (newestFirst) { answer[1](both); await b; answer[0](onlyA); }
+    else { answer[0](onlyA); await a; answer[1](both); }
+    await Promise.all([a, b]);
+    assert.deepEqual(h.state.status, both);
+    assert.equal(h.state.busy.size, 0);
+  }
+});
+
+test('stage cannot change the index during a pending commit or hunk write', async () => {
+  for (const state of [{ committing: true }, { hunkBusy: true }]) {
+    const h = harness(async () => ({}), state);
+    await h.stagePaths(['a.ts'], true);
+    assert.equal(h.posts.length, 0);
+  }
+});
+
+test('a third stage while reconciliation is pending still publishes the newest status', async () => {
+  let reply!: (value: unknown) => void;
+  const priorRead = new Promise(r => reply = r);
+  const both = { changes: [ch('a.ts', true), ch('b.ts', true), ch('c.ts', false)] };
+  const all = { changes: both.changes.map(c => ch(c.path, true)), ahead: 1 };
+  let reads = 0;
+  const h = harness(async () => all, {
+    gitApi: { status: () => ++reads === 1 ? priorRead : Promise.resolve(all) },
+    status: { changes: both.changes.map(c => ch(c.path, false)) },
+  });
+  const a = h.stagePaths(['a.ts'], true);
+  const b = h.stagePaths(['b.ts'], true);
+  await a;
+  const c = h.stagePaths(['c.ts'], true);
+  await c;
+  reply(both);
+  await b;
+  assert.deepEqual(h.state.status, all, 'use the daemon answer, never the guess or the older read');
+});
+
+test('a staged deletion with an untracked replacement never creates duplicate row keys', () => {
+  const pair = [ch('f', true, 'deleted'), ch('f', false, 'untracked')];
+  for (const changes of [pair, [...pair].reverse()]) {
+    for (const stage of [false, true]) {
+      const guess = optimisticStage({ changes }, ['f'], stage);
+      assert.deepEqual(guess.changes, [ch('f', stage, 'modified')]);
+    }
+  }
+});
+
+test('unchecking the last actual staged file keeps the virtual all default off', async () => {
+  const h = harness(async () => ({ changes: [ch('a', false), ch('b', false)] }), {
+    status: { changes: [ch('a', true), ch('b', false)] }, includeAll: true,
+  });
+  await h.stagePaths(['a'], false);
+  assert.equal(h.state.materialized, true);
+});
+
+test('excluding one virtual row stages its siblings before the derived list clears', async () => {
+  const h = harness(async () => ({ changes: [ch('b.ts', true)] }), { virtualAll: true });
+  Object.defineProperty(h.state, 'inStaged', {
+    get: () => h.state.materialized ? [] : h.state.status.changes,
+  });
+  await h.stagePaths(['a.ts'], false);
+  assert.equal(h.state.materialized, true);
+  assert.equal(JSON.stringify(h.posts), JSON.stringify([{ url: '/repos/r1/stage', body: { paths: ['b.ts'] } }]));
 });

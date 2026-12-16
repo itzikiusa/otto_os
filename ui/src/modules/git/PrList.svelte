@@ -6,7 +6,7 @@
   // "Open N together", and a quiet background refresh every 2 minutes that
   // never resets scroll, selection or the search.
   import { api, ApiError } from '../../lib/api/client';
-  import type { GitAccount, PrListResp, PrState, PrSummary } from '../../lib/api/types';
+  import type { GitAccount, PrChecksResp, PrListResp, PrState, PrSummary } from '../../lib/api/types';
   import { myGitHandles } from './myGitHandles.svelte';
   import { router } from '../../lib/router.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -30,7 +30,9 @@
   import PrQuickFilters from './PrQuickFilters.svelte';
   import { CLEARED_FILTERS, DEFAULT_PREFS, activeFilters, authorItems, filterItems, listToken, prListUrl, readPrefs, sortItems, writePrefs, type PrListPrefs } from './pr-list-prefs';
   import { tick, untrack } from 'svelte';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { latestOnly } from '../../lib/latest';
+  import { getCachedPrChecks } from './prChecksCache';
+  import { mapLimit, pollWhileVisible } from '../../lib/poll';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
 
@@ -126,6 +128,8 @@
     loadingMore = false;
     refreshing = false;
     error = '';
+    refreshError = '';
+    lastUpdated = 0;
     moreError = '';
     selection.stop();
     // Stale-while-revalidate: paint the last answer at once; a fresh one
@@ -145,19 +149,24 @@
           if (loadRevision === revision) loadRevision++;
         };
       }
+      refreshing = true;
     } else {
+      prs = [];
+      hasMore = false;
       loading = true;
     }
     lastRetryRev = retryRev;
     void api
       .get<PrListResp>(prListUrl(id, st, 1, PER_PAGE))
       .then((r) => {
-        prListCache.set(key, r);
         if (!active) return;
-        prs = r.items;
+        prListCache.set(key, r);
+        // While the cached first page was visible, Load more could already
+        // have appended page two. Revalidate only the rows we read.
+        prs = hit ? mergeRefreshed(prs, r.items, page1Count) : r.items;
         page1Count = r.items.length;
-        hasMore = r.has_more;
-        page = 1;
+        if (!hit || page === 1) hasMore = r.has_more;
+        if (!hit) page = 1;
         lastUpdated = Date.now();
       })
       .catch((e) => {
@@ -183,7 +192,7 @@
         }
       })
       .finally(() => {
-        if (active) loading = false;
+        if (active) { loading = false; refreshing = false; }
       });
     return () => {
       active = false;
@@ -204,8 +213,8 @@
     try {
       if (manual) prListCache.delete(prListKey(repoId, st, 1));
       const r = await api.get<PrListResp>(prListUrl(repoId, st, 1, PER_PAGE) + (manual ? '&fresh=true' : ''));
-      prListCache.set(prListKey(repoId, st, 1), r);
       if (revision !== loadRevision) return;
+      prListCache.set(prListKey(repoId, st, 1), r);
       prs = mergeRefreshed(prs, r.items, page1Count);
       page1Count = r.items.length;
       if (page === 1) hasMore = r.has_more;
@@ -268,12 +277,20 @@
   }
 
   // The detail pane read a fresher copy: fold its summary fields into the row.
+  let appliedPatch: PrSummary | null = null;
   $effect(() => {
     const p = patch;
-    if (!p) return;
+    if (!p || p === appliedPatch || loading) return;
+    // Apply each detail event once. A later page refresh owns its newer head.
+    appliedPatch = p;
+    untrack(() => patchRow(p));
+  });
+  function patchRow(p: PrSummary): void {
     const i = prs.findIndex((r) => r.number === p.number);
     if (i < 0) return;
     const row = prs[i];
+    const scope = review ? 'open' : effState;
+    const leftQueue = scope !== 'all' && p.state !== scope;
     const next: PrSummary = {
       ...row,
       title: p.title,
@@ -285,25 +302,30 @@
       created_at: p.created_at ?? row.created_at,
       url: p.url || row.url,
       draft: p.draft ?? row.draft,
-      ci_status: p.ci_status ?? row.ci_status,
+      ci_status: p.ci_status ?? (p.head_sha && p.head_sha !== row.head_sha ? null : row.ci_status),
       labels: p.labels ?? row.labels,
       head_sha: p.head_sha ?? row.head_sha,
       is_mine: p.is_mine ?? row.is_mine,
+      asks_me: p.asks_me ?? row.asks_me,
       review: p.review !== undefined ? p.review : row.review,
     };
-    if (JSON.stringify(next) === JSON.stringify(row)) return;
+    if (!leftQueue && JSON.stringify(next) === JSON.stringify(row)) return;
     const copy = prs.slice();
-    copy[i] = next;
+    if (leftQueue) {
+      copy.splice(i, 1);
+      if (i < page1Count) page1Count--;
+    } else copy[i] = next;
     prs = copy;
     const key = prListKey(repoId, listTok, 1);
     const cached = prListCache.get(key);
-    if (cached) {
+    if (cached?.value.items.some(it => it.number === next.number)) {
       prListCache.set(key, {
         ...cached.value,
-        items: cached.value.items.map((it) => (it.number === next.number ? next : it)),
+        items: leftQueue ? cached.value.items.filter(it => it.number !== next.number)
+          : cached.value.items.map(it => it.number === next.number ? next : it),
       });
     }
-  });
+  }
 
   // ── Identity ("Authored by you") ────────────────────────────────────────
   myGitHandles.load();
@@ -323,20 +345,65 @@
   const anyStats = $derived(stats ? stats.stats.size > 0 : false);
 
   // ── View: filter → sort → group ─────────────────────────────────────────
-  const visible = $derived.by(() => {
-    const q = parsed;
+  const candidates = $derived.by(() => {
+    const q = { ...parsed, ci: null };
+    if (parsed.ci && prefs.ci && parsed.ci !== prefs.ci) return [];
     const pf = prefs;
     const handles = myHandles;
     return prs.filter((p) => {
       if (!matchesPr(p, q, handles)) return false;
       if (pf.draft === 'hide' && p.draft) return false;
       if (pf.draft === 'only' && !p.draft) return false;
-      if (pf.ci && ciOf(p) !== pf.ci) return false;
       if (pf.author && p.author !== pf.author) return false;
       if (pf.mine && !isMine(p, handles)) return false;
       return true;
     });
   });
+  const ciFilter = $derived(parsed.ci ?? prefs.ci);
+  const visible = $derived(ciFilter ? candidates.filter(p => ciOf(p) === ciFilter) : candidates);
+
+  // Real list summaries omit checks. Fetch only on request: one /checks can
+  // cost several forge requests. Unknown (failed) probes remain retryable.
+  const ciMissing = $derived(ciFilter ? candidates.filter(p => !p.ci_status) : []);
+  const ciFailed = $derived(ciFilter ? candidates.filter(p => p.ci_status === 'unknown') : []);
+  const ciBatch = $derived(ciMissing.slice(0, 8));
+  let lastRetried = 0;
+  const ciReads = latestOnly();
+  let ciBusy = $state(false);
+  $effect(() => {
+    void repoId; void prefs; void parsed; void retryRev;
+    ciBusy = false;
+    return () => ciReads.cancel();
+  });
+  async function retryCi(): Promise<void> {
+    // Move through the failures even if some PRs stay unreadable.
+    const next = ciFailed.findIndex(p => p.number === lastRetried) + 1;
+    const batch = [...ciFailed.slice(next), ...ciFailed.slice(0, next)].slice(0, 8);
+    lastRetried = batch.at(-1)?.number ?? 0;
+    await loadCi(batch);
+  }
+  async function loadCi(batch = ciBatch): Promise<void> {
+    if (ciBusy || !batch.length) return;
+    const id = repoId;
+    const ticket = ciReads.begin();
+    ciBusy = true;
+    try {
+      await mapLimit(batch, 2, async p => {
+        if (!ticket.current) return;
+        let state = 'unknown';
+        try {
+          const cached = !p.ci_status && p.head_sha && getCachedPrChecks(`${id}#${p.number}@${p.head_sha}`);
+          const data = cached || await api.bg.get<PrChecksResp>(`/repos/${id}/prs/${p.number}/checks`, ticket.signal);
+          state = data.ci.state;
+        } catch { /* show unavailable count and Retry below */ }
+        // A newer list or detail read replaces the row object, invalidating
+        // the probe even when the PR number didn't change.
+        if (ticket.current && prs.includes(p)) prs = prs.map(row => row === p ? { ...p, ci_status: state } : row);
+      });
+    } finally {
+      if (ticket.current) ciBusy = false;
+    }
+  }
   const needs = (p: PrSummary): boolean => needsYou(p, isMine(p, myHandles));
   const groups: PrGroup[] = $derived(groupPrs(sortPrs(visible, prefs.sort, sizeOf), needs));
   const flat = $derived(groups.flatMap((g) => g.items));
@@ -352,7 +419,7 @@
   const openSet = $derived(new Set(openNumbers));
 
   $effect(() => {
-    if (!loading && !error && prs.length === 0 && effState === 'all' && !review) untrack(() => onempty?.());
+    if (!loading && !refreshing && !refreshError && !hasMore && !error && prs.length === 0 && effState === 'all' && !review) untrack(() => onempty?.());
   });
 
   // ── Menus ───────────────────────────────────────────────────────────────
@@ -513,7 +580,21 @@
     {/if}
   </div>
 
-  {#if prs.length === 0 && review}
+  <div class="pr-nomatch" class:empty={!ciBatch.length} role="status">
+    {#if ciBatch.length}
+      <span class="dim">CI not loaded for {ciMissing.length}</span>
+      <button class="btn small" disabled={ciBusy} onclick={() => void loadCi()}>
+        {ciBusy ? 'Checking…' : `Load CI for ${ciBatch.length}`}
+      </button>
+    {/if}
+  </div>
+  {#if ciFailed.length}
+    <LoadState variant="compact" what={`CI for ${plural(ciFailed.length, 'pull request')}`}
+      error="The provider didn’t return a status." loading={ciBusy} empty onretry={retryCi} />
+  {/if}
+  {#if prs.length === 0 && hasMore}
+    <div class="pr-nomatch"><span class="dim">No matches on the pages loaded so far.</span></div>
+  {:else if prs.length === 0 && review}
     <EmptyState icon="eye" title="No reviews requested from you" body="No open pull request asks you for a review right now."
       actionLabel="Show every pull request" actionIcon="pr" onaction={showAll} />
   {:else if prs.length === 0}
@@ -547,7 +628,7 @@
           <SideSection title={g.label} count={g.items.length}>{@render rows(g.items, g.id === 'needs')}</SideSection>
         {/if}
       {/each}
-      {#if visible.length === 0}
+      {#if visible.length === 0 && !ciBatch.length && !ciFailed.length && !ciBusy}
         <div class="pr-nomatch">
           <span class="dim">No pull request matches {query.trim() ? `“${query.trim()}”` : 'these filters'}.</span>
           {#if query.trim()}<button class="btn small ghost" onclick={clearSearch}>Clear search</button>{/if}
@@ -557,18 +638,18 @@
         </div>
       {/if}
     </div>
-    {#if hasMore}
-      <div class="pr-more">
-        {#if moreError}
-          <LoadState variant="compact" what="more pull requests" error={moreError} loading={loadingMore} empty onretry={loadMore} />
-        {:else}
-          <button class="btn small" disabled={loadingMore} onclick={loadMore}>
-            {loadingMore ? 'Loading more pull requests…' : 'Load more'}
-          </button>
-        {/if}
-        {#if filtering}<span class="dim pr-more-hint">Search covers the {prs.length} loaded</span>{/if}
-      </div>
-    {/if}
+  {/if}
+  {#if hasMore}
+    <div class="pr-more">
+      {#if moreError}
+        <LoadState variant="compact" what="more pull requests" error={moreError} loading={loadingMore} empty onretry={loadMore} />
+      {:else}
+        <button class="btn small" disabled={loadingMore} onclick={loadMore}>
+          {loadingMore ? 'Loading more pull requests…' : 'Load more'}
+        </button>
+      {/if}
+      {#if filtering}<span class="dim pr-more-hint">Search covers the {prs.length} loaded</span>{/if}
+    </div>
   {/if}
 </ListPane>
 
@@ -616,6 +697,7 @@
     line-height: 14px;
     text-align: center;
   }
+  .pr-nomatch.empty,
   .pr-refresh-err.empty {
     padding: 0;
   }

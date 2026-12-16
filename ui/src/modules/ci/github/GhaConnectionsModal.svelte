@@ -42,14 +42,19 @@
 
   let accounts = $state<GitAccount[] | null>(null);
   let accountsError = $state('');
+  let accountRev = 0;
   async function loadAccounts(): Promise<void> {
+    const rev = ++accountRev;
     accountsError = '';
     try {
-      accounts = await ghaApi.accounts();
+      const list = await ghaApi.accounts();
+      if (rev !== accountRev) return;
+      accounts = list;
       if (editing === 'new' && !accountId && accounts.length) accountId = accounts[0].id;
       if (accountId && !accounts.some(a => a.id === accountId)) accountId = '';
+      find();
     } catch (e) {
-      accountsError = loadErrorText(e);
+      if (rev === accountRev) accountsError = loadErrorText(e);
     }
   }
 
@@ -65,10 +70,11 @@
   function find(): void {
     clearTimeout(findTimer);
     const rev = ++findRev;
+    found = [];
+    findError = '';
+    finding = true;
     findTimer = setTimeout(async () => {
-      if (!accountId || noNamespace) return;
-      finding = true;
-      findError = '';
+      if (!accountId || noNamespace) { finding = false; return; }
       try {
         const list = await ghaApi.remoteRepos(accountId, query.trim());
         if (rev === findRev) found = list;
@@ -79,7 +85,7 @@
       }
     }, 300);
   }
-  $effect(() => () => clearTimeout(findTimer));
+  $effect(() => () => { accountRev++; findRev++; clearTimeout(findTimer); });
 
   function openForm(c: GhaConnection | 'new'): void {
     editing = c;
@@ -90,7 +96,10 @@
     accountId = c === 'new' ? (accounts?.[0]?.id ?? '') : c.account_missing ? '' : c.account_id;
     query = '';
     found = [];
-    void loadAccounts().then(find);
+    findRev++;
+    clearTimeout(findTimer);
+    accounts = null;
+    void loadAccounts();
   }
   untrack(() => {
     if (!canEdit) return;

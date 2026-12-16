@@ -725,7 +725,7 @@ impl DesignService {
     }
 
     /// The caller holds the artifact publication lock through the final event.
-    async fn commit_bytes_locked(
+    pub(crate) async fn commit_bytes_locked(
         &self,
         artifact: &DesignArtifact,
         bytes: Vec<u8>,
@@ -1375,6 +1375,16 @@ impl DesignService {
         // commits, including service instances reached through root aliases.
         let lock = commit_lock(self.root(), artifact_id).await?;
         let _publication = lock.lock().await;
+        self.update_meta_locked(artifact_id, req, actor).await
+    }
+
+    /// The caller holds the artifact publication lock through the final event.
+    pub(crate) async fn update_meta_locked(
+        &self,
+        artifact_id: &str,
+        req: UpdateArtifactReq,
+        actor: &Author,
+    ) -> Result<DesignArtifact> {
         let mut a = self.store.require_artifact(artifact_id).await?;
         let prev_status = a.status.clone();
         if let Some(t) = req.title {

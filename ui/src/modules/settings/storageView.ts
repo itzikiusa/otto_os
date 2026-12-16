@@ -42,19 +42,18 @@ export function parseStorageView(raw: string | null | undefined): StorageView {
 }
 
 type KeyValueStore = Pick<Storage, 'getItem' | 'setItem'>;
-const local = (): KeyValueStore | undefined => globalThis.localStorage;
 
-export function loadStorageView(store: KeyValueStore | undefined = local()): StorageView {
+export function loadStorageView(store?: KeyValueStore): StorageView {
   try {
-    return parseStorageView(store?.getItem(STORAGE_VIEW_KEY));
+    return parseStorageView((store ?? globalThis.localStorage)?.getItem(STORAGE_VIEW_KEY));
   } catch {
     return parseStorageView(null);
   }
 }
 
-export function saveStorageView(view: StorageView, store: KeyValueStore | undefined = local()): void {
+export function saveStorageView(view: StorageView, store?: KeyValueStore): void {
   try {
-    store?.setItem(STORAGE_VIEW_KEY, JSON.stringify(view));
+    (store ?? globalThis.localStorage)?.setItem(STORAGE_VIEW_KEY, JSON.stringify(view));
   } catch {
     // Still applies for this app session.
   }

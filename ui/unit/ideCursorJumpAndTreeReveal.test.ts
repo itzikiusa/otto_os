@@ -18,7 +18,7 @@ import {
 } from '../src/lib/components/cm-ide-prefs.ts';
 import { shouldAutoFoldImportRange } from '../src/lib/components/cm-ide-semantic.ts';
 import { componentFunctions } from './componentFunctions.ts';
-import { loadSource } from './sourceHarness.ts';
+import { deferred, loadSource } from './sourceHarness.ts';
 
 class MemoryStorage {
   private map = new Map<string, string>();
@@ -283,11 +283,13 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
       gutterByPath: {},
       symbolsByPath: {},
       problems: [],
-      usages: [],
+      usages: [], usagesLoading: true, usagesSymbol: 'old',
+      renameState: { open: true, loading: true }, focusedPane: 'split',
       searchResults: [],
       replacePreview: null,
       navHistory: [],
       navIndex: -1,
+      pendingTerminalCwd: { cwd: '/repo-a', seq: 4 },
       jumpRequest: { path: '/repo-a/a.ts', line: 12, col: 4, seq: 7 } as { path: string; line: number; col: number; seq: number } | null,
       collabIsGuest: false,
       targetOs: '',
@@ -309,57 +311,13 @@ describe('Part 1: Cursor jump root-cause fixes', () => {
       () => { host.activePath = null; },
     );
     assert.equal(host.jumpRequest, null);
+    assert.equal(host.renameState.open, false);
+    assert.equal(host.usagesLoading, false);
+    assert.equal(host.usagesSymbol, '');
+    assert.equal(host.focusedPane, 'primary');
+    assert.equal(host.pendingTerminalCwd, null, 'a queued terminal request belongs only to its originating target');
 
-    // Load real IdeStore class and exercise jumpTo / consumeJumpRequest directly.
-    const ideStoreMod = loadSource(
-      new URL('../src/modules/ide/ideStore.svelte.ts', import.meta.url),
-      {
-        './store/ideTypes': { ideBasename: (p: string) => p, ideTargetKey: () => '' },
-        '../../lib/api/client': { api: { get: async () => ({}), post: async () => ({}) }, ApiError: class extends Error {} },
-        '../../lib/fileUri': { fileUriToPath: (p: string) => p },
-        '../../lib/idePreferences.svelte': { idePreferences: { current: { ...DEFAULT_IDE_PREFERENCES }, update: () => {} } },
-        '../../lib/ideWorkspacePort.svelte': { ideWorkspacePort: { publish: () => {}, rootsForLocal: () => [] } },
-        '../../lib/poll': {},
-        '../../lib/storage': { lsGet: () => null, lsSet: () => {}, lsRemove: () => {} },
-        '../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws: { current: null, workspaces: [], listSettled: true } },
-        '../../lib/toastError': { toastError: () => {} },
-        './shell/pickerDraft': { newPickerDraft },
-        './shell/ideProjectHelpers': {
-          attachProjectFolder: async () => false, canonicalizeLocalProjectPath: (p: string) => p, canonicalRootKey: (p: string) => p,
-          createTemplatedFile: async () => false, detachProjectFolder: async () => false, detectBuildToolFromState: () => null,
-          formatRelativeToRoots: (p: string) => p, loadActiveProjectIdLocal: () => null, loadNamedProjectsLocal: () => [],
-          confirmDiscardOnSwitch: async () => true, mutatePathBreakpoints: (b: unknown) => b, normalizeRootPath: (p: string) => p,
-          performCloseAllTabs: async () => {}, pushNavigationHistory: () => ({ history: [], index: -1 }),
-          restoreWorkspaceTabsOrInitial: async () => {}, revealPathInTree: async () => {}, saveActiveProjectIdLocal: () => {},
-          saveBuildToolPrefsLocal: () => {}, saveLastIdeRoot: () => {}, loadLastSshTarget: () => null, shouldSkipLocalTargetSwitch: () => false,
-        },
-        './store/ideDebugHub': { IdeDebugHub: class { dropAll() {} } },
-        './store/ideRunStop': { restartRun: async () => {}, showIdeRun: () => {}, stopIdeRun: async () => null },
-        './store/ideBufferPerf': {
-          applyFallbackPrefixSuffix: (s: string) => s, computeFallbackSelection: () => null,
-          IdeBufferPerfController: class { flushAll() {} evictPaths() {} isTabDirty() { return false; } cancelHiddenLoads() {} liveBuffers = new Map(); },
-          nextTabAccessStamp: () => 1, performAgentEdit: async () => false, performCloseTab: async () => {},
-          performOpenFile: async () => {}, performSaveFile: async () => false, saveWorkspaceOpenTabs: () => {},
-        },
-        './store/ideStateSlices.svelte': {
-          computeIdeProjectRoots: () => [], sortedProjectFolders: slices.sortedProjectFolders,
-          fetchIdeWorkspaceTree: async () => {}, loadIdeWorkspaceTree: async () => {},
-          relistIdeTreeDir: async () => {}, toggledExpansion: (e: unknown) => e,
-          IdeCollabState: class { canEditCollab = true; },
-          IdeDebugState: class { allBreakpoints = []; effectiveBreakpoints = []; canRestart = false; },
-          IdeTargetEnvState: class {},
-          normalizePathDiagnostics: () => [], onIdeTargetReset: () => {}, performCloseTabBatch: () => {},
-          performCloseTabsToRight: () => {}, resetTargetLifecycleState: () => {}, syncAdditionalRootsFromEnvState: () => {},
-        },
-        './store/ideTabOrder': { cycleTabPath: () => null, reorderTabs: (t: unknown) => t },
-        './search/ideFindInPathState.svelte': { ideFindInPath: { seedFromSelection: () => {}, applyScopeOverride: () => {} } },
-        './store/ideParkedRuns': { setParkedRunReopener: () => {} },
-        './store/ideLazyModules': { debugEnvLoaded: () => false, lspRequested: () => null, loadCollabMod: async () => ({}), loadDebugEnvMod: async () => ({}), loadLspMod: async () => ({}), loadProjMod: async () => ({}), loadRepoActionsMod: async () => ({}) },
-        './store/ideRepoTestAndBuildTags': { resolveRepoGoBuildTags: () => [], resolveRepoRootForPath: () => ({ path: '' }) },
-      },
-    );
-
-    const store = ideStoreMod.ide;
+    const store = loadIdeStore();
     store.jumpTo('/repo/a.ts', 42, 7);
     assert.ok(store.jumpRequest);
     const seq = store.jumpRequest.seq;
@@ -569,4 +527,245 @@ describe('Part 2: File tree Select Opened File & Always Select Opened File', () 
     assert.equal(alwaysSelect, false);
     assert.deepEqual(revealed, ['/repo/src/app.ts']);
   });
+});
+
+function loadIdeStore(overrides: Record<string, unknown> = {}) {
+  const ideStoreMod = loadSource(
+    new URL('../src/modules/ide/ideStore.svelte.ts', import.meta.url),
+    {
+      './editor/ideSavePrep': {},
+      './store/ideLaunchGuard': loadSource(new URL('../src/modules/ide/store/ideLaunchGuard.ts', import.meta.url), {
+        './ideLazyModules': overrides['./store/ideLazyModules'] ?? {},
+        '../../../lib/idePreferences.svelte': overrides['../../lib/idePreferences.svelte'] ?? {},
+      }),
+      './store/ideTypes': { ideBasename: (p: string) => p, ideTargetKey: () => '' },
+      '../../lib/api/client': { api: { get: async () => ({}), post: async () => ({}) }, ApiError: class extends Error {} },
+      '../../lib/fileUri': { fileUriToPath: (p: string) => p },
+      '../../lib/idePreferences.svelte': { idePreferences: { current: { ...DEFAULT_IDE_PREFERENCES }, update: () => {} } },
+      '../../lib/ideWorkspacePort.svelte': { ideWorkspacePort: { publish: () => {}, rootsForLocal: () => [] } },
+      '../../lib/poll': {},
+      '../../lib/storage': { lsGet: () => null, lsSet: () => {}, lsRemove: () => {} },
+      '../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws: { current: null, workspaces: [], listSettled: true } },
+      '../../lib/toastError': { toastError: () => {} },
+      './shell/pickerDraft': { newPickerDraft },
+      './shell/ideProjectHelpers': {
+        attachProjectFolder: async () => false, canonicalizeLocalProjectPath: (p: string) => p, canonicalRootKey: (p: string) => p,
+        createTemplatedFile: async () => false, detachProjectFolder: async () => false, detectBuildToolFromState: () => null,
+        formatRelativeToRoots: (p: string) => p, loadActiveProjectIdLocal: () => null, loadNamedProjectsLocal: () => [],
+        confirmDiscardOnSwitch: async () => true, mutatePathBreakpoints: (b: unknown) => b, normalizeRootPath: (p: string) => p,
+        performCloseAllTabs: async () => {}, pushNavigationHistory: () => ({ history: [], index: -1 }),
+        restoreWorkspaceTabsOrInitial: async () => {}, revealPathInTree: async () => {}, saveActiveProjectIdLocal: () => {},
+        saveBuildToolPrefsLocal: () => {}, saveLastIdeRoot: () => {}, loadLastSshTarget: () => null, shouldSkipLocalTargetSwitch: () => false,
+      },
+      './store/ideDebugHub': { IdeDebugHub: class { dropAll() {} } },
+      './store/ideRunStop': { restartRun: async () => {}, showIdeRun: () => {}, stopIdeRun: async () => null },
+      './store/ideSelection': { applyFallbackPrefixSuffix: (s: string) => s, computeFallbackSelection: () => null },
+      './store/ideBufferPerf': {
+        IdeBufferPerfController: class { flushAll() {} evictPaths() {} isTabDirty() { return false; } cancelHiddenLoads() {} liveBuffers = new Map(); },
+        nextTabAccessStamp: () => 1, performAgentEdit: async () => false, performCloseTab: async (h: any, path: string) => h.tabs.some((t: { path: string }) => t.path === path),
+        performOpenFile: async () => {}, performSaveFile: async () => false, saveWorkspaceOpenTabs: () => {},
+      },
+      './store/ideStateSlices.svelte': {
+        computeIdeProjectRoots: () => [], sortedProjectFolders: () => [],
+        fetchIdeWorkspaceTree: async () => {}, loadIdeWorkspaceTree: async () => {},
+        relistIdeTreeDir: async () => {}, toggledExpansion: (e: unknown) => e,
+        IdeCollabState: class { canEditCollab = true; sharedBuffers = {}; },
+        IdeDebugState: class { allBreakpoints = []; effectiveBreakpoints = []; canRestart = false; },
+        IdeTargetEnvState: class {},
+        normalizePathDiagnostics: () => [], onIdeTargetReset: () => {}, performCloseTabBatch: () => {},
+        performCloseTabsToRight: () => {}, resetTargetLifecycleState: () => {}, syncAdditionalRootsFromEnvState: () => {},
+      },
+      './store/ideTabOrder': { cycleTabPath: () => null, reorderTabs: (t: unknown) => t },
+      './search/ideFindInPathState.svelte': { ideFindInPath: { seedFromSelection: () => {}, applyScopeOverride: () => {} } },
+      './store/ideParkedRuns': { setParkedRunReopener: () => {} },
+      './store/ideLazyModules': { debugEnvLoaded: () => false, lspRequested: () => null, loadCollabMod: async () => ({}), loadDebugEnvMod: async () => ({}), loadLspMod: async () => ({}), loadProjMod: async () => ({}), loadRepoActionsMod: async () => ({}) },
+      './store/ideRepoTestAndBuildTags': { resolveRepoGoBuildTags: () => [], resolveRepoRootForPath: () => ({ path: '' }) },
+      ...overrides,
+    },
+  );
+  return ideStoreMod.ide;
+}
+
+function saveFixture() {
+  const first = { path: '/repo/a.ts', content: 'original' };
+  const second = { path: '/repo/b.ts', content: 'other' };
+  const saves: unknown[] = [];
+  const formats: string[] = [];
+  const gate = deferred<void>();
+  const buf = {
+    IdeBufferPerfController: class {
+      isTabDirty() { return false; }
+      getBuffer(_h: unknown, path: string) { return path === first.path ? first.content : second.content; }
+      enqueuePathOp(_key: string, fn: () => Promise<void>) { return gate.promise.then(fn); }
+    },
+    performSaveFile: async (h: any, _perf: unknown, path?: string) => { saves.push(h.tabs.find((t: typeof first) => t.path === (path ?? h.activePath))); return true; },
+  };
+  const lazy = { loadLspMod: async () => ({
+    runFormatActiveFile: async (h: any, _perf: unknown, opts: { path?: string }) => { formats.push(opts.path ?? h.activePath); },
+  }) };
+  const prep = loadSource(new URL('../src/modules/ide/editor/ideSavePrep.ts', import.meta.url), {
+    '../../../lib/idePreferences.svelte': { idePreferences: { current: { eslintFixOnSave: false } } },
+    '../store/ideBufferPerf': buf, '../store/ideLazyModules': lazy,
+  });
+  const store = loadIdeStore({ './store/ideBufferPerf': buf, './editor/ideSavePrep': prep, './store/ideLazyModules': lazy });
+  Object.defineProperty(store, "formatOnSave", { value: true });
+  store.tabs = [first, second];
+  store._activePath = first.path;
+  store.syncWorkspacePort = () => {};
+  return { store, first, second, saves, formats, gate };
+}
+
+it('Save with no path stays on the original tab throughout async save preparation', async () => {
+  const { store, first, second, saves, gate } = saveFixture();
+  const pending = store.saveFile();
+  store._activePath = second.path;
+  gate.resolve();
+  await pending;
+  assert.deepEqual(saves, [first]);
+});
+
+it('a forced save cannot transfer to a reopened path during save preparation', async () => {
+  const { store, first, saves, gate } = saveFixture();
+  const pending = store.saveFile(first.path, true);
+  store.tabs = [{ ...first }];
+  gate.resolve();
+  await pending;
+  assert.deepEqual(saves, []);
+});
+
+it('queued formatting and organize imports stay on the tab that owns their queue', async () => {
+  const { store, first, second, formats, gate } = saveFixture();
+  const pending = Promise.all([store.formatActiveFile(), store.organizeImportsActiveFile()]);
+  store._activePath = second.path;
+  gate.resolve();
+  await pending;
+  assert.deepEqual(formats, [first.path, first.path]);
+});
+
+it('switching files during reload confirmation never reloads another tab', async () => {
+  const source = { path: '/repo/a.ts', content: 'unsaved' };
+  const other = { path: '/repo/b.ts', content: 'more unsaved' };
+  const opened: string[] = [];
+  const ctl = componentFunctions(new URL('../src/modules/ide/editor/IdeDiskChangedBanner.svelte', import.meta.url), ['reload'], {
+    reloading: false, reloadError: null, tab: source, rel: 'a.ts', notice: {},
+    confirmer: { ask: async () => true },
+    ide: {
+      tabs: [source, other], getBuffer: (p: string) => p === source.path ? source.content : other.content,
+      openFile: async (p: string) => opened.push(p), replaceBufferContent() {},
+    },
+    conflicts: () => null, ideDiskChange: { forget() {} }, loadErrorText: String,
+  });
+  const pending = ctl.reload();
+  ctl.tab = other;
+  await pending;
+  assert.deepEqual(opened, []);
+});
+
+it('finishing a terminal split after a project switch preserves the other project’s selected terminal', async () => {
+  const ctl = componentFunctions(new URL('../src/modules/ide/IdeTerminalPanel.svelte', import.meta.url), ['toggleSplit'], {
+    savedSplit: false, targetKey: 'local:/repo', ide: { hasTarget: true }, focusedPane: 'primary',
+    savedTabs: [{ id: 'old', targetKey: 'local:/repo' }], targetTabs: [{ id: 'old' }], activeTab: { id: 'old' }, savedActiveByTarget: { 'local:/new': 'new' },
+    spawnTerminal: async () => {},
+  });
+  const pending = ctl.toggleSplit();
+  ctl.targetKey = 'local:/new';
+  await pending;
+  assert.equal(ctl.savedActiveByTarget['local:/new'], 'new');
+  assert.equal(ctl.focusedPane, 'primary');
+});
+
+it('multi-line edit and split selection use the focused split editor', () => {
+  const store = loadIdeStore();
+  const calls: string[] = [];
+  for (const pane of ['primary', 'split']) store.registerEditorHandle(pane, {
+    applyPrefixSuffix: () => calls.push('prefix ' + pane), splitSelectionToLines: () => calls.push('split ' + pane),
+  });
+  store.splitPath = '/repo/b.ts';
+  store.setFocusedPane('split');
+  store.applyPrefixSuffix('//', '');
+  store.splitSelectionToLines();
+  assert.deepEqual(calls, ['prefix split', 'split split']);
+});
+
+it('closing an absent tab cannot evict its draft or add it to reopen history', async () => {
+  const store = loadIdeStore();
+  await store.closeTab('/repo/missing.ts');
+  assert.deepEqual([...store.closedTabPaths], []);
+});
+
+it('switching during close cannot enqueue the old path in the new project or shut down its notebook', async () => {
+  const calls: string[] = [];
+  const store = loadIdeStore({ '../../lib/api/client': { api: { post: async (p: string) => calls.push(p) } } });
+  store.tabs = [{ path: '/repo/a.ipynb' }];
+  const pending = store.closeTab('/repo/a.ipynb');
+  store.target = { kind: 'local', root: '/next' };
+  store.tabs = [];
+  await pending;
+  assert.deepEqual(calls, []);
+  assert.deepEqual([...store.closedTabPaths], []);
+});
+
+it('Run and Debug cannot launch on another target after autosave or a delayed controller load', async () => {
+  for (const op of ['startRun', 'startDebug']) for (const stage of ['flush', 'load', 'none']) {
+    const launches: string[] = [];
+    const change = () => { store.target = { kind: 'ssh', root: '/repo', connection_id: 'B' }; };
+    const store = loadIdeStore({
+      '../../lib/idePreferences.svelte': { idePreferences: { current: { autoSave: true } } },
+      './store/ideLazyModules': {
+        loadRepoActionsMod: async () => ({ confirmIdeTargetProdLaunch: async () => ({ allowed: true }) }),
+        loadDebugEnvMod: async () => {
+          if (stage === 'load') change();
+          return {
+            launchIdeRun: async () => { launches.push('run'); return {}; },
+            launchDebugSession: async () => { launches.push('debug'); },
+          };
+        },
+      },
+    });
+    store.target = { kind: 'ssh', root: '/repo', connection_id: 'A' };
+    store.flushAutoSave = async () => { if (stage === 'flush') change(); };
+    await store[op]();
+    assert.deepEqual(launches, stage === 'none' ? [op === 'startRun' ? 'run' : 'debug'] : [], op + stage);
+  }
+});
+
+it('a delayed debug command cannot step another session', async () => {
+  const calls: string[] = [];
+  const store = loadIdeStore({ './store/ideLazyModules': {
+    loadDebugEnvMod: async () => ({ sendDebugAction: (host: any) => calls.push(host.activeDebug.id) }),
+  } });
+  store.activeDebug = { id: 'A' };
+  const pending = store.debugCommand('step_over');
+  store.activeDebug = { id: 'B' };
+  await pending;
+  assert.deepEqual(calls, []);
+});
+
+it('restart cannot run the old configuration in the newly selected project', async () => {
+  let started = false;
+  const store = loadIdeStore({ './store/ideRunStop': {
+    restartRun: async (_id: string, _stop: unknown, start: () => Promise<void>) => {
+      store.target = { kind: 'local', root: '/new' };
+      await start();
+    },
+  } });
+  await store.restartRun('A', async () => { started = true; });
+  assert.equal(started, false);
+});
+
+it('edits queued while the IDE controller loads cannot run on the next project, peer or debugger', async () => {
+  const calls: string[] = [];
+  const store = loadIdeStore({ './store/ideLazyModules': {
+    loadLspMod: async () => new Proxy({}, { get: (_, name) => name === 'then' ? undefined : () => { calls.push(String(name)); return false; } }),
+  } });
+  store.target = { kind: 'ssh', root: '/repo', connection_id: 'A' };
+  store.activeDebug = { id: 'A' };
+  store.collabPeerId = 'first';
+  const pending = [store.applyQuickFixEdits([]), store.applyCodeAction('a', {}), store.replaceInWorkspace('x', 'y', false), store.searchWorkspace('x'), store.fetchCodeActions('a', 1, 1),
+    store.setDebugVariable(5, 'x', 'value'), store.evaluateDebug('x'), store.expandVariables(5), store.sendCollabEdit('a', 'first')];
+  store.activeDebug = { id: 'B' };
+  store.collabPeerId = 'second';
+  store.target = { ...store.target, connection_id: 'B' };
+  await Promise.all(pending);
+  assert.deepEqual(calls, []);
 });

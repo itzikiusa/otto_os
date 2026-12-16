@@ -33,7 +33,7 @@
   // The embedded session (terminal + xterm) loads on a click on an agent.
   const SessionViewLazy = lazyComponent(() => import('../agents/SessionView.svelte'));
 
-  let { id, onback }: { id: string; onback: () => void } = $props();
+  let { id, onback }: { id: string; onback: (loopId: string) => void } = $props();
 
   let openSessionId = $state<string | null>(null);
   let sessEl = $state<HTMLElement | null>(null);
@@ -111,7 +111,7 @@
     const moved = await router.goChecked('workflows');
     if (!moved) {
       try {
-        sessionStorage.removeItem('otto:automation-draft');
+        if (sessionStorage.getItem('otto:automation-draft') === payload) sessionStorage.removeItem('otto:automation-draft');
       } catch {
         /* ignore */
       }
@@ -132,7 +132,7 @@
       return;
     }
     toasts.success('History deleted', name);
-    if (id === loopId) onback();
+    onback(loopId);
   }
   function more(): MenuItem[] {
     return loop ? [{ label: 'Delete history…', icon: 'trash', danger: true, action: () => void del() }] : [];
@@ -142,7 +142,7 @@
 <div class="detail-page">
 <PageHeader class="loop-header" title={loop?.name ?? 'Goal loop'} subtitle={loop ? (loop.config.graph ? 'Older engineering graph' : 'Older goal loop') : undefined} {more}>
   {#snippet leading()}
-    <button class="icon-btn" title="Back to older goal loops" aria-label="Back to older goal loops" onclick={onback}>
+    <button class="icon-btn" title="Back to older goal loops" aria-label="Back to older goal loops" onclick={() => onback(id)}>
       <Icon name="chevronLeft" size={14} />
     </button>
   {/snippet}

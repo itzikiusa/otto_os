@@ -39,15 +39,27 @@ export function startFields(trigger: unknown): StartField[] {
     ? (p.inputs as Input[]).filter((f) => typeof f?.key === 'string' && KEY.test(f.key as string))
     : [];
   if (declared.length) {
-    return declared.map((f) => ({
-      key: f.key as string,
-      label: typeof f.label === 'string' && f.label.trim() ? f.label.trim() : (f.key as string),
-      ...(f.required === true ? { required: true } : {}),
-      ...(f.multiline === true ? { multiline: true } : {}),
-      // Goals are a list everywhere (the chat message sends one).
-      ...(f.key === 'goals' ? { lines: true } : {}),
-      ...(typeof f.hint === 'string' && f.hint.trim() ? { hint: f.hint.trim() } : {}),
-    }));
+    const unique = new Map<string, StartField>();
+    for (const f of declared) {
+      const key = f.key as string;
+      // Result routing belongs exclusively to the destination picker.
+      if (EXTERNAL_ROUTING_KEYS.some(k => k === key)) continue;
+      const prior = unique.get(key);
+      if (prior) {
+        if (f.required === true) prior.required = true;
+        continue;
+      }
+      unique.set(key, {
+        key,
+        label: typeof f.label === 'string' && f.label.trim() ? f.label.trim() : key,
+        ...(f.required === true ? { required: true } : {}),
+        ...(f.multiline === true ? { multiline: true } : {}),
+        // Goals are a list everywhere (the chat message sends one).
+        ...(key === 'goals' ? { lines: true } : {}),
+        ...(typeof f.hint === 'string' && f.hint.trim() ? { hint: f.hint.trim() } : {}),
+      });
+    }
+    return [...unique.values()];
   }
   const fields = [...DEFAULT_FIELDS];
   const wd = typeof p.working_directory === 'string' ? p.working_directory.trim() : '';
@@ -141,7 +153,10 @@ function split(fields: readonly StartField[], input: Input, drop: (k: string) =>
 /** "Run again with these inputs": an earlier run's input on this form. */
 export function prefill(fields: readonly StartField[], input: unknown): FormState {
   const o = input && typeof input === 'object' && !Array.isArray(input) ? (input as Input) : {};
-  return split(fields, o, (k) => START_ONLY.has(k));
+  // A manual workflow can declare a business field called "name". Only
+  // chat-originated runs populate it with a sender or workflow identity.
+  const manualName = !o.trigger && !o.chat && fields.some(f => f.key === 'name');
+  return split(fields, o, k => START_ONLY.has(k) && !(manualName && k === 'name'));
 }
 
 /** The JSON field edited: every key it holds, sorted into fields and extra. */
@@ -181,13 +196,20 @@ function resolveTypedValue(raw: string, entry: TypedFieldEntry): unknown {
   return raw;
 }
 
+/** Declared keys can also be inherited object members, e.g. constructor. */
+export function fieldValue(state: FormState, key: string): string {
+  const value = state.values[key];
+  return typeof value === 'string' ? value : '';
+}
+
 /** The run input: extra keys, then the filled fields (empty ones left out),
  *  then where the result goes. External routing keys are always stripped when
  *  `sendTo` is null ("Only this page"). */
 export function buildInput(fields: readonly StartField[], state: FormState, sendTo: ChatOrigin | null = null): Input {
   const out = stripExternalRouting(state.extra);
   for (const f of fields) {
-    const raw = (state.values[f.key] ?? '').trim();
+    if (EXTERNAL_ROUTING_KEYS.some(k => k === f.key)) continue;
+    const raw = fieldValue(state, f.key).trim();
     if (!raw) {
       delete out[f.key];
       continue;
@@ -195,11 +217,11 @@ export function buildInput(fields: readonly StartField[], state: FormState, send
     if (f.lines) {
       out[f.key] = raw.split('\n').map((l) => l.trim()).filter(Boolean);
     } else {
-      const entry = state.typed?.[f.key];
+      const entry = state.typed && Object.hasOwn(state.typed, f.key) ? state.typed[f.key] : undefined;
       out[f.key] = entry ? resolveTypedValue(raw, entry) : raw;
     }
   }
-  if (typeof out.msg === 'string') out.prompt = out.msg;
+  if (typeof out.msg === 'string' && !('prompt' in out)) out.prompt = out.msg;
   if (sendTo) {
     out.result_channel = sendTo.channel;
     out.result_chat = sendTo.chat;
@@ -210,7 +232,7 @@ export function buildInput(fields: readonly StartField[], state: FormState, send
 
 /** Why Run can't start yet: a required field left empty, or a template value. */
 export function startProblem(fields: readonly StartField[], state: FormState, input: Input): string | null {
-  const missing = fields.filter((f) => f.required && !(state.values[f.key] ?? '').trim()).map((f) => f.label);
+  const missing = fields.filter((f) => f.required && !fieldValue(state, f.key).trim()).map((f) => f.label);
   if (missing.length) return `Fill in ${missing.join(', ')}.`;
   const slot = findPlaceholder(input);
   return slot ? `Replace the placeholder in “${slot}” with a real value, or remove it.` : null;

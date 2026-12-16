@@ -22,6 +22,7 @@ export function isNotKeepingUp(e: unknown): boolean {
 export interface CollabResyncHost {
   collabRoom: IdeCollabRoom | null;
   collabGuestToken: string | null;
+  collabPeerId?: string | null;
   collabIsGuest: boolean;
   sharedBuffers: Record<string, { content: string; version: number }>;
   applyDebugSnapshot?(snap: IdeDebugSessionSnapshot): void;
@@ -30,7 +31,7 @@ export interface CollabResyncHost {
 /** Re-read the room (`GET …/state`): the room, its buffers' current versions and content.
  *  Open tabs are NOT touched, so the guest's unsent text survives. */
 export async function resyncCollabRoom(host: CollabResyncHost): Promise<boolean> {
-  const room = host.collabRoom;
+  const room = host.collabRoom, peer = host.collabPeerId;
   if (!room) return false;
   try {
     const headers: Record<string, string> = {};
@@ -42,9 +43,13 @@ export async function resyncCollabRoom(host: CollabResyncHost): Promise<boolean>
       shared_buffers?: Record<string, { content: string; version: number }>;
       active_debug?: IdeDebugSessionSnapshot | null;
     };
-    if (host.collabRoom?.id !== room.id) return false; // left / switched meanwhile
+    if (host.collabRoom?.id !== room.id || host.collabPeerId !== peer) return false; // left / switched meanwhile
     if (st.room && host.collabIsGuest) host.collabRoom = st.room;
-    host.sharedBuffers = { ...host.sharedBuffers, ...(st.shared_buffers ?? {}) };
+    const buffers = { ...host.sharedBuffers };
+    for (const [path, next] of Object.entries(st.shared_buffers ?? {})) {
+      if (!buffers[path] || buffers[path].version < next.version) buffers[path] = next;
+    }
+    host.sharedBuffers = buffers;
     if (st.active_debug) host.applyDebugSnapshot?.(st.active_debug);
     return true;
   } catch {
@@ -62,16 +67,20 @@ export async function recoverRefusedEdit(
   resend: () => Promise<void>,
   wait: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
 ): Promise<boolean> {
+  const id = host.collabRoom?.id, peer = host.collabPeerId;
+  const current = () => !!id && host.collabRoom?.id === id && host.collabPeerId === peer;
   ideCollabNotices.roomSync = 'reconnecting';
   for (let i = 0; i < COLLAB_RESYNC_DELAYS_MS.length; i++) {
     await wait(COLLAB_RESYNC_DELAYS_MS[i]);
-    if (!host.collabRoom) { ideCollabNotices.roomSync = null; return false; }
+    if (!current()) { ideCollabNotices.roomSync = null; return false; }
     await resyncCollabRoom(host);
+    if (!current()) { ideCollabNotices.roomSync = null; return false; }
     try {
       await resend();
       ideCollabNotices.roomSync = null;
       return true;
     } catch (e) {
+      if (!current()) { ideCollabNotices.roomSync = null; return false; }
       if (!isNotKeepingUp(e)) break;
     }
   }

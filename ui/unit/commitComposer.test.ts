@@ -155,13 +155,14 @@ test('streamCommitDraft reports the text so far, then resolves with the draft', 
 });
 
 test('Undo restores the submitted text after leaving Changes without replacing a newer draft', async () => {
-  const c = composer({ api: { post: async () => ({ status: {} }) } });
+  const c = composer({ api: { get: async () => ({ branch: 'main' }), post: async () => ({ status: {} }) } });
+  c.activateComposer('r1', 'main');
   const message = { subject: 'feat: previous', body: 'details', draftedAt: null };
-  await c.undoCommit('r1', 'sha1', message);
+  await c.undoCommit('r1', 'sha1', message, 'main');
   assert.equal(c.readComposer('r1').subject, message.subject);
   assert.equal(c.readComposer('r1').body, 'details');
   c.writeComposer('r1', { ...message, subject: 'next' });
-  await c.undoCommit('r1', 'sha2', message);
+  await c.undoCommit('r1', 'sha2', message, 'main');
   assert.equal(c.readComposer('r1').subject, 'next');
 });
 
@@ -182,4 +183,28 @@ test('branches keep separate staged context, copies and commit ownership across 
   assert.equal(reopened.readComposer('r').subject, 'common');
   reopened.activateComposer('r', 'b');
   assert.equal(reopened.readComposer('r').subject, '');
+});
+
+test('Undo refuses a different branch even at the same commit, using an uncached checkout', async () => {
+  const writes: unknown[] = [];
+  const c = composer({ api: {
+    get: async (url: string, _: unknown, opts: { noDedupe: boolean }) =>
+      ({ branch: url.endsWith('/status?fresh=true') && opts?.noDedupe ? 'other' : 'source' }),
+    post: async (_: string, body: unknown) => { writes.push(body); return { status: {} }; },
+  } });
+  c.activateComposer('r', 'source');
+  await assert.rejects(c.undoCommit('r', 'same-sha', { subject: 'previous', body: '', draftedAt: null }, 'source'), /branch/i);
+  assert.equal(writes.length, 0);
+});
+
+test('Undo finishing after a checkout restores only the originating branch draft', async () => {
+  const c = composer({ api: {
+    get: async () => ({ branch: 'source' }),
+    post: async () => { c.activateComposer('r', 'other'); return { status: { branch: 'source' } }; },
+  } });
+  c.activateComposer('r', 'source');
+  await c.undoCommit('r', 'sha', { subject: 'previous', body: '', draftedAt: null }, 'source');
+  assert.equal(c.readComposer('r').subject, '');
+  c.activateComposer('r', 'source');
+  assert.equal(c.readComposer('r').subject, 'previous');
 });

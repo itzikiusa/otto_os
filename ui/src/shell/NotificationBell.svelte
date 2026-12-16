@@ -272,8 +272,22 @@
     return rows[i + 1] ?? rows[i - 1];
   }
 
-  async function runDismiss(ids: string[], neighbor?: Element): Promise<void> {
+  // A session can wait again under the same notice ID. A rollback or Retry
+  // belongs to the original revision, and only while it is still in the bell.
+  function noticeSelection(ids?: string[], unread = false): () => string[] {
+    const selected = ids && new Set(ids);
+    const versions = new Map(notifications.displayed
+      .filter(n => (!selected || selected.has(n.id)) && (!unread || !n.read))
+      .map(n => [n.id, n.created_at]));
+    return () => notifications.displayed
+      .filter(n => versions.get(n.id) === n.created_at && (!unread || !n.read))
+      .map(n => n.id);
+  }
+
+  async function runDismiss(selection: string[], neighbor?: Element): Promise<void> {
     actionError = null;
+    const remaining = noticeSelection(selection);
+    const ids = remaining();
     // Retry removes the alert button. Return to the same surviving row
     // immediately, without waiting for the server and moving focus again.
     void tick().then(() => {
@@ -287,10 +301,10 @@
     });
     if (ids.length > 1) await notifications.dismissMany(ids);
     else if (ids.length === 1) await notifications.dismiss(ids[0]);
-    if (ids.some((id) => notifications.notices.some((x) => x.id === id))) {
+    if (remaining().length) {
       actionError = {
-        message: ids.length > 1 ? 'Couldn’t dismiss notifications — they were restored.' : 'Couldn’t dismiss notification — it was restored.',
-        retry: () => void runDismiss(ids, neighbor),
+        message: ids.length > 1 ? 'Couldn’t dismiss all selected notifications.' : 'Couldn’t dismiss notification — it was restored.',
+        retry: () => void runDismiss(remaining(), neighbor),
       };
     }
   }
@@ -298,18 +312,17 @@
   async function runMarkRead(group?: string[], trigger?: HTMLButtonElement): Promise<void> {
     actionError = null;
     if (!group) viewedIds.clear();
-    const ids = new Set(group ?? notifications.notices.filter(n => !n.read).map(n => n.id));
-    if (!ids.size) return;
+    const remaining = noticeSelection(group, true);
+    const ids = remaining();
+    if (!ids.length) return;
     // The optimistic update removes this button. Move to the disclosure before
     // a delayed response can take focus away from a different control.
     if (trigger && trigger === document.activeElement) {
       trigger.parentElement?.querySelector<HTMLButtonElement>('.nb-group-toggle')?.focus();
     }
-    if (group) await notifications.markManyRead(group);
-    else await notifications.markAllRead();
-    if (notifications.notices.some(n => !n.read && ids.has(n.id))) {
-      const label = group ? 'group' : 'all notifications';
-      actionError = { message: `Couldn’t mark ${label} read — unread state was restored.`, retry: () => void runMarkRead(group) };
+    await notifications.markManyRead(ids);
+    if (remaining().length) {
+      actionError = { message: 'Some notifications are still unread.', retry: () => void runMarkRead(remaining()) };
     }
   }
 
@@ -363,7 +376,7 @@
         label: 'Clear all notifications…',
         icon: 'trash',
         danger: true,
-        disabled: notifications.notices.length === 0,
+        disabled: notifications.displayed.length === 0,
         action: () => void clearAll(),
       },
     ]);
@@ -372,15 +385,19 @@
   async function clearAll(): Promise<void> {
     // The confirm sheet renders under this layer — step aside first.
     close();
-    const n = notifications.notices.length;
+    // The visible list is capped. Capture the versions the person is confirming,
+    // including repeated waiting notifications that reuse an ID.
+    const confirmed = noticeSelection();
+    const count = confirmed().length;
+    if (!count) return;
     const ok = await confirmer.ask(
-      `Delete all ${plural(n, 'notification')}? This can’t be undone.`,
+      `Delete the ${plural(count, 'notification')} in this list? This can’t be undone.`,
       { title: 'Clear all notifications', confirmLabel: 'Clear all', danger: true },
     );
     if (!ok) return;
-    await notifications.clear();
-    if (notifications.notices.length > 0) {
-      toasts.error('Couldn’t clear notifications', 'Your notifications were restored. Open the bell to try again.');
+    await notifications.dismissMany(confirmed());
+    if (confirmed().length) {
+      toasts.error('Couldn’t clear all notifications', 'Some notifications remain. Open the bell to check them.');
     }
   }
 

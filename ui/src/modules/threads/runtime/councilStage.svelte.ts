@@ -82,6 +82,7 @@ class CouncilStore {
     req: Pick<CreateCouncilReq, 'prompt' | 'images' | 'usage_surface'> & { title: string; cwd: string | null },
     open: 'panes' | 'background',
     submittedSeats: readonly CouncilSeat[] = this.seats,
+    mayOpen: () => boolean = () => true,
   ): Promise<RuntimeSession[]> {
     const body: CreateCouncilReq = {
       prompt: req.prompt,
@@ -103,7 +104,7 @@ class CouncilStore {
       this.seats = [];
     }
     const ids = resp.seats.map((x) => x.id);
-    if (open === 'panes') threads.openGroup(ids);
+    if (open === 'panes' && mayOpen()) threads.openGroup(ids);
     else toasts.push('success', `Started ${ids.length} threads`, undefined, 8000, { action: { label: 'Show', run: () => this.showInThreads(ids) } });
     return resp.seats;
   }

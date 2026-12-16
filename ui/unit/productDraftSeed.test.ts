@@ -27,3 +27,35 @@ test('after the user saves, the saved text stays in the form', () => {
   const out = reseedDraft(seed('a', 'A', 'old'), { title: 'A', body: 'saved' }, seed('a', 'A', 'saved'));
   assert.deepEqual(out, { title: 'A', body: 'saved' });
 });
+
+import { deferred } from './sourceHarness.ts';
+import { componentFunctions } from './componentFunctions.ts';
+
+const file = new URL('../src/modules/product/DraftEditor.svelte', import.meta.url);
+test('undoing both fields during a pending save preserves the newer intent on reseed',async()=>{
+  const gate=deferred<void>();
+  const s=componentFunctions(file,['saveDraft','seedForm'],{
+    story:{id:'a',title:'A'},source:{body_md:'first'},seeded:seed('a','A','first'),
+    isDraft:true,draftTitle:'B',draftBody:'second',draftSaving:false,
+    product:{updateDraft:()=>gate.promise},toasts:{success(){}},tick:async()=>{},
+    untrack:(fn:()=>void)=>fn(),reseedDraft,
+  });
+  const pending=s.saveDraft();
+  s.draftTitle='A'; s.draftBody='first';
+  s.story.title='B'; s.source.body_md='second';
+  s.seedForm();
+  gate.resolve(); await pending;
+  assert.equal(s.draftTitle,'A'); assert.equal(s.draftBody,'first');
+});
+
+test('discard cannot abandon a pending draft save or an edit newer than the prompt',async()=>{
+  const gate=deferred<boolean>();
+  const s=componentFunctions(file,['approveDraftLeave'],{
+    draftSaving:true,draftDirty:false,draftTitle:'A',draftBody:'body',story:{title:'A'},
+    source:{body_md:'initial'},confirmer:{ask:()=>gate.promise},
+  });
+  assert.equal(await s.approveDraftLeave(),false);
+  s.draftSaving=false; s.draftDirty=true;
+  const pending=s.approveDraftLeave(); s.draftBody='new'; gate.resolve(true);
+  assert.equal(await pending,false); assert.equal(s.draftBody,'new');
+});

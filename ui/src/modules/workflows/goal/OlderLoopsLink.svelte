@@ -6,16 +6,14 @@
   // store loads on demand, off the Workflows first paint.
   import { router } from '../../../lib/router.svelte';
 
-  type LoopsStore = (typeof import('../../../lib/stores/loops.svelte'))['loops'];
-  let loops = $state.raw<LoopsStore | null>(null);
-  void import('../../../lib/stores/loops.svelte').then((m) => (loops = m.loops));
+  import { loops } from '../../../lib/stores/loops.svelte';
 
   let { workspaceId }: { workspaceId: string } = $props();
 
   $effect(() => {
-    if (loops && loops.listWs !== workspaceId) void loops.loadList(workspaceId);
+    if (loops.listWs !== workspaceId) void loops.loadList(workspaceId);
   });
-  const count = $derived(loops?.listWs === workspaceId ? loops.list.length : 0);
+  const count = $derived(loops.listWs === workspaceId ? loops.list.length : 0);
 </script>
 
 {#if count > 0}

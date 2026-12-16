@@ -201,3 +201,26 @@ test('Copy as INSERT can omit SQL NULL per row without shifting types or losing 
   assert.equal(sqlAdapter.buildInsert([3], { ...ctx, engine: 'mysql' }, omit), `${ref} () VALUES ();`);
   assert.equal(sqlAdapter.buildInsert([3], { ...ctx, engine: 'clickhouse' }, omit), `${ref} ("a") VALUES (DEFAULT);`);
 });
+
+test('whole-document SQL edits guard each changed value against concurrent changes', () => {
+  const { sqlAdapter } = sqlModule();
+  const ctx = { engine: 'postgres', target: { db: 'app', table: 't', pkCols: ['id'] },
+    columns: [{name:'id'}, {name:'name'}, {name:'note'}], liveRows:[[1,'a',null]], qid: String };
+  assert.equal(sqlAdapter.buildReplace(0, {name:'b', note:'new'}, ctx).sql,
+    "UPDATE app.t SET name = 'b', note = 'new' WHERE id = 1 AND name = 'a' AND note IS NULL;");
+});
+
+test('SQL documents only update or insert explicitly supplied fields', () => {
+  const { sqlAdapter } = sqlModule();
+  const ctx = { engine: 'mysql', target: { db: 'app', table: 't', pkCols: ['id'] },
+    columns: [{name:'id'}, {name:'constructor'}, {name:'note'}], liveRows:[[1,'a','b']], qid: String };
+  assert.equal(sqlAdapter.buildInsertDoc({note:'n'}, ctx), "INSERT INTO app.t (note) VALUES ('n');");
+  assert.equal(sqlAdapter.buildReplace(0,{note:'n'},ctx).sql.includes('constructor'), false);
+});
+
+test('Duplicate row uses engine defaults when every selected column regenerates', () => {
+  const { sqlAdapter } = sqlModule();
+  const ctx = { target: { db: 'app', table: 't', pkCols: ['id'] },
+    columns: [{name:'id'}], liveRows:[[1]], qid: String };
+  assert.equal(sqlAdapter.buildDuplicate(0, {...ctx, engine: 'postgres'}).sql, 'INSERT INTO app.t DEFAULT VALUES;');
+});

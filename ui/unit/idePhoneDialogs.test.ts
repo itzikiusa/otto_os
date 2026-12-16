@@ -188,6 +188,17 @@ describe('phone ⋯ rows (ideActions)', () => {
     assert.ok(tools.children.some((c) => /AI agent/.test(c.label)));
   });
 
+  it('the palette routes symbol and tree commands to the focused split tab', () => {
+    const calls: string[] = [];
+    Object.assign(ide, {
+      focusedPath: '/repo/split.go', cursorInfo: { line: 7, col: 3 },
+      openRenameModal: (p: string) => calls.push(p), findReferences: (p: string) => calls.push(p),
+      revealInProjectTree: (p: string) => calls.push(p),
+    });
+    for (const id of ['rename', 'findUsages', 'reveal']) mod.IDE_ACTIONS.find((a: { id: string }) => a.id === id).run({});
+    assert.deepEqual(calls, Array(3).fill('/repo/split.go'));
+  });
+
   it('the palette offers "Attach to process…" to root only', () => {
     const attach = mod.IDE_ACTIONS.find((a: { id: string }) => a.id === 'attachProcess');
     assert.equal(attach.when(), true);

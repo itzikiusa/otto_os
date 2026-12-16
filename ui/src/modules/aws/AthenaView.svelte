@@ -12,7 +12,7 @@
   // tab. Status is polled every 1 s while QUEUED/RUNNING.
   import { onDestroy, untrack } from 'svelte';
   import type { CompletionContext, CompletionResult } from '@codemirror/autocomplete';
-  import { aws } from '../../lib/stores/aws.svelte';
+  import { aws, type AthenaCatalog } from '../../lib/stores/aws.svelte';
   import { awsApi, isLoginRequired } from '../../lib/api/aws';
   import { api } from '../../lib/api/client';
   import { exportCsv } from '../../lib/components/exporters';
@@ -36,15 +36,9 @@
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
   import { athenaIsRead, athenaLeadKeyword } from './athena-sql';
   import {
-    appendAthenaPage,
-    buildAthenaCompletions,
-    createAthenaPages,
-    currentAthenaPage,
-    hasNextAthenaPage,
-    hasPrevAthenaPage,
-    resolveAthenaCompletion,
-    stepAthenaPage,
-    type AthenaPageState,
+    appendAthenaPage, createAthenaPages, currentAthenaPage, stepAthenaPage,
+    hasNextAthenaPage, hasPrevAthenaPage, type AthenaPageState,
+    athenaCsvRows, buildAthenaCompletions, resolveAthenaCompletion,
   } from './athenaResults';
   import type { AthenaExecution, AthenaQueryState, AthenaTable, AthenaWorkgroup, AwsAccount } from '../../lib/api/types';
 
@@ -67,7 +61,7 @@
   let treeFilter = $state('');
   let openDbs = $state<Record<string, boolean>>({});
   let openTables = $state<Record<string, boolean>>({});
-  let tablesLoading = $state<Record<string, boolean>>({});
+  let tablesLoading = $state<Record<string, number>>({});
   /** A database whose table list failed: shown inline under it, with Retry. */
   let tablesError = $state<Record<string, string>>({});
 
@@ -140,22 +134,24 @@
   let historyGeneration = 0;
   let catalogGeneration = 0;
 
-  async function loadCatalog(): Promise<void> {
+  async function loadCatalog(useCache = false): Promise<void> {
     const seq = ++catalogGeneration;
     const requestedRegion = rq;
     catLoading = true;
     try {
-      const c = await aws.loadAthenaCatalog(account.id, rq);
+      const c: AthenaCatalog = useCache && catalog ? catalog : await aws.loadAthenaCatalog(account.id, rq);
       if (seq !== catalogGeneration || requestedRegion !== rq) return;
       catError = '';
-      // A workgroup / database remembered from another region does not exist here.
-      if (workgroup && !c.workgroups.some((w) => w.name === workgroup)) workgroup = '';
-      if (database && !c.databases.includes(database)) database = '';
-      if (!workgroup && c.workgroups.length) workgroup = c.workgroups.find((w) => w.name === 'primary')?.name ?? c.workgroups[0].name;
-      if (!database && c.databases.length) database = c.databases[0];
+      // A remembered choice must also be selectable in this region.
+      const enabled = c.workgroups.filter((w) => w.state === 'ENABLED');
+      if (!enabled.some((w) => w.name === workgroup)) {
+        workgroup = enabled.find((w) => w.name === 'primary')?.name ?? enabled[0]?.name ?? '';
+      }
+      if (!c.databases.includes(database)) database = c.databases[0] ?? '';
     } catch (e) {
       if (seq !== catalogGeneration || requestedRegion !== rq) return;
       catError = awsLoadText(e);
+      if (!catalog) workgroup = database = '';
     } finally {
       if (seq === catalogGeneration && requestedRegion === rq) catLoading = false;
     }
@@ -167,26 +163,26 @@
     openDbs = { ...openDbs, [db]: open };
     if (open && !catalog?.tables[db] && !tablesLoading[db]) {
       const seq = catalogGeneration, requestedRegion = rq;
-      tablesLoading = { ...tablesLoading, [db]: true };
+      // A catalog refresh keeps the same database reads. Region switches
+      // clear the map so older completions cannot finish a newer read.
+      tablesLoading = { ...tablesLoading, [db]: seq };
       try {
         await aws.loadAthenaTables(account.id, db, requestedRegion);
-        if (seq === catalogGeneration && requestedRegion === rq && tablesError[db]) tablesError = { ...tablesError, [db]: '' };
-      } catch (e) { if (seq === catalogGeneration && requestedRegion === rq) tablesError = { ...tablesError, [db]: awsLoadText(e) }; }
-      finally { if (seq === catalogGeneration && requestedRegion === rq) tablesLoading = { ...tablesLoading, [db]: false }; }
+        if (tablesLoading[db] === seq && tablesError[db]) tablesError = { ...tablesError, [db]: '' };
+      } catch (e) {
+        if (tablesLoading[db] === seq) tablesError = { ...tablesError, [db]: awsLoadText(e) };
+      } finally {
+        if (tablesLoading[db] === seq) tablesLoading = { ...tablesLoading, [db]: 0 };
+      }
     }
   }
 
   $effect(() => {
     void rq;
     untrack(() => {
-      catalogGeneration++;
       tablesLoading = {};
       tablesError = {};
-      if (!catalog) void loadCatalog();
-      else {
-        if (!workgroup && catalog.workgroups.length) workgroup = catalog.workgroups[0].name;
-        if (!database && catalog.databases.length) database = catalog.databases[0];
-      }
+      void loadCatalog(true);
     });
   });
 
@@ -209,20 +205,19 @@
 
   // Persist the editor (debounced so typing never hits synchronous localStorage) + selectors.
   let sqlSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  $effect(() => {
-    const val = sql;
+  function flushDraft(): void {
+    if (!sqlSaveTimer) return;
+    clearTimeout(sqlSaveTimer);
+    sqlSaveTimer = null;
+    writeKey(SQL_KEY, sql);
+  }
+  function queueDraft(): void {
+    void sql;
     if (sqlSaveTimer) clearTimeout(sqlSaveTimer);
-    sqlSaveTimer = setTimeout(() => {
-      sqlSaveTimer = null;
-      writeKey(SQL_KEY, val);
-    }, 400);
-    return () => {
-      if (sqlSaveTimer) {
-        clearTimeout(sqlSaveTimer);
-        sqlSaveTimer = null;
-      }
-    };
-  });
+    sqlSaveTimer = setTimeout(flushDraft, 400);
+  }
+  // Effect cleanup runs before onDestroy. Only the next edit replaces a pending save.
+  $effect(queueDraft);
   $effect(() => {
     const wg = workgroup;
     const rg = rq;
@@ -262,7 +257,7 @@
   }
 
   async function run(): Promise<void> {
-    if (!canRun || running) return;
+    if (!canRun || running || (!catalog && catLoading)) return;
     const text = (editorSel.text.trim() || sql).trim();
     if (!text) return;
     // DDL / DML (DROP, INSERT, CTAS, ALTER, MSCK…) runs through the same call
@@ -271,6 +266,8 @@
     // on prod).
     const write = !athenaIsRead(text);
     if (write) {
+      const target = () => JSON.stringify([account.id, account.environment, account.region, rq, workgroup, database, executionGeneration]);
+      const requested = target();
       const prod = isProdEnv(account.environment);
       const ok = await confirmProd({
         env: account.environment,
@@ -282,6 +279,10 @@
         danger: true,
       });
       if (!ok || running) return;
+      if (requested !== target()) {
+        toasts.warn('Query not sent', 'The Athena target changed. Review the selection and run again.');
+        return;
+      }
     }
     const seq = ++executionGeneration;
     stopPoll();
@@ -359,6 +360,7 @@
       if (qid !== id || seq !== executionGeneration) return;
       pollFails = 0;
       statusUnknown = '';
+      resultError = null;
       qstate = s.state;
       scanned = s.stats?.data_scanned_bytes ?? 0;
       execMs = s.stats?.execution_ms ?? 0;
@@ -378,6 +380,7 @@
       if (qid !== id || seq !== executionGeneration) return;
       pollFails++;
       statusUnknown = awsLoadText(e);
+      if (!running) resultError = statusUnknown;
       if (pollFails < MAX_POLL_FAILS) schedulePoll(Math.min(30_000, 2_000 * 2 ** (pollFails - 1)));
     }
   }
@@ -416,15 +419,13 @@
     const r = result;
     if (!r || !r.rows.length) return;
     const num = currentPage?.pageNumber ?? 1;
-    exportCsv(
-      r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c.name, row[i]]))),
-      `athena-${(qid ?? 'results').slice(0, 8)}-p${num}.csv`,
-    );
+    exportCsv(athenaCsvRows(r), `athena-${(qid ?? 'results').slice(0, 8)}-p${num}.csv`);
   }
 
   function checkAgain(): void {
     pollFails = 0;
     statusUnknown = '';
+    resultError = null;
     schedulePoll(0);
   }
 
@@ -470,7 +471,9 @@
 
   /** Open a past execution: put its SQL in the editor and fetch its result. */
   async function openExecution(x: AthenaExecution): Promise<void> {
-    if (historyRegion !== rq || historyWorkgroup !== workgroup || !history.includes(x)) return;
+    const seq = executionGeneration;
+    const current = () => seq === executionGeneration && historyRegion === rq && historyWorkgroup === workgroup && history.includes(x);
+    if (!current()) return;
     // UX #82: never silently replace a starting or running billable query
     // without cancelling it first.
     if (running && x.id !== qid) {
@@ -478,11 +481,11 @@
         'A query is currently running in Athena and may continue incurring scan charges. Cancel it before opening this execution?',
         { title: 'Cancel running query?', confirmLabel: 'Cancel & open', danger: true },
       );
-      if (!ok) return;
-      if (historyRegion !== rq || historyWorkgroup !== workgroup || !history.includes(x)) return;
+      if (!ok || !current()) return;
       if (qid && (qstate === 'QUEUED' || qstate === 'RUNNING')) {
         try {
           await awsApi.athenaCancel(account.id, qid, qRegion || undefined);
+          if (!current()) return;
         } catch (e) {
           toastError('Couldn’t cancel the running query', e);
           return;
@@ -504,6 +507,8 @@
     execMs = x.execution_ms ?? 0;
     tab = 'results';
     pollN = 0;
+    pollFails = 0;
+    statusUnknown = '';
     schedulePoll(0);
   }
 
@@ -533,11 +538,7 @@
   }
 
   onDestroy(() => {
-    if (sqlSaveTimer) {
-      clearTimeout(sqlSaveTimer);
-      sqlSaveTimer = null;
-      writeKey(SQL_KEY, sql);
-    }
+    flushDraft();
     // Leaving the view cancels a still-running query: nothing would poll it,
     // and Athena bills for every byte it keeps scanning.
     if (qid && (qstate === 'QUEUED' || qstate === 'RUNNING')) {
@@ -654,11 +655,13 @@
           {/if}
         {/if}
         <button class="btn small" onclick={() => void cancel()}><Icon name="x" size={12} /> Cancel</button>
+      {:else if statusUnknown && qid && pollFails >= MAX_POLL_FAILS}
+        <button class="btn small" onclick={checkAgain}>Check again</button>
       {/if}
       <button
         class="btn primary small"
         onclick={() => void run()}
-        disabled={!canRun || running || !sql.trim()}
+        disabled={!canRun || running || (!catalog && catLoading) || !sql.trim()}
         title={canRun ? 'Run (⌘↵) — runs the selection when there is one' : 'Needs Edit on Athena'}
         data-testid="athena-run"
       >

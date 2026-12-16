@@ -92,35 +92,38 @@
       ide.replaceBufferContent(source.path, record.draftContent);
       ide.updateBuffer(source.path, record.draftContent);
     } else {
-      history?.discardIdeRecovery(source.path, record);
+      history?.discardIdeRecovery(source.historyKey ?? source.path, record);
     }
   }
 
   async function reload(skipConfirm = false): Promise<void> {
     if (reloading) return;
+    const source = tab;
+    const before = ide.getBuffer(source.path);
+    const disk = notice;
     if (!skipConfirm) {
       const ok = await confirmer.ask(`Discard your unsaved changes to ${rel} and load the version on disk?`, {
         title: 'Reload from disk', confirmLabel: 'Reload', danger: true,
       });
-      if (!ok) return;
+      if (!ok || tab !== source || notice !== disk || !ide.tabs.includes(source) || ide.getBuffer(source.path) !== before) return;
     }
     reloading = true;
     reloadError = null;
     try {
-      await ide.openFile(tab.path, { reload: true, background: true });
-      const current = ide.tabs.find((t) => t.path === tab.path);
-      if (!current || current.error) {
-        reloadError = current?.error || 'Couldn’t reload file from disk.';
+      await ide.openFile(source.path, { reload: true, background: true });
+      if (tab !== source || !ide.tabs.includes(source)) return;
+      if (source.error) {
+        reloadError = source.error;
         return;
       }
-      if (current.dirty) {
+      if (source.dirty) {
         reloadError = 'Reload did not replace unsaved edits.';
         return;
       }
-      ide.replaceBufferContent(tab.path, current.content);
+      ide.replaceBufferContent(source.path, source.content);
       ideDiskChange.forget(tab.path, conflicts());
     } catch (e) {
-      reloadError = loadErrorText(e);
+      if (tab === source) reloadError = loadErrorText(e);
     } finally {
       reloading = false;
     }

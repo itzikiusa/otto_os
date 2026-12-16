@@ -1,7 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
 import { bootWriteIde, openTreeFile } from './ide-write-fixtures';
 
-// Returning to the IDE mounts a new editor. It used to start from placeholder gutters and then
+// The IDE stays mounted across page switches. Reopening a closed file mounts a fresh editor.
+// An editor used to start from placeholder gutters and then
 // reconfigure the full IDE extension set, the theme and every prop a microtask later: two
 // configuration rebuilds per mount, ~20 ms of the WebKit page transition, and each mount added
 // a new copy of a theme's rules to the page. A new editor now starts with its final configuration.
@@ -26,7 +27,7 @@ async function countUpdates(page: Page): Promise<void> {
   });
 }
 
-test('returning to the IDE mounts the editor without reconfiguring it', async ({ page }) => {
+test('returning to the IDE and reopening a file avoid redundant reconfiguration', async ({ page }) => {
   test.setTimeout(90_000);
   await page.setViewportSize({ width: 1440, height: 900 });
   await bootWriteIde(page);
@@ -34,10 +35,14 @@ test('returning to the IDE mounts the editor without reconfiguring it', async ({
   const area = page.locator('.ide-editor-area');
   await expect(area.locator('[class*="cm-syn-"]').first()).toBeVisible({ timeout: 15_000 });
   const leaveAndReturn = async (): Promise<void> => {
+    const editor = await area.locator('.cm-editor').elementHandle();
     await page.evaluate(() => { location.hash = '#/home'; });
-    await expect(area).toHaveCount(0);
+    await expect(page.getByRole('region', { name: 'Home dashboard' })).toBeVisible();
+    await expect(area).toBeHidden();
     await page.evaluate(() => { (window as unknown as { __cmReconf: number }).__cmReconf = 0; location.hash = '#/ide'; });
     await expect(area.locator('.cm-line').first()).toBeVisible({ timeout: 15_000 });
+    expect(await editor.evaluate(el => el.isConnected)).toBe(true);
+    await editor.dispose();
     await page.waitForTimeout(1000); // ui-guards: allow (proves nothing reconfigures after the mount)
   };
   await leaveAndReturn(); // Home's own styles load on its first visit
@@ -45,6 +50,15 @@ test('returning to the IDE mounts the editor without reconfiguring it', async ({
   await countUpdates(page);
   await leaveAndReturn();
 
+  expect(await page.evaluate(() => (window as unknown as { __cmReconf: number }).__cmReconf)).toBe(0);
+  // Exercise a real teardown too. The shell deliberately parks the IDE on Home.
+  const readme = page.getByRole('button', { name: 'Close README.md', exact: true });
+  if (await readme.isVisible()) await readme.click();
+  await page.getByRole('button', { name: 'Close main.go', exact: true }).click();
+  await expect(area.locator('.cm-content')).toHaveCount(0);
+  await page.evaluate(() => { (window as unknown as { __cmReconf: number }).__cmReconf = 0; });
+  await openTreeFile(page, 'cmd/main.go');
+  await expect(area.locator('[class*="cm-syn-"]').first()).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { __cmReconf: number }).__cmReconf)).toBe(0);
   // No editor theme is built anew per mount: the stylesheet the page matches against stays put.
   expect(await cssRules(page)).toBe(rules);

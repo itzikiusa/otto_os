@@ -80,3 +80,13 @@ test('#/canvas: a board without an up-to-date Hall copy opens in the Canvas edit
   assert.match(legacyEditorNote({ id: 'A', adopted: false, behind: 'with its images it is 31 MB, over the 25 MB a design can hold' }), /behind \(with its images it is 31 MB/);
   assert.match(legacyEditorNote('unavailable'), /can’t show this board/);
 });
+
+test('restoring the latest source change clears the banner without resurfacing an older sync', () => {
+  const a = {source_kind:'canvas_scene',meta:{adopted:true}} as never;
+  const older = v(2,'variant/sync-a/1','sync'), latest = v(3,'variant/sync-b/1','sync');
+  const restore = v(4,'main','restore',{provenance:{restored_from:'v3'}});
+  assert.equal(pendingSourceVersion([restore,latest,older] as never[], a),null);
+  const accepted = v(4,'main','named',{provenance:{accepted_variant:{version_id:'v3'}}});
+  assert.equal(pendingSourceVersion([accepted,latest,older] as never[], a),null);
+  assert.equal(pendingSourceVersion([v(5,'variant/sync-c/1','sync'),restore,latest,older] as never[],a)?.id,'v5');
+});

@@ -4,6 +4,7 @@
   // why it isn't active (another app holds it, a clash). Shared by the
   // Settings pages that own a global shortcut (shortcuts.rs).
   import { announceShown } from '../../lib/announce.svelte';
+  import { tick } from 'svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
   import { loadErrorText } from '../../lib/loadError';
   import { shortcuts, type ShortcutBinding } from '../../lib/desktop';
@@ -23,9 +24,14 @@
   let recording = $state(false);
   let changeBtn = $state<HTMLButtonElement | null>(null);
 
-  function stopRecording(returnFocus = false): void {
+  async function restoreFocus(): Promise<void> {
+    await tick();
+    if (document.activeElement === document.body) changeBtn?.focus();
+  }
+
+  function stopRecording(): void {
     recording = false;
-    if (returnFocus) queueMicrotask(() => changeBtn?.focus());
+    void restoreFocus();
   }
 
   $effect(() => {
@@ -63,13 +69,13 @@
     e.preventDefault();
     e.stopPropagation();
     if (e.key === 'Escape') {
-      stopRecording(true);
+      stopRecording();
       return;
     }
     const next = chordFromKey(e);
     if (!next) return;
-    stopRecording(true);
-    void setChord(next);
+    recording = false;
+    void setChord(next).then(restoreFocus);
   }
 
   function onRecorderFocusOut(e: FocusEvent): void {
@@ -98,7 +104,7 @@
           placeholder="Press keys… (Esc cancels)"
           onkeydown={onRecordKey}
         />
-        <button type="button" class="btn small ghost" onclick={() => stopRecording(true)}>Cancel</button>
+        <button type="button" class="btn small ghost" onclick={() => stopRecording()}>Cancel</button>
       </div>
     {:else if chord}
       <kbd class="chord" title={chord.accel || 'No shortcut'}>{chord.accel ? prettyChord(chord.accel) : 'Off'}</kbd>

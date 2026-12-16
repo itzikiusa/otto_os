@@ -61,7 +61,7 @@
   let wtProgress = $state<string | null>(null);
   let wtError = $state<string | null>(null);
   let liveDraft = $state('');
-  let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string): void } | null>(null);
+  let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string, restoreFrom?: string): void } | null>(null);
   // Thread Flows: the preset strip (lazy). While a preset is picked, send starts the flow.
   const FlowBar = lazyComponent(() => import('./flows/FlowPresetBar.svelte'));
   let flowBar: FlowBarHandle | null = null;
@@ -186,8 +186,18 @@
     wtProgress = null;
   }
 
+  async function suggestWorktree(): Promise<void> {
+    const r = repo;
+    if (!r) return;
+    const key = stageDraftKey;
+    const base = await worktreeBase(r);
+    if (stageDraftKey === key && repo?.id === r.id && !newWt) chooseNewWorktree(r, base);
+  }
+
   function chooseNewWorktree(r: Repo, base: string | null): void {
     newWt = { repo: r, base, branch: null };
+    pendingSetup = null;
+    wtProgress = null;
     wtError = null;
   }
 
@@ -197,6 +207,7 @@
     let initial = wt.branch;
     if (!initial) {
       const taken = await takenBranches(wt.repo).catch(() => ({ branches: [] as string[], base: null }));
+      if (wt !== newWt) return;
       initial = worktreeBranch({ prompt: composer?.draftText() ?? '', branches: taken.branches, defaultBranch: taken.base ?? wt.base, now: new Date() });
     }
     const name = await confirmer.promptText(`The new worktree’s branch${wt.base ? `, from ${wt.base}` : ''}. It is made when you send.`, {
@@ -212,36 +223,40 @@
    *  only the setup ("Start without setup" skips it); the message stays. */
   let pendingSetup = $state<{ of: NonNullable<typeof newWt>; path: string; branch: string | null; name: string; skip?: boolean } | null>(null);
 
-  /** Make the chosen new worktree (and run the repo's setup in it); its path,
-   *  or null (the error is shown). */
-  async function makeWorktree(req: StartLaunch, launchWs: string): Promise<string | null> {
+  /** Keep creation and setup on the submitted repo. Apply progress, retry
+   *  state and the new draft key only to the matching project selection. */
+  async function makeWorktree(req: StartLaunch, launchWs: string): Promise<{ path: string; draftKey: string | null } | null> {
     const wt = newWt!;
+    const current = () => newWt === wt && targetWs === launchWs;
+    const progress = (line: string | null) => { if (current()) wtProgress = line; };
     wtError = null;
     try {
-      if (pendingSetup?.of !== wt) {
-        wtProgress = 'Naming the branch…';
+      let ps = pendingSetup;
+      if (ps?.of !== wt) {
+        progress('Naming the branch…');
         const taken = await takenBranches(wt.repo);
         const name = wt.branch ?? worktreeBranch({ prompt: req.withPrompt ? req.titleSeed : '', branches: taken.branches, defaultBranch: taken.base ?? wt.base, now: new Date() });
-        wtProgress = `Creating worktree ${name}${wt.base ? ` from ${wt.base}` : ''}…`;
+        progress(`Creating worktree ${name}${wt.base ? ` from ${wt.base}` : ''}…`);
         const w = await createWorktree(wt.repo, name, wt.base);
         const note = preparedNote(w.prepared);
         if (note) toasts.info('Worktree made', note);
-        pendingSetup = { of: wt, path: w.path, branch: w.branch, name: w.prepared?.setup ?? '' };
+        ps = { of: wt, path: w.path, branch: w.branch, name: w.prepared?.setup ?? '' };
+        if (current()) pendingSetup = ps;
       }
-      const ps = pendingSetup!;
       if (ps.name && !ps.skip) {
-        wtProgress = `Setting up: ${ps.name}…`;
-        const r = await runWorktreeSetup(wt.repo, ps.path, (line) => (wtProgress = `Setting up: ${ps.name} · ${line}`));
+        progress(`Setting up: ${ps.name}…`);
+        const r = await runWorktreeSetup(wt.repo, ps.path, (line) => progress(`Setting up: ${ps.name} · ${line}`));
         if (!r.ok) throw new Error(setupFailure(r));
       }
-      pendingSetup = null;
-      if (targetWs === launchWs) pickWorktree(ps.path, ps.branch, wt.repo);
-      return ps.path;
+      if (!current()) return { path: ps.path, draftKey: null };
+      pickWorktree(ps.path, ps.branch, wt.repo);
+      return { path: ps.path, draftKey: stageDraftKey };
     } catch (e) {
-      wtError = loadErrorText(e);
+      if (current()) wtError = loadErrorText(e);
+      else toastError('Couldn’t prepare the worktree', e);
       return null;
     } finally {
-      wtProgress = null;
+      progress(null);
     }
   }
 
@@ -322,20 +337,23 @@
     const launchWs = targetWs;
     const launchScratch = scratchActive;
     const submittedDraftKey = stageDraftKey;
+    const submittedComposer = composer;
+    let launchKey: string | null = submittedDraftKey;
+    const current = () => composer === submittedComposer && targetWs === launchWs && stageDraftKey === launchKey;
     const submittedSeats = req.council ? council.seats : undefined;
     // A picked flow preset takes this send (composer Enter and its own Launch alike).
     // Capture its workspace, preset, and quick overrides BEFORE any await so
     // switching workspaces during worktree/folder checks cannot retarget the flow.
     const flow = flowBar?.active() && req.withPrompt ? flowBar : null;
-    const runFlow = flow ? (flow.prepare ? flow.prepare(req.message, launchWs, req.attachments) : flow.check(req.message) ? (d: string) => flow.launch(req.message, d, req.attachments) : null) : null;
+    const runFlow = flow ? (flow.prepare ? flow.prepare(req.message, launchWs, req.attachments, current) : flow.check(req.message) ? (d: string) => flow.launch(req.message, d, req.attachments) : null) : null;
     if (flow && !runFlow) return false;
     // A made worktree moves the stage onto it (its own draft: an empty box),
     // so a start that fails after that puts the prompt back — never lost.
     const text = composer?.draftText() ?? '';
     const keep = (): false => {
-      if (text && targetWs === launchWs && composer && !composer.draftText().trim()) {
-        composer.setDraft(text);
-        if (stageDraftKey !== submittedDraftKey) saveTransientComposerDraft(submittedDraftKey, '');
+      if (current() && launchKey !== submittedDraftKey && composer && !composer.draftText()) {
+        composer.setDraft(text, submittedDraftKey);
+        saveTransientComposerDraft(submittedDraftKey, '', text);
       }
       return false;
     };
@@ -345,19 +363,20 @@
     if (newWt) {
       const made = await makeWorktree(req, launchWs);
       if (!made) return false;
-      dir = made;
+      dir = made.path;
+      launchKey = made.draftKey;
     }
     if (dir !== '') {
-      cwdError = '';
+      if (current()) cwdError = '';
       const check = await checkFolder(dir, (url) => api.get(url));
       if (!check.ok) {
-        if (targetWs === launchWs) cwdError = check.message;
+        if (current()) cwdError = check.message;
         return keep();
       }
     }
     if (runFlow) {
       if (!(await runFlow(dir))) return keep();
-      started(launchWs, launchScratch, dir);
+      started(launchWs, launchScratch, dir, current());
       return true;
     }
     // A foreground council may already have unmounted the stage by the
@@ -375,7 +394,7 @@
       const title = placeholderTitle(req.titleSeed, `${harnessLabel(provider)} thread`);
       const opts = { scratch: launchScratch };
       const created = req.council
-        ? (await council.start(launchWs, { prompt: firstMsg, title, cwd: dir || null }, req.background ? 'background' : 'panes', submittedSeats))[0]
+        ? (await council.start(launchWs, { prompt: firstMsg, title, cwd: dir || null }, req.background ? 'background' : 'panes', submittedSeats, current))[0]
         : req.runtime && isRuntimeProvider(provider, auth.meta)
           ? await runtimeThreads.start(launchWs, {
               provider,
@@ -398,9 +417,12 @@
               ? await ws.openSessionWithPrompt({ provider, title, cwd: dir || null, prompt: firstMsg, meta }, opts)
               : await ws.createSessionQuiet({ kind: 'agent', provider, title, cwd: dir || null, meta }, opts);
       if (firstMsg && !req.runtime && !req.council) transcript.recordOptimisticPrompt(created.id, firstMsg);
-      started(launchWs, launchScratch, dir);
-      if (openInBeside && threads.paneIds.length > 0 && !req.council) threads.openBeside(created.id);
-      else if (!req.council) threads.selectThread(created.id);
+      const here = current();
+      started(launchWs, launchScratch, dir, here);
+      if (here && !req.council) {
+        if (openInBeside && threads.paneIds.length > 0) threads.openBeside(created.id);
+        else threads.selectThread(created.id);
+      }
       if (draftMoved && !req.raw) saveTransientComposerDraft(submittedDraftKey, '', text);
       return true;
     } catch (e) {
@@ -410,7 +432,11 @@
   }
 
   /** A thread or flow started from `dir`: the seeded folder is used up and the project remembered. */
-  function started(launchWs: string, launchScratch: boolean, dir: string): void {
+  function started(launchWs: string, launchScratch: boolean, dir: string, here: boolean): void {
+    if (!here) {
+      if (targetWs !== launchWs) threadsChrome.rememberProject(launchWs, dir || null);
+      return;
+    }
     if (!threads.draftWorkspaceId || threads.draftWorkspaceId === launchWs) {
       threads.draftCwd = null;
       threads.draftWorkspaceId = null;
@@ -519,7 +545,7 @@
         {/if}
         {#if busyHere.length > 0 && !newWt}
           <p class="nt-note" data-testid="new-thread-same-checkout">
-            {busyHere.length === 1 ? 'Another thread is' : `${busyHere.length} threads are`} working in this {repo ? 'checkout' : 'folder'}{#if repo}{' · '}<button type="button" class="nt-link" onclick={() => { const r = repo; if (r) void worktreeBase(r).then((b) => chooseNewWorktree(r, b)); }}>Use a new worktree</button>{/if}
+            {busyHere.length === 1 ? 'Another thread is' : `${busyHere.length} threads are`} working in this {repo ? 'checkout' : 'folder'}{#if repo}{' · '}<button type="button" class="nt-link" onclick={suggestWorktree}>Use a new worktree</button>{/if}
           </p>
         {/if}
       {/snippet}

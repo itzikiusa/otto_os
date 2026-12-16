@@ -77,7 +77,8 @@
   }
   $effect(() => () => cancelAnimationFrame(pinFrame));
 
-  $effect(() => {
+  $effect(trackScroll);
+  function trackScroll(): (() => void) | undefined {
     const el = scroller;
     const sid = sessionId;
     if (!el) return;
@@ -89,33 +90,11 @@
     // keep `pendingRestore` armed until ResizeObserver sees real scrollable height.
     let pendingRestore: 'bottom' | number | null =
       savedState === null || savedState.atBottom ? 'bottom' : savedState.scrollTop;
-    let hasValidScroll = savedState !== null;
-    let lastValidTop = savedState?.scrollTop ?? 0;
-    let lastValidAtBottom = savedState?.atBottom ?? true;
 
-    let saveTimer = 0;
-    const scheduleSave = (top: number, pinned: boolean): void => {
-      if (!sid) return;
-      lastValidTop = top;
-      lastValidAtBottom = pinned;
-      hasValidScroll = true;
-      if (saveTimer) clearTimeout(saveTimer);
-      saveTimer = window.setTimeout(() => {
-        saveTimer = 0;
-        runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom, scope, anchor);
-      }, 250);
-    };
-    const flushSave = (): void => {
-      if (saveTimer) {
-        clearTimeout(saveTimer);
-        saveTimer = 0;
-      }
-      if (!sid) return;
-      if (el.isConnected && el.clientHeight > 0 && el.scrollHeight > el.clientHeight && pendingRestore === null) {
-        runtimeViews.saveScroll(sid, el.scrollTop, untrack(() => atBottom), scope, anchor);
-      } else if (hasValidScroll) {
-        runtimeViews.saveScroll(sid, lastValidTop, lastValidAtBottom, scope, anchor);
-      }
+    // A kept-alive pane is hidden, not destroyed, on navigation. Another
+    // surface may need this position in the same frame. The store is RAM-only.
+    const savePosition = (top: number, pinned: boolean): void => {
+      if (sid) untrack(() => runtimeViews.saveScroll(sid, top, pinned, scope, anchor));
     };
 
     const applyPendingRestore = (): boolean => {
@@ -137,7 +116,7 @@
         // Keep armed if content is still expanding toward a deeper saved offset.
         if (maxTop >= pendingRestore) pendingRestore = null;
       }
-      scheduleSave(el.scrollTop, untrack(() => atBottom));
+      savePosition(el.scrollTop, untrack(() => atBottom));
       return true;
     };
 
@@ -222,7 +201,7 @@
       // delivers its scroll event. That echo isn't a step back toward the end,
       // even inside END_BAND on the first few pixels of a trackpad gesture.
       if (!atBottom && anchor && el.scrollTop === lastTop && gap >= 1) {
-        scheduleSave(lastTop, false);
+        savePosition(lastTop, false);
         return;
       }
       const up = didScrollUpByUser(el.scrollTop, lastTop, el.scrollHeight, lastScrollHeight);
@@ -233,7 +212,7 @@
       anchor = atBottom ? null : captureReadingAnchor(el);
       if (gap < END_BAND) unseen = 0;
       if (el.scrollHeight > el.clientHeight) {
-        scheduleSave(el.scrollTop, atBottom);
+        savePosition(el.scrollTop, atBottom);
       }
     };
     // Compositor input can land after scroll dispatch and before ResizeObserver
@@ -271,7 +250,7 @@
         const nextTop = Math.max(0, sh - ch);
         lastTop = nextTop;
         pinNextFrame();
-        if (sh > ch) scheduleSave(nextTop, true);
+        if (sh > ch) savePosition(nextTop, true);
       }
     });
     grown.observe(el);
@@ -303,7 +282,9 @@
     window.addEventListener('pointercancel', endDrag, opts);
     el.addEventListener('keydown', keys);
     return () => {
-      flushSave();
+      if (el.isConnected && el.clientHeight > 0 && el.scrollHeight > el.clientHeight && pendingRestore === null) {
+        savePosition(el.scrollTop, untrack(() => atBottom));
+      }
       cancelRestore();
       consumePendingScroll = () => {};
       grown.disconnect();
@@ -315,7 +296,7 @@
       window.removeEventListener('pointercancel', endDrag);
       el.removeEventListener('keydown', keys);
     };
-  });
+  }
 
   // New events: follow when pinned, else count them for the pill
   // (read untracked — `unseen += 1` here would re-trigger this effect).
@@ -328,6 +309,7 @@
   function jump(): void {
     cancelRestore();
     pin();
+    anchor = null;
     atBottom = true;
     unseen = 0;
     if (scroller) {

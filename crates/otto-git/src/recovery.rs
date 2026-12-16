@@ -311,17 +311,14 @@ impl LocalGit {
                 "the plan must contain every previewed commit exactly once".into(),
             ));
         }
-        if matches!(
-            plan.commits[0].action,
-            RebaseAction::Squash | RebaseAction::Fixup
-        ) {
-            return Err(Error::Invalid(
-                "the first commit cannot squash into a previous commit".into(),
-            ));
-        }
-        if plan.commits.iter().all(|c| c.action == RebaseAction::Drop) {
+        let Some(first) = plan.commits.iter().find(|c| c.action != RebaseAction::Drop) else {
             return Err(Error::Invalid(
                 "the plan must keep at least one commit".into(),
+            ));
+        };
+        if matches!(first.action, RebaseAction::Squash | RebaseAction::Fixup) {
+            return Err(Error::Invalid(
+                "the first kept commit must be pick or edit".into(),
             ));
         }
         // Only validated SHA/action pairs enter the todo, never editable subjects
@@ -862,6 +859,22 @@ mod tests {
         assert!(!d.join("file2").exists());
         assert!(d.join("file4").exists());
         assert!(local.op_in_progress().await.is_none());
+    }
+    #[tokio::test]
+    async fn rebase_plan_rejects_fold_after_dropped_prefix_before_starting_git() {
+        let (dir, local) = fixture();
+        let mut plan = local.interactive_plan("HEAD~4").await.unwrap();
+        plan.commits[0].action = RebaseAction::Drop;
+        plan.commits[1].action = RebaseAction::Drop;
+        for action in [RebaseAction::Squash, RebaseAction::Fixup] {
+            plan.commits[2].action = action;
+            assert!(matches!(
+                local.start_interactive_rebase(plan.clone()).await,
+                Err(Error::Invalid(_))
+            ));
+            assert!(local.op_in_progress().await.is_none());
+            assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]), plan.head_sha);
+        }
     }
     #[tokio::test]
     async fn rebase_plan_fixup_folds_a_commit_and_keeps_the_previous_message() {

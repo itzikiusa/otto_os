@@ -896,14 +896,16 @@ fn ts_key(ts: &str) -> f64 {
 
 /// `ts` as RFC 3339 UTC (empty for a malformed one).
 pub fn ts_time(ts: &str) -> String {
-    let (secs, micros) = split_ts(ts).unwrap_or((0, 0));
+    let Some((secs, micros)) = split_ts(ts) else {
+        return String::new();
+    };
     Utc.timestamp_opt(secs, (micros * 1000) as u32)
         .single()
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .unwrap_or_default()
 }
 
-fn split_ts(ts: &str) -> Option<(i64, u64)> {
+pub(crate) fn split_ts(ts: &str) -> Option<(i64, u64)> {
     let (s, frac) = ts.trim().split_once('.').unwrap_or((ts.trim(), ""));
     let secs: i64 = s.parse().ok()?;
     if frac.len() > 6 || !frac.chars().all(|c| c.is_ascii_digit()) {
@@ -948,17 +950,25 @@ pub fn parse_when(s: &str, now: DateTime<Utc>) -> Result<String, String> {
     };
     if let Some(unit) = s.chars().last().filter(|c| "mhdw".contains(*c)) {
         let n: i64 = s[..s.len() - 1].trim().parse().map_err(|_| bad())?;
-        let mins = match unit {
-            'm' => n,
-            'h' => n * 60,
-            'd' => n * 1440,
-            _ => n * 10080,
-        };
+        let mins = n.saturating_mul(match unit {
+            'm' => 1,
+            'h' => 60,
+            'd' => 1440,
+            _ => 10080,
+        });
         let at = now - chrono::Duration::minutes(mins.clamp(0, 366 * 1440));
-        return Ok(format!("{}.000000", at.timestamp()));
+        return Ok(format!(
+            "{}.{:06}",
+            at.timestamp(),
+            at.timestamp_subsec_micros()
+        ));
     }
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Ok(format!("{}.000000", t.timestamp()));
+        return Ok(format!(
+            "{}.{:06}",
+            t.timestamp(),
+            t.timestamp_subsec_micros()
+        ));
     }
     if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         let t = d.and_hms_opt(0, 0, 0).ok_or_else(bad)?.and_utc();

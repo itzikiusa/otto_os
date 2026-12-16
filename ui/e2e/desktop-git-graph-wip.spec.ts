@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { expectFullyInViewport, openPage } from './helpers';
@@ -185,4 +185,73 @@ test('selecting a file in a LARGE changeset shows its diff immediately', async (
   await expectFullyInViewport(page, head, 'per-file diff header');
   // An untracked file renders as an all-added diff, not "No textual diff".
   await expect(panel.locator('.wp-diff')).toContainText('bulk 1');
+});
+
+test('discard a whole untracked folder from Included and undo it', async ({ page }) => {
+  const name = 'e2e-wip-discard-folders';
+  const dir = tempDir('otto-e2e-discard-');
+  const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+  git('init', '-q');
+  git('config', 'user.email', 'e2e@otto.local');
+  git('config', 'user.name', 'E2E');
+  git('config', 'commit.gpgsign', 'false');
+  mkdirSync(join(dir, '.github/hooks'), { recursive: true });
+  writeFileSync(join(dir, '.github/tracked'), 'base\n');
+  writeFileSync(join(dir, '.gitignore'), '*.ignored\n');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  const hook = join(dir, '.github/hooks/impeccable.json');
+  const ignored = join(dir, '.github/hooks/local.ignored');
+  const sibling = join(dir, '.impeccable/surfaces/example.md');
+  mkdirSync(join(dir, '.impeccable/surfaces'), { recursive: true });
+  writeFileSync(hook, '{}\n');
+  writeFileSync(ignored, 'private');
+  writeFileSync(sibling, 'leave me\n');
+  const { ctx, base } = await apiCtx();
+  const wsId = await seedWorkspace(ctx, base);
+  const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/repos`, { data: { path: dir, name } });
+  expect(r.ok()).toBe(true);
+  await ctx.dispose();
+
+  await openRepo(page, name);
+  await page.locator('.wip-row').click();
+  const panel = page.locator('.wip-panel');
+  const discard = panel.getByRole('button', { name: 'Discard .github/hooks/', exact: true });
+  await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+2\s*−0/);
+  await panel.locator('.wp-file').filter({ hasText: 'hooks/' }).hover();
+  await discard.click();
+  const response = page.waitForResponse(r => r.url().endsWith('/discard') && r.request().method() === 'POST');
+  await page.getByRole('dialog').getByRole('button', { name: 'Discard', exact: true }).click();
+  const result = await response;
+  expect(result.status(), await result.text()).toBe(200);
+  expect(await result.json()).toMatchObject({ backup_stash: expect.any(String) });
+  await expect(discard).toHaveCount(0);
+  await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+1\s*−0/);
+  expect(existsSync(hook)).toBe(false);
+  expect(readFileSync(ignored, 'utf8')).toBe('private');
+  expect(readFileSync(sibling, 'utf8')).toBe('leave me\n');
+  await page.locator('.toast-action', { hasText: 'Undo' }).click();
+  await expect(discard).toBeAttached();
+  expect(readFileSync(hook, 'utf8')).toBe('{}\n');
+  expect(git('diff', '--cached', '--name-only')).toBe('');
+
+  const bulk = panel.getByRole('button', { name: 'Discard all included changes…' });
+  const dialog = page.getByRole('dialog');
+  await bulk.click();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  expect(existsSync(hook) && existsSync(sibling)).toBe(true);
+  await bulk.click();
+  await dialog.getByRole('button', { name: 'Discard', exact: true }).click();
+  await expect.poll(() => existsSync(hook) || existsSync(sibling)).toBe(false);
+  expect(readFileSync(ignored, 'utf8')).toBe('private');
+  await page.locator('.toast-action', { hasText: 'Undo' }).click();
+  // A clean tree closes the detail pane. Undo from that unmounted
+  // panel must repopulate the original repository's WIP row.
+  await expect(page.locator('.wip-row')).toContainText('2 paths changed');
+  await page.locator('.wip-row').click();
+  await expect(discard).toBeAttached();
+  await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+2\s*−0/);
+  expect(readFileSync(sibling, 'utf8')).toBe('leave me\n');
+  expect(readFileSync(hook, 'utf8')).toBe('{}\n');
+  expect(git('diff', '--cached', '--name-only')).toBe('');
 });

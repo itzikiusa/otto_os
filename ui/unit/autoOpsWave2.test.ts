@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { nextEdgeId, computeFitTransform } from '../src/modules/workflows/canvasGeometry.ts';
-import { nextForOnce } from '../src/modules/personal-agents/cadence.ts';
+import { intervalProblem, nextForOnce } from '../src/modules/personal-agents/cadence.ts';
 
 test('S-51: nextEdgeId avoids collisions after deletions and computeFitTransform bounds nodes', () => {
   const existing = [{ id: 'e-a-b-1' }, { id: 'e-a-b-2' }];
@@ -41,7 +41,7 @@ test('S-52: nextForOnce parses wall time in a timezone and RoutineForm validates
     {
       busy: false,
       error: '',
-      repeats: 'interval',
+      repeats: 'interval', intervalProblem,
       days: [1],
       at: '09:00',
       tz: 'UTC',

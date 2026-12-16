@@ -72,6 +72,8 @@
   // the one those rows describe; a move re-runs the probes. The fresh read's
   // state also tells a PR merged or closed meanwhile (G-357).
   let liveHead = $state<string | null>(null);
+  let liveDetail = $state.raw<PrDetail | null>(null);
+  const detail = $derived(liveDetail ?? pr);
   let liveState = $state<string | null>(null);
   let headLoading = $state(true);
   let headMoves = 0;
@@ -84,14 +86,19 @@
   async function probe(id: string, n: number, alive: () => boolean): Promise<void> {
     headLoading = checksLoading = readinessLoading = true;
     checksError = readinessError = false;
+    // Retry can change the destination, blockers and unseen commit set.
+    mergeAnyway = ackUnseen = false;
+    unseenCommits = null;
     // Unreadable: fall back to the parent's head — the daemon still refuses a
     // merge whose head moved, so this can only fail closed.
-    const head = () => api.get<PrDetail>(`/repos/${id}/prs/${n}`).then((r) => r, () => null);
+    const head = () => api.get<PrDetail>(`/repos/${id}/prs/${n}?fresh=true`, undefined, { noDedupe: true }).then((r) => r, () => null);
     const before = await head();
+    if (!alive()) return;
     const [c, r] = await Promise.allSettled([
-      api.get<PrChecksResp>(`/repos/${id}/prs/${n}/checks`),
-      api.get<PrReadiness>(`/repos/${id}/prs/${n}/readiness`),
+      api.get<PrChecksResp>(`/repos/${id}/prs/${n}/checks`, undefined, { noDedupe: true }),
+      api.get<PrReadiness>(`/repos/${id}/prs/${n}/readiness`, undefined, { noDedupe: true }),
     ]);
+    if (!alive()) return;
     const after = await head();
     if (!alive()) return;
     checks = c.status === 'fulfilled' ? c.value : null;
@@ -100,7 +107,8 @@
     readinessError = r.status === 'rejected';
     checksLoading = readinessLoading = false;
     liveState = after?.state ?? null;
-    const moved = (before?.head_sha ?? null) !== (after?.head_sha ?? null);
+    const moved = (before?.head_sha ?? null) !== (after?.head_sha ?? null)
+      || before?.target_branch !== after?.target_branch || before?.source_branch !== after?.source_branch;
     if (moved && headMoves++ < 2) {
       probeTick++;
       return;
@@ -111,6 +119,7 @@
       checks = null;
       checksError = true;
     } else headMoves = 0;
+    liveDetail = after;
     liveHead = after?.head_sha ?? null;
     headLoading = false;
   }
@@ -136,7 +145,7 @@
   });
 
   const blockers = $derived(readiness?.review?.unresolved_blocker_count ?? 0);
-  const mergeable = $derived(readiness?.mergeable ?? pr.mergeable ?? null);
+  const mergeable = $derived(readiness?.mergeable ?? detail.mergeable ?? null);
 
   // What argues against merging. Empty ⇒ Merge is enabled outright.
   const reasons = $derived(mergeReasons());
@@ -153,7 +162,7 @@
       blockers > 0 ? plural(blockers, 'blocker finding') : null,
       checksError || readinessError || checks?.ci.state === 'unknown' ? 'Unable to verify CI / readiness' : null,
       // The forge's own merge checks + open tasks (CI ones are the row above).
-      ...mergeCheckReasons(pr),
+      ...mergeCheckReasons(detail),
     ].filter((r): r is string => r !== null);
   }
   const loading = $derived(checksLoading || readinessLoading || headLoading);
@@ -242,10 +251,10 @@
   <div class="body">
     <div class="prline">
       <span class="dim">#{number}</span>
-      <span class="ptitle">{pr.title}</span>
+      <span class="ptitle">{detail.title}</span>
     </div>
     <div class="flow mono dim">
-      {pr.source_branch} <span class="dir-arrow">→</span> {pr.target_branch}
+      {detail.source_branch} <span class="dir-arrow">→</span> {detail.target_branch}
       {#if pinSha}<span title="The merge is pinned to this head commit">· at {pinSha.slice(0, 7)}</span>{/if}
     </div>
 
@@ -361,7 +370,7 @@
       </label>
       {#if reasons.length > 0}
         <label class="check-opt anyway">
-          <input type="checkbox" bind:checked={mergeAnyway} />
+          <input type="checkbox" bind:checked={mergeAnyway} disabled={loading || merging} />
           <span>Merge anyway</span>
         </label>
       {/if}
@@ -371,7 +380,7 @@
       <div class="err" use:announceShown={{ text: `Couldn’t merge. ${error}`, assertive: true }}><Icon name="warning" size={14} /><span>Couldn’t merge. {error}</span></div>
     {/if}
     <p class="who dim">
-      Merges <span class="mono">{pr.source_branch}</span> into <span class="mono">{pr.target_branch}</span> on the provider.
+      Merges <span class="mono">{detail.source_branch}</span> into <span class="mono">{detail.target_branch}</span> on the provider.
       Everyone with access to the repository sees it, and it can’t be undone from Otto.
     </p>
     {/if}

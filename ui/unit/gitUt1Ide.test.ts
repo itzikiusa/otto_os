@@ -8,7 +8,9 @@ import { componentFunctions } from './componentFunctions.ts';
 const ROOT = '/work/repo';
 const effect = Object.assign((fn: () => unknown) => { fn(); }, { root: (fn: () => void) => { fn(); return () => {}; } });
 
-function controller(tab: { path: string; content: string; savedContent: string; dirty: boolean }) {
+function controller(tab: { path: string; content: string; savedContent: string; dirty: boolean }, missing = false) {
+  class ApiError extends Error { status = 404; }
+  const events = new Map<string, (e: unknown) => void>();
   const posts: { url: string; body: unknown }[] = [];
   const gets: string[] = [];
   const closed: string[] = [];
@@ -18,8 +20,8 @@ function controller(tab: { path: string; content: string; savedContent: string; 
   const ide = {
     projectRoots: [{ path: ROOT, isPrimary: true }], tabs: [tab], target: { kind: 'local', root: ROOT },
     activePath: null, splitPath: null, expandedDirs: {}, childrenByDir: {}, treeRootEntries: [],
-    resolvePath: (p: string) => p, getBuffer: (p: string) => (p === tab.path ? tab.content : ''),
-    loadTree: async () => {}, closeTab: async (p: string) => { closed.push(p); }, targetQuery: () => '',
+    resolvePath: (p: string) => p, getBuffer: (p: string): string => ide.tabs.find((t) => t.path === p)?.content ?? '',
+    loadTree: async () => {}, closeTab: async (p: string) => { closed.push(p); ide.tabs = ide.tabs.filter((t) => t.path !== p); }, targetQuery: () => '',
     updateBuffer: (_p: string, c: string) => { tab.content = c; }, replaceBufferContent: async () => false,
   };
   const git = {
@@ -29,10 +31,10 @@ function controller(tab: { path: string; content: string; savedContent: string; 
   };
   const { ideGit, DISCARD_UNDO } = loadSource(new URL('../src/modules/ide/git/ideGitController.svelte.ts', import.meta.url), {
     '../../../lib/api/client': {
-      ApiError: class extends Error {},
+      ApiError,
       api: {
         post: async (url: string, body: unknown) => { posts.push({ url, body }); return { branch: 'main', changes: [], backup_stash: 'b'.repeat(40) }; },
-        get: async (url: string) => { gets.push(url); return { content: 'from disk', sha256: 'x' }; },
+        get: async (url: string) => { gets.push(url); if (missing) throw new ApiError(); return { content: 'from disk', sha256: 'x' }; },
       },
     },
     '../../../lib/api/git': { gitApi: {} },
@@ -42,10 +44,10 @@ function controller(tab: { path: string; content: string; savedContent: string; 
     '../../../lib/toast.svelte': { toasts: { push: (_k: string, title: string, _b: unknown, _ms: number, opts: unknown) => pushed.push({ title, opts }) } },
     '../ideStore.svelte': { ide, ideBasename: (p: string) => p.split('/').pop() },
     '../store/ideStateSlices.svelte': { onIdeTargetReset() {} },
-    '../store/ideTypes': { detectTextEol: () => 'lf', diskEolsOf: () => ({}), normalizeEditorLf: (s: string) => s },
+    '../store/ideTypes': { isReadOnlySdkOrCachePath: () => false, detectTextEol: () => 'lf', diskEolsOf: () => ({}), normalizeEditorLf: (s: string) => s },
     './ideGitTreeOverlay': { buildIdeTreeGitOverlay: () => ({}) },
-  }, { $effect: effect, window: undefined });
-  return { ideGit, DISCARD_UNDO, posts, gets, closed, pushed, subscribed, tab };
+  }, { $effect: effect, window: { addEventListener: (name: string, fn: (e: unknown) => void) => events.set(name, fn), dispatchEvent() {} }, CustomEvent: class {} });
+  return { ide, events, ideGit, DISCARD_UNDO, posts, gets, closed, pushed, subscribed, tab };
 }
 
 test('G-003: discarding a file keeps the unsaved edits of its open tab', async () => {
@@ -141,4 +143,77 @@ test('G-244: a declined Unstash pops nothing', async () => {
   await q.gitUnstashMenu(`${ROOT}/a.ts`, null);
   await q.items()[0].action();
   assert.equal(q.posts.length, 0);
+});
+
+for (const source of ['IDE', 'worktree event']) {
+  test(source + ' folder discard refreshes clean descendants only, including nested files', async () => {
+    const saved = { content: 'saved', savedContent: 'saved', dirty: false };
+    const c = controller({ path: ROOT + '/folder/nested/a.ts', ...saved });
+    c.ide.tabs.push({ path: ROOT + '/folder/b.ts', ...saved, dirty: true, content: 'edit' }, { path: ROOT + '/folder2/a.ts', ...saved });
+    const paths = ['folder/', 'folder/nested/'];
+    if (source === 'IDE') await c.ideGit.discardPaths('R', paths, false, 'Discarded folder');
+    else {
+      c.events.get('otto:git-worktree-discarded')!({ detail: { repoId: 'R', paths } });
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    assert.equal(c.gets.length, 1);
+    assert.equal(c.tab.content, 'from disk');
+    assert.equal(c.ide.tabs[1].content, 'edit');
+    assert.equal(c.ide.tabs[2].content, 'saved');
+  });
+}
+
+test('discard confirmation cannot act on a different repo after selection changes', async () => {
+  const c = controller({ path: ROOT + '/a.ts', content: 's', savedContent: 's', dirty: false });
+  const view = componentFunctions(new URL('../src/modules/ide/git/IdeGitChangesView.svelte', import.meta.url), ['confirmDiscard'], {
+    busyAction: false, diffRetry: 0, repo: { id: 'R' }, DISCARD_UNDO: c.DISCARD_UNDO,
+    confirmer: { ask: async () => { view.repo = { id: 'other' }; return true; } }, ideGit: c.ideGit, toastError() {}, ideBasename: (p: string) => p,
+  });
+  await view.confirmDiscard({ path: 'a.ts', kind: 'modified' }, true);
+  assert.equal(c.posts.length, 0);
+});
+
+test('missing files in a discarded directory close every clean tab while dirty children stay open', async () => {
+  const saved = { content: 'saved', savedContent: 'saved', dirty: false };
+  const c = controller({ path: ROOT + '/folder/a.ts', ...saved }, true);
+  c.ide.tabs.push({ path: ROOT + '/folder/b.ts', ...saved }, { path: ROOT + '/folder/c.ts', ...saved, dirty: true, content: 'edit' });
+  await c.ideGit.discardPaths('R', ['folder/'], false, 'Discarded folder');
+  assert.deepEqual(c.closed, [ROOT + '/folder/a.ts', ROOT + '/folder/b.ts']);
+  assert.deepEqual(c.ide.tabs.map((t) => t.content), ['edit']);
+});
+
+test('a previously opened row menu cannot start a discard on a different repo', async () => {
+  const c = controller({ path: ROOT + '/a.ts', content: 's', savedContent: 's', dirty: false });
+  const view = componentFunctions(new URL('../src/modules/ide/git/IdeGitChangesView.svelte', import.meta.url), ['rowMenu', 'confirmDiscard'], {
+    busyAction: false, diffRetry: 0, repo: { id: 'R' }, DISCARD_UNDO: c.DISCARD_UNDO,
+    confirmer: { ask: async () => true }, ideGit: c.ideGit, toastError() {}, ideBasename: (p: string) => p,
+  });
+  const items = view.rowMenu({ path: 'a.ts', kind: 'modified' }, 'unstaged');
+  view.repo = { id: 'other' };
+  items.at(-1).action();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(c.posts.length, 0);
+});
+
+test('selecting another file clears actionable hunks and a late hunk reply stays with the old repo', () => {
+  const source = { id: 'R', path: ROOT };
+  const previous = { files: [{ path: 'a.ts' }] };
+  const status: string[] = [];
+  const view = componentFunctions(new URL('../src/modules/ide/git/IdeGitChangesView.svelte', import.meta.url), ['loadSelectedDiff', 'appliedHunk'], {
+    repo: source, selectedPath: 'a.ts', selTarget: 'worktree', diff: previous, diffRetry: 0,
+    diffOwner: JSON.stringify(['R', 'a.ts', 'worktree']), diffError: null, diffLoading: false,
+    git: { liveRev: {} }, ide: { target: { kind: 'local' } }, AbortController,
+    ideGit: { applyStatus: (id: string) => status.push(id), reloadIdeTabIfOpen() {} },
+    api: { get: () => new Promise(() => {}) },
+  });
+  const reply = view.appliedHunk(source, 'a.ts', 'worktree', previous);
+  view.selectedPath = 'b.ts';
+  view.repo = { id: 'other', path: '/other' };
+  const cancel = view.loadSelectedDiff();
+  assert.equal(view.diff, null);
+  assert.equal(view.diffLoading, true);
+  reply({ status: {}, diff: previous });
+  assert.deepEqual(status, ['R']);
+  assert.equal(view.diff, null);
+  cancel();
 });

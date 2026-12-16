@@ -54,8 +54,11 @@ test('one list with words; needs you first; the navigator folds to its rail and 
   await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
   // A status word on every row, never a bare dot.
   for (const t of TITLES) await expect(page.getByTestId(`agents-status-${ids[t]}`)).toHaveText(/\S/);
-  // Folded: the expanded navigator is gone while Agents is open.
-  await expect(page.locator('.navigator')).toHaveCount(0);
+  // Both panes stay mounted to preserve state. Only the rail is visible
+  // and the hidden navigator must be outside the keyboard focus order.
+  await expect(page.locator('.navigator')).toBeHidden();
+  await expect(page.locator('.sidebar-slot:has(.navigator)')).toHaveAttribute('inert', '');
+  await expect(page.locator('nav.rail')).toBeVisible();
   // The picker already scopes the list to this workspace: no row repeats it (review 2, N1).
   await expect(rows(page).locator('.tr-proj')).toHaveCount(0);
 

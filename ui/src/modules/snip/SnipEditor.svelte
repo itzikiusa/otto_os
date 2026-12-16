@@ -385,7 +385,11 @@
     if (!img) return uploadNeeded(annos, savedHash) === null;
     const snapshot = annos;
     const hash = uploadNeeded(snapshot, savedHash);
-    if (hash === null && !explicit) return true;
+    if (hash === null && !explicit) {
+      // Undo restored the saved version before the debounce fired.
+      if (copyState === 'pending') copyState = 'idle';
+      return true;
+    }
     copyState = 'copying';
     const pending = (async () => {
       try {
@@ -395,7 +399,7 @@
           : await snipApi.saveAnnotatedPng(snipId, await flatten(img!, snapshot));
         if (deleting) return true;
         if (hash !== null) savedHash = hash;
-        copyState = resp.copied ? 'copied' : 'failed';
+        copyState = annos !== snapshot ? 'pending' : resp.copied ? 'copied' : 'failed';
         if (!resp.copied) {
           toasts.error('Couldn’t copy to the clipboard', 'Your edits are saved in Otto. Try Copy (⌘C) again.');
         }
@@ -718,7 +722,7 @@
   function onKeydown(e: KeyboardEvent): void {
     // The Delete confirm is up: its keys (Esc, Enter, Tab) belong to it — a
     // Backspace here must not delete the selected annotation behind it.
-    if (confirmer.open) return;
+    if (confirmer.open || e.isComposing || e.keyCode === 229) return;
     if (textDraft) {
       if (e.key === 'Escape') {
         textDraft = null;
@@ -737,7 +741,9 @@
     if (e.target === canvasEl && (e.key === '[' || e.key === ']')) {
       e.preventDefault();
       const index = annos.findIndex(a => a.id === selected);
-      selected = annos[(index + (e.key === ']' ? 1 : -1) + annos.length) % annos.length]?.id ?? null;
+      if (annos.length === 0) return;
+      const next = e.key === ']' ? index + 1 : Math.max(0, index) - 1;
+      selected = annos[(next + annos.length) % annos.length].id;
       return;
     }
     const mod = e.metaKey || e.ctrlKey;
@@ -852,19 +858,13 @@
     }
   }
 
-  const copyLabel = $derived.by(() => {
-    switch (copyState) {
-      case 'copied':
-        return 'Copied';
-      case 'copying':
-      case 'pending':
-        return 'Copying…';
-      case 'failed':
-        return 'Copy failed';
-      default:
-        return 'Ready';
-    }
-  });
+  const copyLabel = $derived({
+    idle: 'Ready',
+    copied: 'Copied',
+    copying: 'Copying…',
+    pending: 'Copying…',
+    failed: 'Copy failed',
+  }[copyState]);
 </script>
 
 <svelte:window onkeydown={onKeydown} />

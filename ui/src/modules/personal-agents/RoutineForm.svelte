@@ -12,7 +12,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { routineLabel } from '../../lib/personalAgentBadges';
   import type { PersonalAgent, PersonalAgentPermission, PersonalAgentSchedule } from '../../lib/api/types';
-  import { browserTz, buildCadence, DAY_CHIPS, daysOf, loadCadence, nextForDays, nextForOnce, scheduleForDays, timezones, workdays, type CadenceForm } from './cadence';
+  import { browserTz, buildCadence, intervalProblem, DAY_CHIPS, daysOf, loadCadence, nextForDays, nextForOnce, routineTimingKey, validRoutineTime, scheduleForDays, timezones, workdays, type CadenceForm } from './cadence';
   import { joinDirective, nextRunWords, splitDirective } from './agentHome';
   import { newId } from '../../lib/id';
   import { tick } from 'svelte';
@@ -42,12 +42,13 @@
     // unmounting, close instead of letting A's scheduleId submit under B.
     if (agent.id !== ownerAgentId) onclose();
   });
+  const initialZone = init ? init.timezone.trim() || 'UTC' : browserTz();
   const parsed = init ? daysOf(init.schedule) : { days: workdays(), at: '09:00' };
   let repeats = $state<'days' | 'interval' | 'once' | 'cron'>(parsed ? 'days' : (loadCadence(init?.schedule ?? {}).cadence as 'interval' | 'once' | 'cron'));
   let days = $state<number[]>(parsed?.days ?? workdays());
   let at = $state(parsed?.at ?? '09:00');
-  let other = $state<CadenceForm>(loadCadence(init?.schedule ?? { cadence: 'interval', every_min: 60 }, init?.timezone || browserTz()));
-  let tz = $state(init?.timezone || browserTz());
+  let other = $state<CadenceForm>(loadCadence(init?.schedule ?? { cadence: 'interval', every_min: 60 }, initialZone));
+  let tz = $state(initialZone);
   const split = splitDirective(init?.directive ?? '');
   let name = $state(split.name || (draft?.name ?? ''));
   let directive = $state(split.instruction || (draft?.instruction ?? ''));
@@ -55,7 +56,7 @@
   let busy = $state(false);
   /** The message, and the control it belongs to (`''` = the form as a whole). */
   let error = $state<{ field: string; text: string } | null>(null);
-  const ZONES = timezones(init?.timezone || browserTz());
+  const ZONES = timezones(initialZone);
   /** One key per open: a retry after a lost response returns the same routine. */
   const idemKey = newId();
   const timing = (): string => JSON.stringify([repeats, days, at, other, tz]);
@@ -86,7 +87,8 @@
     }
     if (repeats === 'interval') {
       const mins = Number(other.everyMin);
-      if (!Number.isFinite(mins) || mins < 5) return 'The shortest interval is 5 minutes.';
+      const problem = intervalProblem(mins);
+      if (problem) return problem;
       return `Next: ${nextRunWords(new Date(Date.now() + mins * 60_000))}`;
     }
     if (repeats === 'once') {
@@ -116,8 +118,10 @@
     const retimed = !init || timing() !== initialTiming;
     if (retimed) {
       if (repeats === 'days' && days.length === 0) return fail('day0', 'Pick at least one day.');
-      if (repeats === 'interval' && (!Number.isFinite(Number(other.everyMin)) || Number(other.everyMin) < 5)) {
-        return fail('every', 'The shortest interval is 5 minutes.');
+      if (repeats === 'days' && !validRoutineTime(at)) return fail('at', 'Pick the time it runs.');
+      if (repeats === 'interval') {
+        const problem = intervalProblem(Number(other.everyMin));
+        if (problem) return fail('every', problem);
       }
       if (repeats === 'once') {
         if (!other.runAt) return fail('once', 'Pick the date and time it runs.');
@@ -128,31 +132,44 @@
         return fail('cron', 'Cron expression needs 5 fields (minute hour day month weekday).');
       }
     }
-    if (!directive.trim()) return fail('what', 'Say what it should do.');
+    if (!directive.trim() && (!init || split.instruction || name.trim())) return fail('what', 'Say what it should do.');
     const schedule = !retimed && init ? init.schedule : repeats === 'days' ? scheduleForDays(days, at) : buildCadence({ ...other, cadence: repeats });
     const text = joinDirective(name, directive);
+    const owner = agent;
+    const creating = { schedule, timezone: tz, directive: text, permission, enabled: true, idempotency_key: idemKey };
     const body = {
       ...(retimed ? { schedule, timezone: tz } : {}),
-      ...(ownerEditable ? { directive: text, permission } : {}),
-      enabled: init?.enabled ?? true,
+      // Pause/resume is a separate action. A stale form must not undo it
+      // or overwrite an unchanged owner field when only retiming.
+      ...(ownerEditable && (name !== split.name || directive !== split.instruction) ? { directive: text } : {}),
+      ...(ownerEditable && permission !== init?.permission ? { permission } : {}),
     };
     // Locked from here: a second click can't start a second save mid-confirm.
     busy = true;
     try {
       // Same time as another routine of this agent: usually a slip — ask, don't block.
       const list = personalAgents.schedulesByAgent[agent.id] ?? [];
-      const twin = retimed && list.find((s) => s.id !== init?.id && s.timezone === tz && JSON.stringify(s.schedule) === JSON.stringify(schedule));
+      const twin = retimed && list.find((s) => s.id !== init?.id && (s.timezone.trim() || 'UTC') === tz && routineTimingKey(s.schedule) === routineTimingKey(schedule));
       if (twin) {
         const ok = await confirmer.ask(`Same time as “${routineLabel(twin.directive)}” — ${init ? 'save' : 'add'} anyway?`, { title: 'Two routines at the same time', confirmLabel: init ? 'Save anyway' : 'Add anyway' });
         if (!ok) return;
       }
-      // Adding to a paused agent resumes it, and its other routines with it.
-      if (!init && !agent.enabled && !(await confirmResume(agent.name, [...list, { directive: text, delivery: null }], agent.delivery))) return;
-      if (init) await personalAgents.updateSchedule(agent.id, init.id, body);
+      if (agent.id !== ownerAgentId) return;
+      // Creating always starts a new routine. On a paused agent it also
+      // restarts the other enabled routines.
+      if (!init) {
+        const others = owner.enabled ? [] : list;
+        if (!(await confirmResume(owner.name, [...others, creating], owner.delivery, 'Add routine'))) return;
+      }
+      if (agent.id !== ownerAgentId) return;
+      if (owner.enabled !== agent.enabled || JSON.stringify(owner.delivery) !== JSON.stringify(agent.delivery)) {
+        return fail('', 'The agent changed. Review its delivery settings and try again.');
+      }
+      if (init) await personalAgents.updateSchedule(ownerAgentId, init.id, body);
       else {
-        await personalAgents.createSchedule(agent.id, { schedule, timezone: tz, directive: text, permission, enabled: true, idempotency_key: idemKey });
+        await personalAgents.createSchedule(ownerAgentId, creating);
         if (draft) {
-          const { [agent.id]: _used, ...rest } = personalAgents.routineDrafts;
+          const { [ownerAgentId]: _used, ...rest } = personalAgents.routineDrafts;
           personalAgents.routineDrafts = rest;
         }
       }
@@ -175,7 +192,7 @@
 {/snippet}
 
 <Modal title={init ? 'Edit routine' : `New routine for ${agent.name}`} width={520} dismissable={!busy} {onclose}>
-  <form class="rf" onsubmit={(e) => { e.preventDefault(); void save(); }} data-testid="pa-routine-form">
+  <form class="rf" inert={busy} onsubmit={(e) => { e.preventDefault(); void save(); }} data-testid="pa-routine-form">
     {#if error}<p class="rf-err" id="{uid}-err" use:announceShown={{ text: error.text, assertive: true }}>{error.text}</p>{/if}
     {#if !init}<p class="rf-note" data-testid="pa-routine-chat-hint">Or just tell {agent.name} in chat: “every weekday at 9, brief me”.</p>{/if}
     <div class="field">
@@ -205,7 +222,7 @@
       <div class="rf-row">
         <div class="field">
           <label for="{uid}-at">At</label>
-          <input id="{uid}-at" class="input" type="time" dir="ltr" bind:value={at} />
+          <input id="{uid}-at" class="input" type="time" dir="ltr" {...invalid('at')} bind:value={at} />
         </div>
         <div class="field rf-grow">
           <label for="{uid}-tz">Timezone</label>

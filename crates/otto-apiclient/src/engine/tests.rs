@@ -665,6 +665,29 @@ async fn form_variables_are_decoded_substituted_then_encoded() {
 }
 
 #[tokio::test]
+async fn curl_file_placeholder_requires_a_selection_before_send() {
+    let parsed = crate::rest::parse_curl("curl -F 'asset=@photo.png' http://127.0.0.1/").unwrap();
+    let mut request: ExecuteApiReq = serde_json::from_value(
+        json!({"method":parsed.method,"url":parsed.url,"body_mode":parsed.body_mode,"body":parsed.body}),
+    ).unwrap();
+    let workspace = "curl-upload".to_string();
+    let vars = serde_json::Map::new();
+    assert!(
+        prepare_request(&workspace, &request, &vars, None, true, true)
+            .await
+            .is_err()
+    );
+    // A deliberately selected zero-byte file remains valid.
+    request.body =
+        json!([{"key":"asset","type":"file","filename":"empty.txt","value":""}]).to_string();
+    assert!(
+        prepare_request(&workspace, &request, &vars, None, true, true)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
 async fn malformed_or_missing_multipart_content_is_not_sent() {
     for body in [
         "[{broken".to_string(),

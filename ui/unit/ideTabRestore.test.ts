@@ -5,17 +5,19 @@
 // sequential restore it replaces.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ideHistoryKey } from '../src/lib/components/cm-ide-drafts.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
 
 type Draft = { savedContent: string; draftContent: string };
 
-function modules(api: Record<string, unknown>, drafts: Record<string, Draft> = {}, maxOpenTabs = 20) {
+function modules(api: Record<string, unknown>, drafts: Record<string, Draft> = {}, maxOpenTabs = 20, realDrafts = false) {
   const draftCalls: string[] = [];
   const prefs = { autoSave: false, localHistoryEnabled: false, localHistoryRetentionDays: 7, maxOpenTabs };
   const imports = {
     svelte: { tick: async () => {} },
     '../../../lib/api/client': { api, ApiError: Error, getToken: () => '', laneFetch: () => { throw new Error('unused'); } },
     '../../../lib/components/cm-ide-drafts': {
+      ideHistoryKey,
       readIdeUndoDraft: (p: string) => drafts[p] ?? null,
       removeIdeUndoDraft: (p: string) => { draftCalls.push(`remove:${p}`); },
       writeIdeUndoDraftImmediate: (p: string) => { draftCalls.push(`write:${p}`); },
@@ -25,10 +27,11 @@ function modules(api: Record<string, unknown>, drafts: Record<string, Draft> = {
     '../../../lib/toast.svelte': { toasts: { success: () => {}, error: () => {}, info: () => {} } },
     '../../../lib/toastError': { toastError: () => {} },
     '../../../lib/ideProjectsModel': { loadNamedIdeProjectsLocal: () => [], saveNamedIdeProjectsLocal: () => {}, fetchNamedIdeProjectsFromServer: async () => [], parseNamedIdeProject: () => null },
-    '../../../lib/ideWorkspacePort.svelte': { ideWorkspacePort: { rootsForLocal: () => [] } },
+    '../../../lib/ideWorkspacePort.svelte': { ideWorkspacePort: { rootsForLocal: () => [], saveRootsForLocal: () => {} } },
     '../../../lib/storage': { lsGet: () => null, lsSet: () => {}, lsRemove: () => {} },
     '../../../lib/components/cm-ide-lsp': { disposePooledLspClients: async () => {} },
   };
+  if (realDrafts) Reflect.deleteProperty(imports, '../../../lib/components/cm-ide-drafts');
   const cache = new Map();
   const g = { TextEncoder };
   const buf = loadSource(new URL('../src/modules/ide/store/ideBufferPerf.ts', import.meta.url), imports, g, { relative: true }, cache);
@@ -331,4 +334,303 @@ test('report prefetch supplies only the requested tab and preserves draft restor
   await h.openFile('/repo/b.ts', { prefetched });
   assert.deepEqual(reads, ['/repo/b.ts']);
   assert.equal(h.tabs[1].content, 'second');
+});
+
+test('an old open response or error cannot replace a reopened tab and its in-memory edits', async () => {
+  for (const fail of [false, true]) {
+    const first = deferred<ReturnType<typeof fileResp>>();
+    let calls = 0;
+    const { buf } = modules({ get: () => (++calls === 1 ? first.promise : Promise.resolve(fileResp('new'))) });
+    const { h, perf } = storeHost(buf);
+    const path = '/repo/a.ts';
+    const opening = h.openFile(path);
+    await flush();
+    await buf.performCloseTab(h, perf, path);
+    await h.openFile(path);
+    perf.recordEdit(h, path, 'typing');
+    if (fail) first.reject(new Error('offline'));
+    else first.resolve(fileResp('old'));
+    await opening;
+    assert.equal(perf.flush(h, path), 'typing');
+    assert.equal(h.tabs[0].sha256, 'sha-new');
+    assert.equal(h.tabs[0].error, null);
+  }
+});
+
+test('an older reload of the same tab cannot roll back a newer reload', async () => {
+  const first = deferred<ReturnType<typeof fileResp>>();
+  let calls = 0;
+  const { buf } = modules({ get: () => (++calls === 1 ? first.promise : Promise.resolve(fileResp('new'))) });
+  const { h } = storeHost(buf);
+  const path = '/repo/a.ts';
+  const opening = h.openFile(path);
+  await flush();
+  await h.openFile(path, { reload: true });
+  first.resolve(fileResp('old'));
+  await opening;
+  assert.equal(h.tabs[0].sha256, 'sha-new');
+});
+
+test('a queued save including force overwrite is bound to its original tab', async () => {
+  const puts: string[] = [];
+  const { buf } = modules({ get: async () => fileResp('text'), put: async (_u: string, body: { content: string }) => {
+    puts.push(body.content); return { sha256: 'saved' };
+  } });
+  const { h, perf } = storeHost(buf);
+  const path = '/repo/a.ts';
+  await h.openFile(path);
+  const hold = deferred<boolean>();
+  const busy = perf.enqueuePathOp(path, () => hold.promise);
+  const queued = buf.performSaveFile(h, perf, path, true);
+  await buf.performCloseTab(h, perf, path);
+  await h.openFile(path);
+  perf.recordEdit(h, path, 'different tab');
+  hold.resolve(true);
+  await busy;
+  assert.equal(await queued, false);
+  assert.deepEqual(puts, []);
+  perf.flushAll(h);
+});
+
+test('a save response after close and reopen cannot erase a new draft', async () => {
+  const put = deferred<{ sha256: string }>();
+  const { buf, draftCalls } = modules({ get: async () => fileResp('text'), put: () => put.promise });
+  const { h, perf } = storeHost(buf);
+  const path = '/repo/a.ts';
+  await h.openFile(path);
+  const saving = buf.performSaveFile(h, perf, path);
+  await flush();
+  await buf.performCloseTab(h, perf, path);
+  await h.openFile(path);
+  draftCalls.length = 0;
+  put.resolve({ sha256: 'saved' });
+  await saving;
+  assert.deepEqual(draftCalls, []);
+});
+
+test('unresolved recovery or a failed/partial read with a draft blocks silent close and project switch', async () => {
+  const path = '/repo/a.ts';
+  for (const mode of ['changed', 'error', 'partial']) {
+    const { buf, helpers, draftCalls } = modules({ get: async () => {
+      if (mode === 'error') throw new Error('Offline');
+      return { ...fileResp('different'), truncated: mode === 'partial' };
+    } }, { [path]: { savedContent: 'base', draftContent: 'mine' } });
+    const { h, perf } = storeHost(buf);
+    await h.openFile(path);
+    assert.equal(await helpers.confirmDiscardOnSwitch(h, perf, async () => {}, async () => false), false, mode);
+    await buf.performCloseTab(h, perf, path);
+    assert.equal(h.tabs.length, 1);
+    assert.deepEqual(draftCalls, []);
+  }
+});
+
+test('renaming a directory during the initial read starts a read for the renamed tab', async () => {
+  const first = deferred<ReturnType<typeof fileResp>>();
+  const { buf, projects } = modules({ post: async () => ({ ok: true }), get: (url: string) =>
+    pathOf(url) === '/repo/src/a.ts' ? first.promise : Promise.resolve(fileResp('after move')) });
+  const { h, perf } = storeHost(buf);
+  Object.assign(h, { loadTree: async () => {}, expandedDirs: {} });
+  const opening = h.openFile('/repo/src/a.ts');
+  await flush();
+  await projects.performMutateFs(h, (p: string) => perf.flush(h, p), (ps: string[]) => perf.evictPaths(h, ps, false),
+    (p: string) => { h.activePath = p; }, 'rename', '/repo/src', '/repo/lib');
+  first.resolve(fileResp('stale'));
+  await opening;
+  await flush();
+  assert.equal(h.activePath, '/repo/lib/a.ts');
+  assert.equal(h.tabs[0].loading, false);
+  assert.equal(h.tabs[0].content, 'after move');
+});
+
+test('late saved split restoration cannot split a different target with an identical path', async () => {
+  const first = deferred<ReturnType<typeof fileResp>>();
+  const { buf, helpers } = modules({ get: () => first.promise });
+  const { h } = storeHost(buf);
+  const paths = ['/repo/a.ts', '/repo/b.ts'];
+  const pending = helpers.reopenSavedTabs(h, paths, { splitPath: paths[1] });
+  h.target = { ...h.target, kind: 'ssh' };
+  h.tabs = paths.map(path => ({ path }));
+  first.resolve(fileResp('old'));
+  await pending;
+  assert.equal(h.splitPath, null);
+});
+
+test('slow attach and detach replies leave the new project and environment intact', async () => {
+  for (const attach of [true, false]) {
+    const reply = deferred<{ env: string }>();
+    const { buf, helpers } = modules({ post: () => reply.promise, del: () => reply.promise, get: async () => ({ entries: [] }) });
+    const { h } = storeHost(buf);
+    const project = Object.assign(h, { additionalRoots: ['/other'], projectEnv: 'first', expandedDirs: {} });
+    const pending = attach ? helpers.attachProjectFolder(project, '/extra') : helpers.detachProjectFolder(project, '/other');
+    project.target = { ...project.target, root: '/new' };
+    project.projectEnv = 'second';
+    project.additionalRoots = ['/untouched'];
+    reply.resolve({ env: 'old response' });
+    await pending;
+    assert.equal(project.projectEnv, 'second');
+    assert.deepEqual([...project.additionalRoots], ['/untouched']);
+  }
+});
+
+test('an old reveal stops before loading subdirectories or expanding folders in the new project', async () => {
+  const gate = deferred<void>();
+  const { buf, helpers } = modules({});
+  const { h } = storeHost(buf);
+  const loaded: string[] = [];
+  const project = Object.assign(h, { expandedDirs: {}, treeRevealRequest: null, loadTree: (p: string) => { loaded.push(p); return gate.promise; } });
+  const reveal = helpers.revealPathInTree(project, '/repo/src/lib/a.ts', 1);
+  project.target = { ...project.target, root: '/new' };
+  gate.resolve();
+  await reveal;
+  assert.deepEqual(loaded, ['/repo/src']);
+  assert.equal(project.treeRevealRequest, null);
+});
+
+test('a created template stays in its project if the target changes while refreshing the tree', async () => {
+  const path = '/repo/a.go';
+  const { buf, helpers } = modules({ post: async () => ({ path }), put: async () => ({}) });
+  const { h } = storeHost(buf);
+  const project = Object.assign(h, { loadTree: async () => { h.target = { ...h.target, root: '/new' }; }, expandedDirs: {} });
+  assert.equal(await helpers.createTemplatedFile(project, path, () => { throw new Error('expected template'); }), true);
+  assert.equal(h.tabs.length, 0);
+});
+
+test('the cap does not evict a newly focused tab while its autosave finishes', async () => {
+  const { buf, prefs } = modules({});
+  prefs.autoSave = true;
+  const { h, perf } = storeHost(buf);
+  h.tabs = Array.from({ length: 16 }, (_, i) => ({ path: '/repo/' + i, savedContent: '', content: i ? '' : 'changed', lastAccessedAt: i }));
+  h.activePath = '/repo/15';
+  Object.assign(h, { saveFile: async (path: string) => { h.activePath = path; h.tabs[0].content = ''; return true; } });
+  const evicted = await buf.enforceTabCap(h, perf, 15);
+  assert.deepEqual([...evicted], ['/repo/1']);
+  assert.equal(h.tabs.some(t => t.path === h.activePath), true);
+});
+
+test('Local History retains a one-character edit between sampled offsets in a long file', () => {
+  const history: string[] = [];
+  const { buf, prefs } = modules({ bg: { post: async (_url: string, body: { content: string }) => { history.push(body.content); } } });
+  prefs.localHistoryEnabled = true;
+  const { h, perf } = storeHost(buf);
+  const text = 'a'.repeat(8192);
+  const changed = 'ab' + text.slice(2);
+  perf.pushHistorySnapshot(h, '/repo/a.ts', text);
+  perf.pushHistorySnapshot(h, '/repo/a.ts', changed);
+  perf.pushHistorySnapshot(h, '/repo/a.ts', changed);
+  assert.equal(history.length, 2);
+  assert.equal(history[1], changed);
+});
+
+test('agent edits on an in-flight file read wait for the real text before applying the range', async () => {
+  const get = deferred<ReturnType<typeof fileResp>>();
+  const { buf } = modules({ get: () => get.promise });
+  const { h, perf } = storeHost(buf);
+  const path = '/repo/a.ts';
+  Object.assign(h, { updateBuffer: (p: string, value: string) => perf.recordEdit(h, p, value) });
+  const opening = h.openFile(path);
+  await flush();
+  const editing = buf.performAgentEdit(h, perf, () => null, path, 'X', { from: 1, to: 2 });
+  await flush();
+  get.resolve(fileResp('abc'));
+  await opening;
+  assert.equal(await editing, true);
+  assert.equal(perf.getBuffer(h, path), 'aXc');
+});
+
+test('a replacement tab never receives an agent edit that awaited the previous tab', async () => {
+  const { buf } = modules({ get: async () => fileResp('abc') });
+  const { h, perf } = storeHost(buf);
+  const path = '/repo/a.ts';
+  Object.assign(h, { updateBuffer: (p: string, value: string) => perf.recordEdit(h, p, value) });
+  await h.openFile(path);
+  const editing = buf.performAgentEdit(h, perf, () => null, path, 'new');
+  h.tabs = [{ ...h.tabs[0] }];
+  assert.equal(await editing, false);
+  assert.equal(perf.getBuffer(h, path), 'abc');
+});
+
+test('identical project roots have independent local and per-connection SSH strips', async () => {
+  const { buf, helpers } = modules({ get: async () => fileResp('ok') });
+  buf.saveWorkspaceOpenTabs(strip(['/repo/local.ts']));
+  for (const id of ['one', 'two']) {
+    buf.saveWorkspaceOpenTabs({ ...strip([`/repo/${id}.ts`]), target: { kind: 'ssh', root: '/repo', connection_id: id } });
+  }
+  for (const id of ['one', 'two', 'local']) {
+    const { h } = storeHost(buf);
+    if (id !== 'local') Object.assign(h.target, { kind: 'ssh', connection_id: id });
+    await helpers.restoreWorkspaceTabsOrInitial(h);
+    assert.equal(h.tabs[0].path, `/repo/${id}.ts`);
+  }
+});
+
+test('only the newest jump to a loading tab runs when the read settles', async () => {
+  const slow = deferred<ReturnType<typeof fileResp>>();
+  const { buf } = modules({ get: () => slow.promise });
+  const { h } = storeHost(buf);
+  const jumps: number[] = [];
+  Object.assign(h, { jumpTo: (_p: string, line: number) => jumps.push(line) });
+  const first = h.openFile('/repo/a.ts', { line: 4 });
+  await Promise.resolve();
+  const second = h.openFile('/repo/a.ts', { line: 9 });
+  slow.resolve(fileResp('line\n'.repeat(10)));
+  await Promise.all([first, second]);
+  assert.deepEqual(jumps, [9]);
+});
+
+test('agent edits leave a pending crash recovery and its original draft untouched', async () => {
+  const { buf, draftCalls } = modules({ get: async () => fileResp('disk') },
+    { '/repo/a.ts': { savedContent: 'old', draftContent: 'mine' } });
+  const { h, perf } = storeHost(buf);
+  await h.openFile('/repo/a.ts');
+  const ok = await buf.performAgentEdit(h, perf, () => ({ applyAgentEdit: () => true }), '/repo/a.ts', 'agent');
+  assert.equal(ok, false);
+  assert.deepEqual(draftCalls, []);
+});
+
+test('a pending autosave flush never saves a replacement tab under the same path', async () => {
+  const { buf, prefs } = modules({ get: async () => fileResp('old') });
+  const { h, perf } = storeHost(buf);
+  for (const path of ['/repo/a.ts', '/repo/b.ts']) {
+    await h.openFile(path);
+    perf.recordEdit(h, path, 'mine');
+  }
+  prefs.autoSave = true;
+  const saved: string[] = [];
+  Object.assign(h, { saveFile: async (p: string) => {
+    saved.push(p);
+    h.tabs = [{ ...h.tabs[1], content: 'another draft' }];
+    return true;
+  } });
+  await perf.flushDirtyAutoSave(h);
+  assert.deepEqual(saved, ['/repo/a.ts']);
+});
+
+test('SSH draft persistence, rename and save stay on their connection for matching disk content', async () => {
+  const { buf, projects } = modules({ get: async () => fileResp('disk'), post: async () => ({ ok: true }), put: async () => ({ sha256: 'changed' }) }, {}, 20, true);
+  const file = '/repo/file.ts';
+  const open = async (connection: string, path = file) => {
+    const { h, perf } = storeHost(buf);
+    if (connection) Object.assign(h.target, { kind: 'ssh', connection_id: connection });
+    Object.assign(h, { loadTree: async () => {}, expandedDirs: {}, targetPayload: h.target });
+    await h.openFile(path);
+    return { h, perf };
+  };
+  const a = await open('A');
+  a.perf.recordEdit(a.h, file, 'mine');
+  a.perf.flush(a.h, file);
+  for (const id of ['B', '']) {
+    const b = await open(id);
+    assert.equal(b.h.tabs[0].content, 'disk');
+    b.perf.flushAndSnapshotAll(b.h);
+  }
+  const { h, perf } = await open('A');
+  assert.equal(h.tabs[0].content, 'mine');
+  const dest = '/repo/moved.ts';
+  await projects.performMutateFs(h, (p: string) => perf.flush(h, p), (ps: string[]) => perf.evictPaths(h, ps, false),
+    (p: string) => { h.activePath = p; }, 'rename', file, dest);
+  assert.equal((await open('A')).h.tabs[0].content, 'disk');
+  assert.equal((await open('A', dest)).h.tabs[0].content, 'mine');
+  assert.equal((await open('', dest)).h.tabs[0].content, 'disk');
+  assert.equal(await buf.performSaveFile(h, perf, dest), true);
+  assert.equal((await open('A', dest)).h.tabs[0].content, 'disk');
 });

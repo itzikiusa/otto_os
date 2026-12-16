@@ -19,7 +19,7 @@
     r: ArgoAppRef;
     detail: ArgoCdAppDetail;
     onclose: () => void;
-    ondone: (res: ArgoCdActionResult) => void;
+    ondone: (res: ArgoCdActionResult, target: ArgoAppRef) => void;
   }
   let { conn, r, detail, onclose, ondone }: Props = $props();
 
@@ -37,9 +37,10 @@
     busy = true;
     error = '';
     try {
-      const res = await argocdApi.sync(r, { confirm_name: r.app, revision: revision.trim() || undefined, prune, dry_run: dryRun });
+      const target = r;
+      const res = await argocdApi.sync(target, { confirm_name: target.app, revision: revision.trim() || undefined, prune, dry_run: dryRun });
       toasts.success(dryRun ? 'Dry run started' : 'Sync started', res.message || whereText(conn, r.app));
-      ondone(res);
+      ondone(res, target);
     } catch (e) {
       error = loadErrorText(e);
     } finally {

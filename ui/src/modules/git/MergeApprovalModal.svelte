@@ -16,6 +16,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { git } from '../../lib/stores/git.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
 
@@ -44,50 +45,39 @@
   /** A next-step hint under the raw error, when we recognize the failure. */
   let errorHint = $state<string | null>(null);
 
-  // Read the current repo status for the dirty-tree check. Seed from the store
-  // (fast, avoids a flash) and always refresh from the daemon so we never merge
-  // on a stale read.
-  let status = $state<RepoStatusResp | null>(seedStatus());
-  let statusLoading = $state(true);
-
-  function seedStatus(): RepoStatusResp | null {
-    return git.primary?.id === repoId ? git.primaryStatus : null;
-  }
-
-  // Pre-merge conflict check (dry-run; never touches the working tree). When it
-  // predicts conflicts we BLOCK the merge and tell the user to resolve first.
+  // The checkout and stash decision require current status. A conflict
+  // prediction is advisory, so it can fail independently.
+  let status = $state<RepoStatusResp | null>(null);
+  let statusError = $state<string | null>(null);
   let preview = $state<MergePreview | null>(null);
-  let previewLoading = $state(true);
-  /** The dry-run request itself failed. */
   let previewFailed = $state(false);
+  let checking = $state(true);
+  let retry = $state(0);
 
   $effect(() => {
-    const id = repoId;
-    statusLoading = true;
-    void api
-      .get<RepoStatusResp>(`/repos/${id}/status`)
-      .then((s) => (status = s))
-      .catch(() => {
-        /* keep seeded status */
-      })
-      .finally(() => (statusLoading = false));
+    void retry;
+    let live = true;
+    void checkMerge(repoId, source, target, () => live);
+    return () => { live = false; };
   });
 
-  $effect(() => {
-    const id = repoId;
-    previewLoading = true;
-    void git
-      .mergePreview(id, source, target)
-      .then((p) => {
-        preview = p;
-        previewFailed = false;
-      })
-      .catch(() => {
-        preview = null;
-        previewFailed = true;
-      })
-      .finally(() => (previewLoading = false));
-  });
+  async function checkMerge(id: string, from: string, to: string, live: () => boolean): Promise<void> {
+    checking = true;
+    status = preview = null;
+    statusError = null;
+    previewFailed = false;
+    const [tree, prediction] = await Promise.allSettled([
+      api.get<RepoStatusResp>(`/repos/${id}/status?fresh=true`, undefined, { noDedupe: true }),
+      git.mergePreview(id, from, to),
+    ]);
+    if (!live()) return;
+    if (tree.status === 'rejected') statusError = loadErrorText(tree.reason);
+    else if (!tree.value || tree.value.status_error) statusError = tree.value?.status_error || 'No status returned.';
+    else status = tree.value;
+    if (prediction.status === 'fulfilled') preview = prediction.value;
+    else previewFailed = true;
+    checking = false;
+  }
 
   /** G-255: a check that could not tell says so — never a silent "Merge" that
    *  reads as "no conflicts". The merge itself stays possible. */
@@ -97,7 +87,9 @@
   }
   const unchecked = $derived(uncheckedText(preview, previewFailed));
 
-  const dirty = $derived((status?.changes.length ?? 0) > 0);
+  // LocalGit::working_dirty checks tracked changes before taking a stash.
+  const dirty = $derived(status?.changes.some(c => c.kind !== 'untracked' && (c.staged || c.unstaged)));
+  const untrackedOnly = $derived(!dirty && !!status?.changes.length && status.changes.every(c => c.kind === 'untracked'));
   const willConflict = $derived(preview?.conflicts === true);
   // A predicted conflict WARNS, it never blocks: the merge is how you get into
   // the conflict resolver (the daemon leaves the merge in progress and returns
@@ -105,10 +97,13 @@
   // here used to make conflicting merges impossible to perform OR resolve in
   // Otto — the modal told you to "resolve on the source branch first", which
   // there was no in-app way to do.
-  const canMerge = $derived(!merging && !statusLoading && !previewLoading);
+  function canMerge(): boolean {
+    return !merging && !checking && status !== null;
+  }
   /** G-268: uncommitted work is stashed in both cases — say where it is when
    *  the merge then stops on conflicts (the daemon keeps it parked). */
-  function stashNote(changes: number, conflict: boolean): string {
+  function stashNote(changes: number, conflict: boolean, onlyNew = false): string {
+    if (onlyNew) return 'Untracked files stay in place. Git may stop if the merge would overwrite them.';
     const then = conflict
       ? 'stashed first, and come back when you resolve and commit the merge, or abort it'
       : 'stashed, the merge applied, then restored';
@@ -116,7 +111,7 @@
   }
 
   async function doMerge(): Promise<void> {
-    if (!canMerge) return;
+    if (!canMerge()) return;
     merging = true;
     error = null;
     errorHint = null;
@@ -144,6 +139,8 @@
       }
       onmerged(result);
     } catch (e) {
+      // Even a failed merge can leave a different branch checked out.
+      retry++;
       error = loadErrorText(e);
       // Turn the daemon's message into a next step where we recognize it,
       // instead of leaving the raw git line as a dead end.
@@ -161,7 +158,7 @@
   }
 </script>
 
-<Modal title="Merge branch" width={480} {onclose}>
+<Modal title="Merge branch" width={480} dismissable={!merging} {onclose}>
   <div class="body">
     <!-- source → target -->
     <div class="flow">
@@ -176,21 +173,24 @@
       </span>
     </div>
 
-    <p class="note">
-      {#if status?.branch === target}
-        Otto will merge <span class="mono em">{source}</span> into <span class="mono em">{target}</span>.
-      {:else}
-        Otto will switch to <span class="mono em">{target}</span>, then merge
-        <span class="mono em">{source}</span>.
-      {/if}
-    </p>
+    <LoadState variant="compact" what="working tree status" loading={checking}
+      error={statusError} empty={!status} onretry={() => retry++}>
+      <p class="note">
+        {#if status?.branch === target}
+          Otto will merge <span class="mono em">{source}</span> into <span class="mono em">{target}</span>.
+        {:else}
+          Otto will switch to <span class="mono em">{target}</span>, then merge
+          <span class="mono em">{source}</span>.
+        {/if}
+      </p>
+    </LoadState>
 
     <!-- strategy -->
     <div class="section-label">Strategy</div>
     <div class="strats">
       {#each STRATEGIES as s (s.id)}
         <label class="strat" class:active={strategy === s.id}>
-          <input type="radio" name="strategy" value={s.id} bind:group={strategy} />
+          <input type="radio" name="strategy" value={s.id} bind:group={strategy} disabled={merging} />
           <span class="strat-main">
             <span class="strat-label">{s.label}</span>
             <span class="strat-hint dim">{s.hint}</span>
@@ -200,7 +200,7 @@
     </div>
 
     <!-- pre-merge conflict check -->
-    {#if previewLoading}
+    {#if checking}
       <div class="warn check">
         <span class="spinner" style="--spinner-size: 10px" aria-hidden="true"></span>
         <span>Checking for conflicts…</span>
@@ -228,14 +228,14 @@
         {/if}
       </div>
     {/if}
-    {#if !previewLoading && dirty}
+    {#if status && (dirty || untrackedOnly)}
       <div class="warn">
         <Icon name="info" size={14} />
-        <span>{stashNote(status?.changes.length ?? 0, willConflict)}</span>
+        <span>{stashNote(status.changes.length, willConflict, untrackedOnly)}</span>
       </div>
     {/if}
 
-    {#if !previewLoading && unchecked}
+    {#if !checking && unchecked}
       <div class="warn">
         <Icon name="warning" size={14} />
         <span>{unchecked}</span>
@@ -255,7 +255,7 @@
 
   {#snippet footer()}
     <button class="btn ghost" onclick={onclose} disabled={merging}>Cancel</button>
-    <button class="btn primary" onclick={doMerge} disabled={!canMerge}>
+    <button class="btn primary" onclick={doMerge} disabled={!canMerge()}>
       {#if merging}
         {dirty ? 'Stashing & merging…' : 'Merging…'}
       {:else if willConflict}

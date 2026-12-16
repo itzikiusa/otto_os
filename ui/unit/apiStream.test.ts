@@ -97,3 +97,18 @@ test('retainOwner and reconcileTabs are idempotent without bumping rev when unch
  v.reconcileTabs('A',['tab-1'],'tab-1');
  assert.equal((v as unknown as {rev:number}).rev,revAfterFirst);
 });
+
+test('background relay retry keeps the foreground console and outbound messages on its own tab',async () => {
+  const {v,sockets}=setup({require:()=>({baseUrl:()=> 'http://localhost:7700',getToken:()=> 'token',confirmNewHost:async () => true})});
+  const req={url:'wss://a.test',method:'GET',headers:[]};
+  v.connect('A','websocket',req,'a');
+  v.connect('A','websocket',{...req,url:'wss://b.test'},'b');
+  sockets[1].onmessage({data:JSON.stringify({type:'open'})});
+  sockets[0].onmessage({data:JSON.stringify({type:'error',message:"needs_confirm=new_host host 'a.test'"})});
+  await new Promise(r => setImmediate(r));
+  assert.equal(sockets.length,3);
+  sockets[2].onmessage({data:JSON.stringify({type:'open'})});
+  v.send('for B');
+  assert.equal(v.tabId,'b');
+  assert.equal(JSON.parse(sockets[1].sent.at(-1)).data,'for B');
+});

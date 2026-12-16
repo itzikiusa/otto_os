@@ -33,6 +33,7 @@
     replaceBufferContentSync, restoreOrCreateEditorState, revealEditorLine,
     securityFindingsKey, splitSelectionIntoLinesSync, type CursorChangeInfo, outsideText, runMarkField, setRunMark,
   } from './cm-editor-helpers';
+  import { ideHistoryKey } from './cm-ide-drafts';
   import { isIdeManifestPath } from './cm-ide-manifest';
   import { ui } from '../stores/ui.svelte';
   import { canAutoFocus } from '../dialogFocus';
@@ -396,7 +397,6 @@
   }
 
   let skipDestroyPark = false;
-
   export function evictPaths(paths: Iterable<string> | 'all'): void {
     if (paths !== 'all') {
       for (const p of paths) {
@@ -416,8 +416,8 @@
     }
     for (const p of paths) {
       if (p === livePath) skipDestroyPark = true;
-      coreHistMod?.evictSingletonIdeState([p]);
-      coreHistMod?.forgetIdeUndoJournal(p);
+      coreHistMod?.evictSingletonIdeState([ideHistoryKey(p, connectionId)]);
+      coreHistMod?.forgetIdeUndoJournal(ideHistoryKey(p, connectionId));
     }
   }
 
@@ -428,7 +428,7 @@
       const savedDoc = knownDocText.get(d) ?? d.toString();
       knownDocText.set(d, savedDoc);
       liveSavedContent = savedDoc;
-      coreHistMod?.persistIdeUndoJournal(livePath, view.state, savedDoc, view.scrollDOM.scrollTop);
+      coreHistMod?.persistIdeUndoJournal(ideHistoryKey(livePath, connectionId), view.state, savedDoc, view.scrollDOM.scrollTop);
       lastParkedRev.set(d, { path: livePath, saved: savedDoc });
     }
   }
@@ -508,7 +508,7 @@
 
     let restoredDraftFlag = false;
     const restored = restoreOrCreateEditorState({
-      filePath, fileContent, doc, savedContent, baseExtensions, ideMode, readOnly, hk, coreHistMod,
+      filePath: ideHistoryKey(filePath, connectionId), fileContent, doc, savedContent, baseExtensions, ideMode, readOnly, hk, coreHistMod,
       onRestoredDraft: (draft) => { restoredDraftFlag = true; queueMicrotask(() => { lastEmitted = draft; onchange?.(draft); }); },
     });
     if (!restoredDraftFlag) {
@@ -524,7 +524,7 @@
     const resolvedSaved = diskSaved !== undefined ? diskSaved : (forPath === livePath ? liveSavedContent : null);
     const prev = !force ? lastParkedRev.get(state.doc) : undefined;
     if (prev && prev.path === forPath && prev.saved === resolvedSaved) return;
-    parkEditorHistory({ forPath, state, scrollTop, readOnly, ideMode, diskSaved: resolvedSaved, langReady: appliedLangReady, language: appliedLanguage, coreHistMod, historyKey });
+    parkEditorHistory({ forPath: ideMode ? ideHistoryKey(forPath, connectionId) : forPath, state, scrollTop, readOnly, ideMode, diskSaved: resolvedSaved, langReady: appliedLangReady, language: appliedLanguage, coreHistMod, historyKey });
     if (forPath === livePath || stateCache.keptStates.has(forPath)) {
       lastParkedRev.set(state.doc, { path: forPath, saved: resolvedSaved });
     }

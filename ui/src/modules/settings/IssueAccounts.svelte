@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { nowMinute } from '../../lib/stores/now.svelte';
   import { originChanged } from './credentialOrigin';
   import { announceShown } from '../../lib/announce.svelte';
   import { rowMenu } from '../../lib/rowMenu';
@@ -23,6 +24,7 @@
   let loading = $state(true);
   let loadError = $state('');
   let addOpen = $state(false);
+  let modalId = 0;
   let busy = $state(false);
 
   // Edit state — null means "Add" mode, non-null means "Edit" mode.
@@ -47,13 +49,17 @@
   const formReady = $derived(
     label.trim() !== '' && (isLinear || (baseUrl.trim() !== '' && email.trim() !== '')),
   );
+  function accountUrl(): string {
+    // Match create_account's default. PATCH validates even an empty URL.
+    return baseUrl.trim() || (provider === 'linear' ? 'https://linear.app' : '');
+  }
   /** Repointing an account at another origin (scheme, host or port) must not
    *  carry the stored token there (it would be sent as Basic auth to the new
    *  origin): a changed origin needs a fresh token — the daemon's own rule. */
   const hostChanged = $derived.by(() => {
     // (cast: TS narrows the `$state(null)` initializer to `null` at this point)
     const e = editing as IssueAccount | null;
-    return !!e && originChanged(e.base_url, baseUrl);
+    return !!e && originChanged(e.base_url, accountUrl());
   });
   const needsToken = $derived(hostChanged && token === '');
 
@@ -68,10 +74,12 @@
   }
   /** Human-friendly expiry label, e.g. "expired", "expires today", "expires in 5 days". */
   function expiryLabel(iso: string): string {
-    const day = 86_400_000;
-    const diff = new Date(iso).getTime() - Date.now();
-    if (diff <= 0) return 'expired';
-    const days = Math.floor(diff / day);
+    const current = new Date(nowMinute());
+    const expiry = new Date(iso);
+    if (expiry <= current) return 'expired';
+    // Compare local dates, including across a short or long daylight-saving day.
+    const day = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+    const days = (day(expiry) - day(current)) / 86_400_000;
     if (days === 0) return 'expires today';
     if (days === 1) return 'expires in 1 day';
     if (days <= 30) return `expires in ${days} days`;
@@ -82,7 +90,7 @@
   function expiryWarning(iso: string | null): '' | 'soon' | 'expired' {
     if (!iso) return '';
     const day = 86_400_000;
-    const diff = new Date(iso).getTime() - Date.now();
+    const diff = new Date(iso).getTime() - nowMinute();
     if (diff <= 0) return 'expired';
     const days = Math.ceil(diff / day);
     if (days <= 14) return 'soon';
@@ -139,6 +147,7 @@
     email = '';
     token = '';
     tokenExpiresAt = '';
+    modalId++;
     addOpen = true;
   }
 
@@ -150,6 +159,7 @@
     email = a.email;
     token = '';
     tokenExpiresAt = toDateInput(a.token_expires_at);
+    modalId++;
     addOpen = true;
   }
 
@@ -163,7 +173,24 @@
     tokenExpiresAt = '';
   }
 
+  function accountDraft() {
+    return { modalId, provider, token, fields: JSON.stringify([label, baseUrl, email, tokenExpiresAt]) };
+  }
+
+  function finishSave(saved: IssueAccount, submitted: ReturnType<typeof accountDraft>): void {
+    if (!addOpen || modalId !== submitted.modalId) return;
+    if (token === submitted.token && accountDraft().fields === submitted.fields) {
+      closeModal();
+      return;
+    }
+    // Continue editing the saved row, avoiding a duplicate create or rotation.
+    editing = saved;
+    if (token === submitted.token) token = '';
+  }
+
   async function create(): Promise<void> {
+    if (busy) return;
+    const submitted = accountDraft();
     busy = true;
     try {
       const a = await createIssueAccount({
@@ -176,25 +203,27 @@
       });
       accounts = [...accounts, a];
       issueAccounts.upsert(a);
-      closeModal();
+      finishSave(a, submitted);
       toasts.success(`${providerName(a.provider)} account added`, a.label);
     } catch (e) {
-      toasts.error(`Couldn’t add the ${providerName(provider)} account`, loadErrorText(e));
+      toasts.error(`Couldn’t add the ${providerName(submitted.provider)} account`, loadErrorText(e));
     } finally {
       busy = false;
     }
   }
 
   async function save(): Promise<void> {
-    if (!editing || needsToken) return;
+    if (!editing || needsToken || busy) return;
+    const submitted = accountDraft();
     busy = true;
     try {
       const body: Record<string, string | null | undefined> = {
         label: label.trim(),
         email: email.trim(),
-        base_url: baseUrl.trim(),
-        token_expires_at: fromDateInput(tokenExpiresAt),
+        base_url: accountUrl(),
       };
+      // Preserve the full timestamp when only another field changed.
+      if (tokenExpiresAt !== toDateInput(editing.token_expires_at)) body.token_expires_at = fromDateInput(tokenExpiresAt);
       if (token !== '') body.token = token;
       const updated = await updateIssueAccount(editing.id, body);
       accounts = accounts.map((x) => (x.id === updated.id ? updated : x));
@@ -202,10 +231,10 @@
       // A changed token/URL makes an earlier verdict stale.
       const { [updated.id]: _stale, ...rest } = testResults;
       testResults = rest;
-      closeModal();
+      finishSave(updated, submitted);
       toasts.success(`${providerName(updated.provider)} account updated`, updated.label);
     } catch (e) {
-      toasts.error(`Couldn’t save the ${providerName(provider)} account`, loadErrorText(e));
+      toasts.error(`Couldn’t save the ${providerName(submitted.provider)} account`, loadErrorText(e));
     } finally {
       busy = false;
     }
@@ -222,6 +251,9 @@
       await deleteIssueAccount(a.id);
       accounts = accounts.filter((x) => x.id !== a.id);
       issueAccounts.remove(a.id);
+      // A pending test drops its result once the row is gone. Retire its busy flag too.
+      const { [a.id]: _removed, ...rest } = testResults;
+      testResults = rest;
       toasts.success(`${providerName(a.provider)} account deleted`, a.label);
     } catch (e) {
       toasts.error(`Couldn’t delete the ${providerName(a.provider)} account`, loadErrorText(e));
@@ -334,7 +366,7 @@
         <span class="field-label" id="ia-provider-label">Tracker</span>
         <div class="segmented" role="group" aria-labelledby="ia-provider-label">
           {#each ['jira', 'linear'] as const as p (p)}
-            <button class:active={provider === p} aria-pressed={provider === p} onclick={() => (provider = p)}>{providerName(p)}</button>
+            <button disabled={busy} class:active={provider === p} aria-pressed={provider === p} onclick={() => (provider = p)}>{providerName(p)}</button>
           {/each}
         </div>
         <span class="hint">Searches, fetches and comments go to the tracker the account belongs to.</span>

@@ -4,6 +4,11 @@ import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import * as plural from '../src/lib/plural.ts';
 
+const sql = loadSource(new URL('../src/modules/database/edit-sql.ts', import.meta.url), {
+  '../../lib/database/blob-text.ts': blobText,
+  './results-format': { compactJson: JSON.stringify, cellStr: String, isComplex: () => false },
+}, {}, { relative: true });
+
 // A half-typed cell edit used to vanish when the grid's view state was parked
 // (switching to Structure, another tab or module): only the already-parked
 // pending changes were saved. `parkDraft` turns a changed draft into one.
@@ -15,9 +20,9 @@ function flow() {
     './review-reconcile': {},
     './delete-guard': {},
     '../../lib/stores/database.svelte': { database: {} },
-    './results-format': { cellStr: (v: unknown) => String(v), looksLikeSql: () => false, isComplex: (v: unknown) => typeof v === 'object' && v !== null, SET_NULL: '\u0000otto:set-null', SET_EMPTY: '\u0000otto:set-empty' },
-    './edit-types': { adapterFor: () => ({}) },
-    './edit-sql': { scopeDatabase: (n: string | null) => n }, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
+    './results-format': { prettyJson: JSON.stringify, compactJson: JSON.stringify, cellStr: (v: unknown) => String(v), looksLikeSql: () => false, isComplex: (v: unknown) => typeof v === 'object' && v !== null, SET_NULL: '\u0000otto:set-null', SET_EMPTY: '\u0000otto:set-empty' },
+    './edit-types': { adapterFor: () => sql.sqlAdapter },
+    './edit-sql': sql, './edit-mongo': {}, '../../lib/jsonTree/expansion-plan': {},
     './edit-typed': {}, './edit-check': loadSource(new URL('../src/modules/database/edit-check.ts', import.meta.url), {}, {}, { relative: true }), './insert-flow.svelte': { InsertFlow: class { target = null; form = null; } },
     '../../lib/toastError': { toastError() {} }, '../../lib/plural': plural,
   });
@@ -196,4 +201,26 @@ test('closing the viewer parks a changed draft; an unchanged one parks nothing',
   f.closeViewer();
   assert.equal(f.pending.get(0)?.cells.get(1), 'long text');
   assert.equal(f.viewer, null);
+});
+
+test('the cell viewer cannot start editing a different row after refresh', () => {
+  const f = flow();
+  f.openCell('a', 0, 1);
+  f.resetForResult();
+  f.liveRows = [[3, 'c']];
+  f.startViewerEdit();
+  assert.equal(f.viewerEditing, false);
+});
+
+test('whole-document changes survive result replacement for copying but cannot target the new row', () => {
+  const f = flow();
+  f.openDocEditor(0);
+  const draft = '{"id":1,"v":"edited"}';
+  f.docEditor.draft = draft;
+  f.resetForResult();
+  f.liveRows = [[3, 'c']];
+  f.saveDocEdit();
+  assert.equal(f.docEditor?.draft, draft);
+  assert.match(f.docEditor?.err, /result changed/i);
+  assert.equal(f.reviewSql, null);
 });

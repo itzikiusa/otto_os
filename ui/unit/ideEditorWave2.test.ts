@@ -193,3 +193,30 @@ test('E6: ⌘⇧T reopens tabs closed by Close others / Close unmodified / Close
     assert.match(body, /forgetClosedTabs/, `${call} records what it closed for ⌘⇧T`);
   }
 });
+
+test('a delayed tree delete cannot evict a different project’s same-path tab or draft', async () => {
+  const { load } = ideModules({ post: async () => ({ ok: true, path: '/repo/a.txt' }) });
+  const projects = load('shell/ideProjectsManager.ts');
+  const host = {
+    target, targetPayload: target, projectRoots: [], expandedDirs: {},
+    tabs: [{ path: '/repo/a.txt', name: 'a.txt' }], activePath: '/repo/a.txt', splitPath: null,
+    loadTree: async () => { host.target = { ...target, kind: 'ssh' }; }, closeSplit: () => {}, resolvePath: (p: string) => p,
+  };
+  const evictions: string[] = [];
+  await projects.performMutateFs(host, () => '', (paths: string[]) => evictions.push(...paths), () => {}, 'delete', '/repo/a.txt');
+  assert.deepEqual(evictions, []);
+  assert.equal(host.tabs.length, 1);
+});
+
+test('Close unmodified closes an evicted split even when the dirty primary stays open', () => {
+  const { load } = ideModules({});
+  const slices = load('store/ideStateSlices.svelte.ts');
+  const tabs = [{ path: '/repo/a.ts', dirty: true }, { path: '/repo/b.ts', dirty: false }];
+  const host = {
+    target, tabs, activePath: tabs[0].path, splitPath: tabs[1].path as string | null,
+    closeSplit: () => { host.splitPath = null; }, syncWorkspacePort() {},
+  };
+  slices.performCloseTabBatch(host, { flushAll() {}, isTabDirty: (t: typeof tabs[number]) => t.dirty }, () => {});
+  assert.equal(host.splitPath, null);
+  assert.equal(host.activePath, '/repo/a.ts');
+});

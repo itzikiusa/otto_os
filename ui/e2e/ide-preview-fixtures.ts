@@ -112,7 +112,7 @@ export async function bootPreviewIde(page: Page, scheme: 'dark' | 'light' = 'dar
   );
   await page.goto('/#/ide');
   await expect(page.locator('.shell')).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByTestId('ide-editor-area').or(page.getByTestId('ide-project-tree')).first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('ide-editor-area').or(page.getByTestId('ide-project-tree')).filter({ visible: true }).first()).toBeVisible({ timeout: 20_000 });
   return s;
 }
 

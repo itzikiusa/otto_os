@@ -17,13 +17,13 @@ class ApiError extends Error {
   constructor(status: number) { super(`HTTP ${status}`); this.status = status; }
 }
 
-function load(opts: { post?: (path: string) => Promise<unknown>; stream?: (path: string, onData: (raw: string) => void) => Promise<void> } = {}) {
+function load(opts: { get?: (path: string) => Promise<unknown>; post?: (path: string) => Promise<unknown>; stream?: (path: string, onData: (raw: string) => void) => Promise<void> } = {}) {
   const posts: string[] = [];
   const toasts: string[] = [];
   const mod = loadSource(new URL('../src/modules/ide/store/ideRunStop.ts', import.meta.url), {
     '../../../lib/api/client': {
       ApiError,
-      api: { post: (path: string) => { posts.push(path); return opts.post ? opts.post(path) : Promise.resolve({ run: { id: 'r1', status: 'running', stopping: true, output: [], tests: [] } }); } },
+      api: { get: opts.get, post: (path: string) => { posts.push(path); return opts.post ? opts.post(path) : Promise.resolve({ run: { id: 'r1', status: 'running', stopping: true, output: [], tests: [] } }); } },
     },
     '../../../lib/toastError': { toastError: (t: string) => void toasts.push(t) },
     './ideTypes': {
@@ -134,4 +134,27 @@ test('Restart of a run that already ended starts at once; a failed stop starts n
   assert.equal(starts, 1);
   await mod.restartRun('r1', async () => null, async () => void starts++);
   assert.equal(starts, 2, 'a failed Restart leaves no stale "restarting" mark');
+});
+
+test('Restart through the store stop adapter cannot treat a failed Stop as an absent run', async () => {
+  const { mod } = load({ post: () => Promise.reject(new ApiError(500)) });
+  const host = { activeRun: live('r'), runsHistory: [] };
+  let starts = 0;
+  await mod.restartRun('r', (force: boolean) => mod.stopIdeRun(host, 'r', force, () => {}, true), async () => void starts++);
+  assert.equal(starts, 0);
+});
+
+test('Restart waits for a real terminal frame or a confirmed stop when the stream breaks', async () => {
+  let status = 'running';
+  const { mod, toasts } = load({
+    get: async () => ({ run: { ...live('r'), status } }),
+    stream: async (_path, receive) => { receive('{}'); throw new Error('offline'); },
+  });
+  let starts = 0;
+  await mod.restartRun('r', async () => live('r', true), async () => void starts++);
+  assert.equal(starts, 0);
+  assert.equal(toasts.length, 1);
+  status = 'stopped';
+  await mod.restartRun('r', async () => live('r', true), async () => void starts++);
+  assert.equal(starts, 1);
 });

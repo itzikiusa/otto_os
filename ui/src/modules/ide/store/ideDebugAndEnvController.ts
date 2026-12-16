@@ -349,10 +349,12 @@ export async function persistEnvironment(
   host: DebugAndEnvHost,
   patch: Partial<IdeProjectEnvironment> & { env_vars?: IdeEnvVar[]; confirm_prod_targets?: boolean },
 ): Promise<boolean> {
+  const target = host.target;
   try {
     // PUT replaces the whole environment: never merge a one-field patch onto an unloaded env
     // (that would send `env_vars: []` and wipe the stored vars, secrets and SDK homes).
     if (!host.projectEnv) await fetchEnvironments(host);
+    if (target !== host.target) return false;
     if (!host.projectEnv) throw new Error(host.envError ?? 'Project environment isn’t loaded yet.');
     const { confirm_prod_targets, ...envPatch } = patch;
     const merged: IdeProjectEnvironment = { inherit_shell_env: true, ...host.projectEnv, ...envPatch };
@@ -361,6 +363,7 @@ export async function persistEnvironment(
       ...merged,
       ...(confirm_prod_targets ? { confirm_prod_targets: true } : {}),
     });
+    if (target !== host.target) return false;
     host.projectEnv = resp.env;
     toasts.success('Saved project environment');
     return true;
@@ -368,6 +371,7 @@ export async function persistEnvironment(
 }
 
 export async function upsertRunConfig(host: DebugAndEnvHost, cfg: Partial<IdeRunConfig> & { name: string; runner: string }): Promise<IdeRunConfig | null> {
+  const target = host.target;
   try {
     const cleanId = cfg.id && !cfg.id.startsWith('auto:') ? cfg.id : undefined;
     const existing = cleanId ? host.runConfigs.find((c) => c.id === cleanId) : undefined;
@@ -396,9 +400,11 @@ export async function upsertRunConfig(host: DebugAndEnvHost, cfg: Partial<IdeRun
       offline: cfg.offline ?? existing?.offline ?? false,
       coverage: cfg.coverage ?? existing?.coverage ?? false,
     });
+    if (target !== host.target) return null;
     const saved = (resp.config ?? resp) as IdeRunConfig;
     if (saved?.id) saveLaunchMemory(host.target, { selected: saved.id });
     await fetchEnvironments(host);
+    if (target !== host.target) return null;
     if (saved?.id) host.selectedConfigId = saved.id;
     return saved;
   } catch (e) { toastError('Couldn’t save run configuration', e); return null; }
@@ -745,8 +751,10 @@ export async function removeSavedRunConfig(
   host: DebugAndEnvHost & { targetQuery(): string },
   id: string,
 ): Promise<void> {
+  const target = host.target;
   try {
     await api.del(`/ide/run-configs/${encodeURIComponent(id)}?${host.targetQuery()}`);
+    if (target !== host.target) return;
     host.runConfigs = host.runConfigs.filter((c) => c.id !== id);
     if (host.selectedConfigId === id) {
       host.selectedConfigId = CURRENT_FILE_CONFIG_ID;

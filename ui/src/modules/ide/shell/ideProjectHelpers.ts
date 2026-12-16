@@ -378,6 +378,7 @@ export async function loadAttachedRootEntries(host: ProjectHelperHost, rootPath:
 }
 
 export async function attachProjectFolder(host: ProjectHelperHost, rawFolder: string): Promise<boolean> {
+  const target = host.target;
   const clean = normalizeRootPath(rawFolder);
   const cleanKey = canonicalRootKey(clean);
   const primaryKey = canonicalRootKey(host.target.root);
@@ -394,6 +395,7 @@ export async function attachProjectFolder(host: ProjectHelperHost, rawFolder: st
       target: host.targetPayload,
       folder_path: clean,
     });
+    if (host.target !== target) return false;
     if (resp?.env) host.projectEnv = resp.env;
   } catch (e) {
     toastError(`Couldn’t add ${ideBasename(clean)} to project`, e);
@@ -404,6 +406,7 @@ export async function attachProjectFolder(host: ProjectHelperHost, rawFolder: st
   host.expandedDirs = { ...host.expandedDirs, [clean]: true };
   saveAdditionalRootsLocal(host.target, nextRoots);
   await loadAttachedRootEntries(host, clean);
+  if (host.target !== target) return false;
 
   // Recompute external status for open tabs inside the newly attached folder.
   const allRoots = host.projectRoots;
@@ -415,6 +418,7 @@ export async function attachProjectFolder(host: ProjectHelperHost, rawFolder: st
 }
 
 export async function detachProjectFolder(host: ProjectHelperHost, rawFolder: string): Promise<boolean> {
+  const target = host.target;
   const clean = normalizeRootPath(rawFolder);
   const cleanKey = canonicalRootKey(clean);
   if (!host.additionalRoots.some((r) => canonicalRootKey(r) === cleanKey)) return false;
@@ -422,6 +426,7 @@ export async function detachProjectFolder(host: ProjectHelperHost, rawFolder: st
   try {
     const q = host.targetQuery({ folder_path: clean });
     const resp = await api.del<{ env?: IdeProjectEnvironment }>(`/ide/projects/folders?${q}`);
+    if (host.target !== target) return false;
     if (resp?.env) host.projectEnv = resp.env;
   } catch (e) {
     toastError(`Couldn’t remove ${ideBasename(clean)} from project`, e);
@@ -445,13 +450,14 @@ export async function detachProjectFolder(host: ProjectHelperHost, rawFolder: st
   return true;
 }
 
-const EMPTY_FILE_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+export const EMPTY_FILE_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 export async function createTemplatedFile(
   host: ProjectHelperHost,
   fullPath: string,
   fallbackMutate: (op: 'create_file', p: string) => Promise<boolean>,
 ): Promise<boolean> {
+  const target = host.target;
   const slash = fullPath.lastIndexOf('/');
   const parentDir = slash > 0 ? fullPath.slice(0, slash) : host.target.root;
   const siblings = parentDir === normalizeRootPath(host.target.root)
@@ -496,20 +502,23 @@ export async function createTemplatedFile(
   } catch (e) {
     toastError('Created file, but couldn’t write starter template', e);
   }
+  if (host.target !== target) return true;
   if (containingRoot && !containingRoot.isPrimary) {
     await loadAttachedRootEntries(host, containingRoot.path);
   } else {
     await host.loadTree();
   }
+  if (host.target !== target) return true;
   if (parentDir && parentDir !== normalizeRootPath(host.target.root)) {
     host.expandedDirs = { ...host.expandedDirs, [parentDir]: true };
     await host.loadTree(parentDir);
   }
-  await host.openFile(createdPath, { preview: false });
+  if (host.target === target) await host.openFile(createdPath, { preview: false });
   return true;
 }
 
 export async function revealPathInTree(host: ProjectHelperHost, rawPath: string, seq: number): Promise<void> {
+  const target = host.target;
   const fullPath = host.resolvePath(rawPath);
   const root = findContainingRoot(fullPath, host.projectRoots);
   if (!root) return;
@@ -523,6 +532,7 @@ export async function revealPathInTree(host: ProjectHelperHost, rawPath: string,
     chain[cursor] = true;
     if (!host.childrenByDir[cursor]) {
       await host.loadTree(cursor);
+      if (host.target !== target) return;
     }
   }
   // Merged into the folders open NOW: one folded elsewhere while the listings loaded stays folded.

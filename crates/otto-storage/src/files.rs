@@ -99,34 +99,75 @@ pub struct Tree {
     pub files: u64,
     /// The newest modification time of the entry or anything inside it.
     pub newest: Option<SystemTime>,
+    incomplete: bool,
+    is_dir: bool,
 }
 
 /// Size, file count and newest mtime of `p` and everything under it (a
 /// missing path is empty).
 pub fn walk(p: &Path) -> Tree {
     let mut t = Tree::default();
+    let root = p;
     let mut stack = vec![p.to_path_buf()];
     while let Some(p) = stack.pop() {
         let Ok(m) = std::fs::symlink_metadata(&p) else {
+            t.incomplete = true;
             continue;
         };
+        if p == root {
+            t.is_dir = m.is_dir();
+        }
         t.bytes += m.blocks() * 512;
         if let Ok(mt) = m.modified() {
             t.newest = Some(t.newest.map_or(mt, |n| n.max(mt)));
+        } else {
+            t.incomplete = true;
         }
         if m.is_dir() {
-            stack.extend(
-                std::fs::read_dir(&p)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path()),
-            );
+            let Ok(entries) = std::fs::read_dir(&p) else {
+                t.incomplete = true;
+                continue;
+            };
+            for entry in entries {
+                match entry {
+                    Ok(e) => stack.push(e.path()),
+                    Err(_) => t.incomplete = true,
+                }
+            }
         } else {
             t.files += 1;
         }
     }
     t
+}
+
+// symlink_metadata checks only the final component. A category may also
+// have nested paths, whose parents must be real directories.
+fn entry_metadata(dir: &Path, path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let rel = path
+        .strip_prefix(dir)
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let mut current = dir.to_owned();
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        current.push(name);
+        let meta = std::fs::symlink_metadata(&current)?;
+        if parts.peek().is_none() {
+            return Ok(meta);
+        }
+        if !meta.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+    }
+    Err(std::io::ErrorKind::InvalidInput.into())
+}
+
+fn old_tree(p: &Path, cutoff: SystemTime) -> Option<Tree> {
+    let t = walk(p);
+    (!t.incomplete && t.newest? < cutoff).then_some(t)
 }
 
 /// Entries under `rel_paths` (a folder's children, or the file itself)
@@ -136,7 +177,7 @@ pub fn old_entries(dir: &Path, rel_paths: &[&str], cutoff: SystemTime) -> Vec<Go
     let mut out = Vec::new();
     for rel in rel_paths {
         let base = dir.join(rel);
-        let Ok(m) = std::fs::symlink_metadata(&base) else {
+        let Ok(m) = entry_metadata(dir, &base) else {
             continue;
         };
         let entries: Vec<PathBuf> = if m.is_dir() {
@@ -152,28 +193,23 @@ pub fn old_entries(dir: &Path, rel_paths: &[&str], cutoff: SystemTime) -> Vec<Go
             vec![base]
         };
         for e in entries {
-            let t = walk(&e);
-            if t.newest.is_none_or(|n| n >= cutoff) {
-                continue;
+            if let Some(t) = old_tree(&e, cutoff) {
+                out.extend(gone(dir, &e, &t));
             }
-            out.push(gone(dir, &e, &t));
         }
     }
     out
 }
 
-fn gone(dir: &Path, p: &Path, t: &Tree) -> Gone {
-    let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-    Gone {
-        kind: if is_dir { "folder" } else { "file" },
-        what: p
-            .strip_prefix(dir)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .into_owned(),
+pub(super) fn gone(dir: &Path, p: &Path, t: &Tree) -> Option<Gone> {
+    Some(Gone {
+        kind: if t.is_dir { "folder" } else { "file" },
+        // This is the deletion path too. A lossy name can refer to a
+        // different (and newer) file.
+        what: p.strip_prefix(dir).ok()?.to_str()?.to_owned(),
         count: t.files,
         bytes: t.bytes,
-    }
+    })
 }
 
 /// Keep the flow runs whose worktree folder is gone, and list their
@@ -185,22 +221,39 @@ pub fn flow_folders(dir: &Path, ids: Vec<String>) -> (Vec<String>, Vec<Gone>) {
     );
     let ids: Vec<String> = ids
         .into_iter()
-        .filter(|id| std::fs::symlink_metadata(worktrees.join(id)).is_err())
+        .filter(|id| {
+            entry_metadata(dir, &worktrees.join(id))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
         .collect();
     let folders = ids
         .iter()
         .map(|id| evidence.join(id))
-        .filter(|p| std::fs::symlink_metadata(p).is_ok())
-        .map(|p| gone(dir, &p, &walk(&p)))
+        .filter(|p| entry_metadata(dir, p).is_ok())
+        .filter_map(|p| gone(dir, &p, &walk(&p)))
         .collect();
     (ids, folders)
 }
 
 /// Remove what [`old_entries`] / [`flow_folders`] listed (paths relative to
 /// `dir`). A failure is logged and the rest still goes.
-pub fn remove(dir: &Path, gone: &[Gone]) {
-    for g in gone {
+pub fn remove(dir: &Path, mut gone: Vec<Gone>, cutoff: Option<SystemTime>) -> Vec<Gone> {
+    gone.retain_mut(|g| {
         let p = dir.join(&g.what);
+        let Ok(meta) = entry_metadata(dir, &p) else {
+            return false;
+        };
+        if meta.is_dir() != (g.kind == "folder") {
+            return false;
+        }
+        // A log can get new writes while other candidates are scanned.
+        if let Some(cutoff) = cutoff {
+            let Some(t) = old_tree(&p, cutoff) else {
+                return false;
+            };
+            g.bytes = t.bytes;
+            g.count = t.files;
+        }
         let res = if g.kind == "folder" {
             std::fs::remove_dir_all(&p)
         } else {
@@ -208,6 +261,9 @@ pub fn remove(dir: &Path, gone: &[Gone]) {
         };
         if let Err(e) = res {
             tracing::warn!("storage: could not remove {}: {e}", p.display());
+            return false;
         }
-    }
+        true
+    });
+    gone
 }

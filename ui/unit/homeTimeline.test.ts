@@ -1,3 +1,4 @@
+import { componentFunctions } from './componentFunctions.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -233,4 +234,46 @@ test('a saved PR traces the exact head, opening and current state without assign
   assert.deepEqual(short.events.find(e => e.sourceKind === 'git')?.tasks, []);
   const initial = buildTimeline({ ...data, prs: [{ repo, pr: { ...pr, state: 'open', updated_at: created_at } }] });
   assert.deepEqual(initial.events.map(e => e.action), ['Opened PR', 'Committed']);
+});
+
+test('clearing Recent refreshes an already open Work timeline in the same window', async () => {
+  const input = baseInput({
+    tasks: [{ id: 't', name: 'Plan', links: [{ kind: 'product', id: 'story', label: 'Plan change', uid: 'link' }] }],
+    history: { since: 0, hidden: {}, entries: [{ id: 'v', at: 100, visit: { kind: 'task', uid: 'link' } }] },
+  });
+  const window = new EventTarget();
+  let shown = buildTimeline(input).events[0];
+  assert.equal(shown.action, 'Visited saved link');
+  window.addEventListener('otto:recent', () => { shown = buildTimeline(input).events[0]; });
+  const home = componentFunctions(new URL('../src/modules/home/HomeRecent.svelte', import.meta.url), ['refresh', 'clear'], {
+    window, Event, scope: input.scope, revision: 0, error: '', area: null, tick: async () => {},
+    confirmer: { ask: async () => true }, toasts: { success() {} },
+    clearRecent() { input.history!.entries = []; return true; },
+  });
+  await home.clear(false);
+  assert.equal(shown.action, 'Linked to task');
+  assert.equal(shown.at, 0);
+});
+
+test('timeline review links open the original findings even after a newer review', () => {
+  const repo = { id: 'r', workspace_id: 'ws-a', name: 'Service' } as Repo;
+  const { events } = buildTimeline(baseInput({ repos: [repo], reviews: ['older', 'newer'].map((id, i) => ({
+    repo, review: { id, repo_id: 'r', status: 'done', created_at: `2026-12-14T09:0${i}:00Z` } as TimelineInput['reviews'][number]['review'],
+  })) }));
+  assert.deepEqual(events.map(e => e.target.kind === 'route' && e.target.route), ['git/r/review/newer', 'git/r/review/older']);
+});
+
+test('an incomplete review is never presented as a successful review', () => {
+  const repo = { id: 'r', workspace_id: 'ws-a', name: 'Service' } as Repo;
+  const { events } = buildTimeline(baseInput({ repos: [repo], reviews: [{ repo,
+    review: { id: 'r1', repo_id: 'r', status: 'done', verdict: 'incomplete', created_at: '2026-12-14T09:00:00Z' } as TimelineInput['reviews'][number]['review'],
+  }] }));
+  assert.deepEqual([events[0].action, events[0].tone], ['Review incomplete', 'warn']);
+});
+
+test('paused sessions without a live PTY remain reconnectable on the timeline', () => {
+  const session = { id: 's', workspace_id: 'ws-a', status: 'reconnectable', provider: 'codex',
+    last_active_at: '2026-12-14T09:00:00Z', live: false } as Session;
+  const { events } = buildTimeline(baseInput({ sessions: [session] }));
+  assert.equal(events[0].action, 'Can reconnect');
 });

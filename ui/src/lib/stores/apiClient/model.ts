@@ -97,6 +97,15 @@ export function blankDraft(): ApiDraft {
   };
 }
 
+/** An unsaved tab worth preserving, even before it has a URL. */
+export function hasDraftInput(d: ApiDraft): boolean {
+  return Boolean(
+    d.name.trim() || d.method !== 'GET' || d.body_mode !== 'none' || d.ssh_connection_id ||
+    d.url.trim() || d.body.trim() || d.headers.length || d.query.length ||
+    d.auth.type !== 'none' || Object.keys(draftToExtras(d)).length > 1,
+  );
+}
+
 /** What a send would carry, for the new-host confirmation. */
 export interface NewHostContext {
   method?: string;

@@ -78,27 +78,27 @@ export function isLoginRequired(e: unknown): boolean {
 
 export const awsApi = {
   // --- plumbing ---
-  status: () => api.get<AwsStatus>('/aws/status'),
+  status: (signal?: AbortSignal) => api.get<AwsStatus>('/aws/status', signal),
   install: () => api.post<InstallJob>('/aws/install', {}),
   discover: () => api.get<{ profiles: DiscoveredProfile[] }>('/aws/discover'),
   regions: () => api.get<{ regions: AwsRegion[] }>('/aws/regions'),
 
   // --- accounts ---
-  listAccounts: () => api.get<AwsAccount[]>('/aws/accounts'),
+  listAccounts: (signal?: AbortSignal) => api.get<AwsAccount[]>('/aws/accounts', signal),
   createAccount: (body: UpsertAwsAccountReq) => api.post<AwsAccount>('/aws/accounts', body),
   getAccount: (id: string) => api.get<AwsAccount>(acct(id)),
   updateAccount: (id: string, body: Partial<UpsertAwsAccountReq>) =>
     api.patch<AwsAccount>(acct(id), body),
   deleteAccount: (id: string) => api.del<void>(acct(id)),
   test: (id: string) => api.post<AwsTestResp>(`${acct(id)}/test`, {}),
-  permissions: (id: string, refresh = false) =>
-    api.get<AwsPermissions>(`${acct(id)}/permissions${qs({ refresh: refresh ? 'true' : '' })}`),
+  permissions: (id: string, refresh = false, signal?: AbortSignal) =>
+    api.get<AwsPermissions>(`${acct(id)}/permissions${qs({ refresh: refresh ? 'true' : '' })}`, signal),
   /** Spawn `aws sso login` in a PTY session (profile accounts only). */
   login: (id: string, workspaceId: string) =>
     api.post<Session>(`${acct(id)}/login`, { workspace_id: workspaceId }),
 
   // --- S3 ---
-  s3Buckets: (id: string) => api.get<{ buckets: S3Bucket[] }>(`${acct(id)}/s3/buckets`),
+  s3Buckets: (id: string, signal?: AbortSignal) => api.get<{ buckets: S3Bucket[] }>(`${acct(id)}/s3/buckets`, signal),
   s3Objects: (
     id: string,
     bucket: string,
@@ -147,10 +147,10 @@ export const awsApi = {
     api.post<S3DownloadJob>(`${acct(id)}/s3/download-jobs/${encodeURIComponent(job)}/cancel`, {}),
 
   // --- SQS ---
-  sqsQueues: (id: string, prefix = '', region?: string) =>
-    api.get<{ queues: SqsQueue[] }>(`${acct(id)}/sqs/queues${qs({ prefix, region })}`),
-  sqsAttributes: (id: string, url: string, region?: string) =>
-    api.get<SqsQueueAttributesResp>(`${acct(id)}/sqs/queues/attributes${qs({ url, region })}`),
+  sqsQueues: (id: string, prefix = '', region?: string, signal?: AbortSignal) =>
+    api.get<{ queues: SqsQueue[] }>(`${acct(id)}/sqs/queues${qs({ prefix, region })}`, signal),
+  sqsAttributes: (id: string, url: string, region?: string, signal?: AbortSignal) =>
+    api.get<SqsQueueAttributesResp>(`${acct(id)}/sqs/queues/attributes${qs({ url, region })}`, signal),
   sqsPeek: (id: string, body: SqsPeekReq, region?: string) =>
     api.post<{ messages: SqsMessage[] }>(`${acct(id)}/sqs/queues/peek${qs({ region })}`, body),
   sqsSend: (id: string, body: SqsSendReq, region?: string) =>
@@ -170,9 +170,9 @@ export const awsApi = {
   // --- EC2 ---
   /** `region = ALL_REGIONS` fans out over every enabled region (rows carry
    *  `region`; failed regions come back in `region_errors`). */
-  ec2Instances: (id: string, region?: string, state?: string, q?: string) =>
+  ec2Instances: (id: string, region?: string, state?: string, q?: string, signal?: AbortSignal) =>
     api.get<{ instances: Ec2Instance[]; region_errors?: AwsRegionError[] }>(
-      `${acct(id)}/ec2/instances${qs({ region, state, q })}`,
+      `${acct(id)}/ec2/instances${qs({ region, state, q })}`, signal,
     ),
   ec2Instance: (id: string, instanceId: string, region?: string) =>
     api.get<Ec2InstanceDetail>(
@@ -185,13 +185,13 @@ export const awsApi = {
     ),
 
   // --- Athena ---
-  athenaWorkgroups: (id: string, region?: string) =>
-    api.get<{ workgroups: AthenaWorkgroup[] }>(`${acct(id)}/athena/workgroups${qs({ region })}`),
-  athenaDatabases: (id: string, catalog = 'AwsDataCatalog', region?: string) =>
-    api.get<{ databases: string[] }>(`${acct(id)}/athena/databases${qs({ catalog, region })}`),
-  athenaTables: (id: string, database: string, catalog = 'AwsDataCatalog', region?: string) =>
+  athenaWorkgroups: (id: string, region?: string, signal?: AbortSignal) =>
+    api.get<{ workgroups: AthenaWorkgroup[] }>(`${acct(id)}/athena/workgroups${qs({ region })}`, signal),
+  athenaDatabases: (id: string, catalog = 'AwsDataCatalog', region?: string, signal?: AbortSignal) =>
+    api.get<{ databases: string[] }>(`${acct(id)}/athena/databases${qs({ catalog, region })}`, signal),
+  athenaTables: (id: string, database: string, catalog = 'AwsDataCatalog', region?: string, signal?: AbortSignal) =>
     api.get<{ tables: AthenaTable[] }>(
-      `${acct(id)}/athena/tables${qs({ database, catalog, region })}`,
+      `${acct(id)}/athena/tables${qs({ database, catalog, region })}`, signal,
     ),
   athenaHistory: (id: string, workgroup?: string, max?: number, region?: string) =>
     api.get<{ executions: AthenaExecution[] }>(
@@ -210,9 +210,9 @@ export const awsApi = {
     ),
 
   // --- EKS ---
-  eksClusters: (id: string, region?: string) =>
+  eksClusters: (id: string, region?: string, signal?: AbortSignal) =>
     api.get<{ clusters: EksClusterSummary[]; region_errors?: AwsRegionError[] }>(
-      `${acct(id)}/eks/clusters${qs({ region })}`,
+      `${acct(id)}/eks/clusters${qs({ region })}`, signal,
     ),
   eksCluster: (id: string, name: string, region?: string) =>
     api.get<EksClusterDetail>(
@@ -225,9 +225,9 @@ export const awsApi = {
     ),
 
   // --- RDS (read-only) ---
-  rdsInstances: (id: string, region?: string, q?: string) =>
+  rdsInstances: (id: string, region?: string, q?: string, signal?: AbortSignal) =>
     api.get<{ instances: RdsInstance[]; region_errors?: AwsRegionError[] }>(
-      `${acct(id)}/rds/instances${qs({ region, q })}`,
+      `${acct(id)}/rds/instances${qs({ region, q })}`, signal,
     ),
   rdsInstance: (id: string, identifier: string, region?: string) =>
     api.get<RdsInstanceDetail>(

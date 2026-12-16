@@ -184,8 +184,8 @@ export const simulatorsApi = {
   },
 
   /** Poll the built-in Android Emulator / iOS Runtime installer status. */
-  installStatus(): Promise<SimInstallStatus> {
-    return api.get<SimInstallStatus>('/simulators/install/status');
+  installStatus(signal?: AbortSignal): Promise<SimInstallStatus> {
+    return api.get<SimInstallStatus>('/simulators/install/status', signal);
   },
 
   /** Start a single-flight built-in installation (`android_emulator`, `android_platform_tools`, `ios_runtime`). */

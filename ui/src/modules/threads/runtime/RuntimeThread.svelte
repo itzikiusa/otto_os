@@ -11,7 +11,7 @@
   import { threadsChrome } from '../threadsChrome.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { ApiError, baseUrl } from '../../../lib/api/client';
-  import type { ApprovalDecision, PromptDelivery, RuntimeAccessMode, RuntimeDraftContent, TurnItem } from '../../../lib/api/types';
+  import type { ApprovalDecision, MessageAttachment, PromptDelivery, RuntimeAccessMode, RuntimeDraftContent, TurnItem } from '../../../lib/api/types';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
@@ -167,9 +167,7 @@
   let paneEl = $state<HTMLElement | null>(null);
   let streamEl = $state<HTMLDivElement | null>(null);
   let followRef = $state<ReturnType<typeof RuntimeFollow> | null>(null);
-  const readingScope = $derived(conversationScope(
-    [baseUrl(), auth.me?.id, session?.workspace_id], paneEl, onswitch ? 'embed' : compact ? 'child' : 'threads',
-  ));
+  const readingScope = $derived(conversationScope([baseUrl(), auth.me?.id, session?.workspace_id], paneEl, onswitch ? 'embed' : compact ? 'child' : 'threads'));
   const positionScope = $derived(threadsChrome.reading && focused && paneEl?.closest('.tc-canvas') ? readingScope + ':reading' : readingScope);
   let pendingMinimapTargetId: string | null = null;
   const reading = timelineWindow({
@@ -206,9 +204,7 @@
   // What the composer opens on demand (slash list, a question) loads while idle.
   $effect(() => { const t = setTimeout(() => { StageSlashView.prefetch(); QuestionCardView.prefetch(); }, 1200); return () => clearTimeout(t); });
   // Shared with the details card (sharedAgentTasks): computed once per change.
-  const tasks = $derived(
-    sharedAgentTasks(sessionId, p?.items ?? [], backgroundTasks(p, session), { output: p?.output, childThreads }),
-  );
+  const tasks = $derived(sharedAgentTasks(sessionId, p?.items ?? [], backgroundTasks(p, session), { output: p?.output, childThreads }));
   const background = $derived(tasks.running.filter((t) => t.background));
   const sessionError = $derived(deriveSessionError(draft.startError, p));
   const plan = $derived(deriveActivePlan(p, turn));
@@ -222,7 +218,8 @@
 
   let composerBoxEl = $state<HTMLDivElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
-  let failedSend = $state<{ text: string; delivery?: PromptDelivery; sent: RuntimeDraftContent; usedExternal: boolean } | null>(null);
+  type SendSource = 'composer' | 'history' | 'direct';
+  let failedSend = $state.raw<{ text: string; delivery?: PromptDelivery; sent: RuntimeDraftContent; usedExternal: boolean; finalPrompt: string; source: SendSource; restored: string } | null>(null);
 
   const running = $derived((p ? isRunning(p) : false) || draft.sending || (draft.awaitSeq !== null && (p?.lastSequence ?? 0) < draft.awaitSeq));
   const outcome = $derived.by(() => {
@@ -273,27 +270,21 @@
     if (optimisticMessage && p && effectiveItems === p.items) optimisticMessage = null;
   });
 
-  async function send(
-    t: string,
-    delivery?: PromptDelivery,
-    sent: RuntimeDraftContent = snapshotDraft(draft),
-    usedExternal = false,
-    optimistic = false,
-  ): Promise<void> {
+  async function send(t: string, delivery?: PromptDelivery, sent = snapshotDraft(draft),
+    usedExternal = false, source: SendSource = 'direct', originalPrompt?: string): Promise<void> {
     if (!runtimeDrafts.owns(ownerId, draft) || draft.recovered === false) return;
     draft.sending = true;
     const pics = sent.images.filter((f) => f.mime.startsWith('image/'));
     const docs = sent.images.filter((f) => !f.mime.startsWith('image/'));
-    const assembled = assembleComposerMessage(t, sent.context);
-    const finalPrompt =
-      typeof transformOutgoingText === 'function' ? transformOutgoingText(assembled, sent.fresh_context) : assembled;
-    const effectiveAccess =
-      (typeof accessModeOverride !== 'undefined' && accessModeOverride) || sent.access_mode;
+    const build = () => {
+      const assembled = assembleComposerMessage(t, sent.context);
+      return typeof transformOutgoingText === 'function' ? transformOutgoingText(assembled, sent.fresh_context) : assembled;
+    };
+    const finalPrompt = originalPrompt ?? (source === 'history' ? t : build());
+    const effectiveAccess = (typeof accessModeOverride !== 'undefined' && accessModeOverride) || sent.access_mode;
     const sessionModel = typeof session !== 'undefined' ? session?.model : null;
-    const modelOverride =
-      typeof resolvePromptModelOverride === 'function'
-        ? resolvePromptModelOverride(sent.model, sessionModel)
-        : sent.model || undefined;
+    const modelOverride = typeof resolvePromptModelOverride === 'function'
+      ? resolvePromptModelOverride(sent.model, sessionModel) : sent.model || undefined;
     try {
       const resp = await runtimeThreads.prompt(ownerId, {
           text: finalPrompt,
@@ -310,9 +301,9 @@
       if (delivery === 'steer' && resp.queued_id) toasts.info('Queued instead', 'The agent couldn’t take it mid-turn; it goes when this turn ends.');
       if (resp.queued_id && typeof optimisticMessage !== 'undefined') optimisticMessage = null;
       if (!runtimeDrafts.owns(ownerId, draft)) return;
-      acknowledgeComposer(draft, sent);
-      if (sent.effort != null && draft.effort === sent.effort && !draft.provider && !resp.queued_id && confirmsEffort(session?.provider)) draft.effort = null;
-      if (usedExternal && typeof onExternalContextConsumed === 'function') onExternalContextConsumed();
+      if (source !== 'history') acknowledgeComposer(draft, sent);
+      if (source !== 'history' && sent.effort != null && draft.effort === sent.effort && !draft.provider && !resp.queued_id && confirmsEffort(session?.provider)) draft.effort = null;
+      if (usedExternal && typeof onExternalContextConsumed === 'function' && build() === finalPrompt) onExternalContextConsumed();
       draft.flushSave();
       draft.startError = null;
       if (typeof failedSend !== 'undefined') failedSend = null;
@@ -320,8 +311,8 @@
     } catch (e) {
       if (typeof optimisticMessage !== 'undefined') optimisticMessage = null;
       if (!runtimeDrafts.owns(ownerId, draft)) return;
-      if (optimistic && typeof restoreOptimisticDraft === 'function') restoreOptimisticDraft(draft, sent);
-      if (typeof failedSend !== 'undefined') failedSend = { text: t, delivery, sent, usedExternal };
+      if (source === 'composer' && typeof restoreOptimisticDraft === 'function') restoreOptimisticDraft(draft, sent);
+      if (typeof failedSend !== 'undefined') failedSend = { text: t, delivery, sent, usedExternal, finalPrompt, source, restored: draft.text };
       if (e instanceof ApiError && (e.status === 400 || e.status === 409 || e.status === 413)) {
         draft.startError = typeof sendRefusal === 'function' ? sendRefusal(e.status, e.message) : e.message;
       } else {
@@ -332,6 +323,31 @@
       draft.sending = false;
       if (typeof freshStopBg !== 'undefined' && freshStopBg === 'next') freshStopBg = 'tried';
     }
+  }
+
+  async function resendHistory(t: string, atts?: readonly MessageAttachment[]): Promise<void> {
+    if (draft.sending || draft.restoringTurn || draft.reopening || draft.recovered === false || !runtimeDrafts.owns(ownerId, draft)) return;
+    draft.sending = true;
+    try {
+      const sent = await buildFailedTurnResendDraft({ sessionId, draft, text: t, attachments: atts });
+      if (!runtimeDrafts.owns(ownerId, draft) || !(await reopen())) return;
+      await send(t, undefined, sent, false, 'history');
+    } catch (e) { toastError('Couldn’t resend message', e); }
+    finally { draft.sending = false; }
+  }
+
+  function resend(): void {
+    const f = failedSend;
+    if (!f || draft.sending || !runtimeDrafts.owns(ownerId, draft) || draft.recovered === false) return;
+    failedSend = null;
+    // A fresh acknowledgement removes the restored copy exactly once per attempt.
+    const sent = { ...f.sent };
+    const source = draft.text === f.restored ? f.source : 'history';
+    if (source === 'composer') {
+      acknowledgeComposer(draft, sent);
+      if (sent.text && draft.text.startsWith(sent.text + '\n')) draft.text = draft.text.slice(sent.text.length + 1);
+    }
+    void send(f.text, f.delivery, sent, f.usedExternal, source, f.finalPrompt);
   }
 
   async function reopen(): Promise<boolean> {
@@ -349,9 +365,7 @@
   function submit(chosen?: PromptDelivery): void {
     let t = draft.text.trim();
     const extCtx = typeof hasExternalContext !== 'undefined' && Boolean(hasExternalContext);
-    if ((!t && draft.images.length === 0 && draft.context.length === 0 && !extCtx) || draft.reopening || draft.sending || draft.recovered === false) {
-      return;
-    }
+    if ((!t && !draft.images.length && !draft.context.length && !extCtx) || draft.pendingAttachments || draft.restoringTurn || draft.reopening || draft.sending || draft.recovered === false) return;
     const intent = parseInteractiveSlashInput(t);
     if (intent?.kind === 'send-prompt') t = intent.prompt;
     else if (intent && ['open-model-picker', 'open-effort-picker', 'set-model', 'set-effort'].includes(intent.kind) && modelControl) {
@@ -362,14 +376,14 @@
       return;
     }
     if (!t && extCtx) t = 'Inspect the attached context and propose improvements.';
+    if (typeof failedSend !== 'undefined') failedSend = null;
+    const assembled = assembleComposerMessage(t, draft.context);
+    const freshContext = draft.freshContext;
+    const build = () => typeof transformOutgoingText === 'function' ? transformOutgoingText(assembled, freshContext) : assembled;
+    const finalPrompt = build();
     if (askTargets.for(ownerId).length) {
-      const assembled = assembleComposerMessage(t, draft.context);
-      const payload =
-        typeof transformOutgoingText === 'function' ? transformOutgoingText(assembled, draft.freshContext) : assembled;
-      if (extCtx && typeof onExternalContextConsumed === 'function') onExternalContextConsumed();
-      const effectiveAccess =
-        (typeof accessModeOverride !== 'undefined' && accessModeOverride) || draft.pickedMode;
-      return void askFromComposer(ownerId, draft, payload, effectiveAccess);
+      const effectiveAccess = (typeof accessModeOverride !== 'undefined' && accessModeOverride) || draft.pickedMode;
+      return void askFromComposer(ownerId, draft, finalPrompt, effectiveAccess, extCtx ? () => { if (build() === finalPrompt) onExternalContextConsumed?.(); } : undefined);
     }
     const submitted = snapshotDraft(draft);
     // A provider switch is a fresh start on another provider: never queued.
@@ -380,23 +394,20 @@
     acknowledgeComposer(draft, submitted);
     if (typeof composerEl !== 'undefined' && composerEl) composerEl.style.height = '';
     if (!running && !fresh && typeof buildOptimisticUserMessage === 'function') {
-      const assembled = assembleComposerMessage(t, submitted.context);
-      const finalPrompt =
-        typeof transformOutgoingText === 'function' ? transformOutgoingText(assembled, submitted.fresh_context) : assembled;
       const lastOrd = typeof p !== 'undefined' && p && p.items.length > 0 ? p.items[p.items.length - 1].ordinal : 0;
       optimisticMessage = buildOptimisticUserMessage(finalPrompt, lastOrd, submitted.images);
     }
     const mustReopenFirst = (typeof closed === 'boolean' ? closed : needsRevive) && !fresh;
     if (mustReopenFirst) {
       void reopen().then((ok) => {
-        if (ok) return send(t, delivery, submitted, extCtx, true);
+        if (ok) return send(t, delivery, submitted, extCtx, 'composer', finalPrompt);
         if (typeof optimisticMessage !== 'undefined') optimisticMessage = null;
         if (typeof restoreOptimisticDraft === 'function' && runtimeDrafts.owns(ownerId, draft)) {
           restoreOptimisticDraft(draft, submitted);
         }
       });
     } else {
-      void send(t, delivery, submitted, extCtx, true);
+      void send(t, delivery, submitted, extCtx, 'composer', finalPrompt);
     }
   }
 
@@ -406,9 +417,7 @@
   let cmdIdx = $state(0);
   let cmdDismissed = $state(false);
   const hasDraftText = $derived(draft.text.trim().length > 0);
-  const canSendOrQueue = $derived(
-    hasDraftText || draft.images.length > 0 || draft.context.length > 0 || hasExternalContext,
-  );
+  const canSendOrQueue = $derived(hasDraftText || draft.images.length > 0 || draft.context.length > 0 || hasExternalContext);
   const composerStateArg = $derived({ key: `rt:${runtimeDrafts.epoch}:${readingScope}:${ownerId}`, hasText: draft.text.length > 0 });
   // Otto's view commands, then the agent's own (`commands.updated`, hostCommands.ts).
   const suggestions = $derived(cmdDismissed ? [] : slashSuggestions(draft.text, SLASH, p?.commands ?? NO_COMMANDS, agentName, hostCommands));
@@ -484,9 +493,7 @@
     }
   }
 
-  const focusComposer = (): void => {
-    composerEl?.focus({ preventScroll: true });
-  };
+  const focusComposer = (): void => { composerEl?.focus({ preventScroll: true }); };
   /** ⌘. stops the turn; ⌘↓ jumps to the latest message from anywhere in this pane. */
   function onWindowKey(e: KeyboardEvent): void {
     const pane = paneEl;
@@ -594,16 +601,9 @@
             {failure}
             {agentName}
             revive={failedQuiet && !draft.reopening && !readOnly ? () => void reopen() : undefined}
-            disabled={closed || readOnly}
+            disabled={closed || readOnly || draft.recovered === false || draft.reopening || !!draft.restoringTurn}
             onedit={(t, atts) => void restoreFailedTurnToDraft({ sessionId, draft, text: t, attachments: atts, transformText: transformRestoredQueuedText, focusComposer })}
-            onresend={async (t, atts) => {
-              try {
-                const r = await buildFailedTurnResendDraft({ sessionId, draft, text: t, attachments: atts, transformText: transformRestoredQueuedText });
-                // A dormant thread revives first (like a normal submit); restored IDE context chips are consumed by the resend.
-                if (!(await reopen())) return;
-                await send(r.text, undefined, r.sent, typeof transformRestoredQueuedText === 'function');
-              } catch (e) { toastError('Couldn’t resend message', e); }
-            }}
+            onresend={resendHistory}
           />
         </LoadState>
       </div>
@@ -621,7 +621,7 @@
           <div class="rt-banner" dir="auto" use:announceShown={{ text: sessionError, assertive: true }}>
             <Icon name="warning" size={13} /><span class="rt-banner-text">{sessionError}</span>
             {#if failedSend && !draft.sending}
-              <button type="button" class="btn small ghost" onclick={() => { const f = failedSend!; failedSend = null; void send(f.text, f.delivery, f.sent, f.usedExternal, true); }}>Resend</button>
+              <button type="button" class="btn small ghost" onclick={resend}>Resend</button>
             {:else if draft.startError && canSendOrQueue && !draft.sending && !draft.reopening}
               <button type="button" class="btn small ghost" onclick={() => submit()}>Resend</button>
             {/if}
@@ -749,7 +749,7 @@
           action={canSendOrQueue && (draft.freshContext || draft.provider) ? 'send' : primaryAction({ running, canSend: canSendOrQueue || draft.sending, pref: threadPrefs.midTurn, canSteer })}
           pending={draft.sending}
           {canSteer} agent={agentName} {running}
-          sendDisabled={!draft.recovered || draft.reopening || draft.sending || !canSendOrQueue}
+          sendDisabled={!draft.recovered || draft.reopening || draft.sending || !!draft.pendingAttachments || !!draft.restoringTurn || !canSendOrQueue}
           stopping={draft.stopping} waiting={attention.length > 0}
           stopTestId={testIds?.stop ?? 'runtime-stop'} sendTestId={testIds?.send ?? 'runtime-send'}
           onstop={() => void stop()} onsend={() => submit(midTurn(false))} onalt={() => submit(midTurn(true))}

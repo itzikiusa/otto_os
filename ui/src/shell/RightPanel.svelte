@@ -24,8 +24,9 @@
   };
   const panels = new SvelteMap<PanelKey, PanelComponent>();
   const failedPanels = new SvelteMap<PanelKey, string>();
-  const failedNotesDrafts = new Map<string, { text: string; error: string; token: string | null; rev: number }>();
-  const lastSavedNotesRev = new Map<string, number>();
+  // A drawer remount during a PATCH must see the latest edit, including its retry state.
+  interface NotesDraft { wsId: string; text: string; token: string | null; rev: number; error?: string }
+  const notesDrafts = new SvelteMap<string, NotesDraft>();
   let notesSaveSeq = 0;
   const notesKey = (wsId: string, token: string | null) => `${token ?? ''}\0${wsId}`;
   const inflight = new Map<PanelKey, Promise<void>>();
@@ -81,6 +82,7 @@
   import { viewport } from '../lib/stores/viewport.svelte';
   import { RIGHT_MAX } from '../lib/stores/ui.svelte';
 
+  const NotesLazy = lazyComponent(() => import('./RightPanelNotes.svelte'));
   const FolderBarLazy = lazyComponent(() => import('./RightPanelFolderBar.svelte'));
   import { router } from '../lib/router.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
@@ -301,82 +303,73 @@
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let saveState: 'idle' | 'saving' | 'saved' | 'error' = $state('idle');
   let notesError = $state('');
-  let notesRevision = 0;
-  let notesQueue: Promise<void> = Promise.resolve();
-  let pendingNotes: { wsId: string; text: string; token: string | null; saveRev: number } | null = null;
-  const canEditNotes = $derived(ws.myRole === 'admin');
+  let pendingNotes: NotesDraft | null = null;
+  const canEditNotes = $derived(!!ws.current && ws.myRole === 'admin');
   const hasNotes = $derived(notes.trim().length > 0);
 
-  $effect(() => {
+  $effect(loadNotes);
+  function loadNotes(): void {
     const w = ws.current;
-    if (w && notesLoadedFor !== w.id) {
+    if ((w?.id ?? null) !== notesLoadedFor) {
       untrack(() => void flushNotes());
-      notesLoadedFor = w.id;
-      const failed = failedNotesDrafts.get(notesKey(w.id, getToken()));
-      if (failed) {
-        notes = failed.text;
-        pendingNotes = { wsId: w.id, text: failed.text, token: failed.token, saveRev: failed.rev };
-        notesRevision++;
-        notesError = failed.error;
-        saveState = 'error';
-      } else {
-        notes = typeof w.settings?.notes === 'string' ? (w.settings.notes as string) : '';
-        notesRevision++;
-        notesError = '';
-        saveState = 'idle';
-      }
+      notesLoadedFor = w?.id ?? null;
+      saveState = 'idle';
     }
-  });
+    const draft = w && notesDrafts.get(notesKey(w.id, getToken()));
+    const saved = w?.settings?.notes;
+    notes = draft?.text ?? (typeof saved === 'string' ? saved : '');
+    notesError = draft?.error ?? '';
+    if (draft?.error) {
+      pendingNotes = draft;
+      saveState = 'error';
+    } else if (draft) saveState = 'saving';
+    else if (untrack(() => saveState) === 'saving') saveState = 'saved';
+  }
 
   async function flushNotes(): Promise<void> {
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
     const p = pendingNotes;
     pendingNotes = null;
-    if (!p || p.token !== getToken()) return;
-    const revision = notesRevision;
+    if (!p) return;
+    const k = notesKey(p.wsId, p.token);
+    if (notesDrafts.get(k)?.rev !== p.rev) return;
+    if (p.token !== getToken()) {
+      notesDrafts.set(k, { ...p, error: 'Sign-in changed before these notes could be saved. Retry to save them.' });
+      return;
+    }
+    if (p.error) notesDrafts.set(k, { ...p, error: undefined });
     saveState = 'saving';
     notesError = '';
-    let ran = false;
-    const saving = notesQueue.then(() => {
-      if (p.token === getToken()) {
-        ran = true;
-        return ws.saveNotes(p.text, p.wsId);
-      }
-    });
-    notesQueue = saving.catch(() => {});
-    const k = notesKey(p.wsId, p.token);
     try {
-      await saving;
-      if (!ran) return;
-      if (p.saveRev > (lastSavedNotesRev.get(k) ?? 0)) lastSavedNotesRev.set(k, p.saveRev);
-      const prev = failedNotesDrafts.get(k);
-      if (prev && p.saveRev >= prev.rev) failedNotesDrafts.delete(k);
-      if (p.token !== getToken() || p.wsId !== notesLoadedFor || revision !== notesRevision) return;
-      saveState = 'saved';
+      // WorkspaceStore.patchSettings serializes writes per workspace, even
+      // across remounts. A superseded request cannot settle a newer draft.
+      await ws.saveNotes(p.text, p.wsId);
+      if (notesDrafts.get(k)?.rev !== p.rev) return;
+      notesDrafts.delete(k);
+      if (p.token === getToken() && p.wsId === notesLoadedFor) saveState = 'saved';
     } catch (e) {
+      if (notesDrafts.get(k)?.rev !== p.rev) return;
+      const error = loadErrorText(e);
+      notesDrafts.set(k, { ...p, error });
       if (p.token !== getToken()) return;
-      const msg = loadErrorText(e);
-      if (p.saveRev > (lastSavedNotesRev.get(k) ?? 0)) {
-        const prev = failedNotesDrafts.get(k);
-        if (!prev || p.saveRev >= prev.rev) failedNotesDrafts.set(k, { text: p.text, error: msg, token: p.token, rev: p.saveRev });
-      }
       if (p.wsId !== notesLoadedFor) {
         toastError('Couldn’t save the notes', e);
         return;
       }
-      if (revision !== notesRevision) return;
       pendingNotes = p;
-      notesError = msg;
+      notesError = error;
       saveState = 'error';
     }
   }
 
-  function onNotesInput(): void {
+  function onNotesInput(value: string): void {
     if (!notesLoadedFor) return;
+    // Queue the current input in the same turn, before a workspace can change.
+    notes = value;
     if (saveTimer) clearTimeout(saveTimer);
-    pendingNotes = { wsId: notesLoadedFor, text: notes, token: getToken(), saveRev: ++notesSaveSeq };
-    notesRevision++;
+    pendingNotes = { wsId: notesLoadedFor, text: notes, token: getToken(), rev: ++notesSaveSeq };
+    notesDrafts.set(notesKey(notesLoadedFor, pendingNotes.token), pendingNotes);
     notesError = '';
     saveState = 'saving';
     saveTimer = setTimeout(() => void flushNotes(), 600);
@@ -522,26 +515,8 @@
       {#if shown === 'api'}
         {@render lazyPanel('api')}
       {:else if shown === 'notes'}
-        <div class="notes-wrap">
-          <textarea dir="auto"
-            class="notes"
-            aria-label="Workspace notes"
-            bind:value={notes}
-            oninput={onNotesInput}
-            readonly={!canEditNotes}
-            title={canEditNotes ? undefined : 'Workspace admins can edit this'}
-            placeholder={canEditNotes ? 'Workspace notes (markdown)…' : 'No workspace notes yet.'}
-            spellcheck="false"
-          ></textarea>
-          <div class="notes-foot">
-            <LoadState what="workspace notes" errorTitle="Notes not saved" variant="compact"
-              error={saveState === 'error' ? notesError : null} empty onretry={() => void flushNotes()} />
-            {#if !canEditNotes}<span class="dim">Workspace admins can edit this.</span>{/if}
-            {#if saveState === 'saving'}<span class="dim">Saving…</span>
-            {:else if saveState === 'saved'}<span class="dim">Saved</span>
-            {:else if saveState !== 'error'}<span class="dim">Saved to this workspace as you type</span>{/if}
-          </div>
-        </div>
+        <LazyMount lazy={NotesLazy} what="workspace notes" variant="panel"
+          props={{ notes, canEditNotes, saveState, notesError, onNotesInput, flushNotes }} />
       {/if}
     </div>
   </aside>
@@ -570,8 +545,4 @@
   .files-host { block-size: 100%; min-block-size: 0; }
   .browser-host { block-size: 100%; min-block-size: 0; display: flex; flex-direction: column; }
   .browser-host > :global(*) { flex: 1; min-block-size: 0; }
-  .notes-wrap { display: flex; flex-direction: column; block-size: 100%; }
-  .notes { flex: 1; border: none; resize: none; background: transparent; padding: 12px; font-family: var(--font-ui); font-size: var(--fs-m); line-height: 1.6; color: var(--text); outline: none; }
-  .notes:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .notes-foot { padding-block: 4px 8px; padding-inline: 12px; font-size: var(--fs-xs); }
 </style>

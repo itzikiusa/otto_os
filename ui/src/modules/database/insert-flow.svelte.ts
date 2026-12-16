@@ -50,6 +50,7 @@ export class InsertFlow {
 
   form: InsertFormState | null = $state(null);
   private gen = 0;
+  private current = () => false;
 
   /** Open the insert UI for the current target: the JSON document editor on
    *  Mongo (schemaless), the schema form on SQL engines. */
@@ -62,6 +63,9 @@ export class InsertFlow {
       return;
     }
     const gen = ++this.gen;
+    const { connectionId, engine } = this.flow;
+    this.current = () => gen === this.gen && connectionId === this.flow.connectionId && engine === this.flow.engine &&
+      this.target?.table === target.table && this.target.db === target.db;
     this.form = { ...target, fields: [], loading: true, loadError: null, partial: false, err: null };
     const detail = target.db ? await database.fetchObject(`db:${target.db}/table:${target.table}`) : null;
     if (gen !== this.gen || !this.form) return;
@@ -89,6 +93,10 @@ export class InsertFlow {
   submit(): void {
     const form = this.form;
     if (!form || form.loading || form.loadError) return;
+    if (!this.current()) {
+      form.err = 'The target changed. Reopen the form on the original table.';
+      return;
+    }
     const ref = tableRef(this.flow.ctx({ db: form.db, table: form.table, pkCols: [] }));
     const built = buildFormInsert(this.flow.engine, ref, form.fields);
     if ('error' in built) {

@@ -8,6 +8,8 @@
 export interface FindMemo {
   open: boolean;
   query: string;
+  caseSensitive?: boolean;
+  regex?: boolean;
 }
 
 const MAX_MEMOS = 64;
@@ -20,7 +22,7 @@ export function parkFind(sid: string | null, memo: FindMemo): void {
   if (!sid) return;
   memos.delete(sid);
   if (!memo.open && !memo.query) return;
-  memos.set(sid, { open: memo.open, query: memo.query });
+  memos.set(sid, { ...memo });
   while (memos.size > MAX_MEMOS) memos.delete(memos.keys().next().value as string);
 }
 

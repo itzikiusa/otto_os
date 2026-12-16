@@ -157,6 +157,7 @@ export async function startCollabSession(
   prevCtl: AbortController | null,
 ): Promise<AbortController | null> {
   if (!store.target.root) return prevCtl;
+  const target = store.target;
   store.collabLoading = true;
   store.collabError = null;
   try {
@@ -171,6 +172,7 @@ export async function startCollabSession(
       title: title || ideBasename(store.target.root) || 'IDE Session',
       default_role: defaultRole,
     });
+    if (store.target !== target) return null;
     store.collabRoom = resp.room;
     store.collabInviteToken = resp.invite_token;
     store.collabShareHash =
@@ -182,29 +184,36 @@ export async function startCollabSession(
     store.collabPeerId = hostPeerId;
     store.collabPeerSecret = hostPeerSecret;
     if (hostPeerId && hostPeerSecret) {
-      for (let i = 0; i < store.tabs.length; i++) {
-        const tab = store.tabs[i];
-        if (tab.loading) continue;
+      const current = () => store.target === target && store.collabRoom?.id === resp.room.id && store.collabPeerId === hostPeerId;
+      for (const tab of [...store.tabs]) {
+        if (!current()) return null;
+        if (tab.loading || tab.error || !store.tabs.includes(tab)) continue;
+        const content = store.getBuffer?.(tab.path) ?? tab.content;
         try {
           const seeded = await collabGuestPost<{ version: number }>(
             `/ide/collab/guest/${encodeURIComponent(resp.room.id)}/edit`,
             resp.invite_token,
-            { peer_id: hostPeerId, peer_secret: hostPeerSecret, path: tab.path, content: tab.content, save: false },
+            { peer_id: hostPeerId, peer_secret: hostPeerSecret, path: tab.path, content, save: false },
           );
-          store.sharedBuffers = { ...store.sharedBuffers, [tab.path]: { content: tab.content, version: seeded.version } };
+          if (!current()) return null;
+          if ((store.sharedBuffers[tab.path]?.version ?? -1) < seeded.version) {
+            store.sharedBuffers = { ...store.sharedBuffers, [tab.path]: { content, version: seeded.version } };
+          }
         } catch {
           /* best-effort initial buffer seed */
         }
       }
+      if (!current()) return null;
       return attachCollabEventStream(store, resp.room.id, resp.invite_token, hostPeerId, prevCtl);
     }
     return prevCtl;
   } catch (e) {
+    if (store.target !== target) return null;
     store.collabError = loadErrorText(e);
     toastError('Couldn’t start shared session', e);
     return prevCtl;
   } finally {
-    store.collabLoading = false;
+    if (store.target === target) store.collabLoading = false;
   }
 }
 

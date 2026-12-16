@@ -4,7 +4,7 @@
 // modules/kubernetes/k8s-util re-exports every name.
 
 import { formatBytes as sharedFormatBytes } from '../metric-format';
-import type { K8sCapabilities, K8sCluster, K8sResourceKind } from '../api/types';
+import type { K8sCapabilities, K8sCluster, K8sNode, K8sResourceKind, K8sRow } from '../api/types';
 
 export interface KindDef {
   id: K8sResourceKind;
@@ -58,4 +58,27 @@ export function formatMillicores(m: number | null | undefined): string {
 
 export function clusterLabel(c: K8sCluster | null): string {
   return c ? c.name || c.context_name : '';
+}
+
+/** Nodes come from their own endpoint; fold them into the shared row shape so
+ *  the table renders every kind the same way. */
+export function nodeToRow(n: K8sNode): K8sRow {
+  const ready = n.status === 'Ready';
+  return {
+    name: n.name,
+    namespace: '',
+    kind: 'Node',
+    status: n.status,
+    age_seconds: n.age_seconds,
+    cpu: n.cpu_usage ?? null,
+    mem: n.mem_usage ?? null,
+    labels: {},
+    extra: {
+      roles: n.roles,
+      version: n.version,
+      cpu_capacity: formatMillicores(n.cpu_capacity),
+      mem_capacity: formatBytes(n.mem_capacity),
+    },
+    health: ready ? 'ok' : n.status === 'Unknown' ? 'warn' : 'bad',
+  };
 }

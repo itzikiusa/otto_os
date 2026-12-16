@@ -52,6 +52,9 @@ export function rangeTsv(
     const row = rowAt(r) ?? [];
     lines.push(tsvLine(cols.slice(g.c0, g.c1 + 1).map((ci) => row[ci]), text));
   }
+  // A bare final newline terminates the previous record on paste. Spell a
+  // trailing one-column null explicitly, or the preceding value can fill it.
+  if (lines.at(-1) === '') lines[lines.length - 1] = 'NULL';
   return lines.join('\n');
 }
 

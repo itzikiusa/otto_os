@@ -69,3 +69,40 @@ test('a created board opens in Design Hall (its mirror), not the retired Canvas 
   assert.deepEqual(calls, ['hall:sc-1', 'success:Opened in Design Hall']);
   assert.equal(view.applied, true);
 });
+
+for (const kind of ['questions', 'notes']) {
+  const questions = kind === 'questions';
+  const action = questions ? { type: 'add_questions', questions: [{text:'ok'}, {text:' '}] }
+    : { type: 'add_notes', notes: [{body:'ok'}, {body:' '}] };
+  const run = (view: Record<string, any>) => questions ? view.applyQuestions() : view.applyNotes();
+
+  test(`applying ${kind} counts only created rows, since the server skips blanks`, async () => {
+    const { view } = card(action);
+    await run(view);
+    assert.equal(view.appliedLabel, questions ? 'Added 1 question' : 'Added 1 note');
+  });
+
+  test(`applying ${kind} retains Undo after a failed refresh without offering duplicate creation`, async () => {
+    const { view, applied } = card(action);
+    view.product[questions ? 'loadQuestions' : 'loadNotes'] = async () => { throw new Error('offline'); };
+    await run(view);
+    assert.equal(view.applied, true);
+    await run(view);
+    assert.equal(applied.length, 1);
+    assert.equal((questions ? view.createdQuestionIds : view.createdNoteIds).length, 1);
+  });
+}
+
+test('undo retries only remaining rows after partial success and completes despite refresh failure', async () => {
+  const paths: string[] = [];
+  const view = componentFunctions(url, ['undoCreated'], {
+    applied: true, applying: false, undoing: false, createdQuestionIds: ['a', 'b'], createdNoteIds: [],
+    api: { del: async (path: string) => { paths.push(path); if (paths.length === 2) throw new Error('offline'); } },
+    product: { loadQuestions: async () => { throw new Error('offline'); } }, toasts: { success() {} }, toastError() {},
+  });
+  await view.undoCreated();
+  assert.equal(view.applied, true);
+  await view.undoCreated();
+  assert.deepEqual(paths, ['/product/questions/a', '/product/questions/b', '/product/questions/b']);
+  assert.equal(view.applied, false);
+});

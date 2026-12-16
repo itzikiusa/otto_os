@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use cbc::cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+use otto_core::connection_credentials::encode_password;
 use otto_core::domain::{Connection, ConnectionKind, Environment};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -351,6 +352,19 @@ fn split_host_port(s: &str) -> (&str, Option<u16>) {
 // Param-builder helpers (emit the exact Otto create shapes)
 // ---------------------------------------------------------------------------
 
+/// URI authorities require brackets around literal IPv6 addresses.
+fn mongo_host(host: &str, port: Option<u16>) -> String {
+    let mut address = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if let Some(port) = port {
+        address.push_str(&format!(":{port}"));
+    }
+    address
+}
+
 /// Build a mongodb `conn_string` (mongosh URI) from parts. Uses the Otto
 /// `{secret}` placeholder for the password when a username is known. Hosts is a
 /// list of `host[:port]` strings (ports omitted for `+srv`).
@@ -365,18 +379,18 @@ fn build_mongo_conn_string(
     s.push_str(scheme);
     s.push_str("://");
     if let Some(u) = username.filter(|u| !u.is_empty()) {
-        s.push_str(u);
+        s.push_str(&encode_password(u));
         s.push_str(":{secret}@");
     }
     s.push_str(&hosts.join(","));
     s.push('/');
     if let Some(db) = database.filter(|d| !d.is_empty()) {
-        s.push_str(db);
+        s.push_str(&encode_password(db));
     }
     let qs: Vec<String> = options
         .iter()
         .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-        .map(|(k, v)| format!("{k}={v}"))
+        .map(|(k, v)| format!("{}={}", encode_password(k), encode_password(v)))
         .collect();
     if !qs.is_empty() {
         s.push('?');
@@ -582,14 +596,16 @@ pub fn parse_dbeaver(content: &str) -> (Vec<ParsedConnection>, Vec<String>) {
 
         // provider is the most reliable engine token; fall back to driver/url.
         let url = cfg.get("url").and_then(Value::as_str).unwrap_or("");
-        let token = if !provider.is_empty() {
-            provider.to_string()
+        let jdbc = parse_jdbc_url(url);
+        let token = if !provider.is_empty() && !provider.eq_ignore_ascii_case("generic") {
+            provider
         } else if !driver.is_empty() {
-            driver.to_string()
+            driver
         } else {
-            url.to_string()
+            // A host or database name may contain another engine's name.
+            jdbc.as_ref().map_or("", |j| j.scheme.as_str())
         };
-        let kind = match kind_for_engine(&token) {
+        let kind = match kind_for_engine(token) {
             Ok(k) => k,
             Err(note) => {
                 out.push(unsupported(ImportSource::Dbeaver, name, note));
@@ -605,7 +621,7 @@ pub fn parse_dbeaver(content: &str) -> (Vec<ParsedConnection>, Vec<String>) {
             .filter(|s| !s.is_empty());
         // DBeaver does not store the username in the clear here (it lives in the
         // encrypted credentials store), but the JDBC URL sometimes carries it.
-        let url_user = parse_jdbc_url(url).and_then(|_| user_from_jdbc(url));
+        let url_user = jdbc.as_ref().and_then(|_| user_from_jdbc(url));
 
         // SSH tunnel handler.
         let ssh = dbeaver_ssh_tunnel(&cfg);
@@ -614,25 +630,26 @@ pub fn parse_dbeaver(content: &str) -> (Vec<ParsedConnection>, Vec<String>) {
         // required-without-verify (self-signed staging servers connect) and say so.
         let tls = dbeaver_ssl(&cfg).then(|| tls_block("required", false, None));
 
-        // If host is empty, try to recover host/port/db from the JDBC URL.
-        let (host, port, database_owned) = if host.is_empty() {
-            match parse_jdbc_url(url) {
-                Some(j) => (j.host, j.port, j.db),
-                None => {
-                    warnings.push(format!("'{name}' has no host — skipped"));
-                    continue;
-                }
-            }
+        // DBeaver may store only part of the endpoint outside its URL.
+        // Keep explicit settings. Never borrow a port from a different host.
+        let fallback = jdbc
+            .as_ref()
+            .filter(|j| host.is_empty() || host.eq_ignore_ascii_case(&j.host));
+        let host = if host.is_empty() {
+            let Some(j) = fallback else {
+                warnings.push(format!("'{name}' has no host — skipped"));
+                continue;
+            };
+            &j.host
         } else {
-            (host.to_string(), port, database.map(str::to_string))
+            host
         };
-
         let params = build_db_params(
             kind,
-            &host,
-            port,
+            host,
+            port.or_else(|| fallback.and_then(|j| j.port)),
             url_user.as_deref(),
-            database_owned.as_deref(),
+            database.or_else(|| fallback.and_then(|j| j.db.as_deref())),
             url,
             ssh.as_ref(),
             tls,
@@ -835,7 +852,13 @@ pub fn parse_datagrip(
                 continue;
             }
         };
-        let user = local.users.get(uuid).map(String::as_str);
+        // Picked dataSources.xml files often arrive without a local sidecar.
+        let url_user = user_from_jdbc(&jdbc_url);
+        let user = local
+            .users
+            .get(uuid)
+            .map(String::as_str)
+            .or(url_user.as_deref());
         let tls = local
             .ssl
             .get(uuid)
@@ -945,10 +968,7 @@ pub fn parse_nosqlbooster(content: &str) -> (Vec<ParsedConnection>, Vec<String>)
                             return None;
                         }
                         let port = json_port(h.get("port"));
-                        Some(match port {
-                            Some(p) if !is_srv => format!("{host}:{p}"),
-                            _ => host.to_string(),
-                        })
+                        Some(mongo_host(host, port.filter(|_| !is_srv)))
                     })
                     .collect()
             })
@@ -1007,7 +1027,7 @@ pub fn parse_import_file(content: &str) -> ImportScanResult {
     let text = content.trim_start_matches('\u{feff}').trim();
     let json = serde_json::from_str::<Value>(text).ok();
     let (source, (connections, warnings)) = match &json {
-        _ if text.contains("<Connections") => (Navicat, parse_navicat_ncx(text)),
+        _ if text.starts_with('<') && text.contains("<Connections") => (Navicat, parse_navicat_ncx(text)),
         _ if text.starts_with('<') && text.contains("db.mgmt.Connection") => {
             (MysqlWorkbench, parse_mysql_workbench(text))
         }
@@ -1024,7 +1044,7 @@ pub fn parse_import_file(content: &str) -> ImportScanResult {
             (Redisinsight, (parse_redisinsight(items), vec![]))
         }
         _ => match otto_csv_records(text) {
-            Some(records) => (Otto, (parse_otto_export(&records), vec![])),
+            Some((records, warnings)) => (Otto, (parse_otto_export(&records), warnings)),
             None => (Otto, (vec![], vec!["Not a connection file Otto can read. Pick an Otto export (.json or .csv), a Navicat .ncx, a RedisInsight export, or a MySQL Workbench, DBeaver, DataGrip or NoSQLBooster config file.".into()])),
         },
     };
@@ -1037,14 +1057,27 @@ pub fn parse_import_file(content: &str) -> ImportScanResult {
 }
 
 /// The records of an Otto CSV export (its last column is `record_json`).
-fn otto_csv_records(text: &str) -> Option<Vec<Value>> {
+fn otto_csv_records(text: &str) -> Option<(Vec<Value>, Vec<String>)> {
     let rows = crate::conn_export::parse_csv(text).ok()?;
     let (head, rows) = rows.split_first()?;
-    (head.last().map(String::as_str) == Some("record_json")).then(|| {
-        rows.iter()
-            .filter_map(|r| serde_json::from_str(r.last()?).ok())
-            .collect()
-    })
+    if head.last()?.as_str() != "record_json" {
+        return None;
+    }
+    let mut records = Vec::new();
+    let mut warnings = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let record = row
+            .last()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        match record {
+            Some(value) if value.is_object() && row.len() == head.len() => records.push(value),
+            _ => warnings.push(format!(
+                "Skipped CSV record {} with invalid record_json or column count.",
+                i + 2
+            )),
+        }
+    }
+    Some((records, warnings))
 }
 
 /// Otto's own export records (JSON or CSV `record_json`); every kind imports.
@@ -1190,10 +1223,7 @@ fn navicat_mongo_uri(
     db: Option<&str>,
 ) -> String {
     let srv = ncx_true(c, "UseSRVRecord") || ncx_true(c, "SRV");
-    let addr = |h: &str, p: Option<u16>| match p {
-        Some(p) if !srv => format!("{h}:{p}"),
-        _ => h.to_string(),
-    };
+    let addr = |h: &str, p: Option<u16>| mongo_host(h, p.filter(|_| !srv));
     let mut hosts: Vec<String> = c
         .descendants()
         .filter(|n| n.tag_name().name().eq_ignore_ascii_case("member"))
@@ -1367,10 +1397,7 @@ fn build_db_params(
             {
                 mongo_uri_with_secret(url, user)
             } else {
-                let hosts = vec![match port {
-                    Some(p) => format!("{host}:{p}"),
-                    None => host.to_string(),
-                }];
+                let hosts = vec![mongo_host(host, port)];
                 build_mongo_conn_string("mongodb", user, &hosts, db, &[])
             };
             p.insert("conn_string".into(), json!(conn_string));
@@ -1423,7 +1450,9 @@ fn mongo_uri_with_secret(url: &str, user: Option<&str>) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("mongodb", url));
     let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
     match user.filter(|u| !u.is_empty()) {
-        Some(u) if !rest[..auth_end].contains('@') => format!("{scheme}://{u}:{{secret}}@{rest}"),
+        Some(u) if !rest[..auth_end].contains('@') => {
+            format!("{scheme}://{}:{{secret}}@{rest}", encode_password(u))
+        }
         _ => url.to_string(),
     }
 }
@@ -1445,19 +1474,12 @@ fn unsupported(source: ImportSource, name: String, note: String) -> ParsedConnec
 /// Read a port from a JSON value that may be a number or a (possibly float)
 /// string. DBeaver writes ports as strings and SSH ports sometimes as `22.0`.
 fn json_port(v: Option<&Value>) -> Option<u16> {
-    match v {
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .or_else(|| n.as_f64().map(|f| f as u64))
-            .and_then(|u| u16::try_from(u).ok()),
-        Some(Value::String(s)) => {
-            let s = s.trim();
-            s.parse::<u16>()
-                .ok()
-                .or_else(|| s.parse::<f64>().ok().map(|f| f as u16))
-        }
-        _ => None,
-    }
+    let port = match v? {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (port.fract() == 0.0 && (1.0..=f64::from(u16::MAX)).contains(&port)).then_some(port as u16)
 }
 
 // ---------------------------------------------------------------------------

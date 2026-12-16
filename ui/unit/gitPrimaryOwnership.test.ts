@@ -173,3 +173,67 @@ test('the workspace\'s own repo is the primary, not the first attached one', asy
   await flush();
   assert.equal(git.primary.id, 'cur', 'the status bar shows currency\'s branch');
 });
+
+test('a slow primary lookup failure preserves a newer checkout even after a no-op refresh', async () => {
+  const { git, find } = fixture();
+  const selected = git.selectPrimary(A);
+  git.setStatus('A', status('new'));
+  find('/repos/A/status').reject(new Error('obsolete'));
+  await selected;
+  git.setStatus('A', status('new'));
+  assert.equal(git.primaryStatus?.branch, 'new');
+  assert.equal(git.statusErrorById.A, undefined);
+});
+
+test('a superseded status read cannot set or clear a newer refresh warning', async () => {
+  for (const success of [true, false]) {
+    const { git, find } = fixture();
+    git.setStatus('A', status('main'));
+    const slow = git.refreshStatus('A');
+    const newer = git.refreshStatus('A', { force: true });
+    const fresh = find('/repos/A/status?fresh=true');
+    if (success) fresh.resolve(status('main'));
+    else fresh.reject(new Error('current failure'));
+    await newer;
+    const old = find('/repos/A/status');
+    if (success) old.reject(new Error('obsolete failure'));
+    else old.resolve(status('obsolete'));
+    await slow;
+    if (success) assert.equal(git.statusErrorById.A, undefined);
+    else assert.match(git.statusErrorById.A, /current failure/);
+    assert.equal(git.statusById.A.branch, 'main');
+    git.setStatus('A', status('main'));
+    assert.equal(git.statusErrorById.A, undefined, 'an authoritative write clears stale warnings even on the same branch');
+  }
+});
+
+test('a forced status reconciliation after staging must not join a read started before staging', async () => {
+  const pending = deferred<unknown>();
+  let calls = 0;
+  const { gitApi } = loadSource(new URL('../src/lib/api/git.ts', import.meta.url), {
+    './client': { api: { get: (url: string, _: unknown, options: { noDedupe?: boolean }) => {
+      assert.equal(url, '/repos/A/status?fresh=true');
+      if (calls++ === 0 || !options?.noDedupe) return pending.promise;
+      return Promise.resolve(status('new'));
+    } } },
+  });
+  const earlier = gitApi.status('A', { fresh: true });
+  const reconciliation = gitApi.status('A', { fresh: true });
+  pending.resolve(status('old'));
+  assert.equal((await earlier).branch, 'old');
+  assert.equal((await reconciliation).branch, 'new');
+});
+
+test('leaving the resolver after a fetch cannot stamp cached status ahead of the actual read', async () => {
+  const { git, find } = fixture();
+  git.primary = A;
+  const fetched = git.fetchRepo('A');
+  find('/repos/A/fetch').resolve({ ...status('main'), op_in_progress: 'rebase' });
+  await fetched;
+  const fresh = git.refreshStatus('A');
+  const primary = git.refreshPrimary();
+  find('/repos/A/status').resolve(status('main'));
+  await Promise.all([fresh, primary]);
+  assert.equal(git.statusById.A.op_in_progress, undefined);
+  assert.equal(git.primaryStatus.op_in_progress, undefined);
+});

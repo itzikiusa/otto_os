@@ -11,15 +11,15 @@ export interface PrTabs {
  * Open `ns` (already-open ones just stay where they are). A foreground open
  * brings `ns[0]` to the front; a background open keeps the current front tab
  * (or fronts `ns[0]` when nothing is open). Past `max`, the oldest tabs that
- * are neither in front nor just opened are dropped.
+ * are neither in front nor just opened and have no draft are dropped.
  */
-export function prTabsAfterOpen(t: PrTabs, ns: number[], background: boolean, max: number): PrTabs {
+export function prTabsAfterOpen(t: PrTabs, ns: number[], background: boolean, max: number, dirty?: (n: number) => boolean): PrTabs {
   const open = [...t.open];
   for (const n of ns) if (!open.includes(n)) open.push(n);
   const active = background && t.active !== null ? t.active : (ns[0] ?? t.active);
   const keep = new Set<number>([...(active !== null ? [active] : []), ...ns]);
   while (open.length > max) {
-    const i = open.findIndex((n) => !keep.has(n));
+    const i = open.findIndex((n) => !keep.has(n) && !dirty?.(n));
     if (i < 0) break;
     open.splice(i, 1);
   }

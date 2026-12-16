@@ -340,6 +340,10 @@ export function createGraphSelection(h: GraphSelectionHost) {
       // loads on its own, deferred for a branch row whose double-click is a
       // checkout. Never await a diff before the graph moves.
       if (selectedSha !== c.sha) selectCommit(c, opts);
+      else if (!opts.quiet) {
+        quiet = summaryOnly = false;
+        if (diffHeld) scheduleDiff(c.sha, 0);
+      }
       h.scrollToCommit(c.sha);
     } finally {
       if (revealBusy === label) revealBusy = '';
@@ -366,7 +370,9 @@ export function createGraphSelection(h: GraphSelectionHost) {
   async function selectBranchRow(b: RefBranch): Promise<void> {
     const sha = b.sha || h.branchTipCommit(b)?.sha;
     if (!sha) return;
+    const mine = ++revealSeq;
     await h.showGraph();
+    if (mine !== revealSeq) return;
     void revealSha(sha, b.name, { deferDiff: true, quiet: h.compact });
   }
 
@@ -376,7 +382,9 @@ export function createGraphSelection(h: GraphSelectionHost) {
   async function selectTagRow(t: RefTag): Promise<void> {
     const sha = t.sha || h.commits.find((c) => c.refs.some((r) => r === `tag: ${t.name}`))?.sha;
     if (!sha) return;
+    const mine = ++revealSeq;
     await h.showGraph();
+    if (mine !== revealSeq) return;
     void revealSha(sha, t.name, { quiet: h.compact });
   }
 
@@ -385,7 +393,9 @@ export function createGraphSelection(h: GraphSelectionHost) {
   async function selectStash(s: StashInfo): Promise<void> {
     const c = h.bySha.get(s.sha);
     if (!c) return;
+    const mine = ++revealSeq;
     await h.showGraph();
+    if (mine !== revealSeq) return;
     if (selectedSha !== c.sha) selectCommit(c, { quiet: h.compact });
     h.scrollToCommit(c.sha);
   }

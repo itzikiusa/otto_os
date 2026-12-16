@@ -27,7 +27,7 @@ export function sentPrompts(items: readonly TurnItem[]): string[] {
     const it = items[i];
     if (it.type !== 'user_message' || it.parent_item_id || messageAttribution(it.text)) continue;
     const parsed = parseUserMessageWithBadges(it.text);
-    const text = (parsed.badges.length ? parsed.prose : it.text).split(/\n\n--- [^\n]* ---\n/)[0].trim();
+    const text = (parsed.badges.length ? parsed.prose : it.text).split(/(?:^|\n\n)--- (?:Diff context|File context|Folder context|Terminal output|Review notes on the diff|Review conversation): [^\n]* ---\n/, 1)[0].trim();
     if (text && out[out.length - 1] !== text) out.push(text);
   }
   return out;

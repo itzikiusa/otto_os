@@ -26,7 +26,7 @@ export async function sendGhaAction(conn: GhaConnection, body: GhaActionReq, don
 }
 
 /** Re-run: all jobs, the failed ones, or `job`. */
-export async function runRerun(conn: GhaConnection, run: GhaRun, failed: boolean, job?: GhaJob): Promise<GhaActionResult | null> {
+export async function runRerun(conn: GhaConnection, run: GhaRun, failed: boolean, job: GhaJob | undefined, current: () => boolean): Promise<GhaActionResult | null> {
   const options = [
     ...(job ? [{ label: `This job: ${job.name}`, value: 'rerun_job', kind: 'normal' as const }] : []),
     ...(failed ? [{ label: 'Failed jobs (and the jobs that need them)', value: 'rerun_failed', kind: 'normal' as const }] : []),
@@ -36,18 +36,18 @@ export async function runRerun(conn: GhaConnection, run: GhaRun, failed: boolean
     `A new attempt of ${runLabel(run)} in ${run.repo}, on the same commit (${run.head_sha.slice(0, 8)}). ${sentAs(conn)}`,
     { title: 'Re-run', options, checkboxLabel: 'Enable debug logging' },
   );
-  if (!value) return null;
+  if (!value || !current()) return null;
   const action = value as 'rerun' | 'rerun_failed' | 'rerun_job';
   return sendGhaAction(conn, { action, repo: run.repo, run_id: run.id, job_id: action === 'rerun_job' ? job?.id : undefined, debug, confirm_name: run.name }, 'Re-run sent', 'Couldn’t re-run');
 }
 
-export async function runCancel(conn: GhaConnection, run: GhaRun): Promise<GhaActionResult | null> {
+export async function runCancel(conn: GhaConnection, run: GhaRun, current: () => boolean): Promise<GhaActionResult | null> {
   const ok = await confirmer.ask(`GitHub stops ${runLabel(run)} in ${run.repo}; its running jobs end as canceled. ${sentAs(conn)}`, {
     title: 'Cancel the run?',
     confirmLabel: 'Cancel run',
     cancelLabel: 'Keep running',
     danger: true,
   });
-  if (!ok) return null;
+  if (!ok || !current()) return null;
   return sendGhaAction(conn, { action: 'cancel', repo: run.repo, run_id: run.id, confirm_name: run.name }, 'Cancel sent', 'Couldn’t cancel the run');
 }

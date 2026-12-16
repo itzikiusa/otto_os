@@ -193,11 +193,11 @@ async fn flag_behind(
 /// failed sync (emits `design_artifact_updated {change: "meta"}`).
 async fn clear_behind(svc: &DesignService, mirror_id: &str) -> Result<()> {
     let a = svc.store().require_artifact(mirror_id).await?;
-    if a.meta.get(SYNC_ERROR_KEY).is_none() {
+    if a.meta.get(SYNC_ERROR_KEY).is_none() && a.meta.get("source_missing").is_none() {
         return Ok(());
     }
     let req = UpdateArtifactReq {
-        meta: Some(json!({ "sync_error": null })),
+        meta: Some(json!({ "sync_error": null, "source_missing": null })),
         ..Default::default()
     };
     svc.update_meta(mirror_id, req, &Author::system("import"))
@@ -231,7 +231,10 @@ async fn sync_existing(
     source_id: &str,
     report: &mut ImportReport,
 ) -> Result<()> {
-    // Fresh: the index snapshot may predate an adopt.
+    // Adoption does not advance the head. Decide between a side version and
+    // a head commit under the same lock as adoption, through publication.
+    let lock = crate::service::commit_lock(svc.root(), mirror_id).await?;
+    let publication = lock.lock().await;
     let a = svc.store().require_artifact(mirror_id).await?;
     let label = match source_kind {
         SOURCE_SCENE => "the Canvas scene",
@@ -260,13 +263,14 @@ async fn sync_existing(
                 format!("{source_kind} {source_id}: sync failed: {e}"),
             );
             let reason = format!("its latest change couldn't be copied here ({e})");
+            drop(publication);
             flag_behind(svc, Some(&a), reason, report).await;
             return Ok(());
         }
         report.side_versions += 1;
     } else {
         let synced = svc
-            .commit_bytes(
+            .commit_bytes_locked(
                 &a,
                 bytes,
                 SaveOpts {
@@ -287,13 +291,14 @@ async fn sync_existing(
                 format!("{source_kind} {source_id}: sync failed: {e}"),
             );
             let reason = format!("its latest change couldn't be copied here ({e})");
+            drop(publication);
             flag_behind(svc, Some(&a), reason, report).await;
             return Ok(());
         }
         report.synced += 1;
     }
-    let fresh = svc.store().require_artifact(&a.id).await?;
-    stamp_source(svc, &fresh, updated_at, sha).await?;
+    drop(publication);
+    stamp_source(svc, &a, updated_at, sha).await?;
     clear_behind(svc, &a.id).await
 }
 
@@ -305,12 +310,14 @@ async fn archive_vanished(
     mirror_id: &str,
     report: &mut ImportReport,
 ) -> Result<()> {
+    let lock = crate::service::commit_lock(svc.root(), mirror_id).await?;
+    let _publication = lock.lock().await;
     let a = svc.store().require_artifact(mirror_id).await?;
     let archive = !mirror::is_adopted(&a) && a.status != "archived";
     if !archive && a.meta.get("source_missing") == Some(&json!(true)) {
         return Ok(());
     }
-    svc.update_meta(
+    svc.update_meta_locked(
         &a.id,
         UpdateArtifactReq {
             status: if archive {
@@ -486,7 +493,10 @@ async fn sync_attachment(
         return Ok(());
     };
     if let Some(a) = existing {
-        if a.meta["imported_from"]["source_updated_at"].as_str() == Some(r.updated_at.as_str()) {
+        if a.meta.get("source_missing").is_none()
+            && a.meta.get(SYNC_ERROR_KEY).is_none()
+            && a.meta["imported_from"]["source_updated_at"].as_str() == Some(r.updated_at.as_str())
+        {
             report.unchanged += 1;
             return Ok(());
         }
@@ -664,7 +674,9 @@ async fn sync_scene(
 ) -> Result<()> {
     report.scenes_scanned += 1;
     if let Some(a) = existing {
-        if a.meta["imported_from"]["source_updated_at"].as_str() == Some(updated_at)
+        if a.meta.get("source_missing").is_none()
+            && a.meta.get(SYNC_ERROR_KEY).is_none()
+            && a.meta["imported_from"]["source_updated_at"].as_str() == Some(updated_at)
             && a.meta["imported_from"]["portable_images"] == true
         {
             report.unchanged += 1;
@@ -1307,6 +1319,102 @@ mod tests {
         assert_eq!(att.status, "archived");
         // Idempotent: nothing more to archive.
         assert_eq!(run(&svc).await.unwrap().archived, 0);
+    }
+
+    #[tokio::test]
+    async fn pending_mirror_changes_honor_adoption_at_publication() {
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = otto_state::db::test_pool().await;
+            let svc = DesignService::new(pool.clone(), dir.path(), None);
+            seed_scene(&pool, "sc1", None, &scene_doc("flowchart TD\n A --> B\n")).await;
+            let src = SourceRef::Scene("sc1".into());
+            sync_one(&svc, &src).await.unwrap();
+            let mut a = svc
+                .store()
+                .find_by_source(SOURCE_SCENE, "sc1")
+                .await
+                .unwrap()
+                .unwrap();
+            let mirror_id = a.id.clone();
+            let lock = crate::service::commit_lock(svc.root(), &mirror_id)
+                .await
+                .unwrap();
+            let held = lock.lock().await;
+            let pending = async {
+                let mut report = ImportReport::default();
+                if gone {
+                    archive_vanished(&svc, &mirror_id, &mut report)
+                        .await
+                        .unwrap();
+                } else {
+                    let bytes = scene_doc("flowchart TD\n A --> C\n").into_bytes();
+                    let sha = blobs::sha256_hex(&bytes);
+                    sync_existing(
+                        &svc,
+                        &mirror_id,
+                        bytes,
+                        &sha,
+                        &Utc::now().to_rfc3339(),
+                        SOURCE_SCENE,
+                        "sc1",
+                        &mut report,
+                    )
+                    .await
+                    .unwrap();
+                }
+                report
+            };
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err()
+            );
+            // Complete the metadata write of an adoption that already holds the
+            // publication lock. It deliberately does not advance the head.
+            a.meta["adopted"] = json!(true);
+            svc.store().write_artifact_meta(&a).await.unwrap();
+            drop(held);
+            let report = pending.await;
+            let fresh = svc.store().require_artifact(&mirror_id).await.unwrap();
+            assert_eq!(fresh.head_version_id, a.head_version_id);
+            assert_eq!(fresh.status, a.status);
+            assert_eq!(report.side_versions, if gone { 0 } else { 1 });
+            if gone {
+                assert_eq!(fresh.meta["source_missing"], true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn adopted_mirror_clears_missing_marker_when_scene_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::db::test_pool().await;
+        let svc = DesignService::new(pool.clone(), dir.path(), None);
+        seed_scene(&pool, "sc1", None, &scene_doc("flowchart TD\n A --> B\n")).await;
+        let src = SourceRef::Scene("sc1".into());
+        sync_one(&svc, &src).await.unwrap();
+        let a = svc
+            .store()
+            .find_by_source(SOURCE_SCENE, "sc1")
+            .await
+            .unwrap()
+            .unwrap();
+        svc.adopt(&a.id, &Author::user("editor")).await.unwrap();
+        // A previously missing row is restored from backup with an unchanged stamp.
+        archive_vanished(&svc, &a.id, &mut ImportReport::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.store().require_artifact(&a.id).await.unwrap().meta["source_missing"],
+            true
+        );
+        sync_one(&svc, &src).await.unwrap();
+        let fresh = svc.store().require_artifact(&a.id).await.unwrap();
+        assert!(fresh.meta.get("source_missing").is_none());
+        assert_eq!(fresh.head_version_id, a.head_version_id);
+        assert!(mirror::is_adopted(&fresh));
     }
 
     #[tokio::test]

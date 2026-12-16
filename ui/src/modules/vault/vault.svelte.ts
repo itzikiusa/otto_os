@@ -241,7 +241,9 @@ class VaultStore {
   okfReport = $state.raw<OkfReport | null>(null);
   okfBusy = $state(false);
 
+  private fileLoadSeq = 0;
   private noteLoadSeq = 0;
+  private openingPath = '';
   get noteNavigationVersion(): number { return this.noteLoadSeq; }
   private searchSeq = 0;
   private savePromise: Promise<boolean> | null = null;
@@ -265,35 +267,39 @@ class VaultStore {
 
   // -- lifecycle -------------------------------------------------------------
 
+  private listSeq = 0;
   private lastLoadedAt = 0;
   private lastLoadedWs = '';
 
   async load(force = false): Promise<void> {
     if (!this.wsId) return;
     if (!force && this.lastLoadedWs === this.wsId && this.vaults.length > 0 && this.current && this.roots.length > 0 && Date.now() - this.lastLoadedAt < 30_000) return;
+    const wsId = this.wsId, seq = ++this.listSeq;
+    const current = () => this.wsId === wsId && this.listSeq === seq;
     this.loading = true;
     try {
-      this.vaults = await listVaults(this.wsId);
+      const vaults = await listVaults(wsId);
+      if (!current()) return;
+      this.vaults = vaults;
       this.loadError = null; this.lastLoadedAt = Date.now(); this.lastLoadedWs = this.wsId;
       const lastId = Number(lsGet(LAST_VAULT_KEY) ?? lsGet(`${LAST_VAULT_KEY}:${this.wsId}`) ?? 0);
       const pick = this.vaults.find((v) => v.id === lastId) ?? this.vaults[0] ?? null;
-      if (pick) await this.select(pick.id);
-      else { this.current = null; this.centerMode = 'empty'; }
-    } catch (e) { this.loadError = msg(e); } finally { this.loading = false; }
+      await this.select(pick?.id ?? null);
+    } catch (e) { if (current()) this.loadError = msg(e); }
+    finally { if (this.listSeq === seq) this.loading = false; }
   }
 
-  async select(id: number): Promise<void> {
+  async select(id: number | null): Promise<void> {
     const v = this.vaults.find((x) => x.id === id) ?? null;
-    // Re-entering the SAME vault (module switch / workspace reload): keep the
-    // whole view — open tabs, note, center mode — and just refresh the data.
-    // Resetting here is what used to lose the user's page on every tab switch.
+    // Returning to the same vault refreshes its data without losing the view.
     if (v && this.current?.id === v.id && this.roots.length > 0) {
       this.current = v;
       void this.refreshStatus();
       void this.refreshDocsRuns();
       return;
     }
-    if (!(await this.canLeaveNote())) return;
+    const wsId = this.wsId, seq = this.listSeq;
+    if (!(await this.canLeaveNote()) || this.wsId !== wsId || this.listSeq !== seq) return;
     this.noteLoadSeq += 1;
     this.noteOpenError = null;
     this.current = v;
@@ -431,7 +437,8 @@ class VaultStore {
       return;
     }
     this.vaults = this.vaults.filter((v) => v.id !== id);
-    if (this.current?.id === id) await this.load();
+    this.listSeq++; this.loading = false;
+    if (this.current?.id === id) await this.select(this.vaults[0]?.id ?? null);
     toasts.success(`Unregistered “${name}”`, 'Its files are untouched. Add the folder again (Add vault…) to bring it back.');
   }
 
@@ -677,14 +684,15 @@ class VaultStore {
       else if (!ok && this.holdAutosave) {
         toasts.warn(`Answer the pending “Save?” for ${this.noteLabel()} first`, 'Otto’s edit is waiting for your OK.');
       }
-      return ok;
+      if (!ok) return false;
     }
     if (this.current && this.notePath && hasDirtyPropertyDraft(this.current.id, this.notePath)) {
+      const owner = this.selectionOwner(), path = this.notePath;
       const discard = await confirmer.ask(
         `You have unapplied property edits on ${this.noteLabel()}. Discard them and leave?`,
         { title: 'Unapplied property edits', confirmLabel: 'Discard edits', danger: true },
       );
-      if (!discard) return false;
+      if (!discard || !owner() || this.notePath !== path) return false;
       clearPropertyDraft(this.current.id, this.notePath);
     }
     return true;
@@ -706,7 +714,7 @@ class VaultStore {
     if (!this.current) return false;
     const id = this.current.id, wsId = this.wsId, seq = ++this.noteLoadSeq;
     const current = () => this.current?.id === id && this.wsId === wsId && this.noteLoadSeq === seq;
-    this.noteOpenError = null;
+    this.noteOpenError = null; this.openingPath = path;
     if (!(await this.canLeaveNote()) || !current()) return false;
     const epochBeforeRead = this.saveEpoch;
     const prevOpenPath = this.notePath;
@@ -759,13 +767,7 @@ class VaultStore {
     return `otto_vault_draft:${id}:${path}`;
   }
 
-  /**
-   * Keep the draft on this Mac. `debounce` (per keystroke) captures the
-   * note's key and the draft string by reference — O(1) — and writes once
-   * typing pauses; stringifying + a synchronous localStorage copy of a
-   * 300 KB note on every key was the cost. Saves, note switches, leaving
-   * the page and `pagehide` flush it.
-   */
+  /** Capture by reference while typing. Flush on pause, save, switch or pagehide. */
   private persistDraft(debounce = false): void {
     if (!this.current || !this.notePath) return;
     // An agent's staged, UNCONFIRMED text is never a recovery draft: after a
@@ -799,71 +801,50 @@ class VaultStore {
    *  one. `newTab` forces a fresh tab (⌘/middle-click). */
   private claimTab(t: VaultTab, newTab = false): void {
     const existing = this.tabs.findIndex((x) => x.kind === t.kind && x.path === t.path);
-    if (existing >= 0) {
-      this.activeTab = existing;
-      return;
-    }
-    if (newTab || this.activeTab < 0 || this.tabs.length === 0) {
-      this.tabs = [...this.tabs, t];
-      this.activeTab = this.tabs.length - 1;
-    } else {
-      const tabs = [...this.tabs];
-      tabs[this.activeTab] = t;
-      this.tabs = tabs;
-    }
+    if (existing >= 0) { this.activeTab = existing; return; }
+    const tabs = [...this.tabs];
+    this.activeTab = newTab || this.activeTab < 0 ? tabs.length : this.activeTab;
+    tabs[this.activeTab] = t;
+    this.tabs = tabs;
   }
 
   async activateTab(i: number): Promise<void> {
     const t = this.tabs[i];
     if (!t) return;
-    if (t.kind === 'note') {
-      if (!(await this.openNoteInPlace(t.path))) return;
-    } else {
-      if (!(await this.canLeaveNote())) return;
-      this.openIntentSeq += 1;
-      await this.loadFile(t.path);
+    if (t.kind === 'file') return this.openFile(t.path);
+    if (!(await this.openNoteInPlace(t.path))) return;
+    this.activeTab = this.tabs.indexOf(t);
+    this.persistView();
+  }
+
+  // Read the replacement before removing the current tab. A failed read,
+  // cancelled save or newer navigation leaves the editor and tab strip together.
+  private async keepTabs(tabs: VaultTab[], active: number): Promise<void> {
+    if (!tabs.length) return this.closeAllTabs();
+    const previous = this.tabs, target = tabs[active];
+    if (target && target !== previous[this.activeTab]) {
+      await this.activateTab(previous.indexOf(target));
+      if (this.tabs !== previous || this.tabs[this.activeTab] !== target) return;
     }
-    this.activeTab = i;
+    if (previous.some(t => t.path === this.openingPath && !tabs.includes(t))) ++this.noteLoadSeq;
+    this.tabs = tabs; this.activeTab = active;
     this.persistView();
   }
 
   async closeTab(i: number): Promise<void> {
-    const t = this.tabs[i];
-    if (!t) return;
-    const wasActive = i === this.activeTab;
-    if (wasActive && !(await this.canLeaveNote())) return;
-    this.tabs = this.tabs.filter((_, x) => x !== i);
-    if (this.activeTab > i) this.activeTab -= 1;
-    if (wasActive) {
-      if (this.tabs.length > 0) {
-        await this.activateTab(Math.min(i, this.tabs.length - 1));
-        return; // activateTab persisted
-      }
-      this.activeTab = -1;
-      ++this.noteLoadSeq;
-      this.noteOpenError = null;
-      this.note = null;
-      this.notePath = null;
-      this.clearFileView();
-      if (this.centerMode === 'note' || this.centerMode === 'file') this.centerMode = 'empty';
-    }
-    this.persistView();
+    if (!this.tabs[i]) return;
+    const tabs = this.tabs.filter((_, x) => x !== i);
+    const active = i === this.activeTab ? Math.min(i, tabs.length - 1) : tabs.indexOf(this.tabs[this.activeTab]);
+    await this.keepTabs(tabs, active);
   }
-
   async closeOtherTabs(i: number): Promise<void> {
     if (!this.tabs[i]) return;
-    if (i !== this.activeTab && !(await this.canLeaveNote())) return;
     const next = closeOtherVaultTabs(this.tabs, i);
-    this.tabs = next.tabs; this.activeTab = next.activeTab;
-    await this.activateTab(0);
+    await this.keepTabs(next.tabs, next.activeTab);
   }
   async closeTabsToRight(i: number): Promise<void> {
     const next = closeRightVaultTabs(this.tabs, i, this.activeTab);
-    if (next.tabs.length === this.tabs.length) return;
-    if (next.closedActive && !(await this.canLeaveNote())) return;
-    this.tabs = next.tabs; this.activeTab = next.activeTab;
-    if (next.closedActive && this.activeTab >= 0) await this.activateTab(this.activeTab);
-    else this.persistView();
+    if (next.tabs.length !== this.tabs.length) await this.keepTabs(next.tabs, next.activeTab);
   }
   async closeAllTabs(): Promise<void> {
     if (this.tabs.length === 0 || !(await this.canLeaveNote())) return;
@@ -908,12 +889,16 @@ class VaultStore {
   // -- non-markdown file viewer ---------------------------------------------------
 
   async openFile(path: string, opts: { newTab?: boolean } = {}): Promise<void> {
-    if (!this.current || !(await this.canLeaveNote())) return;
-    this.noteLoadSeq += 1; this.noteOpenError = null;
+    if (!this.current) return;
+    const seq = ++this.noteLoadSeq;
+    this.openingPath = path;
+    if (!(await this.canLeaveNote()) || seq !== this.noteLoadSeq) return;
+    this.noteOpenError = null;
     this.claimTab({ kind: 'file', path }, opts.newTab);
     this.openIntentSeq += 1;
-    await this.loadFile(path);
+    const loading = this.loadFile(path);
     this.persistView();
+    await loading;
   }
 
   private clearFileView(): void {
@@ -924,31 +909,32 @@ class VaultStore {
 
   private async loadFile(path: string): Promise<void> {
     if (!this.current) return;
-    const vaultId = this.current.id;
+    const vaultId = this.current.id, seq = ++this.fileLoadSeq;
+    const current = () => this.fileLoadSeq === seq && this.current?.id === vaultId && this.filePath === path;
     this.clearFileView();
     this.filePath = path; this.fileLoading = true; this.centerMode = 'file';
     try {
       const asset = assetPath(this.wsId, vaultId, path);
       if (/\.(png|jpe?g|gif|webp|svg|avif|bmp|ico|pdf)$/i.test(path)) {
         const url = await authedBlobUrl(asset);
-        if (this.filePath !== path || this.current?.id !== vaultId) { URL.revokeObjectURL(url); return; }
+        if (!current()) { URL.revokeObjectURL(url); return; }
         this.fileBlobUrl = url;
       } else {
         const resp = await authedResponse(asset);
-        if (this.filePath !== path || this.current?.id !== vaultId) { void resp.body?.cancel(); return; }
+        if (!current()) { void resp.body?.cancel(); return; }
         const contentLen = Number(resp.headers.get('content-length') ?? 0);
         if (Number.isFinite(contentLen) && contentLen > MAX_TEXT_FILE) {
           this.fileSize = contentLen; this.fileError = `File is too large to display (${(contentLen / 1024 / 1024).toFixed(1)} MB)`;
           void resp.body?.cancel(); return;
         }
         const text = await resp.text();
-        if (this.filePath !== path || this.current?.id !== vaultId) return;
+        if (!current()) return;
         this.fileSize = text.length;
         if (text.length > MAX_TEXT_FILE) this.fileError = `File is too large to display (${(text.length / 1024 / 1024).toFixed(1)} MB)`;
         else this.fileText = text;
       }
-    } catch (e) { if (this.filePath === path) this.fileError = msg(e); }
-    finally { if (this.filePath === path) this.fileLoading = false; }
+    } catch (e) { if (current()) this.fileError = msg(e); }
+    finally { if (current()) this.fileLoading = false; }
   }
 
   async reloadBacklinks(): Promise<void> {
@@ -1102,14 +1088,17 @@ class VaultStore {
   async conflictReload(): Promise<void> {
     if (!this.notePath || !this.current) return;
     const path = this.notePath, id = this.current.id, wsId = this.wsId;
+    const draft = this.draft, note = this.note, epoch = this.saveEpoch;
+    const unchanged = () => this.wsId === wsId && this.current?.id === id && this.notePath === path
+      && this.note === note && this.draft === draft && !this.saving && this.saveEpoch === epoch;
     if (this.dirty && !(await confirmer.ask(
       `Discard your unsaved edits to "${path}" and load the version on disk? This can’t be undone.`,
       { title: 'Discard your edits?', confirmLabel: 'Discard my edits', danger: true },
     ))) return;
-    if (this.current?.id !== id || this.notePath !== path) return;
+    if (!unchanged()) return;
     try {
       const disk = await vaultNote(wsId, id, path);
-      if (this.current?.id !== id || this.notePath !== path) return;
+      if (!unchanged()) return;
       const key = this.draftKey(id, path);
       if (this.draftPending?.key === key) this.draftPending = null;
       lsSet(key, 'null');
@@ -1120,7 +1109,7 @@ class VaultStore {
       this.saveError = null;
       void this.reloadBacklinks();
     } catch (e) {
-      toasts.error('Couldn’t load the version on disk', msg(e));
+      if (unchanged()) toasts.error('Couldn’t load the version on disk', msg(e));
     }
   }
 
@@ -1131,11 +1120,8 @@ class VaultStore {
     await this.saveNow(true);
   }
 
-  // -- note operations ---------------------------------------------------------------
 
-  /** Every caller fires this with `void`, so failures (the note already
-   *  exists → 409, a bad path → 400) must surface here, not as an unhandled
-   *  rejection with no feedback. */
+  /** Fire-and-forget callers rely on us to report creation failures. */
   async createNote(path: string, content: string): Promise<boolean> {
     if (!this.current) return false;
     const current = this.selectionOwner();
@@ -1174,19 +1160,33 @@ class VaultStore {
         toasts.warn(`Moved, but links in ${failed.length === 1 ? '1 note' : `${failed.length} notes`} weren’t updated`, shown);
       }
       if (!current()) return;
-      const mapped = remapVaultRename(from, to, this);
+      const old = r.from ?? from;
+      this.invalidateReads((p) => p === old || p.startsWith(`${old}/`));
+      const mapped = remapVaultRename(old, r.to ?? to, this);
       this.tabs = mapped.tabs; this.backStack = mapped.backStack;
       this.forwardStack = mapped.forwardStack; this.recentPaths = mapped.recentPaths;
       lsSet(`${RECENTS_KEY}:${this.current.id}`, JSON.stringify(this.recentPaths));
       this.persistView();
-      if (mapped.nextNote) await this.open(mapped.nextNote, { fromHistory: true });
+      if (mapped.nextNote && this.note) {
+        // The move is already durable, even if the follow-up GET fails.
+        this.notePath = mapped.nextNote;
+        this.note = { ...this.note, meta: { ...this.note.meta, path: mapped.nextNote } };
+        if (this.dirty) this.persistDraft();
+        if (this.centerMode === 'note') await this.open(mapped.nextNote, { fromHistory: true });
+      }
       if (mapped.nextFile) { if (this.centerMode === 'file') await this.loadFile(mapped.nextFile); else this.filePath = mapped.nextFile; }
       await this.refreshTree();
     } catch (e) { toasts.error('Couldn’t rename it', msg(e)); }
   }
 
+  private invalidateReads(removed: (p: string) => boolean): void {
+    if (removed(this.openingPath)) ++this.noteLoadSeq;
+    if (this.noteOpenError && removed(this.noteOpenError.path)) this.noteOpenError = null;
+  }
+
   private async dropRemovedPaths(removed: (p: string) => boolean): Promise<void> {
     const current = this.selectionOwner();
+    this.invalidateReads(removed);
     const active = this.tabs[this.activeTab];
     this.tabs = this.tabs.filter((t) => !removed(t.path));
     this.recentPaths = this.recentPaths.filter((p) => !removed(p));

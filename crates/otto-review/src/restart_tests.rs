@@ -145,6 +145,24 @@ fn an_unfinished_reviewer_is_named_with_why_it_failed() {
 }
 
 #[tokio::test]
+async fn restart_cleanup_preserves_worktrees_when_the_active_list_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = otto_state::db::open(&dir.path().join("state.sqlite"))
+        .await
+        .unwrap();
+    let reviews = otto_state::ReviewsRepo::new(pool.clone());
+    let row = reviews.create_review(&"repo".to_owned(), 1).await.unwrap();
+    let worktree = dir.path().join(format!("otto-review-wt-{}-r1", row.id));
+    std::fs::create_dir(&worktree).unwrap();
+    let marker = worktree.join("progress");
+    std::fs::write(&marker, "keep").unwrap();
+    pool.close().await;
+    assert!(reviews.list_running().await.is_err());
+    sweep_after_restart_in(&reviews, dir.path(), Vec::new()).await;
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "keep");
+}
+
+#[tokio::test]
 async fn boot_settles_running_reviews_and_returns_the_ones_to_resume() {
     let dir = tempfile::tempdir().unwrap();
     let pool = otto_state::db::open(&dir.path().join("state.sqlite"))

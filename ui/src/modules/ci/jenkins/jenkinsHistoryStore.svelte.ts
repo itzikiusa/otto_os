@@ -67,6 +67,9 @@ export class JenkinsHistoryStore {
     if (this.job !== job) {
       this.job = job;
       this.recent = kept?.r ?? null;
+      this.tabSeq++;
+      this.tabLoading = this.tabMore = this.tabRefreshing = false;
+      this.tabError = this.recentError = '';
       this.tab = null;
       this.tabKey = '';
     }
@@ -89,13 +92,17 @@ export class JenkinsHistoryStore {
   /** The History tab's list for (search, result); `more` appends the next page. */
   async loadTab(ctrlId: string, job: string, search: string, result: HistoryResult, isCurrent: () => boolean, more = false): Promise<void> {
     const key = `${job}\n${search.trim()}\n${result}`;
-    const offset = more ? this.tab?.next_offset : 0;
-    if (more && (offset === undefined || this.tabKey !== key)) return;
+    // Returning to a warm tab can skip loadTab entirely. Page from the
+    // displayed query, even when the last request was for a different one.
+    if (this.job !== null && this.job !== job) return;
+    const cached = this.tabs.get(key)?.r;
+    const offset = more ? cached?.next_offset : 0;
+    if (more && offset === undefined) return;
     const my = ++this.tabSeq;
     if (more) this.tabMore = true;
     else this.tabLoading = true;
     const o = { offset, limit: 50, q: search.trim() || undefined, result: RESULT[result], stages: true };
-    const before = more && this.tab ? this.tab.rows : [];
+    const before = more && cached ? cached.rows : [];
     const show = (r: JenkinsHistory, refreshing: boolean): boolean => {
       if (my !== this.tabSeq || !isCurrent()) return false;
       this.tab = more ? { ...r, rows: [...before, ...r.rows] } : r;

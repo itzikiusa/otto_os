@@ -49,16 +49,17 @@ export function pendingSourceVersion(
   if (!a?.source_kind || a.meta?.adopted !== true) return null;
   const at = a.meta?.adopted_at;
   const adoptedAt = typeof at === 'string' ? Date.parse(at) : NaN;
-  const accepted = new Set(
-    versions
-      .map((v) => (v.provenance?.accepted_variant as { version_id?: unknown } | undefined)?.version_id)
-      .filter((id): id is string => typeof id === 'string'),
-  );
-  const side = versions
-    .filter((v) => isSourceSideVersion(v) && !accepted.has(v.id))
-    .filter((v) => Number.isNaN(adoptedAt) || Date.parse(v.created_at) >= adoptedAt)
-    .sort((x, y) => y.seq - x.seq);
-  return side[0] ?? null;
+  // Each sync is a complete snapshot. Applying the latest one also
+  // supersedes older snapshots. The Versions panel applies it via Restore.
+  const latest = versions
+    .filter((v) => isSourceSideVersion(v) && (Number.isNaN(adoptedAt) || Date.parse(v.created_at) >= adoptedAt))
+    .sort((x, y) => y.seq - x.seq)[0];
+  if (!latest) return null;
+  const applied = versions.some((v) => v.branch === 'main' && v.seq > latest.seq && (
+    v.provenance?.restored_from === latest.id ||
+    (v.provenance?.accepted_variant as { version_id?: unknown } | undefined)?.version_id === latest.id
+  ));
+  return applied ? null : latest;
 }
 
 /** What `#/canvas` learned about a board's Hall copy (nav.ts `findSceneHallCopy`). */

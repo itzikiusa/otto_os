@@ -6,6 +6,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { listVaults, writeVaultNote } from '../../lib/api/vault';
+  import { ApiError } from '../../lib/api/client';
   import type { Vault } from '../../lib/api/types';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
@@ -88,7 +89,7 @@
   }
 
   async function submit(): Promise<void> {
-    if (saving) return;
+    if (saving || loadingVaults || vaultsError) return;
     const wsId = ws.currentId;
     if (!wsId || selectedVaultId == null) return;
     const normalized = normalizeVaultNotePath(notePath);
@@ -105,7 +106,8 @@
         bodyMd,
         planMd: includePlan ? planMd : null,
       });
-      await writeVaultNote(wsId, selectedVaultId, { path: normalized, content });
+      // Create only. Even two unrelated stories can have the same slug.
+      await writeVaultNote(wsId, selectedVaultId, { path: normalized, content, if_hash: '' });
       if (!alive) return;
       const targetVaultId = selectedVaultId;
       open = false;
@@ -116,7 +118,9 @@
       router.go(`vault/${targetVaultId}/${encodeURIComponent(normalized)}`);
     } catch (e) {
       if (!alive) return;
-      saveError = loadErrorText(e);
+      saveError = e instanceof ApiError && e.status === 409
+        ? 'The note may already exist. Choose a different path or retry after Vault refreshes.'
+        : loadErrorText(e);
     } finally {
       if (alive) saving = false;
     }
@@ -223,7 +227,7 @@
         type="button"
         class="btn primary"
         onclick={() => void submit()}
-        disabled={saving || loadingVaults || selectedVaultId == null || !notePath.trim()}
+        disabled={saving || loadingVaults || !!vaultsError || selectedVaultId == null || !notePath.trim()}
         data-testid="promote-to-vault-confirm"
       >
         {saving ? 'Writing note…' : `Create ${kind.toUpperCase()} in Vault`}

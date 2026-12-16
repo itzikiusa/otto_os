@@ -13,6 +13,7 @@ const src = (p: string) => new URL(`../src/${p}`, import.meta.url);
 test('G-114: the WIP diff URL asks for -w only while "Hide whitespace changes" is on', () => {
   let on = false;
   const { wipDiffUrl } = loadSource(src('modules/git/wip/wipDiffUrl.ts'), {
+    '../../../lib/api/client': {},
     '../../../lib/diff/diff-load': { localWs: { get: () => on } },
   });
   assert.equal(wipDiffUrl('r', 'worktree', 'a b.ts', []), '/repos/r/diff?target=worktree&path=a%20b.ts');
@@ -115,4 +116,31 @@ test('G-550: a changed-file row is named with its status, counts, comments and s
   const { fileRowLabel } = loadSource(src('lib/diff/diff-model.ts'), {});
   assert.equal(fileRowLabel('src/vip-program.routes.ts', 'Modified', 8, 3, 2, true), 'src/vip-program.routes.ts, modified, 8 added, 3 removed, 2 comments, viewed');
   assert.equal(fileRowLabel('a.ts', null, 1, 0, 0, false, true), 'a.ts, 1 added, 0 removed, selected');
+});
+
+test('WIP Load anyway keeps the untracked replacement separate from the staged deletion', async () => {
+  const signal = new AbortController().signal;
+  const paths: string[] = [];
+  const removed = { path: 'a', status: 'deleted', deleted: 2, added: 0, hunks: ['old'] };
+  const added = { path: 'a', status: 'added', deleted: 0, added: 1, hunks: ['new'] };
+  const client = { api: { get: async (url: string, ctl: AbortSignal) => {
+    assert.equal(ctl, signal);
+    paths.push(url);
+    return { files: [removed, added] };
+  } } };
+  const loader = loadSource(src('lib/diff/diff-load.ts'), { '../api/client': client });
+  const { wipFileLoader } = loadSource(src('modules/git/wip/wipDiffUrl.ts'), {
+    '../../../lib/diff/diff-load': { ...loader, localWs: { get: () => true } },
+    '../../../lib/api/client': client,
+  });
+  const changes = [{ path: 'a', kind: 'deleted' }, { path: 'a', kind: 'untracked' }];
+  const opts = { full: true, signal };
+  const loaded = await wipFileLoader('r', 'working', changes)(added, opts);
+  assert.deepEqual([...loaded.hunks], ['new']);
+  assert.equal(loaded.deleted, 0);
+  assert.equal(paths[0], '/repos/r/diff?target=working&path=a&ignore_whitespace=true&full=true');
+  // A tracked type change really is one combined patch, even on full reads.
+  const typeChange = await wipFileLoader('r', 'staged', [{ path: 'a', orig_path: 'b b' }])(added, opts);
+  assert.deepEqual([...typeChange.hunks], ['old', 'new']);
+  assert.equal(paths[1], '/repos/r/diff?target=staged&path=a&old_path=b%20b&ignore_whitespace=true&full=true');
 });

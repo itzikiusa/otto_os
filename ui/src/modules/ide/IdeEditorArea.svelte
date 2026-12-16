@@ -36,6 +36,7 @@
   import { isSplitVertical, startSplitPaneDrag, toIdeEditorHandle, type ExtendedEditorRef } from './editor/ideEditorAreaHelpers';
   import { resolvePaneJump } from './store/ideTabOrder';
   import { needsGitBaseRead, settledGitBaseDigest } from './editor/ideGitBaseDigest';
+  import { ideHistoryKey } from '../../lib/components/cm-ide-drafts';
   import { subscribeIdeBufferEvictions, subscribeIdeFileSaved } from './store/ideBufferPerf';
   import IdeTabBar from './editor/IdeTabBar.svelte';
   import {
@@ -211,11 +212,12 @@
     const pathList = paths === 'all' ? 'all' : [...paths];
     primaryEditorRef?.evictPaths?.(pathList);
     splitEditorRef?.evictPaths?.(pathList);
-    if (!primaryEditorRef) {
+    if (!primaryEditorRef && !splitEditorRef) {
+      const keys = pathList === 'all' ? 'all' : pathList.map(p => ideHistoryKey(p, ide.target.connection_id));
       void import('../../lib/components/cm-ide-history').then((m) => {
-        m.evictSingletonIdeState(pathList);
-        if (pathList === 'all') m.forgetIdeUndoJournal('all');
-        else for (const p of pathList) m.forgetIdeUndoJournal(p);
+        m.evictSingletonIdeState(keys);
+        if (keys === 'all') m.forgetIdeUndoJournal('all');
+        else for (const p of keys) m.forgetIdeUndoJournal(p);
       }).catch(() => {});
     }
     if (pathList === 'all') {

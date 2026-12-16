@@ -750,9 +750,22 @@ async fn activity(
     let (api, me) = identity(&s, &ws_id, &user, &auth, true, q(&p, "team")).await?;
     let me_id = me.as_ref().map(|m| m.user_id.clone()).unwrap_or_default();
     let after = slack_api::search_after(&since);
-    let mentions = api
-        .search(&format!("<@{me_id}> {after}"), 100, 1, "timestamp")
-        .await?;
+    // Both searches are paged. A single page contains at most 100 hits,
+    // but callers can request up to 300 mentions.
+    let query = format!("<@{me_id}> {after}");
+    let mut mentions = Vec::new();
+    let mut all_mentions = false;
+    for page in 1..=3 {
+        let res = api.search(&query, 100, page, "timestamp").await?;
+        mentions.extend(res.matches);
+        if page >= res.pages {
+            all_mentions = true;
+            break;
+        }
+        if mentions.len() >= limit {
+            break;
+        }
+    }
     // Every message the caller can see since `since`, kept to DMs / group
     // DMs: Slack search has no "DMs only" modifier, so filter by kind (up to
     // three pages, newest first).
@@ -770,14 +783,14 @@ async fn activity(
             break;
         }
     }
-    let digest = build_digest(&since, &me_id, mentions.matches, direct, limit);
+    let digest = build_digest(&since, &me_id, mentions, direct, limit);
     Ok(Json(with_actor(
         json!({
             "since": since,
             "since_time": slack_api::ts_time(&since),
             "mentions": digest.0,
             "direct": digest.1,
-            "complete": scanned_all,
+            "complete": scanned_all && all_mentions,
             "note": "Search-backed: Slack's index can lag a few minutes, and only \
                      conversations you are in are searched. Read a conversation in full \
                      with slack_read_messages.",
@@ -794,17 +807,24 @@ fn build_digest(
     direct: Vec<Hit>,
     limit: usize,
 ) -> (Vec<Hit>, Vec<Hit>) {
-    let floor: f64 = since.parse().unwrap_or(0.0);
+    let floor = slack_api::split_ts(since).unwrap_or_default();
     let keep = |hits: Vec<Hit>| -> Vec<Hit> {
         let mut out: Vec<Hit> = hits
             .into_iter()
-            .filter(|h| h.ts.parse::<f64>().unwrap_or(0.0) >= floor)
+            .filter(|h| slack_api::split_ts(&h.ts).is_some_and(|ts| ts >= floor))
             .map(|mut h| {
                 h.from_me = h.user.as_deref() == Some(me_id);
                 h
             })
             .collect();
-        out.sort_by(|a, b| b.ts.cmp(&a.ts));
+        // Group channel/timestamp pairs before deduplication, including
+        // ties across channels and timestamps with different digit counts.
+        out.sort_by(|a, b| {
+            slack_api::split_ts(&b.ts)
+                .cmp(&slack_api::split_ts(&a.ts))
+                .then_with(|| a.ts.cmp(&b.ts))
+                .then_with(|| a.channel_id.cmp(&b.channel_id))
+        });
         out.dedup_by(|a, b| a.ts == b.ts && a.channel_id == b.channel_id);
         out.truncate(limit);
         out

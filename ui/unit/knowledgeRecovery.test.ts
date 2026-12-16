@@ -127,7 +127,7 @@ test('artifact keep-mine never reloads over a draft when history lookup fails', 
   await s.resolveConflict(); assert.equal(reloads, 0); assert.equal(s.source, 'my draft');
 });
 
-test('Brand keep-mine retries within one save and preserves edits on retry failure', async () => {
+test('Brand keep-mine retries from the actual head despite a newer side version and preserves edits on retry failure', async () => {
   class ApiError extends Error {status = 409;}
   let failRetry = false, calls: Array<{content:string;base_version:string}> = [], saved: string | null = null;
   const s = functions('../src/modules/design-hall/brand/BrandEditor.svelte', ['save','resolveConflict'], {
@@ -136,7 +136,7 @@ test('Brand keep-mine retries within one save and preserves edits on retry failu
     api:{commitVersion:async (_id:string,body:{content:string;base_version:string})=>{
       calls.push(body);if(body.base_version==='v1')throw new ApiError('changed');
       if(failRetry)throw new Error('offline');return {created:true,version:{id:'v3',seq:3}};
-    },listVersions:async()=>[{id:'v2',seq:2}]},
+    },listVersions:async()=>[{id:'v3',seq:3,branch:'alternative'}], getArtifact:async()=>({artifact:{head_version_id:'v2'},head:{id:'v2',seq:2}})},
     confirmer:{choose:async()=>({value:'mine'})},applySaved:(_res:unknown,text:string)=>{saved=text;},
     toasts:{error(){},success(){},info(){}},
   });

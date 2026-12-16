@@ -44,9 +44,11 @@ export async function requestRunStop(runId: string, force: boolean): Promise<Ide
 
 /** Stop `runId`; when it is the Run panel's run, show the answer (an ended run joins the
  *  history and `dropWatch` stops following it; a live one ends on its own stream). */
-export async function stopIdeRun(host: RunHost, runId: string | undefined, force: boolean, dropWatch: () => void): Promise<IdeRunState | null> {
+export async function stopIdeRun(host: RunHost, runId: string | undefined, force: boolean, dropWatch: () => void, restarting = false): Promise<IdeRunState | null> {
   if (!runId) return null;
-  const run = await requestRunStop(runId, force).catch(() => undefined);
+  // Restart must distinguish a 404 (already gone) from a failed stop.
+  const pending = requestRunStop(runId, force);
+  const run = await (restarting ? pending : pending.catch(() => undefined));
   const cur = host.activeRun;
   if (run === undefined || cur?.id !== runId) return run ?? null;
   // A kill ends the program within milliseconds: its stream's end frame can land before
@@ -85,20 +87,32 @@ export async function showIdeRun(
   }
 }
 
-/** Resolves once the run is no longer running (its event stream ends with the final
- *  frame), or after `timeoutMs` (longer than the daemon's 30 s grace). */
-export async function waitForRunEnd(runId: string, timeoutMs = 45_000): Promise<void> {
+/** A closed stream alone does not establish that the process stopped. */
+export async function waitForRunEnd(runId: string, timeoutMs = 45_000): Promise<boolean> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const url = `/ide/runs/${encodeURIComponent(runId)}`;
+  const ended = (r: IdeRunState) => r?.id === runId && ['passed', 'failed', 'stopped'].includes(r.status);
+  let confirmed = false;
   try {
-    await streamIdeSse(`/ide/runs/${encodeURIComponent(runId)}/events`, {}, ctl.signal, (raw) => {
+    await streamIdeSse(`${url}/events`, {}, ctl.signal, (raw) => {
       try {
-        if ((JSON.parse(raw) as IdeRunState).status !== 'running') ctl.abort();
+        if (ended(JSON.parse(raw))) { confirmed = true; ctl.abort(); }
       } catch { /* keepalive */ }
     });
-  } catch { /* aborted, or the stream broke: the run is gone or ending */ } finally {
+  } catch { /* aborted or disconnected */ } finally {
     clearTimeout(timer);
   }
+  if (confirmed) return true;
+  try {
+    const { run } = await api.get<{ run: IdeRunState }>(url);
+    if (ended(run)) return true;
+    toastError('Couldn’t restart run', new Error('The previous run is still stopping. Try again when it ends.'));
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return true;
+    toastError('Couldn’t verify that the previous run stopped', e);
+  }
+  return false;
 }
 
 const restarting = new Set<string>();
@@ -111,17 +125,17 @@ export async function restartRun(
   start: () => Promise<void>,
 ): Promise<void> {
   if (restarting.has(runId)) {
-    await stop(true);
+    await stop(true).catch(() => {}); // requestRunStop already reported the error
     return;
   }
   restarting.add(runId);
   try {
     const run = await stop(false);
-    if (run?.status === 'running') await waitForRunEnd(runId);
+    if (run?.status === 'running' && !await waitForRunEnd(runId)) return;
   } catch {
-    restarting.delete(runId);
     return;
+  } finally {
+    restarting.delete(runId);
   }
-  restarting.delete(runId);
   await start();
 }

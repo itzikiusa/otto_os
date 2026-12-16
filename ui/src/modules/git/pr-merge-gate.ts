@@ -37,7 +37,10 @@ export function unseenHead(live: string | null, reviewed: string | null, commits
     return Number.isNaN(v) ? 0 : v;
   };
   const sorted = [...commits].sort((a, b) => t(a) - t(b));
-  const at = sorted.findIndex((c) => sameHead(c.sha, reviewed) || sameHead(c.short_sha, reviewed));
+  // A truncated or newer list cannot count the changes up to this pin.
+  // Compare full ids when available: distinct commits can share a short id.
+  if (!sameHead(sorted.at(-1)?.sha ?? '', live)) return { moved: true, count: null };
+  const at = sorted.findIndex((c) => sameHead(c.sha || c.short_sha, reviewed));
   // The commit you read isn't on the branch any more: a force-push rewrote it.
   if (at < 0) return { moved: true, count: null };
   const after = sorted.length - at - 1;

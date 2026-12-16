@@ -1096,7 +1096,7 @@
     >
       <div class="primary-pane">
         <div class="primary-row" bind:clientWidth={primaryWidth}>
-          <div class="center" class:mcenter={compactShell} data-shell-center>
+          <div class="center" class:mcenter={compactShell} data-shell-center data-shell-module={moduleName}>
             {@render centerContent()}
             {#if !focused && viewport.isDesktop && !computerPane.active}
               <!-- The floating "Type or speak… ⌘K" bar (layout.md §7): bottom-

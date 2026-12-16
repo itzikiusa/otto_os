@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { toastError } from '../../lib/toastError';
@@ -76,37 +77,12 @@
     }
   }
 
-  async function importSettings(e: Event): Promise<void> {
-    const input = e.target as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file) return;
-    // Reset the file input so the same file can be picked again after an error.
-    input.value = '';
+  let alive = true;
+  let readingSettings = false;
+  onDestroy(() => { alive = false; });
 
-    let parsed: SettingsExportResp;
-    try {
-      parsed = JSON.parse(await file.text()) as SettingsExportResp;
-    } catch {
-      toasts.error('Couldn’t import settings', `“${file.name}” isn’t valid JSON.`);
-      return;
-    }
-
-    const keyCount = Object.keys(parsed.settings ?? {}).length;
-    const ok = await confirmer.ask(
-      `Merge ${plural(keyCount, 'setting')} from “${file.name}” into this Otto? Matching settings are overwritten; secret-keyed entries are rejected automatically.`,
-      { title: 'Import settings', confirmLabel: 'Import', danger: false },
-    );
-    if (!ok) return;
-
-    importing = true;
-    try {
-      await api.post('/settings/import', { settings: parsed.settings ?? {} });
-      toasts.success('Settings imported', `${keyCount} entr${keyCount === 1 ? 'y' : 'ies'} merged.`);
-    } catch (err) {
-      toastError('Couldn’t import settings', err);
-    } finally {
-      importing = false;
-    }
+  function importSettings(e: Event): Promise<void> {
+    return applySettingsFile(e, false);
   }
 
   // ---- State backup/restore -------------------------------------------------
@@ -127,36 +103,61 @@
     }
   }
 
-  async function restoreState(e: Event): Promise<void> {
+  function restoreState(e: Event): Promise<void> {
+    return applySettingsFile(e, true);
+  }
+
+  // Both actions overwrite daemon settings. Keep the trigger focusable until
+  // confirmation so cancelling the file dialog returns to the same button.
+  async function applySettingsFile(e: Event, restore: boolean): Promise<void> {
     const input = e.target as HTMLInputElement;
     const file = input.files?.[0];
-    if (!file) return;
     input.value = '';
-
-    let backup: StateBackupResp;
+    if (!file || !alive || readingSettings) return;
+    readingSettings = true;
+    const failure = restore ? 'Couldn’t restore settings' : 'Couldn’t import settings';
     try {
-      backup = JSON.parse(await file.text()) as StateBackupResp;
-    } catch {
-      toasts.error('Couldn’t restore settings', `“${file.name}” isn’t a valid settings backup.`);
-      return;
-    }
+      let data: Partial<StateBackupResp>;
+      try {
+        data = JSON.parse(await file.text());
+      } catch {
+        if (alive) toasts.error(failure, `“${file.name}” isn’t valid JSON.`);
+        return;
+      }
+      if (!alive) return;
+      const manifest = data?.manifest;
+      if (!data?.settings || typeof data.settings !== 'object' || Array.isArray(data.settings) ||
+          (restore && (data.backup_format !== 1 || !manifest || !Array.isArray(data.excluded_keys) ||
+            !data.excluded_keys.every(k => typeof k === 'string') || !Array.isArray(manifest.workspace_names) ||
+            !manifest.workspace_names.every(n => typeof n === 'string') || !Number.isInteger(manifest.workspace_count) ||
+            manifest.workspace_count < 0 || typeof manifest.migration_level !== 'string' ||
+            typeof manifest.daemon_version !== 'string' || typeof manifest.snapshot_at !== 'string'))) {
+        toasts.error(failure, `Choose an Otto settings ${restore ? 'backup with a manifest' : 'export'}.`);
+        return;
+      }
+      const count = plural(Object.keys(data.settings).length, 'setting');
+      const snap = restore && manifest?.snapshot_at ? new Date(manifest.snapshot_at).toLocaleString() : 'an unknown date';
+      const ok = restore
+        ? await confirmer.ask(
+            `Overwrite ${count} with the values in “${file.name}” (taken ${snap}, daemon ${manifest?.daemon_version})? Workspaces, sessions and credentials stay unchanged.`,
+            { title: 'Restore settings', confirmLabel: 'Restore', danger: true })
+        : await confirmer.ask(
+            `Merge ${count} from “${file.name}” into this Otto? Matching settings are overwritten and secret-keyed entries are skipped.`,
+            { title: 'Import settings', confirmLabel: 'Import', danger: false });
+      if (!alive || !ok) return;
 
-    const keyCount = Object.keys(backup.settings ?? {}).length;
-    const snap = backup.manifest?.snapshot_at ? new Date(backup.manifest.snapshot_at).toLocaleString() : 'an unknown date';
-    const ok = await confirmer.ask(
-      `Overwrite ${plural(keyCount, 'setting')} with the values in “${file.name}” (taken ${snap}, daemon ${backup.manifest?.daemon_version ?? 'unknown'})? The database, workspaces, sessions and credentials are not touched.`,
-      { title: 'Restore settings', confirmLabel: 'Restore', danger: true },
-    );
-    if (!ok) return;
-
-    restoring = true;
-    try {
-      await api.post('/state/restore', { backup, confirm: true });
-      toasts.success('Settings restored', `${plural(keyCount, 'setting')} applied.`);
+      restoring = restore;
+      importing = !restore;
+      if (restore) await api.post('/state/restore', { backup: data, confirm: true });
+      else await api.post('/settings/import', { settings: data.settings });
+      const refreshed = await auth.refreshMeta();
+      toasts.success(restore ? 'Settings restored' : 'Settings imported', refreshed
+        ? 'Otto skipped any secret-keyed entries.'
+        : 'Reload Otto to refresh the available providers.');
     } catch (err) {
-      toastError('Couldn’t restore settings', err);
+      toastError(failure, err);
     } finally {
-      restoring = false;
+      readingSettings = importing = restoring = false;
     }
   }
 
@@ -197,14 +198,14 @@
       <button class="btn" disabled={exporting} onclick={exportSettings}>
         <Icon name="download" size={13} /> {exporting ? 'Exporting…' : 'Export settings'}
       </button>
-      <button class="btn" disabled={importing} title="Merge settings from a previously exported JSON file" onclick={() => importEl?.click()}>
+      <button class="btn" disabled={importing || restoring} title="Merge settings from a previously exported JSON file" onclick={() => importEl?.click()}>
         {importing ? 'Importing…' : 'Import settings…'}
       </button>
       <input
         type="file"
         accept=".json,application/json"
         class="file-input"
-        disabled={importing}
+        disabled={importing || restoring}
         onchange={importSettings}
         bind:this={importEl}
         tabindex="-1"
@@ -230,14 +231,14 @@
       <button class="btn" disabled={backingUp} onclick={downloadBackup}>
         <Icon name="download" size={13} /> {backingUp ? 'Downloading…' : 'Download settings backup'}
       </button>
-      <button class="btn danger" disabled={restoring} title="Choose a settings backup file to restore from" onclick={() => restoreEl?.click()}>
+      <button class="btn danger" disabled={importing || restoring} title="Choose a settings backup file to restore from" onclick={() => restoreEl?.click()}>
         {restoring ? 'Restoring…' : 'Restore from backup…'}
       </button>
       <input
         type="file"
         accept=".json,application/json"
         class="file-input"
-        disabled={restoring}
+        disabled={importing || restoring}
         onchange={restoreState}
         bind:this={restoreEl}
         tabindex="-1"

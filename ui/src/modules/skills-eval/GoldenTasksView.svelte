@@ -206,14 +206,16 @@
       await cancelForm();
       return;
     }
-    if (!(await confirmDiscardForm())) return;
+    const workspace = ws.currentId;
+    if (!(await confirmDiscardForm()) || workspace !== ws.currentId) return;
     editingId = null;
     resetFields();
     showForm = true;
   }
 
   async function openEdit(t: GoldenTask): Promise<void> {
-    if (editingId !== t.id && !(await confirmDiscardForm())) return;
+    if (editingId === t.id) return;
+    if (!(await confirmDiscardForm()) || t.workspace_id !== ws.currentId) return;
     formGeneration++;
     editingId = t.id;
     fName = t.name;
@@ -236,7 +238,8 @@
   }
 
   async function cancelForm(): Promise<void> {
-    if (!(await confirmDiscardForm())) return;
+    const workspace = ws.currentId;
+    if (!(await confirmDiscardForm()) || workspace !== ws.currentId) return;
     closeForm();
   }
 
@@ -251,6 +254,7 @@
       if (existing?.workspace_id && existing.workspace_id !== wsId) return;
     }
     const generation = formGeneration;
+    const submitted = currentSnapshot();
     saving = true;
     const rawBuild = typeof fBuild === 'string' ? fBuild.trim() : '';
     // Deduped: the list keys chips by position, but a repeated tag is still noise.
@@ -267,6 +271,7 @@
       ...(id && typeof fEnabled === 'boolean' ? { enabled: fEnabled } : {}),
     };
     try {
+      let savedId = id;
       if (id) {
         const updated = await skillsEvalApi.updateGolden(id, body);
         if (ws.currentId !== wsId) return;
@@ -275,10 +280,18 @@
       } else {
         const created = await skillsEvalApi.createGolden(wsId, body);
         if (ws.currentId !== wsId) return;
-        tasks = [created, ...tasks];
+        savedId = created.id;
+        tasks = [created, ...tasks.filter(t => t.id !== created.id)];
         toasts.success('Golden task added', created.name);
       }
-      if (generation === formGeneration) closeForm();
+      if (generation !== formGeneration) return;
+      if (currentSnapshot() === submitted) closeForm();
+      else {
+        // Keep typing that happened during the write. The next Save must
+        // update the newly created task, not create a second one.
+        editingId = savedId;
+        initialSnapshot = submitted;
+      }
     } catch (e) {
       toastError('Couldn’t save the golden task', e);
     } finally {
@@ -313,6 +326,7 @@
 
   async function remove(t: GoldenTask): Promise<void> {
     if (!(await confirmer.ask(`Delete golden task “${t.name}”? This cannot be undone.`, { title: 'Delete golden task' }))) return;
+    if (t.workspace_id !== ws.currentId) return;
     try {
       await skillsEvalApi.deleteGolden(t.id);
       tasks = tasks.filter((x) => x.id !== t.id);

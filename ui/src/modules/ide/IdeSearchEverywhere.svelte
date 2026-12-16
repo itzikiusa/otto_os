@@ -337,7 +337,7 @@
           settledQueryKey = keySnapshot;
           pendingSearch = false;
         }
-        if (mode === 'text' && tab === 'text') {
+        if (mode === 'text' && tab === 'text' && currentSearchKey === keySnapshot) {
           ideFindInPath.recordResults(ide.searchResults, ide.searchTruncated);
         }
       });
@@ -408,7 +408,7 @@
     }
   }
 
-  const snapshotReplace = () => ({ epoch: replaceCriteriaEpoch, q: query, repl: replacement, opts: { ...buildSearchOpts() } });
+  const snapshotReplace = () => ({ target: ide.target, epoch: replaceCriteriaEpoch, q: query, repl: replacement, opts: { ...buildSearchOpts() } });
 
   async function previewReplace(): Promise<void> {
     if (query.length === 0) return;
@@ -447,11 +447,11 @@
         `Replace ${plural(preview.replacements, 'occurrence')} across ${plural(preview.files_changed, 'file')}?`,
         { title: 'Replace in path', confirmLabel: 'Replace all', danger: true },
       );
-      if (!ok || s.epoch !== replaceCriteriaEpoch) {
+      if (!ok || s.target !== ide.target || s.epoch !== replaceCriteriaEpoch) {
         if (s.epoch !== replaceCriteriaEpoch) ide.replacePreview = null;
         return;
       }
-      const applied = await ide.replaceInWorkspace(s.q, s.repl, false, s.opts);
+      const applied = await ide.replaceInWorkspace(s.q, s.repl, false, { ...s.opts, paths: preview.previews.map((p) => p.path) });
       if (!applied) {
         replaceError = 'Replace all was canceled or failed. Preview kept so you can retry.';
         return;
@@ -526,7 +526,7 @@
           <button type="button" class="btn small ghost se-opt" aria-label="Whole word" title="Match whole word" aria-pressed={wholeWord} onclick={() => { wholeWord = !wholeWord; triggerSearch(0); }} data-testid="ide-se-word-btn">W</button>
           <button type="button" class="btn small ghost se-opt" aria-label="Regular expression" title="Use regular expression" aria-pressed={regex} onclick={() => { regex = !regex; triggerSearch(0); }} data-testid="ide-se-regex-btn">.*</button>
           <button type="button" class="btn small ghost" aria-pressed={replaceOpen} onclick={() => (replaceOpen = !replaceOpen)} data-testid="ide-se-replace-toggle">Replace…</button>
-          <button type="button" class="btn small ghost" disabled={query.length === 0} onclick={openInDock} title="Pin results in the bottom Find dock" data-testid="ide-se-open-dock">Open in Dock</button>
+          <button type="button" class="btn small ghost" disabled={query.length === 0 || resultsStale || !!ide.searchError} onclick={openInDock} title="Pin results in the bottom Find dock" data-testid="ide-se-open-dock">Open in Dock</button>
         </div>
       {/if}
     </div>

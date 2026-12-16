@@ -44,7 +44,7 @@
       if (favs) ui.setSidebarFavorites(favs);
       return;
     }
-    const next = moveWithinGroup(sidebarResolved, id, delta);
+    const next = moveWithinGroup(sidebarResolved, id, delta, sidebarFavIds);
     if (next) ui.setSidebarOrder(next);
   }
   /** Up/down for a whole section (Favorites always stays first). */

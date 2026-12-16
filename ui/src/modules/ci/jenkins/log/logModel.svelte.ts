@@ -87,7 +87,11 @@ export function releaseLog(m: LogModel): void {
 
 export class LogModel {
   outline = $state.raw<JenkinsLogOutline | null>(null);
-  error = $state('');
+  private outlineError = $state('');
+  private failed = new SvelteMap<string, { error: string; retry: () => void }>();
+  get error(): string {
+    return this.outlineError || this.failed.values().next().value?.error || '';
+  }
   readonly pages = new SvelteMap<number, StagePage>();
   readonly bodies = new SvelteMap<number, BodyRow[]>();
   readonly bodyErrors = new SvelteMap<number, string>();
@@ -108,6 +112,8 @@ export class LogModel {
   private readonly remote?: string;
   private windows = new Map<number, JenkinsLogLine[]>();
   private busy = new Set<string>();
+  private dirtyBodies = new Set<number>();
+  private outlineRead = 0;
   private ac = new AbortController();
   private searchAc: AbortController | null = null;
   private filterAc: AbortController | null = null;
@@ -209,6 +215,10 @@ export class LogModel {
 
   /** Retry after a failure now. */
   retry(): void {
+    // A finished log has no poller. Retry the missing rows directly,
+    // keeping their errors visible until those reads succeed.
+    for (const read of [...this.failed.values()]) read.retry();
+    if (this.outline && !this.outlineError) return;
     if (this.poller) this.poller.now();
     else this.start();
   }
@@ -222,13 +232,14 @@ export class LogModel {
   }
 
   private async tick(signal: AbortSignal, kept = false): Promise<boolean> {
+    const read = ++this.outlineRead;
     try {
       const prev = this.outline;
       const next = await this.api.outline(signal, kept);
-      if (signal.aborted) return true;
+      if (signal.aborted || read !== this.outlineRead) return true;
       this.quiet = prev && prev.lines === next.lines && prev.fetched === next.fetched ? this.quiet + 1 : 0;
       this.outline = next;
-      this.error = '';
+      this.outlineError = '';
       // Its checkout may be read only later on a running build: asked again once it ends.
       if (!this.repoRoot && (!this.repoAsked || (next.complete && !prev?.complete))) void this.findRepo();
       if (prev) this.patchTail(prev, next);
@@ -238,8 +249,8 @@ export class LogModel {
       }
       return true;
     } catch (e) {
-      if (signal.aborted || isAbortError(e)) return true;
-      this.error = loadErrorText(e);
+      if (signal.aborted || read !== this.outlineRead || isAbortError(e)) return true;
+      this.outlineError = loadErrorText(e);
       return false;
     }
   }
@@ -248,11 +259,14 @@ export class LogModel {
   private patchTail(prev: JenkinsLogOutline, next: JenkinsLogOutline): void {
     const t = tailPatches(prev, next, this.pages);
     if (t.lines) {
-      // A window read before the log grew past it may have been cut short.
-      for (const [w, lines] of this.windows) if (lines.length < WINDOW) this.windows.delete(w);
-      this.linesVersion++;
+      // Keep already visible lines until the rest of their window arrives.
+      for (const [w, lines] of this.windows) {
+        const end = w * WINDOW + lines.length;
+        if (lines.length < WINDOW && end < next.lines) void this.needLines(end);
+      }
     }
     for (const s of t.stages) void this.needPage(s, Math.max(0, (this.pages.get(s)?.list.length ?? 1) - 1), true);
+    if (!t.lines && !t.stages.length && prev.complete === next.complete) return;
     if (this.search && !this.search.complete) void this.runSearch(this.search.q, this.search.matchCase);
     if (this.filter && !this.filter.complete) void this.runFilter(this.filter.query);
   }
@@ -263,20 +277,29 @@ export class LogModel {
     const have = this.pages.get(stage);
     if (this.busy.has(key) || (!refresh && have && (have.next === undefined || have.next > offset))) return;
     this.busy.add(key);
+    const before = this.outline;
+    let catchUp = false;
     try {
       const r = await this.api.blocks(stage, offset, PAGE, this.ac.signal);
+      this.failed.delete(key);
       const old = this.pages.get(stage)?.list ?? [];
       const list = old.slice(0, offset).concat(r.blocks);
       this.pages.set(stage, { list, total: r.total, next: r.next_offset });
+      // The last outline may have arrived before this page existed.
+      if (before && this.outline && before !== this.outline) catchUp = tailPatches(before, this.outline, this.pages).stages.includes(stage);
       // An open body whose block grew (a running step) is read again.
       for (const b of r.blocks) {
         const was = old[offset + r.blocks.indexOf(b)];
-        if (was && was.id === b.id && was.lines[1] !== b.lines[1] && this.bodies.has(b.id)) void this.needBody(b.id, true);
+        if (was && was.id === b.id && was.lines[1] !== b.lines[1]) {
+          if (this.busy.has(`b${b.id}`)) this.dirtyBodies.add(b.id);
+          else if (this.bodies.has(b.id)) void this.needBody(b.id, true);
+        }
       }
     } catch (e) {
-      if (!isAbortError(e)) this.error = loadErrorText(e);
+      if (!isAbortError(e)) this.failed.set(key, { error: loadErrorText(e), retry: () => void this.needPage(stage, offset, refresh) });
     } finally {
       this.busy.delete(key);
+      if (catchUp && !this.ac.signal.aborted) void this.needPage(stage, Math.max(0, this.pages.get(stage)!.list.length - 1), true);
     }
   }
 
@@ -293,6 +316,7 @@ export class LogModel {
       if (!isAbortError(e)) this.bodyErrors.set(block, loadErrorText(e));
     } finally {
       this.busy.delete(key);
+      if (this.dirtyBodies.delete(block) && !this.ac.signal.aborted) void this.needBody(block, true);
     }
   }
 
@@ -313,18 +337,24 @@ export class LogModel {
   async needLines(i: number): Promise<void> {
     const w = Math.floor(i / WINDOW);
     const key = `w${w}`;
-    if (this.windows.has(w) || this.busy.has(key)) return;
+    if (this.windows.get(w)?.[i % WINDOW] || this.busy.has(key)) return;
     this.busy.add(key);
+    const before = this.outline?.lines ?? 0;
     try {
       const r = await this.api.lines(w * WINDOW, WINDOW, this.ac.signal);
+      this.failed.delete(key);
       this.windows.set(w, r.lines);
       // Keep memory bounded: the windows read longest ago go first.
       while (this.windows.size > MAX_WINDOWS) this.windows.delete(this.windows.keys().next().value!);
       this.linesVersion++;
     } catch (e) {
-      if (!isAbortError(e)) this.error = loadErrorText(e);
+      if (!isAbortError(e)) this.failed.set(key, { error: loadErrorText(e), retry: () => void this.needLines(i) });
     } finally {
       this.busy.delete(key);
+      const size = this.windows.get(w)?.length;
+      if (size !== undefined && size < WINDOW && (this.outline?.lines ?? 0) > Math.max(before, w * WINDOW + size) && !this.ac.signal.aborted) {
+        void this.needLines(w * WINDOW + size);
+      }
     }
   }
 
@@ -353,9 +383,15 @@ export class LogModel {
   async hitAt(k: number): Promise<SearchState['hits'][number] | undefined> {
     let s = this.search;
     while (s && k >= s.hits.length && s.next !== undefined) {
-      const r = await this.api.search(s.q, s.matchCase, s.next, HIT_PAGE, this.searchAc?.signal);
-      if (this.search !== s) return undefined;
-      s = this.search = { ...s, count: r.count, hits: s.hits.concat(r.hits), next: r.next_offset, complete: r.complete };
+      const signal = this.searchAc?.signal;
+      try {
+        const r = await this.api.search(s.q, s.matchCase, s.next, HIT_PAGE, signal);
+        if (this.search !== s || signal?.aborted) return undefined;
+        s = this.search = { ...s, count: r.count, hits: s.hits.concat(r.hits), next: r.next_offset, complete: r.complete, error: '' };
+      } catch (e) {
+        if (this.search === s && !signal?.aborted && !isAbortError(e)) this.search = { ...s, error: loadErrorText(e) };
+        return undefined;
+      }
     }
     return s?.hits[k];
   }

@@ -20,18 +20,17 @@ static CACHE: tokio::sync::Mutex<Option<(PathBuf, StorageReport)>> =
 /// One clean-up at a time (manual or automatic).
 static CLEANING: AtomicBool = AtomicBool::new(false);
 
-struct Cleaning;
-impl Cleaning {
-    fn take() -> Option<Self> {
-        CLEANING
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-            .then_some(Cleaning)
+struct Cleaning<'a>(&'a AtomicBool);
+impl<'a> Cleaning<'a> {
+    fn take(lock: &'a AtomicBool) -> Option<Self> {
+        lock.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        Some(Self(lock))
     }
 }
-impl Drop for Cleaning {
+impl Drop for Cleaning<'_> {
     fn drop(&mut self) {
-        CLEANING.store(false, Ordering::SeqCst);
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -67,8 +66,8 @@ pub async fn clean_confirmed(
     days: u32,
     user_id: Id,
 ) -> Result<CleanReport> {
-    let _busy =
-        Cleaning::take().ok_or_else(|| Error::Conflict("a clean-up is already running".into()))?;
+    let _busy = Cleaning::take(&CLEANING)
+        .ok_or_else(|| Error::Conflict("a clean-up is already running".into()))?;
     let report = clean(ctx, cat, days, true).await?;
     forget_measurement().await;
     ctx.audit(NewAuditEntry {
@@ -102,15 +101,23 @@ pub async fn set_retention(
             "days must be 0 (off) or {MIN_DAYS}..={MAX_DAYS}"
         )));
     }
-    let mut all = retention(ctx).await;
+    // All categories share one setting. Serialize the read-modify-write so
+    // a second window cannot undo a confirmed change to another category.
+    static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let write = WRITES.lock().await;
+    let repo = otto_state::SettingsRepo::new(ctx.pool().clone());
+    let mut all: std::collections::HashMap<String, u32> = match repo.get(RETENTION_SETTING).await? {
+        None => Default::default(),
+        Some(value) => serde_json::from_value(value)
+            .map_err(|e| Error::Internal(format!("cannot read existing storage retention: {e}")))?,
+    };
     if days == 0 {
         all.remove(cat.id);
     } else {
         all.insert(cat.id.to_string(), days);
     }
-    otto_state::SettingsRepo::new(ctx.pool().clone())
-        .put(RETENTION_SETTING, &serde_json::json!(all))
-        .await?;
+    repo.put(RETENTION_SETTING, &serde_json::json!(all)).await?;
+    drop(write);
     ctx.audit(NewAuditEntry {
         user_id: Some(user_id),
         action: "storage.retention".into(),
@@ -129,7 +136,7 @@ pub async fn run_retention(ctx: &dyn StorageCtx) {
     if days.values().all(|d| *d == 0) {
         return;
     }
-    let Some(_busy) = Cleaning::take() else {
+    let Some(_busy) = Cleaning::take(&CLEANING) else {
         return;
     };
     let mut removed = false;
@@ -176,4 +183,14 @@ pub async fn run_retention(ctx: &dyn StorageCtx) {
     if removed {
         forget_measurement().await;
     }
+}
+
+#[test]
+fn rejected_clean_does_not_release_the_active_cleaner() {
+    let lock = AtomicBool::new(false);
+    let owner = Cleaning::take(&lock).unwrap();
+    assert!(Cleaning::take(&lock).is_none());
+    assert!(Cleaning::take(&lock).is_none());
+    drop(owner);
+    assert!(Cleaning::take(&lock).is_some());
 }

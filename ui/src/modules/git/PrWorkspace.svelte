@@ -83,6 +83,7 @@
     }
     if (changed) prDrafts = next;
   }
+  $effect(() => prWorkspace.bindEditor(repoId, { dirty: (n) => !!draftOf(n), close: closeTab }));
   $effect(() => guardUnsaved(
     () => tabs.open.some((n) => n !== tabs.active && !!draftOf(n)),
     { what: 'unsaved pull request drafts in background tabs' },

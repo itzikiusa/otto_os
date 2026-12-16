@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   // Per-session Canvas references: the scenes attached to the focused agent
   // session (via GET/POST/DELETE /sessions/{id}/canvas-refs). Each row shows a
@@ -93,7 +94,8 @@
   async function renderFromDoc(sceneId: string, doc: CanvasDoc, key: string, ownerSid: string | null = sessionId): Promise<void> {
     const format: CanvasFormat = doc.format ?? 'mermaid';
     if (format === 'excalidraw') return; // static card — nothing to render
-    previews = { ...previews, [sceneId]: { key, loading: true } };
+    // The live render effect must not subscribe to the preview it replaces.
+    previews = untrack(() => ({ ...previews, [sceneId]: { key, loading: true } }));
     const isStale = (): boolean => sessionId !== ownerSid || previews[sceneId]?.key !== key;
     const renderId = `canvas-panel-${sceneId}`;
     const source = doc.source ?? '';
@@ -122,7 +124,7 @@
 
     const ownerSid = sessionId;
     const key = `${ref.id}:${ref.updated_at}:${ui.resolvedScheme}`;
-    if (previews[ref.id]?.key === key) return; // cached — same scene revision
+    if (previews[ref.id]?.key === key && !previews[ref.id]?.error) return; // cached — same scene revision
 
     previews = { ...previews, [ref.id]: { key, loading: true } };
     const isStale = (): boolean => sessionId !== ownerSid || previews[ref.id]?.key !== key;
@@ -166,7 +168,7 @@
   async function openInCanvas(sceneId: string): Promise<void> {
     try {
       const { openSceneInHall } = await import('../design-hall/nav'); // ui-guards: allow — Canvas boards open in Design Hall
-      void openSceneInHall(sceneId);
+      await openSceneInHall(sceneId);
     } catch (e) {
       toastError('Couldn’t open Design Hall', e);
     }
@@ -177,6 +179,7 @@
     if (!sid) return;
     try {
       await api.del(`/sessions/${sid}/canvas-refs/${sceneId}`);
+      if (sessionId !== sid) return;
       refs = refs.filter((r) => r.id !== sceneId);
     } catch (e) {
       toastError('Couldn’t detach the canvas', e);
@@ -188,6 +191,7 @@
   let attachOpen = $state(false);
   let attachQuery = $state('');
   let allScenes = $state<CanvasSceneSummary[]>([]);
+  let attachSeq = 0;
   let attachLoading = $state(false);
   let attachError = $state<string | null>(null);
   let creating = $state(false);
@@ -196,14 +200,16 @@
   // Canvas page or by an agent) must show up, and a failed fetch must not
   // read as "no scenes".
   async function loadAllScenes(): Promise<void> {
+    const seq = ++attachSeq;
     attachLoading = true;
     attachError = null;
     try {
-      allScenes = await api.get<CanvasSceneSummary[]>('/canvas/scenes');
+      const rows = await api.get<CanvasSceneSummary[]>('/canvas/scenes');
+      if (seq === attachSeq) allScenes = rows;
     } catch (e) {
-      attachError = loadErrorText(e);
+      if (seq === attachSeq) attachError = loadErrorText(e);
     } finally {
-      attachLoading = false;
+      if (seq === attachSeq) attachLoading = false;
     }
   }
 
@@ -224,6 +230,7 @@
     if (!sid) return;
     try {
       await api.post(`/sessions/${sid}/canvas-refs`, { scene_id: sceneId });
+      if (sessionId !== sid) return;
       attachOpen = false;
       attachQuery = '';
       await load();
@@ -244,6 +251,7 @@
         doc,
       });
       await api.post(`/sessions/${sid}/canvas-refs`, { scene_id: created.id });
+      if (sessionId !== sid) return;
       await openInCanvas(created.id);
       await load();
     } catch (e) {

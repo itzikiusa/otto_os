@@ -374,6 +374,10 @@ impl WorkloadSelector {
     /// expression has an invalid/unrecognized operator (fail closed rather
     /// than widening to unrelated pods).
     pub fn from_item(item: &Value) -> Option<Self> {
+        Self::from_workload(item, false)
+    }
+
+    pub(crate) fn from_workload(item: &Value, rollout: bool) -> Option<Self> {
         if let Some(sel) = item.pointer("/spec/selector").and_then(Value::as_object) {
             let mut match_labels = BTreeMap::new();
             if let Some(ml) = sel.get("matchLabels").and_then(Value::as_object) {
@@ -420,9 +424,14 @@ impl WorkloadSelector {
                 });
             }
         }
-        item.pointer("/status/selector")
-            .and_then(Value::as_str)
-            .and_then(Self::parse_selector_string)
+        let mut fallback =
+            Self::parse_selector_string(item.pointer("/status/selector")?.as_str()?)?;
+        // Argo includes the active ReplicaSet hash in its status selector.
+        // Keep preview pods visible, but never alter an explicit spec selector.
+        if rollout {
+            fallback.match_labels.remove("rollouts-pod-template-hash");
+        }
+        Some(fallback)
     }
 
     /// Parse a Kubernetes string label selector (`a=b,c!=d,tier in (x,y),!k`)
@@ -623,6 +632,10 @@ fn put_opt(extra: &mut BTreeMap<String, String>, k: &str, v: Option<impl ToStrin
 /// Parse a Kubernetes CPU quantity (`250m`, `1`, `1.5`, `1500u`, `12345678n`)
 /// into millicores (rounded to nearest).
 pub fn parse_cpu_millicores(q: &str) -> Option<i64> {
+    cpu_millicores(q).map(|m| m.round() as i64)
+}
+
+fn cpu_millicores(q: &str) -> Option<f64> {
     let q = q.trim();
     if q.is_empty() {
         return None;
@@ -637,7 +650,7 @@ pub fn parse_cpu_millicores(q: &str) -> Option<i64> {
         "k" => n * 1_000_000.0,
         _ => return None,
     };
-    Some(millis.round() as i64)
+    Some(millis)
 }
 
 /// Parse a Kubernetes memory quantity (`128Mi`, `1Gi`, `20480Ki`, `1000000`,
@@ -731,13 +744,7 @@ pub fn normalize(kind: Kind, item: &Value, now: DateTime<Utc>) -> K8sRow {
         Kind::Hpas => hpa(&mut row, item),
         Kind::Rollouts => {
             rollout(&mut row, item);
-            if let Some(mut sel) = WorkloadSelector::from_item(item) {
-                // For workloadRef Rollouts falling back to `status.selector`,
-                // Argo may include the active ReplicaSet's hash (which would
-                // hide blue/green preview pods in Pods, Logs, and Show in Pods).
-                if item.pointer("/spec/selector").is_none() {
-                    sel.match_labels.remove("rollouts-pod-template-hash");
-                }
+            if let Some(sel) = WorkloadSelector::from_workload(item, true) {
                 let s = sel.to_selector_string();
                 if !s.is_empty() {
                     row.extra.insert("selector".into(), s);
@@ -791,13 +798,29 @@ fn container_reason(status: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn is_terminating(item: &Value) -> bool {
+    s(item, "/metadata/deletionTimestamp").is_some_and(|ts| !ts.is_empty())
+}
+
 fn pod(row: &mut K8sRow, item: &Value) {
     let phase = s(item, "/status/phase").unwrap_or("Unknown").to_string();
     let statuses = arr(item, "/status/containerStatuses");
     let init_statuses = arr(item, "/status/initContainerStatuses");
-    let total = arr(item, "/spec/containers").len().max(statuses.len());
+    // Restartable init containers remain in the pod as sidecars. Ordinary
+    // init containers finish before startup and never count toward readiness.
+    let sidecars: Vec<_> = arr(item, "/spec/initContainers")
+        .iter()
+        .filter(|c| s(c, "/restartPolicy") == Some("Always"))
+        .filter_map(|c| s(c, "/name"))
+        .collect();
+    let total = arr(item, "/spec/containers").len().max(statuses.len()) + sidecars.len();
     let ready = statuses
         .iter()
+        .chain(
+            init_statuses
+                .iter()
+                .filter(|c| s(c, "/name").is_some_and(|n| sidecars.contains(&n))),
+        )
         .filter(|c| b(c, "/ready") == Some(true))
         .count();
     let restarts: i64 = statuses
@@ -815,26 +838,31 @@ fn pod(row: &mut K8sRow, item: &Value) {
         .iter()
         .filter_map(container_reason)
         .find(|r| BAD_REASONS.contains(&r.as_str()));
-    let init_pending = init_statuses
+    // A restartable init container lets the next init run as soon as
+    // startup succeeds. It normally stays running for the pod's lifetime.
+    let init_done = init_statuses
         .iter()
-        .any(|c| c.pointer("/state/terminated").is_none());
+        .filter(|c| {
+            if s(c, "/name").is_some_and(|n| sidecars.contains(&n)) {
+                b(c, "/started") == Some(true)
+            } else {
+                i(c, "/state/terminated/exitCode") == Some(0)
+            }
+        })
+        .count();
     let waiting = statuses
         .iter()
         .filter_map(|c| s(c, "/state/waiting/reason"))
         .next();
 
-    let mut status = if item.pointer("/metadata/deletionTimestamp").is_some() {
+    let mut status = if is_terminating(item) {
         "Terminating".to_string()
     } else if let Some(r) = bad {
         r
     } else if let Some(r) = init_bad {
         format!("Init:{r}")
-    } else if init_pending && phase == "Pending" {
-        let done = init_statuses
-            .iter()
-            .filter(|c| c.pointer("/state/terminated").is_some())
-            .count();
-        format!("Init:{done}/{}", init_statuses.len())
+    } else if init_done < init_statuses.len() && phase == "Pending" {
+        format!("Init:{init_done}/{}", init_statuses.len())
     } else if let Some(r) = waiting.filter(|_| phase == "Pending" || phase == "Running") {
         r.to_string()
     } else if phase == "Succeeded" {
@@ -848,7 +876,11 @@ fn pod(row: &mut K8sRow, item: &Value) {
         }
     }
 
-    let all_ready = total > 0 && ready == total;
+    let all_ready = total > 0
+        && ready == total
+        && !arr(item, "/status/conditions")
+            .iter()
+            .any(|c| s(c, "/type") == Some("Ready") && s(c, "/status") != Some("True"));
     let health = if status == "Completed" || (status == "Running" && all_ready) {
         Health::Ok
     } else if BAD_REASONS.contains(&status.as_str())
@@ -934,7 +966,15 @@ fn deployment(row: &mut K8sRow, item: &Value) {
     let stalled = arr(item, "/status/conditions")
         .iter()
         .any(|c| s(c, "/type") == Some("Progressing") && s(c, "/status") == Some("False"));
-    if stalled && desired > 0 {
+    // Until the controller has seen the new spec, both the replica
+    // counts and any failure condition still describe the old deployment.
+    let stale = i(item, "/metadata/generation")
+        .zip(i(item, "/status/observedGeneration"))
+        .is_some_and(|(generation, observed)| observed < generation);
+    if stale && desired > 0 && b(item, "/spec/paused") != Some(true) {
+        row.status = "Updating".into();
+        row.health = Some(Health::Progressing);
+    } else if !stale && stalled && desired > 0 {
         row.status = "Failed".into();
         row.health = Some(Health::Bad);
         if let Some(r) = arr(item, "/status/conditions")
@@ -1293,10 +1333,10 @@ fn rollout(row: &mut K8sRow, item: &Value) {
     };
     let steps = arr(item, "/spec/strategy/canary/steps").len();
     row.ready = Some(format!("{ready}/{desired}"));
-    row.status = if phase.is_empty() {
-        if desired == 0 {
-            "ScaledDown".into()
-        } else if paused {
+    row.status = if desired == 0 {
+        "ScaledDown".into()
+    } else if phase.is_empty() {
+        if paused {
             "Paused".into()
         } else {
             "Unknown".into()
@@ -1351,6 +1391,8 @@ fn application(row: &mut K8sRow, item: &Value) {
         .to_string();
     let operation = s(item, "/status/operationState/phase").map(str::to_string);
     let revision = s(item, "/status/sync/revision")
+        .filter(|r| !r.is_empty())
+        .or_else(|| s(item, "/status/sync/revisions/0"))
         .map(|r| r.chars().take(8).collect::<String>())
         .unwrap_or_default();
     row.status = health.clone();
@@ -1366,13 +1408,15 @@ fn application(row: &mut K8sRow, item: &Value) {
     put(&mut row.extra, "sync", sync);
     put(&mut row.extra, "health", health);
     put(&mut row.extra, "revision", revision);
-    put_opt(&mut row.extra, "repo", s(item, "/spec/source/repoURL"));
-    put_opt(&mut row.extra, "path", s(item, "/spec/source/path"));
-    put_opt(
-        &mut row.extra,
-        "target_revision",
-        s(item, "/spec/source/targetRevision"),
-    );
+    if let Some(src) = item
+        .pointer("/spec/source")
+        .filter(|v| v.as_object().is_some_and(|obj| !obj.is_empty()))
+        .or_else(|| item.pointer("/spec/sources/0"))
+    {
+        put_opt(&mut row.extra, "repo", s(src, "/repoURL"));
+        put_opt(&mut row.extra, "path", s(src, "/path"));
+        put_opt(&mut row.extra, "target_revision", s(src, "/targetRevision"));
+    }
     put_opt(
         &mut row.extra,
         "dest_ns",
@@ -1382,12 +1426,22 @@ fn application(row: &mut K8sRow, item: &Value) {
     put_opt(&mut row.extra, "operation", operation);
 }
 
+fn event_count(item: &Value) -> i64 {
+    i(item, "/series/count")
+        .or_else(|| i(item, "/count"))
+        .unwrap_or(1)
+}
+
+pub(crate) fn event_last_seen(item: &Value) -> Option<&str> {
+    s(item, "/series/lastObservedTime")
+        .or_else(|| s(item, "/lastTimestamp"))
+        .or_else(|| s(item, "/eventTime"))
+        .or_else(|| s(item, "/metadata/creationTimestamp"))
+}
+
 fn event(row: &mut K8sRow, item: &Value, now: DateTime<Utc>) {
     let ty = s(item, "/type").unwrap_or("Normal").to_string();
-    let last = s(item, "/lastTimestamp")
-        .or_else(|| s(item, "/eventTime"))
-        .or_else(|| s(item, "/series/lastObservedTime"))
-        .or_else(|| s(item, "/metadata/creationTimestamp"));
+    let last = event_last_seen(item);
     if let Some(t) = last.and_then(|t| DateTime::parse_from_rfc3339(t).ok()) {
         row.age_seconds = (now - t.with_timezone(&Utc)).num_seconds().max(0);
         row.created_at = Some(t.timestamp());
@@ -1409,13 +1463,7 @@ fn event(row: &mut K8sRow, item: &Value, now: DateTime<Utc>) {
             s(item, "/involvedObject/name").unwrap_or("")
         ),
     );
-    put(
-        &mut row.extra,
-        "count",
-        i(item, "/count")
-            .or_else(|| i(item, "/series/count"))
-            .unwrap_or(1),
-    );
+    put(&mut row.extra, "count", event_count(item));
     put_opt(&mut row.extra, "last_seen", last);
     put_opt(
         &mut row.extra,
@@ -1479,20 +1527,26 @@ pub fn parse_pod_metrics(list: &Value) -> Vec<PodMetrics> {
     arr(list, "/items")
         .iter()
         .map(|m| {
+            // Preserve sub-millicore sidecars until the pod total is rounded.
+            let mut cpu_total = 0.0;
             let containers: Vec<ContainerMetrics> = arr(m, "/containers")
                 .iter()
-                .map(|c| ContainerMetrics {
-                    name: s(c, "/name").unwrap_or("").to_string(),
-                    cpu_millicores: s(c, "/usage/cpu")
-                        .and_then(parse_cpu_millicores)
-                        .unwrap_or(0),
-                    mem_bytes: s(c, "/usage/memory").and_then(parse_mem_bytes).unwrap_or(0),
+                .map(|c| {
+                    let cpu = s(c, "/usage/cpu")
+                        .and_then(cpu_millicores)
+                        .unwrap_or_default();
+                    cpu_total += cpu;
+                    ContainerMetrics {
+                        name: s(c, "/name").unwrap_or("").to_string(),
+                        cpu_millicores: cpu.round() as i64,
+                        mem_bytes: s(c, "/usage/memory").and_then(parse_mem_bytes).unwrap_or(0),
+                    }
                 })
                 .collect();
             PodMetrics {
                 name: s(m, "/metadata/name").unwrap_or("").to_string(),
                 namespace: s(m, "/metadata/namespace").unwrap_or("").to_string(),
-                cpu_millicores: containers.iter().map(|c| c.cpu_millicores).sum(),
+                cpu_millicores: cpu_total.round() as i64,
                 mem_bytes: containers.iter().map(|c| c.mem_bytes).sum(),
                 containers,
             }
@@ -1631,11 +1685,7 @@ pub fn parse_events(list: &Value) -> Vec<EventRow> {
     let mut evs: Vec<(i64, String, EventRow)> = arr(list, "/items")
         .iter()
         .map(|e| {
-            let last = s(e, "/lastTimestamp")
-                .or_else(|| s(e, "/series/lastObservedTime"))
-                .or_else(|| s(e, "/eventTime"))
-                .or_else(|| s(e, "/metadata/creationTimestamp"))
-                .map(str::to_string);
+            let last = event_last_seen(e).map(str::to_string);
             let ts = last
                 .as_deref()
                 .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
@@ -1648,9 +1698,7 @@ pub fn parse_events(list: &Value) -> Vec<EventRow> {
                     kind: s(e, "/type").unwrap_or("Normal").to_string(),
                     reason: s(e, "/reason").unwrap_or("").to_string(),
                     message: s(e, "/message").unwrap_or("").to_string(),
-                    count: i(e, "/count")
-                        .or_else(|| i(e, "/series/count"))
-                        .unwrap_or(1),
+                    count: event_count(e),
                     last_seen: last,
                 },
             )
@@ -2163,7 +2211,10 @@ pub fn enrich_deployments_with_rollouts(deployments: &mut [K8sRow], rollouts: &[
     if by_target.is_empty() {
         return;
     }
-    for d in deployments.iter_mut() {
+    for d in deployments
+        .iter_mut()
+        .filter(|d| is_scaled_down_deployment(d))
+    {
         let Some(ro) = by_target.get(&(d.namespace.as_str(), d.name.as_str())) else {
             continue;
         };
@@ -2174,14 +2225,12 @@ pub fn enrich_deployments_with_rollouts(deployments: &mut [K8sRow], rollouts: &[
                 d.extra.insert("selector".to_string(), sel.clone());
             }
         }
-        if is_scaled_down_deployment(d) {
-            d.ready = ro.ready.clone();
-            d.status = format!("Rollout ({})", ro.status);
-            d.health = ro.health;
-            for key in ["desired", "updated", "ready", "available"] {
-                if let Some(v) = ro.extra.get(key) {
-                    d.extra.insert(key.to_string(), v.clone());
-                }
+        d.ready = ro.ready.clone();
+        d.status = format!("Rollout ({})", ro.status);
+        d.health = ro.health;
+        for key in ["desired", "updated", "ready", "available"] {
+            if let Some(v) = ro.extra.get(key) {
+                d.extra.insert(key.to_string(), v.clone());
             }
         }
     }
@@ -3213,6 +3262,78 @@ mod tests {
     }
 
     #[test]
+    fn repeated_event_age_matches_the_detail() {
+        let item = json!({"eventTime":"2026-09-01T10:00:00Z",
+            "series":{"count":7,"lastObservedTime":"2026-09-01T11:59:00Z"}});
+        let row = normalize(Kind::Events, &item, now());
+        let detail = parse_events(&json!({"items":[item]}));
+        assert_eq!(row.age_seconds, 60);
+        assert_eq!(row.extra.get("last_seen"), detail[0].last_seen.as_ref());
+    }
+
+    #[test]
+    fn application_row_includes_first_multi_source() {
+        let app = json!({"spec":{"sources":[{"repoURL":"charts","path":"app","targetRevision":"main"}]},
+            "status":{"sync":{"revisions":["abcdef1234","v2"]}}});
+        let row = normalize(Kind::Applications, &app, now());
+        assert_eq!(row.extra["revision"], "abcdef12");
+        assert_eq!(row.extra["repo"], "charts");
+        assert_eq!(row.extra["path"], "app");
+        assert_eq!(row.extra["target_revision"], "main");
+    }
+
+    #[test]
+    fn round_cpu_after_adding_containers() {
+        let metrics = parse_pod_metrics(&json!({"items":[{"containers":[
+            {"usage":{"cpu":"400000n"}},{"usage":{"cpu":"400u"}}]}]}));
+        assert_eq!(metrics[0].cpu_millicores, 1);
+    }
+
+    #[test]
+    fn null_deletion_timestamp_does_not_terminate_a_running_pod() {
+        let item = json!({"metadata":{"deletionTimestamp":null},"status":{"phase":"Running",
+            "containerStatuses":[{"ready":true}]}});
+        let row = normalize(Kind::Pods, &item, now());
+        assert_eq!(row.status, "Running");
+        assert_eq!(row.health, Some(Health::Ok));
+    }
+
+    #[test]
+    fn restartable_sidecars_contribute_to_pod_readiness() {
+        let item = json!({"spec":{"initContainers":[{"name":"setup"},{"name":"proxy","restartPolicy":"Always"}]},
+            "status":{"phase":"Running","containerStatuses":[{"ready":true}],
+                "initContainerStatuses":[{"name":"setup","ready":false,"state":{"terminated":{"exitCode":0}}},
+                    {"name":"proxy","ready":false,"state":{"running":{}}}]}});
+        let row = normalize(Kind::Pods, &item, now());
+        assert_eq!(row.ready.as_deref(), Some("1/2"));
+        assert_eq!(row.health, Some(Health::Warn));
+    }
+
+    #[test]
+    fn rollout_preview_survives_an_empty_spec_selector() {
+        for selector in [Value::Null, json!({}), json!({"matchLabels":{}})] {
+            let item = json!({"spec":{"selector":selector},"status":{"selector":"app=a,rollouts-pod-template-hash=old"}});
+            let row = normalize(Kind::Rollouts, &item, now());
+            assert_eq!(row.extra["selector"], "app=a");
+        }
+        let item =
+            json!({"spec":{"selector":{"matchLabels":{"rollouts-pod-template-hash":"explicit"}}}});
+        assert_eq!(
+            normalize(Kind::Rollouts, &item, now()).extra["selector"],
+            "rollouts-pod-template-hash=explicit"
+        );
+    }
+
+    #[test]
+    fn repeated_event_count_uses_current_series() {
+        let item = json!({"count":1, "series":{"count":9}});
+        let row = normalize(Kind::Events, &item, now());
+        let detail = parse_events(&json!({"items":[item]}));
+        assert_eq!(row.extra["count"], "9");
+        assert_eq!(detail[0].count, 9);
+    }
+
+    #[test]
     fn events_sorted_newest_first() {
         let list = json!({"items": [
             {"type": "Normal", "reason": "Pulled", "message": "ok", "count": 1, "lastTimestamp": "2026-09-01T10:00:00Z"},
@@ -3428,6 +3549,77 @@ mod tests {
             ("canary".into(), "true".into()),
         ]);
         assert!(!ws.matches_labels(&bad));
+    }
+
+    #[test]
+    fn active_deployment_keeps_its_own_http_target_on_a_mixed_page() {
+        let dep = |name: &str, replicas| {
+            normalize(
+                Kind::Deployments,
+                &json!({"metadata":{"name":name},"spec":{"replicas":replicas}}),
+                now(),
+            )
+        };
+        let mut deployments = [dep("api", 2), dep("parked", 0)];
+        let ro = normalize(
+            Kind::Rollouts,
+            &json!({"metadata":{"name":"api-preview"},
+            "spec":{"workloadRef":{"kind":"Deployment","name":"api"}}}),
+            now(),
+        );
+        enrich_deployments_with_rollouts(&mut deployments, &[ro]);
+        assert!(!deployments[0].extra.contains_key("managed_by_rollout"));
+    }
+
+    #[test]
+    fn scaled_down_rollout_does_not_show_healthy_zero_replicas() {
+        let row = normalize(
+            Kind::Rollouts,
+            &json!({"spec":{"replicas":0},"status":{"phase":"Healthy"}}),
+            now(),
+        );
+        assert_eq!(row.status, "ScaledDown");
+        assert_eq!(row.health, Some(Health::Warn));
+        assert_eq!(row.extra["phase"], "Healthy");
+    }
+
+    #[test]
+    fn deployment_waits_for_the_new_generation() {
+        let mut item = json!({"metadata":{"generation":4},"spec":{"replicas":2},
+            "status":{"observedGeneration":3,"readyReplicas":2,"availableReplicas":2,"updatedReplicas":2}});
+        let row = normalize(Kind::Deployments, &item, now());
+        assert_eq!(row.health, Some(Health::Progressing));
+        item["status"]["conditions"] = json!([{"type":"Progressing","status":"False"}]);
+        assert_eq!(
+            normalize(Kind::Deployments, &item, now()).status,
+            "Updating"
+        );
+        item["status"]["observedGeneration"] = json!(4);
+        assert_eq!(normalize(Kind::Deployments, &item, now()).status, "Failed");
+    }
+
+    #[test]
+    fn pod_readiness_gate_overrides_container_health() {
+        let pod = json!({"status":{"phase":"Running","conditions":[{"type":"Ready","status":"False"}],
+            "containerStatuses":[{"ready":true}]}});
+        let row = normalize(Kind::Pods, &pod, now());
+        assert_eq!(row.ready.as_deref(), Some("1/1"));
+        assert_eq!(row.health, Some(Health::Warn));
+    }
+
+    #[test]
+    fn started_sidecar_does_not_hold_init_progress() {
+        let mut item = json!({"spec":{"initContainers":[{"name":"proxy","restartPolicy":"Always"},{"name":"db"}]},
+            "status":{"phase":"Pending","initContainerStatuses":[
+                {"name":"proxy","state":{"running":{}},"started":true},
+                {"name":"db","state":{"running":{}}}],
+                "containerStatuses":[{"state":{"waiting":{"reason":"ContainerCreating"}}}]}});
+        assert_eq!(normalize(Kind::Pods, &item, now()).status, "Init:1/2");
+        item["status"]["initContainerStatuses"][1]["state"] = json!({"terminated":{"exitCode":0}});
+        assert_eq!(
+            normalize(Kind::Pods, &item, now()).status,
+            "ContainerCreating"
+        );
     }
 
     #[test]

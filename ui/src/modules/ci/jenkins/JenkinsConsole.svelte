@@ -94,20 +94,18 @@
 
   let phoneOpen = $state(false);
   let paramsOpen = $state(false);
-  let paramsBusy = $state(false);
+  let paramsBusy = $state<symbol | null>(null);
   let paramsError = $state.raw<unknown>('');
   let popAnchor = $state<HTMLElement | null>(null);
   let replayOpen = $state(false);
   let linkOpen = $state(false);
   let diagnoseFor = $state<{ job: string; number: number } | null>(null);
-  let handedOff = false;
+  let handedOff = false, requestSeq = 0;
 
   $effect(() => jenkinsOpen.registerBuild(() => ({ ctrl, job: selected, number: jobView && buildStore.view?.detail.number })));
   const job = $derived(selected ? findJob(treeStore.tree, selected) : null);
   const mayBuild = $derived(canEdit && !!jobView?.can_build);
-  const visibleQueued = $derived(
-    queued && queued.controllerId === ctrl.id && queued.job === selected ? queued : null,
-  );
+  const visibleQueued = $derived(queued && queued.controllerId === ctrl.id && queued.job === selected ? queued : null);
 
   const isCtrl = (id: string) => () => mounted && ctrl.id === id;
   const isBuild = (id: string, full: string, n: number) => () =>
@@ -164,7 +162,7 @@
       buildTab = saved?.tab ?? 'log';
       note = '';
       paramsOpen = false;
-      paramsBusy = false;
+      paramsBusy = null;
       paramsError = '';
       diagnoseFor = null;
       replayOpen = false;
@@ -249,6 +247,7 @@
     const id = ctrl.id;
     if (queued && (queued.controllerId !== id || queued.job !== full)) stopQueueFollow(true);
     stopCorrelate();
+    if (selected !== full) { paramsOpen = false; paramsBusy = null; paramsError = ''; }
     selected = full;
     rememberSelection(`jenkins.job.${id}`, full);
     if (opts?.restoring) {
@@ -327,6 +326,7 @@
     const full = selected;
     if (buildTab === 'log') primeJenkinsLog(id, full, n);
     if (!kept || kept.detail.building) await buildStore.loadBuild(id, full, n, buildTab, land && !kept, isBuild(id, full, n), onBuildFinished);
+    else buildStore.ensureTabData(buildTab, id, full, isBuild(id, full, n));
     const d = buildStore.view?.detail;
     if (d && isBuild(id, full, n)()) pane.touch({ job: full, number: d.number, result: d.result ?? null, building: d.building });
   }
@@ -373,41 +373,40 @@
     return () => p.stop();
   });
 
-  // ---- actions ----
-
   function startBuild(): void {
     if (!selected || !jobView) return;
-    if (jobView.parameters.length > 0) {
-      paramsError = '';
-      paramsOpen = true;
-    } else void confirmBuild({});
+    if (jobView.parameters.length > 0) { paramsError = ''; paramsOpen = true; }
+    else void confirmBuild({});
   }
 
   async function confirmBuild(values: Record<string, string>): Promise<void> {
     const targetCtrl = ctrl;
     const full = selected;
     if (!full || !jobView || paramsBusy) return;
-    paramsBusy = true;
+    const schema = JSON.stringify(jobView.parameters), launch = paramsBusy = Symbol();
+    const current = () => mounted && paramsBusy === launch && ctrl.id === targetCtrl.id && ctrl.url === targetCtrl.url
+      && ctrl.environment === targetCtrl.environment && selected === full && JSON.stringify(jobView?.parameters) === schema;
     paramsError = '';
     try {
-      const r = await runStartBuild(targetCtrl, full, jobView.parameters, values, () => mounted && ctrl.id === targetCtrl.id && selected === full);
+      const r = await runStartBuild(targetCtrl, full, jobView.parameters, values, current);
       if (!r || !mounted) return;
-      if (ctrl.id === targetCtrl.id) paramsOpen = false;
       toasts.success('Build queued', `${full} on ${targetCtrl.name}`);
-      if (ctrl.id !== targetCtrl.id) return;
+      if (!current()) return;
+      paramsOpen = false;
       void statusStore.load(targetCtrl.id, !!popAnchor, isCtrl(targetCtrl.id));
       if (r.queue_id !== undefined) follow(full, r.queue_id, targetCtrl.id);
     } catch (e) {
-      if (mounted && ctrl.id === targetCtrl.id && paramsOpen) paramsError = e;
+      if (current() && paramsOpen) paramsError = e;
       else reportAction(e, `Couldn’t start ${full}`);
     } finally {
-      paramsBusy = false;
+      if (paramsBusy === launch) paramsBusy = null;
     }
   }
 
   function follow(full: string, item: number, controllerId: string): void {
-    stopQueueFollow(false);
-    queuePoller = startQueueFollow(controllerId, item, {
+    stopQueueFollow();
+    stopCorrelate();
+    const owner: Poller = queuePoller = startQueueFollow(controllerId, item, {
       isActive: () => mounted && ctrl.id === controllerId && selected === full,
       onUpdate: (state, first) => {
         if (first) announce(`${full} is queued`);
@@ -416,7 +415,7 @@
       onBuild: async (buildNumber) => {
         queued = null;
         await loadJobBuilds();
-        if (!mounted || ctrl.id !== controllerId || selected !== full) return;
+        if (owner !== queuePoller || !mounted || ctrl.id !== controllerId || selected !== full) return;
         await openBuild(buildNumber, false);
         if (mounted && ctrl.id === controllerId) void statusStore.load(controllerId, !!popAnchor, isCtrl(controllerId));
       },
@@ -438,14 +437,13 @@
 
   function correlateNewBuild(opts: { controllerId: string; controllerName: string; controllerUrl: string; job: string; sourceNumber: number; minNumber: number; kind: 'rebuild' | 'replay' }): void {
     stopCorrelate();
-    correlatePoller = startBuildCorrelate({
+    stopQueueFollow();
+    const owner: Poller = correlatePoller = startBuildCorrelate({
       ...opts,
       isActive: () => mounted && ctrl.id === opts.controllerId && selected === opts.job,
       onBuild: async (buildNumber) => {
         await loadJobBuilds();
-        if (mounted && ctrl.id === opts.controllerId && selected === opts.job) {
-          await openBuild(buildNumber, false);
-        }
+        if (owner === correlatePoller && mounted && ctrl.id === opts.controllerId && selected === opts.job) await openBuild(buildNumber, false);
       },
       onQueue: (queueId) => follow(opts.job, queueId, opts.controllerId),
       onTimeout: () => {
@@ -460,10 +458,8 @@
     const n = buildStore.number;
     if (!full || n === null) return;
     await runAbort({
-      targetCtrl,
-      full,
-      number: n,
-      stillTarget: isBuild(targetCtrl.id, full, n),
+      targetCtrl, full, number: n,
+      stillTarget: () => isBuild(targetCtrl.id, full, n)() && ctrl.url === targetCtrl.url && ctrl.environment === targetCtrl.environment,
       onSent: () =>
         timers.schedule(() => {
           if (isBuild(targetCtrl.id, full, n)()) {
@@ -479,11 +475,9 @@
     const n = buildStore.number;
     if (!full || n === null) return;
     await runRebuild({
-      targetCtrl,
-      full,
-      number: n,
+      targetCtrl, full, number: n,
       latestBuild: () => Math.max(n, jobView?.builds[0]?.number ?? n),
-      stillTarget: () => mounted && ctrl.id === targetCtrl.id && selected === full,
+      stillTarget: () => mounted && ctrl.id === targetCtrl.id && ctrl.url === targetCtrl.url && ctrl.environment === targetCtrl.environment && selected === full && buildStore.number === n,
       onQueued: (queueId, before) => {
         void statusStore.load(targetCtrl.id, !!popAnchor, isCtrl(targetCtrl.id));
         if (queueId !== undefined) follow(full, queueId, targetCtrl.id);
@@ -500,7 +494,7 @@
     await runRepoScan({
       targetCtrl,
       targetJob,
-      stillController: isCtrl(targetCtrl.id),
+      stillController: () => isCtrl(targetCtrl.id)() && ctrl.url === targetCtrl.url && ctrl.environment === targetCtrl.environment,
       onStarted: () =>
         timers.schedule(() => {
           if (!isCtrl(targetCtrl.id)()) return;
@@ -531,10 +525,10 @@
   });
 
   async function openRequest(req: JenkinsOpenRequest): Promise<void> {
-    handedOff = true;
-    phoneOpen = true;
+    const request = ++requestSeq;
+    handedOff = phoneOpen = true;
     await selectJob(req.job, req.number);
-    if (mounted && ctrl.id === req.controller && !req.inspectOnly && req.number === undefined) followNew(req.job, ctrl, req);
+    if (mounted && request === requestSeq && ctrl.id === req.controller && selected === req.job && !req.inspectOnly && req.number === undefined) followNew(req.job, ctrl, req);
   }
 
   /** A build started elsewhere (Replay) without its number yet: follow its
@@ -577,20 +571,22 @@
   );
 
   function more(): MenuItem[] {
-    const items: MenuItem[] = viewport.isPhone && mayBuild && job && !isContainer(job) ? [{ label: jobView?.parameters.length ? 'Build…' : 'Build', icon: 'play', action: startBuild }] : []; // phone: the header is ⋯ only
+    const owner = ctrl, full = selected, n = buildStore.number;
+    const current = () => mounted && owner === ctrl && full === selected && n === buildStore.number;
+    const items: MenuItem[] = viewport.isPhone && mayBuild && job && !isContainer(job) ? [{ label: jobView?.parameters.length ? 'Build…' : 'Build', icon: 'play', action: () => current() && startBuild() }] : []; // phone: the header is ⋯ only
     if (selected && buildStore.view && mayBuild) {
-      if (buildStore.view.detail.building) items.push({ label: `Abort #${buildStore.view.detail.number}…`, icon: 'stop', danger: true, action: () => void abort() });
-      if (job?.kind === 'pipeline') items.push({ label: `Rebuild #${buildStore.view.detail.number}…`, icon: 'refresh', action: () => void rebuild() });
-      if (job?.kind === 'pipeline') items.push({ label: `Replay #${buildStore.view.detail.number}…`, icon: 'play', action: () => (replayOpen = true) });
+      if (buildStore.view.detail.building) items.push({ label: `Abort #${buildStore.view.detail.number}…`, icon: 'stop', danger: true, action: () => current() && buildStore.view?.detail.building && void abort() });
+      if (job?.kind === 'pipeline') items.push({ label: `Rebuild #${buildStore.view.detail.number}…`, icon: 'refresh', action: () => current() && void rebuild() });
+      if (job?.kind === 'pipeline') items.push({ label: `Replay #${buildStore.view.detail.number}…`, icon: 'play', action: () => current() && (replayOpen = true) });
     }
-    if (multibranch && canEdit) items.push({ label: 'Scan repository now…', icon: 'refresh', action: () => void scan(multibranch) });
+    if (multibranch && canEdit) items.push({ label: 'Scan repository now…', icon: 'refresh', action: () => current() && void scan(multibranch) });
     if (selected) {
       const url = buildStore.number !== null ? `${jobUrl(selected)}${buildStore.number}/` : jobUrl(selected);
       if (items.length) items.push({ separator: true });
       const pinned = pane.pinnedHere.has(selected);
-      items.push({ label: pinned ? 'Unpin' : 'Pin', icon: 'pin', action: () => void pane.togglePin(selected!, !pinned) });
+      items.push({ label: pinned ? 'Unpin' : 'Pin', icon: 'pin', action: () => current() && void pane.togglePin(selected!, !pinned) });
       // A linked job edits its link from the Environments tab.
-      if (canEdit && job && !isContainer(job) && !hasEnvironments(ctrl.id, selected)) items.push({ label: 'Link deploy repository…', icon: 'link', action: () => (linkOpen = true) });
+      if (canEdit && job && !isContainer(job) && !hasEnvironments(ctrl.id, selected)) items.push({ label: 'Link deploy repository…', icon: 'link', action: () => current() && (linkOpen = true) });
       items.push({ label: 'Open in Jenkins', icon: 'external', action: () => void openExternal(url) });
       items.push({ label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'Link') });
     }
@@ -768,7 +764,9 @@
   />
 {/if}
 {#if paramsOpen && selected && jobView}
-  <ParamsModal job={selected} params={jobView.parameters} busy={paramsBusy} error={paramsError} onsubmit={(v) => void confirmBuild(v)} onclose={() => { paramsOpen = false; paramsError = ''; }} />
+  {#key JSON.stringify(jobView.parameters)}
+    <ParamsModal job={selected} params={jobView.parameters} busy={!!paramsBusy} error={paramsError} onsubmit={(v) => void confirmBuild(v)} onclose={() => { paramsOpen = false; paramsError = ''; }} />
+  {/key}
 {/if}
 {#if linkOpen && selected && LinkEditor.component}
   <LinkEditor.component controller={ctrl.id} job={selected} onclose={() => (linkOpen = false)} />

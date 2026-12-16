@@ -21,6 +21,8 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { harnessLabel } from '../../lib/providerRegistry';
+  import { intervalProblem, pickerTime } from '../../lib/cadenceFields';
+  import { taskDefinition, taskPatch, tzValid } from './taskEdits';
   import { previewSpeech } from './firePreview';
   import TaskCadenceFields from './TaskCadenceFields.svelte';
   import { takeStagedTaskDraft } from './actionDraft';
@@ -39,7 +41,6 @@
   let error = $state('');
   /** The control a submit rejected, with the message rendered under it. */
   let fieldError = $state<{ id: string; message: string } | null>(null);
-  /** Set on blur or submit when the interval is under 5 minutes. Blocks save. */
   let intervalError = $state('');
 
   /** Form snapshot taken when the form opens — Back/Cancel only asks before
@@ -52,21 +53,16 @@
   /** What the task delivered when the edit began ('' for a new task): a save
    *  re-confirms when delivery resumes or what/where/when it sends changes. */
   let originalDelivery = $state('');
-  function deliveryKey(): string { return JSON.stringify([buildDestination(), fEnabled, fPrompt, buildSchedule(), tzSent, fWorkflowId]); }
+  function deliveryKey(): string { return JSON.stringify({ ...taskInput(), name: undefined }); }
 
   // Workflows in this workspace, for the "Hand off to a workflow" picker.
   let wfOptions = $state<Workflow[]>([]);
   let wfLoading = $state(false);
   let wfError = $state('');
   let wfLoaded = $state(false);
-  /** The rarely-changed fields sit behind "Advanced" (a creation form shows the
-   *  few fields most people need); editing a task that uses them opens it. */
   let showAdvanced = $state(false);
 
-  /** Which delivery destinations are set up (null = unknown — offer them all).
-   *  Slack/Telegram need an enabled workspace integration with a bot token
-   *  (Settings → Slack, Telegram & webhooks); email needs the owner's verified sender (Settings →
-   *  Sharing). Offering an unconfigured one only failed at the first run. */
+  /** Offer every destination while integration and sender readiness are unknown. */
   let destReady = $state<{ slack: boolean; telegram: boolean; email: boolean } | null>(null);
   async function loadDestReady(): Promise<void> {
     const wsId = ws.currentId;
@@ -98,7 +94,6 @@
     }
   })();
 
-  // --- form model ---
   let fName = $state('');
   let fPrompt = $state('');
   let fSkill = $state('');
@@ -125,18 +120,7 @@
   let fEnabled = $state(true);
   let fCwd = $state('');
 
-  /** Is `tz` a zone this engine knows? The daemon rejects unknown names on
-   *  save; say so while typing instead of after the round-trip. */
-  function tzValid(tz: string): boolean {
-    const t = tz.trim();
-    if (!t) return true; // empty → UTC
-    try {
-      new Intl.DateTimeFormat('en-US', { timeZone: t });
-      return true;
-    } catch {
-      return false;
-    }
-  }
+  let originalTask: { fields: ScheduledTaskInput; raw: ScheduledTask } | null = null;
   const tzOk = $derived(tzValid(fTimezone));
   /** Interval tasks hide the field, so a stale invalid zone there falls back. */
   const tzSent = $derived(fCadence === 'interval' && !tzOk ? browserTz : fTimezone.trim() || 'UTC');
@@ -169,6 +153,7 @@
 
   function resetForm(): void {
     formGeneration++;
+    originalTask = null;
     busy = false;
     fName = '';
     fPrompt = '';
@@ -244,7 +229,6 @@
   let origRunAtRaw = '';
   let origRunAtLocal = '';
   let origRunAtTz = '';
-
   async function loadWorkflowOptions(): Promise<void> {
     const wsId = ws.currentId;
     if (!wsId) return;
@@ -268,6 +252,7 @@
   });
 
   function applyPreset(id: string): void {
+    if (busy) return;
     resetForm(); // Blank, or a switch, never keeps the last preset's hidden settings
     const p = presets.find((x) => x.id === id);
     if (!p) return;
@@ -288,8 +273,6 @@
   /** Populate the cadence form vars from a schedule object (preset or task). */
   function loadSchedule(s: Record<string, unknown>, tz?: string): void {
     const cad = (s.cadence as string) ?? 'interval';
-    // `once` (the Assistant and MCP create them) used to load as an interval
-    // and silently became "every 60 min" on the next save.
     fCadence = ['daily', 'weekly', 'cron', 'once'].includes(cad) ? (cad as typeof fCadence) : 'interval';
     const rawRunAt = typeof s.run_at === 'string' ? s.run_at : '';
     const effectiveTz = tz ?? fTimezone;
@@ -300,7 +283,7 @@
     origRunAtLocal = fRunAt;
     origRunAtTz = effectiveTz;
     fEveryMin = (s.every_min as number) ?? 60;
-    fAt = (s.at as string) ?? '03:00';
+    fAt = pickerTime(s.at);
     fWeekday = (s.weekday as number) ?? 0;
     fCronExpr = (s.expr as string) ?? '0 9 * * 1';
   }
@@ -316,8 +299,8 @@
     fProvider = t.provider || defaultAgentProvider();
     fModel = t.model ?? '';
     fWorkflowId = t.workflow_id ?? '';
-    loadSchedule(t.schedule ?? {}, t.timezone || browserTz);
-    fTimezone = t.timezone || browserTz;
+    fTimezone = t.timezone?.trim() || 'UTC';
+    loadSchedule(t.schedule ?? {}, fTimezone);
     fSandbox = t.sandbox === 'worktree' ? 'worktree' : 'none';
     fMaxRetries = t.max_retries ?? 0;
     fNotifyOnChange = !!t.notify_on_change;
@@ -331,12 +314,12 @@
     fEnabled = t.enabled;
     fCwd = t.cwd ?? '';
     originalDelivery = deliveryKey();
+    originalTask = { fields: taskInput(), raw: t };
     showAdvanced = !!(fSkill || (fCwd && fProvider !== 'shell') || fSandbox !== 'none' || fMaxRetries || fNotifyOnChange);
     formSnapshot = formState();
   }
 
   function buildSchedule(): Record<string, unknown> {
-    // Under 5 is rejected in the form (`intervalError`); never stored as 5.
     if (fCadence === 'interval') return { cadence: 'interval', every_min: Number(fEveryMin) };
     if (fCadence === 'daily') return { cadence: 'daily', at: fAt };
     if (fCadence === 'cron') return { cadence: 'cron', expr: fCronExpr.trim() };
@@ -347,16 +330,11 @@
     return { cadence: 'weekly', at: fAt, weekday: fWeekday };
   }
 
-  function intervalTooShort(): boolean {
-    return !(Number(fEveryMin) >= 5);
-  }
-
   function onIntervalInput(event: Event): void {
     const minutes = (event.currentTarget as HTMLInputElement).valueAsNumber;
-    intervalError = minutes >= 5 ? '' : 'The shortest interval is 5 minutes';
+    intervalError = intervalProblem(minutes);
   }
 
-  // ── "Next fires" preview (S20-17) ─────────────────────────────────────────
   // The form asks the daemon's own cadence evaluator (the one that stamps
   // `next_run_at`) for the next fires of the UNSAVED schedule, so `0 9 * * 0`
   // typed for Monday reads "Sun …" before Save — same idea as the workflow
@@ -368,7 +346,7 @@
   const previewKey = $derived.by(() => {
     if (!(creating || editId) || missingTime) return '';
     if (fCadence === 'interval') {
-      if (intervalTooShort()) return '';
+      if (intervalProblem(fEveryMin)) return '';
     } else if (!tzOk) return '';
     if (fCadence === 'cron' && cronFieldCount !== 5) return '';
     if (fCadence === 'once' && !fRunAt) return '';
@@ -417,8 +395,6 @@
     }
   }
 
-  /** Provider <select> change: a known provider sets the slug directly; "Custom…"
-   * clears it (only when currently a known provider) so the slug text field shows. */
   function onProviderSelect(v: string): void {
     fModel = ''; // the old provider's model means nothing to the new one
     if (v === 'custom') {
@@ -428,7 +404,6 @@
     }
   }
 
-  /** Where a destination sends reports, in words ("the Slack channel C123"). */
   function destWhere(): string {
     switch (fDestType) {
       case 'slack':
@@ -457,6 +432,23 @@
     void focusField(id);
   }
 
+  function taskInput(): ScheduledTaskInput {
+    return {
+      name: fName.trim(),
+      kind: fKind,
+      ...(fKind === 'workflow' ? { workflow_id: fWorkflowId.trim() || null } : {
+        prompt: fPrompt, provider: fProvider.trim(), model: fModel.trim(),
+        skill: fSkill.trim() || null, cwd: fCwd.trim(), sandbox: fSandbox,
+        max_retries: fMaxRetries ?? 0, keep_background_jobs: fProvider === 'shell' && fKeepJobs,
+      }),
+      schedule: buildSchedule(),
+      destination: buildDestination(),
+      enabled: fEnabled,
+      timezone: tzSent,
+      notify_on_change: fNotifyOnChange,
+    };
+  }
+
   async function save(): Promise<void> {
     if (busy) return;
     error = '';
@@ -470,9 +462,16 @@
       failField('sched-workflow', 'Pick the workflow this task launches.');
       return;
     }
+    if (fKind === 'agent_prompt' && !/^[a-zA-Z0-9_-]+$/.test(fProvider)) {
+      return failField('sched-custom', 'Enter a provider slug using letters, numbers, hyphens or underscores.');
+    }
     if (fKind === 'agent_prompt' && !fPrompt.trim()) {
       failField('sched-prompt', fProvider === 'shell' ? 'Enter the shell command to run.' : 'Enter the prompt for the agent.');
       return;
+    }
+    if (fKind === 'agent_prompt' && fSandbox === 'worktree' && !fCwd.trim() && fEnabled) {
+      showAdvanced = true;
+      return failField('sched-folder', 'Choose a repository folder to run in an isolated worktree.');
     }
     if (fDestType === 'email' && !fEmailTo.trim()) {
       failField('sched-email', 'Add the email address reports go to.');
@@ -482,12 +481,11 @@
       failField('sched-webhook', 'Add the webhook URL (starting with http:// or https://).');
       return;
     }
-    if (fCadence === 'interval' && (intervalTooShort() || intervalError)) {
-      intervalError = 'The shortest interval is 5 minutes';
+    intervalError = fCadence === 'interval' ? intervalProblem(fEveryMin) : '';
+    if (intervalError) {
       void focusField('sched-every');
       return;
     }
-    intervalError = '';
     if (missingTime) {
       void focusField('sched-at');
       return;
@@ -504,24 +502,8 @@
       failField('sched-run-at', 'Pick the date and time it runs.');
       return;
     }
-    const body: ScheduledTaskInput = {
-      name: fName.trim(),
-      prompt: fPrompt,
-      kind: fKind,
-      provider: fProvider,
-      model: fModel.trim(),
-      skill: fSkill.trim() || null,
-      cwd: fCwd.trim(),
-      schedule: buildSchedule(),
-      destination: buildDestination(),
-      enabled: fEnabled,
-      timezone: tzSent,
-      sandbox: fSandbox,
-      max_retries: fMaxRetries,
-      notify_on_change: fNotifyOnChange,
-      keep_background_jobs: fKind === 'agent_prompt' && fProvider === 'shell' && fKeepJobs,
-      ...(fKind === 'workflow' ? { workflow_id: fWorkflowId.trim() || null } : {}),
-    };
+    const body = taskInput();
+    const base = originalTask;
     const wsId = ws.currentId;
     if (!wsId) return;
     const generation = formGeneration;
@@ -540,17 +522,27 @@
     try {
       if (outward && !await confirmOutward(outward)) return;
       if (!ownsForm()) return;
-      const savedId = submittedId
-        ? (await scheduledTasks.update(submittedId, body), submittedId)
-        : (await scheduledTasks.create(wsId, body)).id;
+      const patch = base ? taskPatch(base.fields, body) : body;
+      if (submittedId && base && Object.keys(patch).some(k => k !== 'name' && !(k === 'enabled' && !patch.enabled))) {
+        const latest = await scheduledTasksApi.get(submittedId);
+        if (!ownsForm()) return;
+        if (taskDefinition(latest) !== taskDefinition(base.raw)) {
+          error = 'This task changed elsewhere. Copy your edits and reopen the task to review its current settings.';
+          return;
+        }
+      }
+      const saved = submittedId ? await scheduledTasks.update(submittedId, patch) : await scheduledTasks.create(wsId, body);
       if (!ownsForm()) return;
+      // Only adopt changes the form submitted. A rename response can carry
+      // unseen provider/destination edits from another window.
+      originalTask = { fields: body, raw: base ? { ...base.raw, ...patch } : saved };
       toasts.success(submittedId ? 'Scheduled task saved' : 'Scheduled task created', body.name);
       // Acknowledge exactly what was submitted. Keep edits made while saving,
       // and adopt a created id so the next save updates this same task.
       formSnapshot = submitted;
       originalDelivery = delivery;
       creating = false;
-      editId = formState() === submitted ? null : savedId;
+      editId = formState() === submitted ? null : submittedId ?? saved.id;
     } catch (e) {
       if (ownsForm()) {
         error = `Couldn’t save the task. ${loadErrorText(e)}`;
@@ -561,6 +553,13 @@
   }
 </script>
 
+{#snippet workingDir()}
+  <label class="field">
+    <span>{fSandbox === 'worktree' ? 'Repository folder' : 'Working dir (optional)'}</span>
+    <PathField bind:value={fCwd}><input id="sched-folder" dir="ltr" class="input" aria-invalid={fieldError?.id === 'sched-folder'} bind:value={fCwd} placeholder={fProvider === 'shell' ? 'dir to run the command in' : 'repo path — not a sandbox'} /></PathField>
+    {#if fieldError?.id === 'sched-folder'}<small class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
+  </label>
+{/snippet}
 {#if creating || editId}
   <form class="form" onsubmit={(e) => { e.preventDefault(); void save(); }}>
     {#if error}<div class="err" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</div>{/if}
@@ -568,7 +567,7 @@
     {#if !editId && presets.length}
       <label class="field">
         <span>Start from a preset</span>
-        <select class="input" onchange={(e) => applyPreset((e.currentTarget as HTMLSelectElement).value)}>
+        <select class="input" disabled={busy} onchange={(e) => applyPreset((e.currentTarget as HTMLSelectElement).value)}>
           <option value="">Blank task</option>
           {#each presets as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>
@@ -586,7 +585,7 @@
     <div class="frow">
       <label class="field">
         <span>Type</span>
-        <select class="input" bind:value={fKind} disabled={!!editId} title={editId ? 'Task type is fixed when created' : undefined}>
+        <select class="input" bind:value={fKind} disabled={!!editId || busy} title={editId ? 'Task type is fixed when created' : undefined}>
           <option value="agent_prompt">Run an agent</option>
           <option value="workflow">Hand off to a workflow</option>
         </select>
@@ -625,7 +624,8 @@
     {#if fKind === 'agent_prompt' && !PROVIDERS.includes(fProvider)}
       <label class="field">
         <span>Custom provider slug</span>
-        <input dir="ltr" class="input" bind:value={fProvider} placeholder="my-custom-agent (register it in Settings first)" />
+        <input id="sched-custom" dir="ltr" class="input" aria-invalid={fieldError?.id === 'sched-custom'} bind:value={fProvider} placeholder="my-custom-agent (register it in Settings first)" />
+        {#if fieldError?.id === 'sched-custom'}<small class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
       </label>
     {/if}
 
@@ -706,10 +706,7 @@
     </div>
 
     {#if fProvider === 'shell' && fKind === 'agent_prompt'}
-      <label class="field">
-        <span>Working dir (optional)</span>
-        <PathField bind:value={fCwd}><input dir="ltr" class="input" bind:value={fCwd} placeholder="dir to run the command in" /></PathField>
-      </label>
+      {@render workingDir()}
       <BackgroundJobs bind:checked={fKeepJobs} />
     {/if}
 
@@ -724,7 +721,7 @@
     <div class="adv">
       <button type="button" class="adv-toggle" aria-expanded={showAdvanced} aria-controls="sched-advanced" onclick={() => (showAdvanced = !showAdvanced)}>
         <Icon name={showAdvanced ? 'chevronDown' : 'chevronRight'} size={12} /> Advanced
-        <span class="adv-hint">{fKind === 'agent_prompt' && fProvider !== 'shell' ? 'skill, working dir, sandbox, retries, delivery rules' : 'delivery rules'}</span>
+        <span class="adv-hint">{fKind === 'agent_prompt' && fProvider !== 'shell' ? 'skill, working dir, sandbox, retries, delivery rules' : fKind === 'workflow' ? 'delivery rules' : 'sandbox, retries, delivery rules'}</span>
       </button>
     {#if showAdvanced}
     <div class="adv-body" id="sched-advanced">
@@ -734,12 +731,10 @@
           <span>Skill (optional, inlined)</span>
           <input dir="auto" class="input" bind:value={fSkill} placeholder="e.g. db-mysql" />
         </label>
-        <label class="field">
-          <span>Working dir (optional)</span>
-          <PathField bind:value={fCwd}><input dir="ltr" class="input" bind:value={fCwd} placeholder="repo path — not a sandbox" /></PathField>
-        </label>
+        {@render workingDir()}
       </div>
-
+    {/if}
+    {#if fKind === 'agent_prompt'}
       <div class="frow">
         <label class="field">
           <span>Sandbox</span>

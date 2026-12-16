@@ -1,21 +1,7 @@
 <script lang="ts">
   // The floating "Type or speak… ⌘K" bar (layout.md §7) — Otto's front door.
-  // ONE component, two hosts:
-  //   • host="app"    — mounted once by the shell over the main window's
-  //                     content column. ⌘K focuses it (it IS the command
-  //                     surface on desktop; the palette sheet stays for phone/
-  //                     tablet, a hidden bar, and ⌘I). It gets out of the way:
-  //                     a short pill at rest, a chip docked in the status bar
-  //                     while you scroll or type in a terminal/editor, gone
-  //                     under sheets (see `barPresence` in lib/floatingBar.ts).
-  //   • host="window" — the ⌥Space panel (`#/bar`, BarHost.svelte): a
-  //                     transparent chromeless window over native HUD glass.
-  //                     The page reports its height with `bar.resize()` and
-  //                     the window grows UPWARD from the pill.
-  // Typing lists commands (the palette's registry + ranking) and an "Ask Otto"
-  // row; Enter runs the selection. Asking goes through `ask()` (lib/ask.ts —
-  // the one-line swap point) and the answer lands in the active space's
-  // thread, drawn above the pill in the SAME glass surface.
+  // Two hosts share the same spaces and replies. In-app (⌘K) visibility
+  // follows barPresence. BarHost (⌥Space) resizes its native panel upward.
   import { onMount, tick, untrack } from 'svelte';
   import Icon, { type IconName } from './Icon.svelte';
   import ProviderIcon from './ProviderIcon.svelte';
@@ -113,25 +99,30 @@
   const thread = $derived(space.thread);
   const provider = $derived(space.provider || defaultAgentProvider());
 
-  const spaceWorkspace = $derived(space.workspaceId ?? askHost.currentWorkspace());
+  // The panel follows the main window through localStorage, which is not reactive.
+  let followedWorkspace = $state(inApp ? null : windowHost.currentWorkspace());
+  const spaceWorkspace = $derived(space.workspaceId ?? (inApp ? ws.currentId : followedWorkspace));
   const popout = inApp ? null : new FloatingWorkspaceCommands(() => spaceWorkspace);
   const workspaceList = $derived(inApp ? ws.workspaces : (popout?.workspaces ?? []));
   const spaceWorkspaceName = $derived(
     workspaceList.find((w) => w.id === spaceWorkspace)?.name ?? null,
   );
 
-  function selectSpace(i: number): void {
+  async function selectSpace(i: number): Promise<void> {
     if (i === spaceIdx) {
       editing = !editing;
       return;
     }
+    // Don't publish the space to the other windows before leave approval.
+    const target = barStore.state.spaces[i].workspaceId;
+    if (inApp && target && target !== ws.currentId && ws.workspaces.some((w) => w.id === target)) {
+      const previous = spaceIdx;
+      const change = ws.select(target);
+      if (ws.currentId !== target && !(await change)) return;
+      if (spaceIdx !== previous || ws.currentId !== target || barStore.state.spaces[i].workspaceId !== target) return;
+    }
     barStore.setActive(i);
     editing = false;
-    // In the main window a space is a context: switch to its workspace.
-    const target = barStore.active.workspaceId;
-    if (inApp && target && target !== ws.currentId && ws.workspaces.some((w) => w.id === target)) {
-      void ws.select(target);
-    }
   }
 
   // ── commands ────────────────────────────────────────────────────────────
@@ -220,12 +211,13 @@
 
   async function runCommand(cmd: Command): Promise<void> {
     if (cmd.disabled) return;
+    const idx = spaceIdx;
     if (!cmd.artifact?.temporary) recordUsage(cmd.id);
     closeBar();
     try {
       await cmd.run();
     } catch (e) {
-      addTurn('', { tone: 'error', text: `Couldn’t run “${cmd.title}”.`, detail: loadErrorText(e), source: 'Otto' });
+      addTurn(idx, { tone: 'error', text: `Couldn’t run “${cmd.title}”.`, detail: loadErrorText(e), source: 'Otto' });
     }
   }
 
@@ -255,8 +247,8 @@
     };
   }
 
-  function addTurn(q: string, r: AskReply): void {
-    barStore.addTurn(spaceIdx, { id: newId(), q, at: Date.now(), ...replyPatch(r), a: r.text, tone: r.tone });
+  function addTurn(idx: number, r: AskReply): void {
+    barStore.addTurn(idx, { id: newId(), q: '', at: Date.now(), ...replyPatch(r), a: r.text, tone: r.tone });
   }
 
   async function submitAsk(text: string): Promise<void> {
@@ -265,13 +257,14 @@
     const idx = spaceIdx;
     const sp = barStore.state.spaces[idx];
     const id = newId();
+    const proposalWorkspace = sp.workspaceId ?? askHost.currentWorkspace();
     barStore.addTurn(idx, { id, q: t, a: '', tone: 'pending', at: Date.now(), source: 'Ask Otto' });
     busy[id] = true;
     query = '';
     editing = false;
     const reply = await ask(t, sp, askHost);
     if (inApp && focused && !query) newSessionRoute = reply.route;
-    barStore.updateTurn(idx, id, replyPatch(reply));
+    barStore.updateTurn(idx, id, { ...replyPatch(reply), proposalWorkspace });
     delete busy[id];
     if (inApp && !focused) unread = true;
   }
@@ -279,10 +272,11 @@
   async function resolveTurn(turn: BarTurn, run: boolean): Promise<void> {
     const idx = spaceIdx;
     const sp = barStore.state.spaces[idx];
-    if (!run) {
+    const stale = turn.proposalWorkspace !== (sp.workspaceId ?? askHost.currentWorkspace());
+    if (!run || stale) {
       barStore.updateTurn(idx, turn.id, {
-        a: 'Canceled — nothing ran.',
-        tone: 'info',
+        a: run ? 'Workspace changed. Ask again in this workspace.' : 'Canceled — nothing ran.',
+        tone: run ? 'warn' : 'info',
         detail: undefined,
         plan: undefined,
         closeIds: undefined,
@@ -310,7 +304,7 @@
     switch (a.type) {
       case 'space':
         e.preventDefault();
-        selectSpace(a.index);
+        void selectSpace(a.index);
         return;
       case 'next':
       case 'prev':
@@ -508,25 +502,29 @@
     );
   }
 
-  onMount(() => {
-    if (!inApp) {
-      let offShown: (() => void) | null = null;
-      let offHidden: (() => void) | null = null;
-      void onDesktopEvent('otto://bar-shown', () => {
-        void popout?.load();
-        void openBar();
-      }).then((fn) => (offShown = fn));
-      void onDesktopEvent('otto://bar-hidden', () => {
-        query = '';
-        editing = false;
-      }).then((fn) => (offHidden = fn));
+  function installPanel(): () => void {
+    const sync = () => { followedWorkspace = askHost.currentWorkspace(); };
+    const changed = (e: StorageEvent) => { if (e.key === 'otto_workspace' || e.key === null) sync(); };
+    window.addEventListener('storage', changed);
+    const shown = onDesktopEvent('otto://bar-shown', () => {
+      sync();
+      void popout?.load();
       void openBar();
-      return () => {
-        popout?.cancel();
-        offShown?.();
-        offHidden?.();
-      };
-    }
+    }).catch(() => () => {});
+    const hidden = onDesktopEvent('otto://bar-hidden', () => {
+      query = '';
+      editing = false;
+    }).catch(() => () => {});
+    void openBar();
+    return () => {
+      window.removeEventListener('storage', changed);
+      popout?.cancel();
+      for (const listener of [shown, hidden]) void listener.then(off => off());
+    };
+  }
+
+  onMount(() => {
+    if (!inApp) return installPanel();
     const onFocusChange = (): void => {
       workFocus = isWorkTarget(document.activeElement);
     };
@@ -871,7 +869,7 @@
                 role="radio" aria-checked={i === spaceIdx} tabindex={i === spaceIdx ? 0 : -1} onkeydown={radioKey}
                 title="{spaceLabel(i)} · {sp.name}{i === spaceIdx ? ' — click again for settings' : ''} (⌃{i + 1})"
                 aria-label="Space {i + 1}: {sp.name}"
-                onclick={() => selectSpace(i)}
+                onclick={() => void selectSpace(i)}
               >{spaceLabel(i)}</button>
             {/each}
           </div>{/if}

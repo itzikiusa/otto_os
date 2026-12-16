@@ -279,7 +279,7 @@
       moveFavorite(m.id, delta, moveBtn(m.label, delta < 0 ? 'up' : 'down'), moveBtn(m.label, delta < 0 ? 'down' : 'up'));
       return;
     }
-    const next = moveWithinGroup(resolved, m.id, delta);
+    const next = moveWithinGroup(resolved, m.id, delta, favIds);
     if (next) ui.setSidebarOrder(next);
     refocus(moveBtn(m.label, delta < 0 ? 'up' : 'down'), moveBtn(m.label, delta < 0 ? 'down' : 'up'));
   }

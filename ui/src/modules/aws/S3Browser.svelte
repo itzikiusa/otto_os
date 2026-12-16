@@ -36,13 +36,7 @@
   import ViewToolbar from './ViewToolbar.svelte';
   import { fmtAgo, fmtBytes, fmtDate, parseS3Route, s3Route, awsErrorText, mergeS3Head } from './util';
   import { awsLoadText } from './loadText';
-  import {
-    BLOB_DOWNLOAD_CAP,
-    buildS3BaseIndex,
-    downloadS3BlobCapped,
-    mergeS3SearchRows,
-    s3Leaf,
-  } from './s3Model';
+  import { BLOB_DOWNLOAD_CAP, buildS3BaseIndex, downloadS3BlobCapped, mergeS3SearchRows, s3Leaf } from './s3Model';
   import type { AwsAccount, S3Bucket, S3Object, S3PreviewResp } from '../../lib/api/types';
 
   interface Props {
@@ -110,7 +104,7 @@
       const qs = new URLSearchParams({ max: '200' });
       if (previous?.next_token) qs.set('token', previous.next_token);
       const r = await api.get<{ buckets: S3Bucket[]; next_token?: string | null }>(
-        `/aws/accounts/${encodeURIComponent(acctId)}/s3/buckets?${qs}`,
+        `/aws/accounts/${encodeURIComponent(acctId)}/s3/buckets?${qs}`, aws.inventorySignal(acctId),
       );
       if (req !== bucketsReq || account.id !== acctId || revision !== aws.accessRevision) return;
       const merged = previous ? previous.buckets.concat(r.buckets) : r.buckets;
@@ -136,7 +130,7 @@
   let pagesLoaded = 0;
   let objLoading = $state(false);
   let objError = $state('');
-  let moreError = $state('');
+  let moreError = $state<{ message: string; append: boolean } | null>(null);
   let objectRequest = 0;
   let objFilter = $state('');
   let search = $state<{
@@ -171,17 +165,14 @@
 
   async function runSearch(q: string, more = false): Promise<void> {
     if (!bucket || !q) return;
-    const acctId = account.id;
-    const bkt = bucket;
-    const pfx = prefix;
-    const sc = `${acctId}/${bkt}/${pfx}`;
+    const sc = scopeKey;
     searchCtrl?.abort();
     const ctrl = new AbortController();
     searchCtrl = ctrl;
-    const prev = more && search?.scope === sc && search?.q === q ? search : null;
+    const prev = search?.scope === sc && search.q === q && (more || (search.error && search.next)) ? search : null;
     search = { scope: sc, q, prefixes: prev?.prefixes ?? [], objects: prev?.objects ?? [], next: prev?.next ?? null, loading: true, error: '' };
     try {
-      const r = await awsApi.s3Objects(acctId, bkt, pfx + q, prev?.next ?? undefined, undefined, ctrl.signal);
+      const r = await awsApi.s3Objects(account.id, bucket, prefix + q, prev?.next ?? undefined, undefined, ctrl.signal);
       if (ctrl.signal.aborted || scopeKey !== sc) return;
       search = {
         scope: sc,
@@ -216,7 +207,6 @@
     }, 400);
     return () => clearTimeout(t);
   });
-  const searchedThis = $derived(search !== null && search.q === objFilter.trim());
 
   // Window the object table (only the visible slice + spacers is in the DOM).
   const tw = new TableWindow();
@@ -244,15 +234,12 @@
 
   async function loadObjects(more = false, keepScroll = false): Promise<void> {
     if (!bucket) return;
-    const acctId = account.id;
-    const bkt = bucket;
-    const pfx = prefix;
-    const sc = `${acctId}/${bkt}/${pfx}`;
+    const sc = scopeKey;
     objLoading = true;
-    if (more) moreError = '';
+    if (more) moreError = null;
     const request = ++objectRequest;
     try {
-      const r = await awsApi.s3Objects(acctId, bkt, pfx, more ? nextToken : undefined);
+      const r = await awsApi.s3Objects(account.id, bucket, prefix, more ? nextToken : undefined);
       if (request !== objectRequest || scopeKey !== sc) return;
       prefixes = more ? prefixes.concat(r.prefixes) : r.prefixes;
       objects = more ? objects.concat(r.objects) : r.objects;
@@ -260,10 +247,10 @@
       if (!more && !keepScroll) tw.reset(objWrap);
       nextToken = r.is_truncated ? (r.next_token ?? null) : null;
       objError = '';
-      moreError = '';
+      moreError = null;
     } catch (e) {
       if (request !== objectRequest || scopeKey !== sc) return;
-      if (more) moreError = awsLoadText(e);
+      if (more) moreError = { message: awsLoadText(e), append: true };
       else objError = awsLoadText(e);
     } finally {
       if (request === objectRequest) objLoading = false;
@@ -276,14 +263,11 @@
   async function refreshObjects(): Promise<void> {
     if (!bucket) return;
     if (pagesLoaded <= 1) return loadObjects(false, true);
-    const acctId = account.id;
-    const bkt = bucket;
-    const pfx = prefix;
-    const sc = `${acctId}/${bkt}/${pfx}`;
+    const sc = scopeKey;
     objLoading = true;
     const request = ++objectRequest;
     try {
-      const r = await awsApi.s3Objects(acctId, bkt, pfx);
+      const r = await awsApi.s3Objects(account.id, bucket, prefix);
       if (request !== objectRequest || scopeKey !== sc) return;
       const merged = mergeS3Head({ prefixes, objects }, r);
       prefixes = merged.prefixes;
@@ -294,14 +278,18 @@
         pagesLoaded = 1;
       }
       objError = '';
-      moreError = '';
+      moreError = null;
     } catch (e) {
       if (request !== objectRequest || scopeKey !== sc) return;
-      if (objects.length > 0 || prefixes.length > 0) moreError = awsLoadText(e);
+      if (objects.length > 0 || prefixes.length > 0) moreError = { message: awsLoadText(e), append: false };
       else objError = awsLoadText(e);
     } finally {
       if (request === objectRequest) objLoading = false;
     }
+  }
+
+  function retryObjects(): Promise<void> {
+    return moreError?.append ? loadObjects(true) : refreshObjects();
   }
 
   // Load on mount + whenever account/bucket/prefix changes.
@@ -320,7 +308,7 @@
       nextToken = null;
       pagesLoaded = 0;
       objError = '';
-      moreError = '';
+      moreError = null;
       pickDirFor = null;
       writeDenied = '';
       deleteDenied = '';
@@ -377,7 +365,7 @@
   // users stream straight through the desktop/browser download manager via a
   // short-lived presigned link. Smaller objects use a capped Blob stream.
   const DL_DIR_KEY = 'otto_s3_download_dir';
-  let dl = $state<{ key: string; received: number; total: number | null; ctrl: AbortController; job?: string } | null>(null);
+  let dl = $state<{ key: string; received: number; total: number | null; ctrl: AbortController; daemon?: boolean } | null>(null);
   let pickDirFor = $state<S3Object | null>(null);
   function lastDir(): string {
     try {
@@ -388,7 +376,7 @@
   }
 
   let destroyed = false;
-  onDestroy(() => { destroyed = true; dl?.ctrl.abort(); searchCtrl?.abort(); previewCtrl?.abort(); });
+  onDestroy(() => { destroyed = true; if (!dl?.daemon) dl?.ctrl.abort(); searchCtrl?.abort(); previewCtrl?.abort(); });
 
   async function downloadToDir(o: S3Object, dir: string): Promise<void> {
     pickDirFor = null;
@@ -403,20 +391,21 @@
     }
     const ctrl = new AbortController();
     const acct = account.id;
-    dl = { key: o.key, received: 0, total: o.size || null, ctrl };
+    dl = { key: o.key, received: 0, total: o.size || null, ctrl, daemon: true };
     try {
       let job = await awsApi.s3DownloadTo(acct, bucket, o.key, dir);
-      if (dl) dl = { ...dl, job: job.id };
       while (job.state === 'running') {
-        await new Promise((r) => setTimeout(r, 700));
-        // Left the view: stop polling. The job itself keeps running on the
-        // daemon (the file still lands in `dir`) — only the progress UI is gone.
-        if (destroyed) return;
+        // Explicit Cancel survives navigation. Leaving alone only stops polling.
+        if (!ctrl.signal.aborted && !destroyed) await new Promise((r) => setTimeout(r, 700));
         if (ctrl.signal.aborted) {
           job = await awsApi.s3DownloadCancel(acct, job.id);
           break;
         }
-        job = await awsApi.s3DownloadJob(acct, job.id);
+        if (destroyed) return;
+        job = await awsApi.s3DownloadJob(acct, job.id, ctrl.signal).catch((e) => {
+          if (!ctrl.signal.aborted) throw e;
+          return job;
+        });
         if (dl) dl = { ...dl, received: job.bytes, total: job.total || dl.total };
       }
       if (job.state === 'completed') toasts.success('Downloaded', job.local_path);
@@ -532,9 +521,14 @@
     try {
       await awsApi.s3Delete(acctId, bkt, o.key, confirm);
       if (scopeKey === sc) {
+        // A pending list or search can still contain the deleted key.
+        objectRequest++;
+        objLoading = false;
+        searchCtrl?.abort();
         if (preview?.obj.key === o.key) preview = null;
         objects = objects.filter((x) => x.key !== o.key);
-        if (search) search = { ...search, objects: search.objects.filter((x) => x.key !== o.key) };
+        if (search?.loading && !search.next) search = null;
+        else if (search) search = { ...search, loading: false, objects: search.objects.filter((x) => x.key !== o.key) };
       }
       toasts.success('Deleted', where);
     } catch (e) {
@@ -682,6 +676,8 @@
     <div class="pad"><Skeleton rows={6} label="buckets" /></div>
   {:else if bucketsError}
     <LoadState what="buckets" error={awsErrorText(bucketsError)} empty onretry={() => void loadBuckets()}>{#snippet errorActions()}{#if loginNeeded}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
+  {:else if !bucketsShown.length && bucketsMoreError}
+    <LoadState what="more buckets" error={awsErrorText(bucketsMoreError)} empty onretry={() => void loadBuckets(true)} />
   {:else if bucketsShown.length === 0}
     <EmptyState
       icon="archive"
@@ -771,15 +767,19 @@
         <div class="pad"><Skeleton rows={8} label="objects" /></div>
       {:else if objError}
         <LoadState what="objects" error={awsErrorText(objError)} empty onretry={() => void loadObjects()}>{#snippet errorActions()}{#if loginNeeded}<button class="btn primary" onclick={onsignin}><Icon name="key" size={12} /> Sign in</button>{/if}{/snippet}</LoadState>
-      {:else if rowsShown.length === 0 && objFilter && (nextToken || search)}
+      {:else if !rowsShown.length && moreError}
+        <LoadState what="more objects" error={awsErrorText(moreError.message)} empty onretry={retryObjects} />
+      {:else if rowsShown.length === 0 && objFilter.trim() && (nextToken || activeSearch)}
         <div class="s3-search-empty">
-          {#if search?.loading}
+          {#if activeSearch?.loading}
             <p class="load-note">Searching the bucket for keys starting with “{prefix}{objFilter.trim()}”…</p>
-          {:else if search?.error}
-            <LoadState variant="compact" what="search results" error={awsErrorText(search.error)} empty onretry={() => void runSearch(objFilter.trim())} />
+          {:else if activeSearch?.error}
+            <LoadState variant="compact" what="search results" error={awsErrorText(activeSearch.error)} empty onretry={() => void runSearch(objFilter.trim())} />
+          {:else if activeSearch?.next}
+            <button class="btn small" onclick={() => void runSearch(objFilter.trim(), true)}>More matches</button>
           {:else}
             <p class="dim">
-              {#if searchedThis}
+              {#if activeSearch}
                 No match in the {objects.length + prefixes.length} loaded rows, and no key in the bucket starts with “{prefix}{objFilter.trim()}” (bucket search matches the key prefix, case-sensitive).
               {:else}
                 Showing {objects.length + prefixes.length} loaded — more objects exist. Load more, or search the bucket by key prefix (case-sensitive).
@@ -787,7 +787,7 @@
             </p>
             <div class="s3-search-actions">
               {#if nextToken}<button class="btn small" onclick={() => void loadObjects(true)} disabled={objLoading}>Load more</button>{/if}
-              {#if !searchedThis}<button class="btn small primary" onclick={() => void runSearch(objFilter.trim())}>Search the bucket</button>{/if}
+              {#if !activeSearch}<button class="btn small primary" onclick={() => void runSearch(objFilter.trim())}>Search the bucket</button>{/if}
             </div>
           {/if}
         </div>
@@ -801,15 +801,15 @@
           actionKind="secondary"
         />
       {:else}
-        {#if objFilter.trim() && (nextToken || search)}
+        {#if objFilter.trim() && (nextToken || activeSearch)}
           <div class="s3-search-row">
-            {#if search?.loading && searchedThis}
+            {#if activeSearch?.loading}
               <span class="dim">Searching the bucket for keys starting with “{prefix}{objFilter.trim()}”…</span>
-            {:else if search?.error && searchedThis}
-              <LoadState variant="compact" what="search results" error={awsErrorText(search.error)} empty onretry={() => void runSearch(objFilter.trim())} />
-            {:else if searchedThis}
+            {:else if activeSearch?.error}
+              <LoadState variant="compact" what="search results" error={awsErrorText(activeSearch.error)} empty onretry={() => void runSearch(objFilter.trim())} />
+            {:else if activeSearch}
               <span class="dim">Includes bucket matches for keys starting with “{prefix}{objFilter.trim()}” (case-sensitive).</span>
-              {#if search?.next}<button class="btn small" onclick={() => void runSearch(objFilter.trim(), true)}>More matches</button>{/if}
+              {#if activeSearch.next}<button class="btn small" onclick={() => void runSearch(objFilter.trim(), true)}>More matches</button>{/if}
             {:else}
               <button class="btn small" onclick={() => void runSearch(objFilter.trim())}><Icon name="search" size={12} /> Search the bucket for “{objFilter.trim()}”</button>
               <span class="dim">Only loaded pages are filtered. Bucket search matches the key prefix, case-sensitive.</span>
@@ -851,7 +851,7 @@
         </table>
         {#if moreError}
           <div class="more-row">
-            <LoadState variant="compact" what="more objects" error={awsErrorText(moreError)} empty={false} onretry={() => void (nextToken ? loadObjects(true) : refreshObjects())} />
+            <LoadState variant="compact" what="more objects" error={awsErrorText(moreError.message)} empty={false} onretry={retryObjects} />
           </div>
         {:else if nextToken}
           <div class="more-row">

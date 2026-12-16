@@ -190,3 +190,60 @@ test('redisQuote double-quotes names holding a single quote', () => {
   assert.equal(mod.redisQuote('#tmp'), '#tmp'); // `#` mid-line is an ordinary character
   for (const name of ["user:o'brien", "'tmp'", '#tmp']) assert.deepEqual([...mod.splitArgs(`GET ${mod.redisQuote(name)}`)], ['GET', name]);
 });
+
+test('Redis edit and delete target the same quoted bytes the daemon read', () => {
+  for (const [statement, expected] of [
+    ["GET 'tmp'", 'DEL tmp'],
+    [String.raw`HGET 'two words' 'it\'s'`, `HDEL "two words" "it's"`],
+    [String.raw`HGET "user:\x41" "caf\xc3\xa9"`, 'HDEL user:A café'],
+    [String.raw`GET "a\q"`, 'DEL aq'],
+    [String.raw`GET "a\tb"`, 'DEL "a\tb"'],
+    [`GET "a\u0085b"`, 'DEL "a\u0085b"'],
+  ]) {
+    const c = ctx(statement, [['value']]);
+    assert.equal(adapter.buildDelete([0], c).sql, expected);
+  }
+  for (const statement of [String.raw`GET "\xff"`, String.raw`HGET h "a\nb"`, String.raw`GET "a\rb"`, "GET 'tmp", 'GET "tmp"tail']) {
+    assert.equal(adapter.target(statement, ['value']).target, null, statement);
+  }
+});
+
+const redisCell = (rowIdx: number, v: string) => ({
+  rowIdx, patch: { cells: new Map([[0, v]]), set: new Map(), unset: new Set(), rename: new Map() },
+});
+
+test('a rename chain moves the occupant first, preserving both hash fields and sorted set members', () => {
+  for (const statement of ['HGETALL h', 'ZRANGE z 0 -1 WITHSCORES']) {
+    const c = ctx(statement, [['a'], ['1'], ['b'], ['2']]);
+    const built = adapter.buildUpdate([redisCell(0, 'b'), redisCell(2, 'c')], c);
+    const items = new Map([['a', '1'], ['b', '2']]);
+    for (const line of built.sql.split('\n')) {
+      const [verb, , left, right] = mod.splitArgs(line);
+      if (verb === 'HSET') items.set(left, right);
+      else if (verb === 'ZADD') items.set(right, left);
+      else if (verb === 'ZREM' || verb === 'HDEL') items.delete(left);
+    }
+    assert.deepEqual(items, new Map([['b', '1'], ['c', '2']]));
+    assert.deepEqual([...built.stmtRows], [2, 2, 0, 0]);
+    assert.deepEqual(commands(adapter.buildUpdate([redisCell(0, 'b'), redisCell(2, 'a')], c).sql), []);
+    assert.deepEqual(commands(adapter.buildUpdate([redisCell(0, 'a')], c)?.sql ?? ''), []);
+  }
+});
+
+test('refusing a rename also blocks its companion edit from writing the occupied destination', () => {
+  for (const statement of ['HGETALL h', 'ZRANGE z 0 -1 WITHSCORES']) {
+    const c = ctx(statement, [['a'], ['1'], ['b'], ['2']]);
+    assert.deepEqual(commands(adapter.buildUpdate([redisCell(0, 'b'), redisCell(1, '3')], c).sql), []);
+  }
+  const z = ctx('ZRANGE z 0 -1 WITHSCORES', [['a'], ['1']]);
+  assert.deepEqual(commands(adapter.buildUpdate([redisCell(0, 'b'), redisCell(1, '3 extra 7')], z).sql), []);
+});
+
+test('binary Redis identifier previews never become literal base64 mutation targets', () => {
+  const c = ctx('SMEMBERS k', [['/w=='], ['aGk=']]);
+  Object.assign(c.columns[0], { binary: true });
+  assert.equal(adapter.buildDelete([0], c), null);
+  const h = ctx('HGETALL h', [['/w==', 'v']], ['key', 'value']);
+  Object.assign(h.columns[0], { binary: true });
+  assert.equal(adapter.buildUpdate([{ rowIdx: 0, patch: { ...redisCell(0, '').patch, cells: new Map([[1, 'new']]) } }], h), null);
+});

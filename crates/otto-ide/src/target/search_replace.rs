@@ -1,7 +1,7 @@
 //! Multi-file search-and-replace (`dry_run` preview and atomic writes) across
 //! primary and attached workspace roots on local and SSH targets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use crate::types::{
     IdeSearchMode, IdeSearchReq, IdeSearchResp,
 };
 
-use super::fs_ops::resolve_local_existing_in_roots;
+use super::fs_ops::{resolve_local_existing_in_roots, sha256_hex};
 use super::search::{collect_local_files_multi, display_rel_path, CompiledFileGlob};
 use super::{
     join_remote, map_io_err, resolve_remote_in_roots, ResolvedTarget, TargetManager,
@@ -39,16 +39,39 @@ pub(super) fn replace_local_sync(
     lsp_pool: Option<&LspPool>,
 ) -> Result<IdeReplaceResp> {
     let candidates = match &req.paths {
-        Some(explicit) if !explicit.is_empty() => {
+        Some(explicit) => {
+            let scope = req
+                .scope_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| resolve_local_existing_in_roots(root, additional_roots, !restricted, s))
+                .transpose()?;
             let mut v = Vec::with_capacity(explicit.len());
             for p in explicit {
                 let (canon, _) =
                     resolve_local_existing_in_roots(root, additional_roots, !restricted, p)?;
-                v.push(canon.to_string_lossy().into_owned());
+                // A preview returns absolute, canonical file names. Do not
+                // follow a link that replaced one of those paths before Apply.
+                let requested = Path::new(p);
+                if requested.is_absolute()
+                    && requested != canon
+                    && std::iter::once(root)
+                        .chain(additional_roots.iter().map(PathBuf::as_path))
+                        .any(|r| requested.starts_with(r))
+                    && !requested
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                {
+                    continue;
+                }
+                if scope.as_ref().is_none_or(|(dir, _)| canon.starts_with(dir)) {
+                    v.push(canon.to_string_lossy().into_owned());
+                }
             }
             v
         }
-        _ => collect_local_files_multi(
+        None => collect_local_files_multi(
             root,
             additional_roots,
             restricted,
@@ -65,19 +88,25 @@ pub(super) fn replace_local_sync(
     let mut staged = Vec::new();
     let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
 
-    for full_path in candidates {
+    let mut seen = HashSet::new();
+    for full_path in candidates.into_iter().filter(|p| seen.insert(p.clone())) {
         let p = Path::new(&full_path);
         let rel = display_rel_path(p, root, additional_roots);
         if !compiled_glob.matches(&rel) {
             continue;
         }
-        let Ok(mut f) = std::fs::File::open(p) else {
+        // Cached walks contain regular files under canonical roots. A later
+        // link at this path must not redirect a masked edit to another file.
+        if !p.canonicalize().is_ok_and(|actual| actual == p) {
+            continue;
+        }
+        let Ok(f) = std::fs::File::open(p) else {
             continue;
         };
         let Ok(meta) = f.metadata() else {
             continue;
         };
-        if meta.len() > MAX_SEARCH_FILE_BYTES {
+        if meta.len() > MAX_SEARCH_FILE_BYTES || !meta.is_file() || meta.permissions().readonly() {
             continue;
         }
         scratch.clear();
@@ -85,7 +114,11 @@ pub(super) fn replace_local_sync(
         if scratch.capacity() < want {
             scratch.reserve(want - scratch.len());
         }
-        if std::io::Read::read_to_end(&mut f, &mut scratch).is_err() {
+        use std::io::Read;
+        if f.take(MAX_SEARCH_FILE_BYTES + 1)
+            .read_to_end(&mut scratch)
+            .is_err()
+        {
             continue;
         }
         if scratch.len() as u64 > MAX_SEARCH_FILE_BYTES || scratch.contains(&0) {
@@ -117,7 +150,8 @@ pub(super) fn replace_local_sync(
             let in_roots = std::iter::once(root)
                 .chain(additional_roots.iter().map(PathBuf::as_path))
                 .any(|r| canon_p.starts_with(r));
-            if !in_roots
+            if canon_p != p
+                || !in_roots
                 || (restricted
                     && (super::fs_ops::enforce_non_root_path(&canon_p).is_err()
                         || super::control_paths::control_path_denial(&canon_p).is_some()))
@@ -134,7 +168,7 @@ pub(super) fn replace_local_sync(
                 .map_err(|e| map_io_err("write replace temp", tmp.path(), e))?;
             let _ = tmp.as_file().sync_all();
             let _ = std::fs::set_permissions(tmp.path(), existing_perms);
-            staged.push((tmp, canon_p));
+            staged.push((tmp, canon_p, sha256_hex(&scratch)));
             (count, sample_before, sample_after)
         };
 
@@ -149,19 +183,70 @@ pub(super) fn replace_local_sync(
     }
 
     // All replacements have passed the output budgets before any publication.
-    for (tmp, path) in staged {
-        tmp.persist(&path)
-            .map_err(|e| map_io_err("commit replace", &path, e.error))?;
-        if let Some(pool) = lsp_pool {
-            pool.notify_watched_file(&path, 2);
-        }
-    }
+    publish_replacements(staged, &mut scratch, lsp_pool)?;
 
     Ok(IdeReplaceResp {
         files_changed,
         replacements: total_replacements,
         previews,
     })
+}
+
+// A large batch can spend seconds staging temp files. Never publish an
+// earlier snapshot over an edit or deletion discovered during that wait.
+#[allow(clippy::disallowed_methods)]
+fn publish_replacements(
+    staged: Vec<(tempfile::NamedTempFile, PathBuf, String)>,
+    scratch: &mut Vec<u8>,
+    lsp_pool: Option<&LspPool>,
+) -> Result<()> {
+    for (_, path, expected) in &staged {
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && !m.permissions().readonly())
+            || super::search::read_text_file_into_scratch(path, scratch)
+                .is_none_or(|bytes| sha256_hex(bytes) != *expected)
+        {
+            return Err(Error::Conflict(format!(
+                "file changed while preparing replacement: {}",
+                path.display()
+            )));
+        }
+    }
+    for (tmp, path, _) in staged {
+        tmp.persist(&path)
+            .map_err(|e| map_io_err("commit replace", &path, e.error))?;
+        super::invalidate_file_index_cache(&path);
+        if let Some(pool) = lsp_pool {
+            pool.notify_watched_file(&path, 2);
+        }
+    }
+    Ok(())
+}
+
+fn explicit_remote_paths(
+    root: &str,
+    additional_roots: &[String],
+    req: &IdeReplaceReq,
+    explicit: &[String],
+) -> Result<Vec<String>> {
+    let scope = req
+        .scope_path
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(|s| resolve_remote_in_roots(root, additional_roots, s))
+        .transpose()?;
+    let mut out = Vec::with_capacity(explicit.len());
+    for p in explicit {
+        let path = resolve_remote_in_roots(root, additional_roots, p)?.0;
+        if scope
+            .as_ref()
+            .is_none_or(|(dir, _)| Path::new(&path).starts_with(dir))
+        {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 pub(super) async fn replace_remote_ssh(
@@ -173,14 +258,8 @@ pub(super) async fn replace_remote_ssh(
     matcher: &Regex,
 ) -> Result<IdeReplaceResp> {
     let candidates = match &req.paths {
-        Some(explicit) if !explicit.is_empty() => {
-            let mut out = Vec::with_capacity(explicit.len());
-            for p in explicit {
-                out.push(resolve_remote_in_roots(root, additional_roots, p)?.0);
-            }
-            out
-        }
-        _ => {
+        Some(explicit) => explicit_remote_paths(root, additional_roots, req, explicit)?,
+        None => {
             let search_req = IdeSearchReq {
                 target: req.target.clone(),
                 query: req.query.clone(),
@@ -207,11 +286,20 @@ pub(super) async fn replace_remote_ssh(
     let mut previews = Vec::new();
     let mut staged = Vec::new();
 
-    for remote_path in candidates {
+    let mut seen = HashSet::new();
+    let glob = CompiledFileGlob::compile(req.file_glob.as_deref());
+    for remote_path in candidates.into_iter().filter(|p| seen.insert(p.clone())) {
+        if !glob.matches(&display_remote_rel_path(
+            &remote_path,
+            root,
+            additional_roots,
+        )) {
+            continue;
+        }
         let Ok(file) = mgr.read_file(target, &remote_path).await else {
             continue;
         };
-        if file.truncated {
+        if file.truncated || file.binary || file.read_only {
             continue;
         }
         let (count, sample_before, sample_after) = if req.dry_run {
@@ -269,12 +357,7 @@ fn line_bounds_at(text: &str, bytes: &[u8], pos: usize) -> (usize, usize) {
         .iter()
         .position(|&b| b == b'\n')
         .map_or(text.len(), |rel| pos + rel);
-    let le = if le_raw > ls && bytes[le_raw - 1] == b'\r' {
-        le_raw - 1
-    } else {
-        le_raw
-    };
-    (ls, le)
+    (ls, le_raw)
 }
 
 /// Count matches and build a bounded single-line before/after sample without
@@ -309,44 +392,34 @@ fn preview_replacement(
     let first_line = &text[ls..le];
     let sample_before: String = first_line.trim().chars().take(180).collect();
 
-    // Format ONLY the first matched line (stopping early if expansion crosses `le`
-    // for multiline matches, capping preview buffer to 2 KiB).
+    // Start at the document boundary so \A and context-sensitive matches
+    // agree with Apply. A match consuming a newline can join the next line.
     let mut after_line = String::with_capacity(first_line.len().min(512));
     let mut cursor = ls;
-    if is_regex {
-        for caps in matcher.captures_iter(&text[ls..]) {
-            let m = caps.get(0).unwrap();
-            let abs_start = ls + m.start();
-            let abs_end = ls + m.end();
-            if abs_start > le {
-                break;
-            }
-            after_line.push_str(&text[cursor..abs_start]);
+    let mut end = le;
+    for caps in matcher.captures_iter(text) {
+        let m = caps.get(0).unwrap();
+        if m.start() > end {
+            break;
+        }
+        after_line.push_str(&text[cursor..m.start()]);
+        if is_regex {
             caps.expand(repl, &mut after_line);
-            cursor = abs_end;
-            if after_line.len() >= 1024 || cursor >= le {
-                break;
-            }
-        }
-    } else {
-        for m in matcher.find_iter(&text[ls..]) {
-            let abs_start = ls + m.start();
-            let abs_end = ls + m.end();
-            if abs_start > le {
-                break;
-            }
-            after_line.push_str(&text[cursor..abs_start]);
+        } else {
             after_line.push_str(repl);
-            cursor = abs_end;
-            if after_line.len() >= 1024 || cursor >= le {
-                break;
-            }
+        }
+        cursor = m.end();
+        if after_line.len() >= 1024 {
+            break;
+        }
+        if cursor > end {
+            end = line_bounds_at(text, bytes, cursor).1;
         }
     }
-    if cursor < le && after_line.len() < 1024 {
-        after_line.push_str(&text[cursor..le]);
+    if cursor < end && after_line.len() < 1024 {
+        after_line.push_str(&text[cursor..end]);
     }
-    let after_first_line = after_line.split(['\n', '\r']).next().unwrap_or("");
+    let after_first_line = after_line.split('\n').next().unwrap_or("");
     let sample_after: String = after_first_line.trim().chars().take(180).collect();
     Some((count, sample_before, sample_after))
 }
@@ -561,6 +634,12 @@ pub(super) async fn search_remote_ssh(
     }
 
     if !truncated && !matches!(req.mode, IdeSearchMode::Files) {
+        let matcher = super::search::build_matcher(
+            &req.query,
+            req.regex,
+            req.case_sensitive,
+            req.whole_word,
+        )?;
         for search_root in &search_roots {
             if items.len() >= limit {
                 truncated = true;
@@ -573,25 +652,30 @@ pub(super) async fn search_remote_ssh(
             let q_escaped = shell_words::quote(&req.query);
             let mut rg_globs =
                 String::from("-g '!.git' -g '!node_modules' -g '!/target' -g '!/dist' -g '!.venv'");
-            let mut grep_globs = String::from(
+            let grep_globs = String::from(
                 "--exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=.venv",
             );
             if let Some(raw_glob) = req.file_glob.as_deref() {
-                for tok in super::search::masks(raw_glob) {
-                    let quoted = shell_words::quote(tok);
-                    rg_globs.push_str(&format!(" --iglob {quoted}"));
-                    if !tok.starts_with('!') && !tok.contains('/') {
-                        grep_globs.push_str(&format!(" --include={quoted}"));
+                // rg sees paths relative to the scanned folder, while masks
+                // use workspace paths. Only push compatible basename filters
+                // down. grep --include is case-sensitive even with -i.
+                if super::search::masks(raw_glob)
+                    .all(|m| !m.contains(['/', '[', ']', '{', '}', '\\']))
+                {
+                    for tok in super::search::masks(raw_glob) {
+                        let quoted = shell_words::quote(tok);
+                        rg_globs.push_str(&format!(" --iglob {quoted}"));
                     }
                 }
             }
+            let grep_mode = if req.regex { "-E" } else { "-F" };
             let grep_case = if req.case_sensitive { "" } else { "-i" };
             let grep_word = if req.whole_word { "-w" } else { "" };
             let script = format!(
                 "if command -v rg >/dev/null 2>&1; then \
                    rg --null --line-number --column --no-heading --color=never {case_flag} {fixed_flag} {word_flag} {rg_globs} -- {q_escaped} . | head -n {cap}; \
                  else \
-                   {{ grep -rnIZ {grep_case} {grep_word} {grep_globs} -- {q_escaped} . 2>/dev/null || grep -rnI {grep_case} {grep_word} {grep_globs} -- {q_escaped} . 2>/dev/null; }} | head -n {cap}; \
+                   printf 'grep\\n'; {{ grep -rnIZ {grep_mode} {grep_case} {grep_word} {grep_globs} -- {q_escaped} . 2>/dev/null || grep -rnI {grep_mode} {grep_case} {grep_word} {grep_globs} -- {q_escaped} . 2>/dev/null; }} | head -n {cap}; \
                  fi",
             );
             if let Ok(out) = mgr
@@ -615,6 +699,9 @@ pub(super) async fn search_remote_ssh(
                 } else {
                     &out.stdout
                 };
+                let (grep, stdout) = stdout
+                    .strip_prefix("grep\n")
+                    .map_or((false, stdout), |rest| (true, rest));
                 // The remote line budget is applied before local mask checks.
                 partial_scan |= stdout.lines().take(cap).count() == cap;
                 for raw_line in stdout.lines() {
@@ -622,7 +709,9 @@ pub(super) async fn search_remote_ssh(
                         truncated = true;
                         break;
                     }
-                    if let Some(parsed) = parse_rg_or_grep_line(search_root, raw_line) {
+                    if let Some(parsed) =
+                        parse_rg_or_grep_line(search_root, raw_line, grep.then_some(&matcher))
+                    {
                         let rel = display_remote_rel_path(&parsed.path, root, additional_roots);
                         if compiled_glob.matches(&rel) {
                             items.push(parsed);
@@ -645,41 +734,29 @@ pub(super) async fn search_remote_ssh(
     })
 }
 
-fn parse_rg_or_grep_line(root: &str, raw: &str) -> Option<IdeSearchItem> {
-    if let Some((file_raw, after_nul)) = raw.split_once('\0') {
-        let file_part = file_raw.strip_prefix("./").unwrap_or(file_raw);
-        let mut parts = after_nul.splitn(3, ':');
-        let line_no: u32 = parts.next()?.trim().parse().ok()?;
-        let second = parts.next()?;
-        let (col, preview) = match (second.trim().parse::<u32>(), parts.next()) {
-            (Ok(c), Some(rest)) => (Some(c), rest.trim()),
-            _ => (Some(1), second.trim()),
-        };
-        return Some(IdeSearchItem {
-            kind: IdeSearchItemKind::Text,
-            path: join_remote(root, file_part),
-            line: Some(line_no),
-            column: col,
-            preview: preview.chars().take(200).collect(),
-            symbol_kind: None,
-            container: None,
-        });
-    }
-    let mut parts = raw.splitn(4, ':');
-    let file_raw = parts.next()?;
-    let file_part = file_raw.strip_prefix("./").unwrap_or(file_raw);
-    let line_no: u32 = parts.next()?.trim().parse().ok()?;
-    let third = parts.next()?;
-    let (col, preview) = match (third.trim().parse::<u32>(), parts.next()) {
-        (Ok(c), Some(rest)) => (Some(c), rest.trim()),
-        _ => (Some(1), raw.splitn(3, ':').nth(2).unwrap_or("").trim()),
+fn parse_rg_or_grep_line(
+    root: &str,
+    raw: &str,
+    grep_matcher: Option<&Regex>,
+) -> Option<IdeSearchItem> {
+    let (file, fields) = raw.split_once('\0').or_else(|| raw.split_once(':'))?;
+    let (line, rest) = fields.split_once(':')?;
+    let (column, preview) = if let Some(matcher) = grep_matcher {
+        // grep has no column field. Recover it before trimming indentation.
+        let start = matcher.find(rest).map_or(0, |m| m.start());
+        (rest[..start].encode_utf16().count() as u32 + 1, rest)
+    } else {
+        // rg reports a 1-based byte offset, Monaco a 1-based UTF-16 column.
+        let (offset, text) = rest.split_once(':')?;
+        let start = offset.parse::<usize>().ok()?.checked_sub(1)?;
+        (text.get(..start)?.encode_utf16().count() as u32 + 1, text)
     };
     Some(IdeSearchItem {
         kind: IdeSearchItemKind::Text,
-        path: join_remote(root, file_part),
-        line: Some(line_no),
-        column: col,
-        preview: preview.chars().take(200).collect(),
+        path: join_remote(root, file.strip_prefix("./").unwrap_or(file)),
+        line: Some(line.parse().ok()?),
+        column: Some(column),
+        preview: preview.trim().chars().take(200).collect(),
         symbol_kind: None,
         container: None,
     })
@@ -688,6 +765,252 @@ fn parse_rg_or_grep_line(root: &str, raw: &str) -> Option<IdeSearchItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_grep_keeps_colons_in_the_match_text() {
+        let matcher = Regex::new("123").unwrap();
+        for raw in ["./a\x001:123:abc", "./a:1:123:abc"] {
+            let item = parse_rg_or_grep_line("/repo", raw, Some(&matcher)).unwrap();
+            assert_eq!(item.preview, "123:abc");
+            assert_eq!(item.column, Some(1));
+        }
+    }
+
+    #[test]
+    fn remote_grep_reports_utf16_columns_with_indentation() {
+        let matcher = Regex::new("term").unwrap();
+        let item = parse_rg_or_grep_line("/repo", "./a\x001:  😀éterm", Some(&matcher)).unwrap();
+        assert_eq!(item.column, Some(6));
+        assert_eq!(item.preview, "😀éterm");
+    }
+
+    #[tokio::test]
+    async fn remote_search_matches_workspace_masks_below_a_scoped_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let root_str = root.to_str().unwrap();
+        let mgr = TargetManager::new();
+        let spec = crate::types::IdeTargetSpec::local(root_str.to_owned());
+        let target = mgr.resolve_local(&spec, true).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/config.toml"), "term\n").unwrap();
+        for mask in ["src/*.TOML", "*.TOML"] {
+            let req = IdeSearchReq {
+                target: spec.clone(),
+                mode: IdeSearchMode::Text,
+                scope_path: Some("src".into()),
+                file_glob: Some(mask.into()),
+                query: "term".into(),
+                ..Default::default()
+            };
+            let hits = search_remote_ssh(&mgr, &target, root_str, &[], &req, 10)
+                .await
+                .unwrap();
+            assert_eq!(hits.items.len(), 1, "{mask}");
+            assert_eq!(
+                hits.items[0].path,
+                root.join("src/config.toml").to_string_lossy()
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_replace_paths_stay_within_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let inside = root.join("src/note.txt");
+        let outside = root.join("src-other.txt");
+        std::fs::write(&inside, "old").unwrap();
+        std::fs::write(&outside, "old").unwrap();
+        let matcher = Regex::new("old").unwrap();
+        for dry_run in [true, false] {
+            for paths in [
+                vec![],
+                vec!["src/note.txt".to_string(), "src-other.txt".to_string()],
+            ] {
+                let expected = usize::from(!paths.is_empty());
+                let req = IdeReplaceReq {
+                    paths: Some(paths),
+                    query: "old".into(),
+                    replacement: "new".into(),
+                    scope_path: Some("src".into()),
+                    dry_run,
+                    ..Default::default()
+                };
+                let remote =
+                    explicit_remote_paths("/repo", &[], &req, req.paths.as_ref().unwrap()).unwrap();
+                assert_eq!(remote.len(), expected);
+                assert!(remote.iter().all(|p| p == "/repo/src/note.txt"));
+                let resp = replace_local_sync(&root, &[], false, &req, &matcher, None).unwrap();
+                assert_eq!(resp.files_changed, expected);
+                assert_eq!(std::fs::read(&outside).unwrap(), b"old");
+            }
+        }
+        assert_eq!(std::fs::read(&inside).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_replace_skips_files_replaced_by_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("note.txt");
+        let sibling = root.join("excluded.md");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::write(&sibling, "old").unwrap();
+        let matcher = Regex::new("old").unwrap();
+        let mut req = IdeReplaceReq {
+            query: "old".into(),
+            replacement: "new".into(),
+            file_glob: Some("*.txt".into()),
+            dry_run: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            replace_local_sync(&root, &[], false, &req, &matcher, None)
+                .unwrap()
+                .files_changed,
+            1
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&sibling, &file).unwrap();
+        req.dry_run = false;
+        let result = replace_local_sync(&root, &[], false, &req, &matcher, None).unwrap();
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"old");
+        assert_eq!(result.files_changed, 0);
+
+        // Apply also takes the absolute paths returned by the preview.
+        req.file_glob = None;
+        req.paths = Some(vec![file.to_string_lossy().into_owned()]);
+        let result = replace_local_sync(&root, &[], false, &req, &matcher, None).unwrap();
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"old");
+        assert_eq!(result.files_changed, 0);
+    }
+
+    #[test]
+    fn local_replace_leaves_read_only_files_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("locked.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let matcher = Regex::new("old").unwrap();
+        for dry_run in [true, false] {
+            let req = IdeReplaceReq {
+                query: "old".into(),
+                replacement: "new".into(),
+                paths: Some(vec!["locked.txt".into()]),
+                dry_run,
+                ..Default::default()
+            };
+            let resp = replace_local_sync(&root, &[], false, &req, &matcher, None).unwrap();
+            assert_eq!(resp.files_changed, 0);
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_replace_skips_lossy_reads_and_excluded_paths() {
+        // Use a local transport for the SSH replacement loop, including real
+        // read responses, hash preconditions and writes without a remote host.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let root_str = root.to_str().unwrap();
+        let spec = crate::types::IdeTargetSpec::local(root_str.to_string());
+        let mgr = TargetManager::new();
+        let target = mgr.resolve_local(&spec, true).unwrap();
+        std::fs::write(root.join("a.txt"), "old").unwrap();
+        std::fs::write(root.join("b.txt"), b"old\xff").unwrap();
+        std::fs::write(root.join("c.txt"), b"old\0").unwrap();
+        std::fs::write(root.join("d.txt"), "old").unwrap();
+        let matcher = Regex::new("old").unwrap();
+        for dry_run in [true, false] {
+            let req = IdeReplaceReq {
+                target: spec.clone(),
+                query: "old".into(),
+                replacement: "new".into(),
+                file_glob: Some("*.txt,!d.txt".into()),
+                paths: Some(
+                    ["a.txt", "b.txt", "c.txt", "d.txt", "./a.txt"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                ),
+                dry_run,
+                ..Default::default()
+            };
+            let resp = replace_remote_ssh(&mgr, &target, root_str, &[], &req, &matcher)
+                .await
+                .unwrap();
+            assert_eq!(resp.files_changed, 1);
+            assert_eq!(resp.previews[0].path, root.join("a.txt").to_string_lossy());
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.txt")).unwrap(),
+                if dry_run { "old" } else { "new" }
+            );
+        }
+        assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"old\xff");
+        assert_eq!(std::fs::read(root.join("c.txt")).unwrap(), b"old\0");
+        assert_eq!(std::fs::read(root.join("d.txt")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn replace_checks_all_staged_sources_before_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        for removed in [false, true] {
+            let mut staged = vec![];
+            for path in [&a, &b] {
+                std::fs::write(path, "before").unwrap();
+                let tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+                std::fs::write(tmp.path(), "after").unwrap();
+                staged.push((tmp, path.clone(), sha256_hex(b"before")));
+            }
+            if removed {
+                std::fs::remove_file(&b).unwrap();
+            } else {
+                std::fs::write(&b, "edited").unwrap();
+            }
+            assert!(matches!(
+                publish_replacements(staged, &mut vec![], None),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(std::fs::read(&a).unwrap(), b"before");
+            if removed {
+                assert!(!b.exists());
+            } else {
+                assert_eq!(std::fs::read(&b).unwrap(), b"edited");
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_preview_keeps_joined_line_and_document_context() {
+        for (query, text) in [
+            (r"old|B\nC", "old B\nC old"),
+            (r"\Afirst|old", "unmatched\nfirst old"),
+            (r"old|$", "old"),
+            (r"(\r?\n)", "a\r\nb"),
+            (r"\n", "a\r\nb"),
+        ] {
+            let matcher = Regex::new(query).unwrap();
+            let (_, n, before, after) = compute_replacement(text, &matcher, "NEW", true).unwrap();
+            assert_eq!(
+                preview_replacement(text, &matcher, "NEW", true),
+                Some((n, before, after)),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_search_reports_editor_columns() {
+        let item = parse_rg_or_grep_line("/repo", "./a\x001:7:😀éterm", None).unwrap();
+        assert_eq!(item.column, Some(4));
+        assert_eq!(item.preview, "😀éterm");
+    }
 
     #[test]
     fn a_numbered_group_followed_by_word_chars_keeps_its_capture() {

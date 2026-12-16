@@ -3,6 +3,18 @@
 import type { Completion, CompletionContext, CompletionResult } from '@codemirror/autocomplete';
 import type { AthenaTable, QueryResult } from '../../lib/api/types';
 
+/** Preserve every value when e.g. a join emits two columns named id. */
+export function athenaCsvRows(result: QueryResult): Record<string, unknown>[] {
+  const used = new Set<string>();
+  const names = result.columns.map(({ name }) => {
+    let key = name;
+    for (let n = 2; used.has(key); n++) key = `${name}_${n}`;
+    used.add(key);
+    return key;
+  });
+  return result.rows.map(row => Object.fromEntries(names.map((name, i) => [name, row[i]])));
+}
+
 const ATHENA_KEYWORDS = [
   'SELECT', 'FROM', 'WHERE', 'GROUP BY', 'ORDER BY', 'LIMIT', 'JOIN', 'LEFT JOIN', 'INNER JOIN', 'ON', 'AS',
   'AND', 'OR', 'NOT', 'IN', 'IS NULL', 'IS NOT NULL', 'DISTINCT', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX',

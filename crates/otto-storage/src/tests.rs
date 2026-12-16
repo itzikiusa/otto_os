@@ -160,7 +160,8 @@ fn old_entries_takes_only_entries_with_nothing_newer_inside_and_nothing_elsewher
     assert_eq!(found[0].count, 1);
     assert!(found.iter().all(|g| g.bytes > 0));
     // The preview is the list the delete removes.
-    files::remove(d, &found);
+    let removed = files::remove(d, found.clone(), Some(days_ago(30)));
+    assert_eq!(removed, found);
     for gone in ["tmp/old-dir", "tmp/old.log", "lightpanda.log"] {
         assert!(!d.join(gone).exists(), "{gone}");
     }
@@ -189,12 +190,13 @@ fn a_symlinked_folder_is_removed_as_a_link_never_followed() {
     // ...and removing it leaves the target alone.
     files::remove(
         dir.path(),
-        &[Gone {
+        vec![Gone {
             kind: "file",
             what: "tmp/link".into(),
             count: 1,
             bytes: 0,
         }],
+        None,
     );
     assert!(!link.exists() && outside.path().join("keep.txt").exists());
 }
@@ -484,4 +486,113 @@ fn single_pass_files_measure_matches_independent_walks_for_nested_claims() {
         browser_top > measured.paths["browser/chromium"] + measured.paths["browser/ephemeral-udd"],
         "browser top-level total includes unclaimed profile/"
     );
+}
+
+#[test]
+fn cleanup_never_substitutes_a_different_filename() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let raw = d.join("tmp").join(std::ffi::OsStr::from_bytes(b"log\xff"));
+    assert!(files::gone(d, &raw, &files::Tree::default()).is_none());
+    std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    if std::fs::write(&raw, "old").is_err() {
+        return; // Filesystem requires Unicode names.
+    }
+    age(&raw, 40);
+    let newer = d.join("tmp/log�");
+    put(&newer, "new", 1);
+    let found = files::old_entries(d, &["tmp"], days_ago(30));
+    assert!(found.is_empty());
+    files::remove(d, found, Some(days_ago(30)));
+    assert!(newer.exists());
+}
+
+#[test]
+fn cleanup_skips_incomplete_directory_scans() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let child = d.join("tmp/logs/child");
+    put(&child.join("new"), "fresh", 1);
+    age(&child, 40);
+    age(&d.join("tmp/logs"), 40);
+    let perms = child.metadata().unwrap().permissions();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let found = files::old_entries(d, &["tmp"], days_ago(30));
+    std::fs::set_permissions(&child, perms).unwrap();
+    // A privileged process can read the directory and see the fresh file.
+    // Either way, the containing folder must survive.
+    assert!(found.is_empty());
+}
+
+#[test]
+fn cleanup_keeps_runs_when_worktree_lookup_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    put(&d.join(FLOW_WORKTREES), "unexpected file", 40);
+    put(&d.join(FLOW_EVIDENCE).join("finished/log"), "keep", 40);
+    let (ids, folders) = files::flow_folders(d, vec!["finished".into()]);
+    assert!(ids.is_empty() && folders.is_empty());
+}
+
+#[test]
+fn cleanup_does_not_follow_a_nested_category_parent_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    put(&d.join("other/ephemeral-udd/keep"), "mine", 40);
+    std::os::unix::fs::symlink(d.join("other"), d.join("browser")).unwrap();
+    assert!(files::old_entries(d, &["browser/ephemeral-udd"], days_ago(30)).is_empty());
+}
+
+#[test]
+fn cleanup_reports_only_successful_removals() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    put(&d.join("tmp/a"), "one", 40);
+    put(&d.join("tmp/b"), "two", 40);
+    let found = files::old_entries(d, &["tmp"], days_ago(30));
+    std::fs::remove_file(d.join("tmp/a")).unwrap();
+    let found = files::remove(d, found, Some(days_ago(30)));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].what, "tmp/b");
+    assert!(!d.join("tmp/b").exists());
+}
+
+#[test]
+fn cleanup_rechecks_modified_entries_before_removing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    put(&d.join("tmp/a"), "old", 40);
+    let found = files::old_entries(d, &["tmp"], days_ago(30));
+    put(&d.join("tmp/a"), "new", 1);
+    let found = files::remove(d, found, Some(days_ago(30)));
+    assert!(d.join("tmp/a").exists() && found.is_empty());
+}
+
+#[tokio::test]
+async fn changing_retention_preserves_other_categories_and_rejects_invalid_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx_at(dir.path()).await;
+    let repo = otto_state::SettingsRepo::new(ctx.pool.clone());
+    let logs = category("logs").unwrap();
+    let caches = category("caches").unwrap();
+    repo.put(RETENTION_SETTING, &serde_json::json!({"logs": 30}))
+        .await
+        .unwrap();
+    let (off, on) = tokio::join!(
+        set_retention(&ctx, logs, 0, "admin".into()),
+        set_retention(&ctx, caches, 90, "admin".into())
+    );
+    off.unwrap();
+    on.unwrap();
+    assert_eq!(
+        retention(&ctx).await,
+        HashMap::from([("caches".into(), 90)])
+    );
+
+    let invalid = serde_json::json!({"logs": "invalid", "caches": 90});
+    repo.put(RETENTION_SETTING, &invalid).await.unwrap();
+    assert!(set_retention(&ctx, logs, 7, "admin".into()).await.is_err());
+    assert_eq!(repo.get(RETENTION_SETTING).await.unwrap(), Some(invalid));
 }

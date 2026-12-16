@@ -127,6 +127,7 @@ export const appHost: AskHost = {
   afterExecute: async (wsId, created) => {
     if (wsId !== ws.currentId || created.length === 0) return;
     await ws.refreshSessions();
+    if (wsId !== ws.currentId) return;
     const live = created.filter((id) => ws.sessions.some((s) => s.id === id && !s.archived));
     if (live.length > 1) ws.setViewMode('tiled');
     for (const id of live.slice(0, -1)) ws.openSession(id);
@@ -210,7 +211,7 @@ async function toReply(
         source: PLANNER,
       };
     case 'executed': {
-      const created = out.results.flatMap((r) => r.session_ids);
+      const { created } = out;
       await host.afterExecute?.(workspaceId, created);
       const details = out.results.map((r) => r.detail).filter((d) => d.trim() !== '');
       return {

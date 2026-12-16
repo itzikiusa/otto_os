@@ -293,7 +293,8 @@ test('real daemon media connects separate pages and survives concurrent screen r
     await expect.poll(async () => (await observations()).every((value, index) => active(value)[0].audioBytes > active(beforeAudio[index])[0].audioBytes)).toBeTruthy();
     expect(errors).toEqual([]);
     expect(wire.filter(event => event.type === 'error')).toEqual([]);
-    await page.getByRole('button', {name: 'End room…'}).click();
+    await page.getByRole('button', {name: 'More room actions'}).click();
+    await page.getByRole('menuitem', {name: 'End room…'}).click();
     await page.getByRole('button', {name: 'End room', exact: true}).click();
     await expect(guest.getByRole('heading', {name: 'Room closed'})).toBeVisible();
     await expect.poll(async () => (await observations()).every(value => value.peers.every(peer => peer.state === 'closed') && value.tracks.every(state => state === 'ended'))).toBeTruthy();

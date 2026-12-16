@@ -170,13 +170,15 @@
   // The floating bar (another window, or this one) switched space: restart
   // the rotation countdown like any manual navigation.
   let lastSpace = spaces.active;
-  $effect(() => {
+  function syncSpace(): void {
     const s = spaces.active;
     if (s === lastSpace) return;
     lastSpace = s;
-    home.zoomedId = null;
+    // A command can switch spaces and zoom a widget in the same turn.
+    if (!home.views[home.activeIndex]?.boxes.some((b) => b.id === home.zoomedId)) home.zoomedId = null;
     home.rotationEpoch += 1;
-  });
+  }
+  $effect(syncSpace);
 
   // A space renamed in the floating bar renames Home's view too (Home's own
   // renames reach the bar through home.svelte.ts → spaces.setNames).

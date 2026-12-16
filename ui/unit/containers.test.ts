@@ -589,6 +589,179 @@ describe('ContainersController behavioral flows', () => {
     return { ctrl: new mod.ContainersController(), remembered, toastCalls, confirmCalls };
   }
 
+  it('system prune retires old inventory reads even on inactive tabs', async () => {
+    const old = deferred<any>();
+    let reads = 0;
+    const { ctrl } = loadController({
+      listImages: async () => ++reads === 1 ? old.promise : { images: [] },
+      systemPrune: async () => ({ containers_deleted: [], images_deleted: ['img'], networks_deleted: [], volumes_deleted: [] }),
+    });
+    await ctrl.refreshActiveTab();
+    const p = ctrl.loadImages();
+    await ctrl.handleSystemPrune();
+    old.resolve({ images: [{ id: 'img' }] });
+    await p;
+    ctrl.switchTab('images');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ctrl.images.length, 0);
+    assert.equal(reads, 2);
+  });
+
+  it('a pending stack action from the old context does not lock the same project in a new one', async () => {
+    const old = deferred<any>(), current = deferred<any>();
+    let calls = 0;
+    const { ctrl } = loadController({
+      selectContext: async () => ({ contexts: [] }),
+      stackStart: () => ++calls === 1 ? old.promise : current.promise,
+    });
+    const p = ctrl.handleStackAction('app', 'start');
+    await new Promise((resolve) => setImmediate(resolve));
+    await ctrl.handleSelectContext({ name: 'colima', socket_path: '/tmp/colima.sock' });
+    assert.equal(ctrl.busyStacks.has('app'), false);
+    const next = ctrl.handleStackAction('app', 'start');
+    old.resolve({ failed: [], succeeded: [] });
+    await p;
+    assert.equal(ctrl.busyStacks.has('app'), true);
+    current.resolve({ failed: [], succeeded: [] });
+    await next;
+    assert.equal(ctrl.busyStacks.has('app'), false);
+  });
+
+  it('stopping a container or stack refreshes network membership on return', async () => {
+    for (const stack of [true, false]) {
+      let stopped = false;
+      const { ctrl } = loadController({
+        listNetworks: async () => ({ networks: [{ containers: stopped ? [] : ['web'] }] }),
+        stop: () => { stopped = true; }, stackStop: () => { stopped = true; return { failed: [], succeeded: ['web'] }; },
+      });
+      await ctrl.refreshActiveTab();
+      await ctrl.loadNetworks();
+      if (stack) await ctrl.handleStackAction('app', 'stop');
+      else await ctrl.handleContainerAction(ctrl.containers[1], 'stop');
+      ctrl.switchTab('networks');
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ctrl.networks[0].containers.length, 0);
+    }
+  });
+
+  it('does not report image pull success when the stream ends without a terminal frame', async () => {
+    const { ctrl, toastCalls } = loadController({ listImages: async () => ({ images: [] }) }, {
+      postNdjsonStream: async (_path: string, _body: unknown, emit: (event: object) => void) =>
+        emit({ phase: 'progress', status: 'Downloading' }),
+    });
+    await ctrl.startImagePull('app');
+    assert.equal(ctrl.pullJob.status, 'error');
+    assert.equal(ctrl.pulling, false);
+    assert.ok(!toastCalls.includes('ok:Image pulled'));
+  });
+
+  it('a delayed old-engine pull failure cannot replace the new engine’s job or release its busy state', async () => {
+    const first = deferred<any>(), second = deferred<any>();
+    let n = 0;
+    const { ctrl } = loadController({
+      selectContext: async () => ({ contexts: [] }), pullImage: () => first.promise,
+    }, { postNdjsonStream: async () => {
+      if (++n === 1) throw new FakeApiError(404, 'missing stream');
+      return second.promise;
+    } });
+    const p = ctrl.startImagePull('old');
+    await new Promise((resolve) => setImmediate(resolve));
+    await ctrl.handleSelectContext({ name: 'colima', socket_path: '/tmp/colima.sock' });
+    const next = ctrl.startImagePull('new');
+    first.reject(new Error('old error'));
+    await p;
+    assert.equal(ctrl.pullJob.status, 'running');
+    assert.equal(ctrl.pulling, true);
+    second.resolve(null);
+    await next;
+  });
+
+  it('cancel before a stream 404 prevents a legacy image pull retry', async () => {
+    const first = deferred<any>();
+    let retries = 0;
+    const { ctrl } = loadController({
+      pullImage: async () => { retries++; return { reference: 'image' }; }, listImages: async () => ({ images: [] }),
+    }, { postNdjsonStream: () => first.promise });
+    const p = ctrl.startImagePull('image');
+    ctrl.cancelImagePull();
+    first.reject(new FakeApiError(404, 'missing stream'));
+    await p;
+    assert.equal(retries, 0);
+    assert.equal(ctrl.pullJob.status, 'canceled');
+  });
+
+  it('container removal invalidates cached usage and retires older volume reads', async () => {
+    const old = deferred<any>();
+    let reads = 0;
+    const { ctrl } = loadController({
+      listVolumes: async () => ++reads === 1 ? old.promise : { volumes: [{ name: 'data', ref_count: 0 }] },
+      listImages: async () => ({ images: [] }), listNetworks: async () => ({ networks: [] }),
+      remove: async () => {},
+    });
+    await ctrl.refreshActiveTab();
+    await Promise.all([ctrl.loadImages(), ctrl.loadNetworks()]);
+    const pending = ctrl.loadVolumes();
+    await ctrl.handleContainerAction(ctrl.containers[0], 'remove');
+    old.resolve({ volumes: [{ name: 'data', ref_count: 1 }] });
+    await pending;
+    ctrl.switchTab('volumes');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ctrl.volumes[0].ref_count, 0);
+    assert.equal(ctrl.imagesLoaded, false);
+    assert.equal(ctrl.networksLoaded, false);
+  });
+
+  it('a status-only read from the old engine cannot undo a context switch', async () => {
+    const old = deferred<any>();
+    let n = 0;
+    const { ctrl } = loadController({
+      status: () => ++n === 1 ? old.promise : { available: true, active_context: 'new', socket_path: '/new' },
+      selectContext: async () => ({ contexts: [] }),
+    });
+    const pending = ctrl.refreshStatusOnly();
+    await ctrl.handleSelectContext({ name: 'new', socket_path: '/new' });
+    old.resolve({ available: true, active_context: 'old', socket_path: '/old' });
+    await pending;
+    assert.equal(ctrl.status.active_context, 'new');
+    assert.equal(ctrl.selectedId, 'c-running');
+  });
+
+  it('does not label new-engine inventory with old-engine status after a failed switch refresh', async () => {
+    let switched = false;
+    const { ctrl } = loadController({
+      status: async () => {
+        if (switched) throw new Error('status failed');
+        return { available: true, active_context: 'old', socket_path: '/old' };
+      },
+      selectContext: async () => { switched = true; return { contexts: [] }; },
+    });
+    await ctrl.refreshActiveTab();
+    await ctrl.handleSelectContext({ name: 'new', socket_path: '/new' });
+    assert.equal(ctrl.status, null);
+    assert.match(ctrl.statusError, /status failed/);
+    assert.equal(ctrl.containers.length, 0);
+  });
+
+  it('pruning on another tab invalidates the list of stopped containers', async () => {
+    let pruned = false;
+    const { ctrl } = loadController({
+      list: async () => ({ containers: pruned ? [] : [makeContainer({ state: 'exited' })] }),
+      listImages: async () => ({ images: [] }),
+      systemPrune: async () => {
+        pruned = true;
+        return { containers_deleted: ['web'], images_deleted: [], networks_deleted: [], volumes_deleted: [] };
+      },
+    });
+    await ctrl.refreshActiveTab();
+    assert.equal(ctrl.containers.length, 1);
+    ctrl.switchTab('images');
+    await ctrl.handleSystemPrune();
+    ctrl.switchTab('containers');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ctrl.containers.length, 0);
+    assert.equal(ctrl.selectedId, null);
+  });
+
   it('loads status/containers, picks running container initially, and ignores stale boot responses', async () => {
     const firstStatus = deferred<ContainersStatusResp>();
     const secondStatus = deferred<ContainersStatusResp>();
@@ -935,6 +1108,7 @@ describe('RunContainerModal initialImage seeding and clearing', () => {
       {
         image: 'nginx:alpine',
         seededInitialImage: 'nginx:alpine',
+        contextKey: 'local::/docker.sock', alive: true,
         name: '',
         portsText: '',
         envText: '',
@@ -950,6 +1124,7 @@ describe('RunContainerModal initialImage seeding and clearing', () => {
         parseEnvLines,
         parseCommandArgsResult,
         containersApi: {
+          status: async () => ({ available: true, active_context: 'local', socket_path: '/docker.sock' }),
           run: async (body: unknown) => {
             runCalls.push(body);
             return { id: 'c1234567890ab', short_id: 'c1234567890a', warnings: [] };

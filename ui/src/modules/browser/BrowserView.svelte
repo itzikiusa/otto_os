@@ -99,7 +99,7 @@
   $effect(() => {
     const id = ws.currentId;
     if (id) {
-      void browser.loadTabs(id);
+      untrack(() => void browser.loadTabs(id));
       browserBookmarks.load(id);
     }
   });
@@ -133,7 +133,7 @@
     if (!urlFocused && url !== null) urlInput = url;
   });
 
-  const { recordReaderVisit, activeEntry, moved } = readerHistory();
+  const { activeEntry, moved } = readerHistory();
   const activeReaderEntry = $derived(activeEntry());
   const readerCanBack = $derived(!!activeReaderEntry && activeReaderEntry.idx > 0);
   const readerCanForward = $derived(!!activeReaderEntry && activeReaderEntry.idx < activeReaderEntry.stack.length - 1);
@@ -149,7 +149,7 @@
     if (!entry || nextIdx < 0 || nextIdx >= entry.stack.length) return;
     entry.idx = nextIdx; moved();
     urlInput = entry.stack[nextIdx];
-    try { await browser.navigate(urlInput); browser.summary = ''; }
+    try { await browser.navigate(urlInput); }
     catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
   }
 
@@ -193,7 +193,7 @@
     const _id = liveTab?.id;
     const url = liveTab?.url;
     if (!_ws || !_id || !url) return;
-    void browser.loadAnnotations(url);
+    untrack(() => void browser.loadAnnotations(url));
   });
 
   let marksRailOverride = $state<boolean | null>(null);
@@ -527,9 +527,6 @@
     try {
       if (!browser.activeTab && startLive) { await browser.openLiveTab(url); return; }
       await browser.navigate(url);
-      const tab = browser.activeTab;
-      if (tab && tab.mode === 'reader') recordReaderVisit(tab.id, tab.url || url);
-      browser.summary = '';
     } catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
   }
   function newTab(): void { urlInput = ''; files.select(null); requestAnimationFrame(focusUrl); }

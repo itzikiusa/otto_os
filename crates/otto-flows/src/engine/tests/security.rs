@@ -86,7 +86,14 @@ fn security(targets: Value, lanes: Value) -> Value {
     json!({"security": {"checks": ["sast"], "lanes": lanes, "targets": targets, "fix": false}})
 }
 
-fn review(path: &Path, patch: Value) -> StartThreadFlowReq {
+fn review(path: &Path, mut patch: Value) -> StartThreadFlowReq {
+    // Match the other mock-executor fixtures. The host's free space must
+    // not park a simulated run at the production disk threshold.
+    patch
+        .as_object_mut()
+        .unwrap()
+        .entry("min_free_disk_gb")
+        .or_insert(json!(0));
     StartThreadFlowReq {
         preset_id: "/security".into(),
         root_session_id: None,
