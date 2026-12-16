@@ -796,7 +796,7 @@
     // Inline editors consume Enter/Escape before the event reaches the grid.
     // Committing clears flow.editing synchronously; don't reopen that cell.
     if (e.defaultPrevented) return;
-    if (mini || !result || flow.editing || flow.reviewSql || flow.viewer || flow.docEditor) return;
+    if (mini || !result || flow.filterStale || flow.editing || flow.reviewSql || flow.viewer || flow.docEditor) return;
     // Typing in the filter row must not move the cell cursor.
     if ((e.target as HTMLElement | null)?.closest('.filter-row')) return;
     if ((e.metaKey || e.ctrlKey) && !e.altKey && e.code === 'KeyS' && flow.pendingCells > 0) return void (e.preventDefault(), flow.reviewPending()); // C-291
@@ -861,7 +861,7 @@
     }
     if (e.key === 'Escape') [anchor, focusCell] = anchor ? [null, focusCell] : [null, null];
   }
-  function selectAll(): boolean { if (mini || !viewRows.length || !cols.length) return false; [anchor, focusCell] = [{ r: 0, c: 0 }, { r: viewRows.length - 1, c: cols.length - 1 }]; return true; }
+  function selectAll(): boolean { if (mini || flow.filterStale || !viewRows.length || !cols.length) return false; [anchor, focusCell] = [{ r: 0, c: 0 }, { r: viewRows.length - 1, c: cols.length - 1 }]; return true; }
   /** The range's cells, else the cursor's — or just `at` when it lies outside the range — as liveRows / result-column indexes in view order. */
   export function selCells(at?: { rowIdx: number; colIdx: number }): { rowIdx: number; colIdx: number }[] {
     const g = range, rows = g ? viewRows.slice(g.r0, g.r1 + 1) : [], cs = g ? cols.slice(g.c0, g.c1 + 1) : [];
@@ -921,8 +921,8 @@
               <input
                 class="sel-box"
                 type="checkbox"
-                checked={flow.allInViewSelected}
-                onchange={() => flow.toggleAllInView(viewRows.map((r) => r.idx))}
+                checked={flow.allInViewSelected} disabled={flow.filterStale}
+                onchange={() => flow.toggleAllInView()}
                 title="Select all rows in view"
                 aria-label="Select all rows"
               />
@@ -969,7 +969,7 @@
                 <input
                   class="sel-box"
                   type="checkbox"
-                  checked={flow.selected.has(idx)}
+                  checked={flow.selected.has(idx)} disabled={flow.filterStale}
                   onclick={(e) => flow.toggleRow(idx, e)}
                   title="Select row (shift-click for a range)"
                   aria-label="Select row {idx + 1}"

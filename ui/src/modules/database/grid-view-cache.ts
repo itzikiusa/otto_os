@@ -27,6 +27,13 @@ export interface ViewRow {
   row: unknown[];
   idx: number;
 }
+/** Use the final view for counts and exports. “Changed rows only” narrows
+ *  the view after the cached search/column filters, so it has no filter key. */
+export function gridResultScope(live: unknown[][], view: readonly ViewRow[], filterKey: string, sorted: boolean) {
+  const filtered = !!filterKey || view.length < live.length;
+  return { filtered, rows: filtered || sorted ? view.map((r) => r.row) : live };
+}
+
 type CellText = (v: unknown, ci: number) => string;
 
 interface Entry {

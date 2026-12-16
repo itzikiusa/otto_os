@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { componentFunctions } from './componentFunctions.ts';
 import {
   SCAN_MAX,
   colScanFor,
   dropColScans,
   dropScan,
+  gridResultScope,
   memoFilter,
   memoSort,
   prebuild,
@@ -131,4 +133,49 @@ test('memoFilter / memoSort return the cached view for the same key (tab switch 
   const other = rowsOf(100);
   memoFilter(other, 'even', filter);
   assert.equal(filters, 3);
+});
+
+test('export scope follows changed rows only even without a search, chip or sort', () => {
+  const live = rowsOf(3);
+  const all = live.map((row, idx) => ({ row, idx }));
+  const changed = gridResultScope(live, [all[1]], '', false);
+  assert.equal(changed.filtered, true);
+  assert.deepEqual(changed.rows, [live[1]]);
+  assert.deepEqual(gridResultScope(live, [], '', false).rows, []);
+  assert.strictEqual(gridResultScope(live, all, '', false).rows, live);
+  assert.equal(gridResultScope(live, all, 'name', false).filtered, true);
+  assert.deepEqual(gridResultScope(live, all.slice().reverse(), '', true).rows, live.slice().reverse());
+});
+
+test('Copy all filtered and downloads wait for the final view and report the rows copied', async () => {
+  const live = [[1], [2]];
+  const writes: string[] = [];
+  const notices: string[] = [];
+  const grid = componentFunctions(
+    new URL('../src/modules/database/ResultsGrid.svelte', import.meta.url),
+    ['copyAs', 'exportJson', 'exportCsv', 'jsonParts', 'csvParts', 'csvCell', 'exportText', 'buildParts', 'exportRows'],
+    {
+      filterStale: true, canExport: true, result: { columns: [{ name: 'id' }] }, uniqueColNames: ['id'],
+      resultScope: { rows: live }, copyScopeLabel: '2 rows', CHUNK_ROWS: 5000, cellStr: String,
+      withProgress: (_label: string, work: () => Promise<unknown>) => work(),
+      copyBuilt: async (build: () => Promise<string[]>) => writes.push((await build()).join('')),
+      download: (parts: string[]) => writes.push(parts.join('')),
+      toasts: { success: (_title: string, message: string) => notices.push(message) },
+    },
+  );
+  await grid.copyAs('json');
+  await grid.exportJson();
+  await grid.exportCsv();
+  assert.deepEqual(writes, []);
+
+  grid.filterStale = false;
+  grid.resultScope = gridResultScope(live, [{ idx: 1, row: live[1] }], '2', false);
+  grid.copyScopeLabel = '1 filtered row';
+  const copying = grid.copyAs('json');
+  grid.copyScopeLabel = '2 rows'; // the filter changes while the clipboard is busy
+  await copying;
+  await grid.exportJson();
+  await grid.exportCsv();
+  assert.deepEqual(writes.map((text, i) => i < 2 ? JSON.parse(text) : text), [[{ id: 2 }], [{ id: 2 }], 'id\n2']);
+  assert.deepEqual(notices, ['1 filtered row copied as JSON']);
 });

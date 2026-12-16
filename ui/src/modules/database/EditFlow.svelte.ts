@@ -57,6 +57,7 @@ export interface EditFlowInputs {
   /** liveRows indices in the CURRENT visible (filtered + sorted) order —
    *  shift-click ranges and "select all in view" follow it. */
   viewOrder: number[];
+  filterStale: boolean;
   /** Number of result sets in the batch (>1 = multi-statement, never editable). */
   resultCount: number;
 }
@@ -73,6 +74,7 @@ export class EditFlow {
   uniqueColNames: string[] = $state.raw([]);
   mini: boolean = $state.raw(false);
   viewOrder: number[] = $state.raw([]);
+  filterStale = $state(false);
   resultCount: number = $state.raw(0);
 
   update(i: EditFlowInputs): void {
@@ -86,6 +88,7 @@ export class EditFlow {
     this.uniqueColNames = i.uniqueColNames;
     this.mini = i.mini;
     this.viewOrder = i.viewOrder;
+    this.filterStale = i.filterStale;
     this.resultCount = i.resultCount;
   }
 
@@ -870,10 +873,8 @@ export class EditFlow {
   }
 
   // ── Row selection & delete (review-gated) ──────────────────────────────────
-  // Selection is tracked by stable liveRows index. It's only meaningful when the
-  // result is editable (single table/collection with a resolved key). Deleting
-  // builds a statement and opens the SAME review modal as edits — nothing runs
-  // until the user confirms there.
+  // Selection uses liveRows indices. Each selection change or result reset
+  // replaces the set, invalidating any pending hidden-row confirmation.
   selected: Set<number> = $state(new Set());
   lastClickedIdx: number | null = $state(null);
 
@@ -881,8 +882,7 @@ export class EditFlow {
    *  re-query after a delete runs). Pending cell drafts are keyed by liveRows
    *  index, so a result change invalidates them too — cleared together. */
   resetForResult(): void {
-    this.selected = new Set();
-    this.lastClickedIdx = null;
+    this.clearSelection();
     [this.pending, this.undoStack, this.redoStack] = [new Map(), [], []]; this.editing = null; // an open editor's index means another row now (pending-carry parks it first)
   }
 
@@ -892,6 +892,7 @@ export class EditFlow {
 
   toggleRow(idx: number, e: MouseEvent): void {
     e.stopPropagation();
+    if (this.filterStale) return;
     const next = new Set(this.selected);
     if (e.shiftKey && this.lastClickedIdx !== null) {
       // Range over the CURRENT visible order, so it stays intuitive with a sort
@@ -913,10 +914,11 @@ export class EditFlow {
     this.lastClickedIdx = idx;
   }
 
-  toggleAllInView(viewIdxs: number[] = this.viewOrder): void {
+  toggleAllInView(): void {
+    if (this.filterStale) return;
     const next = new Set(this.selected);
-    if (this.allInViewSelected) viewIdxs.forEach((i) => next.delete(i));
-    else viewIdxs.forEach((i) => next.add(i));
+    if (this.allInViewSelected) this.viewOrder.forEach((i) => next.delete(i));
+    else this.viewOrder.forEach((i) => next.add(i));
     this.selected = next;
   }
 
@@ -941,9 +943,13 @@ export class EditFlow {
     if (built) this.openReview(built.title, built.sql, undefined, null, null, undo);
     else toasts.info('Row deletion unavailable', 'These rows cannot be deleted safely from the results editor. You can still edit values.');
   }
-  deleteSelected(visibleSet?: ReadonlySet<number>): void {
-    void resolveDeleteTargets(this.selected, this.liveRows.length, visibleSet).then((rows) => {
-      if (rows?.length) this.deleteRows(rows);
+  deleteSelected(): void {
+    // Toolbar, context menu and keyboard must all warn about hidden selections.
+    if (this.filterStale) return;
+    const { selected, viewOrder, liveRows } = this;
+    const visibleSet = viewOrder.length < liveRows.length ? new Set(viewOrder) : undefined;
+    void resolveDeleteTargets(selected, liveRows.length, visibleSet).then((rows) => {
+      if (rows?.length && selected === this.selected && viewOrder === this.viewOrder && !this.filterStale) this.deleteRows(rows);
     });
   }
 
@@ -953,9 +959,8 @@ export class EditFlow {
   // new tab (INSERTs); the other copies a `pk IN (…)` predicate to the clipboard.
 
   /** Selected liveRows indices, in the current visible order, bounds-checked. */
-  selectedIndices(viewOrder: number[] = this.viewOrder): number[] {
-    const order = viewOrder.filter((i) => this.selected.has(i));
-    return order.filter((i) => i >= 0 && i < this.liveRows.length);
+  selectedIndices(): number[] {
+    return this.filterStale ? [] : this.viewOrder.filter((i) => this.selected.has(i) && i >= 0 && i < this.liveRows.length);
   }
 
   /** Open the given rows as insert statements in a new tab — NOT run. */

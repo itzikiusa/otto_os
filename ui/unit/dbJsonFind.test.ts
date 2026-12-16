@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import { componentFunctions } from './componentFunctions.ts';
 
 // ⌘F over the JSON / Vertical result views (src/lib/jsonTree/json-find.ts):
 // the find model covers lines inside CLOSED branches, past "show more" slices
@@ -13,6 +14,32 @@ type Top = [string, string, unknown];
 // The module runs in its own vm realm: compare its arrays structurally.
 const plain = (v: unknown): unknown => JSON.parse(JSON.stringify(v));
 const tops = (obj: Record<string, unknown>): Top[] => Object.entries(obj).map(([k, v]) => [k, k, v]);
+
+for (const view of ['JsonView', 'VerticalView']) {
+  test(`${view} reveals a wide result past both the first record batch and the visible fields`, async () => {
+    const fmt = loadSource(new URL('../src/modules/database/results-format.ts', import.meta.url), {
+      'lib/toast.svelte': {}, 'lib/clipboard': {}, 'lib/stores/clipHistory.svelte': {},
+    }, {}, { relative: true });
+    const columns = Array.from({ length: 100 }, (_, i) => ({ name: `f${i}` }));
+    const obj = Object.fromEntries(columns.map(({ name }, i) => [name, i]));
+    const recs = Array(30).fill(obj);
+    const idx = new jf.LineIndex(recs.length, () => tops(obj), view === 'JsonView' ? 'json' : 'vertical');
+    const batch = fmt.altBatchSize(columns.length);
+    const rows = recs.map((obj, i) => ({ obj, idx: 100 + i }));
+    const objRows = rows.slice(0, batch);
+    // On a phone a prioritized column can move the 60th field past the first slice.
+    const fields = [99, ...Array.from({ length: 99 }, (_, i) => i)];
+    const h = componentFunctions(new URL(`../src/modules/database/${view}.svelte`, import.meta.url), ['revealLine', 'fieldLimit'], {
+      ...fmt, fields, result: { columns }, objRows, fieldCaps: new Map(), reveals: new Map(),
+      findIndex: () => ({ recs, idx }), topsOf: tops, revealSteps: jf.revealSteps, CHUNK: 50,
+      tick: async () => {}, SvelteSet: Set, SvelteMap: Map,
+      onshowmore: () => objRows.push(...rows.slice(objRows.length, objRows.length + batch)),
+    });
+    await h.revealLine(20 * columns.length + 59);
+    assert.ok(h.reveals.has(120));
+    if (view === 'VerticalView') assert.ok(h.fieldLimit(120) > fields.indexOf(59));
+  });
+}
 
 const doc = {
   _id: { $oid: '64b7f0c2a1b2c3d4e5f60718' },
