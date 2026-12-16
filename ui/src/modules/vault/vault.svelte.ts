@@ -4,7 +4,7 @@ import {
   collapseAllNodes,
   findTreeNode,
   patchTreeNode,
-  refreshVisibleTree,
+  refreshVisibleTree, type RefreshNode,
   revealTreeNodes,
 } from './treeRefresh';
 import { appendBacklinks, toBacklinkPage } from './backlinkPaging';
@@ -12,7 +12,7 @@ import {
   ancestorFoldersOf, buildDirAgentPrefill, buildGroupAgentPrefill, buildReviewFixBundlePrefill,
   buildReviewFixNotePrompt, clearPropertyDraft, closeOtherVaultTabs, closeRightVaultTabs,
   hasDirtyPropertyDraft, jumpNavStack, linkSignature, mergeTreeLevel, parseVaultViewMode,
-  pushNavHistory, quoteSearchPathToken, recordRecentPath, remapVaultRename, sameVaultStatus,
+  pruneNavStack, pushNavHistory, quoteSearchPathToken, recordRecentPath, remapVaultRename, sameVaultStatus,
   stepNavBack, stepNavForward, type VaultNoteViewMode,
 } from './vaultNavigation';
 export { linkSignature, vaultConflictKind };
@@ -53,16 +53,10 @@ export interface VaultTab {
 export const RICH_TEXT_MAX = 2_000_000;
 /** Absolute ceiling for loading a text file into the webview at all (10 MB). */
 const MAX_TEXT_FILE = 10_000_000;
+const SEARCH_PAGE_SIZE = 50;
 
 /** A row of the flattened, lazily-loaded file tree. */
-export interface TreeNode {
-  entry: VaultDirEntry;
-  depth: number;
-  open: boolean;
-  loaded: boolean;
-  loading: boolean;
-  children: TreeNode[];
-}
+export type TreeNode = RefreshNode<VaultDirEntry>;
 
 const LAST_VAULT_KEY = 'otto_vault_last';
 const VIEW_MODE_KEY = 'otto_vault_view';
@@ -149,6 +143,7 @@ class VaultStore {
   // Search / tags panels.
   searchQuery = $state('');
   searchHits = $state.raw<VaultSearchHit[]>([]);
+  searchHasMore = $state(false);
   searching = $state(false);
   /** Why the last search failed (inline in the panel with Retry, not a toast). */
   searchError = $state<string | null>(null);
@@ -307,7 +302,7 @@ class VaultStore {
     this.activeHeadingId = ''; this.note = null; this.notePath = null;
     this.backlinks = []; this.backlinksTotal = 0; this.backlinksGeneration++;
     this.backlinksLoading = false; this.backlinksError = ''; this.loadingMoreBacklinks = false;
-    this.searchSeq++; this.searchHits = []; this.searchedQuery = ''; this.searching = false; this.searchError = null;
+    this.searchSeq++; this.setSearchResults('', []); this.searching = false; this.searchError = null;
     this.okfReport = null; this.okfBusy = false; this.treeEpoch++; this.roots = []; this.treeLoading = false; this.treeError = '';
     this.docsRun = null; this.docsRuns = []; this.docsRunsSig = ''; this.docsAgentsDir = '';
     this.tabs = []; this.activeTab = -1; this.backStack = []; this.forwardStack = [];
@@ -1191,8 +1186,11 @@ class VaultStore {
   }
 
   private async dropRemovedPaths(removed: (p: string) => boolean): Promise<void> {
+    const current = this.selectionOwner();
     const active = this.tabs[this.activeTab];
     this.tabs = this.tabs.filter((t) => !removed(t.path));
+    this.recentPaths = this.recentPaths.filter((p) => !removed(p));
+    if (this.current) lsSet(`${RECENTS_KEY}:${this.current.id}`, JSON.stringify(this.recentPaths));
     if (this.notePath && removed(this.notePath)) {
       this.note = null; this.notePath = null; this.draft = ''; this.dirty = false; this.conflict = false; this.saveError = null;
     }
@@ -1200,7 +1198,10 @@ class VaultStore {
     if (active && removed(active.path)) {
       this.activeTab = -1; this.centerMode = 'empty';
       if (this.tabs.length) await this.activateTab(0);
+      if (!current()) return;
     } else this.activeTab = active ? this.tabs.findIndex((t) => t.path === active.path) : -1;
+    this.backStack = pruneNavStack(this.backStack, removed, this.notePath);
+    this.forwardStack = pruneNavStack(this.forwardStack, removed, this.notePath);
     this.persistView(); await this.refreshTree(); void this.refreshStatus();
   }
 
@@ -1280,6 +1281,12 @@ class VaultStore {
 
   // -- search / tags / switcher ---------------------------------------------------------
 
+  private setSearchResults(query: string, hits: VaultSearchHit[]): void {
+    this.searchedQuery = query;
+    this.searchHasMore = hits.length > SEARCH_PAGE_SIZE;
+    this.searchHits = this.searchHasMore ? hits.slice(0, SEARCH_PAGE_SIZE) : hits;
+  }
+
   async runSearch(externalSignal?: AbortSignal): Promise<void> {
     if (!this.current) return;
     this.searchAbort?.abort();
@@ -1288,7 +1295,7 @@ class VaultStore {
     const aborted = () => Boolean(ac?.signal.aborted || externalSignal?.aborted);
     const q = this.searchQuery.trim();
     if (!q) {
-      this.searchSeq++; this.searching = false; this.searchError = null; this.searchHits = []; this.searchedQuery = '';
+      this.searchSeq++; this.searching = false; this.searchError = null; this.setSearchResults('', []);
       return;
     }
     const id = this.current.id, seq = ++this.searchSeq;
@@ -1296,10 +1303,11 @@ class VaultStore {
     this.searching = true;
     this.searchError = null;
     try {
-      const hits = await vaultSearch(this.wsId, id, { query: q, limit: 50 });
-      if (current()) { this.searchHits = hits; this.searchedQuery = q; }
+      // Search has no total. Only an extra row proves that the page was truncated.
+      const hits = await vaultSearch(this.wsId, id, { query: q, limit: SEARCH_PAGE_SIZE + 1 });
+      if (current()) this.setSearchResults(q, hits);
     } catch (e) {
-      if (current()) { this.searchError = msg(e); this.searchHits = []; this.searchedQuery = ''; }
+      if (current()) { this.searchError = msg(e); this.setSearchResults('', []); }
     } finally {
       if (this.current?.id === id && this.searchSeq === seq) this.searching = false;
     }

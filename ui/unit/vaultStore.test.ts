@@ -46,7 +46,7 @@ function setup(overrides: Record<string, unknown> = {}) {
       ['/api/client', {ApiError, authedBlobUrl: unused('client.authedBlobUrl')}],
       ['/api/types', unused('/api/types')],
       ['/workspace.svelte', {ws: {current: {id: 'ws'}}}],
-      ['/toast.svelte', {toasts: {error() {}, success() {}, warn(t: string) { warned.push(t); }}}],
+      ['/toast.svelte', {toasts: {error() {}, success() {}, push() {}, warn(t: string) { warned.push(t); }}}],
       ['/storage', {lsGet: () => null, lsSet(k: string, v: string) { stored.push([k, v]); }, lsRemove() {}}],
       ['/loadError', loadError],
       ['/confirm.svelte', unused('/confirm.svelte')],
@@ -390,6 +390,19 @@ test('create note response cannot navigate the newly selected vault', async () =
   assert.equal(v.tabs[0].path, 'a.md');
 });
 
+test('search distinguishes a full page from a truncated list and clears the overflow flag', async () => {
+  const v = setup({
+    vaultSearch: async (_ws: string, _id: number, {query, limit}: {query: string; limit: number}) =>
+      Array.from({length: Math.min(Number(query), limit)}, (_, i) => ({path: `${i}.md`})),
+  });
+  for (const count of [49, 50, 51, 50, 150, 0]) {
+    v.searchQuery = count ? String(count) : '';
+    await v.runSearch();
+    assert.equal(v.searchHits.length, Math.min(count, 50));
+    assert.equal(v.searchHasMore, count > 50);
+  }
+});
+
 test('clearing search invalidates an earlier pending response and busy state', async () => {
   const pending = deferred<unknown>();
   const v = setup({vaultSearch: () => pending.promise});
@@ -418,4 +431,37 @@ test('rename remaps Back/Forward history and Recent paths without pushing delete
   assert.deepEqual(v.backStack, ['intro.md', 'moved/sub/child.md'], 'backStack remapped without pushing deleted path');
   assert.deepEqual(v.forwardStack, ['moved/old.md', 'end.md'], 'forwardStack remapped and preserved');
   assert.deepEqual(v.recentPaths, ['moved/old.md', 'moved/sub/child.md', 'intro.md'], 'recentPaths remapped');
+});
+
+test('trash skips removed paths in both directions and persists only surviving recents', async () => {
+  const v = setup({ deleteVaultNote: async (_ws: string, _id: number, path: string) => {
+    if (path === 'keep.md') throw new Error('Unable to move');
+  } });
+  v.dirty = false;
+  v.backStack = ['intro.md', 'dir/page.md', 'intro.md', 'a.md', 'old.md'];
+  v.forwardStack = ['dir2/other.md', 'dir/sub/child.md'];
+  v.recentPaths = ['old.md', 'dir/sub/child.md', 'keep.md', 'dir2/other.md'];
+
+  await v.trash('old.md');
+  assert.deepEqual(v.recentPaths, ['dir/sub/child.md', 'keep.md', 'dir2/other.md']);
+  await v.trashMany(['dir', 'keep.md']);
+  assert.deepEqual([...v.backStack], ['intro.md']);
+  assert.deepEqual([...v.forwardStack], ['dir2/other.md']);
+  assert.deepEqual(v.recentPaths, ['keep.md', 'dir2/other.md']);
+  assert.equal(stored.filter(([key]) => key === 'otto_vault_recents:1').at(-1)?.[1], JSON.stringify(v.recentPaths));
+  await v.navigateBack();
+  assert.equal(v.notePath, 'intro.md');
+});
+
+test('trashing the active tab skips the newly selected note in Back and Forward', async () => {
+  const v = setup({ deleteVaultNote: async () => {} });
+  v.dirty = false;
+  await v.open('b.md', { newTab: true });
+  await v.open('a.md');
+  await v.navigateBack();
+  assert.equal(v.notePath, 'b.md');
+  await v.trash('b.md');
+  assert.equal(v.notePath, 'a.md');
+  assert.equal(v.canGoBack, false);
+  assert.equal(v.canGoForward, false);
 });

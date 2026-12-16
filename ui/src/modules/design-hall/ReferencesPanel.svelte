@@ -1,7 +1,7 @@
 <script lang="ts">
   import { announceShown } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
-  // Right panel → References: search the team library (shipped work first) and
+  // Right panel → References: search the team library and
   // borrow from it — Add as reference (an explicit, pinned `references` link),
   // Start from this (a new draft forked from that version, `derived_from`),
   // Compare, Open. Below: the provenance of this design as a lineage list.
@@ -20,6 +20,7 @@
   import StudioBadge from './StudioBadge.svelte';
   import StatusPill from './StatusPill.svelte';
   import { STUDIOS, buildLineage, statusLabel, type LinkRow } from './model';
+  import { REFERENCE_SEARCH_LIMIT, referenceResults } from './referenceResults';
   import { library } from './library.svelte';
   import { openArtifact } from './nav';
   import { isMirroredError } from './versionRows';
@@ -41,7 +42,8 @@
   let status = $state<'' | DesignStatus>('');
   let storyId = $state('');
   let since = $state<'' | '30' | '90' | '365'>('');
-  let hits = $state<DesignSearchHit[]>([]);
+  let rows = $state.raw<DesignSearchHit[]>([]);
+  const { hits, summary } = $derived(referenceResults(rows, artifact.id));
   let loading = $state(true);
   let error = $state<string | null>(null);
   let ctl: AbortController | null = null;
@@ -57,11 +59,11 @@
       const sinceIso = since ? new Date(Date.now() - Number(since) * 86_400_000).toISOString() : undefined;
       const r = await search(
         q.trim(),
-        { studio: studio || undefined, status: status || undefined, story_id: storyId || undefined, since: sinceIso, limit: 30 },
+        { studio: studio || undefined, status: status || undefined, story_id: storyId || undefined, since: sinceIso, limit: REFERENCE_SEARCH_LIMIT },
         mine.signal,
       );
       if (ctl !== mine) return;
-      hits = r.filter((h) => h.artifact.id !== artifact.id);
+      rows = r;
       error = null;
     } catch (e) {
       if (isAbortError(e) || ctl !== mine) return;
@@ -159,7 +161,7 @@
         {#each STUDIOS as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
       </select>
       <select class="input" bind:value={status} aria-label="Status">
-        <option value="">Status: shipped first</option>
+        <option value="">Status: all</option>
         {#each ['shipped', 'approved', 'review', 'draft'] as s (s)}<option value={s}>{statusLabel(s)}</option>{/each}
       </select>
       <select class="input" bind:value={storyId} aria-label="Linked story" disabled={!stories.length}>
@@ -176,6 +178,7 @@
   </div>
 
   <div class="results">
+    <span class="sr-only" role="status">{hits.length && !loading && !error ? summary : ''}</span>
     <LoadState
       what="references"
       errorTitle="Couldn’t search the references"
@@ -188,7 +191,7 @@
       {#snippet emptyView()}
         <p class="dim" use:announceShown={'No designs match.'}>No designs match. Try fewer words or clear a filter.</p>
       {/snippet}
-      <p class="count dim" use:announceShown={plural(hits.length, 'result')}>{plural(hits.length, 'result')} from the team library · shipped first</p>
+      <p class="count dim">{summary} from the team library</p>
       <ul>
         {#each hits as h (h.artifact.id)}
           {@const a = h.artifact}

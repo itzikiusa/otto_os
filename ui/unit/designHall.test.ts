@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { REFERENCE_SEARCH_LIMIT, referenceResults } from '../src/modules/design-hall/referenceResults.ts';
 import {
   STUDIOS,
   buildLineage,
@@ -85,6 +86,19 @@ test('otto:// URIs parse every selector and reject malformed input', () => {
   }
   for (const u of ['otto://design/A1', 'otto://design/A1@approved', 'otto://design/A1@v3#n1', 'otto://design/A1@latest#x']) {
     assert.equal(formatOttoUri(parseOttoUri(u)!), u);
+  }
+});
+
+test('references exclude the open design before detecting a truncated search', () => {
+  const hit = (id: string) => ({ artifact: art(id), snippet: '', score: 0, reference_count: 0, story_ids: [] });
+  const others = Array.from({ length: 31 }, (_, i) => hit(String(i)));
+  for (const self of [[], [hit('self')]]) {
+    const search = (n: number) => referenceResults([...self, ...others.slice(0, n)].slice(0, REFERENCE_SEARCH_LIMIT), 'self');
+    assert.equal(search(0).hits.length, 0);
+    assert.equal(search(1).summary, '1 result');
+    assert.equal(search(30).summary, '30 results');
+    assert.equal(search(31).summary, 'Showing the first 30 results');
+    assert.deepEqual(search(31).hits, others.slice(0, 30));
   }
 });
 

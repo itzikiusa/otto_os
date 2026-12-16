@@ -37,7 +37,12 @@ test('the story page of the Hall and the Overview count line', () => {
   assert.equal(designCountLabel(0), 'No designs yet');
   assert.equal(designCountLabel(1), '1 design');
   assert.equal(designCountLabel(3), '3 designs');
-  assert.equal(designCountLabel(100, true), '100+ designs');
+});
+
+test('the Overview reports an exact 100 until an extra design proves truncation', () => {
+  assert.equal(designCountLabel(99), '99 designs');
+  assert.equal(designCountLabel(100), '100 designs');
+  assert.equal(designCountLabel(101), '100+ designs');
 });
 
 const src = (p: string) => readFileSync(new URL(`../src/${p}`, import.meta.url), 'utf8');
