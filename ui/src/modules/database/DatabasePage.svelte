@@ -60,6 +60,8 @@
   import { registry } from '../../lib/commands.svelte';
   import type { BrokerCluster, Connection } from '../../lib/api/types';
   // Editors and results are only needed for an open database connection.
+  import { workbenchOpenState } from '../../lib/stores/workbenchOpenState.svelte';
+  const SessionsLazy = lazyComponent(() => import('../../lib/database/SessionSwitcher.svelte'));
   const QueryEditorLazy = lazyComponent(() => import('./QueryEditor.svelte'));
   const StructureLazy = lazyComponent(() => import('./StructureView.svelte'));
   const DiagramLazy = lazyComponent(() => import('./DiagramView.svelte'));
@@ -139,7 +141,6 @@
   function connMenu(e: MouseEvent, c: Connection): void {
     ctxMenu.show(e, connItems(c), { wide: true });
   }
-
   // ── The header's one ⋯ (grouped): view, query, connection, sidebar ───────
   const VIEWS: { id: DbMainTab; label: string; show: () => boolean }[] = [
     { id: 'query', label: 'Query', show: () => true },
@@ -160,7 +161,6 @@
       ...(['mysql', 'postgres'].includes(c.kind) ? [{ label: 'Database changes', icon: 'branch', title: 'Reviewed database changes for this connection', action: () => (changesOpen = true) }] : []),
     ];
   }
-
   const SIDE_TABS: TabItem<DbSideTab>[] = [
     { id: 'schema', label: 'Tables' },
     { id: 'saved', label: 'Saved' },
@@ -194,7 +194,6 @@
       paneWasHidden = hidden;
     });
   });
-
   const connState = $derived(connectionState());
   let retrying = $state(false);
   let errDetails = $state(false);
@@ -235,7 +234,6 @@
       ...tabCloseItems({ kind: 'ssh', id: s.connId }),
     ]);
   }
-
   function focusSelectedNode(): void {
     const page = document.querySelector('.db-page');
     const selected = [...(page?.querySelectorAll<HTMLElement>('[data-node-id]') ?? [])]
@@ -243,12 +241,10 @@
     (selected?.querySelector<HTMLButtonElement>('.node-label') ?? selected
       ?? page?.querySelector<HTMLInputElement>('[aria-label="Find an object"]'))?.focus();
   }
-
   const showConnections = () => router.go('connections');
   function editConnection(c: Connection): void {
     editingConn = c; connFormOpen = true;
   }
-
   const isPageActive = usePageActive();
   $effect(() => !isPageActive() ? undefined : registry.register('connections', [
       { id: 'conn.list', title: 'Show the connection list', group: 'Connections', keywords: 'picker sidebar profiles', run: showConnections },
@@ -292,7 +288,6 @@
       toastError('Couldn’t remove', e);
     }
   }
-
   /** Open an ssh/custom profile (or a DB kind's CLI client) as a live terminal
    *  tab in the workbench — the terminal renders in place, seamlessly, like the
    *  DB kinds. `reconnect` (the pane's Reconnect / Restart) always spawns a
@@ -321,20 +316,37 @@
       opening[c.id] = false;
     }
   }
-
-  // Tabs survive workspace switches; parallelize editor-history hydration and priority openConnection.
+  // A route can point at an already visible tab while the library refreshes.
+  // Closing it invalidates both the pending restore and the subsequent deep
+  // link. A later explicit visit to the same id gets a fresh generation.
+  const deepId = $derived(router.module === 'database' ? (router.parts[1] ?? '').split('?')[0] : '');
+  const deepLink = $derived(deepId ? { id: deepId, epoch: database.epochs.of(deepId) } : null);
+  function linkInvalidated(): boolean {
+    return !!deepLink && database.epochs.of(deepLink.id) !== deepLink.epoch;
+  }
+  // Restore a known target immediately, even while refreshing the list.
+  // Only the workspace drives this effect. Reading the rows reactively
+  // would replay a stale route whenever a profile was refreshed or closed.
   $effect(() => {
-    const wid = ws.currentId; if (!wid) return;
-    const target = untrack(() => deepId) || undefined;
+    const wid = ws.currentId;
+    if (!wid) return;
+    let current = true;
+    const target = untrack(() => deepLink);
     void hydrateEditorHistory();
-    void (async () => {
-      if (connectionList.loaded && connectionList.rows.length > 0 && database.connections.length === 0) database.conn.applyRows(connectionList.rows);
-      const connsP = database.loadConnections();
-      if (target && database.connections.some((c) => c.id === target)) await Promise.all([connsP, database.restoreWorkbench(target)]);
-      else { await connsP; if (wid !== ws.currentId) return; await database.restoreWorkbench(target); }
-      if (wid === ws.currentId) connsSettled = true;
-    })();
+    void untrack(async () => {
+      if (connectionList.loaded && connectionList.rows.length && !database.connections.length) database.conn.applyRows(connectionList.rows);
+      const load = database.loadConnections();
+      if (target && database.connections.some(c => c.id === target.id) && !linkInvalidated()) {
+        await Promise.all([load, database.restoreWorkbench(target.id)]);
+      } else {
+        await load;
+        if (!current || wid !== ws.currentId) return;
+        if (target === deepLink && !linkInvalidated()) await database.restoreWorkbench(target?.id);
+      }
+      if (current && wid === ws.currentId) connsSettled = true;
+    });
     void brokers.ensure(wid);
+    return () => { current = false; };
   });
   let savedFor: string | null = null;
   $effect(() => {
@@ -351,15 +363,9 @@
     void database.loadDashboards();
   });
   $effect(() => { if (database.selectedConnId && database.sideTab === 'history') database.conn.ensureHistoryLoaded(database.selectedConnId); });
-
   /** The first connection load + workbench restore has finished, so "no tab
    *  open" is real, not "not restored yet". */
   let connsSettled = $state(false);
-
-  // `#/database/<id>` (a row on the Connections page, a pop-out window, a
-  // link) opens that connection: a database's workbench tab, an SSH/custom
-  // terminal tab, or a Kafka cluster tab.
-  const deepId = $derived(router.module === 'database' ? (router.parts[1] ?? '').split('?')[0] : '');
   // The deep id already opened (or found gone): once its tab closes, the
   // id left in the URL must not hold the page on "restoring" for good.
   let deepTried = $state('');
@@ -369,7 +375,7 @@
     const id = deepId;
     if (!connsSettled || !id) return;
     untrack(() => {
-      if (syncedId === id) { syncedId = ''; deepTried = id; return; }
+      if (syncedId === id || linkInvalidated()) { syncedId = ''; deepTried = id; return; }
       startDeep(id);
     });
   });
@@ -399,7 +405,6 @@
     const cl = brokers.clusters.find((c) => c.id === id) ?? (ws.currentId ? (await brokers.load(ws.currentId, { withSections: false }), brokers.clusters.find((c) => c.id === id)) : undefined);
     if (cl && latest()) openCluster(cl);
   }
-
   // Open connections as top-level tabs (Workbench-style), resolved to their
   // Connection records for name + engine glyph.
   const openConns = $derived(
@@ -408,20 +413,16 @@
       .filter((c): c is NonNullable<typeof c> => c != null),
   );
   const allWorkbenchTabs = $derived(orderedWorkbenchTabs(openConns.map((c) => c.id), brokers.openClusters.map((c) => c.id), database.sshTabs.map((s) => s.connId)));
-
   const hasAnyTab = $derived(
     openConns.length > 0 || brokers.openClusters.length > 0 || database.sshTabs.length > 0,
   );
-  // Nothing open (fresh start, a restore that found nothing, the last tab
-  // closed, a link to a connection that is gone): the workbench has nothing
-  // to show — go to the connection list. Only as the page itself: the same
-  // workbench docked beside Agents shows an empty state instead of taking
-  // the window away from Agents.
-  // (While the next page's chunk loads the route still reads "database": a
-  // pending move elsewhere — "Open beside agents" — is not this page.)
+  // Return an empty workbench to the library, except when docked beside
+  // Agents or while another page (e.g. Open beside agents) is loading.
   const isPage = $derived(router.module === 'database' && (router.pendingTarget?.[0] ?? 'database') === 'database');
   $effect(() => {
-    if (connsSettled && isPage && !hasAnyTab && (!deepId || deepTried === deepId)) untrack(() => router.replace('connections'));
+    if (isPage && !hasAnyTab && (linkInvalidated() || (connsSettled && (!deepId || deepTried === deepId)))) {
+      untrack(() => router.replace('connections'));
+    }
   });
   // The cluster / ssh session backing the active non-DB pane (null when a DB tab
   // is focused, or when the backing tab was closed out from under the pane).
@@ -438,7 +439,7 @@
   /** The profile behind an SSH/custom tab (null once it was deleted). */
   const sshConn = (id: string): Connection | null => database.otherConnections.find((c) => c.id === id) ?? database.connections.find((c) => c.id === id) ?? null;
   rightPanel.inspect('database', () => ({ kind: 'table', db: database }));
-  const labels = $derived(targetLabels(openConns, brokers.openClusters, database.sshTabs, sshConn));
+  const labels = $derived(targetLabels(connectionList.rows, brokers.clusters, database.sshTabs, sshConn));
   const workbenchTitle = $derived(labels.get(database.activePane?.id ?? database.selectedConnId ?? '') ?? 'Connections');
   const editableConn = (c: Connection | null) => (c && connectionAccess(c, 'configure', 'admin') ? editConnection : undefined);
   // Roving tabindex over the connection strip: the selected tab is the one Tab
@@ -455,7 +456,9 @@
       : '',
   );
   const connTabStop = (on: boolean, key: string): number => (on || (!connTabActive && firstConnTab === key) ? 0 : -1);
-
+  let sessionsOpen = $state(false);
+  const draftIds = $derived(workbenchOpenState.draftIds());
+  $effect(() => { if (!isPageActive() || !hasAnyTab) sessionsOpen = false; });
   let connTabsEl = $state<HTMLElement | null>(null);
   $effect(() => {
     void database.selectedConnId;
@@ -463,7 +466,6 @@
     void allWorkbenchTabs;
     if (connTabsEl) return followTabs(connTabsEl);
   });
-
   // Close a Kafka cluster tab; follow the brokers store's neighbour reselection
   // (or drop back to the DB workbench when no clusters remain open).
   function closeKafkaTab(id: string): void {
@@ -473,14 +475,12 @@
     if (brokers.selectedId) database.focusKafka(brokers.selectedId);
     else { database.activePane = null; if (!database.selectedConnId && database.openConnIds.length > 0) void database.openConnection(database.openConnIds[0]); }
   }
-
   const activeGuarded = $derived<EnvGuarded | null>(
     activeCluster ?? (activeSsh ? sshConn(activeSsh.connId) : database.selectedConn),
   );
   const activeIsProd = $derived(activeGuarded ? isProdConn(activeGuarded) : false);
   const activeIsGuarded = $derived(activeGuarded ? isGuardedConn(activeGuarded) : false);
 </script>
-
 <div class="db-root">
 <!-- Keep the active connection and its health beside Run. The tabs below
      always carry per-connection tools, even with a single connection. -->
@@ -571,7 +571,6 @@
         {@render schemaSideBody()}
       </ListPane>
     {/snippet}
-
   <div class="db-main" class:danger-rail={activeIsProd} class:guard-rail={activeIsGuarded && !activeIsProd}>
     {#if !hasAnyTab && !ws.currentId && ws.listSettled}
       <ConnectionWorkspace />
@@ -585,29 +584,28 @@
         <CompactTargets {labels} {openConns} {sshConn} {openCluster} {connMenu} {clusterMenu} {sshMenu} onlibrary={showConnections} />
       {:else}
       <!-- Each column holds a tab and separate actions. Only tabs belong to the tablist. -->
-      <div class="conn-tabs" class:solo={allWorkbenchTabs.length === 1 && openConns.length === 1} style:--columns={allWorkbenchTabs.length} bind:this={connTabsEl}>
+      <div class="tab-bar">
+      <div class="conn-tabs" style:--columns={allWorkbenchTabs.length} bind:this={connTabsEl}>
         <div class="conn-tablist" role="tablist" aria-label="Open connections" tabindex="-1" onkeydown={onTabKey}><!-- ui-guards: allow — closable document tabs with status and per-tab controls -->
         {#each openConns as c (c.id)}
           {@const st = database.connStatus.get(c.id)}
+          {@const label = labels.get(c.id) ?? c.name}
           {@const on = database.activePane === null && database.selectedConnId === c.id}
           {@const stText = st?.phase === 'connecting' ? 'Connecting…' : st?.phase === 'error' ? (st.error ? `Couldn’t connect: ${st.error}` : 'Couldn’t connect — the server gave no reason') : st?.phase === 'idle' ? 'Not connected yet' : ''}
           <div use:rowMenu class="conn-tab" class:active={on} class:prod={isProdConn(c)} class:guarded={isGuardedConn(c) && !isProdConn(c)} role="presentation" oncontextmenu={(e) => { e.preventDefault(); connMenu(e, c); }}>
             <!-- The status glyphs below are decorative; the tab carries their state as its description. -->
-            <button class="conn-tab-main" role="tab" aria-selected={on} aria-describedby={stText ? `conn-st-${c.id}` : undefined} tabindex={connTabStop(on, `db:${c.id}`)} onclick={() => database.openConnection(c.id)} title="{labels.get(c.id)} — right-click to open beside agents">
-              <span class="conn-tab-glyph {c.kind}"><Icon name={engineGlyph(c.kind)} size={12} /></span>
-              <span class="conn-tab-name ellipsis">{labels.get(c.id)}</span>
-              {#if allWorkbenchTabs.length === 1}
-                <span class="desk-host ellipsis" dir="auto">{KIND_LABEL[c.kind]} · {hostOf(c)}</span>
-              {/if}
+            <button class="conn-tab-main" role="tab" aria-selected={on} aria-describedby={stText ? `conn-st-${c.id}` : undefined} tabindex={connTabStop(on, `db:${c.id}`)} onclick={() => database.openConnection(c.id)} title={[c.name, KIND_LABEL[c.kind], hostOf(c)].filter(Boolean).join(' · ')}>
+              <span class="conn-tab-glyph {c.kind}" class:draft={draftIds.has(c.id)}>
+                {#if st?.phase === 'connecting'}
+                  <span class="spinner" style="--spinner-size: 10px" aria-hidden="true" title="Connecting…" data-testid="conn-tab-connecting"></span>
+                {:else if st?.phase === 'error'}<span class="failed" title={st.error} aria-hidden="true">!</span>
+                {:else}<Icon name={engineGlyph(c.kind)} size={12} />{/if}
+              </span>
+              <span class="conn-tab-name ellipsis">{c.name}</span>{#if label !== c.name}<span class="tag">{label.slice(c.name.length)}</span>{/if}
+              {#if draftIds.has(c.id)}<span class="sr-only"> · Draft</span>{/if}
               {#if envBadge(c)}<EnvBadge env={c.environment} readOnly={c.read_only} />{/if}
             </button>
             {#if stText}<span id="conn-st-{c.id}" class="sr-only">{stText}</span>{/if}
-            {#if st?.phase === 'connecting'}
-              <span class="conn-tab-spin spinner" style="--spinner-size: 10px" aria-hidden="true" title={database.isWarming(c.id) ? 'Connecting in the background… (right-click to stop)' : 'Connecting…'} data-testid="conn-tab-connecting"></span>
-            {:else if st?.phase === 'error' && !on}
-              <!-- In words, never a bare dot; the open tab's header says it already. -->
-              <span class="conn-tab-word" aria-hidden="true" title={st.error}>Can’t connect</span>
-            {/if}
           </div>
         {/each}
         {#each brokers.openClusters as cl (cl.id)}
@@ -647,8 +645,11 @@
             onmenu={e => sshMenu(e, s)} onclose={() => void sshTabs.close(s.connId)} />
         {/each}
       </div>
+      <button class="btn ghost switcher" aria-label="Search open sessions" title="Search open sessions" aria-haspopup="dialog" onclick={() => sessionsOpen = true}>
+        <Icon name="search" size={14} /> Open {allWorkbenchTabs.length}
+      </button>
+      </div>
       {/if}
-
       {#if database.activePane?.kind === 'kafka'}
         {#if activeCluster}
           <LazyMount lazy={ClusterViewerLazy} what="the Kafka cluster viewer" props={{ cluster: activeCluster, embedded: true, onEdit: editCluster, onRemove: (c: BrokerCluster) => void deleteCluster(c) }} />
@@ -663,7 +664,6 @@
           <EmptyState icon="terminal" title="Session closed" body="This terminal tab is no longer open." />
         {/if}
       {:else if database.selectedConnId}
-
       <!-- The active view (editor/results/…) and, when open, the DB Assistant
            agent panel side-by-side, separated by a draggable, persisted divider. -->
       <div class="main-split" class:assist-open={database.assistOpen}>
@@ -700,7 +700,6 @@
 </div>
 </PageBody>
 </div>
-
 {#snippet activeMainView()}
   {#if database.mainTab === 'query'}
     <LazyMount lazy={QueryEditorLazy} what="the query editor" variant="panel" />
@@ -712,7 +711,6 @@
     <LazyMount lazy={DashboardsLazy} what="dashboards" />
   {/if}
 {/snippet}
-
 {#snippet schemaSideBody()}
   {#if database.sideTab === 'saved' || database.sideTab === 'history'}
     <LazyMount lazy={SavedHistoryLazy} what="the saved queries" variant="panel" props={{ mode: database.sideTab }} />
@@ -721,12 +719,14 @@
     <SchemaTree />
   {/if}
 {/snippet}
-
+{#if sessionsOpen}
+  <Modal title="Open sessions" width={620} onclose={() => sessionsOpen = false}>
+    <LazyMount lazy={SessionsLazy} what="open sessions" quiet props={{ labels, selectRow: () => sessionsOpen = false, activate: startDeep }} />
+  </Modal>
+{/if}
 {#if changesOpen && database.selectedConnId}<Modal title="Database changes" width={1040} onclose={() => changesOpen=false}><LazyMount lazy={DatabaseChangesLazy} what="database changes" variant="panel" props={{ connectionId: database.selectedConnId, node: database.activeDb }} /></Modal>{/if}
-
 {#if accessFor}<Modal title={`Access · ${accessFor.name}`} width={820} onclose={() => accessFor=null}><LazyMount lazy={ResourceAccessLazy} what="access settings" variant="panel" props={{ kind: 'connection', resourceId: accessFor.id }} /></Modal>{/if}
 {#if processesFor}<LazyMount lazy={ProcessListLazy} what="the process list" quiet onerror={() => (processesFor = null)} props={{ conn: processesFor, onclose: () => (processesFor = null) }} />{/if}
-
 {#if connFormOpen && editingConn}
   {#key editingConn.id}
     <LazyMount lazy={ConnectionFormLazy} what="the connection form" quiet onerror={() => (connFormOpen = false)} props={{
@@ -735,11 +735,9 @@
     }} />
   {/key}
 {/if}
-
 {#if clusterFormOpen}
   <LazyMount lazy={ClusterFormLazy} what="the cluster form" quiet props={{ cluster: editingCluster, onclose: () => (clusterFormOpen = false) }} />
 {/if}
-
 <!-- File → table import dialog (launched from the schema-tree "Import into…"
      action or the results-grid toolbar). Keyed so it remounts fresh each open. -->
 {#if database.importDialogOpen && database.selectedConnId}
@@ -747,7 +745,6 @@
     <LazyMount lazy={ImportDialogLazy} what="the import dialog" quiet onerror={() => (database.importDialogOpen = false)} />
   {/key}
 {/if}
-
 <!-- "Export all rows…" an agent asked for (otto.ui_db_export): prefilled, but
      the person picks the folder + file and confirms. Closing without exporting
      reports `exported:false` back to the agent. -->
@@ -774,7 +771,6 @@
 {#if sftpConn}
   <LazyMount lazy={SftpLazy} what="the SFTP browser" quiet onerror={() => (sftpConn = null)} props={{ conn: sftpConn, onclose: () => (sftpConn = null) }} />
 {/if}
-
 <style>
   .db-conn-state {
     display: inline-flex;
@@ -876,7 +872,11 @@
     grid-template-columns: subgrid;
     align-items: center;
   }
+  .tab-bar { display: flex; align-items: center; border-block-end: 1px solid var(--border); }
+  .switcher { flex: none; margin-inline: var(--sp-3); font-size: var(--fs-s); }
   .conn-tabs {
+    flex: 1;
+    min-width: 0;
     --control: 24px;
     display: grid;
     grid-template-columns: repeat(var(--columns), max-content);
@@ -884,16 +884,11 @@
     gap: 2px;
     height: 36px;
     padding: 0 10px;
-    border-bottom: 1px solid var(--border);
     background: var(--bg);
     overflow-x: auto;
     scrollbar-width: none;
     flex-shrink: 0;
   }
-  .conn-tabs.solo { grid-template-columns: minmax(0, 1fr); background: var(--surface); }
-  .solo .conn-tab.active { background: transparent; border: none; max-width: none; min-inline-size: 0; }
-  .solo .conn-tab-main { flex: 1; }
-  .desk-host { margin-inline-start: auto; color: var(--text-dim); font-size: var(--fs-s); font-weight: 400; }
   .conn-tabs::-webkit-scrollbar {
     display: none;
   }
@@ -933,7 +928,10 @@
     padding: 0;
     height: 100%;
   }
+  .conn-tab-glyph.draft::after { content: ''; position: absolute; inset-block-start: -3px; inset-inline-end: -3px; width: 6px; height: 6px; background: var(--accent-solid); border-radius: 50%; }
   .conn-tab-glyph {
+    width: 12px;
+    position: relative;
     display: grid;
     place-items: center;
     flex-shrink: 0;
@@ -952,11 +950,8 @@
     .conn-tab { height: 46px; max-width: min(320px, 100%); }
     .conn-tab-main { min-width: 44px; }
   }
-  .conn-tab-spin {
-    color: var(--text-dim);
-    margin-inline-start: 4px;
-    flex-shrink: 0;
-  }
+  .failed { font-weight: 600; color: var(--danger); }
+  .tag { font-size: var(--fs-xs); flex: none; }
   .conn-tab-word {
     color: var(--danger);
     font-size: var(--fs-xs);
@@ -964,7 +959,6 @@
     white-space: nowrap;
     flex-shrink: 0;
   }
-
   /* Horizontal split holding the active view + (optionally) the DB Assistant. */
   .main-split {
     flex: 1;
@@ -986,7 +980,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-
   /* ───────────────── Phone (≤640px) ─────────────────
      The results are the screen: the view fills the height under the header
      (the query tabs, the editor folded to one line after a run, then the rows

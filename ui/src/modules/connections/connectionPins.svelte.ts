@@ -56,7 +56,7 @@ export function createConnectionPins() {
   function action(item: ListItem) {
     const pinned = isPinned(item);
     return {
-      label: pinned ? 'Unpin' : 'Pin to top',
+      label: pinned ? 'Unpin' : 'Pin connection',
       icon: 'pin' as const,
       title: item.cluster ? 'Saved on this device' : 'Saved on the shared connection profile',
       disabled: pending[item.id] || (!item.cluster && !auth.can('connections', 'edit')),

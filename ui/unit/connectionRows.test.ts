@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  groupItems, quickGroups, hostOf, liveRowWord, matches, rankItems, resolveActiveSearchItem, rowWord, scoreMatch, sectionPath, shortReason, stepSearchSelection, fromConnection, fromCluster, CHECK_FRESH_MS,
+  groupItems, directoryGroups, recentIds, hostOf, liveRowWord, matches, rankItems, resolveActiveSearchItem, rowWord, scoreMatch, sectionPath, shortReason, stepSearchSelection, fromConnection, fromCluster, CHECK_FRESH_MS,
 } from '../src/modules/connections/connectionRows.ts';
 import type { BrokerCluster, Connection, ConnectionSection } from '../src/lib/api/types';
 
@@ -240,10 +240,23 @@ test('stg matches staging but never the middle of PostgreSQL or unrelated produc
   assert.deepEqual(rankItems(items, { q: 'stg', kind: 'all', section: null }, []), [items[1]]);
 });
 
-test('quick open promotes recent targets once without duplicating pins', () => {
+test('library keeps pins in place and snapshots recent order separately', () => {
   const items = Array.from({ length: 8 }, (_, n) => fromConnection(conn({
     id: String(n), name: String(n), last_opened_at: `2026-01-0${n + 1}T10:00:00Z`,
   })));
-  const groups = quickGroups(items, [], i => i.id === '7', () => false);
-  assert.deepEqual(groups.map(g => g.items.map(i => i.id)), [['7'], ['6', '5', '4', '3', '2'], ['0', '1']]);
+  items[7].conn!.pinned = true;
+  const recent = recentIds(items);
+  const groups = directoryGroups(items, [], 'library', false, false, null);
+  assert.deepEqual(groups.map(g => g.items.map(i => i.id)), [['0', '1', '2', '3', '4', '5', '6', '7']]);
+  const sorted = directoryGroups(items, [], 'pinned', false, false, { column: 'name', descending: true });
+  assert.deepEqual(sorted[0].items.map(i => i.id), recent);
+  items[2].lastOpened = '2026-02-01T00:00:00Z';
+  assert.equal(recent[0], '7');
+  assert.equal(recentIds(items)[0], '2');
+});
+
+test('a fuzzy hit on a common folder cannot flood direct AMS results', () => {
+  const sections = [sec('root', 'Platform'), sec('service', 'Services', 'root')];
+  const rows = ['AMS Billing', 'London Billing'].map(name => fromConnection(conn({ id: name, name, section_id: 'service' })));
+  assert.deepEqual(rankItems(rows, { q: 'AMS', kind: 'all', section: null }, sections), [rows[0]]);
 });

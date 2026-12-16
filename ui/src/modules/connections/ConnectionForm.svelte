@@ -2,7 +2,6 @@
   import type { ConnectionKind as _CK, Environment as _Env } from '../../lib/api/types';
   export interface ConnectionPrefill { name?: string; kind?: _CK; host?: string; port?: number; user?: string; db?: string; environment?: _Env; tlsMode?: 'disabled' | 'preferred' | 'required'; source?: string; }
 </script>
-
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte';
   import PemField from './PemField.svelte';
@@ -26,8 +25,8 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { untrack } from 'svelte';
-
+  import { engineGlyph } from '../../lib/database/engineGlyph';
+  import { tick, untrack } from 'svelte';
   interface Props {
     existing: Connection | null;
     /** Optional initial values when creating a new connection (e.g. from AWS RDS). */
@@ -40,13 +39,11 @@
     ondiagnose?: (probe: { message: string; hint?: string | null; detail?: string | null }) => void;
   }
   let { existing, prefill = null, onclose, onsaved, ondiagnose, kinds = ['ssh', 'mysql', 'postgres', 'redis', 'mongodb', 'clickhouse', 'custom'] }: Props = $props();
-
   // Display names for the kind chips / toasts (the raw enum is lowercase).
   const kindLabels: Record<ConnectionKind, string> = {
     ssh: 'SSH', mysql: 'MySQL', postgres: 'PostgreSQL', redis: 'Redis',
     mongodb: 'MongoDB', clickhouse: 'ClickHouse', custom: 'Custom',
   };
-
   // Which kinds support the db field
   const hasDatabaseField = new Set<ConnectionKind>(['mysql', 'postgres', 'clickhouse', 'redis', 'mongodb']);
   // Which kinds need host/port/user (not mongodb / custom)
@@ -56,12 +53,10 @@
   // Kinds whose terminal client can run ON a jump host (`params.jump`). MongoDB
   // and Custom terminals ignore it, so they don't offer the toggle.
   const jumpKinds = new Set<ConnectionKind>(['mysql', 'postgres', 'redis', 'clickhouse']);
-
   // svelte-ignore state_referenced_locally
   let name = $state(existing?.name ?? prefill?.name ?? '');
   // svelte-ignore state_referenced_locally
   let kind: ConnectionKind = $state(existing?.kind ?? (prefill?.kind && kinds.includes(prefill.kind) ? prefill.kind : undefined) ?? kinds[0] ?? 'ssh');
-
   // Initialise individual fields from existing params (or prefill) so they survive kind switches.
   // svelte-ignore state_referenced_locally
   let fHost       = $state((existing?.params?.host        as string)  ?? prefill?.host ?? '');
@@ -89,7 +84,6 @@
   let busy         = $state(false);
   let saveError    = $state<string | null>(null);
   let fieldErrors  = $state<Record<string, string>>({});
-
   // ── Environment + write guardrail ──────────────────────────────────────────
   // `prod` connections (and any read-only profile) refuse writes/DDL in the DB
   // Explorer unless the user types a confirmation — see the database module.
@@ -97,7 +91,6 @@
   let environment = $state<Environment>(existing?.environment ?? prefill?.environment ?? 'dev');
   // svelte-ignore state_referenced_locally
   let readOnly = $state(existing?.read_only ?? false);
-
   // ── TLS + SSH-tunnel (DB engines) ──────────────────────────────────────────
   // These write structured objects into params.tls / params.ssh for the four DB
   // kinds, on top of the existing flat jump/identity_file fields (left intact).
@@ -109,7 +102,6 @@
   const existingTls = (existing?.params?.tls as Record<string, unknown> | undefined) ?? undefined;
   // svelte-ignore state_referenced_locally
   const existingSsh = (existing?.params?.ssh as Record<string, unknown> | undefined) ?? undefined;
-
   // svelte-ignore state_referenced_locally
   let tlsMode = $state<TlsMode>(((existingTls?.mode as TlsMode) ?? (existing?.params?.secure === true ? 'required' : (prefill?.tlsMode ?? 'disabled'))));
   // svelte-ignore state_referenced_locally
@@ -122,7 +114,6 @@
   let tlsClientKey = $state((existingTls?.client_key as string) ?? '');
   // svelte-ignore state_referenced_locally
   let tlsServerName = $state((existingTls?.server_name as string) ?? '');
-
   // svelte-ignore state_referenced_locally
   let tunnelOpen = $state(!!existingSsh);
   // svelte-ignore state_referenced_locally
@@ -135,7 +126,6 @@
   let tunIdentity = $state((existingSsh?.identity_file as string) ?? '');
   // svelte-ignore state_referenced_locally
   let tunJump = $state((existingSsh?.proxy_jump as string) ?? '');
-
   // Section assignment (workspace connections only). `''` = ungrouped.
   // svelte-ignore state_referenced_locally
   let sectionId = $state<string>(existing?.section_id ?? '');
@@ -146,12 +136,10 @@
   // Global (root-managed) connections are not assignable to a workspace section.
   // svelte-ignore state_referenced_locally
   const isGlobal = existing != null && existing.workspace_id === null;
-
   $effect(() => {
     if (!ws.currentId || isGlobal) return;
     void connectionList.ensure();
   });
-
   // Flatten the section tree into indented <option>s ("Platform / AWS").
   function buildOptions(parentId: string | null, depth: number): { id: string; label: string }[] {
     return sections
@@ -163,7 +151,6 @@
       ]);
   }
   const sectionOptions = $derived(buildOptions(null, 0));
-
   async function createSection(): Promise<void> {
     const nm = newSectionName.trim();
     if (!nm || !ws.currentId) return;
@@ -180,7 +167,6 @@
       toastError('Couldn’t create section', e);
     }
   }
-
   // SSH toggle: ON by default for 'ssh' kind, OFF for others.
   // When editing, turn it on if jump or identity_file is already set.
   // svelte-ignore state_referenced_locally
@@ -188,10 +174,8 @@
     kind === 'ssh' ||
     !!(existing?.params?.jump || existing?.params?.identity_file)
   );
-
   // File picker state
   let showFilePicker = $state(false);
-
   function setKind(k: ConnectionKind): void {
     // A test outcome belongs to the kind it probed — don't leave a stale ✓/✗.
     if (k !== kind) testResult = null;
@@ -204,7 +188,6 @@
       sshEnabled = false;
     }
   }
-
   function buildParams(): Record<string, unknown> {
     const p: Record<string, unknown> = existing?.kind === kind ? { ...existing.params } : {};
     // Preserve fields this form does not own (custom placeholders, driver
@@ -214,7 +197,6 @@
     for (const key of ['jump', 'identity_file']) delete p[key];
     if (tzKinds.has(kind)) delete p.timezone;
     if (tlsKinds.has(kind)) { delete p.tls; delete p.ssh; if (tlsMode === 'disabled') delete p.secure; }
-
     if (kind === 'mongodb') {
       if (fConnString) p['conn_string'] = fConnString;
     } else if (kind === 'custom') {
@@ -225,7 +207,6 @@
       if (fUser)                       p['user'] = fUser;
       if (hasDatabaseField.has(kind) && fDb) p['db'] = fDb;
     }
-
     // Session time zone (default UTC) for engines that honor it.
     if (tzKinds.has(kind)) {
       const tz = fTimezone.trim();
@@ -438,9 +419,15 @@
       if (seq === testSeq) testing = false;
     }
     if (seq === testSeq && formSig !== testedSig) testResult = null;
-    if (seq === testSeq && testResult && (!testResult.ok || testResult.warn)) queueMicrotask(() => testPanel?.scrollIntoView({ block: 'nearest' }));
+    if (seq === testSeq && testResult) queueMicrotask(() => testPanel?.scrollIntoView({ block: 'nearest' }));
   }
 
+  let formBody: HTMLDivElement;
+  async function focusInvalid() {
+    if (fieldErrors.tunnel) moreOpen = true;
+    await tick();
+    formBody?.querySelector<HTMLElement>('[aria-invalid=true], .ssh-section:has(.field-error) input')?.focus();
+  }
   async function save(): Promise<void> {
     if (busy || (!existing && !auth.isRoot) || name.trim() === '') return;
     if (tunnelMissingHost) {
@@ -448,6 +435,7 @@
       saveError = 'Enter an SSH tunnel host or turn off SSH tunnel before saving.';
       fieldErrors = { tunnel: saveError };
       announce(saveError, { assertive: true });
+      await focusInvalid();
       return;
     }
     busy = true;
@@ -473,6 +461,7 @@
       const msg = loadErrorText(e);
       saveError = msg;
       fieldErrors = mapSaveError(msg);
+      await focusInvalid();
       announce(msg, { assertive: true });
       toastError('Couldn’t save the connection', e);
     } finally {
@@ -484,7 +473,7 @@
 <svelte:window onkeydown={onFormKeydown} />
 
 <Modal title={existing ? `Edit ${existing.name}` : 'New connection'} width={500} dirty={dirtySig !== openedSig} {onclose}>
-  <div class="cf-body">
+  <div class="cf-body" bind:this={formBody}>
   {#if step === 'pick'}
     <!-- Step 1: paste a URI (the fastest path) or pick a kind. -->
     <div class="field">
@@ -510,7 +499,7 @@
       <span class="group-label" id="cf-pick-label">…or pick a kind</span>
       <div class="kind-tiles" role="group" aria-labelledby="cf-pick-label">
         {#each kinds as k (k)}
-          <button class="kind-tile" onclick={() => pickKind(k)}>{kindLabels[k]}</button>
+          <button class="kind-tile" onclick={() => pickKind(k)}><Icon name={engineGlyph(k)} size={16} />{kindLabels[k]}</button>
         {/each}
       </div>
     </div>
@@ -528,9 +517,9 @@
       class="input"
       bind:value={name}
       placeholder="e.g. orders staging"
-      aria-invalid={fieldErrors.name ? 'true' : undefined}
+      aria-describedby={fieldErrors.name ? 'cf-name-error' : undefined} aria-invalid={fieldErrors.name ? 'true' : undefined}
     />
-    {#if fieldErrors.name}<p class="field-error">{fieldErrors.name}</p>{/if}
+    {#if fieldErrors.name}<p id="cf-name-error" class="field-error">{fieldErrors.name}</p>{/if}
   </div>
 
   {#if !auth.isRoot}<p class="hint">Owner manages credentials, native connection settings and environment.</p>{/if}
@@ -592,9 +581,9 @@
         bind:value={fConnString}
         placeholder="mongodb://host:27017/db"
         spellcheck="false"
-        aria-invalid={fieldErrors.connString ? 'true' : undefined}
+        aria-describedby={fieldErrors.connString ? 'cf-connString-error' : undefined} aria-invalid={fieldErrors.connString ? 'true' : undefined}
       />
-      {#if fieldErrors.connString}<p class="field-error">{fieldErrors.connString}</p>{/if}
+      {#if fieldErrors.connString}<p id="cf-connString-error" class="field-error">{fieldErrors.connString}</p>{/if}
     </div>
 
   <!-- Custom: command template only -->
@@ -607,9 +596,9 @@
         bind:value={fTemplate}
         placeholder="psql -h {'{host}'} -U {'{user}'} {'{db}'}   ({'{secret}'} available)"
         spellcheck="false"
-        aria-invalid={fieldErrors.template ? 'true' : undefined}
+        aria-describedby={fieldErrors.template ? 'cf-template-error' : undefined} aria-invalid={fieldErrors.template ? 'true' : undefined}
       />
-      {#if fieldErrors.template}<p class="field-error">{fieldErrors.template}</p>{/if}
+      {#if fieldErrors.template}<p id="cf-template-error" class="field-error">{fieldErrors.template}</p>{/if}
     </div>
 
   <!-- All other kinds: host / port / user / db -->
@@ -623,9 +612,9 @@
         onpaste={onHostPaste}
         placeholder={kind === 'ssh' ? 'server.example.com' : 'db.internal (or paste a URI)'}
         spellcheck="false"
-        aria-invalid={fieldErrors.host ? 'true' : undefined}
+        aria-describedby={fieldErrors.host ? 'cf-host-error' : undefined} aria-invalid={fieldErrors.host ? 'true' : undefined}
       />
-      {#if fieldErrors.host}<p class="field-error">{fieldErrors.host}</p>{/if}
+      {#if fieldErrors.host}<p id="cf-host-error" class="field-error">{fieldErrors.host}</p>{/if}
     </div>
 
     <div class="field-row">
@@ -637,9 +626,9 @@
           type="number"
           bind:value={fPort}
           placeholder={kind === 'ssh' ? '22' : kind === 'redis' ? '6379' : kind === 'clickhouse' ? '8123' : kind === 'postgres' ? '5432' : '3306'}
-          aria-invalid={fieldErrors.port ? 'true' : undefined}
+          aria-describedby={fieldErrors.port ? 'cf-port-error' : undefined} aria-invalid={fieldErrors.port ? 'true' : undefined}
         />
-        {#if fieldErrors.port}<p class="field-error">{fieldErrors.port}</p>{/if}
+        {#if fieldErrors.port}<p id="cf-port-error" class="field-error">{fieldErrors.port}</p>{/if}
         {#if kind === 'clickhouse'}
           <span class="hint">HTTP: 8123 (plain, default when empty) or 8443 (TLS). Native TCP: 9000 (plain) or 9440 (TLS) — protocol is detected from the port.</span>
         {/if}
@@ -921,15 +910,23 @@
   {/if}
 
 
-  <!-- Test outcome: the full message (wrapping, selectable) plus what to fix.
-       The footer chip only summarises it — and the chip is the ONE live
-       region, so this panel is plain content (no second announcement). -->
-  {#if testResult && (!testResult.ok || testResult.hint || testResult.warn)}
+  {#if auth.isRoot && hasHostFields.has(kind) && /^[a-z0-9._:[\]-]+$/i.test(fHost)}
+    <div class="destination"><EnvBadge env={environment} readOnly={readOnly} />
+      <code dir="ltr">{fHost}{fPort ? ':' + fPort : ''}{hasDatabaseField.has(kind) && fDb ? ' / ' + fDb : ''}</code>
+      {#if tlsKinds.has(kind) && tunnelOpen}<span>via SSH</span>{/if}
+    </div>
+  {/if}
+  <!-- Keep one live region mounted through testing, failure, edits and retry. -->
+  <div class="test-result" role="status">
+  {#if testing}<span class="sr-only">Testing…</span>{/if}
+  {#if testResult}
     <div class="test-panel {testResult.ok ? 'ok' : 'err'}" bind:this={testPanel}>
       <div class="test-panel-head">
         <Icon name={testResult.ok ? 'check' : 'x'} size={12} />
         <span>{testResult.ok ? 'Connected' : 'Test failed'}</span>
+        {#if testResult.ok && testResult.latencyMs != null}<Badge tone="ok" label={`${Math.round(testResult.latencyMs)} ms`} />{/if}
       </div>
+      {#if testResult.ok && testResult.detail !== 'Connected'}<p>{testResult.detail}</p>{/if}
       {#if !testResult.ok}<p class="test-panel-msg mono">{testResult.detail}</p>{/if}
       {#if testResult.hint}<p class="test-panel-hint"><strong>What to check:</strong> {testResult.hint}</p>{/if}
       {#if testResult.warn}<p class="test-panel-warn">{testResult.warn}</p>{/if}
@@ -937,28 +934,13 @@
     </div>
   {/if}
 
+  </div>
   {#if saveError && Object.keys(fieldErrors).length === 0}
     <p class="field-error save-err">{saveError}</p>
   {/if}
   </div>
 
   {#snippet footer()}
-    <!-- Always mounted: a live region inserted together with its text is
-         usually silent in VoiceOver/WebKit, so this one stays in the DOM and
-         its text changes in place (Testing… → Connected / Test failed: …). -->
-    <span class="test-result {testResult ? (testResult.ok ? 'ok' : 'err') : ''}" title={testResult?.detail} role="status">
-      {#if testing}
-        <span class="sr-only">Testing…</span>
-      {:else if testResult}
-        <Icon name={testResult.ok ? 'check' : 'x'} size={12} />
-        {#if testResult.ok}
-          <span>{testResult.detail}</span>
-          {#if testResult.latencyMs != null}
-            <Badge tone="ok" label={`${Math.round(testResult.latencyMs)} ms`} />
-          {/if}
-        {:else}Test failed<span class="sr-only">: {testResult.detail}</span><span aria-hidden="true"> — see details above</span>{/if}
-      {/if}
-    </span>
     <button class="btn" onclick={onclose}>Cancel</button>
     {#if step === 'fields'}
     {#if testableKinds.has(kind)}
@@ -996,13 +978,15 @@
 
 <style>
   .native-fields { border:0; padding:0; margin:0; min-width:0; }
+  .destination { display: flex; flex-wrap: wrap; gap: var(--sp-4); align-items: center; font-size: var(--fs-s); overflow-wrap: anywhere; }
   .kind-tiles {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
     gap: var(--sp-2);
   }
   .kind-tile {
-    min-block-size: var(--hit-min);
+    display: flex; align-items: center; gap: var(--sp-4);
+    min-block-size: max(44px, var(--hit-min));
     padding: var(--sp-3) var(--sp-4);
     border: 1px solid var(--border);
     border-radius: var(--radius-m);
@@ -1165,27 +1149,6 @@
     gap: 6px;
     align-items: center;
     margin-bottom: 8px;
-  }
-  /* Inline unsaved-config test outcome (footer, before the buttons). */
-  .test-result {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--sp-1);
-    font-size: var(--fs-s);
-    max-width: 280px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    margin-inline-end: auto;
-  }
-  .test-result :global(svg) {
-    vertical-align: -2px;
-  }
-  .test-result.ok {
-    color: var(--success);
-  }
-  .test-result.err {
-    color: var(--danger);
   }
   .test-panel {
     margin-top: 12px;

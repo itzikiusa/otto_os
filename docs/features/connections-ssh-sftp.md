@@ -3,14 +3,19 @@
 A **Connection** is a saved, reusable profile for reaching a remote endpoint —
 an SSH host, a MySQL / PostgreSQL / Redis / MongoDB / ClickHouse server, or any
 custom CLI. **Connections** opens the saved library at `#/connections`.
-The list groups profiles and Kafka clusters by section. Use search or **Filter**
-to narrow the list by kind or section. Compact view is the default. Turn off
-**⋯ → Compact view** for more space between rows on this device.
+The list groups profiles and Kafka clusters by section. Press **/** to search.
+Use **Filter** for kind or section. The environment buttons match the saved
+environment, even when the name or host mentions another environment.
+Choose **⋯ → Compact view** to fit
+more rows on this device. **⋯ → Customize view** lets you pin toolbar actions
+and set the default filter.
 
 ### Distinguishing saved targets
 
-When two entries share a name, check the extra text next to it. The library
-and database tabs show the host for matching SSH and database names. Kafka
+The library always leads with the saved name. Check the destination and
+environment before opening. For a database behind an SSH tunnel, **via**
+identifies the gateway. When two entries share a name, open sessions and
+database tabs can add the destination after the name. Kafka
 and CI show the environment or provider. API environments can show the
 workspace, AWS accounts the region and Kubernetes clusters the context.
 When those labels also match, Otto adds part of the saved identifier.
@@ -25,23 +30,29 @@ On a narrow screen, use **Choose connection** to see those tabs.
 
 Click or tap a row once to open it. Choose the info button or **⋯ → Show details**
 to inspect the target, environment and last check without starting a connection.
-Pinned targets stay first. The five most recently opened unpinned profiles
-follow. **Sort by name** returns them to their sections.
+Select a column heading to sort within sections. On smaller screens, use
+**Filter → Sort by**. **Pinned** and **Recent** keep the folder path visible.
+Choose **Show in folder** in Details to reveal the original profile in the library.
 
 A database opens in the workbench. SSH and custom profiles start a terminal,
 and Kafka clusters open the broker view.
 
 Press **/** or type in **Search connections** and use ↑ or ↓ to highlight a match.
-Choose **Details** on the highlighted search result
+Direct matches take priority. Otto tries fuzzy matches if none match directly.
+Choose **Details** or press **Option+Enter** on the highlighted search result
 to inspect it without starting a session. Closing the sheet keeps the match selected.
 Check the target under the search field before pressing Enter to open it.
 Esc clears the text. Returning with Back can restore the highlighted preview
 without changing the workbench target. If you switched workbench tabs, the
 newly active tab takes priority when you return.
 
-Choose **All connections** to return from the workbench. **Open sessions**
-shows the active target as **Current** and marks query drafts with **Draft**.
-Choose a session to resume it. Use its **⋯** menu for actions on that tab,
+On desktop, hover over a database tab to see the engine and host. The **×**
+beside the tab name closes that connection. Closing the last tab returns to
+the library. Choose **All connections** to return without closing any tabs.
+Choose **Open** beside the session count in the library or desktop workbench.
+Search by name, engine or host, or type **draft** to find unfinished queries.
+The list shows the active target as **Current** and marks query drafts with **Draft**.
+Click a session or use ↑ or ↓ and Enter to resume it. Use its **⋯** menu for actions on that tab,
 or **Manage** for actions across sessions.
 
 Opening an authorized SSH/custom profile drops you into a **live terminal session**
@@ -67,7 +78,7 @@ download/upload read and write *your* real local disk.
 
 | Concern | Location |
 |---|---|
-| Saved connections and open sessions | `ui/src/modules/connections/ConnectionsPage.svelte`, `ui/src/modules/connections/OpenSessionsStrip.svelte` |
+| Saved connections and open sessions | `ui/src/modules/connections/ConnectionsPage.svelte`, `ui/src/lib/database/SessionSwitcher.svelte` |
 | Workbench | `ui/src/modules/database/DatabasePage.svelte` |
 | Create / edit form (all kinds) | `ui/src/modules/connections/ConnectionForm.svelte` |
 | SFTP browser UI | `ui/src/modules/connections/SftpBrowser.svelte` |
@@ -270,15 +281,15 @@ the form's *unsaved* values: DB kinds through `POST /connections/unsaved/db/test
 (driver path), SSH through `POST /connections/unsaved/test` (the same `ssh …
 exit` probe; root only, nothing persisted, no Keychain read). A failure opens a
 panel at the end of the form with the full message, the hint and any key
-permission warning; the footer chip only summarises it. Editing any field clears
+permission warning. Editing any field clears
 a stale result.
 
 ### Pinning & recency
 
-Use **Pin** in the details pane or **⋯ → Pin to top** on a row. Pinned
-connections appear once at the top of the library. **Unpin** returns a row to
-its original section. Section filters still include pinned profiles. Search
-keeps the best match first.
+Use **Pin** in the details pane or **⋯ → Pin connection** on a row.
+The profile stays in its section and also appears in **Pinned**. **Recent**
+sorts by last use by default. Returning from the workbench preserves your
+position. Reopening **Recent** refreshes the list and keeps your chosen sort.
 
 A saved profile pin is shared with everyone who sees that connection. It uses
 `PATCH /connections/{id}/pin` with `{pinned: bool}` and requires edit access.

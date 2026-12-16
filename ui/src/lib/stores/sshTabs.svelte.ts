@@ -18,7 +18,7 @@ class SshTabs {
   }
 
   liveness(sessionId: string): SshLiveness | undefined {
-    return this.live.get(sessionId);
+    return workbenchOpenState.sshStatus(sessionId);
   }
 
   /** The Terminal's `onstatus` (a status frame, or its exit). */

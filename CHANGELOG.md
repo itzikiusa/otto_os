@@ -5,6 +5,14 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.8.1
+
+#### 0.8.1-rc.1
+
+- **Connections** now has a sortable library, separate Pinned and Recent views, exact environment filters and a searchable list of open sessions. Find unsaved drafts even when their profiles are filtered out.
+- **Saved names stay first.** Destinations and SSH gateways appear separately. Inspect a profile without starting a database connection.
+- **Closing the last database tab** keeps the close button in place, protects unsaved work and returns you to Connections.
+
 ### What's new in 0.8.0
 
 - **Major end-to-end performance overhaul.** Faster across every core workflow:

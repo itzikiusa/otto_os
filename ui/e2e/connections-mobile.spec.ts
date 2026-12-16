@@ -139,7 +139,7 @@ test.describe('connections list — responsive', () => {
     await gotoPage(page);
     const small = await page.evaluate(() =>
       [...document.querySelectorAll<HTMLElement>('.page-body button, .page-body input, .page-header-bar button')]
-        .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.height < 43.5; })
+        .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (r.height < 43.5 || r.width < 43.5); })
         .map((el) => (el.getAttribute('aria-label') ?? el.textContent ?? el.tagName).trim().slice(0, 30)),
     );
     expect(small).toEqual([]);
@@ -177,10 +177,10 @@ test.describe('connections list — responsive', () => {
     await expect(page.getByRole('button', { name: 'Edit the query' })).toBeVisible();
     // …down to the bottom bar (only the row count line under them), not a
     // block that stops halfway with the rest of the screen empty.
-    const [res, body] = await Promise.all([page.locator('.qe-results').boundingBox(), page.locator('.page-body').boundingBox()]);
+    const [res, body] = await Promise.all([page.locator('.qe-results').boundingBox(), page.locator('.db-root .page-body').boundingBox()]);
     expect(body!.y + body!.height - (res!.y + res!.height)).toBeLessThan(40);
     // No keyboard hints on touch: not on Run, not in the menus.
-    await expect(page.getByTestId('page-header')).not.toContainText('⌘', { useInnerText: true });
+    await expect(page.locator('.db-root').getByTestId('page-header')).not.toContainText('⌘', { useInnerText: true });
     // The results toolbar keeps the view switch and the filter; the rest is in
     // its one ⋯ — every control finger-sized.
     const bar = page.locator('.grid-toolbar');
