@@ -173,6 +173,9 @@ test('a missing run retains the filtered queue, second page, focus and reading p
   await expect(search).toHaveValue('file');
   await expect(page.getByTestId('wf-runs-filter-workflow')).toHaveAttribute('aria-pressed', 'true');
   await page.getByTestId('nav-ws-switcher').filter({ visible: true }).click();
+  // The switcher mounts asynchronously. With more than twelve workspaces
+  // the target can be outside the first page and requires the filter.
+  await expect(page.getByRole('menu', { name: 'Context menu' })).toBeVisible();
   const filter = page.getByPlaceholder('Switch workspace…');
   if (await filter.isVisible()) await filter.fill(otherWorkspace);
   await page.getByText(otherWorkspace, { exact: true }).click();
