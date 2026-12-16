@@ -214,9 +214,15 @@ class Recorder {
     return true;
   }
 
+  // A console can stay mounted behind Workflows. Returning to it is a
+  // visit, and background changes while it is hidden are not actions.
+  private visibleBuild() {
+    return router.module === 'ci' ? taskTargets.ci?.(this.workspace) ?? null : null;
+  }
+
   private sampleBuild(): void {
     if (this.state !== 'recording' || this.outOfScope()) return;
-    const link = taskTargets.ci?.(this.workspace) ?? null;
+    const link = this.visibleBuild();
     const key = link ? JSON.stringify([link.controller, link.job, link.number]) : null;
     if (key === this.lastBuild) return;
     this.lastBuild = key;
@@ -248,7 +254,7 @@ class Recorder {
     this.detach();
     // The state on screen when recording (re)starts is not an action.
     this.primed = false;
-    const link = taskTargets.ci?.(this.workspace) ?? null;
+    const link = this.visibleBuild();
     this.lastBuild = link ? JSON.stringify([link.controller, link.job, link.number]) : null;
     const stopEffects = $effect.root(() => {
       $effect(() => {

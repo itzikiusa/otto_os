@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chartTicks } from '../src/modules/usage/chartTicks.ts';
 import { componentFunctions } from './componentFunctions.ts';
 
 for (const [file, name, width] of [
@@ -20,3 +21,14 @@ for (const [file, name, width] of [
     }
   });
 }
+
+test('chart scales keep the peak in range with distinct labels for sparse windows', () => {
+  assert.deepEqual(chartTicks(30.69, true), [0, 8, 16, 24, 32]);
+  assert.deepEqual(chartTicks(0.004, true), [0, 0.01]);
+  assert.deepEqual(chartTicks(1, false), [0, 1]);
+  for (const peak of [0, 0.11, 3, 25, 98, 50_000_000]) {
+    const ticks = chartTicks(peak, true);
+    assert.ok(ticks.at(-1)! >= peak && ticks.length <= 5);
+    assert.equal(new Set(ticks.map(t => t.toFixed(2))).size, ticks.length);
+  }
+});

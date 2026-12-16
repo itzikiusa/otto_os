@@ -13,10 +13,16 @@
   import { usage } from '../../lib/api/usage.svelte';
   import { buildReportHtml, reportFileName, reportSessionName, tokenCells, TOKEN_HEADERS } from './reportHtml';
   import { outageTime } from './usageHealth';
-  import { scrollFocus } from './scrollFocus';
+  import { scrollFocus, focusSection } from './scrollFocus';
   import CcusagePanel from './CcusagePanel.svelte';
 
   let { admin }: { admin: boolean } = $props();
+
+  const sections = { daily: 'Daily', monthly: 'Monthly', model: 'By model', session: 'By session' };
+  function jump(id: string) {
+    const heading = document.getElementById('usage-report-' + id);
+    if (heading) focusSection(heading);
+  }
 
   const SESSION_PAGE = 100;
   /** One report page. The overview's Session tab can fetch further pages. */
@@ -123,9 +129,16 @@
   {:else if report.totals.total_tokens === 0 && report.daily.length === 0}
     <EmptyState icon="chart" title="No usage in this window" body={admin && usage.ottoOnly ? 'Choose a longer window or turn off Otto sessions only in More actions.' : 'Choose a longer window.'} />
   {:else}
-    {#snippet tokenTable(id: string, caption: string, lead: string[], rows: TableRow[], total?: string[])}
+    <nav aria-label="Report sections">
+      {#each Object.entries(sections) as [id, caption] (id)}
+        <button class="btn small" onclick={() => jump(id)}>{caption}</button>
+      {/each}
+    </nav>
+
+    {#snippet tokenTable(id: keyof typeof sections, lead: string[], rows: TableRow[], total?: string[])}
+      {@const caption = sections[id]}
       <section class="panel card" aria-labelledby="usage-report-{id}">
-        <h3 id="usage-report-{id}">{caption}</h3>
+        <h3 tabindex="-1" id="usage-report-{id}">{caption}</h3>
         {#if rows.length === 0}
           <p class="dim small">No usage in this window.</p>
         {:else}
@@ -140,7 +153,7 @@
               <tbody>
                 {#each rows as row (row.key)}
                   <tr>
-                    {#each row.lead as c, i (i)}<td class:lead-cell={i === 0}>{c}</td>{/each}
+                    {#each row.lead as c, i (i)}<td title={c} class:lead-cell={i === 0}>{c}</td>{/each}
                     {#each row.cells as c, i (i)}<td class="num" class:dim={i === 5} class:strong={i === 4}>{c}</td>{/each}
                   </tr>
                 {/each}
@@ -159,13 +172,13 @@
       </section>
     {/snippet}
 
-    {@render tokenTable('daily', 'Daily', ['Date'], dailyRows, totalCells)}
-    {@render tokenTable('monthly', 'Monthly', ['Month'], monthlyRows, totalCells)}
-    {@render tokenTable('model', 'By model', ['Model', 'Provider'], modelRows, totalCells)}
+    {@render tokenTable('daily', ['Date'], dailyRows, totalCells)}
+    {@render tokenTable('monthly', ['Month'], monthlyRows, totalCells)}
+    {@render tokenTable('model', ['Model', 'Provider'], modelRows, totalCells)}
     {#if report.models.length > MODEL_CAP}
       <p class="dim small" data-testid="usage-report-models-more">{report.models.length - MODEL_CAP} smaller models are in the total · Download HTML lists every one</p>
     {/if}
-    {@render tokenTable('session', 'By session', ['Session', 'Workspace', 'Model', 'Last active'], sessionRows)}
+    {@render tokenTable('session', ['Session', 'Workspace', 'Model', 'Last active'], sessionRows)}
     {#if hasMoreSessions}
       <div class="more">
         <button class="btn small" disabled={usage.reportLoading} onclick={() => void showMore()}>
@@ -196,6 +209,14 @@
     flex-wrap: wrap;
     gap: 8px;
   }
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-3);
+  }
+  @media (pointer: coarse) {
+    nav button { min-block-size: 44px; }
+  }
   .panel {
     padding: 14px 16px;
     min-width: 0;
@@ -207,7 +228,8 @@
     color: var(--text);
   }
   .tbl-scroll {
-    overflow-x: auto;
+    overflow: auto;
+    max-block-size: min(60dvh, 480px);
     max-width: 100%;
     border-radius: var(--radius-s);
   }
@@ -217,7 +239,7 @@
   }
   table {
     width: 100%;
-    border-collapse: collapse;
+    border-spacing: 0;
     font-size: var(--fs-s);
     font-variant-numeric: tabular-nums;
   }
@@ -229,6 +251,10 @@
     white-space: nowrap;
   }
   thead th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
+    background: var(--surface);
     font-size: var(--fs-xs);
     font-weight: 600;
     color: var(--text-dim);
@@ -243,12 +269,19 @@
   .num {
     text-align: end;
   }
+  tr > :first-child {
+    position: sticky;
+    inset-inline-start: 0;
+    background: var(--surface);
+  }
+  thead th:first-child { z-index: 2; }
   .lead-cell {
     color: var(--text);
-    max-width: 280px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    max-inline-size: min(280px, 36vw);
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
+  tbody tr:hover > td { background: color-mix(in srgb, var(--surface), var(--text) 6%); }
   .strong {
     font-weight: 600;
     color: var(--text);

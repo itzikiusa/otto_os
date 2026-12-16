@@ -57,7 +57,7 @@
     {#snippet context()}<span class="ctx ellipsis" dir="auto" title={originIds(run.origin) || undefined} data-testid="wf-run-row-context">{runContext(run)}</span>{/snippet}
     {#snippet line3()}
       <span class="l3-wrap">
-        <span class="ellipsis" dir="auto">{runLine3(run, now)}</span>
+        <span class="ellipsis" dir="auto">{runLine3(run, now, !!word)}</span>
         {#if progressPct !== null}
           <span class="run-bar" title={`${run.overview?.steps_done ?? 0} of ${run.overview?.steps_total ?? 0} steps done`}>
             <span class="run-bar-fill" style:inline-size={`${progressPct}%`}></span>
@@ -99,7 +99,7 @@
 
 <style>
   @media (max-width: 640px) { .run-row .extra-action { display: none; } }
-  .run-row { border-block-end: 1px solid var(--separator); }
+  .run-row { scroll-margin-block-start: var(--tools-height); border-block-end: 1px solid var(--separator); }
   .run-row :global(.tr-row) { border-radius: 0; }
   .run-row :global(.tr-row.selected) { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent-solid); }
   .run-row :global(.tr-row.selected .tr-title) { color: var(--accent-text); }

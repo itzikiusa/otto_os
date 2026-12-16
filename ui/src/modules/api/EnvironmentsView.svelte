@@ -27,6 +27,14 @@
   let { initialId = null }: Props = $props();
 
   const canEdit = $derived(apiClient.home.canEdit);
+  let search = $state('');
+  const searchable = $derived(apiClient.environments.length > 1 || !!search);
+  const filtered = $derived.by(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return apiClient.environments;
+    return apiClient.environments.filter(env => [environmentLabel(env), ...Object.keys(env.variables), ...env.secret_keys]
+      .some(label => label.toLowerCase().includes(q)));
+  });
   // svelte-ignore state_referenced_locally
   let selectedId = $state<Id | null>(initialId);
   // Phone: the list is the page until an environment is opened ("‹ Environments").
@@ -61,7 +69,9 @@
       });
       if (value === 'save') return save();
       if (value !== 'discard') return false;
-      dirty = false;
+      // The shell can keep this editor mounted after navigation. Do not
+      // let discarded values (including secrets) reappear on return.
+      seed(selected);
       return true;
     })().finally(() => { leavePending = null; });
     return leavePending;
@@ -94,6 +104,7 @@
 
   async function pick(env: ApiEnvironment): Promise<void> {
     if (env.id === selected?.id) {
+      selectedId = env.id;
       phoneOpen = true;
       return;
     }
@@ -103,9 +114,16 @@
     seed(env);
   }
 
+  function markDirty(): void {
+    // Active is only the initial fallback. Changing the send destination
+    // here or in another window must never reseed an in-progress draft.
+    selectedId = loadedFor;
+    dirty = true;
+  }
+
   function updateRow(i: number, patch: Partial<VarRow>): void {
     rows = rows.map((r, idx) => (idx === i ? { ...r, ...patch, ...(patch.value !== undefined ? { touched: true } : {}) } : r));
-    dirty = true;
+    markDirty();
     // Keep one empty row at the end so adding a variable is just typing.
     const last = rows[rows.length - 1];
     if (canEdit && last && (last.key !== '' || last.value !== '')) rows = [...rows, blankRow()];
@@ -113,7 +131,7 @@
   function removeRow(i: number, e?: Event): void {
     const list = e ? rowListOf(e, '.var-table') : null;
     rows = rows.filter((_, idx) => idx !== i);
-    dirty = true;
+    markDirty();
     if (canEdit && !rows.some((r) => r.key === '' && r.value === '')) rows = [...rows, blankRow()];
     void focusAfterRowRemoval(list, i, '.var-key');
   }
@@ -130,7 +148,7 @@
       if (!ok) return;
     }
     rows = rows.map((r, idx) => (idx === i ? { ...r, secret: !r.secret } : r));
-    dirty = true;
+    markDirty();
   }
 
   // Validate normalized duplicate keys across BOTH plain and secret rows (UX #80).
@@ -227,6 +245,8 @@
     // Creating another environment must not overwrite edits or a selection
     // made while its request was in flight.
     if (saved && !dirty && editorGeneration === generation && apiClient.wsId() === workspaceId) {
+      search = '';
+      phoneOpen = true;
       selectedId = saved.id;
       seed(saved);
     }
@@ -273,9 +293,21 @@
   legacy={{ w: 'api.envListW' }}
 >
   {#snippet list()}
+    {#snippet searchBox()}
+      <label class="input-group">
+        <Icon name="search" size={12} />
+        <input dir="auto" type="search" aria-label="Find an environment or variable name" placeholder="Environment or variable" bind:value={search}
+          onkeydown={e => {
+            if (!e.isComposing && !e.repeat && e.key === 'Enter' && filtered[0]) {
+              e.preventDefault(); void pick(filtered[0]);
+            }
+          }} />
+      </label>
+    {/snippet}
     <!-- A failed/in-flight load is not "No environments yet". -->
     <ListPane
-      count={apiClient.environments.length}
+      count={filtered.length}
+      searchRow={searchable ? searchBox : undefined}
       primary={canEdit ? { icon: 'plus', label: 'New environment', onclick: () => void create(), testid: 'api-new-environment' } : undefined}
       loading={apiClient.environments.length === 0 && apiClient.listsPending}
       error={apiClient.environments.length === 0 ? apiClient.envLoadError : null}
@@ -293,7 +325,10 @@
           onretry={() => void apiClient.loadAll()}
         />
       {/if}
-      {#each apiClient.environments as env (env.id)}
+      {#if search && !filtered.length}
+        <button class="btn small ghost" onclick={() => search = ''}>No matches. Clear search</button>
+      {/if}
+      {#each filtered as env (env.id)}
         <SideRow
           title={environmentLabel(env)}
           meta="{plural(varCount(env), 'variable')}{env.secret_keys.length ? ` · ${plural(env.secret_keys.length, 'secret')}` : ''}"
@@ -324,7 +359,7 @@
           <header class="ed-head">
             <div class="ed-title">
               <h2>{environmentLabel(selected)}</h2>
-              {#if selected.is_active}<span class="ed-status">Active: requests use these values</span>{/if}
+              <span class="ed-status">{selected.is_active ? 'Active for requests' : 'Inactive'}</span>
             </div>
             <div class="ed-actions">
               {#if !selected.is_active}
@@ -336,9 +371,8 @@
           </header>
 
           <p class="intro">
-            Reusable values such as a base URL or a token. Write <code>{'{{name}}'}</code> in a URL, header, body or auth
-            field and Otto fills in the value from the <strong>active</strong> environment when it sends. Secret values
-            live in the macOS Keychain: they’re never shown again, and only sent to hosts they were used with.
+            Use <code>{'{{name}}'}</code> in a URL, header, body or auth field. Otto uses the active environment when you send.
+            Lock a value to store it in the macOS Keychain and restrict it to its original hosts.
           </p>
 
           <div class="var-table">
@@ -395,7 +429,9 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
-    padding: 16px 20px 24px;
+    padding: 0 20px 24px;
+    background: var(--surface);
+    container-type: inline-size;
     min-height: 0;
     overflow-y: auto;
     flex: 1;
@@ -419,6 +455,12 @@
     min-width: 0;
   }
   .ed-head {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
+    background: var(--surface);
+    padding-block: 12px;
+    border-block-end: 1px solid var(--separator);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -434,7 +476,7 @@
   }
   h2 {
     margin: 0;
-    font-size: var(--fs-m);
+    font-size: var(--fs-l);
     font-weight: 600;
     min-inline-size: 0;
     overflow-wrap: anywhere;
@@ -448,10 +490,21 @@
     flex-direction: column;
     gap: 4px;
   }
+  @container (min-width: 481px) {
+    .var-table { border: 1px solid var(--border); border-radius: var(--radius-m); gap: 0; overflow: hidden; }
+    .var-table .vt-head { padding: 8px 0; background: var(--surface-2); }
+    .vt-head span:not(.vt-secret) { padding-inline: 10px; }
+    .var-row { border-block-start: 1px solid var(--separator); }
+    .var-row :is(.var-key, .var-val) { padding-inline: 10px; block-size: 36px; border: 0; border-radius: 0; background: transparent; }
+    .var-row .var-key { border-inline-end: 1px solid var(--separator); }
+    .var-row :is(.var-key, .var-val):focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+    .var-row .var-key.invalid { outline: 2px solid var(--danger); outline-offset: -2px; }
+    .var-table .vt-err { padding-inline: 10px; padding-block: 6px; }
+  }
   .vt-row {
     display: grid;
-    grid-template-columns: minmax(120px, 30%) minmax(0, 1fr) 52px 28px;
-    gap: 6px;
+    grid-template-columns: minmax(120px, 30%) minmax(0, 1fr) 52px 36px;
+    gap: 0;
     align-items: center;
   }
   .vt-head {
@@ -489,7 +542,15 @@
   }
   @media (max-width: 640px) {
     .envs {
-      padding: 12px 14px 24px;
+      padding: 0 14px 24px;
     }
   }
+  @container (max-width: 480px) {
+    .vt-row { grid-template-columns: minmax(0, 1fr) 44px 44px; gap: 4px; padding-block: 6px; border-block-start: 1px solid var(--separator); }
+    .vt-head { display: none; }
+    .var-val { grid-row: 2; grid-column: 1 / -1; }
+    .vt-row :is(input, button), .ed-actions button { min-block-size: 44px; }
+    .vt-row button, .ed-actions :global(.icon-btn) { min-inline-size: 44px; }
+  }
+  @media (max-height: 560px) { .ed-head { position: static; } }
 </style>

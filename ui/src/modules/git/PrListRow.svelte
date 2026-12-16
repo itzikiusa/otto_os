@@ -54,7 +54,7 @@
     tip="Open #{pr.number} · ⌘-click opens it in a background tab" statusTestid="pr-word" onclick={onrowclick} oncontextmenu={menu}>
     {#snippet context()}
       <span class="pr-num">#{pr.number}</span>
-      {#if stat}<span class="pr-stat" title="{stat.files} files · +{stat.add} −{stat.del}"><span class="add">+{compact(stat.add)}</span> <span class="del">−{compact(stat.del)}</span></span>{/if}
+      {#if stat && (stat.add || stat.del)}<span class="pr-stat" title="{stat.files} files · +{stat.add} −{stat.del}"><span class="add">+{compact(stat.add)}</span> <span class="del">−{compact(stat.del)}</span></span>{/if}
     {/snippet}
     {#snippet line3()}
       <span class="pr-branches mono" dir="ltr" title="{pr.source_branch} → {pr.target_branch}">{pr.source_branch} → {pr.target_branch}</span>
@@ -79,12 +79,22 @@
       contain-intrinsic-size: auto 56px;
     }
   }
+  .pr-row :global(.tr-l2) { block-size: auto; min-block-size: 22px; }
+  .pr-row :global(.tr-title) {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+  }
   .pr-row.picked :global(.tr-row) { --tr-tint: var(--accent-soft); }
   .pr-num { flex: none; font-variant-numeric: tabular-nums; }
   .pr-stat { flex: none; font-variant-numeric: tabular-nums; }
   .add { color: var(--success); }
   .del { color: var(--danger); }
   .pr-branches { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .pr-meta { flex: none; white-space: nowrap; }
+  .pr-meta { flex: none; max-inline-size: 55%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pr-check { margin: 0 var(--sp-2); inline-size: 14px; block-size: 14px; cursor: pointer; }
 </style>

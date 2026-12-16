@@ -66,7 +66,7 @@ Two storage layers cooperate:
 | **Metrics sampler** | `crates/otto-usage/src/metrics.rs` + `crates/otto-server/src/monitor.rs` | Host/process telemetry via `sysinfo`, sampled on a loop. |
 | **Budgets** | `crates/otto-server/src/budget/` (`BudgetGate`) + `crates/otto-usage/src/budget_dedup.rs` | Spend caps, status rows, the admission check, and de-duplicated crossing events. The `/usage/budgets` routes in `routes/usage.rs` are its HTTP faces. |
 | **HTTP routes** | `crates/otto-server/src/routes/usage.rs` | All `/usage/*` endpoints + `/ingest/usage`. |
-| **UI** | `ui/src/modules/usage/` (`UsagePage.svelte` frame, `UsageOverview.svelte`, `DailyChart.svelte`, `WhereItWent.svelte`, `UsageDetails.svelte`, `AttributionDrilldown.svelte`, `CostForecastChip.svelte`) | The dashboard shows tokens, daily peaks, remaining allowance per login, and a breakdown by provider, model, feature, session or work item. Select **Est. cost** to see API price estimates. Opening requests status, summary, limits and, for root, budgets. Provider caps can require a separate Otto-only history read. Attribution and system metrics load when opened. Report and Diagnostics are reached from ⋯ (Diagnostics also from the link at the bottom). |
+| **UI** | `ui/src/modules/usage/` (`UsagePage.svelte` frame, `UsageOverview.svelte`, `DailyChart.svelte`, `WhereItWent.svelte`, `UsageDetails.svelte`, `AttributionDrilldown.svelte`, `CostForecastChip.svelte`) | The dashboard shows tokens, daily peaks, remaining allowance per login, and a breakdown by provider, model, feature, session or work item. Select **Est. cost** to see API price estimates. Opening requests status, summary, limits and, for root, budgets. Provider caps can require a separate Otto-only history read. Attribution and system metrics load when opened. Open Report and Diagnostics from ⋯. On wider screens, use the Report button next to Est. cost. |
 
 The engine is started once at daemon boot
 (`UsageEngine::start(usage_config, data_dir)` in `crates/otto-server/src/boot/build.rs`) and
@@ -473,7 +473,10 @@ tooltip *"Estimated — model not in the rate table; priced at the Opus tier."*
   **Download HTML** fetch the full one once (`sessions_limit=1000&include=daily_models`)
   and write every table to one self-contained file (inline CSS, light/dark).
   The report includes up to 1,000 measured sessions. Its totals cover the full
-  window. For a longer list, use **Session** in the overview and load more history.
+  window. Jump to **Daily**, **Monthly**, **By model** or **By session**
+  with the section buttons. Column headings and row labels stay in place
+  when scrolling long tables. For a longer list, use **Session** in the
+  overview and load more history.
 - **Compare with ccusage** (root, opt-in, `POST /usage/ccusage-check {days}`):
   the daemon runs `npx --yes ccusage@20.0.26 daily --json --breakdown --since … --until …`
   only when a person clicks **Compare with ccusage** — never on its own. The
@@ -506,16 +509,22 @@ for less than a minute opens immediately. A manual refresh clears cached
 ranges. Signing out or changing accounts clears cached totals and limits.
 
 **Read the chart.** The overview starts with tokens. Tap **Peak** for the
-busiest date. Use the date picker or arrows to inspect individual days.
+busiest date. Use the date picker or arrows to compare a day with the previous
+one. Expand **Models on …** to see the day's contributors, ordered by the active
+metric. The list shows up to 50 matches. Search by model or provider on busy
+days. These figures use the recorded activity for that date. A session can
+span several dates, so its full total can be higher.
 **Est. cost** shows the API equivalent. A subscription can have different terms.
 
-**Find past work.** Select a provider or feature under **Where it went** to
-open its session history. Search by title, model, workspace, provider, account
-or date, for example `2026-12-03`. Provider charts group aliases by family.
+**Find past work.** Select the session count for the full window, or a
+provider or feature under **Where it went** for its session history. Combine
+words from a title, model, workspace, provider, account or date, for example
+`Harbor Codex 2026-12-03`. Provider charts group aliases by family.
 The session provider filter also lists configured aliases when available.
 Choose **Codex** and filter by a named account to separate two logins.
-Only the owner sees that account label. In **Model**, choose a provider to
-filter both the chart and the table. The chart follows **Tokens** or **Est. cost**.
+Only the owner sees that account label. In **Model**, choose a provider and
+search across all model names to filter both the chart and the table. **Export**
+saves every matching model, including those below the first 50 rows.
 
 **Sessions without token data.** Click this count to see Otto agents and
 Threads active during the window without recorded tokens or spend. This works
@@ -529,8 +538,10 @@ When all sessions lack readings, Usage opens the history directly.
 measured sessions. A filter, **Show more history** or opening **Session**
 when there are sessions without readings requests up to 1,000 measured
 sessions by token volume and up to 1,000 other sessions by recent activity.
-The table shows the loaded rows in order of latest activity. Choose **Load
-more history** for the next page. Filters and the session CSV apply to the
+The table starts with latest activity. Choose **Most tokens** or, under
+**Est. cost**, **Highest cost** to rank the loaded sessions. **Fallback rate**
+marks estimates that use a substitute price. Choose **Load more history** for
+the next page. Filters and the session CSV apply to the
 loaded rows. The summary JSON includes only the top 50 measured sessions.
 The headline always covers the entire window.
 

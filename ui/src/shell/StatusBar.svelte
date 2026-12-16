@@ -9,8 +9,10 @@
   // machine load · network listener · clock · Side panel toggle.
   import Icon from '../lib/components/Icon.svelte';
   import { copyText } from '../lib/clipboard';
+  import { announceShown } from '../lib/announce.svelte';
   import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
   import { toasts } from '../lib/toast.svelte';
+  import { barStore } from '../lib/stores/bar.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
   import { agentRunsWorking } from '../lib/stores/agentRunsWorking.svelte';
   import { auth } from '../lib/stores/auth.svelte';
@@ -30,7 +32,8 @@
   import { triage } from './triage.svelte';
   import './sidePanelBadges.svelte'; // registers the Side panel's live badges (sidePanelChrome.badges)
 
-  const live = $derived(events.state === 'connected');
+  let { restart, onprobe }: { restart?: 'pending' | 'failed'; onprobe?: () => void } = $props();
+  const live = $derived(!restart && events.state === 'connected');
 
   $effect(() => {
     daemonStatus.ensureSecrets(auth.me?.id, auth.isRoot);
@@ -106,9 +109,9 @@
 </script>
 
 <!-- A page may trim the bar (Threads); a lost connection always shows it. -->
-{#if !pageChrome.hideStatusBar || events.state !== 'connected'}
+{#if !pageChrome.hideStatusBar || !live}
 <footer class="statusbar chrome-material">
-  <div class="sb-group sb-left">
+  <div class="sb-group sb-left" class:recovering={!!restart}>
     <button
       type="button"
       class="sb-item sb-btn"
@@ -121,7 +124,18 @@
     <span class="sr-only" role="status" aria-live="polite">
       {triage.items.length > 0 ? `${triage.items.length} ${triage.items.length === 1 ? 'needs' : 'need'} you` : ''}
     </span>
-    {#if live}
+    {#if restart === 'failed'}
+      <button type="button" class="sb-item sb-btn sb-warn" onclick={onprobe} title="Check whether Otto is ready"
+        use:announceShown={{ text: 'Otto unavailable. Check again in the status bar.', assertive: true }}>
+        Otto unavailable · Check again
+      </button>
+    {:else if restart}
+      <button type="button" class="sb-item sb-btn" onclick={onprobe} title="Check whether Otto is ready"
+        use:announceShown={'Restarting Otto…'}>
+        <span class="spinner" aria-hidden="true"></span>
+        Restarting Otto…
+      </button>
+    {:else if live}
       <span class="sb-item dim" title="Event stream: live">
         <span class="conn-dot connected" aria-hidden="true"></span>
         live
@@ -139,6 +153,16 @@
     {/if}
   </div>
 
+  {#if barStore.dock}
+    <button type="button" class="dock" data-preserve-focus
+      onclick={() => barStore.requestFocus()} title="Open the Otto bar to ask a question or run a command"
+      aria-describedby={barStore.dock === 'unread' ? 'bar-unread' : undefined} aria-keyshortcuts="Meta+K">
+      <Icon name="sparkle" size={12} />
+      <span>Ask Otto</span>
+      <kbd aria-hidden="true">⌘K</kbd>
+      {#if barStore.dock === 'unread'}<span class="unread" aria-hidden="true"></span><span class="sr-only" id="bar-unread">New reply</span>{/if}
+    </button>
+  {/if}
   <div class="sb-group sb-right">
     {#if git.primaryStatus}
       {@const repoName = git.primary?.name}
@@ -233,6 +257,48 @@
   }
   .sb-left {
     flex: 0 1 auto;
+  }
+  .statusbar:has(.dock) .sb-left { flex: 1 1 0; }
+  /* Keep the recovery action reachable even in a narrow workspace. */
+  .statusbar .sb-left.recovering { min-inline-size: max-content; }
+  .recovering .sb-btn { min-block-size: 20px; }
+  @media (max-width: 1024px) {
+    .recovering > :first-child { display: none; }
+  }
+  .dock {
+    position: relative;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 20px;
+    padding-inline: 8px 4px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .dock :global(svg) {
+    color: var(--accent-text);
+  }
+  .dock:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
+  .dock kbd {
+    padding: 2px 4px;
+  }
+  .dock .unread {
+    position: absolute;
+    inset-block-start: -2px;
+    inset-inline-end: -2px;
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    background: var(--accent-solid);
+    box-shadow: 0 0 0 2px var(--bg-sidebar);
   }
   .sb-right {
     flex: 1 1 0;

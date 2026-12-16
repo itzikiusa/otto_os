@@ -6,6 +6,7 @@ import type {
   Finding, FindingDetail, FindingActionResp, RepoRule, ReviewProofPack, ReviewProofPackExport,
 } from './types';
 import { apiComponent, clientSpanName, startMeasurement, type SpanParent } from '../telemetry';
+import { daemonReads } from '../daemonReads';
 import { serviceHealth } from '../stores/serviceHealth.svelte';
 import { inheritedLane, type Lane } from './lane';
 import { lsGet, lsRemove, lsSet, ssGet, ssRemove, ssSet } from '../storage';
@@ -37,9 +38,7 @@ function defaultBase(): string {
 }
 
 const IMP_TOKEN_KEY = 'otto_imp_token';
-// In-memory memoization for baseUrl / token / impersonation token so every
-// request avoids repeated synchronous WebStorage IPC. Updated immediately by
-// setters and invalidated on cross-tab `storage` events.
+// Cache token and base URL to avoid WebStorage IPC. Setters and cross-tab storage events invalidate them.
 let cachedBaseUrl: string | undefined;
 let cachedToken: string | null | undefined;
 let impTokenMem: string | null | undefined;
@@ -241,7 +240,12 @@ const isTimeoutReason = (s?: AbortSignal | null): boolean => s?.reason instanceo
 
 /** `fetch(<lane base>/api/v1<path>)` with fail-soft alias fallback on network
  *  errors (GET/HEAD only) and OTel client span tracking. */
-export async function laneFetch(lane: Lane, path: string, init: RequestInit = {}, spanCtx?: SpanCtx): Promise<Response> {
+export function laneFetch(lane: Lane, path: string, init: RequestInit = {}, spanCtx?: SpanCtx): Promise<Response> {
+  if (!/^(get|head)$/i.test(init.method ?? 'GET')) return laneFetchOnce(lane, path, init, spanCtx);
+  const token = getToken(), origin = baseUrl();
+  return daemonReads.read(path, init.signal, () => token === getToken() && origin === baseUrl(), () => laneFetchOnce(lane, path, init, spanCtx));
+}
+async function laneFetchOnce(lane: Lane, path: string, init: RequestInit, spanCtx?: SpanCtx): Promise<Response> {
   const base = laneBase(lane);
   const comp = !path.startsWith('/telemetry') ? apiComponent(path) : '';
   const measured = comp ? startMeasurement('http.client', comp, 'client') : null;

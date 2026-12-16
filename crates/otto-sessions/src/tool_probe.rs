@@ -10,7 +10,7 @@ use otto_core::api::ToolStatus;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-/// Cold-cache inline wait budget on `/meta` before serving fast filesystem
+/// Default cold-cache inline wait budget before serving fast filesystem
 /// presence and letting the spawned version probe finish in the background.
 const COLD_INLINE_BUDGET: Duration = Duration::from_millis(60);
 
@@ -386,6 +386,15 @@ pub async fn probe_tools_cached(specs: BTreeMap<String, String>) -> Vec<ToolStat
 pub async fn probe_tools_cached_with_status(
     specs: BTreeMap<String, String>,
 ) -> (Vec<ToolStatus>, bool) {
+    probe_tools_within(specs, COLD_INLINE_BUDGET).await
+}
+
+/// Use the shared probe and cache, limiting how long this reader waits
+/// for cold discovery before accepting a provisional snapshot.
+pub async fn probe_tools_within(
+    specs: BTreeMap<String, String>,
+    budget: Duration,
+) -> (Vec<ToolStatus>, bool) {
     use std::sync::atomic::Ordering;
     let mut slot = TOOLS_CACHE.lock().await;
     let cur_gen = TOOLS_CACHE_GEN.load(Ordering::Acquire);
@@ -443,7 +452,7 @@ pub async fn probe_tools_cached_with_status(
             *guard = Some((std::time::Instant::now(), specs_bg, tools));
         }
     });
-    match timeout(COLD_INLINE_BUDGET, rx).await {
+    match timeout(budget, rx).await {
         Ok(Ok(tools)) => {
             if TOOLS_CACHE_GEN.load(Ordering::Acquire) == start_gen {
                 *slot = Some((std::time::Instant::now(), specs, tools.clone()));

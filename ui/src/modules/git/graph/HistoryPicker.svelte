@@ -10,8 +10,10 @@
   import { worktreeName } from '../gitopsPlan';
   import { normPath } from '../ref-menus';
 
-  let { branch, busy, refs, worktrees, currentPath, onbranch, onworktree }: {
+  let { branch, head, onhead, busy, refs, worktrees, currentPath, onbranch, onworktree }: {
     branch: string;
+    head: string | null;
+    onhead: (sha: string) => void;
     busy: boolean;
     refs: RefsResp | null;
     worktrees: WorktreeInfo[];
@@ -106,12 +108,19 @@
   }
 </script>
 
+<div class="history-toolbar">
 <button type="button" class="history-target" title="Quick switch" aria-haspopup="dialog"
     disabled={busy} onclick={() => (switching = true)}>
   <Icon name="branch" size={14} />
   <bdi>{branch || 'Detached HEAD'}</bdi>
   <Icon name="chevronDown" size={12} />
 </button>
+{#if head}
+  <button type="button" class="btn small ghost jump-head" title="Jump to the checked-out commit" aria-label="Jump to HEAD" onclick={() => head && onhead(head)}>
+    <Icon name="commit" size={14} /> HEAD
+  </button>
+{/if}
+</div>
 {#if switching}
 <Modal title="Quick switch" width={600} {onclose}>
   <div class="switcher">
@@ -146,6 +155,18 @@
 {/if}
 
 <style>
+  .history-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    min-inline-size: 0;
+    min-block-size: 44px;
+    padding-inline: var(--sp-2);
+    border-block-end: 1px solid var(--separator);
+    background: var(--surface);
+  }
+  .jump-head { flex: none; font-variant-numeric: tabular-nums; }
   .history-target {
     display: flex;
     align-items: safe center;
@@ -153,9 +174,10 @@
     max-inline-size: 100%;
     max-block-size: 20dvh;
     overflow-y: auto;
-    align-self: flex-start;
-    padding: 6px 12px;
-    font-size: var(--fs-s);
+    min-inline-size: 0;
+    border-radius: var(--radius-m);
+    padding: 6px 8px;
+    font-size: var(--fs-m);
     font-weight: 600;
     text-align: start;
     line-height: 1.4;
@@ -167,7 +189,7 @@
   .history-target bdi { min-inline-size: 0; overflow-wrap: anywhere; white-space: normal; }
   .history-target:hover { background: var(--hover); }
   .history-target :global(svg) { color: var(--accent-text); flex-shrink: 0; }
-  @media (pointer: coarse) { .history-target { min-block-size: 44px; } }
+  @media (pointer: coarse) { .jump-head, .history-target { min-block-size: 44px; } }
 
   .switcher, .copy { display: flex; flex-direction: column; min-inline-size: 0; gap: 8px; }
   .switcher input { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); color: var(--text); }

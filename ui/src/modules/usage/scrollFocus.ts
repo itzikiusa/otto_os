@@ -15,3 +15,11 @@ export function scrollFocus(node: HTMLElement): { destroy: () => void } {
   if (node.firstElementChild) observer.observe(node.firstElementChild);
   return { destroy: () => observer.disconnect() };
 }
+
+// Only the usage body should scroll. scrollIntoView can also move the outer
+// shell on compact screens, hiding the period controls until their next click.
+export function focusSection(section: HTMLElement, target: HTMLElement | null = section): void {
+  const body = section.closest('.page-body');
+  if (body) body.scrollTop += section.getBoundingClientRect().top - body.getBoundingClientRect().top;
+  target?.focus({ preventScroll: true });
+}

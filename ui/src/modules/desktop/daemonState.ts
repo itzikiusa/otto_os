@@ -74,22 +74,53 @@ export const daemonSupervisor = {
 export function watchDaemon(
   onReport: (report: DaemonReport) => void,
   supervisor: Pick<typeof daemonSupervisor, 'onState' | 'status' | 'start'> = daemonSupervisor,
-): () => void {
+  onUnavailable?: () => void,
+) {
   let disposed = false;
-  let receivedEvent = false;
+  let revision = 0;
   let stop = (): void => {};
-  void supervisor.onState(report => {
+  let poll: ReturnType<typeof setTimeout> | undefined;
+  let attempt = 0;
+
+  function observe(report: DaemonReport): void {
     if (disposed) return;
-    receivedEvent = true;
+    revision++;
+    clearTimeout(poll);
     onReport(report);
-  }).then(fn => {
+    if (report.healthy) { attempt = 0; return; }
+    // Events normally win. Polling covers a missed final event between
+    // the status snapshot and Tauri's asynchronous listener installation.
+    const delay = [300, 600, 1_000, 2_000][Math.min(3, attempt++)];
+    poll = setTimeout(() => void refresh(), delay);
+  }
+
+  async function refresh(): Promise<void> {
+    clearTimeout(poll);
+    const before = revision;
+    // Older bridges can lack this command or leave it pending. Bound the
+    // manual retry too. An explicit swap always wins over HTTP fallback.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 2_000); });
+    const report = await Promise.race([supervisor.status().catch(() => null), timeout]);
+    clearTimeout(timer);
+    if (disposed || revision !== before) return;
+    if (!report) {
+      if (!revision) onUnavailable?.();
+      else poll = setTimeout(() => void refresh(), 2_000);
+      return;
+    }
+    observe(report);
+    if (!before && !report.healthy && !report.installed) void supervisor.start().catch(() => {});
+  }
+
+  void supervisor.onState(observe).then(fn => {
     if (disposed) fn();
     else stop = fn;
   }).catch(() => {});
-  void supervisor.status().then(async report => {
-    if (!report || disposed || receivedEvent) return;
-    onReport(report);
-    if (!report.healthy && !report.installed) await supervisor.start();
-  }).catch(() => {});
-  return () => { disposed = true; stop(); };
+  if (!revision) void refresh();
+  return Object.assign(() => {
+    disposed = true;
+    clearTimeout(poll);
+    stop();
+  }, { refresh });
 }

@@ -380,6 +380,14 @@
     };
   });
 
+  // The content column clips its children. Render the dock in the footer
+  // itself so it stays clickable and never covers branch or machine status.
+  $effect(() => {
+    if (!inApp) return;
+    barStore.dock = presence === 'dock' ? (unread ? 'unread' : 'read') : null;
+    return () => { barStore.dock = null; };
+  });
+
   // Newest turn in view.
   $effect(() => {
     void thread.length;
@@ -591,22 +599,6 @@
     inert={presence === 'away' ? true : undefined}
   >
     <span id="{uid}-unread" class="sr-only">New reply</span>
-    {#if presence === 'dock'}
-      <!-- Docked in the status bar: covers no content. -->
-      <button
-        class="dock"
-        onclick={() => void openBar()}
-        title="Open the Otto bar to ask a question or run a command"
-        aria-describedby={unread ? `${uid}-unread` : undefined}
-        aria-keyshortcuts="Meta+K"
-      >
-        <Icon name="sparkle" size={12} />
-        <span>Ask Otto</span>
-        <kbd aria-hidden="true">⌘K</kbd>
-        {#if unread}<span class="unread" aria-hidden="true"></span>{/if}
-      </button>
-    {/if}
-
     <div
       class="surface"
       class:expanded={showPanel}
@@ -918,10 +910,6 @@
   .fb.app[data-presence='away'] {
     visibility: hidden;
   }
-  /* Docked: the chip sits INSIDE the 24px status bar below the content. */
-  .fb.app[data-presence='dock'] {
-    bottom: -22px;
-  }
   .fb.win {
     position: fixed;
     inset: 0;
@@ -1151,36 +1139,6 @@
     color: var(--text-dim);
     cursor: not-allowed;
     opacity: 0.7;
-  }
-
-  /* ── dock chip (in the status bar) ────────────────────────────────────── */
-  .dock {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 20px;
-    padding-inline: 8px 4px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .dock :global(svg) {
-    color: var(--accent-text);
-  }
-  .dock:hover {
-    color: var(--text);
-    border-color: var(--border-strong);
-  }
-  .dock kbd {
-    padding: 2px 4px;
-  }
-  .dock .unread {
-    inset-block-start: -2px;
-    inset-inline-end: -2px;
   }
 
   /* ── panel (above the pill, same surface) ─────────────────────────────── */

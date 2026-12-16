@@ -23,7 +23,8 @@ export type Row = { node: TNode; depth: number; key: string };
 
 /** `a/b/c.ts` → `{ name: 'c.ts', dir: 'a/b' }` (dir '' at the root). */
 export function splitPath(path: string): { name: string; dir: string } {
-  const i = path.lastIndexOf('/');
+  // Git's normal untracked mode reports a whole directory as one path.
+  const i = path.lastIndexOf('/', path.length - 2);
   return i === -1 ? { name: path, dir: '' } : { name: path.slice(i + 1), dir: path.slice(0, i) };
 }
 
@@ -72,6 +73,10 @@ export function buildTree(changes: FileChange[]): TNode[] {
   const folders = new Map<string, TFolder>();
   for (const c of changes) {
     const parts = c.path.split('/');
+    if (parts.length > 1 && !parts[parts.length - 1]) {
+      parts.pop();
+      parts[parts.length - 1] += '/'; // named leaf, no empty child for an untracked directory
+    }
     let children = rootChildren;
     let prefix = '';
     for (let i = 0; i < parts.length - 1; i++) {
@@ -246,7 +251,7 @@ export function bucketChanges(changes: readonly FileChange[]): WipChangeBuckets 
   for (let i = 0; i < changes.length; i++) {
     const c = changes[i];
     paths.add(c.path);
-    const slash = c.path.lastIndexOf('/');
+    const slash = c.path.lastIndexOf('/', c.path.length - 2);
     folderSet.add(slash > 0 ? c.path.slice(0, slash) : '');
     if (c.staged || c.kind !== 'untracked') draftable = true;
     if (c.kind === 'conflicted') {

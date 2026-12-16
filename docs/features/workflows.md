@@ -1316,9 +1316,20 @@ is a node, not a trigger (migration 0058 comment makes this explicit).
 
 ## 6. Building a workflow (UI walkthrough)
 
-Open **Workflows** → the **Workflows** tab (`#/workflows/all`) → **New workflow**
-(a modal; not on a phone). It offers three ways to create a workflow, and each
-opens the new workflow in the editor.
+Open **Workflows** and select the **Workflows** tab (`#/workflows/all`).
+Press **/** to search names, descriptions and steps. Use **↑** or **↓** to
+focus a workflow and **Enter** to open it. Select the latest result to inspect
+that run, or use the play button to review inputs before starting a new one.
+Returning from the editor restores your filters and selection.
+
+Filter by **Needs you**, **Active**, **Last run failed** or **Never run**.
+The default order puts active workflows first, then finished runs by recency,
+then unused workflows. Choose **Recently edited** to see when definitions
+changed or **Name A–Z** for alphabetical order. An active count can accompany a
+failed result when another run of the same workflow is still in progress.
+
+On desktop, **New workflow** offers three ways to create a workflow. Each opens
+the new workflow in the editor.
 
 ### Create
 1. **Generate from a description (the primary path).** Type a natural-language
@@ -1449,6 +1460,9 @@ only ever copied by you. Cancel sends nothing.
 - The canvas lays the graph out **top to bottom** on every render (no dragging
   steps around, no "Tidy") and fits it on open; **+ / − / Fit** in the zoom pill,
   pinch or ⌘-wheel to zoom, drag the background to pan.
+- **Jump to step** or **/** finds steps by name or type. Choosing a result
+  centers it on the canvas and opens its inspector. The previous and next
+  buttons follow the diagram from the top, including unconnected steps.
 - **+ Step** (header) adds a step after the selected one (else the last one),
   wired in. **Connect** by dragging from a card's bottom port onto another card,
   or with the port's "Connect to…" menu. **Delete** removes the selected step or
@@ -1466,9 +1480,9 @@ only ever copied by you. Cancel sends nothing.
   Versions (newest first, **Show older**, **Restore**) · Validate · Rename… ·
   Duplicate · Delete workflow…. Triggers, Instructions and Versions open in the
   inspector column.
-- On a **phone** the editor is a read-only outline of the steps; tapping one
-  opens its settings in a bottom sheet (**Done** saves). Adding, connecting or
-  deleting steps needs a larger screen.
+- On a **phone**, tap a step in the outline to open its settings in a bottom
+  sheet. **Done** saves changes. Outlines with more than eight steps include a
+  search field. Adding, connecting or deleting steps needs a larger screen.
 
 ### Triggers
 ⋯ → **Triggers** opens the `TriggersPanel` in the inspector column: add/enable/disable/delete
@@ -1879,10 +1893,14 @@ approval steps, folder trust and sandbox rules still apply.
 Each row says in words what the run is doing and what it is about (the PR or
 ticket, else the branch or the ask). A row's menu: **Copy
 link**, **Open workflow**, **Run again with these inputs…**, **Stop run…**.
-The **Workflows** tab (`#/workflows/all`) lists the definitions with their
-last run's word and **New workflow** (describe it and **Generate**, a
-template, or **Start blank**); goals fold under **Goals**. **Older goal loops
-(n)** at the foot of Runs opens the read-only history.
+On a wide desktop, **↑** and **↓** from search or a run row move the preview.
+**Enter** opens the focused run. If it failed, the preview shows where it
+stopped. Use **Jump to failed step** to inspect details or **Copy error** to
+copy the full message.
+
+The **Workflows** tab (`#/workflows/all`) shows the latest result for each
+definition. Goals fold under **Goals**. **Older goal loops (n)** at the foot
+of Runs opens the read-only history.
 
 A run has its own page, `#/workflows/<wf>/runs/<run>` (the address notices,
 chat links and **Copy link** hand out):

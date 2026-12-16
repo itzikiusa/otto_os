@@ -107,29 +107,34 @@
       />
     {:else if summary}
       <section class="spend" aria-label="Activity overview" data-testid="usage-spend">
-        <div class="spend-head">
-          <h3>{!hasUsage ? 'Session activity' : cost ? 'Estimated cost' : 'Token usage'}</h3>
-          {#if usage.summaryAt}
-            <span class="updated" data-testid="usage-refreshed" title={usage.autoRefresh ? 'Refreshes every minute while visible' : 'Automatic refresh is paused'}>
-              {usage.summaryError ? 'Last updated' : 'Updated'} {outageTime(new Date(usage.summaryAt).toISOString())}{usage.autoRefresh ? '' : ' · Paused'}
-            </span>
+        <div class="headline">
+          <div class="spend-head">
+            {@render scopeLine(summary.days)}
+            {#if usage.summaryAt}
+              <span class="updated" data-testid="usage-refreshed" title={usage.autoRefresh ? 'Refreshes every minute while visible' : 'Automatic refresh is paused'}>
+                {usage.summaryError ? 'Last updated' : 'Updated'} {outageTime(new Date(usage.summaryAt).toISOString())}{usage.autoRefresh ? '' : ' · Paused'}
+              </span>
+            {/if}
+          </div>
+          {#if hasUsage}
+            <div class="activity">
+              <h3>
+                <strong title={summary.total_tokens.toLocaleString() + ' tokens'}>{cost ? '≈ ' + formatUsd(summary.total_cost_usd) : formatCount(summary.total_tokens)}</strong>
+                {cost ? 'estimated' : 'tokens'}
+              </h3>
+              <span>{cost ? paceText : formatCount(summary.total_tokens / Math.max(summary.days, 1))} per day</span>
+              <span>{activeDays} active {pluralNoun(activeDays, 'day', 'days')}</span>
+              <button class="btn ghost small" disabled={!where} onclick={() => where?.openHistory()}>
+                {formatCount(sessions)} {unmetered ? 'measured ' : ''}{pluralNoun(sessions, 'session', 'sessions')} <Icon name="chevronDown" size={12} />
+              </button>
+            </div>
+          {:else}
+            <h3>Session activity</h3>
           {/if}
         </div>
         {#if hasUsage}
-        <div class="headline">
-          <div>
-            {@render scopeLine(summary.days)}
-            <strong title={summary.total_tokens.toLocaleString() + ' tokens'}>{cost ? '≈ ' + formatUsd(summary.total_cost_usd) : formatCount(summary.total_tokens)}</strong>
-            <span>{cost ? 'estimated' : 'tokens'}</span>
-          </div>
-          <div class="activity">
-            <span>{formatCount(sessions)} {unmetered ? 'measured ' : ''}{pluralNoun(sessions, 'session', 'sessions')}</span>
-            <span>{activeDays} active {pluralNoun(activeDays, 'day', 'days')}</span>
-            <span>{cost ? paceText : formatCount(summary.total_tokens / Math.max(summary.days, 1))} per day</span>
-          </div>
-        </div>
         {#if cost}
-          <p class="sub">Estimated at API rates. Subscription charges may differ.</p>
+          <p class="sub">API estimate{usage.status?.priced_as_of ? ' at ' + usage.status.priced_as_of + ' rates' : ''}. Subscription charges may differ.</p>
           {#if outlook}
             <p class="outlook">This month ≈ {formatUsd(outlook.monthToDate)} <span>· on track for {formatUsd(outlook.projected)}</span></p>
           {/if}
@@ -157,7 +162,6 @@
           <button class="jump" disabled={!where} onclick={() => where?.jump()}>Jump to breakdown <Icon name="chevronDown" size={12} /></button>
         </div>
         {:else}
-          {@render scopeLine(summary.days)}
           <p class="sub">Otto recorded activity, but no provider reported token counts in this window.</p>
         {/if}
         {#if unmetered}
@@ -172,14 +176,21 @@
       </section>
     {/if}
   </div>
+  <div class="ov-rail">
   <aside class="ov-side" aria-label="Plan limits" use:scrollFocus>
     <div><LazyMount lazy={RemainingLimits} what="plan limits" variant="compact" /></div>
   </aside>
+  {#if !gate}
+    <aside class="ov-tools" aria-label="Budgets and diagnostics">
+      <LazyMount lazy={UsageDetailsLazy} what="usage details" variant="compact" props={{ admin, floating: false }} />
+    </aside>
+  {/if}
+  </div>
   <div class="ov-main">
     {#if !gate && summary && (hasUsage || unmetered)}
       {#if hasUsage}
         <div class="daily">
-          <LazyMount lazy={DailyChart} what="the daily chart" variant="compact" props={{ daily: summary.daily, days: summary.days }} />
+          <LazyMount lazy={DailyChart} what="the daily chart" variant="compact" props={{ daily: summary.daily, models: summary.daily_models, days: summary.days }} />
         </div>
       {/if}
       {#if Breakdown.component}
@@ -195,11 +206,7 @@
       </button>
     {/if}
   </div>
-  {#if !gate}
-    <aside class="ov-tools" aria-label="Budgets and diagnostics">
-      <LazyMount lazy={UsageDetailsLazy} what="usage details" variant="compact" props={{ admin, floating: false }} />
-    </aside>
-  {/if}
+
 </div>
 </div>
 
@@ -237,17 +244,14 @@
   }
   @media (max-width: 1024px) { .jump { display: inline-flex; min-block-size: 44px; } }
   .jump.coverage { display: inline-flex; }
-  .ov-main { gap: var(--sp-7); }
-  /* Reserve the spend panel while status and summary arrive in either order. */
-  .ov-summary { min-block-size: 212px; }
-  @container (width < 520px) {
-    .ov-summary { min-block-size: 280px; }
-  }
+  .ov-main { gap: var(--sp-8); }
   .daily { min-block-size: 290px; }
   .ov-tools :global([data-testid="usage-details"]) { background: var(--surface); border: 1px solid var(--separator); box-shadow: none; }
   /* A slow plan check must never push the active chart or model selector
      down the page. Keep the same reading area for one or many accounts. */
   @container (width < 820px) {
+    .ov-rail { display: contents; }
+    .ov-tools { grid-row: 4; min-inline-size: 0; }
     .ov-side {
       block-size: clamp(220px, 36svh, 360px);
       overflow-y: auto;
@@ -259,20 +263,25 @@
   @container (min-width: 820px) {
     .ov {
       grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
-      grid-template-rows: min-content min-content 1fr;
-      grid-template-areas: "summary limits" "chart limits" "chart tools";
+      grid-template-rows: auto 1fr;
+      grid-template-areas: "summary rail" "chart rail";
       max-inline-size: 1200px;
       margin-inline: auto;
       align-items: start;
     }
     .ov-summary { grid-area: summary; }
     .ov-main { grid-area: chart; }
-    .ov-side { grid-area: limits; }
-    .ov-tools { grid-area: tools; }
-    .ov-side, .ov-tools {
-      border-inline-start: 1px solid var(--separator);
+    .ov-rail {
+      grid-area: rail;
+      position: sticky;
+      inset-block-start: var(--sp-5);
+      display: grid;
+      gap: var(--sp-6);
+      min-inline-size: 0;
       padding-inline-start: var(--sp-7);
+      border-inline-start: 1px solid var(--separator);
     }
+    .ov-rail > * { min-inline-size: 0; }
   }
   .scope { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); }
   .scope select { inline-size: auto; max-inline-size: 100%; font-size: var(--fs-s); }
@@ -284,7 +293,7 @@
     gap: var(--sp-3);
   }
 
-  .spend-head h3 { font-size: var(--fs-xl); margin: 0; font-weight: 600; }
+  .headline h3 { font-size: var(--fs-m); margin: 0; font-weight: 500; color: var(--text); }
   .updated { margin-inline-start: auto; }
   .scope, .updated, .token-detail {
     font-size: var(--fs-s);
@@ -314,19 +323,11 @@
   .spend p {
     margin: 0;
   }
-  .headline {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-3) var(--sp-8);
-    justify-content: space-between;
-    align-items: center;
-    font-size: var(--fs-m);
-    font-variant-numeric: tabular-nums;
-  }
-  .headline strong { font-size: calc(var(--fs-2xl) * 1.25); font-weight: 600; }
-  .headline .scope { margin-block-end: var(--sp-1); }
-  .headline span { color: var(--text-dim); }
-  .activity { display: grid; gap: var(--sp-1); font-size: var(--fs-s); text-align: end; }
+  .headline { display: grid; gap: var(--sp-3); min-inline-size: 0; }
+  .headline strong { font-size: var(--fs-2xl); font-weight: 600; }
+  .activity { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-6); font-size: var(--fs-s); color: var(--text-dim); }
+  .activity h3 { margin-inline-end: auto; }
+  .activity button { color: var(--accent-text); }
   .quick { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; }
   .composition { display: flex; block-size: 9px; overflow: hidden; border-radius: var(--radius-s); }
   .distribution { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--sp-2) var(--sp-4); font-size: var(--fs-s); }
@@ -336,7 +337,10 @@
   @container (max-width: 500px) {
     .distribution { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .distribution b { margin-inline-start: auto; }
-    .activity { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); }
+    .activity { gap: var(--sp-1) var(--sp-4); }
+    .activity h3 { flex-basis: 100%; }
+    .spend-head { row-gap: var(--sp-2); column-gap: var(--sp-5); }
+    .updated { margin-inline-start: 0; }
     .headline { gap: var(--sp-2); }
   }
   .sub {
@@ -374,7 +378,7 @@
     color: var(--text);
   }
   @media (pointer: coarse) {
-    .diag { min-block-size: 44px; }
+    .diag, .activity button, .scope select { min-block-size: 44px; }
     .token-detail summary { line-height: 44px; padding-block: 0; }
   }
 </style>

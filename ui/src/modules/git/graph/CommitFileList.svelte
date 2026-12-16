@@ -235,6 +235,7 @@
     gap: 6px;
     font-size: var(--fs-s);
   }
+  .cf-search input::placeholder { color: var(--text-dim); opacity: 1; }
   .cf-search input { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); color: var(--text); min-inline-size: 0; flex: 1; }
   .cf-bar .cf-control[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); }
   .cf-bar, .cf-tools { flex-wrap: wrap; }

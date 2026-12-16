@@ -3,6 +3,7 @@
 // switch and one Export; the forecast, attribution and system metrics are
 // fetched only when their view opens. Canned data (usage-page-fixture.ts).
 import { test, expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 import { routeUsage } from './usage-page-fixture';
 import { expectNoHorizontalOverflow, expectFullyInViewport } from './helpers';
 
@@ -124,7 +125,25 @@ test('a provider that records thousands of model names renders the biggest 50 ro
   await page.goto('/#/usage');
   await page.getByTestId('usage-where-model').click();
   await expect(page.getByTestId('usage-models-more')).toContainText('3k smaller models');
-  await expect(page.getByTestId('usage-models').locator('.cost-row')).toHaveCount(50);
+  const rows = page.getByTestId('usage-models').locator('.cost-row');
+  await expect(rows).toHaveCount(50);
+  const query = page.getByRole('searchbox', { name: 'Search models' });
+  await query.fill('REQ_2999');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText('req_2999');
+  const exportButton = page.getByTestId('usage-export');
+  const download = page.waitForEvent('download');
+  await exportButton.click();
+  const file = await download;
+  expect(file.suggestedFilename()).toMatch(/^otto-usage-models-all-filtered-30d-otto-/);
+  const csv = await readFile(await file.path(), 'utf8');
+  expect(csv).toContain('req_2999');
+  expect(csv).not.toContain('req_2998');
+  await query.fill('missing');
+  await expect(page.getByText(/No matching models/)).toBeVisible();
+  await expect(exportButton).toBeDisabled();
+  await query.clear();
+  await expect(rows).toHaveCount(50);
 });
 
 test('the visible allowance matches the label, refresh and exact account', async ({ page }, info) => {

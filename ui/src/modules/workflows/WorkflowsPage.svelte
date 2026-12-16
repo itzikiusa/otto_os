@@ -41,6 +41,7 @@
   import OlderLoopsLink from './goal/OlderLoopsLink.svelte';
   import { openGoal } from './goal/goalLauncher.svelte';
   import { EditorLazy, NewWorkflowLazy, OptimizeLazy, RunPageLazy, StartRunLazy, WorkflowListLazy } from './lazyViews';
+  import type { LibraryPosition } from './list/workflowRows';
   import type { RunQueuePosition, RunStatusFilter } from './runs/inboxFilter';
   import RunsInbox from './runs/RunsInbox.svelte';
   import { stopRun } from './runs/runActions';
@@ -67,12 +68,16 @@
   let error = $state<string | null>(null);
   let runsRefreshTick = $state(0);
   // Filters belong to the Runs tab, even when the workflow list temporarily replaces it.
+  let library = $state.raw<LibraryPosition | null>(null);
   let runsQuery = $state('');
   let runsStatus = $state<RunStatusFilter>('all');
   let filtersWorkspace = untrack(() => ws.currentId);
   $effect.pre(() => {
     if (filtersWorkspace === ws.currentId) return;
     filtersWorkspace = ws.currentId;
+    library = null;
+    starting = null;
+    creating = null;
     runsQuery = '';
     runsStatus = 'all';
   });
@@ -100,13 +105,13 @@
     loading = true;
     try {
       const rows = await api.get<Workflow[]>(`/workspaces/${wsId}/workflows`, ac.signal);
-      if (seq !== loadSeq || ac.signal.aborted) return;
+      if (seq !== loadSeq || ac.signal.aborted || ws.currentId !== wsId) return;
       workflows = rows;
       error = null;
       loadedWs = wsId;
       loadedAt = Date.now();
     } catch (e) {
-      if (seq === loadSeq && !ac.signal.aborted) error = loadErrorText(e);
+      if (seq === loadSeq && !ac.signal.aborted && ws.currentId === wsId) error = loadErrorText(e);
     } finally {
       if (seq === loadSeq && !ac.signal.aborted) loading = false;
     }
@@ -116,9 +121,14 @@
     if (!isPageActive()) return;
     const id = ws.currentId;
     const tab = route.view === 'runs' || route.view === 'list';
+    if (route.view === 'editor' || route.view === 'run') loadedAt = 0;
     if (!id || !tab) return;
     untrack(() => {
-      if (loadedWs !== id) workflows = workflows.filter((w) => w.workspace_id === id);
+      if (loadedWs !== id) {
+        workflows = workflows.filter((w) => w.workspace_id === id);
+        loadedAt = 0;
+        error = null;
+      }
       void load(false);
       // Skip redundant `/workflow-runs/active` refetches on tab switches when
       // live runs are already loaded for this workspace and the WS is connected.
@@ -151,6 +161,7 @@
   }
 
   function startRun(wf: Workflow | null = null): void {
+    if (wf?.workspace_id && wf.workspace_id !== ws.currentId) return;
     starting = { workflow: wf };
   }
   const dayTime = (iso: string): string => {
@@ -161,6 +172,7 @@
   async function runAgain(run: WorkflowRun): Promise<void> {
     try {
       const wf = workflows.find((w) => w.id === run.workflow_id) ?? (await api.get<Workflow>(`/workflows/${encodeURIComponent(run.workflow_id)}`));
+      if (wf.workspace_id !== ws.currentId) return;
       const ov = run.overview ?? null;
       const subject = runTitle({ overview: ov, message: null, branch: null, repo: null, pr: null, workflowName: wf.name });
       starting = { workflow: wf, prefill: { input: run.input, from: `${subject} (${dayTime(run.started_at)})`, originLabel: ov?.origin?.channel_name ?? undefined }, typicalMs: ov?.typical_ms ?? null };
@@ -168,8 +180,15 @@
       toastError('Couldn’t open the start form', e);
     }
   }
+  function rememberLibrary(position: LibraryPosition): void {
+    if (position.workspace !== ws.currentId) return;
+    // A new or duplicated workflow may not match the old filter.
+    if (route.view !== 'editor' || route.workflowId === position.focusId) library = position;
+  }
   function created(wf: Workflow): void {
+    if (wf.workspace_id !== ws.currentId) return;
     creating = null;
+    library = null;
     workflows = [wf, ...workflows.filter((w) => w.id !== wf.id)];
     router.go(`workflows/${wf.id}`);
   }
@@ -312,7 +331,7 @@
       <div class="read-col"><LoadState what="workflows" variant="page" {error} onretry={() => void load()} /></div>
     {:else if tab === 'runs'}
       {#key ws.currentId}
-        <RunsInbox workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} refreshKey={runsRefreshTick}
+        <RunsInbox definitionsLoading={loading && !workflows.length} workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} refreshKey={runsRefreshTick}
           bind:query={runsQuery} bind:statusFilter={runsStatus}
           bind:workflowFilter={() => workflowsUi.runsWorkspace === ws.currentId ? workflowsUi.runsFilter : null, v => workflowsUi.setRunsFilter(ws.currentId, v)}
           restore={returnTo?.workspaceId === ws.currentId ? returnTo : null}
@@ -322,7 +341,17 @@
       {/key}
       <div class="read-col wf-older"><OlderLoopsLink workspaceId={ws.currentId} /></div>
     {:else}
-      <LazyMount lazy={WorkflowListLazy} what="workflows" props={{ workflows, loading, error, onretry: () => void load(), onopen: (wf: Workflow) => router.go(`workflows/${wf.id}`), onrun: (wf: Workflow) => startRun(wf), menu: workflowMenu, onnew: viewport.navDrawer ? undefined : () => (creating = 'new') }} />
+      {#key ws.currentId}
+        <LazyMount lazy={WorkflowListLazy} what="workflows" props={{
+          workflows, loading, error, workspace: ws.currentId, restore: library,
+          onsuspend: rememberLibrary,
+          onretry: () => void load(),
+          onopen: (wf: Workflow) => router.go(`workflows/${wf.id}`),
+          onlast: (wf: Workflow) => { if (wf.last_run) router.go(runRoutePath(wf.id, wf.last_run.id)); },
+          onrun: (wf: Workflow) => startRun(wf),
+          menu: workflowMenu, onnew: viewport.navDrawer ? undefined : () => (creating = 'new')
+        }} />
+      {/key}
     {/if}
   </PageBody>
 {:else if route.view === 'run'}
@@ -341,7 +370,7 @@
   {#key route.workflowId}<LazyMount lazy={OptimizeLazy} what="Optimize" props={{ workflowId: route.workflowId }} />{/key}
 {:else}
   {#key route.workflowId}
-    <LazyMount lazy={EditorLazy} what="the workflow" props={{ workflowId: route.workflowId, onrunsof: runsOf, ondeleted: () => router.go('workflows/all') }} />
+    <LazyMount lazy={EditorLazy} what="the workflow" props={{ workflowId: route.workflowId, onrunsof: runsOf, ondeleted: () => { workflows = workflows.filter(w => w.id !== routeWorkflowId); router.go('workflows/all'); } }} />
   {/key}
 {/if}
 </div>

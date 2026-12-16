@@ -26,7 +26,7 @@ const MODELS_PROVISIONAL_TTL: Duration = Duration::from_secs(3);
 /// models` is a process spawn; model lists change on CLI upgrades, not
 /// between two launches.
 const MODELS_MAX_STALE: Duration = Duration::from_secs(24 * 3600);
-/// Cold-cache inline wait budget on `/meta` before serving local disk/fallback
+/// Default cold-cache inline wait budget before serving local disk/fallback
 /// catalogs and letting slow CLI subprocesses (`opencode models`) finish behind.
 const MODELS_COLD_BUDGET: Duration = Duration::from_millis(60);
 
@@ -148,6 +148,15 @@ pub async fn probe_provider_models_cached(
 pub async fn probe_provider_models_cached_with_status(
     probe: &ModelProbe,
 ) -> (HashMap<String, Vec<ProviderModelOption>>, bool) {
+    probe_provider_models_within(probe, MODELS_COLD_BUDGET).await
+}
+
+/// Use the shared probe and cache, limiting how long this reader waits
+/// for cold discovery before accepting a provisional snapshot.
+pub async fn probe_provider_models_within(
+    probe: &ModelProbe,
+    budget: Duration,
+) -> (HashMap<String, Vec<ProviderModelOption>>, bool) {
     use std::sync::atomic::Ordering;
     let cur_gen = {
         let mut slot = CACHE.lock().await;
@@ -221,7 +230,7 @@ pub async fn probe_provider_models_cached_with_status(
             *guard = Some((start_gen, Instant::now(), incomplete, probe_bg, fresh));
         }
     });
-    match timeout(MODELS_COLD_BUDGET, rx).await {
+    match timeout(budget, rx).await {
         Ok(Ok((out, incomplete))) => {
             let mut slot = CACHE.lock().await;
             if CACHE_GEN.load(Ordering::Acquire) == start_gen {

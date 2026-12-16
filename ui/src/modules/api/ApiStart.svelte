@@ -1,21 +1,41 @@
 <script lang="ts">
   import Icon from '../../lib/components/Icon.svelte';
-  let { create, onimport, example }: { create: () => void; onimport: () => void; example: () => void } = $props();
+  let { create, onimport }: { create: (value: string, name?: string) => Promise<void>; onimport: () => void } = $props();
+  let address = $state('');
+  let busy = $state(false);
+  function paste(e: ClipboardEvent): void {
+    // A one-line input strips newlines, leaving curl line continuations
+    // behind. Parse the original command, just like the request URL bar.
+    const text = e.clipboardData?.getData('text/plain') ?? '';
+    if (!address && /^\s*curl\s/i.test(text) && /[\r\n]/.test(text)) {
+      e.preventDefault();
+      void start(text.trim());
+    }
+  }
+  async function start(value: string, name?: string): Promise<void> {
+    if (busy) return;
+    busy = true;
+    try { await create(value, name); } finally { busy = false; }
+  }
 </script>
 
 <div class="onboard">
   <section>
     <h2>Create your first request</h2>
-    <p>Enter an address, paste a curl command or open a saved collection.</p>
-    <button class="btn primary" onclick={create}><Icon name="plus" /> New request</button>
+    <p>Start with a URL or a curl command. You can review and edit the request before sending.</p>
+    <form onsubmit={e => { e.preventDefault(); void start(address.trim()); }}>
+      <input class="input mono" dir="ltr" aria-label="URL or curl command" placeholder="https://api.example.com/orders"
+        spellcheck="false" autocomplete="off" onpaste={paste} disabled={busy} bind:value={address} />
+      <button class="btn primary" disabled={busy}><Icon name="plus" size={14} /> New request</button>
+    </form>
     <div class="choices">
-      <button onclick={onimport}>
+      <button disabled={busy} onclick={onimport}>
         <Icon name="download" size={16} />
         <span>Import from curl, Postman or OpenAPI…</span>
         <Icon name="chevronRight" size={14} />
       </button>
-      <button onclick={example}>
-        <Icon name="play" size={16} />
+      <button disabled={busy} onclick={() => void start('https://httpbin.org/json', 'Example: get JSON')}>
+        <Icon name="globe" size={16} />
         <span>Try an example request<small>GET　https://httpbin.org/json</small></span>
         <Icon name="chevronRight" size={14} />
       </button>
@@ -26,7 +46,12 @@
 
 <style>
   .onboard { flex: 1; overflow-y: auto; padding: clamp(20px, 8%, 80px) 20px; }
-  section { max-inline-size: 500px; margin-inline: auto; }
+  section { max-inline-size: 564px; margin-inline: auto; }
+  form { display: flex; gap: 8px; flex-wrap: wrap; }
+  form input { flex: 1 1 240px; min-inline-size: 0; }
+  form button { flex: 1 0 auto; }
+  form :is(input, button) { min-block-size: 40px; }
+  @media (max-width: 640px), (pointer: coarse) { form :is(input, button) { min-block-size: 44px; } }
   h2 { font-size: var(--fs-2xl); margin: 0; }
   p { font-size: var(--fs-m); color: var(--text-dim); line-height: 1.5; margin: 8px 0 20px; }
   .choices { margin: 24px 0 12px; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; }

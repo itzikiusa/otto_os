@@ -49,7 +49,7 @@
   let listOpen = $state(false);
   const listId = $props.id();
   let rootEl = $state<HTMLDivElement | null>(null);
-  let listEl = $state<HTMLUListElement | null>(null);
+  let listEl = $state<HTMLDivElement | null>(null);
   /** Result-list height cap: the room under the bar in the window (not a fixed
    *  50vh), re-measured when open or resized. */
   let listMaxH = $state(320);
@@ -82,7 +82,7 @@
     };
   });
   const activeIndex = $derived(activeSha ? results.findIndex((c) => c.sha === activeSha) : -1);
-  let inputEl: HTMLInputElement | null = null;
+  let inputEl = $state<HTMLInputElement | null>(null);
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inflight: AbortController | null = null;
 
@@ -228,6 +228,7 @@
     // row while the next search is debouncing/in-flight never jumps to it.
     if (!queryComplete) return;
     activeSha = c.sha;
+    inputEl?.focus({ preventScroll: true });
     hideResults();
     gitBridge.focusCommit(repoId, c.sha);
   }
@@ -357,7 +358,7 @@
             <button type="button" class="gsb-link" disabled={loadingMoreHits} onclick={() => void loadMoreHits()}>{loadingMoreHits ? 'Loading…' : 'Load more'}</button><!-- ui-guards: allow -->
           {/if}
         {/if}
-        <button type="button" class="gsb-link" onclick={clear}>Clear</button>
+        <button type="button" class="gsb-link" onclick={() => { clear(); inputEl?.focus(); }}>Clear</button>
       </div>
     {/if}
   </div>
@@ -365,12 +366,12 @@
   {#if listOpen && results.length > 0}
     <!-- Anchored to the input (not free coordinates) and height-capped, so a
          200-row result set stays scrollable inside the viewport. -->
-    <ul id={listId} class="gsb-results" class:stale={!queryComplete} bind:this={listEl} style="max-height:{listMaxH}px" role="listbox" aria-label="Matching commits">
+    <div id={listId} class="gsb-results" class:stale={!queryComplete} bind:this={listEl} style="max-height:{listMaxH}px" role="listbox" aria-label="Matching commits">
       {#each results as c, i (c.sha)}
         {@const isActive = activeSha === c.sha}
-        <li id={`${listId}-opt-${i}`} role="option" aria-selected={isActive}>
           <button
-            type="button"
+            type="button" tabindex="-1"
+            id={`${listId}-opt-${i}`} role="option" aria-selected={isActive}
             class="gsb-result"
             class:active={isActive}
             disabled={!queryComplete}
@@ -383,9 +384,8 @@
             <span class="gsb-author">{c.author}</span>
             <span class="gsb-date">{short(c.date)}</span>
           </button>
-        </li>
       {/each}
-    </ul>
+    </div>
   {/if}
 </div>
 
@@ -408,7 +408,7 @@
     gap: 6px;
     flex: 1;
     min-width: min(100%, 210px);
-    max-width: 460px;
+    min-block-size: 30px;
     padding: 2px 8px;
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
@@ -418,6 +418,7 @@
   .gsb-box:focus-within {
     border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong)
   }
+  .gsb-input::placeholder { color: var(--text-dim); opacity: 1; }
   .gsb-input {
     flex: 1;
     min-width: 80px;
@@ -429,7 +430,8 @@
     outline: none;
   }
   .gsb-scope {
-    font-size: var(--fs-xs);
+    min-block-size: 30px;
+    font-size: var(--fs-s);
     padding: 2px 4px;
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
@@ -487,7 +489,8 @@
   }
   .gsb-result {
     display: grid;
-    grid-template-columns: 72px minmax(0, 1fr) minmax(0, max-content) auto;
+    grid-template-columns: 68px minmax(0, 1fr) minmax(0, 22%) auto;
+    min-block-size: 36px;
     gap: 8px;
     align-items: center;
     width: 100%;
@@ -505,6 +508,8 @@
     background: var(--hover);
   }
   .gsb-result.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
     outline: 1px solid var(--accent-line);
   }
   .gsb-sha {
@@ -528,13 +533,11 @@
     .gsb-mode, .gsb-scope, .gsb-link, .gsb-result { min-block-size: 44px; }
     .gsb-link { min-inline-size: 44px; }
   }
-  @media (max-width: 640px) {
-    .gsb-result {
-      grid-template-columns: 60px 1fr;
-    }
-    .gsb-author,
-    .gsb-date {
-      display: none;
-    }
+  @container graph (max-width: 560px) {
+    .gsb-row { gap: var(--sp-2); }
+    .gsb-result { grid-template-columns: 66px minmax(0, 1fr); gap: var(--sp-1) var(--sp-2); padding: 6px; }
+    .gsb-subject { grid-column: 1 / -1; grid-row: 1; font-weight: 550; white-space: normal; overflow-wrap: anywhere; }
+    .gsb-author { max-inline-size: 100%; }
+    .gsb-date { display: none; }
   }
 </style>

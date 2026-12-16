@@ -79,7 +79,7 @@ export function sortItems(p: PrListPrefs, anyStats: boolean, set: (x: Partial<Pr
 /** The Filters menu; `pickAuthor` opens the (filterable) author sub-menu. */
 export function filterItems(
   p: PrListPrefs,
-  opts: { hasHandles: boolean; authors: string[]; pickAuthor: () => void; stateLocked?: boolean },
+  opts: { hasHandles: boolean; authors: string[]; pickAuthor: () => void; stateLocked?: boolean; reviewLocked?: boolean },
   set: (x: Partial<PrListPrefs>) => void,
 ): MenuItem[] {
   const ci = (v: CiFilter, label: string): MenuItem => ({
@@ -90,11 +90,12 @@ export function filterItems(
   // The state (was its own segmented row): open is the default, the rest a filter.
   const STATES: [PrState, string][] = [['open', 'Open'], ['merged', 'Merged'], ['declined', 'Declined'], ['all', 'All']];
   const items: MenuItem[] = STATES.map(([s, label]) => ({
-    label, checked: p.state === s, disabled: opts.stateLocked, title: opts.stateLocked ? 'Set by is: in the search' : undefined, action: () => set({ state: s }),
+    label, checked: p.state === s, disabled: opts.stateLocked, title: opts.stateLocked ? 'Set by is: in the search' : undefined, action: () => set(p.review ? { state: s, review: false } : { state: s }),
   }));
   items.push({ separator: true });
   if (opts.hasHandles) items.push({ label: 'Authored by you', icon: 'user', checked: p.mine, action: () => set({ mine: !p.mine }) });
-  items.push({ label: 'Review requested from you', icon: 'eye', hint: 'open', checked: p.review, action: () => set({ review: !p.review }) });
+  items.push({ label: 'Review requested from you', icon: 'eye', hint: 'open', checked: p.review, disabled: opts.reviewLocked,
+    title: opts.reviewLocked ? 'Only available for open pull requests' : undefined, action: () => set({ review: !p.review }) });
   items.push({
     label: p.author ? `Author: ${p.author}` : 'Author…',
     icon: 'people',

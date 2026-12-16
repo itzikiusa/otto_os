@@ -94,6 +94,7 @@ fn http_client() -> Option<&'static reqwest::Client> {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(2))
                 .build()
                 .ok()
@@ -102,7 +103,7 @@ fn http_client() -> Option<&'static reqwest::Client> {
 }
 
 /// Fast loopback readiness probe against `/api/v1/health` (sub-ms; never
-/// waits on `/meta`'s 300 ms + 250 ms cold tool/model inventory probes).
+/// waits on `/meta`'s cold tool/model inventory probes).
 /// Extracts `version` if the daemon includes it in `/health`.
 async fn probe_health() -> (bool, Option<String>) {
     let Some(client) = http_client() else {
@@ -471,6 +472,35 @@ mod recovery_tests {
         assert!(!can_fast_return_healthy(false, Some(false)));
         assert!(!can_fast_return_healthy(false, Some(true)));
         assert!(!can_fast_return_healthy(false, None));
+    }
+
+    #[test]
+    fn status_cannot_attach_to_the_outgoing_daemon() {
+        let mut state = Reports::default();
+        assert!(!state.pending(false).unwrap().healthy);
+        let mut report = state.pending(false).unwrap();
+        report.healthy = true;
+        let first = state.record(&report);
+        assert!(state.pending(false).is_none());
+        assert!(state.after_probe(first, false, (true, None)).healthy);
+        assert!(!state.after_probe(first, true, (true, None)).healthy);
+
+        report.healthy = false;
+        report.detail = "restarting daemon…".into();
+        state.record(&report);
+        let stale = state.after_probe(first, false, (true, None));
+        assert!(!stale.healthy);
+        assert_eq!(stale.detail, report.detail);
+
+        report.healthy = true;
+        report.detail.clear();
+        let current = state.record(&report);
+        state.cache_version(current, "current".into());
+        state.cache_version(first, "old".into());
+        let ready = state.after_probe(first, false, (false, None));
+        assert!(ready.healthy);
+        assert_eq!(ready.daemon_version.as_deref(), Some("current"));
+        assert!(!state.after_probe(current, false, (false, None)).healthy);
     }
 
     #[test]
@@ -1037,7 +1067,7 @@ async fn service_loaded_async(target: &str) -> bool {
 /// menu-bar item's right-click menu (error-handling-5-01).
 fn not_answering_detail(waited: Duration) -> String {
     format!(
-        "daemon loaded but not answering after {} s — click Restart daemon (Otto's offline screen or the menu-bar item) to replace a wedged process; see ~/Library/Logs/Otto/ottod.log",
+        "daemon loaded but not answering after {} s — click Restart daemon (Otto's offline screen or the menu-bar item) to replace a wedged process; see ~/Library/Logs/Otto/ottod.log.YYYY-MM-DD",
         waited.as_secs()
     )
 }
@@ -1045,7 +1075,92 @@ fn not_answering_detail(waited: Duration) -> String {
 /// The last report the supervisor published, so a window that opens after the
 /// boot-time `otto://daemon-state` event still gets the diagnosis
 /// (`daemon_status` carries its detail while the daemon is down).
-static LAST_REPORT: std::sync::Mutex<Option<DaemonReport>> = std::sync::Mutex::new(None);
+static LAST_REPORT: std::sync::Mutex<Reports> = std::sync::Mutex::new(Reports {
+    revision: 0,
+    latest: None,
+});
+
+#[derive(Default)]
+struct Reports {
+    revision: u64,
+    latest: Option<DaemonReport>,
+}
+
+impl Reports {
+    fn record(&mut self, report: &DaemonReport) -> u64 {
+        self.revision += 1;
+        self.latest = Some(report.clone());
+        self.revision
+    }
+
+    fn cache_version(&mut self, revision: u64, version: String) {
+        if revision == self.revision {
+            if let Some(report) = &mut self.latest {
+                report.daemon_version = Some(version);
+            }
+        }
+    }
+
+    /// Before the supervisor compares the bundled and installed binaries,
+    /// even a successful health probe may belong to the outgoing daemon.
+    fn pending(&self, swapping: bool) -> Option<DaemonReport> {
+        let detail = match &self.latest {
+            None => "checking daemon…",
+            Some(last) if swapping && !last.healthy => &last.detail,
+            Some(_) if swapping => "updating daemon…",
+            Some(_) => return None,
+        };
+        Some(DaemonReport {
+            healthy: false,
+            installed: installed_bin().exists(),
+            daemon_version: None,
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            detail: detail.into(),
+        })
+    }
+
+    fn after_probe(
+        &self,
+        revision: u64,
+        swapping: bool,
+        health: (bool, Option<String>),
+    ) -> DaemonReport {
+        if let Some(pending) = self.pending(swapping) {
+            return pending;
+        }
+        let last = self
+            .latest
+            .as_ref()
+            .expect("pending covers the initial check");
+        // The whole restart can fit inside a slow request to the old daemon.
+        if revision != self.revision {
+            return last.clone();
+        }
+        let (healthy, version) = health;
+        DaemonReport {
+            healthy,
+            installed: installed_bin().exists(),
+            daemon_version: if healthy {
+                version.or_else(|| last.daemon_version.clone())
+            } else {
+                None
+            },
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            detail: if !healthy && !last.healthy {
+                last.detail.clone()
+            } else {
+                String::new()
+            },
+        }
+    }
+}
+
+fn reports() -> std::sync::MutexGuard<'static, Reports> {
+    LAST_REPORT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Serializes every install/bootstrap/restart lifecycle mutation across the
 /// boot path, `daemon_start`, `daemon_restart` and `daemon_install`. Using a
 /// mutex guard guarantees release even if an operation panics or is cancelled.
@@ -1116,23 +1231,17 @@ async fn wait_healthy_or_preempt(
 /// Emit `report` as `otto://daemon-state` to every window and remember it.
 pub fn publish(app: &tauri::AppHandle, report: &DaemonReport) {
     use tauri::Emitter;
-    if let Ok(mut last) = LAST_REPORT.lock() {
-        *last = Some(report.clone());
-    }
+    let revision = reports().record(report);
     let _ = app.emit("otto://daemon-state", report);
-}
-
-/// The detail of the last published report that was NOT healthy ("" when none).
-fn last_unhealthy_detail() -> String {
-    LAST_REPORT
-        .lock()
-        .ok()
-        .and_then(|last| {
-            last.as_ref()
-                .filter(|r| !r.healthy)
-                .map(|r| r.detail.clone())
-        })
-        .unwrap_or_default()
+    // Version metadata can arrive after another restart. Enrich only that
+    // snapshot, without emitting a second (potentially stale) ready event.
+    if report.healthy && report.daemon_version.is_none() {
+        tauri::async_runtime::spawn(async move {
+            if let Some(version) = fetch_daemon_version().await {
+                reports().cache_version(revision, version);
+            }
+        });
+    }
 }
 
 /// [`ensure_daemon`] with every interim and final report published. While
@@ -1145,18 +1254,6 @@ pub async fn ensure_and_publish(app: &tauri::AppHandle) -> DaemonReport {
     };
     let report = ensure_daemon(start_gen, |interim| publish(app, interim)).await;
     publish(app, &report);
-    // Readiness handshakes on fast `/health`; fill in `daemon_version` from
-    // `/meta` asynchronously so first paint never waits on cold tool probes.
-    if report.healthy && report.daemon_version.is_none() {
-        let handle = app.clone();
-        let mut updated = report.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Some(version) = fetch_daemon_version().await {
-                updated.daemon_version = Some(version);
-                publish(&handle, &updated);
-            }
-        });
-    }
     report
 }
 
@@ -1168,8 +1265,15 @@ pub async fn ensure_and_publish(app: &tauri::AppHandle) -> DaemonReport {
 /// agent connections against an old daemon that is about to be `bootout`'d.
 async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> DaemonReport {
     let app_version = env!("CARGO_PKG_VERSION").to_string();
-    let (healthy, daemon_version) = probe_health().await;
     let fast_check = daemon_needs_install_fast();
+    // A missing or definitely different binary always needs installation.
+    // A wedged outgoing process must not cost a two-second probe timeout
+    // before the new binary can even begin prewarming.
+    let (healthy, daemon_version) = if fast_check == Some(true) {
+        (false, None)
+    } else {
+        probe_health().await
+    };
     if can_fast_return_healthy(healthy, fast_check) {
         return DaemonReport {
             healthy: true,
@@ -1190,7 +1294,7 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
                     .unwrap_or_else(|e| Err(format!("update check panicked: {e}")))
             }
         },
-        async { !healthy && service_loaded_async(&target).await },
+        async { fast_check != Some(true) && !healthy && service_loaded_async(&target).await },
     );
 
     match recovery_plan(&needs_install, healthy, loaded) {
@@ -1273,7 +1377,7 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
         installed: installed_bin().exists(),
         daemon_version: None,
         app_version: app_version.clone(),
-        detail: if healthy {
+        detail: if healthy || (needs_install == Ok(true) && installed_bin().exists()) {
             "updating daemon…".into()
         } else {
             "starting daemon…".into()
@@ -1324,41 +1428,15 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
 /// diagnosis (a window opened after the boot event still shows it).
 #[tauri::command]
 pub async fn daemon_status() -> DaemonReport {
-    if is_swap_in_progress() {
-        let detail = last_unhealthy_detail();
-        return DaemonReport {
-            healthy: false,
-            installed: installed_bin().exists(),
-            daemon_version: None,
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-            detail: if detail.is_empty() {
-                "updating daemon…".into()
-            } else {
-                detail
-            },
-        };
-    }
-    let (healthy, mut daemon_version) = probe_health().await;
-    if healthy && daemon_version.is_none() {
-        daemon_version = LAST_REPORT
-            .lock()
-            .ok()
-            .and_then(|last| last.as_ref().and_then(|r| r.daemon_version.clone()));
-        if daemon_version.is_none() {
-            daemon_version = fetch_daemon_version().await;
+    let revision = {
+        let state = reports();
+        if let Some(pending) = state.pending(is_swap_in_progress()) {
+            return pending;
         }
-    }
-    DaemonReport {
-        healthy,
-        installed: installed_bin().exists(),
-        daemon_version,
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
-        detail: if healthy {
-            String::new()
-        } else {
-            last_unhealthy_detail()
-        },
-    }
+        state.revision
+    };
+    let health = probe_health().await;
+    reports().after_probe(revision, is_swap_in_progress(), health)
 }
 
 #[tauri::command]
@@ -1440,16 +1518,6 @@ pub async fn daemon_restart(app: tauri::AppHandle) -> Result<String, String> {
     publish(&app, &report);
     if !report.healthy {
         return Err(report.detail);
-    }
-    if report.daemon_version.is_none() {
-        let handle = app.clone();
-        let mut updated = report;
-        tauri::async_runtime::spawn(async move {
-            if let Some(version) = fetch_daemon_version().await {
-                updated.daemon_version = Some(version);
-                publish(&handle, &updated);
-            }
-        });
     }
     Ok(detail)
 }

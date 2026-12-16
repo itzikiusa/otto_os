@@ -6,13 +6,17 @@
   // same details on a phone, where there is no hover.
   import Icon from '../../lib/components/Icon.svelte';
   import { formatCount, formatUsd } from '../../lib/metric-format';
-  import type { DailyUsage } from '../../lib/api/usage.svelte';
+  import type { DailyUsage, DailyModelUsage } from '../../lib/api/usage.svelte';
+  import { chartTicks } from './chartTicks';
   import { handleBarChartKey } from './chartKeys';
   import { calendarDayRange } from './calendarDays';
   import { shortDay, tokenSegs } from './tokenParts';
   import { usageUi } from './usageUiState.svelte';
 
-  let { daily, days }: { daily: DailyUsage[]; days: number } = $props();
+  import { usageProviderLabel } from './providerCoverage';
+  import { scrollFocus } from './scrollFocus';
+
+  let { daily, models = [], days }: { daily: DailyUsage[]; models?: DailyModelUsage[]; days: number } = $props();
 
   // Fill intervening zero-use dates across the requested window so bars stay
   // on a true calendar scale and the Day picker can inspect zero-spend dates.
@@ -53,6 +57,34 @@
   const dayKeys = $derived(calendarDaily.map((d) => d.day));
   const selectedIndex = $derived(dayKeys.indexOf(selected?.day ?? ''));
   const peakDay = $derived(calendarDaily.find(d => (cost ? d.cost_usd : d.total_tokens) === peak));
+  const value = (d: DailyUsage | DailyModelUsage) => cost ? d.cost_usd : d.total_tokens;
+  const previous = $derived(calendarDaily[selectedIndex - 1]);
+  const comparison = $derived.by(() => {
+    if (!selected || !previous) return '';
+    const diff = value(selected) - value(previous);
+    if (!diff) return 'Same as ' + shortDay(previous.day);
+    return fmt(Math.abs(diff)) + (diff > 0 ? ' more than ' : ' less than ') + shortDay(previous.day);
+  });
+
+  // The server knows exact per-model day totals. Session-level totals span
+  // the entire period and cannot be attributed to the day a session ended.
+  const byDay = $derived.by(() => {
+    const groups = new Map<string, DailyModelUsage[]>();
+    for (const m of models) {
+      const group = groups.get(m.day);
+      if (group) group.push(m);
+      else groups.set(m.day, [m]);
+    }
+    return groups;
+  });
+  const contributors = $derived(selected ? byDay.get(selected.day) ?? [] : []);
+  const ordered = $derived([...contributors].sort((a, b) => value(b) - value(a) || b.total_tokens - a.total_tokens));
+  let expanded = $state(false);
+  let modelFilter = $state('');
+  const searchable = $derived([...byDay.values()].some(group => group.length > 8));
+  const matches = $derived(ordered.filter(m =>
+    (usageProviderLabel(m.provider) + ' ' + m.model).toLowerCase().includes(modelFilter.trim().toLowerCase()),
+  ));
   function step(offset: number): void {
     const target = dayKeys[selectedIndex + offset];
     if (target) usageUi.selectedDailyKey = target;
@@ -64,15 +96,8 @@
   const AXIS_L = 60;
   const AXIS_B = 26;
   const plotH = SVG_H - AXIS_B;
-  // Four ticks from 0 to a "nice" ceiling (never below one unit, so a
-  // near-empty window cannot repeat a label).
-  const yTicks = $derived.by(() => {
-    const raw = Math.max(peak / 3, cost ? 0.01 : 1);
-    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
-    const nice = Math.ceil(raw / mag) * mag;
-    return [0, nice, nice * 2, nice * 3];
-  });
-  const yMax = $derived(yTicks[3] || 1);
+  const yTicks = $derived(chartTicks(peak, cost));
+  const yMax = $derived(yTicks.at(-1) || 1);
   // Keep day labels at least 52 px apart.
   function showX(i: number, n: number): boolean {
     return i % Math.max(1, Math.ceil((64 * n) / Math.max(1, SVG_W - AXIS_L))) === 0;
@@ -137,13 +162,13 @@
   <div class="chart-head">
     <h3 id="usage-chart-title">{cost ? 'Cost per day' : 'Tokens per day'}</h3>
     {#if peakDay && peak > 0}
-      <button class="peak" onclick={() => (usageUi.selectedDailyKey = peakDay!.day)} title="Inspect the busiest day">
+      <button class="btn small peak" onclick={() => (usageUi.selectedDailyKey = peakDay!.day)} title="Inspect the busiest day">
         Peak · {shortDay(peakDay.day)} · {fmt(peak)}
       </button>
     {/if}
   </div>
   {#if daily.length === 0 || peak === 0}
-    <p class="dim small" data-testid="daily-cost-empty">Nothing recorded in this window.</p>
+    <p class="dim small" data-testid="daily-cost-empty">{cost && daily.some(d => d.total_tokens > 0) ? 'Tokens were recorded, but no cost was reported. Switch to Tokens to inspect daily activity.' : 'Nothing recorded in this window.'}</p>
   {:else}
     <div class="usage-chart" bind:clientWidth={width}>
       <svg class="daily-svg" viewBox="0 0 {SVG_W} {SVG_H}" direction="ltr" role="group" aria-label="{cost ? 'Cost' : 'Tokens'} per day over the last {days} days, peak {fmt(peak)}">
@@ -186,12 +211,43 @@
           </select>
           <button class="icon-btn step-day" title="Next day" aria-label="Next day" disabled={selectedIndex >= dayKeys.length - 1} onclick={() => step(1)}><Icon name="chevronRight" size={14} /></button>
         </div>
-        <p role="status"><span class="sr-only">{selected.day} · </span>{selected.total_tokens.toLocaleString()} tokens{#if cost} · ≈ {formatUsd(selected.cost_usd)}{/if}</p>
+        <p role="status">
+          <span class="sr-only">{selected.day} · </span>{selected.total_tokens.toLocaleString()} tokens{#if cost} · ≈ {formatUsd(selected.cost_usd)}{/if}
+          {#if comparison}<span class="comparison">{comparison}</span>{/if}
+        </p>
+        {#if models.length}
+          <button class="btn small inspect" aria-expanded={expanded}
+            onclick={() => { expanded = !expanded; modelFilter = ''; }}>
+            Models on {shortDay(selected.day)}
+            <Icon name={expanded ? 'chevronUp' : 'chevronDown'} size={12} />
+          </button>
+        {/if}
         <div class="legend">
           {#each tokenSegs(selected) as segment (segment.label)}
             <span class="lg" title={segment.v.toLocaleString()}><i style:background={segment.color}></i>{segment.label} <b>{formatCount(segment.v)}</b></span>
           {/each}
         </div>
+        {#if expanded && models.length}
+          <div class="day-models" data-testid="usage-day-models">
+            {#if searchable || modelFilter}
+              <input type="search" dir="auto" class="input" placeholder="Find a model or provider" aria-label="Filter models for selected day" bind:value={modelFilter} />
+            {/if}
+            <div class="day-list" use:scrollFocus>
+              <ul>
+                {#each matches.slice(0, 50) as m}
+                  <li>
+                    <bdi>{m.model || 'Unknown model'}</bdi>
+                    <span>{usageProviderLabel(m.provider)}</span>
+                    <strong>{cost ? '≈ ' + formatUsd(m.cost_usd) : formatCount(m.total_tokens) + ' tokens'}</strong>
+                  </li>
+                {:else}
+                  <li>{contributors.length ? 'No matching models.' : 'No model data for this day.'}</li>
+                {/each}
+              </ul>
+            </div>
+            {#if matches.length > 50}<p>Showing 50 of {matches.length} models. Narrow the search to see others.</p>{/if}
+          </div>
+        {/if}
       </div>
     {/if}
   {/if}
@@ -199,6 +255,7 @@
 
 <style>
   .chart {
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     gap: var(--sp-5);
@@ -213,7 +270,7 @@
   }
   h3 {
     margin: 0;
-    font-size: var(--fs-xl);
+    font-size: var(--fs-l);
     font-weight: 600;
   }
   .usage-chart {
@@ -281,12 +338,42 @@
     overflow-wrap: anywhere;
     color: var(--text-dim);
   }
-  .usage-chart-details { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+  .usage-chart-details {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-4) var(--sp-5);
+    padding: var(--sp-5);
+    border-radius: var(--radius-m);
+    background: var(--surface);
+    border: 1px solid var(--separator);
+  }
+  .comparison { display: block; color: var(--text-dim); font-weight: 400; }
+  .inspect { margin-inline-start: auto; }
+  .day-models { inline-size: 100%; }
+  .day-list { max-block-size: 212px; overflow-y: auto; }
+  .day-list ul { margin: 0; padding: 0; list-style: none; }
+  .day-list li {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: var(--sp-2) var(--sp-4);
+    border-block-start: 1px solid var(--separator);
+    padding-block: var(--sp-4);
+  }
+  .day-list bdi, .day-list strong { color: var(--text); font-weight: 500; }
+  .day-models input { inline-size: 100%; margin-block-end: var(--sp-4); }
+  @container (max-width: 540px) {
+    .day-list li { grid-template-columns: minmax(0, 1fr) auto; }
+    .day-list li span { grid-column: 1; }
+    .day-list strong { grid-column: 2; grid-row: 1; }
+    .inspect { margin-inline-start: 0; }
+  }
   .picker { display: flex; align-items: center; gap: var(--sp-1); max-inline-size: 100%; }
   .picker .step-day { font-size: var(--fs-xl); }
   .picker select { max-inline-size: 100%; min-inline-size: 0; }
   .usage-chart-details p { margin: 0; font-weight: 500; color: var(--text); }
-  .peak { background: var(--accent-soft); border-radius: var(--radius-s); border: 0; color: var(--accent-text); font-size: var(--fs-s); cursor: pointer; padding: var(--sp-2); }
+  .chart-head .peak { color: var(--accent-text); }
   .legend { inline-size: 100%; justify-content: space-between; }
   .lg b { font-weight: 500; color: var(--text); }
   @container (max-width: 540px) {
@@ -302,7 +389,7 @@
   }
   @media (pointer: coarse) {
     .usage-chart-details select,
-    .peak, .picker .step-day {
+    .peak, .inspect, .day-models input, .picker .step-day {
       min-block-size: 44px;
       min-inline-size: 44px;
     }

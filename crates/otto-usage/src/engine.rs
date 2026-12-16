@@ -364,7 +364,9 @@ pub struct UsageEngine {
     rollup_refresh_lock: tokio::sync::RwLock<()>,
     /// No-keepalive HTTP client for background rollup refreshes over a
     /// [`crate::ClickHouseLease`] (never resets ClickHouse's idle clock).
-    bg_http: reqwest::Client,
+    /// Building the client can load system roots synchronously. Only
+    /// initialize it if the background worker actually needs the lease.
+    bg_http: std::sync::LazyLock<reqwest::Client>,
     /// Wakes a deferred initial ClickHouse boot (`UsageEngine::start_deferred`)
     /// early when an explicit foreground Usage/ClickHouse query arrives.
     deferred_init_wake: Arc<tokio::sync::Notify>,
@@ -610,7 +612,7 @@ impl UsageEngine {
             dirty_rollup_dates,
             rollup_backfilled: Arc::new(AtomicBool::new(false)),
             rollup_refresh_lock: tokio::sync::RwLock::new(()),
-            bg_http: bg_http_client(),
+            bg_http: std::sync::LazyLock::new(bg_http_client),
             deferred_init_wake: Arc::new(tokio::sync::Notify::new()),
             initial_init_done: Arc::new(AtomicBool::new(!is_deferred)),
             initial_init_notify: Arc::new(tokio::sync::Notify::new()),
@@ -4605,7 +4607,7 @@ mod writer_policy_tests {
             dirty_rollup_dates,
             rollup_backfilled: Arc::new(AtomicBool::new(false)),
             rollup_refresh_lock: tokio::sync::RwLock::new(()),
-            bg_http: bg_http_client(),
+            bg_http: std::sync::LazyLock::new(bg_http_client),
             deferred_init_wake: Arc::new(tokio::sync::Notify::new()),
             initial_init_done: Arc::new(AtomicBool::new(true)),
             initial_init_notify: Arc::new(tokio::sync::Notify::new()),

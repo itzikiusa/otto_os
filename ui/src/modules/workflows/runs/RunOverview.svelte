@@ -43,12 +43,15 @@
   const live = $derived(run.status === 'pending' || run.status === 'running');
   const started = $derived(Date.parse(run.started_at));
   const total = $derived((run.finished_at ? Date.parse(run.finished_at) : now) - started);
-  const text = $derived(headline({ overview: ov, state: runState, currentStep: null, error: run.error ?? null, durationMs: run.finished_at ? total : null }) || nodeName(run.nodes.find((n) => n.status === 'running')?.node_id ?? '') || word);
+  const failed = $derived(ov?.failed_step?.node_id ?? run.nodes.find(n => n.status === 'error')?.node_id);
+  // The error and recovery actions live in StateCards, just below.
+  const text = $derived(runState === 'failed' ? (failed ? `Stopped at ${nodeName(failed)}` : 'Run failed') : headline({ overview: ov, state: runState, currentStep: null, error: run.error ?? null, durationMs: run.finished_at ? total : null }) || nodeName(run.nodes.find((n) => n.status === 'running')?.node_id ?? '') || word);
   const sub = $derived(
     staleSince != null ? `Last update ${ago(now - staleSince)}`
+    : runState === 'failed' && run.finished_at ? `Finished ${ago(now - Date.parse(run.finished_at))}${ov?.typical_ms ? ` · usually about ${elapsed(ov.typical_ms)}` : ''}`
     : ov
       ? subLine(ov, { startedAt: run.started_at, finishedAt: run.finished_at, now, waitingSteps: run.nodes.filter((n) => n.phase === 'waiting').length })
-      : live ? `Started at ${clockTime(run.started_at)}` : `After ${elapsed(total)}`,
+      : run.finished_at ? `Finished ${ago(now - Date.parse(run.finished_at))}` : `Started at ${clockTime(run.started_at)}`,
   );
   const span = $derived(elapsed(total));
   const typicalSpan = $derived(ov?.typical_ms ? elapsed(ov.typical_ms) : undefined);
@@ -86,7 +89,7 @@
   {#if subject?.ticket}
     <span class="fact"><Icon name="ticket" size={13} />{#if web(subject.ticket.url)}<a href={subject.ticket.url} target="_blank" rel="noreferrer noopener">{subject.ticket.key}</a>{:else}{subject.ticket.key}{/if}</span>
   {/if}
-  <span class="fact"><Icon name="clock" size={13} />{clockTime(run.started_at)}{!live && typicalSpan ? ` · ${span} (typical ${typicalSpan})` : ''}{run.workflow_version ? ` · version ${run.workflow_version}` : ''}</span>
+  <span class="fact"><Icon name="clock" size={13} />Started {clockTime(run.started_at)}{run.workflow_version ? ` · version ${run.workflow_version}` : ''}</span>
   {#if fellBackToCurrentDef}
     <span class="chip" title="Version {run.workflow_version} wasn’t available, so step names come from the workflow’s current definition.">Current steps shown</span>
   {/if}

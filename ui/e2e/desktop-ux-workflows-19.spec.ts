@@ -172,11 +172,14 @@ test('a missing run retains the filtered queue, second page, focus and reading p
   await expect(failed).toHaveAttribute('aria-pressed', 'true');
   await expect(search).toHaveValue('file');
   await expect(page.getByTestId('wf-runs-filter-workflow')).toHaveAttribute('aria-pressed', 'true');
-  await page.getByTestId('nav-ws-switcher').click();
+  await page.getByTestId('nav-ws-switcher').filter({ visible: true }).click();
+  // The switcher mounts asynchronously. With more than twelve workspaces
+  // the target can be outside the first page and requires the filter.
+  await expect(page.getByRole('menu', { name: 'Context menu' })).toBeVisible();
   const filter = page.getByPlaceholder('Switch workspace…');
   if (await filter.isVisible()) await filter.fill(otherWorkspace);
   await page.getByText(otherWorkspace, { exact: true }).click();
-  await expect(page.getByTestId('nav-ws-switcher')).toHaveAccessibleName(new RegExp(otherWorkspace));
+  await expect(page.getByTestId('nav-ws-switcher').filter({ visible: true })).toHaveAccessibleName(new RegExp(otherWorkspace));
   await expect(page.getByTestId('wf-runs-filter-all')).toHaveAttribute('aria-pressed', 'true');
   await expect(search).toHaveValue('');
   await expect(page.getByTestId('wf-runs-filter-workflow')).toHaveAttribute('aria-pressed', 'false');
@@ -388,8 +391,11 @@ for (const width of [375, 1440]) {
     await expect(page).toHaveURL(/#\/insights\/health$/);
     await expect(page.getByRole('tab', { name: 'Health' })).toHaveAttribute('aria-selected', 'true');
     const support = page.getByRole('button', { name: 'Download support bundle' });
-    if (await support.isVisible()) await expect(support).toBeEnabled();
+    // PageHeader measures overflow on the next frame after the tab changes.
+    // Assert the final placement at each width, not the pre-layout button.
+    if (width > 640) await expect(support).toBeEnabled();
     else {
+      await expect(support).toBeHidden();
       await page.getByRole('button', { name: 'More actions' }).click();
       await expect(page.getByRole('menuitem', { name: 'Download support bundle' })).toBeEnabled();
     }

@@ -166,10 +166,15 @@ pub async fn meta(
     let probe = otto_sessions::provider_models::ModelProbe::for_registry(ctx.manager.providers());
     let provider_families: std::collections::HashMap<String, String> =
         probe.families.iter().cloned().collect();
-    let (tools, (provider_models, provider_models_provisional)) = tokio::join!(
-        otto_sessions::tool_probe::probe_tools_cached(tool_specs),
-        otto_sessions::provider_models::probe_provider_models_cached_with_status(&probe),
+    // The shell needs identity and settings before it can open any page.
+    // Give fast local discovery half a frame, then let the same single-flight
+    // probes finish behind the response. Refresh even if only tools were late.
+    const INLINE: Duration = Duration::from_millis(8);
+    let ((tools, tools_pending), (provider_models, models_pending)) = tokio::join!(
+        otto_sessions::tool_probe::probe_tools_within(tool_specs, INLINE),
+        otto_sessions::provider_models::probe_provider_models_within(&probe, INLINE),
     );
+    let provider_models_provisional = tools_pending || models_pending;
 
     Ok(Json(MetaResp {
         version: ctx.version.clone(),

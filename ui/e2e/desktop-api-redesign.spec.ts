@@ -58,6 +58,8 @@ test('an empty workspace opens on onboarding, and New request shows the editor',
   // API lists now aggregate the person's workspaces, including wsFull and
   // concurrently running specs. Supply an actually empty list for this case.
   await page.route(/\/api-client\/(?:collections|requests\/summaries|history\/summaries)$/, r => r.fulfill({ json: [] }));
+  // Other workers can publish request-change events after the empty list.
+  await page.route(/\/api-client\/requests\/(?!summaries$)[^/]+$/, r => r.fulfill({ status: 404, json: { message: 'Request not found' } }));
   await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), wsEmpty);
   await openPage(page, 'api');
   await expect(page.getByText('Create your first request', { exact: true })).toBeVisible();

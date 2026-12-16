@@ -12,7 +12,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { copyTabCurl } from './requestActions';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import { requestLabels } from '../../lib/stores/apiClient/tabLabels';
+  import { requestAddress, requestLabels } from '../../lib/stores/apiClient/tabLabels';
   import { scrollBehavior } from '../../lib/motion';
 
   import type { ApiPageView } from './apiPageState.svelte';
@@ -56,6 +56,19 @@
 
   const labels = $derived(requestLabels(apiClient.tabs));
   let tablistEl: HTMLDivElement | null = $state(null);
+  function findTab(e: MouseEvent): void {
+    ctxMenu.show(e, apiClient.tabs.map((t, i) => ({
+      label: labels[i].title,
+      searchText: requestAddress(t.url),
+      hint: apiClient.isDirty(t) ? 'Unsaved' : '',
+      icon: i === apiClient.activeTab ? 'check' : 'dot',
+      action: () => {
+        const index = apiClient.tabs.findIndex(tab => tab.tabId === t.tabId);
+        if (index >= 0) onswitch(index);
+      },
+    })), { filter: true, filterPlaceholder: 'Find an open request', wide: true });
+  }
+
   // Keep the active tab scrolled into view when opening or cycling tabs.
   $effect(() => {
     void apiClient.activeTab;
@@ -101,7 +114,7 @@
           title={dirty ? `${label} (unsaved changes)` : label}
         >
           <MethodTag {method} />
-          <span class="req-tab-label" dir="auto">{path === '/' && requestName ? requestName : path}</span>
+          <span class="req-tab-label" dir="auto">{requestName || path}</span>
           {#if destination}<small class="req-tab-host" dir="ltr">{destination}</small>{/if}
           {#if streamLive}<span class="req-tab-stream" class:connecting={streamSt === 'connecting'} title={streamSt === 'open' ? 'Live stream connected' : 'Stream connecting…'} aria-hidden="true"></span>{/if}
           {#if dirty}<span class="req-tab-dirty" aria-hidden="true"></span>{/if}
@@ -122,6 +135,11 @@
       </div>
     {/if}
   </div>
+  {#if apiClient.tabs.length >= 3}
+    <button class="req-tab-find btn small ghost" title="Find an open request" aria-label="Find an open request" aria-haspopup="menu" onclick={findTab}>
+      <Icon name="chevronDown" size={12} />{apiClient.tabs.length}
+    </button>
+  {/if}
   <button class="req-tab-new icon-btn" title="New request (⌘T)" aria-label="New request tab" onclick={onnew}><Icon name="plus" size={14} /></button>
   {#if !viewport.isPhone && viewKind === 'request'}
     <button
@@ -155,7 +173,7 @@
   .req-tab {
     display: flex;
     align-items: center;
-    max-width: 220px;
+    max-width: clamp(220px, 20vw, 310px);
     flex-shrink: 0;
     padding-inline-end: 2px;
     border: 1px solid transparent;
@@ -178,7 +196,7 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
-    height: 30px;
+    height: 34px;
     padding-block: 0;
     padding-inline: 10px 6px;
     border: none;
@@ -217,15 +235,17 @@
   .req-tab-status.ok { color: var(--success); }
   .req-tab-status.fail { color: var(--danger); }
   @media (pointer: coarse), (max-width: 640px) {
-    .req-tab-main { min-height: 36px; padding-inline: 4px; gap: 4px; }
-    .req-tab:not(.active) .req-tab-close { display: none; }
-    .req-tab-more, .req-tab-close { min-width: 36px; min-height: 36px; }
+    .req-tab-main { min-height: 44px; padding-inline: 4px; gap: 4px; }
+    .req-tab:not(.active) :is(.req-tab-close, .req-tab-more) { display: none; }
+    .req-tab-more, .req-tab-close { min-width: 44px; min-height: 44px; }
+    .req-tab-find, .req-tab-new { min-height: 44px; min-width: 44px; }
   }
   .req-tab-more,
   .req-tab-close {
-    width: 20px;
-    height: 20px;
+    width: 26px;
+    height: 26px;
   }
+  .req-tab-find,
   .req-tab-new,
   .req-tab-split {
     align-self: center;
@@ -234,4 +254,5 @@
   .req-tab-split {
     margin-inline-start: auto;
   }
+  @container api-main (max-width: 619px) { .req-tab-split { display: none; } }
 </style>

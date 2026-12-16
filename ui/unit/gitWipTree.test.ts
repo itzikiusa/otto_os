@@ -22,6 +22,17 @@ test('splitPath separates the file name from its directory', () => {
   assert.deepEqual(splitPath('README.md'), { name: 'README.md', dir: '' });
 });
 
+test('an untracked directory is a named change with its literal trailing slash in both views', () => {
+  const changes = [ch('src/generated/', 'untracked'), ch('assets/', 'untracked')];
+  assert.deepEqual(splitPath('src/generated/'), { name: 'generated/', dir: 'src' });
+  assert.deepEqual(splitPath('assets/'), { name: 'assets/', dir: '' });
+  for (const rows of [listRows(changes), treeRows(buildTree(changes), () => false)]) {
+    assert.deepEqual(rows.filter(r => r.node.type === 'file').map(r => [r.node.name, r.key]).sort(), [
+      ['assets/', 'f:assets/'], ['generated/', 'f:src/generated/'],
+    ]);
+  }
+});
+
 test('list rows sort by file name, then directory, all at depth 0', () => {
   const rows = listRows([ch('src/z/b.ts'), ch('a.ts'), ch('lib/b.ts')]);
   assert.deepEqual(

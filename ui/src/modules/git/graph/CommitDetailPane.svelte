@@ -140,7 +140,7 @@
             title="Copy {selectedCommit.short_sha} (Shift-click to copy full SHA {selectedCommit.sha})"
             aria-label="Copy commit SHA {selectedCommit.short_sha}"
             onclick={(e) => copySha(e, selectedCommit)}
-          >{selectedCommit.short_sha}</button>
+          ><Icon name="copy" size={12} />{selectedCommit.short_sha}</button>
           <span class="detail-author" title={selectedCommit.author}>{selectedCommit.author}</span>
           <span class="dim detail-date" title={fmtDateTitle(selectedCommit.date)}>{fmtDate(selectedCommit.date)}</span>
           <span class="detail-refs">
@@ -211,6 +211,9 @@
   }
   .detail-header {
     flex-shrink: 0;
+    max-block-size: 42%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 12px 14px 8px;
     border-block-end: 1px solid var(--separator);
     background: var(--surface);
@@ -222,6 +225,10 @@
   }
   .detail-sha {
     flex-shrink: 0;
+    min-block-size: 26px;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
     padding: 1px 4px;
     border: none;
     border-radius: var(--radius-s);
@@ -293,6 +300,7 @@
     font-variant-numeric: tabular-nums;
   }
   .detail-author {
+    overflow-wrap: anywhere;
     color: var(--text-dim);
     font-size: var(--fs-xs);
     overflow: hidden;

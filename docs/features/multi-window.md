@@ -140,6 +140,11 @@ ui/src/shell/SplitDivider.svelte        the resizable, keyboard-operable divider
   Tauri capability must grant to `w*` labels (`capabilities/default.json`,
   pinned by a regression test in `windows.rs`). Capabilities are baked at build
   time — rebuild the app (`deploy.sh`), a daemon-only rebuild is not enough.
+- **During a desktop update or restart**, workspace windows wait for the
+  supervisor when available. Otto retries interrupted reads briefly. If the
+  outage lasts longer, choose **Check again** in the status bar or **Retry now**
+  on the startup screen. Open editors keep their drafts during
+  a daemon-only restart. Otto never automatically resends a write.
 - **Every window says it can't reach the daemon** — the offline screen shows
   the desktop supervisor's own diagnosis (`otto://daemon-state`; a window
   opened later reads it through `daemon_status`). "Loaded but not answering"
@@ -147,7 +152,7 @@ ui/src/shell/SplitDivider.svelte        the resizable, keyboard-operable divider
   **Restart daemon** there, in the menu-bar popover, or in the menu-bar item's
   right-click menu (`launchctl kickstart -k`, or a reinstall when the job isn't
   loaded). After "install failed: …" the screen also offers **Reinstall
-  daemon**. The daemon log is `~/Library/Logs/Otto/ottod.log`.
+  daemon**. The daemon log is `~/Library/Logs/Otto/ottod.log.YYYY-MM-DD`.
 - **The app quit or vanished and you don't know why** — read
   `~/Library/Logs/Otto/desktop.log` (1 MiB, rotates to `desktop.log.1`). One
   line per lifecycle event, in UTC: launch (version, pid), every window close

@@ -53,7 +53,6 @@
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
   import Icon from '../../lib/components/Icon.svelte';
-  import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
@@ -106,11 +105,9 @@
     const d = new Date(at);
     return Number.isNaN(d.getTime()) ? at : d.toLocaleString();
   }
-
   // ── Pretty-print: memoized + 1 MB auto ceiling (+ on-demand large format) ──
   let manualFormatted = $state.raw<{ body: string; parsed: unknown; pretty: string } | null>(null);
   let formattingLarge = $state(false);
-
   const isJsonResp = $derived(!!resp && isJsonResponse(resp.content_type, resp.body));
   const isHtml = $derived(!!resp && /html/i.test(resp.content_type ?? ''));
   const isImage = $derived(!!resp?.content_type && /^image\//i.test(resp.content_type));
@@ -124,16 +121,13 @@
   const isLargeUnformattedJson = $derived(
     !!resp && isJsonResp && !resp.too_large && resp.body.length > PRETTY_SIZE_LIMIT && manualFormatted?.body !== resp.body,
   );
-
   // ── Tabs ───────────────────────────────────────────────────────────────────
   type Tab = 'body' | 'headers' | 'cookies' | 'trace' | 'tests' | 'diff';
   let tab: Tab = $state('body');
 
   type BodyView = 'pretty' | 'raw' | 'tree' | 'preview';
   let bodyView = $state<BodyView>('pretty');
-
   const needsJsonFormat = $derived(tab === 'body' && (bodyView === 'pretty' || bodyView === 'tree'));
-
   // Byte-budgeted LRU cache per ApiResponse so tab switches / filters / tree
   // reuse parsed/formatted text without retaining unbounded RAM across open tabs.
   function getBodyCache(r: ApiResponse): ParsedBodyEntry {
@@ -181,14 +175,12 @@
       }
     }, 0);
   }
-
   // Keep the view valid for the current response.
   $effect(() => {
     if (tab === 'body' && bodyView === 'tree' && parsed === undefined) bodyView = 'pretty';
     if (bodyView === 'preview' && !isHtml && !isImage) bodyView = 'pretty';
     if (isImage && bodyView !== 'preview') bodyView = 'preview';
   });
-
   const diffTabKey = $derived(apiClient.draft.tabId ?? apiClient.draft.requestId ?? 'default');
   let filter = $state(''), filterDebounced = $state(''), _filterTimer: ReturnType<typeof setTimeout> | undefined;
   let lastFilterTabKey = '';
@@ -212,7 +204,6 @@
     _filterTimer = setTimeout(() => { filterDebounced = v; }, 150);
     return () => clearTimeout(_filterTimer);
   });
-
   const isXmlOrHtml = $derived(!!resp && !isJsonResp && isXmlOrHtmlResponse(resp.content_type, resp.body));
   const prettyBody = $derived.by(() => {
     if (!resp || !needsJsonFormat) return '';
@@ -260,7 +251,6 @@
   const isBodyFiltered = $derived(
     tab === 'body' && (bodyView === 'raw' || bodyView === 'pretty') && filterDebounced.trim() !== '',
   );
-
   // The text editor exists whenever the body is showable as text; it is only
   // VISIBLE on the Body tab in Pretty/Raw (see the template).
   const bodyEmpty = $derived(!resp || resp.body.trim() === '');
@@ -272,7 +262,6 @@
       !(bodyView === 'preview' && ((isImage && !!previewUrl) || isHtml)) &&
       !(bodyView === 'tree' && parsed !== undefined),
   );
-
   // Soft-wrap whenever the shown text may be one huge line (raw / minified /
   // unformatted large JSON / not JSON). Pretty-printed JSON reads better unwrapped.
   // Users can override per session with the Wrap toggle (U39).
@@ -281,7 +270,6 @@
     () => !!resp && (respLang !== 'json' || bodyView === 'raw' || parsed === undefined || isLargeUnformattedJson),
   );
   const effectiveWrap = $derived(wrapOverride ?? respWrap);
-
   // Live elapsed timer while a request is in flight (U39).
   let sendingElapsedMs = $state(0);
   $effect(() => {
@@ -296,11 +284,9 @@
     timer = setTimeout(tick, 100);
     return () => clearTimeout(timer);
   });
-
   // ── Streams ─────────────────────────────────────────────────────────────────
   const streamKind = $derived(apiClient.draft.kind);
   const isStream = $derived(streamKind === 'sse' || streamKind === 'websocket');
-
   // ── Response Diffing ────────────────────────────────────────────────────────
   let diffTick = $state(0);
   $effect(() => {
@@ -355,9 +341,7 @@
   $effect(() => {
     if (!tabs.some((t) => t.id === tab)) tab = 'body';
   });
-
   const previewUrl = $derived(resp && isImage && resp.body_base64 ? `data:${resp.content_type};base64,${resp.body_base64}` : '');
-
   // ── Actions ─────────────────────────────────────────────────────────────────
   function fileName(): string {
     const cd = resp?.headers.find((h) => h.key.toLowerCase() === 'content-disposition')?.value ?? '';
@@ -396,7 +380,6 @@
     }
   }
   const canDownload = $derived(!!resp && (!!resp.body_id || !!resp.body_base64 || (!!resp.body && !resp.too_large)));
-
   const MAX_FULL_COPY_BYTES = 10 * 1024 * 1024;
   let copyingBody = $state(false);
   const canFetchFullBody = $derived(!!resp?.truncated && !!resp.body_id && !!apiClient.wsId() && resp.size_bytes <= MAX_FULL_COPY_BYTES);
@@ -434,7 +417,6 @@
       copyingBody = false;
     }
   }
-
   // Keep the last displayed editor content while switching away to Headers /
   // Cookies / Trace / Tests / Tree so the hidden CodeMirror document isn't
   // cleared and rebuilt on every tab switch.
@@ -494,7 +476,6 @@
     if (ws.current) items.push({ separator: true }, { label: 'Send to an agent…', icon: 'send', action: () => (sendToAgentOpen = true) });
     ctxMenu.show(e, items);
   }
-
   // ── Failure hints ("always blocked" = metadata / Otto's own port: allowing private can't help)
   const blockedPrivate = $derived(!!failure && !/always blocked/i.test(failure) && /ssrf|blocked address|private|loopback/i.test(failure));
   const timedOut = $derived(!!failure && /timed? ?out/i.test(failure));
@@ -549,7 +530,7 @@
           {/if}
           {#if onscripts}<div class="f-actions"><button class="btn small" onclick={onscripts}>Open Scripts</button></div>{/if}
         {:else}
-          <p class="f-hint">Check the URL and the active environment, then send again. The request is recorded in History.</p>
+          <p class="f-hint">Check the URL and the active environment, then send again.</p>
         {/if}
       </div>
     </div>
@@ -558,7 +539,7 @@
       {#if apiClient.sending}
         <p use:announceShown={'Sending…'}>Sending… <span class="meta mono num">{(sendingElapsedMs / 1000).toFixed(1)}s</span></p>
       {:else}
-        <EmptyState variant="panel" icon="send" title="Send the request to see the response here"
+        <EmptyState variant="panel" icon="send" title="No response yet"
           body={compact ? undefined : isTouchFirst() ? 'Tap Send to see the status, timing, headers and body.' : 'Press ⌘↵ or click Send. You’ll see the status, timing, headers and body.'} />
       {/if}
     </div>
@@ -566,22 +547,22 @@
     {#if fromHistory}{@render historyBanner(fromHistory)}{/if}
     <div class="head">
       <StatusChip status={resp.status} text={resp.status_text} />
-      <Badge title="Total time"><span class="num">{formatSeconds(resp.duration_ms / 1000)}</span></Badge>
-      <Badge title="Response size"><span class="num">{formatBytes(resp.size_bytes)}</span></Badge>
-      {#if resp.content_type}<span class="meta mono ct" title={resp.content_type}>{resp.content_type}</span>{/if}
+      <span class="num" title="Total time">{formatSeconds(resp.duration_ms / 1000)}</span>
+      <span class="num" title="Response size">{formatBytes(resp.size_bytes)}</span>
+      {#if resp.content_type}<span class="meta mono ct" title={resp.content_type}>{resp.content_type.split(';')[0]}</span>{/if}
       {#if apiClient.sending}<span class="meta mono">Sending again… {(sendingElapsedMs / 1000).toFixed(1)}s</span>{/if}
-      <span class="grow"></span>
-      <button class="btn small ghost" onclick={hasDiff && tab !== 'diff' ? () => (tab = 'diff') : pinBaseline} disabled={resp.too_large || isImage} title={hasDiff && tab !== 'diff' ? 'Open response diff vs baseline / previous' : 'Pin this response as a diff baseline'}>
-        <Icon name={hasDiff && tab !== 'diff' ? 'columns' : 'pin'} size={12} />{hasDiff && tab !== 'diff' ? 'Diff' : 'Pin'}
-      </button>
-      {#if !isBodyFiltered}
-        <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage || copyingBody} title={resp.too_large ? 'Too large to copy — download it from More response actions' : isImage ? 'Images can’t be copied as text — download it from More response actions' : resp.truncated && !canFetchFullBody ? 'Copy the shown preview (full response is truncated)' : 'Copy the body'}>
-          <Icon name="copy" size={12} />{resp.truncated && !canFetchFullBody ? 'Copy preview' : 'Copy'}
+      <div class="resp-actions">
+        <button class="btn small ghost" onclick={hasDiff && tab !== 'diff' ? () => (tab = 'diff') : pinBaseline} disabled={resp.too_large || isImage} title={hasDiff && tab !== 'diff' ? 'Open response diff vs baseline / previous' : 'Pin this response as a diff baseline'}>
+          <Icon name={hasDiff && tab !== 'diff' ? 'columns' : 'pin'} size={12} />{hasDiff && tab !== 'diff' ? 'Diff' : 'Pin'}
         </button>
-      {/if}
-      <button class="icon-btn" onclick={moreMenu} aria-label="More response actions" title="More response actions"><Icon name="more" size={14} /></button>
+        {#if !isBodyFiltered}
+          <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage || copyingBody} title={resp.too_large ? 'Too large to copy — download it from More response actions' : isImage ? 'Images can’t be copied as text — download it from More response actions' : resp.truncated && !canFetchFullBody ? 'Copy the shown preview (full response is truncated)' : 'Copy the body'}>
+            <Icon name="copy" size={12} />{resp.truncated && !canFetchFullBody ? 'Copy preview' : 'Copy'}
+          </button>
+        {/if}
+        <button class="icon-btn" onclick={moreMenu} aria-label="More response actions" title="More response actions"><Icon name="more" size={14} /></button>
+      </div>
     </div>
-
     <!-- The Pretty/Raw/Tree picker sits in Tabs' `trailing` slot, OUTSIDE the
          tablist: a tablist may own only tabs (VoiceOver counted the group). -->
     <Tabs label="Response" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="api-resp">
@@ -769,7 +750,7 @@
 {/if}
 
 <style>
-  .viewer { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+  .viewer { container-type: inline-size; overflow: auto; display: flex; flex-direction: column; min-height: 0; height: 100%; }
   .response-empty { flex: 1; display: flex; flex-direction: column; justify-content: safe center; overflow: auto; text-align: center; }
   .empty-line { margin: 0; padding: 8px 2px; font-size: var(--fs-s); color: var(--text-dim); }
   .failure { display: flex; gap: 10px; padding: 14px; margin-top: 4px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); border-radius: var(--radius-m); background: var(--danger-soft); }
@@ -783,18 +764,22 @@
   .history-banner :global(svg) { color: var(--info); flex-shrink: 0; }
   .head { display: flex; align-items: center; gap: 8px; padding: 2px 0 8px; flex-wrap: wrap; border-block-end: 1px solid var(--separator); font-variant-numeric: tabular-nums; }
   .meta { font-size: var(--fs-xs); color: var(--text-dim); }
-  @media (max-width: 640px) { .ct { display: none; } }
-  .ct { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .head > .num { color: var(--text-dim); font-size: var(--fs-s); white-space: nowrap; }
+  .resp-actions { margin-inline-start: auto; display: flex; align-items: center; }
+  @container (max-width: 490px) { .ct { display: none; } }
+  @container (max-width: 380px) { .resp-actions :global(.btn) { padding-inline: 6px; gap: 4px; } .head { column-gap: 6px; } }
+  .ct { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .segmented.view { align-self: center; }
   .body-tools { display: inline-flex; align-items: center; gap: 6px; }
   .rbody { flex: 1; min-height: 0; overflow: auto; padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
-  .filter { display: flex; align-items: center; gap: 6px; height: 27px; padding-block: 0; padding-inline: 8px 4px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
+  .filter { display: flex; align-items: center; gap: 6px; height: 32px; padding-block: 0; padding-inline: 8px 4px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
   .filter:focus-within { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
   .filter input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); outline: none; }
+  .filter input::placeholder { color: var(--text-dim); opacity: 1; }
   .filter-badge { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; flex-shrink: 0; }
   .large-json { align-items: center; }
   .clear { width: 20px; height: 20px; }
-  @media (pointer: coarse), (max-width: 640px) { .clear { width: var(--hit-min); height: var(--hit-min); } }
+  @media (pointer: coarse), (max-width: 640px) { .filter, .resp-actions button, .body-tools button { min-block-size: 44px; } .resp-actions button { min-inline-size: 44px; } .clear { width: var(--hit-min); height: var(--hit-min); } }
   .resp-editor, .tree-wrap { flex: 1; min-height: 160px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: auto; }
   .resp-editor { overflow: hidden; }
   .resp-editor :global(.code-editor-wrap .cm-editor) { font-size: var(--fs-s); } /* the response reads at 12 px */

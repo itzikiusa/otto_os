@@ -335,7 +335,7 @@
   const assignment = $derived(!fellBackToCurrentDef ? goalWorkPrompt(graph) : null);
   const title = $derived(run ? runTitle({ overview: run.overview ?? null, message: null, branch: null, repo: null, pr: null, workflowName: workflowTitle }) : 'Run');
   const runLabel = $derived(run ? `Run #${run.id.slice(-8)}` : 'Run');
-  const metrics = $derived(run ? runMetrics(run, now) : undefined);
+  const metrics = $derived(run ? runMetrics(run, now, !inbox) : undefined);
   const badgeWord = $derived(run && !stale ? runWord(run.overview ?? { state: runState, attention: [] }, { raw: run.status }) : word);
   const crumbs = $derived(viewport.isPhone ? [] : [
     { label: 'Workflows', onclick: onback },
@@ -487,7 +487,7 @@
       <span>{metrics}</span>
       <button type="button" class="btn small ghost full-run" onclick={() => onselect(null, null)}>Open run <Icon name="chevronRight" size={12} /></button>
     </div>
-    <h2 class="summary-title" dir="auto">{title}</h2>
+    <h2 class="summary-title" dir="auto">{workflowTitle}</h2>
     <div class="summary-actions">
       {#if primary}
         <button class="btn" data-testid="inbox-run-action" onclick={primary.go}><Icon name={primary.icon} size={13} />{primary.label}</button>

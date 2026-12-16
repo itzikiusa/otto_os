@@ -51,9 +51,9 @@ export function createGraphViewport(h: GraphViewportHost) {
   let tight = $state(false);
   let wide = $state(false);
   const singleLine = $derived(gitDensity.compact && viewport.isDesktop && wide);
-  const rowH = $derived(!viewport.isDesktop ? (tight ? 64 : 46)
-    : tight ? (gitDensity.compact ? 48 : 56)
-    : singleLine ? 28 : 32);
+  const rowH = $derived(!viewport.isDesktop ? (tight ? 70 : 50)
+    : tight ? (gitDensity.compact ? 58 : 64)
+    : singleLine ? 30 : gitDensity.compact ? 39 : 48);
   let viewTop = $state(0);
   let viewH = $state(0);
 

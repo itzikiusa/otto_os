@@ -14,6 +14,7 @@ import { openPage } from './helpers';
 // ─────────────────────────────────────────────────────────────────────────────
 
 let ws = '';
+const requestIds = new Set<string>();
 
 async function postJson(ctx: APIRequestContext, url: string, data: unknown): Promise<any> {
   const r = await ctx.post(url, { data });
@@ -32,24 +33,24 @@ test.beforeAll(async () => {
     name: 'Refunds',
     parent_id: payments.id,
   });
-  await postJson(s.ctx, `${api}/requests`, {
+  requestIds.add((await postJson(s.ctx, `${api}/requests`, {
     collection_id: payments.id,
     name: 'List users',
     method: 'GET',
     url: 'https://api.staging.example.com/v1/users?limit=10',
-  });
-  await postJson(s.ctx, `${api}/requests`, {
+  })).id);
+  requestIds.add((await postJson(s.ctx, `${api}/requests`, {
     collection_id: refunds.id,
     name: 'Create refund',
     method: 'POST',
     url: 'https://api.staging.example.com/v1/refunds',
-  });
-  await postJson(s.ctx, `${api}/requests`, {
+  })).id);
+  requestIds.add((await postJson(s.ctx, `${api}/requests`, {
     collection_id: null,
     name: 'Health check',
     method: 'GET',
     url: 'https://ops.internal.example.net/healthz',
-  });
+  })).id);
 
   // History rows: a failed execute is still recorded (null status), and the
   // `.invalid` TLD fails DNS immediately — fast + fully offline.
@@ -64,6 +65,13 @@ test.beforeAll(async () => {
 
 test.beforeEach(async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop-browser', 'desktop-browser only');
+  // The client aggregates workspaces, including concurrent Playwright
+  // workers. Assert exact list counts against this fixture's projection.
+  await page.route(/\/api-client\/(?:collections|requests\/summaries|history\/summaries)$/, async route => {
+    const response = await route.fetch();
+    const rows: { id: string; workspace_id?: string }[] = await response.json();
+    await route.fulfill({ response, json: rows.filter(row => row.workspace_id === ws || requestIds.has(row.id)) });
+  });
   await page.addInitScript((wsId) => {
     if (!localStorage.getItem('otto_workspace')) localStorage.setItem('otto_workspace', wsId as string);
     localStorage.setItem('otto_rail_expanded', '0');
@@ -84,7 +92,7 @@ test('collections search filters by name / URL / method and restores on clear', 
   await expect(rows).toHaveCount(1);
   await expect(tree.getByText('Create refund')).toBeVisible();
   await expect(tree.getByText('Payments')).toBeVisible();
-  await expect(tree.getByText('Refunds')).toBeVisible();
+  await expect(tree.getByText('Refunds', { exact: true })).toBeVisible();
   await expect(tree.getByText('List users')).toBeHidden();
 
   // URL/domain match reaches an ungrouped request.

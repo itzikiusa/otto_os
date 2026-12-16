@@ -108,6 +108,23 @@
     filter = '';
     filterEl?.focus();
   }
+  let panel = $state<HTMLDivElement>();
+  function navigateResults(event: KeyboardEvent): void {
+    if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === 'Escape' && filter) {
+      event.preventDefault();
+      event.stopPropagation();
+      clearFilter();
+      return;
+    }
+    if (event.key !== 'ArrowDown' || !panel) return;
+    const first = panel.querySelector<HTMLButtonElement>('.ref-row[data-side-row]:not(:disabled)');
+    if (first) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
   function folderKey(section: 'local' | 'remote', name: string): string {
     return `${section}:${name}`;
   }
@@ -407,14 +424,16 @@
         placeholder="Filter branches, tags, worktrees…"
         aria-label="Filter branches, tags, and worktrees"
         data-testid="git-refs-filter"
+        onkeydown={navigateResults}
       />
       {#if filter}
         <button type="button" class="icon-btn" aria-label="Clear filter" title="Clear filter" onclick={clearFilter}><Icon name="x" size={12} /></button>
       {/if}
     </div>
   {/snippet}
+  <span class="sr-only" role="status">{filtering ? `${filteredLocal.length} local branches, ${filteredRemote.length} remote branches, ${filteredTags.length} tags and ${filteredWorktrees.length} worktrees` : ''}</span>
   {#if refs}
-    <div class="refs-panel">
+    <div class="refs-panel" bind:this={panel}>
       {#if filtering && !filteredLocal.length && !filteredRemote.length && !filteredTags.length && !filteredWorktrees.length}
         <div class="ref-empty">No matches. Try a shorter name or path.</div>
       {/if}
@@ -474,12 +493,15 @@
   .ref-copy {
     flex: 1;
     min-inline-size: 0;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-1) var(--sp-2);
     text-align: start;
   }
   .refs-panel :global(.ref-name:not(.stash-msg)), .folder-name {
-    flex: 1;
+    flex: 1 0 auto;
+    max-inline-size: 100%;
     font-size: var(--fs-s);
     line-height: 1.4;
     white-space: normal;
@@ -487,6 +509,7 @@
     text-overflow: clip;
   }
   .ref-facts {
+    min-inline-size: 0;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -521,6 +544,20 @@
   .folder-name {
     font-weight: 600;
   }
+  /* Keep the action slot stable on hover, including wrapped branch names. */
+  .refs-panel :global(.side-row > .side-row-more) {
+    min-inline-size: 24px;
+    min-block-size: 24px;
+    margin-inline-end: var(--sp-1);
+    padding: 0;
+  }
+  @media (pointer: coarse) {
+    .refs-panel :global(.side-row > .side-row-more) {
+      min-inline-size: 44px;
+      min-block-size: 44px;
+      opacity: 1;
+    }
+  }
   .refs-panel :global(.ref-row:disabled) {
     cursor: default;
   }
@@ -530,11 +567,10 @@
     cursor: progress;
   }
   .refs-panel :global(.side-row:has(> .ref-row)) {
-    border-radius: 0;
+    border-radius: var(--radius-s);
     border-block-end: 1px solid var(--separator);
   }
-  .refs-panel :global(.side-row.selected:has(> .ref-row)),
-  .refs-panel :global(.side-row:has(> .ref-row.current)) {
+  .refs-panel :global(.side-row.selected:has(> .ref-row)) {
     background: var(--accent-soft);
   }
   .refs-panel :global(.side-row.selected:has(> .ref-row):not(:focus-within)) {

@@ -33,6 +33,7 @@
   import AutomationEditor from './AutomationEditor.svelte';
   import EnvironmentsView from './EnvironmentsView.svelte';
   import ImportDialog from './LazyImport.svelte';
+  import { syncUrlToParams } from './urlParams';
   import ApiStart from './ApiStart.svelte';
   import GitSyncDialog from './GitSyncDialog.svelte';
   import EnvQuickLookModal from './EnvQuickLookModal.svelte';
@@ -322,11 +323,19 @@
       apiClient.tabs.length === 1 &&
       !apiClient.isDirty(apiClient.tabs[0]),
   );
-  function tryExample(): void {
-    started = true;
-    apiClient.newDraft();
-    apiClient.draft = { ...apiClient.draft, name: 'Example: get JSON', method: 'GET', url: 'https://httpbin.org/json' };
-    showRequest();
+  async function startRequest(text: string, name = ''): Promise<void> {
+    if (/^curl\s/i.test(text)) {
+      if (await apiClient.importCurl(text)) {
+        started = true;
+        await showRequest();
+      }
+      return;
+    }
+    const current = apiClient.workspaceOwner();
+    await newRequest();
+    if (!text || !current()) return;
+    const { baseUrl, query } = syncUrlToParams(text, []);
+    apiClient.draft = { ...apiClient.draft, url: baseUrl, name, query };
   }
 
   // ── environment switcher (header) ─────────────────────────────────────────
@@ -346,9 +355,9 @@
       action: () => void apiClient.activateEnvironment(env.id),
     }));
     if (items.length) items.push({ separator: true });
-    items.push({ label: 'Manage environments…', icon: 'globe', action: () => openEnvironments() });
-    if (canEdit) items.push({ label: 'New environment…', icon: 'plus', action: () => void newEnvironment() });
-    ctxMenu.show(e, items);
+    items.push({ label: 'Manage environments…', pinned: true, icon: 'globe', action: () => openEnvironments() });
+    if (canEdit) items.push({ label: 'New environment…', pinned: true, icon: 'plus', action: () => void newEnvironment() });
+    ctxMenu.show(e, items, { filter: apiClient.environments.length >= 8, filterPlaceholder: 'Find an environment', wide: true });
   }
 
   let importOpen = $state(false);
@@ -466,7 +475,13 @@
     previousResult = result;
     if (changed && viewport.isPhone) untrack(() => {
       void tick().then(() => {
-        if (apiClient.draft?.tabId === tab && viewport.isPhone) responsePane?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+        if (apiClient.draft?.tabId !== tab || !viewport.isPhone || !responsePane) return;
+        // A short response may already be readable. Keep the request tabs
+        // in reach instead of forcing the workbench to jump by a few rows.
+        const bottom = responsePane.closest('.api-main')?.getBoundingClientRect().bottom ?? window.innerHeight;
+        if (bottom - responsePane.getBoundingClientRect().top < 244) {
+          responsePane.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+        }
       });
     });
   });
@@ -487,13 +502,15 @@
     { id: 'automation', label: 'Automations', icon: 'zap', action: () => void showAutomations() },
     { id: 'import', label: 'Import…', icon: 'download', action: () => (importOpen = true) },
   ] as const;
-  const showMore = $derived(onPhoneList || quickActions.some(({ id }) => !pinned.includes(id)));
+  const showMore = $derived(viewport.isPhone || onPhoneList || quickActions.some(({ id }) => !pinned.includes(id)));
   function moreItems(): MenuItem[] {
     return [
       ...quickActions.filter(({ id }) => onPhoneList || !pinned.includes(id)),
       ...(onPhoneList ? [
         { label: 'Sync with Git…', icon: 'branch', disabled: ws.myRole === 'viewer', action: () => (gitOpen = true) },
         { label: 'New request', icon: 'plus', action: () => void newRequest() },
+      ] satisfies MenuItem[] : []),
+      ...(viewport.isPhone || onPhoneList ? [
         { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(null, customizeViewItems(customization), { align: 'end' }) },
       ] satisfies MenuItem[] : []),
     ];
@@ -512,7 +529,7 @@
   <PageHeader title="API" badge={activeEnvProd ? prodBadge : undefined} more={showMore ? moreItems : undefined}>
     {#snippet actions()}
       <button class="btn small env-btn" data-keep onclick={envMenu} aria-haspopup="menu"
-        aria-label="Environment: {activeEnvName ?? 'none'}{activeEnvProd ? ' (production)' : ''}" title="Environment: where {'{{variables}}'} get their values">
+        aria-label="Environment: {activeEnvName ?? 'none'}{activeEnvProd ? ' (production)' : ''}" title={activeEnvName || 'Choose an environment for request variables'}>
         <Icon name="globe" size={12} />
         {#if !viewport.isPhone}<span class="env-k">Environment</span>{/if}
         <span class="env-v" class:none={!activeEnvName}>{activeEnvName ?? 'None'}</span>
@@ -523,8 +540,8 @@
           <Icon name={tool.icon} size={14} />
         </button>
       {/each}
-      <button class="btn small" data-icon="branch" data-overflow="-1" onclick={() => (gitOpen = true)} disabled={ws.myRole === 'viewer'} title={ws.myRole === 'viewer' ? 'Viewers can’t sync API collections with Git' : undefined}><Icon name="branch" size={12} />Sync with Git…</button>
-      <CustomizeViewButton {...customization} />
+      <button class="icon-btn" aria-label="Sync with Git…" data-icon="branch" data-overflow="-1" onclick={() => (gitOpen = true)} disabled={ws.myRole === 'viewer'} title={ws.myRole === 'viewer' ? 'Viewers can’t sync API collections with Git' : 'Sync with Git…'}><Icon name="branch" size={14} /></button>
+      {#if !viewport.isPhone}<CustomizeViewButton {...customization} />{/if}
       {#if !onboarding}
         <button class="btn small ghost" onclick={newRequest} title="New request (⌘T)" aria-label="New request"><Icon name="plus" size={12} />{#if !viewport.isPhone}New request{/if}</button>
       {/if}
@@ -533,7 +550,7 @@
 
   <PageBody fill padded={false}>
     {#if onboarding}
-      <ApiStart create={newRequest} onimport={() => importOpen = true} example={tryExample} />
+      <ApiStart create={startRequest} onimport={() => importOpen = true} />
     {:else}
       <!-- Busy while the lists are in flight: the editor is usable
            meanwhile, and an untouched empty API client swaps to onboarding once
@@ -590,8 +607,8 @@
                       class="builder-pane"
                       bind:this={builderEl}
                       style:height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? `${ui.apiBuilderHeight}px` : null}
-                      style:max-height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? 'none' : null}
-                      style:width={horizontalSplit ? `${splitPct}%` : null}
+                      style:max-height={!viewport.isPhone && !horizontalSplit && ui.apiBuilderHeight > 0 ? 'min(75%, max(160px, 100% - 200px))' : null}
+                      style:--request-width={horizontalSplit ? `${splitPct}%` : null}
                     >
                       {@render editor()}
                     </div>
@@ -674,6 +691,7 @@
     min-height: 0;
   }
   .api-main {
+    container: api-main / inline-size;
     flex: 1;
     min-width: 0;
     display: flex;
@@ -704,6 +722,15 @@
     max-height: none;
     height: 100%;
     min-width: 260px;
+    width: var(--request-width);
+    max-width: calc(100% - 280px);
+  }
+  /* The navigation and inspector can leave less room than the window
+     suggests. Keep both panes usable without changing the split preference. */
+  @container api-main (max-width: 619px) {
+    .work-split.side-by-side { flex-direction: column; }
+    .work-split.side-by-side .builder-pane { width: 100%; min-width: 0; max-width: none; height: auto; max-height: 55%; border-block-end: 1px solid var(--separator); }
+    .resizer.col { display: none; }
   }
   .resp-pane {
     flex: 1;
@@ -743,8 +770,9 @@
     background: var(--sel-fill);
   }
 
-  @media (max-width: 640px) {
-    .request-strip { max-block-size: none; overflow: visible; }
+  @media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
+    .env-btn { max-inline-size: clamp(82px, 33vw, 160px); min-block-size: 44px; }
+    .request-strip { scroll-margin-block-start: 52px; max-block-size: none; overflow: visible; }
     .work-split { flex: none; }
     .builder-pane, .resp-pane { scroll-margin-block-start: 46px; }
     .builder-pane {

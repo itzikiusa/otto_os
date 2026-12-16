@@ -15,6 +15,18 @@ export type ApiBuilderTab = 'params' | 'headers' | 'body' | 'auth' | 'settings' 
 class ApiPageState {
   view = $state<ApiPageView>({ kind: 'request' });
   builderTab = $state<ApiBuilderTab>('params');
+  // Keep list filters in memory only. A search may include a private URL.
+  collectionSearch = $state('');
+  collectionMethod = $state('ALL');
+  historySearch = $state('');
+  historyOutcome = $state<'all' | 'failed' | 'succeeded'>('all');
+
+  private resetFilters(): void {
+    this.collectionSearch = this.historySearch = '';
+    this.collectionMethod = 'ALL';
+    this.historyOutcome = 'all';
+  }
+
   private workspaceId: string | null = null;
 
   /** Track workspace changes across mounts. Returns true only when switching
@@ -25,12 +37,14 @@ class ApiPageState {
     const switched = this.workspaceId !== null;
     this.workspaceId = wsId;
     if (switched) {
+      this.resetFilters();
       this.view = { kind: 'request' };
     }
     return switched;
   }
 
   reset(): void {
+    this.resetFilters();
     this.view = { kind: 'request' };
     this.builderTab = 'params';
     this.workspaceId = null;

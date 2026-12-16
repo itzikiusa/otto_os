@@ -30,7 +30,7 @@ function viewport(n: number) {
     '../../../lib/listWindow.svelte': listWindow,
     '../graph-lanes': lanes,
     '../gitDensity.svelte': { gitDensity: { compact: true } },
-    // Desktop rows (32 px); a phone's are 46.
+    // Compact desktop history with the normal two-line metadata layout.
     '../../../lib/stores/viewport.svelte': { viewport: { isDesktop: true } },
   }, {
     $effect: Object.assign(() => {}, { pre: () => {} }),
@@ -45,7 +45,7 @@ function viewport(n: number) {
   });
   // A 640 px scroller whose rows start 54 px down (sticky header + WIP row).
   const panel = {
-    scrollTop: 0, clientHeight: 640, scrollHeight: n * 32,
+    scrollTop: 0, clientHeight: 640, scrollHeight: n * vp.rowH,
     getBoundingClientRect: () => ({ top: 100 }),
     querySelector: (sel: string) => ({ scrollIntoView: () => scrolled.push(sel) }),
   };
@@ -61,8 +61,9 @@ test('jumping to a commit past the rendered window lands it mid-viewport, inside
   const before = vp.windowAt(0);
   assert.ok(idx >= before.end, `row ${idx} already rendered (${before.start}-${before.end})`);
   vp.scrollToCommit(`s${idx}`);
-  // Row offset from its INDEX at the fixed 32 px pitch, centred: 54 + 2000·32 − (640 − 32)/2.
-  assert.equal(panel.scrollTop, 54 + idx * 32 - 304);
+  // The row centre must coincide with the centre of the scroller.
+  assert.equal(vp.rowH, 39);
+  assert.equal(panel.scrollTop + panel.clientHeight / 2, 54 + (idx + 0.5) * vp.rowH);
   const after = vp.windowAt(panel.scrollTop);
   assert.ok(after.start <= idx && idx < after.end, `row ${idx} not in ${after.start}-${after.end}`);
   assert.ok(after.start >= mod.OVERSCAN, 'the window moved with the scroll');
@@ -80,11 +81,11 @@ test('a jump near either edge of history never scrolls past the start', () => {
   const last = vp.windowAt(panel.scrollTop);
   assert.ok(last.start === 0 && last.end > 2);
   vp.scrollToCommit('s2999');
-  assert.equal(panel.scrollTop, 54 + 2999 * 32 - 304);
+  assert.equal(panel.scrollTop, 54 + 2999.5 * vp.rowH - panel.clientHeight / 2);
   assert.equal(vp.windowAt(panel.scrollTop).end, 3000);
   // A sha that isn't laid out (not loaded) leaves the scroller alone.
   vp.scrollToCommit('missing');
-  assert.equal(panel.scrollTop, 54 + 2999 * 32 - 304);
+  assert.equal(panel.scrollTop, 54 + 2999.5 * vp.rowH - panel.clientHeight / 2);
 });
 
 function selection(opts: { mobile?: boolean; loaded?: (sha: string) => boolean } = {}) {
@@ -238,8 +239,8 @@ test('G-335: revealing an abbreviated sha selects and scrolls to the full commit
 
 test('G-546: paging keys move a viewport at a time, Home/End reach the ends, other keys are ignored', () => {
   const { vp } = viewport(3000);
-  // 640 px at 32 px rows: 20 rows, one kept for context.
-  assert.equal(vp.keyTarget('PageDown', 0), 19);
+  // 640 px at 39 px pitch gives 16 whole rows, one kept for context.
+  assert.equal(vp.keyTarget('PageDown', 0), 15);
   assert.equal(vp.keyTarget('PageDown', 2995), 2999);
   assert.equal(vp.keyTarget('PageUp', 10), 0);
   assert.equal(vp.keyTarget('Home', 1500), 0);
@@ -247,8 +248,8 @@ test('G-546: paging keys move a viewport at a time, Home/End reach the ends, oth
   assert.equal(vp.keyTarget('ArrowDown', -1), 0);
   assert.equal(vp.keyTarget('ArrowUp', 0), -1);
   assert.equal(vp.keyTarget('Enter', 3), null);
-  // 300th commit from the top in 16 PageDowns.
+  // 300th commit from the top in 20 PageDowns.
   let at = 0;
-  for (let i = 0; i < 16; i++) at = vp.keyTarget('PageDown', at)!;
+  for (let i = 0; i < 20; i++) at = vp.keyTarget('PageDown', at)!;
   assert.ok(at >= 299, String(at));
 });

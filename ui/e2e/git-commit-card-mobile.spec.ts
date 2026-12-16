@@ -105,7 +105,7 @@ test('short phone viewport keeps Changes actions and a long history search reach
   const list = page.getByRole('listbox', { name: 'Matching commits' });
   await expect(list.getByRole('option')).toHaveCount(80);
   await expectFullyInViewport(page, list, 'history search');
-  const last = list.getByRole('button').last();
+  const last = list.getByRole('option').last();
   await last.scrollIntoViewIfNeeded();
   await expect(last).toBeInViewport({ ratio: 0.95 });
   await expectNoHorizontalOverflow(page);
@@ -191,6 +191,11 @@ test('nested staging targets own all four corners at 320px', async ({ page }, in
   test.skip(!PHONES.includes(info.project.name), 'phone projects only');
   const r = await seedCardRepo('e2e-checkbox-' + info.project.name);
   mkdirSync(join(r.dir, 'a', 'b', 'c'), { recursive: true });
+  // Keep the directories tracked. Git's normal status otherwise groups
+  // a wholly untracked subtree into one a/ row, with no nested targets.
+  writeFileSync(join(r.dir, 'a/b/c', '.gitkeep'), '');
+  execFileSync('git', ['-C', r.dir, 'add', 'a/b/c/.gitkeep']);
+  execFileSync('git', ['-C', r.dir, 'commit', '-qm', 'track the nested directory']);
   for (const dir of ['a', 'a/b', 'a/b/c']) writeFileSync(join(r.dir, dir, 'edit.txt'), 'edit');
   await page.setViewportSize({ width: 320, height: 568 });
   await stubForge(page);

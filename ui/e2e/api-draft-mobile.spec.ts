@@ -27,7 +27,9 @@ test('an unsent request stays editable after a module switch even when Collectio
   await url.fill(draft);
   await expect(page.locator('.api-root .response-empty')).toContainText('Tap Send');
   await page.evaluate(() => { location.hash = '#/home'; });
-  await expect(page.locator('.api-root')).toHaveCount(0);
+  // API can remain mounted in an inert shell slot while Home is visible.
+  await expect(page.getByRole('region', { name: 'Home dashboard' })).toBeVisible();
+  await expect(page.locator('.api-root')).toBeHidden();
   await page.evaluate(() => { location.hash = '#/api'; });
   await expect(url).toBeVisible();
   await expect(url).toHaveValue(draft);

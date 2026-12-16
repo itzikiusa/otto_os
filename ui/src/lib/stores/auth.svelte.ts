@@ -129,32 +129,6 @@ export const META_BOOT_TIMEOUT_MS = 5_000;
  *  costs a spinner — the shell stays up — so give it more room. */
 export const META_REBOOT_TIMEOUT_MS = 10_000;
 
-/** `GET /meta`, aborted (and rejected) after `ms` or when `external` aborts. */
-function metaWithin(ms: number, external?: AbortSignal): Promise<MetaResp> {
-  const ctl = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onExternalAbort: (() => void) | undefined;
-  const expired = new Promise<never>((_, reject) => {
-    const abortWith = (reason: string) => {
-      ctl.abort();
-      reject(new Error(reason));
-    };
-    timer = setTimeout(() => abortWith('timeout'), ms);
-    if (external) {
-      if (external.aborted) {
-        abortWith('aborted');
-        return;
-      }
-      onExternalAbort = () => abortWith('aborted');
-      external.addEventListener('abort', onExternalAbort, { once: true });
-    }
-  });
-  return Promise.race([api.get<MetaResp>('/meta', ctl.signal), expired]).finally(() => {
-    clearTimeout(timer);
-    if (external && onExternalAbort) external.removeEventListener('abort', onExternalAbort);
-  });
-}
-
 /** Backoff after a failed `/auth/capabilities` read (ms); the last repeats.
  *  A failure used to leave the map empty — a silent all-deny shell for a
  *  non-root user — until a manual reload (error-handling-1-05). */
@@ -216,8 +190,8 @@ class AuthStore {
     const missingTool = m.providers.some((p) => p !== 'shell' && !toolNames.has(p));
     const emptyModels = m.provider_models != null && Object.keys(m.provider_models).length === 0;
     if (!missingTool && !emptyModels && !m.provider_models_provisional) return;
-    // Missing tools / an empty catalog get one re-read; only a catalog the
-    // daemon still calls provisional keeps being re-read.
+    // Missing tools / an empty catalog get one re-read. A provisional tool
+    // probe or model catalog keeps polling even if the other already settled.
     let reads = 0;
     const token = getToken();
     this.provisionalMetaPoll = pollWhileVisible(async signal => {
@@ -324,6 +298,7 @@ class AuthStore {
       const resp = await api.get<CapabilitiesResp>('/auth/capabilities');
       if (token !== getToken()) return false;
       this.capabilitiesLoaded(resp.capabilities);
+      if (this.meta?.provider_models_provisional) this.scheduleProvisionalMetaRefresh();
       return true;
     } catch {
       this.capabilitiesFailed(token);
@@ -390,6 +365,12 @@ class AuthStore {
   private activeBootCtl: AbortController | null = null;
   private rerunBootAfterAbort = false;
 
+  /** The supervisor discovered a swap while a cold fallback was probing.
+   *  Ignore every old response, even a 401 or a success. */
+  pauseColdBoot(): void {
+    if (this.phase === 'loading' || this.phase === 'offline') this.activeBootCtl?.abort();
+  }
+
   /** Run the boot sequence. When `force` is true (e.g. desktop supervisor just
    *  reported the restarted daemon healthy), abort any stalled in-flight cold
    *  boot probe so startup attaches immediately instead of waiting out the
@@ -423,6 +404,18 @@ class AuthStore {
     if (!retry && this.phase !== 'ready') this.phase = 'loading';
     const bootCtl = new AbortController();
     this.activeBootCtl = bootCtl;
+    // One deadline for the whole parallel probe, including /auth/me and
+    // permissions. A hung sibling must not hold the boot lock for 20 s.
+    const running = this.phase === 'ready';
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      bootCtl.abort();
+    }, running ? META_REBOOT_TIMEOUT_MS : META_BOOT_TIMEOUT_MS);
+    const expired = new Promise<never>((_, reject) => {
+      bootCtl.signal.addEventListener('abort', () => reject(new Error('Boot interrupted')), { once: true });
+    });
+    const read = <T>(path: string) => Promise.race([api.get<T>(path, bootCtl.signal), expired]);
     try {
       // With a token, identity + grants go out WITH /meta instead of after it
       // (perf F3: three serial round-trips → one; it matters on a remote
@@ -430,20 +423,18 @@ class AuthStore {
       const token = getToken();
       const early = token
         ? {
-            me: api.get<MeResp>('/auth/me', bootCtl.signal),
-            caps: api.get<CapabilitiesResp>('/auth/capabilities', bootCtl.signal),
+            me: read<MeResp>('/auth/me'),
+            caps: read<CapabilitiesResp>('/auth/capabilities'),
           }
         : null;
       // Observed now, so a branch that never awaits them can't leave an
       // unhandled rejection behind.
       early?.me.catch(() => {});
       early?.caps.catch(() => {});
-      const running = this.phase === 'ready';
       try {
-        this.meta = await metaWithin(
-          running ? META_REBOOT_TIMEOUT_MS : META_BOOT_TIMEOUT_MS,
-          running ? undefined : bootCtl.signal,
-        );
+        const meta = await read<MetaResp>('/meta');
+        if (bootCtl.signal.aborted) throw new Error('Boot interrupted');
+        this.meta = meta;
         // Background/slow calls move to the daemon's second loopback host
         // (a separate socket pool) when it advertises one.
         setAltLoopbackBase(this.meta.alt_loopback_base);
@@ -464,16 +455,17 @@ class AuthStore {
       }
       try {
         if (early && token === getToken()) {
-          this.applyMe(await early.me);
+          const identity = await early.me;
+          if (bootCtl.signal.aborted || token !== getToken()) throw new Error('Boot interrupted');
+          // Keep a supervisor interruption distinct from a slow permissions
+          // endpoint. Only the latter should open with a retriable warning.
+          const grants = await early.caps.catch(() => null);
+          if ((bootCtl.signal.aborted && !timedOut) || token !== getToken()) throw new Error('Boot interrupted');
+          this.applyMe(identity);
           this.resetCapabilitiesRetry();
           this.capabilities = {};
-          try {
-            const resp = await early.caps;
-            if (token === getToken()) this.capabilitiesLoaded(resp.capabilities);
-          } catch {
-            // Non-fatal for boot, but flagged and retried (capabilitiesError).
-            this.capabilitiesFailed(token);
-          }
+          if (grants) this.capabilitiesLoaded(grants.capabilities);
+          else this.capabilitiesFailed(token);
         } else {
           await this.loadMe();
           // Errors are non-fatal.
@@ -493,7 +485,7 @@ class AuthStore {
         // the login screen with a perfectly valid token: stay offline instead —
         // App polls boot(true) every 2 s — or, for an in-place re-boot of a
         // running app, keep the shell up.
-        if (e instanceof ApiError && e.status === 401) {
+        if (!bootCtl.signal.aborted && token === getToken() && e instanceof ApiError && e.status === 401) {
           // An expired impersonation token (S13-302: the 4401 re-boot, a reload
           // past the 30-minute TTL) falls back to the admin's own session in
           // this tab instead of signing them out of it.
@@ -510,6 +502,8 @@ class AuthStore {
         }
       }
     } finally {
+      clearTimeout(timer);
+      bootCtl.abort();
       if (this.activeBootCtl === bootCtl) this.activeBootCtl = null;
     }
   }
@@ -525,6 +519,7 @@ class AuthStore {
     // anonymous callers); reload it with the new bearer.
     await Promise.all([this.loadCapabilities(), this.refreshMeta()]);
     this.phase = 'ready';
+    if (this.meta?.provider_models_provisional) this.scheduleProvisionalMetaRefresh();
   }
 
   /** Used by onboarding which returns a LoginResp directly. */
@@ -538,6 +533,7 @@ class AuthStore {
     // anonymous callers); reload it with the new bearer.
     await Promise.all([this.loadCapabilities(), this.refreshMeta()]);
     this.phase = 'ready';
+    if (this.meta?.provider_models_provisional) this.scheduleProvisionalMetaRefresh();
   }
 
   /**

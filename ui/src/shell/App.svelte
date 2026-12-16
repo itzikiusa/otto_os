@@ -34,6 +34,7 @@
   import { loadErrorText } from '../lib/loadError';
   import { announceShown } from '../lib/announce.svelte';
   import StatusBar from './StatusBar.svelte';
+  let { restart, onprobe }: { restart?: 'pending' | 'failed'; onprobe?: () => void } = $props();
   import { barStore } from '../lib/stores/bar.svelte';
   import { serviceHealth } from '../lib/stores/serviceHealth.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
@@ -1130,8 +1131,8 @@
   {#if compactShell && viewport.isPhone}
     <BottomNav />
   {/if}
-  {#if !focused && (!viewport.navDrawer || events.state !== 'connected')}
-    <StatusBar />
+  {#if !focused && (restart || !viewport.navDrawer || events.state !== 'connected')}
+    <StatusBar {restart} {onprobe} />
   {/if}
 </div>
 <!-- Phone (and a phone on its side): the ONE drawer — Navigator, workspaces and the old "More"

@@ -278,6 +278,24 @@ function catalog(read: (n: number) => unknown, hash = '#/home') {
   return { auth, doc, timers, reads: () => reads };
 }
 
+test('provisional tools settle after boot even if a complete model catalog arrived first', async () => {
+  const models = { example: [{ id: 'default' }] };
+  const { auth, timers, reads } = catalog(n => ({
+    providers: ['example'], provider_models: models,
+    tools: n < 3 ? [] : [{ name: 'example', found: true }],
+    provider_models_provisional: n < 3,
+  }));
+  await auth.boot();
+  assert.equal(auth.phase, 'ready');
+  assert.equal(reads(), 1);
+  for (const delay of [3500, 7000]) {
+    assert.deepEqual(timers.fire(), [delay]);
+    await flush();
+  }
+  assert.equal(auth.meta.tools[0].found, true);
+  assert.equal(timers.pending.size, 0);
+});
+
 test('catalog warm-up keeps the deadline across short hides and pays an overdue read once', async () => {
   const { auth, doc, timers, reads } = catalog(n => n === 3 ? settled : provisional);
   await auth.boot();

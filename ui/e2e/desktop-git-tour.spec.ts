@@ -21,13 +21,10 @@ const MIN_TARGET = 16;
  *  control. Reported as annotations, so the tour fails on NEW problems only;
  *  delete a line once its control is fixed. */
 const KNOWN: [RegExp, string][] = [
-  [/"Select (main|develop)" is \d+×1\d px/, 'UG: graph ref chips are 15 px tall'],
   [/"(Un)?[Ss]tage .*" is 13×13 px/, 'UW: staging checkboxes are 13 px'],
   [/"Select #\d+"/, 'UP: the PR row checkbox is 14 px and sits on the row button'],
   [/"Mark .* as viewed" is 12×12 px/, 'UD: viewed checkboxes are 12 px'],
-  [/"Open the Otto bar" \(clipped out of sight\)/, 'shell: the Otto bar button is clipped away but still rendered'],
   [/"tabs-more" overlaps button "Focus"/, 'UT: at 780 px the tab overflow button overlaps Focus'],
-  [/"(Hide viewed files|Files actions)" overlaps button "[•+] /, 'UP: at 780 px the file tree header covers its first rows'],
 ];
 
 interface Stop {

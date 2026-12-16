@@ -23,7 +23,8 @@
   import { isEmbedded, isTauri, ottoPane } from './lib/desktop';
   import type * as DaemonStateMod from './modules/desktop/daemonState';
   import { loadPage, preloadRoute } from './shell/pages.svelte';
-  import { prefetchWorkspaceBoot } from './lib/stores/workspaceBootPrefetch';
+  import { daemonReads } from './lib/daemonReads';
+  import { clearWorkspaceBootPrefetch, prefetchWorkspaceBoot } from './lib/stores/workspaceBootPrefetch';
 
   ui.applyTheme();
 
@@ -93,14 +94,41 @@
   // itself and reloads into the normal boot once approved. The clipboard
   // history panel never talks to the daemon at all (its privacy boundary).
   const needsAuth = $derived(!['room', 'pair', 'clipboard'].includes(router.module) && !ideCollabGuest);
+  // A responding port can still belong to the daemon being replaced. Let
+  // the local supervisor choose when to start the parallel HTTP batch.
+  const supervised = isTauri && !['bar', 'tray', 'clipboard', 's', 'room', 'pair'].includes(router.module) && !initialIdeGuest;
+  let daemonReport = $state<DaemonStateMod.DaemonReport | null>(null);
+  let waitingForDaemon = $state(supervised);
+  const starting = $derived(auth.phase === 'loading' || auth.phase === 'offline');
+  let slowStart = $state(false);
+  let stalledStart = $state(false);
+  let supervisorFailure = $state(false);
+  let refreshSupervisor: (() => Promise<void>) | undefined;
+  // A supervised install can take up to 40 seconds. Keep the manual check
+  // available on a long wait without suggesting a restart mid-update.
+  const recovery = $derived(starting && (supervisorFailure || (waitingForDaemon ? stalledStart : slowStart && auth.phase === 'offline')));
+  const progress = $derived(waitingForDaemon && daemonReport?.detail.startsWith('updating') ? 'Updating Otto…' : 'Opening your workspace…');
   $effect(() => {
-    if (needsAuth) {
-      untrack(() => {
-        const tok = getToken();
-        if (tok && !['bar', 'tray', 's', 'room-host'].includes(router.module)) prefetchWorkspaceBoot(tok);
-        void auth.boot();
-      });
+    if (!starting) return;
+    slowStart = false;
+    stalledStart = false;
+    const timer = setTimeout(() => slowStart = true, supervised ? 15_000 : 3_000);
+    const stalled = supervised ? setTimeout(() => stalledStart = true, 45_000) : undefined;
+    return () => { clearTimeout(timer); clearTimeout(stalled); };
+  });
+
+  function startBoot(retry = false) {
+    if (auth.phase !== 'ready') {
+      daemonReads.boot();
+      const tok = getToken();
+      // After a failed probe, resume discovery when auth succeeds. Repeating
+      // four speculative reads per poll only adds load during an outage.
+      if (!retry && tok && !['bar', 'tray', 's', 'room-host'].includes(router.module)) prefetchWorkspaceBoot(tok);
     }
+    return auth.boot(retry);
+  }
+  $effect(() => {
+    if (needsAuth && !waitingForDaemon) untrack(() => void startBoot());
   });
 
   // Device telemetry is administrator opt-in. Capture no guest/member activity.
@@ -124,7 +152,9 @@
   // entire 0–5 s boot/migration window even without Tauri supervisor events.
   const OFFLINE_RETRY_MS = [100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000] as const;
   $effect(() => {
-    if (router.module === 'room' || auth.phase !== 'offline') return;
+    if (!needsAuth || auth.phase !== 'offline') return;
+    clearWorkspaceBootPrefetch();
+    if (waitingForDaemon) return;
     let stopped = false;
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -135,8 +165,11 @@
       timer = setTimeout(() => {
         timer = null;
         if (stopped) return;
-        void auth.boot(true).finally(() => {
-          if (!stopped && auth.phase === 'offline') schedule();
+        void startBoot(true).finally(() => {
+          if (!stopped && auth.phase === 'offline') {
+            clearWorkspaceBootPrefetch();
+            schedule();
+          }
         });
       }, delay);
     };
@@ -150,7 +183,10 @@
   // A failed `/auth/capabilities` read is retried with backoff inside the
   // store; a (re)connected events socket — the daemon answers again, maybe a
   // restarted one — retries at once (error-handling-1-05).
+  let wasDisconnected = false;
   $effect(() => appLive.onConnection((up) => {
+    if (!up || wasDisconnected) daemonReads.warming();
+    wasDisconnected = !up;
     if (up) auth.noteConnected();
   }));
 
@@ -161,30 +197,44 @@
   // after the boot event asks for the status (which carries the last
   // diagnosis); on a first run with nothing installed it starts the daemon
   // (single-flight in the shell).
-  let daemonReport = $state<DaemonStateMod.DaemonReport | null>(null);
   onMount(() => {
     const syncIdeGuest = () => {
       if (!getToken() && hasIdeCollabInviteHash()) ideCollabGuest = true;
       else if (!router.module.startsWith('ide')) ideCollabGuest = false;
     };
     window.addEventListener('hashchange', syncIdeGuest);
-    if (!isTauri || ['bar', 'tray', 'clipboard', 's', 'room'].includes(untrack(() => router.module)) || untrack(() => ideCollabGuest)) {
+    if (!supervised) {
       return () => window.removeEventListener('hashchange', syncIdeGuest);
     }
     let disposed = false;
     let stop: () => void = () => {};
-    const handleDaemonReport = (report: DaemonStateMod.DaemonReport) => {
-      daemonReport = report;
-      if (report.healthy) {
-        if (auth.phase === 'offline' || auth.phase === 'loading') void auth.boot(true, true);
-        else if (auth.phase === 'ready') window.dispatchEvent(new Event('otto:daemon-ready'));
-      }
+    const withoutBridge = () => {
+      if (!disposed) waitingForDaemon = false;
     };
-    void import('./modules/desktop/daemonState')
-      .then((m) => {
-        if (!disposed) stop = m.watchDaemon(handleDaemonReport);
-      })
-      .catch(() => {});
+    void import('./modules/desktop/daemonState').then(m => {
+      if (disposed) return;
+      const watch = m.watchDaemon(report => {
+        const previous = daemonReport;
+        daemonReport = report;
+        supervisorFailure = m.installFailed(report) || (!report.healthy && /not answering after|^restart failed/i.test(report.detail));
+        if (!report.healthy) {
+          daemonReads.suspend();
+          if (starting) {
+            waitingForDaemon = true;
+            auth.pauseColdBoot();
+            clearWorkspaceBootPrefetch();
+          }
+          return;
+        }
+        if (previous?.healthy) return;
+        daemonReads.resume();
+        if (waitingForDaemon) waitingForDaemon = false;
+        else if (starting) void auth.boot(true, true);
+        else if (auth.phase === 'ready') window.dispatchEvent(new Event('otto:daemon-ready'));
+      }, m.daemonSupervisor, withoutBridge);
+      stop = watch;
+      refreshSupervisor = watch.refresh;
+    }).catch(withoutBridge);
     return () => {
       window.removeEventListener('hashchange', syncIdeGuest);
       disposed = true;
@@ -199,7 +249,8 @@
     if (retrying) return;
     retrying = true;
     try {
-      await auth.boot(true);
+      if (waitingForDaemon) await refreshSupervisor?.();
+      else await startBoot(true);
     } finally {
       retrying = false;
     }
@@ -230,16 +281,21 @@
 {:else if router.module === 'clipboard'}
   <!-- Desktop shell's clipboard-history panel (`otto-clipboard`): no sign-in. -->
   {#await clipPanel() then m}<m.default />{:catch}{@render chunkError()}{/await}
-{:else if auth.phase === 'loading' && isEmbedded}
-  <!-- The side-by-side pane boots under its host's loading cover: no second
-       "Otto" splash inside the pane. -->
+{:else if starting && !recovery && isEmbedded}
   {@render chunkWait()}
-{:else if auth.phase === 'loading'}
-  <div class="boot">
+{:else if starting && !recovery}
+  <div class="boot" data-testid="otto-starting">
+    <img class="boot-logo" src="/otto-mark-64.png" width="52" height="52" alt="" />
     <div class="boot-mark">Otto</div>
-    <div class="boot-sub" role="status">Connecting to the Otto daemon…</div>
+    <div class="boot-sub boot-progress" use:announceShown={progress}>
+      <span class="spinner" aria-hidden="true"></span>
+      {progress}
+    </div>
+    {#if slowStart && waitingForDaemon}
+      <button class="btn" onclick={retryNow} disabled={retrying}>{retrying ? 'Checking…' : 'Check again'}</button>
+    {/if}
   </div>
-{:else if auth.phase === 'offline'}
+{:else if recovery}
   <div class="boot">
     <div class="boot-mark">Otto</div>
     {#snippet retryButtons()}
@@ -250,7 +306,7 @@
       {#await import('./modules/desktop/DaemonRecovery.svelte')}
         <div class="boot-sub" aria-busy="true">Connecting to the Otto daemon…</div>
       {:then recovery}
-        <recovery.default bind:daemonReport>{@render retryButtons()}</recovery.default>
+        <recovery.default {daemonReport} onretry={retryNow}>{@render retryButtons()}</recovery.default>
       {:catch}
         <div class="boot-sub" use:announceShown={{ text: 'Couldn’t load daemon controls.', assertive: true }}>Couldn’t load daemon controls.</div>
         <div class="boot-actions">{@render retryButtons()}</div>
@@ -272,7 +328,9 @@
 {:else}
   <!-- The permissions-failure strip lives in the shell (shell/CapsBanner),
        in flow above the status bar — never over the toolbar. -->
-  {#await shell()}{@render chunkWait()}{:then m}<m.default />{:catch}{@render chunkError()}{/await}
+  {#await shell()}{@render chunkWait()}{:then m}
+    <m.default restart={supervisorFailure ? 'failed' : daemonReport?.healthy === false ? 'pending' : undefined} onprobe={() => void refreshSupervisor?.()} />
+  {:catch}{@render chunkError()}{/await}
 {/if}
 
 {#snippet chunkWait()}
@@ -304,6 +362,8 @@
     gap: 10px;
     background: var(--bg);
   }
+  .boot-progress { display: flex; gap: var(--sp-3); align-items: center; }
+  .boot-logo { border-radius: var(--radius-l); }
   .boot-mark {
     font-size: var(--fs-hero);
     font-weight: 600;

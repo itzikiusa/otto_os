@@ -374,7 +374,9 @@ test('re-entering the API page within 60 s refetches nothing', async ({ page }) 
   expect(requestLists).toBe(1);
   // In-app navigation away and back (no reload).
   await page.evaluate(() => { location.hash = '#/home'; });
-  await expect(page.locator('.tree-wrap')).toHaveCount(0);
+  // The shell keeps the API workbench mounted in a hidden page slot.
+  await expect(page.getByRole('region', { name: 'Home dashboard' })).toBeVisible();
+  await expect(page.locator('.api-root .tree-wrap')).toBeHidden();
   await page.evaluate(() => { location.hash = '#/api'; });
   await expect(page.locator('.tree-wrap .col-head').first()).toBeVisible({ timeout: 30_000 });
   await page.waitForLoadState('networkidle').catch(() => {});

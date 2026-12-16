@@ -4,6 +4,8 @@
   // only while it is open: the next-run forecast under Feature and the
   // work-item attribution are requests of their own, never made on page open.
   // `exportShown()` is the page's one Export: a CSV of exactly this view.
+  import { focusSection } from './scrollFocus';
+  import { tick } from 'svelte';
   import { usage, type UsageSummary, type UsageHistoryRow } from '../../lib/api/usage.svelte';
   import { exportCsv } from '../../lib/components/exporters';
   import { formatCount } from '../../lib/metric-format';
@@ -47,11 +49,15 @@
   const providerRows = $derived(costRows(summary.providers, (p) => p.provider, (p) => usageProviderLabel(p.provider), usageUi.chartMetric));
   const featureRows = $derived(costRows(summary.by_kind, (f) => f.feature, (f) => featureLabel(f.feature), usageUi.chartMetric));
   const modelProviders = $derived([...new Set((summary.models ?? []).map((m) => m.provider))].sort());
-  const activeModelProvider = $derived(
-    usageUi.modelProvider === 'all' || modelProviders.includes(usageUi.modelProvider)
-      ? usageUi.modelProvider
-      : 'all',
-  );
+  function selectedModelProvider(): string {
+    return (summary.models ?? []).some(m => m.provider === usageUi.modelProvider) ? usageUi.modelProvider : 'all';
+  }
+  const activeModelProvider = $derived(selectedModelProvider());
+  let modelQuery = $state('');
+  const needle = $derived(modelQuery.trim().toLocaleLowerCase());
+  const modelMatch = (m: { model: string }) => (m.model || 'unknown').toLocaleLowerCase().includes(needle);
+  const matchingModels = $derived(needle ? (summary.models ?? []).filter(modelMatch) : summary.models ?? []);
+  const matchingDaily = $derived(needle ? (summary.daily_models ?? []).filter(modelMatch) : summary.daily_models ?? []);
   const installed = $derived.by(() => {
     const set = new Set<string>(summary.providers.map((p) => p.provider));
     for (const t of auth.meta?.providers ?? []) set.add(t);
@@ -64,18 +70,20 @@
   export function openHistory(selection: Partial<SessionFilters> = {}): void {
     filters = { ...defaultSessionFilters(), ...selection };
     usageUi.where = 'session';
-    section.scrollIntoView({ block: 'start' });
+    // The history action removes the source row. Keep keyboard users at
+    // the active group, even while its table is loading.
+    void tick().then(() => { if (section?.isConnected) jump(); });
   }
   let attrRows = $state<AttributionRow[]>([]);
   let attrDim = $state<AttributionDim>('origin');
 
   let section: HTMLElement;
   export function jump(): void {
-    section.scrollIntoView({ block: 'start' });
-    section.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus({ preventScroll: true });
+    focusSection(section, section.querySelector('button[aria-pressed="true"]'));
   }
   export function exportLabel(): string {
-    if (activeWhere === 'model' && activeModelProvider !== 'all') return `Model · ${usageProviderLabel(activeModelProvider)}`;
+    if (activeWhere === 'model') return ['Model', activeModelProvider === 'all' ? '' : usageProviderLabel(activeModelProvider),
+      needle ? 'filtered' : ''].filter(Boolean).join(' · ');
     if (activeWhere === 'session') return [
       partialHistory ? 'Session · loaded only' : 'Session', filters.feature === 'all' ? '' : featureLabel(filters.feature),
       filters.account || (filters.provider ? usageProviderLabel(filters.provider) : ''),
@@ -88,7 +96,7 @@
   export function exportReady(): boolean {
     switch (activeWhere) {
       case 'work': return !!attrRows.length;
-      case 'model': return !!summary.models?.length;
+      case 'model': return matchingModels.some(m => activeModelProvider === 'all' || activeModelProvider === m.provider);
       case 'session': return !!sessionRows.length;
       case 'feature': return !!summary.by_kind.length;
       default: return !!summary.providers.length;
@@ -109,22 +117,16 @@
         usage.exportProvidersCsv();
         return usage.exportName('usage-providers');
       case 'model': {
-        const allModels = summary.models ?? [];
-        if (!allModels.length) return null;
-        const selectedProvider =
-          typeof usageUi.modelProvider === 'string' &&
-          usageUi.modelProvider !== 'all' &&
-          allModels.some((m) => m.provider === usageUi.modelProvider)
-            ? usageUi.modelProvider
-            : 'all';
-        if (selectedProvider === 'all') {
+        const selectedProvider = selectedModelProvider();
+        if (!matchingModels.length) return null;
+        if (selectedProvider === 'all' && !needle) {
           usage.exportModelsCsv();
           return usage.exportName('usage-models');
         }
-        const filtered = allModels.filter((m) => m.provider === selectedProvider);
+        const filtered = matchingModels.filter((m) => selectedProvider === 'all' || m.provider === selectedProvider);
         if (!filtered.length) return null;
         const slug = selectedProvider.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '') || 'provider';
-        const file = usage.exportName(`usage-models-${slug}`);
+        const file = usage.exportName(`usage-models-${slug}${needle ? '-filtered' : ''}`);
         exportCsv(
           filtered.map((m) => ({
             provider: m.provider,
@@ -184,7 +186,8 @@
     {/each}
     {#if unmeasuredTerminalNote(installed)}<p class="dim small note" data-testid="usage-unmeasured-note">{unmeasuredTerminalNote(installed)}</p>{/if}
   {:else if activeWhere === 'model'}
-    <LazyMount lazy={ModelBreakdown} what="the models" variant="compact" props={{ models: summary.models ?? [], dailyModels: summary.daily_models ?? [], days: summary.days, provider: activeModelProvider, onprovider: (p: string) => (usageUi.modelProvider = p) }} />
+    <LazyMount lazy={ModelBreakdown} what="the models" variant="compact" props={{ models: matchingModels, dailyModels: matchingDaily, providers: modelProviders, days: summary.days,
+      provider: activeModelProvider, query: modelQuery, onquery: (q: string) => (modelQuery = q), onprovider: (p: string) => (usageUi.modelProvider = p) }} />
   {:else if activeWhere === 'feature'}
     <p class="dim small">Select a feature to see its session history.</p>
     {#each featureRows as r (r.key)}
@@ -210,6 +213,7 @@
   /* Hold the viewport while the lazy model chart replaces the previous rows. */
   .where.models { min-block-size: min(440px, 60svh); }
   .where {
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     min-inline-size: 0;
@@ -224,7 +228,7 @@
   }
   h3 {
     margin: 0;
-    font-size: var(--fs-xl);
+    font-size: var(--fs-l);
     font-weight: 600;
   }
   .switch {

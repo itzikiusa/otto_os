@@ -39,22 +39,20 @@ pub async fn build_ctx(
     let (events, _) = broadcast::channel::<Event>(256);
     wire_approval_change_hook(&events);
 
-    // Module construction (Task A9): run independent settings/user/workspace
-    // lookups and usage/telemetry startup concurrently on boot.
+    // The WAL read pool opens lazily. Each cold connection must read and
+    // parse the entire SQLite schema. Reuse the first reader for these tiny
+    // lookups instead of opening all eight connections in the same tick.
     let settings = SettingsRepo::new(pool.clone());
     let workspaces = WorkspacesRepo::new(pool.clone());
-    let (providers, extra_val, (usage, telemetry), (), root_user_id) = tokio::try_join!(
-        provider_registry(&settings),
-        async {
-            settings
-                .get(otto_core::kubeconfig_policy::EXTRA_PLUGINS_SETTING)
-                .await
-                .map_err(|e| format!("read kubeconfig_exec_plugins setting: {e}"))
-        },
-        start_usage_and_telemetry(cfg, &settings),
-        ensure_scratch_workspace(cfg, &workspaces),
-        async { Ok::<_, String>(root_user_id(&pool).await) },
-    )?;
+    let providers = provider_registry(&settings).await?;
+    let extra_val = boot_setting(
+        &settings,
+        otto_core::kubeconfig_policy::EXTRA_PLUGINS_SETTING,
+    )
+    .await?;
+    let root_user_id = root_user_id(&pool).await;
+    ensure_scratch_workspace(cfg, &workspaces).await?;
+    let (usage, telemetry) = start_usage_and_telemetry(cfg, &settings).await?;
     let extra_plugins: Vec<String> = extra_val
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
@@ -133,15 +131,22 @@ fn wire_approval_change_hook(events: &broadcast::Sender<Event>) {
     });
 }
 
+async fn boot_setting(
+    settings: &SettingsRepo,
+    key: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    settings
+        .get(key)
+        .await
+        .map_err(|e| format!("read {key} setting: {e}"))
+}
+
 /// The provider registry with the admin's settings applied: per-provider
 /// overrides, the permission-bypass opt-out and the excluded providers.
 async fn provider_registry(settings: &SettingsRepo) -> Result<ProviderRegistry, String> {
-    let (provider_overrides, skip_val, disabled_val) = tokio::try_join!(
-        settings.get("providers"),
-        settings.get("agent_skip_permissions"),
-        settings.get("disabled_providers"),
-    )
-    .map_err(|e| format!("read provider settings: {e}"))?;
+    let provider_overrides = boot_setting(settings, "providers").await?;
+    let skip_val = boot_setting(settings, "agent_skip_permissions").await?;
+    let disabled_val = boot_setting(settings, "disabled_providers").await?;
     let providers = ProviderRegistry::new(provider_overrides.as_ref());
     providers.set_skip_permissions(
         skip_val.and_then(|v| v.as_bool()).unwrap_or(true),
@@ -167,9 +172,8 @@ async fn start_usage_and_telemetry(
     ),
     String,
 > {
-    let (usage_val, telemetry_val) =
-        tokio::try_join!(settings.get("usage"), settings.get("application_telemetry"))
-            .map_err(|e| format!("read usage/telemetry settings: {e}"))?;
+    let usage_val = boot_setting(settings, "usage").await?;
+    let telemetry_val = boot_setting(settings, "application_telemetry").await?;
     let usage = otto_usage::UsageEngine::start_for_boot(
         otto_usage::UsageConfig::from_json(usage_val.as_ref()),
         cfg.data_dir.clone(),

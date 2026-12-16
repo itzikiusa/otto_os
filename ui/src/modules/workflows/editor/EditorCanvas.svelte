@@ -14,6 +14,7 @@
   import { autoLayout, openZoom, CARD_H, CARD_W } from './autoLayout';
   import { computeForbiddenTargets as calcForbiddenTargets, edgeConditionPill, edgeWorldBounds, isBoxInBounds, isNodeInBounds, panToRevealBox, worldViewportBounds, type WorldBounds } from './canvasViewport';
   import EditorMinimap from './EditorMinimap.svelte';
+  import StepFinder from './StepFinder.svelte';
   import { nodeIcon, nodeSummary } from './nodeSummary';
 
   interface Props {
@@ -177,9 +178,12 @@
   function fitInitial(): void {
     if (!surface) return;
     syncViewport();
-    zoom = openZoom(layout, viewW, viewH, PAD);
+    // Use less top padding before letting the step picker push the last card
+    // off screen. Keep openZoom's readability floor for genuinely long graphs.
+    const inset = Math.min(PAD, Math.max(8, Math.floor((viewH - layout.height * 0.6) / 2)));
+    zoom = openZoom(layout, viewW, viewH, inset);
     tx = Math.round((viewW - layout.width * zoom) / 2);
-    ty = Math.round(Math.max(PAD, (viewH - layout.height * zoom) / 2));
+    ty = Math.round(Math.max(layout.height * zoom > viewH ? PAD : inset, (viewH - layout.height * zoom) / 2));
   }
 
   /** Explicit Fit button / `f`: true bounding-box fit of the whole graph. */
@@ -504,6 +508,13 @@
 </script>
 
 <svelte:window onkeydown={onCanvasKey} />
+{#if !readOnly && byId.size > 1}
+  <StepFinder {layout} {byId} {selectedId} {invalid} onjump={(id) => {
+    onedgeselect(null);
+    onselect(id);
+    void tick().then(() => { zoom = Math.max(zoom, 1); centerNode(id); });
+  }} />
+{/if}
 
 <div class="ec" class:connecting={drag?.mode === 'connect' && drag.moved} role="application" aria-label="Workflow canvas" tabindex="-1" data-testid="wf-editor-canvas" bind:this={surface}
   onpointerdown={startPan} onpointermove={onMove} onpointerup={endDrag} onpointercancel={cancelDrag} onlostpointercapture={cancelDrag} onwheel={onWheel} oncontextmenu={onCanvasContextMenu} ondblclick={onCanvasDblClick}>

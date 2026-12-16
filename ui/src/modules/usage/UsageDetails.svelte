@@ -37,7 +37,7 @@
 <DetailsCard label="Usage details" {floating} testid="usage-details">
   {#if admin}
   <div class="dc-group" aria-label="Budgets">
-    <span class="dc-cap">Budgets</span>
+    <span class="dc-cap">Budgets{#if budgets?.rows.length} · {budgets.config.window_days} days{/if}</span>
     {#if usage.budgetsError}
       <LoadState what="budgets" variant="compact" error={usage.budgetsError} empty={!budgets?.rows.length} onretry={() => void usage.loadBudgets()} />
       {#if budgets?.rows.length && usage.budgetsAt}<p class="dc-note dc-warn" data-testid="budget-stale">Last updated {outageTime(new Date(usage.budgetsAt).toISOString())}</p>{/if}
