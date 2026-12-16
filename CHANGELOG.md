@@ -7,6 +7,13 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.1
 
+- **Git** counts new files and whole folders in the proposed commit, even when the list is filtered. The 2,000-file cutoff is gone. Large or unreadable files now trigger an incomplete-count message. Threads distinguishes a clean checkout from a change with no text lines.
+- **Database Explorer and IDE** calculate column totals over the full filtered result. Exports respect the changed-row filter, and the editors guard against acting on hidden or stale selections. Find in Path handles compound extensions and recursive masks.
+- **Home, Workflows and Scheduled Tasks** distinguish pending, active and paused work, report progress consistently and show upcoming runs beyond the first six.
+- **AWS and Kubernetes** keep pagination available across empty pages, retries and reopened views. Fleet charts page through all series and refresh when the cluster changes.
+- **Usage, API and Kafka** report plan resets, exported costs and payload sizes more accurately. Copying a large binary Kafka message preserves its bytes.
+- **Vault, Product and Design Hall** distinguish an exact page of search results from a partial list. Trashed notes leave navigation history. Other fixes cover CI status, connection filters, storage estimates and container volume sizes.
+
 #### 0.8.1-rc.2
 
 - **Git** lets you preview a branch without switching, jump back to HEAD, filter changed files and see what a commit will include. Find draft pull requests or failing checks directly from the queue.
