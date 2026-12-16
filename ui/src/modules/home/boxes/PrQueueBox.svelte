@@ -22,6 +22,8 @@
   import {
     DEFAULT_BOX_ROW_LIMIT,
     prCandidateRepos,
+    prQueuePage,
+    queueCount,
     summarizePrQueue,
     type LocalReviewRawItem,
     type PrQueueRawItem,
@@ -43,6 +45,8 @@
   let prs = $state<PrQueueRawItem[]>([]);
   let localReviews = $state<LocalReviewRawItem[]>([]);
   let cappedRepos = $state(0);
+  let missingRepos = $state(true);
+  let missingReviews = $state(true);
   let loading = $state(true);
   let loaded = $state(false);
   let error = $state('');
@@ -62,6 +66,10 @@
 
       const candidates = prCandidateRepos(fetchedRepos, accounts);
       repos = fetchedRepos;
+      // Local reviews and individual forge pages can render before the rest.
+      // Keep partial counts distinct from a settled zero.
+      missingRepos = true;
+      missingReviews = true;
       let failedReviewProbes = 0;
       let firstReviewErr: unknown = null;
 
@@ -113,9 +121,7 @@
               `/repos/${encodeURIComponent(repo.id)}/prs?state=open&page=1&per_page=${PR_PAGE_SIZE}`,
               signal,
             );
-            // UX #133: mark when a repository hits the 10-PR page cap.
-            const capped = page.items.length >= PR_PAGE_SIZE || Boolean((page as { has_more?: boolean }).has_more);
-            const items = page.items.map((pr) => ({ repo, pr }));
+            const { items, capped } = prQueuePage(repo, page);
             if (mine === seq && !signal?.aborted && items.length > 0) {
               partialPrs.push(...items);
               partialPrs.sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
@@ -146,6 +152,7 @@
       nextPrs.sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
       prs = nextPrs;
       cappedRepos = nextCapped;
+      missingRepos = failedRepos > 0;
       loaded = true;
       loading = false;
 
@@ -176,6 +183,7 @@
 
       const [, nextLocal] = await Promise.all([remoteTask, localTask]);
       if (mine !== seq || signal?.aborted) return false;
+      missingReviews = failedReviewProbes > 0;
 
       if (candidates.length > 0 && failedRepos === candidates.length && nextLocal.length === 0) {
         error = loadErrorText(firstErr);
@@ -211,6 +219,8 @@
         prs = [];
         localReviews = [];
         cappedRepos = 0;
+        missingRepos = true;
+        missingReviews = true;
         loaded = false;
         loading = true;
         error = '';
@@ -254,11 +264,11 @@
 <div class="prq">
   <div class="stats">
     <div class="stat" title={cappedRepos > 0 ? `Showing first ${PR_PAGE_SIZE} open PRs per repo (${plural(cappedRepos, 'repository')} reached the ${PR_PAGE_SIZE}-PR page cap)` : undefined}>
-      <span class="n" class:warn={!unknown && summary.stats.openPrs > 0}>{unknown ? '—' : `${summary.stats.openPrs}${cappedRepos > 0 ? '+' : ''}`}</span>
+      <span class="n" class:warn={!unknown && summary.stats.openPrs > 0}>{queueCount(summary.stats.openPrs, missingRepos || cappedRepos > 0)}</span>
       <span class="l">{cappedRepos > 0 ? `open PRs (${PR_PAGE_SIZE}+ cap)` : 'open PRs'}</span>
     </div>
     <div class="stat" title={reviewProbesSampled ? `AI review status sampled across the latest ${MAX_REVIEW_PROBES} PRs and ${MAX_REVIEW_PROBES} repos` : undefined}>
-      <span class="n" class:info={!unknown && summary.stats.reviewing > 0}>{statText(summary.stats.reviewing)}</span>
+      <span class="n" class:info={!unknown && summary.stats.reviewing > 0}>{queueCount(summary.stats.reviewing, missingRepos || missingReviews)}</span>
       <span class="l">{reviewProbesSampled ? `reviewing (top ${MAX_REVIEW_PROBES})` : 'reviewing'}</span>
     </div>
     <div class="stat">

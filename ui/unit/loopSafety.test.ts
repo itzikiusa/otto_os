@@ -2,8 +2,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 // The read-only goal loop history's status words and evidence split — modules/loops/loopStatus.ts.
 import { VERIFY_OUTPUT_MARKER, canContinue, loopStatusOf, pausedByRestart, splitEvidence } from '../src/modules/loops/loopStatus.ts';
+import { untrackedLabel } from '../src/modules/loops/loopPresentation.ts';
 
 const RESTART = 'Interrupted by a daemon restart — Resume to continue with preserved work.';
+
+test('a bounded worktree diff only names the number of paths shown, even below 500', () => {
+  // Long paths can hit the 64 KiB output limit before the file limit.
+  assert.equal(untrackedLabel(240, true), 'Untracked files (240 shown)');
+  assert.equal(untrackedLabel(500, true), 'Untracked files (500 shown)');
+  assert.equal(untrackedLabel(500, false), 'Untracked files (500)');
+});
 
 test('a restart pause is told apart from a person’s pause', () => {
   assert.equal(pausedByRestart({ status: 'paused', error: RESTART }), true);

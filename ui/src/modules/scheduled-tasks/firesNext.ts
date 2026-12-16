@@ -28,7 +28,6 @@ export function buildFiresNext(
   tasks: readonly ScheduledTask[],
   agents: readonly PersonalAgent[],
   schedulesByAgent: Record<string, PersonalAgentSchedule[]>,
-  limit = 6,
 ): UpcomingFire[] {
   const items: UpcomingFire[] = [];
   for (const t of tasks) {
@@ -62,8 +61,8 @@ export function buildFiresNext(
       });
     }
   }
-  items.sort((a, b) => a.nextMs - b.nextMs);
-  return items.slice(0, Math.max(1, limit));
+  // The expanded list and cached-routine indicator both need the full timeline.
+  return items.sort((a, b) => a.nextMs - b.nextMs);
 }
 
 export function countActiveAutomations(

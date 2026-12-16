@@ -5,13 +5,15 @@
 import type {
   ActiveWorkflowRun,
   GitAccount,
+  PrListResp,
   PrSummary,
   Repo,
   Review,
   Workflow,
 } from '../../../lib/api/types';
 import type { BadgeTone } from '../../../lib/status';
-import { plural } from '../../../lib/plural';
+import { plural } from '../../../lib/plural.ts';
+import { homeWorkflowRun } from '../homeWorkflowRun.ts';
 
 export const DEFAULT_BOX_ROW_LIMIT = 8;
 
@@ -61,6 +63,18 @@ export interface PrQueueSummary {
   rows: PrQueueRow[];
   totalRows: number;
   truncatedCount: number;
+}
+
+/** A partial queue gives a lower bound. Zero is only meaningful when all
+ *  the requested sources have answered successfully. */
+export function queueCount(count: number, incomplete: boolean): string {
+  if (!incomplete) return String(count);
+  return count > 0 ? `${count}+` : '—';
+}
+
+/** A full page is exact when the forge reports no next page. */
+export function prQueuePage(repo: Repo, page: PrListResp) {
+  return { items: page.items.map((pr) => ({ repo, pr })), capped: page.has_more };
 }
 
 /** Route to open a PR detail (`#/git/<repoId>/pr/<number>`) or a repo's review
@@ -257,13 +271,16 @@ export interface AutomationsSummary {
   truncatedCount: number;
 }
 
-function runDetail(run: ActiveWorkflowRun): string {
-  const parts = ['Workflow'];
-  if (run.nodes_total > 0) {
-    parts.push(`step ${Math.min(run.nodes_done + 1, run.nodes_total)}/${run.nodes_total}`);
-  }
-  if (run.current_step?.trim()) parts.push(run.current_step.trim());
-  return parts.join(' · ');
+/** Live runs and authored workflows come from independent reads. Rows from
+ *  either one can render before the other's zero is meaningful. */
+export function automationCounts(
+  stats: AutomationsSummary['stats'],
+  loaded: { runs: boolean; workflows: boolean },
+) {
+  return {
+    running: loaded.runs ? String(stats.running) : '—',
+    workflows: loaded.workflows ? String(stats.workflows) : '—',
+  };
 }
 
 /** Combine live workflow runs (goals' included) and the workspace's own
@@ -276,31 +293,32 @@ export function summarizeAutomations(input: {
 }): AutomationsSummary {
   const limit = input.limit ?? DEFAULT_BOX_ROW_LIMIT;
   const rows: AutomationRow[] = [];
-  const runningWorkflowIds = new Set<string>();
+  const listedWorkflowIds = new Set<string>();
+  let running = 0;
   const goalIds = new Set(input.workflows.filter((w) => w.origin === 'goal').map((w) => w.id));
   const authored = input.workflows.filter((w) => !goalIds.has(w.id));
 
   for (const run of input.activeRuns) {
-    runningWorkflowIds.add(run.workflow_id);
-    const waiting = run.waiting_approval === true;
-    const isRunning = run.status === 'running';
+    listedWorkflowIds.add(run.workflow_id);
+    const { isRunning, waiting, state, word, attention, progress } = homeWorkflowRun(run);
+    if (isRunning) running += 1;
     rows.push({
       id: `run:${run.run_id}`,
       kind: 'workflow-run',
       goal: goalIds.has(run.workflow_id),
       title: run.workflow_name || 'Workflow run',
-      detail: runDetail(run),
+      detail: ['Workflow', progress, run.current_step?.trim()].filter(Boolean).join(' · '),
       route: automationRoute({ kind: 'workflow-run', workflowId: run.workflow_id, runId: run.run_id }),
-      badgeLabel: waiting ? 'Needs approval' : isRunning ? 'Running' : 'Queued',
-      badgeTone: waiting ? 'warn' : isRunning ? 'info' : 'neutral',
-      live: isRunning && !waiting,
-      priority: waiting ? 0 : isRunning ? 1 : 2,
+      badgeLabel: waiting ? 'Needs approval' : state === 'running' ? 'Running' : word,
+      badgeTone: attention ? 'warn' : isRunning ? 'info' : 'neutral',
+      live: isRunning && !attention,
+      priority: attention ? 0 : isRunning ? 1 : 2,
       at: run.started_at || '',
     });
   }
 
   for (const wf of authored) {
-    if (runningWorkflowIds.has(wf.id)) continue;
+    if (listedWorkflowIds.has(wf.id)) continue;
     const nodeCount = wf.graph?.nodes?.length ?? 0;
     const stepLabel = nodeCount > 0 ? plural(nodeCount, 'step') : 'Workflow';
     rows.push({
@@ -328,7 +346,7 @@ export function summarizeAutomations(input: {
   const bounded = limit >= 0 ? rows.slice(0, limit) : rows;
   return {
     stats: {
-      running: input.activeRuns.length,
+      running,
       workflows: authored.length,
     },
     rows: bounded,

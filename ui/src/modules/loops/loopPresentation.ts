@@ -1,6 +1,13 @@
 import type { GoalLoopDefinition } from '../../lib/api/types';
 import type { IconName } from '../../lib/components/Icon.svelte';
 import type { Tone } from '../../lib/status.ts';
+import { formatCount } from '../../lib/metric-format.ts';
+
+/** The diff's one truncation flag covers patch, stat and untracked paths.
+ *  A byte limit can also cut the list before the file limit is reached. */
+export function untrackedLabel(count: number, truncated: boolean): string {
+  return `Untracked files (${formatCount(count)}${truncated ? ' shown' : ''})`;
+}
 
 export const PHASES = ['planning', 'executing', 'evaluating', 'digesting'] as const;
 export const PHASE_LABEL: Record<(typeof PHASES)[number], string> = {

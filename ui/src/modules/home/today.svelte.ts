@@ -27,6 +27,7 @@ import { ws } from '../../lib/stores/workspace.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { plural } from '../../lib/plural';
 import { runtimeWaiting } from '../../lib/stores/runtimeAttention.svelte';
+import { homeWorkflowRun } from './homeWorkflowRun';
 import { threadRoute, threadSessions, unlistedWaiting } from './homeThreads';
 import { livePoll, type Poller } from './boxes/poll';
 import type { LiveEvent } from '../../lib/live';
@@ -326,17 +327,19 @@ class TodayStore {
       });
     }
     for (const r of ws.activeWorkflowRuns) {
+      const { isRunning, waiting, word, attention, progress } = homeWorkflowRun(r);
+      if (!isRunning) continue;
       rows.push({
         id: `run:${r.run_id}`,
         title: r.workflow_name,
         detail: [
-          r.waiting_approval ? 'Awaiting approval' : 'Workflow',
-          r.nodes_total && `step ${Math.min(r.nodes_done + 1, r.nodes_total)} of ${r.nodes_total}`,
+          waiting ? 'Awaiting approval' : 'Workflow',
+          progress,
           r.current_step,
         ].filter(Boolean).join(' · '),
         icon: 'split',
-        tone: 'working',
-        word: r.waiting_approval ? 'Approval' : 'Working',
+        tone: attention ? 'warning' : 'working',
+        word: waiting ? 'Approval' : word,
         kind: 'Workflow',
         at: r.started_at,
         open: () => router.go(`workflows/${encodeURIComponent(r.workflow_id)}/runs/${encodeURIComponent(r.run_id)}`),

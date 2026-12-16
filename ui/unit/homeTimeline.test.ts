@@ -176,6 +176,28 @@ test('activity requires a matching workflow workspace and Git notices respect Gi
   assert.deepEqual(buildTimeline(data).events.map(e => e.id), ['workflow-run:run']);
 });
 
+test('workflow activity uses the run state and progress excluding skipped branches', () => {
+  const run = { workflow_id: 'flow', workspace_id: 'ws-a', workflow_name: 'Release',
+    nodes_total: 4, nodes_done: 2, started_at: '2026-12-14T09:00:00Z' };
+  const { events } = buildTimeline(baseInput({
+    workflows: [{ id: 'flow', workspace_id: 'ws-a' } as TimelineInput['workflows'][number]],
+    activeWorkflowRuns: [
+      { ...run, run_id: 'pending', status: 'pending', nodes_done: 0 },
+      { ...run, run_id: 'paused', status: 'canceled', overview: {
+        rev: 2, state: 'paused', headline: '', steps_done: 1, steps_total: 3,
+        attention: [], deliverables: [], elapsed_ms: 100,
+        usage: { input_tokens: 0, output_tokens: 0 },
+        time: { queued_ms: 0, waiting_ms: 0, with_you_ms: 0, working_ms: 100 },
+        hold: { kind: 'paused', since: run.started_at, reason: 'Paused by user', node_ids: [] },
+      } },
+    ],
+  }));
+  assert.deepEqual(Object.fromEntries(events.map(e => [e.id, [e.action, e.detail]])), {
+    'workflow-run:pending': ['Queued', 'Workflow run'],
+    'workflow-run:paused': ['Paused', '1/3 steps'],
+  });
+});
+
 test('an unvisited task is undated while repeated refreshes keep it available', () => {
   const data = baseInput({ tasks: [{ id: 'saved', name: 'Saved', links: [{ kind: 'product', id: 't', label: 'Issue' }] }] });
   const events = buildTimeline(data).events;
