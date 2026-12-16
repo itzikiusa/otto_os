@@ -37,7 +37,7 @@ test('the Database pane beside Agents keeps the window on Agents when its last t
   await page.locator('.conn-tab-actions.active .conn-tab-more').click();
   await page.getByRole('menuitem', { name: /^Open beside agents/ }).click();
   await expect(page).toHaveURL(/#\/agents/);
-  const pane = page.locator('.db-root');
+  const pane = page.locator('[data-page-slot=agents] .db-root:visible');
   await expect(pane.getByTestId('db-conn-state')).toBeVisible();
   await pane.locator('.conn-tab-actions.active .conn-tab-more').click();
   await page.getByRole('menuitem', { name: 'Close', exact: true }).click();

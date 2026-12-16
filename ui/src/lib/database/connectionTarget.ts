@@ -4,9 +4,7 @@ function str(v: unknown): string {
   return v == null ? '' : String(v);
 }
 
-/** Where a profile points, in one short phrase. A database behind an SSH
- *  tunnel reads "bastion → db-host". */
-export function hostOf(c: Connection): string {
+export function connectionRoute(c: Connection) {
   const p = (c.params ?? {}) as Record<string, unknown>;
   let host = str(p.host || p.uri || p.url || p.conn_string || p.path);
   // A URI may carry credentials; show only where it points.
@@ -15,7 +13,11 @@ export function hostOf(c: Connection): string {
   const target = host ? `${host}${host.includes(':') ? '' : port}` : '';
   const ssh = (p.ssh ?? null) as Record<string, unknown> | null;
   const via = str(ssh?.host || p.jump);
-  return via && target ? `${via} → ${target}` : target || via;
+  return { destination: target || via, via: target ? via : '', host: via && target ? `${via} → ${target}` : target || via };
+}
+
+export function hostOf(c: Connection): string {
+  return connectionRoute(c).host;
 }
 
 export function databaseName(c: Connection | null, activeDb: string | null): string {

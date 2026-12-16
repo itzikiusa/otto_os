@@ -11,19 +11,22 @@ test('editing retains advanced TLS configuration and duplication omits credentia
   } });
   expect(response.ok()).toBeTruthy();
   const original = await response.json();
+  await page.addInitScript(id => localStorage.setItem('otto_workspace', id), ws);
   await openPage(page, 'connections');
-  await page.locator('.conn-row', { hasText: name }).click({ button: 'right' });
+  const profile = page.locator(`.conn-row[data-connection-id="${original.id}"]`);
+  await profile.click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
   await page.getByLabel('Name', { exact: true }).fill(`${name}-edited`);
   await page.getByRole('button', { name: /^Save changes\b/ }).click();
-  await expect(page.getByRole('button', { name: /^Save changes\b/ })).toBeHidden();
+  // The button changes to “Saving…” before the PATCH has finished.
+  await expect(profile.locator('.tr-title')).toHaveText(`${name}-edited`);
   const list = await ctx.get(`${base}/api/v1/workspaces/${ws}/connections`);
   const saved = (await list.json()).find((c: { id: string }) => c.id === original.id);
   expect(saved.params.custom_option).toBe('preserved');
   expect(saved.params.tls.mode).toBe('required');
   expect(saved.secret_ref).toBe(original.secret_ref);
   // Saving an edit keeps the list on screen.
-  await page.locator('.conn-row', { hasText: `${name}-edited` }).click({ button: 'right' });
+  await profile.click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Duplicate without password', exact: true }).click();
   await expect(page.getByLabel('Name', { exact: true })).toHaveValue(`${name}-edited (copy)`);
   const copies = await ctx.get(`${base}/api/v1/workspaces/${ws}/connections`);
@@ -107,12 +110,13 @@ test('SSH settings can be tested before saving and a failure says what to fix', 
   await expect(panel).toContainText('Permission denied (publickey).');
   await expect(panel).toContainText('What to check:');
   await expect(panel).toContainText('ssh-add');
-  // The footer status is always mounted (a live region inserted with its text
-  // is silent in VoiceOver): it shows "Test failed — see details above" and
-  // carries the detail for screen readers in an sr-only span.
-  const footerStatus = dialog.locator('.test-result[role="status"]');
-  await expect(footerStatus).toBeVisible();
-  await expect(footerStatus).toContainText('Test failed');
-  await expect(footerStatus.locator('[aria-hidden="true"]', { hasText: 'see details above' })).toBeVisible();
-  await expect(footerStatus.locator('.sr-only')).toContainText('Permission denied (publickey).');
+  const status = dialog.locator('.test-result[role="status"]');
+  await expect(status).toBeVisible();
+  await expect(status).toContainText('Permission denied (publickey).');
+  await expect(dialog.getByText('Test failed', { exact: true })).toHaveCount(1);
+  const actions = await dialog.locator('button').filter({ hasText: /^(Cancel|Test|Create connection)/ }).evaluateAll(
+    buttons => buttons.map(b => b.getBoundingClientRect().top),
+  );
+  expect(actions).toHaveLength(3);
+  expect(Math.max(...actions) - Math.min(...actions)).toBeLessThan(2);
 });

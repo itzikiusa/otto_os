@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -7,18 +8,27 @@
   import { badgeTone } from '../../lib/status';
   import { KIND_LABEL, type ListItem, type RowWord } from './connectionRows';
 
-  let { item, label, status, environment, onopen, check, ontest, pin, pinned }: {
+  let { item, label, identity, status, environment, onopen, check, ontest, pin, pinned, folder, onedit, oncopy, onreveal }: {
     item: ListItem;
     label: string;
+    identity?: string;
     pinned: boolean;
     pin: { title: string; label: string; action(): void; disabled: boolean };
     status: RowWord | null;
     environment: string;
     onopen: () => void;
     check?: ConnCheck;
+    folder: string;
+    onedit?: () => void;
+    oncopy: () => void;
+    onreveal: () => void;
     ontest?: () => void;
   } = $props();
 
+  let first = $state<HTMLButtonElement>();
+  onMount(() => {
+    if (first?.closest('[role=dialog]')?.contains(document.activeElement)) first.focus({ preventScroll: true });
+  });
   const tone = $derived(badgeTone(status ? status.tone || 'neutral' : 'info'));
 </script>
 
@@ -28,7 +38,7 @@
       <h2 dir="auto">{label}</h2>
       {#if status?.word || !status}<Badge {tone} dot label={status?.word ?? 'Testing…'} title={status?.tip} />{/if}
     </div>
-    <button type="button" class="btn small ghost" class:pinned aria-label="{pinned ? 'Unpin' : 'Pin'} {label}"
+    <button type="button" bind:this={first} data-autofocus class="btn small ghost" class:pinned aria-label="{pinned ? 'Unpin' : 'Pin'} {label}"
       title="{pin.label} · {pin.title}" disabled={pin.disabled} onclick={pin.action}>
       <Icon name="pin" size={14} />{pinned ? 'Unpin' : 'Pin'}
     </button>
@@ -41,10 +51,15 @@
   </header>
   <div class="context">
     <span>{KIND_LABEL[item.kind]}</span>
-    {#if item.host}<code dir="ltr">{item.host}</code>{/if}
+
     {#if environment}<EnvBadge env={item.environment} label={environment} readOnly={item.readOnly} />{/if}
   </div>
   <dl>
+    {#if identity && identity !== label}<div><dt>Profile ID</dt><dd><code>{item.id}</code></dd></div>{/if}
+    {#if status?.reason && check?.message !== status.tip && !check?.message?.startsWith(status.reason)}<div><dt>Session</dt><dd>{status.tip}</dd></div>{/if}
+    {#if item.destination}<div><dt>Destination</dt><dd><code dir="ltr">{item.destination}</code></dd></div>{/if}
+    {#if item.via}<div><dt>Via SSH</dt><dd><code dir="ltr">{item.via}</code></dd></div>{/if}
+    {#if folder}<div><dt>Folder</dt><dd dir="auto">{folder}</dd></div>{/if}
     {#if item.database}<div><dt>Database</dt><dd dir="auto">{item.database}</dd></div>{/if}
     {#if status?.latency}<div><dt>Latency</dt><dd><code>{status.latency}</code></dd></div>{/if}
     <div><dt>Last opened</dt><dd>{item.lastOpened ? rel(item.lastOpened) : 'Never'}</dd></div>
@@ -54,6 +69,11 @@
       {#if !check.ok}<div><dt>Reason</dt><dd>{check.message || 'Test couldn’t complete'}</dd></div>{/if}
     {/if}
   </dl>
+  <footer>
+    {#if onedit}<button class="btn small" onclick={onedit}><Icon name="edit" size={14} />Edit</button>{/if}
+    {#if item.destination}<button class="btn small ghost" onclick={oncopy}>Copy destination</button>{/if}
+    {#if folder}<button class="btn small ghost" onclick={onreveal}>Show in folder</button>{/if}
+  </footer>
 </section>
 
 <style>
@@ -67,13 +87,15 @@
     overflow-x: hidden;
     padding: 16px 24px;
   }
+  footer { display: flex; gap: var(--sp-3); flex-wrap: wrap; margin-block-start: var(--sp-4); }
+  @media (max-width: 1024px) { button { min-block-size: 44px; } }
   header, .identity, .context {
     display: flex;
     align-items: center;
     gap: 6px 8px;
   }
   header { flex-wrap: wrap; align-items: flex-start; }
-  .identity { flex: 1 1 160px; }
+  .identity { flex: 1 1 100%; }
   @media (max-width: 640px) { .connection-overview { padding: 0; } }
   .identity, .context { min-inline-size: 0; flex-wrap: wrap; }
   h2 {

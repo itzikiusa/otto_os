@@ -23,8 +23,8 @@ export class WorkbenchOpenState {
   selectedConnId: Id | null = $state(null);
   // Registered by the lazy workbench. Only read by the library or the
   // session picker, so typing in a query does not rebuild the session list.
-  focusedId = (): Id | null => this.selectedConnId;
-  draftIds = (): Set<Id> => new Set();
+  focusedId = $state((): Id | null => this.selectedConnId);
+  draftIds = $state((): Set<Id> => new Set());
   register(focus: () => Id | null, queries: () => { connId: Id; tab: QueryTab }[]): void {
     this.dbStoreLoaded = true;
     this.focusedId = focus;
@@ -35,6 +35,11 @@ export class WorkbenchOpenState {
   sshTabs: SshTab[] = $state([]);
   connStatus: Map<Id, ConnStatus> = $state(new Map());
   readonly sshLiveness = new SvelteMap<string, SshLiveness>();
+  // A short-lived SSH process can exit between the initial terminal snapshot
+  // and its PTY subscription. The workspace event also reaches background tabs.
+  sshStatus(id: string): SshLiveness | undefined {
+    return ws.statusMap[id] === 'exited' ? 'exited' : this.sshLiveness.get(id);
+  }
   /** True once `DatabaseStore` has mounted and owns live tab mutations. */
   dbStoreLoaded = false;
   /** True when `openConnIds` was populated lightly from storage (no dials). */

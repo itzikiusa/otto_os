@@ -6,7 +6,7 @@
 import type { BrokerCluster, Connection, ConnectionSection, Id } from '../../lib/api/types';
 import type { ConnCheck } from '../../lib/stores/connectionList.svelte';
 import { resourceWord, type StatusWord } from '../../lib/statusWords.ts';
-import { hostOf } from '../../lib/database/connectionTarget.ts';
+import { connectionRoute, hostOf } from '../../lib/database/connectionTarget.ts';
 import { KIND_LABEL } from '../../lib/database/kindLabel.ts';
 import { fuzzyMatch } from '../../lib/commandSearch.ts';
 
@@ -25,6 +25,8 @@ export interface ListItem {
   /** "orders-db.internal:3306", "bastion → prod-mysql", "broker-1:9092". */
   host: string;
   database?: string;
+  destination: string;
+  via?: string;
   sectionId: Id | null;
   environment: Connection['environment'];
   readOnly: boolean;
@@ -39,7 +41,7 @@ export function fromConnection(c: Connection): ListItem {
     id: c.id,
     name: c.name,
     kind: c.kind,
-    host: hostOf(c),
+    ...connectionRoute(c),
     database: DATABASE_KINDS.includes(c.kind) && typeof db === 'string' ? db.trim() : '',
     sectionId: c.section_id,
     environment: c.environment,
@@ -50,11 +52,12 @@ export function fromConnection(c: Connection): ListItem {
 }
 
 export function fromCluster(cl: BrokerCluster): ListItem {
+  const host = cl.bootstrap_servers.split(',')[0]?.trim() ?? '';
   return {
     id: cl.id,
     name: cl.name,
     kind: 'kafka',
-    host: cl.bootstrap_servers.split(',')[0]?.trim() ?? '',
+    host, destination: host,
     sectionId: cl.section_id ?? null,
     environment: cl.environment,
     readOnly: cl.read_only,
@@ -233,7 +236,7 @@ function initialsMatch(text: string, tok: string): number | null {
   return 64 - (last - first) * 0.25;
 }
 
-function scoreTokenInField(text: string, tok: string): { score: number; pos: number } | null {
+function scoreTokenInField(text: string, tok: string, fuzzy: boolean): { score: number; pos: number } | null {
   if (!text) return null;
   const lower = text.toLowerCase();
   if (lower === tok) return { score: 120, pos: 0 };
@@ -245,6 +248,7 @@ function scoreTokenInField(text: string, tok: string): { score: number; pos: num
   const sub = lower.indexOf(tok);
   if (sub >= 0) return { score: 70 - Math.min(18, sub * 0.15) - Math.min(10, (lower.length - tok.length) * 0.1), pos: sub };
 
+  if (!fuzzy) return null;
   const init = initialsMatch(text, tok);
   if (init !== null) return { score: init, pos: 0 };
 
@@ -276,6 +280,7 @@ export function scoreMatch(
   f: ListFilter,
   sections: readonly ConnectionSection[],
   sectionIndex?: SectionIndex,
+  fuzzy = true,
 ): number | null {
   if (f.kind === 'database') {
     if (item.kind === 'kafka' || !DATABASE_KINDS.includes(item.kind)) return null;
@@ -321,7 +326,7 @@ export function scoreMatch(
     let best = -1;
     let nameHitPos = -1;
     for (const field of fields) {
-      const hit = scoreTokenInField(field.text, tok);
+      const hit = scoreTokenInField(field.text, tok, fuzzy);
       if (!hit) continue;
       const weighted = hit.score * field.weight;
       if (weighted > best) best = weighted;
@@ -369,9 +374,14 @@ export function rankItems(
 ): ListItem[] {
   const idx = buildSectionIndex(sections);
   const scored: { item: ListItem; score: number }[] = [];
-  for (const item of items) {
-    const score = scoreMatch(item, f, sections, idx);
-    if (score !== null) scored.push({ item, score });
+  // A common folder like "Platform / Services" can fuzzy-match "ams"
+  // on every row. Only offer subsequences if direct matches are exhausted.
+  for (const fuzzy of [false, true]) {
+    for (const item of items) {
+      const score = scoreMatch(item, f, sections, idx, fuzzy);
+      if (score !== null) scored.push({ item, score });
+    }
+    if (scored.length || !f.q.trim()) break;
   }
   scored.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
@@ -483,18 +493,30 @@ export function groupItems(
   return [...first, ...active, ...rest];
 }
 
-// Recent targets stay in their own section when managing folders. The
-// default view promotes each of the five latest targets exactly once.
-export function quickGroups(items: ListItem[], sections: ConnectionSection[], pinned: (item: ListItem) => boolean, connected: (item: ListItem) => boolean): ListGroup[] {
-  const recent = items.filter(i => !pinned(i) && i.lastOpened)
-    .sort((a, b) => Date.parse(b.lastOpened!) - Date.parse(a.lastOpened!) || byName(a, b)).slice(0, 5);
-  const groups = groupItems(items, sections, false, connected, pinned);
-  if (!recent.length) return groups;
-  const picked = new Set(recent);
-  const rest = groups.map(g => ({ ...g, items: g.items.filter(i => !picked.has(i)) }))
-    .filter((g, index) => g.items.length || !groups[index].items.length);
-  rest.splice(rest[0]?.key === 'pinned' ? 1 : 0, 0, { key: 'recent', label: 'Recent', items: recent, section: null });
-  return rest;
+export type LibraryView = 'library' | 'pinned' | 'recent';
+export type DirectoryColumn = 'name' | 'kind' | 'destination' | 'environment' | 'session';
+export type DirectoryOrder = { column: DirectoryColumn; descending: boolean; sessions?: ReadonlyMap<string, string> };
+
+// A saved profile stays in its folder, even after pinning or opening.
+// Recent uses an ID snapshot taken at entry so opening a tab never moves
+// the item under the pointer on return. Always resolve against current access.
+export function recentIds(items: readonly ListItem[]): string[] {
+  return items.filter(i => i.lastOpened).sort((a, b) =>
+    Date.parse(b.lastOpened!) - Date.parse(a.lastOpened!) || byName(a, b)).map(i => i.id);
+}
+
+export function directoryGroups(
+  items: ListItem[], sections: ConnectionSection[], view: LibraryView, narrowed: boolean,
+  searching: boolean, order: DirectoryOrder | null,
+): ListGroup[] {
+  const groups: ListGroup[] = searching || view !== 'library'
+    ? [{ key: view, label: null, items, section: null }]
+    : groupItems(items, sections, narrowed, undefined, () => false);
+  if (!order) return groups;
+  const value = (item: ListItem) => order.column === 'session' ? order.sessions?.get(item.id) ?? 'zz'
+    : order.column === 'kind' ? KIND_LABEL[item.kind] : item[order.column];
+  return groups.map(g => ({ ...g, items: [...g.items].sort((a, b) =>
+    (order.descending ? -1 : 1) * value(a).localeCompare(value(b), undefined, { numeric: true }) || byName(a, b)) }));
 }
 
 /** Resolve the active search match by connection ID so reordering never silently shifts selection. */
@@ -523,3 +545,7 @@ export function stepSearchSelection<T extends { id: string }>(
   const nextIdx = (baseIdx + delta + items.length) % items.length;
   return items[nextIdx]?.id ?? null;
 }
+
+export const directoryColumns = [
+    ['name', 'Connection'], ['kind', 'Engine'], ['destination', 'Destination'], ['environment', 'Environment'], ['session', 'Session'],
+  ] as const;

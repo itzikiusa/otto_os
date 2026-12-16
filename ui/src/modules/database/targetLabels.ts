@@ -1,6 +1,6 @@
 import type { BrokerCluster, Connection } from '../../lib/api/types';
 import { connectionLabels } from '../../lib/connectionLabels';
-import { hostOf } from '../../lib/database/connectionTarget';
+import { connectionRoute } from '../../lib/database/connectionTarget';
 
 export function targetLabels(
   connections: readonly Connection[],
@@ -10,12 +10,22 @@ export function targetLabels(
 ) {
   // The live terminal keeps its original session. Prefer the saved profile's
   // current display name after a rename, including in the compact picker.
-  return connectionLabels([
-    ...connections.map(c => ({ id: c.id, name: c.name, scope: hostOf(c) || c.environment })),
+  const identities = [
+    ...connections.map(c => ({ id: c.id, name: c.name, scope: connectionRoute(c).destination || c.environment })),
     ...clusters.map(c => ({ id: c.id, name: c.name, scope: c.environment || 'Kafka' })),
-    ...terminals.map(t => {
-      const c = profile(t.connId);
-      return { id: t.connId, name: c?.name ?? t.name, scope: c && (hostOf(c) || c.environment) };
-    }),
-  ], row => row.scope);
+  ];
+  const known = new Set(identities.map(i => i.id));
+  for (const t of terminals) {
+    if (known.has(t.connId)) continue;
+    const c = profile(t.connId);
+    identities.push({ id: t.connId, name: c?.name ?? t.name, scope: c ? connectionRoute(c).destination || c.environment : '' });
+  }
+  // Compute against the whole directory. Adding another tab cannot
+  // relabel an existing one. Keep the identifying part out of the ellipsis.
+  const labels = connectionLabels(identities, row => row.scope, 'suffix');
+  const short = connectionLabels(identities, () => '', 'suffix');
+  for (const row of identities) {
+    if (labels.get(row.id)!.length - row.name.length > 18) labels.set(row.id, short.get(row.id)!);
+  }
+  return labels;
 }

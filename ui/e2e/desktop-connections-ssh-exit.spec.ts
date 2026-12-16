@@ -9,7 +9,7 @@ import { openPage } from './helpers';
 test('an ended SSH tab says why, is marked, reconnects from the tree and closes without asking', async ({ page }) => {
   const { ctx, base } = await apiCtx();
   const ws = await seedWorkspace(ctx, base);
-  const name = `ssh-exit-${Date.now()}`;
+  const name = `ssh-exit-${crypto.randomUUID()}`;
   const created = await ctx.post(`${base}/api/v1/workspaces/${ws}/connections`, {
     data: { name, kind: 'ssh', params: { host: 'fixture.invalid' } },
   });
@@ -70,7 +70,7 @@ test('an ended SSH tab says why, is marked, reconnects from the tree and closes 
 test('Reconnect on a live terminal tab asks before killing what runs (C-547)', async ({ page }) => {
   const { ctx, base } = await apiCtx();
   const ws = await seedWorkspace(ctx, base);
-  const name = `live-term-${Date.now()}`;
+  const name = `live-term-${crypto.randomUUID()}`;
   const created = await ctx.post(`${base}/api/v1/workspaces/${ws}/connections`, {
     data: { name, kind: 'custom', params: { command_template: 'sleep 120' } },
   });

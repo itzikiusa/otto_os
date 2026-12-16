@@ -41,10 +41,11 @@ test('list → open → run → rows', async ({ page }) => {
   await page.goto('/#/connections');
   const row = page.locator('.conn-row', { hasText: name });
   await expect(row).toContainText('Not checked');
-  await row.click();
+  await row.getByRole('button', { name: 'Show details for ' + name }).click();
   await expect(page).toHaveURL(/#\/connections$/);
   await expect(page.getByRole('region', { name: 'Connection details' }).getByRole('heading', { name })).toBeVisible();
-  await row.dblclick();
+  await page.keyboard.press('Escape');
+  await row.locator('.tr-main').click();
   await expect(page).toHaveURL(new RegExp(`#/database/${connId}$`));
   await expect(page.getByTestId('page-header')).toContainText(name);
   const editor = page.locator('.qe-edit .cm-content');
@@ -186,4 +187,53 @@ test('Editing a profile that uses TLS opens More options by itself', async ({ pa
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByLabel('TLS / SSL')).toHaveValue('required');
   await expect(dialog.getByRole('button', { name: /More options/ })).toHaveAttribute('aria-expanded', 'true');
+});
+
+test('a corrected SSH tunnel is retested and saved with just the current settings', async ({ page }) => {
+  await openPopulatedList(page);
+  await page.getByRole('button', { name: /New connection/ }).first().click();
+  await page.getByRole('menuitem', { name: /^Database…/ }).click();
+  const dialog = page.getByRole('dialog');
+  const capture = async (name: string) => {
+    if (process.env.OTTO_E2E_SHOTS) await dialog.screenshot({ scale: 'css', path: process.env.OTTO_E2E_SHOTS + '/' + name + '.png' });
+  };
+  await expect(dialog.getByRole('button', { name: 'PostgreSQL', exact: true })).toBeVisible();
+  await capture('new-connection');
+  await dialog.getByRole('button', { name: 'PostgreSQL', exact: true }).click();
+  await dialog.locator('#cf-name').fill('AMS Analytics');
+  await dialog.locator('#cf-host').fill('reports.example.com');
+  await dialog.locator('#cf-db').fill('analytics');
+  await dialog.getByRole('button', { name: /More options/ }).click();
+  await dialog.locator('#cf-tls-mode').selectOption('required');
+  await dialog.getByRole('checkbox', { name: /SSH tunnel/ }).check();
+  const gateway = dialog.locator('#cf-tun-host');
+  await gateway.fill('unavailable.example.com');
+  const attempts: string[] = [];
+  await page.route('**/connections/unsaved/db/test', async route => {
+    const { params } = route.request().postDataJSON();
+    attempts.push(params.ssh.host);
+    const ok = params.ssh.host === 'gateway.example.com';
+    await route.fulfill({ json: { ok, latency_ms: 42, message: ok ? 'Connected' : 'SSH tunnel refused the connection' } });
+  });
+  const probe = dialog.getByRole('button', { name: 'Test', exact: true });
+  await probe.click();
+  await expect(dialog.locator('.test-panel')).toContainText('SSH tunnel refused');
+  await expect(dialog.locator('.destination')).toContainText('reports.example.com / analytics');
+  await capture('tunnel-retry');
+  await gateway.fill('gateway.example.com');
+  await expect(dialog.locator('.test-panel')).toHaveCount(0);
+  await probe.click();
+  await expect(dialog.locator('.test-result')).toContainText('Connected');
+  expect(attempts).toEqual(['unavailable.example.com', 'gateway.example.com']);
+  const save = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/workspaces/' + workspaceId + '/connections'));
+  await page.route(`**/workspaces/${workspaceId}/connections`, async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    await route.fulfill({ json: { ...route.request().postDataJSON(), id: 'reports-test', workspace_id: workspaceId } });
+  });
+  await mockDbRoutes(page, 'reports-test', { engine: 'postgres' });
+  await dialog.getByRole('button', { name: /^Create connection/ }).click();
+  expect((await save).postDataJSON()).toMatchObject({
+    name: 'AMS Analytics', params: { host: 'reports.example.com', ssh: { host: 'gateway.example.com' }, tls: { mode: 'required' } },
+  });
+  await expect(dialog).toBeHidden();
 });

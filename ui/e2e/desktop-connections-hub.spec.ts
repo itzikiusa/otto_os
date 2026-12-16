@@ -129,12 +129,14 @@ test.describe('connections hub', () => {
     await expect(ungrouped.locator('.conn-row', { hasText: 'hub-ssh' })).toBeVisible();
     if (clusterUnderSection) await expect(hubSec.locator('.conn-row', { hasText: 'hub-kafka' })).toBeVisible();
     await expect(emptySec).toContainText('No connections in this section.');
-    // Line one: name … the state WORD (never tested just because it rendered);
-    // line two: kind · host · section · last opened.
+    // An unchecked profile exposes its status to assistive technology and
+    // keeps the visible subtitle focused on the destination.
     await expect(mysqlRow).toContainText('Not checked');
     // Under the HUB-SEC heading the row does not repeat the section's name.
-    await expect(mysqlRow).toContainText('MySQL · 127.0.0.1:3306 · never opened');
-    await expect(sshRow).toContainText('SSH · ssh.example.com');
+    await expect(mysqlRow.locator('.conn-meta')).toContainText(/MySQL\s+app/, { useInnerText: true });
+    await expect(mysqlRow.locator('.conn-route')).toHaveText('127.0.0.1:3306');
+    await expect(sshRow.locator('.conn-meta')).toContainText('SSH');
+    await expect(sshRow.locator('.conn-route')).toHaveText('ssh.example.com');
 
     // (2) ONE filter menu (no chip rows): Brokers → only the cluster; the
     //     filter shows as one removable chip.

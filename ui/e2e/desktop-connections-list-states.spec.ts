@@ -134,6 +134,12 @@ test('saving an edit to a connection that could not connect connects again (R1-0
   await page.goto(`/#/database/${id}`);
   const state = page.getByTestId('db-conn-state');
   await expect(state).toContainText(/Can’t connect|Needs sign-in/);
+  await page.getByRole('button', { name: 'All connections', exact: true }).click();
+  const failed = page.locator(`.conn-row[data-connection-id="${id}"]`);
+  await expect(failed.locator('.tr-status')).toContainText('Can’t connect');
+  await expect(failed.getByRole('button', { name: 'Test again' })).toBeVisible();
+  await failed.locator('.tr-main').click();
+  await expect(state).toContainText(/Can’t connect|Needs sign-in/);
   fail = false; // the edit below is the fix
   await state.getByRole('button', { name: 'Details', exact: true }).click();
   await page.getByTestId('db-conn-error-banner').getByRole('button', { name: 'Edit connection', exact: true }).click();
@@ -147,7 +153,8 @@ test('saving an edit to a connection that could not connect connects again (R1-0
 
 test('open connection tabs stay in place from one to two and back', async ({ page }) => {
   const { ctx, base } = await apiCtx();
-  const names = ['Oak', 'Elm'].map((n) => `${n}-${Date.now()}`);
+  const names = ['Orders staging', 'Archive replica'];
+  await page.emulateMedia({ colorScheme: 'dark' });
   const ids = await Promise.all(names.map((n) => seedMockDbConnection(ctx, base, wsId, n)));
   await ctx.dispose();
   for (const id of ids) await mockDbRoutes(page, id);
@@ -157,6 +164,10 @@ test('open connection tabs stay in place from one to two and back', async ({ pag
   const ready = page.getByTestId('db-conn-state');
   await expect(ready).toContainText('Connected');
   await expect(first).toHaveAttribute('aria-selected', 'true');
+  const closeFirst = page.getByRole('button', { name: 'Close connection tab ' + names[0], exact: true });
+  const editor = page.locator('.qe-edit .cm-content');
+  await expect(editor).toBeVisible();
+  const initial = await closeFirst.boundingBox();
   for (const control of [page.locator('.conn-tab-more'), page.locator('.conn-tab-close')]) {
     const box = await control.boundingBox();
     expect(Math.min(box!.width, box!.height)).toBeGreaterThanOrEqual(24);
@@ -167,10 +178,19 @@ test('open connection tabs stay in place from one to two and back', async ({ pag
   await expect(strip.getByRole('tab', { name: names[1] })).toHaveAttribute('aria-selected', 'true');
   await expect(ready).toContainText('Connected');
   expect(await strip.evaluate((el) => el.getBoundingClientRect().top)).toBe(top);
+  expect(await closeFirst.boundingBox()).toEqual(initial);
   if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: `${process.env.OTTO_E2E_SHOTS}/connections-two.png`, animations: 'disabled' });
   await page.locator('.conn-tab-actions.active').getByRole('button', { name: 'Close connection tab' }).click();
   await expect(first).toHaveAttribute('aria-selected', 'true');
   await expect(strip.getByRole('tab')).toHaveCount(1);
-  await expect(page.getByRole('button', { name: 'Close connection tab ' + names[0], exact: true })).toBeVisible();
+  await expect(closeFirst).toBeVisible();
   expect(await strip.evaluate((el) => el.getBoundingClientRect().top)).toBe(top);
+  expect(await closeFirst.boundingBox()).toEqual(initial);
+  await editor.click();
+  await page.keyboard.insertText('SELECT 42');
+  await page.keyboard.press('ControlOrMeta+A');
+  await closeFirst.click();
+  await expect(page).toHaveURL(/#\/connections$/);
+  await expect(page.getByRole('combobox', { name: 'Search connections' })).toBeVisible();
+  await expect(page.getByTestId('conn-open-sessions')).toHaveCount(0);
 });

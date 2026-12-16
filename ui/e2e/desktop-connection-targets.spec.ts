@@ -1,3 +1,4 @@
+import { holdResponse } from './controlled-transport';
 import { expect, test, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { mockDbRoutes } from './db-mock';
@@ -28,7 +29,7 @@ test.beforeAll(async () => {
   await ctx.dispose();
 });
 
-async function setup(page: Page, width: number, all = false) {
+async function setup(page: Page, width: number, all = false, customSections = false) {
   await page.emulateMedia({ colorScheme: width === 320 ? 'light' : 'dark' });
   await page.setViewportSize({ width, height: width === 320 ? 568 : width === 834 ? 1112 : 844 });
   await page.addInitScript(({ wsId, ids, all }) => {
@@ -38,6 +39,9 @@ async function setup(page: Page, width: number, all = false) {
     if (all) localStorage.setItem('otto_db_open', JSON.stringify({ open: ids, selected: ids[0] }));
   }, { wsId, ids, all });
   // Other test workers can seed global profiles, even matching these names.
+  if (!customSections) for (const path of ['connection-sections', 'brokers/clusters']) {
+    await page.route(`**/workspaces/${wsId}/${path}`, route => route.fulfill({ json: [] }));
+  }
   await page.route(`**/workspaces/${wsId}/connections`, route => route.fulfill({ json: profiles }));
   for (const [i, id] of ids.entries()) await mockDbRoutes(page, id, { engine: engines[i % 3] });
   await page.goto(all ? '/#/database/' + ids[0] : '/#/connections');
@@ -53,8 +57,8 @@ async function type(page: Page, text: string) {
 }
 
 async function expectDraftStripFits(page: Page) {
-  const list = page.getByTestId('conn-open-sessions').locator('.open-strip-list');
-  const draft = list.getByText('PostgreSQL · Current · Draft', { exact: true });
+  const list = page.locator('.open-strip-list');
+  const draft = list.getByText('PostgreSQL · Current · Draft');
   await expect(draft).toBeVisible();
   // A short strip fits without scrolling. Include the actual scrollport as
   // WebKit can paint the horizontal scrollbar across the second line.
@@ -107,16 +111,20 @@ for (const width of [320, 390]) test(`${width} target menus, draft and filtered 
   await choices.getByRole('button', { name: /staging postgres/ }).tap();
   await expect(editor(page)).toContainText('SELECT 42');
   await library(page).tap();
+  await page.getByTestId('conn-open-sessions').tap();
   const sessions = page.getByTestId('open-session-tab');
   await expect(sessions).toHaveCount(2);
   await expect(sessions.filter({ hasText: names[0] })).toContainText('PostgreSQL · Current · Draft');
   await expect(sessions.filter({ hasText: names[1] })).toContainText('MySQL · Draft');
+  await expect(page.getByTestId('conn-open-sessions')).toHaveAccessibleName(/draft/);
   await expectDraftStripFits(page);
   for (const button of await sessions.locator('button').all()) {
     const size = (await button.boundingBox())!;
-    expect(Math.min(size.width, size.height)).toBeGreaterThanOrEqual(44);
+    // Chromium can report 43.999969 CSS px inside the translated dialog.
+    expect(Number(Math.min(size.width, size.height).toFixed(3))).toBeGreaterThanOrEqual(44);
   }
   if (process.env.OTTO_E2E_SHOTS) await page.screenshot({animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/conn-drafts-' + width + '.png'});
+  await page.keyboard.press('Escape');
   await expect(search).toHaveValue('staging');
   await expect(row(page, 0)).toHaveAttribute('aria-selected', 'true');
   await search.press('Enter');
@@ -137,6 +145,7 @@ for (const width of [390, 834]) test(`${width} all ten sessions in two taps`, as
   await expect(picker(page)).toContainText(names[9]);
   await expectFullyInViewport(page, picker(page), 'active target');
   await library(page).tap();
+  await page.getByTestId('conn-open-sessions').tap();
   await expect(page.getByTestId('open-session-tab')).toHaveCount(10);
 });
 
@@ -147,7 +156,7 @@ test('phone test action and keyboard preview keep a full failure and retry', asy
   await row(page, 0).locator('.details').tap();
   await page.getByRole('button', { name: 'Test staging postgres' }).tap();
   await page.keyboard.press('Escape');
-  await expect(row(page, 0)).toContainText(reason);
+  await expect(row(page, 0).locator('.conn-check-msg')).toContainText(reason.slice(0, 40));
   await row(page, 0).getByRole('button', { name: 'Actions for staging postgres' }).tap();
   await page.getByRole('menuitem', { name: 'Show details' }).tap();
   const details = page.getByRole('region', { name: 'Connection details' });
@@ -364,7 +373,7 @@ for (const mode of ['pointer', 'keyboard', 'narrow']) test(`Back keeps the unope
     await expect(open).not.toHaveClass(/ghost|primary/);
     await page.keyboard.press('Escape');
   }
-  await expectDraftStripFits(page);
+  await expect(page.getByTestId('conn-open-sessions')).toHaveAccessibleName(/draft/);
   await taskEvidence(page, 'returned');
   await expect(target).toHaveAttribute('aria-selected', 'true');
   if (mode !== 'pointer') {
@@ -394,6 +403,7 @@ test('switching workbench tabs takes priority over the library preview', async (
   await tabs.getByRole('tab', { name: names[0] }).click();
   await expect(editor(page)).toContainText('SELECT 92');
   await library(page).click();
+  await page.keyboard.press('Escape');
   await expect(search).toHaveValue('staging');
   await expect(row(page, 0)).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('.conn-search-hint')).toContainText(names[0]);
@@ -423,17 +433,15 @@ async function checkDetailsKeys(page: Page, index: number) {
   const pin = button('Pin ' + names[index]);
   const check = button('Test ' + names[index]);
   const open = button('Open ' + names[index] + ' in workbench');
-  // The details panel may load after the sheet has focused its close button.
+  // Warm and cold previews start on the same action.
   for (const control of [pin, check, open]) await expect(control).toBeEnabled();
-  await expect(close).toBeFocused();
-  await page.keyboard.press('Tab');
   await expect(pin).toBeFocused();
   await taskEvidence(page, 'connection-details-tab');
-  for (const next of [check, open, close]) {
+  for (const next of [check, open, button('Edit'), button('Copy destination'), close]) {
     await page.keyboard.press('Tab');
     await expect(next).toBeFocused();
   }
-  for (const previous of [open, check, pin, close]) {
+  for (const previous of [button('Copy destination'), button('Edit'), open, check, pin, close]) {
     await page.keyboard.press('Shift+Tab');
     await expect(previous).toBeFocused();
   }
@@ -453,7 +461,7 @@ for (const route of ['ready', 'resize', 'home', 'agents']) test('Back restores a
   await type(page, draft);
   await library(page).click();
   await page.setViewportSize({ width: 820, height: 644 });
-  await expectDraftStripFits(page);
+  await expect(page.getByTestId('conn-open-sessions')).toHaveAccessibleName(/draft/);
 
   const index = 2; // This profile matches staging by environment, after the name matches.
   const target = row(page, index);
@@ -498,7 +506,7 @@ for (const route of ['ready', 'resize', 'home', 'agents']) test('Back restores a
   await expect(search).toBeFocused();
   await expect(target).toHaveAttribute('aria-selected', 'true');
   await expect(search).toHaveAttribute('aria-activedescendant', (await target.getAttribute('id'))!);
-  await expectDraftStripFits(page);
+  await expect(page.getByTestId('conn-open-sessions')).toHaveAccessibleName(/draft/);
   if (!shrink) await expect.poll(offset).toBe(top);
   // A pending resize on Back must not be treated as a software keyboard.
   if (shrink) await expect(page.locator('html')).not.toHaveAttribute('data-kb', 'open');
@@ -520,6 +528,7 @@ for (const route of ['ready', 'resize', 'home', 'agents']) test('Back restores a
   await page.getByRole('menuitem', { name: 'Show details' }).press('Enter');
   await checkDetailsKeys(page, index);
   await expect(target).toHaveAttribute('aria-selected', 'true');
+  await page.getByTestId('conn-open-sessions').press('Enter');
   const tab = page.getByTestId('open-session-tab');
   await expect(tab).toHaveCount(1);
   await tab.getByRole('button', { name: /^staging postgres/ }).press('Enter');
@@ -560,7 +569,10 @@ for (const width of [1400, 390]) test(`Search shows the target and opens the nam
   await search.fill('postgres 127.0.0.1:9 default');
   const results = page.locator('.conn-row');
   await expect(results).toHaveCount(4);
-  await expect(results.first()).toContainText('127.0.0.1:9 · default');
+  if (width === 1400) {
+    await expect(results.first().locator('.conn-route')).toHaveText('127.0.0.1:9');
+    await expect(results.first().locator('.db')).toContainText('default');
+  } else await expect(results.first()).toContainText('127.0.0.1:9 · default');
   const hint = page.locator('.conn-search-hint');
   await expect(hint).toContainText('4 matches');
   await expect(hint).toContainText('127.0.0.1:9 · default');
@@ -589,7 +601,7 @@ test('Section and connection move menus keep their own destinations without writ
     { id: 'qa', name: 'QA', parent_id: 'team', position: 0 },
     { id: 'lab', name: 'Lab', parent_id: null, position: 1 },
   ] }));
-  await setup(page, 1400);
+  await setup(page, 1400, false, true);
   const section = page.getByRole('button', { name: 'Section actions for QA', exact: true });
   await expect(section).toBeVisible();
   const writes: string[] = [];
@@ -697,7 +709,7 @@ for (const width of [320, 390, 820]) test(`Selected connection details without o
     await expect(page.locator('.conn-row')).toHaveCount(1);
     await expect(search).toBeFocused();
     // macOS WebKit uses Option+Tab to include buttons when Tab visits only fields.
-    for (let n = 0; n < 6 && !(await trigger.evaluate(el => el === document.activeElement)); n++) {
+    for (let n = 0; n < 8 && !(await trigger.evaluate(el => el === document.activeElement)); n++) {
       await page.keyboard.press(tab);
     }
     await expect(trigger).toBeFocused();
@@ -710,7 +722,7 @@ for (const width of [320, 390, 820]) test(`Selected connection details without o
   await expect(trigger).toBeFocused();
   await expect(target).toHaveAttribute('aria-selected', 'true');
   await expect(page).toHaveURL(/#\/connections$/);
-  await expect(page.getByTestId('open-session-tab')).toHaveCount(0);
+  await expect(page.getByTestId('conn-open-sessions')).toHaveCount(0);
   await expect(editor(page)).toHaveCount(0);
   expect(blocked).toEqual([]);
   await search.fill('');
@@ -740,4 +752,34 @@ for (const width of [390, 834, 1400]) test(`Query desk keeps drafts and switches
   await page.getByRole('button', { name: 'New query tab', exact: true }).click();
   await expect(editor(page)).toBeVisible();
   await expect(editor(page)).not.toContainText(query);
+});
+
+test('closing the last tab during a library refresh stays closed and preserves the draft', async ({ page, browserName }) => {
+  await setup(page, 1700);
+  await row(page, 0).locator('.tr-main').click();
+  await expect(page.getByTestId('db-conn-state')).toContainText('Connected');
+  await page.getByRole('button', { name: 'New query tab' }).click();
+  await type(page, 'SELECT 12345');
+  await library(page).click();
+  await page.getByTestId('conn-open-sessions').click();
+  const current = page.getByTestId('open-session-tab').locator('.open-tab-main');
+  await expect(current).toContainText('Draft');
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/open-sessions-' + browserName + '.png' });
+  await page.keyboard.press('Escape');
+  const path = `**/workspaces/${wsId}/connections`;
+  const refresh = await holdResponse(page, { path, scope: 'library refresh' });
+  await page.getByRole('button', { name: 'More actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Refresh connections' }).click();
+  await refresh.pending;
+  await page.getByTestId('conn-open-sessions').click();
+  await current.click();
+  const close = page.getByRole('button', { name: 'Close connection tab ' + names[0] });
+  const closed = page.waitForRequest('**/connections/' + ids[0] + '/db/close');
+  await close.click();
+  await closed;
+  await expect(page).toHaveURL(/#\/connections$/);
+  await refresh.release();
+  await expect(page.getByTestId('conn-open-sessions')).toHaveCount(0);
+  await row(page, 0).locator('.tr-main').click();
+  await expect(editor(page)).toContainText('SELECT 12345');
 });

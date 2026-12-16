@@ -32,5 +32,7 @@ export async function scrollSearchRowIntoView(listEl: HTMLElement | null, id: st
   const br = body.getBoundingClientRect();
   if (rowTop < br.top || rowTop + rowH > br.bottom) {
     body.scrollTop += rowTop - br.top - body.clientHeight / 2;
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    listEl.querySelector<HTMLElement>(`.conn-row[data-connection-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' });
   }
 }

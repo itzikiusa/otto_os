@@ -3,6 +3,7 @@
 // The full immutable ID still drives selection, permissions and persistence.
 export function connectionLabels<T extends { id: string; name: string }>(
   rows: readonly T[], scope: (row: T) => string | null | undefined,
+  position: 'prefix' | 'suffix' = 'prefix',
 ): Map<string, string> {
   const groups = new Map<string, T[]>();
   const labels = new Map<string, string>();
@@ -28,7 +29,8 @@ export function connectionLabels<T extends { id: string; name: string }>(
     group.forEach(({ id, name }, i) => {
       const value = scopes[i];
       const tag = !value || shared.has(keyOf(value)) ? (compact ? id.slice(-6) : id) : '';
-      labels.set(id, [value, tag, name].filter(Boolean).join(' · '));
+      const parts = position === 'suffix' ? [name, value, tag] : [value, tag, name];
+      labels.set(id, parts.filter(Boolean).join(' · '));
     });
   }
   return labels;

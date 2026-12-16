@@ -55,7 +55,10 @@
   });
   // Bound to the session it reports for, so a frame can never be filed
   // under the tab the pane switched to.
-  const onstatus = $derived((s: SessionStatus) => sshTabs.report(sessionId, s));
+  const onstatus = $derived.by(() => {
+    const id = sessionId;
+    return (s: SessionStatus) => { if (id === sessionId) sshTabs.report(id, s); };
+  });
   // Reconnect replaces the session: on a live one, ask like closing the tab does.
   async function reconnect(): Promise<void> {
     const q = sshCloseQuestion(tab, liveness);
