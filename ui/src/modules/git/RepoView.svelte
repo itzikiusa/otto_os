@@ -82,7 +82,7 @@
   // leave the toolbar and graph skeletons pulsing forever. The store records the
   // failure (`statusErrorById`); it only replaces the view while there is no
   // status at all — once any status exists, a later failure keeps the stale one.
-  const statusError = $derived(status ? null : (git.statusErrorById[repo.id] ?? null));
+  const statusError = $derived(git.statusErrorById[repo.id] ?? null);
   let statusLoading = $state(false);
   let statusGen = 0;
   /** Decoupled fast-path load: read `/status` directly (never blocking on slow
@@ -259,6 +259,12 @@
 </script>
 
 <div class="repoview" class:dense={gitDensity.compact}>
+  {#if status && statusError && !resolving}
+    <Notice tone="warn" title="Showing the last known repository status"
+      action={{ label: statusLoading ? 'Retrying…' : 'Retry', onclick: () => !statusLoading && loadStatus(repo.id, true) }}>
+      {statusError}
+    </Notice>
+  {/if}
   <!-- In-progress merge banner (shown when not already in the resolver). -->
   {#if merging && !resolving}
     <Notice

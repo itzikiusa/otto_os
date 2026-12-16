@@ -150,4 +150,9 @@ test('the PR state lives in the Filters menu (one tab set fewer); a non-open sta
   assert.deepEqual(JSON.parse(JSON.stringify(set)), [{ state: 'merged' }]);
   assert.equal(prefs.activeFilters({ ...prefs.DEFAULT_PREFS, state: 'merged' }), 1);
   assert.equal(prefs.CLEARED_FILTERS.state, 'open');
+  // An explicit state switch must also leave the open-only review queue.
+  const review = prefs.filterItems({ ...prefs.DEFAULT_PREFS, review: true },
+    { hasHandles: false, authors: [], pickAuthor: () => {} }, (x: unknown) => set.push(x));
+  review.find((i: { label?: string }) => i.label === 'Merged').action();
+  assert.deepEqual(JSON.parse(JSON.stringify(set.at(-1))), { state: 'merged', review: false });
 });

@@ -3,6 +3,7 @@
   // status and when. Opening a row loads its request into a tab (it is NOT
   // re-sent; masked credentials are never sent back — see loadHistoryIntoDraft).
   import type { Snippet } from 'svelte';
+  import { apiPageState as pageState } from './apiPageState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -38,7 +39,14 @@
 
   // Search: every whitespace-separated token must match method/url/status —
   // the url covers domain, path and query string, so "api.foo 404 get" works.
-  let search = $state('');
+  const search = $derived(pageState.historySearch);
+  let searchInput: HTMLInputElement;
+  function resetFilters(): void {
+    pageState.historySearch = '';
+    pageState.historyOutcome = 'all';
+    apiClient.historyAgentOnly = false;
+    searchInput.focus();
+  }
   const tokens = $derived(search.trim().toLowerCase().split(/\s+/).filter(Boolean));
   // The list holds only the newest HISTORY_PAGE summaries. Once it is full, a
   // search also asks the daemon (debounced, aborted on the next keystroke) so
@@ -143,10 +151,13 @@
     const hays = haystacks;
     const toks = tokens;
     const agentOnly = apiClient.historyAgentOnly;
-    if (!agentOnly && toks.length === 0) return pool;
+    const outcome = pageState.historyOutcome;
+    if (!agentOnly && outcome === 'all' && toks.length === 0) return pool;
     const out: ApiHistorySummary[] = [];
     for (let i = 0; i < pool.length; i++) {
       const h = pool[i];
+      if (outcome === 'failed' && h.status && h.status < 400) continue;
+      if (outcome === 'succeeded' && (!h.status || h.status < 200 || h.status >= 300)) continue;
       if (agentOnly && apiClient.historySource(h)?.kind !== 'agent') continue;
       if (toks.length > 0) {
         const s = hays[i];
@@ -238,16 +249,29 @@
 </script>
 
 {#snippet searchField()}
-  <label class="input-group">
+  <div class="input-group">
     <Icon name="search" size={12} />
-    <input dir="auto" placeholder="Filter by URL, method or status…" bind:value={search} aria-label="Search request history" />
+    <input dir="auto" placeholder="Filter by URL, method or status…" bind:value={pageState.historySearch} aria-label="Search request history"
+      bind:this={searchInput} onkeydown={e => {
+        if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === 'Escape' && (search || pageState.historyOutcome !== 'all' || apiClient.historyAgentOnly)) {
+          e.preventDefault(); e.stopPropagation(); resetFilters();
+        } else if (e.key === 'Enter' && !e.repeat && filtered[0]) {
+          e.preventDefault(); open(filtered[0]);
+        }
+      }} />
     {#if search}
-      <button class="icon-btn clear" onclick={() => (search = '')} aria-label="Clear search" title="Clear search"><Icon name="x" size={12} /></button>
+      <button class="icon-btn clear" onclick={() => { pageState.historySearch = ''; searchInput.focus(); }} aria-label="Clear search" title="Clear search"><Icon name="x" size={12} /></button>
     {/if}
-  </label>
+  </div>
 {/snippet}
 {#snippet filters()}
   <div class="filters">
+    <select aria-label="Filter history by result" title="Filter the loaded results" bind:value={pageState.historyOutcome}>
+      <option value="all">All results</option>
+      <option value="failed">Failed</option>
+      <option value="succeeded">2xx success</option>
+    </select>
     <button
       class="pill-toggle small"
       class:on={apiClient.historyAgentOnly}
@@ -256,8 +280,10 @@
       title="Show only requests that agents sent through Otto’s tools"
       onclick={() => (apiClient.historyAgentOnly = !apiClient.historyAgentOnly)}
     >Agent runs only</button>
-    <span class="ret" title="History retention">{retentionText}{#if gauge} · {formatBytes(gauge.history_bytes)}{/if}</span>
   </div>
+{/snippet}
+{#snippet retentionInfo()}
+  <span class="ret" title="History retention">{retentionText}{#if gauge} · {formatBytes(gauge.history_bytes)}{/if}</span>
 {/snippet}
 
 <ListPane
@@ -265,6 +291,7 @@
   {menu}
   searchRow={searchField}
   filterRow={filters}
+  footer={retentionInfo}
   loading={apiClient.history.length === 0 && !apiClient.historyLoaded && !apiClient.historyLoadError}
   error={apiClient.history.length === 0 ? apiClient.historyLoadError : null}
   issue={apiClient.historyIssue}
@@ -317,7 +344,8 @@
       <EmptyState icon="clock" title="Nothing sent yet" body="Every request you send appears here, so you can open it again later." />
     {:else if filtered.length === 0}
       <div class="state">
-        {apiClient.historyAgentOnly && !tokens.length ? 'No agent runs yet.' : `No history matches “${search.trim()}”.`}
+        {tokens.length ? `No history matches “${search.trim()}”.` : pageState.historyOutcome !== 'all' ? 'No matching results in loaded history.' : 'No agent runs yet.'}
+        <button class="btn ghost small" onclick={resetFilters}>Clear filters</button>
       </div>
     {:else}
       <!-- findText: the row's text in DOM order (MethodTag's short word, path,
@@ -343,6 +371,8 @@
           </div>
         {/snippet}
       </VirtualList>
+    {/if}
+    {#if apiClient.history.length > 0}
       {#if olderError}
         <LoadState what="older history" variant="compact" loading={false} error={olderError} empty={false} onretry={() => void loadOlderHistory()} />
       {:else if canLoadOlder}
@@ -410,9 +440,13 @@
     min-width: 0;
   }
   .pill-toggle.small {
-    height: 22px;
+    height: 28px;
     font-size: var(--fs-xs);
     flex-shrink: 0;
+  }
+  .filters select { font: inherit; min-height: 28px; flex: 1; min-width: 0; color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-s); background: transparent; }
+  @media (pointer: coarse), (max-width: 640px) {
+    .filters :is(select, button), .clear { min-block-size: 44px; }
   }
   .ret {
     font-size: var(--fs-xs);

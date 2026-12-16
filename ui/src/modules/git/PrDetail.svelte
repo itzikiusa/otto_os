@@ -690,8 +690,8 @@
         <PrHeadPill pending={!!pending} {headNote} onapply={() => void applyPending()} ondismiss={() => (headNote = null)} />
         <div class="prd-actions">
           {#if compactHead && !phoneFiles}
-            <button class="btn small ghost icon-only" aria-expanded={compactInfoOpen} aria-label="Pull request details" title={compactInfoOpen ? 'Hide PR details' : 'Show PR details, branches and checks'} onclick={() => (compactInfoOpen = !compactInfoOpen)}>
-              <Icon name="info" size={13} />
+            <button class="btn small ghost" aria-expanded={compactInfoOpen} aria-label="Branches and pull request details" title={compactInfoOpen ? 'Hide PR details' : 'Show PR details, branches and checks'} onclick={() => (compactInfoOpen = !compactInfoOpen)}>
+              Branches <Icon name={compactInfoOpen ? 'chevronUp' : 'chevronDown'} size={12} />
             </button>
           {/if}
           <!-- ONE primary that follows state (Open failed check / Review / Merge), at most
@@ -883,7 +883,7 @@
     .reading .prd-status { flex: 1 1 0; min-inline-size: 8ch; font-size: var(--fs-s); }
     .prd-status { white-space: normal; overflow-wrap: anywhere; }
     .prd-tabs { max-inline-size: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
-    .prd-actions > button:not(.icon-only) { flex: 1 1 0; white-space: normal; height: auto; }
+    .prd-actions > button:not(.icon-only) { flex: 0 1 auto; white-space: normal; height: auto; }
     .prd-tabs button, .edit-btn { min-block-size: 44px; }
     .prd-title-input { height: 38px; font-size: 16px; } /* ui-guards: allow — 16px stops iOS zoom-on-focus */
     .prd-body { padding: 12px; }

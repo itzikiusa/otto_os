@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
   import { rowMenu } from '../../lib/rowMenu';
   // Saved requests, grouped into collections and nested folders (parent_id).
   // Click a request to open it (an already-open or edited tab is never
@@ -15,7 +15,9 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import MethodTag, { methodWord } from './MethodTag.svelte';
-  import { apiClient } from '../../lib/stores/apiClient.svelte';
+  import { apiPageState as filters } from './apiPageState.svelte';
+  import { requestAddress } from '../../lib/stores/apiClient/tabLabels';
+  import { apiClient, HTTP_METHODS } from '../../lib/stores/apiClient.svelte';
   /** The API client's home workspace: stable across workspace switches. */
   const homeWs = $derived(apiClient.wsId());
   import { authedBlobUrl } from '../../lib/api/client';
@@ -53,12 +55,12 @@
     | { kind: 'req'; id: string; r: ApiRequest; depth: number }
     | { kind: 'empty'; id: string; col: ApiCollection; depth: number }
     | { kind: 'section'; id: string };
-  // The shared row (30 px, 40 px on touch screens) + a 1 px gap.
-  const ROW_H = $derived(viewport.isMobile ? 41 : 31);
+  // Keep the windowed list in sync with the two-line request rows.
+  const ROW_H = $derived(viewport.isMobile ? 53 : 45);
   /** ⌘F text of a tree row — what it shows, in DOM order. */
   function rowFindText(row: Row): string {
     if (row.kind === 'col') return `${row.node.col.name}\n${row.node.count}`;
-    if (row.kind === 'req') return `${methodWord(row.r.method)}\n${row.r.name}`;
+    if (row.kind === 'req') return `${methodWord(row.r.method)}\n${row.r.name}\n${requestAddress(row.r.url)}`;
     if (row.kind === 'empty') return 'Empty — add a request';
     return 'Ungrouped';
   }
@@ -95,16 +97,12 @@
   // notifies when its value changes — so typing no longer re-runs every row.
   const activeRequestId = $derived(apiClient.draft.requestId ?? null);
 
-  // Search + method filter chips: every whitespace-separated token must match
-  // the request's method/name/url. A collection whose own name matches keeps
-  // its requests (still respecting any active method chip).
-  const METHOD_CHIPS = ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
-  let methodFilter = $state<(typeof METHOD_CHIPS)[number]>('ALL');
-  let search = $state('');
-  let query = $state('');
+  // The saved filters survive a trip through History or Automations.
+  const methodFilter = $derived(filters.collectionMethod);
+  let query = $state(filters.collectionSearch);
   let _searchTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
-    const v = search;
+    const v = filters.collectionSearch;
     clearTimeout(_searchTimer);
     // Clearing is instant; typing settles for 120 ms.
     if (!v.trim()) query = '';
@@ -113,11 +111,21 @@
   });
   const tokens = $derived(query.trim().toLowerCase().split(/\s+/).filter(Boolean));
   const isFiltering = $derived(tokens.length > 0 || methodFilter !== 'ALL');
-  function matchesTokens(hay: string): boolean {
-    return tokens.every((t) => hay.includes(t));
-  }
-  // Haystacks aligned with `apiClient.requests` (a raw array: plain reads).
-  const hay = $derived(apiClient.requests.map((r) => `${r.method} ${r.name} ${r.url}`.toLowerCase()));
+  // Match across the entire collection path, even when different words
+  // match different ancestors. Build these strings once per list refresh.
+  const hay = $derived.by(() => {
+    const paths = new Map<string, string>();
+    function walk(nodes: TreeNode[], path = '') {
+      for (const { col, children } of nodes) {
+        const here = path + ' ' + col.name;
+        paths.set(col.id, here);
+        walk(children, here);
+      }
+    }
+    walk(fullTree);
+    return apiClient.requests.map(r =>
+      [r.method, r.name, r.url, paths.get(r.collection_id ?? '')].join(' ').toLowerCase());
+  });
   // The matching request ids, computed ONCE per query in one plain loop — the
   // tree filter below then only does Set lookups (it used to read two derived
   // signals per request per filter pass: ~25 ms of a 50 ms frame at 3k).
@@ -183,7 +191,7 @@
   // ancestor folders stay visible as context.
   function filterTree(nodes: TreeNode[], hit: Set<string>): TreeNode[] {
     return nodes.flatMap((node) => {
-      if (tokens.length > 0 && methodFilter === 'ALL' && matchesTokens(node.col.name.toLowerCase())) return [node];
+      if (tokens.length > 0 && methodFilter === 'ALL' && tokens.every(t => node.col.name.toLowerCase().includes(t))) return [node];
       const items = node.items.filter((r) => hit.has(r.id));
       const children = filterTree(node.children, hit);
       if (items.length === 0 && children.length === 0) return [];
@@ -205,13 +213,15 @@
   }
 
   // Flatten the visible tree for the windowed list (only ~viewport rows mount).
+  let folded = $state<Record<string, boolean>>({});
+  $effect(() => { void query; void methodFilter; folded = {}; });
   const rows = $derived.by(() => {
     const out: Row[] = [];
     const filtering = isFiltering;
     const walk = (nodes: TreeNode[], depth: number): void => {
       for (const node of nodes) {
-        // While filtering, force branches open so matches are never hidden.
-        const open = filtering || !isCollapsed(node.col.id);
+        // Search expands matches without changing the underlying tree.
+        const open = filtering ? !folded[node.col.id] : !isCollapsed(node.col.id);
         out.push({ kind: 'col', id: `c:${node.col.id}`, node, depth, open });
         if (!open) continue;
         walk(node.children, depth + 1);
@@ -228,17 +238,56 @@
     }
     return out;
   });
-  const reqCount = $derived(rows.reduce((n, row) => n + (row.kind === 'req' ? 1 : 0), 0));
+  const reqCount = $derived(tree.reduce((n, node) => n + node.count, ungrouped.length));
   // Keep the open request's row mounted (and its highlight) while scrolled away.
   const activeIndex = $derived(activeRequestId ? rows.findIndex((row) => row.kind === 'req' && row.r.id === activeRequestId) : -1);
 
+  let treeEl = $state<HTMLDivElement>();
+  let jumpIndex = $state(-1);
+  let jumpVersion = $state(0);
+  let searchEl: HTMLInputElement;
+  function resetFilters(): void {
+    filters.collectionMethod = 'ALL';
+    filters.collectionSearch = query = '';
+    searchEl?.focus();
+  }
+
+  async function onSearchKey(e: KeyboardEvent) {
+    if (e.isComposing || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'Escape') {
+      if (filters.collectionSearch || methodFilter !== 'ALL') {
+        e.preventDefault();
+        e.stopPropagation();
+        resetFilters();
+      }
+      return;
+    }
+    if (e.key !== 'Enter' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    // Flush the debounce before reading results, including paste + Enter.
+    query = filters.collectionSearch;
+    const index = rows.findIndex(r => r.kind === 'req');
+    const first = rows[index];
+    if (first?.kind !== 'req') return;
+    jumpIndex = index;
+    jumpVersion++;
+    if (e.key === 'Enter') return openRequest(first.r);
+    await tick();
+    treeEl?.querySelector<HTMLButtonElement>('.req-open')?.focus({ preventScroll: true });
+  }
+
   function toggle(id: string): void {
+    if (isFiltering) {
+      folded = { ...folded, [id]: !folded[id] };
+      return;
+    }
     collapsed[id] = !isCollapsed(id);
     saveCollapsed();
   }
   function setAllCollapsed(state: boolean): void {
     const next: Record<string, boolean> = {};
     for (const c of apiClient.collections) next[c.id] = state;
+    if (isFiltering) { folded = next; return; }
     collapsed = next;
     saveCollapsed();
   }
@@ -423,26 +472,23 @@
 </script>
 
 {#snippet searchField()}
-  <label class="input-group">
+  <div class="input-group">
     <Icon name="search" size={12} />
-    <input dir="auto" placeholder="Filter requests…" bind:value={search} aria-label="Search collections and requests" />
-    {#if search}
-      <button class="icon-btn clear" onclick={() => (search = '')} aria-label="Clear search" title="Clear search"><Icon name="x" size={12} /></button>
+    <input dir="auto" placeholder="Find a request or folder" bind:this={searchEl}
+      bind:value={filters.collectionSearch} aria-label="Search collections and requests" onkeydown={onSearchKey} />
+    {#if filters.collectionSearch}
+      <button class="icon-btn clear" onclick={() => { filters.collectionSearch = ''; searchEl.focus(); }} aria-label="Clear search" title="Clear search"><Icon name="x" size={12} /></button>
     {/if}
-  </label>
+  </div>
 {/snippet}
 
-{#snippet methodChips()}
-  <div class="method-chips" role="group" aria-label="Filter by HTTP method">
-    {#each METHOD_CHIPS as m (m)}
-      <button
-        type="button"
-        class="mchip"
-        class:on={methodFilter === m}
-        aria-pressed={methodFilter === m}
-        onclick={() => (methodFilter = m)}
-      >{m === 'ALL' ? 'All' : m}</button>
-    {/each}
+{#snippet methodPicker()}
+  <div class="filters">
+    <select class="method-filter" class:filtered={methodFilter !== 'ALL'} aria-label="Filter by HTTP method" bind:value={filters.collectionMethod}>
+      <option value="ALL">All methods</option>
+      {#each HTTP_METHODS as m (m)}<option value={m}>{m}</option>{/each}
+    </select>
+    <span class="count">{plural(reqCount, 'request')}</span>
   </div>
 {/snippet}
 
@@ -450,7 +496,7 @@
   {views}
   menu={canEdit || apiClient.collections.length > 0 || apiClient.requests.length > 0 ? paneMenu : undefined}
   searchRow={isEmpty ? undefined : searchField}
-  filterRow={isEmpty ? undefined : methodChips}
+  filterRow={isEmpty ? undefined : methodPicker}
   loading={isEmpty && apiClient.listsPending}
   error={isEmpty && !apiClient.home.needsWorkspace ? apiClient.requestsLoadError : null}
   issue={apiClient.requestsIssue}
@@ -473,7 +519,7 @@
       />
     {/if}
     <div
-      class="tree-wrap"
+      class="tree-wrap" bind:this={treeEl}
       class:root-drop={dropTarget === '__ungrouped__'}
       role={rows.length ? 'tree' : 'group'}
       tabindex="-1"
@@ -496,10 +542,10 @@
       {:else if isFiltering && rows.length === 0}
         <div class="state no-match">
           No requests match{query.trim() ? ` “${query.trim()}”` : ''}{methodFilter !== 'ALL' ? ` (${methodFilter})` : ''}.
-          <button class="btn ghost small" onclick={() => { search = ''; methodFilter = 'ALL'; }}>Clear filters</button>
+          <button class="btn ghost small" onclick={resetFilters}>Clear filters</button>
         </div>
       {:else}
-        <VirtualList items={rows} estimateHeight={ROW_H} class="tree" key={(r) => r.id} pinnedIndex={activeIndex} findText={rowFindText}>
+        <VirtualList items={rows} estimateHeight={ROW_H} class="tree" key={(r) => r.id} pinnedIndex={activeIndex} scrollIndex={jumpIndex} scrollVersion={jumpVersion} findText={rowFindText}>
           {#snippet row(item: Row)}
             {#if item.kind === 'col'}
               {@render collectionNode(item.node, item.depth, item.open)}
@@ -547,7 +593,7 @@
   <div class="vrow" role="none">
     <div class="side-row has-acts req-row" role="treeitem" tabindex="-1" aria-level={depth + 1}
       aria-labelledby={`${treeId}-req-${r.id}`} aria-selected={activeRequestId === r.id}
-      class:selected={activeRequestId === r.id} class:dragging={draggedReqId === r.id} style:--side-depth={depth + 1}>
+      class:selected={activeRequestId === r.id} class:dragging={draggedReqId === r.id} style:--side-depth={Math.min(depth, 4)}>
       <button
         use:rowMenu
         class="side-row-main req-open"
@@ -559,10 +605,13 @@
         ondragend={onReqDragEnd}
         onclick={() => openRequest(r)}
         oncontextmenu={(e) => requestMenu(e, r)}
-        title="{r.method} {r.url}"
+        title="{r.method} {requestAddress(r.url)}"
       >
         <MethodTag method={r.method} fixed />
-        <span class="side-row-title rname">{r.name}</span>
+        <span class="endpoint">
+          <span class="side-row-title rname ellipsis" dir="auto">{r.name}</span>
+          <span class="route ellipsis" dir="ltr">{requestAddress(r.url)}</span>
+        </span>
       </button>
       <button class="icon-btn side-row-more" tabindex="-1" title="Actions for {r.name}" aria-label="Actions for {r.name}" onclick={(e) => requestMenu(e, r)}>
         <Icon name="more" size={14} />
@@ -658,31 +707,26 @@
     outline-offset: -2px;
     border-radius: var(--radius-s);
   }
-  .method-chips {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-  .mchip {
-    height: 20px;
-    padding: 0 6px;
-    border: 1px solid var(--border);
+  .filters { display: flex; align-items: center; gap: var(--sp-2); color: var(--text-dim); font-size: var(--fs-s); }
+  .method-filter {
+    min-block-size: 28px;
+    max-inline-size: 60%;
     border-radius: var(--radius-s);
     background: transparent;
-    color: var(--text-dim);
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .mchip:hover {
+    border: 1px solid var(--border);
     color: var(--text);
-    background: var(--hover);
+    font: inherit;
+    padding-inline: 6px;
   }
-  .mchip.on {
-    color: var(--text);
-    background: var(--sel-fill);
-    border-color: var(--separator);
+  .method-filter.filtered { background: var(--accent-soft); color: var(--accent-text); }
+  .endpoint { display: grid; gap: 2px; min-inline-size: 0; }
+  .route { color: var(--text-dim); font-size: var(--fs-xs); text-align: start; }
+  .req-row .rname { font-weight: 500; }
+  .vrow .req-open { gap: var(--sp-3); }
+  .col-head { background: var(--surface-2); }
+  @media (max-width: 640px), (pointer: coarse) {
+    .method-filter, .clear { min-block-size: 44px; }
+    .vrow .side-row-more { min-inline-size: 44px; min-block-size: 44px; }
   }
   /* Origin workspace — only on rows whose names collide (originLabels). */
   .origin {

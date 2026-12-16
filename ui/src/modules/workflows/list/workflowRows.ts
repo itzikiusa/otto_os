@@ -1,36 +1,71 @@
-// A Workflows-tab row's words (ux.md §8): its last run's word (Needs you,
-// Failed, Working) else when the last run ended, and the dim third line.
-// Pure; unit-tested in ui/unit/workflowRows.test.ts.
 import type { RunState, Workflow } from '../../../lib/api/types';
-import { ago, fallbackState, inboxFold, runWord, stepDuration, type Word } from '../runs/runWords.ts';
+import { ago, fallbackState, inboxFold, runWord, stepDuration } from '../runs/runWords.ts';
 
-export interface WorkflowRowWords {
-  word: string | null;
-  tone: Word['tone'];
-  time: string;
-  line3: string;
+export type LibrarySort = 'last-run' | 'name' | 'updated';
+export type LibraryFilter = 'all' | 'failed' | 'active' | 'needs' | 'unused';
+
+export interface LibraryPosition {
+  workspace: string;
+  query: string;
+  filter: LibraryFilter;
+  sort: LibrarySort;
+  goalsOpen: boolean;
+  focusId: string | null;
+  scroll: number;
 }
 
-export function workflowRow(w: Pick<Workflow, 'graph' | 'description' | 'last_run' | 'running_count'>, now: number): WorkflowRowWords {
-  const last = w.last_run ?? null;
-  const running = w.running_count ?? 0;
-  const state = last ? ((last.overview_state as RunState | null) ?? fallbackState(last.status)) : null;
-  let word: Word | null = null;
-  if (state && (last?.attention || inboxFold(state) === 'needs')) word = runWord({ state: inboxFold(state) === 'needs' ? state : 'needs_you', attention: [] });
-  else if (running > 0) word = { word: running > 1 ? `${running} running` : 'Working', tone: '' };
-  else if (state === 'failed') word = runWord({ state, attention: [] });
-  const steps = w.graph?.nodes?.filter((n) => !n.kind.endsWith('_trigger')).length ?? 0;
-  const about = w.description?.split('\n')[0].trim() || `${steps} ${steps === 1 ? 'step' : 'steps'}`;
-  const tail = !last ? 'No runs yet' : last.duration_ms != null && !running ? `last run took ${stepDuration(last.duration_ms)}` : '';
+type Summary = Pick<Workflow, 'last_run' | 'running_count'>;
+
+function stateOf(w: Summary): RunState | null {
+  const last = w.last_run;
+  if (!last) return null;
+  const state = (last.overview_state as RunState | null) ?? fallbackState(last.status);
+  return last.attention && inboxFold(state) !== 'needs' ? 'needs_you' : state;
+}
+
+function active(w: Summary): boolean {
+  const state = stateOf(w);
+  return !!w.running_count || (!!state && inboxFold(state) !== 'recent');
+}
+
+/** The result belongs to this specific run. An older concurrent run must
+ *  never replace a failed result with Working or point to the wrong run. */
+export function workflowRow(w: Summary, now: number) {
+  const last = w.last_run;
+  const state = stateOf(w);
+  const status = state && runWord({ state, attention: [] });
   return {
-    word: word?.word ?? null,
-    tone: word?.tone ?? '',
+    word: status?.word ?? 'No runs yet',
+    tone: status?.tone ?? '',
     time: last?.ended_at ? ago(now - Date.parse(last.ended_at)) : '',
-    line3: [about, tail].filter(Boolean).join(' · '),
+    duration: last?.duration_ms != null ? stepDuration(last.duration_ms) : '',
   };
 }
 
-/** Goals (`origin: goal`) fold apart from authored workflows; both keep the caller's order. */
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+export function libraryRows(workflows: readonly Workflow[], query: string, filter: LibraryFilter, sort: LibrarySort): Workflow[] {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const shown = workflows.filter(w => {
+    if (filter === 'active' && !active(w)) return false;
+    if (filter === 'needs' && inboxFold(stateOf(w) ?? 'unknown') !== 'needs') return false;
+    if (filter === 'failed' && stateOf(w) !== 'failed') return false;
+    if (filter === 'unused' && (w.last_run || active(w))) return false;
+    if (!terms.length) return true;
+    const text = [w.name, w.description, ...(w.graph?.nodes ?? []).map(n => n.name)].join(' ').toLowerCase();
+    return terms.every(t => text.includes(t));
+  });
+  // Never rank a recently edited but never-run definition above actual runs.
+  const stamp = (w: Workflow) => sort === 'updated' ? w.updated_at : w.last_run?.ended_at;
+  const rank = (w: Workflow) => active(w) ? 0 : w.last_run ? 1 : 2;
+  return shown.sort((a, b) => {
+    if (sort === 'last-run' && rank(a) !== rank(b)) return rank(a) - rank(b);
+    const ta = stamp(a), tb = stamp(b);
+    if (sort !== 'name' && ta !== tb) return (tb ? Date.parse(tb) : 0) - (ta ? Date.parse(ta) : 0);
+    return collator.compare(a.name, b.name);
+  });
+}
+
+/** Goals fold apart from authored workflows while keeping the caller's order. */
 export function splitGoals<W extends Pick<Workflow, 'origin'>>(list: readonly W[]): { workflows: W[]; goals: W[] } {
   return { workflows: list.filter((w) => w.origin !== 'goal'), goals: list.filter((w) => w.origin === 'goal') };
 }

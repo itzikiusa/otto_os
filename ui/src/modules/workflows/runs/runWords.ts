@@ -44,14 +44,14 @@ function preciseDuration(ms: number): string {
   return tenths < 600 ? `${(tenths / 10).toFixed(1)}s` : stepDuration(ms);
 }
 
-export function runMetrics(run: Pick<WorkflowRun, 'started_at' | 'finished_at' | 'nodes' | 'overview'>, now: number): string {
+export function runMetrics(run: Pick<WorkflowRun, 'started_at' | 'finished_at' | 'nodes' | 'overview'>, now: number, includeDuration = true): string {
   const { overview, nodes } = run;
   // Match the daemon's counts when an older run has no overview.
   const counted = overview ? [] : nodes.filter((n) => n.status !== 'skipped' || n.started_at);
   const total = overview?.steps_total ?? counted.length;
   const done = overview?.steps_done ?? counted.filter((n) => n.status !== 'pending' && n.status !== 'running').length;
   const ms = (run.finished_at ? Date.parse(run.finished_at) : now) - Date.parse(run.started_at);
-  return `${done}/${total} steps${Number.isFinite(ms) ? ` · ${preciseDuration(ms)}` : ''}`;
+  return `${done}/${total} steps${includeDuration && Number.isFinite(ms) ? ` · ${preciseDuration(ms)}` : ''}`;
 }
 
 export function stepRowTiming(node: NodeRunState, now: number): string {
@@ -310,7 +310,7 @@ export function headline(r: Pick<InboxRun, 'overview' | 'state' | 'currentStep' 
 /** Line 3 of a row: the headline without the prefix the word already says,
  *  "usually ~{typical}" while running, and how long ago a finished run ended
  *  (who started it is line 1's). */
-export function runLine3(r: InboxRun, now: number): string {
+export function runLine3(r: InboxRun, now: number, includeAge = true): string {
   const head = headline(r).replace(/^(Needs you|Queued) — /, '');
   const parts = [head.charAt(0).toUpperCase() + head.slice(1)];
   const ov = r.overview;
@@ -327,7 +327,7 @@ export function runLine3(r: InboxRun, now: number): string {
         parts.push(dur);
       }
     }
-    if (r.finishedAt) parts.push(ago(now - t(r.finishedAt)));
+    if (includeAge && r.finishedAt) parts.push(ago(now - t(r.finishedAt)));
   }
   return parts.filter(Boolean).join(' · ');
 }

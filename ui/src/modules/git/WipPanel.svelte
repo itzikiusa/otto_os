@@ -25,6 +25,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { lsGet, lsSet } from '../../lib/storage';
+  import ChangedFileFilter from './wip/ChangedFileFilter.svelte';
   import WipSection from './wip/WipSection.svelte';
   import WipComposer from './wip/WipComposer.svelte';
   import { wipRowNav } from './wip/wipRowNav';
@@ -108,9 +109,12 @@
   const inStaged = $derived(virtualAll ? [...unstaged, ...untracked] : staged);
   const inUnstaged = $derived(virtualAll ? [] : unstaged);
   const inUntracked = $derived(virtualAll ? [] : untracked);
-  // The Changes filter (G-095, past 20 files): what the lists show; bulk actions take the shown rows, commit takes all.
+  // Bulk actions affect visible rows. The commit includes every staged file.
   let filter = $state('');
+  const showFilter = $derived(status.changes.length >= 3 || !!filter);
   const [vStaged, vUnstaged, vUntracked] = $derived([inStaged, inUnstaged, inUntracked].map((l) => filterChanges(l, filter)));
+  const matches = $derived(vStaged.length + vUnstaged.length + vUntracked.length);
+  const hideDiff = $derived(!!filter.trim() && ![vStaged, vUnstaged, vUntracked].some(rows => rows.some(row => row.path === selectedPath)));
   // The daemon caps untracked rows (a non-ignored build dir can hold 200k):
   // say how many were left out instead of pretending the list is complete.
   const hiddenUntracked = $derived(
@@ -847,7 +851,7 @@
   <div class="sr-only" role="status" aria-live="polite">{announcement}</div>
   <!-- The Changes badge counts the files and the Included header carries the
        +/− totals; the row holds only what it can do here (never a lone icon). -->
-  {#if !includeAll || inUnstaged.length + inUntracked.length > 0 || folders > 1 || onclose || status.changes.length > 20}
+  {#if !includeAll || inUnstaged.length + inUntracked.length > 0 || folders > 1 || onclose || showFilter}
   <div class="wp-head">
     {#if !includeAll}<span class="wp-count">{plural(status.changes.length, 'file')} changed</span>{/if}
     {#if totals && !includeAll}
@@ -856,13 +860,13 @@
         <span class="wp-del">−{totals.deleted.toLocaleString()}</span>
       </span>
     {/if}
-    {#if status.changes.length > 20}<div class="side-search wp-filter-box"><Icon name="search" size={12} /><input class="wp-filter" type="search" dir="ltr" placeholder="Filter" aria-label="Filter changed files by path or kind (untracked, deleted…)" aria-keyshortcuts="/" bind:value={filter} onkeydown={(e) => { if (e.key === 'Escape') filter = ''; }} /></div>{/if}
+    {#if showFilter}<ChangedFileFilter bind:filter hiddenIncluded={inStaged.length - vStaged.length} />{/if}
     <span class="grow"></span>
     {#if inUnstaged.length + inUntracked.length > 0}
       <button
         type="button"
-        class="btn ghost small wp-stage-all" disabled={committing || staging}
-        title="Include every changed and new file in the commit"
+        class="btn ghost small wp-stage-all" disabled={committing || staging || !(vUnstaged.length + vUntracked.length)}
+        title={filter.trim() ? 'Include only the matching changed and new files' : 'Include every changed and new file in the commit'}
         onclick={() => void stagePaths([...vUnstaged, ...vUntracked].map((c) => c.path), true)}
       >{filter.trim() ? 'Include shown' : 'Include all'}</button>
     {/if}
@@ -875,7 +879,7 @@
   {#if reviewing && !selectedPath}
     <WipReviewBar count={remaining.length} onready={finishReview} onnext={() => nextChange()} />
   {/if}
-  <div class="wp-body" class:has-diff={selectedPath !== null}>
+  <div class="wp-body" class:has-diff={selectedPath !== null && !hideDiff}>
     <div class="wp-scroll" {@attach rowNav} use:pullToRefresh={committing || staging || (viewport.navDrawer && selectedPath !== null) ? undefined : git.refreshStatus.bind(git, repoId, { force: true })}>
       {#if conflicted.length}
         <WipConflicts {conflicted} {repoId} {onstatus} {onresolve} />
@@ -885,18 +889,18 @@
       {#snippet included()}
         {@render section('staged', 'Included', vStaged, stagedRows, stagedWin, filter.trim() ? 'No matching files.' : 'Nothing included yet — check a file below.', virtualAll ? counts.unstaged : counts.staged)}
       {/snippet}
-      {#if !reviewing}{@render included()}{/if}
-      {#if inUnstaged.length > 0}
+      {#if !reviewing && (!filter.trim() || vStaged.length || !matches)}{@render included()}{/if}
+      {#if vUnstaged.length > 0}
         {@render section('unstaged', 'Not included', vUnstaged, unstagedRows, unstagedWin, filter.trim() ? 'No matching files.' : 'Everything is included.', counts.unstaged)}
       {/if}
-      {#if inUntracked.length > 0 || (hiddenUntracked > 0 && !virtualAll)}
+      {#if vUntracked.length > 0 || (hiddenUntracked > 0 && !virtualAll)}
         {@render section('untracked', 'New files, not included', vUntracked, untrackedRows, untrackedWin, filter.trim() ? 'No matching files.' : 'No new files shown.', null)}
       {/if}
       {#if reviewing}{@render included()}{/if}
     </div>
 
     <!-- Sibling scroll regions keep the diff reachable on long changesets. -->
-    {#if selectedPath !== null}
+    {#if selectedPath !== null && !hideDiff}
       {@const path = selectedPath}
       <LazyMount lazy={DiffPane} what="the diff" variant="panel">{#snippet children(Pane)}
         <Pane {path} sourceUrl={wipDiffUrl(repoId, selTarget, path, status.changes)} review={reviewing ? {
@@ -945,18 +949,12 @@
   }
   .wp-count { font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
   .wp-totals {
-    display: inline-flex;
-    gap: 4px;
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
+    display: inline-flex; gap: 4px; white-space: nowrap;
+    font-family: var(--font-mono); font-size: var(--fs-xs); font-variant-numeric: tabular-nums;
   }
   .wp-add { color: var(--success); }
   .wp-del { color: var(--danger); }
   .wp-stage-all { flex-shrink: 0; }
-  /* The shared quiet field (app.css .side-search), compact in the header row. */
-  .wp-filter-box { flex: 0 1 180px; inline-size: auto; min-width: 80px; block-size: 26px; }
   .wp-view-btn[aria-pressed='true'] {
     color: var(--accent-text);
     background: var(--accent-soft);
@@ -1028,7 +1026,6 @@
 
   @media (pointer: coarse) {
     .wp-head { padding-block: 0; }
-    .wp-filter-box { block-size: 36px; }
     .wp-view-btn, .wp-stage-all { min-block-size: 44px; }
   }
 </style>

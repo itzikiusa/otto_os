@@ -7,6 +7,7 @@
   import { costRows } from './usageOutlook';
   import { breakdownTitle, shortDay } from './tokenParts';
   import { calendarDayRange } from './calendarDays';
+  import { chartTicks } from './chartTicks';
   import { handleBarChartKey } from './chartKeys';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import { usageProviderLabel } from './providerCoverage';
@@ -17,18 +18,21 @@
     dailyModels,
     days,
     provider = 'all',
+    providers, query, onquery,
     onprovider,
   }: {
     models: ModelUsage[];
     dailyModels: DailyModelUsage[];
     days: number;
     provider?: string;
+    providers: string[];
+    query: string;
+    onquery: (q: string) => void;
     onprovider?: (provider: string) => void;
   } = $props();
 
   let localProvider = $state<string>('all');
   const requestedProvider = $derived(onprovider ? provider : localProvider);
-  const providers = $derived([...new Set(models.map((m) => m.provider))].sort());
   // A filter left over from another window falls back to "all".
   const activeProvider = $derived(requestedProvider === 'all' || providers.includes(requestedProvider) ? requestedProvider : 'all');
 
@@ -93,13 +97,8 @@
   const H = 152;
   const AXIS_L = 60;
   const AXIS_B = 22;
-  const yTicks = $derived.by(() => {
-    const raw = Math.max(maxDay / 3, cost ? 0.01 : 1);
-    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
-    const nice = Math.ceil(raw / mag) * mag;
-    return [0, nice, nice * 2, nice * 3];
-  });
-  const yMax = $derived(yTicks[yTicks.length - 1] || 1);
+  const yTicks = $derived(chartTicks(maxDay, cost));
+  const yMax = $derived(yTicks.at(-1) || 1);
   const plotH = H - AXIS_B;
   function showX(i: number, n: number): boolean {
     const step = Math.max(1, Math.ceil((64 * n) / Math.max(1, W - AXIS_L)));
@@ -109,15 +108,15 @@
   const visibleRows = $derived(rows.slice(0, ROW_CAP));
   const hiddenCost = $derived(hidden.reduce((a, r) => a + r.item.cost_usd, 0));
 
-  function dayTitle(d: Day): string {
+  function dayDetail(d: Day): string {
     if (d.total === 0 && d.cost === 0) {
-      return `${shortDay(d.day)} · no usage`;
+      return 'No usage';
     }
     const parts = series
       .map((s) => [s.name, d.parts.get(s.key) ?? 0] as const)
       .filter(([, v]) => v > 0)
       .map(([n, v]) => `${n} ${formatValue(v)}`);
-    return `${shortDay(d.day)} · ${d.total.toLocaleString()} tokens${usageUi.chartMetric === 'cost' ? ' (≈ ' + formatUsd(d.cost) + ')' : ''}${parts.length ? `\n${parts.join('\n')}` : ''}`;
+    return `${d.total.toLocaleString()} tokens${usageUi.chartMetric === 'cost' ? ' (≈ ' + formatUsd(d.cost) + ')' : ''}${parts.length ? `\n${parts.join('\n')}` : ''}`;
   }
 
   interface ModelBar {
@@ -155,19 +154,20 @@
         cx,
         bw,
         segs,
-        title: dayTitle(d),
+        title: `${shortDay(d.day)} · ${dayDetail(d)}`,
         showX: showX(i, n) && cx <= W - 24,
         shortLabel: shortDay(d.day),
       };
     }
     return out;
   });
-  const selectedDayTitle = $derived(selectedDay ? dayTitle(selectedDay) : '');
+  const selectedDayTitle = $derived(selectedDay ? dayDetail(selectedDay) : '');
 </script>
 
 <section class="models" aria-label="By model" data-testid="usage-models">
-  {#if providers.length > 1}
   <div class="panel-head">
+    <input class="input model-search" type="search" dir="auto" aria-label="Search models" placeholder="Search models" value={query} oninput={e => onquery(e.currentTarget.value)} />
+    {#if providers.length > 1}
       {#if providers.length > 4 || providers.some(id => usageProviderLabel(id).length > 16)}
         <label class="provider-select">Provider
           <select class="input" aria-label="Model provider" value={activeProvider} onchange={e => setProvider(e.currentTarget.value)}>
@@ -185,10 +185,13 @@
           {/each}
         </div>
       {/if}
+    {/if}
   </div>
-  {/if}
+  <span class="sr-only" role="status">{shown.length} matching models</span>
 
-  {#if shown.length === 0}
+  {#if shown.length === 0 && query.trim()}
+    <p class="dim small">No matching models. Change the search or clear it to see all models in this scope.</p>
+  {:else if shown.length === 0}
     <p class="dim small">No usage in this window. Each model appears here with its token counts as agents run.</p>
   {:else}
     {#if byDay.length > 0}
@@ -239,13 +242,14 @@
     {/if}
 
     <div class="rows">
+      <p class="dim small">{visibleRows.length} of {rows.length} models · shares of {query.trim() ? 'matching' : 'selected'} {cost ? 'cost' : 'tokens'}</p>
       {#each visibleRows as r (r.key)}
         {@const m = r.item}
         <CostRow label={m.model || 'unknown'} tokens={m.total_tokens} cost={m.cost_usd} share={r.percent} title={breakdownTitle(m)}
           sub="{usageProviderLabel(m.provider)} · input {formatCount(m.input_tokens)} · output {formatCount(m.output_tokens)} · cache read {formatCount(m.cache_read_tokens)} · cache write {formatCount(m.cache_write_tokens)}" />
       {/each}
       {#if hidden.length > 0}
-        <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models{#if usageUi.chartMetric === 'cost'} ≈ {formatUsd(hiddenCost)}{/if} · Export saves every model</p>
+        <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models{#if usageUi.chartMetric === 'cost'} ≈ {formatUsd(hiddenCost)}{/if} · Export saves all matching models</p>
       {/if}
     </div>
   {/if}
@@ -255,6 +259,7 @@
   .models {
     min-inline-size: 0;
   }
+  .model-search { min-inline-size: 0; flex: 1 1 148px; max-inline-size: 100%; }
   .provider-select { display: flex; align-items: center; gap: var(--sp-3); max-inline-size: 100%; }
   .provider-select select { min-inline-size: 0; }
   .panel-head {
@@ -329,7 +334,7 @@
   .model-chart-details select { max-width: 100%; }
   .model-chart-details p { white-space: pre-line; margin-block: 8px 0; line-height: 1.5; }
   @media (pointer: coarse), (max-width: 640px) {
-    .model-chart-details select, .provider-select select { min-block-size: 44px; }
+    .model-chart-details select, .model-search, .segmented button, .provider-select select { min-block-size: 44px; }
   }
   .dim {
     color: var(--text-dim);

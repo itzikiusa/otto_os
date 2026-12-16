@@ -40,8 +40,8 @@
     flex-shrink: 0;
     font-size: var(--fs-xs);
     font-weight: 600;
-    padding: 1px 6px;
-    border-radius: 999px;
+    padding: 2px 6px;
+    border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text-dim);
     white-space: nowrap;

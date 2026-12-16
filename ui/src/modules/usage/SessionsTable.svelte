@@ -30,6 +30,11 @@
     ? fmtLastActive(s.first_active) + ' – ' + fmtLastActive(s.last_active) : fmtLastActive(s.last_active);
   const search = (s: SessionUsage) => [name(s), s.session_id, featureLabel(kind(s)), s.workspace_name,
     s.provider, provider(s), s.account_label, s.model, s.first_active, s.last_active, span(s)].join(' ');
+  let searchInput: HTMLInputElement;
+  let width = $state(0);
+  const wide = $derived(width >= 600);
+  let order = $state<'recent' | 'metric'>('recent');
+  const estimate = $derived(usageUi.chartMetric === 'cost');
   let full = $state(false);
   let history = $state.raw<SessionHistory | null>(null);
   let pageRequest = $state.raw<{ revision: number; offset: number } | null>(null);
@@ -40,7 +45,7 @@
   const measured = $derived(summary.session_count);
   const more = $derived(summary.session_count > summary.sessions.length);
   const filtered = $derived(filters.feature !== 'all' || !!(filters.query.trim() || filters.account || filters.provider));
-  const needHistory = $derived(unmetered > 0 || (more && (full || filtered)));
+  const needHistory = $derived(unmetered > 0 || (more && (full || filtered || order === 'metric')));
   const historyPath = $derived(`/usage/report?days=${summary.days}&otto_only=${usage.summaryOttoOnly}&sessions_limit=${HISTORY_PAGE}`
     + (unmetered ? '&include=unmetered_sessions' : ''));
   // Retain the open list during a background refresh of this same window.
@@ -59,15 +64,27 @@
   // thousands of sessions or reformat every date and account label.
   const indexed = $derived(sessions.map(s => ({
     s, time: s.last_active.replace('T', ' '), text: search(s).toLocaleLowerCase(),
-  })).sort((a, b) => b.time.localeCompare(a.time)));
+  })));
+  const sorted = $derived.by(() => {
+    const byMetric = order === 'metric';
+    const cost = byMetric && estimate;
+    const amount = (s: SessionUsage) => s.unmetered ? -1 : cost ? s.cost_usd : s.total_tokens;
+    return [...indexed].sort((a, b) =>
+      (byMetric ? amount(b.s) - amount(a.s) : 0) || b.time.localeCompare(a.time));
+  });
   const rows = $derived.by(() => {
-    const needle = filters.query.trim().toLocaleLowerCase();
+    const terms = filters.query.trim().toLocaleLowerCase().split(/\s+/);
     const filter = filters.feature;
-    return indexed.filter(({ s, text }) => (filter === 'all' || filter === kind(s) || (filter === 'unmatched' && kind(s) === 'deleted'))
+    return sorted.filter(({ s, text }) => (filter === 'all' || filter === kind(s) || (filter === 'unmatched' && kind(s) === 'deleted'))
       && matchesProvider(s) && (!filters.account || filters.account === account(s))
       && (filters.coverage === 'all' || !!s.unmetered === (filters.coverage === 'unmetered'))
-      && (!needle || text.includes(needle))).map(entry => entry.s);
+      && terms.every(term => text.includes(term))).map(entry => entry.s);
   });
+
+  function clearFilters(): void {
+    onfilter(defaultSessionFilters());
+    searchInput.focus({ preventScroll: true });
+  }
 
   function loadMore(): void {
     if (expanded) pageRequest = { revision: usage.summaryRevision, offset: expanded.offset };
@@ -105,7 +122,7 @@
   });
 </script>
 
-<div class="filters">
+<div class="filters" bind:clientWidth={width}>
   <select class="input" aria-label="Session feature" value={filters.feature} onchange={e => onfilter({ feature: e.currentTarget.value })}>
     <option value="all">All features</option>
     {#each features as feature (feature)}
@@ -138,22 +155,26 @@
       <option value="unmetered">No token data</option>
     </select>
   {/if}
-  <input class="input" type="search" dir="auto" placeholder="Search sessions or dates" aria-label="Search sessions or dates" value={filters.query} oninput={e => onfilter({ query: e.currentTarget.value })} />
+  <input bind:this={searchInput} class="input" type="search" dir="auto" placeholder="Search sessions or dates" aria-label="Search sessions or dates" value={filters.query} oninput={e => onfilter({ query: e.currentTarget.value })} />
+  <select class="input" aria-label="Sort sessions" bind:value={order}>
+    <option value="recent">Last active</option>
+    <option value="metric">{estimate ? 'Highest cost' : 'Most tokens'}</option>
+  </select>
 </div>
 <div class="status">
-  <span>
+  <span role="status">
     {#if loading && !expanded}Loading history…
-    {:else}{rows.length} of {total} sessions · {loading ? 'updating…' : 'newest activity first'}{/if}
+    {:else}{rows.length} of {total} sessions{loading ? ' · Updating…' : ''}{/if}
   </span>
   {#if filtered || filters.coverage !== 'all'}
-    <button class="btn small" onclick={() => onfilter(defaultSessionFilters())}>Clear filters</button>
+    <button class="btn small" onclick={clearFilters}>Clear filters</button>
   {/if}
   {#if partial && !expanded?.stalled && !error}
     <button class="btn small" disabled={loading} onclick={loadMore}>{expanded ? 'Load more history' : 'Show more history'}</button>
   {/if}
 </div>
 {#if partial && (!loading || expanded)}
-  <p class="note">Filters and CSV cover the {sessions.length} loaded sessions. Measured sessions are ranked by tokens.{#if unmetered} Other sessions are ranked by last activity.{/if}</p>
+  <p class="note">Filters and CSV cover the {sessions.length} loaded sessions. Otto loads the highest-token sessions first.{#if unmetered} Other sessions are ranked by last activity.{/if}</p>
   {#if expanded?.stalled}
     {@const stalledMessage = 'No additional sessions returned. Refresh Usage to check for more history.'}
     <p class="note" use:announceShown={stalledMessage}>{stalledMessage}</p>
@@ -164,12 +185,13 @@
 {/if}
 <LoadState what="session history" variant="compact" {loading} {error} empty={!rows.length || (needHistory && !expanded)} onretry={() => retry++}>
   {#snippet emptyView()}
-    <p class="note">No matching sessions in the loaded history.</p>
+    <p class="note">No matching sessions in the loaded history.{partial ? ' Load more history to search older entries.' : ''}</p>
   {/snippet}
-  <VirtualList items={rows} estimateHeight={102} class="sess-vlist" findText={search}>
+  {#key [order, order === 'metric' && estimate, filters.feature, filters.provider, filters.account, filters.coverage, filters.query].join('\0')}
+  <VirtualList items={rows} estimateHeight={wide ? 72 : 96} class="sess-vlist" findText={search}>
     {#snippet row(s)}
       {@const open = !s.historical && !!(s.kind || s.title) && !['external', 'unmatched', 'deleted'].includes(kind(s))}
-      <div class="sess-row" title={search(s)}>
+      <div class="sess-row" class:wide title={search(s)}>
         <div class="l1">
           {#if open}
             <button class="sess-name sess-open ellip" onclick={() => void openAgentSession(s.session_id)} aria-label="Open session {name(s)}">{name(s)}</button>
@@ -180,29 +202,31 @@
             <span class="meta">No token data</span>
           {:else}
             <span class="value" title={breakdownTitle(s)}>
-              {usageUi.chartMetric === 'cost' ? '≈ ' + formatUsd(s.cost_usd) : formatCount(s.total_tokens) + ' tokens'}
+              {estimate ? '≈ ' + formatUsd(s.cost_usd) : formatCount(s.total_tokens) + ' tokens'}
             </span>
           {/if}
         </div>
-        <div class="meta">
+        <div class="meta ellip">
           {featureLabel(kind(s))}{s.historical ? ' · History' : ''} · <bdi>{provider(s)}</bdi>{#if s.account_label}{' · '}<bdi>{s.account_label}</bdi>{/if}
         </div>
         {#if s.workspace_name || s.model}
           <div class="meta ellip">{[s.workspace_name, s.model].filter(Boolean).join(' · ')}</div>
         {/if}
-        <div class="meta">{span(s)}</div>
+        <div class="meta time">{span(s)}{#if estimate && s.fallback_priced && !s.unmetered} · <span class="fallback">Fallback rate</span>{/if}</div>
       </div>
     {/snippet}
   </VirtualList>
+  {/key}
 </LoadState>
 
 <style>
   .filters, .status, .l1 { display: flex; align-items: center; gap: var(--sp-3); min-inline-size: 0; }
   .filters, .status { flex-wrap: wrap; margin-block-end: var(--sp-3); }
-  .filters > * { flex: 1 1 130px; min-inline-size: 0; max-inline-size: 100%; }
-  .filters input { flex: 2 1 200px; }
+  .filters > * { flex: 1 1 116px; min-inline-size: 0; max-inline-size: 100%; }
+  .filters input { flex: 2 1 170px; }
   .status { justify-content: space-between; }
   .meta, .note, .status { font-size: var(--fs-s); color: var(--text-dim); overflow-wrap: anywhere; }
+  .fallback { color: var(--warning); }
   .note { margin: 0 0 var(--sp-3); }
   :global(.sess-vlist) { max-block-size: min(520px, 62dvh); }
   .sess-row {
@@ -211,11 +235,23 @@
     flex-direction: column;
     justify-content: center;
     gap: var(--sp-2);
-    min-block-size: 102px;
+    min-block-size: 96px;
+    line-height: 1.3;
     padding: var(--sp-3);
     border-block-end: 1px solid var(--separator);
     min-inline-size: 0;
   }
+  .sess-row.wide {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
+    min-block-size: 72px;
+    column-gap: var(--sp-5);
+  }
+  .wide .l1, .wide .meta.ellip { grid-column: 1; }
+  .wide .l1 { display: contents; }
+  .wide .l1 > :last-child { text-align: end; }
+  .wide .time { grid-column: 2; grid-row: 2; text-align: end; }
   .sess-row:has(.sess-open):hover { background: var(--hover); }
   .sess-name { flex: 1; font-size: var(--fs-m); text-align: start; font-weight: 500; }
   .sess-open { border: 0; background: transparent; padding: 0; cursor: pointer; color: var(--accent-text); }

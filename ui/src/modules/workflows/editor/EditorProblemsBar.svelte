@@ -48,7 +48,7 @@
   .ed-problems { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px var(--sp-4); border-block-end: 1px solid var(--border); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-s); }
   .ed-problems.warn { background: var(--warning-soft); color: var(--warning); }
   .ed-problems li.warn { color: var(--text-dim); }
-  .ed-problems ul { flex-basis: 100%; margin: 0; padding-inline-start: var(--sp-5); color: var(--text); }
+  .ed-problems ul { max-block-size: 22dvh; overflow-y: auto; overflow-wrap: anywhere; flex-basis: 100%; margin: 0; padding-inline-start: var(--sp-5); color: var(--text); }
   .ed-link, .ed-prob-btn { border: none; background: none; padding: 0; color: inherit; font: inherit; text-align: start; text-decoration: underline; cursor: pointer; }
   .ed-prob-btn:hover { color: var(--accent-text); }
 </style>

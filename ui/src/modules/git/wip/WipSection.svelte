@@ -122,6 +122,7 @@
   {@const key = `f:${path}`}
   {@const sel = selected(path)}
   {@const stat = counts?.get(path)}
+  {@const folder = path.endsWith('/')}
   {@const ext = file.name.lastIndexOf('.')}
   <div use:rowMenu {@attach contextMenu((e) => onfilemenu(e, file.change))}
     class="wp-file"
@@ -137,7 +138,7 @@
       onclick={(e) => (shift = e.shiftKey)}
       onchange={(e) => { e.currentTarget.checked = isStaged; onstage(pick(key, [path]), { section, key }); }}
       title="{verb} (S) — Shift-click: every file from the last one clicked"
-      aria-label="{verb} {path}"
+      aria-label="{verb} {folder ? 'entire folder ' : ''}{path}"
       aria-keyshortcuts="S"
     /></label>
     <button
@@ -150,6 +151,7 @@
     >
       {@render kindBadge(file.change.kind)}
       <span class="wp-fname" dir="ltr">{#if ext > 0}{file.name.slice(0, ext)}<wbr />{file.name.slice(ext)}{:else}{file.name}{/if}</span>
+      {#if folder}<span class="wp-folder-label">Entire folder</span>{/if}
       {#if !tree && file.dir}<span class="wp-dir" dir="ltr">{file.dir}</span>{:else}<span class="wp-fill"></span>{/if}
       {#if waiting && busy?.has(path)}<span class="wp-wait" title="Waiting for another git operation in this repository to finish">Waiting…</span>{/if}
       {#if partial.has(path)}
@@ -170,7 +172,7 @@
     </button>
     <button
       class="wp-discard"
-      title="{discardWord} this file… (X)"
+      title="{discardWord} this {folder ? 'entire folder' : 'file'}… (X)"
       aria-keyshortcuts="X"
       aria-label="{section === 'untracked' ? 'Delete' : 'Discard'} {path}"
       onclick={() => ondiscard([path], path, { section, key })}
@@ -363,6 +365,11 @@
   }
   .wp-check-hit {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 24px;
+    block-size: 100%;
+    cursor: pointer;
     flex-shrink: 0;
   }
   .wp-name,
@@ -398,6 +405,7 @@
     font-size: var(--fs-m);
     unicode-bidi: isolate;
   }
+  .wp-folder-label { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
   .wp-dir {
     flex: 1 1 0;
     min-width: 0;

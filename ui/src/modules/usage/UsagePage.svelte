@@ -215,7 +215,7 @@
 
   // ⋯: everything that is not the first screen, still one visible click away.
   const moreItems = (): MenuItem[] => [
-    { label: 'Report…', icon: 'list', action: () => void selectView('report') },
+    { label: 'Report…', icon: 'listBullet', action: () => void selectView('report') },
     ...(admin ? [{ label: 'Diagnostics', icon: 'gauge', action: () => void selectView('otto') }] : []),
     { separator: true },
     ...(showScope && !pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', disabled: refreshing, action: refreshUsage }] : []),
@@ -316,7 +316,7 @@
 
   {#if opening}
     <div class="reading"><Skeleton rows={1} height={22} announce={false} /></div>
-  {:else if showScope && settledScope}
+  {:else if showScope && settledScope && (!reportView || scopeStatus)}
     <div class="reading" class:issue={!!failure && !busy} data-testid="usage-export-summary">
       {#if !reportView && (usage.summary?.total_events || usage.summary?.total_tokens)}
         <div class="segmented metric" role="group" aria-label="Chart shows">
@@ -324,9 +324,12 @@
           <button aria-pressed={usageUi.chartMetric === 'cost'} onclick={() => (usageUi.chartMetric = 'cost')}>Est. cost</button>
         </div>
       {/if}
+      {#if !reportView && !failure}
+        <button class="btn small report-link" onclick={() => void selectView('report')}><Icon name="listBullet" size={13} /> Report</button>
+      {/if}
       <div class="context">
         <span class="group" title={grouping}>{reportView ? 'Report' : grouping ? `Export · ${grouping}` : 'Overview'}</span>
-        {#if !failure || busy}
+        {#if (!failure || busy) && (scopeStatus || reportView || limits.loading || limits.error)}
           <div class="scope-status" data-testid={scopeStatus ? 'usage-scope-status' : undefined}>
             <span>{settledScopeLabel}</span>
             {#if scopeStatus}<span use:announceShown={scopeStatus}> · {scopeStatus}</span>
@@ -478,7 +481,7 @@
   .scope-alert :global(.ls-detail) { color: var(--warning); }
   @media (max-width: 640px) {
     .reading { padding-inline: var(--sp-4); min-block-size: 54px; }
-    .reading.issue .metric { display: none; }
+    .report-link, .reading.issue .metric { display: none; }
     .reading.issue .context { margin-inline-start: 0; flex: 1; }
     .reading.issue .group { overflow-wrap: anywhere; white-space: normal; }
     .scope-alert { max-inline-size: 62%; }

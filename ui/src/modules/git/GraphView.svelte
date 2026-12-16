@@ -301,7 +301,7 @@
   {/snippet}
 
   <div class="graphview" bind:this={graph} class:touch={!viewport.isDesktop}>
-  <HistoryPicker branch={status.branch} busy={!!checkoutBusy || !!openWtBusy} refs={data.refs} worktrees={data.worktrees}
+  <HistoryPicker head={index.headSha} onhead={(sha) => void sel.revealSha(sha, 'HEAD', { quiet: detailSheet })} branch={status.branch} busy={!!checkoutBusy || !!openWtBusy} refs={data.refs} worktrees={data.worktrees}
     currentPath={currentRepoPath} onbranch={(b) => void sel.selectBranchRow(b)} onworktree={(w) => void actions.openWorktree(w)} />
   <GraphSearchBar {repoId} scope={data.scope} onscope={(s) => void data.setScope(s)} />
   <div class="graph-panel" class:tight={vp.tight} class:single-line={vp.singleLine} bind:this={vp.panelEl} onscroll={vp.onScroll}>
@@ -474,6 +474,7 @@
   {@const isHead = index.isHeadCommit(row.commit)}
   {@const isStash = index.isStashNode(row.commit.sha)}
   {@const chips = index.chipsFor(row.commit)}
+  {@const collapsed = shouldCollapseRow(chips)}
   {@const spine = sel.highlightSpine}
   <div
     class="graph-row"
@@ -487,34 +488,27 @@
     data-sha={row.commit.sha}
     title={isHead ? `${row.commit.subject} — you are here (HEAD)` : row.commit.subject}
   >
-    <!-- BRANCH / TAG column: refs align with the rest of the list labels. -->
+    {#if !vp.tight || collapsed}
     <div class="branch-cell">
-      {#if shouldCollapseRow(chips)}
-        <!-- Keep collapsed refs on a separate keyboard-accessible control. -->
-        {@const primary = primaryChip(chips)}
-        <button use:rowMenu class="ref-select" tabindex="-1" title={primary.label} aria-label={`Select ${primary.label}`} onclick={() => sel.selectCommit(row.commit)} oncontextmenu={(e) => commitMenu(e, row.commit)}>{@render chipView(primary, primary.label)}</button>
-        <button
-          class="ref-expander"
-          tabindex="0"
-          aria-label={`Show ${chips.length} refs for ${row.commit.subject}`}
-          aria-haspopup="dialog"
-          disabled={data.refsLoading || !data.refs}
+      {#snippet selectRef(chip: Chip)}
+        {@const label = chip.kind === 'stash' ? index.stashLabel(row.commit.sha) : chip.label}
+        <button use:rowMenu class="ref-select" tabindex="-1" title={label} aria-label={`Select ${label}`}
+          onclick={() => sel.selectCommit(row.commit)} oncontextmenu={(e) => commitMenu(e, row.commit)}>{@render chipView(chip, label)}</button>
+      {/snippet}
+      {#if collapsed}
+        {#if !vp.tight}{@render selectRef(primaryChip(chips))}{/if}
+        <button class="ref-expander" aria-label={`Show ${chips.length} refs for ${row.commit.subject}`}
+          aria-haspopup="dialog" disabled={data.refsLoading || !data.refs}
           aria-expanded={refPop.menu?.commit.sha === row.commit.sha}
           title="{chips.length} refs on this commit — click to list"
           onclick={(e) => refPop.open(e, row.commit, chips)}
-        ><Icon name="chevronDown" size={12} />+{chips.length - 1}</button>
+        ><Icon name="chevronDown" size={12} />{vp.tight ? chips.length : `+${chips.length - 1}`}</button>
       {:else}
-        {#each chips as chip (chip.kind + chip.label)}
-          {@const label = chip.kind === 'stash' ? index.stashLabel(row.commit.sha) : chip.label}
-          <button use:rowMenu class="ref-select" tabindex="-1" title={label} aria-label={`Select ${label}`} onclick={() => sel.selectCommit(row.commit)} oncontextmenu={(e) => commitMenu(e, row.commit)}>{@render chipView(chip, label)}</button>
-        {/each}
+        {#each chips as chip (chip.kind + chip.label)}{@render selectRef(chip)}{/each}
       {/if}
-      <!-- HEAD marker ("you are here") — rightmost so it stays visible as
-           the cell clips on the left. -->
-      {#if isHead}
-        <span class="head-badge" title="HEAD — checked-out commit">HEAD</span>
-      {/if}
+      {#if isHead && !vp.tight}<span class="head-badge" title="HEAD — checked-out commit">HEAD</span>{/if}
     </div>
+    {/if}
 
     <button use:rowMenu class="graph-select" tabindex={row.commit.sha === tabSha ? 0 : -1} title={row.commit.subject} aria-label={row.commit.subject} aria-pressed={isSelected} onclick={() => sel.selectCommit(row.commit)} onkeydown={(e) => moveGraphSelection(e, row.commit.sha)} oncontextmenu={(e) => commitMenu(e, row.commit)}>
     <svg class="gutter" width={svgW} height={rowH} style="flex-shrink: 0; width: {svgW}px;">
@@ -579,6 +573,14 @@
         {#if vp.tight}<span class="mono ci-sha" dir="ltr">{row.commit.short_sha}</span>{/if}
         <span class="dim ci-author">{row.commit.author}</span>
         <span class="dim ci-date" title={fmtDateTitle(row.commit.date)}>{rel(row.commit.date, { compact: true })}</span>
+        {#if vp.tight && (isHead || (chips.length && !collapsed))}
+          <span class="branch-cell">
+            {#each collapsed ? [] : chips as chip (chip.kind + chip.label)}
+              {@render chipView(chip, chip.kind === 'stash' ? index.stashLabel(row.commit.sha) : chip.label)}
+            {/each}
+            {#if isHead}<span class="head-badge" title="HEAD — checked-out commit">HEAD</span>{/if}
+          </span>
+        {/if}
       </div>
     </div>
     {#if !vp.tight}<span class="mono ci-sha" dir="ltr">{row.commit.short_sha}</span>{/if}
@@ -596,21 +598,20 @@
     min-height: 0;
   }
 
-  /* ── graph panel ── */
   .graph-panel {
     /* Width of the BRANCH / TAG column on every row (kept equal so labels align
        vertically). Narrows with the graph (the Detail pane beside it, a phone). */
-    --branch-col-w: 168px;
+    --branch-col-w: clamp(136px, 31cqi, 224px);
     flex: 1;
     min-width: 0;
     min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
-    scroll-padding-block-start: 22px;
+    scroll-padding-block-start: 28px;
   }
   @container graph (max-width: 640px) {
     .graph-panel {
-      --branch-col-w: 112px; /* fits ▾+N and HEAD side by side (History opens on HEAD) */
+      --branch-col-w: 136px; /* fits ▾+N and HEAD side by side (History opens on HEAD) */
     }
   }
   /* The Detail pane's body: the file tool, or the commit / WIP under it. */
@@ -648,7 +649,7 @@
     z-index: 3;
     display: flex;
     align-items: center;
-    height: 22px;
+    height: 28px;
     flex-shrink: 0;
     padding-inline-end: 12px;
     background: var(--surface);
@@ -700,7 +701,7 @@
   /* min-width 0 down the chain (button → chip): an automatic minimum reads
      the label's full nowrap width as the floor, so a long branch name
      pushed out of the cell's start. The label keeps its own 3ch floor. */
-  .ref-select { flex-shrink: 1; min-width: 0; overflow: hidden; }
+  .ref-select { flex-shrink: 1; min-width: 0; min-block-size: 24px; overflow: hidden; }
   .graph-row:has(.graph-select:focus-visible), .wip-row:focus-visible {
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
@@ -710,7 +711,6 @@
     display: flex;
     align-items: center;
     width: 100%;
-    height: 32px; /* overridden inline by ROW_H — keep them equal */
     padding: 0;
     padding-inline-end: 12px;
     border: none;
@@ -810,15 +810,10 @@
     gap: 2px;
     line-height: 1.2;
   }
-  .ci-top {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    overflow: hidden;
-  }
+  .ci-top { display: flex; align-items: center; gap: 4px; overflow: hidden; }
   .ci-subject {
-    font-size: var(--fs-s);
-    font-weight: 600;
+    font-size: var(--fs-m);
+    font-weight: 550;
     color: var(--text);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -830,7 +825,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: var(--fs-xs);
+    font-size: var(--fs-s);
     font-variant-numeric: tabular-nums;
   }
   .ci-sha {
@@ -854,13 +849,15 @@
   /* Fixed ref width keeps the SVG lanes aligned as labels truncate. */
   .branch-cell {
     width: var(--branch-col-w, 168px);
-    flex-shrink: 0;
     display: flex;
     align-items: center;
     gap: 4px;
     overflow: hidden;
     padding-inline: 6px;
   }
+  .graph-row > .branch-cell { flex-shrink: 0; }
+  /* HEAD already marks the current ref. Reserve those pixels for its name. */
+  .graph-row-head .branch-cell :global(.current-chip > svg:first-child) { display: none; }
   /* The HEAD badge and +N expander stay rigid while ref names truncate. */
   .branch-cell :global(.ref-chip) { flex-shrink: 1; min-width: 0; }
 
@@ -870,6 +867,7 @@
     align-items: center;
     gap: 2px;
     flex-shrink: 0;
+    min-block-size: 24px;
     font-size: var(--fs-xs);
     font-weight: 600;
     line-height: 1;

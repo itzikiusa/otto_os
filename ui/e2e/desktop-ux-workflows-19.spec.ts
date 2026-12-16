@@ -172,11 +172,11 @@ test('a missing run retains the filtered queue, second page, focus and reading p
   await expect(failed).toHaveAttribute('aria-pressed', 'true');
   await expect(search).toHaveValue('file');
   await expect(page.getByTestId('wf-runs-filter-workflow')).toHaveAttribute('aria-pressed', 'true');
-  await page.getByTestId('nav-ws-switcher').click();
+  await page.getByTestId('nav-ws-switcher').filter({ visible: true }).click();
   const filter = page.getByPlaceholder('Switch workspace…');
   if (await filter.isVisible()) await filter.fill(otherWorkspace);
   await page.getByText(otherWorkspace, { exact: true }).click();
-  await expect(page.getByTestId('nav-ws-switcher')).toHaveAccessibleName(new RegExp(otherWorkspace));
+  await expect(page.getByTestId('nav-ws-switcher').filter({ visible: true })).toHaveAccessibleName(new RegExp(otherWorkspace));
   await expect(page.getByTestId('wf-runs-filter-all')).toHaveAttribute('aria-pressed', 'true');
   await expect(search).toHaveValue('');
   await expect(page.getByTestId('wf-runs-filter-workflow')).toHaveAttribute('aria-pressed', 'false');

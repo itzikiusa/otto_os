@@ -85,22 +85,31 @@
     unreachable: 'Host unreachable',
   };
 
+  let testRev = 0;
+  function clearTest() {
+    testRev++;
+    check = null;
+  }
   async function testUrl(): Promise<void> {
+    const rev = ++testRev;
     check = 'busy';
     try {
-      check = await api.post<RemoteCheckResp>(`/repos/${repoId}/remote-check`, { url: form.url.trim() });
+      const result = await api.post<RemoteCheckResp>(`/repos/${repoId}/remote-check`, { url: form.url.trim() });
+      if (rev === testRev) check = result;
     } catch (e) {
-      check = { result: 'error', message: loadErrorText(e) };
+      if (rev === testRev) check = { result: 'error', message: loadErrorText(e) };
     }
   }
 
   async function addRemote(): Promise<void> {
     const { name, url, push } = { name: form.name.trim(), url: form.url.trim(), push: form.push.trim() };
-    if (!name || !url) return;
+    if (!name || !url || busy) return;
     if (!(await send({ op: 'add', name, url }, 'Remote added', 'add the remote', true))) return;
     form = { name: '', url: '', push: '' };
-    check = null;
-    if (push) await send({ op: 'set_push_url', name, url: push }, 'Push URL set', 'set the push URL');
+    clearTest();
+    if (push && !(await send({ op: 'set_push_url', name, url: push }, 'Push URL set', 'set the push URL', true))) {
+      error = `${name} was added, but the push URL was not saved. Use Edit push URL before pushing. ${error}`;
+    }
   }
 
   async function renameRemote(r: RemoteInfo): Promise<void> {
@@ -114,14 +123,15 @@
     await send({ op: 'rename', name: r.name, new_name: next.trim() }, 'Remote renamed', 'rename the remote');
   }
 
-  async function editUrl(r: RemoteInfo): Promise<void> {
-    const url = await confirmer.promptText(`New URL for \`${r.name}\``, {
-      title: 'Edit remote URL',
+  async function editUrl(r: RemoteInfo, push = false): Promise<void> {
+    const initial = push ? r.push_url ?? r.fetch_url : r.fetch_url;
+    const url = await confirmer.promptText(push ? `Where should pushes to \`${r.name}\` go? Fetch keeps its current URL.` : `New URL for \`${r.name}\``, {
+      title: push ? 'Edit push URL' : 'Edit remote URL',
       confirmLabel: 'Save',
-      initial: r.fetch_url,
+      initial,
     });
-    if (!url || url === r.fetch_url) return;
-    await send({ op: 'set_url', name: r.name, url }, 'Remote updated', 'update the remote');
+    if (!url?.trim() || url.trim() === initial) return;
+    await send({ op: push ? 'set_push_url' : 'set_url', name: r.name, url: url.trim() }, 'Remote updated', 'update the remote');
   }
 
   async function removeRemote(r: RemoteInfo): Promise<void> {
@@ -146,36 +156,31 @@
     {:else}
       <ul class="rp-list">
         {#each remotes as r (r.name)}
+          {@const separate = r.push_url && r.push_url !== r.fetch_url}
           <li class="rp-row">
             <div class="rp-id">
-              <span class="rp-name">{r.name}</span>
-              <span class="mono rp-url" title={r.fetch_url}>{r.fetch_url}</span>
-              {#if r.push_url && r.push_url !== r.fetch_url}
-                <span class="mono rp-url" title={r.push_url}>push: {r.push_url}</span>
-              {/if}
+              <bdi class="rp-name">{r.name}</bdi>
+              <button type="button" class="icon-btn" onclick={() => void copyWithToast(r.fetch_url, `${r.name} URL`)}
+                title="Copy URL ({r.fetch_url})" aria-label="Copy {r.name} remote URL">
+                <Icon name="copy" size={14} />
+              </button>
             </div>
-            <button
-              type="button"
-              class="icon-btn"
-              onclick={() => void copyWithToast(r.fetch_url, `${r.name} URL`)}
-              title="Copy URL ({r.fetch_url})"
-              aria-label="Copy {r.name} remote URL"
-            >
-              <Icon name="copy" size={13} />
-            </button>
-            <button class="btn ghost small" disabled={busy === r.name} onclick={() => renameRemote(r)}>
-              Rename
-            </button>
-            <button class="btn ghost small" disabled={busy === r.name} onclick={() => editUrl(r)}>
-              Edit URL
-            </button>
-            <button
-              class="btn ghost small danger"
-              disabled={busy === r.name}
-              onclick={() => removeRemote(r)}
-            >
-              Remove
-            </button>
+            <div class="rp-endpoint">
+              <span>{separate ? 'Fetch' : 'Fetch and push'}</span>
+              <bdi class="mono rp-url" dir="ltr">{r.fetch_url}</bdi>
+            </div>
+            {#if separate}
+              <div class="rp-endpoint">
+                <span>Push</span>
+                <bdi class="mono rp-url" dir="ltr">{r.push_url}</bdi>
+              </div>
+            {/if}
+            <div class="rp-actions">
+              <button class="btn ghost small" disabled={!!busy} onclick={() => renameRemote(r)}>Rename</button>
+              <button class="btn ghost small" disabled={!!busy} onclick={() => editUrl(r)}>Edit URL</button>
+              <button class="btn ghost small" disabled={!!busy} onclick={() => editUrl(r, true)}>Edit push URL</button>
+              <button class="btn ghost small danger" disabled={!!busy} onclick={() => removeRemote(r)}>Remove</button>
+            </div>
           </li>
         {/each}
       </ul>
@@ -183,14 +188,22 @@
 
     {#if !loading && !loadFailed}
       <form id="rp-add-{repoId}" class="rp-add" aria-label="Add remote" onsubmit={(e) => { e.preventDefault(); void addRemote(); }}>
-        <input class="rp-in name" dir="ltr" aria-label="Remote name" placeholder="Name (upstream)" bind:value={form.name} />
-        <input class="rp-in" dir="ltr" aria-label="Fetch URL" placeholder="https://github.com/owner/repo.git" bind:value={form.url} oninput={() => (check = null)} />
-        <input class="rp-in" dir="ltr" aria-label="Push URL (optional)" placeholder="Push URL (optional)" bind:value={form.push} />
-        <button type="button" class="btn small" disabled={!form.url.trim() || check === 'busy'} onclick={testUrl}>{check === 'busy' ? 'Testing…' : 'Test'}</button>
+        <label class="rp-field">Remote name
+          <input class="rp-in" dir="ltr" placeholder="upstream" disabled={!!busy} bind:value={form.name} />
+        </label>
+        <div class="rp-fetch">
+          <label class="rp-field">Fetch URL
+            <input class="rp-in" dir="ltr" placeholder="https://github.com/owner/repo.git" disabled={!!busy} bind:value={form.url} oninput={clearTest} />
+          </label>
+          <button type="button" class="btn small" disabled={!!busy || !form.url.trim() || check === 'busy'} onclick={testUrl}>{check === 'busy' ? 'Testing…' : 'Test'}</button>
+        </div>
         {#if check && check !== 'busy'}
           {@const said = `${CHECK_TEXT[check.result] ?? 'Couldn’t connect'}${check.result !== 'reachable' && check.message ? ` — ${check.message}` : ''}`}
           <span class="rp-check" class:ok={check.result === 'reachable'} use:announceShown={said}>{said}</span>
         {/if}
+        <label class="rp-field">Push URL (optional)
+          <input class="rp-in" dir="ltr" placeholder="Same as fetch URL" disabled={!!busy} bind:value={form.push} />
+        </label>
       </form>
     {/if}
 
@@ -219,59 +232,31 @@
     flex-direction: column;
     gap: 6px;
   }
-  .rp-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-  }
-  .rp-id {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    flex: 1;
-    min-width: 0;
-  }
-  .rp-name {
-    font-size: var(--fs-s);
-    font-weight: 600;
-  }
-  .rp-url {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .rp-empty {
-    margin: 0;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .rp-add {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
+  .rp-row { padding-block-end: 12px; border-block-end: 1px solid var(--separator); }
+  .rp-id, .rp-fetch, .rp-actions { display: flex; align-items: center; gap: 6px; }
+  .rp-actions { flex-wrap: wrap; margin-block-start: 6px; }
+  .rp-actions .danger { margin-inline-start: auto; }
+  .rp-name { font-size: var(--fs-m); font-weight: 600; overflow-wrap: anywhere; }
+  .rp-endpoint { display: grid; grid-template-columns: 92px 1fr; gap: 8px; padding-block: 4px; }
+  .rp-endpoint, .rp-empty { font-size: var(--fs-s); color: var(--text-dim); margin: 0; }
+  .rp-url { color: var(--text); overflow-wrap: anywhere; user-select: text; }
+  .rp-add { display: grid; gap: 10px; }
+  .rp-field { display: grid; gap: 4px; flex: 1; min-width: 0; color: var(--text); font-size: var(--fs-s); }
+  .rp-fetch { align-items: end; }
+  .rp-in, .rp-fetch button { min-height: 32px; }
   .rp-in {
-    flex: 1 1 12rem;
     min-width: 0;
     padding: 6px 8px;
     color: var(--text);
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
-    font-size: var(--fs-s);
+    font-size: var(--fs-m);
   }
-  .rp-in.name {
-    flex: 0 1 9rem;
+  @media (pointer: coarse) {
+    .rp-in, .rp button { min-height: 44px; }
   }
   .rp-check {
-    flex-basis: 100%;
     font-size: var(--fs-xs);
     color: var(--warning);
     overflow-wrap: anywhere;
@@ -280,6 +265,7 @@
     color: var(--success);
   }
   .rp-err {
+    overflow-wrap: anywhere;
     display: flex;
     align-items: center;
     gap: 6px;

@@ -23,6 +23,7 @@
 
   interface Props {
     workspaceId: string;
+    definitionsLoading: boolean;
     active: readonly ActiveWorkflowRun[];
     workflows: readonly { id: string; name: string }[];
     onopen: (workflowId: string, runId: string, position: RunQueuePosition, node?: string | null, child?: string | null) => void;
@@ -37,7 +38,7 @@
     workflowFilter?: string | null;
     refreshKey?: number;
   }
-  let { workspaceId, restore, query = $bindable(), statusFilter = $bindable(), active, workflows, onopen, onworkflow, onagain, menu, onrun, onnewworkflow, workflowFilter = $bindable(null), refreshKey = 0 }: Props = $props();
+  let { workspaceId, definitionsLoading, restore, query = $bindable(), statusFilter = $bindable(), active, workflows, onopen, onworkflow, onagain, menu, onrun, onnewworkflow, workflowFilter = $bindable(null), refreshKey = 0 }: Props = $props();
   const isPageActive = usePageActive();
 
   const unread = seenRuns();
@@ -45,6 +46,7 @@
   const isUnread = (r: InboxRun) => unread(r.id, r.finishedAt);
   const saved = untrack(() => restore);
   let width = $state(0);
+  let toolsHeight = $state(0);
   let filtersOpen = $state(untrack(() => statusFilter !== 'all' || !!workflowFilter));
   const split = $derived(viewport.isDesktop && width >= 820);
   let selectedId = $state<string | null>(saved?.focusId ?? null);
@@ -220,11 +222,11 @@
   const filtered = $derived(!!q || statusFilter !== 'all' || !!workflowFilter);
   const noMatches = $derived(filtered && allRows.length === 0);
   const filterName = $derived(workflows.find((w) => w.id === workflowFilter)?.name ?? 'All workflows');
-  const nothing = $derived(!loading && !error && !filtered && folds.needs.length + folds.running.length + folds.recent.length === 0);
+  const nothing = $derived(!definitionsLoading && !loading && !error && !filtered && !next && !allRows.length);
   const recentEmptyTitle = $derived.by(() => {
-    if (statusFilter === 'running') return noMatches ? 'No runs are running' : 'Running runs show above';
-    if (q) return `No finished runs match “${q}”`;
-    if (filtered) return 'No finished runs match these filters';
+    if (q) return `No runs match “${q}”`;
+    if (statusFilter === 'running') return 'No active runs';
+    if (filtered) return 'No runs match these filters';
     return next ? 'No finished runs in this batch' : 'No finished runs yet';
   });
 
@@ -254,16 +256,29 @@
   function focusRunRow(id: string): void {
     focusedRunId = id;
     if (split) selectedId = id;
-    const rowEl = document.querySelector<HTMLElement>(`[data-run-id="${CSS.escape(id)}"]`);
+    const rowEl = searchEl?.closest('.runs-inbox')?.querySelector<HTMLElement>(`[data-run-id="${CSS.escape(id)}"]`);
     const btn = rowEl?.querySelector<HTMLButtonElement>('button.tr-main') ?? rowEl;
     btn?.focus({ preventScroll: true });
     rowEl?.scrollIntoView({ block: 'nearest' });
   }
 
   function onWindowKeydown(e: KeyboardEvent): void {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+    if (!isPageActive() || !searchEl || e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (document.querySelector('[role="dialog"][aria-modal="true"], .ctx-menu')) return;
     const target = e.target as HTMLElement | null;
+    const row = target?.closest<HTMLElement>('.run-row');
+    if ((target === searchEl || row) && allRows.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      const i = allRows.findIndex(r => r.id === row?.dataset.runId);
+      const dest = i < 0 ? (e.key === 'ArrowDown' ? 0 : allRows.length - 1) : i + (e.key === 'ArrowDown' ? 1 : -1);
+      focusRunRow(allRows[Math.max(0, Math.min(allRows.length - 1, dest))].id);
+      return;
+    }
+    if (row && e.key === 'Enter' && target?.matches('.tr-main') && split) {
+      const run = allRows.find(r => r.id === row.dataset.runId);
+      if (run) { e.preventDefault(); openDetail(run); }
+      return;
+    }
     const tag = target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
     if (e.key === '/') {
@@ -289,7 +304,7 @@
 {#snippet nothingMore()}{/snippet}
 
 {#snippet tools()}
-  <div class="tools">
+  <div class="tools" bind:clientHeight={toolsHeight}>
     <span class="search">
       <Icon name="search" size={13} />
       <input
@@ -297,11 +312,12 @@
         type="search"
         dir="auto"
         bind:value={query}
-        placeholder={viewport.isMobile ? "Search runs" : "Search runs, workflows or repos  /"}
-        aria-label="Search runs"
+        placeholder={viewport.isMobile ? "Search runs" : "Search runs, workflows or repos"}
+        aria-label="Search runs" aria-keyshortcuts="/"
         data-testid="wf-runs-search"
         onkeydown={(e) => { if (e.key === 'Escape' && query) { e.preventDefault(); query = ''; q = ''; } }}
       />
+      {#if !viewport.isMobile && !query}<kbd>/</kbd>{/if}
     </span>
     {#if viewport.isMobile}
       <button class="btn ghost" aria-expanded={filtersOpen} onclick={() => filtersOpen = !filtersOpen}>
@@ -313,14 +329,14 @@
       {#each STATUS_CHIPS as c (c.id)}
         <button
           type="button"
-          class="chip wfchip"
+          class="wfchip"
           aria-pressed={statusFilter === c.id}
           data-testid={c.id === 'failed' ? 'wf-runs-filter-failed' : `wf-runs-filter-${c.id}`}
           onclick={() => (statusFilter = statusFilter === c.id && c.id !== 'all' ? 'all' : c.id)}
         >{c.label}</button>
       {/each}
     </div>
-    <button type="button" class="chip wfchip" aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
+    <button type="button" class="btn ghost picker" title={filterName} aria-pressed={!!workflowFilter} data-testid="wf-runs-filter-workflow" onclick={pickWorkflow}>
       <span class="ellipsis">{filterName}</span><Icon name="chevronDown" size={12} />
     </button>
     {/if}
@@ -330,7 +346,7 @@
   </div>
 {/snippet}
 
-<div class="inbox-layout" class:split={!!selected} bind:clientWidth={width}>
+<div class="inbox-layout" class:split={split && !nothing} bind:clientWidth={width} style:--tools-height={toolsHeight + 'px'}>
 <div class="runs-inbox">
   {#if nothing}
     {#if workflows.length === 0}
@@ -354,30 +370,31 @@
         </InboxFold>
       </div>
     {/if}
+    <LoadState what="runs" loading={loading || definitionsLoading} {error} empty={!allRows.length} onretry={() => reload++} rows={4}>
+      {#snippet emptyView()}
+        <EmptyState variant="panel" icon={filtered ? 'search' : 'play'} title={recentEmptyTitle}
+          actionLabel={noMatches ? 'Clear filters' : undefined} actionKind="secondary" onaction={clearFilters} />
+      {/snippet}
     {#if failed.length}
       <div data-testid="wf-runs-failed">
-        <InboxFold label="Failed" count={failed.length}>
+        <InboxFold label="Failed" count={failed.length} actions={nothingMore}>
           {#each failed as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
         </InboxFold>
       </div>
     {/if}
     <div data-testid="wf-runs-recent">
-      <InboxFold label="Completed" count={finished.length}>
-        <LoadState what="runs" {loading} {error} empty={folds.recent.length === 0} onretry={() => reload++} rows={4}>
-          {#snippet emptyView()}
-            <EmptyState variant="panel" icon={filtered ? 'search' : 'play'} title={recentEmptyTitle}
-              actionLabel={noMatches ? 'Clear filters' : undefined} actionKind="secondary" onaction={clearFilters} />
-          {/snippet}
+      {#if finished.length}
+        <InboxFold label="Completed" count={finished.length} actions={nothingMore}>
           {#each finished as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
-        </LoadState>
-        {#if moreError}
-          <LoadState what="more runs" variant="compact" error={moreError} empty onretry={() => void more()} />
-        {/if}
-        {#if next}
-          <div class="more"><button type="button" class="btn" disabled={loadingMore} onclick={more}>{loadingMore ? 'Loading more…' : 'Show more'}</button></div>
-        {/if}
-      </InboxFold>
+        </InboxFold>
+      {/if}
     </div>
+    </LoadState>
+    {#if moreError}
+      <LoadState what="more runs" variant="compact" error={moreError} empty onretry={() => void more()} />
+    {:else if next && currentFilterKey === recentKey && !loading}
+      <div class="more"><button type="button" class="btn" disabled={loadingMore} onclick={more}>{loadingMore ? 'Loading more…' : 'Show more'}</button></div>
+    {/if}
   {/if}
 </div>
 {#if selected}
@@ -388,7 +405,7 @@
         inbox: true, workspaceId, workflowId: item.workflowId, runId: item.id,
         workflowLabel: workflows.find(w => w.id === item.workflowId)?.name,
         onselect: (node: string | null, child: string | null) => openDetail(item, node, child),
-        onback: () => { selectedId = null; searchEl?.focus(); }, onopenworkflow: () => onworkflow(item.workflowId), onrunagain: onagain,
+        onback: () => focusRunRow(item.id), onopenworkflow: () => onworkflow(item.workflowId), onrunagain: onagain,
       }} />
     </section>
   {/key}
@@ -403,19 +420,29 @@
   .runs-inbox { max-inline-size: 760px; margin-inline: auto; min-inline-size: 0; padding-inline: var(--sp-4); }
   .tools .search { flex: 1 1 100%; block-size: 36px; }
 
-  .runs-inbox { display: flex; flex-direction: column; gap: var(--sp-4); padding-block: var(--sp-6); }
-  .runs-inbox > div + div { border-block-start: 1px solid var(--separator); padding-block-start: var(--sp-4); }
-  .tools { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-start; gap: var(--sp-2); min-inline-size: 0; }
-  .status-chips { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+  .runs-inbox { display: flex; flex-direction: column; padding-block-end: var(--sp-6); }
+  .runs-inbox > div + div:not(:empty) { padding-block-start: var(--sp-3); }
+  .tools {
+    display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); min-inline-size: 0;
+    padding-block: var(--sp-5) var(--sp-3); background: var(--bg); border-block-end: 1px solid var(--separator);
+  }
+  @media (min-height: 620px) { .tools { position: sticky; inset-block-start: 0; z-index: var(--z-sticky); } }
+  .status-chips { display: flex; align-items: stretch; flex-wrap: wrap; gap: var(--sp-1); flex: 1 1 100%; }
+  .wfchip {
+    flex: auto; border: 1px solid transparent; border-radius: var(--radius-s); padding: var(--sp-2);
+    font: inherit; font-size: var(--fs-s); min-block-size: 30px; color: var(--text-dim); background: transparent; cursor: pointer;
+  }
+  .wfchip:hover { background: var(--hover); }
+  .picker { min-inline-size: 0; max-inline-size: 78%; margin-inline-end: auto; }
   .search {
     display: flex; align-items: center; gap: var(--sp-3); inline-size: 200px; max-inline-size: 100%; block-size: 28px;
     padding-inline: var(--sp-4); border: 1px solid var(--border-strong); border-radius: var(--radius-m); background: var(--surface); color: var(--text-dim);
   }
   .search:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-soft); }
   .search input { flex: 1; min-inline-size: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-m); outline: none; }
+  .search input::placeholder { color: var(--text-dim); opacity: 1; }
   .status-chips > button[aria-pressed='true'],
-  .wfchip[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-text); }
-  .wfchip { max-inline-size: 180px; }
+  .picker[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-line); }
   .more { display: flex; justify-content: center; padding-block: var(--sp-4); }
   @media (pointer: coarse) {
     .tools button, .search { min-block-size: var(--hit-min); min-inline-size: var(--hit-min); }
@@ -424,7 +451,7 @@
   }
   @media (max-width: 640px) {
     .runs-inbox { padding-inline: var(--sp-4); }
-    .tools { padding-block-end: var(--sp-1); }
+    .tools { padding-block: var(--sp-3); }
     .status-chips > button { padding-inline: var(--sp-3); }
     .tools .search { flex: 1 1 140px; inline-size: auto; block-size: 44px; }
     .search input { font-size: max(16px, var(--fs-l)); }

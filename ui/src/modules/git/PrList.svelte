@@ -27,8 +27,9 @@
   import SideSection from '../../lib/components/side/SideSection.svelte';
   import { PrStatsLoader } from './pr-stats.svelte';
   import PrListRow from './PrListRow.svelte';
+  import PrQuickFilters from './PrQuickFilters.svelte';
   import { CLEARED_FILTERS, DEFAULT_PREFS, activeFilters, authorItems, filterItems, listToken, prListUrl, readPrefs, sortItems, writePrefs, type PrListPrefs } from './pr-list-prefs';
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { pollWhileVisible } from '../../lib/poll';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
@@ -81,7 +82,8 @@
   const parsed = $derived(parsePrQuery(parsedSource));
   const effState: PrState = $derived(parsed.state ?? prefs.state);
   /** The server list: the state, or the "review requested from you" one. */
-  const listTok = $derived(listToken(effState, prefs.review));
+  const review = $derived(prefs.review && (!parsed.state || parsed.state === 'open'));
+  const listTok = $derived(listToken(effState, review));
 
   // ── Data ─────────────────────────────────────────────────────────────────
   let prs: PrSummary[] = $state.raw([]);
@@ -350,7 +352,7 @@
   const openSet = $derived(new Set(openNumbers));
 
   $effect(() => {
-    if (!loading && !error && prs.length === 0 && effState === 'all' && !prefs.review) untrack(() => onempty?.());
+    if (!loading && !error && prs.length === 0 && effState === 'all' && !review) untrack(() => onempty?.());
   });
 
   // ── Menus ───────────────────────────────────────────────────────────────
@@ -370,7 +372,10 @@
         maxVisible: 40,
         align: 'end',
       });
-    ctxMenu.show(e, filterItems(prefs, { hasHandles: myHandles.size > 0 || prs.some((p) => p.is_mine), authors, pickAuthor, stateLocked: parsed.state !== null }, setPrefs));
+    ctxMenu.show(e, filterItems({ ...prefs, review, state: review ? 'open' : effState }, {
+      hasHandles: myHandles.size > 0 || prs.some((p) => p.is_mine), authors, pickAuthor,
+      stateLocked: parsed.state !== null, reviewLocked: !!parsed.state && parsed.state !== 'open',
+    }, setPrefs));
   }
 
   // ── Opening + selection ─────────────────────────────────────────────────
@@ -428,6 +433,10 @@
     query = '';
     parsedSource = '';
   }
+  function showAll(): void {
+    clearSearch();
+    setPrefs({ ...CLEARED_FILTERS, state: 'all' });
+  }
   function doneSelecting(): void {
     selection.stop();
     searchEl?.focus();
@@ -465,7 +474,16 @@
         aria-label="Filter pull requests"
         title="Text, #number, author:, label:, base:, head:, is:open|merged|declined|draft|mine, ci:failing"
         onkeydown={(e) => {
+          if (e.isComposing) return;
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            parsedSource = query;
+            void tick().then(() => {
+              if (!loading) searchEl?.closest('.side-list')?.querySelector<HTMLButtonElement>('.pr-row .tr-main')?.focus();
+            });
+          }
           if (e.key === 'Escape' && query) {
+            e.stopPropagation();
             e.preventDefault();
             clearSearch();
           }
@@ -481,6 +499,10 @@
     </div>
   {/snippet}
 
+  {#snippet filterRow()}
+    <PrQuickFilters {prefs} state={parsed.state} {setPrefs} />
+  {/snippet}
+
   <!-- Always mounted: a status region inserted with its text is usually silent. -->
   <div class="pr-refresh-err" role="status" class:empty={!refreshError}>
     {#if refreshError}
@@ -491,13 +513,13 @@
     {/if}
   </div>
 
-  {#if prs.length === 0 && prefs.review}
+  {#if prs.length === 0 && review}
     <EmptyState icon="eye" title="No reviews requested from you" body="No open pull request asks you for a review right now."
-      actionLabel="Show every pull request" actionIcon="pr" onaction={() => setPrefs({ review: false })} />
+      actionLabel="Show every pull request" actionIcon="pr" onaction={showAll} />
   {:else if prs.length === 0}
     <div class="pr-nomatch">
       <span class="dim">No {effState} pull requests.</span>
-      <button class="btn small ghost" onclick={() => setPrefs({ state: 'all' })}>Show every state</button>
+      <button class="btn small ghost" onclick={showAll}>Show every state</button>
     </div>
   {:else}
     <div class="pr-rows" role="list" aria-label="Pull requests" {@attach bgOpenKey}>

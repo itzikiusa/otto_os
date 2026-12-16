@@ -140,12 +140,13 @@ test('WhereItWent model export respects the selected provider and normalizes non
       exportProvidersCsv: () => { providersCalled++; },
     },
     usageUi: { where: 'model', modelProvider: 'codex' },
+    matchingModels: models, needle: '',
     attrRows: [],
     attrDim: 'origin',
     DIM_LABELS: { origin: 'Origin' },
     exportCsv: (rows: unknown[], file: string) => exported.push({ rows, file }),
   };
-  const f = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown'], state);
+  const f = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown', 'selectedModelProvider'], state);
 
   assert.equal(f.exportShown(), 'otto-usage-models-codex-7d-otto-2026-12-12.csv');
   assert.equal(allModelsCalled, 0);

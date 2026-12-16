@@ -2,18 +2,22 @@
    space next to the metadata of its own row, never across all subjects. */
 .graphview .graph-panel.tight {
   .gh-branch { display: none; }
-  .branch-cell {
+  .ci-meta .branch-cell {
+    margin-inline-start: auto;
+    inline-size: auto;
+    max-inline-size: 50%;
+    padding-inline: 0;
+  }
+  .ci-meta .branch-cell .ref-chip { max-width: 100%; }
+  .ci-meta .branch-cell .ref-chip > svg,
+  .ci-meta .branch-cell .ref-chip .chip-ab { display: none; }
+  .graph-row > .branch-cell {
     position: absolute;
     inset-inline-end: 0;
-    inset-block-end: 3px;
-    /* Use the space already reserved by .ci-meta for long refs. */
-    inline-size: 44%;
-    justify-content: flex-end;
+    inline-size: auto;
   }
-  .branch-cell:not(:has(> *)) { display: none; }
-  .graph-row:has(.branch-cell > *) .ci-meta { padding-inline-end: 44%; }
-  .wip-row .branch-cell { inset-block-end: auto; inset-block-start: 6px; }
-  .wip-row .ci-meta { padding-inline-end: 0; }
+  .graph-row:has(.ref-expander) { padding-inline-end: 56px; }
+  .wip-row .branch-cell { pointer-events: none; }
   .ci-subject {
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -23,6 +27,7 @@
     overflow-wrap: anywhere;
   }
   .ci-meta { gap: 6px; overflow: hidden; white-space: nowrap; }
+  .ci-meta .ci-author { min-inline-size: 0; }
   .ci-date { order: -1; }
 }
 

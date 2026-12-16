@@ -88,12 +88,15 @@ workspace is active. Switching the active workspace reloads and resets nothing.
 
 | Surface | File | What you get |
 |---|---|---|
-| **Full page** | `ui/src/modules/api/ApiPage.svelte` | Page header with the **environment switcher**, **Import…**, **Sync with Git…** and **New request**; a left pane that *lists* (Collections · Automations · History); a main area that *edits* — request tabs with the request editor over the response, or the **Environments** editor, or an **automation** editor. |
+| **Full page** | `ui/src/modules/api/ApiPage.svelte` | Page header with the **environment switcher**, **Import…**, **Sync with Git…** and **New request**; a left pane that *lists* (Collections · Automations · History); a main area for request tabs, **Environments** or an **automation** editor. The address and Send button span the editor and response. Otto stacks the two panes when the available space is narrow. |
 | **Right-side panel** | `ui/src/modules/api/ApiPanel.svelte` | A compact version: a "Load…" dropdown (saved requests + recent history), the same editor (compact), a foldable environment section, and the response viewer. Reuses the same store, so the page and panel edit the *same* draft. |
 
 An API client with nothing in it (no saved requests, collections, history or
 edited tab) opens on a **"Create your first request"** state with *New
 request*, *Import from curl, Postman or OpenAPI…* and *Try an example request*.
+Paste a URL or curl command and choose **New request** to review the draft.
+A multiline curl paste opens the draft directly. Leave the field blank to
+start from scratch. None of these actions sends a request.
 On a phone the list and the editor are two screens (a back button in the
 header returns to the list).
 
@@ -101,11 +104,12 @@ Header:
 
 - **Environment ▾** — always visible; shows the active environment. The menu
   switches environments, opens **Manage environments…** (the Environments
-  editor in the main area) and creates a new one.
+  editor in the main area) and creates a new one. With eight or more
+  environments, type to narrow the menu. Management actions remain visible.
 - **Import…** — one sheet for a pasted `curl` command, a Postman / OpenAPI /
   HAR file, or a whole Postman account.
 - **Sync with Git…** — the git sync sheet (see [Import / export](#import--export)).
-- **New request** (`⌘T` on this page) — the one primary action.
+- **New request** (`⌘T` on this page) opens an unsent draft.
 
 Main area (full page):
 
@@ -113,12 +117,14 @@ Main area (full page):
   untouched blank tab is reused), `×` closes one. Each tab shows the method + a
   label (the saved name, else `METHOD /path`, else `New Request`) and a dot
   while it has unsaved changes. The Environments editor and an open automation
-  appear as an extra tab; clicking a request tab returns to it.
+  appear as an extra tab. Clicking a request tab returns to it. When three
+  or more requests are open, choose the count beside **+** to find a tab
+  by name, method, host or path.
   **Each tab keeps its own response** (and error, test results and script
   logs): switching tabs shows that tab's last response, a send in one tab never
   cancels another's (Stop cancels only the tab in front), and a response that
   arrives while its tab is in the background is kept. A spinner on the chip
-  marks a send in flight; afterwards a green/red dot shows how the last send
+  marks a send in flight. A check or cross shows how the last send
   went. Responses live in memory only (up to 20 idle tabs, least-recently-used
   first out) — they are not persisted with the tabs.
   Open tabs **persist across app restarts**: the full drafts (method, URL,
@@ -160,9 +166,11 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
 
 ### Collections tree (`CollectionsTree.svelte`)
 
-- **Search** — every word must match a request's method, name or URL, or a
-  collection's name (ancestor folders stay visible).
-- **New collection** (folder icon next to search) — Editor only.
+- **Search** matches each word against the method, name, URL and ancestor
+  folders. Combine a folder name with a path, then choose a method under
+  **All methods**. Enter opens the first matching request, Down focuses it
+  and Escape clears the filters. Searching leaves your folder layout intact.
+- **Collections actions → New collection…** is available to editors.
 - **Row menu** (`⋯` on hover, or right-click) on a collection/folder: **New
   request here** (opens a tab the save sheet files into that folder), **New
   folder…**, **Export as OpenAPI**, **Rename…**, **Delete…** — deleting removes
@@ -171,8 +179,9 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
   **Delete…**.
 - **Ungrouped** — requests with no `collection_id` are listed under an "Ungrouped"
   header at the bottom.
-- **Request rows** — click to open the request (an already-open or edited tab is
-  never overwritten; it opens in a new tab).
+- **Request rows** show the name above the address without credentials,
+  query or fragment. Selecting an open request returns to its tab. Otto
+  reuses the active tab unless you’re editing it or a request is in flight.
 - Collections sort by `position` then name; requests likewise. Folder counts
   include nested requests.
 
@@ -303,6 +312,9 @@ with a one-line explanation of what the tab does. ←/→ move between them.
 
 **Params** — query-param key/value rows. Each row has an **enabled** checkbox,
 key, value, and remove. Disabled or empty-key rows are dropped before sending.
+In both Params and Headers, type straight into the first blank row.
+It stays out of your draft until you type. Removing the last row returns
+keyboard focus to the blank name field.
 
 **Headers** — same key/value/enabled grid, with autocompletion: a datalist of
 ~30 common header names, and value suggestions for known headers
@@ -426,6 +438,9 @@ Saved gRPC requests retain `.proto` text and the selected method in `extras.grpc
 panel). Environments are named bags of string key/value variables, listed from
 every reachable workspace. Exactly one can be **active** at a time, app-wide.
 
+- **Find an environment** by its name or a variable name in the environment
+  editor. Search excludes values. Press Enter to inspect the first match.
+  Opening an environment for editing leaves your active environment in place.
 - **Switch** — the header's **Environment ▾** menu (always visible) or **Make
   active** in the editor (`POST …/environments/{id}/activate`).
 - **New environment** / **⋯ → Rename…, Delete…** — Editor only, and a
@@ -552,6 +567,11 @@ The store keeps at most 1000 messages / 4 MiB of text; each displayed message is
 `HistoryList.svelte`. Every executed HTTP request (success *or* failure) is
 recorded per-workspace.
 
+- Search by method, URL or status. The result filter narrows loaded rows to
+  **Failed** (no response or status 400 and above) or **2xx success**.
+  Combine either with **Agent runs only**. Enter opens the first result
+  without sending. Escape resets the filters. Collections and History keep
+  their own filters in memory when you switch views.
 - Rows show the method and path, then the host, a status chip (*No response*
   for network failures) and a relative time (absolute time in the tooltip);
   the list is virtualized.
@@ -565,7 +585,7 @@ recorded per-workspace.
   parts keep only their filename and size, not the file bytes.
 - **⋯ → Retention…** opens a sheet (keep the newest N / delete after D days; 0 =
   no limit — the default; Otto never deletes history until you pick a limit);
-  the current policy is shown under the search. The trim runs in the background
+  the current policy appears at the bottom of History. The trim runs in the background
   at most every 30 s per workspace, so it never slows a Send. **⋯ → Clear
   history…** empties the workspace's history (`DELETE …/history`, Editor).
 - Until the first load answers the list says *Loading history…*; a failed load

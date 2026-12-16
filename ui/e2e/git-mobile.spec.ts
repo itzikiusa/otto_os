@@ -483,8 +483,10 @@ test('shell: many open repo tabs scroll instead of overflowing the page', async 
     await expect(page.locator('.graph-row').filter({ hasText: 'E2E commit' }).first()).toBeVisible();
     // ⋯ › Repository lists every open repo (one header row, no strip; the
     // graph is pushed, so the switcher is under ⋯ — design.md §7.11).
-    await page.locator('.gitpage > [data-testid="page-header"]').getByRole('button', { name: 'More actions' }).click();
-    await page.locator('.ctx-menu').getByText('Repository', { exact: true }).click();
+    // A mouse hover opens the submenu over its parent on short screens.
+    // Exercise the tap path used by the phone.
+    await page.locator('.gitpage > [data-testid="page-header"]').getByRole('button', { name: 'More actions' }).tap();
+    await page.locator('.ctx-menu').getByText('Repository', { exact: true }).tap();
     await expect(page.locator('.ctx-menu').getByRole('menuitem').filter({ hasText: /e2e|repo/ }).first()).toBeVisible();
     await page.keyboard.press('Escape');
   } else {
@@ -565,7 +567,9 @@ async function openResolver(page: Page): Promise<void> {
   await expect(page.locator('.gitpage')).toBeVisible({ timeout: 30_000 });
   // Changes opens over the merge banner on a narrow screen. Use its
   // own resolver button so the test never clicks through the sheet.
-  const banner = page.getByRole('button', { name: 'Resolve conflicts', exact: true });
+  // The sheet may already hide the banner from the accessibility tree.
+  // Verify its rendered button, then use the sheet's accessible action.
+  const banner = page.locator('.repoview .notice button').filter({ hasText: /^Resolve conflicts$/ });
   const changes = page.getByRole('button', { name: 'Open resolver', exact: true });
   await expect(banner).toBeVisible({ timeout: 20_000 });
   await expect(changes).toBeVisible({ timeout: 20_000 });

@@ -27,7 +27,8 @@
   import Tabs from '../../lib/components/Tabs.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { focusAfterRowRemoval, rowListOf } from '../../lib/rowFocus';
+  import RequestFields from './RequestFields.svelte';
+  import { environmentLabel } from './environmentLabels.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
@@ -38,7 +39,7 @@
   import { composeDisplayUrl, syncUrlToParams } from './urlParams';
   import { buildMoveToMenuItems, moveSavedRequest } from './requestActions';
   import {
-    beautifyXml, BODY_CHOICES, COMMON_HEADERS, contentTypeFor, fileToBase64, headerValues,
+    beautifyXml, BODY_CHOICES, contentTypeFor, fileToBase64,
     QUICK_HEADERS, RAW_LANG, RAW_PATH, TEXT_TYPES, validateMultipartFile, withAutoContentType,
     type BodyChoice, type RawType,
   } from './builderHelpers';
@@ -175,6 +176,10 @@
   const urlSegments = $derived(splitVars(shownUrl));
   function onUrlInput(raw: string): void {
     editingUrl = raw;
+    if (!raw.includes('?') && !draft.query.length) {
+      setField('url', raw);
+      return;
+    }
     const { baseUrl: nextBase, query: nextQuery } = syncUrlToParams(raw, draft.query);
     apiClient.draft = { ...draft, url: nextBase, query: nextQuery };
   }
@@ -187,7 +192,8 @@
 
   const envForVars = $derived(apiClient.activeEnv);
   // History replay destination environment mismatch warning (UX #82).
-  const recordedEnvId = $derived(apiClient.recordedHistoryEnv(draft.tabId));
+  let noticeVersion = $state(0);
+  const recordedEnvId = $derived((void noticeVersion, apiClient.recordedHistoryEnv(draft.tabId)));
   const recordedEnv = $derived(recordedEnvId ? (apiClient.environments.find((e) => e.id === recordedEnvId) ?? null) : null);
   const envMismatch = $derived(!!recordedEnvId && recordedEnvId !== (envForVars?.id ?? null));
 
@@ -207,9 +213,6 @@
     requestVarNames(draft, bodyVars).map((n) => resolveVarForSend(n, apiClient.runtimeVars, envForVars)),
   );
   const usedVarsMap = $derived(new Map(usedVars.map((v) => [v.name, v])));
-  // One shared header-value <datalist> driven by the focused header row key.
-  let focusedHeaderKey = $state('');
-  const activeHeaderValues = $derived(headerValues(focusedHeaderKey));
   // Params tab: the URL as sent — enabled rows appended and encoded, known
   // variables filled in (secrets / built-ins / missing ones stay {{name}}).
   const sentUrl = $derived(fullRequestUrl(draft.url, draft.query, apiClient.runtimeVars, envForVars, draft.auth));
@@ -220,18 +223,6 @@
     if (which === 'query') editingUrl = null;
     apiClient.draft = { ...draft, [which]: [...draft[which], { key, value, enabled: true }] };
   }
-  function updateRow(which: 'headers' | 'query', i: number, patch: Partial<ApiKeyVal>): void {
-    if (which === 'query') editingUrl = null;
-    const rows = draft[which].map((r, idx) => (idx === i ? { ...r, ...patch } : r));
-    apiClient.draft = { ...draft, [which]: rows };
-  }
-  function removeRow(which: 'headers' | 'query', i: number, e?: Event): void {
-    if (which === 'query') editingUrl = null;
-    const list = e ? rowListOf(e, '.kv-list') : null;
-    apiClient.draft = { ...draft, [which]: draft[which].filter((_, idx) => idx !== i) };
-    void focusAfterRowRemoval(list, i, '.add-row');
-  }
-
   // ── form-body rows ─────────────────────────────────────────────────────────
   const { parseForm, encodeForm, nextId } = formCodec();
   let formRows = $state<FormRow[]>([]);
@@ -426,17 +417,23 @@
   // ── editor tabs ────────────────────────────────────────────────────────────
   const liveCount = (rows: ApiKeyVal[]) => rows.filter((r) => r.enabled !== false && r.key.trim() !== '').length;
   const scriptCount = $derived((draft.pre_request_script?.trim() ? 1 : 0) + (draft.post_response_script?.trim() ? 1 : 0));
+  // Replacing the draft must not rebuild and remeasure the whole tab strip
+  // on each URL keystroke. Only these primitive values change its labels.
+  const tabKind = $derived(draft.kind);
+  const authType = $derived(draft.auth.type);
+  const queryCount = $derived(liveCount(draft.query));
+  const headerCount = $derived(liveCount(draft.headers));
   const tabs = $derived.by((): { id: Tab; label: string; count?: string }[] => {
     const n = (v: number) => (v ? String(v) : undefined);
-    if (draft.kind === 'grpc') return [{ id: 'body', label: 'Message' }, { id: 'headers', label: 'Metadata', count: n(liveCount(draft.headers)) }];
-    const params = { id: 'params' as Tab, label: 'Params', count: n(liveCount(draft.query)) };
-    const headers = { id: 'headers' as Tab, label: 'Headers', count: n(liveCount(draft.headers)) };
-    const auth = { id: 'auth' as Tab, label: 'Auth', count: AUTH_SHORT[draft.auth.type] || undefined };
+    if (tabKind === 'grpc') return [{ id: 'body', label: 'Message' }, { id: 'headers', label: 'Metadata', count: n(headerCount) }];
+    const params = { id: 'params' as Tab, label: 'Params', count: n(queryCount) };
+    const headers = { id: 'headers' as Tab, label: 'Headers', count: n(headerCount) };
+    const auth = { id: 'auth' as Tab, label: 'Auth', count: AUTH_SHORT[authType] || undefined };
     const settingsTab = { id: 'settings' as Tab, label: 'Settings', count: settingsChanged ? 'custom' : undefined };
-    if (draft.kind === 'websocket') return [params, headers, auth, settingsTab];
+    if (tabKind === 'websocket') return [params, headers, auth, settingsTab];
     return [
       params, headers,
-      { id: 'body', label: 'Body', count: draft.body_mode === 'none' ? undefined : BODY_CHOICES.find((c) => c.id === bodyChoice)?.label.split(' ')[0] },
+      { id: 'body', label: 'Body', count: bodyChoice === 'none' ? undefined : BODY_CHOICES.find((c) => c.id === bodyChoice)?.label.split(' ')[0] },
       auth,
       { id: 'scripts', label: 'Scripts', count: n(scriptCount) },
       { id: 'docs', label: 'Docs' },
@@ -604,6 +601,7 @@
   // ── actions ────────────────────────────────────────────────────────────────
   async function send(): Promise<void> {
     if (isStreaming && apiStream.active) { apiStream.disconnect(draft.tabId); return; }
+    if (apiClient.sending) return;
     const envId = apiClient.activeEnv?.id ?? null;
     const envName = apiClient.activeEnv?.name;
     const plainVars = { ...apiClient.activeEnv?.variables, ...apiClient.runtimeVars };
@@ -664,7 +662,7 @@
   const sendBusy = $derived(!canDisconnect && apiClient.sending);
 
   function onUrlKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
+    if (e.key === 'Enter' && !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
   }
 
   // ⌘↵ send · ⌘S save (⌘T / ⌘D are claimed by the page via keyContext).
@@ -673,10 +671,11 @@
   let sendButton: HTMLButtonElement;
   function onDocKeydown(e: KeyboardEvent): void {
     if (!rootEl || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || ui.overlayOpen) return;
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || (e.key !== 'Enter' && e.key !== 's')) return;
+    if (e.repeat || e.defaultPrevented || e.isComposing || e.keyCode === 229 || (e.key !== 'Enter' && e.key !== 's')) return;
     const active = document.activeElement;
     const scope = rootEl.closest(compact ? '.panel' : '.api-root') ?? rootEl;
     if (!active || active === document.body ? compact : !scope.contains(active)) return;
+    if (active?.closest('.side-pane, .req-tabs, .page-header-bar')) return;
     e.preventDefault();
     if (e.key === 's') { void save(); return; }
     // Disconnect disables the message input. Keep focus on the reconnect action.
@@ -740,7 +739,8 @@
 
   // ── save ─────────────────────────────────────────────────────────────────
   let saveOpen = $state(false);
-  const saved = $derived(draft.requestId ? apiClient.requests.find((r) => r.id === draft.requestId) : undefined);
+  const requestId = $derived(draft.requestId);
+  const saved = $derived(requestId ? apiClient.requests.find((r) => r.id === requestId) : undefined);
   const paths = $derived(collectionPaths(apiClient.collections));
   const location = $derived.by(() => {
     if (!saved) return null;
@@ -853,12 +853,12 @@
     <div class="env-mismatch" role="note">
       <Icon name="info" size={13} />
       <span>
-        This history entry ran with <strong>{recordedEnv?.name ?? 'another environment'}</strong>; active environment is <strong>{envForVars?.name ?? 'No environment'}</strong>.
+        This history entry ran with <strong>{recordedEnv ? environmentLabel(recordedEnv) : 'another environment'}</strong>; active environment is <strong>{envForVars ? environmentLabel(envForVars) : 'No environment'}</strong>.
       </span>
       {#if recordedEnv && canEdit}
-        <button type="button" class="btn small" onclick={() => { void apiClient.activateEnvironment(recordedEnv.id); apiClient.clearRecordedHistoryEnv(draft.tabId); }}>Switch to {recordedEnv.name}</button>
+        <button type="button" class="btn small" onclick={() => void apiClient.activateEnvironment(recordedEnv.id)}>Switch to {environmentLabel(recordedEnv)}</button>
       {/if}
-      <button type="button" class="icon-btn" aria-label="Dismiss environment notice" title="Dismiss" onclick={() => apiClient.clearRecordedHistoryEnv(draft.tabId)}><Icon name="x" size={12} /></button>
+      <button type="button" class="icon-btn" aria-label="Dismiss environment notice" title="Dismiss" onclick={() => { apiClient.clearRecordedHistoryEnv(draft.tabId); noticeVersion++; }}><Icon name="x" size={12} /></button>
     </div>
   {/if}
 
@@ -952,8 +952,8 @@
 
   <div class="tabbody" role="tabpanel" id="api-req-panel-{tab}" aria-labelledby="api-req-tab-{tab}">
     {#if tab === 'params'}
-      <p class="tab-help">Added to the URL as <code>?key=value</code>. Untick a row to skip it.</p>
-      {@render kvEditor('query', draft.query)}
+      <RequestFields which="query" rows={draft.query} onchange={rows => { editingUrl = null; setField('query', rows); }} />
+      {#if draft.query.length > 0}<p class="tab-help">Only checked parameters with a name are included in the URL.</p>{/if}
       {#if draft.url.trim() && sentUrl !== draft.url.trim()}
         <div class="full-url">
           <div class="full-url-head">
@@ -967,7 +967,7 @@
       {/if}
     {:else if tab === 'headers'}
       <p class="tab-help">{draft.kind === 'grpc' ? 'gRPC metadata sent with the call.' : 'Sent with the request. Content-Type follows the Body type unless you set it yourself.'}</p>
-      {@render kvEditor('headers', draft.headers)}
+      <RequestFields which="headers" rows={draft.headers} onchange={rows => setField('headers', rows)} />
       {#if draft.kind !== 'grpc'}
         <div class="quick">
           <span class="dim-text">Add:</span>
@@ -1269,32 +1269,7 @@
   </div>
 {/snippet}
 
-{#snippet kvEditor(which: 'headers' | 'query', rows: ApiKeyVal[])}
-  <div class="kv-list">
-    {#if which === 'headers'}
-      <datalist id="hdr-keys">{#each COMMON_HEADERS as h (h)}<option value={h}></option>{/each}</datalist>
-      <datalist id="hdr-vals-active">{#each activeHeaderValues as v (v)}<option value={v}></option>{/each}</datalist>
-    {/if}
-    {#if rows.length > 0}
-      <div class="kv-head" aria-hidden="true"><span class="kv-check-h"></span><span>{which === 'query' ? 'Parameter' : 'Header'}</span><span>Value</span><span class="kv-x-h"></span></div>
-    {/if}
-    {#each rows as row, i (i)}
-      <div class="kv-row" class:off={row.enabled === false}>
-        <input class="kv-check" type="checkbox" checked={row.enabled !== false} aria-label="Send {row.key || 'this row'}" title={row.enabled === false ? 'Skipped: tick to send' : 'Sent: untick to skip'}
-          onchange={(e) => updateRow(which, i, { enabled: (e.currentTarget as HTMLInputElement).checked })} />
-        <input dir="ltr" class="input kv-key mono" placeholder={which === 'query' ? 'page' : 'Accept'} aria-label="{which === 'query' ? 'Parameter' : 'Header'} name" value={row.key}
-          list={which === 'headers' ? 'hdr-keys' : undefined} autocomplete="off"
-          oninput={(e) => { const v = (e.currentTarget as HTMLInputElement).value; if (which === 'headers') focusedHeaderKey = v; updateRow(which, i, { key: v }); }} />
-        <input dir="ltr" class="input kv-val mono" placeholder={which === 'query' ? '2' : 'application/json'} aria-label="Value" value={row.value}
-          list={which === 'headers' ? 'hdr-vals-active' : undefined} autocomplete="off"
-          onfocus={() => { if (which === 'headers') focusedHeaderKey = row.key; }}
-          oninput={(e) => updateRow(which, i, { value: (e.currentTarget as HTMLInputElement).value })} />
-        <button class="icon-btn" data-remove-row title="Remove {which === 'query' ? 'parameter' : 'header'} {row.key || i + 1}" aria-label="Remove {which === 'query' ? 'parameter' : 'header'} {row.key || i + 1}" onclick={(e) => removeRow(which, i, e)}><Icon name="x" size={12} /></button>
-      </div>
-    {/each}
-    <button class="btn small ghost add-row" onclick={() => addRow(which)}><Icon name="plus" size={12} />Add {which === 'query' ? 'param' : 'header'}</button>
-  </div>
-{/snippet}
+
 
 {#if saveOpen}
   <SaveRequestDialog
@@ -1383,12 +1358,8 @@
   .request-head:not(.compact) { padding: 10px 16px 14px; background: var(--surface); border-block-end: 1px solid var(--separator); }
   .request-head:not(.compact) .url-layer { block-size: 38px; line-height: 36px; font-size: var(--fs-m); }
   .request-head:not(.compact) :is(.kind, .method, .send, .stop) { block-size: 38px; font-size: var(--fs-m); }
-  .request-head:not(.compact) .method { color: var(--accent-text); background: var(--accent-soft); }
+  .request-head:not(.compact) .method { inline-size: 102px; color: var(--accent-text); font-weight: 600; background: var(--accent-soft); }
   .parts.compact { margin-block-start: 10px; }
-  @media (pointer: coarse) {
-    .request-head:not(.compact) :is(.kind, .method, .send, .stop, .url-layer) { min-block-size: 44px; }
-    .request-head:not(.compact) .url-layer { font-size: var(--fs-l); line-height: 42px; }
-  }
   .name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .name-input { text-overflow: ellipsis; flex: 0 1 auto; min-width: 80px; max-width: 60%; height: 32px; padding: 0 6px; margin-inline-start: -6px; border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xl); font-weight: 600; }
   .compact .name-input { width: auto; flex: 1; }
@@ -1434,11 +1405,8 @@
   .kv-head, .kv-row { display: flex; align-items: center; gap: 6px; }
   .kv-head { font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
   .kv-head > span:nth-child(2) { flex: 0 1 38%; }
-  .kv-check-h { width: 13px; }
   .kv-type-h { width: 72px; }
   .kv-x-h { width: 24px; flex-shrink: 0; }
-  .kv-row.off .kv-key, .kv-row.off .kv-val { color: var(--text-dim); text-decoration: line-through; }
-  .kv-check { flex-shrink: 0; accent-color: var(--accent); margin: 0; }
   .kv-key { flex: 0 1 38%; min-width: 0; font-size: var(--fs-s); }
   .kv-val { flex: 1; min-width: 0; font-size: var(--fs-s); }
   .row-type { width: 72px; flex-shrink: 0; }
@@ -1489,25 +1457,25 @@
   .cookie-table td { padding: 4px 6px; border-bottom: 1px solid var(--border); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @container (max-width: 560px) {
     .kv-key, .kv-val { flex: 1 1 0; min-width: 0; }
-    .kv-head > span:not(.kv-check-h):not(.kv-type-h):not(.kv-x-h) { flex: 1 1 0; min-width: 0; }
+    .kv-head > span:not(.kv-type-h):not(.kv-x-h) { flex: 1 1 0; min-width: 0; }
     .field-row { flex-wrap: wrap; }
     .field-row > label, .field-spacer { width: 100%; }
-    .request-head:not(.compact) { padding: 10px 16px 14px; background: var(--surface); border-block-end: 1px solid var(--separator); }
-  .request-head:not(.compact) .url-layer { block-size: 38px; line-height: 36px; font-size: var(--fs-m); }
-  .request-head:not(.compact) :is(.kind, .method, .send, .stop) { block-size: 38px; font-size: var(--fs-m); }
-  .request-head:not(.compact) .method { color: var(--accent-text); background: var(--accent-soft); }
-  .parts.compact { margin-block-start: 10px; }
-  @media (pointer: coarse) {
-    .request-head:not(.compact) :is(.kind, .method, .send, .stop, .url-layer) { min-block-size: 44px; }
-    .request-head:not(.compact) .url-layer { font-size: var(--fs-l); line-height: 42px; }
-  }
-  .name-row { flex-wrap: wrap; row-gap: 2px; }
-    .name-input { flex: 1 1 60%; max-width: none; }
+    .name-row { flex-wrap: wrap; row-gap: 2px; }
+    .name-row .grow { display: none; }
+    .name-input { flex: 1 1 0; max-width: none; }
     .where { order: 3; flex: 1 1 100%; }
   }
   @container (max-width: 510px) {
     .urlbar { flex-wrap: wrap; }
     .url-wrap { flex: 1 1 100%; order: 3; }
     .send { margin-inline-start: auto; padding: 0 12px; }
+    .kind { max-inline-size: 42%; }
+    .request-head:not(.compact) .method { inline-size: 90px; }
+  }
+  @media (max-width: 640px), (pointer: coarse) {
+    .request-head:not(.compact) :is(.name-input, button, .url-layer, select) { min-block-size: 44px; }
+    .request-head:not(.compact) :global(.icon-btn) { min-inline-size: 44px; }
+    .request-head:not(.compact) .url-layer { line-height: 42px; }
+    .request-head:not(.compact) { padding: 6px 12px 12px; gap: 6px; }
   }
 </style>

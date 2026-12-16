@@ -4,6 +4,7 @@
   // editor's inspector (a full-width sheet whose Done saves that step). The
   // graph itself — adding, deleting or connecting steps — is edited on a
   // larger screen.
+  import { announceShown } from '../../../lib/announce.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import type { WorkflowGraph, WorkflowTrigger } from '../../../lib/api/types';
   import { autoLayout } from './autoLayout';
@@ -24,12 +25,24 @@
     ...layout.layers.flatMap((l) => l.map((id) => ({ id, nested: l.length > 1 }))),
     ...layout.loose.map((id) => ({ id, nested: false })),
   ]);
+  let query = $state('');
+  const visible = $derived(rows.filter(({ id }) => {
+    const node = byId.get(id);
+    return !query.trim() || [node?.name, node?.kind, id].join(' ').toLowerCase().includes(query.toLowerCase().trim());
+  }));
 </script>
 
 <div class="po" data-testid="wf-phone-outline">
   <p class="po-note"><Icon name="layout" size={14} />The graph is edited on a larger screen. Tap a step to change its settings.</p>
+  {#if rows.length > 8}
+    <input class="input" dir="auto" type="search" aria-label="Find a step" placeholder="Find a step by name or type" bind:value={query} />
+    {#if !visible.length}
+      <span use:announceShown={'No matching steps'}>No matching steps</span>
+      <button type="button" class="btn" onclick={() => query = ''}>Clear search</button>
+    {/if}
+  {/if}
   <ol class="po-list">
-    {#each rows as r (r.id)}
+    {#each visible as r (r.id)}
       {@const n = byId.get(r.id)}
       {#if n}
         {@const isLoose = looseSet.has(r.id)}

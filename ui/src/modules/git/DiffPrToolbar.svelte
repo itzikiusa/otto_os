@@ -242,7 +242,7 @@
   .pr-toolbar {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px 8px;
     min-height: 30px;
     flex: none;
     position: sticky;
@@ -331,8 +331,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 18px;
-    height: 18px;
+    width: 24px;
+    height: 24px;
     border: none;
     border-radius: var(--radius-s);
     background: transparent;
@@ -374,6 +374,17 @@
   .pt-tog:focus-visible {
     outline: 2px solid var(--accent-text);
     outline-offset: 1px;
+  }
+
+  /* The PR between two sidebars can be narrower than a tablet. Let
+     search and view controls share a line below the scope and counts. */
+  @container (max-width: 780px) {
+    .pr-toolbar { flex-wrap: wrap; padding: 6px 10px; }
+    .pt-stats { flex: 1 1 60%; white-space: normal; font-size: var(--fs-s); }
+    .pt-search-wrap { flex: 1 1 180px; min-width: 0; }
+    .toolbar-search { min-width: 0; width: 100%; font-size: var(--fs-s); height: 30px; }
+    .pt-match { display: none; }
+    .pt-note, .pt-searchnote { white-space: normal; }
   }
 
   @media (max-width: 1024px) {

@@ -286,8 +286,9 @@
     background: var(--surface);
   }
   .scard.error {
-    border-color: var(--danger);
-    background: var(--danger-soft);
+    overflow-wrap: anywhere;
+    border-color: color-mix(in srgb, var(--danger) 32%, var(--border));
+    background: color-mix(in srgb, var(--danger-soft) 32%, var(--surface));
   }
   .scard.approval,
   .scard.question,

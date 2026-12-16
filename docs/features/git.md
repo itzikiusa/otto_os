@@ -52,9 +52,17 @@ and narrow screens, tap a commit to open the details sheet.
 
 - Choose the branch name above the graph to search branches, worktrees and
   repositories by several words. Use ↑/↓ and Enter to pick a result. A branch
-  result jumps to its history without checking it out.
+  result jumps to its history without checking it out. Select **HEAD** to
+  return to the checked-out commit. In the Branches filter, press ↓ to focus
+  the first result, then Enter to preview a branch. Esc clears the filter.
 - Select **Changes** above the commits to stage, review or commit. You can
   also use **More actions → Open changes** or a `#/git/<repo>/changes` link.
+  With three or more changes, press `/` in the file list to filter by path or
+  change type. Press ↓ to focus the first matching file. **Include shown**
+  adds matching files to the commit. Already included files stay included
+  even when filtered out. **Show all** or Esc in the field clears the filter.
+  Git may report an untracked directory as a single path ending in `/`.
+  **Entire folder** means the checkbox affects all its non-ignored files.
 - Choose a different starting view in **Customize view** to start in Changes
   or another destination.
 
@@ -459,7 +467,11 @@ always rides after `--`).
 ### Remotes
 
 **Remotes** in the repo header lists the repo's remotes (`git remote -v`) with
-**Add**, **Edit URL** and **Remove**. URLs are shown with any `user:password@`
+separate fetch and push destinations when they differ. **Test** checks the
+fetch URL before you add a remote. Editing the address clears the previous
+result. Use **Edit URL** to change the fetch address, **Edit push URL** to set
+a separate destination, **Rename** to change the name or **Remove** to remove
+the remote. URLs are shown with any `user:password@`
 userinfo stripped, and a new URL must be `https`/`http`/`ssh`/`git` or scp-like
 `user@host:path` (`git@host:owner/repo.git` — the user part is required). Removing a remote keeps every local branch. Push
 and checkout still address `origin` by name — re-pointing another remote does
@@ -769,7 +781,11 @@ in parallel too).
   current one, computed in your local clone (`range:<reviewed>..<head>`,
   fetched once when a commit is missing). After a force-push it works as long
   as the old head is still in your clone. **All commits** goes back.
-- **Review requested from you** (PR list → Filters) lists only the open PRs
+- Under PR search, use **Failing** and **Drafts** to narrow the loaded list.
+  Press ↓ from the search field to go to the first matching PR. Toggle a
+  filter again to remove it. A state such as `is:merged` in search overrides
+  the saved state and pauses the review queue while the search is active.
+- **To review** (also **Review requested from you** in Filters) lists only the open PRs
   that ask *your forge account* for a review — the forge's own filter, by
   stable user id (Bitbucket `reviewers.uuid`, GitLab `reviewer_id`; GitHub
   keeps the rows whose `requested_reviewers` name you, which GitHub empties

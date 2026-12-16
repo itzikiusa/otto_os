@@ -5,7 +5,6 @@
   // workflowsUi.prompt), so a half-written description is never lost.
   import { onDestroy, untrack } from 'svelte';
   import { focusOnMount } from '../../../lib/focusOnMount';
-  import Badge from '../../../lib/components/Badge.svelte';
   import Icon, { asIcon } from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
@@ -35,6 +34,7 @@
   let tplQuery = $state('');
   let tplCat = $state('All');
   let busy = $state(false);
+  let failure = $state<{ template: WorkflowTemplate; detail: string } | null>(null);
   let closed = false;
   let alive = true;
   onDestroy(() => { alive = false; });
@@ -68,9 +68,7 @@
     return 'Automation';
   }
   function stepCount(t: WorkflowTemplate): number {
-    const nodes = t.graph?.nodes ?? [];
-    const nonTrigger = nodes.filter((n) => !n.kind.endsWith('_trigger'));
-    return nonTrigger.length || nodes.length;
+    return t.graph?.nodes?.length ?? 0;
   }
   const categories = $derived.by(() => {
     const set = new Set<string>(['All']);
@@ -113,65 +111,87 @@
   const record = () => { cancel(); void recorder.start(); };
   const review = () => { cancel(); void recorder.openReview(); };
   const investigations = () => { cancel(); void openInvestigations(); };
-  const generate = () => void done(workflowsUi.generate(workspaceId), false);
+  function generate(): void {
+    if (!busy && workflowsUi.prompt.trim()) void done(workflowsUi.generate(workspaceId), false);
+  }
   const blank = () => void done(createBlankWorkflow(workspaceId));
-  const fromTemplate = (t: WorkflowTemplate) => void done(
-    api.post<Workflow>(`/workspaces/${workspaceId}/workflows/from-template`, { template_id: t.id }).then(
+  function fromTemplate(t: WorkflowTemplate): void {
+    if (busy) return;
+    failure = null;
+    void done(api.post<Workflow>(`/workspaces/${workspaceId}/workflows/from-template`, { template_id: t.id }).then(
       (wf) => {
-        if (!closed && alive) toasts.success(`Created “${wf.name}”`, 'Ready to run.');
+        if (!closed && alive) toasts.success(`Created “${wf.name}”`, 'Review the steps before running.');
         return wf;
       },
-      (e) => { toastError('Couldn’t create the workflow from the template', e); return null; },
-    ),
-  );
+      (e) => {
+        if (closed || !alive) toastError('Couldn’t create the workflow from the template', e);
+        else failure = { template: t, detail: loadErrorText(e) };
+        return null;
+      },
+    ));
+  }
 </script>
 
-<Modal title={templatesOnly ? 'Workflow templates' : 'New workflow'} width={640} onclose={cancel} dismissable={!workflowsUi.generating}>
+<Modal title={templatesOnly ? 'Workflow templates' : 'New workflow'} width={700} height={730} onclose={cancel} dismissable={!workflowsUi.generating}>
   <div class="nw" data-testid="wf-new-workflow">
     {#if !templatesOnly}
-    <label for="wf-prompt">Describe the flow</label>
-    <textarea dir="auto" id="wf-prompt" rows="4" use:focusOnMount bind:value={workflowsUi.prompt}
-      placeholder="e.g. Ask an agent to summarize the repo, then POST the summary to our webhook."
-      onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) generate(); }}></textarea>
+      <div class="paths">
+        <button type="button" class="btn ghost" disabled={busy} onclick={blank}><Icon name="plus" size={13} /> Start blank</button>
+        {#if recorded}
+          <button type="button" class="btn ghost" disabled={busy} onclick={review} data-testid="wf-rec-open-draft"><Icon name="note" size={13} /> Review recorded draft</button>
+        {:else}
+          <button type="button" class="btn ghost" disabled={busy || recorder.active} onclick={record} data-testid="wf-rec-start"
+            title={recorder.active ? 'A recording is already on' : 'Record named actions you take, then review them as a workflow'}><Icon name="dot" size={13} /> Record steps…</button>
+        {/if}
+        <button type="button" class="btn ghost" disabled={busy} onclick={investigations} data-testid="wf-inv-open"
+          title="Saved investigations: evidence, hypotheses and a reviewed handoff"><Icon name="search" size={13} /> Investigations…</button>
+      </div>
+      <label for="wf-prompt">Describe the workflow</label>
+      <textarea dir="auto" id="wf-prompt" rows="3" use:focusOnMount bind:value={workflowsUi.prompt} disabled={busy}
+        placeholder="Summarize changes since the last release and draft a Slack update for review."
+        onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); generate(); } }}></textarea>
+      <div class="generate">
+        <span class="ts">An agent drafts the steps. You decide when to run them.</span>
+        <button type="button" class="btn primary" disabled={busy || workflowsUi.generating || !workflowsUi.prompt.trim()}
+          title={workflowsUi.prompt.trim() ? 'Generate the workflow (⌘↵)' : 'Describe the flow first'} onclick={generate}>
+          {#if workflowsUi.generating}<span class="spinner" style="--spinner-size: 11px" aria-hidden="true"></span> Building…{:else}<Icon name="zap" size={13} /> Generate workflow{/if}
+        </button>
+      </div>
     {/if}
     <div class="tpl-head">
-      {#if !templatesOnly}<h3>Or start from a template</h3>{/if}
+      {#if !templatesOnly}<h3>Create from a template</h3>{/if}
       {#if templates.length > 2}
-        <input
-          type="search"
-          dir="auto"
-          class="tpl-search"
-          placeholder="Filter templates…"
-          aria-label="Filter templates"
-          bind:value={tplQuery}
-          onkeydown={(e) => { if (e.key === 'Escape' && tplQuery) { e.stopPropagation(); tplQuery = ''; } }}
-        />
+        <input type="search" dir="auto" class="input tpl-search" placeholder="Find a template"
+          aria-label="Filter templates" bind:value={tplQuery}
+          onkeydown={(e) => { if (e.key === 'Escape' && tplQuery) { e.stopPropagation(); tplQuery = ''; } }} />
+      {/if}
+      {#if categories.length > 2}
+        <select class="input tpl-cat" aria-label="Template category" bind:value={tplCat}>
+          {#each categories as cat (cat)}
+            <option value={cat}>{cat === 'All' ? 'All categories' : cat}</option>
+          {/each}
+        </select>
       {/if}
     </div>
     <LoadState what="workflow templates" variant="compact" loading={tplLoading} error={tplError} empty={templates.length === 0} onretry={() => tplRetry++}>
       {#snippet emptyView()}
         <p class="ts">No workflow templates available yet.</p>
       {/snippet}
-      {#if categories.length > 2}
-        <div class="tpl-cats" role="group" aria-label="Template categories">
-          {#each categories as cat (cat)}
-            <button type="button" class="chip" aria-pressed={tplCat === cat} onclick={() => (tplCat = cat)}>{cat}</button>
-          {/each}
-        </div>
-      {/if}
       {#if filteredTemplates.length}
         <div class="tpls">
           {#each filteredTemplates as t (t.id)}
-            <button type="button" class="tpl" disabled={busy} title={t.description} onclick={() => fromTemplate(t)}>
+            <button type="button" class="tpl" disabled={busy} aria-label="Create from {t.name}, {plural(stepCount(t), 'step')}" title="Create from {t.name}" onclick={() => fromTemplate(t)}>
               <span class="ic"><Icon name={asIcon(t.icon, 'box')} size={14} /></span>
               <span class="tb">
-                <span class="tn-row">
-                  <span class="tn">{t.name}</span>
-                  <Badge label={plural(stepCount(t), 'step')} />
-                </span>
+                <span class="tn" dir="auto">{t.name}</span>
                 {#if t.description}<span class="ts">{t.description}</span>{/if}
               </span>
+              <span class="steps ts">{plural(stepCount(t), 'step')}</span>
+              <Icon name="chevronRight" size={13} />
             </button>
+            {#if failure?.template.id === t.id}
+              <LoadState what="template" variant="compact" errorTitle="Couldn’t create workflow" error={failure.detail} empty onretry={() => fromTemplate(t)} />
+            {/if}
           {/each}
         </div>
       {:else}
@@ -184,126 +204,41 @@
       {/if}
     </LoadState>
   </div>
-  {#snippet footer()}
-    {#if !templatesOnly}<button type="button" class="btn ghost" disabled={busy} onclick={blank}><Icon name="plus" size={13} /> Start blank</button>{/if}
-    {#if !templatesOnly}
-      {#if recorded}
-        <button type="button" class="btn ghost" disabled={busy} onclick={review} data-testid="wf-rec-open-draft"><Icon name="note" size={13} /> Review recorded draft</button>
-      {:else}
-        <button type="button" class="btn ghost" disabled={busy || recorder.active} onclick={record} data-testid="wf-rec-start"
-          title={recorder.active ? 'A recording is already on' : 'Record named actions you take, then review them as a workflow'}><Icon name="dot" size={13} /> Record steps…</button>
-      {/if}
-      <button type="button" class="btn ghost" disabled={busy} onclick={investigations} data-testid="wf-inv-open"
-        title="Saved investigations: evidence, hypotheses and a reviewed handoff"><Icon name="search" size={13} /> Investigations…</button>
-    {/if}
-    <span class="grow"></span>
-    <button type="button" class="btn" onclick={cancel}>Cancel</button>
-    {#if !templatesOnly}<button type="button" class="btn primary" disabled={busy || workflowsUi.generating || !workflowsUi.prompt.trim()}
-      title={workflowsUi.prompt.trim() ? 'Generate the workflow (⌘↵)' : 'Describe the flow first'} onclick={generate}>
-      {#if workflowsUi.generating}<span class="spinner" style="--spinner-size: 11px" aria-hidden="true"></span> Building…{:else}<Icon name="zap" size={13} /> Generate{/if}
-    </button>{/if}
-  {/snippet}
 </Modal>
 
 <style>
-  .nw {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-3);
-  }
-  label,
-  h3 {
-    margin: 0;
-    font-size: var(--fs-m);
-    font-weight: 600;
-  }
-  h3 {
-    margin-block-start: var(--sp-5);
-  }
-  textarea {
-    inline-size: 100%;
-    padding: 6px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-m);
-    resize: vertical;
-  }
-  .tpls {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-    gap: var(--sp-3);
-  }
-  .tpl {
-    display: flex;
-    gap: var(--sp-4);
-    align-items: flex-start;
-    min-block-size: 44px;
-    padding: var(--sp-4);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    color: var(--text);
-    text-align: start;
-    cursor: pointer;
-  }
-  .tpl:hover:not(:disabled) {
-    border-color: var(--border-strong);
-    background: var(--surface-2);
-  }
-  .ic {
-    flex: none;
-    color: var(--text-dim);
-  }
+  .nw { display: flex; flex-direction: column; gap: var(--sp-4); }
+  .paths, .generate, .tpl-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+  .paths { padding-block-end: var(--sp-4); border-block-end: 1px solid var(--separator); }
+  .generate { justify-content: space-between; }
   .tpl-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-3);
-    margin-block-start: var(--sp-4);
+    position: sticky; inset-block-start: 0; padding-block: var(--sp-5) var(--sp-3);
+    border-block-start: 1px solid var(--separator); background: var(--surface); z-index: var(--z-sticky);
   }
-  .tpl-head h3 {
-    margin: 0;
+  label, h3 { margin: 0; font-size: var(--fs-m); font-weight: 600; }
+  h3 { margin-inline-end: auto; }
+  textarea {
+    inline-size: 100%; padding: var(--sp-4);
+    border: 1px solid var(--border-strong); border-radius: var(--radius-m);
+    background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-m); resize: vertical;
   }
-  .tpl-search {
-    inline-size: 180px;
-    padding: 4px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-s);
+  .tpl-search { inline-size: min(200px, 100%); }
+  .tpl-cat { inline-size: auto; max-inline-size: 100%; }
+  .tpl {
+    display: flex; gap: var(--sp-4); align-items: center; inline-size: 100%; min-block-size: 44px;
+    padding: var(--sp-4); scroll-margin-block-start: 96px;
+    border: 0; border-block-end: 1px solid var(--separator); background: transparent;
+    color: var(--text-dim); text-align: start; cursor: pointer;
   }
-  .tpl-cats {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-1);
-  }
-  .tn-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-2);
-  }
-  .tb {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    flex: 1;
-    min-inline-size: 0;
-  }
-  .tn {
-    font-size: var(--fs-m);
-    font-weight: 600;
-  }
-  .ts {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .grow {
-    flex: 1;
+  .tpl:hover:not(:disabled) { background: var(--hover); color: var(--accent-text); }
+  .ic { flex: none; align-self: flex-start; }
+  .tb { display: flex; flex-direction: column; gap: var(--sp-2); flex: 1; min-inline-size: 0; }
+  .tn { font-size: var(--fs-m); font-weight: 600; color: var(--text); }
+  .ts { font-size: var(--fs-s); line-height: 1.45; color: var(--text-dim); overflow-wrap: anywhere; }
+  .steps { min-inline-size: 56px; white-space: nowrap; text-align: end; }
+  @media (max-width: 640px), (max-height: 580px) {
+    .tpl-head { position: static; }
+    .tpl {padding-inline: 0; }
+    .ic { display: none; }
   }
 </style>

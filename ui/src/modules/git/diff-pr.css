@@ -62,16 +62,25 @@
 /* The PR file list reads as a tight list, not spaced cards. A jump to a file
    lands its header below the pinned toolbar (DiffPrToolbar sets the height). */
 .diff-root.pr .drow-file {
-  padding-top: 6px;
+  padding-top: 0;
   scroll-margin-top: var(--pr-toolbar-h, 0px);
 }
+.diff-root.pr .drow-file .dfile-headrow {
+  border: none;
+  border-block-end: 1px solid var(--separator);
+  border-radius: 0;
+  background: var(--surface);
+  min-block-size: 34px;
+}
+.diff-root.pr .drow-file .dfile-head { background: transparent; }
+.diff-root.pr .drow-file .dfile-name { color: var(--text); font-size: var(--fs-s); }
+.diff-root.pr .drow-file.open .dfile-headrow { background: var(--surface-2); }
+.diff-root.pr .drow-file .dfile-head:hover { background: var(--hover); }
+.diff-root.pr .drow-file .dfile-head:focus-visible { outline-offset: -2px; }
 /* The comment composer, revealed on focus (diff-dom.ts), lands below the
    pinned toolbar too. */
 .diff-root.pr .composer {
   scroll-margin-block: calc(var(--pr-toolbar-h, 0px) + 8px) 8px;
-}
-.diff-root.pr .drow-file.first {
-  padding-top: 0;
 }
 
 /* Wrap off (desktop only — ≤1024 always wraps): each hunk block scrolls
