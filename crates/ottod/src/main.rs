@@ -441,6 +441,19 @@ async fn run(cfg: Config) -> Result<(), String> {
     };
     let BuiltCtx { ctx, root_user_id } = built?;
     boot.mark("modules");
+    // Building the route table is CPU-only. Overlap it with session recovery
+    // and supervisor setup, but keep every listener behind the recovery fence.
+    let router_build = tokio::task::spawn_blocking({
+        let ctx = ctx.clone();
+        move || {
+            let (api_extras, root_extras) = module_routers(&ctx);
+            #[cfg(feature = "embed-ui")]
+            let assets: Option<otto_server::spa::AssetLoader> = Some(ui_assets::load);
+            #[cfg(not(feature = "embed-ui"))]
+            let assets = None;
+            build_router_with_assets(ctx, api_extras, root_extras, assets)
+        }
+    });
     // Session restore (respawns, holder adoption) is skipped on a stop:
     // holders keep running and the next start adopts them.
     let mut early_stop = stop_requested("modules");
@@ -504,8 +517,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     // running jobs are handled separately by engine/session teardown.
     let background_stop = background.stop_on(otto_server::shutdown::cancelled());
 
-    // Kept past `build_router` (which takes the ctx) for the listeners and
-    // the teardown.
+    // Retain only the handles used by the listeners and teardown.
     let pool = ctx.pool.clone();
     let manager = Arc::clone(&ctx.manager);
     let plugins = Arc::clone(&ctx.plugins);
@@ -519,12 +531,10 @@ async fn run(cfg: Config) -> Result<(), String> {
     let agent_runtime = ctx.agent_runtime.clone();
     // …and Otto-managed embedded container runtimes (kiri daemon).
     let containers = Arc::clone(&ctx.containers);
-    let (api_extras, root_extras) = module_routers(&ctx);
-    #[cfg(feature = "embed-ui")]
-    let assets: Option<otto_server::spa::AssetLoader> = Some(ui_assets::load);
-    #[cfg(not(feature = "embed-ui"))]
-    let assets = None;
-    let router = build_router_with_assets(ctx, api_extras, root_extras, assets);
+    drop(ctx);
+    let router = router_build
+        .await
+        .map_err(|e| format!("build HTTP router: {e}"))?;
 
     // (Bound at the very top of `run` — the single-instance lock.)
     tracing::info!("listening on http://127.0.0.1:{}", cfg.port);

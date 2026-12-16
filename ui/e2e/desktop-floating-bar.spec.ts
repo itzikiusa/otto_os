@@ -199,12 +199,19 @@ test('a focused terminal keeps its keys; the bar docks into the status bar', asy
   });
 
   // The docked chip sits inside the status bar, over no content.
-  const chip = bar(page).getByRole('button', { name: 'Ask Otto', exact: true });
+  const chip = page.locator('.statusbar').getByRole('button', { name: 'Ask Otto', exact: true });
   const chipBox = await chip.boundingBox();
   const status = await page.locator('.statusbar').boundingBox();
   expect(chipBox && status).toBeTruthy();
   expect(chipBox!.y).toBeGreaterThanOrEqual(status!.y - 1);
   expect(chipBox!.y + chipBox!.height).toBeLessThanOrEqual(status!.y + status!.height + 1);
+
+  // Rectangles alone missed an overflow clip that made the chip inert.
+  await chip.click();
+  await expect(input(page)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await term.click();
+  await expect(chip).toBeVisible();
 
   // ⌘K still reaches the bar from the terminal.
   await page.keyboard.press('Meta+k');

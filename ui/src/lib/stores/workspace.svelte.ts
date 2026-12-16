@@ -554,7 +554,7 @@ class WorkspaceStore {
     const scratchReq = prefetched?.scratch ?? api.get<Workspace>(`/workspaces/${SCRATCH_WORKSPACE_ID}`).catch(() => null);
     const bootQ = shownListQuery(this.extraSources.keys());
     const boot = saved && saved !== SCRATCH_WORKSPACE_ID
-      ? (prefetched?.saved === saved && !bootQ && prefetched.ownSessions && prefetched.scratchSessions
+      ? (prefetched?.saved === saved && prefetched.sessionQuery === bootQ && prefetched.ownSessions && prefetched.scratchSessions
           ? { key: `${token}|${saved}|${bootQ}`, own: prefetched.ownSessions, scratch: prefetched.scratchSessions, updates: new Map() }
           : this.startBootSessions(token, saved))
       : null;

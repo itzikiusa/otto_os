@@ -47,7 +47,14 @@ app_pid() {
 }
 # wait_gone <pid> <secs>
 wait_gone() {
-    n=0
+    # A normal quit finishes quickly. Split the first half-second into
+    # shorter polls without shortening the grace period for a busy app.
+    [ "$2" -gt 0 ] || ! kill -0 "$1" 2>/dev/null || return 1
+    for delay in 0.025 0.05 0.1 0.125 0.2; do
+        kill -0 "$1" 2>/dev/null || return 0
+        sleep "$delay"
+    done
+    n=1
     while kill -0 "$1" 2>/dev/null; do
         [ "$n" -ge $(( $2 * 2 )) ] && return 1
         sleep 0.5; n=$((n + 1))

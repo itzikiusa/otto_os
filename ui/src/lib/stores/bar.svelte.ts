@@ -27,6 +27,8 @@ class BarStore {
   pref: BarPref = $state(parseBarPref(lsGet(PREF_KEY)));
   /** An in-app bar is mounted and takes ⌘K (desktop width, not hidden). */
   mounted = $state(false);
+  /** Reserve space for the dock button in the actual status bar. */
+  dock = $state<'read' | 'unread' | null>(null);
   /** Bumped by ⌘K; the mounted bar toggles focus on change. */
   focusTick = $state(0);
   /** px the toast stack rises to clear the in-app bar (Toasts.svelte scopes

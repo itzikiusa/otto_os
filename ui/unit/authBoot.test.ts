@@ -99,7 +99,7 @@ test('a stalled /meta on an in-place re-boot keeps the running shell up (S13-304
 
 /** A two-layer token model like `api/client`: a SHARED sign-in token
  *  (localStorage) under a per-tab impersonation overlay (sessionStorage). */
-function impHarness(api: Record<string, unknown>) {
+function impHarness(api: Record<string, unknown>, globals: Record<string, unknown> = {}) {
   const ss = new Map<string, string>();
   const lsRemoved: string[] = [];
   const shared = { token: 'admin' as string | null, writes: [] as (string | null)[] };
@@ -116,7 +116,7 @@ function impHarness(api: Record<string, unknown>) {
       lsGet: () => null, lsSet() {}, lsRemove: (k: string) => void lsRemoved.push(k),
       ssGet: (k: string) => ss.get(k) ?? null, ssSet: (k: string, v: string) => void ss.set(k, v), ssRemove: (k: string) => void ss.delete(k),
     },
-  });
+  }, globals);
   return { auth: mod.auth, impersonationStartedMs: mod.impersonationStartedMs as () => number | null, ss, lsRemoved, shared, tab };
 }
 
@@ -288,3 +288,24 @@ test('forced boot(true, true) aborts a stalled cold /meta and attaches immediate
   assert.equal(metaCalls, 2, 'immediately retried against the healthy daemon');
   assert.equal(auth.phase, 'ready');
 });
+
+for (const stalled of ['/auth/me', '/auth/capabilities']) {
+  test(`a stalled ${stalled} is bounded even when /meta responds and the HTTP adapter ignores cancellation`, async () => {
+    let slow = true;
+    const h = impHarness({
+      get: async (path: string) => {
+        if (path === stalled && slow) return new Promise(() => {});
+        return path === '/auth/me' ? me('admin') : { capabilities: {} };
+      },
+    }, { setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms === 5_000 ? 5 : ms) });
+    await h.auth.boot();
+    assert.equal(h.auth.phase, stalled === '/auth/me' ? 'offline' : 'ready');
+    assert.equal(h.auth.capabilitiesError, stalled === '/auth/capabilities');
+    assert.deepEqual(h.shared.writes, []);
+    slow = false;
+    await h.auth.boot(true);
+    assert.equal(h.auth.phase, 'ready');
+    assert.equal(h.auth.me.id, 'admin');
+    assert.equal(h.auth.capabilitiesError, false);
+  });
+}

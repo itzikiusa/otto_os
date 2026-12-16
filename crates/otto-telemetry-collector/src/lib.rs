@@ -317,7 +317,8 @@ pub struct TelemetryService {
     /// Pause after a failed export ([`FLUSH_BACKOFF`]); tests shorten it so a
     /// recovery path is not a fixed minute of waiting.
     flush_backoff: Mutex<Duration>,
-    http: reqwest::Client,
+    // Skip system certificate setup at boot, especially when telemetry is off.
+    http: std::sync::LazyLock<reqwest::Client>,
 }
 impl TelemetryService {
     pub async fn start(
@@ -395,11 +396,13 @@ impl TelemetryService {
             #[cfg(test)]
             sample_publish_hook: Mutex::new(None),
             flush_backoff: Mutex::new(FLUSH_BACKOFF),
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .expect("local telemetry HTTP client"),
+            http: std::sync::LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .expect("local telemetry HTTP client")
+            }),
         });
         if schedule_changed {
             let _lock = service.analysis_lock.lock().await;

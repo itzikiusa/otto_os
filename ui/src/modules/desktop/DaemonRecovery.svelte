@@ -1,30 +1,13 @@
 <script lang="ts">
   // Local desktop recovery controls are needed only while ottod is unavailable.
   // The host continues to own the supervisor subscription and reconnect loop.
-  import { onMount, type Snippet } from 'svelte';
-  import { announce, announceShown } from '../../lib/announce.svelte';
+  import { type Snippet } from 'svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import { daemonOrigin } from '../../lib/api/client';
-  import { auth } from '../../lib/stores/auth.svelte';
   import { daemonSupervisor, installFailed, offlineDetail, supervisorErrorText, type DaemonReport } from './daemonState';
 
-  let { daemonReport = $bindable(), children }: { daemonReport: DaemonReport | null; children: Snippet } = $props();
+  let { daemonReport, children, onretry }: { daemonReport: DaemonReport | null; children: Snippet; onretry: () => Promise<void> } = $props();
   const daemonDetail = $derived(offlineDetail(daemonReport));
-
-  // The first ~15 s offline is a normal first launch ("starting…"); past that
-  // the daemon is probably not coming up on its own, so say so and point at
-  // the log instead of promising a start forever.
-  const OFFLINE_GIVE_UP_MS = 15_000;
-  let offlineLong = $state(false);
-  onMount(() => {
-    // The boot lines below are inserted with their text, which VoiceOver
-    // doesn't read: speak each edge through the announcer instead.
-    announce('Starting the Otto daemon…');
-    const t = setTimeout(() => {
-      offlineLong = true;
-      announce(`Otto can’t reach the daemon at ${daemonOrigin()}. Check the daemon log, then retry.`, { assertive: true });
-    }, OFFLINE_GIVE_UP_MS);
-    return () => clearTimeout(t);
-  });
 
   // Restart replaces a live but wedged daemon (`launchctl kickstart -k`; a
   // reinstall when the job isn't loaded) — the case quitting and reopening
@@ -39,9 +22,7 @@
     try {
       if (kind === 'restart') await daemonSupervisor.restart();
       else await daemonSupervisor.reinstall();
-      // The old diagnosis no longer applies; a new one arrives as an event.
-      daemonReport = null;
-      await auth.boot(true);
+      await onretry();
     } catch (e) {
       const detail = supervisorErrorText(e);
       daemonActionError = `${kind === 'restart' ? 'Restart' : 'Reinstall'} failed: ${detail}`;
@@ -51,16 +32,12 @@
   }
 </script>
 
-{#if offlineLong}
-  <div class="boot-sub">Otto can’t reach the daemon at <bdi dir="ltr">{daemonOrigin()}</bdi>.</div>
-  <div class="boot-hint">
-    Check the daemon log at <span class="mono">~/Library/Logs/Otto/ottod.log.YYYY-MM-DD</span>, then retry. Otto keeps trying in the background.
-  </div>
-{:else}
-  <div class="boot-sub">
-    Starting the Otto daemon — first launch can take a few seconds…
-  </div>
-{/if}
+<div class="boot-sub" use:announceShown={{ text: 'Otto can’t reach its background service. Check the daemon log, then retry.', assertive: true }}>
+  Otto can’t reach the daemon at <bdi dir="ltr">{daemonOrigin()}</bdi>.
+</div>
+<div class="boot-hint">
+  Check the daemon log at <span class="mono">~/Library/Logs/Otto/ottod.log.YYYY-MM-DD</span>, then retry. Otto keeps trying in the background.
+</div>
 {#if daemonDetail}
   <div class="boot-hint mono">{daemonDetail}</div>
 {/if}
@@ -89,7 +66,8 @@
     overflow-wrap: anywhere;
   }
   .boot-hint {
-    max-width: 420px;
+    max-width: min(100%, 420px);
+    overflow-wrap: anywhere;
     padding-inline: 24px;
     text-align: center;
     font-size: var(--fs-s);
