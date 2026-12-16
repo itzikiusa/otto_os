@@ -7,6 +7,14 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.1
 
+#### 0.8.1-rc.2
+
+- **Git** lets you preview a branch without switching, jump back to HEAD, filter changed files and see what a commit will include. Find draft pull requests or failing checks directly from the queue.
+- **Workflows** makes it easier to find a workflow by name or step, investigate failed runs and return to the same place in a filtered list.
+- **Usage** connects daily peaks to the models behind them. Search sessions, compare costs, keep an eye on plan limits and export the current breakdown.
+- **API** lets you find requests by folder, method or URL, switch between open requests and inspect responses. Changing the active environment keeps unsaved edits with the original environment.
+- **Startup and updates** open pages as soon as the new daemon is ready. Otto retries interrupted reads and keeps an open editor in place during a daemon restart.
+
 #### 0.8.1-rc.1
 
 - **Connections** now has a sortable library, separate Pinned and Recent views, exact environment filters and a searchable list of open sessions. Find unsaved drafts even when their profiles are filtered out.
