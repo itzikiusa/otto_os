@@ -318,7 +318,7 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
         "git" | "repos" | "pr-review-comments" | "reviews" | "findings" => match p {
             "/git/repos" | "/git/repos/directory" | "/git/repos/resolve" => Require(Git, View),
             _ if p.starts_with("/pr-review-comments/") => Require(Git, Edit),
-            "/git/accounts" => Require(Git, rw),
+            "/git/accounts" | "/git/focus/prs" => Require(Git, rw),
             _ if p.starts_with("/git/accounts/")
                 || p.starts_with("/repos/")
                 || p.starts_with("/reviews/")
