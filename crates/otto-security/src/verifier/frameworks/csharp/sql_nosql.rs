@@ -488,11 +488,13 @@ fn match_cs_nosql(
         }
         _ => {}
     }
-    if is_ctor_of(func_txt, m, &["BsonDocument"]) && raw0.contains("$where") {
+    if is_ctor_of(func_txt, m, &["BsonDocument"])
+        && (raw0.contains("$where") || raw0.contains("$function") || raw0.contains("$accumulator"))
+    {
         return hit(
-            "CWE-94",
+            "CWE-943",
             "otto.verifier.csharp.mongodb-where-injection",
-            "Tainted JavaScript reaches a MongoDB $where filter.",
+            "Tainted JavaScript reaches a MongoDB $where/$function filter.",
             SinkArgScope::Index(1),
         );
     }

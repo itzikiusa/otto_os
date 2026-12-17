@@ -300,10 +300,10 @@ fn mongo_sink(m: &str, raw: &str, rule: &'static str) -> Option<FrameworkSinkHit
         || (m == "aggregate" && (raw.contains("$function") || raw.contains("$accumulator")));
     if m == "$where" || js_operator {
         return hit(
-            "CWE-94",
-            CWE_MASK_CODE,
+            "CWE-943",
+            MASK_NONE,
             rule,
-            "Tainted JavaScript reaches MongoDB server-side evaluation.",
+            "Tainted JavaScript reaches MongoDB server-side query evaluation ($where / $function / $accumulator).",
             SinkArgScope::Index(0),
         );
     }

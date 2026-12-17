@@ -302,6 +302,8 @@ const SINK_TOKENS: &[&str] = &[
     "redisCommand",
     "redisAppendCommand",
     "bson_new_from_json",
+    "BCON_NEW",
+    "bcon_new",
     "mongoc_collection_find",
     "ldap_search",
     "xmlRead",

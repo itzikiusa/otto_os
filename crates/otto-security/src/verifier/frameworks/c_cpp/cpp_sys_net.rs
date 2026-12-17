@@ -10,8 +10,8 @@ use crate::verifier::eval::AbstractValue;
 use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
 use super::helpers::{
-    any_arg_from_has, arg_count, arg_has, hit, is_request_ident, last_seg, lower_has,
-    strip_template,
+    any_arg_from_has, arg_count, arg_has, hit, is_fixed_host_c_url, is_request_ident, last_seg,
+    lower_has, strip_template,
 };
 
 /// Dispatcher for C++ process, filesystem, network, XML/YAML, crypto, scripting, and tool sinks.
@@ -202,7 +202,7 @@ fn match_cpp_net_xml_crypto(
     let n = arg_count(args, raw_args);
 
     // Network SSRF & TLS verification
-    if f == "QNetworkRequest" && n >= 1 {
+    if f == "QNetworkRequest" && n >= 1 && !is_fixed_host_c_url(raw_args.first()) {
         return hit(
             "CWE-918",
             SSRF,
@@ -213,6 +213,7 @@ fn match_cpp_net_xml_crypto(
     if m == "setUrl"
         && (is_request_ident(seg) || lower_has(seg, &["request", "ws", "websocket"]))
         && n >= 1
+        && !is_fixed_host_c_url(raw_args.first())
     {
         return hit(
             "CWE-918",
@@ -234,6 +235,7 @@ fn match_cpp_net_xml_crypto(
                 | "GetAsync"
                 | "PostAsync"
         )
+        && !is_fixed_host_c_url(raw_args.first())
     {
         return hit(
             "CWE-918",
@@ -242,7 +244,10 @@ fn match_cpp_net_xml_crypto(
             SinkArgScope::All,
         );
     }
-    if matches!(f, "curlpp::options::Url" | "curlpp::options::Proxy") && n >= 1 {
+    if matches!(f, "curlpp::options::Url" | "curlpp::options::Proxy")
+        && n >= 1
+        && !is_fixed_host_c_url(raw_args.first())
+    {
         return hit(
             "CWE-918",
             SSRF,

@@ -2586,4 +2586,10 @@ fn prefilter_matches_extended_sinks_and_unconditionals() {
     ] {
         assert!(might_contain_framework_sink(snippet), "{snippet}");
     }
+    // Cross-language consistency: MongoDB `$where` emits CWE-943 with mask == 0 (never refutable by HTML/SQL sanitizers)
+    let where_ctor =
+        match_framework_constructor_sink("BasicDBObject", &[ConstStr("$where".into()), Tainted])
+            .unwrap();
+    assert_eq!(where_ctor.cwe, "CWE-943");
+    assert_eq!(where_ctor.mask, 0);
 }

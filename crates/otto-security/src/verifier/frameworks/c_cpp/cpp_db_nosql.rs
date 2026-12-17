@@ -283,10 +283,10 @@ fn match_cpp_nosql_cloud(
             "Tainted JSON parsed into a mongocxx query document.",
             SinkArgScope::Index(0),
         ),
-        "kvp" if arg_has(args, raw_args, 0, &["$where"]) => hit(
-            "CWE-94",
+        "kvp" if arg_has(args, raw_args, 0, &["$where", "$function", "$accumulator"]) => hit(
+            "CWE-943",
             "otto.verifier.cpp.mongodb-where-injection",
-            "Tainted JavaScript reaches a mongocxx $where filter.",
+            "Tainted JavaScript reaches a mongocxx $where/$function filter.",
             SinkArgScope::Index(1),
         ),
         // redis-plus-plus

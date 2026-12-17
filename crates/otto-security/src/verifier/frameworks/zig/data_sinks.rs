@@ -156,6 +156,19 @@ pub(super) fn match_data_sink(
             Sel::Index(0),
             true,
         ),
+        "BCON_NEW" | "bcon_new"
+            if site.args.iter().any(|a| {
+                a.contains("$where") || a.contains("$function") || a.contains("$accumulator")
+            }) =>
+        {
+            mk(
+                "CWE-943",
+                NOSQL,
+                "Tainted JavaScript reaches a MongoDB $where/$function filter via BCON_NEW.",
+                Sel::All,
+                true,
+            )
+        }
         "mongoc_collection_find" => mk(
             "CWE-943",
             NOSQL,

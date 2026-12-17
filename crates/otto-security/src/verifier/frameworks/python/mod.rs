@@ -297,8 +297,8 @@ pub(super) const NOSQL: Sink = Sink {
         "Tainted input reaches a NoSQL/graph/search query or raw command (Cypher, AQL, N1QL, PartiQL, Lucene, Redis).",
 };
 pub(super) const MONGO_JS: Sink = Sink {
-    cwe: "CWE-94",
-    mask: CWE_MASK_CODE,
+    cwe: "CWE-943",
+    mask: CWE_MASK_NOSQL,
     rule_id: "otto.verifier.python.nosql-js-injection",
     message: "Tainted input reaches MongoDB server-side JavaScript ($where / $function / Code).",
 };

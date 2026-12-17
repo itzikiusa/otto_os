@@ -255,6 +255,35 @@ pub(super) fn is_pqxx_tx_receiver(recv_seg: &str) -> bool {
         || l.contains("conn")
 }
 
+/// True when a C/C++ URL expression starts with a compile-time-constant `http://host/` or
+/// `https://host/` prefix (including `cpr::Url{"https://host/..."}` and `QUrl("https://host/...")`)
+/// so dynamic path/query segments appended after `/` cannot redirect the target host (not SSRF).
+pub(super) fn is_fixed_host_c_url(raw: Option<&&str>) -> bool {
+    let Some(r) = raw else {
+        return false;
+    };
+    let mut t = r.trim();
+    for wrapper in ["cpr::Url{", "cpr::Url(", "QUrl(", "std::string("] {
+        if let Some(inner) = t.strip_prefix(wrapper) {
+            t = inner.trim_start();
+        }
+    }
+    let Some(after_quote) = t.strip_prefix('"') else {
+        return false;
+    };
+    let rest = after_quote
+        .strip_prefix("https://")
+        .or_else(|| after_quote.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some(slash) = rest.find('/') else {
+        return false;
+    };
+    let host = &rest[..slash];
+    !host.is_empty() && !host.contains(['%', '"', '+', '@', ' ', '\t', '{', '}'])
+}
+
 pub(super) fn hit(
     cwe: &'static str,
     rule_id: &'static str,

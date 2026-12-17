@@ -65,11 +65,16 @@ fn match_rust_nosql_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Fram
             | "find_one_and_delete"
     );
     if mongo_op {
-        let at = args_txt.iter().position(|a| a.contains("\"$where\""))?;
-        return Some(code(
-            Index(at),
-            "Tainted JavaScript reaches a MongoDB $where filter.",
-        ));
+        if let Some(at) = args_txt.iter().position(|a| {
+            a.contains("\"$where\"")
+                || a.contains("\"$function\"")
+                || a.contains("\"$accumulator\"")
+        }) {
+            return Some(nosqli(
+                Index(at),
+                "Tainted JavaScript reaches a MongoDB $where/$function filter.",
+            ));
+        }
     }
     let (recv, _) = split_callee(f);
     let lower_recv = recv.to_ascii_lowercase();

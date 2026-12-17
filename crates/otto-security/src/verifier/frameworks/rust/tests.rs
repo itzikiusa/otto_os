@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use crate::verifier::eval::{
-    CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF, CWE_MASK_LDAPI,
-    CWE_MASK_PATH, CWE_MASK_SQLI, CWE_MASK_XSS,
+    CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CRLF, CWE_MASK_LDAPI, CWE_MASK_PATH,
+    CWE_MASK_SQLI, CWE_MASK_XSS,
 };
 use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
@@ -569,7 +569,18 @@ fn mongo_redis_nosql_graph_search_ldap_xpath() {
     .unwrap();
     assert_eq!(
         (h.cwe, h.mask, h.scope),
-        ("CWE-94", CWE_MASK_CODE, SinkArgScope::Index(0))
+        ("CWE-943", 0, SinkArgScope::Index(0))
+    );
+    let h_fn = match_rust_sink(
+        "coll.aggregate",
+        "aggregate",
+        &["doc! { \"$function\": js }", "None"],
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        (h_fn.cwe, h_fn.mask, h_fn.scope),
+        ("CWE-943", 0, SinkArgScope::Index(0))
     );
     assert!(sink("coll.find", &["doc! { \"name\": n }", "None"]).is_none());
     assert_eq!(

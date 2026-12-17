@@ -259,6 +259,7 @@ pub(crate) fn might_contain_svelte_sink(src: &str) -> bool {
         "createOAuth2Session(",
         "signInWithRedirect(",
         "getIronSession(",
+        "ref(",
         "getFileDownload(",
         "getFileView(",
         "deleteFile(",

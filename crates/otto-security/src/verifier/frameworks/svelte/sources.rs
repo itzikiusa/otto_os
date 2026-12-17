@@ -282,9 +282,9 @@ pub(crate) fn is_svelte_source_call(func_txt: &str, mname: &str) -> bool {
     if m == "loadFromCookie" && path.contains("authStore") {
         return true;
     }
-    // Realtime message/upload sources (`socket.io-client`, `partysocket`, `@uploadthing/svelte`)
-    if (recv == "socket" && m == "on")
-        || (matches!(recv, "party" | "partySocket") && m == "onMessage")
+    // Realtime message/upload sources (`partysocket`, `@uploadthing/svelte`)
+    // Note: `socket.on(...)` returns the `Socket` instance (not the payload), so it is never a source.
+    if (matches!(recv, "party" | "partySocket") && m == "onMessage")
         || (c.bare() && m == "createUploadThing")
     {
         return true;

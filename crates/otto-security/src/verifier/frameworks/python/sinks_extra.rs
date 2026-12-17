@@ -155,12 +155,29 @@ fn is_http_client_obj(c: &Call<'_>) -> bool {
         return true;
     }
     let lower = c.obj.to_ascii_lowercase();
+    // Never treat DB/ORM/web-cookie session objects (`db_session`, `sql_session`, or bare `session`
+    // in Flask/Quart/SQLAlchemy/SQLModel/Django/Neo4j modules) as HTTP SSRF clients.
+    if lower.starts_with("db_")
+        || lower.starts_with("sql_")
+        || lower.starts_with("neo4j_")
+        || (lower == "session"
+            && c.contains_any_import(&[
+                "flask",
+                "quart",
+                "sqlalchemy",
+                "sqlmodel",
+                "neo4j",
+                "django",
+            ]))
+    {
+        return false;
+    }
     let named = lower.ends_with("session")
         || matches!(
             lower.as_str(),
             "client" | "http_client" | "async_client" | "httpx_client"
         );
-    // A bare `client` in a module that also talks to a datastore is that datastore's client.
+    // A bare `client` in a module that also talks to a datastore or cloud SDK is not unambiguously HTTP.
     if lower == "client"
         && c.contains_any_import(&[
             "redis",
@@ -173,6 +190,10 @@ fn is_http_client_obj(c: &Call<'_>) -> bool {
             "neo4j",
             "arango",
             "couchbase",
+            "boto3",
+            "botocore",
+            "bigquery",
+            "snowflake",
         ])
     {
         return false;

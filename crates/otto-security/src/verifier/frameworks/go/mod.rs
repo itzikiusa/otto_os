@@ -268,6 +268,8 @@ const GO_SINK_TOKENS: &[&str] = &[
     "sqlbuilder.Build",
     // NoSQL, graph, search & KV
     "$where",
+    "$function",
+    "$accumulator",
     "Eval(",
     "EvalRO(",
     ".Do(",

@@ -261,6 +261,8 @@ const RUST_SINK_TOKENS: &[&str] = &[
     ".push(",
     // NoSQL, graph, search, LDAP & XPath
     "$where",
+    "$function",
+    "$accumulator",
     "Script::new",
     "redis::cmd",
     "neo4rs::query",

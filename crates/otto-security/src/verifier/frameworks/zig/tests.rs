@@ -887,4 +887,13 @@ fn r2_safe(req: *httpz.Request, b: *std.Build, alloc: std.mem.Allocator) !void {
         "c.XML_SetExternalEntityRefHandler(p, cb);"
     ));
     assert!(might_contain_zig_sink("b.addSystemCommand(&.{\"sh\"});"));
+    assert!(might_contain_zig_sink("c.BCON_NEW(\"$where\", js);"));
+    let bcon = r#"
+fn mongo_where(req: *httpz.Request) void {
+    const js = req.param("js") orelse "";
+    _ = c.BCON_NEW("$where", js);
+    _ = c.BCON_NEW("name", js);
+}
+"#;
+    assert_eq!(detected(bcon), vec![(4, "CWE-943")]);
 }

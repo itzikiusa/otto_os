@@ -37,7 +37,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-6";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-7";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -387,7 +387,10 @@ fn might_contain_target_sink(src: &str) -> bool {
         || src.contains("putValue")
         || src.contains("Paths.get")
         || src.contains("Path.of")
-        || src.contains("Files.newInputStream")
+        || src.contains("Files.")
+        || src.contains("DocumentBuilderFactory")
+        || src.contains("SAXParserFactory")
+        || src.contains("XMLInputFactory")
         || src.contains("getWriter")
         || src.contains("sendError")
         || src.contains("sendRedirect")
@@ -397,6 +400,7 @@ fn might_contain_target_sink(src: &str) -> bool {
         || src.contains("Runtime.getRuntime")
         || src.contains("ProcessBuilder")
         || src.contains("DirContext")
+        || src.contains(".search(")
         || src.contains("XPath")
         || src.contains("executeQuery")
         || src.contains("executeUpdate")
@@ -2960,6 +2964,378 @@ public class CtorSvc {
         assert!(!findings
             .iter()
             .any(|f| f.path == "CtorSvc.java" && f.line == Some(7)));
+    }
+
+    #[test]
+    fn round3_generic_ast_dataflow_improvements_across_all_languages() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Rust: Query(q) tuple_struct_pattern + immutable `&expr` borrow + tail-return `md5::compute`
+        std::fs::write(
+            dir.path().join("handlers.rs"),
+            r#"use axum::extract::Query;
+use std::process::Command;
+pub async fn run(pool: &sqlx::PgPool, Query(q): Query<Params>) {
+    let sql = format!("SELECT * FROM u WHERE n = '{}'", q.name);
+    let _ = sqlx::query(&sql).fetch_all(pool).await;
+    let _ = Command::new("sh").arg("-c").arg(&q.cmd).output();
+}
+pub fn weak_hash(data: &[u8]) -> md5::Digest {
+    md5::compute(data)
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. C out-param snprintf + C++ direct constructor init
+        std::fs::write(
+            dir.path().join("c_out.c"),
+            r#"#include <stdio.h>
+#include <stdlib.h>
+void run(void) {
+    char *qs = getenv("QUERY_STRING");
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "echo %s", qs);
+    system(cmd);
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("cpp_init.cpp"),
+            r#"#include <cstdlib>
+#include <string>
+#include <bsoncxx/json.hpp>
+void run() {
+    std::string raw(std::getenv("QUERY_STRING"));
+    auto doc = bsoncxx::from_json(raw);
+}
+"#,
+        )
+        .unwrap();
+
+        // 3. Go []byte conversion + len(data) injection-safe integer
+        std::fs::write(
+            dir.path().join("go_conv.go"),
+            r#"package p
+import ("fmt"; "net/http"; "os")
+func h(w http.ResponseWriter, r *http.Request) {
+    msg := r.URL.Query().Get("msg")
+    _, _ = w.Write([]byte("<b>" + msg + "</b>"))
+    data, _ := os.ReadFile("/srv/static.txt")
+    _, _ = fmt.Fprintf(w, "%d", len(data))
+}
+"#,
+        )
+        .unwrap();
+
+        // 4. JS/TS object literal `{ $where: filter }`
+        std::fs::write(
+            dir.path().join("nosql.ts"),
+            r#"import express from "express";
+app.post("/q", async (req, res) => {
+    const f = String(req.body.filter ?? "");
+    const docs = await UserModel.find({ $where: f });
+    res.json(docs);
+});
+"#,
+        )
+        .unwrap();
+
+        // 5. Java class field DirContext + Paths.get().normalize() guard + stateful XXE
+        std::fs::write(
+            dir.path().join("JavaR3.java"),
+            r#"import java.nio.file.*;
+import javax.naming.directory.*;
+import javax.servlet.http.*;
+import javax.xml.parsers.*;
+public class JavaR3 {
+    private DirContext dirContext;
+    public Object ldap(HttpServletRequest req) throws Exception {
+        String uid = req.getParameter("uid");
+        return dirContext.search("dc=x", "(uid=" + uid + ")", new SearchControls());
+    }
+    public byte[] safePath(HttpServletRequest req) throws Exception {
+        Path p = Paths.get("/var/uploads", req.getParameter("f")).normalize();
+        if (!p.startsWith("/var/uploads/")) throw new SecurityException();
+        return Files.readAllBytes(p);
+    }
+    public Object xxeUnsafe(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        return dbf.newDocumentBuilder().parse(req.getInputStream());
+    }
+    public Object xxeSafe(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        return dbf.newDocumentBuilder().parse(req.getInputStream());
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 6. C# stateful XmlDocument XmlResolver XXE vs default safe
+        std::fs::write(
+            dir.path().join("XmlCtrl.cs"),
+            r#"using System.Xml;
+using Microsoft.AspNetCore.Mvc;
+public class XmlCtrl {
+    public void Unsafe([FromBody] string xml) {
+        var doc = new XmlDocument { XmlResolver = new XmlUrlResolver() };
+        doc.LoadXml(xml);
+    }
+    public void Safe([FromBody] string xml) {
+        var doc = new XmlDocument();
+        doc.LoadXml(xml);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 7. Python realpath + negated startswith early return (must NOT FP!)
+        std::fs::write(
+            dir.path().join("py_path.py"),
+            r#"import os
+from flask import request, jsonify
+def read_safe():
+    name = request.args.get("f", "")
+    resolved = os.path.realpath(os.path.join("/srv/uploads", name))
+    if not resolved.startswith("/srv/uploads/"):
+        return jsonify({"err": "no"}), 403
+    with open(resolved, "r") as fh:
+        return jsonify({"n": len(fh.read())})
+"#,
+        )
+        .unwrap();
+
+        // 8. Svelte URI attr rejects HTML sanitizer, and SvelteMarkdown fires on tainted source
+        std::fs::write(
+            dir.path().join("Link.svelte"),
+            r#"<script lang="ts">
+  import DOMPurify from "dompurify";
+  const u = new URLSearchParams(window.location.search).get("u") ?? "";
+  const htmlSanitized = DOMPurify.sanitize(u);
+</script>
+<a href={htmlSanitized}>link</a>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Markdown.svelte"),
+            r#"<script lang="ts">
+  const u = new URLSearchParams(window.location.search).get("u") ?? "";
+</script>
+<SvelteMarkdown source={u} />
+"#,
+        )
+        .unwrap();
+
+        let mut findings = vec![
+            dummy_finding(dir.path(), "JavaR3.java", 14, "CWE-22"),
+            dummy_finding(dir.path(), "JavaR3.java", 23, "CWE-611"),
+            dummy_finding(dir.path(), "py_path.py", 8, "CWE-22"),
+            dummy_finding(dir.path(), "Link.svelte", 6, "CWE-79"),
+        ];
+        let _stats = verify_sast_findings(dir.path(), &mut findings, true);
+
+        // Rust TPs fire
+        assert!(findings.iter().any(|f| f.path == "handlers.rs"
+            && f.line == Some(5)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "handlers.rs"
+            && f.line == Some(6)
+            && f.cwe_ids.contains(&"CWE-78".into())));
+        assert!(findings.iter().any(|f| f.path == "handlers.rs"
+            && f.line == Some(9)
+            && f.cwe_ids.contains(&"CWE-328".into())));
+        // C & C++ TPs fire
+        assert!(findings.iter().any(|f| f.path == "c_out.c"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-78".into())));
+        assert!(findings.iter().any(|f| f.path == "cpp_init.cpp"
+            && f.line == Some(6)
+            && f.cwe_ids.contains(&"CWE-943".into())));
+        // Go []byte TP fires & len(data) does NOT FP
+        assert!(findings.iter().any(|f| f.path == "go_conv.go"
+            && f.line == Some(5)
+            && f.cwe_ids.contains(&"CWE-79".into())));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "go_conv.go" && f.line == Some(7)));
+        // JS/TS object literal NoSQLi fires
+        assert!(findings.iter().any(|f| f.path == "nosql.ts"
+            && f.line == Some(4)
+            && f.cwe_ids.contains(&"CWE-943".into())));
+        // Java LDAP field + unsafe XXE fire; safePath & safe XXE refuted with 0 FPs
+        assert!(findings.iter().any(|f| f.path == "JavaR3.java"
+            && f.line == Some(9)
+            && f.cwe_ids.contains(&"CWE-90".into())));
+        assert!(findings.iter().any(|f| f.path == "JavaR3.java"
+            && f.line == Some(18)
+            && f.cwe_ids.contains(&"CWE-611".into())));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "JavaR3.java" && matches!(f.line, Some(12) | Some(14) | Some(23))));
+        // C# unsafe XmlDocument fires, default safe does NOT
+        assert!(findings.iter().any(|f| f.path == "XmlCtrl.cs"
+            && f.line == Some(6)
+            && f.cwe_ids.contains(&"CWE-611".into())));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "XmlCtrl.cs" && f.line == Some(10)));
+        // Python realpath + startswith guard refuted and does NOT FP
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "py_path.py" && f.line == Some(8)));
+        // Svelte href={DOMPurify.sanitize(u)} MUST NOT be refuted; SvelteMarkdown fires
+        assert!(findings
+            .iter()
+            .any(|f| f.path == "Link.svelte" && f.line == Some(6) && f.engine == "opengrep"));
+        assert!(findings.iter().any(|f| f.path == "Markdown.svelte"
+            && f.line == Some(4)
+            && f.cwe_ids.contains(&"CWE-79".into())));
+    }
+
+    #[test]
+    fn round3_xxe_owasp_soundness_and_rust_mutable_raw_borrows() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("XxeSoundness.java"),
+            r#"import javax.servlet.http.*;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.*;
+import javax.xml.stream.*;
+public class XxeSoundness {
+    public Object secureProcAlone(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://javax.xml.XMLConstants/feature/secure-processing", true);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 9: MUST fire & NEVER refute
+    }
+    public Object extGeneralAlone(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 14: MUST fire & NEVER refute
+    }
+    public Object accessSchemaAlone(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 19: MUST fire & NEVER refute
+    }
+    public Object loadExtDtdAlone(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 24: MUST fire & NEVER refute
+    }
+    public Object bothExtEntitiesDisabled(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 30: hardened & refuted
+    }
+    public Object reenabledDoctype(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", false);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 36: invalidated -> MUST fire
+    }
+    public Object accessExternalDtdEmpty(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 41: hardened & refuted
+    }
+    public Object staxSupportDtdFalse(HttpServletRequest req) throws Exception {
+        XMLInputFactory xif = XMLInputFactory.newInstance();
+        xif.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        return xif.createXMLStreamReader(req.getInputStream()); // line 46: hardened & refuted
+    }
+    public Object staxReenabled(HttpServletRequest req) throws Exception {
+        XMLInputFactory xif = XMLInputFactory.newInstance();
+        xif.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        xif.setProperty(XMLInputFactory.SUPPORT_DTD, true);
+        return xif.createXMLStreamReader(req.getInputStream()); // line 52: invalidated -> MUST fire
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("borrows.rs"),
+            r#"use rusqlite::Connection;
+fn spaced_mut_borrow(conn: &Connection) {
+    let mut sql = String::from("SELECT 1");
+    mutate_sql(& mut sql);
+    let _ = conn.execute(&sql, []); // line 5: MUST NOT refute (havoc'd by `& mut`)
+}
+fn raw_mut_borrow(conn: &Connection) {
+    let mut sql = String::from("SELECT 1");
+    let _p = &raw mut sql;
+    let _ = conn.execute(&sql, []); // line 10: MUST NOT refute (havoc'd by `&raw mut`)
+}
+"#,
+        )
+        .unwrap();
+
+        // 1. Standalone augmentation check (no pre-seeded findings): unsafe lines MUST fire, safe lines MUST NOT.
+        let mut aug = Vec::new();
+        let _ = verify_sast_findings(dir.path(), &mut aug, true);
+        for unsafe_line in [9u64, 14, 19, 24, 36, 52] {
+            assert!(
+                aug.iter().any(|f| f.path == "XxeSoundness.java"
+                    && f.line == Some(unsafe_line)
+                    && f.cwe_ids.contains(&"CWE-611".into())),
+                "expected CWE-611 on unsafe line {unsafe_line}; got {aug:?}"
+            );
+        }
+        for safe_line in [30u64, 41, 46] {
+            assert!(
+                !aug.iter()
+                    .any(|f| f.path == "XxeSoundness.java" && f.line == Some(safe_line)),
+                "did not expect CWE-611 on hardened line {safe_line}; got {aug:?}"
+            );
+        }
+
+        // 2. Stage-1 refutation check: unsafe XXE and `& mut`/`&raw mut` borrows MUST NEVER refute;
+        //    complete OWASP XXE mitigations MUST refute.
+        let mut ref_findings = vec![
+            dummy_finding(dir.path(), "XxeSoundness.java", 9, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 14, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 19, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 24, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 30, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 36, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 41, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 46, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 52, "CWE-611"),
+            dummy_finding(dir.path(), "borrows.rs", 5, "CWE-89"),
+            dummy_finding(dir.path(), "borrows.rs", 10, "CWE-89"),
+        ];
+        let _ = verify_sast_findings(dir.path(), &mut ref_findings, false);
+        for kept_line in [9u64, 14, 19, 24, 36, 52] {
+            assert!(
+                ref_findings.iter().any(|f| f.path == "XxeSoundness.java"
+                    && f.line == Some(kept_line)
+                    && f.engine == "opengrep"),
+                "unsafe XXE line {kept_line} must NEVER be refuted"
+            );
+        }
+        for refuted_line in [30u64, 41, 46] {
+            assert!(
+                !ref_findings
+                    .iter()
+                    .any(|f| f.path == "XxeSoundness.java" && f.line == Some(refuted_line)),
+                "hardened XXE line {refuted_line} should be refuted"
+            );
+        }
+        for kept_rs_line in [5u64, 10] {
+            assert!(
+                ref_findings.iter().any(|f| f.path == "borrows.rs"
+                    && f.line == Some(kept_rs_line)
+                    && f.engine == "opengrep"),
+                "Rust borrow havoc line {kept_rs_line} must NEVER be refuted"
+            );
+        }
     }
 
     /// Reproducible benchmark runner invoked by the scratch benchmark harness

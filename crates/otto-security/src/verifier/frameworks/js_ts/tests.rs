@@ -696,9 +696,9 @@ fn orm_sql_sinks_only_check_sql_text() {
             &[t()],
             "({ $where: `this.name == '${name}'` })"
         ),
-        Some("CWE-94")
+        Some("CWE-943")
     );
-    assert_eq!(fires("User.find().$where", &[t()], "(js)"), Some("CWE-94"));
+    assert_eq!(fires("User.find().$where", &[t()], "(js)"), Some("CWE-943"));
     assert_eq!(fires("User.find", &[t()], "({ name })"), None);
 }
 
@@ -1242,14 +1242,19 @@ fn db_orm_nosql_expansion() {
     ] {
         assert_eq!(fires(f, &[t()], "(x)"), None, "{f}");
     }
-    // Mongo: server-side JS is CWE-94; raw request objects as filters are CWE-943.
+    // Mongo: `$where`/`$function`/`$accumulator` query filters and raw request objects are CWE-943 (mask 0);
+    // `mapReduce` is server-side JS code execution (CWE-94).
+    let where_hit =
+        match_jsts_sink("User.find", "find", &[t()], "User.find({ $where: filter })").unwrap();
+    assert_eq!(where_hit.cwe, "CWE-943");
+    assert_eq!(where_hit.mask, 0);
     assert_eq!(
         fires(
             "collection.aggregate",
             &[t()],
             "([{ $match: { $expr: { $function: f } } }])"
         ),
-        Some("CWE-94")
+        Some("CWE-943")
     );
     assert_eq!(
         fires("collection.mapReduce", &[t(), s("r")], "(map, 'r')"),

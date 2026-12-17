@@ -768,6 +768,19 @@ fn round2_svelte_adapters_auth_rich_content_realtime_and_sanitizers_tp_and_fp() 
         .cwe,
         "CWE-22"
     );
+    // Firebase Storage `ref(storage, userPath)` (checks arg 1) & prefilter parity
+    let fb_ref = match_svelte_sink(
+        "ref",
+        "ref",
+        &[AbstractValue::Unknown, AbstractValue::Tainted],
+        "ref(storage, userPath)",
+    )
+    .unwrap();
+    assert_eq!(fb_ref.cwe, "CWE-22");
+    assert_eq!(fb_ref.scope, SinkArgScope::Index(1));
+    assert!(might_contain_svelte_sink("ref(storage, userPath)"));
+    // `socket.on(...)` returns the Socket receiver, never the event payload (FP refutation)
+    assert!(!is_svelte_source_call("socket.on", "on"));
 
     // 3. KaTeX / Mermaid / Lexical / Milkdown / remark-html / rehype-raw / Email / Resend
     assert_eq!(

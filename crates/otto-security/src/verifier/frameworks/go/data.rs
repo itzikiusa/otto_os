@@ -143,7 +143,7 @@ fn match_go_nosql_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framew
         }
         _ => {}
     }
-    // mongo-go-driver `$where` server-side JavaScript filters (CWE-94).
+    // mongo-go-driver `$where` / `$function` / `$accumulator` NoSQL query filters (CWE-943, mask 0).
     let mongo_op = matches!(
         mname,
         "Find"
@@ -159,11 +159,16 @@ fn match_go_nosql_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framew
             | "FindOneAndReplace"
     );
     if mongo_op {
-        let where_at = args_txt.iter().position(|a| a.contains("\"$where\""))?;
-        return Some(code(
-            Index(where_at),
-            "Tainted JavaScript reaches a MongoDB $where filter.",
-        ));
+        if let Some(where_at) = args_txt.iter().position(|a| {
+            a.contains("\"$where\"")
+                || a.contains("\"$function\"")
+                || a.contains("\"$accumulator\"")
+        }) {
+            return Some(nosqli(
+                Index(where_at),
+                "Tainted JavaScript reaches a MongoDB $where/$function filter.",
+            ));
+        }
     }
     let (recv, _) = split_callee(f);
     let lower_root = root_ident(recv).to_ascii_lowercase();

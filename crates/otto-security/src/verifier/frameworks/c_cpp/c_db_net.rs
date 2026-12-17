@@ -7,7 +7,7 @@
 
 use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
-use super::helpers::{hit, lower_has};
+use super::helpers::{hit, is_fixed_host_c_url, lower_has};
 
 const SQLITE_PREPARE: &[&str] = &[
     "sqlite3_exec",
@@ -153,12 +153,18 @@ fn match_c_nosql_ldap(name: &str, raw_args: &[&str]) -> Option<FrameworkSinkHit>
             "Tainted JSON parsed into a MongoDB (libbson) query document.",
             SinkArgScope::Index(1),
         ),
-        "BCON_NEW" | "bcon_new" if raw_args.iter().any(|r| r.contains("$where")) => hit(
-            "CWE-94",
-            "otto.verifier.c.mongodb-where-injection",
-            "Tainted JavaScript reaches a MongoDB $where filter.",
-            SinkArgScope::All,
-        ),
+        "BCON_NEW" | "bcon_new"
+            if raw_args.iter().any(|r| {
+                r.contains("$where") || r.contains("$function") || r.contains("$accumulator")
+            }) =>
+        {
+            hit(
+                "CWE-943",
+                "otto.verifier.c.mongodb-where-injection",
+                "Tainted JavaScript reaches a MongoDB $where/$function filter.",
+                SinkArgScope::All,
+            )
+        }
         "ldap_search_s" | "ldap_search_ext_s" | "ldap_search" | "ldap_search_ext"
         | "ldap_search_st" => hit(
             "CWE-90",
@@ -179,7 +185,8 @@ fn match_c_net_ssh(name: &str, raw_args: &[&str]) -> Option<FrameworkSinkHit> {
         "curl_easy_setopt"
             if raw_args
                 .get(1)
-                .is_some_and(|r| matches!(r.trim(), "CURLOPT_URL" | "CURLOPT_PROXY")) =>
+                .is_some_and(|r| matches!(r.trim(), "CURLOPT_URL" | "CURLOPT_PROXY"))
+                && !is_fixed_host_c_url(raw_args.get(2)) =>
         {
             hit(
                 "CWE-918",

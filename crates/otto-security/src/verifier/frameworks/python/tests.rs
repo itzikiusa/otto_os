@@ -1179,7 +1179,8 @@ fn mongo_js_operators_only() {
         &[("filter", t(), "{\"$where\": expr}")],
         &mongo,
     );
-    assert_eq!(cwe(w), Some("CWE-94"));
+    assert_eq!(cwe(w), Some("CWE-943"));
+    assert_eq!(w.map(|h| h.mask), Some(0));
     let pos = sink_full(
         "db.users.find",
         vec![t()],
@@ -1187,6 +1188,8 @@ fn mongo_js_operators_only() {
         &mongo,
     );
     assert_eq!(pos.map(|h| h.scope), Some(SinkArgScope::Index(0)));
+    assert_eq!(cwe(pos), Some("CWE-943"));
+    assert_eq!(pos.map(|h| h.mask), Some(0));
     assert!(sink_full(
         "db.users.find",
         vec![t()],
@@ -1202,11 +1205,11 @@ fn mongo_js_operators_only() {
             &[],
             &["from bson.code import Code"]
         )),
-        Some("CWE-94")
+        Some("CWE-943")
     );
     assert_eq!(
         cwe(sink_full("coll.find().where", vec![t()], &[], &mongo)),
-        Some("CWE-94")
+        Some("CWE-943")
     );
     assert!(sink_full(
         "stmt.where",
@@ -1950,7 +1953,7 @@ fn expanded_nosql_graph_cloud_cache_queues() {
                 &[("#0", t(), "{'$where': expr}")],
                 &[imp]
             )),
-            Some("CWE-94")
+            Some("CWE-943")
         );
         assert!(sink_full(
             "User.find",
@@ -2250,4 +2253,38 @@ fn prefilter() {
     assert!(!might_contain_py_framework_sink(
         "def add(a, b):\n    return a + b\n"
     ));
+}
+
+#[test]
+fn flask_and_sqlalchemy_session_get_do_not_false_positive_as_ssrf() {
+    let flask_and_requests = ["from flask import session", "import requests"];
+    assert!(sink_full("session.get", vec![t()], &[], &flask_and_requests).is_none());
+    let sa_and_requests = ["from sqlalchemy.orm import Session", "import requests"];
+    assert!(sink_full(
+        "db_session.get",
+        vec![c("User"), t()],
+        &[],
+        &sa_and_requests
+    )
+    .is_none());
+    assert!(sink_full("session.get", vec![c("User"), t()], &[], &sa_and_requests).is_none());
+    // Explicit HTTP session variables / constructors STILL fire CWE-918 SSRF.
+    assert_eq!(
+        cwe(sink_full(
+            "http_session.get",
+            vec![t()],
+            &[],
+            &flask_and_requests
+        )),
+        Some("CWE-918")
+    );
+    assert_eq!(
+        cwe(sink_full(
+            "requests.Session().get",
+            vec![t()],
+            &[],
+            &flask_and_requests
+        )),
+        Some("CWE-918")
+    );
 }

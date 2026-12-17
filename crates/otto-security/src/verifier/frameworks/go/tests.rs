@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use crate::verifier::eval::{
-    CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_CRLF, CWE_MASK_LDAPI,
-    CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI, CWE_MASK_XSS, CWE_MASK_XXE,
+    CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CRLF, CWE_MASK_LDAPI, CWE_MASK_PATH,
+    CWE_MASK_REDIRECT, CWE_MASK_SQLI, CWE_MASK_XSS, CWE_MASK_XXE,
 };
 use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
@@ -861,7 +861,17 @@ fn mongo_redis_nosql_graph_search_kv() {
     let h = match_go_sink("coll.Find", "Find", &["ctx", "bson.M{\"$where\": js}"]).unwrap();
     assert_eq!(
         (h.cwe, h.mask, h.scope),
-        ("CWE-94", CWE_MASK_CODE, SinkArgScope::Index(1))
+        ("CWE-943", 0, SinkArgScope::Index(1))
+    );
+    let h_fn = match_go_sink(
+        "coll.Aggregate",
+        "Aggregate",
+        &["ctx", "bson.M{\"$function\": js}"],
+    )
+    .unwrap();
+    assert_eq!(
+        (h_fn.cwe, h_fn.mask, h_fn.scope),
+        ("CWE-943", 0, SinkArgScope::Index(1))
     );
     assert!(match_go_sink("coll.Find", "Find", &["ctx", "bson.M{\"name\": n}"]).is_none());
     assert!(match_go_sink("db.Find", "Find", &["&users"]).is_none());

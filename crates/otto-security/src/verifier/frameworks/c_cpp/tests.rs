@@ -645,14 +645,56 @@ fn extended_libraries() {
         cwe(sink("bson_new_from_json", &["json", "-1", "&err"])),
         "CWE-943"
     );
+    let h_bcon = sink("BCON_NEW", &["\"$where\"", "BCON_UTF8(js)"]).unwrap();
+    assert_eq!((h_bcon.cwe, h_bcon.mask), ("CWE-943", 0));
     assert_eq!(
-        cwe(sink("BCON_NEW", &["\"$where\"", "BCON_UTF8(js)"])),
-        "CWE-94"
+        cwe(sink("BCON_NEW", &["\"$function\"", "BCON_UTF8(js)"])),
+        "CWE-943"
     );
     assert!(sink("BCON_NEW", &["\"name\"", "BCON_UTF8(n)"]).is_none());
     assert_eq!(cwe(sink("bsoncxx::from_json", &["j"])), "CWE-943");
-    assert_eq!(cwe(sink("kvp", &["\"$where\"", "js"])), "CWE-94");
+    let h_kvp = sink("kvp", &["\"$where\"", "js"]).unwrap();
+    assert_eq!((h_kvp.cwe, h_kvp.mask), ("CWE-943", 0));
+    assert_eq!(cwe(sink("kvp", &["\"$function\"", "js"])), "CWE-943");
     assert!(sink("kvp", &["\"name\"", "n"]).is_none());
+    // Fixed-host SSRF exemptions vs host-injectable forms
+    assert!(sink(
+        "curl_easy_setopt",
+        &[
+            "curl",
+            "CURLOPT_URL",
+            "\"https://api.example.com/v1/\" + id"
+        ]
+    )
+    .is_none());
+    assert!(sink(
+        "cpr::Get",
+        &["cpr::Url{\"https://api.example.com/v1/\" + id}"]
+    )
+    .is_none());
+    assert!(sink(
+        "QNetworkRequest",
+        &["QUrl(\"https://api.example.com/v1/\" + id)"]
+    )
+    .is_none());
+    assert_eq!(
+        cwe(sink(
+            "cpr::Get",
+            &["cpr::Url{\"https://\" + host + \"/v1\"}"]
+        )),
+        "CWE-918"
+    );
+    assert_eq!(
+        cwe(sink(
+            "curl_easy_setopt",
+            &[
+                "curl",
+                "CURLOPT_URL",
+                "\"https://api.example.com\" + suffix"
+            ]
+        )),
+        "CWE-918"
+    );
     // Non-request & non-SQL FP guards
     assert!(!is_c_source_call("freq.target", "target", &[]));
     assert!(!is_c_source_call("transform.get", "get", &[]));

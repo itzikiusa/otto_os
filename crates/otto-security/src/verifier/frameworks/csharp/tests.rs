@@ -665,13 +665,21 @@ fn orm_nosql_and_rest_clients() {
     // MongoDB.Driver
     assert_eq!(
         cwe(m("new BsonDocument", "BsonDocument", &["\"$where\"", "js"])),
-        "CWE-94"
+        "CWE-943"
     );
     assert_eq!(
         m("new BsonDocument", "BsonDocument", &["\"$where\"", "js"])
             .unwrap()
             .mask,
-        CWE_MASK_CODE
+        0
+    );
+    assert_eq!(
+        cwe(m(
+            "new BsonDocument",
+            "BsonDocument",
+            &["\"$function\"", "js"]
+        )),
+        "CWE-943"
     );
     // Non-HTTP clients & non-SQL connections must not FP
     assert!(sink("redisClient.GetAsync", "GetAsync").is_none());
