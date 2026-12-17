@@ -543,7 +543,7 @@ lock_dir_age() {
     echo $(( $(date +%s) - m ))
 }
 lock_acquire() {
-    local holder start moved stale sweep_lock="$LOCK_DIR.sweep" sweep_held=0 tries=0
+    local holder start moved stale sweep_holder sweep_start sweep_stale sweep_lock="$LOCK_DIR.sweep" sweep_held=0 tries=0
     local my_stamp="$$ $(proc_start $$)"
     mkdir -p "$(dirname "$LOCK_DIR")"
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
@@ -569,16 +569,25 @@ lock_acquire() {
         fi
         if [[ "$sweep_held" == 0 ]]; then
             if ! mkdir "$sweep_lock" 2>/dev/null; then
-                if [[ "$(lock_dir_age "$sweep_lock")" -lt 10 ]]; then
+                sweep_holder=""; sweep_start=""
+                read -r sweep_holder sweep_start 2>/dev/null < "$sweep_lock/pid" || true
+                if lock_holder_alive "$sweep_holder" "$sweep_start" || [[ "$(lock_dir_age "$sweep_lock")" -lt 10 ]]; then
                     fail_verify "another deploy is taking the lock right now — see packaging/deploy.sh --status"
                     return 1
                 fi
-                command rm -rf "$sweep_lock"
+                sweep_stale="$sweep_lock.stale.$$"
+                command rm -rf "$sweep_stale"
+                if ! mv "$sweep_lock" "$sweep_stale" 2>/dev/null; then
+                    fail_verify "another deploy is taking the lock right now — see packaging/deploy.sh --status"
+                    return 1
+                fi
+                command rm -rf "$sweep_stale"
                 mkdir "$sweep_lock" 2>/dev/null || {
                     fail_verify "another deploy is taking the lock right now — see packaging/deploy.sh --status"
                     return 1
                 }
             fi
+            printf '%s\n' "$my_stamp" > "$sweep_lock/.pid.$$" && mv -f "$sweep_lock/.pid.$$" "$sweep_lock/pid"
             sweep_held=1
             # Re-check under the sweep mutex in case another deploy just replaced it.
             holder=""; start=""
@@ -608,10 +617,14 @@ lock_acquire() {
                     return 1
                 fi
                 command rm -rf "$stale"
+            else
+                command rm -rf "$sweep_lock"
+                fail_verify "another deploy took the lock right now — see packaging/deploy.sh --status"
+                return 1
             fi
         fi
     done
-    printf '%s\n' "$my_stamp" > "$LOCK_DIR/pid"
+    printf '%s\n' "$my_stamp" > "$LOCK_DIR/.pid.$$" && mv -f "$LOCK_DIR/.pid.$$" "$LOCK_DIR/pid"
     [[ "$sweep_held" == 1 ]] && command rm -rf "$sweep_lock"
     LOCK_HELD=1
 }
