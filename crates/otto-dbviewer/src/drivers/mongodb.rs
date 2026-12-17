@@ -242,7 +242,7 @@ impl Driver for MongoDriver {
                     .filter(|(name, _)| {
                         filter_lower
                             .as_deref()
-                            .is_none_or(|f| name.to_lowercase().contains(f))
+                            .is_none_or(|f| counts_search::contains_ci_lower(name, f))
                     })
                     .map(|(name, ty)| {
                         let id = parent.child("field", &name).to_id();
@@ -258,7 +258,7 @@ impl Driver for MongoDriver {
                 let mut nodes = Vec::with_capacity(names.len());
                 for name in names {
                     if let Some(f) = &filter_lower {
-                        if !name.to_lowercase().contains(f.as_str()) {
+                        if !counts_search::contains_ci_lower(&name, f.as_str()) {
                             continue;
                         }
                     }

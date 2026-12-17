@@ -485,7 +485,13 @@ fn lenient_line<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D
     Ok(match Option::<Value>::deserialize(d)? {
         Some(Value::Number(n)) => n
             .as_u64()
-            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| {
+                        f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= f64::from(u32::MAX)
+                    })
+                    .map(|f| f as u64)
+            })
             .and_then(|n| u32::try_from(n).ok()),
         Some(Value::String(s)) => s
             .trim()
@@ -1088,4 +1094,22 @@ pub struct UpdateFlowFindingReq {
     pub assigned_task_id: Option<Option<Id>>,
     #[serde(default, deserialize_with = "nullable")]
     pub duplicate_of: Option<Option<Id>>,
+}
+
+#[cfg(test)]
+mod lenient_line_tests {
+    use super::ReportFlowFindingReq;
+
+    #[test]
+    fn lenient_line_rejects_fractional_and_out_of_range_floats() {
+        let frac: ReportFlowFindingReq =
+            serde_json::from_str(r#"{"line": 12.5}"#).expect("deserialize");
+        assert_eq!(frac.line_start, None);
+        let huge: ReportFlowFindingReq =
+            serde_json::from_str(r#"{"line": 1e20}"#).expect("deserialize");
+        assert_eq!(huge.line_start, None);
+        let ok: ReportFlowFindingReq =
+            serde_json::from_str(r#"{"line": 42.0}"#).expect("deserialize");
+        assert_eq!(ok.line_start, Some(42));
+    }
 }

@@ -32,6 +32,8 @@ use crate::types::{
 const ZIG_LLDB_FORMATTERS_PY: &str = r#"# Otto IDE Zig LLDB pretty-printers (auto-generated)
 import lldb
 
+_ZIG_ESC = str.maketrans({'\\': '\\\\', '"': '\\"', '\n': '\\n', '\r': '\\r', '\t': '\\t'})
+
 def _val_text(v):
     if not v or not v.IsValid():
         return ''
@@ -78,7 +80,7 @@ def zig_slice_summary(valobj, internal_dict):
                 try:
                     text = data.decode('utf-8')
                     if all(ch.isprintable() or ch in '\t\r\n' for ch in text):
-                        esc = text.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
+                        esc = text.translate(_ZIG_ESC)
                         suffix = '...' if length > read_len else ''
                         return f'"{esc}{suffix}" (len={length})'
                 except Exception:

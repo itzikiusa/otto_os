@@ -3927,7 +3927,7 @@ pub(crate) mod file_routes;
 pub use file_routes::RepoFileResp;
 
 #[path = "http_collaborators.rs"]
-mod collaborators_routes;
+pub(crate) mod collaborators_routes;
 use collaborators_routes::{collaborators_cache, repo_collaborators};
 #[cfg(test)]
 use collaborators_routes::{collaborators_key, CollaboratorsQuery};

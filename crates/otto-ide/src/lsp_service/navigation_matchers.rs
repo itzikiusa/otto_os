@@ -1,25 +1,67 @@
 //! Precompiled definition/implementation line matchers and cursor qualifier
 //! extraction for [`super::navigation`].
 
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::Regex;
+
+const NAV_MATCHER_CACHE_CAP: usize = 128;
+
+type MatcherLru<K, V> = OnceLock<Mutex<VecDeque<(K, Option<V>)>>>;
+
+fn lru_get<K: PartialEq, V: Clone>(cache: &Mutex<VecDeque<(K, V)>>, key: &K) -> Option<V> {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|(k, _)| k == key)?;
+    let entry = guard.remove(pos)?;
+    let val = entry.1.clone();
+    guard.push_back(entry);
+    Some(val)
+}
+
+fn lru_put<K: PartialEq, V>(cache: &Mutex<VecDeque<(K, V)>>, key: K, val: V) {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+        guard.remove(pos);
+    } else if guard.len() >= NAV_MATCHER_CACHE_CAP {
+        guard.pop_front();
+    }
+    guard.push_back((key, val));
+}
 
 use crate::types::IdeReferenceLocation;
 
 use super::{code_mask_for_line, extract_identifier_at, is_ident_char};
 
-/// Precompiled `(lang, symbol)` regex pair reused across all candidate files and
-/// lines during `goto_definition` so `Regex::new` runs once per request rather
-/// than once per matching line.
-pub(crate) struct CompiledDefMatcher {
+struct CompiledDefMatcherInner {
     lang: String,
     def_re: Regex,
     go_group_re: Option<Regex>,
 }
 
+/// Precompiled `(lang, symbol)` regex pair reused across all candidate files and
+/// lines during `goto_definition` so `Regex::new` runs once per request rather
+/// than once per matching line, and cached across requests in a bounded LRU.
+#[derive(Clone)]
+pub(crate) struct CompiledDefMatcher {
+    inner: Arc<CompiledDefMatcherInner>,
+}
+
 impl CompiledDefMatcher {
     pub(crate) fn new(lang: &str, sym: &str) -> Option<Self> {
+        static CACHE: MatcherLru<(String, String), CompiledDefMatcher> = OnceLock::new();
+        let cache =
+            CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(NAV_MATCHER_CACHE_CAP)));
+        let key = (lang.to_string(), sym.to_string());
+        if let Some(hit) = lru_get(cache, &key) {
+            return hit;
+        }
+        let built = Self::compile(lang, sym);
+        lru_put(cache, key, built.clone());
+        built
+    }
+
+    fn compile(lang: &str, sym: &str) -> Option<Self> {
         let escaped = regex::escape(sym);
         let go_group_re = if lang == "go" {
             Regex::new(&format!(
@@ -63,21 +105,23 @@ impl CompiledDefMatcher {
         };
         let def_re = Regex::new(&pat).ok()?;
         Some(Self {
-            lang: lang.to_string(),
-            def_re,
-            go_group_re,
+            inner: Arc::new(CompiledDefMatcherInner {
+                lang: lang.to_string(),
+                def_re,
+                go_group_re,
+            }),
         })
     }
 
     pub(crate) fn matches_line(&self, trimmed: &str, in_go_decl_group: bool) -> bool {
         if in_go_decl_group {
-            if let Some(ref group_re) = self.go_group_re {
+            if let Some(ref group_re) = self.inner.go_group_re {
                 if group_re.is_match(trimmed) {
                     return true;
                 }
             }
         }
-        self.def_re.is_match(trimmed)
+        self.inner.def_re.is_match(trimmed)
     }
 }
 
@@ -102,11 +146,12 @@ pub(super) fn find_definitions_with_matcher(
     if symbol.is_empty() || !content.contains(symbol) {
         return Vec::new();
     }
-    let lang = matcher.lang.as_str();
+    let lang = matcher.inner.lang.as_str();
     let is_go = lang == "go";
     let mut out = Vec::new();
     let mut in_block = false;
     let mut go_decl_group = false;
+    let mut masked_code = String::new();
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -128,16 +173,14 @@ pub(super) fn find_definitions_with_matcher(
         if !is_go && !line.contains(symbol) {
             continue;
         }
-        let masked_code: String = line
-            .char_indices()
-            .map(|(bi, ch)| {
-                if mask.get(bi).copied().unwrap_or(false) {
-                    ch
-                } else {
-                    ' '
-                }
-            })
-            .collect();
+        masked_code.clear();
+        for (bi, ch) in line.char_indices() {
+            masked_code.push(if mask.get(bi).copied().unwrap_or(false) {
+                ch
+            } else {
+                ' '
+            });
+        }
         let code_head = masked_code.trim();
         if code_head.is_empty() {
             continue;
@@ -177,15 +220,33 @@ pub(super) fn find_definitions_with_matcher(
     out
 }
 
-/// Precompiled Go package-level declaration matcher reused across all candidate Go files
-/// so `Regex::new` runs once per navigation request instead of once per file.
-pub(super) struct CompiledGoPkgDefMatcher {
+struct CompiledGoPkgDefMatcherInner {
     top_re: Regex,
     group_re: Regex,
 }
 
+/// Precompiled Go package-level declaration matcher reused across all candidate Go files
+/// and cached across navigation requests in a bounded LRU.
+#[derive(Clone)]
+pub(super) struct CompiledGoPkgDefMatcher {
+    inner: Arc<CompiledGoPkgDefMatcherInner>,
+}
+
 impl CompiledGoPkgDefMatcher {
     pub(super) fn new(symbol: &str, allow_receiver_methods: bool) -> Option<Self> {
+        static CACHE: MatcherLru<(String, bool), CompiledGoPkgDefMatcher> = OnceLock::new();
+        let cache =
+            CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(NAV_MATCHER_CACHE_CAP)));
+        let key = (symbol.to_string(), allow_receiver_methods);
+        if let Some(hit) = lru_get(cache, &key) {
+            return hit;
+        }
+        let built = Self::compile(symbol, allow_receiver_methods);
+        lru_put(cache, key, built.clone());
+        built
+    }
+
+    fn compile(symbol: &str, allow_receiver_methods: bool) -> Option<Self> {
         let escaped = regex::escape(symbol);
         let fn_pat = if allow_receiver_methods {
             format!(r"^func\s+(?:\([^)]+\)\s*)?{escaped}\s*(?:\[[^\]]*\])?\s*\(")
@@ -199,7 +260,9 @@ impl CompiledGoPkgDefMatcher {
         let (Ok(top_re), Ok(group_re)) = (Regex::new(&top_pat), Regex::new(&group_pat)) else {
             return None;
         };
-        Some(Self { top_re, group_re })
+        Some(Self {
+            inner: Arc::new(CompiledGoPkgDefMatcherInner { top_re, group_re }),
+        })
     }
 }
 
@@ -234,6 +297,7 @@ pub(super) fn find_go_package_level_definitions_with_matcher(
     let mut in_block = false;
     let mut brace_depth: i32 = 0;
     let mut in_decl_group = false;
+    let mut masked_code = String::new();
 
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
@@ -255,16 +319,14 @@ pub(super) fn find_go_package_level_definitions_with_matcher(
             continue;
         }
         let mask = code_mask_for_line("go", line, &mut in_block);
-        let masked_code: String = line
-            .char_indices()
-            .map(|(bi, ch)| {
-                if mask.get(bi).copied().unwrap_or(false) {
-                    ch
-                } else {
-                    ' '
-                }
-            })
-            .collect();
+        masked_code.clear();
+        for (bi, ch) in line.char_indices() {
+            masked_code.push(if mask.get(bi).copied().unwrap_or(false) {
+                ch
+            } else {
+                ' '
+            });
+        }
         let code_head = masked_code.trim();
         if code_head.is_empty() {
             continue;
@@ -281,9 +343,9 @@ pub(super) fn find_go_package_level_definitions_with_matcher(
                 in_decl_group = false;
             } else if masked_code.contains(symbol) {
                 let matched = if in_decl_group {
-                    matcher.group_re.is_match(code_head)
+                    matcher.inner.group_re.is_match(code_head)
                 } else {
-                    matcher.top_re.is_match(code_head)
+                    matcher.inner.top_re.is_match(code_head)
                 };
                 if matched {
                     let col = find_symbol_column(line, &mask, symbol).unwrap_or(1);
@@ -318,16 +380,39 @@ pub(crate) fn is_definition_line(
     CompiledDefMatcher::new(lang, sym).is_some_and(|m| m.matches_line(trimmed, in_go_decl_group))
 }
 
-/// Precompiled implementation matcher reused across all candidate files per language
-/// so `Regex::new` runs once per `(lang, symbol)` instead of once per file.
-pub(super) struct CompiledImplMatcher {
+struct CompiledImplMatcherInner {
     lang: String,
     re: Regex,
     needles: Vec<String>,
 }
 
+/// Precompiled implementation matcher reused across all candidate files per language
+/// and cached across navigation requests in a bounded LRU.
+#[derive(Clone)]
+pub(super) struct CompiledImplMatcher {
+    inner: Arc<CompiledImplMatcherInner>,
+}
+
 impl CompiledImplMatcher {
     pub(super) fn new(lang: &str, symbol: &str, go_iface_methods: &[String]) -> Option<Self> {
+        static CACHE: MatcherLru<(String, String, Vec<String>), CompiledImplMatcher> =
+            OnceLock::new();
+        let cache =
+            CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(NAV_MATCHER_CACHE_CAP)));
+        let key = (
+            lang.to_string(),
+            symbol.to_string(),
+            go_iface_methods.to_vec(),
+        );
+        if let Some(hit) = lru_get(cache, &key) {
+            return hit;
+        }
+        let built = Self::compile(lang, symbol, go_iface_methods);
+        lru_put(cache, key, built.clone());
+        built
+    }
+
+    fn compile(lang: &str, symbol: &str, go_iface_methods: &[String]) -> Option<Self> {
         let escaped = regex::escape(symbol);
         let (pat, needles) = match lang {
             "go" => {
@@ -387,9 +472,11 @@ impl CompiledImplMatcher {
         };
         let re = Regex::new(&pat).ok()?;
         Some(Self {
-            lang: lang.to_string(),
-            re,
-            needles,
+            inner: Arc::new(CompiledImplMatcherInner {
+                lang: lang.to_string(),
+                re,
+                needles,
+            }),
         })
     }
 }
@@ -414,8 +501,9 @@ pub(super) fn find_implementations_with_matcher(
     symbol: &str,
     matcher: &CompiledImplMatcher,
 ) -> Vec<IdeReferenceLocation> {
-    if matcher.needles.is_empty()
+    if matcher.inner.needles.is_empty()
         || !matcher
+            .inner
             .needles
             .iter()
             .any(|n| !n.is_empty() && content.contains(n.as_str()))
@@ -424,9 +512,10 @@ pub(super) fn find_implementations_with_matcher(
     }
     let mut out = Vec::new();
     let mut in_block = false;
-    let lang = matcher.lang.as_str();
+    let lang = matcher.inner.lang.as_str();
     for (idx, line) in content.lines().enumerate() {
         let has_needle = matcher
+            .inner
             .needles
             .iter()
             .any(|n| !n.is_empty() && line.contains(n.as_str()));
@@ -438,7 +527,7 @@ pub(super) fn find_implementations_with_matcher(
             continue;
         }
         let trimmed = line.trim();
-        if matcher.re.is_match(trimmed) {
+        if matcher.inner.re.is_match(trimmed) {
             let col = find_symbol_column(line, &mask, symbol).unwrap_or(1);
             out.push(IdeReferenceLocation {
                 path: path.to_string(),
@@ -451,15 +540,30 @@ pub(super) fn find_implementations_with_matcher(
     out
 }
 
-pub(super) fn extract_go_interface_methods(content: &str, iface_name: &str) -> Vec<String> {
-    let header_re = Regex::new(&format!(
-        r"^type\s+{}\s+interface\s*\{{",
-        regex::escape(iface_name)
-    ))
-    .ok();
-    let Some(re) = header_re else {
-        return Vec::new();
+/// Zero-allocation exact equivalent of `^type\s+{iface_name}\s+interface\s*\{`.
+fn matches_go_interface_header(t: &str, iface_name: &str) -> bool {
+    let Some(rest) = t.strip_prefix("type") else {
+        return false;
     };
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = rest.trim_start().strip_prefix(iface_name) else {
+        return false;
+    };
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = rest.trim_start().strip_prefix("interface") else {
+        return false;
+    };
+    rest.trim_start().starts_with('{')
+}
+
+pub(super) fn extract_go_interface_methods(content: &str, iface_name: &str) -> Vec<String> {
+    if iface_name.is_empty() || !content.contains(iface_name) {
+        return Vec::new();
+    }
     let mut in_iface = false;
     let mut methods = Vec::new();
     static RE_M: OnceLock<Regex> = OnceLock::new();
@@ -467,7 +571,7 @@ pub(super) fn extract_go_interface_methods(content: &str, iface_name: &str) -> V
     for line in content.lines() {
         let t = line.split("//").next().unwrap_or("").trim();
         if !in_iface {
-            if re.is_match(t) {
+            if matches_go_interface_header(t, iface_name) {
                 in_iface = true;
             }
             continue;
@@ -644,4 +748,66 @@ fn find_symbol_column(line: &str, mask: &[bool], symbol: &str) -> Option<u32> {
     }
     line.find(symbol)
         .map(|s| crate::text_pos::byte_idx_to_utf16_col(line, s) as u32 + 1)
+}
+
+#[cfg(test)]
+mod perf_guard_tests {
+    use super::*;
+
+    #[test]
+    fn perf_guard_navigation_matchers_lru_cache_compiles_once_and_matches_go_iface_zero_regex() {
+        let sym = "PerfGuardNavSym_Unique_3A";
+        let def0 = CompiledDefMatcher::new("rust", sym).expect("def matcher");
+        for _ in 0..50 {
+            let m = CompiledDefMatcher::new("rust", sym).expect("def matcher");
+            assert!(
+                Arc::ptr_eq(&def0.inner, &m.inner),
+                "warm CompiledDefMatcher::new must return cached Arc instance"
+            );
+            assert!(m.matches_line(&format!("pub async fn {sym}() {{"), false));
+        }
+
+        let go0 = CompiledGoPkgDefMatcher::new(sym, true).expect("go pkg matcher");
+        for _ in 0..50 {
+            let m = CompiledGoPkgDefMatcher::new(sym, true).expect("go pkg matcher");
+            assert!(
+                Arc::ptr_eq(&go0.inner, &m.inner),
+                "warm CompiledGoPkgDefMatcher::new must return cached Arc instance"
+            );
+            assert!(m
+                .inner
+                .top_re
+                .is_match(&format!("func (s *Svc) {sym}() {{")));
+        }
+
+        let iface_methods = vec!["Read".to_string(), "Write".to_string()];
+        let impl0 = CompiledImplMatcher::new("go", sym, &iface_methods).expect("impl matcher");
+        for _ in 0..50 {
+            let m = CompiledImplMatcher::new("go", sym, &iface_methods).expect("impl matcher");
+            assert!(
+                Arc::ptr_eq(&impl0.inner, &m.inner),
+                "warm CompiledImplMatcher::new must return cached Arc instance"
+            );
+            assert!(m
+                .inner
+                .re
+                .is_match("func (f *File) Read(p []byte) (int, error) {"));
+        }
+
+        // Zero-regex Go interface header extraction parity
+        let src = "package p\ntype Reader interface {\n\tRead(p []byte) (int, error) // comment\n\tClose() error\n}\n";
+        assert_eq!(
+            extract_go_interface_methods(src, "Reader"),
+            vec!["Read".to_string(), "Close".to_string()]
+        );
+        assert!(extract_go_interface_methods(
+            "type ReaderExtra interface {\n\tRead()\n}\n",
+            "Reader"
+        )
+        .is_empty());
+        assert!(
+            extract_go_interface_methods("typeReader interface {\n\tRead()\n}\n", "Reader")
+                .is_empty()
+        );
+    }
 }

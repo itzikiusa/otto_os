@@ -413,38 +413,81 @@ pub fn render_value(
         }
         VarType::String => Ok(match engine {
             Engine::Mysql | Engine::Clickhouse => {
-                let inner = if escape {
-                    value.replace('\\', "\\\\").replace('\'', "''")
+                if escape {
+                    quote_escaped_single_pass(value, b'\'', b'\'', b'\'', true)
                 } else {
-                    value.to_string()
-                };
-                format!("'{inner}'")
+                    let mut out = String::with_capacity(value.len() + 2);
+                    out.push('\'');
+                    out.push_str(value);
+                    out.push('\'');
+                    out
+                }
             }
             Engine::Postgres => {
-                let inner = if escape {
-                    value.replace('\'', "''")
+                if escape {
+                    quote_escaped_single_pass(value, b'\'', b'\'', b'\'', false)
                 } else {
-                    value.to_string()
-                };
-                format!("'{inner}'")
+                    let mut out = String::with_capacity(value.len() + 2);
+                    out.push('\'');
+                    out.push_str(value);
+                    out.push('\'');
+                    out
+                }
             }
             Engine::Mongodb => {
                 if escape {
                     serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
                 } else {
-                    format!("\"{value}\"")
+                    let mut out = String::with_capacity(value.len() + 2);
+                    out.push('"');
+                    out.push_str(value);
+                    out.push('"');
+                    out
                 }
             }
             Engine::Redis => {
-                let inner = if escape {
-                    value.replace('\\', "\\\\").replace('"', "\\\"")
+                if escape {
+                    quote_escaped_single_pass(value, b'"', b'\\', b'"', true)
                 } else {
-                    value.to_string()
-                };
-                format!("\"{inner}\"")
+                    let mut out = String::with_capacity(value.len() + 2);
+                    out.push('"');
+                    out.push_str(value);
+                    out.push('"');
+                    out
+                }
             }
         }),
     }
+}
+
+/// Single-pass UTF-8-safe quoted literal escaper (eliminates chained `.replace()`
+/// passes and intermediate `format!()` allocations).
+pub(crate) fn quote_escaped_single_pass(
+    value: &str,
+    quote: u8,
+    esc_prefix: u8,
+    esc_target: u8,
+    escape_backslash: bool,
+) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push(quote as char);
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escape_backslash && b == b'\\' {
+            out.push_str(&value[start..i]);
+            out.push_str("\\\\");
+            start = i + 1;
+        } else if b == esc_target {
+            out.push_str(&value[start..i]);
+            out.push(esc_prefix as char);
+            out.push(esc_target as char);
+            start = i + 1;
+        }
+    }
+    out.push_str(&value[start..]);
+    out.push(quote as char);
+    out
 }
 
 /// First `max` chars of `s` (for error messages), with an ellipsis when cut.
@@ -631,6 +674,23 @@ mod tests {
                 &rendered
             ),
             "SELECT data #>> '{a}' FROM t WHERE id = 7; DO $$ :inner $$"
+        );
+    }
+
+    #[test]
+    fn perf_guard_quote_escaped_single_pass_parity() {
+        let sample = r#"O'Reilly \ "quoted" \ café"#;
+        assert_eq!(
+            render_value("p", sample, VarType::String, true, Engine::Mysql).unwrap(),
+            format!("'{}'", sample.replace('\\', "\\\\").replace('\'', "''"))
+        );
+        assert_eq!(
+            render_value("p", sample, VarType::String, true, Engine::Postgres).unwrap(),
+            format!("'{}'", sample.replace('\'', "''"))
+        );
+        assert_eq!(
+            render_value("p", sample, VarType::String, true, Engine::Redis).unwrap(),
+            format!("\"{}\"", sample.replace('\\', "\\\\").replace('"', "\\\""))
         );
     }
 }

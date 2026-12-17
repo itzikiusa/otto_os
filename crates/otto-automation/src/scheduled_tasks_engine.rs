@@ -1924,7 +1924,11 @@ async fn gc_old_worktrees(
 }
 
 fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    let mut end = id.len().min(8);
+    while end > 0 && !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    &id[..end]
 }
 
 /// Format a shell run as a Markdown report.
@@ -2550,6 +2554,8 @@ mod tests {
     fn short_truncates_to_8() {
         assert_eq!(short("0123456789abcdef"), "01234567");
         assert_eq!(short("abc"), "abc");
+        assert_eq!(short("1234567😀rest"), "1234567");
+        assert_eq!(short("ééééé"), "éééé");
     }
 
     #[test]

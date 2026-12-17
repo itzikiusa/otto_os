@@ -79,13 +79,53 @@ pub(super) async fn repo_collaborators(
         }
     };
     let needle = query.to_ascii_lowercase();
+    let nb = needle.as_bytes();
     Ok(Json(
         all.into_iter()
             .filter(|c| {
-                needle.is_empty()
-                    || c.name.to_ascii_lowercase().contains(&needle)
-                    || c.display_name.to_ascii_lowercase().contains(&needle)
+                nb.is_empty()
+                    || contains_ascii_ci_lower(&c.name, nb)
+                    || contains_ascii_ci_lower(&c.display_name, nb)
             })
             .collect(),
     ))
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` is
+/// already ASCII-lowercased bytes).
+pub(crate) fn contains_ascii_ci_lower(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if needle_lower.len() > hb.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = hb.len() - needle_lower.len();
+    let mut i = 0usize;
+    while i <= end {
+        let b = hb[i];
+        if (b == first || b == first_upper)
+            && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod perf_guard_tests {
+    use super::*;
+
+    #[test]
+    fn perf_guard_collaborator_ascii_ci_zero_alloc_parity() {
+        assert!(contains_ascii_ci_lower("Alice-Dev", b"alice"));
+        assert!(contains_ascii_ci_lower("Alice-Dev", b"dev"));
+        assert!(!contains_ascii_ci_lower("Alice-Dev", b"bob"));
+        assert!(contains_ascii_ci_lower("Alice", b""));
+    }
 }

@@ -543,8 +543,12 @@ fn drum_surfaces(
         if found == [true; 2] {
             break;
         }
-        for ix in 0..((bounds.max[0] - bounds.min[0]) / cell).ceil() as usize {
-            for iz in 0..((bounds.max[2] - bounds.min[2]) / cell).ceil() as usize {
+        let nx_steps =
+            (((bounds.max[0] - bounds.min[0]) / cell).ceil()).clamp(0.0, 1024.0) as usize;
+        let nz_steps =
+            (((bounds.max[2] - bounds.min[2]) / cell).ceil()).clamp(0.0, 1024.0) as usize;
+        for ix in 0..nx_steps {
+            for iz in 0..nz_steps {
                 let x = bounds.min[0] + (ix as f64 + 0.5) * cell;
                 let z = bounds.min[2] + (iz as f64 + 0.5) * cell;
                 let dist = seed.map(|at| (x - at[0]).hypot(z - at[2]));

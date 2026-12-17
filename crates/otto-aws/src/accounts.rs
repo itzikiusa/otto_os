@@ -979,7 +979,7 @@ impl AwsService {
             Some(c) => c,
             None => {
                 let bin = self.bin()?;
-                let session_name = format!("otto-{}", &account.id[..account.id.len().min(24)]);
+                let session_name = role_session_name(&account.id);
                 let args: Vec<String> = [
                     "sts",
                     "assume-role",
@@ -1439,6 +1439,14 @@ pub fn with_json_output(args: &[&str]) -> Vec<String> {
     v
 }
 
+fn role_session_name(account_id: &str) -> String {
+    let mut end = account_id.len().min(24);
+    while end > 0 && !account_id.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("otto-{}", &account_id[..end])
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests: plain sync fs / secret store is fine
 mod tests {
@@ -1772,5 +1780,14 @@ mod tests {
             rotated_temp.session_token.as_deref(),
             Some("new-temp-token")
         );
+    }
+
+    #[test]
+    fn role_session_name_truncates_on_utf8_char_boundary() {
+        assert_eq!(
+            role_session_name("01234567890123456789012😀rest"),
+            "otto-01234567890123456789012"
+        );
+        assert_eq!(role_session_name("acc-1"), "otto-acc-1");
     }
 }

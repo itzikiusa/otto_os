@@ -136,7 +136,10 @@ fn decode(text: &str, out: &mut String) {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(semi) = rest[..rest.len().min(10)].find(';') else {
+        // Byte search: a multi-byte char straddling byte 10 must not panic
+        // a `&str` slice. `&` and `;` are ASCII, so `semi` is a char boundary.
+        let window = &rest.as_bytes()[..rest.len().min(10)];
+        let Some(semi) = window.iter().position(|&b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -417,4 +420,23 @@ pub fn globals(html: &str) -> (Vec<Named>, Vec<Named>) {
         }
     }
     (vars, env)
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::decode;
+
+    #[test]
+    fn decode_does_not_panic_when_multibyte_char_straddles_entity_window() {
+        // `&` then 8 ASCII bytes, then a 3-byte `—` occupying bytes 9..12:
+        // the 10-byte entity window ends inside the `—`.
+        let text = "a &abcdefgh— b";
+        let mut out = String::new();
+        decode(text, &mut out);
+        assert_eq!(out, text);
+
+        let mut known = String::new();
+        decode("x &lt; y — &amp;", &mut known);
+        assert_eq!(known, "x < y — &");
+    }
 }

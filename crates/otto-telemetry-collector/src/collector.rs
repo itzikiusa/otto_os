@@ -26,6 +26,8 @@ const LOG_LIMIT: u64 = 1024 * 1024;
 /// collector lives as long as the daemon (days), and an exporter failing in a
 /// loop logs every batch — a check only at spawn left that growth unbounded.
 const LOG_CHECK_EVERY: Duration = Duration::from_secs(600);
+/// Upper bound on extracting the downloaded collector archive.
+const TAR_EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Go heap soft limit, kept below the memory_limiter hard limit (192 MiB) so
 /// the runtime collects before the limiter starts refusing data.
 const GOMEMLIMIT: &str = "160MiB";
@@ -454,14 +456,22 @@ async fn download_and_extract_archive(
         bail!("collector checksum mismatch; refusing to execute download");
     }
     // Extract exactly the signed distribution binary, never arbitrary archive paths.
-    let status = Command::new("tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(install_dir)
-        .arg("otelcol-contrib")
-        .status()
-        .await?;
+    // Bounded + reaped: a wedged `tar` must neither hang the install forever
+    // nor outlive a cancelled install future.
+    let status = tokio::time::timeout(
+        TAR_EXTRACT_TIMEOUT,
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-C")
+            .arg(install_dir)
+            .arg("otelcol-contrib")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .context("collector archive extraction timed out")??;
     if !status.success() {
         bail!("collector archive extraction failed");
     }

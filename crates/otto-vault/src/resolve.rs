@@ -85,13 +85,14 @@ impl ResolveIndex {
         if self.by_path.get(&lower).is_some_and(|p| p == path) {
             self.by_path.remove(&lower);
             if let Some(base) = lower.rsplit('/').next() {
-                if let Some(other) = self
-                    .by_basename
-                    .get(base)
-                    .into_iter()
-                    .flatten()
-                    .find(|p| p.to_lowercase() == lower)
-                {
+                let lower_is_ascii = lower.is_ascii();
+                if let Some(other) = self.by_basename.get(base).into_iter().flatten().find(|p| {
+                    if lower_is_ascii && p.is_ascii() {
+                        p.eq_ignore_ascii_case(&lower)
+                    } else {
+                        p.to_lowercase() == lower
+                    }
+                }) {
                     self.by_path.insert(lower, other.clone());
                 }
             }

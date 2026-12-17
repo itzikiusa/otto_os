@@ -435,7 +435,9 @@ fn format_scalar(v: &Value) -> String {
 }
 
 fn json_number(n: f64) -> Value {
-    if (n - n.round()).abs() < 1e-9 {
+    // Every f64 >= 2^53 is "integral", so only values inside i64's range may
+    // take the integer form; `1e20 as i64` would saturate to i64::MAX.
+    if (n - n.round()).abs() < 1e-9 && n >= i64::MIN as f64 && n < i64::MAX as f64 {
         json!(n.round() as i64)
     } else {
         json!(n)

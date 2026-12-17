@@ -18,6 +18,7 @@
 //! [`parse_theme_file`] for the format.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 /// The theme applied to new sessions when a user hasn't chosen one. Matches the
@@ -45,6 +46,7 @@ pub struct Allocated {
 #[derive(Debug, Clone)]
 struct HeadEntry {
     handle: String,
+    handle_lower: String,
     full: String,
 }
 
@@ -56,8 +58,12 @@ struct BuiltinTheme {
     head: Vec<HeadEntry>,
     /// First-name pool for the synthesized tail.
     firsts: Vec<String>,
+    /// Pre-lowercased first-name pool for zero-alloc `used` probing.
+    firsts_lower: Vec<String>,
     /// Surname pool for the synthesized tail (each is itself a callable handle).
     lasts: Vec<String>,
+    /// Pre-lowercased surname pool for zero-alloc `used` probing.
+    lasts_lower: Vec<String>,
 }
 
 impl BuiltinTheme {
@@ -79,7 +85,7 @@ impl BuiltinTheme {
     /// astronomically-unlikely backstop, falls back to a numeric suffix.
     fn allocate(&self, used: &HashSet<String>) -> Allocated {
         for e in &self.head {
-            if !used.contains(&e.handle.to_lowercase()) {
+            if !used.contains(&e.handle_lower) {
                 return Allocated {
                     title: e.handle.clone(),
                     handle: e.handle.clone(),
@@ -93,15 +99,25 @@ impl BuiltinTheme {
             // Vary the surname fastest so distinct handles appear first; the
             // title is the full "First Last" so it stays unique even when the
             // surname repeats across different first names.
+            let mut probe = String::with_capacity(48);
             for i in 0..(nf * nl) {
-                let last = &self.lasts[i % nl];
-                let first = &self.firsts[(i / nl) % nf];
-                let title = format!("{first} {last}");
-                if !used.contains(&title.to_lowercase()) {
+                let li = i % nl;
+                let fi = (i / nl) % nf;
+                probe.clear();
+                probe.push_str(&self.firsts_lower[fi]);
+                probe.push(' ');
+                probe.push_str(&self.lasts_lower[li]);
+                if !used.contains(&probe) {
+                    let first = &self.firsts[fi];
+                    let last = &self.lasts[li];
+                    let mut title = String::with_capacity(first.len() + 1 + last.len());
+                    title.push_str(first);
+                    title.push(' ');
+                    title.push_str(last);
                     return Allocated {
+                        full: title.clone(),
                         title,
                         handle: last.clone(),
-                        full: format!("{first} {last}"),
                     };
                 }
             }
@@ -119,10 +135,14 @@ impl BuiltinTheme {
 /// Allocate `"{base} #N"` for the smallest N ≥ 2 not in `used`. Shared backstop
 /// for an exhausted builtin theme and the custom-theme overflow.
 fn numeric_fallback(base: &str, used: &HashSet<String>) -> Allocated {
-    let mut n = 2;
+    let base_lower = base.to_lowercase();
+    let mut probe = String::with_capacity(base_lower.len() + 12);
+    let mut n = 2usize;
     loop {
-        let title = format!("{base} #{n}");
-        if !used.contains(&title.to_lowercase()) {
+        probe.clear();
+        let _ = write!(&mut probe, "{base_lower} #{n}");
+        if !used.contains(&probe) {
+            let title = format!("{base} #{n}");
             return Allocated {
                 handle: base.to_string(),
                 full: title.clone(),
@@ -180,7 +200,12 @@ fn parse_theme_file(text: &str) -> (Vec<HeadEntry>, Vec<String>, Vec<String>) {
                     let handle = h.trim().to_string();
                     let full = f.trim().to_string();
                     if !handle.is_empty() && !full.is_empty() {
-                        head.push(HeadEntry { handle, full });
+                        let handle_lower = handle.to_lowercase();
+                        head.push(HeadEntry {
+                            handle,
+                            handle_lower,
+                            full,
+                        });
                     }
                 }
             }
@@ -194,12 +219,16 @@ fn parse_theme_file(text: &str) -> (Vec<HeadEntry>, Vec<String>, Vec<String>) {
 
 fn load(id: &'static str, label: &'static str, text: &str) -> BuiltinTheme {
     let (head, firsts, lasts) = parse_theme_file(text);
+    let firsts_lower = firsts.iter().map(|s| s.to_lowercase()).collect();
+    let lasts_lower = lasts.iter().map(|s| s.to_lowercase()).collect();
     BuiltinTheme {
         id,
         label,
         head,
         firsts,
+        firsts_lower,
         lasts,
+        lasts_lower,
     }
 }
 
@@ -637,5 +666,32 @@ mod tests {
         // typed with the accent should still match the folded handle
         let r = resolve_address("mbappé: go", &s);
         assert_eq!(r.targets, vec!["1"]);
+    }
+
+    #[test]
+    fn perf_guard_theme_allocate_head_tail_and_numeric_fallback_parity() {
+        let theme = &builtins()[0];
+        let mut used: HashSet<String> = HashSet::new();
+        // Exhaust entire head + 100 tail entries and verify exact uniqueness and title == full on tail.
+        let total = theme.head.len() + 100;
+        for i in 0..total {
+            let alloc = theme.allocate(&used);
+            assert!(
+                used.insert(alloc.title.to_lowercase()),
+                "duplicate allocation at {i}: {}",
+                alloc.title
+            );
+            if i >= theme.head.len() {
+                assert_eq!(alloc.title, alloc.full);
+            }
+        }
+        // Numeric fallback skips used numbers cleanly.
+        let mut num_used = HashSet::new();
+        num_used.insert("agent #2".to_string());
+        num_used.insert("agent #3".to_string());
+        let fb = numeric_fallback("Agent", &num_used);
+        assert_eq!(fb.title, "Agent #4");
+        assert_eq!(fb.full, "Agent #4");
+        assert_eq!(fb.handle, "Agent");
     }
 }

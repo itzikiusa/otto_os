@@ -86,11 +86,7 @@ pub async fn export_connections(
         .into_iter()
         .find(|f| f.id == req.format)
         .ok_or_else(|| invalid("Unknown connection export format"))?;
-    for wid in &req.workspace_ids {
-        otto_state::WorkspacesRepo::new(ctx.pool.clone())
-            .get(wid)
-            .await?;
-    }
+    ctx.workspaces.ensure_all_exist(&req.workspace_ids).await?;
     let profiles = ctx
         .connections
         .export_profiles_batch(

@@ -700,12 +700,14 @@ impl SqlFlavor {
     pub(crate) fn ident(self, name: &str) -> String {
         match self {
             SqlFlavor::Mysql | SqlFlavor::MysqlNoBackslashEscapes => {
-                format!("`{}`", name.replace('`', "``"))
+                crate::multirun::params::quote_escaped_single_pass(name, b'`', b'`', b'`', false)
             }
             SqlFlavor::Clickhouse => {
-                format!("`{}`", name.replace('\\', "\\\\").replace('`', "``"))
+                crate::multirun::params::quote_escaped_single_pass(name, b'`', b'`', b'`', true)
             }
-            SqlFlavor::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
+            SqlFlavor::Postgres => {
+                crate::multirun::params::quote_escaped_single_pass(name, b'"', b'"', b'"', false)
+            }
         }
     }
 

@@ -79,6 +79,55 @@ impl WorkspacesRepo {
         row_to_workspace(&r)
     }
 
+    /// Batch-resolve `(id -> name)` for many workspace IDs in chunked `IN (...)`
+    /// queries instead of N sequential `get()` calls. Missing IDs are omitted.
+    pub async fn names_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut unique: Vec<&str> = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                unique.push(id.as_str());
+            }
+        }
+        let mut out = std::collections::HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("SELECT id, name FROM workspaces WHERE id IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for id in chunk {
+                    sep.push_bind(*id);
+                }
+            }
+            qb.push(")");
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("workspace names"))?;
+            for r in rows {
+                out.insert(r.get::<String, _>("id"), r.get::<String, _>("name"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Verify every workspace id in `ids` exists in chunked `IN (...)` queries,
+    /// returning `Error::NotFound` for the first missing id.
+    pub async fn ensure_all_exist(&self, ids: &[Id]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let found = self.names_by_ids(ids).await?;
+        if let Some(missing) = ids.iter().find(|id| !found.contains_key(*id)) {
+            return Err(Error::NotFound(format!("workspace: {missing}")));
+        }
+        Ok(())
+    }
+
     /// Atomically merge a feature's settings onto the latest workspace snapshot.
     /// The synchronous edit runs under the write transaction, so concurrent
     /// feature saves cannot overwrite each other's fields or runtime cursors.
@@ -806,5 +855,39 @@ mod tests {
         );
         assert!(root_ids.contains(&w_none.id));
         assert!(root_ids.contains(&scratch));
+    }
+
+    #[tokio::test]
+    async fn perf_guard_names_by_ids_batches_in_single_query() {
+        let pool = mem_pool().await;
+        let repo = WorkspacesRepo::new(pool.clone());
+        let root = seed_user(&pool, true).await;
+        let mut ids = Vec::new();
+        for i in 0..25 {
+            let w = repo
+                .create(&format!("WS-{i}"), &format!("/tmp/ws-{i}"), &root.id)
+                .await
+                .unwrap();
+            ids.push(w.id);
+        }
+        let mut query_ids = ids.clone();
+        query_ids.push(ids[0].clone()); // duplicate
+        query_ids.push("missing-ws".into());
+
+        let probe = pool.statement_probe();
+        probe.reset();
+        assert!(repo.names_by_ids(&[]).await.unwrap().is_empty());
+        assert_eq!(probe.take().len(), 0, "empty input issues 0 SQL statements");
+
+        let map = repo.names_by_ids(&query_ids).await.unwrap();
+        assert_eq!(
+            probe.take().len(),
+            1,
+            "25 workspace names must resolve in 1 SQL query"
+        );
+        assert_eq!(map.len(), 25);
+        assert_eq!(map.get(&ids[0]).map(String::as_str), Some("WS-0"));
+        assert_eq!(map.get(&ids[24]).map(String::as_str), Some("WS-24"));
+        assert!(!map.contains_key("missing-ws"));
     }
 }

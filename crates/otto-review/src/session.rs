@@ -405,6 +405,9 @@ pub fn parse_lens_score(text: &str) -> Option<(u8, String)> {
             serde_json::Value::String(s) => numeric_prefix(s)? as f64,
             _ => return None,
         };
+        if !n.is_finite() {
+            return None;
+        }
         let reason = v
             .get("score_reason")
             .and_then(serde_json::Value::as_str)
@@ -442,7 +445,16 @@ fn coerce_finding_value(v: serde_json::Value) -> Option<serde_json::Value> {
         match v {
             Value::Number(n) => n
                 .as_u64()
-                .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+                .or_else(|| {
+                    n.as_f64()
+                        .filter(|f| {
+                            f.is_finite()
+                                && *f >= 0.0
+                                && f.fract() == 0.0
+                                && *f <= f64::from(u32::MAX)
+                        })
+                        .map(|f| f as u64)
+                })
                 .and_then(|n| u32::try_from(n).ok()),
             Value::String(s) => numeric_prefix(s),
             _ => None,
@@ -1625,5 +1637,26 @@ mod tests {
         assert_eq!(stop_action(true), "suspend");
         // …and everything else is killed outright.
         assert_eq!(stop_action(false), "kill");
+    }
+
+    #[test]
+    fn coerce_finding_value_rejects_fractional_and_huge_line_numbers() {
+        let frac = coerce_finding_value(serde_json::json!({
+            "file": "a.rs", "line": 12.5, "severity": "warn", "body": "x"
+        }))
+        .unwrap();
+        assert!(frac.get("line").is_none());
+
+        let huge = coerce_finding_value(serde_json::json!({
+            "file": "a.rs", "line": 1e20, "severity": "warn", "body": "x"
+        }))
+        .unwrap();
+        assert!(huge.get("line").is_none());
+
+        let ok = coerce_finding_value(serde_json::json!({
+            "file": "a.rs", "line": 42.0, "severity": "warn", "body": "x"
+        }))
+        .unwrap();
+        assert_eq!(ok["line"], serde_json::json!(42));
     }
 }

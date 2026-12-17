@@ -3,7 +3,7 @@
 //! (preferred when non-empty) or `transcript.jsonl` → the normalized [`Folded`]
 //! conversation model.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 
@@ -35,11 +35,17 @@ pub struct AgyFolder<'a> {
 
 impl<'a> AgyFolder<'a> {
     pub fn new(opts: FoldOpts<'a>) -> Self {
+        let seen_subagents: HashSet<String> =
+            opts.subagents.iter().map(|m| m.agent_id.clone()).collect();
         Self {
             st: AgyState {
                 f: Fold::new(Provider::Agy, opts),
                 cur_asst: None,
-                pending_calls: VecDeque::new(),
+                pending_seq: 0,
+                pending_calls: HashMap::new(),
+                pending_order: VecDeque::new(),
+                pending_by_id: HashMap::new(),
+                seen_subagents,
             },
             count: 0,
         }
@@ -75,6 +81,7 @@ impl<'a> AgyFolder<'a> {
     }
 
     pub fn set_subagents(&mut self, subagents: Vec<SubagentMeta>) {
+        self.st.seen_subagents = subagents.iter().map(|m| m.agent_id.clone()).collect();
         self.st.f.opts.subagents = subagents;
     }
 
@@ -132,10 +139,53 @@ struct PendingCall {
 struct AgyState<'a> {
     f: Fold<'a>,
     cur_asst: Option<usize>,
-    pending_calls: VecDeque<PendingCall>,
+    pending_seq: u64,
+    pending_calls: HashMap<u64, PendingCall>,
+    pending_order: VecDeque<u64>,
+    pending_by_id: HashMap<String, VecDeque<u64>>,
+    seen_subagents: HashSet<String>,
 }
 
 impl<'a> AgyState<'a> {
+    fn push_pending(&mut self, call: PendingCall) {
+        let seq = self.pending_seq;
+        self.pending_seq += 1;
+        self.pending_order.push_back(seq);
+        self.pending_by_id
+            .entry(call.id.clone())
+            .or_default()
+            .push_back(seq);
+        self.pending_calls.insert(seq, call);
+    }
+
+    fn take_pending_by_id(&mut self, wanted: &str) -> Option<PendingCall> {
+        let q = self.pending_by_id.get_mut(wanted)?;
+        while let Some(seq) = q.pop_front() {
+            if let Some(call) = self.pending_calls.remove(&seq) {
+                if q.is_empty() {
+                    self.pending_by_id.remove(wanted);
+                }
+                return Some(call);
+            }
+        }
+        self.pending_by_id.remove(wanted);
+        None
+    }
+
+    fn pop_pending_front(&mut self) -> Option<PendingCall> {
+        while let Some(seq) = self.pending_order.pop_front() {
+            if let Some(call) = self.pending_calls.remove(&seq) {
+                return Some(call);
+            }
+        }
+        None
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_calls.clear();
+        self.pending_order.clear();
+        self.pending_by_id.clear();
+    }
     fn record(&mut self, idx: usize, v: &Value) {
         let Some(step_type) = str_of(v, "type") else {
             self.f.unknown("(no type)", idx);
@@ -184,7 +234,7 @@ impl<'a> AgyState<'a> {
 
         self.f.saw_ts(ts);
         self.cur_asst = None;
-        self.pending_calls.clear();
+        self.clear_pending();
 
         let step_index = u64_of(v, "step_index").unwrap_or(idx as u64);
         let t = self.f.new_turn(
@@ -391,7 +441,7 @@ impl<'a> AgyState<'a> {
                     }
                 }
 
-                self.pending_calls.push_back(PendingCall {
+                self.push_pending(PendingCall {
                     id,
                     bare_name: bare_name.to_string(),
                     args,
@@ -423,14 +473,9 @@ impl<'a> AgyState<'a> {
     fn generic_result(&mut self, idx: usize, v: &Value, ts: Option<&str>) {
         self.f.saw_ts(ts);
         let explicit_id = str_of(v, "tool_call_id").or_else(|| str_of(v, "id"));
-        let pending = match explicit_id.and_then(|wanted| {
-            self.pending_calls
-                .iter()
-                .position(|p| p.id == wanted)
-                .and_then(|pos| self.pending_calls.remove(pos))
-        }) {
+        let pending = match explicit_id.and_then(|wanted| self.take_pending_by_id(wanted)) {
             Some(p) => p,
-            None => match self.pending_calls.pop_front() {
+            None => match self.pop_pending_front() {
                 Some(p) => p,
                 None => return,
             },
@@ -460,7 +505,7 @@ impl<'a> AgyState<'a> {
                     .or_else(|| arg_str(&pending.args, "subagent_type"))
                     .unwrap_or_else(|| "self".to_string());
                 let model = arg_str(&pending.args, "Model").filter(|m| m != "inherit");
-                if !self.f.opts.subagents.iter().any(|m| m.agent_id == conv_id) {
+                if self.seen_subagents.insert(conv_id.clone()) {
                     self.f.opts.subagents.push(SubagentMeta {
                         agent_id: conv_id,
                         parent_agent_id: None,
@@ -1073,5 +1118,71 @@ mod tests {
         assert_eq!(media_type, "image/png");
         assert_eq!(alt.as_deref(), Some("screen.png"));
         assert!(store.find(id).is_some());
+    }
+
+    #[test]
+    fn perf_guard_agy_fold_o1_pending_calls_out_of_order_and_fifo_parity() {
+        // Build 400 parallel tool calls and resolve them in reverse order (worst case for O(N^2) VecDeque::position).
+        let n = 400usize;
+        let calls: Vec<Value> = (0..n)
+            .map(|i| {
+                json!({
+                    "id": format!("call-{i}"),
+                    "name": "read_file",
+                    "arguments": { "Path": format!("/tmp/file-{i}.rs") }
+                })
+            })
+            .collect();
+        let mut records = Vec::with_capacity(n + 2);
+        records.push(json!({
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST>scan</USER_REQUEST>"
+        }));
+        records.push(json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": calls
+        }));
+        // Resolve odd IDs in reverse by explicit id, then even IDs via FIFO fallback.
+        for i in (0..n).rev().filter(|i| i % 2 == 1) {
+            records.push(json!({
+                "step_index": 2 + i,
+                "type": "GENERIC",
+                "tool_call_id": format!("call-{i}"),
+                "status": "DONE",
+                "content": format!("ok-{i}")
+            }));
+        }
+        for i in (0..n).filter(|i| i % 2 == 0) {
+            records.push(json!({
+                "step_index": 2 + n + i,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": format!("fifo-{i}")
+            }));
+        }
+        let folded = fold_agy(&records, FoldOpts::default());
+        assert_eq!(folded.stats.tool_calls, n as u64);
+        let asst = &folded.turns[1].turn;
+        let mut matched = 0usize;
+        for b in &asst.blocks {
+            if let Block::ToolCall {
+                id,
+                result: Some(r),
+                ..
+            } = b
+            {
+                let idx: usize = id.strip_prefix("call-").unwrap().parse().unwrap();
+                let expected = if idx % 2 == 1 {
+                    format!("ok-{idx}")
+                } else {
+                    format!("fifo-{idx}")
+                };
+                assert_eq!(r.text.as_deref(), Some(expected.as_str()));
+                matched += 1;
+            }
+        }
+        assert_eq!(matched, n);
     }
 }

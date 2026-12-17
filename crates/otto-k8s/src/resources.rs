@@ -658,7 +658,9 @@ fn put_opt(extra: &mut BTreeMap<String, String>, k: &str, v: Option<impl ToStrin
 /// Parse a Kubernetes CPU quantity (`250m`, `1`, `1.5`, `1500u`, `12345678n`)
 /// into millicores (rounded to nearest).
 pub fn parse_cpu_millicores(q: &str) -> Option<i64> {
-    cpu_millicores(q).map(|m| m.round() as i64)
+    cpu_millicores(q)
+        .filter(|m| m.is_finite() && *m >= 0.0 && *m < i64::MAX as f64)
+        .map(|m| m.round() as i64)
 }
 
 fn cpu_millicores(q: &str) -> Option<f64> {
@@ -705,7 +707,11 @@ pub fn parse_mem_bytes(q: &str) -> Option<i64> {
         "m" => 1e-3,
         _ => return None,
     };
-    Some((n * mult).round() as i64)
+    let bytes = n * mult;
+    if !bytes.is_finite() || bytes < 0.0 || bytes >= i64::MAX as f64 {
+        return None;
+    }
+    Some(bytes.round() as i64)
 }
 
 /// Split `12.5Gi` → (`12.5`, `Gi`); exponent forms (`1e3`) keep the exponent in
@@ -3738,5 +3744,18 @@ mod tests {
         assert_eq!(i(&json!({"n": -7.0}), "/n"), Some(-7));
         assert_eq!(i(&json!({"n": 1e30}), "/n"), None);
         assert_eq!(i(&json!({"n": -1e30}), "/n"), None);
+    }
+
+    #[test]
+    fn resource_quantity_parsers_reject_negative_non_finite_and_overflow() {
+        assert_eq!(parse_cpu_millicores("250m"), Some(250));
+        assert_eq!(parse_cpu_millicores("-250m"), None);
+        assert_eq!(parse_cpu_millicores("NaN"), None);
+        assert_eq!(parse_cpu_millicores("inf"), None);
+        assert_eq!(parse_cpu_millicores("1e20"), None);
+        assert_eq!(parse_mem_bytes("1Gi"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_mem_bytes("-1Gi"), None);
+        assert_eq!(parse_mem_bytes("NaN"), None);
+        assert_eq!(parse_mem_bytes("100Ei"), None);
     }
 }

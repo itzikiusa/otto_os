@@ -861,8 +861,12 @@ fn review_verdict(nodes: &[NodeRunState], graph: &WorkflowGraph) -> Option<Verdi
         .filter(|n| n.kind == "review_run")
         .filter_map(|n| nodes.iter().find(|s| s.node_id == n.id))
         .find_map(|s| s.output.as_ref().filter(|o| o.get("score").is_some()))?;
+    let raw_score = out["score"].as_f64()?;
+    if !raw_score.is_finite() || raw_score < 0.0 || raw_score >= u64::MAX as f64 {
+        return None;
+    }
     Some(Verdict {
-        score: out["score"].as_f64()?.round() as u64,
+        score: raw_score.round() as u64,
         passed: out["passed"].as_bool().unwrap_or(true),
     })
 }

@@ -1547,12 +1547,16 @@ impl super::GitProvider for Bitbucket {
     ) -> Result<Vec<otto_core::api::Collaborator>> {
         let members = self.workspace_members(&r.owner).await?;
         let needle = q.to_ascii_lowercase();
+        let nb = needle.as_bytes();
         Ok(members
             .into_iter()
             .filter(|m| {
-                needle.is_empty()
-                    || m.nickname.to_ascii_lowercase().contains(&needle)
-                    || m.display_name.to_ascii_lowercase().contains(&needle)
+                nb.is_empty()
+                    || crate::http::collaborators_routes::contains_ascii_ci_lower(&m.nickname, nb)
+                    || crate::http::collaborators_routes::contains_ascii_ci_lower(
+                        &m.display_name,
+                        nb,
+                    )
             })
             .map(|m| otto_core::api::Collaborator {
                 name: if m.nickname.is_empty() {
@@ -1592,7 +1596,17 @@ impl super::GitProvider for Bitbucket {
         let mut url = format!("/repositories/{encoded_ns}?pagelen=50&sort=-updated_on");
         if let Some(q) = query {
             if !q.is_empty() {
-                let escaped = q.replace('\\', "\\\\").replace('"', "\\\"");
+                let mut escaped = String::with_capacity(q.len());
+                let mut start = 0usize;
+                for (i, &b) in q.as_bytes().iter().enumerate() {
+                    if b == b'\\' || b == b'"' {
+                        escaped.push_str(&q[start..i]);
+                        escaped.push('\\');
+                        escaped.push(b as char);
+                        start = i + 1;
+                    }
+                }
+                escaped.push_str(&q[start..]);
                 url.push_str(&format!("&q=name~%22{}%22", percent_encode_query(&escaped)));
             }
         }

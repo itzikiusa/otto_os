@@ -66,17 +66,29 @@ pub(crate) fn assemble_graph(
             let mut ghost_ix: HashMap<String, u32> = HashMap::new();
             for (src, raw) in ghost_rows {
                 let Some(&si) = index.get(&src) else { continue };
-                let key = raw.trim().to_lowercase();
-                let gi = *ghost_ix.entry(key).or_insert_with(|| {
-                    nodes.push(
+                let trimmed = raw.trim();
+                let key: std::borrow::Cow<'_, str> = if trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+                {
+                    std::borrow::Cow::Borrowed(trimmed)
+                } else {
+                    std::borrow::Cow::Owned(trimmed.to_lowercase())
+                };
+                let gi = if let Some(&existing) = ghost_ix.get(key.as_ref()) {
+                    existing
+                } else {
+                    let gi = nodes.push(
                         format!("ghost:{raw}"),
                         raw.clone(),
                         NODE_GHOST,
                         TYPE_GHOST.into(),
                         SERVICE_GHOST.into(),
                         Vec::new(),
-                    )
-                });
+                    );
+                    ghost_ix.insert(key.into_owned(), gi);
+                    gi
+                };
                 edge_list.push((si, gi));
             }
         }
@@ -86,16 +98,20 @@ pub(crate) fn assemble_graph(
             let mut tag_ix: HashMap<String, u32> = HashMap::new();
             for (p, tag) in tag_rows {
                 let Some(&si) = index.get(p) else { continue };
-                let ti = *tag_ix.entry(tag.clone()).or_insert_with(|| {
-                    nodes.push(
+                let ti = if let Some(&existing) = tag_ix.get(tag.as_str()) {
+                    existing
+                } else {
+                    let ti = nodes.push(
                         format!("tag:{tag}"),
                         format!("#{tag}"),
                         NODE_TAG,
                         TYPE_TAG.into(),
                         SERVICE_TAGS.into(),
                         Vec::new(),
-                    )
-                });
+                    );
+                    tag_ix.insert(tag.clone(), ti);
+                    ti
+                };
                 edge_list.push((si, ti));
             }
         }

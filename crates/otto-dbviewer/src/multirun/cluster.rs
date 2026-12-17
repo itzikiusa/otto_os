@@ -411,7 +411,7 @@ pub fn cluster_literal(name: &str) -> String {
     if bare {
         name.to_string()
     } else {
-        format!("'{}'", name.replace('\\', "\\\\").replace('\'', "\\'"))
+        super::params::quote_escaped_single_pass(name, b'\'', b'\\', b'\'', true)
     }
 }
 
@@ -794,5 +794,12 @@ mod tests {
             assert_eq!(d.source, ClusterSource::ReplicatedDatabase, "{engine}");
             assert_eq!(d.cluster, None);
         }
+    }
+
+    #[test]
+    fn perf_guard_cluster_literal_single_pass_parity() {
+        assert_eq!(cluster_literal("analytics_01"), "analytics_01");
+        assert_eq!(cluster_literal("{cluster}"), "'{cluster}'");
+        assert_eq!(cluster_literal(r"a\b'c"), r"'a\\b\'c'");
     }
 }

@@ -29,10 +29,30 @@ pub fn blocking_notification(payload: &Value) -> Option<&str> {
         Some(_) => None,
         // Older CLIs did not send a type. Preserve their permission prompts,
         // while leaving generic idle reminders to the monitor.
-        None => msg.filter(|m| {
-            !m.is_empty() && !m.to_ascii_lowercase().contains("waiting for your input")
-        }),
+        None => msg.filter(|m| !m.is_empty() && !contains_ascii_ci(m, b"waiting for your input")),
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be ASCII lowercase).
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    if needle_lower.len() > hb.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = hb.len() - needle_lower.len();
+    let mut i = 0usize;
+    while i <= end {
+        let b = hb[i];
+        if (b == first || b == first_upper)
+            && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]

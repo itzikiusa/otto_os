@@ -848,13 +848,19 @@ async fn quarantine_download(
         #[cfg(target_os = "macos")]
         {
             let value = format!("0081;{:x};Otto;", chrono::Utc::now().timestamp());
-            let status = tokio::process::Command::new("/usr/bin/xattr")
-                .arg("-w")
-                .arg("com.apple.quarantine")
-                .arg(value)
-                .arg(&path)
-                .status()
-                .await?;
+            let status = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new("/usr/bin/xattr")
+                    .arg("-w")
+                    .arg("com.apple.quarantine")
+                    .arg(value)
+                    .arg(&path)
+                    .stdin(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await
+            .map_err(|_| std::io::Error::other("xattr quarantine timed out"))??;
             if !status.success() {
                 return Err(std::io::Error::other(
                     "could not mark the file as quarantined",

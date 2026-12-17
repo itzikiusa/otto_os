@@ -1594,13 +1594,17 @@ impl super::GitProvider for Github {
             )
             .await?;
         let needle = q.to_ascii_lowercase();
+        let nb = needle.as_bytes();
         Ok(rows
             .iter()
             .map(collaborator_from)
             .filter(|c| {
-                needle.is_empty()
-                    || c.name.to_ascii_lowercase().contains(&needle)
-                    || c.display_name.to_ascii_lowercase().contains(&needle)
+                nb.is_empty()
+                    || crate::http::collaborators_routes::contains_ascii_ci_lower(&c.name, nb)
+                    || crate::http::collaborators_routes::contains_ascii_ci_lower(
+                        &c.display_name,
+                        nb,
+                    )
             })
             .collect())
     }

@@ -31,20 +31,50 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// `None` when the model has no triangles that face up.
+    /// `None` when the model has no triangles that face up, or when bounds are
+    /// non-finite, inverted, or would exceed the surface grid budget.
     pub fn of(tris: &[Tri], min: [f64; 3], max: [f64; 3]) -> Option<Surface> {
-        let span = (max[0] - min[0]).max(max[2] - min[2]);
+        const MAX_GRID_CELLS: usize = 1_000_000;
+        if !min.iter().all(|v| v.is_finite())
+            || !max.iter().all(|v| v.is_finite())
+            || max[0] < min[0]
+            || max[1] < min[1]
+            || max[2] < min[2]
+        {
+            return None;
+        }
+        let span_x = max[0] - min[0];
+        let span_z = max[2] - min[2];
+        let span = span_x.max(span_z);
+        if !span.is_finite() {
+            return None;
+        }
         let cell = (span / 64.0).max(0.005);
-        let nx = ((max[0] - min[0]) / cell).ceil() as usize + 1;
-        let nz = ((max[2] - min[2]) / cell).ceil() as usize + 1;
+        let nx_f = (span_x / cell).ceil();
+        let nz_f = (span_z / cell).ceil();
+        if !nx_f.is_finite()
+            || !nz_f.is_finite()
+            || nx_f < 0.0
+            || nz_f < 0.0
+            || nx_f > MAX_GRID_CELLS as f64
+            || nz_f > MAX_GRID_CELLS as f64
+        {
+            return None;
+        }
+        let nx = (nx_f as usize).checked_add(1)?;
+        let nz = (nz_f as usize).checked_add(1)?;
+        let cells = nx.checked_mul(nz)?;
+        if cells > MAX_GRID_CELLS {
+            return None;
+        }
         let mut s = Surface {
             min: [min[0], min[2]],
             cell,
             nx,
             nz,
-            top: vec![f64::NAN; nx * nz],
-            low: vec![f64::NAN; nx * nz],
-            ceil: vec![f64::NAN; nx * nz],
+            top: vec![f64::NAN; cells],
+            low: vec![f64::NAN; cells],
+            ceil: vec![f64::NAN; cells],
             max_top: f64::NAN,
             upper: f64::NAN,
             rim: f64::NAN,
@@ -505,4 +535,19 @@ fn level_normal(n: [f64; 3]) -> Option<(Turn, f64)> {
         [k * vx * vz, vx, 1.0 - k * vx * vx],
     ];
     Some((turn, slope))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_of_rejects_non_finite_and_inverted_bounds_without_oom_or_panic() {
+        let tri = [[[0.0, 0.8, 0.0], [0.0, 0.8, 1.0], [1.0, 0.8, 0.0]]];
+        assert!(Surface::of(&tri, [f64::NAN, 0.0, 0.0], [1.0, 1.0, 1.0]).is_none());
+        assert!(Surface::of(&tri, [0.0, 0.0, 0.0], [f64::INFINITY, 1.0, 1.0]).is_none());
+        assert!(Surface::of(&tri, [2.0, 0.0, 0.0], [1.0, 1.0, 1.0]).is_none());
+        assert!(Surface::of(&tri, [f64::MIN, 0.0, 0.0], [f64::MAX, 1.0, 1.0]).is_none());
+        assert!(Surface::of(&tri, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).is_some());
+    }
 }

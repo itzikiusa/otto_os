@@ -451,9 +451,9 @@ fn search_chunk_slices(
 
     let mut check_line = |raw: &[u8]| -> bool {
         line_idx = line_idx.saturating_sub(1);
-        let text = strip_ansi(raw);
+        let text = strip_ansi_cow(raw);
         if matcher.matches(&text) {
-            results.push((line_idx, text));
+            results.push((line_idx, text.into_owned()));
         }
         results.len() >= limit
     };
@@ -529,16 +529,16 @@ fn search_slices(lines: &[&[u8]], query: &str, limit: usize) -> Vec<(usize, Stri
         if results.len() >= limit {
             break;
         }
-        // Strip ANSI escape sequences: sequences starting with ESC [ and
-        // ending with a letter (CSI), OSC (ESC ]), and plain ESC X runs.
-        let text = strip_ansi(raw);
+        // Strip ANSI escape sequences without heap allocation on plain UTF-8 lines
+        // unless the line actually matches.
+        let text = strip_ansi_cow(raw);
         let hit = if ascii {
             contains_ascii_ci(text.as_bytes(), needle.as_bytes())
         } else {
             text.to_lowercase().contains(&needle)
         };
         if hit {
-            results.push((idx, text));
+            results.push((idx, text.into_owned()));
         }
     }
     results.reverse();
@@ -625,13 +625,14 @@ impl LineMatcher {
     }
 }
 
-/// Strip ANSI/VT escape sequences from a raw PTY byte slice, returning plain
-/// text. Handles CSI sequences (`ESC [ … <letter>`), OSC sequences (`ESC ]
-/// … BEL/ST`), and bare `ESC X` two-byte sequences (shared impl:
-/// `otto_core::text::strip_ansi_bytes`). Non-UTF-8 bytes are
-/// replaced with U+FFFD.
-fn strip_ansi(raw: &[u8]) -> String {
-    otto_core::text::strip_ansi_bytes(raw)
+/// Zero-allocation borrow when `raw` is valid UTF-8 with no ESC (`0x1b`),
+/// falling back to `otto_core::text::strip_ansi_bytes` only when ANSI
+/// sequences are present.
+fn strip_ansi_cow(raw: &[u8]) -> std::borrow::Cow<'_, str> {
+    if !raw.contains(&0x1b) {
+        return String::from_utf8_lossy(raw);
+    }
+    std::borrow::Cow::Owned(otto_core::text::strip_ansi_bytes(raw))
 }
 
 impl Default for RingBuffer {
@@ -879,5 +880,31 @@ mod tests {
             "2 MiB contains_ascii_ci took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn perf_guard_strip_ansi_cow_borrows_plain_utf8_and_strips_ansi_parity() {
+        let plain = b"2026-12-17 INFO plain terminal log line";
+        assert!(matches!(
+            strip_ansi_cow(plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            strip_ansi_cow(plain).as_ref(),
+            otto_core::text::strip_ansi_bytes(plain)
+        );
+        let colored = b"\x1b[32mOK\x1b[0m done";
+        assert_eq!(
+            strip_ansi_cow(colored).as_ref(),
+            otto_core::text::strip_ansi_bytes(colored)
+        );
+        let mut ring = RingBuffer::new(20_000, 4 * 1024 * 1024);
+        for i in 0..10_000 {
+            ring.push(format!("plain log line {i}\n").as_bytes());
+        }
+        ring.push(b"\x1b[31mERROR\x1b[0m needle_hit\n");
+        let hits = ring.snapshot_chunks().search("needle_hit", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1.trim_end(), "ERROR needle_hit");
     }
 }

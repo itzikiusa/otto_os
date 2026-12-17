@@ -404,8 +404,12 @@ fn succeeded(run: &WorkflowRun, graph: &WorkflowGraph, o: &RunOverview) -> Strin
             .output
             .as_ref()
             .filter(|_| kind == "review_run" && n.status == NodeStatus::Success)?;
+        let score = out
+            .get("score")?
+            .as_f64()
+            .filter(|s| s.is_finite() && *s >= i64::MIN as f64 && *s < i64::MAX as f64)?;
         Some((
-            out.get("score")?.as_f64()?,
+            score,
             out.get("passed").and_then(Value::as_bool) == Some(true),
         ))
     });
