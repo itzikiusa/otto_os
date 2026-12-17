@@ -37,7 +37,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-8";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-9";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -3537,6 +3537,80 @@ void soci_cases(soci::session &sql) {
             refs.iter()
                 .any(|f| f.path == "net_db.cpp" && f.line == Some(9)),
             "CWE-918 SSRF must keep mask == 0 and NEVER refute Stage-1 findings"
+        );
+    }
+
+    #[test]
+    fn round5_c_pointer_arithmetic_ssrf_and_catalog_summary_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("ptr_ssrf.c"),
+            r#"#include <stdlib.h>
+#include <curl/curl.h>
+void ptr_offset_ssrf(CURL *curl) {
+    char *q = getenv("QUERY_STRING");
+    const char *u = "https://api.example.com/v1/" + q[0];
+    curl_easy_setopt(curl, CURLOPT_URL, u); // line 6: MUST fire CWE-918 (C pointer arithmetic!)
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("DomPurifyHref.svelte"),
+            r#"<script lang="ts">
+  import DOMPurify from "dompurify";
+  const u = new URLSearchParams(window.location.search).get("u") ?? "";
+</script>
+<a href={DOMPurify.sanitize(u)}>go</a>
+<iframe srcdoc={DOMPurify.sanitize(u)}></iframe>
+"#,
+        )
+        .unwrap();
+
+        let mut aug = Vec::new();
+        let _ = verify_sast_findings(dir.path(), &mut aug, true);
+        assert!(
+            aug.iter().any(|f| f.path == "ptr_ssrf.c"
+                && f.line == Some(6)
+                && f.cwe_ids.contains(&"CWE-918".into())),
+            "C string literal + offset pointer arithmetic must NOT be exempted as fixed-host SSRF; got {aug:?}"
+        );
+        assert!(
+            aug.iter().any(|f| f.path == "DomPurifyHref.svelte"
+                && f.line == Some(5)
+                && f.cwe_ids.contains(&"CWE-79".into())),
+            "Svelte `<a href={{DOMPurify.sanitize(u)}}>` MUST fire CWE-79; got {aug:?}"
+        );
+        assert!(
+            !aug.iter()
+                .any(|f| f.path == "DomPurifyHref.svelte" && f.line == Some(6)),
+            "Svelte `<iframe srcdoc={{DOMPurify.sanitize(u)}}>` MUST stay clean; got {aug:?}"
+        );
+
+        let summary = framework_catalog_summary();
+        assert_eq!(summary.verifier_version, "otto-verifier-9");
+        assert_eq!(summary.languages.len(), 10);
+        assert!(summary.total_frameworks >= 1288);
+        let mut c_set = std::collections::HashSet::new();
+        let mut cpp_set = std::collections::HashSet::new();
+        for lang in &summary.languages {
+            assert!(lang.count >= 111, "{} count too low", lang.language);
+            let unique: std::collections::HashSet<&str> = lang.frameworks.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                lang.frameworks.len(),
+                "duplicate framework entry in {}",
+                lang.language
+            );
+            if lang.language == "C" {
+                c_set = unique;
+            } else if lang.language == "C++" {
+                cpp_set = unique;
+            }
+        }
+        assert!(
+            c_set.is_disjoint(&cpp_set),
+            "C and C++ framework lists must be disjoint"
         );
     }
 

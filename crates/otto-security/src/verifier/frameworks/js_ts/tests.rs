@@ -1919,3 +1919,115 @@ fn round4_adversarial_wrong_cwe_sanitizers_and_framework_collisions() {
     assert_eq!(san("sanitizeHtml"), None);
     assert_eq!(san("myObj.escapeHtml"), None);
 }
+
+#[test]
+fn round5_prefilter_completeness_and_catalog_integrity() {
+    // 1. Catalog integrity: >= 143 unique, trimmed, generic entries.
+    assert!(CATALOG_FRAMEWORKS.len() >= 143);
+    let mut seen = HashSet::new();
+    for &entry in CATALOG_FRAMEWORKS {
+        let trimmed = entry.trim();
+        assert!(
+            !trimmed.is_empty() && trimmed == entry,
+            "bad entry: {entry:?}"
+        );
+        assert!(seen.insert(entry), "duplicate JS/TS catalog entry: {entry}");
+        let lower = entry.to_ascii_lowercase();
+        assert!(
+            !lower.contains("otto_")
+                && !lower.contains("juiceshop")
+                && !lower.contains("benchmarktest"),
+            "repo-specific entry forbidden: {entry}"
+        );
+    }
+
+    // 2. Programmatic matcher <-> prefilter parity across all modeled JS/TS CWE categories.
+    let cases: &[(&str, &[AbstractValue], &str, &str)] = &[
+        (
+            "prisma.$queryRawUnsafe",
+            &[t()],
+            "prisma.$queryRawUnsafe(q)",
+            "CWE-89",
+        ),
+        ("pool.query", &[t()], "pool.query(q)", "CWE-89"),
+        (
+            "User.find",
+            &[t()],
+            "User.find({ $where: filter })",
+            "CWE-943",
+        ),
+        ("session.run", &[t()], "session.run(cypher)", "CWE-943"),
+        (
+            "child_process.exec",
+            &[t()],
+            "child_process.exec(cmd)",
+            "CWE-78",
+        ),
+        ("Bun.spawn", &[t()], "Bun.spawn(cmd)", "CWE-78"),
+        (
+            "vm.runInNewContext",
+            &[t()],
+            "vm.runInNewContext(code)",
+            "CWE-94",
+        ),
+        ("ejs.render", &[t()], "ejs.render(tpl, data)", "CWE-94"),
+        ("res.send", &[t()], "res.send(html)", "CWE-79"),
+        (
+            "sanitizer.bypassSecurityTrustHtml",
+            &[t()],
+            "sanitizer.bypassSecurityTrustHtml(v)",
+            "CWE-79",
+        ),
+        ("res.redirect", &[t()], "res.redirect(next)", "CWE-601"),
+        (
+            "router.navigateByUrl",
+            &[t()],
+            "router.navigateByUrl(next)",
+            "CWE-601",
+        ),
+        ("fs.readFileSync", &[t()], "fs.readFileSync(p)", "CWE-22"),
+        ("got.get", &[t()], "got.get(url)", "CWE-918"),
+        ("axios.get", &[t()], "axios.get(url)", "CWE-918"),
+        (
+            "serialize.unserialize",
+            &[t()],
+            "serialize.unserialize(raw)",
+            "CWE-502",
+        ),
+        (
+            "libxmljs.parseXml",
+            &[t()],
+            "libxmljs.parseXml(xml, { noent: true })",
+            "CWE-611",
+        ),
+        ("xpath.select", &[t()], "xpath.select(expr, doc)", "CWE-643"),
+        (
+            "crypto.createHash",
+            &[s("md5")],
+            "crypto.createHash('md5')",
+            "CWE-328",
+        ),
+        ("CryptoJS.MD5", &[t()], "CryptoJS.MD5(pw)", "CWE-328"),
+    ];
+    for &(callee, args, snippet, expected_cwe) in cases {
+        let m = callee.rsplit('.').next().unwrap_or(callee);
+        let hit = match_jsts_sink(callee, m, args, snippet)
+            .unwrap_or_else(|| panic!("expected JS/TS sink for {callee}"));
+        assert_eq!(hit.cwe, expected_cwe, "CWE mismatch for {callee}");
+        if matches!(expected_cwe, "CWE-918" | "CWE-943" | "CWE-327" | "CWE-328") {
+            assert_eq!(
+                hit.mask, 0,
+                "{expected_cwe} must keep mask == 0 for {callee}"
+            );
+        }
+        assert!(
+            might_contain_jsts_sink(snippet),
+            "prefilter missed JS/TS sink snippet: {snippet}"
+        );
+    }
+
+    // 3. Clean non-sink code is rejected by prefilter.
+    assert!(!might_contain_jsts_sink(
+        "export function double(n: number) { return n * 2; }"
+    ));
+}

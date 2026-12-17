@@ -655,7 +655,9 @@ fn scan_svelte_template_attr_sinks(
             } else {
                 svelte_expr_is_literal_or_clean(expr, script_clean_vars)
             };
-            let is_tainted = !is_safe && is_plain_ident(expr) && script_tainted_vars.contains(expr);
+            let is_tainted = !is_safe
+                && (script_tainted_vars.contains(expr)
+                    || svelte_expr_references_tainted_var(expr, script_tainted_vars));
             let val = if is_safe {
                 AbstractValue::Sanitized(hit.mask)
             } else if is_tainted {
@@ -684,8 +686,9 @@ fn scan_svelte_template_attr_sinks(
                     script_clean_vars,
                     script_file_ctx,
                 );
-                let is_tainted =
-                    !is_safe && is_plain_ident(expr) && script_tainted_vars.contains(expr);
+                let is_tainted = !is_safe
+                    && (script_tainted_vars.contains(expr)
+                        || svelte_expr_references_tainted_var(expr, script_tainted_vars));
                 let val = if is_safe {
                     AbstractValue::Sanitized(hit.mask)
                 } else if is_tainted {
@@ -709,6 +712,54 @@ fn scan_svelte_template_attr_sinks(
             }
         }
     }
+}
+
+/// Returns true when a Svelte template expression references any tainted script identifier
+/// (e.g. `DOMPurify.sanitize(u)` on a URI attribute `href={...}`), ignoring quoted string
+/// literals and member property names after `.`.
+fn svelte_expr_references_tainted_var(expr: &str, script_tainted_vars: &HashSet<String>) -> bool {
+    if script_tainted_vars.is_empty() {
+        return false;
+    }
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'' | b'`') {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
+            {
+                i += 1;
+            }
+            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+            if !preceded_by_dot && script_tainted_vars.contains(&expr[start..i]) {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Returns true ONLY when a Svelte template expression is a single string literal or an
@@ -3660,6 +3711,11 @@ impl<'a> PolyEvaluator<'a> {
                     node = inner;
                 }
                 "binary_expression" => {
+                    // In pure C, `"https://..." + offset` is `const char*` pointer arithmetic,
+                    // never string concatenation — disallow `+` for `PolyLang::C`.
+                    if self.lang == PolyLang::C {
+                        return false;
+                    }
                     let op = node
                         .child_by_field_name("operator")
                         .map(|n| self.text(n))

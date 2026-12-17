@@ -2671,3 +2671,196 @@ fn round4_adversarial_wrong_cwe_sanitizers_snakeyaml_and_collisions() {
     assert_eq!(jdbc_hit.cwe, "CWE-89");
     assert_eq!(jdbc_hit.scope, SinkArgScope::Index(0));
 }
+
+#[test]
+fn round5_prefilter_completeness_and_catalog_integrity() {
+    // 1. Catalog integrity: >= 139 unique, trimmed, generic entries.
+    assert!(CATALOG_FRAMEWORKS.len() >= 139);
+    let mut seen = std::collections::HashSet::new();
+    for &entry in CATALOG_FRAMEWORKS {
+        let trimmed = entry.trim();
+        assert!(
+            !trimmed.is_empty() && trimmed == entry,
+            "bad entry: {entry:?}"
+        );
+        assert!(seen.insert(entry), "duplicate Java catalog entry: {entry}");
+        let lower = entry.to_ascii_lowercase();
+        assert!(
+            !lower.contains("otto_")
+                && !lower.contains("juiceshop")
+                && !lower.contains("benchmarktest"),
+            "repo-specific entry forbidden: {entry}"
+        );
+    }
+
+    // 2. Programmatic matcher <-> prefilter parity across all modeled Java CWE categories.
+    type JavaMethodCase<'a> = (
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        &'a [AbstractValue],
+        &'a str,
+        &'a str,
+    );
+    let method_cases: &[JavaMethodCase<'_>] = &[
+        (
+            "jdbcTemplate",
+            Some("JdbcTemplate"),
+            "query",
+            &[Tainted],
+            "void f(@RequestParam String q) { jdbcTemplate.query(q); }",
+            "CWE-89",
+        ),
+        (
+            "spark",
+            Some("SparkSession"),
+            "sql",
+            &[Tainted],
+            "void f(@RequestParam String q) { spark.sql(q); }",
+            "CWE-89",
+        ),
+        (
+            "cluster",
+            Some("Cluster"),
+            "query",
+            &[Tainted],
+            "void f(@RequestParam String q) { cluster.query(q); }",
+            "CWE-943",
+        ),
+        (
+            "neo4jSession",
+            Some("Neo4jSession"),
+            "run",
+            &[Tainted],
+            "void f(@RequestParam String c) { neo4jSession.run(c); }",
+            "CWE-943",
+        ),
+        (
+            "channelExec",
+            Some("ChannelExec"),
+            "setCommand",
+            &[Tainted],
+            "void f(@RequestParam String c) { channelExec.setCommand(c); }",
+            "CWE-78",
+        ),
+        (
+            "response.getWriter()",
+            Some("PrintWriter"),
+            "write",
+            &[Tainted],
+            "void f(@RequestParam String s) { response.getWriter().write(s); }",
+            "CWE-79",
+        ),
+        (
+            "response",
+            Some("HttpServletResponse"),
+            "sendRedirect",
+            &[Tainted],
+            "void f(@RequestParam String u) { response.sendRedirect(u); }",
+            "CWE-601",
+        ),
+        (
+            "Unirest",
+            None,
+            "get",
+            &[Tainted],
+            "void f(@RequestParam String u) { Unirest.get(u); }",
+            "CWE-918",
+        ),
+        (
+            "restTemplate",
+            Some("RestTemplate"),
+            "getForObject",
+            &[Tainted],
+            "void f(@RequestParam String u) { restTemplate.getForObject(u, String.class); }",
+            "CWE-918",
+        ),
+        (
+            "new Yaml()",
+            Some("Yaml"),
+            "load",
+            &[Tainted],
+            "void f(@RequestParam String y) { new Yaml().load(y); }",
+            "CWE-502",
+        ),
+        (
+            "saxReader",
+            Some("SAXReader"),
+            "read",
+            &[Tainted],
+            "void f(@RequestParam String x) { saxReader.read(x); }",
+            "CWE-611",
+        ),
+        (
+            "xpathCompiler",
+            Some("XPathCompiler"),
+            "evaluate",
+            &[Tainted],
+            "void f(@RequestParam String x) { xpathCompiler.evaluate(x, doc); }",
+            "CWE-643",
+        ),
+        (
+            "ldapTemplate",
+            Some("LdapTemplate"),
+            "search",
+            &[Tainted],
+            "void f(@RequestParam String f) { ldapTemplate.search(\"dc=a\", f); }",
+            "CWE-90",
+        ),
+        (
+            "parser",
+            Some("SpelExpressionParser"),
+            "parseExpression",
+            &[Tainted],
+            "void f(@RequestParam String e) { parser.parseExpression(e); }",
+            "CWE-94",
+        ),
+        (
+            "DigestFactory",
+            None,
+            "createMD5",
+            &[],
+            "void f() { DigestFactory.createMD5(); }",
+            "CWE-328",
+        ),
+    ];
+    for &(obj, recv, m, args, snippet, expected_cwe) in method_cases {
+        let hit = match_framework_sink(obj, recv, m, args)
+            .unwrap_or_else(|| panic!("expected sink for {obj}.{m}"));
+        assert_eq!(hit.cwe, expected_cwe, "CWE mismatch for {obj}.{m}");
+        if matches!(expected_cwe, "CWE-918" | "CWE-943" | "CWE-327" | "CWE-328") {
+            assert_eq!(
+                hit.mask, 0,
+                "{expected_cwe} must keep mask == 0 for {obj}.{m}"
+            );
+        }
+        assert!(
+            might_contain_framework_sink(snippet),
+            "prefilter missed Java sink snippet: {snippet}"
+        );
+    }
+
+    // 3. Constructor sinks also pass prefilter.
+    for (ctor, snippet, expected_cwe) in [
+        ("MD5Digest", "new MD5Digest();", "CWE-328"),
+        ("DESEngine", "new DESEngine();", "CWE-327"),
+        (
+            "FileSystemResource",
+            "void f(@RequestParam String p) { new FileSystemResource(p); }",
+            "CWE-22",
+        ),
+    ] {
+        let hit = match_framework_constructor_sink(ctor, &[Tainted])
+            .unwrap_or_else(|| panic!("expected ctor sink for {ctor}"));
+        assert_eq!(hit.cwe, expected_cwe);
+        assert!(
+            might_contain_framework_sink(snippet),
+            "prefilter missed ctor: {snippet}"
+        );
+    }
+
+    // 4. Clean non-sink code is rejected by prefilter.
+    assert!(!might_contain_framework_sink(
+        "int add(int a, int b) { return a + b; }"
+    ));
+}

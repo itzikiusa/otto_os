@@ -965,3 +965,41 @@ fn benign_collisions(req: *httpz.Request, alloc: std.mem.Allocator) !void {
 "#;
     assert_eq!(detected(benign), vec![]);
 }
+
+#[test]
+fn round5_programmatic_catalog_integrity_and_prefilter_completeness() {
+    use std::collections::HashSet;
+
+    assert!(CATALOG_FRAMEWORKS.len() >= 116);
+    assert_eq!(CATALOG_FRAMEWORKS.len(), 116);
+    let mut seen = HashSet::new();
+    for &fw in CATALOG_FRAMEWORKS {
+        assert!(!fw.trim().is_empty(), "empty Zig catalog entry");
+        assert!(seen.insert(fw), "duplicate Zig catalog entry: {fw}");
+    }
+    let snippets = [
+        "fn f(req: *httpz.Request) !void { const u = req.param(\"u\") orelse \"\"; _ = try db.query(u, .{}); }",
+        "fn f(req: *httpz.Request) !void { const u = req.param(\"u\") orelse \"\"; _ = c.system(u); }",
+        "fn f(req: *httpz.Request) !void { const u = req.param(\"u\") orelse \"\"; _ = try std.fs.cwd().openFile(u, .{}); }",
+        "fn f(req: *httpz.Request, alloc: std.mem.Allocator) !void { const u = req.param(\"u\") orelse \"\"; _ = try http_client.fetch(.{ .location = .{ .url = u } }); }",
+        "fn f(req: *httpz.Request, alloc: std.mem.Allocator) !void { const u = req.param(\"u\") orelse \"\"; _ = try curl.put(alloc, u); }",
+        "fn f(req: *httpz.Request, res: *httpz.Response) void { const u = req.param(\"u\") orelse \"\"; res.body = u; }",
+        "fn f(req: *httpz.Request) void { const u = req.param(\"u\") orelse \"\"; _ = req.redirect(u); }",
+        "fn f(req: *httpz.Request) void { const u = req.param(\"u\") orelse \"\"; _ = c.BCON_NEW(\"$where\", u); }",
+        "fn f(req: *httpz.Request) void { const u = req.param(\"u\") orelse \"\"; _ = c.ldap_search_s(ld, u, 0, u, null, 0, &r); }",
+        "fn f(req: *httpz.Request) void { const u = req.param(\"u\") orelse \"\"; _ = c.xmlXPathEvalExpression(u, ctx); }",
+        "fn f() void { var h = std.crypto.hash.Md5.init(.{}); _ = h; }",
+        "fn f() void { const opts = .{ .skip_verification = true }; _ = opts; }",
+        "fn f(req: *httpz.Request) void { const u = req.param(\"u\") orelse \"\"; _ = lua.doString(u); }",
+    ];
+    for src in snippets {
+        assert!(
+            !detected(src).is_empty(),
+            "expected Zig sink detection for: {src}"
+        );
+        assert!(
+            might_contain_zig_sink(src),
+            "might_contain_zig_sink missed active sink snippet: {src}"
+        );
+    }
+}

@@ -1364,3 +1364,110 @@ fn round4_adversarial_wrong_cwe_sanitizers_and_collisions() {
     assert!(match_go_sink("stmt.Exec", "Exec", &["userId"]).is_none());
     assert!(match_go_sink("buf.WriteString", "WriteString", &["s"]).is_none());
 }
+
+#[test]
+fn round5_programmatic_catalog_integrity_and_prefilter_completeness() {
+    use std::collections::HashSet;
+
+    assert!(CATALOG_FRAMEWORKS.len() >= 116);
+    assert_eq!(CATALOG_FRAMEWORKS.len(), 129);
+    let mut seen = HashSet::new();
+    for &fw in CATALOG_FRAMEWORKS {
+        assert!(!fw.trim().is_empty(), "empty Go catalog entry");
+        assert!(seen.insert(fw), "duplicate Go catalog entry: {fw}");
+    }
+    let cases: &[(&str, &str, &[&str], &str)] = &[
+        (
+            "exec.Command",
+            "Command",
+            &["bin", "arg"],
+            "exec.Command(bin, arg)",
+        ),
+        (
+            "sshSession.CombinedOutput",
+            "CombinedOutput",
+            &["cmd"],
+            "sshSession.CombinedOutput(cmd)",
+        ),
+        ("os.ReadFile", "ReadFile", &["p"], "os.ReadFile(p)"),
+        ("sftpClient.Open", "Open", &["p"], "sftpClient.Open(p)"),
+        ("db.Query", "Query", &["q"], "db.Query(q)"),
+        ("db.Where", "Where", &["q"], "db.Where(q)"),
+        (
+            "coll.Find",
+            "Find",
+            &["ctx", "bson.M{\"$where\": js}"],
+            "coll.Find(ctx, bson.M{\"$where\": js})",
+        ),
+        (
+            "coll.Aggregate",
+            "Aggregate",
+            &["ctx", "bson.M{\"$accumulator\": js}"],
+            "coll.Aggregate(ctx, bson.M{\"$accumulator\": js})",
+        ),
+        (
+            "rdb.Eval",
+            "Eval",
+            &["ctx", "script", "keys"],
+            "rdb.Eval(ctx, script, keys)",
+        ),
+        (
+            "neo4jSession.Run",
+            "Run",
+            &["ctx", "cypher", "params"],
+            "neo4jSession.Run(ctx, cypher, params)",
+        ),
+        (
+            "es.Search.WithQuery",
+            "WithQuery",
+            &["q"],
+            "es.Search.WithQuery(q)",
+        ),
+        ("http.Get", "Get", &["u"], "http.Get(u)"),
+        ("client.R().Get", "Get", &["u"], "client.R().Get(u)"),
+        (
+            "http.Redirect",
+            "Redirect",
+            &["w", "r", "u", "302"],
+            "http.Redirect(w, r, u, 302)",
+        ),
+        ("template.HTML", "HTML", &["s"], "template.HTML(s)"),
+        (
+            "pongo2.FromString",
+            "FromString",
+            &["tpl"],
+            "pongo2.FromString(tpl)",
+        ),
+        ("vm.RunString", "RunString", &["src"], "vm.RunString(src)"),
+        (
+            "ldap.NewSearchRequest",
+            "NewSearchRequest",
+            &["base", "0", "0", "0", "0", "false", "filter", "nil", "nil"],
+            "ldap.NewSearchRequest(base, 0, 0, 0, 0, false, filter, nil, nil)",
+        ),
+        (
+            "xmlquery.Find",
+            "Find",
+            &["doc", "xp"],
+            "xmlquery.Find(doc, xp)",
+        ),
+        ("md5.New", "New", &[], "md5.New()"),
+        ("des.NewCipher", "NewCipher", &["k"], "des.NewCipher(k)"),
+        (
+            "ssh.InsecureIgnoreHostKey",
+            "InsecureIgnoreHostKey",
+            &[],
+            "ssh.InsecureIgnoreHostKey()",
+        ),
+    ];
+    for &(func, m, args, snippet) in cases {
+        assert!(
+            match_go_sink(func, m, args).is_some(),
+            "expected Go sink match for {func}"
+        );
+        assert!(
+            might_contain_go_sink(snippet),
+            "might_contain_go_sink missed active sink snippet: {snippet}"
+        );
+    }
+}

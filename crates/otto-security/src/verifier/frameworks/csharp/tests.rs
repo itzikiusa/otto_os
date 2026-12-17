@@ -1823,3 +1823,119 @@ fn round4_binaryformatter_locals_wrong_cwe_sanitizers_and_collisions() {
         assert!(AbstractValue::Sanitized(CWE_MASK_ALL_INJECTION).is_tainted_for(h.mask));
     }
 }
+
+#[test]
+fn round5_programmatic_catalog_integrity_and_prefilter_completeness() {
+    assert!(CATALOG_FRAMEWORKS.len() >= 116);
+    assert_eq!(CATALOG_FRAMEWORKS.len(), 135);
+    let mut seen = HashSet::new();
+    for &fw in CATALOG_FRAMEWORKS {
+        assert!(!fw.trim().is_empty(), "empty C# catalog entry");
+        assert!(seen.insert(fw), "duplicate C# catalog entry: {fw}");
+    }
+    let cases: &[(&str, &str, &[&str], &str)] = &[
+        (
+            "new SqlCommand",
+            "SqlCommand",
+            &["sql", "conn"],
+            "new SqlCommand(sql, conn);",
+        ),
+        (
+            "db.Users.FromSqlRaw",
+            "FromSqlRaw",
+            &["sql"],
+            "db.Users.FromSqlRaw(sql);",
+        ),
+        (
+            "conn.Query<User>",
+            "Query<User>",
+            &["sql"],
+            "conn.Query<User>(sql);",
+        ),
+        (
+            "new BsonDocument",
+            "BsonDocument",
+            &["\"$where\"", "js"],
+            "new BsonDocument(\"$where\", js);",
+        ),
+        (
+            "db.ScriptEvaluate",
+            "ScriptEvaluate",
+            &["lua"],
+            "db.ScriptEvaluate(lua);",
+        ),
+        ("Process.Start", "Start", &["cmd"], "Process.Start(cmd);"),
+        (
+            "File.ReadAllText",
+            "ReadAllText",
+            &["p"],
+            "File.ReadAllText(p);",
+        ),
+        (
+            "ZipFile.ExtractToDirectory",
+            "ExtractToDirectory",
+            &["z", "d"],
+            "ZipFile.ExtractToDirectory(z, d);",
+        ),
+        (
+            "httpClient.GetAsync",
+            "GetAsync",
+            &["u"],
+            "httpClient.GetAsync(u);",
+        ),
+        ("Redirect", "Redirect", &["u"], "return Redirect(u);"),
+        ("Html.Raw", "Raw", &["s"], "Html.Raw(s);"),
+        (
+            "bf.Deserialize",
+            "Deserialize",
+            &["ms"],
+            "bf.Deserialize(ms);",
+        ),
+        (
+            "new BinaryFormatter().Deserialize",
+            "Deserialize",
+            &["ms"],
+            "new BinaryFormatter().Deserialize(ms);",
+        ),
+        (
+            "XmlReader.Create",
+            "Create",
+            &[
+                "s",
+                "new XmlReaderSettings { DtdProcessing = DtdProcessing.Parse }",
+            ],
+            "XmlReader.Create(s, new XmlReaderSettings { DtdProcessing = DtdProcessing.Parse });",
+        ),
+        (
+            "doc.SelectNodes",
+            "SelectNodes",
+            &["xp"],
+            "doc.SelectNodes(xp);",
+        ),
+        (
+            "new DirectorySearcher",
+            "DirectorySearcher",
+            &["f"],
+            "new DirectorySearcher(f);",
+        ),
+        (
+            "CSharpScript.EvaluateAsync",
+            "EvaluateAsync",
+            &["code"],
+            "CSharpScript.EvaluateAsync(code);",
+        ),
+        ("Template.Parse", "Parse", &["tpl"], "Template.Parse(tpl);"),
+        ("MD5.Create", "Create", &[], "MD5.Create();"),
+        ("DES.Create", "Create", &[], "DES.Create();"),
+    ];
+    for &(func, m, raw, snippet) in cases {
+        assert!(
+            sink_raw(func, m, raw).is_some(),
+            "expected C# sink match for {func}"
+        );
+        assert!(
+            might_contain_cs_sink(snippet),
+            "might_contain_cs_sink missed active sink snippet: {snippet}"
+        );
+    }
+}

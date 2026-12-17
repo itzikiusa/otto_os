@@ -1219,3 +1219,87 @@ fn round4_tokio_fs_ureq_wrong_cwe_sanitizers_and_collisions() {
     assert!(might_contain_rust_sink("tokio::fs::symlink(a, b)"));
     assert!(might_contain_rust_sink("ureq::Agent::new().get(u)"));
 }
+
+#[test]
+fn round5_programmatic_catalog_integrity_and_prefilter_completeness() {
+    use std::collections::HashSet;
+
+    assert!(CATALOG_FRAMEWORKS.len() >= 116);
+    assert_eq!(CATALOG_FRAMEWORKS.len(), 125);
+    let mut seen = HashSet::new();
+    for &fw in CATALOG_FRAMEWORKS {
+        assert!(!fw.trim().is_empty(), "empty Rust catalog entry");
+        assert!(seen.insert(fw), "duplicate Rust catalog entry: {fw}");
+    }
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("Command::new", &["bin"], "Command::new(bin)"),
+        (
+            "tokio::fs::read_to_string",
+            &["p"],
+            "tokio::fs::read_to_string(p)",
+        ),
+        (
+            "tokio::fs::symlink",
+            &["a", "b"],
+            "tokio::fs::symlink(a, b)",
+        ),
+        ("archive.unpack", &["dst"], "archive.unpack(dst)"),
+        ("sqlx::query", &["q"], "sqlx::query(&q)"),
+        ("diesel::sql_query", &["q"], "diesel::sql_query(&q)"),
+        ("conn.execute", &["q", "params"], "conn.execute(&q, params)"),
+        (
+            "coll.find",
+            &["doc! { \"$where\": js }"],
+            "coll.find(doc! { \"$where\": js })",
+        ),
+        (
+            "coll.aggregate",
+            &["doc! { \"$function\": js }"],
+            "coll.aggregate(doc! { \"$function\": js })",
+        ),
+        ("redis::cmd", &["c"], "redis::cmd(&c)"),
+        ("neo4rs::query", &["q"], "neo4rs::query(&q)"),
+        (
+            "ldap.search",
+            &["base", "Scope::Subtree", "f", "attrs"],
+            "ldap.search(base, Scope::Subtree, f, attrs)",
+        ),
+        (
+            "sxd_xpath::evaluate_xpath",
+            &["&doc", "xp"],
+            "sxd_xpath::evaluate_xpath(&doc, xp)",
+        ),
+        ("reqwest::get", &["u"], "reqwest::get(&u)"),
+        (
+            "ureq::Agent::new().get",
+            &["u"],
+            "ureq::Agent::new().get(&u)",
+        ),
+        ("Redirect::to", &["u"], "Redirect::to(&u)"),
+        ("Html", &["s"], "Html(s)"),
+        (
+            "Tera::one_off",
+            &["tpl", "&ctx", "true"],
+            "Tera::one_off(tpl, &ctx, true)",
+        ),
+        ("engine.eval", &["code"], "engine.eval(&code)"),
+        ("lua.load", &["code"], "lua.load(&code)"),
+        ("Md5::new", &[], "Md5::new()"),
+        ("Des::new", &["k"], "Des::new(k)"),
+        (
+            "builder.danger_accept_invalid_certs",
+            &["true"],
+            "builder.danger_accept_invalid_certs(true)",
+        ),
+    ];
+    for &(func, args, snippet) in cases {
+        assert!(
+            match_rust_sink(func, "", args, false).is_some(),
+            "expected Rust sink match for {func}"
+        );
+        assert!(
+            might_contain_rust_sink(snippet),
+            "might_contain_rust_sink missed active sink snippet: {snippet}"
+        );
+    }
+}

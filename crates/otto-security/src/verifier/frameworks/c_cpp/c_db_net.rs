@@ -7,7 +7,7 @@
 
 use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
-use super::helpers::{hit, is_fixed_host_c_url, lower_has};
+use super::helpers::{hit, is_fixed_host_c_api_url, lower_has};
 
 const SQLITE_PREPARE: &[&str] = &[
     "sqlite3_exec",
@@ -186,7 +186,7 @@ fn match_c_net_ssh(name: &str, raw_args: &[&str]) -> Option<FrameworkSinkHit> {
             if raw_args
                 .get(1)
                 .is_some_and(|r| matches!(r.trim(), "CURLOPT_URL" | "CURLOPT_PROXY"))
-                && !is_fixed_host_c_url(raw_args.get(2)) =>
+                && !is_fixed_host_c_api_url(raw_args.get(2)) =>
         {
             hit(
                 "CWE-918",

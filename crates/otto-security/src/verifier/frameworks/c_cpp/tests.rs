@@ -657,16 +657,37 @@ fn extended_libraries() {
     assert_eq!((h_kvp.cwe, h_kvp.mask), ("CWE-943", 0));
     assert_eq!(cwe(sink("kvp", &["\"$function\"", "js"])), "CWE-943");
     assert!(sink("kvp", &["\"name\"", "n"]).is_none());
-    // Fixed-host SSRF exemptions vs host-injectable forms
+    // Fixed-host SSRF exemptions vs host-injectable & C pointer-offset forms
     assert!(sink(
         "curl_easy_setopt",
         &[
             "curl",
             "CURLOPT_URL",
-            "\"https://api.example.com/v1/\" + id"
+            "\"https://api.example.com/v1/items\""
         ]
     )
     .is_none());
+    assert!(sink(
+        "curl_easy_setopt",
+        &[
+            "curl",
+            "CURLOPT_URL",
+            "(std::string(\"https://api.example.com/v1/\") + id).c_str()"
+        ]
+    )
+    .is_none());
+    // In pure C, `"https://..." + offset` is pointer arithmetic, NEVER a safe string concat!
+    assert_eq!(
+        cwe(sink(
+            "curl_easy_setopt",
+            &[
+                "curl",
+                "CURLOPT_URL",
+                "\"https://api.example.com/v1/\" + offset"
+            ]
+        )),
+        "CWE-918"
+    );
     assert!(sink(
         "cpr::Get",
         &["cpr::Url{\"https://api.example.com/v1/\" + id}"]
@@ -1558,5 +1579,126 @@ fn round4_cpr_soci_wrong_cwe_sanitizers_and_collisions() {
         let h = sink(call, args).unwrap();
         assert_eq!(h.mask, 0, "{call}");
         assert!(AbstractValue::Sanitized(CWE_MASK_ALL_INJECTION).is_tainted_for(h.mask));
+    }
+}
+
+#[test]
+fn round5_programmatic_catalog_integrity_and_prefilter_completeness() {
+    use std::collections::HashSet;
+
+    assert!(CATALOG_C_FRAMEWORKS.len() >= 116);
+    assert!(CATALOG_CPP_FRAMEWORKS.len() >= 116);
+    assert_eq!(CATALOG_C_FRAMEWORKS.len(), 122);
+    assert_eq!(CATALOG_CPP_FRAMEWORKS.len(), 118);
+    assert_eq!(
+        CATALOG_FRAMEWORKS.len(),
+        CATALOG_C_FRAMEWORKS.len() + CATALOG_CPP_FRAMEWORKS.len()
+    );
+    let mut c_set = HashSet::new();
+    for &fw in CATALOG_C_FRAMEWORKS {
+        assert!(!fw.trim().is_empty(), "empty C catalog entry");
+        assert!(c_set.insert(fw), "duplicate C catalog entry: {fw}");
+    }
+    let mut cpp_set = HashSet::new();
+    for &fw in CATALOG_CPP_FRAMEWORKS {
+        assert!(!fw.trim().is_empty(), "empty C++ catalog entry");
+        assert!(cpp_set.insert(fw), "duplicate C++ catalog entry: {fw}");
+    }
+    assert!(
+        c_set.is_disjoint(&cpp_set),
+        "C and C++ catalog lists must be strictly disjoint"
+    );
+    let mut union_set = HashSet::new();
+    for &fw in CATALOG_FRAMEWORKS {
+        assert!(union_set.insert(fw), "duplicate combined entry: {fw}");
+    }
+    assert_eq!(union_set.len(), c_set.len() + cpp_set.len());
+
+    // Programmatic prefilter-completeness: every representative C & C++ sink call MUST both
+    // match `match_c_sink` AND pass `might_contain_c_sink`.
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("system", &["cmd"], "system(cmd);"),
+        ("fopen", &["path", "\"r\""], "fopen(path, \"r\");"),
+        ("strcpy", &["dst", "src"], "strcpy(dst, src);"),
+        (
+            "sqlite3_exec",
+            &["db", "sql", "0", "0", "0"],
+            "sqlite3_exec(db, sql, 0, 0, 0);",
+        ),
+        ("PQexec", &["conn", "sql"], "PQexec(conn, sql);"),
+        (
+            "curl_easy_setopt",
+            &["curl", "CURLOPT_URL", "url"],
+            "curl_easy_setopt(curl, CURLOPT_URL, url);",
+        ),
+        (
+            "BCON_NEW",
+            &["\"$where\"", "js"],
+            "BCON_NEW(\"$where\", js);",
+        ),
+        (
+            "ldap_search_s",
+            &["ld", "base", "0", "f", "0", "0", "&r"],
+            "ldap_search_s(ld, base, 0, f, 0, 0, &r);",
+        ),
+        ("MD5", &["buf", "len", "out"], "MD5(buf, len, out);"),
+        (
+            "SSL_CTX_set_verify",
+            &["ctx", "SSL_VERIFY_NONE", "0"],
+            "SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, 0);",
+        ),
+        (
+            "SSL_CTX_set_custom_verify",
+            &["ctx", "SSL_VERIFY_PEER", "ssl_verify_ok"],
+            "SSL_CTX_set_custom_verify(ctx, SSL_VERIFY_PEER, ssl_verify_ok);",
+        ),
+        (
+            "cpr::Get",
+            &["cpr::Url{target}"],
+            "cpr::Get(cpr::Url{target});",
+        ),
+        ("sql.once.operator<<", &["query"], "sql.once << query;"),
+        ("QSqlQuery", &["sql"], "QSqlQuery(sql);"),
+        (
+            "bsoncxx::builder::basic::kvp",
+            &["\"$where\"", "js"],
+            "bsoncxx::builder::basic::kvp(\"$where\", js);",
+        ),
+        ("es.search", &["\"idx\"", "dsl"], "es.search(\"idx\", dsl);"),
+        (
+            "QProcess::startDetached",
+            &["prog", "args"],
+            "QProcess::startDetached(prog, args);",
+        ),
+        (
+            "boost::process::system",
+            &["cmd"],
+            "boost::process::system(cmd);",
+        ),
+        (
+            "std::filesystem::remove_all",
+            &["p"],
+            "std::filesystem::remove_all(p);",
+        ),
+        ("YAML::LoadFile", &["p"], "YAML::LoadFile(p);"),
+        ("fmt::runtime", &["s"], "fmt::runtime(s);"),
+        ("CryptoPP::Weak::MD5", &[], "CryptoPP::Weak::MD5 h;"),
+        (
+            "Botan::HashFunction::create",
+            &["\"MD5\""],
+            "Botan::HashFunction::create(\"MD5\");",
+        ),
+        ("lua.script", &["code"], "lua.script(code);"),
+        ("py::exec", &["code"], "py::exec(code);"),
+    ];
+    for &(call, args, snippet) in cases {
+        assert!(
+            sink(call, args).is_some(),
+            "expected C/C++ sink match for {call}"
+        );
+        assert!(
+            might_contain_c_sink(snippet),
+            "might_contain_c_sink missed active sink snippet: {snippet}"
+        );
     }
 }

@@ -303,6 +303,47 @@ pub(super) fn is_fixed_host_c_url(raw: Option<&&str>) -> bool {
     !host.is_empty() && !host.contains(['%', '"', '+', '@', ' ', '\t', '{', '}'])
 }
 
+/// True when an argument to a C API (`curl_easy_setopt`) is EITHER a pure single closed string
+/// literal `"http(s)://host/..."` (no `+` pointer arithmetic!) OR explicitly wrapped in a C++
+/// string type (`std::string(...)`, `QString(...)`, `QStringLiteral(...)`).
+/// In pure C, `"https://api.example.com/v1/" + offset` is `const char*` pointer arithmetic and
+/// MUST NOT be treated as a fixed-host string concatenation!
+pub(super) fn is_fixed_host_c_api_url(raw: Option<&&str>) -> bool {
+    let Some(r) = raw else {
+        return false;
+    };
+    let t = r.trim();
+    let cpp_wrapped = t.starts_with("std::string(")
+        || t.starts_with("std::string{")
+        || t.starts_with("(std::string(")
+        || t.starts_with("(std::string{")
+        || t.starts_with("QString(")
+        || t.starts_with("QStringLiteral(")
+        || t.starts_with("QLatin1String(");
+    if cpp_wrapped {
+        let stripped = t.strip_prefix('(').unwrap_or(t);
+        return is_fixed_host_c_url(Some(&stripped));
+    }
+    // Pure single C string literal with no trailing operators (`+`, `-`, etc.).
+    let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    // Ensure there are no unescaped interior quotes (which would indicate `"a" + "b"` or concat).
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return false;
+        }
+        i += 1;
+    }
+    is_fixed_host_c_url(Some(&t))
+}
+
 /// True when a `cpr::Get`/`Post`/etc. call targets only fixed-host URLs (at any argument position)
 /// and does not pass an attacker-controlled `cpr::Proxies` option.
 pub(super) fn is_cpr_fixed_host_call(raw_args: &[&str]) -> bool {

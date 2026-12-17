@@ -1097,3 +1097,200 @@ fn round4_adversarial_wrong_cwe_sanitizers_and_collision_guards() {
     )
     .is_none());
 }
+
+#[test]
+fn round5_prefilter_completeness_and_catalog_integrity() {
+    // 1. Catalog integrity: >= 111 unique, trimmed, generic entries.
+    assert!(CATALOG_FRAMEWORKS.len() >= 111);
+    let mut seen = HashSet::new();
+    for &entry in CATALOG_FRAMEWORKS {
+        let trimmed = entry.trim();
+        assert!(
+            !trimmed.is_empty() && trimmed == entry,
+            "bad entry: {entry:?}"
+        );
+        assert!(
+            seen.insert(entry),
+            "duplicate Svelte catalog entry: {entry}"
+        );
+        let lower = entry.to_ascii_lowercase();
+        assert!(
+            !lower.contains("otto_")
+                && !lower.contains("juiceshop")
+                && !lower.contains("benchmarktest"),
+            "repo-specific entry forbidden: {entry}"
+        );
+    }
+
+    // 2. Programmatic matcher <-> prefilter parity across all modeled Svelte CWE categories.
+    let cases: &[(&str, &str, &[AbstractValue], &str, &str)] = &[
+        (
+            "redirect",
+            "redirect",
+            &[AbstractValue::ConstInt(302), AbstractValue::Tainted],
+            "redirect(302, next)",
+            "CWE-601",
+        ),
+        (
+            "goto",
+            "goto",
+            &[AbstractValue::Tainted],
+            "goto(next)",
+            "CWE-601",
+        ),
+        (
+            "mdsvex.compile",
+            "compile",
+            &[AbstractValue::Tainted],
+            "mdsvex.compile(src)",
+            "CWE-79",
+        ),
+        (
+            "marked.parse",
+            "parse",
+            &[AbstractValue::Tainted],
+            "marked.parse(bio)",
+            "CWE-79",
+        ),
+        (
+            "katex.renderToString",
+            "renderToString",
+            &[AbstractValue::Tainted],
+            "katex.renderToString(tex, { trust: true })",
+            "CWE-79",
+        ),
+        (
+            "devalue.uneval",
+            "uneval",
+            &[AbstractValue::Tainted],
+            "devalue.uneval(data)",
+            "CWE-94",
+        ),
+        (
+            "sql.raw",
+            "raw",
+            &[AbstractValue::Tainted],
+            "sql.raw(q)",
+            "CWE-89",
+        ),
+        (
+            "prisma.$queryRawUnsafe",
+            "$queryRawUnsafe",
+            &[AbstractValue::Tainted],
+            "prisma.$queryRawUnsafe(q)",
+            "CWE-89",
+        ),
+        (
+            "redis.eval",
+            "eval",
+            &[AbstractValue::Tainted],
+            "redis.eval(lua, 0)",
+            "CWE-943",
+        ),
+        (
+            "pb.collection('u').getList",
+            "getList",
+            &[AbstractValue::Tainted],
+            "pb.collection('u').getList(1, 20, { filter })",
+            "CWE-943",
+        ),
+        (
+            "Bun.spawn",
+            "spawn",
+            &[AbstractValue::Tainted],
+            "Bun.spawn(cmd)",
+            "CWE-78",
+        ),
+        (
+            "Deno.Command",
+            "Command",
+            &[AbstractValue::Tainted],
+            "Deno.Command(cmd)",
+            "CWE-78",
+        ),
+        (
+            "kit.read",
+            "read",
+            &[AbstractValue::Tainted],
+            "kit.read(asset)",
+            "CWE-22",
+        ),
+        (
+            "ref",
+            "ref",
+            &[AbstractValue::Unknown, AbstractValue::Tainted],
+            "ref(storage, path)",
+            "CWE-22",
+        ),
+        (
+            "event.fetch",
+            "fetch",
+            &[AbstractValue::Tainted],
+            "event.fetch(userUrl)",
+            "CWE-918",
+        ),
+        (
+            "event.setHeaders",
+            "setHeaders",
+            &[AbstractValue::Tainted],
+            "event.setHeaders({ x: v })",
+            "CWE-113",
+        ),
+        (
+            "cookies.set",
+            "set",
+            &[AbstractValue::Tainted],
+            "cookies.set('s', v, { httpOnly: false })",
+            "CWE-614",
+        ),
+        (
+            "crypto.createHash",
+            "createHash",
+            &[AbstractValue::ConstStr("md5".into())],
+            "crypto.createHash('md5')",
+            "CWE-328",
+        ),
+    ];
+    for &(func_txt, m, args, snippet, expected_cwe) in cases {
+        let hit = match_svelte_sink(func_txt, m, args, snippet)
+            .unwrap_or_else(|| panic!("expected Svelte sink for {func_txt}"));
+        assert_eq!(hit.cwe, expected_cwe, "CWE mismatch for {func_txt}");
+        if matches!(
+            expected_cwe,
+            "CWE-918" | "CWE-943" | "CWE-327" | "CWE-328" | "CWE-614"
+        ) {
+            assert_eq!(
+                hit.mask, 0,
+                "{expected_cwe} must keep mask == 0 for {func_txt}"
+            );
+        }
+        assert!(
+            might_contain_svelte_sink(snippet),
+            "prefilter missed Svelte sink snippet: {snippet}"
+        );
+    }
+
+    // 3. Template & assignment sinks also pass prefilter.
+    for line in [
+        "<div>{@html bio}</div>",
+        "<svelte:element this={tag}>x</svelte:element>",
+        "<iframe srcdoc={html}></iframe>",
+        "<a href={u}>link</a>",
+        "<SvelteMarkdown source={md} />",
+        "<enhanced:img src={img} />",
+    ] {
+        assert!(
+            match_svelte_template_sink(line).is_some(),
+            "expected template sink: {line}"
+        );
+        assert!(
+            might_contain_svelte_sink(line),
+            "prefilter missed template sink: {line}"
+        );
+    }
+
+    // 4. Clean non-sink code is rejected by prefilter.
+    assert!(!might_contain_svelte_sink(
+        "const total = items.reduce((a, b) => a + b, 0);"
+    ));
+}

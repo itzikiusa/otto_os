@@ -2375,3 +2375,183 @@ fn round4_adversarial_wrong_cwe_sanitizers_and_collisions() {
     )
     .is_none());
 }
+
+#[test]
+fn round5_prefilter_completeness_and_catalog_integrity() {
+    // 1. Catalog integrity: >= 150 unique, trimmed, generic entries.
+    assert!(CATALOG_FRAMEWORKS.len() >= 150);
+    let mut seen = HashSet::new();
+    for &entry in CATALOG_FRAMEWORKS {
+        let trimmed = entry.trim();
+        assert!(
+            !trimmed.is_empty() && trimmed == entry,
+            "bad entry: {entry:?}"
+        );
+        assert!(
+            seen.insert(entry),
+            "duplicate Python catalog entry: {entry}"
+        );
+        let lower = entry.to_ascii_lowercase();
+        assert!(
+            !lower.contains("otto_")
+                && !lower.contains("juiceshop")
+                && !lower.contains("benchmarktest"),
+            "repo-specific entry forbidden: {entry}"
+        );
+    }
+
+    // 2. Programmatic matcher <-> prefilter parity across all modeled Python CWE categories.
+    let cases: &[(&str, &str, &[&str], &str, &str)] = &[
+        (
+            "cursor.execute",
+            "cursor.execute(q)",
+            &["import psycopg2"],
+            "CWE-89",
+            "",
+        ),
+        (
+            "spark.sql",
+            "spark.sql(q)",
+            &["import pyspark"],
+            "CWE-89",
+            "",
+        ),
+        (
+            "db.users.find",
+            "db.users.find({'$where': expr})",
+            &["from pymongo import MongoClient"],
+            "CWE-943",
+            "{'$where': expr}",
+        ),
+        (
+            "session.run",
+            "session.run(cypher) # neo4j",
+            &["from neo4j import GraphDatabase"],
+            "CWE-943",
+            "",
+        ),
+        (
+            "render_template_string",
+            "return render_template_string(tpl)",
+            &["from flask import render_template_string"],
+            "CWE-94",
+            "",
+        ),
+        (
+            "Markup",
+            "return Markup(body)",
+            &["from markupsafe import Markup"],
+            "CWE-79",
+            "",
+        ),
+        (
+            "redirect",
+            "return redirect(next_url)",
+            &["from flask import redirect"],
+            "CWE-601",
+            "",
+        ),
+        (
+            "send_file",
+            "return send_file(user_path)",
+            &["from flask import send_file"],
+            "CWE-22",
+            "",
+        ),
+        (
+            "requests.get",
+            "r = requests.get(url)",
+            &["import requests"],
+            "CWE-918",
+            "",
+        ),
+        (
+            "page.goto",
+            "page.goto(url)",
+            &["from playwright.sync_api import sync_playwright"],
+            "CWE-918",
+            "",
+        ),
+        (
+            "ssh.exec_command",
+            "ssh.exec_command(cmd)",
+            &["import paramiko"],
+            "CWE-78",
+            "",
+        ),
+        (
+            "pickle.loads",
+            "pickle.loads(blob)",
+            &["import pickle"],
+            "CWE-502",
+            "",
+        ),
+        (
+            "dill.loads",
+            "dill.loads(blob)",
+            &["import dill"],
+            "CWE-502",
+            "",
+        ),
+        (
+            "etree.fromstring",
+            "etree.fromstring(xml) # lxml",
+            &["from lxml import etree"],
+            "CWE-611",
+            "",
+        ),
+        (
+            "conn.search",
+            "conn.search('dc=x', flt) # ldap3",
+            &["import ldap3"],
+            "CWE-90",
+            "",
+        ),
+        (
+            "hashes.MD5",
+            "hashes.MD5()",
+            &["from cryptography.hazmat.primitives import hashes"],
+            "CWE-328",
+            "",
+        ),
+        (
+            "DES.new",
+            "DES.new(key)",
+            &["from Crypto.Cipher import DES"],
+            "CWE-327",
+            "",
+        ),
+    ];
+    for &(func_txt, snippet, imps, expected_cwe, raw0) in cases {
+        let kw_raw: Vec<(&str, AbstractValue, &str)> = if raw0.is_empty() {
+            vec![]
+        } else {
+            vec![("#0", t(), raw0)]
+        };
+        let pos = if matches!(func_txt, "hashes.MD5") {
+            vec![]
+        } else if func_txt == "conn.search" {
+            vec![c("dc=x"), t()]
+        } else {
+            vec![t()]
+        };
+        let hit = sink_full(func_txt, pos, &kw_raw, imps)
+            .unwrap_or_else(|| panic!("expected Python sink for {func_txt}"));
+        assert_eq!(hit.cwe, expected_cwe, "CWE mismatch for {func_txt}");
+        if matches!(expected_cwe, "CWE-918" | "CWE-943" | "CWE-327" | "CWE-328") {
+            assert_eq!(
+                hit.mask, 0,
+                "{expected_cwe} must keep mask == 0 for {func_txt}"
+            );
+        }
+        assert!(
+            might_contain_py_framework_sink(snippet),
+            "prefilter missed Python sink snippet: {snippet}"
+        );
+    }
+
+    // 3. Clean non-sink code is rejected by prefilter.
+    assert!(!might_contain_py_framework_sink(
+        "def total(xs):\n    return sum(xs)\n"
+    ));
+}
