@@ -2801,4 +2801,76 @@ function SafeCard(req: any) {
             .iter()
             .any(|f| f.path == "Card.tsx" && f.line == Some(6)));
     }
+
+    /// Reproducible benchmark runner invoked by the scratch benchmark harness
+    /// (`OTTO_SEC_BENCH_MANIFEST` -> `OTTO_SEC_BENCH_OUT`). Ignored in normal CI runs.
+    #[test]
+    #[ignore = "invoked explicitly by the security benchmark harness"]
+    fn bench_runner() {
+        let manifest_path = std::env::var("OTTO_SEC_BENCH_MANIFEST")
+            .expect("OTTO_SEC_BENCH_MANIFEST must be set");
+        let out_path =
+            std::env::var("OTTO_SEC_BENCH_OUT").expect("OTTO_SEC_BENCH_OUT must be set");
+        let manifest_str = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_str).expect("parse manifest");
+        let corpus_dir = PathBuf::from(
+            manifest["corpus_dir"]
+                .as_str()
+                .expect("manifest.corpus_dir"),
+        );
+
+        // Mode 1: Standalone Stage-2 augmentation (empty Stage-1 input).
+        let mut aug_findings = Vec::new();
+        let aug_stats = verify_sast_findings(&corpus_dir, &mut aug_findings, true);
+
+        // Mode 2: Stage-1 FP refutation (synthetic Stage-1 finding on every manifest case).
+        let mut synth_findings = Vec::new();
+        if let Some(cases) = manifest["cases"].as_array() {
+            for case in cases {
+                let file = case["file"].as_str().unwrap_or_default();
+                let line = case["line"].as_u64().unwrap_or(0);
+                let cwe = case["cwe"].as_str().unwrap_or_default();
+                synth_findings.push(dummy_finding(&corpus_dir, file, line, cwe));
+            }
+        }
+        let refute_stats = verify_sast_findings(&corpus_dir, &mut synth_findings, false);
+
+        let to_json = |items: &[Finding]| -> Vec<serde_json::Value> {
+            items
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "file": f.path,
+                        "line": f.line.unwrap_or(0),
+                        "cwes": f.cwe_ids,
+                        "rule": f.rule,
+                        "engine": f.engine,
+                        "message": f.title,
+                    })
+                })
+                .collect()
+        };
+
+        let output = serde_json::json!({
+            "verifier_version": VERIFIER_VERSION,
+            "augment_wall_ms": aug_stats.wall_ms,
+            "augment_stats": {
+                "files_verified": aug_stats.files_verified,
+                "methods_analyzed": aug_stats.methods_analyzed,
+                "augmented_findings": aug_stats.augmented_findings,
+            },
+            "augmented_findings": to_json(&aug_findings),
+            "refute_wall_ms": refute_stats.wall_ms,
+            "refute_stats": {
+                "files_verified": refute_stats.files_verified,
+                "methods_analyzed": refute_stats.methods_analyzed,
+                "refuted_dead_branch": refute_stats.refuted_dead_branch,
+                "refuted_safe_args": refute_stats.refuted_safe_args,
+            },
+            "refutation_remaining": to_json(&synth_findings),
+        });
+        std::fs::write(&out_path, serde_json::to_string_pretty(&output).unwrap())
+            .expect("write bench output");
+    }
 }

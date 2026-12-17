@@ -1,0 +1,628 @@
+//! Unit tests for the Svelte / SvelteKit framework catalog:
+//! proves True Positive detection, False Positive refutation (parameterized queries, safe
+//! JSON/text responses, fixed-host/relative fetch, non-tainted DOM/component handlers,
+//! strict CWE-typed sanitizer isolation, unknown-receiver rejection, and catalog integrity).
+
+use std::collections::HashSet;
+
+use super::super::super::eval::{
+    AbstractValue, CWE_MASK_ALL_INJECTION, CWE_MASK_CMDI, CWE_MASK_CRLF, CWE_MASK_PATH,
+    CWE_MASK_SQLI, CWE_MASK_XSS,
+};
+use super::super::SinkArgScope;
+use super::*;
+
+fn imports(list: &[&str]) -> HashSet<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+fn catalog_frameworks_count_and_uniqueness() {
+    assert!(
+        CATALOG_FRAMEWORKS.len() >= 70,
+        "Expected >= 70 Svelte frameworks in Round 1, got {}",
+        CATALOG_FRAMEWORKS.len()
+    );
+    let unique: HashSet<&str> = CATALOG_FRAMEWORKS.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        CATALOG_FRAMEWORKS.len(),
+        "CATALOG_FRAMEWORKS must not contain duplicates"
+    );
+    // Ensure CSS-only/build-only plugins are excluded.
+    assert!(!unique.contains("daisyui"));
+    assert!(!unique.contains("@sveltejs/adapter-static"));
+    assert!(!unique.contains("@sveltejs/adapter-auto"));
+}
+
+#[test]
+fn sveltekit_sources_and_overtaint_refutations() {
+    // Explicit SvelteKit/adapter/RPC parameter annotations ARE sources.
+    assert!(is_svelte_source_param("event: RequestEvent"));
+    assert!(is_svelte_source_param("event: PageServerLoadEvent"));
+    assert!(is_svelte_source_param("e: ActionEvent"));
+    assert!(is_svelte_source_param("req: Request"));
+    assert!(is_svelte_source_param("ctx: TRPCContext"));
+
+    // Over-taint FP refutations: unannotated DOM event params & UI MouseEvent are NOT sources.
+    assert!(!is_svelte_source_param("event"));
+    assert!(!is_svelte_source_param("event: MouseEvent"));
+    assert!(!is_svelte_source_param("req"));
+    assert!(!is_svelte_source_param("ctx"));
+    assert!(!is_svelte_source_param("count: number"));
+    assert!(!is_svelte_source_param("config: AppConfig"));
+
+    // Destructured SvelteKit handler params: excludes `locals`, `route`, `platform`, `data`.
+    let bound = svelte_source_destructured_bindings(
+        "{ request, url, params, cookies, locals, route, platform, data }",
+    );
+    assert_eq!(bound, vec!["request", "url", "params", "cookies"]);
+
+    let aliased = svelte_source_destructured_bindings("{ url: reqUrl, fetch }");
+    assert_eq!(aliased, vec!["reqUrl"]);
+
+    // Ordinary helper destructuring without an anchor key (`request`/`url`/`params`/`cookies`/
+    // `searchParams`) MUST NOT be tainted.
+    assert!(svelte_source_destructured_bindings("{ query }").is_empty());
+    assert!(svelte_source_destructured_bindings("{ body, data }").is_empty());
+    assert!(svelte_source_destructured_bindings("{ locals, platform }").is_empty());
+
+    // Stores & Svelte 5 `$app/state`
+    assert!(is_svelte_source_member("$page.url.searchParams"));
+    assert!(is_svelte_source_member("page.params.slug"));
+    assert!(is_svelte_source_member("$navigating.to"));
+    assert!(is_svelte_source_member("event.cookies"));
+    assert!(is_svelte_source_member("platform.req.headers"));
+    assert!(is_svelte_source_member("$querystring"));
+    assert!(is_svelte_source_member("route.result.querystring"));
+    assert!(is_svelte_source_member("locals.session.data"));
+    // Static route pattern, server locals, and platform bindings are NOT tainted members.
+    assert!(!is_svelte_source_member("$page.route"));
+    assert!(!is_svelte_source_member("page.route.id"));
+    assert!(!is_svelte_source_member("event.locals"));
+    assert!(!is_svelte_source_member("event.platform"));
+    assert!(!is_svelte_source_member("config.apiBase"));
+
+    // Source calls
+    assert!(is_svelte_source_call("request.formData", "formData"));
+    assert!(is_svelte_source_call("url.searchParams.get", "get"));
+    assert!(is_svelte_source_call("event.cookies.get", "get"));
+    assert!(is_svelte_source_call("superValidate", "superValidate"));
+    assert!(is_svelte_source_call("queryParam", "queryParam"));
+    assert!(is_svelte_source_call("locals.auth", "auth"));
+    assert!(is_svelte_source_call("loadFlash", "loadFlash"));
+    assert!(is_svelte_source_call("persisted", "persisted"));
+    assert!(is_svelte_source_call("svelteForms.form", "form"));
+    // FP refutations: Svelte 5 `$props()`, bare `form`/`field`, server-verified `lucia.validateSession`,
+    // `limiter.check`, and `getContext` MUST NOT be forced tainted.
+    assert!(!is_svelte_source_call("$props", "$props"));
+    assert!(!is_svelte_source_call("form", "form"));
+    assert!(!is_svelte_source_call("field", "field"));
+    assert!(!is_svelte_source_call(
+        "lucia.validateSession",
+        "validateSession"
+    ));
+    assert!(!is_svelte_source_call("limiter.check", "check"));
+    assert!(!is_svelte_source_call("getContext", "getContext"));
+}
+
+#[test]
+fn svelte_redirect_sinks_tp_and_fp() {
+    let args = vec![AbstractValue::ConstInt(302), AbstractValue::Tainted];
+    let hit = match_svelte_sink("redirect", "redirect", &args, "redirect(302, next)").unwrap();
+    assert_eq!(hit.cwe, "CWE-601");
+    assert_eq!(hit.scope, SinkArgScope::Index(1));
+
+    for (fn_txt, m, raw) in [
+        ("goto", "goto", "goto(target)"),
+        ("navigate", "navigate", "navigate(next)"),
+        ("$goto", "$goto", "$goto(next)"),
+        ("router.goto", "goto", "router.goto(next)"),
+        ("router.push", "push", "router.push(next)"),
+    ] {
+        let h = match_svelte_sink(fn_txt, m, &[AbstractValue::Tainted], raw).unwrap();
+        assert_eq!(h.cwe, "CWE-601", "expected redirect sink for {fn_txt}");
+    }
+
+    let auth_hit = match_svelte_sink(
+        "signIn",
+        "signIn",
+        &[AbstractValue::Tainted],
+        "signIn('github', { redirectTo: next })",
+    )
+    .unwrap();
+    assert_eq!(auth_hit.cwe, "CWE-601");
+
+    let better_auth_hit = match_svelte_sink(
+        "authClient.signIn.social",
+        "social",
+        &[AbstractValue::Tainted],
+        "authClient.signIn.social({ provider: 'github', callbackURL: next })",
+    )
+    .unwrap();
+    assert_eq!(better_auth_hit.cwe, "CWE-601");
+
+    let clerk_hit = match_svelte_sink(
+        "redirectToSignIn",
+        "redirectToSignIn",
+        &[AbstractValue::Tainted],
+        "redirectToSignIn({ returnBackUrl: next })",
+    )
+    .unwrap();
+    assert_eq!(clerk_hit.cwe, "CWE-601");
+
+    // FP refutation: Array.prototype.push / String.prototype.replace must NOT fire as redirect!
+    assert!(match_svelte_sink(
+        "items.push",
+        "push",
+        &[AbstractValue::Tainted],
+        "items.push(x)"
+    )
+    .is_none());
+    assert!(match_svelte_sink(
+        "str.replace",
+        "replace",
+        &[AbstractValue::Tainted],
+        "str.replace('a', 'b')"
+    )
+    .is_none());
+}
+
+#[test]
+fn svelte_xss_ssr_and_template_sinks_tp_and_fp() {
+    for (fn_txt, m, raw) in [
+        ("mdsvex.compile", "compile", "mdsvex.compile(userMd)"),
+        ("marked.parse", "parse", "marked.parse(bio)"),
+        ("md.render", "render", "md.render(comment)"),
+        ("converter.makeHtml", "makeHtml", "converter.makeHtml(bio)"),
+        ("carta.renderSSR", "renderSSR", "carta.renderSSR(md)"),
+        (
+            "quill.clipboard.dangerouslyPasteHTML",
+            "dangerouslyPasteHTML",
+            "quill.clipboard.dangerouslyPasteHTML(0, html)",
+        ),
+        (
+            "editor.commands.setContent",
+            "setContent",
+            "editor.commands.setContent(html)",
+        ),
+        (
+            "toastStore.trigger",
+            "trigger",
+            "toastStore.trigger({ message: userMsg })",
+        ),
+        (
+            "resolve",
+            "resolve",
+            "resolve(event, { transformPageChunk: ({ html }) => html.replace('%x%', user) })",
+        ),
+    ] {
+        let h = match_svelte_sink(fn_txt, m, &[AbstractValue::Tainted], raw).unwrap();
+        assert_eq!(h.cwe, "CWE-79", "expected CWE-79 for {fn_txt}");
+    }
+
+    // FP refutation: bare `compile(...)` (e.g. validator/Ajv compile) MUST NOT fire as mdsvex XSS.
+    assert!(match_svelte_sink(
+        "compile",
+        "compile",
+        &[AbstractValue::Tainted],
+        "compile(schema)"
+    )
+    .is_none());
+
+    // Carta with explicit sanitizer configured is NOT flagged (FP refutation)
+    assert!(match_svelte_sink(
+        "carta.renderSSR",
+        "renderSSR",
+        &[AbstractValue::Tainted],
+        "carta.renderSSR(md, { sanitizer: DOMPurify.sanitize })"
+    )
+    .is_none());
+
+    // devalue.uneval is CWE-94, whereas devalue.parse is safe!
+    let uneval_hit = match_svelte_sink(
+        "devalue.uneval",
+        "uneval",
+        &[AbstractValue::Tainted],
+        "devalue.uneval(data)",
+    )
+    .unwrap();
+    assert_eq!(uneval_hit.cwe, "CWE-94");
+    assert!(is_svelte_safe_call("devalue.parse", "parse"));
+    assert!(match_svelte_sink(
+        "devalue.parse",
+        "parse",
+        &[AbstractValue::Tainted],
+        "devalue.parse(raw)"
+    )
+    .is_none());
+
+    // Safe JSON/text responders & AST components (FP refutation)
+    for safe_fn in [
+        "json",
+        "text",
+        "fail",
+        "error",
+        "message",
+        "setError",
+        "actionResult",
+        "PortableText",
+        "Exmarkdown",
+    ] {
+        assert!(is_svelte_safe_call(safe_fn, safe_fn));
+        assert!(match_svelte_sink(
+            safe_fn,
+            safe_fn,
+            &[AbstractValue::Tainted],
+            &format!("{safe_fn}(x)")
+        )
+        .is_none());
+    }
+
+    // Template sinks
+    assert_eq!(
+        match_svelte_template_sink("<div>{@html userBio}</div>")
+            .unwrap()
+            .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_template_sink("<svelte:element this={tagName}>hi</svelte:element>")
+            .unwrap()
+            .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_template_sink("<iframe srcdoc={html}></iframe>")
+            .unwrap()
+            .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_template_sink("<a href={userUrl}>link</a>")
+            .unwrap()
+            .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_template_sink("<SvelteMarkdown source={userMd} />")
+            .unwrap()
+            .cwe,
+        "CWE-79"
+    );
+    assert!(match_svelte_template_sink("<div>{userBio}</div>").is_none());
+
+    // Template attribute sinks
+    assert_eq!(
+        match_svelte_template_attr_sink("srcdoc").unwrap().cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_template_attr_sink("href").unwrap().cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_template_attr_sink("formaction").unwrap().cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_template_attr_sink("this").unwrap().cwe,
+        "CWE-79"
+    );
+    assert!(match_svelte_template_attr_sink("class").is_none());
+    assert!(match_svelte_template_attr_sink("aria-label").is_none());
+}
+
+#[test]
+fn svelte_sql_storage_ssrf_cookie_and_crypto_tp_and_fp() {
+    for (fn_txt, m, raw, expected_cwe) in [
+        (
+            "sql.raw",
+            "raw",
+            "sql.raw('SELECT * FROM u WHERE id=' + id)",
+            "CWE-89",
+        ),
+        (
+            "prisma.$queryRawUnsafe",
+            "$queryRawUnsafe",
+            "prisma.$queryRawUnsafe(q)",
+            "CWE-89",
+        ),
+        (
+            "platform.env.DB.exec",
+            "exec",
+            "platform.env.DB.exec(q)",
+            "CWE-89",
+        ),
+        ("turso.execute", "execute", "turso.execute(q)", "CWE-89"),
+        ("sql.query", "query", "sql.query(q, [id])", "CWE-89"),
+        (
+            "supabase.from('u').or",
+            "or",
+            "supabase.from('u').or(filter)",
+            "CWE-89",
+        ),
+        (
+            "pb.collection('u').getList",
+            "getList",
+            "pb.collection('u').getList(1, 20, { filter })",
+            "CWE-943",
+        ),
+        ("gql", "gql", "gql('query { ' + q + ' }')", "CWE-943"),
+    ] {
+        let h = match_svelte_sink(fn_txt, m, &[AbstractValue::Tainted], raw).unwrap();
+        assert_eq!(h.cwe, expected_cwe, "mismatch for {fn_txt}");
+    }
+
+    // FP refutation: Tagged SQL template (`sql\`SELECT ...\``) and parameterized Kysely builders
+    assert!(match_svelte_sink(
+        "db.execute",
+        "execute",
+        &[AbstractValue::Tainted],
+        "db.execute(sql`SELECT * FROM u WHERE id = ${id}`)"
+    )
+    .is_none());
+    assert!(is_svelte_safe_call("db.selectFrom", "selectFrom"));
+
+    // Storage / Path: qualified `kit.read` fires, bare `read` does NOT false-positive.
+    assert_eq!(
+        match_svelte_sink(
+            "kit.read",
+            "read",
+            &[AbstractValue::Tainted],
+            "kit.read(userAsset)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-22"
+    );
+    assert!(match_svelte_sink("read", "read", &[AbstractValue::Tainted], "read(buf)").is_none());
+    assert_eq!(
+        match_svelte_sink(
+            "platform.env.BUCKET.get",
+            "get",
+            &[AbstractValue::Tainted],
+            "platform.env.BUCKET.get(key)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-22"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "supabase.storage.from('a').download",
+            "download",
+            &[AbstractValue::Tainted],
+            "supabase.storage.from('a').download(p)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-22"
+    );
+
+    // SSRF TP vs fixed-host & relative-path FP refutation!
+    assert_eq!(
+        match_svelte_sink(
+            "event.fetch",
+            "fetch",
+            &[AbstractValue::Tainted],
+            "event.fetch(userUrl)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-918"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "createTRPCClient",
+            "createTRPCClient",
+            &[AbstractValue::Tainted],
+            "createTRPCClient(userUrl)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-918"
+    );
+    assert!(match_svelte_sink(
+        "event.fetch",
+        "fetch",
+        &[AbstractValue::Tainted],
+        "event.fetch('/api/items/' + id)"
+    )
+    .is_none());
+    assert!(match_svelte_sink(
+        "fetch",
+        "fetch",
+        &[AbstractValue::Tainted],
+        "fetch(`https://api.example.com/users/${id}`)"
+    )
+    .is_none());
+    // Protocol-relative `//${host}` IS still SSRF!
+    assert_eq!(
+        match_svelte_sink(
+            "fetch",
+            "fetch",
+            &[AbstractValue::Tainted],
+            "fetch(`//${host}/path`)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-918"
+    );
+
+    // Headers / Cookies / Weak Hash
+    assert_eq!(
+        match_svelte_sink(
+            "event.setHeaders",
+            "setHeaders",
+            &[AbstractValue::Tainted],
+            "event.setHeaders({ 'x-v': v })"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-113"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "cookies.set",
+            "set",
+            &[AbstractValue::Tainted],
+            "cookies.set('s', v, { httpOnly: false })"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-614"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "crypto.createHash",
+            "createHash",
+            &[AbstractValue::ConstStr("md5".into())],
+            "crypto.createHash('md5')"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-328"
+    );
+    assert!(match_svelte_sink(
+        "crypto.createHash",
+        "createHash",
+        &[AbstractValue::ConstStr("sha256".into())],
+        "crypto.createHash('sha256')"
+    )
+    .is_none());
+    assert!(is_svelte_safe_call("Argon2id.hash", "hash"));
+}
+
+#[test]
+fn svelte_sanitizer_cwe_isolation_and_assignments() {
+    let imps = imports(&[
+        "dompurify",
+        "sanitize-html",
+        "xss",
+        "rehype-sanitize",
+        "svelte/escape",
+        "escape-html",
+        "he",
+        "shiki",
+    ]);
+
+    for (fn_txt, m) in [
+        ("DOMPurify.sanitize", "sanitize"),
+        ("sanitizeHtml", "sanitizeHtml"),
+        ("filterXSS", "filterXSS"),
+        ("xss", "xss"),
+        ("rehypeSanitize", "rehypeSanitize"),
+        ("escape", "escape"),
+        ("escapeHtml", "escapeHtml"),
+        ("he.encode", "encode"),
+        ("shiki.codeToHtml", "codeToHtml"),
+    ] {
+        let mask = svelte_sanitizer_mask(fn_txt, m, &imps).unwrap();
+        assert_eq!(
+            mask, CWE_MASK_XSS,
+            "sanitizer {fn_txt} must only set CWE_MASK_XSS"
+        );
+        assert_eq!(mask & CWE_MASK_SQLI, 0);
+        assert_eq!(mask & CWE_MASK_CMDI, 0);
+        assert_eq!(mask & CWE_MASK_PATH, 0);
+    }
+
+    // Soundness: bare sanitizers without imports AND arbitrary receivers MUST NOT be trusted!
+    assert!(svelte_sanitizer_mask("escape", "escape", &HashSet::new()).is_none());
+    assert!(svelte_sanitizer_mask("myObj.escapeHtml", "escapeHtml", &imps).is_none());
+    assert!(svelte_sanitizer_mask("custom.sanitizeHtml", "sanitizeHtml", &imps).is_none());
+    assert!(svelte_sanitizer_mask("myHelper.rehypeSanitize", "rehypeSanitize", &imps).is_none());
+    assert!(svelte_sanitizer_mask("foo.codeToHtml", "codeToHtml", &imps).is_none());
+
+    // Schema validators: string parsers are NOT sanitizers, numeric/boolean coercions ARE.
+    assert!(svelte_sanitizer_mask("z.string.parse", "parse", &imps).is_none());
+    assert_eq!(
+        svelte_sanitizer_mask("z.number.parse", "parse", &imps),
+        Some(CWE_MASK_ALL_INJECTION)
+    );
+    assert_eq!(
+        svelte_sanitizer_mask("v.toNumber", "toNumber", &imps),
+        Some(CWE_MASK_ALL_INJECTION)
+    );
+    assert_eq!(
+        svelte_sanitizer_mask("yup.number.cast", "cast", &imps),
+        Some(CWE_MASK_ALL_INJECTION)
+    );
+    assert_eq!(
+        svelte_sanitizer_mask("ark.number.assert", "assert", &imps),
+        Some(CWE_MASK_ALL_INJECTION)
+    );
+    assert_eq!(
+        svelte_sanitizer_mask("encodeURIComponent", "encodeURIComponent", &imps),
+        Some(CWE_MASK_CRLF)
+    );
+
+    // Assignment sinks
+    assert_eq!(
+        match_svelte_assignment_sink("el.innerHTML", "bio")
+            .unwrap()
+            .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_assignment_sink("window.location.href", "next")
+            .unwrap()
+            .cwe,
+        "CWE-601"
+    );
+    assert_eq!(
+        match_svelte_assignment_sink("document.cookie", "val")
+            .unwrap()
+            .cwe,
+        "CWE-113"
+    );
+    assert!(match_svelte_assignment_sink("el.textContent", "bio").is_none());
+
+    // Prefilter parity checks
+    for snippet in [
+        "<div>{@html bio}</div>",
+        "<svelte:element this={tag}>x</svelte:element>",
+        "<iframe srcdoc={html}></iframe>",
+        "<a href={u}>x</a>",
+        "throw redirect(302, next);",
+        "goto(next)",
+        "$goto(next)",
+        "mdsvex.compile(src)",
+        "marked.parse(bio)",
+        "md.render(comment)",
+        "toastStore.trigger({ message: bio })",
+        "sql.raw(q)",
+        "prisma.$queryRawUnsafe(q)",
+        "SqlDatabase.getDb().execute(q)",
+        "kit.read(asset)",
+        "platform.env.BUCKET.get(key)",
+        "event.fetch(url)",
+        "event.setHeaders({ x: v })",
+        "cookies.set('s', v, { httpOnly: false })",
+        "crypto.createHash('md5')",
+        "el.innerHTML = bio;",
+        "window.location.href = next;",
+    ] {
+        assert!(
+            might_contain_svelte_sink(snippet),
+            "prefilter missed sink snippet: {snippet}"
+        );
+    }
+    assert!(!might_contain_svelte_sink("const sum = a + b;"));
+
+    assert!(is_svelte_safe_call("m.greeting", "greeting"));
+    assert!(is_svelte_safe_call("toast.success", "success"));
+    assert!(is_svelte_safe_call("remult.repo(User).find", "find"));
+    assert_eq!(
+        match_svelte_sink(
+            "SqlDatabase.getDb().execute",
+            "execute",
+            &[AbstractValue::Tainted],
+            "SqlDatabase.getDb().execute(rawSql)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-89"
+    );
+}
