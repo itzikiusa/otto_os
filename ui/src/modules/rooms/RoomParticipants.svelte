@@ -4,11 +4,28 @@
   import { confirmer } from '../../lib/confirm.svelte';
   let { room, send, disabled = false }: {room: RoomSnapshot; send: (action: RoomAction) => boolean; disabled?: boolean} = $props();
   const host = $derived(room.member_id === room.host_member_id);
+  let destroyed = false;
+  const busyMembers = new Set<string>();
+  $effect(() => () => { destroyed = true; });
   async function grant(member: RoomMember) {
-    if (await confirmer.ask(`${member.name} will be able to run commands with this session’s permissions. You can take back control at any time.`, {title: `Give ${member.name} control?`, confirmLabel: 'Give control'})) decide(member, {type: 'grant_control', member_id: member.id}, (m) => !m?.control_requested);
+    if (disabled || (typeof destroyed === 'boolean' && destroyed) || (typeof busyMembers !== 'undefined' && busyMembers.has(member.id))) return;
+    const targetRoom = room.room_id;
+    if (typeof busyMembers !== 'undefined') busyMembers.add(member.id);
+    try {
+      if (await confirmer.ask(`${member.name} will be able to run commands with this session’s permissions. You can take back control at any time.`, {title: `Give ${member.name} control?`, confirmLabel: 'Give control'})) {
+        if (!disabled && !(typeof destroyed === 'boolean' && destroyed) && room.room_id === targetRoom) decide(member, {type: 'grant_control', member_id: member.id}, (m) => !m?.control_requested);
+      }
+    } finally { if (typeof busyMembers !== 'undefined') busyMembers.delete(member.id); }
   }
   async function remove(member: RoomMember) {
-    if (await confirmer.ask(`${member.name} will lose access to the terminal, chat and media immediately.`, {title: 'Remove participant?', confirmLabel: 'Remove', danger: true})) decide(member, {type: 'remove', member_id: member.id}, (m) => !m);
+    if (disabled || (typeof destroyed === 'boolean' && destroyed) || (typeof busyMembers !== 'undefined' && busyMembers.has(member.id))) return;
+    const targetRoom = room.room_id;
+    if (typeof busyMembers !== 'undefined') busyMembers.add(member.id);
+    try {
+      if (await confirmer.ask(`${member.name} will lose access to the terminal, chat and media immediately.`, {title: 'Remove participant?', confirmLabel: 'Remove', danger: true})) {
+        if (!disabled && !(typeof destroyed === 'boolean' && destroyed) && room.room_id === targetRoom) decide(member, {type: 'remove', member_id: member.id}, (m) => !m);
+      }
+    } finally { if (typeof busyMembers !== 'undefined') busyMembers.delete(member.id); }
   }
   // Admit / Decline, Give control, the presentation toggles and Remove each
   // replace (or remove) the very button that was pressed once the server
@@ -37,12 +54,21 @@
   });
   async function changeRole(member: RoomMember, next: 'viewer' | 'editor', select: HTMLSelectElement): Promise<void> {
     if (next === member.role) return;
+    if (disabled || (typeof destroyed === 'boolean' && destroyed) || (typeof busyMembers !== 'undefined' && busyMembers.has(member.id))) {
+      select.value = member.role;
+      return;
+    }
+    const targetRoom = room.room_id;
     if (next === 'editor') {
-      const ok = await confirmer.ask(
-        `${member.name} may later be given control of the terminal. They can’t type until you give control.`,
-        {title: `Let ${member.name} be granted control?`, confirmLabel: 'Allow'},
-      );
-      if (!ok) { select.value = member.role; return; }
+      if (typeof busyMembers !== 'undefined') busyMembers.add(member.id);
+      let ok = false;
+      try {
+        ok = await confirmer.ask(
+          `${member.name} may later be given control of the terminal. They can’t type until you give control.`,
+          {title: `Let ${member.name} be granted control?`, confirmLabel: 'Allow'},
+        );
+      } finally { if (typeof busyMembers !== 'undefined') busyMembers.delete(member.id); }
+      if (!ok || disabled || (typeof destroyed === 'boolean' && destroyed) || room.room_id !== targetRoom) { select.value = member.role; return; }
     }
     if (!send({type: 'role', member_id: member.id, role: next})) select.value = member.role;
   }

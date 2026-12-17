@@ -48,6 +48,7 @@ const GO_STD_IMPORTS: Record<string, string> = {
   filepath: 'path/filepath', atomic: 'sync/atomic', hex: 'encoding/hex', base64: 'encoding/base64',
 };
 
+const QF_COLLATOR = new Intl.Collator();
 const PY_STD_IMPORTS = new Set([
   'os', 'sys', 'json', 're', 'time', 'math', 'pathlib', 'typing', 'asyncio',
   'logging', 'datetime', 'collections', 'itertools', 'functools', 'subprocess', 'uuid',
@@ -310,7 +311,7 @@ export function computeDeterministicQuickFixes(
         seen.add(im.path);
         const last = im.path.split('.').pop() ?? '';
         return last === '*' || bodyHasIdent(last);
-      }).sort((a, b) => a.path.localeCompare(b.path));
+      }).sort((a, b) => QF_COLLATOR.compare(a.path, b.path));
       if (kept.length !== impLines.length) {
         const firstLn = impLines[0].ln, lastLn = impLines[impLines.length - 1].ln;
         const replacement = kept.map((k) => `import ${k.path};`).join('\n');

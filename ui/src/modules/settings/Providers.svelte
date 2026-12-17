@@ -379,20 +379,15 @@
     await persist(next, n);
   }
 
+  const removingProviders = new Set<string>();
   async function remove(n: string): Promise<void> {
+    if (saving || destroyed || (typeof removingProviders !== 'undefined' && removingProviders.has(n))) return;
     const builtin = BUILTINS.some((b) => b.name === n);
-    if (
-      !(await confirmer.ask(
-        builtin
-          ? `Remove your override of “${n}”? It goes back to the built-in command; sessions already running on it keep working.`
-          : `Remove the custom provider “${n}”? It disappears from every picker; sessions already running on it keep working. You’d have to re-enter its command to add it back.`,
-        { title: 'Remove provider?', danger: true, confirmLabel: 'Remove' },
-      ))
-    )
-      return;
-    const next = { ...custom };
-    delete next[n];
-    await persist(next);
+    if (!(await confirmer.ask(builtin ? `Remove your override of “${n}”? It goes back to the built-in command; sessions already running on it keep working.` : `Remove the custom provider “${n}”? It disappears from every picker; sessions already running on it keep working. You’d have to re-enter its command to add it back.`, { title: 'Remove provider?', danger: true, confirmLabel: 'Remove' }))) return;
+    if (saving || destroyed || (typeof removingProviders !== 'undefined' && removingProviders.has(n))) return;
+    if (typeof removingProviders !== 'undefined') removingProviders.add(n);
+    try { const next = { ...custom }; delete next[n]; await persist(next); }
+    finally { if (typeof removingProviders !== 'undefined') removingProviders.delete(n); }
   }
 </script>
 

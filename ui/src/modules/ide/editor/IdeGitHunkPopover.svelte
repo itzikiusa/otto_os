@@ -127,17 +127,29 @@
     await copyWithToast(hunk.unifiedDiff, 'hunk diff');
   }
 
+  let reverting = false;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   async function handleRevert(): Promise<void> {
-    if (!hunk || readOnly) return;
-    const totalLines = hunk.addedLines.length + hunk.removedLines.length;
-    if (totalLines > 1) {
-      const ok = await confirmer.ask(
-        `Revert ${plural(totalLines, 'changed line')} in ${fileBase} back to Git HEAD? You can still undo with ⌘Z.`,
-        { title: 'Revert Git hunk', confirmLabel: 'Revert hunk', danger: true },
-      );
-      if (!ok) return;
-    }
+    if (!hunk || readOnly || (typeof reverting === 'boolean' && reverting) || (typeof destroyed === 'boolean' && destroyed)) return;
     const target = hunk;
+    const totalLines = target.addedLines.length + target.removedLines.length;
+    if (totalLines > 1) {
+      if (typeof reverting === 'boolean') reverting = true;
+      let ok = false;
+      try {
+        ok = await confirmer.ask(
+          `Revert ${plural(totalLines, 'changed line')} in ${fileBase} back to Git HEAD? You can still undo with ⌘Z.`,
+          { title: 'Revert Git hunk', confirmLabel: 'Revert hunk', danger: true },
+        );
+      } finally {
+        if (typeof reverting === 'boolean') reverting = false;
+      }
+      if (!ok || readOnly || (typeof destroyed === 'boolean' && destroyed) || hunk !== target) return;
+    }
     closePopover(true);
     onrevert(target);
   }

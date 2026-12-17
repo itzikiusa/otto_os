@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const COL_TREE_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   import { tick, type Snippet } from 'svelte';
   import { rowMenu } from '../../lib/rowMenu';
@@ -152,7 +156,7 @@
   // Index once per list change: O(R log R + C log C), instead of re-filtering
   // every request and collection for every collection (O(C·(R+C))).
   const byOrder = <T extends { position: number; name: string }>(a: T, b: T): number =>
-    a.position - b.position || a.name.localeCompare(b.name);
+    a.position - b.position || COL_TREE_COLLATOR.compare(a.name, b.name);
   const childCols = $derived.by(() => {
     const m = new Map<string | null, ApiCollection[]>();
     for (const c of apiClient.collections) {
@@ -203,7 +207,7 @@
   const ungrouped = $derived(
     apiClient.requests
       .filter((r) => !r.collection_id && (matched === null || matched.has(r.id)))
-      .sort((a, b) => a.name.localeCompare(b.name)),
+      .sort((a, b) => COL_TREE_COLLATOR.compare(a.name, b.name)),
   );
   const isEmpty = $derived(apiClient.collections.length === 0 && apiClient.requests.length === 0);
   // Big workspaces open with folders collapsed (an explicit toggle wins).

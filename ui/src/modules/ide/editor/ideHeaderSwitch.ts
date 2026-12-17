@@ -39,7 +39,12 @@ export function decodeSwitchSourceHeaderUri(uri: string | null | undefined): str
       if (/^\/[A-Za-z]:\//.test(decoded)) decoded = decoded.slice(1);
       return decoded;
     } catch {
-      return decodeURIComponent(trimmed.slice('file://'.length));
+      const raw = trimmed.slice('file://'.length);
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
     }
   }
   return trimmed;

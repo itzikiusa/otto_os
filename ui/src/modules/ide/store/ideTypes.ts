@@ -643,10 +643,7 @@ export async function streamIdeSse(path: string, headers: Record<string, string>
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buf = '';
-  while (!signal.aborted) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
+  const flushEvents = (final = false): void => {
     let sep = buf.indexOf('\n\n');
     while (sep >= 0) {
       const chunk = buf.slice(0, sep);
@@ -655,6 +652,30 @@ export async function streamIdeSse(path: string, headers: Record<string, string>
       if (lines.length > 0) onData(lines.join('\n'));
       sep = buf.indexOf('\n\n');
     }
+    if (final && buf.trim()) {
+      const lines = buf.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart());
+      buf = '';
+      if (lines.length > 0) onData(lines.join('\n'));
+    }
+  };
+  let finished = false;
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      flushEvents();
+    }
+    if (finished && !signal.aborted) {
+      buf += decoder.decode().replace(/\r\n/g, '\n');
+      flushEvents(true);
+    }
+  } finally {
+    if (!finished) void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 

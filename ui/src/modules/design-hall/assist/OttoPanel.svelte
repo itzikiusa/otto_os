@@ -98,8 +98,8 @@
   const readonly = $derived(!!readonlyReason);
 
   // ── State ─────────────────────────────────────────────────────────────────
-  let turns = $state<DesignAssistTurn[]>([]);
-  let runs = $state<DesignVariantRun[]>([]);
+  let turns = $state.raw<DesignAssistTurn[]>([]);
+  let runs = $state.raw<DesignVariantRun[]>([]);
   let phase = $state<'loading' | 'ready' | 'error'>('loading');
   let loadError = $state<string | null>(null);
   let sending = $state(false);

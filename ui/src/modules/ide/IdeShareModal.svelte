@@ -173,8 +173,13 @@
     }
   }
 
+  let stoppingRoom = false;
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function confirmStopSharing(): Promise<void> {
-    if (!ide.collabRoom) return;
+    if (!ide.collabRoom || (typeof stoppingRoom === 'boolean' && stoppingRoom) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetRoomId = ide.collabRoom.id;
     const peerCount = Math.max(0, ide.collabRoom.peers.filter((p) => !p.is_host).length);
     const ok = await confirmer.ask(
       peerCount > 0
@@ -182,10 +187,15 @@
         : 'Close this live room and revoke its invite link immediately?',
       { title: 'Stop sharing workspace?', confirmLabel: 'Stop sharing', danger: true },
     );
-    if (!ok) return;
-    const stopped = await ide.stopCollabRoom();
-    if (stopped) {
-      toasts.success('Stopped sharing — invite link revoked');
+    if (!ok || (typeof stoppingRoom === 'boolean' && stoppingRoom) || (typeof destroyed === 'boolean' && destroyed) || ide.collabRoom?.id !== targetRoomId) return;
+    if (typeof stoppingRoom === 'boolean') stoppingRoom = true;
+    try {
+      const stopped = await ide.stopCollabRoom();
+      if (stopped && !(typeof destroyed === 'boolean' && destroyed)) {
+        toasts.success('Stopped sharing — invite link revoked');
+      }
+    } finally {
+      if (typeof stoppingRoom === 'boolean') stoppingRoom = false;
     }
   }
 

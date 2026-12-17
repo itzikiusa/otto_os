@@ -24,10 +24,10 @@
   let title=$state(''), description=$state(''), script=$state(''), targetDb=$state('');
   let draftTargets:ChangeTarget[]=$state([]);
   let nextDraftTargetKey=1;
-  let draftTargetKeys:number[]=$state([]);
+  let draftTargetKeys:number[]=$state.raw([]);
   const connById=$derived(new Map(database.connections.map(c=>[c.id,c])));
   const sqlConnections=$derived(database.connections.filter(c=>c.kind==='mysql'||c.kind==='postgres'));
-  let executors:{id:string;display_name:string;username:string}[]=$state([]);
+  let executors:{id:string;display_name:string;username:string}[]=$state.raw([]);
   let executor=$state(''), note=$state(''), error=$state(''), busy=$state(false), editing=$state(false);
   // `loadError` is the LIST load (inline, with Retry); `error` is the last failed ACTION.
   let loading=$state(true), loadError=$state('');

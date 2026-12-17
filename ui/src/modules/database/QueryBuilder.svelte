@@ -120,15 +120,15 @@
 
   // ── State ──────────────────────────────────────────────────────────────────
   let tables = $state<CardTable[]>([]);
-  let edges = $state<CanvasEdge[]>([]);
+  let edges = $state.raw<CanvasEdge[]>([]);
   let clauses = $state<Clauses>(emptyClauses());
   let importError = $state<string | null>(null);
   let importing = $state(false);
 
   // Palette
-  let databases = $state<{ name: string; path: string }[]>([]);
+  let databases = $state.raw<{ name: string; path: string }[]>([]);
   let selectedDb = $state<string>(''); // db path
-  let paletteTables = $state<{ label: string; path: string; kind: string }[]>([]);
+  let paletteTables = $state.raw<{ label: string; path: string; kind: string }[]>([]);
   let paletteSearch = $state('');
   let paletteLoading = $state(false);
   /** Why the palette's table list failed to load (inline, with Retry). */

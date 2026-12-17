@@ -143,32 +143,35 @@
     serversError = null;
     toolsError = null;
     const q = encodeURIComponent(ws);
-    const [srvRes, toolRes] = await Promise.allSettled([
-      api.get<McpServerDetail[]>(`/workspaces/${q}/mcp/servers`),
-      api.get<{ tools: { server_name: string }[] }>(`/mcp/gateway/tools?workspace_id=${q}`),
-    ]);
-    if (seq !== governedSeq || mcpServersSheet.id !== open) return;
-    loadingGoverned = false;
-    if (srvRes.status === 'fulfilled') {
-      lastServers = srvRes.value;
-    } else {
-      serversError = loadErrorText(srvRes.reason);
+    try {
+      const [srvRes, toolRes] = await Promise.allSettled([
+        api.get<McpServerDetail[]>(`/workspaces/${q}/mcp/servers`),
+        api.get<{ tools: { server_name: string }[] }>(`/mcp/gateway/tools?workspace_id=${q}`),
+      ]);
+      if (seq !== governedSeq || mcpServersSheet.id !== open) return;
+      if (srvRes.status === 'fulfilled') {
+        lastServers = srvRes.value;
+      } else {
+        serversError = loadErrorText(srvRes.reason);
+      }
+      if (toolRes.status === 'fulfilled') {
+        lastTools = toolRes.value.tools;
+      } else {
+        toolsError = loadErrorText(toolRes.reason);
+      }
+      const baseServers = lastServers ?? [];
+      const baseTools = lastTools;
+      governed = baseServers
+        .filter((s) => s.managed && s.enabled)
+        .map((s) => ({
+          name: s.name,
+          health_status: s.health_status,
+          health_error: s.health_error,
+          tools: baseTools ? baseTools.filter((t) => t.server_name === s.name).length : 0,
+        }));
+    } finally {
+      if (seq === governedSeq) loadingGoverned = false;
     }
-    if (toolRes.status === 'fulfilled') {
-      lastTools = toolRes.value.tools;
-    } else {
-      toolsError = loadErrorText(toolRes.reason);
-    }
-    const baseServers = lastServers ?? [];
-    const baseTools = lastTools;
-    governed = baseServers
-      .filter((s) => s.managed && s.enabled)
-      .map((s) => ({
-        name: s.name,
-        health_status: s.health_status,
-        health_error: s.health_error,
-        tools: baseTools ? baseTools.filter((t) => t.server_name === s.name).length : 0,
-      }));
   }
 
   function retryGoverned(): void {

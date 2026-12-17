@@ -25,13 +25,13 @@
   let { who }: Props = $props();
 
   let provider = $state<TtsProvider | null>(null);
-  let voices = $state<TtsVoice[]>([]);
-  let characters = $state<DesignArtifact[]>([]);
+  let voices = $state.raw<TtsVoice[]>([]);
+  let characters = $state.raw<DesignArtifact[]>([]);
   let speaker = $state<string | null>(null); // artifact id, or null = someone new
   let newName = $state('');
   let sound = $state<PlainVoice>(PLAIN_VOICES[0]);
   let lines = $state('');
-  let clips = $state<TtsClip[]>([]);
+  let clips = $state.raw<TtsClip[]>([]);
   let error = $state<string | null>(null);
   let working = $state(false);
   let editing = $state<string | null>(null);

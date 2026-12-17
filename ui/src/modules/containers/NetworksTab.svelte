@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const NET_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   // Networks tab: list Docker networks with subnet, driver, and attached
   // containers, inspect details, delete custom networks, or prune unused ones.
@@ -74,11 +78,11 @@
     const list = filterNetworks(networks, query);
     const dir = sortDir === 'asc' ? 1 : -1;
     return [...list].sort((a, b) => {
-      if (sortKey === 'driver') return a.driver.localeCompare(b.driver) * dir;
-      if (sortKey === 'subnet') return (a.subnet ?? '').localeCompare(b.subnet ?? '') * dir;
+      if (sortKey === 'driver') return NET_COLLATOR.compare(a.driver, b.driver) * dir;
+      if (sortKey === 'subnet') return NET_COLLATOR.compare(a.subnet ?? '', b.subnet ?? '') * dir;
       if (sortKey === 'containers') return (a.containers.length - b.containers.length) * dir;
       if (sortKey === 'kind') return (kindRank(a) - kindRank(b)) * dir;
-      return a.name.localeCompare(b.name) * dir;
+      return NET_COLLATOR.compare(a.name, b.name) * dir;
     });
   });
   const paged = $derived(paginateItems(visible, page, RESOURCE_PAGE_SIZE));

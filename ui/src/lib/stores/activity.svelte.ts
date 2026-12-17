@@ -22,6 +22,7 @@ import type {
 /** Keep each session's trail bounded in memory (LRU 12 sessions × 200 events). */
 const TRAIL_CAP = 200;
 const MAX_TRAIL_SESSIONS = 12;
+const ACTIVITY_COLLATOR = new Intl.Collator();
 
 /** Snapshot requests own their deltas and may commit only while still current. */
 interface ActivityRead {
@@ -43,7 +44,7 @@ function mergeArtifacts(snapshot: Artifact[], deltas: Iterable<Artifact>): Artif
     const old = byId.get(a.id);
     if (!old || (a.produced_at ?? '') >= (old.produced_at ?? '')) byId.set(a.id, a);
   }
-  return [...byId.values()].sort((a, b) => (b.produced_at ?? '').localeCompare(a.produced_at ?? ''));
+  return [...byId.values()].sort((a, b) => ACTIVITY_COLLATOR.compare(b.produced_at ?? '', a.produced_at ?? ''));
 }
 
 class ActivityStore {
@@ -186,7 +187,7 @@ class ActivityStore {
       for (const e of read.trail) merged.set(e.id, e);
       this.commitTrail(
         sessionId,
-        [...merged.values()].sort((a, b) => a.ts.localeCompare(b.ts)).slice(-TRAIL_CAP),
+        [...merged.values()].sort((a, b) => ACTIVITY_COLLATOR.compare(a.ts, b.ts)).slice(-TRAIL_CAP),
       );
       const taskRows = new Map((read.tasks ?? tasks).map(t => [t.id, t]));
       for (const task of read.addedTasks.values()) if (!taskRows.has(task.id)) taskRows.set(task.id, task);

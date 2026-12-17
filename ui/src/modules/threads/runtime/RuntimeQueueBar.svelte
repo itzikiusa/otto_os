@@ -64,19 +64,23 @@
     : waiting ? 'Waiting for your answer in the conversation.'
     : running ? 'Waiting for the current turn to end.' : 'Waiting for the agent.');
 
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function stopAll(): Promise<void> {
     const ids = stoppable.map((b) => b.stopId!);
-    if (ids.length === 0 || stoppingAll) return;
+    if (ids.length === 0 || stoppingAll || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetSessionId = sessionId;
     const what = ids.length === 1 ? `“${stoppable[0].label}”` : plural(ids.length, 'background task');
     const ok = await confirmer.ask(
       `Stop ${what}? ${ids.length === 1 ? 'It ends' : 'They end'} now; the agent itself and its conversation keep going.`,
       { title: 'Stop background work', confirmLabel: ids.length === 1 ? 'Stop it' : `Stop ${ids.length}`, danger: true },
     );
-    if (!ok) return;
+    if (!ok || stoppingAll || (typeof destroyed === 'boolean' && destroyed) || sessionId !== targetSessionId) return;
     stoppingAll = true;
     try {
-      const tally = await taskStops.stopAll(sessionId, ids);
-      if (!tally) return;
+      const tally = await taskStops.stopAll(targetSessionId, ids);
+      if (!tally || (typeof destroyed === 'boolean' && destroyed)) return;
       const s = stopSummary(tally);
       if (s.ok) toasts.info(s.title, s.body);
       else toasts.error(s.title, s.body);

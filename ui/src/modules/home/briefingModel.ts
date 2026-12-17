@@ -19,6 +19,7 @@ import {
 export * from './briefing/prefs.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const BRIEFING_COLLATOR = new Intl.Collator();
 
 function briefingPrRoute(repoId: string, prNumber?: number | null): string {
   const rid = encodeURIComponent(repoId);
@@ -470,11 +471,18 @@ export function composeBriefing(input: BriefingInput): BriefingResult {
     if (input.prefs.dismissed[item.id] === item.revision) { dismissed.push(item); continue; }
     actionable.push(item);
   }
-  const byOrder = (a: BriefingItem, b: BriefingItem) => a.priority - b.priority || parseMs(b.at) - parseMs(a.at) || a.id.localeCompare(b.id);
+  const msCache = new Map<string, number>();
+  const atMs = (at: string | undefined): number => {
+    if (!at) return 0;
+    let v = msCache.get(at);
+    if (v === undefined) { v = parseMs(at); msCache.set(at, v); }
+    return v;
+  };
+  const byOrder = (a: BriefingItem, b: BriefingItem) => a.priority - b.priority || atMs(b.at) - atMs(a.at) || BRIEFING_COLLATOR.compare(a.id, b.id);
   actionable.sort(byOrder);
-  snoozed.sort((a, b) => a.until - b.until || a.item.id.localeCompare(b.item.id));
+  snoozed.sort((a, b) => a.until - b.until || BRIEFING_COLLATOR.compare(a.item.id, b.item.id));
   dismissed.sort(byOrder);
-  const completed = [...done.values()].sort((a, b) => parseMs(b.at) - parseMs(a.at) || a.id.localeCompare(b.id));
+  const completed = [...done.values()].sort((a, b) => atMs(b.at) - atMs(a.at) || BRIEFING_COLLATOR.compare(a.id, b.id));
 
   const hasDegradedSource = sources.some((s) => s.status === 'error' || s.status === 'unavailable' || s.status === 'stale' || s.status === 'partial');
   const cleanSlate = actionable.length === 0 && !hasDegradedSource && sources.some((s) => s.status === 'ok');

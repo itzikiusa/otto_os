@@ -164,25 +164,34 @@
       : undefined,
   );
 
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function apply(): Promise<void> {
-    if (!wf || !draft || !previewSynced) return;
+    if (!wf || !draft || !previewSynced || applying || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWfId = workflowId;
+    const targetPath = path;
+    const targetName = wf.name;
     const base = draft.base_version;
     const snapSelected = [...selected];
     const n = snapSelected.length;
     const ok = await confirmer.ask(
       `${n} ${n === 1 ? 'change' : 'changes'}. Version ${base} stays in Versions and can be restored. Runs already started keep version ${base}; the next run — including from Slack — uses version ${next}.`,
-      { title: `Save as version ${next} of ${wf.name}?`, confirmLabel: `Save version ${next}` },
+      { title: `Save as version ${next} of ${targetName}?`, confirmLabel: `Save version ${next}` },
     );
-    if (!ok) return;
+    if (!ok || applying || (typeof destroyed === 'boolean' && destroyed) || workflowId !== targetWfId) return;
     applying = true;
     try {
-      const saved = await api.post<Workflow>(`${path}/apply`, { base_version: base, change_ids: snapSelected });
+      const saved = await api.post<Workflow>(`${targetPath}/apply`, { base_version: base, change_ids: snapSelected });
+      if ((typeof destroyed === 'boolean' && destroyed) || workflowId !== targetWfId) return;
       toasts.success(`Saved version ${saved?.version ?? next}`);
-      router.go(`workflows/${workflowId}`);
+      router.go(`workflows/${encodeURIComponent(targetWfId)}`);
     } catch (e) {
+      if ((typeof destroyed === 'boolean' && destroyed) || workflowId !== targetWfId) return;
       if (e instanceof ApiError && e.status === 409) {
-        const now = await api.get<Workflow>(`/workflows/${encodeURIComponent(workflowId)}`).catch(() => null);
-        stale = now ? `${now.name} changed (version ${now.version} saved at ${clockTime(now.updated_at)}).` : `${wf.name} changed since this draft.`;
+        const now = await api.get<Workflow>(`/workflows/${encodeURIComponent(targetWfId)}`).catch(() => null);
+        if ((typeof destroyed === 'boolean' && destroyed) || workflowId !== targetWfId) return;
+        stale = now ? `${now.name} changed (version ${now.version} saved at ${clockTime(now.updated_at)}).` : `${targetName} changed since this draft.`;
       } else if (e instanceof ApiError && e.status === 422) rejected = true;
       else if (e instanceof ApiError && e.status === 403) toasts.error('Only a person can apply this draft.');
       else toastError('Couldn’t save the optimized version', e);
@@ -190,7 +199,7 @@
       applying = false;
     }
   }
-  const back = () => router.go(`workflows/${workflowId}`);
+  const back = () => router.go(`workflows/${encodeURIComponent(workflowId)}`);
 </script>
 
 <PageHeader title="Optimize" crumbs={phone || !wf ? [] : [{ label: wf.name, onclick: back }]}

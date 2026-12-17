@@ -41,9 +41,11 @@ function getRawCloseRe(lname: string): RegExp {
   let re = RAW_CLOSE_RE.get(lname);
   if (!re) {
     if (RAW_CLOSE_RE.size >= MAX_RAW_CLOSE_CACHE) RAW_CLOSE_RE.clear();
-    re = new RegExp(`</${lname}\\s*>`, 'gi');
+    const esc = lname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(`</${esc}\\s*>`, 'gi');
     RAW_CLOSE_RE.set(lname, re);
   }
+  re.lastIndex = 0;
   return re;
 }
 

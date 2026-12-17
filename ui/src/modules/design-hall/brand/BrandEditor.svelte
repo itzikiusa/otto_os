@@ -202,7 +202,7 @@
   });
 
   // ── Learned rules that talk about the brand ───────────────────────────────
-  let rules = $state<DesignLearnedRule[]>([]);
+  let rules = $state.raw<DesignLearnedRule[]>([]);
   async function loadRules(workspaceId: string): Promise<void> {
     try {
       rules = (await getLearned(workspaceId)).active;

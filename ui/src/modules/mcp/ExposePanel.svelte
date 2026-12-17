@@ -37,13 +37,17 @@
     2,
   );
 
-  const loopbackPort = $derived.by(() => {
+  function resolveLoopbackPort(raw: string): number {
     try {
-      return Number(new URL(baseUrl()).port) || 7700;
+      const fallback = typeof location !== 'undefined' && location?.href ? location.href : 'http://127.0.0.1:7700';
+      const u = new URL(raw, fallback);
+      if (u.port) return Number(u.port) || 7700;
+      return u.protocol === 'https:' ? 443 : u.protocol === 'http:' ? 80 : 7700;
     } catch {
       return 7700;
     }
-  });
+  }
+  const loopbackPort = $derived(resolveLoopbackPort(baseUrl()));
 
   let networkOpen = $state(false);
   let networkLoaded = $state(false);

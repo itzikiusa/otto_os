@@ -326,33 +326,34 @@
     }
   }
 
+  const togglingIds = new Set<string>();
+  let usersDestroyed = false;
+  $effect(() => () => { usersDestroyed = true; });
   async function toggleDisabled(u: User): Promise<void> {
+    if ((typeof togglingIds !== 'undefined' && togglingIds.has(u.id)) || (typeof usersDestroyed === 'boolean' && usersDestroyed)) return;
+    if (typeof togglingIds !== 'undefined') togglingIds.add(u.id);
     try {
       const updated = await api.patch<User>(`/users/${encodeURIComponent(u.id)}`, { disabled: !u.disabled });
+      if (typeof usersDestroyed === 'boolean' && usersDestroyed) return;
       users = users.map((x) => (x.id === u.id ? updated : x));
       toasts.success(updated.disabled ? `Disabled @${u.username}` : `Enabled @${u.username}`, updated.disabled ? 'They can no longer sign in.' : 'They can sign in again.');
-    } catch (e) {
-      toastError(`Couldn’t ${u.disabled ? 'enable' : 'disable'} @${u.username}`, e);
-    }
+    } catch (e) { if (!(typeof usersDestroyed === 'boolean' && usersDestroyed)) toastError(`Couldn’t ${u.disabled ? 'enable' : 'disable'} @${u.username}`, e); }
+    finally { if (typeof togglingIds !== 'undefined') togglingIds.delete(u.id); }
   }
 
-  let impersonatingId: string | null = $state(null);
-
+  let impersonatingId: string | null = $state(null), impersonatingConfirm = false;
   async function doImpersonate(u: User): Promise<void> {
-    const ok = await confirmer.ask(
-      `Act as "${u.display_name}" (@${u.username})? You will see their sessions and data until you stop impersonating.`,
-      { title: 'Impersonate user', confirmLabel: 'Impersonate', danger: false },
-    );
-    if (!ok) return;
-    impersonatingId = u.id;
+    if (impersonatingId || (typeof impersonatingConfirm === 'boolean' && impersonatingConfirm) || (typeof usersDestroyed === 'boolean' && usersDestroyed)) return;
+    if (typeof impersonatingConfirm === 'boolean') impersonatingConfirm = true;
+    let ok = false;
     try {
-      await auth.impersonate(u.id);
-      toasts.success(`Now acting as @${u.username}`);
-    } catch (e) {
-      toastError(`Couldn’t impersonate @${u.username}`, e);
-    } finally {
-      impersonatingId = null;
-    }
+      ok = await confirmer.ask(`Act as "${u.display_name}" (@${u.username})? You will see their sessions and data until you stop impersonating.`, { title: 'Impersonate user', confirmLabel: 'Impersonate', danger: false });
+    } finally { if (typeof impersonatingConfirm === 'boolean') impersonatingConfirm = false; }
+    if (!ok || impersonatingId || (typeof usersDestroyed === 'boolean' && usersDestroyed)) return;
+    impersonatingId = u.id;
+    try { await auth.impersonate(u.id); if (!(typeof usersDestroyed === 'boolean' && usersDestroyed)) toasts.success(`Now acting as @${u.username}`); }
+    catch (e) { if (!(typeof usersDestroyed === 'boolean' && usersDestroyed)) toastError(`Couldn’t impersonate @${u.username}`, e); }
+    finally { impersonatingId = null; }
   }
 
   function roleOf(userId: string): WorkspaceRole | 'none' {

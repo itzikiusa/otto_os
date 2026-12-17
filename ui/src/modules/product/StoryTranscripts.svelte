@@ -49,17 +49,25 @@
     }
   }
 
+  const deletingIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function doDeleteTranscript(t: ProductTranscriptSummary): Promise<void> {
+    if ((typeof deletingIds !== 'undefined' && deletingIds.has(t.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Remove transcript “${t.title || 'untitled'}”?`,
       { title: 'Remove transcript', confirmLabel: 'Remove', danger: true },
     );
-    if (!ok) return;
+    if (!ok || (typeof deletingIds !== 'undefined' && deletingIds.has(t.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof deletingIds !== 'undefined') deletingIds.add(t.id);
     try {
       await product.deleteTranscript(t.id);
-      toasts.info('Transcript removed');
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.info('Transcript removed');
     } catch (e) {
-      toastError('Couldn’t remove the transcript', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t remove the transcript', e);
+    } finally {
+      if (typeof deletingIds !== 'undefined') deletingIds.delete(t.id);
     }
   }
 

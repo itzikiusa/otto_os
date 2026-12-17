@@ -42,27 +42,43 @@
   let error = $state<string | null>(null);
   let bodyEl = $state<HTMLDivElement>();
 
+  let reqSeq = 0;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    reqSeq++;
+  });
+
   async function readMemory(): Promise<void> {
-    if (!address || !paused) return;
+    if (typeof destroyed === 'boolean' && destroyed) return;
+    if (!address || !paused) { if (typeof reqSeq === 'number') reqSeq++; loading = false; return; }
+    const seq = typeof reqSeq === 'number' ? ++reqSeq : 0;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof reqSeq === 'number' && seq !== reqSeq);
     loading = true; error = null;
     try {
       const r = await api.post<IdeDebugReadMemoryResp>(`${base}/memory`, { memory_reference: address, offset, count: MEMORY_PAGE });
+      if (stale()) return;
       rows = hexRows(r.address, r.data, r.unreadable_bytes);
-    } catch (e) { rows = []; error = loadErrorText(e); }
-    finally { loading = false; }
+    } catch (e) { if (!stale()) { rows = []; error = loadErrorText(e); } }
+    finally { if (!stale()) loading = false; }
   }
 
   async function goTo(input: string): Promise<void> {
     const text = input.trim();
-    if (!text) return;
+    if (!text || (typeof destroyed === 'boolean' && destroyed)) return;
+    const seq = typeof reqSeq === 'number' ? ++reqSeq : 0;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof reqSeq === 'number' && seq !== reqSeq);
     error = null;
     let addr = literalAddress(text);
     if (!addr) {
+      loading = true;
       try {
         const r = await api.post<IdeDebugEvaluateResp>(`${base}/evaluate`, { expression: text, frame_id: dbg.active_frame_id ?? undefined, context: 'watch' });
+        if (stale()) return;
         addr = addressOfResult(r);
         if (!addr) { error = `${text} = ${r.result}: not an address. Try &${text}.`; rows = []; return; }
-      } catch (e) { error = loadErrorText(e); rows = []; return; }
+      } catch (e) { if (!stale()) { error = loadErrorText(e); rows = []; } return; }
+      finally { if (!stale()) loading = false; }
     }
     lowLevel.address = text;
     address = addr;
@@ -71,21 +87,27 @@
   }
 
   async function disassemble(): Promise<void> {
-    if (!ip || !paused) { instructions = []; return; }
+    if (typeof destroyed === 'boolean' && destroyed) return;
+    if (!ip || !paused) { if (typeof reqSeq === 'number') reqSeq++; loading = false; instructions = []; return; }
+    const seq = typeof reqSeq === 'number' ? ++reqSeq : 0;
+    const targetIp = ip;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof reqSeq === 'number' && seq !== reqSeq);
     loading = true; error = null;
     try {
-      const r = await api.post<IdeDebugDisassembleResp>(`${base}/disassemble`, { memory_reference: ip, instruction_offset: -16, instruction_count: 48 });
+      const r = await api.post<IdeDebugDisassembleResp>(`${base}/disassemble`, { memory_reference: targetIp, instruction_offset: -16, instruction_count: 48 });
+      if (stale()) return;
       instructions = disasmRows(r.instructions);
-    } catch (e) { instructions = []; error = loadErrorText(e); }
-    finally { loading = false; }
-    const curIdx = instructions.findIndex((row) => row.kind === 'ins' && sameAddress(row.ins.address, ip));
+    } catch (e) { if (!stale()) { instructions = []; error = loadErrorText(e); } }
+    finally { if (!stale()) loading = false; }
+    if (stale()) return;
+    const curIdx = instructions.findIndex((row) => row.kind === 'ins' && sameAddress(row.ins.address, targetIp));
     if (curIdx >= 0 && bodyEl) {
       const targetTop = Math.max(0, curIdx * asmLw.rowH - (bodyEl.clientHeight || 300) / 2);
       bodyEl.scrollTop = targetTop;
       asmLw.rel = targetTop;
     }
     await tick();
-    bodyEl?.querySelector('tr[aria-current="true"]')?.scrollIntoView({ block: 'center' });
+    if (!stale()) bodyEl?.querySelector('tr[aria-current="true"]')?.scrollIntoView({ block: 'center' });
   }
 
   function page(delta: number): void { offset += delta * MEMORY_PAGE; void readMemory(); }

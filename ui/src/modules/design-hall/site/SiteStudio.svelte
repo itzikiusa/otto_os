@@ -76,7 +76,7 @@
   // A deep proxy re-wrapped the whole site per keystroke and made every
   // section a new object, so the canvas re-rendered all of them.
   let doc = $state.raw<SiteDoc | null>(null);
-  let issues = $state<SiteIssue[]>([]);
+  let issues = $state.raw<SiteIssue[]>([]);
   let undoStack: SiteDoc[] = [];
   let redoStack: SiteDoc[] = [];
   // Panes (design.md): Pages · Layers · Blocks is the list pane (its views
@@ -350,7 +350,7 @@
   });
 
   // ── Library ("From your library") ──────────────────────────────────────────
-  let libBlocks = $state<LibraryBlock[]>([]);
+  let libBlocks = $state.raw<LibraryBlock[]>([]);
   let libState = $state<'idle' | 'loading' | 'ready' | 'error'>('idle');
   async function loadLibrary(): Promise<void> {
     libState = 'loading';

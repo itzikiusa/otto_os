@@ -23,7 +23,7 @@
   let hear = $state('');
   let repeat = $state(true);
   let job = $state<AudioJob | null>(null);
-  let clips = $state<TtsClip[]>([]);
+  let clips = $state.raw<TtsClip[]>([]);
   let starting = $state(false);
   let repeating = $state<Record<string, boolean>>({});
   let clipsSeq = 0;

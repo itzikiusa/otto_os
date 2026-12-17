@@ -258,7 +258,7 @@
     return ['_id', ...Object.keys(sampled ?? {}).filter((f) => f !== '_id')];
   });
   let idxOpen = $state(false);
-  let idxCols = $state<string[]>([]);
+  let idxCols = $state.raw<string[]>([]);
   let idxUnique = $state(false);
   let idxName = $state('');
   // The index being edited, when the builder was opened from a row's Edit

@@ -41,7 +41,8 @@ function xmlTagRe(tag: string): RegExp {
   let re = XML_TAG_RE.get(tag);
   if (!re) {
     if (XML_TAG_RE.size >= MAX_XML_RE_CACHE) XML_TAG_RE.clear();
-    re = new RegExp(`<${tag}>\\s*([^<]+?)\\s*</${tag}>`, 'i');
+    const esc = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(`<${esc}>\\s*([^<]+?)\\s*</${esc}>`, 'i');
     XML_TAG_RE.set(tag, re);
   }
   return re;

@@ -227,7 +227,12 @@
     }
   }
 
+  const removingSlugs = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function confirmRemovePlugin(plugin: IdePluginInfo): Promise<void> {
+    if ((typeof removingSlugs !== 'undefined' && removingSlugs.has(plugin.slug)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Remove IDE extension "${plugin.name}" (${plugin.slug})? Its contributed languages, LSP servers, debuggers, and gutter detectors will unload immediately.`,
       {
@@ -236,10 +241,15 @@
         danger: true,
       },
     );
-    if (!ok) return;
-    const removed = await ide.removePlugin(plugin.slug);
-    if (removed) {
-      toasts.success(`Removed ${plugin.name}`);
+    if (!ok || (typeof removingSlugs !== 'undefined' && removingSlugs.has(plugin.slug)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof removingSlugs !== 'undefined') removingSlugs.add(plugin.slug);
+    try {
+      const removed = await ide.removePlugin(plugin.slug);
+      if (removed && !(typeof destroyed === 'boolean' && destroyed)) {
+        toasts.success(`Removed ${plugin.name}`);
+      }
+    } finally {
+      if (typeof removingSlugs !== 'undefined') removingSlugs.delete(plugin.slug);
     }
   }
 </script>

@@ -526,15 +526,17 @@
     reading.center(idx);
     void tick().then(() => scroller?.querySelector(selector)?.scrollIntoView({ block: 'center' }));
   }
+  let compactDestroyed = false;
+  $effect(() => () => { compactDestroyed = true; });
   function handleCompact(cmd: string): void {
+    const targetSession = sessionId;
     if (draft.text.trim()) {
       void confirmer.ask(`Your composer already has text. Replace it with /${cmd}?`, { title: 'Replace unsent draft?', confirmLabel: 'Replace draft' }).then((ok) => {
-        if (ok) { draft.text = `/${cmd}`; focusComposer(); }
+        if (ok && !(typeof compactDestroyed === 'boolean' && compactDestroyed) && sessionId === targetSession) { draft.text = `/${cmd}`; focusComposer(); }
       });
       return;
     }
-    draft.text = `/${cmd}`;
-    focusComposer();
+    draft.text = `/${cmd}`; focusComposer();
   }
 
   $effect(() => {

@@ -230,8 +230,18 @@
   function hoverAt(t: number): void {
     hover = { t, px: x(t), values: valuesAt(t) };
   }
+  const seriesByTime = $derived.by((): Map<number, number | null>[] =>
+    series.map((s) => {
+      const m = new Map<number, number | null>();
+      for (let i = 0; i < s.points.length; i++) {
+        const p = s.points[i];
+        if (!m.has(p.t)) m.set(p.t, p.v);
+      }
+      return m;
+    }),
+  );
   function valuesAt(t: number): (number | null)[] {
-    return series.map((s) => s.points.find((p) => p.t === t)?.v ?? null);
+    return seriesByTime.map((m) => m.get(t) ?? null);
   }
   function onLeave(): void {
     // A keyboard crosshair outlives the pointer leaving.

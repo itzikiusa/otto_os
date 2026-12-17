@@ -8,10 +8,10 @@
   export function customizeViewItems({ pageId, actions = [], defaultActions, views = [], fallbackView = views[0]?.id ?? '' }: ViewCustomization): MenuItem[] {
     const items: MenuItem[] = [];
     if (actions.length) {
-      const pinned = pagePrefs.pinnedActions(pageId, defaultActions);
+      const pinnedSet = new Set(pagePrefs.pinnedActions(pageId, defaultActions));
       items.push(
         { label: 'Toolbar actions', disabled: true },
-        ...actions.map(({ id, label }) => ({ label, checked: pinned.includes(id), action: () => pagePrefs.toggleAction(pageId, id, defaultActions) })),
+        ...actions.map(({ id, label }) => ({ label, checked: pinnedSet.has(id), action: () => pagePrefs.toggleAction(pageId, id, defaultActions) })),
       );
     }
     if (views.length) {

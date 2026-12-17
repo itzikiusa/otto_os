@@ -39,7 +39,7 @@
   const ready = $derived(!!prompt.trim() && !creating && canEdit);
 
   /** The team's best matches for the brief — offered to Otto first as R1..R3. */
-  let refHits = $state<DesignSearchHit[]>([]);
+  let refHits = $state.raw<DesignSearchHit[]>([]);
   let refCtl: AbortController | null = null;
   let refTimer: ReturnType<typeof setTimeout> | null = null;
   const isPageActive = usePageActive();

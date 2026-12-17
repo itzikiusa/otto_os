@@ -210,14 +210,22 @@
       toasts.error('Couldn’t run the routine', loadErrorText(e));
     }
   }
+  const deletingIds = new Set<string>();
+  const stoppingIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
   async function deleteRoutine(s: PersonalAgentSchedule): Promise<void> {
+    if ((typeof deletingIds !== 'undefined' && deletingIds.has(s.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const owner = agent;
     if (!(await confirmer.ask(`Delete the routine “${routineLabel(s.directive)}” (${when(s)})? Past runs stay.`, { title: 'Delete routine', danger: true, confirmLabel: 'Delete' }))) return;
-    if (!routineCurrent(owner, s)) return;
+    if (!routineCurrent(owner, s) || (typeof deletingIds !== 'undefined' && deletingIds.has(s.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof deletingIds !== 'undefined') deletingIds.add(s.id);
     try {
-      await personalAgents.deleteSchedule(agent.id, s.id);
+      await personalAgents.deleteSchedule(owner.id, s.id);
     } catch (e) {
-      toasts.error('Couldn’t delete the routine', loadErrorText(e));
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.error('Couldn’t delete the routine', loadErrorText(e));
+    } finally {
+      if (typeof deletingIds !== 'undefined') deletingIds.delete(s.id);
     }
   }
   function routineMenu(e: MouseEvent, s: PersonalAgentSchedule): void {
@@ -279,12 +287,18 @@
   });
 
   async function stopRun(r: PersonalAgentRun): Promise<void> {
+    if ((typeof stoppingIds !== 'undefined' && stoppingIds.has(r.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetAgent = agent.id;
     if (!(await confirmer.ask(`Stop “${runName(r)}”? Nothing is delivered.`, { title: 'Stop run', danger: true, confirmLabel: 'Stop' }))) return;
+    if ((typeof stoppingIds !== 'undefined' && stoppingIds.has(r.id)) || (typeof destroyed === 'boolean' && destroyed) || agent.id !== targetAgent) return;
+    if (typeof stoppingIds !== 'undefined') stoppingIds.add(r.id);
     try {
       await personalAgentsApi.cancelRun(r.id);
-      toasts.info('Stopping the run…');
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.info('Stopping the run…');
     } catch (e) {
-      toasts.error('Couldn’t stop the run', loadErrorText(e));
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.error('Couldn’t stop the run', loadErrorText(e));
+    } finally {
+      if (typeof stoppingIds !== 'undefined') stoppingIds.delete(r.id);
     }
   }
 

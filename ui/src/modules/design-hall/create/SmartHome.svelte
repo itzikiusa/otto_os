@@ -42,7 +42,7 @@
     project?: string | null;
   }
   let { project = null }: Props = $props();
-  let projects = $state<ProjectChoice[]>([]);
+  let projects = $state.raw<ProjectChoice[]>([]);
   const scope = untrack(() => JSON.stringify([auth.me?.id, ws.currentId, project]));
   const initial = briefs.get(scope);
   let projectId = $state(initial?.projectId ?? untrack(() => project ?? ''));

@@ -140,7 +140,7 @@
   const targetWorkspace = $derived(broadcastScope(broadcastTargets, ws.sessions));
   const broadcastable = $derived(targetWorkspace !== null);
 
-  let failedTargets = $state<string[]>([]);
+  let failedTargets = $state.raw<string[]>([]);
   let failedDraft = $state<string | null>(null);
   const retryMissedTargets = $derived(failedTargets.filter((id) => broadcastTargets.includes(id)));
   const retryHidden = $derived(failedTargets.length > 0 && retryMissedTargets.length === 0);

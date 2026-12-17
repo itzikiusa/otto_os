@@ -113,7 +113,7 @@
     }
     const mine = a.id;
     const stale = (): boolean => selectedId !== mine || request !== previewRequest;
-    const route = `/sessions/${sid}/artifacts/${encodeURIComponent(a.id)}`;
+    const route = `/sessions/${encodeURIComponent(sid)}/artifacts/${encodeURIComponent(a.id)}`;
     loading = true;
     try {
       if (kind === 'image' || kind === 'pdf' || kind === 'download') {

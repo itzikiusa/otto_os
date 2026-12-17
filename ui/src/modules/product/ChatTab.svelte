@@ -67,28 +67,43 @@
     void load();
   });
 
+  let loadSeq = 0;
+  const archivingIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    loadSeq++;
+  });
+
   async function load(): Promise<void> {
+    const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
     const current = product.captureSelection();
-    if (!product.selectedId) return;
+    if (!product.selectedId) {
+      loading = false;
+      return;
+    }
     loading = true;
     loadError = null;
     earlierError = null;
-    const [t, e] = await Promise.allSettled([product.listRefinementThreads(), product.listDiscoveryChats()]);
-    if (!current()) return;
-    loading = false;
-    if (t.status === 'fulfilled') threads = t.value;
-    else loadError = loadErrorText(t.reason);
-    if (e.status === 'fulfilled') earlier = [...e.value].sort((a, b) => b.created_at.localeCompare(a.created_at));
-    else earlierError = loadErrorText(e.reason);
-    // Open on an item: newest active refinement thread, else newest earlier chat.
-    if (!open) {
-      if (threads.length > 0) {
-        const first = threads.find((x) => x.status === 'active') ?? threads[0];
-        open = { kind: 'thread', id: first.id };
-      } else if (earlier.length > 0) {
-        showEarlier = true;
-        open = { kind: 'earlier', id: earlier[0].id };
+    try {
+      const [t, e] = await Promise.allSettled([product.listRefinementThreads(), product.listDiscoveryChats()]);
+      if ((typeof destroyed === 'boolean' && destroyed) || (typeof loadSeq === 'number' && seq !== loadSeq) || !current()) return;
+      if (t.status === 'fulfilled') threads = t.value;
+      else loadError = loadErrorText(t.reason);
+      if (e.status === 'fulfilled') earlier = [...e.value].sort((a, b) => b.created_at.localeCompare(a.created_at));
+      else earlierError = loadErrorText(e.reason);
+      // Open on an item: newest active refinement thread, else newest earlier chat.
+      if (!open) {
+        if (threads.length > 0) {
+          const first = threads.find((x) => x.status === 'active') ?? threads[0];
+          open = { kind: 'thread', id: first.id };
+        } else if (earlier.length > 0) {
+          showEarlier = true;
+          open = { kind: 'earlier', id: earlier[0].id };
+        }
       }
+    } finally {
+      if (!(typeof destroyed === 'boolean' && destroyed) && (typeof loadSeq !== 'number' || seq === loadSeq)) loading = false;
     }
   }
 
@@ -112,24 +127,27 @@
   }
 
   async function archiveThread(tid: string): Promise<void> {
+    if ((typeof archivingIds !== 'undefined' && archivingIds.has(tid)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const current = product.captureSelection();
     const label = threads.find((t) => t.id === tid)?.title || 'Untitled';
     const ok = await confirmer.ask(
       `Archive chat “${label}”? It stays in this story’s list, marked archived.`,
       { title: 'Archive chat', confirmLabel: 'Archive', danger: false },
     );
-    if (!ok || !current()) return;
+    if (!ok || !current() || (typeof archivingIds !== 'undefined' && archivingIds.has(tid)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof archivingIds !== 'undefined') archivingIds.add(tid);
     try {
       const updated = await product.archiveRefinementThread(tid);
-      if (!current()) return;
+      if ((typeof destroyed === 'boolean' && destroyed) || !current()) return;
       threads = threads.map((t) => (t.id === tid ? updated : t));
       if (open?.kind === 'thread' && open.id === tid) {
         const next = threads.find((t) => t.id !== tid && t.status === 'active');
         open = next ? { kind: 'thread', id: next.id } : null;
       }
     } catch (e) {
-      if (!current()) return;
-      toastError('Couldn’t archive chat', e);
+      if (!(typeof destroyed === 'boolean' && destroyed) && current()) toastError('Couldn’t archive chat', e);
+    } finally {
+      if (typeof archivingIds !== 'undefined') archivingIds.delete(tid);
     }
   }
 

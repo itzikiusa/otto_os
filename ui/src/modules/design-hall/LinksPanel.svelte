@@ -100,7 +100,7 @@
   let target = $state<'artifact' | 'story' | 'url'>('artifact');
   let policy = $state<'' | DesignLinkPolicy>('');
   let q = $state('');
-  let hits = $state<DesignSearchHit[]>([]);
+  let hits = $state.raw<DesignSearchHit[]>([]);
   let picked = $state<DesignArtifact | null>(null);
   let storyId = $state('');
   let url = $state('');

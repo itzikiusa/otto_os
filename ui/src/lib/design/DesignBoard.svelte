@@ -285,10 +285,12 @@
       w.EXCALIDRAW_ASSET_PATH = `${import.meta.env.BASE_URL}assets/excalidraw/`;
     }
     try {
-      const React = await import('react');
-      const { createRoot } = await import('react-dom/client');
-      const Ex = await import('@excalidraw/excalidraw');
-      await import('@excalidraw/excalidraw/index.css');
+      const [React, { createRoot }, Ex] = await Promise.all([
+        import('react'),
+        import('react-dom/client'),
+        import('@excalidraw/excalidraw'),
+        import('@excalidraw/excalidraw/index.css'),
+      ]);
       const exMod = Ex as unknown as ExcalidrawModuleLike;
       restore = exMod.restoreElements ?? null;
       sceneVersionOf = exMod.getSceneVersion ?? null;

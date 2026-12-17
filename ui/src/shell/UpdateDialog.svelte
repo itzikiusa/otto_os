@@ -1,3 +1,8 @@
+<script module lang="ts">
+  const UPD_DATE_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+  const fmtUpdDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : UPD_DATE_FMT.format(d); };
+</script>
+
 <script lang="ts">
   // The Update dialog — opened by the sidebar row, Otto ▸ Check for Updates…
   // and Settings ▸ Updates. One primary button that follows the state
@@ -23,13 +28,13 @@
   const notes = $derived(s?.notes ? renderMarkdownGfm(s.notes).replace(/<img\b[^>]*>/gi, '') : '');
   const newerNotes = $derived(s?.newer?.notes ? renderMarkdownGfm(s.newer.notes).replace(/<img\b[^>]*>/gi, '') : '');
   const meta = $derived(
-    [s?.date ? new Date(s.date).toLocaleDateString(undefined, { dateStyle: 'medium' }) : '', s?.size ? formatBytes(s.size) : '']
+    [s?.date ? fmtUpdDate(s.date) : '', s?.size ? formatBytes(s.size) : '']
       .filter(Boolean)
       .join(' · '),
   );
   const newerMeta = $derived(
     [
-      s?.newer?.date ? new Date(s.newer.date).toLocaleDateString(undefined, { dateStyle: 'medium' }) : '',
+      s?.newer?.date ? fmtUpdDate(s.newer.date) : '',
       s?.newer?.size ? formatBytes(s.newer.size) : '',
     ]
       .filter(Boolean)

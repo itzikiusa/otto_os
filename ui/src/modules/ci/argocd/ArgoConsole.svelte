@@ -69,10 +69,10 @@
   // Kept view (argoViewState), mirrored here for rendering.
   let q = $state('');
   let chip = $state<AppChip>('all');
-  let folded = $state<string[]>([]);
+  let folded = $state.raw<string[]>([]);
   let selKey = $state<string | null>(null);
   let tab = $state<ArgoTab>('resources');
-  let closed = $state<string[]>([]);
+  let closed = $state.raw<string[]>([]);
   let listScroll = $state(0);
   let tabScroll = $state<Partial<Record<ArgoTab, number>>>({});
   let logPod = $state<string | null>(null);

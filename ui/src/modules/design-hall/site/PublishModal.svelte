@@ -53,7 +53,7 @@
 
   let fetchedDirty = $state<boolean | null>(null);
   const dirty = $derived(unsaved ?? fetchedDirty);
-  let history = $state<DesignPublish[]>([]);
+  let history = $state.raw<DesignPublish[]>([]);
   let busy = $state(false);
   /** What failed (the headline, never the raw exception) + the dim cause. */
   let error = $state<{ what: string; detail: string } | null>(null);

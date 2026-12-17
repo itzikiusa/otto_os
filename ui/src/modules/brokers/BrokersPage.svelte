@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const BROKER_TREE_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   import { rowMenu } from '../../lib/rowMenu';
   import Badge from '../../lib/components/Badge.svelte';
@@ -226,19 +230,33 @@
     items: BrokerCluster[];
     children: TreeNode[];
   }
-  const byName = (a: BrokerCluster, b: BrokerCluster) => a.name.localeCompare(b.name);
+  const byName = (a: BrokerCluster, b: BrokerCluster) => BROKER_TREE_COLLATOR.compare(a.name, b.name);
 
-  function buildTree(parentId: string | null): TreeNode[] {
-    return brokers.sections
-      .filter((s) => (s.parent_id ?? null) === parentId)
-      .sort((a, b) => a.position - b.position || a.name.localeCompare(b.name))
-      .map((sec) => ({
-        sec,
-        items: brokers.clusters.filter((c) => c.section_id === sec.id).sort(byName),
-        children: buildTree(sec.id),
-      }));
-  }
-  const tree = $derived(buildTree(null));
+  const tree = $derived.by((): TreeNode[] => {
+    const secsByParent = new Map<string | null, ConnectionSection[]>();
+    for (let i = 0; i < brokers.sections.length; i++) {
+      const s = brokers.sections[i];
+      const k = s.parent_id ?? null;
+      const list = secsByParent.get(k);
+      if (list) list.push(s); else secsByParent.set(k, [s]);
+    }
+    const clustersBySec = new Map<string, BrokerCluster[]>();
+    for (let i = 0; i < brokers.clusters.length; i++) {
+      const c = brokers.clusters[i];
+      if (!c.section_id) continue;
+      const list = clustersBySec.get(c.section_id);
+      if (list) list.push(c); else clustersBySec.set(c.section_id, [c]);
+    }
+    const walk = (parentId: string | null): TreeNode[] =>
+      (secsByParent.get(parentId) ?? [])
+        .sort((a, b) => a.position - b.position || BROKER_TREE_COLLATOR.compare(a.name, b.name))
+        .map((sec) => ({
+          sec,
+          items: (clustersBySec.get(sec.id) ?? []).sort(byName),
+          children: walk(sec.id),
+        }));
+    return walk(null);
+  });
   const knownSectionIds = $derived(new Set(brokers.sections.map((s) => s.id)));
   const ungrouped = $derived(
     brokers.clusters.filter((c) => !c.section_id || !knownSectionIds.has(c.section_id)).sort(byName),

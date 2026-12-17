@@ -123,7 +123,7 @@
   // We only surface the ones Otto actually ships (matched against /library/bundled),
   // so the list never advertises a skill that isn't installable.
   const RECOMMENDED = ['grill', 'correctness-review', 'security-review', 'insights'];
-  let bundled: BundledSkill[] = $state([]);
+  let bundled: BundledSkill[] = $state.raw([]);
   let skillsLoaded = $state(false);
   let skillsLoading = $state(false);
   let skillsError = $state<string | null>(null);

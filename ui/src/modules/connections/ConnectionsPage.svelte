@@ -134,7 +134,7 @@
   const hasQuery = $derived(q.trim().length > 0);
   let view = $state<LibraryView>('library');
   let order = $state<DirectoryOrder | null>(null);
-  let recent = $state<string[]>([]);
+  let recent = $state.raw<string[]>([]);
   let sessionsOpen = $state(false);
   const openIds = $derived(sessions.open);
   const itemIndex = $derived.by(() => {
@@ -163,7 +163,7 @@
     return recent.flatMap(id => byId.get(id) ?? []);
   });
   const groups = $derived(directoryGroups(results, connectionList.sections, view, narrowed, hasQuery, order));
-  let collapsed = $state<string[]>([]);
+  let collapsed = $state.raw<string[]>([]);
   const collapsedSet = $derived(new Set(collapsed));
   const parentSectionIds = $derived(new Set(connectionList.sections.map((s) => s.parent_id).filter((id): id is string => Boolean(id))));
   const shown = $derived(groups.flatMap(g => g.label && collapsedSet.has(g.key) ? [] : g.items));

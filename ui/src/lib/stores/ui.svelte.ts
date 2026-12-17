@@ -328,7 +328,7 @@ class UiStore {
    *  that turns the Navigator into a reorder/show-hide list. RBAC still wins:
    *  these only ever rearrange or hide modules the user is already permitted to
    *  see — they can never reveal a feature RBAC blocks. */
-  sidebarOrder: string[] = $state([]);
+  sidebarOrder: string[] = $state.raw([]);
   sidebarHidden: string[] = $state.raw([]);
   sidebarEditMode = $state(false);
   /** Favorites (per device): module ids pinned into the Navigator's first

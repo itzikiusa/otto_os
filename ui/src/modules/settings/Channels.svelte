@@ -262,56 +262,38 @@
   // Save
   // ---------------------------------------------------------------------------
 
+  let saveConfirming = false;
   async function save(): Promise<void> {
-    if (!wsId) return;
-    const blank = fAllowedUsers.trim() === '';
-    const listened = editChannel !== 'webhook';
-    // The field error is inline under Allowed users (`needsAllowedUser`), and
-    // Save is disabled while it shows — never a toast over an open form.
+    if (!wsId || editBusy || (typeof saveConfirming === 'boolean' && saveConfirming)) return;
+    const ownerWs = wsId, wg = workspaceGen, ch = editChannel;
+    const blank = fAllowedUsers.trim() === '', listened = ch !== 'webhook';
+    // The field error is inline under Allowed users (`needsAllowedUser`), and Save is disabled while it shows.
     if (listened && blank && fEnabled && !fOpenToAll) return;
-    const wasOpen = integrations.find((i) => i.channel === editChannel)?.open_to_all ?? false;
+    const wasOpen = integrations.find((i) => i.channel === ch)?.open_to_all ?? false;
     if (listened && blank && fOpenToAll && !wasOpen) {
-      const ok = await confirmer.ask(
-        `Anyone who can message this ${channelLabel(editChannel)} bot will be able to run an agent on this Mac as you — reading code and running commands — and receive its output.`,
-        { title: 'Open the bot to everyone?', confirmLabel: 'Open to everyone', danger: true },
-      );
-      if (!ok) return;
+      if (typeof saveConfirming === 'boolean') saveConfirming = true;
+      let ok = false;
+      try {
+        ok = await confirmer.ask(`Anyone who can message this ${channelLabel(ch)} bot will be able to run an agent on this Mac as you — reading code and running commands — and receive its output.`, { title: 'Open the bot to everyone?', confirmLabel: 'Open to everyone', danger: true });
+      } finally { if (typeof saveConfirming === 'boolean') saveConfirming = false; }
+      if (!ok || editBusy || wg !== workspaceGen || wsId !== ownerWs || editChannel !== ch) return;
     }
-    const ownerWs = wsId;
-    const wg = workspaceGen;
-    const ch = editChannel;
     editBusy = true;
     try {
       const body: UpsertIntegrationReq = {
-        enabled: fEnabled,
-        allowed_users: fAllowedUsers.trim(),
-        open_to_all: listened && blank && fOpenToAll,
-        agent_reply: fAgentReply,
-        reply_instructions: fReplyInstructions.trim(),
-        channel_id: fChannelId.trim(),
-        preferred_cli: fPreferredCli,
-        bot_token: fBotToken !== '' ? fBotToken : null,
-        ...(ch === 'slack'
-          ? { app_token: fAppToken !== '' ? fAppToken : null }
-          : {}),
+        enabled: fEnabled, allowed_users: fAllowedUsers.trim(), open_to_all: listened && blank && fOpenToAll,
+        agent_reply: fAgentReply, reply_instructions: fReplyInstructions.trim(), channel_id: fChannelId.trim(),
+        preferred_cli: fPreferredCli, bot_token: fBotToken !== '' ? fBotToken : null,
+        ...(ch === 'slack' ? { app_token: fAppToken !== '' ? fAppToken : null } : {}),
       };
-      const updated = await api.put<Integration>(
-        `/workspaces/${ownerWs}/integrations/${ch}`,
-        body,
-      );
+      const updated = await api.put<Integration>(`/workspaces/${encodeURIComponent(ownerWs)}/integrations/${encodeURIComponent(ch)}`, body);
       if (wg !== workspaceGen || wsId !== ownerWs) return;
       // A new Slack bot token may see other people / channels: reload names.
       if (ch === 'slack' && fBotToken !== '') void loadSlackDir(ownerWs, true);
-      integrations = [
-        ...integrations.filter((i) => i.channel !== ch),
-        updated,
-      ];
+      integrations = [...integrations.filter((i) => i.channel !== ch), updated];
       editOpen = false;
       refreshStatusSoon();
-      toasts.success(
-        `${channelLabel(ch)} integration saved`,
-        updated.enabled ? 'Enabled' : 'Saved as disabled',
-      );
+      toasts.success(`${channelLabel(ch)} integration saved`, updated.enabled ? 'Enabled' : 'Saved as disabled');
     } catch (e) {
       if (wg === workspaceGen && wsId === ownerWs) {
         toasts.error(`Couldn’t save the ${channelLabel(ch)} integration`, loadErrorText(e));

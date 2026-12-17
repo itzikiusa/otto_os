@@ -11,7 +11,7 @@
     onchecked?: (id: string, signedIn: boolean) => void;
     provider: string; value?: string; workspaceId: string; onchange: (id: string) => void;
   } = $props();
-  let accounts = $state<ProviderAccount[]>([]);
+  let accounts = $state.raw<ProviderAccount[]>([]);
   let adding = $state(false);
   let label = $state('');
   let busy = $state(false);

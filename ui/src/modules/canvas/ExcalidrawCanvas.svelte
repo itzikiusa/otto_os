@@ -70,7 +70,7 @@
   let mountError = $state<string | null>(null);
   let parseError = $state<string | null>(null);
   let rawSourceOpen = $state(false);
-  let failedFileIds = $state<string[]>([]);
+  let failedFileIds = $state.raw<string[]>([]);
   let retryingFiles = $state(false);
   let lastRawFiles: Record<string, ExFile> | null = null;
   let destroyed = false;

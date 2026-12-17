@@ -146,11 +146,23 @@
   // An un-Saved listener/sandbox change would be dropped silently on leave.
   $effect(() => guardUnsaved(() => dirty, { what: 'the daemon settings' }));
 
+  let loadSeq = 0;
+  let confirming = false;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    loadSeq++;
+  });
+
   async function load(): Promise<void> {
+    const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof loadSeq === 'number' && seq !== loadSeq);
     loading = true;
     loadError = '';
     try {
-      allSettings = await api.get<Record<string, unknown>>('/settings');
+      const next = await api.get<Record<string, unknown>>('/settings');
+      if (stale()) return;
+      allSettings = next;
       const nl = allSettings['network_listener'] as NetworkListener | undefined;
       if (nl) {
         enabled = nl.enabled;
@@ -174,26 +186,29 @@
       savedMachine = machineFormFrom(allSettings);
       daemonStatus.refreshPosture(true);
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (!stale()) loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!stale()) loading = false;
     }
   }
 
   async function save(): Promise<void> {
-    if (!dirty || formError) return;
+    if (saving || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed) || !dirty || formError) return;
     // Exposing the daemon beyond this Mac is outward-facing: say where it
     // goes and who can reach it before writing it.
-    if (
-      listenerDirty &&
-      enabled &&
-      !savedListener.enabled &&
-      !(await confirmer.ask(
-        `After the daemon restarts, Otto's login page is served on https://0.0.0.0:${port} — anyone on your network can reach it. Only do this on a trusted network.`,
-        { title: 'Expose Otto on your network?', confirmLabel: 'Enable listener', danger: true },
-      ))
-    )
-      return;
+    if (listenerDirty && enabled && !savedListener.enabled) {
+      if (typeof confirming === 'boolean') confirming = true;
+      let ok = false;
+      try {
+        ok = await confirmer.ask(
+          `After the daemon restarts, Otto's login page is served on https://0.0.0.0:${port} — anyone on your network can reach it. Only do this on a trusted network.`,
+          { title: 'Expose Otto on your network?', confirmLabel: 'Enable listener', danger: true },
+        );
+      } finally {
+        if (typeof confirming === 'boolean') confirming = false;
+      }
+      if (!ok || saving || (typeof destroyed === 'boolean' && destroyed) || !dirty || formError) return;
+    }
     // Only the changed groups: an unchanged network_listener in the body would
     // still write a network-listener audit entry.
     const body: Record<string, unknown> = {};
@@ -217,7 +232,11 @@
     const submittedMachine = { ...machine };
     saving = true;
     try {
-      allSettings = await api.put<Record<string, unknown>>('/settings', body);
+      const next = await api.put<Record<string, unknown>>('/settings', body);
+      if (typeof loadSeq === 'number') loadSeq++;
+      if (typeof loading === 'boolean') loading = false;
+      if (typeof destroyed === 'boolean' && destroyed) return;
+      allSettings = next;
       const notes: string[] = [];
       if (saveListener) {
         savedListener = submittedListener;
