@@ -558,19 +558,37 @@ impl CheckOutput {
                 VerifyKind::Expr => "rule",
                 VerifyKind::Unknown => "unknown",
             };
-            let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
-            md.push_str(&format!(
-                "| {} | {how} | {} | {} |\n",
-                cell(&r.text),
-                if r.met { "Met" } else { "Not met" },
-                cell(evidence_headline(&r.evidence))
-            ));
+            md.push_str("| ");
+            push_md_cell(&mut md, &r.text);
+            md.push_str(" | ");
+            md.push_str(how);
+            md.push_str(if r.met { " | Met | " } else { " | Not met | " });
+            push_md_cell(&mut md, evidence_headline(&r.evidence));
+            md.push_str(" |\n");
         }
         if !self.feedback.trim().is_empty() {
-            md.push_str(&format!("\n{}\n", self.feedback.trim()));
+            md.push('\n');
+            md.push_str(self.feedback.trim());
+            md.push('\n');
         }
         md
     }
+}
+
+/// Single-pass Markdown table cell escaper (`|` -> `\|`, `\n` -> ` `).
+fn push_md_cell(out: &mut String, s: &str) {
+    let mut start = 0usize;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let rep = match b {
+            b'|' => "\\|",
+            b'\n' => " ",
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(rep);
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
 }
 
 /// A loop's stop rules, from its params with the run's raised limits

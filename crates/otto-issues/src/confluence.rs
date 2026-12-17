@@ -791,13 +791,28 @@ impl ConfluenceClient {
 /// - Otherwise → title contains-match, optionally filtered by space:
 ///   `type=page [and space="{key}"] and title ~ "{escaped_query}"`.
 ///   Inside the CQL string literal `"` becomes `\"` and `\` becomes `\\`.
+fn escape_cql_literal(q: &str) -> String {
+    let mut out = String::with_capacity(q.len());
+    let mut start = 0usize;
+    for (i, &b) in q.as_bytes().iter().enumerate() {
+        if b == b'\\' || b == b'"' {
+            out.push_str(&q[start..i]);
+            out.push('\\');
+            out.push(b as char);
+            start = i + 1;
+        }
+    }
+    out.push_str(&q[start..]);
+    out
+}
+
 pub fn build_page_cql(space_key: Option<&str>, query: &str) -> String {
     let q = query.trim();
     if q.chars().all(|c| c.is_ascii_digit()) && !q.is_empty() {
         return format!("type=page and id={q}");
     }
     // Escape CQL string literal: backslash first, then double-quote.
-    let escaped: String = q.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = escape_cql_literal(q);
 
     let space_clause = match space_key {
         Some(k) if !k.trim().is_empty() => format!(" and space=\"{}\"", k.trim()),
@@ -813,7 +828,7 @@ pub fn build_page_text_cql(space_key: Option<&str>, query: &str) -> String {
     if q.chars().all(|c| c.is_ascii_digit()) && !q.is_empty() {
         return format!("type=page and id={q}");
     }
-    let escaped: String = q.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = escape_cql_literal(q);
     let space_clause = match space_key {
         Some(k) if !k.trim().is_empty() => format!(" and space=\"{}\"", k.trim()),
         _ => String::new(),

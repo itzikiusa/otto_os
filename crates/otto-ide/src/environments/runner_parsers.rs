@@ -461,9 +461,7 @@ pub(crate) fn parse_cpp_test_line(line: &str) -> Option<IdeTestCaseResult> {
             "Skipped" | "Not" => IdeTestCaseStatus::Skipped,
             _ => return None,
         };
-        let dur_ms = parts
-            .find_map(|tok| tok.parse::<f64>().ok())
-            .map(|sec| (sec * 1000.0).round() as u64);
+        let dur_ms = parts.find_map(parse_secs_to_ms);
         return Some(simple_test_case(name, status, dur_ms));
     }
 
@@ -491,11 +489,9 @@ pub(crate) fn parse_cpp_test_line(line: &str) -> Option<IdeTestCaseResult> {
                                 "SKIP" => IdeTestCaseStatus::Skipped,
                                 _ => IdeTestCaseStatus::Failed,
                             };
-                            let dur_ms = tokens.get(pos + 1).and_then(|s| {
-                                s.strip_suffix('s')
-                                    .and_then(|n| n.parse::<f64>().ok())
-                                    .map(|sec| (sec * 1000.0).round() as u64)
-                            });
+                            let dur_ms = tokens
+                                .get(pos + 1)
+                                .and_then(|s| s.strip_suffix('s').and_then(parse_secs_to_ms));
                             return Some(simple_test_case(&name, status, dur_ms));
                         }
                     }
@@ -808,9 +804,7 @@ pub(super) fn parse_junit_xml(xml: &str) -> Vec<IdeTestCaseResult> {
             } else {
                 IdeTestCaseStatus::Passed
             };
-            let duration_ms = attr(attrs, "time")
-                .and_then(|t| t.parse::<f64>().ok())
-                .map(|sec| (sec * 1000.0).round() as u64);
+            let duration_ms = attr(attrs, "time").and_then(|t| parse_secs_to_ms(&t));
             let mut item = simple_test_case(
                 &attr(attrs, "name").unwrap_or_default(),
                 status,
@@ -848,27 +842,31 @@ fn simple_test_case(
     }
 }
 
+fn parse_secs_to_ms(s: &str) -> Option<u64> {
+    let sec = s.trim().parse::<f64>().ok()?;
+    let ms = sec * 1000.0;
+    (sec.is_finite() && sec >= 0.0 && ms.is_finite() && ms < u64::MAX as f64)
+        .then(|| ms.round() as u64)
+}
+
+fn parse_ms_str(s: &str) -> Option<u64> {
+    let ms = s.trim().parse::<f64>().ok()?;
+    (ms.is_finite() && ms >= 0.0 && ms < u64::MAX as f64).then(|| ms.round() as u64)
+}
+
 fn parse_seconds_parens(s: &str) -> Option<u64> {
     let inner = s
         .trim()
         .trim_start_matches('(')
         .trim_end_matches(')')
         .trim_end_matches('s');
-    inner
-        .parse::<f64>()
-        .ok()
-        .map(|sec| (sec * 1000.0).round() as u64)
+    parse_secs_to_ms(inner)
 }
 
 fn parse_ms_suffix(s: &str) -> Option<u64> {
     let start = s.rfind('(')?;
     let inner = s[start + 1..].trim_end_matches(')').trim();
-    inner
-        .strip_suffix("ms")?
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .map(|v| v.round() as u64)
+    parse_ms_str(inner.strip_suffix("ms")?)
 }
 
 fn parse_dotnet_duration_bracket(s: &str) -> Option<u64> {
@@ -879,14 +877,10 @@ fn parse_dotnet_duration_bracket(s: &str) -> Option<u64> {
         return Some(1);
     }
     if let Some(ms) = raw.strip_suffix("ms") {
-        return ms.trim().parse::<f64>().ok().map(|v| v.round() as u64);
+        return parse_ms_str(ms);
     }
     if let Some(sec) = raw.strip_suffix('s') {
-        return sec
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .map(|v| (v * 1000.0).round() as u64);
+        return parse_secs_to_ms(sec);
     }
     None
 }
@@ -1071,5 +1065,19 @@ mod tests {
             &["All files | NaN | 0 | 0 | 0 |".into()],
         );
         assert_eq!(vt_pct, None);
+    }
+
+    #[test]
+    fn duration_parsers_reject_non_finite_negative_and_overflow() {
+        assert_eq!(parse_seconds_parens("(0.25s)"), Some(250));
+        assert_eq!(parse_seconds_parens("(NaNs)"), None);
+        assert_eq!(parse_seconds_parens("(infs)"), None);
+        assert_eq!(parse_seconds_parens("(-1.5s)"), None);
+        assert_eq!(parse_seconds_parens("(1e20s)"), None);
+        assert_eq!(parse_ms_suffix("foo (12 ms)"), Some(12));
+        assert_eq!(parse_ms_suffix("foo (NaN ms)"), None);
+        assert_eq!(parse_ms_suffix("foo (-5 ms)"), None);
+        assert_eq!(parse_dotnet_duration_bracket("Passed X [inf ms]"), None);
+        assert_eq!(parse_dotnet_duration_bracket("Passed X [1e25 s]"), None);
     }
 }

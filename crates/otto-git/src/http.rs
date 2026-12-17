@@ -1703,7 +1703,7 @@ pub(crate) async fn refresh_remote(s: &dyn GitCtx, repo: Repo) -> Result<Repo> {
     }
     collaborators_cache()
         .lock()
-        .expect("collaborators cache poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .retain(|key, _| !key.starts_with(&format!("{}\u{1f}", repo.id)));
     // The recorded remote is also the identity approved when this account was
     // bound. Refreshing metadata must never silently transfer that approval to

@@ -853,8 +853,8 @@ impl UsageEngine {
         let retry = wanted && !became_available;
         let ch_for_compact = ch.clone();
         self.rollup_backfilled.store(false, Ordering::Release);
-        *self.config.write().expect("usage config lock") = config.clone();
-        *self.inner.write().expect("usage inner lock") = Inner {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Inner {
             ch,
             tx,
             writer,
@@ -932,7 +932,7 @@ impl UsageEngine {
             .skip_wake_on_close
             .store(!wake_parked, Ordering::Release);
         let (ch, writer) = {
-            let mut inner = self.inner.write().expect("usage inner lock");
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             inner.tx = None;
             (inner.ch.take(), inner.writer.take())
         };
@@ -944,9 +944,13 @@ impl UsageEngine {
         ch
     }
 
+    fn inner_read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// True when usage tracking is live (server up + schema created).
     pub fn available(&self) -> bool {
-        self.inner.read().expect("usage inner lock").ch.is_some()
+        self.inner_read().ch.is_some()
     }
 
     /// Poll until the engine is available (server up + schema ready) or `timeout`
@@ -968,15 +972,11 @@ impl UsageEngine {
     /// Why the engine is unavailable after its last (re)initialization, if it
     /// failed (`None` while starting, when ready, or when disabled).
     pub fn start_error(&self) -> Option<String> {
-        self.inner
-            .read()
-            .expect("usage inner lock")
-            .start_error
-            .clone()
+        self.inner_read().start_error.clone()
     }
 
     fn ch(&self) -> Option<Arc<ClickHouse>> {
-        self.inner.read().expect("usage inner lock").ch.clone()
+        self.inner_read().ch.clone()
     }
 
     /// Wake a deferred initial ClickHouse startup on demand (e.g. when a user
@@ -1046,7 +1046,10 @@ impl UsageEngine {
     }
 
     fn config(&self) -> UsageConfig {
-        self.config.read().expect("usage config lock").clone()
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Producers that also retain a usage label must honor the same switch.
@@ -1066,7 +1069,12 @@ impl UsageEngine {
     pub fn record(&self, mut ev: UsageEvent) {
         stamp_ts(&mut ev);
         self.last_record.store(unix_now(), Ordering::Relaxed);
-        let tx = self.inner.read().expect("usage inner lock").tx.clone();
+        let tx = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .tx
+            .clone();
         if let Some(tx) = tx {
             self.pending_legacy.fetch_add(1, Ordering::SeqCst);
             if tx.send(ev).is_err() {
@@ -1602,7 +1610,7 @@ impl UsageEngine {
     /// table TTLs). Persisting to `settings` is the caller's job.
     pub async fn set_retention(&self, retention_days: u32) -> Result<()> {
         {
-            let mut c = self.config.write().expect("usage config lock");
+            let mut c = self.config.write().unwrap_or_else(|e| e.into_inner());
             c.retention_days = retention_days.max(1);
         }
         if let Some(ch) = self.ch() {
@@ -1671,7 +1679,7 @@ impl UsageEngine {
     /// Update the metrics sampling interval in the in-memory config. The
     /// daemon's sampler loop reads it via [`Self::metrics_interval`].
     pub fn set_metrics_interval(&self, secs: u64) {
-        let mut c = self.config.write().expect("usage config lock");
+        let mut c = self.config.write().unwrap_or_else(|e| e.into_inner());
         c.metrics_interval_secs = secs.max(5);
     }
 
@@ -3053,7 +3061,7 @@ impl UsageEngine {
     pub async fn status(&self) -> UsageStatus {
         let cfg = self.config();
         let (ch, bin_path) = {
-            let inner = self.inner.read().expect("usage inner lock");
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             (inner.ch.clone(), inner.bin_path.clone())
         };
         let binary = bin_path.map(|p| p.display().to_string());

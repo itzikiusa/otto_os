@@ -455,8 +455,8 @@ fn u64_value(value: Option<&Value>) -> u64 {
                     0
                 }
             } else if let Some(n) = number.as_f64() {
-                if n.is_finite() && n > 0.0 {
-                    n.min(u64::MAX as f64) as u64
+                if n.is_finite() && n > 0.0 && n < u64::MAX as f64 {
+                    n as u64
                 } else {
                     0
                 }
@@ -922,5 +922,12 @@ mod tests {
         );
         assert_eq!(value_as_i64(&serde_json::json!(1e25)), None);
         assert_eq!(value_as_i64(&serde_json::json!(-1e25)), None);
+    }
+
+    #[test]
+    fn value_as_u64_rejects_overflowing_floats() {
+        assert_eq!(u64_value(Some(&serde_json::json!(42.0))), 42);
+        assert_eq!(u64_value(Some(&serde_json::json!(1e30))), 0);
+        assert_eq!(u64_value(Some(&serde_json::json!(-5.0))), 0);
     }
 }

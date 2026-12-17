@@ -143,8 +143,17 @@ impl LocalGit {
         let bin = self.git_bin.clone();
         let has_builtin = *BUILTIN
             .get_or_init(|| async move {
-                let out = Command::new(bin).arg("--version").output().await;
+                let out = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    Command::new(bin)
+                        .arg("--version")
+                        .stdin(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
                 out.ok()
+                    .and_then(std::result::Result::ok)
                     .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                     .and_then(|v| {
                         let ver = v.split_whitespace().nth(2)?.to_string();

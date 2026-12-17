@@ -146,6 +146,33 @@ async fn retention_enabled(settings: &SettingsRepo) -> bool {
     otto_state::RetentionPolicy::from_setting(retention.as_ref()).enabled
 }
 
+/// Batch-resolve which workflow run IDs exist in `workflow_runs` using chunked
+/// `IN (...)` queries (`<= 500` binds per statement, `0` SQL on empty).
+async fn existing_run_ids(
+    pool: &DbPool,
+    ids: &[String],
+) -> Result<std::collections::HashSet<String>, String> {
+    let mut existing = std::collections::HashSet::with_capacity(ids.len());
+    for chunk in ids.chunks(500) {
+        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+            sqlx::QueryBuilder::new("SELECT id FROM workflow_runs WHERE id IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+        }
+        qb.push(")");
+        let rows: Vec<String> = qb
+            .build_query_scalar()
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        existing.extend(rows);
+    }
+    Ok(existing)
+}
+
 /// The daily pass against the real DB and data dir.
 async fn pass(pool: &DbPool, root: &Path) {
     let settings = SettingsRepo::new(pool.clone());
@@ -165,17 +192,17 @@ async fn pass(pool: &DbPool, root: &Path) {
     if found.is_empty() {
         return;
     }
-    let reader = pool.reader().clone();
-    let exists = |id: String| {
-        let reader = reader.clone();
-        async move {
-            sqlx::query("SELECT 1 FROM workflow_runs WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&reader)
-                .await
-                .map(|row| row.is_some())
-                .map_err(|e| e.to_string())
+    let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
+    let existing = match existing_run_ids(pool, &ids).await {
+        Ok(set) => std::sync::Arc::new(set),
+        Err(e) => {
+            tracing::warn!("workflow-context orphan sweep stopped: {e}");
+            return;
         }
+    };
+    let exists = |id: String| {
+        let existing = std::sync::Arc::clone(&existing);
+        async move { Ok(existing.contains(&id)) }
     };
     // Runs on the blocking pool (std fs is fine there).
     #[allow(clippy::disallowed_methods)]
@@ -372,5 +399,35 @@ mod tests {
                 failed: 1
             }
         );
+    }
+
+    #[tokio::test]
+    async fn perf_guard_existing_run_ids_batches_in_single_query() {
+        let path = std::env::temp_dir().join(format!(
+            "ottod-sweep-perf-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pool = otto_state::db::open(&path).await.unwrap();
+        let probe = pool.statement_probe();
+        probe.reset();
+        assert!(existing_run_ids(&pool, &[]).await.unwrap().is_empty());
+        assert_eq!(probe.take().len(), 0, "empty input issues 0 SQL statements");
+
+        let ids: Vec<String> = (0..25).map(|i| format!("run-{i}")).collect();
+        let found = existing_run_ids(&pool, &ids).await.unwrap();
+        assert!(found.is_empty());
+        assert_eq!(
+            probe.take().len(),
+            1,
+            "25 candidate run IDs must resolve in 1 SQLite query"
+        );
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 }

@@ -2070,9 +2070,6 @@ fn codex_mcp_status(name: &str, params: &Value) -> otto_core::agent_runtime::Mcp
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default();
-    let auth = ["auth", "401", "login", "oauth"]
-        .iter()
-        .any(|k| error.to_ascii_lowercase().contains(k));
     let state = match params
         .get("status")
         .and_then(Value::as_str)
@@ -2080,7 +2077,7 @@ fn codex_mcp_status(name: &str, params: &Value) -> otto_core::agent_runtime::Mcp
     {
         "ready" => St::Connected,
         "starting" => St::Starting,
-        "failed" if auth => St::NeedsAuth,
+        "failed" if looks_like_auth_error(error) => St::NeedsAuth,
         _ => St::Failed,
     };
     let s = McpServerStatus::new(name, McpServerSource::Cli, state);
@@ -2090,6 +2087,25 @@ fn codex_mcp_status(name: &str, params: &Value) -> otto_core::agent_runtime::Mcp
         St::Failed => s.because("Codex couldn’t start it"),
         _ => s,
     }
+}
+
+fn looks_like_auth_error(error: &str) -> bool {
+    let hb = error.as_bytes();
+    for needle in [b"auth".as_slice(), b"401", b"login", b"oauth"] {
+        if needle.len() > hb.len() {
+            continue;
+        }
+        let first = needle[0];
+        let first_hi = first.to_ascii_uppercase();
+        for i in 0..=(hb.len() - needle.len()) {
+            let b = hb[i];
+            if (b == first || b == first_hi) && hb[i..i + needle.len()].eq_ignore_ascii_case(needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

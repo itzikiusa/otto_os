@@ -630,31 +630,51 @@ fn safe_jwt_claims(token: &str) -> Option<Value> {
     Some(Value::Object(safe))
 }
 
-fn pointer_segment(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
+fn push_pointer_segment(out: &mut String, segment: &str) {
+    let mut start = 0usize;
+    for (i, &b) in segment.as_bytes().iter().enumerate() {
+        let rep = match b {
+            b'~' => "~0",
+            b'/' => "~1",
+            _ => continue,
+        };
+        out.push_str(&segment[start..i]);
+        out.push_str(rep);
+        start = i + 1;
+    }
+    out.push_str(&segment[start..]);
 }
 
-fn walk_json_jwts(value: &Value, path: &str, found: &mut Map<String, Value>) {
+fn walk_json_jwts(value: &Value, path: &mut String, found: &mut Map<String, Value>) {
+    use std::fmt::Write as _;
     if found.len() >= 8 {
         return;
     }
     match value {
         Value::String(token) => {
             if let Some(claims) = safe_jwt_claims(token) {
-                found.insert(path.to_string(), claims);
+                found.insert(path.clone(), claims);
             }
         }
         Value::Array(items) => {
+            let base_len = path.len();
             for (index, item) in items.iter().enumerate() {
-                walk_json_jwts(item, &format!("{path}/{index}"), found);
+                path.push('/');
+                let _ = write!(path, "{index}");
+                walk_json_jwts(item, path, found);
+                path.truncate(base_len);
                 if found.len() >= 8 {
                     break;
                 }
             }
         }
         Value::Object(obj) => {
+            let base_len = path.len();
             for (key, item) in obj {
-                walk_json_jwts(item, &format!("{path}/{}", pointer_segment(key)), found);
+                path.push('/');
+                push_pointer_segment(path, key);
+                walk_json_jwts(item, path, found);
+                path.truncate(base_len);
                 if found.len() >= 8 {
                     break;
                 }
@@ -671,7 +691,8 @@ pub fn jwt_claims(body: &str) -> Option<Value> {
     }
     let mut found = Map::new();
     if let Ok(value) = serde_json::from_str::<Value>(body) {
-        walk_json_jwts(&value, "", &mut found);
+        let mut path = String::with_capacity(64);
+        walk_json_jwts(&value, &mut path, &mut found);
     } else {
         let mut number = 0;
         for token in

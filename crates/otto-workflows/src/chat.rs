@@ -543,9 +543,7 @@ fn split_branch_fields(
         return (None, None, None);
     };
     let key = jira_ticket.map(str::trim).filter(|k| !k.is_empty());
-    let looks_like_feature_branch = key
-        .map(|k| b.to_lowercase().contains(&k.to_lowercase()))
-        .unwrap_or(false);
+    let looks_like_feature_branch = key.is_some_and(|k| contains_ci(&b, k));
     if !looks_like_feature_branch {
         return (Some(b), None, None);
     }
@@ -603,12 +601,66 @@ fn split_goal_message(value: &str) -> (&str, Option<&str>) {
     (value, None)
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` is
+/// already ASCII-lowercased bytes).
+fn contains_ascii_ci_lower(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if needle_lower.len() > hb.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = hb.len() - needle_lower.len();
+    let mut i = 0usize;
+    while i <= end {
+        let b = hb[i];
+        if (b == first || b == first_upper)
+            && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation case-insensitive substring check for ASCII needles, with
+/// Unicode `.to_lowercase()` fallback for non-ASCII inputs.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() {
+        let nb = needle.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first_lo = nb[0].to_ascii_lowercase();
+        let first_hi = first_lo.to_ascii_uppercase();
+        let end = hb.len() - nb.len();
+        let mut i = 0usize;
+        while i <= end {
+            let b = hb[i];
+            if (b == first_lo || b == first_hi) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
 /// Parse a structured workflow command. Returns `None` unless the text declares
 /// `Action: Workflow` and carries a non-empty `Name:`. Tolerant of an `@bot`
 /// line above the fields (the Slack listener already strips a leading bot
 /// mention).
 pub fn parse_workflow_command(text: &str) -> Option<WorkflowCommand> {
-    if !text.to_lowercase().contains("action:") {
+    if !contains_ascii_ci_lower(text, b"action:") {
         return None;
     }
     let mut fields: HashMap<String, String> = HashMap::new();

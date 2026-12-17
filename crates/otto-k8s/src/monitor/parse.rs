@@ -317,8 +317,10 @@ pub fn collapse_labels(samples: Vec<Sample>) -> Vec<Sample> {
 /// [`super::fleet::keeps_request_labels`]) — histogram buckets are always
 /// collapsed, they are the bulk of any per-route exporter.
 pub fn collapse_labels_with(samples: Vec<Sample>, request_labels: bool) -> Vec<Sample> {
-    let mut index: BTreeMap<(String, Vec<(String, String)>), usize> = BTreeMap::new();
-    let mut out: Vec<Sample> = Vec::new();
+    use std::collections::hash_map::Entry;
+    let mut index: std::collections::HashMap<(String, BTreeMap<String, String>), usize> =
+        std::collections::HashMap::with_capacity(samples.len().min(256));
+    let mut out: Vec<Sample> = Vec::with_capacity(samples.len().min(256));
     for s in samples {
         let keep_req = request_labels && super::fleet::keeps_request_labels(&s.metric);
         let mut kept: BTreeMap<String, String> = BTreeMap::new();
@@ -330,19 +332,17 @@ pub fn collapse_labels_with(samples: Vec<Sample>, request_labels: bool) -> Vec<S
                 kept.entry("path".to_string()).or_insert(v);
             }
         }
-        let key = (
-            s.metric.clone(),
-            kept.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        );
-        match index.get(&key) {
-            Some(&i) => out[i].value += s.value,
-            None => {
-                index.insert(key, out.len());
+        match index.entry((s.metric, kept)) {
+            Entry::Occupied(e) => out[*e.get()].value += s.value,
+            Entry::Vacant(e) => {
+                let (metric, labels) = e.key();
+                let idx = out.len();
                 out.push(Sample {
-                    metric: s.metric,
-                    labels: kept,
+                    metric: metric.clone(),
+                    labels: labels.clone(),
                     value: s.value,
                 });
+                e.insert(idx);
             }
         }
     }
@@ -837,5 +837,29 @@ nan_metric NaN
             parse_unit(&Value::String("42.5%".into()), &Unit::Percent),
             Some(42.5)
         );
+    }
+
+    #[test]
+    fn perf_guard_collapse_labels_with_preserves_order_and_sums_duplicates() {
+        let mut samples = Vec::new();
+        for i in 0..500 {
+            let mut labels = BTreeMap::new();
+            labels.insert(
+                "status".into(),
+                if i % 2 == 0 { "200" } else { "500" }.into(),
+            );
+            labels.insert("instance".into(), format!("pod-{i}")); // dropped label -> collapses!
+            samples.push(Sample {
+                metric: "http_requests_total".into(),
+                labels,
+                value: 1.0,
+            });
+        }
+        let collapsed = collapse_labels_with(samples, false);
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0].labels["status"], "200");
+        assert_eq!(collapsed[0].value, 250.0);
+        assert_eq!(collapsed[1].labels["status"], "500");
+        assert_eq!(collapsed[1].value, 250.0);
     }
 }

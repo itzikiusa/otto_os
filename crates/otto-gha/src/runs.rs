@@ -742,25 +742,63 @@ impl HistoryFilter {
             "failure" => failed(r.conclusion.as_deref()),
             c => r.conclusion.as_deref() == Some(c),
         };
-        let q = self.q.as_deref().unwrap_or("").to_lowercase();
-        status_ok
-            && eq(&self.branch, r.head_branch.as_deref())
-            && eq(&self.actor, r.actor.as_ref().map(|a| a.login.as_str()))
-            && eq(&self.event, Some(&r.event))
-            && (q.is_empty()
-                || [
-                    r.display_title.as_str(),
-                    r.head_branch.as_deref().unwrap_or(""),
-                    r.actor.as_ref().map_or("", |a| a.login.as_str()),
-                    r.head_sha.as_str(),
-                ]
-                .iter()
-                .any(|f| f.to_lowercase().contains(&q))
-                || q.strip_prefix('#').map_or_else(
-                    || r.run_number.to_string().contains(&q),
-                    |number| r.run_number.to_string() == number,
-                ))
+        let q_raw = self.q.as_deref().unwrap_or("");
+        if !status_ok
+            || !eq(&self.branch, r.head_branch.as_deref())
+            || !eq(&self.actor, r.actor.as_ref().map(|a| a.login.as_str()))
+            || !eq(&self.event, Some(&r.event))
+        {
+            return false;
+        }
+        if q_raw.is_empty() {
+            return true;
+        }
+        let q = q_raw.to_lowercase();
+        let ascii_q = q.is_ascii();
+        let field_has = |f: &str| {
+            if ascii_q {
+                contains_ascii_ci_lower(f, q.as_bytes())
+            } else {
+                f.to_lowercase().contains(&q)
+            }
+        };
+        [
+            r.display_title.as_str(),
+            r.head_branch.as_deref().unwrap_or(""),
+            r.actor.as_ref().map_or("", |a| a.login.as_str()),
+            r.head_sha.as_str(),
+        ]
+        .iter()
+        .any(|f| field_has(f))
+            || q.strip_prefix('#').map_or_else(
+                || r.run_number.to_string().contains(&q),
+                |number| {
+                    (number == "0" || !number.starts_with('0'))
+                        && number.parse::<i64>().ok() == Some(r.run_number)
+                },
+            )
     }
+}
+
+fn contains_ascii_ci_lower(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if needle_lower.len() > hb.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_hi = first.to_ascii_uppercase();
+    for i in 0..=(hb.len() - needle_lower.len()) {
+        let b = hb[i];
+        if (b == first || b == first_hi)
+            && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

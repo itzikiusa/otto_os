@@ -82,7 +82,7 @@ pub struct JobList {
     pub next_offset: Option<usize>,
 }
 
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
     let nb = needle_lower.as_bytes();
     if nb.is_empty() {
         return true;

@@ -315,7 +315,7 @@ impl ProviderRegistry {
     /// running; new spawns use the new map.
     pub fn reload(&self, overrides: Option<&serde_json::Value>) {
         let skip = self.skip_permissions.load(Ordering::Relaxed);
-        *self.map.write().expect("provider registry lock") = Self::build_map(overrides, skip);
+        *self.map.write().unwrap_or_else(|e| e.into_inner()) = Self::build_map(overrides, skip);
         self.bump_revision();
     }
 
@@ -325,7 +325,7 @@ impl ProviderRegistry {
     /// spawns pick up the change immediately; running sessions are unaffected.
     pub fn set_skip_permissions(&self, skip: bool, overrides: Option<&serde_json::Value>) {
         self.skip_permissions.store(skip, Ordering::Relaxed);
-        *self.map.write().expect("provider registry lock") = Self::build_map(overrides, skip);
+        *self.map.write().unwrap_or_else(|e| e.into_inner()) = Self::build_map(overrides, skip);
         self.bump_revision();
     }
 
@@ -345,7 +345,7 @@ impl ProviderRegistry {
             .map(|s| s.as_ref().trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        *self.disabled.write().expect("provider registry lock") = set;
+        *self.disabled.write().unwrap_or_else(|e| e.into_inner()) = set;
         self.bump_revision();
     }
 
@@ -379,7 +379,7 @@ impl ProviderRegistry {
         let mut v: Vec<String> = self
             .disabled
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .cloned()
             .collect();
@@ -803,7 +803,7 @@ impl ProviderRegistry {
     /// substituted at spawn — see `model_args` in manager.rs), or `None` when
     /// the CLI takes no model flag (shell, template-less custom providers).
     pub fn model_args_template(&self, name: &str) -> Option<Vec<String>> {
-        let map = self.map.read().expect("provider registry lock");
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
         match map.get(name) {
             Some(p) => p.model_args.clone(),
             None if MODEL_FAMILIES.contains(&name) => {
@@ -819,7 +819,7 @@ impl ProviderRegistry {
     pub fn model_families(&self) -> Vec<(String, String)> {
         // `names()` takes its own read lock: call it first, never re-entrantly.
         let names = self.names();
-        let map = self.map.read().expect("provider registry lock");
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
         names
             .into_iter()
             .filter_map(|n| {
@@ -833,7 +833,7 @@ impl ProviderRegistry {
     /// `/meta.model_flags` payload, so pickers hide the model control for
     /// providers that would silently drop it.
     pub fn supports_model(&self, name: &str) -> bool {
-        let map = self.map.read().expect("provider registry lock");
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
         match map.get(name) {
             Some(p) => p.model_args.is_some(),
             None => MODEL_FAMILIES.contains(&name),
@@ -844,7 +844,7 @@ impl ProviderRegistry {
     pub fn supports_resume(&self, name: &str) -> bool {
         self.map
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .is_some_and(|p| p.resume_args.is_some())
     }
@@ -883,7 +883,7 @@ impl ProviderRegistry {
     pub fn captures_session_id(&self, name: &str) -> bool {
         self.map
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .is_some_and(|p| p.captures_session_id)
     }
@@ -892,11 +892,11 @@ impl ProviderRegistry {
     /// `/meta.providers` → every UI picker + the planner). Disabled specs remain
     /// in `map` so `build_spec` still resumes existing sessions.
     pub fn names(&self) -> Vec<String> {
-        let disabled = self.disabled.read().expect("provider registry lock");
+        let disabled = self.disabled.read().unwrap_or_else(|e| e.into_inner());
         let mut names: Vec<String> = self
             .map
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .keys()
             .filter(|k| !disabled.contains(k.as_str()))
             .cloned()
@@ -909,7 +909,7 @@ impl ProviderRegistry {
     pub fn get(&self, name: &str) -> Option<ProviderSpec> {
         self.map
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .cloned()
     }
@@ -918,7 +918,7 @@ impl ProviderRegistry {
     pub fn model_family_for(&self, name: &str) -> Option<String> {
         self.map
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .and_then(|p| p.model_family.clone())
     }
@@ -944,14 +944,14 @@ impl ProviderRegistry {
         if self
             .disabled
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .contains(slug)
         {
             return false;
         }
         self.map
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .contains_key(slug)
             || otto_core::agent_runtime::RuntimeProvider::parse(slug).is_some()
     }
@@ -977,7 +977,7 @@ impl ProviderRegistry {
     /// Return `(slug, ProviderSpec)` for every ENABLED provider, sorted by slug.
     pub fn enabled_specs(&self) -> Vec<(String, ProviderSpec)> {
         let names = self.names();
-        let map = self.map.read().expect("provider registry lock");
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
         names
             .into_iter()
             .filter_map(|n| Some((n.clone(), map.get(&n)?.clone())))
@@ -1093,7 +1093,7 @@ impl ProviderRegistry {
     pub fn program_for(&self, name: &str) -> Option<String> {
         self.map
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .map(|spec| spec.cmd.clone())
     }
@@ -1106,7 +1106,7 @@ impl ProviderRegistry {
         if self
             .disabled
             .read()
-            .expect("provider registry lock")
+            .unwrap_or_else(|e| e.into_inner())
             .contains(provider)
         {
             return Err(Error::Invalid(format!(
@@ -1133,7 +1133,7 @@ impl ProviderRegistry {
         cwd: &str,
         resume: bool,
     ) -> Result<CommandSpec> {
-        let map = self.map.read().expect("provider registry lock");
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
         let spec = map
             .get(provider)
             .ok_or_else(|| Error::Invalid(format!("unknown provider '{provider}'")))?;

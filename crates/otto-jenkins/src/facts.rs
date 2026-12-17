@@ -407,15 +407,11 @@ pub async fn upsert(pool: &DbPool, f: &BuildFacts) -> Result<()> {
 /// Insert or replace many builds' facts in a single SQLite transaction using
 /// multi-row `INSERT ... ON CONFLICT DO UPDATE` batches (50 rows × 15 binds =
 /// 750 < 999 SQLite limit), collapsing N prepared executions into ⌈N/50⌉.
-pub async fn upsert_batch(pool: &DbPool, rows: &[BuildFacts]) -> Result<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let fetched_at = fmt(Utc::now());
-    if rows.len() == 1 {
-        return upsert_with(pool, &rows[0], &fetched_at).await;
-    }
-    let mut tx = pool.begin().await.map_err(dberr("begin"))?;
+async fn upsert_batch_on(
+    conn: &mut sqlx::SqliteConnection,
+    rows: &[BuildFacts],
+    fetched_at: &str,
+) -> Result<()> {
     const CHUNK: usize = 50;
     for chunk in rows.chunks(CHUNK) {
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
@@ -438,7 +434,7 @@ pub async fn upsert_batch(pool: &DbPool, rows: &[BuildFacts]) -> Result<()> {
                 .push_bind(&f.commit)
                 .push_bind(params_json)
                 .push_bind(&f.started_by)
-                .push_bind(&fetched_at);
+                .push_bind(fetched_at);
         });
         qb.push(
             " ON CONFLICT(controller_id, job, number) DO UPDATE SET result = excluded.result, \
@@ -450,10 +446,51 @@ pub async fn upsert_batch(pool: &DbPool, rows: &[BuildFacts]) -> Result<()> {
              ELSE jenkins_build_facts.stages END",
         );
         qb.build()
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
             .map_err(dberr("store jenkins build facts"))?;
     }
+    Ok(())
+}
+
+async fn delete_builds_on(
+    conn: &mut sqlx::SqliteConnection,
+    controller_id: &str,
+    job: &str,
+    numbers: &[u64],
+) -> Result<()> {
+    for chunk in numbers.chunks(500) {
+        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+            sqlx::QueryBuilder::new("DELETE FROM jenkins_build_facts WHERE controller_id = ");
+        qb.push_bind(controller_id)
+            .push(" AND job = ")
+            .push_bind(job)
+            .push(" AND number IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for &n in chunk {
+                sep.push_bind(n as i64);
+            }
+        }
+        qb.push(")")
+            .build()
+            .execute(&mut *conn)
+            .await
+            .map_err(dberr("delete jenkins build facts"))?;
+    }
+    Ok(())
+}
+
+pub async fn upsert_batch(pool: &DbPool, rows: &[BuildFacts]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let fetched_at = fmt(Utc::now());
+    if rows.len() == 1 {
+        return upsert_with(pool, &rows[0], &fetched_at).await;
+    }
+    let mut tx = pool.begin().await.map_err(dberr("begin"))?;
+    upsert_batch_on(&mut tx, rows, &fetched_at).await?;
     tx.commit()
         .await
         .map_err(dberr("store jenkins build facts"))?;
@@ -681,9 +718,13 @@ pub async fn refresh(
                 .copied()
                 .filter(|n| *n > floor && !written.contains(n))
                 .collect();
-            for n in gone {
-                delete_build(pool, controller_id, job, n).await?;
-                written.insert(n);
+            if !gone.is_empty() {
+                let mut tx = pool.begin().await.map_err(dberr("begin"))?;
+                delete_builds_on(&mut tx, controller_id, job, &gone).await?;
+                tx.commit()
+                    .await
+                    .map_err(dberr("delete jenkins build facts"))?;
+                written.extend(gone);
             }
             if top > max_cached {
                 prune(pool, controller_id, job).await?;
@@ -723,27 +764,8 @@ pub async fn refresh(
         if !to_upsert.is_empty() || !to_delete.is_empty() {
             let mut tx = pool.begin().await.map_err(dberr("begin"))?;
             let fetched_at = fmt(Utc::now());
-            for f in &to_upsert {
-                upsert_with(&mut *tx, f, &fetched_at).await?;
-            }
-            for chunk in to_delete.chunks(500) {
-                let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
-                    "DELETE FROM jenkins_build_facts WHERE controller_id = ",
-                );
-                qb.push_bind(controller_id)
-                    .push(" AND job = ")
-                    .push_bind(job)
-                    .push(" AND number IN (");
-                let mut sep = qb.separated(", ");
-                for &n in chunk {
-                    sep.push_bind(n as i64);
-                }
-                qb.push(")")
-                    .build()
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(dberr("delete jenkins build facts"))?;
-            }
+            upsert_batch_on(&mut tx, &to_upsert, &fetched_at).await?;
+            delete_builds_on(&mut tx, controller_id, job, &to_delete).await?;
             tx.commit()
                 .await
                 .map_err(dberr("store jenkins build facts"))?;
@@ -785,19 +807,6 @@ pub async fn fetch_older(
 /// Jenkins may have older builds of the job than the cache holds.
 pub async fn more_in_jenkins(pool: &DbPool, controller_id: &str, job: &str) -> Result<bool> {
     Ok(!job_state(pool, controller_id, job).await?.1)
-}
-
-async fn delete_build(pool: &DbPool, controller_id: &str, job: &str, number: u64) -> Result<()> {
-    sqlx::query(
-        "DELETE FROM jenkins_build_facts WHERE controller_id = ? AND job = ? AND number = ?",
-    )
-    .bind(controller_id)
-    .bind(job)
-    .bind(number as i64)
-    .execute(pool)
-    .await
-    .map_err(dberr("delete jenkins build facts"))?;
-    Ok(())
 }
 
 /// Drop the job's builds past its newest [`KEEP`]; the cache then no longer
@@ -868,18 +877,49 @@ pub async fn fill_ticks(
     if got.is_empty() {
         return Ok(());
     }
-    let mut tx = pool.begin().await.map_err(dberr("begin"))?;
+    let mut by_job: HashMap<(String, String), Vec<(i64, String)>> = HashMap::new();
     for f in rows.iter_mut() {
         if let Some(t) = got.get(&f.number) {
-            sqlx::query("UPDATE jenkins_build_facts SET stages = ? WHERE controller_id = ? AND job = ? AND number = ?")
-                .bind(serde_json::to_string(t).unwrap_or_default())
-                .bind(&f.controller_id)
-                .bind(&f.job)
-                .bind(f.number as i64)
+            let stages_json = serde_json::to_string(t).unwrap_or_default();
+            by_job
+                .entry((f.controller_id.clone(), f.job.clone()))
+                .or_default()
+                .push((f.number as i64, stages_json));
+            f.stages = Some(t.clone());
+        }
+    }
+    if by_job.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await.map_err(dberr("begin"))?;
+    for ((cid, job), updates) in by_job {
+        // 3 binds/row * 150 + 2 = 452 <= 999 SQLite limit.
+        for chunk in updates.chunks(150) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("UPDATE jenkins_build_facts SET stages = CASE number ");
+            for (num, stages_json) in chunk {
+                qb.push("WHEN ")
+                    .push_bind(*num)
+                    .push(" THEN ")
+                    .push_bind(stages_json)
+                    .push(" ");
+            }
+            qb.push("END WHERE controller_id = ")
+                .push_bind(&cid)
+                .push(" AND job = ")
+                .push_bind(&job)
+                .push(" AND number IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for (num, _) in chunk {
+                    sep.push_bind(*num);
+                }
+            }
+            qb.push(")");
+            qb.build()
                 .execute(&mut *tx)
                 .await
                 .map_err(dberr("store jenkins stage ticks"))?;
-            f.stages = Some(t.clone());
         }
     }
     tx.commit()
@@ -901,27 +941,47 @@ pub async fn reread_versions(
         .fetch_all(pool)
         .await
         .map_err(dberr("read jenkins build facts"))?;
-    let updates: Vec<(String, i64, Option<String>)> = rows
-        .iter()
-        .map(from_row)
-        .filter_map(|f| {
-            let v = pattern.version_of(&f.display_name, f.description.as_deref(), &f.parameters);
-            (v != f.version).then_some((f.job, f.number as i64, v))
-        })
-        .collect();
-    if updates.is_empty() {
+    let mut by_job: HashMap<String, Vec<(i64, Option<String>)>> = HashMap::new();
+    for r in &rows {
+        let f = from_row(r);
+        let v = pattern.version_of(&f.display_name, f.description.as_deref(), &f.parameters);
+        if v != f.version {
+            by_job.entry(f.job).or_default().push((f.number as i64, v));
+        }
+    }
+    if by_job.is_empty() {
         return Ok(());
     }
     let mut tx = pool.begin().await.map_err(dberr("begin"))?;
-    for (job, number, v) in updates {
-        sqlx::query("UPDATE jenkins_build_facts SET version = ? WHERE controller_id = ? AND job = ? AND number = ?")
-            .bind(&v)
-            .bind(controller_id)
-            .bind(&job)
-            .bind(number)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("store jenkins build version"))?;
+    for (job, updates) in by_job {
+        // 3 binds/row * 150 + 2 = 452 <= 999 SQLite limit.
+        for chunk in updates.chunks(150) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("UPDATE jenkins_build_facts SET version = CASE number ");
+            for (num, v) in chunk {
+                qb.push("WHEN ")
+                    .push_bind(*num)
+                    .push(" THEN ")
+                    .push_bind(v)
+                    .push(" ");
+            }
+            qb.push("END WHERE controller_id = ")
+                .push_bind(controller_id)
+                .push(" AND job = ")
+                .push_bind(&job)
+                .push(" AND number IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for (num, _) in chunk {
+                    sep.push_bind(*num);
+                }
+            }
+            qb.push(")");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("store jenkins build version"))?;
+        }
     }
     tx.commit().await.map_err(dberr("commit"))?;
     Ok(())

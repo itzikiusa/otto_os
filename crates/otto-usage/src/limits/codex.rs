@@ -486,7 +486,7 @@ fn parse_window(slot: &str, w: &Value, taken_at: DateTime<Utc>) -> Option<LimitW
         .and_then(|v| {
             v.as_u64().or_else(|| {
                 v.as_f64()
-                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .filter(|f| f.is_finite() && *f > 0.0 && *f < u64::MAX as f64)
                     .map(|f| f.round() as u64)
             })
         })

@@ -242,6 +242,31 @@ fn is_table_sep(t: &str) -> bool {
 
 /// Pipe-table rows → aligned plain-text lines (the separator row becomes a
 /// dashed rule). Emphasis/backticks are stripped: a code block shows them raw.
+fn clean_table_cell(s: &str) -> String {
+    if !s.contains('*') && !s.contains('`') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            out.push_str(&s[start..i]);
+            i += 1;
+            start = i;
+        } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push_str(&s[start..i]);
+            i += 2;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&s[start..]);
+    out
+}
+
 fn render_table(rows: &[&str]) -> Vec<String> {
     let cells: Vec<Option<Vec<String>>> = rows
         .iter()
@@ -252,11 +277,7 @@ fn render_table(rows: &[&str]) -> Vec<String> {
             }
             let t = t.strip_prefix('|').unwrap_or(t);
             let t = t.strip_suffix('|').unwrap_or(t);
-            Some(
-                t.split('|')
-                    .map(|c| c.trim().replace("**", "").replace('`', ""))
-                    .collect(),
-            )
+            Some(t.split('|').map(|c| clean_table_cell(c.trim())).collect())
         })
         .collect();
     let cols = cells.iter().flatten().map(Vec::len).max().unwrap_or(0);

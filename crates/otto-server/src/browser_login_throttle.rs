@@ -34,7 +34,7 @@ impl BrowserLoginThrottle {
     /// A rejected attempt is NOT itself recorded — it must not extend the
     /// window past what real attempts earned.
     pub fn try_acquire(&self, domain: &str) -> bool {
-        let mut store = self.inner.lock().unwrap();
+        let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         prune_expired(&mut store, now);
         let already_tracked = store.contains_key(domain);
@@ -104,5 +104,15 @@ mod tests {
         assert!(!store.try_acquire("example.com"));
         assert!(!store.try_acquire("example.com"));
         assert!(!store.try_acquire("example.com"));
+    }
+
+    #[test]
+    fn throttle_recovers_from_poisoned_mutex() {
+        let store = BrowserLoginThrottle::default();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = store.inner.lock().unwrap();
+            panic!("poison throttle");
+        }));
+        assert!(store.try_acquire("recover.example.com"));
     }
 }

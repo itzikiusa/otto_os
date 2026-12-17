@@ -29,31 +29,27 @@ impl ProductMemory {
         story_id: &Id,
         by: &Id,
     ) -> Result<usize> {
-        let mut items = Vec::new();
-        for q in repo.list_questions(story_id).await? {
+        let (questions, learnings, analyses, versions) = tokio::try_join!(
+            repo.list_questions(story_id),
+            repo.list_learnings(true),
+            repo.list_analyses(story_id),
+            repo.list_versions(story_id),
+        )?;
+        let mut items = Vec::with_capacity(questions.len() + learnings.len() + 4);
+        for q in questions {
             if let Some(m) = extract::from_answered_question(story_id, &q) {
                 items.push(m);
             }
         }
-        for l in repo.list_learnings(true).await? {
+        for l in learnings {
             items.push(extract::from_learning(&l));
         }
         // Latest analysis with a non-empty summary.
-        if let Some(a) = repo
-            .list_analyses(story_id)
-            .await?
-            .into_iter()
-            .find(|a| !a.summary.trim().is_empty())
-        {
+        if let Some(a) = analyses.into_iter().find(|a| !a.summary.trim().is_empty()) {
             items.extend(extract::from_analysis_summary(story_id, &a));
         }
         // Newest version (highest version_no).
-        if let Some(v) = repo
-            .list_versions(story_id)
-            .await?
-            .into_iter()
-            .max_by_key(|v| v.version_no)
-        {
+        if let Some(v) = versions.into_iter().max_by_key(|v| v.version_no) {
             if let Some(m) = extract::from_version(story_id, &v) {
                 items.push(m);
             }

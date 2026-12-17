@@ -57,7 +57,7 @@ pub(super) async fn repo_collaborators(
     let cached = bound.as_ref().and_then(|a| {
         collaborators_cache()
             .lock()
-            .expect("collaborators cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&collaborators_key(&id, &a.id))
             .filter(|(at, _)| at.elapsed() < COLLABORATORS_TTL)
             .map(|(_, list)| list.clone())
@@ -70,7 +70,7 @@ pub(super) async fn repo_collaborators(
             let list = provider.list_collaborators(&remote, "").await?;
             collaborators_cache()
                 .lock()
-                .expect("collaborators cache poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(
                     collaborators_key(&id, &account.id),
                     (std::time::Instant::now(), list.clone()),
@@ -127,5 +127,24 @@ mod perf_guard_tests {
         assert!(contains_ascii_ci_lower("Alice-Dev", b"dev"));
         assert!(!contains_ascii_ci_lower("Alice-Dev", b"bob"));
         assert!(contains_ascii_ci_lower("Alice", b""));
+    }
+
+    #[test]
+    fn collaborators_cache_recovers_from_poisoned_mutex() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = collaborators_cache().lock().unwrap();
+            panic!("poison collaborators cache");
+        }));
+        let mut guard = collaborators_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            "repo-poison-test".into(),
+            (std::time::Instant::now(), vec![]),
+        );
+        assert!(guard.contains_key("repo-poison-test"));
+        guard.remove("repo-poison-test");
+        drop(guard);
+        collaborators_cache().clear_poison();
     }
 }
