@@ -2471,7 +2471,29 @@ fn req_err(e: reqwest::Error) -> otto_core::Error {
 /// swallows the closing quote and the following bytes parse as raw SQL (the
 /// object-search box and node-path segments reach here with user input).
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "''")
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'\\' || b == b'\'') else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'\\' => "\\\\",
+            b'\'' => "''",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(rep);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 /// Truthy interpretation of a `system.columns.is_in_primary_key` cell, which
@@ -2500,7 +2522,29 @@ fn new_query_id() -> String {
 /// escaping rules inside backtick idents too, so `\` must be doubled as well —
 /// a trailing `\` would otherwise swallow the closing backtick.
 fn esc_ident(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('`', "``")
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'\\' || b == b'`') else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'\\' => "\\\\",
+            b'`' => "``",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(rep);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 /// Replace an explicit output FORMAT while preserving the SQL and SETTINGS.

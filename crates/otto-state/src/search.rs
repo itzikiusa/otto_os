@@ -67,6 +67,42 @@ pub struct SearchRow {
     pub score: i32,
 }
 
+#[inline]
+fn contains_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let rest = &needle_lower[1..];
+    let limit = hay.len() - needle_lower.len();
+    for i in 0..=limit {
+        if hay[i].to_ascii_lowercase() == first
+            && hay[i + 1..i + needle_lower.len()]
+                .iter()
+                .zip(rest)
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn matches_query_ci(field: &str, query_lower: &str, query_ascii: bool) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if query_ascii && field.is_ascii() {
+        contains_ascii_ci(field.as_bytes(), query_lower.as_bytes())
+    } else {
+        field.to_lowercase().contains(query_lower)
+    }
+}
+
 /// Caller must authorize `source.feature()` before invoking this read. Each
 /// query enforces the source's existing workspace/global visibility semantics.
 pub async fn search(
@@ -80,25 +116,22 @@ pub async fn search(
     if limit == 0 {
         return Ok(vec![]);
     }
-    let query = query.to_lowercase();
+    let query_lower = query.to_lowercase();
+    let query_ascii = query_lower.is_ascii();
     let mut stream = sqlx::query(source.sql()).bind(workspace).fetch(pool);
     let mut out = Vec::with_capacity(limit);
     while let Some(row) = stream.try_next().await.map_err(dberr("search metadata"))? {
-        let title: String = row.get("title");
-        let secondary: Option<String> = row.get("secondary");
-        let title_match = title.to_lowercase().contains(&query);
-        if !title_match
-            && !secondary
-                .as_deref()
-                .unwrap_or_default()
-                .to_lowercase()
-                .contains(&query)
-        {
-            continue;
+        let title: &str = row.get("title");
+        let title_match = matches_query_ci(title, &query_lower, query_ascii);
+        if !title_match {
+            let secondary: Option<&str> = row.get("secondary");
+            if !secondary.is_some_and(|s| matches_query_ci(s, &query_lower, query_ascii)) {
+                continue;
+            }
         }
         out.push(SearchRow {
             id: row.get("id"),
-            title,
+            title: title.to_owned(),
             subtitle: row.get("subtitle"),
             updated_at: row.get("updated_at"),
             score: if title_match { 2 } else { 1 },
@@ -192,5 +225,26 @@ mod tests {
                 source.kind()
             );
         }
+    }
+
+    #[test]
+    fn perf_guard_zero_alloc_ascii_and_unicode_search() {
+        assert!(matches_query_ci("AuthService API", "authservice", true));
+        assert!(!matches_query_ci("AuthService API", "billing", true));
+        assert!(matches_query_ci("ÉCOLE Supérieure", "école", false));
+        assert!(!matches_query_ci("ÉCOLE Supérieure", "ecole", true));
+        let start = std::time::Instant::now();
+        for _ in 0..20_000 {
+            assert!(!matches_query_ci(
+                "workspace/service/handler/v2/orders",
+                "zzzz",
+                true
+            ));
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "20,000 zero-alloc ASCII search checks took {:?}",
+            start.elapsed()
+        );
     }
 }

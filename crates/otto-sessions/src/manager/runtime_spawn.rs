@@ -563,8 +563,9 @@ impl SessionManager {
             crate::accounts::apply_account(spec, account, home)?;
         }
         if let Some(network) = &network {
-            spec.env
-                .retain(|(key, _)| !network.env.iter().any(|(mapped, _)| mapped == key));
+            let mapped: std::collections::HashSet<&str> =
+                network.env.iter().map(|(k, _)| k.as_str()).collect();
+            spec.env.retain(|(key, _)| !mapped.contains(key.as_str()));
             spec.env.extend(network.env.clone());
         }
         // The profile's tunnels live until this child is retired (`clear`):

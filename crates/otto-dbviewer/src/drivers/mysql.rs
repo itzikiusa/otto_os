@@ -1744,7 +1744,29 @@ fn mysql_error_number(err: &sqlx::Error) -> Option<u16> {
 /// Escape a MySQL single-quoted string literal safely for both default
 /// (`NO_BACKSLASH_ESCAPES=OFF`) and ANSI modes: escape `\` before `'`.
 fn escape_mysql_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "''")
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'\\' || b == b'\'') else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'\\' => "\\\\",
+            b'\'' => "''",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(rep);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 /// Every setup statement also forces `autocommit = 1` (C-007): on a server

@@ -1866,7 +1866,7 @@ impl VaultEngine {
                 reserved: false,
             });
         }
-        entries.sort_by_key(|e| (e.kind != "dir", !e.reserved, e.name.to_lowercase()));
+        entries.sort_by_cached_key(|e| (e.kind != "dir", !e.reserved, e.name.to_lowercase()));
         Ok(DirListing { path: rel, entries })
     }
 

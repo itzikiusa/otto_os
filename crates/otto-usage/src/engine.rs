@@ -81,20 +81,25 @@ type SessionTotalsMemo = (
 /// single slot.
 #[derive(Default)]
 struct TotalsCache {
-    entries: Vec<SessionTotalsMemo>,
+    entries: std::collections::VecDeque<SessionTotalsMemo>,
 }
 
 impl TotalsCache {
     fn get(&mut self, key: (u32, bool), gen: u64) -> Option<Arc<Vec<SessionTotals>>> {
         let pos = self.entries.iter().position(|(k, _, _, _)| *k == key)?;
-        let entry = self.entries.remove(pos);
-        if entry.1 == gen && entry.2.elapsed() < SESSION_TOTALS_TTL {
-            let rows = Arc::clone(&entry.3);
-            self.entries.push(entry);
-            Some(rows)
-        } else {
-            None
+        let valid =
+            self.entries[pos].1 == gen && self.entries[pos].2.elapsed() < SESSION_TOTALS_TTL;
+        if !valid {
+            self.entries.remove(pos);
+            return None;
         }
+        let rows = Arc::clone(&self.entries[pos].3);
+        if pos + 1 < self.entries.len() {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        }
+        Some(rows)
     }
 
     fn put(&mut self, key: (u32, bool), gen: u64, rows: Arc<Vec<SessionTotals>>) {
@@ -102,9 +107,9 @@ impl TotalsCache {
             self.entries.remove(pos);
         }
         self.entries
-            .push((key, gen, std::time::Instant::now(), rows));
+            .push_back((key, gen, std::time::Instant::now(), rows));
         if self.entries.len() > TOTALS_CACHE_CAP {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
     }
 
@@ -148,7 +153,7 @@ struct SummaryCacheEntry {
 
 #[derive(Default)]
 struct SummaryCache {
-    entries: Vec<SummaryCacheEntry>,
+    entries: std::collections::VecDeque<SummaryCacheEntry>,
 }
 
 impl SummaryCache {
@@ -159,14 +164,21 @@ impl SummaryCache {
         day: (chrono::NaiveDate, chrono::NaiveDate),
     ) -> Option<SummarySnapshot> {
         let pos = self.entries.iter().position(|e| &e.key == key)?;
-        let entry = self.entries.remove(pos);
-        if entry.gen == gen && entry.day == day && entry.at.elapsed() < SUMMARY_CACHE_TTL {
-            let out = entry.summary.clone();
-            self.entries.push(entry);
-            Some(out)
-        } else {
-            None
+        let valid = {
+            let e = &self.entries[pos];
+            e.gen == gen && e.day == day && e.at.elapsed() < SUMMARY_CACHE_TTL
+        };
+        if !valid {
+            self.entries.remove(pos);
+            return None;
         }
+        let out = self.entries[pos].summary.clone();
+        if pos + 1 < self.entries.len() {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        }
+        Some(out)
     }
 
     fn put(
@@ -179,7 +191,7 @@ impl SummaryCache {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             self.entries.remove(pos);
         }
-        self.entries.push(SummaryCacheEntry {
+        self.entries.push_back(SummaryCacheEntry {
             key,
             gen,
             day,
@@ -187,7 +199,7 @@ impl SummaryCache {
             summary,
         });
         if self.entries.len() > SUMMARY_CACHE_CAP {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
     }
 
@@ -3948,7 +3960,29 @@ async fn scalar_count(ch: &ClickHouse) -> u64 {
 /// a backslash as an escape character inside literals, so doubling only `'`
 /// let a trailing `\` swallow the closing quote and break out of the string.
 fn ch_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'")
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'\\' || b == b'\'') else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'\\' => "\\\\",
+            b'\'' => "\\'",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(rep);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 #[cfg(test)]
@@ -3962,6 +3996,19 @@ mod ch_string_tests {
         // A trailing backslash can no longer escape the closing quote.
         assert_eq!(ch_string("x\\"), "x\\\\");
         assert_eq!(ch_string("a\\' OR 1=1 --"), "a\\\\\\' OR 1=1 --");
+    }
+
+    #[test]
+    fn perf_guard_totals_cache_vecdeque_mru_and_eviction() {
+        let mut cache = super::TotalsCache::default();
+        for i in 0..=(super::TOTALS_CACHE_CAP as u32 + 2) {
+            cache.put((i, false), 1, std::sync::Arc::new(Vec::new()));
+        }
+        assert_eq!(cache.entries.len(), super::TOTALS_CACHE_CAP);
+        assert!(cache.get((0, false), 1).is_none());
+        assert!(cache
+            .get((super::TOTALS_CACHE_CAP as u32 + 2, false), 1)
+            .is_some());
     }
 }
 

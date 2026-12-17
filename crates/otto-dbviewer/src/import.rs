@@ -108,22 +108,29 @@ impl ParsedTable {
     /// Leave out the columns the table computes itself (generated columns);
     /// answers the names left out.
     pub fn drop_generated(&mut self, target: &[TargetColumn]) -> Vec<String> {
-        let generated = |c: &String| {
-            // PostgreSQL and ClickHouse can have quoted names differing
-            // only by case. Prefer the exact column over a generated sibling.
-            target
-                .iter()
-                .find(|t| t.name == *c)
-                .or_else(|| target.iter().find(|t| t.name.eq_ignore_ascii_case(c)))
-                .is_some_and(|t| t.generated)
-        };
-        let keep: Vec<bool> = self.columns.iter().map(|c| !generated(c)).collect();
-        let dropped = self
-            .columns
-            .iter()
-            .filter(|c| generated(c))
-            .cloned()
-            .collect();
+        // PostgreSQL and ClickHouse can have quoted names differing
+        // only by case. Prefer the exact column over a generated sibling.
+        let mut exact: std::collections::HashMap<&str, bool> =
+            std::collections::HashMap::with_capacity(target.len());
+        let mut ci: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::with_capacity(target.len());
+        for t in target {
+            exact.entry(t.name.as_str()).or_insert(t.generated);
+            ci.entry(t.name.to_ascii_lowercase()).or_insert(t.generated);
+        }
+        let mut keep = Vec::with_capacity(self.columns.len());
+        let mut dropped = Vec::new();
+        for c in &self.columns {
+            let is_gen = exact
+                .get(c.as_str())
+                .copied()
+                .or_else(|| ci.get(&c.to_ascii_lowercase()).copied())
+                .unwrap_or(false);
+            keep.push(!is_gen);
+            if is_gen {
+                dropped.push(c.clone());
+            }
+        }
         self.retain_columns(&keep);
         dropped
     }
@@ -1329,5 +1336,38 @@ mod tests {
         assert_eq!(coerce_scalar(&json!(null)), json!(null));
         assert_eq!(coerce_scalar(&json!({"a":1})), json!({"a":1}));
         assert_eq!(coerce_scalar(&json!([1, 2])), json!([1, 2]));
+    }
+
+    #[test]
+    fn perf_guard_drop_generated_exact_and_ci_indexed() {
+        let mut target: Vec<TargetColumn> = (0..200)
+            .map(|i| TargetColumn {
+                name: format!("col_{i}"),
+                generated: i % 10 == 0,
+                identity_always: false,
+            })
+            .collect();
+        // Exact non-generated sibling must beat a CI generated sibling.
+        target.push(TargetColumn {
+            name: "GEN".into(),
+            generated: true,
+            identity_always: false,
+        });
+        target.push(TargetColumn {
+            name: "gen".into(),
+            generated: false,
+            identity_always: false,
+        });
+        let mut table = ParsedTable {
+            columns: (0..200)
+                .map(|i| format!("COL_{i}"))
+                .chain(std::iter::once("gen".into()))
+                .collect(),
+            rows: vec![vec![json!(1); 201]],
+        };
+        let dropped = table.drop_generated(&target);
+        assert_eq!(dropped.len(), 20);
+        assert!(table.columns.iter().any(|c| c == "gen"));
+        assert_eq!(table.columns.len(), 181);
     }
 }

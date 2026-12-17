@@ -449,16 +449,16 @@ impl WorkspacesRepo {
             .execute(&mut *tx)
             .await
             .map_err(dberr("replace members"))?;
-        for member in members {
-            sqlx::query(
-                "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES (?, ?, ?)",
-            )
-            .bind(ws)
-            .bind(&member.user_id)
-            .bind(member.role.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| match &e {
+        for chunk in members.chunks(250) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO workspace_members (workspace_id, user_id, role) ",
+            );
+            qb.push_values(chunk, |mut b, member| {
+                b.push_bind(ws)
+                    .push_bind(&member.user_id)
+                    .push_bind(member.role.as_str());
+            });
+            qb.build().execute(&mut *tx).await.map_err(|e| match &e {
                 sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
                     Error::Invalid("workspace member does not exist".into())
                 }

@@ -115,8 +115,10 @@ impl MongoDriver {
                     Some(COUNT_INLINE_BUDGET),
                 )
                 .await;
+            let fetched_map: std::collections::HashMap<String, String> =
+                fetched.into_iter().collect();
             for (idx, label) in to_fetch {
-                if let Some((_, detail)) = fetched.iter().find(|(l, _)| l == &label) {
+                if let Some(detail) = fetched_map.get(&label) {
                     nodes[idx].detail = Some(detail.clone());
                 }
             }

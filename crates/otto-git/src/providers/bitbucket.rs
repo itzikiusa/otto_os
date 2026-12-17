@@ -949,7 +949,7 @@ pub(crate) fn thread_comments(values: &[Value], me: Option<&Me>) -> Vec<PrCommen
         if live.is_empty() {
             continue;
         }
-        live.sort_by_key(|c: &&Value| (ts(&vstr(c, &["created_on"])), id_of(c)));
+        live.sort_by_cached_key(|c: &&Value| (ts(&vstr(c, &["created_on"])), id_of(c)));
         let head_at = live.iter().position(|c| id_of(c) == root).unwrap_or(0);
         let head_v: &Value = live.remove(head_at);
         let mut head = comment_for(head_v, me);

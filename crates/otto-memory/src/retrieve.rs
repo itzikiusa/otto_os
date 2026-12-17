@@ -158,10 +158,24 @@ fn short_date(ts: &str) -> Option<&str> {
 /// Defang inline text so code fences, newlines, and control characters cannot
 /// break markdown structure or inject instructions.
 fn defang_inline(s: &str) -> String {
-    s.replace('`', "ʼ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.contains('`') {
+            for ch in word.chars() {
+                if ch == '`' {
+                    out.push('ʼ');
+                } else {
+                    out.push(ch);
+                }
+            }
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// Truncate `s` to at most `max_bytes` on a UTF-8 char boundary, appending `…`
@@ -300,5 +314,15 @@ mod tests {
             s2.is_finite() && s2 > 0.0,
             "non-finite inputs produced {s2}"
         );
+    }
+
+    #[test]
+    fn perf_guard_defang_inline_single_pass_parity() {
+        assert_eq!(
+            defang_inline("  foo   bar\n\t`code`\rbaz  "),
+            "foo bar ʼcodeʼ baz"
+        );
+        assert_eq!(defang_inline("plain"), "plain");
+        assert_eq!(defang_inline("   "), "");
     }
 }

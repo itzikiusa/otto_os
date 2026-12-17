@@ -376,10 +376,24 @@ fn short_date(ts: &str) -> Option<&str> {
 /// Defang untrusted text so code fences or newlines cannot break out of the
 /// memory bullet or inject markdown headings into `CONTEXT.md`.
 fn defang_inline(s: &str) -> String {
-    s.replace('`', "ʼ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.contains('`') {
+            for ch in word.chars() {
+                if ch == '`' {
+                    out.push('ʼ');
+                } else {
+                    out.push(ch);
+                }
+            }
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// Truncate `s` to at most `max_bytes` on a valid UTF-8 char boundary,

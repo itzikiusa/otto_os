@@ -886,7 +886,29 @@ fn pi_server_name(name: &str) -> Option<&str> {
 /// a leading `!` would run the rest as a shell command and `$NAME` /
 /// `${NAME}` would expand, so `$` → `$$` and `!` → `$!` (pi's escapes).
 fn pi_literal(v: &str) -> String {
-    v.replace('$', "$$").replace('!', "$!")
+    let bytes = v.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'$' || b == b'!') else {
+        return v.to_string();
+    };
+    let mut out = String::with_capacity(v.len() + 8);
+    let mut last = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'$' => "$$",
+            b'!' => "$!",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&v[last..i]);
+        out.push_str(rep);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&v[last..]);
+    out
 }
 
 /// The per-session pi extension that hands this spawn's MCP servers to pi

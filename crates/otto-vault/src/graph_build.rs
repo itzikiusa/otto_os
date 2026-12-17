@@ -50,7 +50,7 @@ pub(crate) fn assemble_graph(
             index.insert(p.clone(), i);
         }
 
-        let mut edge_list: Vec<(u32, u32)> = Vec::new();
+        let mut edge_list: Vec<(u32, u32)> = Vec::with_capacity(edges_raw.len());
         for (s, d) in edges_raw {
             let (Some(&si), Some(&di)) = (index.get(s), index.get(d)) else {
                 continue;
@@ -111,10 +111,10 @@ pub(crate) fn assemble_graph(
                 return Err(Error::NotFound(format!("note {focus_rel}")));
             };
             let depth = o.depth.clamp(1, 3);
-            let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
-            for (a, b) in &edge_list {
-                adj.entry(*a).or_default().push(*b);
-                adj.entry(*b).or_default().push(*a);
+            let mut adj: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
+            for &(a, b) in &edge_list {
+                adj[a as usize].push(b);
+                adj[b as usize].push(a);
             }
             // Breadth-first and capped like the indexed walk (crate::local_graph).
             let mut order: Vec<u32> = vec![fi];
@@ -127,10 +127,10 @@ pub(crate) fn assemble_graph(
                     break;
                 }
                 let mut ties: HashMap<u32, usize> = HashMap::new();
-                for n in &frontier {
-                    for m in adj.get(n).into_iter().flatten() {
-                        if !keep.contains(m) {
-                            *ties.entry(*m).or_default() += 1;
+                for &n in &frontier {
+                    for &m in &adj[n as usize] {
+                        if !keep.contains(&m) {
+                            *ties.entry(m).or_default() += 1;
                         }
                     }
                 }

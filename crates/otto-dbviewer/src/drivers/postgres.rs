@@ -643,13 +643,15 @@ impl Driver for PostgresDriver {
             None
         };
         let primary_key = primary_key.unwrap_or_default();
+        let pk_set: std::collections::HashSet<&str> =
+            primary_key.iter().map(String::as_str).collect();
         let (indexes, table_idx) = idx_res.unwrap_or_default();
         let foreign_keys = foreign_keys.unwrap_or_default();
 
         let columns: Vec<ColumnDef> = col_rows
             .into_iter()
             .map(|c| {
-                let is_pk = primary_key.iter().any(|pk| pk == &c.name);
+                let is_pk = pk_set.contains(c.name.as_str());
                 ColumnDef {
                     name: c.name,
                     data_type: c.data_type,

@@ -230,11 +230,49 @@ pub(crate) fn enclosing_go_receiver(content: &str, line: u32) -> Option<(String,
     None
 }
 
-fn find_go_local_var_type(content: &str, var_name: &str) -> Option<GoFieldType> {
+type GoLocalVarRegexPair = (Option<regex::Regex>, Option<regex::Regex>);
+
+fn go_local_var_regexes(var_name: &str) -> GoLocalVarRegexPair {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(String, GoLocalVarRegexPair)>>,
+    > = std::sync::OnceLock::new();
+    let cache =
+        CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| k == var_name) {
+            let pair = guard[pos].1.clone();
+            if pos + 1 < guard.len() {
+                if let Some(entry) = guard.remove(pos) {
+                    guard.push_back(entry);
+                }
+            }
+            return pair;
+        }
+    }
     let esc = regex::escape(var_name);
-    if let Ok(ext_re) = regex::Regex::new(&format!(
+    let ext_re = regex::Regex::new(&format!(
         r"\b{esc}\s+\*?[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\b|\b{esc}(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?\s*:?=\s*&?[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\b"
-    )) {
+    ))
+    .ok();
+    let local_re = regex::Regex::new(&format!(
+        r"(?:^\s*{esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b|\bvar\s+{esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b|\b{esc}\s*:=\s*&?([A-Z][A-Za-z0-9_]*)\s*\{{|\(\s*{esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b)"
+    ))
+    .ok();
+    let pair = (ext_re, local_re);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.iter().any(|(k, _)| k == var_name) {
+        if guard.len() >= 64 {
+            guard.pop_front();
+        }
+        guard.push_back((var_name.to_string(), pair.clone()));
+    }
+    pair
+}
+
+fn find_go_local_var_type(content: &str, var_name: &str) -> Option<GoFieldType> {
+    let (ext_re, local_re) = go_local_var_regexes(var_name);
+    if let Some(ext_re) = ext_re {
         for raw in content.lines() {
             let code = raw.split("//").next().unwrap_or("");
             if ext_re.is_match(code) {
@@ -242,9 +280,7 @@ fn find_go_local_var_type(content: &str, var_name: &str) -> Option<GoFieldType> 
             }
         }
     }
-    if let Ok(local_re) = regex::Regex::new(&format!(
-        r"(?:^\s*{esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b|\bvar\s+{esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b|\b{esc}\s*:=\s*&?([A-Z][A-Za-z0-9_]*)\s*\{{|\(\s*{esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b)"
-    )) {
+    if let Some(local_re) = local_re {
         for raw in content.lines() {
             let code = raw.split("//").next().unwrap_or("");
             if let Some(cap) = local_re.captures(code) {
