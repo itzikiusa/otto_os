@@ -266,6 +266,8 @@ class TodayStore {
     const listed = new Set(this.waitingThreads.map((s) => s.id));
     const runtime = runtimeWaiting().filter((w) => !listed.has(w.id));
     for (const w of runtime) {
+      const dt = w.at != null ? new Date(w.at) : null;
+      const atIso = dt && !Number.isNaN(dt.getTime()) ? dt.toISOString() : undefined;
       rows.push({
         id: `thread:${w.id}`,
         title: w.title || 'A thread',
@@ -274,7 +276,7 @@ class TodayStore {
         tone: 'warning',
         word: 'Needs you',
         kind: 'Thread',
-        ...(w.at ? { at: new Date(w.at).toISOString() } : {}),
+        ...(atIso ? { at: atIso } : {}),
         open: () => router.go(threadRoute(w.id)),
       });
     }

@@ -70,11 +70,19 @@
     refreshKey?: number;
   } = $props();
 
-  let ownApprovals = $state<McpApproval[]>([]);
+  const APPR_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  let ownApprovals = $state.raw<McpApproval[]>([]);
   let ownLoading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let ownLoadError = $state<string | null>(null);
-  let extraPending = $state<McpApproval[]>([]);
+  let extraPending = $state.raw<McpApproval[]>([]);
   let extraOffset = $state<number | null>(null);
   let extraCursor = $state<McpApprovalCursor | null>(null);
   let extraHasMore = $state<boolean | null>(null);
@@ -155,7 +163,7 @@
    *  workspace: the names behind "requested by" / "decided by" (an id is never
    *  primary text — the full one stays in a `title`). A failed fetch leaves the
    *  shortened id. */
-  let members = $state<MemberEntry[]>([]);
+  let members = $state.raw<MemberEntry[]>([]);
   const membersFetched = new Set<string>();
   $effect(() => {
     for (const a of approvals) {
@@ -452,7 +460,7 @@
             {#if a.risk_label}<McpPill kind="risk" value={a.risk_label} small />{/if}
             <McpPill kind="status" value={a.status} small />
             <span class="grow"></span>
-            <span class="when" title={new Date(a.created_at).toLocaleString()}>{rel(a.created_at)}</span>
+            <span class="when" title={APPR_TIME_FMT.format(new Date(a.created_at))}>{rel(a.created_at)}</span>
           </div>
           <div class="meta">
             {#if a.server_name || a.tool}
@@ -475,7 +483,7 @@
                 {a.requested_by_kind ? ` (${requesterKindLabel(a.requested_by_kind)})` : ''}
               </span>
             {/if}
-            {#if a.expires_at}<span class="by" title={new Date(a.expires_at).toLocaleString()}>expires {rel(a.expires_at)}</span>{/if}
+            {#if a.expires_at}<span class="by" title={APPR_TIME_FMT.format(new Date(a.expires_at))}>expires {rel(a.expires_at)}</span>{/if}
           </div>
           {#if post}
             <SlackMessage {post} raw={prettyArgs(a.args_redacted_json)} />

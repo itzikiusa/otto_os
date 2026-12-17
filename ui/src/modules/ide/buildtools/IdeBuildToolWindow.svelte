@@ -29,11 +29,11 @@
   let error = $state<string | null>(null);
   let filter = $state('');
   let tool = $state<'maven' | 'gradle'>('maven');
-  let profiles = $state<IdeBuildToolProfile[]>([]);
-  let springProfiles = $state<string[]>([]);
-  let modules = $state<IdeBuildToolModule[]>([]);
-  let mobileProjects = $state<IdeMobileProject[]>([]);
-  let springBoot = $state<IdeSpringBootInfo | null>(null);
+  let profiles = $state.raw<IdeBuildToolProfile[]>([]);
+  let springProfiles = $state.raw<string[]>([]);
+  let modules = $state.raw<IdeBuildToolModule[]>([]);
+  let mobileProjects = $state.raw<IdeMobileProject[]>([]);
+  let springBoot = $state.raw<IdeSpringBootInfo | null>(null);
   let springTargetSig = $state('');
   let springTarget = $state<IdeTargetSpec | null>(null);
   let expanded = $state<Record<string, boolean>>({ profiles: false, springBoot: true });

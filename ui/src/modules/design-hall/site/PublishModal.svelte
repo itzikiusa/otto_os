@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { copyTextOrThrow } from '../../../lib/clipboard';
   import { plural } from '../../../lib/plural';
@@ -58,17 +59,24 @@
   let error = $state<{ what: string; detail: string } | null>(null);
   let local = $state<DesignSiteLocalResp | null>(null);
 
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; });
+
   $effect(() => {
     const id = artifact.id;
+    let alive = true;
+    fetchedDirty = null;
+    history = [];
     if (unsaved === undefined) {
       void design
         .fetchContent(id, { asText: true })
-        .then((c) => (fetchedDirty = (c.text ?? '') !== source))
-        .catch(() => (fetchedDirty = null));
+        .then((c) => { if (alive && !destroyed && artifact.id === id) fetchedDirty = (c.text ?? '') !== source; })
+        .catch(() => { if (alive && !destroyed && artifact.id === id) fetchedDirty = null; });
     }
     void listPublishes(id)
-      .then((h) => (history = h.slice(0, 5)))
-      .catch(() => (history = []));
+      .then((h) => { if (alive && !destroyed && artifact.id === id) history = h.slice(0, 5); })
+      .catch(() => { if (alive && !destroyed && artifact.id === id) history = []; });
+    return () => { alive = false; };
   });
 
   const pages = $derived(doc.pages.length);
@@ -76,10 +84,12 @@
   const seq = $derived(artifact.head_seq);
 
   async function doZip(): Promise<void> {
+    if (busy) return;
+    const targetId = artifact.id;
     busy = true;
     error = null;
     try {
-      const r = await exportZip(artifact.id);
+      const r = await exportZip(targetId);
       const url = URL.createObjectURL(r.blob);
       const a = document.createElement('a');
       a.href = url;
@@ -87,24 +97,28 @@
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
       toasts.success(`Saved ${r.filename}`, `v${r.seq ?? seq} · every linked artifact pinned in the publish record.`);
-      onclose();
+      if (!destroyed && artifact.id === targetId) onclose();
     } catch (e) {
-      error = { what: 'Couldn’t export the site.', detail: loadErrorText(e) };
+      if (!destroyed && artifact.id === targetId) error = { what: 'Couldn’t export the site.', detail: loadErrorText(e) };
     } finally {
-      busy = false;
+      if (!destroyed) busy = false;
     }
   }
 
   async function doLocal(): Promise<void> {
+    if (busy) return;
+    const targetId = artifact.id;
     busy = true;
     error = null;
     try {
-      local = await publishLocal(artifact.id);
-      history = [local.publish, ...history].slice(0, 5);
+      const res = await publishLocal(targetId);
+      if (destroyed || artifact.id !== targetId) return;
+      local = res;
+      history = [res.publish, ...history].slice(0, 5);
     } catch (e) {
-      error = { what: 'Couldn’t publish the preview.', detail: loadErrorText(e) };
+      if (!destroyed && artifact.id === targetId) error = { what: 'Couldn’t publish the preview.', detail: loadErrorText(e) };
     } finally {
-      busy = false;
+      if (!destroyed) busy = false;
     }
   }
 

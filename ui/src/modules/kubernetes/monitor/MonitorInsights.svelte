@@ -28,9 +28,9 @@
   import { K8S_WATCHDOG_MARK } from '../../personal-agents/templates';
   import { verdictOf } from './monitor-util';
 
-  let agent = $state<PersonalAgent | null>(null);
-  let runs = $state<PersonalAgentRun[]>([]);
-  let selected = $state<PersonalAgentRun | null>(null);
+  let agent = $state.raw<PersonalAgent | null>(null);
+  let runs = $state.raw<PersonalAgentRun[]>([]);
+  let selected = $state.raw<PersonalAgentRun | null>(null);
   /** Phone: the runs are the page until one is opened. */
   let phoneOpen = $state(false);
   let report = $state('');

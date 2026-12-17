@@ -6,7 +6,7 @@ import { UNVERIFIED_MARK } from './reviewTriage';
 // The network / dialog half of reviewTriage.ts (which stays pure for unit tests).
 
 export function fetchTriage(reviewId: string): Promise<ReviewTriage> {
-  return api.get<ReviewTriage>(`/reviews/${reviewId}/triage`);
+  return api.get<ReviewTriage>(`/reviews/${encodeURIComponent(reviewId)}/triage`);
 }
 
 /** Ask once what a decline means for the comment's finding. `null` = cancelled. */

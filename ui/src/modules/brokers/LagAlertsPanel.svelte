@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   // Lag alert configuration UI. Lists configured alerts for a cluster with
   // their breach status — the daemon describes each alerted group when the
@@ -42,78 +43,120 @@
         : null,
   );
 
+  let alertsSeq = 0;
+  let alertsAbort: AbortController | null = null;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    ++alertsSeq;
+    alertsAbort?.abort();
+    alertsAbort = null;
+  });
+
   $effect(() => {
     const cid = cluster.id;
     let alive = true;
     alerts = [];
     topicNames = [];
     groupNames = [];
+    evaluatedAt = null;
     loadAlerts();
+    const encCid = encodeURIComponent(cid);
     void api
-      .get<TopicSummary[]>(`/brokers/clusters/${cid}/topics`)
+      .get<TopicSummary[]>(`/brokers/clusters/${encCid}/topics`)
       .then((list) => {
-        if (alive && cluster.id === cid) {
+        if (alive && !destroyed && cluster.id === cid) {
           topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => a.localeCompare(b));
         }
       })
       .catch(() => {});
     void api
-      .get<GroupSummary[]>(`/brokers/clusters/${cid}/groups`)
+      .get<GroupSummary[]>(`/brokers/clusters/${encCid}/groups`)
       .then((list) => {
-        if (alive && cluster.id === cid) {
+        if (alive && !destroyed && cluster.id === cid) {
           groupNames = list.map((g) => g.group_id).sort((a, b) => a.localeCompare(b));
         }
       })
       .catch(() => {});
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      ++alertsSeq;
+      alertsAbort?.abort();
+      alertsAbort = null;
+      loading = false;
+    };
   });
 
   function loadAlerts(): void {
+    const cid = cluster.id;
+    const seq = ++alertsSeq;
+    alertsAbort?.abort();
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    alertsAbort = ctrl;
     loading = true;
     loadError = null;
     api
-      .get<LagAlert[]>(`/brokers/clusters/${cluster.id}/lag-alerts`)
+      .get<LagAlert[]>(`/brokers/clusters/${encodeURIComponent(cid)}/lag-alerts`, ctrl?.signal)
       .then((a) => {
+        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return;
         alerts = a;
         evaluatedAt = new Date();
       })
-      .catch((e) => (loadError = loadErrorText(e)))
-      .finally(() => (loading = false));
+      .catch((e) => {
+        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return;
+        loadError = loadErrorText(e);
+      })
+      .finally(() => {
+        if (alertsAbort === ctrl) alertsAbort = null;
+        if (!destroyed && seq === alertsSeq) loading = false;
+      });
   }
 
   async function createAlert() {
-    if (addBlock) return;
+    if (addBlock || creating) return;
+    const cid = cluster.id;
     creating = true;
     try {
-      const a = await api.post<LagAlert>(`/brokers/clusters/${cluster.id}/lag-alerts`, {
+      const a = await api.post<LagAlert>(`/brokers/clusters/${encodeURIComponent(cid)}/lag-alerts`, {
         topic: newTopic.trim(),
         group_name: newGroup.trim(),
         threshold: newThreshold,
       });
+      if (destroyed || cluster.id !== cid) return;
+      ++alertsSeq;
+      alertsAbort?.abort();
+      alertsAbort = null;
+      loading = false;
       alerts = [...alerts, a];
       newTopic = '';
       newGroup = '';
       newThreshold = 1000;
       toasts.success('Alert created');
     } catch (e) {
-      toastError('Couldn’t create the alert', e);
+      if (!destroyed) toastError('Couldn’t create the alert', e);
     } finally {
-      creating = false;
+      if (!destroyed) creating = false;
     }
   }
 
   async function deleteAlert(alert: LagAlert) {
+    const cid = cluster.id;
     const ok = await confirmer.ask(
       `Delete the lag alert for "${alert.topic}" / "${alert.group_name}"? It stops being evaluated.`,
       { title: 'Delete alert', confirmLabel: 'Delete', danger: true },
     );
-    if (!ok) return;
+    if (!ok || destroyed || cluster.id !== cid) return;
     try {
-      await api.del(`/brokers/clusters/${cluster.id}/lag-alerts/${alert.id}`);
+      await api.del(`/brokers/clusters/${encodeURIComponent(cid)}/lag-alerts/${encodeURIComponent(alert.id)}`);
+      if (destroyed || cluster.id !== cid) return;
+      ++alertsSeq;
+      alertsAbort?.abort();
+      alertsAbort = null;
+      loading = false;
       alerts = alerts.filter((a) => a.id !== alert.id);
       toasts.success('Alert deleted');
     } catch (e) {
-      toastError('Couldn’t delete the alert', e);
+      if (!destroyed) toastError('Couldn’t delete the alert', e);
     }
   }
 </script>

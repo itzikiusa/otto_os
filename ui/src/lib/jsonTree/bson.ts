@@ -23,10 +23,13 @@ export function bsonScalar(v: unknown): string | null {
     const d = o.$date;
     let iso: string;
     if (typeof d === 'string') iso = d;
-    else if (typeof d === 'number') iso = new Date(d).toISOString();
-    else if (d && typeof d === 'object' && '$numberLong' in (d as object)) {
-      const ms = Number((d as Record<string, unknown>).$numberLong);
-      iso = Number.isFinite(ms) ? new Date(ms).toISOString() : String(d);
+    else if (typeof d === 'number') {
+      const dt = new Date(d);
+      iso = !Number.isNaN(dt.getTime()) ? dt.toISOString() : String(d);
+    } else if (d && typeof d === 'object' && '$numberLong' in (d as object)) {
+      const raw = (d as Record<string, unknown>).$numberLong;
+      const dt = new Date(Number(raw));
+      iso = !Number.isNaN(dt.getTime()) ? dt.toISOString() : String(raw);
     } else iso = String(d);
     return `ISODate("${iso}")`;
   }

@@ -558,13 +558,18 @@ export function agentTasks(
   }
 
   const at = (iso: string | null): number => (iso ? Date.parse(iso) : 0);
+  const runningDec: { row: AgentTask; ts: number }[] = [];
+  const finishedDec: { row: AgentTask; ts: number }[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (isActiveTask(row)) runningDec.push({ row, ts: at(row.startedAt) });
+    else finishedDec.push({ row, ts: at(row.endedAt ?? row.startedAt) });
+  }
+  runningDec.sort((a, b) => a.ts - b.ts);
+  finishedDec.sort((a, b) => b.ts - a.ts);
   return {
-    running: rows
-      .filter(isActiveTask)
-      .sort((a, b) => at(a.startedAt) - at(b.startedAt)),
-    finished: rows
-      .filter((r) => !isActiveTask(r))
-      .sort((a, b) => at(b.endedAt ?? b.startedAt) - at(a.endedAt ?? a.startedAt)),
+    running: runningDec.map((x) => x.row),
+    finished: finishedDec.map((x) => x.row),
   };
 }
 

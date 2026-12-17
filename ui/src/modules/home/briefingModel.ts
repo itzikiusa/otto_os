@@ -27,6 +27,12 @@ function briefingPrRoute(repoId: string, prNumber?: number | null): string {
     : `git/${rid}/review`;
 }
 
+function safeIso(v: string | number | null | undefined): string | undefined {
+  if (v === null || v === undefined || v === '') return undefined;
+  const dt = new Date(v);
+  return Number.isNaN(dt.getTime()) ? undefined : dt.toISOString();
+}
+
 function parseMs(iso: string | null | undefined): number {
   if (!iso) return 0;
   const n = Date.parse(iso);
@@ -119,7 +125,7 @@ export function composeBriefing(input: BriefingInput): BriefingResult {
   }
   for (const w of input.runtimeWaiting) {
     if (waitingThreadIds.has(w.id)) continue;
-    const atIso = w.at ? new Date(w.at).toISOString() : undefined;
+    const atIso = safeIso(w.at);
     upsert(act, {
       id: `thread:${w.id}`, revision: `thread:${w.id}:${atIso ?? 'waiting'}`, group: 'actionable', category: 'waiting', source: 'approvals',
       title: w.title || 'A thread', detail: 'Thread waiting for your approval or answer', evidence: 'Thread',
@@ -312,7 +318,7 @@ export function composeBriefing(input: BriefingInput): BriefingResult {
     if (pin.refresh_error) stalePins++;
     const build = pin.last_build;
     if (!build) continue;
-    const atIso = build.timestamp ? new Date(build.timestamp).toISOString() : undefined;
+    const atIso = safeIso(build.timestamp);
     const result = (build.result ?? '').toUpperCase();
     if (result === 'FAILURE' || result === 'UNSTABLE' || result === 'ABORTED') {
       upsert(act, {
@@ -337,7 +343,7 @@ export function composeBriefing(input: BriefingInput): BriefingResult {
   const buildsStatus: BriefingSourceStatus = input.builds.status === 'ok' && stalePins > 0 ? 'stale' : input.builds.status;
   sources.push({ id: 'builds', label: 'Builds & receipts', status: buildsStatus, detail: input.builds.detail ?? (stalePins > 0 ? `${stalePins} pinned job snapshot(s) are stale.` : undefined), updatedAt: input.builds.updatedAt, retryable: buildsStatus !== 'disabled' });
   for (const r of input.receipts) {
-    const atIso = new Date(r.changed || r.at).toISOString();
+    const atIso = safeIso(r.changed || r.at);
     if (receiptUnsettled(r)) {
       upsert(act, {
         id: `receipt:${r.id}`, revision: `receipt:${r.id}:${r.state}:${r.changed}`, group: 'actionable', category: 'receipt', source: 'builds',

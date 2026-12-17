@@ -106,13 +106,44 @@ export function scheduleForDays(days: number[], at: string): Record<string, unkn
   return { cadence: 'cron', expr: `${m || 0} ${h || 0} * * ${[...days].sort((x, y) => x - y).join(',')}` };
 }
 
+const tzFmtCache = new Map<string, Intl.DateTimeFormat>();
+const TZ_FMT_CACHE_MAX = 64;
+
+function tzFormatter(tz: string): Intl.DateTimeFormat {
+  let fmt = tzFmtCache.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+    });
+    if (tzFmtCache.size >= TZ_FMT_CACHE_MAX) tzFmtCache.clear();
+    tzFmtCache.set(tz, fmt);
+  }
+  return fmt;
+}
+
 /** `tz`'s offset from UTC at `at`, in ms. */
 function tzOffset(at: number, tz: string): number {
-  const p = Object.fromEntries(
-    new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' })
-      .formatToParts(new Date(at)).map((x) => [x.type, Number(x.value)]),
-  );
-  return Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - at;
+  const parts = tzFormatter(tz).formatToParts(new Date(at));
+  let year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    switch (p.type) {
+      case 'year': year = Number(p.value); break;
+      case 'month': month = Number(p.value); break;
+      case 'day': day = Number(p.value); break;
+      case 'hour': hour = Number(p.value); break;
+      case 'minute': minute = Number(p.value); break;
+      case 'second': second = Number(p.value); break;
+    }
+  }
+  return Date.UTC(year, month - 1, day, hour % 24, minute, second) - at;
 }
 
 /** The instant of a wall-clock time in `tz`, by the daemon's rule

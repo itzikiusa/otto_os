@@ -70,9 +70,9 @@
 
   // --- workloads ---------------------------------------------------------------
   let rows = $state.raw<K8sMonitorWorkloadRow[]>([]); // replaced per poll, never mutated
-  let status = $state<K8sMonitorStatus | null>(null);
+  let status = $state.raw<K8sMonitorStatus | null>(null);
   let enabled = $state(true);
-  let allNamespaces = $state<string[]>([]);
+  let allNamespaces = $state.raw<string[]>([]);
   let loading = $state(true);
   let error = $state('');
   // Remembered view (K-1): seeded from the store, written back as it moves.

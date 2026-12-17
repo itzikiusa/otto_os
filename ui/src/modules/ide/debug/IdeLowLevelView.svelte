@@ -7,6 +7,7 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   import { api } from '../../../lib/api/client';
   import type {
     IdeDebugDisassembleResp, IdeDebugEvaluateResp, IdeDebugReadMemoryResp, IdeDebugSessionSnapshot,
@@ -33,6 +34,10 @@
   let offset = $state(0);
   let rows = $state.raw<HexRow[]>([]);
   let instructions = $state.raw<DisasmRow[]>([]);
+  const hexLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 48, overscan: 12, rowH: 20 });
+  const asmLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 48, overscan: 12, rowH: 20 });
+  const hexWin = $derived(hexLw.range(rows.length));
+  const asmWin = $derived(asmLw.range(instructions.length));
   let loading = $state(false);
   let error = $state<string | null>(null);
   let bodyEl = $state<HTMLDivElement>();
@@ -73,6 +78,12 @@
       instructions = disasmRows(r.instructions);
     } catch (e) { instructions = []; error = loadErrorText(e); }
     finally { loading = false; }
+    const curIdx = instructions.findIndex((row) => row.kind === 'ins' && sameAddress(row.ins.address, ip));
+    if (curIdx >= 0 && bodyEl) {
+      const targetTop = Math.max(0, curIdx * asmLw.rowH - (bodyEl.clientHeight || 300) / 2);
+      bodyEl.scrollTop = targetTop;
+      asmLw.rel = targetTop;
+    }
     await tick();
     bodyEl?.querySelector('tr[aria-current="true"]')?.scrollIntoView({ block: 'center' });
   }
@@ -123,11 +134,13 @@
         {#snippet emptyView()}
           <EmptyState icon="search" title="No address yet" body="Enter an address, an expression such as &buf, or pick View memory on a variable." />
         {/snippet}
-        <table class="ll-hex mono" dir="ltr" data-testid="ide-memory-rows">
+        <table class="ll-hex mono" dir="ltr" data-testid="ide-memory-rows" {@attach hexLw.attach}>
           <tbody>
-            {#each rows as r (r.address)}
+            {#if hexWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style:height="{hexWin.top}px"></td></tr>{/if}
+            {#each rows.slice(hexWin.start, hexWin.end) as r (r.address)}
               <tr><th scope="row">{r.address}</th><td>{r.hex.join(' ')}</td><td class="ll-ascii">{r.ascii}</td></tr>
             {/each}
+            {#if hexWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style:height="{hexWin.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
       </LoadState>
@@ -136,9 +149,10 @@
         {#snippet emptyView()}
           <EmptyState icon="search" title="No instructions" body="The selected frame has no instruction address." />
         {/snippet}
-        <table class="ll-asm mono" dir="ltr" data-testid="ide-disasm-rows">
+        <table class="ll-asm mono" dir="ltr" data-testid="ide-disasm-rows" {@attach asmLw.attach}>
           <tbody>
-            {#each instructions as row (row.key)}
+            {#if asmWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style:height="{asmWin.top}px"></td></tr>{/if}
+            {#each instructions.slice(asmWin.start, asmWin.end) as row (row.key)}
               {#if row.kind === 'source'}
                 <tr class="ll-src"><td colspan="4">{row.label}</td></tr>
               {:else}
@@ -151,6 +165,7 @@
                 </tr>
               {/if}
             {/each}
+            {#if asmWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style:height="{asmWin.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
       </LoadState>
@@ -176,4 +191,5 @@
   .ll-src td { padding-block-start: 6px; color: var(--accent-text); }
   .ll-asm tr.is-current { background: var(--accent-soft); }
   .ll-asm tr.is-current th, .ll-asm tr.is-current td { color: var(--accent-text); }
+  .tw-spacer td { padding: 0; border: 0; }
 </style>

@@ -30,22 +30,46 @@ export interface LoadedBuildToolWorkspace {
 export const MAVEN_LIFECYCLE = ['clean', 'validate', 'compile', 'test', 'package', 'verify', 'install', 'site', 'deploy'];
 export const GRADLE_LIFECYCLE = ['clean', 'assemble', 'compileJava', 'classes', 'test', 'check', 'jar', 'build', 'bootRun'];
 
-function extractXmlTag(xml: string, tag: string): string | null {
-  const withoutParent = xml.replace(/<parent>[\s\S]*?<\/parent>/gi, '').replace(/<build>[\s\S]*?<\/build>/gi, '');
-  const re = new RegExp(`<${tag}>\\s*([^<]+?)\\s*</${tag}>`, 'i');
+const XML_TAG_RE = new Map<string, RegExp>();
+const PARENT_BLOCK_RE = /<parent>[\s\S]*?<\/parent>/gi;
+const BUILD_BLOCK_RE = /<build>[\s\S]*?<\/build>/gi;
+const SPRING_PROFILE_RE = /^application-([\w-]+)\.(?:ya?ml|properties)$/i;
+
+function xmlTagRe(tag: string): RegExp {
+  let re = XML_TAG_RE.get(tag);
+  if (!re) {
+    re = new RegExp(`<${tag}>\\s*([^<]+?)\\s*</${tag}>`, 'i');
+    XML_TAG_RE.set(tag, re);
+  }
+  return re;
+}
+
+function stripParentAndBuild(xml: string): string {
+  return xml.replace(PARENT_BLOCK_RE, '').replace(BUILD_BLOCK_RE, '');
+}
+
+function extractXmlTag(xml: string, tag: string, stripped?: string): string | null {
+  const withoutParent = stripped ?? stripParentAndBuild(xml);
+  const re = xmlTagRe(tag);
   return withoutParent.match(re)?.[1]?.trim() ?? xml.match(re)?.[1]?.trim() ?? null;
 }
 
 function extractXmlList(blockRegex: RegExp, itemRegex: RegExp, xml: string): string[] {
   const out: string[] = [];
+  const seen = new Set<string>();
   let bm: RegExpExecArray | null;
   const bRe = new RegExp(blockRegex.source, 'gi');
+  const iRe = new RegExp(itemRegex.source, 'gi');
   while ((bm = bRe.exec(xml)) !== null) {
-    const iRe = new RegExp(itemRegex.source, 'gi');
+    iRe.lastIndex = 0;
+    const chunk = bm[1] ?? '';
     let im: RegExpExecArray | null;
-    while ((im = iRe.exec(bm[1] ?? '')) !== null) {
+    while ((im = iRe.exec(chunk)) !== null) {
       const val = (im[1] ?? '').trim();
-      if (val && !out.includes(val)) out.push(val);
+      if (val && !seen.has(val)) {
+        seen.add(val);
+        out.push(val);
+      }
     }
   }
   return out;
@@ -71,6 +95,7 @@ function parsePomPlugins(xml: string): { name: string; goals: string[] }[] {
     { name: 'dependency', goals: ['dependency:tree', 'dependency:sources'] },
   ];
   const seen = new Set(defaults.map((d) => d.name));
+  const custom: { name: string; goals: string[] }[] = [];
   const blocks = xml.match(/<plugin>[\s\S]*?<\/plugin>/gi) ?? [];
   for (let i = 0; i < blocks.length; i++) {
     const raw = blocks[i].match(/<artifactId>\s*([^<]+?)\s*<\/artifactId>/i)?.[1]?.trim() ?? '';
@@ -80,9 +105,11 @@ function parsePomPlugins(xml: string): { name: string; goals: string[] }[] {
     const goals = short === 'spring-boot'
       ? ['spring-boot:run', 'spring-boot:repackage', 'spring-boot:build-info']
       : [`${short}:help`, `${short}:run`];
-    defaults.unshift({ name: short, goals });
+    custom.push({ name: short, goals });
   }
-  return defaults;
+  if (custom.length === 0) return defaults;
+  custom.reverse();
+  return [...custom, ...defaults];
 }
 
 /** Only a missing file/route is "nothing there"; transport/auth/server errors reach the window's Retry state. */
@@ -111,9 +138,13 @@ async function discoverSpringProfiles(rootDir: string): Promise<string[]> {
       : ide.targetQuery({ path: resDir, show_hidden: false });
     const tr = await api.get<IdeFsTreeResp>(`/ide/fs/tree?${q}`);
     const out: string[] = [];
+    const seen = new Set<string>();
     for (const e of tr.entries ?? []) {
-      const m = e.name.match(/^application-([\w-]+)\.(?:ya?ml|properties)$/i);
-      if (m?.[1] && !out.includes(m[1])) out.push(m[1]);
+      const m = e.name.match(SPRING_PROFILE_RE);
+      if (m?.[1] && !seen.has(m[1])) {
+        seen.add(m[1]);
+        out.push(m[1]);
+      }
     }
     return out;
   } catch (e) {
@@ -134,10 +165,11 @@ async function parseMavenModuleRecursive(
   const xml = await readLocalOrTargetFile(repoRoot, pomPath);
   if (xml === null) return null;
 
-  const artifactId = extractXmlTag(xml, 'artifactId') || ideBasename(cleanDir);
-  const groupId = extractXmlTag(xml, 'groupId');
-  const version = extractXmlTag(xml, 'version');
-  const displayName = extractXmlTag(xml, 'name') || artifactId;
+  const stripped = stripParentAndBuild(xml);
+  const artifactId = extractXmlTag(xml, 'artifactId', stripped) || ideBasename(cleanDir);
+  const groupId = extractXmlTag(xml, 'groupId', stripped);
+  const version = extractXmlTag(xml, 'version', stripped);
+  const displayName = extractXmlTag(xml, 'name', stripped) || artifactId;
   const profIds = extractXmlList(/<profiles>([\s\S]*?)<\/profiles>/, /<profile>[\s\S]*?<id>\s*([^<]+?)\s*<\/id>[\s\S]*?<\/profile>/, xml);
   for (const id of profIds) {
     if (!collectedProfiles.has(id)) collectedProfiles.set(id, { id, name: id, kind: 'maven', source: displayName });
@@ -275,17 +307,23 @@ function normalizePluginList(
   raw: (string | { name: string; goals?: string[] })[] | undefined,
   tool: 'maven' | 'gradle',
 ): { name: string; goals: string[] }[] {
-  const byName = new Map<string, string[]>();
+  const byName = new Map<string, Set<string>>();
   const addGoal = (plug: string, goal: string): void => {
-    const cur = byName.get(plug) ?? [];
-    if (goal && !cur.includes(goal)) cur.push(goal);
-    byName.set(plug, cur);
+    let cur = byName.get(plug);
+    if (!cur) {
+      cur = new Set<string>();
+      byName.set(plug, cur);
+    }
+    if (goal) cur.add(goal);
   };
   for (const item of raw ?? []) {
     if (typeof item !== 'string') {
-      const cur = byName.get(item.name) ?? [];
-      for (const g of item.goals ?? []) if (!cur.includes(g)) cur.push(g);
-      byName.set(item.name, cur);
+      let cur = byName.get(item.name);
+      if (!cur) {
+        cur = new Set<string>();
+        byName.set(item.name, cur);
+      }
+      for (const g of item.goals ?? []) cur.add(g);
       continue;
     }
     const s = item.trim();
@@ -304,7 +342,7 @@ function normalizePluginList(
       addGoal(short, tool === 'gradle' && short.includes('spring') ? 'bootRun' : short);
     }
   }
-  return [...byName.entries()].map(([name, goals]) => ({ name, goals }));
+  return [...byName.entries()].map(([name, goals]) => ({ name, goals: [...goals] }));
 }
 
 function normalizeRepoList(raw: (string | { id: string; url?: string })[] | undefined): { id: string; url: string }[] {

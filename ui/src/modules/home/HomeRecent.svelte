@@ -150,7 +150,7 @@
             <div class="blocked"><strong dir="auto">{label}</strong><div>{reason}</div></div>
           {:else}
             <div class="recent-item">
-              <InboxRow title={row.title} time={row.at > 1 ? rel(new Date(row.at).toISOString()) : ''} tip={row.title}
+              <InboxRow title={row.title} time={row.at > 1 && Number.isFinite(row.at) && Math.abs(row.at) <= 8.64e15 ? rel(new Date(row.at).toISOString()) : ''} tip={row.title}
                 onPage testid="home-row-{row.id}" state="recent" onclick={() => open(row)}>
                 {#snippet context()}<span class="ellipsis">{row.kindName}</span>{/snippet}
                 {#snippet line3()}<span class="ellipsis" title={row.detail}>{busy === row.id ? 'Checking access…' : row.detail}</span>{/snippet}

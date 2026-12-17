@@ -635,8 +635,8 @@
   function fmtTs(ms: number | null): string {
     if (ms === null) return '—';
     if (tsMode === 'epoch') return String(ms);
-    if (tsMode === 'utc') return new Date(ms).toISOString().replace('T', ' ').replace('Z', ' UTC');
-    return new Date(ms).toLocaleString();
+    const dt = new Date(ms);
+    return Number.isNaN(dt.getTime()) ? String(ms) : tsMode === 'utc' ? dt.toISOString().replace('T', ' ').replace('Z', ' UTC') : dt.toLocaleString();
   }
 
   function applyTsPreset(minutesAgo: number) {

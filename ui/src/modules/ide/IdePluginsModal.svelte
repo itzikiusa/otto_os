@@ -74,43 +74,54 @@
     return true;
   }
 
+  const CAT_LANG_RE = /lang|syntax|grammar|kotlin|docker|graphql|proto/;
+  const CAT_LSP_RE = /lsp|language server/;
+  const CAT_DAP_RE = /dap|debug/;
+  const CAT_GUTTER_RE = /gutter|test|run/;
+  const CAT_KEYMAP_RE = /keymap|shortcut/;
+  const installedHayCache = new WeakMap<IdePluginInfo, string>();
+  const catalogHayCache = new WeakMap<IdePluginCatalogEntry, string>();
+
+  function installedHay(p: IdePluginInfo): string {
+    let h = installedHayCache.get(p);
+    if (h === undefined) {
+      h = `${p.name}\0${p.slug}\0${p.description ?? ''}`.toLowerCase();
+      installedHayCache.set(p, h);
+    }
+    return h;
+  }
+
+  function catalogHay(entry: IdePluginCatalogEntry): string {
+    let h = catalogHayCache.get(entry);
+    if (h === undefined) {
+      h = `${entry.name} ${entry.slug} ${entry.description ?? ''} ${(entry.tags ?? []).join(' ')}`.toLowerCase();
+      catalogHayCache.set(entry, h);
+    }
+    return h;
+  }
+
   function matchesCatalogCategory(entry: IdePluginCatalogEntry, cat: PluginCategory): boolean {
     if (cat === 'all') return true;
-    const hay = `${entry.name} ${entry.slug} ${entry.description ?? ''} ${(entry.tags ?? []).join(' ')}`.toLowerCase();
-    if (cat === 'languages') return /lang|syntax|grammar|kotlin|docker|graphql|proto/.test(hay);
-    if (cat === 'lsp') return /lsp|language server/.test(hay);
-    if (cat === 'dap') return /dap|debug/.test(hay);
-    if (cat === 'gutter') return /gutter|test|run/.test(hay);
-    if (cat === 'keymap') return /keymap|shortcut/.test(hay);
+    const hay = catalogHay(entry);
+    if (cat === 'languages') return CAT_LANG_RE.test(hay);
+    if (cat === 'lsp') return CAT_LSP_RE.test(hay);
+    if (cat === 'dap') return CAT_DAP_RE.test(hay);
+    if (cat === 'gutter') return CAT_GUTTER_RE.test(hay);
+    if (cat === 'keymap') return CAT_KEYMAP_RE.test(hay);
     return true;
   }
 
   const filteredInstalled = $derived.by(() => {
     const q = pluginQuery.trim().toLowerCase();
-    return installedList.filter((p) => {
-      if (!matchesPluginCategory(p, pluginCategory)) return false;
-      if (!q) return true;
-      return (
-        p.name.toLowerCase().includes(q) ||
-        p.slug.toLowerCase().includes(q) ||
-        (p.description ?? '').toLowerCase().includes(q)
-      );
-    });
+    return installedList.filter((p) => matchesPluginCategory(p, pluginCategory) && (!q || installedHay(p).includes(q)));
   });
 
   const filteredCatalog = $derived.by(() => {
     const q = pluginQuery.trim().toLowerCase();
-    return catalogList.filter((e) => {
-      if (!matchesCatalogCategory(e, pluginCategory)) return false;
-      if (!q) return true;
-      return (
-        e.name.toLowerCase().includes(q) ||
-        e.slug.toLowerCase().includes(q) ||
-        (e.description ?? '').toLowerCase().includes(q) ||
-        (e.tags ?? []).some((t) => t.toLowerCase().includes(q))
-      );
-    });
+    return catalogList.filter((e) => matchesCatalogCategory(e, pluginCategory) && (!q || catalogHay(e).includes(q)));
   });
+
+  const installedSlugs = $derived(new Set(installedList.map((p) => p.slug)));
 
   const pluginTabs = $derived<readonly TabItem<PluginTab>[]>([
     {
@@ -127,7 +138,7 @@
   ]);
 
   function isSlugInstalled(slug: string): boolean {
-    return installedList.some((p) => p.slug === slug);
+    return installedSlugs.has(slug);
   }
 
   function languageLabels(plugin: IdePluginInfo): string[] {

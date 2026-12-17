@@ -74,14 +74,14 @@ export const contextApi = {
 
   // --- Per-workspace context config -----------------------------------------
   getWorkspaceContext: (wsId: string) =>
-    api.get<WorkspaceContextConfig>(`/workspaces/${wsId}/context`),
+    api.get<WorkspaceContextConfig>(`/workspaces/${encodeURIComponent(wsId)}/context`),
   updateWorkspaceContext: (wsId: string, body: UpdateWorkspaceContextReq) =>
-    api.put<WorkspaceContextConfig>(`/workspaces/${wsId}/context`, body),
+    api.put<WorkspaceContextConfig>(`/workspaces/${encodeURIComponent(wsId)}/context`, body),
 
   // --- Materialize now ------------------------------------------------------
   materialize: (wsId: string, provider?: string) =>
     api.post<MaterializeResp>(
-      `/workspaces/${wsId}/context/materialize${
+      `/workspaces/${encodeURIComponent(wsId)}/context/materialize${
         provider ? `?provider=${encodeURIComponent(provider)}` : ''
       }`,
     ),
@@ -90,5 +90,5 @@ export const contextApi = {
   // Exactly what a session spawn would materialize, without spawning. Body may
   // override the stored selection so a not-yet-saved choice can be previewed.
   preview: (wsId: string, body: ContextPreviewReq = {}) =>
-    api.post<ContextPreviewResp>(`/workspaces/${wsId}/context/preview`, body),
+    api.post<ContextPreviewResp>(`/workspaces/${encodeURIComponent(wsId)}/context/preview`, body),
 };

@@ -21,8 +21,8 @@ import type {
   BrowserVaultSaveResp,
 } from './types';
 
-const base = (ws: string) => `/workspaces/${ws}/browser`;
 const enc = encodeURIComponent;
+const base = (ws: string) => `/workspaces/${enc(ws)}/browser`;
 
 export function listTabs(ws: string) {
   return api.get<BrowserTab[]>(`${base(ws)}/tabs`);
@@ -36,11 +36,11 @@ export function navigateTab(
   id: string,
   body: { url?: string; title?: string; mode?: 'reader' | 'live' },
 ) {
-  return api.patch<BrowserTab>(`/browser/tabs/${id}`, body);
+  return api.patch<BrowserTab>(`/browser/tabs/${enc(id)}`, body);
 }
 
 export function closeTab(id: string) {
-  return api.del<void>(`/browser/tabs/${id}`);
+  return api.del<void>(`/browser/tabs/${enc(id)}`);
 }
 
 export function getPage(ws: string, url: string, opts: { fresh?: boolean } = {}) {
@@ -71,11 +71,11 @@ export function createAnnotation(
 }
 
 export function updateAnnotation(id: string, comment: string) {
-  return api.patch<BrowserAnnotation>(`/browser/annotations/${id}`, { comment });
+  return api.patch<BrowserAnnotation>(`/browser/annotations/${enc(id)}`, { comment });
 }
 
 export function deleteAnnotation(id: string) {
-  return api.del<void>(`/browser/annotations/${id}`);
+  return api.del<void>(`/browser/annotations/${enc(id)}`);
 }
 
 export function summarize(ws: string, url: string, signal?: AbortSignal) {
@@ -83,7 +83,7 @@ export function summarize(ws: string, url: string, signal?: AbortSignal) {
 }
 
 export function sendAnnotation(ws: string, id: string, sessionId: string) {
-  return api.post<void>(`${base(ws)}/annotations/${id}/send`, { session_id: sessionId });
+  return api.post<void>(`${base(ws)}/annotations/${enc(id)}/send`, { session_id: sessionId });
 }
 
 /** Submit one "ask" turn into an agent session: page URL + the given marks
@@ -110,18 +110,18 @@ export function createCredential(ws: string, body: BrowserCreateCredentialReq) {
 }
 
 export function updateCredential(id: string, body: BrowserPatchCredentialReq) {
-  return api.patch<BrowserCredential>(`/browser/credentials/${id}`, body);
+  return api.patch<BrowserCredential>(`/browser/credentials/${enc(id)}`, body);
 }
 
 export function deleteCredential(id: string) {
-  return api.del<void>(`/browser/credentials/${id}`);
+  return api.del<void>(`/browser/credentials/${enc(id)}`);
 }
 
 /** Caller must have already confirmed with the user (a confirm dialog) —
  *  this always sends `confirm: true`, which is what makes the server return
  *  the plaintext password instead of a 400. */
 export function revealCredential(id: string) {
-  return api.post<BrowserRevealCredentialResp>(`/browser/credentials/${id}/reveal`, {
+  return api.post<BrowserRevealCredentialResp>(`/browser/credentials/${enc(id)}/reveal`, {
     confirm: true,
   });
 }

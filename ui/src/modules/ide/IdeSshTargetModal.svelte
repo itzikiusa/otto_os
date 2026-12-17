@@ -49,13 +49,13 @@
   let localRoot = $state('');
   let localWsId = $state<string | null>(null);
 
-  let sshConns = $state<Connection[]>([]);
+  let sshConns = $state.raw<Connection[]>([]);
   let connsLoading = $state(false);
   let connsError = $state<string | null>(null);
   let selectedConnId = $state<string | null>(null);
   let remotePath = $state('');
 
-  let remoteDirs = $state<IdeFsEntry[]>([]);
+  let remoteDirs = $state.raw<IdeFsEntry[]>([]);
   let remoteParent = $state<string | null>(null);
   let remoteOs = $state<string>('');
   let remoteArch = $state<string>('');

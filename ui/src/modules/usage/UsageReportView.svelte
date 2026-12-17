@@ -8,6 +8,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { downloadText } from '../../lib/components/exporters';
   import { usage } from '../../lib/api/usage.svelte';
@@ -19,6 +20,12 @@
   let { admin }: { admin: boolean } = $props();
 
   const sections = { daily: 'Daily', monthly: 'Monthly', model: 'By model', session: 'By session' };
+  const tableWins: Record<keyof typeof sections, ListWindow> = {
+    daily: new ListWindow('tbody tr:not(.tw-spacer)', { min: 50, overscan: 12, rowH: 27 }),
+    monthly: new ListWindow('tbody tr:not(.tw-spacer)', { min: 50, overscan: 12, rowH: 27 }),
+    model: new ListWindow('tbody tr:not(.tw-spacer)', { min: 50, overscan: 12, rowH: 27 }),
+    session: new ListWindow('tbody tr:not(.tw-spacer)', { min: 50, overscan: 12, rowH: 27 }),
+  };
   function jump(id: string) {
     const heading = document.getElementById('usage-report-' + id);
     if (heading) focusSection(heading);
@@ -137,13 +144,16 @@
 
     {#snippet tokenTable(id: keyof typeof sections, lead: string[], rows: TableRow[], total?: string[])}
       {@const caption = sections[id]}
+      {@const lw = tableWins[id]}
+      {@const win = lw.range(rows.length)}
+      {@const colSpan = lead.length + TOKEN_HEADERS.length}
       <section class="panel card" aria-labelledby="usage-report-{id}">
         <h3 tabindex="-1" id="usage-report-{id}">{caption}</h3>
         {#if rows.length === 0}
           <p class="dim small">No usage in this window.</p>
         {:else}
           <div class="tbl-scroll" use:scrollFocus role="region" aria-label="{caption} usage table">
-            <table aria-labelledby="usage-report-{id}">
+            <table aria-labelledby="usage-report-{id}" {@attach lw.attach}>
               <thead>
                 <tr>
                   {#each lead as h (h)}<th scope="col">{h}</th>{/each}
@@ -151,12 +161,14 @@
                 </tr>
               </thead>
               <tbody>
-                {#each rows as row (row.key)}
+                {#if win.top}<tr class="tw-spacer" aria-hidden="true"><td colspan={colSpan} style:height="{win.top}px"></td></tr>{/if}
+                {#each rows.slice(win.start, win.end) as row (row.key)}
                   <tr>
                     {#each row.lead as c, i (i)}<td title={c} class:lead-cell={i === 0}>{c}</td>{/each}
                     {#each row.cells as c, i (i)}<td class="num" class:dim={i === 5} class:strong={i === 4}>{c}</td>{/each}
                   </tr>
                 {/each}
+                {#if win.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan={colSpan} style:height="{win.bottom}px"></td></tr>{/if}
               </tbody>
               {#if total}
                 <tfoot>
@@ -249,6 +261,10 @@
     border-bottom: 1px solid var(--separator);
     text-align: start;
     white-space: nowrap;
+  }
+  .tw-spacer td {
+    padding: 0;
+    border: 0;
   }
   thead th {
     position: sticky;

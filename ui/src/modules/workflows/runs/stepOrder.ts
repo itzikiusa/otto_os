@@ -42,39 +42,71 @@ export function entrySteps(e: StepEntry): StepItem[] {
 
 /** Node ids in topological order (Kahn), ties in the graph's own order. */
 export function topoOrder(graph: WorkflowGraph): string[] {
-  const ids = graph.nodes.map((n) => n.id);
-  const indeg = new Map(ids.map((id) => [id, 0]));
-  for (const e of graph.edges) if (indeg.has(e.target) && indeg.has(e.source)) indeg.set(e.target, indeg.get(e.target)! + 1);
-  const out: string[] = [];
-  const ready = ids.filter((id) => indeg.get(id) === 0);
-  while (ready.length) {
-    const id = ready.shift()!;
-    out.push(id);
-    for (const e of graph.edges) {
-      if (e.source !== id || !indeg.has(e.target)) continue;
-      const d = indeg.get(e.target)! - 1;
-      indeg.set(e.target, d);
-      if (d === 0) {
-        ready.push(e.target);
-        ready.sort((a, b) => ids.indexOf(a) - ids.indexOf(b));
+  const n = graph.nodes.length;
+  const ids = new Array<string>(n), rank = new Map<string, number>(), indeg = new Map<string, number>(), outgoing = new Map<string, string[]>();
+  for (let i = 0; i < n; i++) { const id = graph.nodes[i].id; ids[i] = id; rank.set(id, i); indeg.set(id, 0); }
+  for (const e of graph.edges) {
+    if (!indeg.has(e.target) || !indeg.has(e.source)) continue;
+    indeg.set(e.target, indeg.get(e.target)! + 1);
+    const list = outgoing.get(e.source);
+    if (list) list.push(e.target); else outgoing.set(e.source, [e.target]);
+  }
+  // Min-heap on declaration index preserves Kahn's tie-breaking in O((V + E) log V).
+  const heap: number[] = [];
+  const push = (r: number): void => {
+    let i = heap.length; heap.push(r);
+    while (i > 0) { const p = (i - 1) >> 1; if (heap[p] <= r) break; heap[i] = heap[p]; i = p; }
+    heap[i] = r;
+  };
+  const pop = (): number => {
+    const top = heap[0], last = heap.pop()!, len = heap.length;
+    if (len > 0) {
+      let i = 0;
+      for (;;) {
+        const l = (i << 1) + 1; if (l >= len) break;
+        const r = l + 1, s = r < len && heap[r] < heap[l] ? r : l;
+        if (last <= heap[s]) break;
+        heap[i] = heap[s]; i = s;
       }
+      heap[i] = last;
+    }
+    return top;
+  };
+  for (let i = 0; i < n; i++) if (indeg.get(ids[i]) === 0) push(i);
+  const out: string[] = [], outSet = new Set<string>();
+  while (heap.length > 0) {
+    const id = ids[pop()];
+    out.push(id); outSet.add(id);
+    for (const target of outgoing.get(id) ?? []) {
+      const d = indeg.get(target)! - 1;
+      indeg.set(target, d);
+      if (d === 0) push(rank.get(target)!);
     }
   }
   // A cycle (loop edges) leaves nodes behind: keep them in graph order.
-  for (const id of ids) if (!out.includes(id)) out.push(id);
+  if (out.length < n) for (const id of ids) if (!outSet.has(id)) out.push(id);
   return out;
 }
 
 function ancestorsOf(graph: WorkflowGraph): (id: string) => Set<string> {
+  const incoming = new Map<string, string[]>();
+  for (const e of graph.edges) {
+    const list = incoming.get(e.target);
+    if (list) list.push(e.source); else incoming.set(e.target, [e.source]);
+  }
   const memo = new Map<string, Set<string>>();
   const visit = (id: string, seen: Set<string>): Set<string> => {
     const hit = memo.get(id);
     if (hit) return hit;
-    const acc = new Set<string>();
-    for (const e of graph.edges) {
-      if (e.target !== id || seen.has(e.source)) continue;
-      acc.add(e.source);
-      for (const a of visit(e.source, new Set(seen).add(id))) acc.add(a);
+    const acc = new Set<string>(), sources = incoming.get(id);
+    if (sources) {
+      seen.add(id);
+      for (const src of sources) {
+        if (seen.has(src)) continue;
+        acc.add(src);
+        for (const a of visit(src, seen)) acc.add(a);
+      }
+      seen.delete(id);
     }
     memo.set(id, acc);
     return acc;
@@ -102,10 +134,16 @@ export function settledNodes(nodes: readonly NodeRunState[], live: boolean): rea
 export function orderSteps(nodes: readonly NodeRunState[], graph: WorkflowGraph, now = Number.POSITIVE_INFINITY): StepEntry[] {
   const gnodes = new Map(graph.nodes.map((n) => [n.id, n]));
   const topo = topoOrder(graph);
-  const rank = (id: string) => (topo.indexOf(id) + 1 || topo.length + 1);
+  const topoRank = new Map(topo.map((id, i) => [id, i + 1]));
+  const rank = (id: string) => topoRank.get(id) ?? topo.length + 1;
   const ancestors = ancestorsOf(graph);
   const related = (a: string, b: string) => ancestors(a).has(b) || ancestors(b).has(a);
-  const preds = (id: string) => graph.edges.filter((e) => e.target === id).map((e) => e.source);
+  const predsByTarget = new Map<string, string[]>();
+  for (const e of graph.edges) {
+    const list = predsByTarget.get(e.target);
+    if (list) list.push(e.source); else predsByTarget.set(e.target, [e.source]);
+  }
+  const preds = (id: string) => predsByTarget.get(id) ?? [];
 
   const items: StepItem[] = nodes.map((node) => {
     const g = gnodes.get(node.node_id);

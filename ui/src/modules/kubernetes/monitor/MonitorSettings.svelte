@@ -43,8 +43,8 @@
   let { cluster, canEdit, onsaved }: Props = $props();
 
   let cfg = $state<K8sMonitorConfig | null>(null);
-  let status = $state<K8sMonitorStatus | null>(null);
-  let presets = $state<K8sMonitorPreset[]>([]);
+  let status = $state.raw<K8sMonitorStatus | null>(null);
+  let presets = $state.raw<K8sMonitorPreset[]>([]);
   let loading = $state(true);
   let loadError = $state('');
   let saving = $state(false);
@@ -66,7 +66,7 @@
   let nsText = $state('');
   let testOpen = $state(false);
   let testBusy = $state(false);
-  let testResult = $state<K8sMonitorTestResp | null>(null);
+  let testResult = $state.raw<K8sMonitorTestResp | null>(null);
   let testError = $state('');
   let testPod = $state('');
 

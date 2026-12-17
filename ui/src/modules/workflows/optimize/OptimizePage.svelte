@@ -137,7 +137,8 @@
     };
   });
 
-  const toggle = (id: string) => (selected = selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
+  const selectedSet = $derived(new Set(selected));
+  const toggle = (id: string) => (selected = selectedSet.has(id) ? selected.filter((x) => x !== id) : [...selected, id]);
   const selectSafe = () => { if (first) selected = initialSelection(first.changes); };
   const selectAll = () => { if (first) selected = first.changes.map((c) => c.id); };
   const selectNone = () => { selected = []; };
@@ -246,7 +247,7 @@
           {#each groups as g (g.effect)}
             <SideSection title={g.label} count={g.changes.length} foldable={false}>
               {#each g.changes as c (c.id)}
-                {@const on = selected.includes(c.id)}
+                {@const on = selectedSet.has(c.id)}
                 <div class="side-row opt-change" class:selected={on} data-testid="wf-opt-change" data-change-id={c.id} data-rule={c.rule} data-effect={c.effect} data-preselected={c.preselected}>
                   <label class="side-row-main opt-row">
                     <input type="checkbox" data-side-row checked={on} onchange={() => toggle(c.id)} />

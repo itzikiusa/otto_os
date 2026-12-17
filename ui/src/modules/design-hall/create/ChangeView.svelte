@@ -5,7 +5,7 @@
   // changes". Each note is also kept as a pinned design comment (the 3D Studio
   // shows them). Otto can't edit a finished model in place yet, so a change
   // honestly makes it again from the idea plus the notes — and says so.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { createComment, getArtifact } from '../../../lib/api/design';
@@ -43,19 +43,37 @@
   const pinInputs = $derived<Pin3dInput[]>(pins.map((p) => ({ id: String(p.n), n: p.n, body: p.note, muted: false, anchor: p.anchor })));
   const what = $derived(kind === 'character' ? 'person' : 'thing');
 
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    ++loadSeq;
+  });
+
   $effect(() => {
     const aid = id;
-    untrack(() => void load(aid));
+    untrack(() => {
+      artifact = null;
+      source = null;
+      pins = [];
+      asked = null;
+      words = '';
+      void load(aid);
+    });
+    return () => { ++loadSeq; };
   });
 
   async function load(aid: string): Promise<void> {
+    const seq = ++loadSeq;
     error = null;
     try {
       const [d, jobs] = await Promise.all([getArtifact(aid), list3dJobs({ artifact_id: aid, limit: 50 }).catch(() => [])]);
+      if (destroyed || seq !== loadSeq || id !== aid) return;
       artifact = d.artifact;
       source = jobs.find((j) => j.pipeline_stage === 'generate' || (j.then_stages?.length ?? 0) > 0) ?? null;
       words = (d.artifact.meta as { create?: CreationMeta })?.create?.idea ?? '';
     } catch (e) {
+      if (destroyed || seq !== loadSeq || id !== aid) return;
       error = loadErrorText(e);
     }
   }
@@ -72,12 +90,15 @@
     const a = artifact;
     const provider = createStore.engine.provider;
     const wsId = ws.currentId;
-    if (!a || !provider || !wsId || !asked || applying) return;
+    const reqAsked = asked;
+    if (!a || !provider || !wsId || !reqAsked || applying) return;
     applying = true;
     try {
-      for (const p of asked.notes) {
+      for (const p of reqAsked.notes) {
+        if (destroyed || id !== a.id || ws.currentId !== wsId) return;
         await createComment(a.id, { body: p.note.trim(), version_id: a.head_version_id ?? undefined, pin_3d: { ...p.anchor, selection_kind: 'point' } });
       }
+      if (destroyed || id !== a.id || ws.currentId !== wsId) return;
       const prompt = changePrompt(fromPicture ? words.trim() || a.title : idea, allNotes.map((text) => ({ text })));
       const w = WHERE[where];
       const job = await createStore.start(
@@ -94,11 +115,12 @@
         },
         { kind, idea: prompt, where, before: a.head_seq ?? undefined },
       );
+      if (destroyed || id !== a.id || ws.currentId !== wsId) return;
       router.go(createHref('job', job.id));
     } catch {
-      toasts.warn('I couldn’t start the change', 'Please try again in a moment.');
+      if (!destroyed) toasts.warn('I couldn’t start the change', 'Please try again in a moment.');
     } finally {
-      applying = false;
+      if (!destroyed) applying = false;
     }
   }
 </script>

@@ -71,9 +71,12 @@ export async function reopenSavedTabs(
 ): Promise<void> {
   if (paths.length === 0) return;
   const target = host.target;
-  for (const p of paths) void host.openFile(p, { preview: false, background: true, defer: true, projectScoped: o.projectScoped?.includes(p) });
-  if (o.pinned) for (const t of host.tabs) if (o.pinned.includes(t.path)) t.pinned = true;
-  const open = (p?: string | null): p is string => !!p && host.tabs.some((t) => t.path === p);
+  const scopedSet = o.projectScoped?.length ? new Set(o.projectScoped) : null;
+  const pinnedSet = o.pinned?.length ? new Set(o.pinned) : null;
+  for (const p of paths) void host.openFile(p, { preview: false, background: true, defer: true, projectScoped: scopedSet?.has(p) ?? false });
+  if (pinnedSet) for (const t of host.tabs) if (pinnedSet.has(t.path)) t.pinned = true;
+  const openPaths = new Set(host.tabs.map((t) => t.path));
+  const open = (p?: string | null): p is string => !!p && openPaths.has(p);
   await host.openFile(open(o.activePath) ? o.activePath : paths[0], { preview: false });
   if (host.target === target && open(o.splitPath)) host.openInSplit?.(o.splitPath, 'right');
 }

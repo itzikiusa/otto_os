@@ -15,10 +15,14 @@ export function typedRaw(v: unknown): string {
     case 'date': {
       const d = (v as Record<string, unknown>).$date;
       if (typeof d === 'string') return d;
-      if (typeof d === 'number') return new Date(d).toISOString();
+      if (typeof d === 'number') {
+        const dt = new Date(d);
+        return !Number.isNaN(dt.getTime()) ? dt.toISOString() : String(d);
+      }
       if (d && typeof d === 'object' && '$numberLong' in d) {
-        const ms = Number((d as Record<string, unknown>).$numberLong);
-        return Number.isFinite(ms) ? new Date(ms).toISOString() : String(d);
+        const raw = (d as Record<string, unknown>).$numberLong;
+        const dt = new Date(Number(raw));
+        return !Number.isNaN(dt.getTime()) ? dt.toISOString() : String(raw);
       }
       return String(d);
     }

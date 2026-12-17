@@ -543,6 +543,8 @@ function cachedItemDay(i: TurnItem): { time: number; day: string } {
   return hit;
 }
 
+const DAY_LABEL_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+const DAY_LABEL_YEAR_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 /** "Today", "Yesterday", "Wed, Nov 4" (a past year adds it: "Mon, Dec 29, 2025"). */
 export function dayLabel(ms: number, now: Date = new Date()): string {
   const d = new Date(ms);
@@ -550,9 +552,7 @@ export function dayLabel(ms: number, now: Date = new Date()): string {
   const y = new Date(now);
   y.setDate(now.getDate() - 1);
   if (d.toDateString() === y.toDateString()) return 'Yesterday';
-  const opts: Intl.DateTimeFormatOptions = { weekday: 'short', month: 'short', day: 'numeric' };
-  if (d.getFullYear() !== now.getFullYear()) opts.year = 'numeric';
-  return d.toLocaleDateString(undefined, opts);
+  return (d.getFullYear() !== now.getFullYear() ? DAY_LABEL_YEAR_FMT : DAY_LABEL_FMT).format(d);
 }
 
 /** Date separators before the first row of each day — only when the thread

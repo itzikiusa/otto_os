@@ -38,16 +38,16 @@
   let rulePanel = $state<AutoApprovePanel>();
   let rules = $state.raw<McpAutoApproveRule[]>([]);
 
-  let status = $state<McpOttoServerStatus | null>(null);
+  let status = $state.raw<McpOttoServerStatus | null>(null);
   let loading = $state(false);
   let saving = $state(false);
   let loadError = $state<string | null>(null);
-  let attach = $state<McpSessionAttach | null>(null);
+  let attach = $state.raw<McpSessionAttach | null>(null);
   let attachBusy = $state(false);
   let attachGeneration = 0;
   let attachError = $state<string | null>(null);
   const attachState = $derived(attachView(wsId, attach, attachError));
-  let gatewayTools = $state<McpGatewayToolRow[]>([]);
+  let gatewayTools = $state.raw<McpGatewayToolRow[]>([]);
   let gatewayLoading = $state(false);
   let gatewayError = $state<string | null>(null);
   let exposeOpen = $state(false);

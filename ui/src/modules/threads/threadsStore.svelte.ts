@@ -101,8 +101,8 @@ class ThreadsStore {
   /** Bumped to ask a pane to open its conversation search. */
   searchRequest = $state<{ id: string; n: number } | null>(null);
 
-  peerEvents = $state<PeerTimelineItem[]>([]);
-  mcpActivities = $state<McpDbActivity[]>([]);
+  peerEvents = $state.raw<PeerTimelineItem[]>([]);
+  mcpActivities = $state.raw<McpDbActivity[]>([]);
 
   private liveRefs = 0;
   private stopLive: (() => void) | null = null;

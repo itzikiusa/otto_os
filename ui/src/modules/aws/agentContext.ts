@@ -45,6 +45,7 @@ export interface AwsLogEventPacketInput {
 export function buildAwsLogEventPacket(input: AwsLogEventPacketInput) {
   const scrubbed = scrubInlineSecrets(input.event.message);
   const capped = capText(scrubbed, input.maxChars ?? MAX_CONTEXT_CHARS, 'head');
+  const dt = new Date(input.event.timestamp);
   return {
     source: 'aws_cloudwatch_logs' as const,
     account: input.account,
@@ -52,7 +53,7 @@ export function buildAwsLogEventPacket(input: AwsLogEventPacketInput) {
     region: input.region,
     log_group: input.group,
     stream: input.event.stream,
-    timestamp_iso: new Date(input.event.timestamp).toISOString(),
+    timestamp_iso: Number.isNaN(dt.getTime()) ? String(input.event.timestamp ?? '') : dt.toISOString(),
     message: capped.text,
     truncated: capped.truncated,
     total_chars: capped.total_chars,

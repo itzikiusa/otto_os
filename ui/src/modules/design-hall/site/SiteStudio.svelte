@@ -279,8 +279,8 @@
   // ── Embeds + images (resolved lazily, cached per reference) ──────────────────
   let embeds = $state<Record<string, EmbedInfo>>({});
   let images = $state<Record<string, string | null>>({});
-  const pending = new Set<string>();
-  const blobUrls: string[] = [];
+  const pending = new Set<string>(), blobUrls = new Set<string>();
+  let destroyed = false;
   $effect(() => {
     const d = doc;
     if (!d) return;
@@ -293,7 +293,8 @@
               pending.add(src);
               void resolveEmbed(src).then((info) => {
                 pending.delete(src);
-                if (info.poster) blobUrls.push(info.poster);
+                if (destroyed) { if (info.poster) URL.revokeObjectURL(info.poster); return; }
+                if (info.poster) blobUrls.add(info.poster);
                 embeds = { ...embeds, [src]: info };
               });
             }
@@ -314,13 +315,12 @@
     pending.add(uri);
     void resolveImage(uri).then((u) => {
       pending.delete(uri);
-      if (u) blobUrls.push(u);
+      if (destroyed) { if (u) URL.revokeObjectURL(u); return; }
+      if (u) blobUrls.add(u);
       images = { ...images, [uri]: u };
     });
   }
-  onDestroy(() => {
-    for (const u of blobUrls) URL.revokeObjectURL(u);
-  });
+  onDestroy(() => { destroyed = true; for (const u of blobUrls) URL.revokeObjectURL(u); blobUrls.clear(); });
   const embedFn = $derived.by(() => {
     const m = embeds;
     return (uri: string): EmbedInfo | null => m[uri] ?? null;
@@ -341,7 +341,7 @@
         const stale = Object.keys(embeds).filter((u) => u.startsWith(`otto://design/${ev.artifact_id}`));
         if (stale.length) {
           const next = { ...embeds };
-          for (const u of stale) delete next[u];
+          for (const u of stale) { const p = next[u]?.poster; if (p) { URL.revokeObjectURL(p); blobUrls.delete(p); } delete next[u]; }
           embeds = next;
         }
       }

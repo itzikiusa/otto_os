@@ -433,8 +433,10 @@ export class DbObjectOpsStore {
 
   /** Ask for a name, then open the statement it makes in a new tab (NOT run). */
   private async prepareNamed(title: string, initial: string, tab: string, sql: (name: string) => string): Promise<void> {
+    const connId = this.db.selectedConnId;
     const name = (await confirmer.promptText(title, { title, confirmLabel: 'Open in editor', initial }))?.trim();
-    if (name) await this.openInNewTab(sql(name), { name: `${tab} ${name}` });
+    if (!name || this.db.selectedConnId !== connId) return;
+    await this.openInNewTab(sql(name), { name: `${tab} ${name}` });
   }
 
   /** A Redis key as a command argument (quoted when it has spaces or quotes). */
@@ -444,9 +446,11 @@ export class DbObjectOpsStore {
 
   /** Tree "Set TTL…": prompt for seconds, then prepare EXPIRE (NOT run). */
   async redisSetTtl(node: SchemaNode): Promise<void> {
+    const connId = this.db.selectedConnId;
     const secs = Number(
       (await confirmer.promptText(`Expiration in seconds for “${node.label}”`, { title: 'Prepare EXPIRE command', confirmLabel: 'Open in editor', placeholder: '3600' }))?.trim(),
     );
+    if (this.db.selectedConnId !== connId) return;
     if (Number.isInteger(secs) && secs > 0) await this.openInNewTab(`EXPIRE ${this.redisArg(node.label)} ${secs}`, { name: `EXPIRE ${node.label}` });
   }
 

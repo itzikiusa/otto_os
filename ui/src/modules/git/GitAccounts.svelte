@@ -28,7 +28,9 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
 
   let disposed = false;
-  onDestroy(() => { disposed = true; });
+  let loadSeq = 0;
+  let formTestSeq = 0;
+  onDestroy(() => { disposed = true; ++loadSeq; ++formTestSeq; });
   let accounts: GitAccount[] = $state([]);
   let loading = $state(true);
   let loadError = $state('');
@@ -86,7 +88,7 @@
     testResults[a.id] = 'busy';
     let result: GitAccountTestResp;
     try {
-      result = await api.post<GitAccountTestResp>(`/git/accounts/${a.id}/test`, {});
+      result = await api.post<GitAccountTestResp>(`/git/accounts/${encodeURIComponent(a.id)}/test`, {});
     } catch (e) {
       result = { ok: false, error: loadErrorText(e) };
     }
@@ -100,11 +102,12 @@
   /** Form variant: a typed token tests the DRAFT credentials; an edit form with
    *  the token left blank tests the stored one. */
   async function testForm(): Promise<void> {
+    const seq = ++formTestSeq;
     formTest = 'busy';
     try {
-      formTest =
+      const res =
         token === '' && editing
-          ? await api.post<GitAccountTestResp>(`/git/accounts/${editing.id}/test`, {})
+          ? await api.post<GitAccountTestResp>(`/git/accounts/${encodeURIComponent(editing.id)}/test`, {})
           : await api.post<GitAccountTestResp>('/git/accounts/test', {
               provider,
               username: username.trim(),
@@ -112,7 +115,10 @@
               api_base_url:
                 provider === 'gitlab' && apiBaseUrl.trim() !== '' ? apiBaseUrl.trim() : null,
             });
+      if (disposed || seq !== formTestSeq) return;
+      formTest = res;
     } catch (e) {
+      if (disposed || seq !== formTestSeq) return;
       formTest = { ok: false, error: loadErrorText(e) };
     }
   }
@@ -122,9 +128,12 @@
   function toDateInput(iso: string | null): string {
     return iso ? iso.slice(0, 10) : '';
   }
-  /** yyyy-mm-dd from the date input → ISO timestamp (or null when cleared). */
+  /** yyyy-mm-dd from the date input → ISO timestamp (or null when cleared/invalid). */
   function fromDateInput(d: string): string | null {
-    return d.trim() === '' ? null : new Date(`${d}T00:00:00Z`).toISOString();
+    const trimmed = d.trim();
+    if (trimmed === '') return null;
+    const dt = new Date(`${trimmed}T00:00:00Z`);
+    return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
   }
   /** Human-friendly expiry label, e.g. "expired", "expires today", "expires in 5 days". */
   function expiryLabel(iso: string): string {
@@ -170,10 +179,13 @@
   });
 
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
     loading = true;
     loadError = '';
     try {
-      accounts = await api.get<GitAccount[]>('/git/accounts');
+      const next = await api.get<GitAccount[]>('/git/accounts');
+      if (disposed || seq !== loadSeq) return;
+      accounts = next;
       testResults = {};
       for (const account of accounts) {
         const prior = previousChecks.get(account.id);
@@ -185,9 +197,10 @@
         }
       }
     } catch (e) {
+      if (disposed || seq !== loadSeq) return;
       loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!disposed && seq === loadSeq) loading = false;
     }
   }
 
@@ -216,12 +229,14 @@
   }
 
   function closeModal(): void {
+    ++formTestSeq;
     addOpen = false;
     editing = null;
     formTest = null;
   }
 
   async function create(): Promise<void> {
+    if (busy) return;
     busy = true;
     try {
       const a = await api.post<GitAccount>('/git/accounts', {
@@ -233,18 +248,22 @@
         namespace: namespace.trim() !== '' ? namespace.trim() : null,
         token_expires_at: fromDateInput(tokenExpiresAt),
       });
+      if (disposed) return;
+      ++loadSeq;
+      loading = false;
       accounts = [...accounts, a];
       closeModal();
       toasts.success('Git account added', a.label);
     } catch (e) {
-      toasts.error("Couldn’t add the Git account", loadErrorText(e));
+      if (!disposed) toasts.error("Couldn’t add the Git account", loadErrorText(e));
     } finally {
-      busy = false;
+      if (!disposed) busy = false;
     }
   }
 
   async function save(): Promise<void> {
-    if (!editing) return;
+    if (!editing || busy) return;
+    const targetId = editing.id;
     busy = true;
     try {
       const body: Record<string, string | null | undefined> = {
@@ -255,7 +274,10 @@
         token_expires_at: fromDateInput(tokenExpiresAt),
       };
       if (token !== '') body.token = token;
-      const updated = await api.patch<GitAccount>(`/git/accounts/${editing.id}`, body);
+      const updated = await api.patch<GitAccount>(`/git/accounts/${encodeURIComponent(targetId)}`, body);
+      if (disposed) return;
+      ++loadSeq;
+      loading = false;
       accounts = accounts.map((x) => (x.id === updated.id ? updated : x));
       // A changed token/username makes an earlier verdict stale.
       const { [updated.id]: _stale, ...rest } = testResults;
@@ -264,21 +286,25 @@
       closeModal();
       toasts.success('Git account updated', updated.label);
     } catch (e) {
-      toasts.error("Couldn’t save the Git account", loadErrorText(e));
+      if (!disposed) toasts.error("Couldn’t save the Git account", loadErrorText(e));
     } finally {
-      busy = false;
+      if (!disposed) busy = false;
     }
   }
 
   async function remove(a: GitAccount): Promise<void> {
     if (!(await confirmer.ask(`Delete account “${a.label}”? Its token is removed from the Keychain.`, { title: 'Delete account' }))) return;
+    if (disposed) return;
     try {
-      await api.del(`/git/accounts/${a.id}`);
+      await api.del(`/git/accounts/${encodeURIComponent(a.id)}`);
+      if (disposed) return;
+      ++loadSeq;
+      loading = false;
       accounts = accounts.filter((x) => x.id !== a.id);
       previousChecks.delete(a.id);
       toasts.success('Git account deleted', a.label);
     } catch (e) {
-      toasts.error("Couldn’t delete the Git account", loadErrorText(e));
+      if (!disposed) toasts.error("Couldn’t delete the Git account", loadErrorText(e));
     }
   }
 </script>

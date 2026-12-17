@@ -30,7 +30,7 @@
   }
   let { wsId, servers }: Props = $props();
 
-  let policies = $state<McpPolicy[]>([]);
+  let policies = $state.raw<McpPolicy[]>([]);
   let loading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
@@ -154,7 +154,7 @@
   // ---- evaluate preview ----
   let evalServerId = $state('');
   let evalTool = $state('');
-  let evalResult = $state<McpEvaluateWithTrace | null>(null);
+  let evalResult = $state.raw<McpEvaluateWithTrace | null>(null);
   let evaluating = $state(false);
   let evalSeq = 0;
   let destroyed = false;

@@ -888,7 +888,7 @@ export async function postNdjsonStream(
 /** Import a local file into a SQL table (`POST …/db/import`) via streamed NDJSON. */
 export async function dbImport(connId: string, body: ImportReq, onLine?: (line: ImportResult) => void): Promise<ImportResult> {
   let last: ImportResult = {};
-  await postNdjsonStream(`/connections/${connId}/db/import`, body, (msg) => {
+  await postNdjsonStream(`/connections/${encodeURIComponent(connId)}/db/import`, body, (msg) => {
     const line = msg as ImportResult;
     last = line;
     onLine?.(line);
@@ -898,39 +898,39 @@ export async function dbImport(connId: string, body: ImportReq, onLine?: (line: 
 
 // --- DB Assistant, connection import & review findings wrappers --------------
 export const dbAssistStart = (connId: string, body: DbAssistReq, signal?: AbortSignal): Promise<DbAssistResp> =>
-  api.post<DbAssistResp>(`/connections/${connId}/db/assist`, body, signal);
+  api.post<DbAssistResp>(`/connections/${encodeURIComponent(connId)}/db/assist`, body, signal);
 export const dbAssistSummary = (connId: string, assistId: string): Promise<DbAssistSummaryResp> =>
-  api.post<DbAssistSummaryResp>(`/connections/${connId}/db/assist/${assistId}/summary`, {});
+  api.post<DbAssistSummaryResp>(`/connections/${encodeURIComponent(connId)}/db/assist/${encodeURIComponent(assistId)}/summary`, {});
 export const dbAssistClose = (connId: string, assistId: string): Promise<void> =>
-  api.del<void>(`/connections/${connId}/db/assist/${assistId}`);
+  api.del<void>(`/connections/${encodeURIComponent(connId)}/db/assist/${encodeURIComponent(assistId)}`);
 export const dbCloseConnection = (connId: string): Promise<DbCloseResp> =>
-  api.post<DbCloseResp>(`/connections/${connId}/db/close`, {});
+  api.post<DbCloseResp>(`/connections/${encodeURIComponent(connId)}/db/close`, {});
 
 export const importSources = (wsId: string): Promise<SourceStatus[]> =>
-  api.get<SourceStatus[]>(`/workspaces/${wsId}/connections/import/sources`);
+  api.get<SourceStatus[]>(`/workspaces/${encodeURIComponent(wsId)}/connections/import/sources`);
 export const importScan = (wsId: string, source: ImportSource | { content: string }): Promise<ImportScanResult> =>
-  api.post<ImportScanResult>(`/workspaces/${wsId}/connections/import/scan`, typeof source === 'string' ? { source } : source);
+  api.post<ImportScanResult>(`/workspaces/${encodeURIComponent(wsId)}/connections/import/scan`, typeof source === 'string' ? { source } : source);
 export const importCreate = (wsId: string, body: ImportCreateReq): Promise<ImportCreateResult> =>
-  api.post<ImportCreateResult>(`/workspaces/${wsId}/connections/import/create`, body);
+  api.post<ImportCreateResult>(`/workspaces/${encodeURIComponent(wsId)}/connections/import/create`, body);
 
-export const listFindings = (reviewId: string): Promise<Finding[]> => api.get<Finding[]>(`/reviews/${reviewId}/findings`);
-export const getFinding = (id: string): Promise<FindingDetail> => api.get<FindingDetail>(`/findings/${id}`);
-export const acceptFinding = (id: string): Promise<Finding> => api.post<Finding>(`/findings/${id}/accept`);
-export const waiveFinding = (id: string, reason?: string): Promise<Finding> => api.post<Finding>(`/findings/${id}/waive`, { reason });
-export const falsePositiveFinding = (id: string, reason?: string): Promise<Finding> => api.post<Finding>(`/findings/${id}/false-positive`, { reason });
-export const requireApprovalFinding = (id: string): Promise<Finding> => api.post<Finding>(`/findings/${id}/require-approval`);
+export const listFindings = (reviewId: string): Promise<Finding[]> => api.get<Finding[]>(`/reviews/${encodeURIComponent(reviewId)}/findings`);
+export const getFinding = (id: string): Promise<FindingDetail> => api.get<FindingDetail>(`/findings/${encodeURIComponent(id)}`);
+export const acceptFinding = (id: string): Promise<Finding> => api.post<Finding>(`/findings/${encodeURIComponent(id)}/accept`);
+export const waiveFinding = (id: string, reason?: string): Promise<Finding> => api.post<Finding>(`/findings/${encodeURIComponent(id)}/waive`, { reason });
+export const falsePositiveFinding = (id: string, reason?: string): Promise<Finding> => api.post<Finding>(`/findings/${encodeURIComponent(id)}/false-positive`, { reason });
+export const requireApprovalFinding = (id: string): Promise<Finding> => api.post<Finding>(`/findings/${encodeURIComponent(id)}/require-approval`);
 export const approveFinding = (id: string, decision: 'approve' | 'reject', note?: string): Promise<Finding> =>
-  api.post<Finding>(`/findings/${id}/approve`, { decision, note });
+  api.post<Finding>(`/findings/${encodeURIComponent(id)}/approve`, { decision, note });
 export const findingToJira = (id: string, body: { project_key: string; issue_type?: string; account_id?: string }): Promise<Finding> =>
-  api.post<Finding>(`/findings/${id}/jira`, body);
+  api.post<Finding>(`/findings/${encodeURIComponent(id)}/jira`, body);
 export const findingToRepoRule = (id: string, body?: { title?: string; body?: string; glob?: string }): Promise<RepoRule> =>
-  api.post<RepoRule>(`/findings/${id}/repo-rule`, body ?? {});
-export const fixFinding = (id: string): Promise<FindingActionResp> => api.post<FindingActionResp>(`/findings/${id}/fix`);
-export const verifyFinding = (id: string): Promise<FindingActionResp> => api.post<FindingActionResp>(`/findings/${id}/verify`);
-export const regressionTestFinding = (id: string): Promise<FindingActionResp> => api.post<FindingActionResp>(`/findings/${id}/regression-test`);
-export const getProofPack = (reviewId: string): Promise<ReviewProofPack> => api.get<ReviewProofPack>(`/reviews/${reviewId}/proof-pack`);
+  api.post<RepoRule>(`/findings/${encodeURIComponent(id)}/repo-rule`, body ?? {});
+export const fixFinding = (id: string): Promise<FindingActionResp> => api.post<FindingActionResp>(`/findings/${encodeURIComponent(id)}/fix`);
+export const verifyFinding = (id: string): Promise<FindingActionResp> => api.post<FindingActionResp>(`/findings/${encodeURIComponent(id)}/verify`);
+export const regressionTestFinding = (id: string): Promise<FindingActionResp> => api.post<FindingActionResp>(`/findings/${encodeURIComponent(id)}/regression-test`);
+export const getProofPack = (reviewId: string): Promise<ReviewProofPack> => api.get<ReviewProofPack>(`/reviews/${encodeURIComponent(reviewId)}/proof-pack`);
 export const exportProofPack = (reviewId: string, format?: string): Promise<ReviewProofPackExport> =>
-  api.post<ReviewProofPackExport>(`/reviews/${reviewId}/proof-pack/export`, { format });
+  api.post<ReviewProofPackExport>(`/reviews/${encodeURIComponent(reviewId)}/proof-pack/export`, { format });
 
 /** Build a daemon WS URL (never carries the token — use {@link wsConnect} / `otto-bearer` subprotocol). */
 export function wsUrl(path: string): string {

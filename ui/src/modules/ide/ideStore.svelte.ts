@@ -526,12 +526,11 @@ class IdeStore {
     await this.openFile(next, { preview: false });
   }
   private forgetClosedTabs(paths: string[]): void {
-    if (this.jumpRequest && paths.includes(this.jumpRequest.path)) this.jumpRequest = null;
-    this.closedTabPaths = [...paths, ...this.closedTabPaths.filter((p) => !paths.includes(p))].slice(0, 20);
+    const pathSet = new Set(paths);
+    if (this.jumpRequest && pathSet.has(this.jumpRequest.path)) this.jumpRequest = null;
+    this.closedTabPaths = [...paths, ...this.closedTabPaths.filter((p) => !pathSet.has(p))].slice(0, 20);
     this.evictClosedMetadata(paths);
-    if (this.lspTabsMod) {
-      for (const p of paths) this.lspTabsMod.notifyIdeTabClosed(this.target.root, p);
-    }
+    if (this.lspTabsMod) for (const p of paths) this.lspTabsMod.notifyIdeTabClosed(this.target.root, p);
     for (const p of paths) if (p.endsWith('.ipynb')) void api.post('/ide/notebooks/shutdown', { target: this.target, notebook_path: p }).catch(() => {});
   }
   closeOtherTabs(keepPath: string): void { performCloseTabBatch(this, this.bufPerf, (closing) => this.forgetClosedTabs(closing), keepPath); }

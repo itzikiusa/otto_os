@@ -360,7 +360,7 @@
               <div class="tl-row-top">
                 <Badge tone={ev.tone} label={ev.sourceLabel} />
                 <span class="tl-action">{ev.action}</span>
-                <time class="tl-time" datetime={ev.at ? new Date(ev.at).toISOString() : undefined}>{ev.timeLabel && ev.at ? ev.timeLabel + ' ' : ''}{formatTimelineTime(ev.at, timelineState.timezone) || 'Time unavailable'}</time>
+                <time class="tl-time" datetime={ev.at && Number.isFinite(ev.at) && Math.abs(ev.at) <= 8.64e15 ? new Date(ev.at).toISOString() : undefined}>{ev.timeLabel && ev.at ? ev.timeLabel + ' ' : ''}{formatTimelineTime(ev.at, timelineState.timezone) || 'Time unavailable'}</time>
               </div>
               <strong class="tl-title" dir="auto">{ev.title}</strong>
               <p class="tl-detail" dir="auto">{ev.detail}</p>

@@ -7,11 +7,23 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { plural } from '../../lib/plural';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { mcpCpApi } from '../../lib/api/mcp';
   import type { McpToolStats } from '../../lib/api/types';
 
-  let stats = $state<McpToolStats[]>([]);
+  const STATS_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+
+  let stats = $state.raw<McpToolStats[]>([]);
+  const statsLw = new ListWindow('.srow', { min: 50, overscan: 12, rowH: 36 });
+  const statsWin = $derived(statsLw.range(stats.length));
   let loading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
@@ -69,22 +81,26 @@
         <span class="num">Total bytes</span>
         <span>Last called</span>
       </div>
-      {#each stats as s (`${s.server_id ?? ''}:${s.tool}`)}
-        <div class="srow">
-          <!-- Each cell carries its column name (`.cl`): visually hidden while the
-               header row shows, inline once rows stack on tablet/phone. -->
-          <span class="cell mono tool" title={s.tool}><span class="cl">Tool</span>{s.tool}</span>
-          <span class="cell" title={s.server_name ?? undefined}><span class="cl">Server</span>{s.server_name ?? '—'}</span>
-          <span class="cell num"><span class="cl">Calls</span>{s.calls}</span>
-          <span class="cell num"><span class="cl">Errors</span>{s.errors}</span>
-          <span class="cell num {errClass(s.error_rate)}"><span class="cl">Err rate</span>{(s.error_rate * 100).toFixed(1)}%</span>
-          <span class="cell num"><span class="cl">Avg lat</span>{Math.round(s.avg_latency_ms)}ms</span>
-          <span class="cell num"><span class="cl">Max lat</span>{s.max_latency_ms}ms</span>
-          <span class="cell num"><span class="cl">Avg bytes</span>{formatBytes(Math.round(s.avg_bytes))}</span>
-          <span class="cell num"><span class="cl">Total bytes</span>{formatBytes(s.total_bytes)}</span>
-          <span class="cell when"><span class="cl">Last called</span>{s.last_called_at ? new Date(s.last_called_at).toLocaleString() : '—'}</span>
-        </div>
-      {/each}
+      <div {@attach statsLw.attach}>
+        {#if statsWin.top}<div style:height="{statsWin.top}px" aria-hidden="true"></div>{/if}
+        {#each stats.slice(statsWin.start, statsWin.end) as s (`${s.server_id ?? ''}:${s.tool}`)}
+          <div class="srow">
+            <!-- Each cell carries its column name (`.cl`): visually hidden while the
+                 header row shows, inline once rows stack on tablet/phone. -->
+            <span class="cell mono tool" title={s.tool}><span class="cl">Tool</span>{s.tool}</span>
+            <span class="cell" title={s.server_name ?? undefined}><span class="cl">Server</span>{s.server_name ?? '—'}</span>
+            <span class="cell num"><span class="cl">Calls</span>{s.calls}</span>
+            <span class="cell num"><span class="cl">Errors</span>{s.errors}</span>
+            <span class="cell num {errClass(s.error_rate)}"><span class="cl">Err rate</span>{(s.error_rate * 100).toFixed(1)}%</span>
+            <span class="cell num"><span class="cl">Avg lat</span>{Math.round(s.avg_latency_ms)}ms</span>
+            <span class="cell num"><span class="cl">Max lat</span>{s.max_latency_ms}ms</span>
+            <span class="cell num"><span class="cl">Avg bytes</span>{formatBytes(Math.round(s.avg_bytes))}</span>
+            <span class="cell num"><span class="cl">Total bytes</span>{formatBytes(s.total_bytes)}</span>
+            <span class="cell when"><span class="cl">Last called</span>{s.last_called_at ? STATS_TIME_FMT.format(new Date(s.last_called_at)) : '—'}</span>
+          </div>
+        {/each}
+        {#if statsWin.bottom}<div style:height="{statsWin.bottom}px" aria-hidden="true"></div>{/if}
+      </div>
     </div>
   </LoadState>
 </div>

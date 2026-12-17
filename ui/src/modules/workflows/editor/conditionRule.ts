@@ -36,15 +36,25 @@ export function ruleExpr(r: ConditionRule): string {
 }
 
 const FIELD = String.raw`(len\(run\.repos\)|[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*)`;
+const EMPTY_RULE_RE = new RegExp(`^!${FIELD}$`);
+const BINARY_RULE_RE = new RegExp(`^${FIELD} (==|!=|>|<|contains) (-?\\d+(?:\\.\\d+)?|true|false|null|"(?:[^"\\\\]|\\\\.)*")$`);
+const OP_BY_SYMBOL: Record<string, ConditionOp> = {
+  '==': 'is',
+  '!=': 'is_not',
+  '>': 'gt',
+  '<': 'lt',
+  contains: 'contains',
+};
 
 /** The rule an expression was written from, or null (a free expression). */
 export function parseRule(expr: string): ConditionRule | null {
   const t = expr.trim();
-  const empty = new RegExp(`^!${FIELD}$`).exec(t);
+  const empty = EMPTY_RULE_RE.exec(t);
   if (empty) return { field: empty[1], op: 'empty', value: '' };
-  const m = new RegExp(`^${FIELD} (==|!=|>|<|contains) (-?\\d+(?:\\.\\d+)?|true|false|null|"(?:[^"\\\\]|\\\\.)*")$`).exec(t);
+  const m = BINARY_RULE_RE.exec(t);
   if (!m) return null;
-  const op = (Object.entries(SYMBOL).find(([, s]) => s === m[2])![0]) as ConditionOp;
+  const op = OP_BY_SYMBOL[m[2]];
+  if (!op) return null;
   const value = m[3].startsWith('"') ? (JSON.parse(m[3]) as string) : m[3];
   return { field: m[1], op, value };
 }

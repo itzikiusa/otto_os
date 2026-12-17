@@ -44,19 +44,19 @@
     onDirty,
   }: Props = $props();
 
-  let clusters = $state<K8sCluster[]>([]);
+  let clusters = $state.raw<K8sCluster[]>([]);
   let clustersLoading = $state(false);
   let clustersError = $state<string | null>(null);
-  let loadedSshConns = $state<Connection[]>([]);
+  let loadedSshConns = $state.raw<Connection[]>([]);
   let sshLoading = $state(false);
   let sshError = $state<string | null>(null);
-  let liveNamespaces = $state<K8sNamespace[]>([]);
+  let liveNamespaces = $state.raw<K8sNamespace[]>([]);
   let namespacesError = $state<string | null>(null);
   let nsLoadedForCluster = $state('');
   let mappingsOpen = $state(false);
   let testing = $state(false);
   let probeError = $state('');
-  let probeResult = $state<IdeNetBridgeStatusResp | null>(null);
+  let probeResult = $state.raw<IdeNetBridgeStatusResp | null>(null);
 
   const effectiveSshConns = $derived(sshConnections ?? loadedSshConns);
   const selectedCluster = $derived(

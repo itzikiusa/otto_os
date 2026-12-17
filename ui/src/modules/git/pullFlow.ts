@@ -37,7 +37,7 @@ export async function divergedChoice(repoId: string): Promise<PullMode | undefin
   if (!s?.upstream || !(s.ahead > 0 && s.behind > 0)) return undefined;
   const kept = lsGet(`otto.git.pullChoice:${repoId}`);
   if (kept === 'merge' || kept === 'rebase') return kept;
-  const cfg = await api.get<PullModeResp>(`/repos/${repoId}/pull-mode`).catch(() => null);
+  const cfg = await api.get<PullModeResp>(`/repos/${encodeURIComponent(repoId)}/pull-mode`).catch(() => null);
   if (cfg?.configured !== false) return undefined;
   const o = await gitApi.pushOutlook(repoId).catch(() => null);
   const { value } = await confirmer.choose(

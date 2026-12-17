@@ -142,8 +142,8 @@
   }
 
   // ── Loading (sequence-guarded) ────────────────────────────────────────────
-  let loadSeq = 0, linksSeq = 0, alive = true;
-  $effect(() => () => { alive = false; });
+  let loadSeq = 0, linksSeq = 0, viewSeq = 0, alive = true;
+  $effect(() => () => { alive = false; ++loadSeq; ++viewSeq; if (viewing?.blobUrl) URL.revokeObjectURL(viewing.blobUrl); });
 
   function setBlob(u: string | null): void {
     if (blobUrl && blobUrl !== u) URL.revokeObjectURL(blobUrl);
@@ -464,7 +464,6 @@
   }
 
   // ── View one version / restore ────────────────────────────────────────────
-  let viewSeq = 0;
   async function view(v: DesignVersion | null): Promise<void> {
     const my = ++viewSeq;
     if (viewing?.blobUrl) URL.revokeObjectURL(viewing.blobUrl);

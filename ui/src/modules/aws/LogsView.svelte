@@ -360,7 +360,7 @@
   function exportEvents(): void {
     const name = (selected || 'logs').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+/, '');
     exportCsv(
-      events.map((e) => ({ timestamp: new Date(e.timestamp).toISOString(), stream: e.stream, message: e.message })),
+      events.map((e) => { const dt = new Date(e.timestamp); return { timestamp: Number.isNaN(dt.getTime()) ? String(e.timestamp ?? '') : dt.toISOString(), stream: e.stream, message: e.message }; }),
       `${name}.csv`,
     );
   }

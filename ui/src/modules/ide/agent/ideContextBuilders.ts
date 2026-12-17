@@ -211,12 +211,14 @@ export function collectIdeThreadEntries(opts: {
     });
   }
 
-  return list.sort((a, b) => {
-    if (a.id === opts.activeSessionId) return -1;
-    if (b.id === opts.activeSessionId) return 1;
-    if (a.closed !== b.closed) return a.closed ? 1 : -1;
-    return Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || '');
+  const decorated = list.map((item) => ({ item, ts: Date.parse(item.updatedAt || '') || 0 }));
+  decorated.sort((a, b) => {
+    if (a.item.id === opts.activeSessionId) return -1;
+    if (b.item.id === opts.activeSessionId) return 1;
+    if (a.item.closed !== b.item.closed) return a.item.closed ? 1 : -1;
+    return b.ts - a.ts;
   });
+  return decorated.map((d) => d.item);
 }
 
 export function buildSymbolDraftChip(

@@ -146,15 +146,36 @@ const t = (iso: string | null | undefined): number => (iso ? Date.parse(iso) || 
  *  first; Running, queued last by position; Recent, unread failures first,
  *  then newest first. `unread(run)`: finished since the person last looked. */
 export function inboxFolds(runs: readonly InboxRun[], unread: (r: InboxRun) => boolean): Record<InboxFoldKey, InboxRun[]> {
-  const out: Record<InboxFoldKey, InboxRun[]> = { needs: [], running: [], recent: [] };
-  for (const r of runs) out[inboxFold(r.state)].push(r);
-  const since = (r: InboxRun) => t(r.overview?.attention[0]?.since ?? r.overview?.hold?.since ?? r.startedAt);
-  out.needs.sort((a, b) => since(a) - since(b));
-  const queued = (r: InboxRun) => (r.state === 'queued' ? r.overview?.queue?.position ?? Number.MAX_SAFE_INTEGER : 0);
-  out.running.sort((a, b) => queued(a) - queued(b) || t(b.startedAt) - t(a.startedAt));
-  const urgent = (r: InboxRun) => (r.state === 'failed' && unread(r) ? 0 : 1);
-  out.recent.sort((a, b) => urgent(a) - urgent(b) || t(b.finishedAt ?? b.startedAt) - t(a.finishedAt ?? a.startedAt));
-  return out;
+  const needsDec: { r: InboxRun; key: number }[] = [];
+  const runningDec: { r: InboxRun; q: number; ts: number }[] = [];
+  const recentDec: { r: InboxRun; urgent: number; ts: number }[] = [];
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    const fold = inboxFold(r.state);
+    if (fold === 'needs') {
+      needsDec.push({ r, key: t(r.overview?.attention[0]?.since ?? r.overview?.hold?.since ?? r.startedAt) });
+    } else if (fold === 'running') {
+      runningDec.push({
+        r,
+        q: r.state === 'queued' ? r.overview?.queue?.position ?? Number.MAX_SAFE_INTEGER : 0,
+        ts: t(r.startedAt),
+      });
+    } else {
+      recentDec.push({
+        r,
+        urgent: r.state === 'failed' && unread(r) ? 0 : 1,
+        ts: t(r.finishedAt ?? r.startedAt),
+      });
+    }
+  }
+  needsDec.sort((a, b) => a.key - b.key);
+  runningDec.sort((a, b) => a.q - b.q || b.ts - a.ts);
+  recentDec.sort((a, b) => a.urgent - b.urgent || b.ts - a.ts);
+  return {
+    needs: needsDec.map((x) => x.r),
+    running: runningDec.map((x) => x.r),
+    recent: recentDec.map((x) => x.r),
+  };
 }
 
 /** Line 2 of a row: the PR or ticket, else the branch or repository, else the ask, else "{workflow} run". */
@@ -253,9 +274,12 @@ export function runLine3(r: InboxRun, now: number, includeAge = true): string {
   return parts.filter(Boolean).join(' · ');
 }
 
+const CLOCK_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+
 /** "14:02" in the person's locale. */
 export function clockTime(iso: string): string {
-  return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? 'Invalid Date' : CLOCK_TIME_FMT.format(d);
 }
 
 /** The run page's sub line (ux.md §2.3). `waitingSteps`: steps waiting for

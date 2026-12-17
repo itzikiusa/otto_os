@@ -15,11 +15,11 @@ import { askAsPending, askDecision, canAlways, isMcpAsk, MCP_ASK, threadAsks } f
 import type { PendingApproval } from './timeline';
 
 class McpAsks {
-  all = $state<McpApproval[]>([]);
+  all = $state.raw<McpApproval[]>([]);
   /** Threads with a pending card (the inbox's "Approval"). */
   private waitingIds = $derived(new Set(this.all.filter((a) => a.status === 'pending').map((a) => a.requested_by_session_id)));
   /** Never offer "Always" before the daemon confirms a tool is reversible. */
-  private reversible = $state<ReadonlySet<string>>(new Set());
+  private reversible = $state.raw<ReadonlySet<string>>(new Set());
   private autoApproveLoaded = false;
   private users = 0;
   private poller: Poller | null = null;
