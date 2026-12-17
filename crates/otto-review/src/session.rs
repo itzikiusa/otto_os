@@ -776,15 +776,15 @@ pub fn merge_lens_files(
     findings: &mut Vec<ReviewFinding>,
     lens_files: &[(String, PathBuf)],
 ) -> Vec<String> {
-    let same = |a: &ReviewFinding, b: &ReviewFinding| {
-        a.path == b.path && a.line == b.line && a.body.trim() == b.body.trim()
-    };
+    let mut merged_lenses: std::collections::HashSet<String> =
+        findings.iter().filter_map(|f| f.lens.clone()).collect();
+    let mut seen_keys: std::collections::HashSet<(Option<String>, Option<u32>, String)> = findings
+        .iter()
+        .map(|f| (f.path.clone(), f.line, f.body.trim().to_owned()))
+        .collect();
     let mut missing = Vec::new();
     for (slug, path) in lens_files {
-        let merged_has_lens = findings
-            .iter()
-            .any(|f| f.lens.as_deref() == Some(slug.as_str()));
-        if merged_has_lens {
+        if merged_lenses.contains(slug.as_str()) {
             continue;
         }
         let extra = std::fs::read_to_string(path)
@@ -796,7 +796,11 @@ pub fn merge_lens_files(
                     if f.lens.is_none() {
                         f.lens = Some(slug.clone());
                     }
-                    if !findings.iter().any(|g| same(g, &f)) {
+                    let key = (f.path.clone(), f.line, f.body.trim().to_owned());
+                    if seen_keys.insert(key) {
+                        if let Some(lens) = &f.lens {
+                            merged_lenses.insert(lens.clone());
+                        }
                         findings.push(f);
                     }
                 }

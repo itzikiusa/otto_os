@@ -201,53 +201,80 @@ fn split_metric(line: &str) -> Option<(MetricHead, &str)> {
 
 fn parse_labels(s: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ',') {
-            i += 1;
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() {
+            let ch = s[i..].chars().next().unwrap();
+            if ch.is_whitespace() || ch == ',' {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
-        if i >= chars.len() {
+        if i >= b.len() {
             break;
         }
         let k_start = i;
-        while i < chars.len() && chars[i] != '=' && chars[i] != ',' {
+        while i < b.len() && b[i] != b'=' && b[i] != b',' {
             i += 1;
         }
-        if i >= chars.len() || chars[i] != '=' {
+        if i >= b.len() || b[i] != b'=' {
             break;
         }
-        let key: String = chars[k_start..i].iter().collect();
-        let key = key.trim().to_string();
+        let key = s[k_start..i].trim();
         i += 1; // '='
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
+        while i < b.len() {
+            let ch = s[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
-        if i >= chars.len() || chars[i] != '"' {
+        if i >= b.len() || b[i] != b'"' {
             break;
         }
         i += 1; // opening '"'
-        let mut val = String::new();
-        while i < chars.len() {
-            match chars[i] {
-                '\\' => {
+        let v_start = i;
+        let mut unescaped: Option<String> = None;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => {
+                    let buf = unescaped.get_or_insert_with(|| String::from(&s[v_start..i]));
                     i += 1;
-                    match chars.get(i) {
-                        Some('n') => val.push('\n'),
-                        Some(c) => val.push(*c),
-                        None => break,
+                    if i >= b.len() {
+                        break;
+                    }
+                    if b[i] == b'n' {
+                        buf.push('\n');
+                        i += 1;
+                    } else {
+                        let ch = s[i..].chars().next().unwrap();
+                        buf.push(ch);
+                        i += ch.len_utf8();
                     }
                 }
-                '"' => {
-                    i += 1;
+                b'"' => {
                     break;
                 }
-                c => val.push(c),
+                _ => {
+                    if let Some(buf) = unescaped.as_mut() {
+                        let ch = s[i..].chars().next().unwrap();
+                        buf.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
             }
+        }
+        let val = unescaped.unwrap_or_else(|| s[v_start..i].to_owned());
+        if i < b.len() && b[i] == b'"' {
             i += 1;
         }
         if !key.is_empty() {
-            map.insert(key, val);
+            map.insert(key.to_owned(), val);
         }
     }
     map

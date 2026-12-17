@@ -83,47 +83,50 @@ pub fn split_excalidraw(source: &str) -> (String, ExcalidrawKeep) {
         .collect();
 
     // 1. Decide which elements are set aside. Unknown types, free (unbound)
-    //    arrows (their geometry can't be id-routed), and — to a fixed point —
-    //    arrows bound to a kept element and texts contained in one.
-    let mut kept_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut kept_idx: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    //    arrows (their geometry can't be id-routed), and — via O(E) reverse-
+    //    dependency BFS — arrows bound to a kept element and texts contained in one.
+    let mut kept = vec![false; live.len()];
+    let mut dependents: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
     for (i, e) in live.iter().enumerate() {
         let t = el_type(e);
         let unbound_arrow = t == "arrow" && arrow_ends(e) == (None, None);
         if !AGENT_TYPES.contains(&t) || unbound_arrow {
-            kept_idx.insert(i);
+            kept[i] = true;
             if let Some(id) = el_id(e) {
-                kept_ids.insert(id.to_string());
+                queue.push_back(id);
             }
+            continue;
+        }
+        match t {
+            "arrow" => {
+                let (a, b) = arrow_ends(e);
+                if let Some(id) = a {
+                    dependents.entry(id).or_default().push(i);
+                }
+                if let Some(id) = b {
+                    dependents.entry(id).or_default().push(i);
+                }
+            }
+            "text" => {
+                if let Some(cid) = e.get("containerId").and_then(|v| v.as_str()) {
+                    dependents.entry(cid).or_default().push(i);
+                }
+            }
+            _ => {}
         }
     }
-    loop {
-        let mut grew = false;
-        for (i, e) in live.iter().enumerate() {
-            if kept_idx.contains(&i) {
-                continue;
-            }
-            let bound_to_kept = match el_type(e) {
-                "arrow" => {
-                    let (a, b) = arrow_ends(e);
-                    [a, b].into_iter().flatten().any(|id| kept_ids.contains(id))
+    while let Some(kept_id) = queue.pop_front() {
+        if let Some(deps) = dependents.remove(kept_id) {
+            for idx in deps {
+                if !kept[idx] {
+                    kept[idx] = true;
+                    if let Some(id) = el_id(&live[idx]) {
+                        queue.push_back(id);
+                    }
                 }
-                "text" => e
-                    .get("containerId")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| kept_ids.contains(id)),
-                _ => false,
-            };
-            if bound_to_kept {
-                kept_idx.insert(i);
-                if let Some(id) = el_id(e) {
-                    kept_ids.insert(id.to_string());
-                }
-                grew = true;
             }
-        }
-        if !grew {
-            break;
         }
     }
 
@@ -131,7 +134,7 @@ pub fn split_excalidraw(source: &str) -> (String, ExcalidrawKeep) {
     //    container's simplified `label`.
     let mut labels: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
     for (i, e) in live.iter().enumerate() {
-        if kept_idx.contains(&i) || el_type(e) != "text" {
+        if kept[i] || el_type(e) != "text" {
             continue;
         }
         if let Some(cid) = e.get("containerId").and_then(|v| v.as_str()) {
@@ -160,7 +163,7 @@ pub fn split_excalidraw(source: &str) -> (String, ExcalidrawKeep) {
     // 3. The simplified view.
     let mut view = Vec::new();
     for (i, e) in live.iter().enumerate() {
-        if kept_idx.contains(&i) {
+        if kept[i] {
             continue;
         }
         let t = el_type(e);
@@ -232,7 +235,7 @@ pub fn split_excalidraw(source: &str) -> (String, ExcalidrawKeep) {
         elements: live
             .into_iter()
             .enumerate()
-            .filter(|(i, _)| kept_idx.contains(i))
+            .filter(|(i, _)| kept[*i])
             .map(|(_, e)| e)
             .collect(),
         extras: root,
@@ -283,4 +286,36 @@ pub fn merge_excalidraw(agent_src: &str, keep: &ExcalidrawKeep) -> String {
         }
     }
     Value::Object(root).to_string()
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn perf_guard_excalidraw_linear_fixed_point_propagation() {
+        // 300-node arrow chain rooted at a non-agent `image` element:
+        // O(E) reverse-dependency BFS propagates in a single linear pass.
+        let mut elems = vec![json!({"id": "img0", "type": "image"})];
+        for i in 1..=300 {
+            elems.push(json!({
+                "id": format!("a{i}"),
+                "type": "arrow",
+                "startBinding": { "elementId": if i == 1 { "img0".to_string() } else { format!("a{}", i - 1) } }
+            }));
+        }
+        elems.push(json!({"id": "rect_ok", "type": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10}));
+        let doc = json!({"type": "excalidraw", "elements": elems}).to_string();
+
+        let start = std::time::Instant::now();
+        let (view, keep) = split_excalidraw(&doc);
+        assert_eq!(keep.elements.len(), 301);
+        assert!(view.contains("rect_ok"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "strip_excalidraw on 300-deep chain took {:?}",
+            start.elapsed()
+        );
+    }
 }

@@ -310,6 +310,32 @@ pub fn metric_name_ok(s: &str) -> bool {
 
 /// `*` (any run) / `?` (one char) glob, case-sensitive, no escapes.
 pub fn glob_match(pattern: &str, s: &str) -> bool {
+    if pattern.is_ascii() && s.is_ascii() {
+        let p = pattern.as_bytes();
+        let t = s.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star, mut mark): (Option<usize>, usize) = (None, 0);
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            } else if let Some(sp) = star {
+                pi = sp + 1;
+                mark += 1;
+                ti = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = s.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);

@@ -42,52 +42,68 @@ fn name_selected(name: &str, include: &[String], exclude: &[String]) -> bool {
 /// Handles `\"`, `\\` and `\n` escapes; returns `None` on malformed input.
 fn parse_labels(s: &str) -> Option<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
+    let b = s.as_bytes();
+    let mut i = 0usize;
     loop {
-        while i < chars.len() && (chars[i] == ' ' || chars[i] == ',') {
+        while i < b.len() && matches!(b[i], b' ' | b',') {
             i += 1;
         }
-        if i >= chars.len() {
+        if i >= b.len() {
             return Some(out);
         }
         let ks = i;
-        while i < chars.len() && chars[i] != '=' {
+        while i < b.len() && b[i] != b'=' {
             i += 1;
         }
-        if i >= chars.len() {
+        if i >= b.len() {
             return None;
         }
-        let key: String = chars[ks..i].iter().collect::<String>().trim().to_string();
+        let key = s[ks..i].trim();
         i += 1; // '='
-        if i >= chars.len() || chars[i] != '"' {
+        if i >= b.len() || b[i] != b'"' {
             return None;
         }
-        i += 1;
-        let mut val = String::new();
+        i += 1; // opening '"'
+        let vs = i;
+        let mut unescaped: Option<String> = None;
         loop {
-            if i >= chars.len() {
+            if i >= b.len() {
                 return None;
             }
-            match chars[i] {
-                '\\' => {
+            match b[i] {
+                b'\\' => {
+                    let buf = unescaped.get_or_insert_with(|| String::from(&s[vs..i]));
                     i += 1;
-                    match chars.get(i) {
-                        Some('n') => val.push('\n'),
-                        Some(c) => val.push(*c),
-                        None => return None,
+                    if i >= b.len() {
+                        return None;
+                    }
+                    if b[i] == b'n' {
+                        buf.push('\n');
+                        i += 1;
+                    } else {
+                        let ch = s[i..].chars().next()?;
+                        buf.push(ch);
+                        i += ch.len_utf8();
                     }
                 }
-                '"' => break,
-                c => val.push(c),
+                b'"' => break,
+                _ => {
+                    if let Some(buf) = unescaped.as_mut() {
+                        let ch = s[i..].chars().next()?;
+                        buf.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
             }
-            i += 1;
         }
-        i += 1; // closing quote
+        let val = unescaped.unwrap_or_else(|| s[vs..i].to_owned());
+        i += 1; // closing '"'
         if key.is_empty() {
             return None;
         }
-        out.insert(key, val);
+        out.insert(key.to_owned(), val);
     }
 }
 

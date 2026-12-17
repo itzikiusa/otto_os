@@ -601,10 +601,31 @@ impl WorkloadSelector {
         true
     }
 
-    /// Evaluate whether a Kubernetes Pod JSON object satisfies this selector.
+    /// Evaluate whether a Kubernetes Pod JSON object satisfies this selector
+    /// directly against `/metadata/labels` without allocating a temporary map.
     pub fn matches_pod(&self, pod: &Value) -> bool {
-        let labels = string_map(pod.pointer("/metadata/labels"));
-        self.matches_labels(&labels)
+        let labels = pod.pointer("/metadata/labels").and_then(Value::as_object);
+        let get = |k: &str| labels.and_then(|m| m.get(k)).and_then(Value::as_str);
+        if !self
+            .match_labels
+            .iter()
+            .all(|(k, v)| get(k) == Some(v.as_str()))
+        {
+            return false;
+        }
+        for expr in &self.match_expressions {
+            let actual = get(&expr.key);
+            let ok = match &expr.op {
+                SelectorOp::In(vals) => actual.is_some_and(|v| vals.iter().any(|c| c == v)),
+                SelectorOp::NotIn(vals) => actual.is_none_or(|v| !vals.iter().any(|c| c == v)),
+                SelectorOp::Exists => actual.is_some(),
+                SelectorOp::DoesNotExist => actual.is_none(),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 }
 

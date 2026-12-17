@@ -22,6 +22,9 @@
 
 pub mod routes;
 
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
 use async_trait::async_trait;
 use otto_core::auth::AuthContext;
 use otto_core::{Error, Result};
@@ -412,15 +415,49 @@ pub fn canonical(name: &str) -> &str {
     n.strip_prefix("otto_").unwrap_or(n)
 }
 
+type ToolGroupIndex = (
+    HashMap<&'static str, &'static ToolGroup>,
+    Vec<(&'static str, &'static ToolGroup)>,
+);
+
+fn tool_group_index() -> &'static ToolGroupIndex {
+    static INDEX: OnceLock<ToolGroupIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut exact = HashMap::new();
+        let mut prefixes = Vec::new();
+        for g in GROUPS {
+            for &name in g.exact {
+                exact.entry(name).or_insert(g);
+            }
+            for &p in g.prefixes {
+                prefixes.push((p, g));
+            }
+        }
+        (exact, prefixes)
+    })
+}
+
+fn group_by_id_index() -> &'static HashMap<&'static str, &'static ToolGroup> {
+    static INDEX: OnceLock<HashMap<&'static str, &'static ToolGroup>> = OnceLock::new();
+    INDEX.get_or_init(|| GROUPS.iter().map(|g| (g.id, g)).collect())
+}
+
 /// The group a tool belongs to (the first match; the tests prove there is
 /// exactly one for every catalog tool).
 pub fn group_of(name: &str) -> Option<&'static ToolGroup> {
     let key = canonical(name);
-    GROUPS.iter().find(|g| g.contains(key))
+    let (exact, prefixes) = tool_group_index();
+    if let Some(&g) = exact.get(key) {
+        return Some(g);
+    }
+    prefixes
+        .iter()
+        .find(|(p, _)| key.starts_with(p))
+        .map(|(_, g)| *g)
 }
 
 pub fn group(id: &str) -> Option<&'static ToolGroup> {
-    GROUPS.iter().find(|g| g.id == id)
+    group_by_id_index().get(id).copied()
 }
 
 /// Map retired group aliases in persisted profiles onto their unified home.
@@ -470,9 +507,10 @@ impl ProfileDef {
 impl From<&otto_state::McpProfile> for ProfileDef {
     fn from(p: &otto_state::McpProfile) -> Self {
         let mut groups = Vec::with_capacity(p.groups.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(p.groups.len());
         for g in &p.groups {
             let cg = canonical_group_id(g.trim());
-            if !groups.iter().any(|x| x == cg) {
+            if seen.insert(cg) {
                 groups.push(cg.to_string());
             }
         }
@@ -539,7 +577,41 @@ impl ToolFilter {
         if self.is_unrestricted() {
             return;
         }
-        tools.retain(|t| t["name"].as_str().is_some_and(|n| self.allows(n)));
+        // Pre-index each profile's excludes, includes, and canonical group ids once
+        // so filtering 250+ catalog tools runs in O(|tools| * |profiles|) instead of
+        // scanning slices on every tool.
+        struct CompiledProfile<'a> {
+            all_tools: bool,
+            excludes: HashSet<&'a str>,
+            includes: HashSet<&'a str>,
+            groups: HashSet<&'a str>,
+        }
+        let compiled: Vec<CompiledProfile<'_>> = self
+            .profiles
+            .iter()
+            .map(|p| CompiledProfile {
+                all_tools: p.all_tools,
+                excludes: p.exclude_tools.iter().map(|t| canonical(t)).collect(),
+                includes: p.include_tools.iter().map(|t| canonical(t)).collect(),
+                groups: p.groups.iter().map(|id| canonical_group_id(id)).collect(),
+            })
+            .collect();
+        tools.retain(|t| {
+            t["name"].as_str().is_some_and(|n| {
+                let key = canonical(n);
+                let mut cached_group: Option<Option<&'static str>> = None;
+                compiled.iter().any(|p| {
+                    if p.excludes.contains(key) {
+                        return false;
+                    }
+                    if p.all_tools || p.includes.contains(key) {
+                        return true;
+                    }
+                    let gid = *cached_group.get_or_insert_with(|| group_of(key).map(|g| g.id));
+                    gid.is_some_and(|id| p.groups.contains(id))
+                })
+            })
+        });
     }
 }
 
@@ -642,24 +714,26 @@ pub fn normalize_fields(
     include: &[String],
     exclude: &[String],
 ) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-    let mut gs: Vec<String> = Vec::new();
+    let mut gs: Vec<String> = Vec::with_capacity(groups.len());
+    let mut seen_gs: HashSet<&str> = HashSet::with_capacity(groups.len());
     for g in groups {
         let g = canonical_group_id(g.trim());
         if group(g).is_none() {
             return Err(Error::Invalid(format!("unknown tool group '{g}'")));
         }
-        if !gs.iter().any(|x| x == g) {
+        if seen_gs.insert(g) {
             gs.push(g.to_string());
         }
     }
     let tools = |list: &[String]| -> Result<Vec<String>> {
-        let mut out: Vec<String> = Vec::new();
+        let mut out: Vec<String> = Vec::with_capacity(list.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(list.len());
         for t in list {
             let key = canonical(t.trim());
             if key.is_empty() || group_of(key).is_none() {
                 return Err(Error::Invalid(format!("unknown Otto tool '{}'", t.trim())));
             }
-            if !out.iter().any(|x| x == key) {
+            if seen.insert(key) {
                 out.push(key.to_string());
             }
         }
