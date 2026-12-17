@@ -121,6 +121,7 @@ impl<'a> Cursor<'a> {
 }
 
 /// `needle` in `hay`: exact, or ignoring case (`needle` already lower-cased).
+/// Always returns a valid UTF-8 byte offset in `hay`.
 pub fn find(hay: &str, needle: &str, case: bool, scratch: &mut String) -> Option<usize> {
     if case {
         return hay.find(needle);
@@ -129,10 +130,22 @@ pub fn find(hay: &str, needle: &str, case: bool, scratch: &mut String) -> Option
     if needle.is_ascii() {
         scratch.push_str(hay);
         scratch.make_ascii_lowercase();
-    } else {
-        scratch.push_str(&hay.to_lowercase());
+        return scratch.find(needle);
     }
-    scratch.find(needle).map(|i| i.min(hay.len()))
+    scratch.push_str(&hay.to_lowercase());
+    let match_byte = scratch.find(needle)?;
+    if match_byte == 0 {
+        return Some(0);
+    }
+    let mut folded = 0usize;
+    for (orig_byte, ch) in hay.char_indices() {
+        let ch_folded_len: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        if match_byte < folded + ch_folded_len {
+            return Some(orig_byte);
+        }
+        folded += ch_folded_len;
+    }
+    Some(hay.len())
 }
 
 /// A search hit.
@@ -293,4 +306,28 @@ pub fn filter(
         true
     })?;
     Ok((total, hits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_insensitive_unicode_find_maps_byte_offset_back_to_original_hay() {
+        let mut scratch = String::new();
+        // 'İ' (U+0130) is 2 bytes in UTF-8, lowercases to "i\u{307}" (3 bytes).
+        let hay = "İİxÜbar";
+        let col = find(hay, "ü", false, &mut scratch).expect("must find Ü");
+        assert!(
+            hay.is_char_boundary(col),
+            "col {col} must be a char boundary"
+        );
+        assert_eq!(&hay[col..], "Übar");
+
+        // 'ẞ' (U+1E9E) is 3 bytes in UTF-8, lowercases to "ss" (2 bytes).
+        let hay2 = "ẞaÖend";
+        let col2 = find(hay2, "ö", false, &mut scratch).expect("must find Ö");
+        assert!(hay2.is_char_boundary(col2));
+        assert_eq!(&hay2[col2..], "Öend");
+    }
 }

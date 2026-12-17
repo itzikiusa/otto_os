@@ -73,7 +73,20 @@ impl Throttle {
     /// Record a bad code from `ip`.
     pub fn fail(&self, ip: IpAddr) {
         let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-        slots.entry(ip).or_default().failures += 1;
+        if slots.len() >= MAX_KEYS && !slots.contains_key(&ip) {
+            slots.retain(|_, s| s.start.is_some_and(|t| t.elapsed() < WINDOW));
+            if slots.len() >= MAX_KEYS {
+                return;
+            }
+        }
+        let s = slots.entry(ip).or_default();
+        if s.start.is_none_or(|t| t.elapsed() >= WINDOW) {
+            *s = Slot {
+                start: Some(Instant::now()),
+                ..Slot::default()
+            };
+        }
+        s.failures = s.failures.saturating_add(1);
     }
 }
 
@@ -104,5 +117,29 @@ mod tests {
             assert!(t.allow(a));
         }
         assert!(!t.allow(a));
+    }
+
+    #[test]
+    fn fail_before_check_persists_and_respects_max_keys() {
+        let t = Throttle::default();
+        let ip: IpAddr = "100.1.2.3".parse().unwrap();
+        // Recording failures before any `check()` must not be erased when `check()` runs.
+        for _ in 0..CLAIM_FAILURES {
+            t.fail(ip);
+        }
+        assert!(
+            !t.allow(ip),
+            "failures recorded prior to check() must enforce lockout"
+        );
+        // Saturating MAX_KEYS via fail() must not grow the map past MAX_KEYS.
+        let t2 = Throttle::default();
+        for i in 0..(MAX_KEYS + 32) {
+            let a = IpAddr::V4(std::net::Ipv4Addr::from(0x0A00_0000u32 + i as u32));
+            t2.fail(a);
+        }
+        assert!(
+            t2.slots.lock().unwrap().len() <= MAX_KEYS,
+            "fail() must respect MAX_KEYS cap"
+        );
     }
 }

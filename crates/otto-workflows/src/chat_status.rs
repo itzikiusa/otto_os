@@ -459,14 +459,14 @@ fn budget_goal_block(
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
 
-    for line in actual_rounds.iter().rev() {
+    for (idx, line) in actual_rounds.iter().rev().enumerate() {
         let remaining = max_chars.saturating_sub(used + 1);
         if remaining < 16 {
             omitted_rounds += 1;
             continue;
         }
         // Reserve room for an "… N earlier rounds" line if earlier rounds remain.
-        let earlier_after_this = actual_rounds.len() - 1 - kept_rev.len() + pre_omitted;
+        let earlier_after_this = actual_rounds.len() - 1 - idx + pre_omitted;
         let fold_reserve = if earlier_after_this > 0 { 24 } else { 0 };
         let avail = remaining.saturating_sub(fold_reserve);
         if line.chars().count() <= avail {

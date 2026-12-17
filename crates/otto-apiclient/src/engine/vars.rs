@@ -129,9 +129,12 @@ pub(crate) fn enabled_kv(v: &Value) -> Vec<(String, String)> {
 }
 
 /// Reject overrides that could recursively expand a workspace secret.
+/// Checks both string values and the stringified form of non-string JSON values
+/// (`Array`/`Object`), since [`substitute_once_cow`] stringifies non-string
+/// values via `to_string()` and subsequent passes re-expand any `{{…}}` inside.
 pub fn check_override_vars(vars: &serde_json::Map<String, Value>) -> Result<(), String> {
     for (key, value) in vars {
-        if value.as_str().is_some_and(|value| value.contains("{{")) {
+        if value_to_string(value).contains("{{") {
             return Err(format!(
                 "vars override '{key}' must not contain '{{{{' (no nested substitution)"
             ));

@@ -340,7 +340,7 @@ fn interpolated_member(p: &Parsed, s: &StrLit, offset: usize) -> Option<(Spot, u
         .interpolations
         .iter()
         .find(|sp| sp.start < offset && offset <= sp.end)?;
-    let before = &p.text()[sp.start..offset];
+    let before = p.text().get(sp.start..offset)?;
     let head = before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
     let receiver = head
         .strip_suffix('.')?

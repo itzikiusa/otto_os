@@ -975,15 +975,19 @@ fn eval_call(name: &str, args: &[Ast], ctx: &Value) -> Result<Value, ExprError> 
         "int" => {
             arity(1)?;
             let n = coerce_f64(&argv[0]).ok_or_else(|| ExprError::Eval("int() bad arg".into()))?;
-            Ok(Value::Number((n.trunc() as i64).into()))
+            let t = n.trunc();
+            if !t.is_finite() || t < i64::MIN as f64 || t >= 9223372036854775808.0 {
+                return Err(ExprError::Eval("int() overflow".into()));
+            }
+            Ok(Value::Number((t as i64).into()))
         }
         "float" => {
             arity(1)?;
             let n =
                 coerce_f64(&argv[0]).ok_or_else(|| ExprError::Eval("float() bad arg".into()))?;
-            Ok(serde_json::Number::from_f64(n)
+            serde_json::Number::from_f64(n)
                 .map(Value::Number)
-                .unwrap_or(Value::Null))
+                .ok_or_else(|| ExprError::Eval("float() bad arg".into()))
         }
         "str" => {
             arity(1)?;
@@ -1008,11 +1012,11 @@ fn as_f64(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 
-/// Coerce numbers and numeric strings to f64 (for `int()`/`float()`).
+/// Coerce finite numbers and numeric strings to f64 (for `int()`/`float()`).
 fn coerce_f64(v: &Value) -> Option<f64> {
     match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         _ => None,
     }
@@ -1251,5 +1255,25 @@ mod tests {
         let bad = inspect_bool("steps.review.passed ==", &ctx);
         assert!(!bad.met);
         assert!(bad.paths.is_empty());
+    }
+
+    #[test]
+    fn int_and_float_reject_nan_inf_and_overflow() {
+        for expr in [
+            r#"int("NaN")"#,
+            r#"int("inf")"#,
+            r#"int("-inf")"#,
+            r#"int("1e30")"#,
+            r#"float("NaN")"#,
+            r#"float("inf")"#,
+            r#"float("-infinity")"#,
+        ] {
+            assert!(
+                eval(expr, &json!({})).is_err(),
+                "{expr} must return Eval error instead of silent 0/i64::MAX/null"
+            );
+        }
+        assert_eq!(eval(r#"int("42.9")"#, &json!({})).unwrap(), json!(42));
+        assert_eq!(eval(r#"float("3.5")"#, &json!({})).unwrap(), json!(3.5));
     }
 }

@@ -24,18 +24,38 @@ fn live() -> &'static StdMutex<HashMap<Id, LiveRun>> {
     LIVE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+struct LiveRunGuard(Option<Id>);
+
+impl LiveRunGuard {
+    fn new(id: Id) -> Self {
+        Self(Some(id))
+    }
+
+    fn release(&mut self) {
+        if let Some(id) = self.0.take() {
+            live().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
+    }
+}
+
+impl Drop for LiveRunGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Progress channel for an in-flight run (`None` once finished or unknown).
 pub fn subscribe(run_id: &Id) -> Option<watch::Receiver<usize>> {
     live()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(run_id)
         .map(|r| r.progress.subscribe())
 }
 
 /// Ask an in-flight run to stop before its next step.
 pub fn cancel_run(run_id: &Id) {
-    if let Some(live) = live().lock().unwrap().get(run_id) {
+    if let Some(live) = live().lock().unwrap_or_else(|e| e.into_inner()).get(run_id) {
         let _ = live.cancel.send(true);
     }
 }
@@ -194,9 +214,11 @@ pub async fn start_run(
     let (progress, _) = watch::channel(0usize);
     live()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(run.id.clone(), LiveRun { cancel, progress });
+    let mut live_guard = LiveRunGuard::new(run.id.clone());
     let task = async move {
+        let _live_guard_anchor = &live_guard;
         let ctx = ctx.as_ref();
         let rows = if options.dataset.is_empty() {
             vec![serde_json::Map::new()]
@@ -257,7 +279,11 @@ pub async fn start_run(
                 if !failed {
                     steps_passed += 1;
                 }
-                if let Some(live) = live().lock().unwrap().get(&run.id) {
+                if let Some(live) = live()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&run.id)
+                {
                     live.progress.send_replace(steps_done);
                 }
                 publish_progress(ctx, &run, steps_done);
@@ -306,7 +332,7 @@ pub async fn start_run(
         {
             invalidate_storage_gauge(&wid);
         }
-        live().lock().unwrap().remove(&run.id);
+        live_guard.release();
         publish_progress(ctx, &run, steps_done);
     };
     Ok((initial, Box::pin(task)))
@@ -866,7 +892,7 @@ mod tests {
             .unwrap();
 
         let ops_before = pool.op_count();
-        let (run, _task) = start_run(
+        let (run, task) = start_run(
             ctx,
             automation,
             StartApiAutomationRunReq::default(),
@@ -877,7 +903,13 @@ mod tests {
         .await
         .unwrap();
         let ops_after = pool.op_count() - ops_before;
+        assert!(subscribe(&run.id).is_some(), "live while task exists");
         cancel_run(&run.id);
+        drop(task);
+        assert!(
+            subscribe(&run.id).is_none(),
+            "dropping unpolled task must clean up static LIVE map"
+        );
         let xpcs = secrets.0.load(Ordering::SeqCst);
         assert_eq!(
             xpcs, 0,

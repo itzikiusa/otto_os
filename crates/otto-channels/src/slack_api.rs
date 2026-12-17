@@ -950,6 +950,9 @@ pub fn parse_when(s: &str, now: DateTime<Utc>) -> Result<String, String> {
     };
     if let Some(unit) = s.chars().last().filter(|c| "mhdw".contains(*c)) {
         let n: i64 = s[..s.len() - 1].trim().parse().map_err(|_| bad())?;
+        if n < 0 {
+            return Err(bad());
+        }
         let mins = n.saturating_mul(match unit {
             'm' => 1,
             'h' => 60,

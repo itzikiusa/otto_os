@@ -183,6 +183,20 @@ fn check_override_vars_rejects_braces() {
         check_override_vars(&vars).unwrap_err(),
         "vars override 'base_url' must not contain '{{' (no nested substitution)"
     );
+    // Non-string JSON values (arrays/objects) are stringified during substitution
+    // and would otherwise re-expand workspace secrets on subsequent passes.
+    let mut nested = serde_json::Map::new();
+    nested.insert("arr".into(), json!(["{{api_token}}"]));
+    assert!(
+        check_override_vars(&nested).is_err(),
+        "array override containing '{{{{' must be rejected"
+    );
+    let mut obj = serde_json::Map::new();
+    obj.insert("obj".into(), json!({"k": "{{api_token}}"}));
+    assert!(
+        check_override_vars(&obj).is_err(),
+        "object override containing '{{{{' must be rejected"
+    );
 }
 
 #[test]

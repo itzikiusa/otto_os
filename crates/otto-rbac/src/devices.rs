@@ -81,6 +81,19 @@ fn store_grace(pairing_id: Id, entry: GraceEntry) {
     map.insert(pairing_id, entry);
 }
 
+/// Constant-time byte equality for secret hashes.
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 fn lookup_grace(pairing_id: &str, poll_secret_hash: &str) -> Option<(Id, PollOutcome)> {
     let mut map = grace_cache().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
@@ -89,7 +102,7 @@ fn lookup_grace(pairing_id: &str, poll_secret_hash: &str) -> Option<(Id, PollOut
         map.remove(pairing_id);
         return None;
     }
-    (entry.poll_secret_hash == poll_secret_hash)
+    ct_eq_str(&entry.poll_secret_hash, poll_secret_hash)
         .then(|| (entry.device_id.clone(), entry.outcome.clone()))
 }
 
@@ -996,5 +1009,26 @@ mod tests {
             panic!("expected grace recovery after expires_at boundary");
         };
         assert_eq!(retry_token, token);
+    }
+
+    #[test]
+    fn grace_lookup_matches_secret_hash_in_constant_time() {
+        assert!(ct_eq_str("abcdef0123456789", "abcdef0123456789"));
+        assert!(!ct_eq_str("abcdef0123456789", "abcdef0123456788"));
+        assert!(!ct_eq_str("short", "longer"));
+        let id = Id::from("pair-ct-test".to_string());
+        store_grace(
+            id.clone(),
+            GraceEntry {
+                poll_secret_hash: "expected-hash".into(),
+                token_hash: "tok-hash".into(),
+                device_id: Id::from("dev-ct".to_string()),
+                expires_at: Instant::now() + std::time::Duration::from_secs(30),
+                outcome: PollOutcome::Denied,
+            },
+        );
+        assert!(lookup_grace("pair-ct-test", "wrong-hash").is_none());
+        assert!(lookup_grace("pair-ct-test", "expected-hash").is_some());
+        evict_grace_by_device_id("dev-ct");
     }
 }

@@ -734,3 +734,59 @@ async fn a_post_that_posts_the_status_message_says_it_moved() {
     assert!(thread.post("needs you").await, "the status message moved");
     assert!(!thread.post("again").await, "nothing pending");
 }
+
+#[test]
+fn budget_goal_block_does_not_reserve_fold_for_oldest_round_after_skipping_newer_ones() {
+    use otto_core::workflows::{CriterionPoint, GoalCriterion, GoalProgress};
+    let mut criteria = vec![GoalCriterion {
+        id: "c1".into(),
+        step_name: "score".into(),
+        text: "score >= 80".into(),
+        met: Some(true),
+        history: vec![CriterionPoint {
+            iteration: 1,
+            met: true,
+            value: Some(80.0),
+        }],
+        ..Default::default()
+    }];
+    for i in 1..=8 {
+        criteria.push(GoalCriterion {
+            id: format!("m{i}"),
+            step_name: format!("verify_stage_{i}"),
+            text: format!("metric_{i} >= 100"),
+            met: Some(false),
+            history: vec![CriterionPoint {
+                iteration: 2,
+                met: false,
+                value: Some((i * 10) as f64),
+            }],
+            ..Default::default()
+        });
+    }
+    let goal = GoalProgress {
+        iteration: 2,
+        max_iterations: 5,
+        criteria_met: 1,
+        criteria_total: 9,
+        verdict: None,
+        criteria,
+        ..Default::default()
+    };
+    let goal_line = crate::goal_progress::chat_goal_line_for(&goal, true).unwrap();
+    let rounds = crate::goal_progress::chat_round_lines(&goal);
+    assert_eq!(rounds.len(), 2, "expected 2 round lines: {rounds:?}");
+    let r1_len = rounds[0].chars().count();
+    let r2_len = rounds[1].chars().count();
+    assert!(
+        r2_len > r1_len + 30,
+        "round 2 ({r2_len}) must be much longer than round 1 ({r1_len}): {rounds:?}"
+    );
+    // Budget fits goal_line + round 1 cleanly, but NOT round 2, and NOT round 1 + 24-char fold reserve.
+    let max_chars = goal_line.chars().count() + 1 + r1_len + 5;
+    let out = budget_goal_block(&goal, true, max_chars);
+    assert!(
+        out.iter().any(|l| l == &rounds[0]),
+        "oldest round must fit whole without reserving 24 chars for non-existent earlier rounds: {out:?}"
+    );
+}

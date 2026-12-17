@@ -408,11 +408,18 @@ pub fn parse_all(text: &[u8], steps: Vec<StepInfo>, conclusion: Option<&str>) ->
 /// GitHub's bytes made what the cache keeps: the BOM dropped, CRLF made LF.
 /// Whole lines of `buf` are handed to `each`; the unfinished rest stays.
 fn take_lines(buf: &mut Vec<u8>, first: &mut bool, mut each: impl FnMut(&[u8], bool)) {
-    if *first && buf.len() >= 3 {
-        if buf.starts_with(b"\xEF\xBB\xBF") {
-            buf.drain(..3);
+    if *first && !buf.is_empty() {
+        const BOM: &[u8] = b"\xEF\xBB\xBF";
+        if buf.len() >= BOM.len() {
+            if buf.starts_with(BOM) {
+                buf.drain(..BOM.len());
+            }
+            *first = false;
+        } else if !BOM.starts_with(buf) {
+            // Short leading bytes like "\n" or "x\n" cannot be a BOM prefix;
+            // clear `first` now so a BOM on a later line is never stripped.
+            *first = false;
         }
-        *first = false;
     }
     let mut used = 0;
     while let Some(i) = buf[used..].iter().position(|&b| b == b'\n') {
