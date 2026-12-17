@@ -588,8 +588,13 @@ impl CanvasRepo {
         created_by: Option<&Id>,
         throttle_secs: Option<i64>,
     ) -> Result<Option<Id>> {
-        if let Some(window) = throttle_secs {
-            let cutoff = fmt(Utc::now() - chrono::Duration::seconds(window));
+        if let Some(window) = throttle_secs.filter(|w| *w > 0) {
+            const MAX_THROTTLE_SECS: i64 = 60 * 60 * 24 * 365 * 100;
+            let clamped = window.min(MAX_THROTTLE_SECS);
+            let cutoff_dt = chrono::Duration::try_seconds(clamped)
+                .and_then(|d| Utc::now().checked_sub_signed(d))
+                .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC);
+            let cutoff = fmt(cutoff_dt);
             let recent: Option<String> = sqlx::query_scalar(
                 "SELECT id FROM canvas_scene_versions
                  WHERE scene_id = ? AND origin = ? AND created_at > ? LIMIT 1",
@@ -2042,5 +2047,33 @@ mod tests {
                 .await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_handles_extreme_and_negative_throttle_without_panicking() {
+        let pool = mem_pool().await;
+        let repo = CanvasRepo::new(pool);
+        let scene = repo
+            .create(NewScene {
+                workspace_id: "w1".into(),
+                story_id: None,
+                title: "S".into(),
+                doc_json: "{}".into(),
+                provider: "claude".into(),
+                section: None,
+                created_by: "u1".into(),
+            })
+            .await
+            .unwrap();
+        let v1 = repo
+            .snapshot(&scene.id, "user", None, Some(-10))
+            .await
+            .unwrap();
+        assert!(v1.is_some());
+        let v2 = repo
+            .snapshot(&scene.id, "user", None, Some(i64::MAX))
+            .await
+            .unwrap();
+        assert!(v2.is_none(), "huge throttle window covers recent snapshot");
     }
 }

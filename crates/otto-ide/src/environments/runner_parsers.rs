@@ -236,14 +236,16 @@ impl IncrementalTestTracker {
             if let Some((num_s, tail)) = after.split_once('%') {
                 if tail.contains("of statements") {
                     if let Ok(pct) = num_s.trim().parse::<f64>() {
-                        if !self.go_has_total {
-                            self.go_cov_sum += pct;
-                            self.go_cov_count += 1;
-                            let avg = round_pct(self.go_cov_sum / (self.go_cov_count as f64));
-                            self.coverage_pct = Some(avg);
-                            self.coverage_summary = Some(format!("{avg:.1}% statements"));
+                        if pct.is_finite() {
+                            if !self.go_has_total {
+                                self.go_cov_sum += pct;
+                                self.go_cov_count += 1;
+                                let avg = round_pct(self.go_cov_sum / (self.go_cov_count as f64));
+                                self.coverage_pct = Some(avg);
+                                self.coverage_summary = Some(format!("{avg:.1}% statements"));
+                            }
+                            return;
                         }
-                        return;
                     }
                 }
             }
@@ -264,9 +266,11 @@ impl IncrementalTestTracker {
             if let Some(stmt_col) = cols.next() {
                 let cleaned = stmt_col.trim().trim_end_matches('%').trim();
                 if let Ok(pct) = cleaned.parse::<f64>() {
-                    let r = round_pct(pct);
-                    self.coverage_pct = Some(r);
-                    self.coverage_summary = Some(format!("{r:.1}% statements"));
+                    if pct.is_finite() {
+                        let r = round_pct(pct);
+                        self.coverage_pct = Some(r);
+                        self.coverage_summary = Some(format!("{r:.1}% statements"));
+                    }
                 }
             }
         }
@@ -282,7 +286,9 @@ fn parse_last_percent_token(line: &str) -> Option<f64> {
         let cleaned = tok.trim_matches(|c: char| c == '|' || c == ',' || c == ')');
         if let Some(num) = cleaned.strip_suffix('%') {
             if let Ok(v) = num.trim().parse::<f64>() {
-                return Some(v);
+                if v.is_finite() {
+                    return Some(v);
+                }
             }
         }
     }
@@ -1043,5 +1049,27 @@ mod tests {
         );
         assert_eq!(vt_pct, Some(85.2));
         assert_eq!(vt_sum.as_deref(), Some("85.2% statements"));
+    }
+
+    #[test]
+    fn coverage_parser_ignores_nan_and_infinite_values() {
+        let (go_pct, _) = parse_coverage_output(
+            IdeRunnerKind::GoTest,
+            &[
+                "ok  \texample.com/pkg1\t0.1s\tcoverage: NaN% of statements".into(),
+                "ok  \texample.com/pkg2\t0.1s\tcoverage: 80.0% of statements".into(),
+            ],
+        );
+        assert_eq!(go_pct, Some(80.0));
+
+        let (py_pct, _) =
+            parse_coverage_output(IdeRunnerKind::Pytest, &["TOTAL  10  0  NaN%".into()]);
+        assert_eq!(py_pct, None);
+
+        let (vt_pct, _) = parse_coverage_output(
+            IdeRunnerKind::Vitest,
+            &["All files | NaN | 0 | 0 | 0 |".into()],
+        );
+        assert_eq!(vt_pct, None);
     }
 }

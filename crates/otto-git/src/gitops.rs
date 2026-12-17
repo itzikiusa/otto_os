@@ -196,7 +196,12 @@ impl LocalGit {
             return Err(Error::Conflict(format!("branch {branch} already exists")));
         }
         let path = sibling_worktree_path(self.path(), branch);
-        if tokio::fs::try_exists(&path).await.unwrap_or(true) {
+        let path_occupied = match tokio::fs::symlink_metadata(&path).await {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        if path_occupied {
             return Err(Error::Conflict(format!(
                 "{} already exists",
                 path.display()

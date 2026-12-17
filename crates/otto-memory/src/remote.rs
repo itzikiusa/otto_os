@@ -60,6 +60,7 @@ impl RemoteClient {
     }
 
     fn url(&self, ws: &str, suffix: &str) -> String {
+        let ws = encode_path_segment(ws);
         format!("{}/api/v1/workspaces/{ws}/{suffix}", self.base)
     }
 
@@ -114,6 +115,7 @@ impl RemoteClient {
     }
 
     pub async fn get(&self, ws: &str, id: &str) -> Result<Memory> {
+        let id = encode_path_segment(id);
         self.get_json(self.url(ws, &format!("memories/{id}"))).await
     }
 
@@ -149,6 +151,7 @@ impl RemoteClient {
     }
 
     pub async fn update(&self, ws: &str, id: &str, p: &MemoryPatch) -> Result<Memory> {
+        let id = encode_path_segment(id);
         self.body_json(
             reqwest::Method::PATCH,
             self.url(ws, &format!("memories/{id}")),
@@ -158,6 +161,7 @@ impl RemoteClient {
     }
 
     pub async fn forget(&self, ws: &str, id: &str) -> Result<()> {
+        let id = encode_path_segment(id);
         let resp = self
             .http
             .delete(self.url(ws, &format!("memories/{id}")))
@@ -196,6 +200,7 @@ impl RemoteClient {
     }
 
     pub async fn links(&self, ws: &str, id: &str) -> Result<Vec<MemoryLink>> {
+        let id = encode_path_segment(id);
         self.get_json(self.url(ws, &format!("memories/{id}/links")))
             .await
     }
@@ -213,6 +218,7 @@ impl RemoteClient {
     }
 
     pub async fn set_state(&self, ws: &str, id: &str, state: &str) -> Result<Memory> {
+        let id = encode_path_segment(id);
         let body = SetStateReq {
             state: state.to_string(),
         };
@@ -225,11 +231,13 @@ impl RemoteClient {
     }
 
     pub async fn soft_forget(&self, ws: &str, id: &str) -> Result<ForgetResp> {
+        let id = encode_path_segment(id);
         self.post_empty_json(self.url(ws, &format!("memory/{id}/forget")))
             .await
     }
 
     pub async fn undo_forget_id(&self, ws: &str, id: &str, undo_token: &str) -> Result<Memory> {
+        let id = encode_path_segment(id);
         let body = UndoForgetReq {
             undo_token: undo_token.to_string(),
         };
@@ -247,6 +255,7 @@ impl RemoteClient {
     }
 
     pub async fn split(&self, ws: &str, id: &str, req: &SplitReq) -> Result<SplitResp> {
+        let id = encode_path_segment(id);
         self.body_json(
             reqwest::Method::POST,
             self.url(ws, &format!("memory/{id}/split")),
@@ -259,6 +268,19 @@ impl RemoteClient {
         self.body_json(reqwest::Method::POST, self.url(ws, "memory/import"), req)
             .await
     }
+}
+
+/// Percent-encode a URL path segment (RFC 3986 unreserved bytes kept).
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// A request that never got a response, named for what went wrong so a
@@ -326,6 +348,13 @@ mod tests {
         assert_eq!(
             c.url("w", "memories"),
             "http://host:7700/api/v1/workspaces/w/memories"
+        );
+        assert_eq!(
+            c.url(
+                "w/../admin?x=1#f",
+                &format!("memories/{}", encode_path_segment("a/b?c=2"))
+            ),
+            "http://host:7700/api/v1/workspaces/w%2F..%2Fadmin%3Fx%3D1%23f/memories/a%2Fb%3Fc%3D2"
         );
     }
 }

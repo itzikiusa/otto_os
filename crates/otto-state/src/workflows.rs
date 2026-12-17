@@ -2591,8 +2591,12 @@ impl WorkflowsRepo {
     /// [`RUN_PRUNE_BATCH`]-row transactions. Goal workflows left with no run
     /// (and created before the cutoff) are deleted in the same pass.
     pub async fn prune_runs(&self, keep: i64, older_than_days: i64) -> Result<PrunedRuns> {
+        const MAX_PRUNE_DAYS: i64 = 36_500;
         let keep = keep.max(1);
-        let cutoff = fmt(Utc::now() - chrono::Duration::days(older_than_days.max(1)));
+        let days = older_than_days.clamp(1, MAX_PRUNE_DAYS);
+        let cutoff = fmt(chrono::Duration::try_days(days)
+            .and_then(|d| Utc::now().checked_sub_signed(d))
+            .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC));
         let scan = format!(
             "SELECT id FROM (
                  SELECT r.id, r.started_at,
@@ -4472,5 +4476,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.as_deref(), Some(r1.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn prune_runs_clamps_extreme_older_than_days_without_panicking() {
+        let pool = mem_pool().await;
+        let repo = WorkflowsRepo::new(pool);
+        let pruned = repo.prune_runs(1, i64::MAX).await.unwrap();
+        assert!(pruned.run_ids.is_empty());
+        let pruned_min = repo.prune_runs(1, i64::MIN).await.unwrap();
+        assert!(pruned_min.run_ids.is_empty());
     }
 }

@@ -169,6 +169,7 @@ async fn discover_docker_testcontainers() -> Vec<VerifiedEphemeralEntry> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -197,6 +198,7 @@ async fn discover_docker_testcontainers() -> Vec<VerifiedEphemeralEntry> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -403,6 +405,7 @@ async fn discover_child_miniredis(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -474,6 +477,7 @@ async fn collect_process_tree_pids(seeds: &[u32]) -> Vec<u32> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .output(),
         )
         .await

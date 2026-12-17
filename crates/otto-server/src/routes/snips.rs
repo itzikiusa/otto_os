@@ -383,6 +383,7 @@ async fn copy_png_to_clipboard(ctx: &ServerCtx, png: &Path) -> bool {
         .arg("-e")
         .arg(script)
         .arg(png)
+        .kill_on_drop(true)
         .output();
     match tokio::time::timeout(Duration::from_secs(10), run).await {
         Ok(Ok(out)) if out.status.success() => true,
@@ -429,19 +430,31 @@ async fn run_capture(out: &Path) -> Result<CaptureOutcome, Error> {
         // Test seam: `sh -c "$CMD" sh <out>` — the script sees the target as $1.
         Ok(script) => {
             let mut c = tokio::process::Command::new("/bin/sh");
-            c.arg("-c").arg(script).arg("sh").arg(out);
+            c.arg("-c")
+                .arg(script)
+                .arg("sh")
+                .arg(out)
+                .kill_on_drop(true);
             c
         }
         Err(_) => {
             let mut c = tokio::process::Command::new("/usr/sbin/screencapture");
-            c.arg("-i").arg("-t").arg("png").arg(out);
+            c.arg("-i").arg("-t").arg("png").arg(out).kill_on_drop(true);
             c
         }
     };
-    let output = tokio::time::timeout(Duration::from_secs(CAPTURE_TIMEOUT_SECS), cmd.output())
-        .await
-        .map_err(|_| Error::Internal("screen capture timed out".into()))?
-        .map_err(|e| Error::Internal(format!("launch screen capture: {e}")))?;
+    let output =
+        match tokio::time::timeout(Duration::from_secs(CAPTURE_TIMEOUT_SECS), cmd.output()).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_file(out).await;
+                return Err(Error::Internal(format!("launch screen capture: {e}")));
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(out).await;
+                return Err(Error::Internal("screen capture timed out".into()));
+            }
+        };
 
     let bytes = tokio::fs::read(out).await.unwrap_or_default();
     let _ = tokio::fs::remove_file(out).await;
@@ -715,5 +728,35 @@ mod tests {
         assert!(!valid_id("a b"));
         assert!(!valid_id("short"));
         assert!(!valid_id(&"x".repeat(65)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_command_with_kill_on_drop_terminates_when_timed_out() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg("sleep 30").kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap().to_string();
+        let timed_out = tokio::time::timeout(Duration::from_millis(30), child.wait())
+            .await
+            .is_err();
+        assert!(timed_out);
+        drop(child);
+        let mut gone = false;
+        for _ in 0..40 {
+            let alive = tokio::process::Command::new("/bin/kill")
+                .args(["-0", &pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            if !alive {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(gone, "timed-out child (pid {pid}) must be killed on drop");
     }
 }

@@ -1871,7 +1871,10 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
         // A CONFIG GET pattern that can match a credential parameter is not a read.
         "CONFIG" => match sub.as_deref() {
             Some("GET") => parts[2..].iter().all(|p| {
-                let p = String::from_utf8_lossy(p).to_ascii_lowercase();
+                let Ok(s) = std::str::from_utf8(p) else {
+                    return false;
+                };
+                let p = s.to_ascii_lowercase();
                 !p.contains(['[', '\\'])
                     && !REDIS_SECRET_CONFIGS
                         .iter()
@@ -1955,15 +1958,31 @@ const REDIS_SECRET_CONFIGS: &[&str] = &[
 ];
 
 /// Redis-style glob match for `*` and `?` (callers refuse `[` and `\\`).
+/// Uses iterative two-pointer backtracking (`O(|pattern| * |name|)` worst-case)
+/// so repeated stars like `****************x` never trigger exponential CPU DoS.
 fn glob_matches(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.first() {
-        None => name.is_empty(),
-        Some(b'*') => (0..=name.len()).any(|i| glob_matches(&pattern[1..], &name[i..])),
-        Some(&c) => {
-            name.first().is_some_and(|&n| c == b'?' || c == n)
-                && glob_matches(&pattern[1..], &name[1..])
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let (mut star_pi, mut star_ni) = (None, 0usize);
+    while ni < name.len() {
+        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == name[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ni = ni;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ni += 1;
+            ni = star_ni;
+        } else {
+            return false;
         }
     }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 /// Pure single-word read-only Redis verbs (native Redis through 8.0 + Redis Stack modules).
@@ -2883,5 +2902,35 @@ mod perf_tests {
         ]);
         assert_eq!((ty.as_str(), ttl, enc), ("string", 30, None));
         assert_eq!(decode_key_header(Vec::new()).0, "unknown");
+    }
+
+    #[test]
+    fn config_get_glob_avoids_exponential_backtracking_and_rejects_non_utf8() {
+        let evil = format!("{}x", "*".repeat(24));
+        let t0 = std::time::Instant::now();
+        assert!(!glob_matches(evil.as_bytes(), b"tls-client-key-file-pass"));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "glob_matches took {:?}",
+            t0.elapsed()
+        );
+        assert!(glob_matches(b"tls*pass", b"tls-client-key-file-pass"));
+        assert!(glob_matches(b"require?ass", b"requirepass"));
+        assert!(!glob_matches(b"maxmemory", b"requirepass"));
+        assert!(command_is_read_only(&[
+            b"CONFIG".to_vec(),
+            b"GET".to_vec(),
+            b"maxmemory".to_vec()
+        ]));
+        assert!(!command_is_read_only(&[
+            b"CONFIG".to_vec(),
+            b"GET".to_vec(),
+            b"require*".to_vec()
+        ]));
+        assert!(!command_is_read_only(&[
+            b"CONFIG".to_vec(),
+            b"GET".to_vec(),
+            vec![0xff, 0xfe]
+        ]));
     }
 }
