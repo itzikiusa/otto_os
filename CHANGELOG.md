@@ -7,6 +7,12 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.3
 
+#### 0.8.3-rc.2
+
+- **MCP Code Mode** lets new sessions discover tools on demand and combine calls in a bounded program. Enable it under MCP → Tools → Tool access. Classic mode remains the default, and existing sessions keep their original mode.
+- **Find a tool by task** accepts everyday wording, abbreviations and typos. Separate alternatives with `|` to find several switches at once. You can locate disabled tools without changing access.
+- **Permissions and UI control** stay with you. Choose individual REST operations and approve each request in Activity. Agents need your consent to control the window, and Stop ends that access for the session.
+
 #### 0.8.3-rc.1
 
 - **End-to-end performance overhaul (5 full iterations across Rust and UI):** 313 verified optimization groups (171 Rust + 142 UI) eliminating SQLite N+1 query loops with chunked batching and partial indexes, replacing quadratic $O(N^2)$ scans with $O(N)$ maps/heaps, introducing zero-allocation ASCII case-insensitive and streaming UTF-8 helpers, hoisting `Intl` formatters and `RegExp` caches, migrating immutable UI arrays to `$state.raw`, and tightening startup readiness so the UI waits cleanly for the daemon without premature error banners.
