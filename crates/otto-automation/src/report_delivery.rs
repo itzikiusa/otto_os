@@ -131,16 +131,28 @@ pub fn augment_report_prompt(base: &str, out_path: &str) -> String {
     )
 }
 
-/// Write the report file, creating parent directories.
+/// Write the report file atomically (sibling temp file + rename), creating
+/// parent directories.
 pub async fn write_report(abs: &std::path::Path, report: &str) -> Result<()> {
     if let Some(parent) = abs.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| Error::Internal(format!("create report dir: {e}")))?;
     }
-    tokio::fs::write(abs, report)
-        .await
-        .map_err(|e| Error::Internal(format!("write report: {e}")))
+    let file_name = abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("report.md");
+    let tmp = abs.with_file_name(format!(".{file_name}.{}.tmp", otto_core::new_id()));
+    if let Err(e) = tokio::fs::write(&tmp, report).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(Error::Internal(format!("write report: {e}")));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, abs).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(Error::Internal(format!("publish report: {e}")));
+    }
+    Ok(())
 }
 
 /// Deliver a report to a `{type: none|slack|telegram|email|webhook, …}`
@@ -397,5 +409,21 @@ mod tests {
         }
         assert!(report_hash_matches(&report_hash("x  y"), "x y"));
         assert!(!report_hash_matches("s1:b94d27b9934d3e09", "hello world"));
+    }
+
+    #[tokio::test]
+    async fn write_report_publishes_atomically_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("report.md");
+        super::write_report(&path, "# v1\n").await.unwrap();
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "# v1\n");
+        super::write_report(&path, "# v2\n").await.unwrap();
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "# v2\n");
+        let mut rd = tokio::fs::read_dir(path.parent().unwrap()).await.unwrap();
+        let mut entries = Vec::new();
+        while let Some(entry) = rd.next_entry().await.unwrap() {
+            entries.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(entries, vec!["report.md"]);
     }
 }

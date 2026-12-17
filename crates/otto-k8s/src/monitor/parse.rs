@@ -122,6 +122,30 @@ pub fn parse_prometheus(text: &str, include: &[String], exclude: &[String], cap:
     p
 }
 
+/// Find the byte index of the closing `}` of a Prometheus label list,
+/// ignoring `}` characters inside double-quoted label values (handling `\"`
+/// and `\\` escapes).
+fn find_labels_close(body: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, b) in body.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b'}' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 fn parse_prometheus_all(
     text: &str,
     include: &[String],
@@ -151,7 +175,7 @@ fn parse_prometheus_all(
             continue;
         }
         let (labels, tail) = if let Some(body) = rest.strip_prefix('{') {
-            match body.find('}') {
+            match find_labels_close(body) {
                 Some(end) => match parse_labels(&body[..end]) {
                     Some(l) => (l, &body[end + 1..]),
                     None => {
@@ -349,7 +373,7 @@ fn split_num_suffix(s: &str) -> Option<(f64, String)> {
 /// binary multiples whether spelled `MB` or `MiB` (the Go runtime prints
 /// `"27 MB"` for 27·2²⁰); durations accept `1h2m3s`, `250ms`, bare seconds.
 pub fn parse_unit(raw: &Value, unit: &Unit) -> Option<f64> {
-    match unit {
+    let val = match unit {
         Unit::Number | Unit::Bytes => match raw {
             Value::Number(n) => n.as_f64(),
             Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
@@ -382,7 +406,8 @@ pub fn parse_unit(raw: &Value, unit: &Unit) -> Option<f64> {
             Value::String(s) => parse_duration_secs(s),
             _ => None,
         },
-    }
+    };
+    val.filter(|v| v.is_finite())
 }
 
 fn parse_duration_secs(s: &str) -> Option<f64> {
@@ -759,5 +784,42 @@ nan_metric NaN
             .samples
             .iter()
             .any(|s| s.metric == "up" && s.value == 1.0));
+    }
+
+    #[test]
+    fn prometheus_labels_with_braces_in_quoted_values_parse_cleanly() {
+        let body = "http_requests_total{uri=\"/api/v1/users/{id}\",status=\"200\"} 42\n\
+                    http_requests_total{msg=\"escaped \\\"}\\\" brace\",status=\"500\"} 3\n";
+        let p = parse_prometheus(body, &[], &[], 100);
+        assert_eq!(p.parse_errors, 0);
+        assert_eq!(p.samples.len(), 2);
+        assert_eq!(p.samples[0].labels["uri"], "/api/v1/users/{id}");
+        assert_eq!(p.samples[0].value, 42.0);
+        assert_eq!(p.samples[1].labels["msg"], "escaped \"}\" brace");
+        assert_eq!(p.samples[1].value, 3.0);
+    }
+
+    #[test]
+    fn parse_unit_rejects_non_finite_values() {
+        assert_eq!(
+            parse_unit(&Value::String("NaN".into()), &Unit::Number),
+            None
+        );
+        assert_eq!(
+            parse_unit(&Value::String("inf%".into()), &Unit::Percent),
+            None
+        );
+        assert_eq!(
+            parse_unit(&Value::String("-inf".into()), &Unit::DurationHuman),
+            None
+        );
+        assert_eq!(
+            parse_unit(&Value::String("1e308GiB".into()), &Unit::BytesHuman),
+            None
+        );
+        assert_eq!(
+            parse_unit(&Value::String("42.5%".into()), &Unit::Percent),
+            Some(42.5)
+        );
     }
 }

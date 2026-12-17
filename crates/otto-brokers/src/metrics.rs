@@ -142,12 +142,9 @@ fn parse_prometheus_with_filter(text: &str, keep: impl Fn(&str) -> bool) -> Vec<
         let Some(tok) = rest.split_whitespace().next() else {
             continue;
         };
-        let value = match tok {
-            "NaN" | "+Inf" | "-Inf" => continue,
-            _ => match tok.parse::<f64>() {
-                Ok(v) => v,
-                Err(_) => continue,
-            },
+        let value = match tok.parse::<f64>() {
+            Ok(v) if v.is_finite() => v,
+            _ => continue,
         };
         let (name, labels) = head;
         out.push(Sample {
@@ -162,12 +159,35 @@ fn parse_prometheus_with_filter(text: &str, keep: impl Fn(&str) -> bool) -> Vec<
 /// A metric name plus its parsed labels.
 type MetricHead = (String, BTreeMap<String, String>);
 
+/// Find the byte index of the closing `}` of a Prometheus label list,
+/// ignoring `}` inside double-quoted label values (handling `\"` / `\\`).
+fn find_labels_close(s: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, b) in s.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b'}' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 /// Split `name{labels}` (or bare `name`) from the value portion.
 /// Returns `((name, labels), value_str)`.
 fn split_metric(line: &str) -> Option<(MetricHead, &str)> {
     if let Some(open) = line.find('{') {
         let name = line[..open].trim().to_string();
-        let close = line[open + 1..].find('}')? + open + 1;
+        let close = find_labels_close(&line[open + 1..])? + open + 1;
         let labels = parse_labels(&line[open + 1..close]);
         let rest = line[close + 1..].trim();
         Some(((name, labels), rest))
@@ -181,12 +201,53 @@ fn split_metric(line: &str) -> Option<(MetricHead, &str)> {
 
 fn parse_labels(s: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    // Simple key="value" splitter; values may contain commas/escapes rarely —
-    // good enough for the curated metrics we read.
-    for part in s.split("\",") {
-        let part = part.trim().trim_end_matches('"');
-        if let Some((k, v)) = part.split_once("=\"") {
-            map.insert(k.trim().to_string(), v.to_string());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ',') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let k_start = i;
+        while i < chars.len() && chars[i] != '=' && chars[i] != ',' {
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] != '=' {
+            break;
+        }
+        let key: String = chars[k_start..i].iter().collect();
+        let key = key.trim().to_string();
+        i += 1; // '='
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] != '"' {
+            break;
+        }
+        i += 1; // opening '"'
+        let mut val = String::new();
+        while i < chars.len() {
+            match chars[i] {
+                '\\' => {
+                    i += 1;
+                    match chars.get(i) {
+                        Some('n') => val.push('\n'),
+                        Some(c) => val.push(*c),
+                        None => break,
+                    }
+                }
+                '"' => {
+                    i += 1;
+                    break;
+                }
+                c => val.push(c),
+            }
+            i += 1;
+        }
+        if !key.is_empty() {
+            map.insert(key, val);
         }
     }
     map
@@ -730,5 +791,21 @@ mod tests {
             .unwrap();
         let err = read_capped_body(resp, 64).await.unwrap_err();
         assert!(matches!(err, Error::Upstream(ref m) if m.contains("exceeded 64 bytes")));
+    }
+
+    #[test]
+    fn prometheus_parser_skips_all_non_finite_and_handles_quoted_braces() {
+        let body = "\
+broker_metric{instance=\"b1\",desc=\"a{b}c\",quote=\"x\\\",y=\\\"z\"} 12.5\n\
+broker_metric{instance=\"b2\"} nan\n\
+broker_metric{instance=\"b3\"} inf\n\
+broker_metric{instance=\"b4\"} -inf\n\
+broker_metric{instance=\"b5\"} 1e500\n";
+        let samples = parse_prometheus_with_filter(body, |_| true);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].value, 12.5);
+        assert_eq!(samples[0].labels["instance"], "b1");
+        assert_eq!(samples[0].labels["desc"], "a{b}c");
+        assert_eq!(samples[0].labels["quote"], "x\",y=\"z");
     }
 }

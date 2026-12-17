@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{Duration as ChronoDuration, Utc};
+#[cfg(test)]
+use chrono::Duration as ChronoDuration;
+use chrono::Utc;
 use otto_core::domain::{
     Autonomy, ImprovementEdit, ImprovementEditKind, ImprovementEditStatus, ImprovementRunStatus,
     ImprovementTarget, ImprovementTrigger,
@@ -143,7 +145,10 @@ impl ImprovementEngine {
         let mut cfg = effective_config(&ws.settings);
 
         // Gather recent sessions.
-        let since = fmt_ts(Utc::now() - ChronoDuration::hours(cfg.lookback_hours.max(1) as i64));
+        let since = fmt_ts(crate::config::lookback_since(
+            cfg.lookback_hours,
+            Utc::now(),
+        ));
         let sessions = self.sessions.list_active_since(ws_id, &since).await?;
 
         // Always advance the schedule, even on skip/fail, so a broken run

@@ -37,9 +37,27 @@ pub fn is_due(cfg: &SelfImprovementConfig, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// The next run timestamp = `now + cadence_minutes`.
+/// Upper bounds for scheduling/lookback durations so extreme user settings
+/// (`u32::MAX` hours ≈ 490,000 years, which exceeds `DateTime<Utc>::MIN_UTC`)
+/// never panic `chrono::Duration` arithmetic.
+const MAX_CADENCE_MINUTES: i64 = 60 * 24 * 365;
+const MAX_LOOKBACK_HOURS: i64 = 24 * 365 * 10;
+
+/// The next run timestamp = `now + cadence_minutes` (clamped safely).
 pub fn next_run(cfg: &SelfImprovementConfig, now: DateTime<Utc>) -> DateTime<Utc> {
-    now + Duration::minutes(cfg.cadence_minutes.max(1) as i64)
+    let mins = i64::from(cfg.cadence_minutes.max(1)).min(MAX_CADENCE_MINUTES);
+    let delta = Duration::try_minutes(mins).unwrap_or_else(|| Duration::minutes(60));
+    now.checked_add_signed(delta)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+/// Safe lookback cutoff timestamp (`now - lookback_hours`, clamped to
+/// `1..=MAX_LOOKBACK_HOURS` so extreme `u32` values never panic).
+pub fn lookback_since(lookback_hours: u32, now: DateTime<Utc>) -> DateTime<Utc> {
+    let hrs = i64::from(lookback_hours.max(1)).min(MAX_LOOKBACK_HOURS);
+    let delta = Duration::try_hours(hrs).unwrap_or_else(|| Duration::hours(24));
+    now.checked_sub_signed(delta)
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
 #[cfg(test)]
@@ -102,5 +120,22 @@ mod tests {
             .unwrap()
             .as_bool()
             .unwrap());
+    }
+
+    #[test]
+    fn extreme_lookback_and_cadence_do_not_panic() {
+        let now = t(12);
+        let since = lookback_since(u32::MAX, now);
+        assert_eq!(since, now - Duration::hours(MAX_LOOKBACK_HOURS));
+        assert_eq!(lookback_since(0, now), now - Duration::hours(1));
+
+        let cfg = SelfImprovementConfig {
+            cadence_minutes: u32::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            next_run(&cfg, now),
+            now + Duration::minutes(MAX_CADENCE_MINUTES)
+        );
     }
 }

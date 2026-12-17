@@ -184,8 +184,13 @@ fn list_marker(line: &str) -> Option<Marker> {
 fn split_cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let t = t.strip_prefix('|').unwrap_or(t);
-    let t = if t.ends_with('|') && !t.ends_with("\\|") {
-        &t[..t.len() - 1]
+    let t = if let Some(stripped) = t.strip_suffix('|') {
+        let trailing_slashes = stripped.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_slashes.is_multiple_of(2) {
+            stripped
+        } else {
+            t
+        }
     } else {
         t
     };
@@ -193,7 +198,11 @@ fn split_cells(line: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut chars = t.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek() == Some(&'|') {
+        if c == '\\' && chars.peek() == Some(&'\\') {
+            cur.push('\\');
+            cur.push('\\');
+            chars.next();
+        } else if c == '\\' && chars.peek() == Some(&'|') {
             cur.push('|');
             chars.next();
         } else if c == '|' {
@@ -742,7 +751,11 @@ fn parse_inline(c: &[char], marks: &[Mark], out: &mut Vec<Inl>, depth: usize) {
             if let Some((end, run)) = code_span(c, i) {
                 let mut code: String = c[i + run..end].iter().collect();
                 code = code.replace('\n', " ");
-                if code.len() > 2 && code.starts_with(' ') && code.ends_with(' ') {
+                if code.len() > 2
+                    && code.starts_with(' ')
+                    && code.ends_with(' ')
+                    && code.bytes().any(|b| b != b' ')
+                {
                     code = code[1..code.len() - 1].to_string();
                 }
                 flush(&mut buf, out);
@@ -945,5 +958,26 @@ mod link_scheme_tests {
             links,
             vec!["https://example.com", "mailto:a@b.c", "tel:123", "#top"]
         );
+    }
+
+    #[test]
+    fn code_span_of_only_spaces_preserves_length_per_commonmark() {
+        let spans = inlines("`   ` and ` a `");
+        assert_eq!(
+            spans,
+            vec![
+                Inl::Text("   ".into(), vec![Mark::Code]),
+                Inl::Text(" and ".into(), vec![]),
+                Inl::Text("a".into(), vec![Mark::Code]),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_cells_handles_escaped_backslashes_before_pipes() {
+        assert_eq!(split_cells(r"| a | b\\|"), vec!["a", r"b\\"]);
+        assert_eq!(split_cells(r"| a | b\\| c |"), vec!["a", r"b\\", "c"]);
+        assert_eq!(split_cells(r"| a | b\|c |"), vec!["a", "b|c"]);
+        assert_eq!(split_cells(r"| a | b\\\|c |"), vec!["a", r"b\\|c"]);
     }
 }
