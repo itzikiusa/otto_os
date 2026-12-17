@@ -75,7 +75,7 @@
 
   // ── groups ──
   let groupPrefix = $state(linkIsPrefix ? linkGroup : '');
-  let groups = $state<AwsLogGroup[] | null>(null);
+  let groups = $state.raw<AwsLogGroup[] | null>(null);
   let groupsToken = $state<string | null>(null);
   let groupsLoading = $state(false);
   let groupsError = $state('');

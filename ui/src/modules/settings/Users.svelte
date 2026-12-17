@@ -198,13 +198,11 @@
   let savedIn = $state<'roles' | 'grants' | null>(null);
   let savedTimer: ReturnType<typeof setTimeout> | undefined;
   function flashSaved(which: 'roles' | 'grants'): void {
-    savedIn = which;
-    // a11y-6-01: announced at the state edge (the visible tick is inserted
-    // with its text, which VoiceOver/WebKit doesn't read).
-    announce('Saved');
+    savedIn = which; announce('Saved'); // a11y-6-01: announced at the state edge
     clearTimeout(savedTimer);
-    savedTimer = setTimeout(() => (savedIn = null), 1800);
+    savedTimer = setTimeout(() => { savedTimer = undefined; savedIn = null; }, 1800);
   }
+  $effect(() => () => { clearTimeout(savedTimer); savedTimer = undefined; });
 
   /** The non-root users available to manage grants for. */
   const nonRootUsers = $derived(users.filter((u) => !u.is_root));

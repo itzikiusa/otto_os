@@ -82,6 +82,7 @@
   const trustedKernels = new Set<string>();
   let disposed = false;
   let viewToken = 0;
+  let kernelReqSeq = 0;
   let streamCtl: AbortController | null = null;
   let pendingSerializeTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingSerializeDoc: NotebookDoc | null = null;
@@ -130,10 +131,9 @@
 
   onDestroy(() => {
     flushPendingCommit();
-    disposed = true;
-    viewToken += 1;
-    runningAll = false;
+    disposed = true; viewToken += 1; kernelReqSeq += 1; runningAll = false;
     streamCtl?.abort();
+    if (nbScrollRaf) { cancelAnimationFrame(nbScrollRaf); nbScrollRaf = 0; }
   });
 
   function switchToRawText(): void {
@@ -162,8 +162,7 @@
     untrack(() => {
       if (p === effectPath) return;
       flushPendingCommit();
-      effectPath = p;
-      viewToken += 1;
+      effectPath = p; viewToken += 1; kernelReqSeq += 1;
       runningCellId = null;
       runningAll = false;
       liveRunId = null;
@@ -242,13 +241,14 @@
 
   async function refreshKernels(targetPath: string = path): Promise<void> {
     if (!ide.hasTarget) return;
+    const seq = ++kernelReqSeq;
     kernelsLoading = true;
     try {
       const resp = await api.post<IdeNotebookKernelsResp>('/ide/notebooks/kernels', {
         target: ide.target,
         notebook_path: targetPath,
       } satisfies IdeNotebookKernelsReq);
-      if (path !== targetPath) return;
+      if (disposed || seq !== kernelReqSeq || path !== targetPath) return;
       kernels = resp.kernels ?? [];
       accelerators = resp.accelerators ?? [];
       activeSessionId = resp.active_session_id ?? null;
@@ -259,7 +259,7 @@
     } catch {
       /* kernels optional while offline or SSH */
     } finally {
-      if (path === targetPath) kernelsLoading = false;
+      if (!disposed && seq === kernelReqSeq && path === targetPath) kernelsLoading = false;
     }
   }
 

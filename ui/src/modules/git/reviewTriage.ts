@@ -55,11 +55,19 @@ const SEV_RANK: Record<string, number> = { bug: 0, warn: 1, info: 2 };
  *  severity then line — the order the confirm shows them in. */
 export function groupByFile(cs: ReviewComment[]): { path: string | null; comments: ReviewComment[] }[] {
   const groups = new Map<string | null, ReviewComment[]>();
-  for (const c of cs) groups.set(c.path, [...(groups.get(c.path) ?? []), c]);
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i];
+    let bucket = groups.get(c.path);
+    if (!bucket) {
+      bucket = [];
+      groups.set(c.path, bucket);
+    }
+    bucket.push(c);
+  }
   return [...groups.entries()]
     .sort(([a], [b]) => (a === null ? 1 : b === null ? -1 : a.localeCompare(b)))
-    .map(([path, list]) => ({
-      path,
-      comments: [...list].sort((x, y) => (SEV_RANK[x.severity] ?? 3) - (SEV_RANK[y.severity] ?? 3) || (x.line ?? 0) - (y.line ?? 0)),
-    }));
+    .map(([path, list]) => {
+      list.sort((x, y) => (SEV_RANK[x.severity] ?? 3) - (SEV_RANK[y.severity] ?? 3) || (x.line ?? 0) - (y.line ?? 0));
+      return { path, comments: list };
+    });
 }

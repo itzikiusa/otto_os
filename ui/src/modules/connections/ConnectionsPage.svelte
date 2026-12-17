@@ -131,14 +131,20 @@
     ...brokers.clusters.map(fromCluster),
   ]);
   const labels = $derived(connectionLabels(allItems, row => row.kind === 'kafka' ? row.environment : row.destination || row.environment, 'suffix'));
-  const presentKinds = $derived(KIND_ORDER.filter((k) => allItems.some((i) => i.kind === k)));
   const hasQuery = $derived(q.trim().length > 0);
   let view = $state<LibraryView>('library');
   let order = $state<DirectoryOrder | null>(null);
   let recent = $state<string[]>([]);
   let sessionsOpen = $state(false);
   const openIds = $derived(sessions.open);
-  const sessionCount = $derived(allItems.filter(i => openIds.has(i.id)).length);
+  const itemIndex = $derived.by(() => {
+    const kindSet = new Set<string>(), byId = new Map<string, (typeof allItems)[number]>();
+    let openCount = 0;
+    for (const item of allItems) { kindSet.add(item.kind); byId.set(item.id, item); if (openIds.has(item.id)) openCount++; }
+    return { presentKinds: KIND_ORDER.filter((k) => kindSet.has(k)), sessionCount: openCount, byId };
+  });
+  const presentKinds = $derived(itemIndex.presentKinds);
+  const sessionCount = $derived(itemIndex.sessionCount);
   $effect(() => { if (!sessionCount) sessionsOpen = false; });
   const drafts = $derived(workbenchOpenState.draftIds());
   const currentId = $derived(workbenchOpenState.focusedId());
@@ -158,7 +164,9 @@
   });
   const groups = $derived(directoryGroups(results, connectionList.sections, view, narrowed, hasQuery, order));
   let collapsed = $state<string[]>([]);
-  const shown = $derived(groups.flatMap(g => g.label && collapsed.includes(g.key) ? [] : g.items));
+  const collapsedSet = $derived(new Set(collapsed));
+  const parentSectionIds = $derived(new Set(connectionList.sections.map((s) => s.parent_id).filter((id): id is string => Boolean(id))));
+  const shown = $derived(groups.flatMap(g => g.label && collapsedSet.has(g.key) ? [] : g.items));
   const positions = new Map<LibraryView, { order: DirectoryOrder | null; selected: string | null; top: number }>();
   function changeView(next: LibraryView): void {
     const body = library?.closest('.page-body');
@@ -184,7 +192,7 @@
   const workbench = untrack(() => workbenchOpenState.focusedId());
   let activeSearchId = $state<string | null>(prior?.workbench === workbench ? prior.id : workbench ?? prior?.id ?? null);
   let detailsId = $state<string | null>(null);
-  const details = $derived(allItems.find(item => item.id === detailsId));
+  const details = $derived(detailsId ? itemIndex.byId.get(detailsId) : undefined);
   $effect(() => { if (details?.conn) untrack(() => warmRowAccess(details?.conn)); });
   // Recent links carry a device-local visit ID. Resolve it again in this
   // account and workspace. Opening details must never start a connection.
@@ -689,7 +697,7 @@
                 <InboxFold label={g.label} count={g.items.length}>
                   {#snippet leading()}
                     {#if g.items.length}
-                      {@const folded = collapsed.includes(g.key)}
+                      {@const folded = collapsedSet.has(g.key)}
                       <button class="icon-btn fold-toggle" aria-expanded={!folded} title={folded ? 'Expand' : 'Collapse'} aria-label="{folded ? 'Expand' : 'Collapse'} {g.label}"
                         onclick={() => collapsed = folded ? collapsed.filter(key => key !== g.key) : [...collapsed, g.key]}>
                         <Icon name={folded ? 'chevronRight' : 'chevronDown'} size={14} />
@@ -701,8 +709,8 @@
                       <button class="icon-btn" aria-label="Section actions for {sec.name}" title="Section actions" onclick={(e) => sectionMenu(e, sec)}><Icon name="more" size={14} /></button>
                     {/if}
                   {/snippet}
-                  {#if sec && g.items.length === 0 && !connectionList.sections.some((s) => s.parent_id === sec.id)}<p class="conn-empty-sec">No connections in this section.</p>{/if}
-                  {#if !collapsed.includes(g.key)}{@render rows(g.items)}{/if}
+                  {#if sec && g.items.length === 0 && !parentSectionIds.has(sec.id)}<p class="conn-empty-sec">No connections in this section.</p>{/if}
+                  {#if !collapsedSet.has(g.key)}{@render rows(g.items)}{/if}
                 </InboxFold>
               {/if}
             {/each}

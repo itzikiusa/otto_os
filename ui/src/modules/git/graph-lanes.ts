@@ -167,15 +167,15 @@ export function layoutLanes(
    *  rather than clustering on one hue. Past PALETTE.length concurrent lanes
    *  there is nothing free left to pick, so fall back to plain round-robin. */
   function freshColor(exclude: number): number {
-    const inUse = new Set<number>();
+    let usedMask = 0;
     for (let i = 0; i < lanes.length; i++) {
       if (i === exclude || lanes[i] === null) continue;
       const c = laneColors[i];
-      if (c !== undefined) inUse.add(c);
+      if (c !== undefined) usedMask |= 1 << c;
     }
     for (let step = 0; step < PALETTE.length; step++) {
       const cand = (colorIdx + step) % PALETTE.length;
-      if (!inUse.has(cand)) {
+      if ((usedMask & (1 << cand)) === 0) {
         colorIdx = cand + 1;
         return cand;
       }
@@ -314,8 +314,9 @@ export function layoutLanes(
     let hiddenLanes = 0;
     for (let i = MAX_DRAW_COLS; i < lanes.length; i++) if (lanes[i] !== null) hiddenLanes++;
 
-    // Now update lanes: replace this lane with first parent
-    const [firstParent, ...extraParents] = commit.parents;
+    // Now update lanes: replace this lane with first parent (avoid rest-spread allocation on every commit).
+    const parents = commit.parents;
+    const firstParent = parents[0];
     if (firstParent) {
       lanes[col] = firstParent;
     } else {
@@ -323,7 +324,8 @@ export function layoutLanes(
     }
 
     // For additional parents (merge commits): find existing lane or create one
-    for (const parent of extraParents) {
+    for (let pi = 1; pi < parents.length; pi++) {
+      const parent = parents[pi];
       const existingLane = lanes.indexOf(parent);
       if (existingLane !== -1) {
         // already tracked — draw merge-in line

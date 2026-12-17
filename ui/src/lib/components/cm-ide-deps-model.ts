@@ -537,14 +537,21 @@ export function mergeDepItems(local: IdeDepItem[], rawRemote: RawRemoteDepItem[]
       managed_in: hit.managed_in ?? loc.managed_in ?? null,
     };
   });
-  for (const r of remote) {
-    const exists = merged.some(
-      (m) =>
-        m.name === r.name &&
-        (m.line === r.line || (m.block_start_line ?? m.line) === (r.block_start_line ?? r.line)),
-    );
-    if (!exists) {
+  const seenLine = new Set<string>();
+  const seenBlock = new Set<string>();
+  for (let i = 0; i < merged.length; i++) {
+    const m = merged[i];
+    seenLine.add(`${m.name}\0${m.line}`);
+    seenBlock.add(`${m.name}\0${m.block_start_line ?? m.line}`);
+  }
+  for (let i = 0; i < remote.length; i++) {
+    const r = remote[i];
+    const lineKey = `${r.name}\0${r.line}`;
+    const blockKey = `${r.name}\0${r.block_start_line ?? r.line}`;
+    if (!seenLine.has(lineKey) && !seenBlock.has(blockKey)) {
       merged.push(r);
+      seenLine.add(lineKey);
+      seenBlock.add(blockKey);
     }
   }
   return merged;

@@ -43,7 +43,7 @@
   }
   let { reviewId, workspaceId, readOnly = false }: Props = $props();
 
-  let findings: Finding[] = $state([]);
+  let findings: Finding[] = $state.raw([]);
   let loading = $state(true);
   /** Failed list load — inline with Retry, never "No tracked findings". */
   let loadError = $state<string | null>(null);
@@ -52,7 +52,7 @@
   /** Per-finding failed detail/timeline load → "Couldn’t load the timeline · Retry". */
   let detailError: Record<string, boolean> = $state({});
   let expanded: Record<string, boolean> = $state({});
-  let details: Record<string, FindingDetail> = $state({});
+  let details: Record<string, FindingDetail> = $state.raw({});
   let detailLoading: Record<string, boolean> = $state({});
 
   // Filters

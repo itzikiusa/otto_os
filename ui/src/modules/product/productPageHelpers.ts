@@ -185,3 +185,20 @@ export function buildMoveToEpicMenuItems(
   if (!items.length) items.push({ label: 'No other top-level story to move under', disabled: true });
   return items;
 }
+
+/**
+ * Capture the submenu target synchronously before `setTimeout(..., 0)` clears
+ * `event.currentTarget`. Keyboard triggers and small button clicks return the
+ * anchor `Element` (or `null` when unavailable so `ctxMenu.showAt` falls back
+ * to the last live trigger / viewport centre instead of `(0, 0)`).
+ */
+export function captureSubMenuTarget(
+  e: MouseEvent | KeyboardEvent,
+): MouseEvent | Element | null {
+  const el = e.currentTarget instanceof Element ? e.currentTarget : null;
+  const keyboard = !('clientX' in e) || (e.type === 'click' && (e as MouseEvent).detail === 0);
+  if (keyboard) return el;
+  if (el && e.type === 'click' && el.getBoundingClientRect().height <= 48) return el;
+  return e as MouseEvent;
+}
+

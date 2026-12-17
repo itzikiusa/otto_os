@@ -56,10 +56,15 @@
   let serverList = $state<HTMLUListElement>();
   let reconnectButton = $state<HTMLButtonElement>();
   let lastWsId: string | null = null;
+  let governedSeq = 0;
 
   $effect(() => {
     const open = id;
-    if (!open) return;
+    if (!open) {
+      governedSeq++;
+      loadingGoverned = false;
+      return;
+    }
     const ws = untrack(() => session?.workspace_id ?? null);
     if (ws !== lastWsId) {
       lastWsId = ws;
@@ -70,7 +75,12 @@
     serversError = null;
     toolsError = null;
     if (ws && auth.can('mcp', 'view')) void loadGoverned(open, ws);
-    return untrack(() => runtimeViews.open(open));
+    const stopView = untrack(() => runtimeViews.open(open));
+    return () => {
+      governedSeq++;
+      loadingGoverned = false;
+      stopView();
+    };
   });
 
   const view = $derived(id ? runtimeViews.projections[id] : undefined);
@@ -128,6 +138,7 @@
 
   /** The workspace's governed servers and how many of their tools are on. */
   async function loadGoverned(open: string, ws: string): Promise<void> {
+    const seq = ++governedSeq;
     loadingGoverned = true;
     serversError = null;
     toolsError = null;
@@ -136,7 +147,7 @@
       api.get<McpServerDetail[]>(`/workspaces/${q}/mcp/servers`),
       api.get<{ tools: { server_name: string }[] }>(`/mcp/gateway/tools?workspace_id=${q}`),
     ]);
-    if (mcpServersSheet.id !== open) return;
+    if (seq !== governedSeq || mcpServersSheet.id !== open) return;
     loadingGoverned = false;
     if (srvRes.status === 'fulfilled') {
       lastServers = srvRes.value;

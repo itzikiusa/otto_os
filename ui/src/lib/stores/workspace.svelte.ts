@@ -98,7 +98,8 @@ export type SplitAxis = Axis;
 class SupersededSession extends Error {}
 
 class WorkspaceStore {
-  workspaces: WorkspaceWithRole[] = $state([]);
+  workspaces: WorkspaceWithRole[] = $state.raw([]);
+  workspaceById: Map<Id, WorkspaceWithRole> = $derived(new Map(this.workspaces.map((w) => [w.id, w] as const)));
   currentId: Id | null = $state(null);
   /** The hidden scratch workspace (`GET /workspaces/scratch`) — null on a
    *  daemon without it. Its `root_path` is the daemon `$HOME`, the default cwd
@@ -247,9 +248,7 @@ class WorkspaceStore {
   recentlyClosed: Id[] = $state([]);
   private closedThreads = new Set<Id>(); // those that were chat panes (no /sessions row: reopened as a thread)
 
-  current: WorkspaceWithRole | null = $derived(
-    this.workspaces.find((w) => w.id === this.currentId) ?? null,
-  );
+  current: WorkspaceWithRole | null = $derived(this.currentId ? (this.workspaceById.get(this.currentId) ?? null) : null);
 
   /** The caller's role in the current workspace. With NO workspace at all the
    *  only sessions are the scratch ones, where every user is an implicit
@@ -264,7 +263,7 @@ class WorkspaceStore {
    *  Editor+ in `s`'s own workspace (falling back to `myRole`), always true for scratch. */
   canEditSession(s: Session): boolean {
     if (s.workspace_id === SCRATCH_WORKSPACE_ID) return true;
-    const w = this.workspaces.find((x) => x.id === s.workspace_id);
+    const w = this.workspaceById.get(s.workspace_id);
     return (w ? w.my_role : this.myRole) !== 'viewer';
   }
 

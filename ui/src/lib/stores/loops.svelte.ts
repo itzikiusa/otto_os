@@ -8,7 +8,7 @@ import type { GoalLoop, GoalLoopDetail, GoalLoopIteration } from '../api/types';
 import { latestOnly } from '../latest';
 
 class LoopsStore {
-  list: GoalLoop[] = $state([]);
+  list: GoalLoop[] = $state.raw([]);
   /** Raw: replaced wholesale per fetch. The detail is the SUMMARY shape — older iterations' `plan`/`context_*` are blank and
    *  read on expand via {@link loadIteration} (backlog B6 / SE-08). */
   detail: GoalLoopDetail | null = $state.raw(null);

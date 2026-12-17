@@ -185,13 +185,16 @@ export function capNotices(list: Notice[], cap = NOTICE_CAP): Notice[] {
  *  with a newer `created_at`) — goes back on top; a snapshot copy at least as
  *  new is the server's truth (read state included) and wins. */
 export function mergeInFlight(fetched: Notice[], ingested: Notice[]): Notice[] {
-  let out = fetched;
+  if (!ingested.length) return capNotices(fetched);
+  const byId = new Map<string, Notice>(), promoted = new Map<string, Notice>();
+  for (const x of fetched) if (!byId.has(x.id)) byId.set(x.id, x);
   for (const n of ingested) {
-    const have = out.find((x) => x.id === n.id);
+    const have = byId.get(n.id);
     if (have && have.created_at >= n.created_at) continue;
-    out = [n, ...out.filter((x) => x.id !== n.id)];
+    byId.set(n.id, n); promoted.delete(n.id); promoted.set(n.id, n);
   }
-  return capNotices(out);
+  if (!promoted.size) return capNotices(fetched);
+  return capNotices([...[...promoted.values()].reverse(), ...fetched.filter((x) => !promoted.has(x.id))]);
 }
 
 /** Internal marker: a load answered for a previous identity (dropped). */

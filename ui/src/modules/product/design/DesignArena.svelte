@@ -196,8 +196,7 @@
   let boardBox = $state<HTMLDivElement | null>(null);
   let viewportEl = $state<HTMLDivElement | null>(null);
   /** The mounted 3D viewport instance (exposes `snapshotPng()`). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let sceneView = $state<any>(null);
+  let sceneView = $state<unknown>(null);
   let glbInput = $state<HTMLInputElement | null>(null);
 
   $effect(() => savePref('product.design.device', device));
@@ -258,17 +257,15 @@
   // `keepStory`: the classic arena closed ON the story's Design tab — flush only, the story stays selected.
   let { keepStory = false }: { keepStory?: boolean } = $props();
   onDestroy(() => {
-    mockupAssist.close();
+    if (listReloadTimer) { clearTimeout(listReloadTimer); listReloadTimer = null; }
+    loadSeq++; childSeq++; mockupAssist.close();
     const id = selectedId;
     // Flush the pending edit first, THEN release every cached blob URL + base (leaving the story).
     void (id ? product.flushAttachmentContent(id).catch(() => null) : Promise.resolve()).finally(() => keepStory || product.teardown());
   });
 
   let listReloadTimer: ReturnType<typeof setTimeout> | null = null;
-  function scheduleListReload(): void {
-    if (listReloadTimer) clearTimeout(listReloadTimer);
-    listReloadTimer = setTimeout(() => void loadAll(true), 300);
-  }
+  function scheduleListReload(): void { if (listReloadTimer) clearTimeout(listReloadTimer); listReloadTimer = setTimeout(() => { listReloadTimer = null; void loadAll(true); }, 300); }
 
   /** Overlapping list loads (story switch, list reload) race: only the newest
    *  one, for the story still selected, commits — a slow answer for story A

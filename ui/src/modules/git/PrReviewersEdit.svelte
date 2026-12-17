@@ -29,6 +29,7 @@
   let { repoId, number, current, where, providerName, onsaved, onclose }: Props = $props();
 
   let removed = $state<string[]>([]);
+  const removedSet = $derived(new Set(removed));
   let added = $state<string[]>([]);
   let query = $state('');
   let suggestions = $state.raw<Collaborator[]>([]);
@@ -61,7 +62,7 @@
     suggestions = [];
   }
   const toggle = (name: string): void => {
-    removed = removed.includes(name) ? removed.filter((r) => r !== name) : [...removed, name];
+    removed = removedSet.has(name) ? removed.filter((r) => r !== name) : [...removed, name];
   };
   const edit = $derived(reviewerEdit(current, added, removed));
 
@@ -94,11 +95,12 @@
     {#if current.length > 0}
       <ul class="rv-list" aria-label="Reviewers on this pull request">
         {#each current as name (name)}
-          <li class="rv-row" class:gone={removed.includes(name)}>
+          {@const isRemoved = removedSet.has(name)}
+          <li class="rv-row" class:gone={isRemoved}>
             <span class="ell">{name}</span>
             <button class="btn small ghost rv-btn" disabled={busy} onclick={() => toggle(name)}
-              aria-label={removed.includes(name) ? `Keep ${name}` : `Remove ${name}`} title={removed.includes(name) ? `Keep ${name}` : `Remove ${name}`}>
-              {removed.includes(name) ? 'Keep' : 'Remove'}
+              aria-label={isRemoved ? `Keep ${name}` : `Remove ${name}`} title={isRemoved ? `Keep ${name}` : `Remove ${name}`}>
+              {isRemoved ? 'Keep' : 'Remove'}
             </button>
           </li>
         {/each}

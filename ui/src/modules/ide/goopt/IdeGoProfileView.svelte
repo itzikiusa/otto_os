@@ -72,17 +72,25 @@
     const el = topEl;
     if (!el || !view) return;
     const top = untrack(() => v.profileScroll);
-    requestAnimationFrame(() => {
+    const raf = requestAnimationFrame(() => {
       const vp = el.firstElementChild as HTMLElement | null;
       if (vp) vp.scrollTop = top;
     });
+    return () => cancelAnimationFrame(raf);
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
   function onScroll(e: Event): void {
     const top = (e.target as HTMLElement).scrollTop;
     clearTimeout(timer);
-    timer = setTimeout(() => ideGoOpt.patch({ profileScroll: top }), 150);
+    timer = setTimeout(() => {
+      timer = undefined;
+      ideGoOpt.patch({ profileScroll: top });
+    }, 150);
   }
+  $effect(() => () => {
+    clearTimeout(timer);
+    timer = undefined;
+  });
 </script>
 
 <div class="gp">

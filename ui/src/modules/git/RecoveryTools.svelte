@@ -35,7 +35,7 @@
     if (busy) announce('Working…');
   });
   let error = $state('');
-  let entries = $state<GitRecoveryEntry[]>([]);
+  let entries = $state.raw<GitRecoveryEntry[]>([]);
   let reflogFilter = $state('');
   let refSuggestions = $state.raw<string[]>([]);
   let more = $state(true);

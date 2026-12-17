@@ -67,8 +67,11 @@
   }
 
   let generation = 0;
+  let moreSeq = 0;
   async function load(): Promise<void> {
     const request = ++generation;
+    moreSeq++;
+    loadingMore = false;
     loading = true;
     try {
       const resp = await api.get<AdminSessionsResp>(overviewUrl());
@@ -89,21 +92,24 @@
   async function loadMore(): Promise<void> {
     if (!nextCursor || loadingMore) return;
     const request = generation;
+    const seq = ++moreSeq;
     loadingMore = true;
     try {
       const resp = await api.get<AdminSessionsResp>(overviewUrl(nextCursor));
-      if (generation !== request) return;
+      if (generation !== request || seq !== moreSeq) return;
       const have = new Set(sessions.map((s) => s.id));
       sessions = [...sessions, ...resp.sessions.filter((s) => !have.has(s.id))];
       nextCursor = resp.next_cursor ?? null;
     } catch (e) {
-      toastError('Couldn’t load more sessions', e);
+      if (generation === request && seq === moreSeq) toastError('Couldn’t load more sessions', e);
     } finally {
-      loadingMore = false;
+      if (generation === request && seq === moreSeq) loadingMore = false;
     }
   }
 
   function setIncludeArchived(on: boolean): void {
+    moreSeq++;
+    loadingMore = false;
     sessions = [];
     nextCursor = null;
     selected = new Set();

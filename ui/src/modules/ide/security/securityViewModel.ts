@@ -45,6 +45,7 @@ export const CHECK_LABELS: Record<SecurityCheck, string> = {
 const ENGINE_LABELS: Record<string, string> = {
   trivy: 'Trivy',
   opengrep: 'Opengrep',
+  'otto-verifier': 'Otto Verifier',
   nuclei: 'Nuclei',
   'owasp-zap': 'OWASP ZAP',
   'otto-passive-http': 'HTTP & API Audit',

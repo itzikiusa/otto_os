@@ -19,6 +19,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
 
   interface Props {
@@ -57,17 +58,24 @@
   let moreError = $state<string | null>(null);
   const logUrl = (id: string, p: string, skip: number): string => fileLogUrl(id, p, PAGE, skip);
 
+  const commitHaystackCache = new WeakMap<CommitInfo, string>();
+  function commitHaystack(c: CommitInfo): string {
+    let h = commitHaystackCache.get(c);
+    if (h === undefined) {
+      h = `${c.subject}\0${c.author}\0${c.short_sha}\0${c.sha}`.toLowerCase();
+      commitHaystackCache.set(c, h);
+    }
+    return h;
+  }
+
   const filteredCommits = $derived.by(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return commits;
-    return commits.filter(
-      (c) =>
-        c.subject.toLowerCase().includes(q) ||
-        c.author.toLowerCase().includes(q) ||
-        c.short_sha.toLowerCase().includes(q) ||
-        c.sha.toLowerCase().includes(q),
-    );
+    return commits.filter((c) => commitHaystack(c).includes(q));
   });
+
+  const lw = new ListWindow('.fh-item', { min: 150, overscan: 20, rowH: 44 });
+  const win = $derived(lw.range(filteredCommits.length));
 
   $effect(() => {
     void retryRev;
@@ -183,8 +191,9 @@
       {#if filteredCommits.length === 0}
         <p class="fh-msg">No loaded commits match “{filter}”.</p>
       {:else}
-        <ul class="fh-list" use:listNav={{ rows: '.fh-row' }}>
-          {#each filteredCommits as c (c.sha)}
+        <ul class="fh-list" use:listNav={{ rows: '.fh-row' }} {@attach lw.attach}>
+          {#if win.top}<li class="fh-spacer" aria-hidden="true" style="height:{win.top}px"></li>{/if}
+          {#each filteredCommits.slice(win.start, win.end) as c (c.sha)}
             <li class="fh-item">
               <button type="button" class="fh-row" class:sel={selected === c.sha} aria-current={selected === c.sha} onfocus={() => (selected = c.sha)} onclick={() => { selected = c.sha; gitBridge.focusCommit(repoId, c.sha); }}>
                 <span class="fh-subject" title={c.subject}>{c.subject}</span>
@@ -207,6 +216,7 @@
               </button>
             </li>
           {/each}
+          {#if win.bottom}<li class="fh-spacer" aria-hidden="true" style="height:{win.bottom}px"></li>{/if}
         </ul>
       {/if}
       {#if hasMore}
@@ -309,6 +319,11 @@
     list-style: none;
     margin: 0;
     padding: 4px;
+  }
+  .fh-spacer {
+    padding: 0;
+    margin: 0;
+    pointer-events: none;
   }
   .fh-item {
     display: flex;

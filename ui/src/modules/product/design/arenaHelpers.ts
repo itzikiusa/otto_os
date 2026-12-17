@@ -145,6 +145,18 @@ export function buildArenaAiMenuItems(createWithAi: (f: DesignFormat) => void): 
   }));
 }
 
+export interface ArenaSceneViewHandle {
+  snapshotPng?: () => Promise<Blob | null>;
+}
+
+function getSnapshotFn(view: unknown): (() => Promise<Blob | null>) | null {
+  if (view && typeof view === 'object' && 'snapshotPng' in view) {
+    const fn = (view as ArenaSceneViewHandle).snapshotPng;
+    if (typeof fn === 'function') return fn.bind(view);
+  }
+  return null;
+}
+
 export function buildArenaExportMenuItems(opts: {
   att: ProductAttachment;
   kind: ArtifactKind;
@@ -152,8 +164,7 @@ export function buildArenaExportMenuItems(opts: {
   source: string;
   scheme: 'light' | 'dark';
   sceneDoc: Scene3dDoc | null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  sceneView: any;
+  sceneView: unknown;
   viewportEl: HTMLDivElement | null;
   resolveAttachment: (aid: string) => Promise<string>;
   downloadBlenderScript: () => Promise<void>;
@@ -172,8 +183,9 @@ export function buildArenaExportMenuItems(opts: {
       label: 'PNG (viewport snapshot)',
       icon: 'image',
       action: () => {
-        if (sceneView?.snapshotPng) {
-          void (sceneView.snapshotPng() as Promise<Blob | null>)
+        const snapshot = getSnapshotFn(sceneView);
+        if (snapshot) {
+          void snapshot()
             .then((b) => {
               if (b) downloadBlob(b, withExt(a, 'png'));
               else if (!viewportEl || !canvasToPng(viewportEl, withExt(a, 'png'))) toasts.warn('No viewport to snapshot yet');

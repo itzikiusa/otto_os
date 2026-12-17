@@ -75,7 +75,15 @@
   let filterSeq = 0;
   let searchSeq = 0;
   let searchCtl: AbortController | null = null;
-  $effect(() => () => searchCtl?.abort());
+  $effect(() => () => {
+    ++searchSeq;
+    searchCtl?.abort();
+    searchCtl = null;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  });
 
   // --- load projects / spaces when accountId or sourceKind changes ---
   $effect(() => {

@@ -21,6 +21,7 @@
   import { trayNotices } from '../../lib/trayStatus';
   import { notificationPreviews } from '../../lib/stores/notificationPreviews.svelte';
   import { api, isAbortError } from '../../lib/api/client';
+  import { daemonReads } from '../../lib/daemonReads';
   import type { Poller } from '../../lib/poll';
   import { liveQuery, EVENT_COMPLETE_SAFETY_MS, type LiveSource } from '../../lib/live';
   import { TopicSocket } from '../../lib/topicSocket';
@@ -257,10 +258,17 @@
     return total > 1 ? `${index + 1}. ${category}` : category;
   }
   const needs: NeedsRow[] = $derived.by(() => {
-    const waiting = list.filter(
-      (n) => !n.read && n.kind === 'session' && (n.source_key ?? '').endsWith(':waiting'),
-    );
-    const alerts = list.filter((n) => !n.read && n.severity !== 'info' && !waiting.includes(n));
+    const waiting: Notice[] = [];
+    const alerts: Notice[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const n = list[i];
+      if (n.read) continue;
+      if (n.kind === 'session' && (n.source_key ?? '').endsWith(':waiting')) {
+        waiting.push(n);
+      } else if (n.severity !== 'info') {
+        alerts.push(n);
+      }
+    }
     return [
       ...Array.from(new Map((approvals ?? []).map(a => [a.id, a])).values(), (a) => ({
         id: `approval:${a.id}`,
@@ -347,6 +355,9 @@
   // stops all pollers so the hidden popover stays completely idle.
   $effect(() => {
     if (auth.phase !== 'ready' || !auth.me?.id || !shown) return;
+    // Arm the bounded warming window when the tray opens so initial parallel
+    // reads silently ride out transient daemon startup / alt-loopback races.
+    daemonReads.warming();
     const sock = new TopicSocket(TOPICS);
     sock.start();
     // The tray has its own socket — its dots go stale when THAT one drops.

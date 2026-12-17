@@ -69,12 +69,12 @@
   }
   let { repoId, initialSha = null, onclose, onchanged }: Props = $props();
 
-  let stashes = $state<StashInfo[]>([]);
+  let stashes = $state.raw<StashInfo[]>([]);
   let filter = $state('');
   let listLoading = $state(true);
   let listError = $state<string | null>(null);
   let selected = $state<string | null>(null);
-  let detail = $state<StashDetail | null>(null);
+  let detail = $state.raw<StashDetail | null>(null);
   let detailLoading = $state(false);
   let detailError = $state<string | null>(null);
   let busy = $state<'' | 'apply' | 'pop' | 'drop'>('');

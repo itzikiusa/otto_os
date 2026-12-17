@@ -122,15 +122,21 @@ export function createGraphRefIndex(h: GraphRefIndexHost) {
     // Collapse a local/head branch and its same-named remote twin (origin/<name>)
     // into ONE chip flagged `onRemote`: keeps the branch NAME, adds a small remote
     // glyph to show it's pushed, and frees a whole chip in the narrow column.
-    const branchLabels = new Set(all.filter((x) => x.kind === 'local' || x.kind === 'head').map((x) => x.label));
+    const branchLabels = new Set<string>();
+    const remoteShortNames = new Set<string>();
+    for (let i = 0; i < all.length; i++) {
+      const x = all[i];
+      if (x.kind === 'local' || x.kind === 'head') branchLabels.add(x.label);
+      else if (x.kind === 'remote') remoteShortNames.add(x.label.replace(/^[^/]+\//, ''));
+    }
     const merged: RefChip[] = [];
-    for (const chip of all) {
+    for (let i = 0; i < all.length; i++) {
+      const chip = all[i];
       if (chip.kind === 'remote' && branchLabels.has(chip.label.replace(/^[^/]+\//, ''))) {
         continue; // its local twin carries the remote flag instead
       }
       if (chip.kind === 'local' || chip.kind === 'head') {
-        const twin = all.some((o) => o.kind === 'remote' && o.label.replace(/^[^/]+\//, '') === chip.label);
-        merged.push({ ...chip, onRemote: twin });
+        merged.push({ ...chip, onRemote: remoteShortNames.has(chip.label) });
       } else {
         merged.push(chip);
       }
@@ -242,20 +248,40 @@ export function createGraphRefIndex(h: GraphRefIndexHost) {
     return m;
   });
 
-  /** The tip commit of a branch ref, if it's present in the loaded log — a local
-   *  branch decorates its tip with `<name>` (or `HEAD -> <name>`); a remote ref
-   *  decorates with its full `origin/<name>`. Used for single-click highlight. */
-  function branchTipCommit(b: RefBranch): CommitInfo | null {
-    for (const c of h.commits) {
-      for (const r of c.refs) {
-        if (r === b.name) return c;
-        if (!b.remote) {
+  // Fallback index for untyped refs (daemons without `RefBranch.sha`): built once
+  // per `commits` change so `branchTipCommit` stays O(1) even on 50k-commit logs.
+  const commitByRefName = $derived.by(() => {
+    const exact = new Map<string, CommitInfo>();
+    const headLocal = new Map<string, CommitInfo>();
+    for (let i = 0; i < h.commits.length; i++) {
+      const c = h.commits[i];
+      const refs = c.refs;
+      if (refs.length === 0) continue;
+      for (let j = 0; j < refs.length; j++) {
+        const r = refs[j];
+        if (!exact.has(r)) exact.set(r, c);
+        if (r.startsWith('HEAD')) {
           const arrow = r.match(/^HEAD\s*->\s*(.+)$/);
-          if (arrow && arrow[1].trim() === b.name) return c;
+          if (arrow) {
+            const name = arrow[1].trim();
+            if (!headLocal.has(name)) headLocal.set(name, c);
+          }
         }
       }
     }
-    return null;
+    return { exact, headLocal };
+  });
+
+  /** The tip commit of a branch ref, if it's present in the loaded log — O(1)
+   *  via `bySha` when the daemon provides `b.sha`, else O(1) via `commitByRefName`. */
+  function branchTipCommit(b: RefBranch): CommitInfo | null {
+    if (b.sha) {
+      const hit = bySha.get(b.sha);
+      if (hit) return hit;
+    }
+    const direct = commitByRefName.exact.get(b.name);
+    if (direct) return direct;
+    return !b.remote ? (commitByRefName.headLocal.get(b.name) ?? null) : null;
   }
 
   return {

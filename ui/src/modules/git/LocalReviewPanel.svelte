@@ -41,7 +41,7 @@
   let refsLoading = $state(true);
   let selectedBase = $state('');
   let review: Review | null = $state(null);
-  let history: Review[] = $state([]);
+  let history: Review[] = $state.raw([]);
   let reviewLoading = $state(true);
   let starting = $state(false);
   let cancelling = $state(false);

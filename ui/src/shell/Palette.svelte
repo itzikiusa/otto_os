@@ -80,7 +80,7 @@
   // ---- cross-module search ----
   // Debounced fan-out to GET /workspaces/{id}/search when the query is
   // non-trivial and a workspace is active. Results render as a second section.
-  let searchHits: SearchHit[] = $state([]);
+  let searchHits: SearchHit[] = $state.raw([]);
   let searchBusy = $state(false);
   let searchAbort: AbortController | null = null;
 

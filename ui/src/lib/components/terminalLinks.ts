@@ -412,10 +412,23 @@ function hardWrappedLinks(buffer: Buffer, row: number): TerminalBufferLink[] {
       }
     }
   }
-  return links.filter(
-    (link, index) =>
-      !links.slice(0, index).some((previous) => previous.range.start.x <= link.range.end.x && previous.range.end.x >= link.range.start.x),
-  );
+  if (links.length <= 1) return links;
+  const kept: TerminalBufferLink[] = [];
+  for (let i = 0; i < links.length; i++) {
+    const link = links[i];
+    const startX = link.range.start.x;
+    const endX = link.range.end.x;
+    let overlaps = false;
+    for (let j = 0; j < i; j++) {
+      const prev = links[j].range;
+      if (prev.start.x <= endX && prev.end.x >= startX) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (!overlaps) kept.push(link);
+  }
+  return kept;
 }
 
 // Cache character offsets only. ANSI colors have no bearing on a destination,

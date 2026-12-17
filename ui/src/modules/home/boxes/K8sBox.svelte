@@ -36,7 +36,7 @@
 
   const win = $derived(isWindow(String(box.config.window ?? '')) ? (box.config.window as (typeof WINDOWS)[number]) : '24h');
 
-  let rows = $state<K8sMonitorOverviewRow[]>([]);
+  let rows = $state.raw<K8sMonitorOverviewRow[]>([]);
   let reading = $state<{ range: string; at: number } | null>(null);
   let loading = $state(true);
   let error = $state('');

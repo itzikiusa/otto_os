@@ -2,7 +2,7 @@
   // "Attach to process…": a running Go, Python, JVM, Node.js or native program
   // of the person's own, by PID (the picker), debug port or core file.
   // Stop detaches; the program keeps running.
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
@@ -35,14 +35,35 @@
   });
   const launch = $derived(attachLaunch(mode, { pid, port, coreFile, executable, cwd: ide.target.root }));
 
+  let loadSeq = 0;
+  let loadAbort: AbortController | null = null;
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
+    loadAbort?.abort();
+    const ac = new AbortController();
+    loadAbort = ac;
     loading = true;
     loadError = null;
-    try { processes = (await api.get<IdeProcessListResp>('/ide/debug/processes')).processes; }
-    catch (e) { loadError = loadErrorText(e); }
-    finally { loading = false; }
+    try {
+      const resp = await api.get<IdeProcessListResp>('/ide/debug/processes', ac.signal);
+      if (seq !== loadSeq || ac.signal.aborted) return;
+      processes = resp.processes;
+    } catch (e) {
+      if (seq !== loadSeq || ac.signal.aborted) return;
+      loadError = loadErrorText(e);
+    } finally {
+      if (seq === loadSeq) {
+        loading = false;
+        if (loadAbort === ac) loadAbort = null;
+      }
+    }
   }
   onMount(() => { void load(); });
+  onDestroy(() => {
+    loadSeq++;
+    loadAbort?.abort();
+    loadAbort = null;
+  });
 
   function pickKind(e: Event): void {
     kind = ATTACH_KINDS.find((k) => k.id === (e.currentTarget as HTMLSelectElement).value) ?? kind;

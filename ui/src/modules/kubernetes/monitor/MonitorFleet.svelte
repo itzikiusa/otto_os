@@ -7,7 +7,7 @@
   // persisted per device, and every row is a drill-down (cluster → namespace
   // → workload → pod → events).
   import { loadErrorText } from '../../../lib/loadError';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { radioKey } from '../../../lib/radioKey';
   import { router } from '../../../lib/router.svelte';
   import { k8s } from '../../../lib/stores/k8s.svelte';
@@ -96,12 +96,13 @@
   let fAbort: AbortController | null = null;
   async function loadFilters(): Promise<void> {
     fAbort?.abort();
-    fAbort = new AbortController();
+    const ctrl = (fAbort = new AbortController());
     try {
-      filters = await k8sApi.fleetFilters(sel, fAbort.signal);
-      filtersError = '';
+      const next = await k8sApi.fleetFilters(sel, ctrl.signal);
+      if (ctrl.signal.aborted || fAbort !== ctrl) return;
+      filters = next; filtersError = '';
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (ctrl.signal.aborted || fAbort !== ctrl || (e instanceof DOMException && e.name === 'AbortError')) return;
       filtersError = loadErrorText(e);
     }
   }
@@ -430,10 +431,8 @@
     void evClass;
     if (activeTab === 'events') untrack(() => void loadEvents());
   });
-  $effect(() => {
-    void sel;
-    if (activeTab === 'requests') untrack(() => void loadRequests());
-  });
+  $effect(() => { void sel; if (activeTab === 'requests') untrack(() => void loadRequests()); });
+  onDestroy(() => { for (const c of [fAbort, tAbort, sAbort, eAbort, rAbort]) c?.abort(); fAbort = tAbort = tAppendCtrl = sAbort = eAbort = eAppendCtrl = rAbort = null; });
   // Live refresh after collection cycles — coalesced by the store (at most
   // one per MONITOR_TICK_MIN_MS, none while hidden). Only a NEW tick: the
   // effects above already load on mount.

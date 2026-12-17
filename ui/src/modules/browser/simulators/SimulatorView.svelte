@@ -68,7 +68,7 @@
   let textInput = $state('');
   let textInputEl = $state<HTMLInputElement | null>(null);
   let showLogs = $state(false);
-  let logs = $state<SimLogEntry[]>([]);
+  let logs = $state.raw<SimLogEntry[]>([]);
   let logStatus = $state<'idle' | 'connecting' | 'live' | 'disconnected' | 'error'>('idle');
   let logError = $state('');
   let logRetrySeq = $state(0);

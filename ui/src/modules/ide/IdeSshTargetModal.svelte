@@ -2,7 +2,7 @@
   // Workspace Target & Remote SSH Development modal for the Otto Full IDE.
   // Switches seamlessly between Local Workspaces and saved SSH hosts from Connections,
   // with live remote directory browsing via `/ide/fs/tree?kind=ssh&connection_id=...`.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -67,13 +67,37 @@
   let bridgeDraft = $state<IdeNetworkBridgeDraft>(emptyNetworkBridgeDraft(null));
   let bridgeDirty = $state(false);
 
+  let connsSeq = 0;
+  let connsAbort: AbortController | null = null;
+  let browseSeq = 0;
+  let browseAbort: AbortController | null = null;
+
+  function cancelPendingRequests(): void {
+    connsSeq++;
+    connsAbort?.abort();
+    connsAbort = null;
+    browseSeq++;
+    browseAbort?.abort();
+    browseAbort = null;
+    connsLoading = false;
+    remoteLoading = false;
+  }
+
+  onDestroy(() => {
+    cancelPendingRequests();
+  });
+
   function close(): void {
+    cancelPendingRequests();
     ide.sshOpen = false;
     onclose();
   }
 
   $effect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      untrack(() => cancelPendingRequests());
+      return;
+    }
     validationError = '';
     bridgeDirty = false;
     mode = ide.target.kind;
@@ -117,6 +141,10 @@
   });
 
   async function loadSshConnections(): Promise<void> {
+    const seq = ++connsSeq;
+    connsAbort?.abort();
+    const ac = new AbortController();
+    connsAbort = ac;
     connsLoading = true;
     connsError = null;
     try {
@@ -132,9 +160,10 @@
 
       const results = await Promise.allSettled(
         scopes.map((id) =>
-          api.get<Connection[]>(`/workspaces/${encodeURIComponent(id)}/connections`),
+          api.get<Connection[]>(`/workspaces/${encodeURIComponent(id)}/connections`, ac.signal),
         ),
       );
+      if (seq !== connsSeq || ac.signal.aborted) return;
       const seen = new Map<string, Connection>();
       let firstErr: unknown = null;
       let anyOk = false;
@@ -161,9 +190,13 @@
         if (!remotePath) remotePath = defaultRemoteRoot(sshConns[0]);
       }
     } catch (e) {
+      if (seq !== connsSeq || ac.signal.aborted) return;
       connsError = loadErrorText(e);
     } finally {
-      connsLoading = false;
+      if (seq === connsSeq) {
+        connsLoading = false;
+        if (connsAbort === ac) connsAbort = null;
+      }
     }
   }
 
@@ -176,6 +209,10 @@
     validationError = '';
     mode = 'ssh';
     if (selectedConnId !== conn.id) {
+      browseSeq++;
+      browseAbort?.abort();
+      browseAbort = null;
+      remoteLoading = false;
       selectedConnId = conn.id;
       remotePath =
         ide.target.kind === 'ssh' && ide.target.connection_id === conn.id
@@ -193,6 +230,11 @@
   async function browseRemoteDirectory(targetDir?: string): Promise<void> {
     const conn = selectedConn;
     if (!conn) return;
+    const connId = conn.id;
+    const seq = ++browseSeq;
+    browseAbort?.abort();
+    const ac = new AbortController();
+    browseAbort = ac;
     const dir = (targetDir ?? remotePath).trim() || defaultRemoteRoot(conn);
     remoteLoading = true;
     remoteError = null;
@@ -200,20 +242,25 @@
     try {
       const qs = new URLSearchParams({
         kind: 'ssh',
-        connection_id: conn.id,
+        connection_id: connId,
         root: dir,
         path: dir,
       });
-      const resp = await api.long.get<IdeFsTreeResp>(`/ide/fs/tree?${qs.toString()}`);
+      const resp = await api.long.get<IdeFsTreeResp>(`/ide/fs/tree?${qs.toString()}`, ac.signal);
+      if (seq !== browseSeq || ac.signal.aborted || selectedConn?.id !== connId) return;
       remotePath = resp.path || dir;
       remoteParent = resp.parent ?? null;
       remoteOs = resp.target_os ?? '';
       remoteArch = resp.target_arch ?? '';
       remoteDirs = (resp.entries ?? []).filter((e) => e.kind === 'dir');
     } catch (e) {
+      if (seq !== browseSeq || ac.signal.aborted || selectedConn?.id !== connId) return;
       remoteError = loadErrorText(e);
     } finally {
-      remoteLoading = false;
+      if (seq === browseSeq) {
+        remoteLoading = false;
+        if (browseAbort === ac) browseAbort = null;
+      }
     }
   }
 

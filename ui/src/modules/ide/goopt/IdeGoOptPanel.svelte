@@ -96,8 +96,15 @@
   function onListScroll(e: Event): void {
     const top = (e.target as HTMLElement).scrollTop;
     clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(() => ideGoOpt.patch({ escapeScroll: top }), 150);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = undefined;
+      ideGoOpt.patch({ escapeScroll: top });
+    }, 150);
   }
+  $effect(() => () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = undefined;
+  });
 
   function openItem(row: Extract<EscapeRow, { kind: 'item' }>): void {
     ideGoOpt.patch({ escapeSel: escapeKey(row.item) });

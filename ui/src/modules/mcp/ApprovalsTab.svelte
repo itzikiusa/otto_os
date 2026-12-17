@@ -84,8 +84,11 @@
   /** Bumped whenever the paged list is reset (filter flip, shared reload): a
    *  "Load more" page still in flight from before belongs to another list. */
   let pageGen = 0;
+  let moreSeq = 0;
   function resetExtra(): void {
     pageGen++;
+    moreSeq++;
+    loadingMore = false;
     extraPending = [];
     extraOffset = null;
     extraCursor = null;
@@ -236,7 +239,7 @@
     if (loadingMore || !hasMore) return;
     loadingMore = true;
     // The list this page is for: a filter flip / reset meanwhile drops it.
-    const shared = useSharedPending, gen = pageGen;
+    const shared = useSharedPending, gen = pageGen, seq = ++moreSeq;
     try {
       // Keyset cursor when the server sends one (decided/expired rows can't
       // shift it); offset paging otherwise.
@@ -247,7 +250,7 @@
           ? { offset: extraOffset ?? pendingNextOffset ?? 200, cursor: extraOffset === null ? pendingNextCursor : extraCursor }
           : { offset: ownNextOffset, cursor: ownCursor }),
       });
-      if (gen !== pageGen || shared !== useSharedPending) return;
+      if (seq !== moreSeq || gen !== pageGen || shared !== useSharedPending) return;
       if (shared) {
         const seen = new Set([...(pendingApprovals ?? []), ...extraPending].map((a) => a.id));
         extraPending = [...extraPending, ...page.rows.filter((r) => !seen.has(r.id))];
@@ -262,9 +265,11 @@
         ownHasMore = page.has_more;
       }
     } catch (e) {
-      toastError('Couldn’t load more approvals', e);
+      if (seq === moreSeq && gen === pageGen && shared === useSharedPending) {
+        toastError('Couldn’t load more approvals', e);
+      }
     } finally {
-      loadingMore = false;
+      if (seq === moreSeq && gen === pageGen && shared === useSharedPending) loadingMore = false;
     }
   }
 
@@ -277,6 +282,8 @@
       return;
     }
     pageGen++;
+    moreSeq++;
+    loadingMore = false;
     void showAll; // re-load when the filter flips
     void refreshKey;
     const p = liveQuery({ run: () => load(), on: ['mcp_approval_changed'], fallbackMs: 5000, safetyMs: EVENT_COMPLETE_SAFETY_MS });

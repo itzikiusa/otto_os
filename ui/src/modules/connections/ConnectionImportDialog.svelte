@@ -97,7 +97,7 @@
   let scanSeq = 0;
   let scanPath = $state<string | null>(null);
   let warnings = $state<string[]>([]);
-  let rows = $state<ParsedConnection[]>([]);
+  let rows = $state.raw<ParsedConnection[]>([]);
   let keep = $state<boolean[]>([]);
   let existing = $state<Connection[]>([]);
   let actions = $state<ImportRowAction[]>([]);

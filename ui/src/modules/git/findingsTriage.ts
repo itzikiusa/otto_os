@@ -7,11 +7,14 @@ import type { Finding, FindingSeverity, FindingStatus } from '../../lib/api/type
 export type GroupBy = 'file' | 'severity';
 export type BulkAction = 'accept' | 'false_positive' | 'waive';
 
-const SEV_ORDER: FindingSeverity[] = ['critical', 'high', 'medium', 'low', 'info'];
-const sevRank = (s: FindingSeverity): number => {
-  const i = SEV_ORDER.indexOf(s);
-  return i < 0 ? SEV_ORDER.length : i;
+const SEV_RANK: Record<FindingSeverity, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+  info: 4,
 };
+const sevRank = (s: FindingSeverity): number => SEV_RANK[s] ?? 5;
 
 /** Severity first (critical → info), then file, then line. */
 export function bySeverity(a: Finding, b: Finding): number {
@@ -28,31 +31,41 @@ export interface FindingGroup {
  *  severities critical → info — each sorted by severity then line. */
 export function groupFindings(findings: Finding[], by: GroupBy): FindingGroup[] {
   const groups = new Map<string, Finding[]>();
-  for (const f of findings) {
+  for (let i = 0; i < findings.length; i++) {
+    const f = findings[i];
     const key = by === 'file' ? (f.path ?? '') : f.severity;
-    groups.set(key, [...(groups.get(key) ?? []), f]);
+    let bucket = groups.get(key);
+    if (!bucket) {
+      bucket = [];
+      groups.set(key, bucket);
+    }
+    bucket.push(f);
   }
   const keys = [...groups.keys()].sort((a, b) =>
     by === 'severity'
       ? sevRank(a as FindingSeverity) - sevRank(b as FindingSeverity)
       : a === '' ? 1 : b === '' ? -1 : a.localeCompare(b),
   );
-  return keys.map((key) => ({
-    key,
-    label: by === 'file' ? key || 'General' : key.charAt(0).toUpperCase() + key.slice(1),
-    items: [...(groups.get(key) ?? [])].sort(bySeverity),
-  }));
+  return keys.map((key) => {
+    const items = groups.get(key) ?? [];
+    items.sort(bySeverity);
+    return {
+      key,
+      label: by === 'file' ? key || 'General' : key.charAt(0).toUpperCase() + key.slice(1),
+      items,
+    };
+  });
 }
 
-const CAN: Record<BulkAction, FindingStatus[]> = {
-  accept: ['open'],
-  false_positive: ['open', 'accepted', 'fixed', 'verified'],
-  waive: ['open', 'accepted', 'fixed'],
+const CAN: Record<BulkAction, ReadonlySet<FindingStatus>> = {
+  accept: new Set(['open']),
+  false_positive: new Set(['open', 'accepted', 'fixed', 'verified']),
+  waive: new Set(['open', 'accepted', 'fixed']),
 };
 
 /** Whether `action` is a legal transition from the finding's status. */
 export function canBulk(f: Finding, action: BulkAction): boolean {
-  return CAN[action].includes(f.status);
+  return CAN[action].has(f.status);
 }
 
 /** The next focus index for a j / k press, clamped to the list. */

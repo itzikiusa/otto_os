@@ -43,7 +43,7 @@
   let selectedProjectKey = $state(''); // '' = All projects
 
   let query = $state('');
-  let results: IssueSummary[] = $state([]);
+  let results: IssueSummary[] = $state.raw([]);
   let searching = $state(false);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   // Why the last search failed — shown in the results area with Retry (a toast

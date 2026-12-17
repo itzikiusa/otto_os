@@ -61,8 +61,17 @@
     const key = scrollKey;
     const top = t.scrollTop;
     if (scrollTimer) clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(() => onscrolled(key, top), 200);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = null;
+      onscrolled(key, top);
+    }, 200);
   }
+  $effect(() => () => {
+    if (scrollTimer) {
+      clearTimeout(scrollTimer);
+      scrollTimer = null;
+    }
+  });
   const errSummary = $derived(kubectlErrorSummary(error));
 
   const ROW_H = 30;

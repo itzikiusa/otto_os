@@ -108,13 +108,9 @@
   // -- image & diagram lightbox ------------------------------------------------
   let lightbox = $state<{ src: string; alt: string; path: string | null; revoke?: boolean } | null>(null);
   let lastZoomTrigger: HTMLElement | null = null;
-  function closeLightbox(): void {
-    if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src);
-    lightbox = null;
-    const prev = lastZoomTrigger;
-    lastZoomTrigger = null;
-    if (prev && prev.isConnected) requestAnimationFrame(() => prev.focus());
-  }
+  function revokeLightbox(): void { if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src); lightbox = null; }
+  function openLightbox(next: { src: string; alt: string; path: string | null; revoke?: boolean }): void { if (lightbox?.revoke && lightbox.src !== next.src) URL.revokeObjectURL(lightbox.src); lightbox = next; }
+  function closeLightbox(): void { revokeLightbox(); const prev = lastZoomTrigger; lastZoomTrigger = null; if (prev && prev.isConnected) requestAnimationFrame(() => prev.focus()); }
 
   // -- reading view + monotonic draftRev for split preview ---------------------
   let offThreadDone = $state(0);
@@ -161,9 +157,9 @@
     if (splitTimer) clearTimeout(splitTimer);
     if (savedFlashTimer) clearTimeout(savedFlashTimer);
     if (compTimer) clearTimeout(compTimer);
-    compAbort?.abort();
-    if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src);
+    compAbort?.abort(); revokeLightbox();
   });
+  $effect(() => { void noteKey; untrack(() => { if (lightbox) revokeLightbox(); }); });
 
   const renderSource = $derived(vault.viewMode === 'split' ? splitDraft : (vault.note?.raw ?? ''));
   const renderKey = $derived.by(() => {
@@ -391,7 +387,7 @@
     if (img instanceof HTMLImageElement && img.src && !img.closest('a')) {
       e.preventDefault();
       lastZoomTrigger = (zoomBtn as HTMLElement | null) ?? img;
-      lightbox = { src: img.src, alt: img.alt || 'Image', path: img.getAttribute('data-asset') };
+      openLightbox({ src: img.src, alt: img.alt || 'Image', path: img.getAttribute('data-asset') });
       return;
     }
     const t = targetEl.closest('a.otto-ref, a.internal-link, a.embed-title, span.tag, div.note-embed');
@@ -512,7 +508,7 @@
     if (!host) return;
     untrack(() => {
       hydrateDiagrams(host, dark, (blobUrl, diagramKind) => {
-        lightbox = { src: blobUrl, alt: `${diagramKind.toUpperCase()} diagram`, path: null, revoke: true };
+        openLightbox({ src: blobUrl, alt: `${diagramKind.toUpperCase()} diagram`, path: null, revoke: true });
       }, () => import('../canvas/d2'));
     });
   });
