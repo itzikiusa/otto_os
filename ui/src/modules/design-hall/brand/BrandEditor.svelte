@@ -350,13 +350,10 @@
   }
 
   async function resolveConflict(): Promise<string | null> {
+    const target = id;
     let latest: DesignVersion | null = null;
-    try {
-      // Agent side versions can have a higher sequence than the writable head.
-      latest = (await api.getArtifact(id)).head;
-    } catch {
-      /* unknown author */
-    }
+    try { latest = (await api.getArtifact(target)).head; } catch { /* unknown author */ }
+    if ((typeof alive === 'boolean' && !alive) || id !== target) return null;
     const who = latest ? `v${latest.seq}${latest.author_kind === 'agent' ? ' by Otto' : ''}` : 'a newer version';
     const { value } = await confirmer.choose(`Someone saved ${who} of this kit while you were editing. Your changes aren’t saved yet.`, {
       title: 'This brand kit changed',
@@ -365,6 +362,7 @@
         { label: `Load ${latest ? `v${latest.seq}` : 'latest'} (discard my edits)`, value: 'theirs', kind: 'danger' },
       ],
     });
+    if ((typeof alive === 'boolean' && !alive) || id !== target) return null;
     if (value === 'theirs') await load();
     else if (value === 'mine' && latest) return latest.id;
     else if (value === 'mine') toasts.error('Couldn’t read the current version', 'Your edits are kept. Try Save again to retry.');
@@ -372,34 +370,37 @@
   }
 
   async function revert(): Promise<void> {
+    const target = id;
     const ok = await confirmer.ask('Discard your unsaved changes to this kit?', { title: 'Revert changes', danger: true, confirmLabel: 'Discard changes' });
-    if (!ok) return;
+    if (!ok || (typeof alive === 'boolean' && !alive) || id !== target) return;
     const parsed = parseBrandDoc(baseText);
     if (parsed) doc = parsed;
   }
 
   // ── Approve ───────────────────────────────────────────────────────────────
+  let approving = false;
   async function approve(): Promise<void> {
-    if (!artifact || !head || dirty) return;
-    // Approval belongs to the version the person sees in this sheet. Live
-    // content updates may move head while the confirmation is open.
-    const target = id;
-    const version = head;
+    if (!artifact || !head || dirty || (typeof approving === 'boolean' && approving) || (typeof alive === 'boolean' && !alive)) return;
+    // Approval belongs to the version the person sees in this sheet. Live content updates may move head while open.
+    const target = id, version = head;
     const followers = usage?.consumers.filter((c) => c.policy === 'follow_approved').length ?? 0;
     const ok = await confirmer.ask(
       `Accept v${version.seq} of “${artifact.title}”?` +
         (followers ? ` ${followers} ${followers === 1 ? 'design that follows' : 'designs that follow'} the approved kit will switch to v${version.seq}.` : ''),
       { title: 'Accept brand kit', confirmLabel: `Accept v${version.seq}`, danger: false },
     );
-    if (!ok) return;
+    if (!ok || (typeof approving === 'boolean' && approving) || (typeof alive === 'boolean' && !alive) || id !== target) return;
+    if (typeof approving === 'boolean') approving = true;
     try {
-      artifact = await api.approveArtifact(target, version.id);
+      const next = await api.approveArtifact(target, version.id);
+      if ((typeof alive === 'boolean' && !alive) || id !== target) return;
+      artifact = next;
       approved = version;
       toasts.success(`Accepted v${version.seq}`, followers ? 'Following designs re-tint now; pinned ones get an update prompt.' : undefined);
       void loadUsage();
     } catch (e) {
-      toasts.error('Couldn’t accept the brand kit', errText(e));
-    }
+      if (!(typeof alive === 'boolean' && !alive)) toasts.error('Couldn’t accept the brand kit', errText(e));
+    } finally { if (typeof approving === 'boolean') approving = false; }
   }
 
   // ── Exports ───────────────────────────────────────────────────────────────

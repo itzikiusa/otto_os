@@ -1,3 +1,12 @@
+<script module lang="ts">
+  const INV_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const fmtInvTime = (t: string | number): string => {
+    if (typeof t === 'number' && !Number.isFinite(t)) return '';
+    const d = new Date(t);
+    return Number.isNaN(d.getTime()) ? String(t) : INV_FULL_FMT.format(d);
+  };
+</script>
+
 <script lang="ts">
   // Saved investigations (X5) and their handoff (X6), local to this person and
   // workspace. Evidence is only what the person adds here, explicitly; an
@@ -171,7 +180,7 @@
     else message = 'Couldn’t copy the handoff. Select the preview text and copy it instead.';
     reconfirm = false;
   }
-  const when = (t: string) => new Date(t).toLocaleString();
+  const when = fmtInvTime;
 </script>
 
 <Modal title={view === 'handoff' ? 'Prepare handoff' : 'Investigations'} width={760} onclose={onclose}>
@@ -195,7 +204,7 @@
         {#each list as inv (inv.id)}
           <li><button type="button" class="iv-open" onclick={() => { currentId = inv.id; resetEvidence(inv); view = 'detail'; }}>
             <strong>{inv.question}</strong>
-            <span class="iv-dim">{inv.environment} · {inv.evidence.length} evidence · updated {new Date(inv.updatedAt).toLocaleString()}</span>
+            <span class="iv-dim">{inv.environment} · {inv.evidence.length} evidence · updated {fmtInvTime(inv.updatedAt)}</span>
           </button></li>
         {:else}
           <li class="iv-dim">No saved investigations yet.</li>

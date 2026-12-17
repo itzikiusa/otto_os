@@ -35,7 +35,7 @@
 
   const rows = $derived(collectRelated(threadId));
 
-  let rooms = $state<RoomSnapshot[]>([]);
+  let rooms = $state.raw<RoomSnapshot[]>([]);
   $effect(() => {
     const ctl = new AbortController();
     void api

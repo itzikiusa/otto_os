@@ -19,7 +19,7 @@
   const uid = $props.id();
 
   let grant = $state<PersonalAgentSlackGrant | null>(null);
-  let picked = $state<string[]>([]);
+  let picked = $state.raw<string[]>([]);
   let loading = $state(true);
   let loadError = $state('');
   let saving = $state(false);

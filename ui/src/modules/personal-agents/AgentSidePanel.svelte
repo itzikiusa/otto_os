@@ -67,7 +67,7 @@
 
   // Routines with their next runs: re-read whenever the agent's schedules
   // change (any path — the chat's `otto.routine_*` tools included).
-  let routines = $state<PersonalAgentRoutine[]>([]);
+  let routines = $state.raw<PersonalAgentRoutine[]>([]);
   /** A failed read keeps the routines listed (from the schedules) but says
    *  their next runs and delivery are unknown, with Retry. */
   let routinesError = $state<string | null>(null);

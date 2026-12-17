@@ -1,3 +1,9 @@
+<script module lang="ts">
+  const DS_INT_FMT = new Intl.NumberFormat();
+  const DS_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const fmtDsTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : DS_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   import { plural } from '../../lib/plural';
   // Settings → Backup & restore → "Design Hall storage" (root only).
@@ -87,12 +93,12 @@
   {:else}
     <dl class="facts">
       <div><dt>On disk</dt><dd data-testid="design-storage-bytes">{formatBytes(report.blob_bytes)}</dd></div>
-      <div><dt>Versions</dt><dd>{report.version_count.toLocaleString()}</dd></div>
+      <div><dt>Versions</dt><dd>{DS_INT_FMT.format(report.version_count)}</dd></div>
       <div>
         <dt>Auto-tidy would free</dt>
         <dd data-testid="design-storage-reclaim">
           {formatBytes(report.reclaimable.bytes)}
-          <span class="dim">({report.reclaimable.versions.toLocaleString()} {report.reclaimable.versions === 1 ? 'old autosave' : 'old autosaves'})</span>
+          <span class="dim">({DS_INT_FMT.format(report.reclaimable.versions)} {report.reclaimable.versions === 1 ? 'old autosave' : 'old autosaves'})</span>
         </dd>
       </div>
     </dl>
@@ -115,7 +121,7 @@
     />
     {#if report.last_prune}
       <p class="dim">
-        Last tidy {new Date(report.last_prune.at).toLocaleString()}: removed {plural(report.last_prune.versions_removed, 'version')}.
+        Last tidy {fmtDsTime(report.last_prune.at)}: removed {plural(report.last_prune.versions_removed, 'version')}.
       </p>
     {/if}
   {/if}

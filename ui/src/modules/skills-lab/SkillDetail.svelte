@@ -99,7 +99,7 @@
 
   // ---- Load the selected copy’s SKILL.md + file list ----------------------
   let body = $state<string>('');
-  let files = $state<SkillFileEntry[]>([]);
+  let files = $state.raw<SkillFileEntry[]>([]);
   let loading = $state(true);
   let loadError = $state<string | null>(null);
   let loadGeneration = 0;

@@ -16,7 +16,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
 
-  let shares = $state<MyShare[]>([]);
+  let shares = $state.raw<MyShare[]>([]);
   let loading = $state(true);
   let error = $state('');
   let revoking = $state<Set<string>>(new Set());

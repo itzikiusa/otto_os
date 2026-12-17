@@ -21,7 +21,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import type { RoomSnapshot } from '../../lib/api/room-types';
   let settingsOpen = $state(false);
-  let rooms = $state<RoomSnapshot[]>([]);
+  let rooms = $state.raw<RoomSnapshot[]>([]);
   let loading = $state(true), error = $state(''), joinOpen = $state(false), link = $state(''), joinError = $state('');
   let opening = $state(''), joining = $state(false);
   let loadSeq = 0;

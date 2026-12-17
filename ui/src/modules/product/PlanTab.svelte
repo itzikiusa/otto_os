@@ -39,7 +39,7 @@
   const defaultProvider = $derived(wsDefaultProvider || defaultAgentProvider());
 
   // Multi-select set of planning providers + the consolidating summarizer.
-  let selectedProviders = $state<string[]>([]);
+  let selectedProviders = $state.raw<string[]>([]);
   let summarizerProvider = $state<string>('');
   // Autonomy toggle — DEFAULT ON (non-interactive): agents work unattended and
   // do NOT ask questions; the user reviews the finished plan. OFF ⇒ interactive.
@@ -235,7 +235,7 @@
 
   // Live planning sessions surfaced by the `plan_run` event — tiled side-by-side
   // so the user can watch them (and answer questions in interactive mode).
-  let planSessionIds = $state<string[]>([]);
+  let planSessionIds = $state.raw<string[]>([]);
   let planInteractive = $state(false);
 
   // Subscribe to `plan_run`: tile the live planning sessions the moment they

@@ -109,11 +109,25 @@
     window.dispatchEvent(new Event('otto:recent'));
     void tick().then(() => area?.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true }));
   }
+  let clearing = false;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   async function clear(device: boolean) {
+    if ((typeof busy === 'string' && busy) || (typeof clearing === 'boolean' && clearing) || (typeof destroyed === 'boolean' && destroyed)) return;
     const original = scope;
     const where = device ? 'all your workspaces on this device' : 'this workspace on this device';
-    if (!await confirmer.ask('Clear Recent for ' + where + '? Your saved tasks, designs and original items will stay in place.',
-      { title: 'Clear recent history?', confirmLabel: 'Clear history' }) || original !== scope) return;
+    if (typeof clearing === 'boolean') clearing = true;
+    let okAsk = false;
+    try {
+      okAsk = await confirmer.ask('Clear Recent for ' + where + '? Your saved tasks, designs and original items will stay in place.',
+        { title: 'Clear recent history?', confirmLabel: 'Clear history' });
+    } finally {
+      if (typeof clearing === 'boolean') clearing = false;
+    }
+    if (!okAsk || original !== scope || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = clearRecent(original, device);
     refresh(ok);
     if (ok) toasts.success('Recent history cleared');

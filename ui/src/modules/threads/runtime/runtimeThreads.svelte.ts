@@ -26,6 +26,7 @@ import { rememberQueuedDraft, releaseQueuedDrafts, restoreQueuedDraft, type Queu
 export type { QueuedExecutionSettings } from './queuedDrafts';
 export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS, asThreadSession, keepOutcome, turnOutcomeOf };
 
+const THREAD_COLLATOR = new Intl.Collator();
 const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
   starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',
 };
@@ -118,7 +119,7 @@ class RuntimeThreads {
     if (!pid) return;
     const prev = this.childrenByParentId[pid] ?? [];
     const idx = prev.findIndex((c) => c.id === r.id);
-    const next = idx >= 0 ? prev.map((c, i) => (i === idx ? r : c)) : [...prev, r].sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
+    const next = idx >= 0 ? prev.map((c, i) => (i === idx ? r : c)) : [...prev, r].sort((a, b) => THREAD_COLLATOR.compare(a.created_at ?? '', b.created_at ?? ''));
     this.childrenByParentId = { ...this.childrenByParentId, [pid]: next };
   }
   private setRow(r: RuntimeSession): void {
@@ -148,7 +149,7 @@ class RuntimeThreads {
       if (row.parent_id) (nextChildren[row.parent_id] ??= []).push(row);
       if (row.status === 'closed') nextClosed[id] = row; else nextLive[id] = row;
     }
-    for (const pid of Object.keys(nextChildren)) nextChildren[pid].sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
+    for (const pid of Object.keys(nextChildren)) nextChildren[pid].sort((a, b) => THREAD_COLLATOR.compare(a.created_at ?? '', b.created_at ?? ''));
     this.allById = all; this.liveById = nextLive; this.closedById = nextClosed; this.childrenByParentId = nextChildren;
   }
   /** Child threads of `parentId` (oldest first), O(1) indexed lookup. */
@@ -186,8 +187,8 @@ class RuntimeThreads {
   get(id: string | null | undefined): RuntimeSession | null { return id ? (this.allById[id] ?? null) : null; }
 
   /** Memoized live/closed user-facing sessions, newest activity first. */
-  private liveList = $derived(Object.values(this.liveById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => (b.last_active_at ?? '').localeCompare(a.last_active_at ?? '')));
-  private closedList = $derived(Object.values(this.closedById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => (b.last_active_at ?? '').localeCompare(a.last_active_at ?? '')));
+  private liveList = $derived(Object.values(this.liveById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => THREAD_COLLATOR.compare(b.last_active_at ?? '', a.last_active_at ?? '')));
+  private closedList = $derived(Object.values(this.closedById).filter((s) => !isEngineThread(s.meta)).sort((a, b) => THREAD_COLLATOR.compare(b.last_active_at ?? '', a.last_active_at ?? '')));
   liveRows: Session[] = $derived(this.liveList.map(asThreadSession));
   closedRows: Session[] = $derived(this.closedList.map(asThreadSession));
   live(closed = false): RuntimeSession[] { return closed ? this.closedList : this.liveList; }
@@ -203,6 +204,7 @@ class RuntimeThreads {
       const prev = this.byId;
       const next = { ...prev };
       const keptRoots = new Set<string>([...this.embedded.keys(), ...this.watchedGroups.keys()]);
+      const paneIdSet = rows.length === 500 ? new Set(threads.paneIds) : null;
       for (const id of Object.keys(next)) {
         const cur = next[id];
         if (cur.workspace_id !== workspaceId || cur !== before[id]) continue;
@@ -210,7 +212,7 @@ class RuntimeThreads {
         // keep ones actively viewed or belonging to a watched step family.
         if (isEngineThread(cur.meta) && inWatchedFamily(cur, prev, keptRoots)) continue;
         // A full page can omit an older deep link that's open in a pane.
-        if (rows.length === 500 && (threads.paneIds.includes(id) || (router.module === 'threads' && router.parts[1] === id))) continue;
+        if (paneIdSet && (paneIdSet.has(id) || (router.module === 'threads' && router.parts[1] === id))) continue;
         delete next[id];
       }
       for (const incoming of rows) {

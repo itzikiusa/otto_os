@@ -89,10 +89,15 @@ export function provenanceOf(m: Pick<Memory, 'provenance_json' | 'source_kind' |
   return [op, src].filter(Boolean).join(' · ');
 }
 
+const MEM_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+const MEM_DATE_FMT = new Intl.DateTimeFormat();
+const fmtMemFull = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : MEM_FULL_FMT.format(d); };
+const fmtMemDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : MEM_DATE_FMT.format(d); };
+
 /** Where it was applied, from the use counters the store keeps. */
 export function appliedOf(m: Pick<Memory, 'access_count' | 'last_accessed_at'>): string {
   if (!m.access_count) return 'Not used by any session yet';
-  return 'Used ' + m.access_count + (m.access_count === 1 ? ' time' : ' times') + (m.last_accessed_at ? ', last ' + new Date(m.last_accessed_at).toLocaleString() : '');
+  return 'Used ' + m.access_count + (m.access_count === 1 ? ' time' : ' times') + (m.last_accessed_at ? ', last ' + fmtMemFull(m.last_accessed_at) : '');
 }
 
 /** How a conflict was resolved, from lifecycle state and supersession. */
@@ -107,7 +112,7 @@ export function conflictOf(m: Pick<Memory, 'state' | 'superseded_by' | 'active'>
 /** References without a link are shown as unavailable so the person can fix or forget. */
 export const unavailableRefs = (m: Pick<Memory, 'refs'>) => m.refs.filter((r) => !r.url && !r.ref.trim());
 export const expiryOf = (m: Pick<Memory, 'expires_at'>, now = Date.now()) =>
-  !m.expires_at ? 'No expiry' : Date.parse(m.expires_at) <= now ? 'Expired ' + new Date(m.expires_at).toLocaleDateString() : 'Expires ' + new Date(m.expires_at).toLocaleDateString();
+  !m.expires_at ? 'No expiry' : Date.parse(m.expires_at) <= now ? 'Expired ' + fmtMemDate(m.expires_at) : 'Expires ' + fmtMemDate(m.expires_at);
 
 /** A forgotten id never counts as present in fresh results. */
 export const stillPresent = (ids: string[], forgotten: Set<string>) => ids.filter((id) => forgotten.has(id));

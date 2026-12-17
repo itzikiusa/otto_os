@@ -395,7 +395,14 @@
     ]);
   }
 
+  let clearing = false;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   async function clearAll(): Promise<void> {
+    if ((typeof clearing === 'boolean' && clearing) || (typeof destroyed === 'boolean' && destroyed)) return;
     // The confirm sheet renders under this layer — step aside first.
     close();
     // The visible list is capped. Capture the versions the person is confirming,
@@ -403,14 +410,19 @@
     const confirmed = noticeSelection();
     const count = confirmed().length;
     if (!count) return;
-    const ok = await confirmer.ask(
-      `Delete the ${plural(count, 'notification')} in this list? This can’t be undone.`,
-      { title: 'Clear all notifications', confirmLabel: 'Clear all', danger: true },
-    );
-    if (!ok) return;
-    await notifications.dismissMany(confirmed());
-    if (confirmed().length) {
-      toasts.error('Couldn’t clear all notifications', 'Some notifications remain. Open the bell to check them.');
+    if (typeof clearing === 'boolean') clearing = true;
+    try {
+      const ok = await confirmer.ask(
+        `Delete the ${plural(count, 'notification')} in this list? This can’t be undone.`,
+        { title: 'Clear all notifications', confirmLabel: 'Clear all', danger: true },
+      );
+      if (!ok || (typeof destroyed === 'boolean' && destroyed)) return;
+      await notifications.dismissMany(confirmed());
+      if (!(typeof destroyed === 'boolean' && destroyed) && confirmed().length) {
+        toasts.error('Couldn’t clear all notifications', 'Some notifications remain. Open the bell to check them.');
+      }
+    } finally {
+      if (typeof clearing === 'boolean') clearing = false;
     }
   }
 

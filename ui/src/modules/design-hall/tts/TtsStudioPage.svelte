@@ -461,25 +461,22 @@
     }
   }
 
+  const deletingIds = new Set<string>();
   async function deleteClip(clip: TtsClip): Promise<void> {
-    const ok = await confirmer.ask(`Delete “${clip.title}”? This removes the saved audio clip.`, {
-      title: 'Delete audio clip',
-      confirmLabel: 'Delete',
-      danger: true,
-    });
-    if (!ok || disposed) return;
+    if ((typeof deletingIds !== 'undefined' && deletingIds.has(clip.id)) || disposed) return;
+    const ok = await confirmer.ask(`Delete “${clip.title}”? This removes the saved audio clip.`, { title: 'Delete audio clip', confirmLabel: 'Delete', danger: true });
+    if (!ok || disposed || (typeof deletingIds !== 'undefined' && deletingIds.has(clip.id))) return;
+    if (typeof deletingIds !== 'undefined') deletingIds.add(clip.id);
     try {
       await mapi.deleteTtsClip(clip.id);
+      if (disposed) return;
       clips = clips.filter((c) => c.id !== clip.id);
       audioCache.delete(clip.id);
-      if (selectedClipId === clip.id) {
-        selectedClipId = null;
-        clearActiveAudio();
-      }
+      if (selectedClipId === clip.id) { selectedClipId = null; clearActiveAudio(); }
       toasts.success('Deleted clip', clip.title);
     } catch (e) {
-      toastError('Couldn’t delete the clip', e);
-    }
+      if (!disposed) toastError('Couldn’t delete the clip', e);
+    } finally { if (typeof deletingIds !== 'undefined') deletingIds.delete(clip.id); }
   }
 
   // Keyboard up over the script field: keep the counter and Generate in view under it

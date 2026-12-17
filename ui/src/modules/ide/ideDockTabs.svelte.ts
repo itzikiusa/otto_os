@@ -50,7 +50,7 @@ function readShown(): string[] {
 
 class IdeDockTabMemory {
   shown = $state<string[]>(readShown());
-  used = $state<string[]>([]);
+  used = $state.raw<string[]>([]);
 
   markUsed(id: string): void {
     if (!this.used.includes(id)) this.used = [...this.used, id];

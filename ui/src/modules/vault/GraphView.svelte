@@ -31,7 +31,7 @@
   import { DetailOpen } from '../../lib/components/side/detailOpen.svelte';
   import type { GraphWorkerIn, GraphWorkerOut } from './graph.worker';
   import { carrySeed } from './graphSeed';
-  import { buildCsrAdjacency, buildGroupColors, EMPTY_GRAPH_PAYLOAD, payloadSig, truncationNote, type TruncationNote } from './graphTruncation';
+  import { buildCsrAdjacency, buildGroupColors, EMPTY_GRAPH_PAYLOAD, payloadSig, truncationNote, VAULT_COLLATOR, VAULT_INT_FMT, type TruncationNote } from './graphTruncation';
   import GraphAccessList, { type GraphListItem } from './GraphAccessList.svelte';
 
   let { onNewNote }: { onNewNote?: () => void } = $props();
@@ -321,7 +321,7 @@
       return labels
         .map((label, i) => ({ label, count: c[i] }))
         .filter((f) => f.count > 0)
-        .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+        .sort((a, b) => b.count - a.count || VAULT_COLLATOR.compare(a.label, b.label));
     };
     serviceFacets = count(rawServices, serviceLabels);
     typeFacets = count(rawTypes, typeLabels);
@@ -330,7 +330,7 @@
     tagFacets = tagLabels
       .map((label, i) => ({ label, count: tc[i] }))
       .filter((f) => f.count > 0)
-      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+      .sort((a, b) => b.count - a.count || VAULT_COLLATOR.compare(a.label, b.label));
   }
 
   // ── Projection: focus filters + rollup → the rendered graph ─────────────
@@ -488,8 +488,8 @@
         if (!(pFlags[i] & F_GROUP)) continue;
         const inner = internal.get(pPaths[i]) ?? 0;
         pMetas[i] =
-          `${pWeight[i].toLocaleString()} notes` +
-          (inner ? ` · ${inner.toLocaleString()} internal links` : '');
+          `${VAULT_INT_FMT.format(pWeight[i])} notes` +
+          (inner ? ` · ${VAULT_INT_FMT.format(inner)} internal links` : '');
       }
     }
 
@@ -1367,7 +1367,7 @@
   {:else if !loading && nodeCount === 0}
     <div class="empty empty-error">
       {#if hasFocus && rawNodeCount > 0}
-        <EmptyState icon="filter" title="Nothing matches this focus" body={`${rawNodeCount.toLocaleString()} nodes are filtered out.`} actionLabel="Reset focus" onaction={resetFocus} />
+        <EmptyState icon="filter" title="Nothing matches this focus" body={`${VAULT_INT_FMT.format(rawNodeCount)} nodes are filtered out.`} actionLabel="Reset focus" onaction={resetFocus} />
       {:else}
         <EmptyState icon="note" title="Nothing to graph yet" body="This vault has no notes to link together yet." actionLabel={onNewNote ? 'New note' : undefined} actionIcon={onNewNote ? 'plus' : undefined} onaction={onNewNote} />
       {/if}
@@ -1488,7 +1488,7 @@
                 onchange={() => (selServices = toggleIn(selServices, f.label))}
               />
               <span class="fl" title={f.label}>{f.label}</span>
-              <span class="fc">{f.count.toLocaleString()}</span>
+              <span class="fc">{VAULT_INT_FMT.format(f.count)}</span>
             </label>
           {/each}
         </div>
@@ -1511,7 +1511,7 @@
                 onchange={() => (selTypes = toggleIn(selTypes, f.label))}
               />
               <span class="fl" title={f.label}>{f.label}</span>
-              <span class="fc">{f.count.toLocaleString()}</span>
+              <span class="fc">{VAULT_INT_FMT.format(f.count)}</span>
             </label>
           {/each}
         </div>
@@ -1537,7 +1537,7 @@
                 onchange={() => (selTags = toggleIn(selTags, f.label))}
               />
               <span class="fl" title={f.label}>#{f.label}</span>
-              <span class="fc">{f.count.toLocaleString()}</span>
+              <span class="fc">{VAULT_INT_FMT.format(f.count)}</span>
             </label>
           {/each}
         </div>

@@ -108,7 +108,7 @@
   const isEpic = $derived(!!story && (story.tree_kind === 'epic' || children.length > 0));
 
   // ── Attachments ────────────────────────────────────────────────────────────
-  let ownAtts = $state<ProductAttachment[]>([]);
+  let ownAtts = $state.raw<ProductAttachment[]>([]);
   /** child story id → its attachments (epic mode only). */
   let childAtts = $state<Record<string, ProductAttachment[]>>({});
   /** child story id → load error message (Codex UX #89: partial failure never hides loaded files). */

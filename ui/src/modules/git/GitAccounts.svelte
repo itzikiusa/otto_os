@@ -292,9 +292,12 @@
     }
   }
 
+  const removingIds = new Set<string>();
   async function remove(a: GitAccount): Promise<void> {
+    if ((typeof removingIds !== 'undefined' && removingIds.has(a.id)) || disposed) return;
     if (!(await confirmer.ask(`Delete account “${a.label}”? Its token is removed from the Keychain.`, { title: 'Delete account' }))) return;
-    if (disposed) return;
+    if (disposed || (typeof removingIds !== 'undefined' && removingIds.has(a.id))) return;
+    if (typeof removingIds !== 'undefined') removingIds.add(a.id);
     try {
       await api.del(`/git/accounts/${encodeURIComponent(a.id)}`);
       if (disposed) return;
@@ -305,6 +308,8 @@
       toasts.success('Git account deleted', a.label);
     } catch (e) {
       if (!disposed) toasts.error("Couldn’t delete the Git account", loadErrorText(e));
+    } finally {
+      if (typeof removingIds !== 'undefined') removingIds.delete(a.id);
     }
   }
 </script>

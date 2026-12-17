@@ -82,6 +82,7 @@
   const symbolChain = $derived(ideSymbolChainAt(effectiveSymbols, ide.cursorInfo.line).slice(-3));
   const isGoTab = $derived(activeTab.language === 'go' || activeTab.path.toLowerCase().endsWith('.go'));
   const repoGoTags = $derived(isGoTab ? ide.getRepoGoBuildTags(activeTab.path) : []);
+  const repoGoTagSet = $derived(new Set(repoGoTags));
   // Slice only the header before `package ` so body keystrokes never re-parse Go build tags.
   const goTagHeader = $derived.by(() => {
     if (!isGoTab) return '';
@@ -90,7 +91,7 @@
     return pkgIdx >= 0 ? src.slice(0, pkgIdx) : src.slice(0, 2048);
   });
   const fileGoTags = $derived(isGoTab ? extractGoBuildTagsFromSource(goTagHeader) : []);
-  const missingGoTags = $derived(fileGoTags.filter((t) => !repoGoTags.includes(t)));
+  const missingGoTags = $derived(fileGoTags.filter((t) => !repoGoTagSet.has(t)));
   const readOnlyReason = $derived.by(() => {
     if (!activeTab.readOnly) return '';
     if (ide.collabIsGuest && !ide.canEditCollab) return 'Read-only: viewer role in collaboration room';
@@ -167,7 +168,7 @@
     const anchor = e.currentTarget as HTMLElement | null;
     const allKnown = Array.from(new Set([...repoGoTags, ...fileGoTags]));
     const items: MenuItem[] = allKnown.map((tag) => {
-      const enabled = repoGoTags.includes(tag);
+      const enabled = repoGoTagSet.has(tag);
       return {
         label: `Tag: ${tag}`,
         icon: enabled ? 'check' : 'tag',

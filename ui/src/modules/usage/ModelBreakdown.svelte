@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const MODEL_INT_FMT = new Intl.NumberFormat();
+</script>
+
 <script lang="ts">
   // "Where it went › Model": a per-day stacked chart by model, then one
   // two-line row per (provider, model), biggest cost first. Data comes
@@ -59,7 +63,7 @@
   const label = (m: { provider: string; model: string }) => `${usageProviderLabel(m.provider)} · ${m.model || 'unknown'}`;
   const cost = $derived(usageUi.chartMetric === 'cost');
   const value = (m: { cost_usd: number; total_tokens: number }) => cost ? m.cost_usd : m.total_tokens;
-  const formatValue = (n: number) => cost ? formatUsd(n) : n.toLocaleString();
+  const formatValue = (n: number) => cost ? formatUsd(n) : MODEL_INT_FMT.format(n);
   const tick = (n: number) => cost ? (n >= 1000 ? '$' + formatCount(n) : formatUsd(n)) : formatCount(n);
   const series = $derived.by(() => {
     const out = rows.slice(0, 5).map(({ key, item }, i) => ({ key, name: label(item), color: PALETTE[i] }));
@@ -116,7 +120,7 @@
       .map((s) => [s.name, d.parts.get(s.key) ?? 0] as const)
       .filter(([, v]) => v > 0)
       .map(([n, v]) => `${n} ${formatValue(v)}`);
-    return `${d.total.toLocaleString()} tokens${usageUi.chartMetric === 'cost' ? ' (≈ ' + formatUsd(d.cost) + ')' : ''}${parts.length ? `\n${parts.join('\n')}` : ''}`;
+    return `${MODEL_INT_FMT.format(d.total)} tokens${usageUi.chartMetric === 'cost' ? ' (≈ ' + formatUsd(d.cost) + ')' : ''}${parts.length ? `\n${parts.join('\n')}` : ''}`;
   }
 
   interface ModelBar {

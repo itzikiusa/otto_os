@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { VAULT_INT_FMT } from './graphTruncation';
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import type { TruncationNote } from './graphTruncation';
@@ -47,8 +48,8 @@
   <div class="graph-controls">
     <div class="statusbar">
       <span class="counts num">
-        {nodeCount.toLocaleString()}{hasFocus ? ` / ${rawNodeCount.toLocaleString()}` : ''} nodes ·
-        {edgeCount.toLocaleString()}{hasFocus ? ` / ${rawEdgeCount.toLocaleString()}` : ''} links
+        {VAULT_INT_FMT.format(nodeCount)}{hasFocus ? ` / ${VAULT_INT_FMT.format(rawNodeCount)}` : ''} nodes ·
+        {VAULT_INT_FMT.format(edgeCount)}{hasFocus ? ` / ${VAULT_INT_FMT.format(rawEdgeCount)}` : ''} links
       </span>
       {#if truncated}<Badge tone="warn" label={truncated.label} title={truncated.title} />{/if}
       {#if loading}<Badge label="Loading graph…" />

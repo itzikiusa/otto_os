@@ -17,13 +17,41 @@ export function selectedWindow(c: UnattendedBudget, rows: UnattendedWindow[]) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+const BUDGET_TZ_FMT_CACHE = new Map<string, Intl.DateTimeFormat | null>();
+const BUDGET_TZ_CACHE_CAP = 32;
+const BUDGET_PCT_FMT = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
+
+function cachedBudgetTzFmt(timezone: string | undefined): Intl.DateTimeFormat | null {
+  const key = timezone === undefined ? '\0default' : timezone;
+  if (BUDGET_TZ_FMT_CACHE.has(key)) return BUDGET_TZ_FMT_CACHE.get(key) ?? null;
+  let fmt: Intl.DateTimeFormat | null = null;
+  try {
+    fmt = new Intl.DateTimeFormat(undefined, {
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      second: '2-digit',
+      timeZone: timezone,
+      timeZoneName: 'short',
+    });
+  } catch {
+    fmt = null;
+  }
+  if (BUDGET_TZ_FMT_CACHE.size >= BUDGET_TZ_CACHE_CAP) {
+    const oldest = BUDGET_TZ_FMT_CACHE.keys().next().value;
+    if (oldest !== undefined) BUDGET_TZ_FMT_CACHE.delete(oldest);
+  }
+  BUDGET_TZ_FMT_CACHE.set(key, fmt);
+  return fmt;
+}
+
 export function budgetProblem(c: UnattendedBudget, rows: UnattendedWindow[]): string {
   if (!selectedWindow(c, rows)) return 'Choose a subscription window.';
   if (!Number.isInteger(c.reserve_percent) || c.reserve_percent < 1 || c.reserve_percent > 99) return 'Choose a whole percentage from 1 to 99.';
   if (![15, 30].includes(c.interval_minutes)) return 'Choose 15 or 30 minutes.';
-  try {
-    Intl.DateTimeFormat('en', { timeZone: c.timezone });
-  } catch {
+  if (!c.timezone || !cachedBudgetTzFmt(c.timezone)) {
     return 'Enter an IANA time zone such as Asia/Jerusalem.';
   }
   if (!c.stop_at) return 'Choose a stop time.';
@@ -33,16 +61,14 @@ export function budgetProblem(c: UnattendedBudget, rows: UnattendedWindow[]): st
 
 export function budgetTime(timestamp: string, timezone?: string): string {
   const date = new Date(timestamp);
-  try {
-    return date.toLocaleString(undefined, { timeZone: timezone, timeZoneName: 'short' });
-  } catch {
-    // A partial zone name entered while editing must never break the preview.
-    return date.toUTCString();
-  }
+  if (Number.isNaN(date.getTime())) return 'Invalid Date';
+  const fmt = cachedBudgetTzFmt(timezone);
+  // A partial zone name entered while editing must never break the preview.
+  return fmt ? fmt.format(date) : date.toUTCString();
 }
 
 export function readingText(row: UnattendedWindow | undefined, timezone?: string): string {
   if (!row || row.left_percent == null || !row.observed_at) return 'No reading available';
-  const value = row.left_percent.toLocaleString(undefined, { maximumFractionDigits: 3 });
+  const value = BUDGET_PCT_FMT.format(row.left_percent);
   return `${value}% left · ${budgetTime(row.observed_at, timezone)}${row.current ? '' : ' · Historical'}`;
 }

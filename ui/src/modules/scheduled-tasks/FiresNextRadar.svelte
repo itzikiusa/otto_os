@@ -1,3 +1,8 @@
+<script module lang="ts">
+  const RADAR_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const fmtRadarTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : RADAR_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   // Unified "Fires next" radar + one-click "Pause all automations…" kill switch
   // across workspace scheduled tasks and personal agent routines (E-15).
@@ -149,7 +154,7 @@
               <span class="radar-title" dir="auto">{item.title}</span>
               <span class="radar-sub" dir="auto">{item.subtitle}</span>
               <span class="grow"></span>
-              <span class="radar-when" title={new Date(item.nextAt).toLocaleString()}><RelTime iso={item.nextAt} /></span>
+              <span class="radar-when" title={fmtRadarTime(item.nextAt)}><RelTime iso={item.nextAt} /></span>
             </button>
           </li>
         {/each}

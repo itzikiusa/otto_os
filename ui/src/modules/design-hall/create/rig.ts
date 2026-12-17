@@ -22,8 +22,13 @@ export function glbJson(bytes: Uint8Array): unknown | null {
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (v.getUint32(0, true) !== 0x46546c67 || v.getUint32(16, true) !== 0x4e4f534a) return null;
   const len = v.getUint32(12, true);
-  if (bytes.length < 20 + len) return null;
-  return JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + len)));
+  if (len === 0 || len > bytes.length - 20) return null;
+  try {
+    const text = new TextDecoder().decode(bytes.subarray(20, 20 + len)).replace(/\0+$/, '');
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 const ORDER = ['Stand', 'Walk', 'Run'];

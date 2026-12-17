@@ -80,17 +80,32 @@
   );
   const canPickMode = $derived(parts.includes('mode') && supportsInteractionMode(provider));
 
+  let prompting = false;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   async function promptCustomModel(): Promise<void> {
-    const picked = await confirmer.promptText(
-      'Enter an exact model ID or alias supported by this CLI harness.',
-      {
-        title: 'Custom model',
-        confirmLabel: 'Use model',
-        initial: pinnedModel ?? '',
-        placeholder: provider === 'codex' ? 'e.g. gpt-5.4' : provider === 'agy' ? 'e.g. gemini-4-carbon' : 'e.g. claude-opus-5-5',
-        validate: (v) => (v.trim() ? null : 'Model ID is required'),
-      },
-    );
+    if (disabled || (typeof prompting === 'boolean' && prompting) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetProvider = provider;
+    if (typeof prompting === 'boolean') prompting = true;
+    let picked: string | null = null;
+    try {
+      picked = await confirmer.promptText(
+        'Enter an exact model ID or alias supported by this CLI harness.',
+        {
+          title: 'Custom model',
+          confirmLabel: 'Use model',
+          initial: pinnedModel ?? '',
+          placeholder: targetProvider === 'codex' ? 'e.g. gpt-5.4' : targetProvider === 'agy' ? 'e.g. gemini-4-carbon' : 'e.g. claude-opus-5-5',
+          validate: (v) => (v.trim() ? null : 'Model ID is required'),
+        },
+      );
+    } finally {
+      if (typeof prompting === 'boolean') prompting = false;
+    }
+    if ((typeof destroyed === 'boolean' && destroyed) || disabled || provider !== targetProvider) return;
     if (picked !== null && picked.trim() !== '') {
       onmodelchange(picked.trim());
     }

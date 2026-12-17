@@ -56,7 +56,7 @@
   function deliveryKey(): string { return JSON.stringify({ ...taskInput(), name: undefined }); }
 
   // Workflows in this workspace, for the "Hand off to a workflow" picker.
-  let wfOptions = $state<Workflow[]>([]);
+  let wfOptions = $state.raw<Workflow[]>([]);
   let wfLoading = $state(false);
   let wfError = $state('');
   let wfLoaded = $state(false);

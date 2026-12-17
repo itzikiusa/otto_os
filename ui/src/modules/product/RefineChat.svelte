@@ -31,7 +31,7 @@
   let provider = $state(defaultAgentProvider());
 
   // ── Local state ────────────────────────────────────────────────────────────
-  let messages = $state<RefinementMessage[]>([]);
+  let messages = $state.raw<RefinementMessage[]>([]);
   /** The thread's model alias, when it has one — shown in the agent byline. */
   let threadModel = $state<string | null>(null);
   let messagesEl = $state<HTMLDivElement | null>(null);

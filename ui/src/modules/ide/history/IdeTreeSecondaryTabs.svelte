@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const OUTLINE_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   // Secondary Project Explorer tabs (`Structure` symbol outline and the one
   // `Breakpoints` list, `debug/IdeBreakpointsList.svelte`) extracted from
@@ -47,9 +51,9 @@
         )
       : flatSymbols;
     if (outlineSort === 'alpha') {
-      list = [...list].sort((a, b) => a.sym.name.localeCompare(b.sym.name));
+      list = [...list].sort((a, b) => OUTLINE_COLLATOR.compare(a.sym.name, b.sym.name));
     } else if (outlineSort === 'kind') {
-      list = [...list].sort((a, b) => a.sym.kind.localeCompare(b.sym.kind) || a.sym.name.localeCompare(b.sym.name));
+      list = [...list].sort((a, b) => OUTLINE_COLLATOR.compare(a.sym.kind, b.sym.kind) || OUTLINE_COLLATOR.compare(a.sym.name, b.sym.name));
     }
     return list;
   });

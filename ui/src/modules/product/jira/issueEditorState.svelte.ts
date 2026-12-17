@@ -97,13 +97,13 @@ export function buildFieldValue(ef: EditableField, draft: unknown): unknown {
 
 export class JiraIssueEditor {
   // Status transition
-  transitions = $state<JiraTransition[]>([]);
+  transitions = $state.raw<JiraTransition[]>([]);
   transitionsLoading = $state(false);
   transitionsLoaded = $state(false);
   transitionWorking = $state(false);
 
   // Assignee
-  assignables = $state<JiraUser[]>([]);
+  assignables = $state.raw<JiraUser[]>([]);
   assignablesLoading = $state(false);
   assignablesLoaded = $state(false);
   assigneeWorking = $state(false);

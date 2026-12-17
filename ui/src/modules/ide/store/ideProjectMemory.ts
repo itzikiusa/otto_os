@@ -143,15 +143,38 @@ export function resetProjectMemoryForTests(): void {
 
 // ── tree expansion (pure helpers; the slice wires them) ─────────────────────
 
+const MEM_COLLATOR = new Intl.Collator();
+
+function countSlashes(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 47) n++;
+  return n;
+}
+
 /** The expanded folders worth keeping: open, inside one of the project's roots, not a
  *  root itself (roots get their own default), parents before children, capped. */
 export function expandedToRemember(expandedDirs: Record<string, boolean>, roots: readonly string[]): string[] {
   const rootSet = new Set(roots);
-  const inProject = (p: string): boolean => roots.some((r) => p === r || p.startsWith(r.endsWith('/') ? r : `${r}/`));
-  return Object.keys(expandedDirs)
-    .filter((p) => expandedDirs[p] && !rootSet.has(p) && inProject(p))
-    .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
-    .slice(0, MAX_EXPANDED_DIRS);
+  const rootPrefixes = roots.map((r) => (r.endsWith('/') ? r : `${r}/`));
+  const inProject = (p: string): boolean => {
+    for (let i = 0; i < roots.length; i++) {
+      if (p === roots[i] || p.startsWith(rootPrefixes[i])) return true;
+    }
+    return false;
+  };
+  const keys = Object.keys(expandedDirs);
+  const scored: { path: string; depth: number }[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const p = keys[i];
+    if (expandedDirs[p] && !rootSet.has(p) && inProject(p)) {
+      scored.push({ path: p, depth: countSlashes(p) });
+    }
+  }
+  scored.sort((a, b) => a.depth - b.depth || MEM_COLLATOR.compare(a.path, b.path));
+  const len = Math.min(scored.length, MAX_EXPANDED_DIRS);
+  const out = new Array<string>(len);
+  for (let i = 0; i < len; i++) out[i] = scored[i].path;
+  return out;
 }
 
 /** Project roots currently expanded (roots default to collapsed, so remembering only

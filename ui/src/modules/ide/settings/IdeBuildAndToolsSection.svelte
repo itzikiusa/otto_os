@@ -38,7 +38,7 @@
     { name: 'bash-language-server', eco: 'shell', lang: 'Shell (zsh / bash)' },
   ];
 
-  let sshConns = $state<Connection[]>([]);
+  let sshConns = $state.raw<Connection[]>([]);
   let sshLoading = $state(false);
   let sshRemotePath = $state('');
   let plTab = $state<'installed' | 'catalog' | 'source'>('installed');

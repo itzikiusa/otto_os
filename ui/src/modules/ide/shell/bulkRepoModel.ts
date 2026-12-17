@@ -3,6 +3,8 @@ import type { IdeFsEntry } from '../store/ideTypes';
 
 export type RepoTech = 'go' | 'java' | 'kotlin' | 'rust' | 'zig' | 'cpp' | 'dotnet' | 'unity' | 'angular' | 'nextjs' | 'svelte' | 'nuxt' | 'vue' | 'react' | 'vite' | 'node' | 'python';
 
+const REPO_COLLATOR = new Intl.Collator();
+
 function pathLeaf(p: string): string {
   const clean = p.replace(/\/+$/, '');
   const idx = clean.lastIndexOf('/');
@@ -36,7 +38,7 @@ export function buildDedupedBulkRepos(repos: readonly IdeScannedRepo[]): {
     }
   }
 
-  const deduped = [...byPath.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const deduped = [...byPath.values()].sort((a, b) => REPO_COLLATOR.compare(a.name, b.name));
   const techByPath: Record<string, RepoTech[]> = {};
   const entries: IdeFsEntry[] = deduped.map((r) => {
     const detected = repoLanguages(r);
@@ -58,7 +60,7 @@ export function dedupeFsDirEntries(entries: readonly IdeFsEntry[], includeHidden
       byPath.set(cleanPath, { ...e, path: cleanPath });
     }
   }
-  return [...byPath.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return [...byPath.values()].sort((a, b) => REPO_COLLATOR.compare(a.name, b.name));
 }
 
 export const repoLanguageLabels: Record<RepoTech, string> = {

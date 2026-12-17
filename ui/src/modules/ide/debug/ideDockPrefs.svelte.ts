@@ -125,16 +125,32 @@ class IdeDockPreferences {
     idePreferences.update({ dbgShowConsole: !this.dbgShowConsole });
   }
 
+  private lastHiddenRef: readonly string[] | null = null;
+  private lastHiddenSet: ReadonlySet<string> = new Set();
+
+  private hiddenSet(): ReadonlySet<string> {
+    const cur = this.hiddenDockTabs;
+    if (cur !== this.lastHiddenRef) {
+      this.lastHiddenRef = cur;
+      this.lastHiddenSet = new Set(cur);
+    }
+    return this.lastHiddenSet;
+  }
+
   isDockTabHidden(tabId: string): boolean {
-    return this.hiddenDockTabs.includes(tabId);
+    return this.hiddenSet().has(tabId);
   }
 
   toggleDockTabHidden(tabId: string, allIds: readonly string[]): void {
-    const currentlyHidden = this.hiddenDockTabs.includes(tabId);
+    const hidden = this.hiddenSet();
+    const currentlyHidden = hidden.has(tabId);
     let next: string[];
     if (!currentlyHidden) {
-      const remaining = allIds.filter((id) => id !== tabId && !this.hiddenDockTabs.includes(id));
-      if (remaining.length === 0) return;
+      let hasVisible = false;
+      for (let i = 0; i < allIds.length; i++) {
+        if (allIds[i] !== tabId && !hidden.has(allIds[i])) { hasVisible = true; break; }
+      }
+      if (!hasVisible) return;
       next = [...this.hiddenDockTabs, tabId];
     } else {
       next = this.hiddenDockTabs.filter((id) => id !== tabId);
@@ -143,7 +159,7 @@ class IdeDockPreferences {
   }
 
   ensureDockTabVisible(tabId: string): void {
-    if (!this.hiddenDockTabs.includes(tabId)) return;
+    if (!this.hiddenSet().has(tabId)) return;
     idePreferences.update({ hiddenDockTabs: this.hiddenDockTabs.filter((id) => id !== tabId) });
   }
 

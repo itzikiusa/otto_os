@@ -1,3 +1,10 @@
+<script module lang="ts">
+  const COMPACT_FMT = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+  const INT_FMT = new Intl.NumberFormat();
+  const RESUME_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+  const fmtResume = (at: string): string => { const d = new Date(at); return Number.isNaN(d.getTime()) ? '' : `resumes ${RESUME_TIME_FMT.format(d)}`; };
+</script>
+
 <script lang="ts">
   // Thread details: ONE card for a thread's facts (T3 Code's details card) —
   // the folder (Open in ▾), the branch ▾, the one git action the checkout is
@@ -77,7 +84,7 @@
     const rt = threadId ? runtimeThreads.get(threadId) : null;
     if (rt?.last_turn_status !== 'failed' || rt.last_error_class !== 'usage_limit') return null;
     const at = (rt.meta as Record<string, unknown> | null | undefined)?.resume_at;
-    return typeof at === 'string' ? `resumes ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
+    return typeof at === 'string' ? fmtResume(at) : '';
   });
   const ctxMeter = $derived(contextMeter(threadId ? runtimeViews.projections[threadId]?.thread?.context_usage : null));
   const ctxCompact = $derived(
@@ -300,8 +307,7 @@
   }
 
   // Compact past 10k (T3: "1m", not "1000k") so huge diffs keep the row calm.
-  const compactFmt = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
-  const fmt = (n: number): string => (n >= 10_000 ? compactFmt.format(n) : n.toLocaleString());
+  const fmt = (n: number): string => (n >= 10_000 ? COMPACT_FMT.format(n) : INT_FMT.format(n));
   const changeSummary = $derived(stats.clean ? 'No changes' : stats.lines ? `+${fmt(stats.lines.added)} −${fmt(stats.lines.deleted)}` : stats.fileLabel);
 
   // A sheet that failed to load says so instead of silently not opening.

@@ -23,6 +23,7 @@
   let { kind, resourceId }: { kind: ResourceKind; resourceId: string } = $props();
   let policy = $state<AccessPolicy | null>(null);
   let original = $state('');
+  let originalMode = $state<AccessPolicy['mode'] | ''>('');
   let subjects = $state<AccessSubjects>({ users: [], groups: [], roles: [] });
   let credentials = $state.raw<Connection[]>([]);
   const rolesForKind = $derived(subjects.roles.filter((r) => r.kind === kind));
@@ -56,11 +57,12 @@
       if (g !== generation) return;
       policy = p;
       original = JSON.stringify(p);
+      originalMode = p.mode;
       subjects = s;
       userId = s.users[0]?.id ?? '';
       if (k === 'connection' && auth.isRoot) {
         try {
-          const profiles = await api.get<Connection[]>(`/workspaces/${ws.currentId}/connections`);
+          const profiles = await api.get<Connection[]>(`/workspaces/${encodeURIComponent(ws.currentId ?? '')}/connections`);
           if (g === generation && auth.isRoot) credentials = profiles;
         } catch {
           if (g === generation) credentials = [];
@@ -85,6 +87,7 @@
     };
   });
   async function reload() {
+    if (busy) return;
     const g = generation;
     if (
       dirty &&
@@ -94,7 +97,7 @@
       }))
     )
       return;
-    if (g !== generation) return;
+    if (g !== generation || busy) return;
     await load(kind, resourceId);
   }
   $effect(() => {
@@ -132,7 +135,7 @@
     rule.grantable_operations = rule.effect === 'allow' ? [...role.grantable_operations] : [];
   }
   async function review() {
-    if (!policy) return;
+    if (!policy || busy) return;
     const g = generation;
     busy = true;
     error = '';
@@ -153,7 +156,7 @@
     }
   }
   async function save() {
-    if (!policy || !previewCurrent || preview?.issues.length) return;
+    if (!policy || busy || !previewCurrent || preview?.issues.length) return;
     const g = generation;
     busy = true;
     error = '';
@@ -162,6 +165,7 @@
       if (g !== generation) return;
       policy = saved;
       original = JSON.stringify(saved);
+      if (typeof originalMode === 'string') originalMode = saved.mode;
       preview = null;
       notice = 'Access saved.';
       announce(notice);
@@ -387,7 +391,7 @@
           class="btn primary"
           disabled={busy || !dirty || !previewCurrent || !!preview?.issues.length}
           onclick={save}
-          >{policy.mode === 'enforced' && JSON.parse(original).mode === 'legacy'
+          >{policy.mode === 'enforced' && originalMode === 'legacy'
             ? 'Activate enforced access'
             : 'Save access'}</button
         >

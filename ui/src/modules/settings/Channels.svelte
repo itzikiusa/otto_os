@@ -38,7 +38,7 @@
   // State
   // ---------------------------------------------------------------------------
 
-  let integrations: Integration[] = $state([]);
+  let integrations: Integration[] = $state.raw([]);
   // Slack names for the ids on the card and in the editor (members +
   // channels via the bot token). Null until loaded; ids show bare meanwhile.
   let slackDir = $state<SlackDirectory | null>(null);
@@ -86,7 +86,7 @@
   let testBusy: Channel | null = $state(null); // which channel is mid-test
   // Live listener health (GET …/integrations/status) — is the bot actually
   // connected, or silently reconnecting / rejected? Polled while visible.
-  let statuses: ListenerStatus[] = $state([]);
+  let statuses: ListenerStatus[] = $state.raw([]);
   let statusError = $state('');
   let statusLoaded = $state(false);
   let statusPoll: Poller | null = null;

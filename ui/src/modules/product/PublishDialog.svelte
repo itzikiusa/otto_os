@@ -32,12 +32,12 @@
   onDestroy(() => { alive = false; });
 
   // ── Accounts (shared) ─────────────────────────────────────────────────────
-  let accounts: IssueAccount[] = $state([]);
+  let accounts: IssueAccount[] = $state.raw([]);
   let accountsLoading = $state(true);
   let accountId = $state('');
 
   // ── Story-mode: projects + issue types ───────────────────────────────────
-  let projects: IssueProject[] = $state([]);
+  let projects: IssueProject[] = $state.raw([]);
   let projectsLoading = $state(false);
   /** The project list stopped at its page cap (S5-22). */
   let projectsTruncated = $state(false);
@@ -45,13 +45,13 @@
   let projectsError = $state('');
   let projectsSequence = 0;
 
-  let issueTypes: string[] = $state([]);
+  let issueTypes: string[] = $state.raw([]);
   let issueTypesLoading = $state(false);
   let issueType = $state('Story');
   let issueTypesSequence = 0;
 
   // ── RFC-mode: spaces + optional parent + optional title ──────────────────
-  let spaces: ConfluenceSpace[] = $state([]);
+  let spaces: ConfluenceSpace[] = $state.raw([]);
   let spacesLoading = $state(false);
   /** The space list stopped at its page cap (S5-22). */
   let spacesTruncated = $state(false);
@@ -112,17 +112,31 @@
     return { body, head: lines.slice(0, PREVIEW_LINES), more: Math.max(0, lines.length - PREVIEW_LINES) };
   });
 
+  let publishUtf8Encoder: TextEncoder | null = null;
   async function loadPreview(sid: string | null): Promise<void> {
     const seq = ++previewSequence;
     previewBody = null; previewError = ''; previewStoryId = null; reviewedContent = null;
     if (!sid) { previewError = 'Select a story before publishing.'; return; }
     const current = () => seq === previewSequence && product.selectedId === sid;
     try {
-      const { story } = await api.get<ProductStoryDetail>(`/product/stories/${encodeURIComponent(sid)}`);
-      const vs = await api.get<ProductStoryVersion[]>(`/product/stories/${encodeURIComponent(sid)}/versions`);
-      const pick = vs.find((v) => v.kind === 'suggested') ?? vs.find((v) => v.kind === 'draft') ?? vs.find((v) => v.kind === 'source');
+      const encSid = encodeURIComponent(sid);
+      const [{ story }, vs] = await Promise.all([
+        api.get<ProductStoryDetail>(`/product/stories/${encSid}`),
+        api.get<ProductStoryVersion[]>(`/product/stories/${encSid}/versions`),
+      ]);
+      let suggested: ProductStoryVersion | undefined;
+      let draft: ProductStoryVersion | undefined;
+      let source: ProductStoryVersion | undefined;
+      for (let i = 0; i < vs.length; i++) {
+        const v = vs[i];
+        if (!suggested && v.kind === 'suggested') { suggested = v; break; }
+        if (!draft && v.kind === 'draft') draft = v;
+        else if (!source && v.kind === 'source') source = v;
+      }
+      const pick = suggested ?? draft ?? source;
       const body = pick ? (pick.body_md || (await product.getVersion(pick.id)).body_md) : '';
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
+      const enc = typeof publishUtf8Encoder !== 'undefined' ? (publishUtf8Encoder ??= new TextEncoder()) : new TextEncoder();
+      const digest = await crypto.subtle.digest('SHA-256', enc.encode(body));
       const body_sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
       if (current()) {
         reviewedContent = { version_id: pick?.id ?? null, body_sha256, title: story.title, source_kind: story.source_kind, url: story.url };

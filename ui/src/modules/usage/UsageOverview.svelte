@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const OV_INT_FMT = new Intl.NumberFormat();
+</script>
+
 <script lang="ts">
   // The selected window owns the headline. The calendar month projection
   // and subscription balances each follow their own time range.
@@ -119,7 +123,7 @@
           {#if hasUsage}
             <div class="activity">
               <h3>
-                <strong title={summary.total_tokens.toLocaleString() + ' tokens'}>{cost ? '≈ ' + formatUsd(summary.total_cost_usd) : formatCount(summary.total_tokens)}</strong>
+                <strong title={OV_INT_FMT.format(summary.total_tokens) + ' tokens'}>{cost ? '≈ ' + formatUsd(summary.total_cost_usd) : formatCount(summary.total_tokens)}</strong>
                 {cost ? 'estimated' : 'tokens'}
               </h3>
               <span>{cost ? paceText : formatCount(summary.total_tokens / Math.max(summary.days, 1))} per day</span>
@@ -155,7 +159,7 @@
             <summary>Token breakdown</summary>
             <dl>
               {#each parts as segment (segment.label)}
-                <div><dt>{segment.label}</dt><dd>{Number.isFinite(segment.v) ? segment.v.toLocaleString() : 'Not reported'}</dd></div>
+                <div><dt>{segment.label}</dt><dd>{Number.isFinite(segment.v) ? OV_INT_FMT.format(segment.v) : 'Not reported'}</dd></div>
               {/each}
             </dl>
           </details>

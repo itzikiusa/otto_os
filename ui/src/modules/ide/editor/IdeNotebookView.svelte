@@ -49,8 +49,8 @@
   let parseError = $state<string | null>(null);
   let lastSerialized = '';
   let lastParsedPath = '';
-  let kernels = $state<IdeNotebookKernelInfo[]>([]);
-  let accelerators = $state<IdeMlAcceleratorInfo[]>([]);
+  let kernels = $state.raw<IdeNotebookKernelInfo[]>([]);
+  let accelerators = $state.raw<IdeMlAcceleratorInfo[]>([]);
   let selectedKernelId = $state('');
   let kernelsLoading = $state(false);
   let kernelStatus = $state<IdeNotebookKernelStatus | null>(null);
@@ -58,10 +58,10 @@
   let runningCellId = $state<string | null>(null);
   let runningAll = $state(false);
   let liveRunId = $state<string | null>(null);
-  let liveOutputs = $state<NotebookOutput[]>([]);
+  let liveOutputs = $state.raw<NotebookOutput[]>([]);
   let inputReq = $state<{ prompt: string; password: boolean } | null>(null);
   let inputValue = $state('');
-  let variables = $state<IdeNotebookVariable[]>([]);
+  let variables = $state.raw<IdeNotebookVariable[]>([]);
   let varsOpen = $state(false);
   let activeSessionId = $state<string | null>(null);
   let focusedCellId = $state<string | null>(null);

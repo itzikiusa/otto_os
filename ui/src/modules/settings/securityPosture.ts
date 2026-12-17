@@ -125,9 +125,11 @@ export function categoryLabel(category: string): string {
   return spaced ? spaced[0].toUpperCase() + spaced.slice(1) : 'General';
 }
 
+const POSTURE_COLLATOR = new Intl.Collator();
+const CATEGORY_ORDER_MAP = new Map<string, number>(CATEGORY_ORDER.map((c, i) => [c, i]));
+
 function categoryOrderRank(category: string): number {
-  const idx = CATEGORY_ORDER.indexOf(category as (typeof CATEGORY_ORDER)[number]);
-  return idx === -1 ? CATEGORY_ORDER.length : idx;
+  return CATEGORY_ORDER_MAP.get(category) ?? CATEGORY_ORDER.length;
 }
 
 /** Return a new array of checks sorted fail -> warn -> pass, then title/id. */
@@ -135,9 +137,9 @@ export function sortChecks(checks: readonly SecurityPostureCheck[]): SecurityPos
   return [...checks].sort((a, b) => {
     const rankDiff = CHECK_STATUS_RANK[a.status] - CHECK_STATUS_RANK[b.status];
     if (rankDiff !== 0) return rankDiff;
-    const titleDiff = a.title.localeCompare(b.title);
+    const titleDiff = POSTURE_COLLATOR.compare(a.title, b.title);
     if (titleDiff !== 0) return titleDiff;
-    return a.id.localeCompare(b.id);
+    return POSTURE_COLLATOR.compare(a.id, b.id);
   });
 }
 
@@ -184,7 +186,7 @@ export function groupChecksByCategory(checks: readonly SecurityPostureCheck[] | 
     if (sevDiff !== 0) return sevDiff;
     const orderDiff = categoryOrderRank(a.category) - categoryOrderRank(b.category);
     if (orderDiff !== 0) return orderDiff;
-    return a.label.localeCompare(b.label);
+    return POSTURE_COLLATOR.compare(a.label, b.label);
   });
 }
 

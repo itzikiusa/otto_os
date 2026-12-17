@@ -21,6 +21,9 @@
     }
     return out;
   }
+
+  const ENV_COLLATOR = new Intl.Collator();
+  const HIGHLIGHT_RE = /^(GO_DEBUGGING|GOPRIVATE|GONOSUMDB|GONOPROXY|GOROOT|GOPATH|GOFLAGS|CGO_|DELVE|DLV_|JAVA_HOME|RUST|CARGO_|NODE_|PYTHONPATH|VIRTUAL_ENV|PATH$)/i;
 </script>
 
 <script lang="ts">
@@ -53,8 +56,6 @@
     }
   });
 
-  const HIGHLIGHT_RE = /^(GO_DEBUGGING|GOPRIVATE|GONOSUMDB|GONOPROXY|GOROOT|GOPATH|GOFLAGS|CGO_|DELVE|DLV_|JAVA_HOME|RUST|CARGO_|NODE_|PYTHONPATH|VIRTUAL_ENV|PATH$)/i;
-
   const effectiveShellVars = $derived(
     (auth.isRoot ? ide.shellEnv?.vars : undefined) ?? ide.effectiveEnv ?? {},
   );
@@ -62,17 +63,16 @@
   const sortedShellEntries = $derived.by((): [string, string][] => {
     const vars = effectiveShellVars;
     const q = filterQuery.trim().toLowerCase();
-    const entries = Object.entries(vars).filter(([k, v]) => {
-      if (!q) return true;
-      return k.toLowerCase().includes(q) || v.toLowerCase().includes(q);
-    });
-    entries.sort(([a], [b]) => {
-      const aHi = HIGHLIGHT_RE.test(a) ? 0 : 1;
-      const bHi = HIGHLIGHT_RE.test(b) ? 0 : 1;
-      if (aHi !== bHi) return aHi - bHi;
-      return a.localeCompare(b);
-    });
-    return entries;
+    const hi: [string, string][] = [];
+    const rest: [string, string][] = [];
+    for (const entry of Object.entries(vars)) {
+      if (q && !entry[0].toLowerCase().includes(q) && !entry[1].toLowerCase().includes(q)) continue;
+      if (HIGHLIGHT_RE.test(entry[0])) hi.push(entry);
+      else rest.push(entry);
+    }
+    hi.sort(([a], [b]) => ENV_COLLATOR.compare(a, b));
+    rest.sort(([a], [b]) => ENV_COLLATOR.compare(a, b));
+    return hi.length && rest.length ? [...hi, ...rest] : hi.length ? hi : rest;
   });
 
   const visibleEntries = $derived(sortedShellEntries.slice(0, 80));

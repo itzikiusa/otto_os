@@ -141,9 +141,16 @@
     const watched = new Set((ideDbWatch.pendingTarget ? ideDbWatch.pendingItems : (ideDbWatch.watch?.items ?? [])).map((i) => i.object));
     const full = watched.size >= MAX_WATCH_ITEMS;
     const ranked = pickAutoItems(ideDbWatch.detected, engine, true);
-    const extra = [...watched].filter((o) => !ranked.some((r) => r.object === o)).map((object) => ({ object }));
+    const rankedObjects = new Set(ranked.map((r) => r.object));
+    const detectedByObj = new Map<string, (typeof ideDbWatch.detected)[number]>();
+    for (let i = 0; i < ideDbWatch.detected.length; i++) {
+      const x = ideDbWatch.detected[i];
+      if (!detectedByObj.has(x.object_name) && matchesEngine(x, engine)) detectedByObj.set(x.object_name, x);
+    }
+    const extra: { object: string }[] = [];
+    for (const o of watched) if (!rankedObjects.has(o)) extra.push({ object: o });
     const rows: MenuItem[] = [...ranked, ...extra].map(({ object }) => {
-      const d = ideDbWatch.detected.find((x) => x.object_name === object && matchesEngine(x, engine));
+      const d = detectedByObj.get(object);
       const on = watched.has(object);
       return {
         label: object,

@@ -1,7 +1,7 @@
 <script module lang="ts">
   import { pruneIdeTerminalTabs, type IdeTerminalTabEntry as IdeTermTab } from './store/ideTerminalTabs';
 
-  let savedTabs = $state<IdeTermTab[]>([]);
+  let savedTabs = $state.raw<IdeTermTab[]>([]);
   // The selected shell per project (I3-19): coming back to A selects A's shell, not its first.
   let savedActiveByTarget = $state<Record<string, string | null>>({});
   let savedSplit = $state(false);

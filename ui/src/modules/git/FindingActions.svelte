@@ -220,54 +220,70 @@
     return tracker ? `In ${tracker} as ${finding.jira_key}` : `Tracked as ${finding.jira_key}`;
   });
 
+  let jiraConfirming = false;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   async function submitJira(): Promise<void> {
     const key = jiraKey.trim().toUpperCase();
     if (!key) {
       toasts.warn('Enter a project or team key');
       return;
     }
-    if (busy) return;
+    if (busy || (typeof jiraConfirming === 'boolean' && jiraConfirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const findingId = finding.id;
+    const findingTitle = finding.title || finding.body.split('\n')[0];
+    if (typeof jiraConfirming === 'boolean') jiraConfirming = true;
     // Several tracker accounts connected: the server won't guess which one — ask.
     let account: IssueAccount | undefined;
+    let tracker = 'Jira';
     try {
-      const accounts = await listIssueAccounts();
-      if (accounts.length > 1) {
-        const picked = await confirmer.choose(`Which account should ${key} be created in?`, {
-          title: 'Choose an issue-tracker account',
-          options: accounts.map((a) => ({
-            label: `${a.label} (${trackerName(a)}) — ${a.base_url.replace(/^https?:\/\//, '')}`,
-            value: a.id,
-          })),
-        });
-        if (!picked.value) return;
-        account = accounts.find((a) => a.id === picked.value);
-      } else {
-        account = accounts[0];
+      try {
+        const accounts = await listIssueAccounts();
+        if ((typeof destroyed === 'boolean' && destroyed) || finding.id !== findingId) return;
+        if (accounts.length > 1) {
+          const picked = await confirmer.choose(`Which account should ${key} be created in?`, {
+            title: 'Choose an issue-tracker account',
+            options: accounts.map((a) => ({
+              label: `${a.label} (${trackerName(a)}) — ${a.base_url.replace(/^https?:\/\//, '')}`,
+              value: a.id,
+            })),
+          });
+          if (!picked.value || (typeof destroyed === 'boolean' && destroyed) || finding.id !== findingId) return;
+          account = accounts.find((a) => a.id === picked.value);
+        } else {
+          account = accounts[0];
+        }
+      } catch (e) {
+        if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t load issue-tracker accounts', e);
+        return;
       }
-    } catch (e) {
-      toastError('Couldn’t load issue-tracker accounts', e);
-      return;
+      tracker = account ? trackerName(account) : 'Jira';
+      const container = tracker === 'Linear' ? 'team' : 'project';
+      // Creating an issue is outward-facing: say where it lands and who sees it.
+      const ok = await confirmOutward({
+        verb: `Create ${tracker} issue`,
+        where: account ? `${tracker} ${container} ${key} on ${account.base_url}` : `${tracker} ${container} ${key}`,
+        what: findingTitle,
+        who: 'Everyone with access to the project; watchers may be notified.',
+      });
+      if (!ok || busy || (typeof destroyed === 'boolean' && destroyed) || finding.id !== findingId) return;
+    } finally {
+      if (typeof jiraConfirming === 'boolean') jiraConfirming = false;
     }
-    const tracker = account ? trackerName(account) : 'Jira';
-    const container = tracker === 'Linear' ? 'team' : 'project';
-    // Creating an issue is outward-facing: say where it lands and who sees it.
-    const ok = await confirmOutward({
-      verb: `Create ${tracker} issue`,
-      where: account ? `${tracker} ${container} ${key} on ${account.base_url}` : `${tracker} ${container} ${key}`,
-      what: finding.title || finding.body.split('\n')[0],
-      who: 'Everyone with access to the project; watchers may be notified.',
-    });
-    if (!ok) return;
     busy = 'convert to Jira';
     try {
-      const f = await findingToJira(finding.id, { project_key: key, account_id: account?.id });
+      const f = await findingToJira(findingId, { project_key: key, account_id: account?.id });
+      if ((typeof destroyed === 'boolean' && destroyed) || finding.id !== findingId) return;
       onupdated(f);
       toasts.success(`${tracker} issue created`, f.jira_key ?? undefined);
       jiraOpen = false;
       jiraKey = '';
     } catch (e) {
       // 400 {code:'invalid'} when no account is configured — show its message.
-      toastError(`Couldn’t convert it to a ${tracker} issue`, e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError(`Couldn’t convert it to a ${tracker} issue`, e);
     } finally {
       busy = '';
     }

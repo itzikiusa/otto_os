@@ -1,3 +1,9 @@
+<script module lang="ts">
+  const STOR_INT_FMT = new Intl.NumberFormat();
+  const STOR_TIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const fmtStorTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : STOR_TIME_FMT.format(d); };
+</script>
+
 <script lang="ts">
   // Settings ▸ Storage (root): what Otto keeps on this Mac, per category, and
   // the clean-ups that are safe to offer. Sizes are measured by the daemon only
@@ -95,7 +101,7 @@
   const total = $derived(report?.data_dir_bytes ?? 0);
   const share = (bytes: number): string => `${total > 0 ? Math.max(0.5, (bytes / total) * 100) : 0}%`;
   const measuredAt = $derived(
-    report ? new Date(report.computed_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '',
+    report ? fmtStorTime(report.computed_at) : '',
   );
 
   function toggle(id: string): void {
@@ -283,7 +289,7 @@
                             {#each preview.items.slice(0, PREVIEW_ROWS) as it, i (i)}
                               <li>
                                 <span class="mono">{it.what}</span>
-                                <span class="size">{it.count.toLocaleString()} {pluralNoun(it.count, kindLabel[it.kind])} · {formatBytes(it.bytes)}</span>
+                                <span class="size">{STOR_INT_FMT.format(it.count)} {pluralNoun(it.count, kindLabel[it.kind])} · {formatBytes(it.bytes)}</span>
                               </li>
                             {/each}
                           </ul>

@@ -22,7 +22,7 @@
   let { onclose, onimported }: Props = $props();
 
   // ── form state ────────────────────────────────────────────────────────────
-  let accounts: IssueAccount[] = $state([]);
+  let accounts: IssueAccount[] = $state.raw([]);
   let accountsLoading = $state(true);
   let accountsError = $state('');
 

@@ -98,7 +98,7 @@ class IdeDbWatchController {
   /** The watch or its target failed (start, read): shown inline with Retry. */
   error = $state<string | null>(null);
 
-  detected = $state<IdeDetectedDbAccess[]>([]);
+  detected = $state.raw<IdeDetectedDbAccess[]>([]);
   savedConnections = $state.raw<IdeSavedDbTarget[]>([]);
   ephemeralTargets = $state.raw<IdeEphemeralDbTarget[]>([]);
   detectLoading = $state(false);

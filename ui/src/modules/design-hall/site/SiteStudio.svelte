@@ -465,29 +465,29 @@
     ctxMenu.show(e, items);
   }
   async function renameSection(sid: string): Promise<void> {
-    if (!doc) return;
-    const at = ops.findSection(doc, sid);
+    if (!doc || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id, at = ops.findSection(doc, sid);
     const name = await confirmer.promptText('Layer name (shown in Layers and to Otto)', {
-      title: 'Rename section',
-      confirmLabel: 'Rename',
-      initial: at?.section.name ?? '',
+      title: 'Rename section', confirmLabel: 'Rename', initial: at?.section.name ?? '',
     });
-    if (name == null || !doc) return;
+    if (name == null || !doc || (typeof destroyed === 'boolean' && destroyed) || artifact.id !== targetId) return;
     commit(ops.updateSection(doc, sid, (s) => (name.trim() ? (s.name = name.trim().slice(0, 120)) : delete s.name)));
   }
   async function deleteSection(sid: string): Promise<void> {
-    if (!doc) return;
+    if (!doc || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id;
     const ok = await confirmer.ask('Delete this section? Undo (⌘Z) or any earlier version brings it back.', { title: 'Delete section', danger: true, confirmLabel: 'Delete section' });
-    if (!ok || !doc) return;
+    if (!ok || !doc || (typeof destroyed === 'boolean' && destroyed) || artifact.id !== targetId) return;
     commit(ops.removeSection(doc, sid));
     select(null, null);
   }
 
   // ── Pages ──────────────────────────────────────────────────────────────────
   async function addPage(): Promise<void> {
-    if (!doc) return;
+    if (!doc || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id;
     const title = await confirmer.promptText('Page title', { title: 'Add page', confirmLabel: 'Add page', placeholder: 'Pricing' });
-    if (!title?.trim() || !doc) return;
+    if (!title?.trim() || !doc || (typeof destroyed === 'boolean' && destroyed) || artifact.id !== targetId) return;
     const r = ops.addPage(doc, title.trim());
     commit(r.doc);
     pageId = r.id;
@@ -495,25 +495,20 @@
   }
   function pageMenu(id: string, e: MouseEvent): void {
     if (!doc) return;
-    const idx = doc.pages.findIndex((p) => p.id === id);
+    const targetId = artifact.id, idx = doc.pages.findIndex((p) => p.id === id);
     const items: MenuItem[] = [
       {
-        label: 'Rename…',
-        icon: 'edit',
+        label: 'Rename…', icon: 'edit',
         action: () =>
           void confirmer.promptText('Page title', { title: 'Rename page', confirmLabel: 'Rename', initial: doc!.pages[idx]?.title ?? '' }).then((t) => {
-            if (t?.trim() && doc) commit(ops.renamePage(doc, id, t.trim()));
+            if (t?.trim() && doc && !(typeof destroyed === 'boolean' && destroyed) && artifact.id === targetId) commit(ops.renamePage(doc, id, t.trim()));
           }),
       },
       {
-        label: 'Make home page',
-        icon: 'home',
-        disabled: idx === 0,
+        label: 'Make home page', icon: 'home', disabled: idx === 0,
         action: () => {
           if (!doc) return;
-          const next = ops.clone(doc);
-          const [p] = next.pages.splice(idx, 1);
-          const oldHome = next.pages[0];
+          const next = ops.clone(doc), [p] = next.pages.splice(idx, 1), oldHome = next.pages[0];
           if (oldHome) oldHome.slug = ops.slugify(oldHome.title) || 'page';
           p.slug = '';
           next.pages.unshift(p);
@@ -526,13 +521,12 @@
     ctxMenu.show(e, items);
   }
   async function deletePage(id: string): Promise<void> {
-    if (!doc) return;
-    const p = doc.pages.find((x) => x.id === id);
+    if (!doc || doc.pages.length <= 1 || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id, p = doc.pages.find((x) => x.id === id);
     const ok = await confirmer.ask(`Delete the page “${p?.title}” and its ${p?.sections.length ?? 0} sections? Undo (⌘Z) or any earlier version brings it back.`, {
-      title: 'Delete page',
-      danger: true, confirmLabel: 'Delete page',
+      title: 'Delete page', danger: true, confirmLabel: 'Delete page',
     });
-    if (!ok || !doc) return;
+    if (!ok || !doc || doc.pages.length <= 1 || (typeof destroyed === 'boolean' && destroyed) || artifact.id !== targetId) return;
     commit(ops.removePage(doc, id));
   }
 

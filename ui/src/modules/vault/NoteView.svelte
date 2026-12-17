@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { VAULT_INT_FMT } from './graphTruncation';
   // The note pane: breadcrumb + edit⇄split⇄read toggle, CodeMirror markdown
   // editor (autosave + wikilink completion + md-assist bar) and sanitized
   // reading view (wikilink nav, interactive checklists, lightbox zoom, note
@@ -589,9 +590,9 @@
   const crumb = $derived((vault.notePath ?? '').split('/'));
   const noteText = $derived(vault.editing ? vault.draft : (vault.note?.raw ?? ''));
   const stats = $derived(readingStats(noteText));
-  const vaultCounts = $derived(`${(vault.status?.notes ?? vault.current?.notes ?? 0).toLocaleString()} notes · ${(vault.status?.links ?? vault.current?.links ?? 0).toLocaleString()} links`);
+  const vaultCounts = $derived(`${VAULT_INT_FMT.format(vault.status?.notes ?? vault.current?.notes ?? 0)} notes · ${VAULT_INT_FMT.format(vault.status?.links ?? vault.current?.links ?? 0)} links`);
   const unresolved = $derived(vault.status?.unresolved ?? 0);
-  const statsTitle = $derived(`${stats.words.toLocaleString()} words · ~${stats.minutes} min read · ${noteText.length.toLocaleString()} chars · ${vaultCounts}${unresolved ? ` · ${unresolved.toLocaleString()} unresolved` : ''}`);
+  const statsTitle = $derived(`${VAULT_INT_FMT.format(stats.words)} words · ~${stats.minutes} min read · ${VAULT_INT_FMT.format(noteText.length)} chars · ${vaultCounts}${unresolved ? ` · ${VAULT_INT_FMT.format(unresolved)} unresolved` : ''}`);
   const STRUCTURED_KEY = 'otto.vault.structuredView';
   let structuredOn = $state((() => { try { return localStorage.getItem(STRUCTURED_KEY) !== 'off'; } catch { return true; } })());
   const structured = $derived(vault.note && vault.viewMode === 'read' ? structuredModel(vault.note) : null);
@@ -605,7 +606,7 @@
   function openMoreNoteActions(e: MouseEvent): void {
     const items: MenuItem[] = [
       ...(structured ? [{ label: structuredOn ? 'Hide structured panels' : 'Show structured panels', icon: 'layout' as const, action: toggleStructured }] : []),
-      { label: 'Backlinks', icon: 'link', hint: vault.backlinksTotal.toLocaleString(), action: onbacklinks },
+      { label: 'Backlinks', icon: 'link', hint: VAULT_INT_FMT.format(vault.backlinksTotal), action: onbacklinks },
       { label: 'Note edit history', icon: 'clock', action: () => void vault.openHistory(vault.notePath ?? '') },
       { label: refineShown ? 'Hide Refine with Otto' : 'Refine with Otto', icon: 'sparkle', action: ontogglerefine },
     ];

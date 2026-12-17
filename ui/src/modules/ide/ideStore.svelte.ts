@@ -57,7 +57,7 @@ class IdeStore {
   readonly collabState = new IdeCollabState();
 
   target = $state<IdeTargetSpec>({ kind: 'local', workspace_id: null, root: '', connection_id: null, connection_name: null });
-  additionalRoots = $state<string[]>([]);
+  additionalRoots = $state.raw<string[]>([]);
   namedProjects = $state<IdeNamedProject[]>(loadNamedProjectsLocal());
   activeProjectId = $state<string | null>(loadActiveProjectIdLocal());
   bulkRepoDraft = $state<ReturnType<typeof newPickerDraft> | null>(null);
@@ -85,8 +85,8 @@ class IdeStore {
   splitPath = $state<string | null>(null);
   splitDirection = $state<'right' | 'down' | null>(null);
   focusedPane = $state<IdeEditorPane>('primary');
-  recentPaths = $state<string[]>([]);
-  navHistory = $state<IdeNavLocation[]>([]);
+  recentPaths = $state.raw<string[]>([]);
+  navHistory = $state.raw<IdeNavLocation[]>([]);
   navIndex = $state(-1);
   cursorInfo = $state<{ line: number; col: number; cursors: number; selections: { anchor: number; head: number }[] }>({ line: 1, col: 1, cursors: 1, selections: [] });
   agentDestination = $state<{ file: string; line: number; previous: string | null; source: { line: number; col: number } } | null>(null);
@@ -113,7 +113,7 @@ class IdeStore {
 
   settingsOpen = $state(false);
   settingsSection = $state<string>('project.project');
-  closedTabPaths = $state<string[]>([]);
+  closedTabPaths = $state.raw<string[]>([]);
   toolchainsOpen = $state(false);
   environmentsOpen = $state(false);
   environmentsInitialTab = $state<'env' | 'configs'>('env');

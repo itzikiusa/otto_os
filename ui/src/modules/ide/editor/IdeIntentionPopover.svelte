@@ -154,8 +154,15 @@
     }
     lspPreviews[id] = { before: [], after: [], note: 'Loading preview…' };
     void act.edits().then((edits) => {
-      const mine = edits.filter((e) => ide.resolvePath(e.path) === ide.resolvePath(filePath));
-      const others = new Set(edits.filter((e) => !mine.includes(e)).map((e) => e.path)).size;
+      const resolvedTarget = ide.resolvePath(filePath);
+      const mine: typeof edits = [];
+      const otherPaths = new Set<string>();
+      for (let i = 0; i < edits.length; i++) {
+        const e = edits[i];
+        if (ide.resolvePath(e.path) === resolvedTarget) mine.push(e);
+        else otherPaths.add(e.path);
+      }
+      const others = otherPaths.size;
       const p = mine.length ? splitPreview(mine) : { before: [], after: [] };
       lspPreviews[id] = { ...p, note: others ? `Also changes ${plural(others, 'other file')}, shown before it applies` : edits.length ? undefined : 'Nothing to change here' };
     }).catch((e) => { lspPreviews[id] = { before: [], after: [], note: e instanceof Error && e.message ? e.message : 'No preview available' }; });
@@ -168,7 +175,8 @@
     if (filePath.toLowerCase().endsWith('.go')) {
       const fileTags = extractGoBuildTagsFromSource(docText);
       const activeTags = ide.getRepoGoBuildTags(filePath);
-      const missingTags = fileTags.filter((t) => !activeTags.includes(t));
+      const activeTagSet = new Set(activeTags);
+      const missingTags = fileTags.filter((t) => !activeTagSet.has(t));
       if (missingTags.length > 0) {
         const nextTags = [...activeTags, ...missingTags];
         out.push({
