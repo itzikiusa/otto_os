@@ -170,13 +170,24 @@ pub(crate) mod frame {
     /// Write a frame header + up to 3 payload slices via vectored I/O without
     /// copying the payload into an intermediate buffer.
     pub fn write_parts_sync(w: &mut impl Write, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
-        debug_assert!(parts.len() <= 3);
-        let payload_len: usize = parts.iter().map(|p| p.len()).sum();
+        let payload_len = parts
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "pty holder frame too large")
+            })?;
+        check_len(payload_len)?;
         let hdr = header(kind, payload_len);
         let mut slices: [&[u8]; 4] = [&hdr, &[], &[], &[]];
         let mut count = 1usize;
         for &p in parts {
             if !p.is_empty() {
+                if count >= slices.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "too many pty holder frame parts",
+                    ));
+                }
                 slices[count] = p;
                 count += 1;
             }
@@ -225,13 +236,24 @@ pub(crate) mod frame {
         kind: u8,
         parts: &[&[u8]],
     ) -> io::Result<()> {
-        debug_assert!(parts.len() <= 3);
-        let payload_len: usize = parts.iter().map(|p| p.len()).sum();
+        let payload_len = parts
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "pty holder frame too large")
+            })?;
+        check_len(payload_len)?;
         let hdr = header(kind, payload_len);
         let mut slices: [&[u8]; 4] = [&hdr, &[], &[], &[]];
         let mut count = 1usize;
         for &p in parts {
             if !p.is_empty() {
+                if count >= slices.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "too many pty holder frame parts",
+                    ));
+                }
                 slices[count] = p;
                 count += 1;
             }
@@ -2049,5 +2071,38 @@ mod tests {
         let _ = sh.handle.kill();
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn write_parts_rejects_oversized_frame_and_excess_parts_without_panicking() {
+        let mut sink = Vec::new();
+        let four: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+        assert_eq!(
+            frame::write_parts_sync(&mut sink, frame::OUTPUT, &four)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            frame::write_parts_async(&mut sink, frame::OUTPUT, &four)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let half = vec![0u8; (frame::MAX_FRAME / 2) + 1];
+        assert_eq!(
+            frame::write_parts_sync(&mut sink, frame::OUTPUT, &[&half, &half])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            frame::write_parts_async(&mut sink, frame::OUTPUT, &[&half, &half])
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

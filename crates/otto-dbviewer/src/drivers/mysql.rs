@@ -2794,14 +2794,7 @@ fn mysql_value_to_json(
     // negative values and hours >=24; sqlx's native type covers the full range.
     if let Ok(v) = row.try_get::<Option<sqlx::mysql::types::MySqlTime>, _>(idx) {
         return v
-            .map(|time| {
-                // MySqlTime's Display leaves single-digit hours unpadded, unlike
-                // the native MySQL hh:mm:ss representation (including negatives).
-                let text = time.to_string();
-                let (hours, rest) = text.split_once(':').expect("MySqlTime has hour separator");
-                let (sign, hours) = hours.strip_prefix('-').map_or(("", hours), |h| ("-", h));
-                Value::String(format!("{sign}{hours:0>2}:{rest}"))
-            })
+            .map(|time| Value::String(format_mysql_time_text(time.to_string())))
             .unwrap_or(Value::Null);
     }
     // Text (covers VARCHAR/TEXT/ENUM and the CAST-to-CHAR helper queries).
@@ -2821,6 +2814,17 @@ fn mysql_value_to_json(
     // type every typed attempt above rejected (future/unknown types) renders as
     // its raw text when UTF-8, else base64. Only a true SQL NULL stays Null.
     raw_cell_fallback(row.try_get_raw(idx))
+}
+
+/// MySqlTime's Display leaves single-digit hours unpadded, unlike the native
+/// MySQL `hh:mm:ss` representation (including negatives). Falls back to the
+/// raw text instead of panicking if no `:` separator is present.
+fn format_mysql_time_text(text: String) -> String {
+    let Some((hours, rest)) = text.split_once(':') else {
+        return text;
+    };
+    let (sign, hours) = hours.strip_prefix('-').map_or(("", hours), |h| ("-", h));
+    format!("{sign}{hours:0>2}:{rest}")
 }
 
 /// Decode-of-last-resort for a raw MySQL value: SQL NULL → Null, UTF-8 payload
@@ -3739,5 +3743,13 @@ mod cache_isolation_tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("trigger"));
+    }
+
+    #[test]
+    fn format_mysql_time_text_handles_padded_negative_and_malformed_values() {
+        assert_eq!(format_mysql_time_text("3:04:05".into()), "03:04:05");
+        assert_eq!(format_mysql_time_text("-3:04:05".into()), "-03:04:05");
+        assert_eq!(format_mysql_time_text("120:00:00".into()), "120:00:00");
+        assert_eq!(format_mysql_time_text("invalid".into()), "invalid");
     }
 }

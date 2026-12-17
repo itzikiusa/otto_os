@@ -371,18 +371,10 @@ impl Driver for MongoDriver {
                     s.insert(k.to_string(), bson_to_json(v));
                 }
             }
-            avg_obj_size = match stats.get("avgObjSize") {
-                Some(Bson::Int64(n)) => Some(*n),
-                Some(Bson::Int32(n)) => Some(*n as i64),
-                Some(Bson::Double(n)) => Some(*n as i64),
-                _ => None,
-            };
+            avg_obj_size = stats.get("avgObjSize").and_then(bson_nonneg_i64);
             // Surface the exact collStats document count as the row count.
-            match stats.get("count") {
-                Some(Bson::Int64(c)) => detail.row_count = Some(*c),
-                Some(Bson::Int32(c)) => detail.row_count = Some(*c as i64),
-                Some(Bson::Double(c)) => detail.row_count = Some(*c as i64),
-                _ => {}
+            if let Some(count) = stats.get("count").and_then(bson_nonneg_i64) {
+                detail.row_count = Some(count);
             }
             if !s.is_empty() {
                 extra.insert("stats".into(), Value::Object(s));
@@ -4706,6 +4698,15 @@ mod perf_tests {
     }
 }
 
+fn bson_nonneg_i64(v: &Bson) -> Option<i64> {
+    match v {
+        Bson::Int64(n) if *n >= 0 => Some(*n),
+        Bson::Int32(n) if *n >= 0 => Some(i64::from(*n)),
+        Bson::Double(n) if n.is_finite() && *n >= 0.0 && *n < (i64::MAX as f64) => Some(*n as i64),
+        _ => None,
+    }
+}
+
 /// Shaping timing for materialised Mongo documents (DB2-04).
 #[cfg(test)]
 mod perf_bench {
@@ -4801,5 +4802,17 @@ mod perf_bench {
             d.run_script(&cfg, &req, false).await,
             Err(otto_core::Error::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn bson_nonneg_i64_rejects_nan_infinity_and_negatives() {
+        assert_eq!(bson_nonneg_i64(&Bson::Double(42.5)), Some(42));
+        assert_eq!(bson_nonneg_i64(&Bson::Int32(7)), Some(7));
+        assert_eq!(bson_nonneg_i64(&Bson::Int64(9)), Some(9));
+        assert_eq!(bson_nonneg_i64(&Bson::Double(f64::NAN)), None);
+        assert_eq!(bson_nonneg_i64(&Bson::Double(f64::INFINITY)), None);
+        assert_eq!(bson_nonneg_i64(&Bson::Double(-1.0)), None);
+        assert_eq!(bson_nonneg_i64(&Bson::Double(1e25)), None);
+        assert_eq!(bson_nonneg_i64(&Bson::Int64(-5)), None);
     }
 }

@@ -875,7 +875,11 @@ impl MemoriesRepo {
                 (m, hits as f32)
             })
             .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
         scored.truncate(lim);
         Ok(scored)
     }
@@ -2328,5 +2332,56 @@ mod forget_undo_tests {
             "batched memory ops took {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn search_keyword_uses_deterministic_total_order_on_score_ties() {
+        let pool = crate::db::test_pool().await;
+        sqlx::query(
+            "INSERT OR IGNORE INTO workspaces (id, name, root_path, created_at) \
+             VALUES ('ws', 'ws', '/tmp/ws', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = MemoriesRepo::new(pool);
+        for i in 0..2 {
+            repo.save_one(
+                "ws",
+                "u1",
+                NewMemory {
+                    collection: "general".into(),
+                    record_type: "item".into(),
+                    scope: Scope::Workspace,
+                    story_id: None,
+                    kind: "decision".into(),
+                    title: "alpha tie".into(),
+                    body: format!("same alpha content {i}"),
+                    entities: vec![],
+                    tags: vec![],
+                    source_kind: "manual".into(),
+                    source_ref: None,
+                    refs: vec![],
+                    confidence: Some(0.8),
+                    salience: Some(0.5),
+                    visibility: "shared".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let first = repo
+            .search_keyword("ws", "alpha", &SearchFilter::default())
+            .await
+            .unwrap();
+        let second = repo
+            .search_keyword("ws", "alpha", &SearchFilter::default())
+            .await
+            .unwrap();
+        let ids1: Vec<&str> = first.iter().map(|(m, _)| m.id.as_str()).collect();
+        let ids2: Vec<&str> = second.iter().map(|(m, _)| m.id.as_str()).collect();
+        assert_eq!(ids1.len(), 2);
+        assert_eq!(ids1, ids2);
     }
 }
