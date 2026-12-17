@@ -410,12 +410,36 @@ pub fn parse_csv(input: &str) -> Result<Vec<Vec<String>>> {
     }
     Ok(rows)
 }
-fn xml(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+fn xml(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut last = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let esc = match bytes[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&text[last..i]);
+        out.push_str(esc);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&text[last..]);
+    std::borrow::Cow::Owned(out)
 }
 fn xml_value(key: &str, value: &str, kind: &str) -> String {
     format!(
@@ -890,5 +914,17 @@ mod tests {
         assert_eq!(native.exported_connections, 1);
         let doc: Value = serde_json::from_str(&native.files[0].content).unwrap();
         assert_eq!(doc[0]["clientCert"]["key"], "private fixture key");
+    }
+
+    #[test]
+    fn perf_guard_single_pass_xml_escape_cow() {
+        assert!(matches!(
+            xml("plain_host_123"),
+            std::borrow::Cow::Borrowed("plain_host_123")
+        ));
+        assert_eq!(
+            xml("a&b<c>d\"e'f").as_ref(),
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+        );
     }
 }

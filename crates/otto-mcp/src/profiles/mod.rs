@@ -665,14 +665,19 @@ pub async fn resolve_param_strict(
         return Err(Error::Invalid("empty MCP profile parameter".into()));
     }
     let repo = otto_state::McpProfileRepo::new(pool.clone());
+    let mut seen_raw: HashSet<&str> = HashSet::with_capacity(ids.len());
+    let mut seen_resolved: HashSet<String> = HashSet::with_capacity(ids.len());
     let mut rows = Vec::with_capacity(ids.len());
     for id in &ids {
+        if !seen_raw.insert(id.as_str()) {
+            continue;
+        }
         let p = if id == "default" {
             repo.default_profile().await?
         } else {
             repo.get(id).await?
         };
-        if !rows.iter().any(|o: &otto_state::McpProfile| o.id == p.id) {
+        if seen_resolved.insert(p.id.clone()) {
             rows.push(p);
         }
     }

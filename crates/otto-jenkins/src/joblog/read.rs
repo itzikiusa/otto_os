@@ -126,12 +126,34 @@ pub fn find(hay: &str, needle: &str, case: bool, scratch: &mut String) -> Option
     if case {
         return hay.find(needle);
     }
-    scratch.clear();
-    if needle.is_ascii() {
-        scratch.push_str(hay);
-        scratch.make_ascii_lowercase();
-        return scratch.find(needle);
+    if needle.is_empty() {
+        return Some(0);
     }
+    if needle.is_ascii() {
+        // Direct zero-copy ASCII CI byte scan: avoids copying & lowercasing every
+        // line of a multi-megabyte build log into `scratch`.
+        let nb = needle.as_bytes();
+        let hb = hay.as_bytes();
+        if nb.len() > hb.len() {
+            return None;
+        }
+        let first = nb[0];
+        let first_is_alpha = first.is_ascii_lowercase();
+        let tail = &nb[1..];
+        for i in 0..=hb.len() - nb.len() {
+            let b = hb[i];
+            let hit = if first_is_alpha {
+                (b | 0x20) == first
+            } else {
+                b == first
+            };
+            if hit && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    scratch.clear();
     scratch.push_str(&hay.to_lowercase());
     let match_byte = scratch.find(needle)?;
     if match_byte == 0 {
@@ -329,5 +351,17 @@ mod tests {
         let col2 = find(hay2, "ö", false, &mut scratch).expect("must find Ö");
         assert!(hay2.is_char_boundary(col2));
         assert_eq!(&hay2[col2..], "Öend");
+    }
+
+    #[test]
+    fn perf_guard_zero_copy_ascii_ci_find() {
+        let mut scratch = String::new();
+        let hay = "2026-01-01 [INFO] Building Module AuthService -> FAILED_CHECK at line 99";
+        assert_eq!(find(hay, "failed_check", false, &mut scratch), Some(49));
+        assert_eq!(find(hay, "not_present", false, &mut scratch), None);
+        assert!(
+            scratch.is_empty() && scratch.capacity() == 0,
+            "ASCII CI find must never allocate or touch scratch buffer"
+        );
     }
 }

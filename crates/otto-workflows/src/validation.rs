@@ -179,6 +179,7 @@ fn graph_rules<'a>(graph: &'a WorkflowGraph, successors: &Adjacency<'a>, push: &
         }
     }
     let mut continuers: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut upstream_cache: HashMap<&str, HashSet<&str>> = HashMap::new();
     for n in &graph.nodes {
         let continuing = str_param(&n.params, "continue_from");
         if continuing.is_none() && n.kind != "post_review_comments" {
@@ -235,6 +236,9 @@ fn graph_rules<'a>(graph: &'a WorkflowGraph, successors: &Adjacency<'a>, push: &
                 );
             }
         }
+        if continuing.is_some() {
+            upstream_cache.insert(&n.id, up);
+        }
     }
     for n in graph.nodes.iter().filter(|n| unattended_write(n)) {
         if !approval_on_every_path(&n.id, &predecessors, &by_id) {
@@ -247,10 +251,15 @@ fn graph_rules<'a>(graph: &'a WorkflowGraph, successors: &Adjacency<'a>, push: &
             );
         }
     }
+    let mut downstream_cache: HashMap<&str, HashSet<&str>> = HashMap::new();
     for (from, steps) in continuers {
         for (j, &b) in steps.iter().enumerate().skip(1) {
-            let up = reachable(b, &predecessors);
-            let down = reachable(b, successors);
+            let up = upstream_cache
+                .get(b)
+                .expect("continuing node cached upstream set");
+            let down = downstream_cache
+                .entry(b)
+                .or_insert_with(|| reachable(b, successors));
             if let Some(&a) = steps[..j]
                 .iter()
                 .find(|&&a| !up.contains(a) && !down.contains(a))
@@ -291,8 +300,14 @@ fn graph_rules<'a>(graph: &'a WorkflowGraph, successors: &Adjacency<'a>, push: &
     let mut related = HashSet::new();
     for (reader, edge) in readers {
         if last_reader != Some(reader) {
-            related = reachable(reader, &predecessors);
-            related.extend(reachable(reader, successors));
+            related = upstream_cache
+                .remove(reader)
+                .unwrap_or_else(|| reachable(reader, &predecessors));
+            if let Some(down) = downstream_cache.remove(reader) {
+                related.extend(down);
+            } else {
+                related.extend(reachable(reader, successors));
+            }
             last_reader = Some(reader);
         }
         for w in &writers {
@@ -316,15 +331,39 @@ fn reads_run_refs(expr: &str) -> bool {
     expr.contains("run.repos") || expr.contains("run.prs")
 }
 
+/// Zero-alloc ASCII case-insensitive substring check (`needle` must be lowercase ASCII).
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    let hay = haystack.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let rest = &needle[1..];
+    let limit = hay.len() - needle.len();
+    for i in 0..=limit {
+        if (hay[i] | 0x20) == first
+            && hay[i + 1..i + needle.len()]
+                .iter()
+                .zip(rest)
+                .all(|(&h, &n)| (h | 0x20) == n || (!n.is_ascii_lowercase() && h == n))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A step that rewrites `repos.json`: `git_checkout`, or an agent whose
 /// prompt says it rewrites or updates the file.
 fn writes_repos(n: &WorkflowNode) -> bool {
     n.kind == "git_checkout"
         || n.kind == "agent_prompt"
             && str_param(&n.params, "prompt").is_some_and(|p| {
-                let p = p.to_lowercase();
-                p.contains("repos.json")
-                    && ["rewrite", "update", "write"].iter().any(|w| p.contains(w))
+                contains_ascii_ci(p, b"repos.json")
+                    && (contains_ascii_ci(p, b"write") || contains_ascii_ci(p, b"update"))
             })
 }
 

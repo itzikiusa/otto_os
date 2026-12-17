@@ -2085,6 +2085,33 @@ impl Store {
         }))
     }
 
+    /// All `"<KEY> <title>"` labels for stories linked to `artifact_id` in one
+    /// joined query (eliminates N+1 `story_ids_for` + `story_label` per search index).
+    pub async fn story_labels_for(&self, artifact_id: &str) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT ps.source_key, ps.title
+             FROM design_links dl
+             JOIN product_stories ps ON ps.id = dl.dst_id
+             WHERE dl.src_artifact_id = ? AND dl.dst_kind = 'story'
+             GROUP BY dl.dst_id
+             ORDER BY MIN(dl.created_at), dl.dst_id",
+        )
+        .bind(artifact_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("design.story.labels"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                format!(
+                    "{} {}",
+                    r.get::<String, _>("source_key"),
+                    r.get::<String, _>("title")
+                )
+            })
+            .collect())
+    }
+
     /// A user's display name (`display_name`, else `username`); `None` for
     /// an unknown id (a system author) or a lookup error — names are cosmetic.
     pub async fn user_display_name(&self, user_id: &str) -> Option<String> {

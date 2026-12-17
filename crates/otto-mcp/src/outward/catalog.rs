@@ -2093,24 +2093,23 @@ pub fn approval_gated(dangerous: bool, exempt: bool, token_write_grant: bool) ->
 /// de-duplicated in request order.
 pub fn normalize_exempt_tools(requested: &[String]) -> Result<Vec<String>, Error> {
     let mut out: Vec<String> = Vec::with_capacity(requested.len());
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(requested.len());
     for t in requested {
-        let bare = t
-            .trim()
-            .strip_prefix("otto.")
-            .unwrap_or(t.trim())
-            .to_string();
-        if !DANGEROUS.contains(&bare.as_str()) {
+        let trimmed = t.trim();
+        let bare = trimmed.strip_prefix("otto.").unwrap_or(trimmed);
+        if !DANGEROUS.contains(&bare) {
             let known = otto_tool_specs_cached()
                 .iter()
-                .any(|s| s["name"].as_str() == Some(&format!("otto.{bare}")));
+                .any(|s| s["name"].as_str().and_then(|n| n.strip_prefix("otto.")) == Some(bare));
             return Err(Error::Invalid(if known {
                 format!("'{t}' is not a mutating tool — only mutating tools ask for approval")
             } else {
                 format!("unknown otto tool '{t}'")
             }));
         }
-        if !out.contains(&bare) {
-            out.push(bare);
+        if seen.insert(bare.to_string()) {
+            out.push(bare.to_string());
         }
     }
     Ok(out)
@@ -2120,9 +2119,10 @@ pub fn normalize_exempt_tools(requested: &[String]) -> Result<Vec<String>, Error
 /// "don't ask" so re-enabling it later starts from the secure default (gated)
 /// instead of silently inheriting an old skip.
 pub fn prune_exempt_tools(exempt: &[String], enabled: &[String]) -> Vec<String> {
+    let enabled_set: std::collections::HashSet<&str> = enabled.iter().map(String::as_str).collect();
     exempt
         .iter()
-        .filter(|t| enabled.contains(t))
+        .filter(|t| enabled_set.contains(t.as_str()))
         .cloned()
         .collect()
 }

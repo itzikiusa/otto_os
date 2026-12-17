@@ -1364,16 +1364,21 @@ pub fn header_value(headers: &Value, name: &str) -> Option<String> {
 /// iterations do not recompile the same pattern on every step.
 fn cached_regex(pattern: &str) -> std::result::Result<regex::Regex, String> {
     const CACHE_CAP: usize = 64;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, regex::Regex)>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(String, regex::Regex)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
     {
         let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = entries.iter().position(|(p, _)| p == pattern) {
-            let entry = entries.remove(pos);
-            let re = entry.1.clone();
-            entries.push(entry);
-            return Ok(re);
+            if pos + 1 == entries.len() {
+                return Ok(entries[pos].1.clone());
+            }
+            if let Some(entry) = entries.remove(pos) {
+                let re = entry.1.clone();
+                entries.push_back(entry);
+                return Ok(re);
+            }
         }
     }
     let re = regex::RegexBuilder::new(pattern)
@@ -1383,9 +1388,9 @@ fn cached_regex(pattern: &str) -> std::result::Result<regex::Regex, String> {
     let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
     if !entries.iter().any(|(p, _)| p == pattern) {
         if entries.len() >= CACHE_CAP {
-            entries.remove(0);
+            entries.pop_front();
         }
-        entries.push((pattern.to_string(), re.clone()));
+        entries.push_back((pattern.to_string(), re.clone()));
     }
     Ok(re)
 }

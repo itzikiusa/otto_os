@@ -74,18 +74,24 @@ pub async fn resolve_exec_auth(
     if refs.is_empty() {
         return Ok(out);
     }
-    let mut allowed: Vec<String> = Vec::new();
+    let mut seen_rids: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(refs.len());
+    let mut allowed: Vec<String> = Vec::with_capacity(refs.len());
     for r in &refs {
         let rid = api_secrets::parse_request_ref(r)
             .ok_or_else(|| "auth contains an unsupported secret ref".to_string())?;
+        if !seen_rids.insert(rid) {
+            continue;
+        }
+        let rid_str = rid.to_string();
         let request = repo
-            .get_request(&rid.to_string())
+            .get_request(&rid_str)
             .await
             .map_err(|_| "auth references a secret for an unknown request".to_string())?;
         if !repo.reaches(&request.workspace_id, wid) {
             return Err("auth references a secret outside your API client".to_string());
         }
-        allowed.push(rid.to_string());
+        allowed.push(rid_str);
     }
     api_secrets::resolve_auth_markers_async(secrets, &mut out.auth, &allowed).await?;
     Ok(out)

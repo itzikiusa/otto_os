@@ -92,11 +92,39 @@ impl VersionPattern {
         if p.len() > MAX_PATTERN {
             return Err(Error::Invalid("The version pattern is over 1 KiB.".into()));
         }
-        RegexBuilder::new(p)
+        // Cache custom controller patterns (bounded FIFO/LRU of 64 entries) so
+        // repeated refreshes don't recompile the same regex on every call.
+        static CUSTOM_RE_CACHE: OnceLock<
+            std::sync::Mutex<std::collections::VecDeque<(String, Regex)>>,
+        > = OnceLock::new();
+        let cache = CUSTOM_RE_CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| k == p) {
+                let re = guard[pos].1.clone();
+                if pos + 1 < guard.len() {
+                    if let Some(entry) = guard.remove(pos) {
+                        guard.push_back(entry);
+                    }
+                }
+                return Ok(Self { re, default: false });
+            }
+        }
+        let re = RegexBuilder::new(p)
             .size_limit(1 << 20)
             .build()
-            .map(|re| Self { re, default: false })
-            .map_err(|e| Error::Invalid(format!("The version pattern is not a valid regex: {e}")))
+            .map_err(|e| {
+                Error::Invalid(format!("The version pattern is not a valid regex: {e}"))
+            })?;
+        if let Ok(mut guard) = cache.lock() {
+            if !guard.iter().any(|(k, _)| k == p) {
+                if guard.len() >= 64 {
+                    guard.pop_front();
+                }
+                guard.push_back((p.to_string(), re.clone()));
+            }
+        }
+        Ok(Self { re, default: false })
     }
 
     /// The group `version`, else the first group, else the whole match.
@@ -376,16 +404,55 @@ pub async fn upsert(pool: &DbPool, f: &BuildFacts) -> Result<()> {
     upsert_with(pool, f, &fetched_at).await
 }
 
-/// Insert or replace many builds' facts in a single SQLite transaction
-/// (eliminating N autocommit WAL flushes during `refresh` / `fetch_older`).
+/// Insert or replace many builds' facts in a single SQLite transaction using
+/// multi-row `INSERT ... ON CONFLICT DO UPDATE` batches (50 rows × 15 binds =
+/// 750 < 999 SQLite limit), collapsing N prepared executions into ⌈N/50⌉.
 pub async fn upsert_batch(pool: &DbPool, rows: &[BuildFacts]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    let mut tx = pool.begin().await.map_err(dberr("begin"))?;
     let fetched_at = fmt(Utc::now());
-    for f in rows {
-        upsert_with(&mut *tx, f, &fetched_at).await?;
+    if rows.len() == 1 {
+        return upsert_with(pool, &rows[0], &fetched_at).await;
+    }
+    let mut tx = pool.begin().await.map_err(dberr("begin"))?;
+    const CHUNK: usize = 50;
+    for chunk in rows.chunks(CHUNK) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT INTO jenkins_build_facts (controller_id, job, number, result, building, timestamp, duration_ms, \
+             display_name, description, version, branch, commit_sha, parameters, started_by, fetched_at) ",
+        );
+        qb.push_values(chunk, |mut b, f| {
+            let params_json = serde_json::to_string(&f.parameters).unwrap_or_else(|_| "[]".into());
+            b.push_bind(&f.controller_id)
+                .push_bind(&f.job)
+                .push_bind(f.number as i64)
+                .push_bind(&f.result)
+                .push_bind(f.building as i64)
+                .push_bind(f.timestamp)
+                .push_bind(f.duration_ms)
+                .push_bind(&f.display_name)
+                .push_bind(&f.description)
+                .push_bind(&f.version)
+                .push_bind(&f.branch)
+                .push_bind(&f.commit)
+                .push_bind(params_json)
+                .push_bind(&f.started_by)
+                .push_bind(&fetched_at);
+        });
+        qb.push(
+            " ON CONFLICT(controller_id, job, number) DO UPDATE SET result = excluded.result, \
+             building = excluded.building, timestamp = excluded.timestamp, duration_ms = excluded.duration_ms, \
+             display_name = excluded.display_name, description = excluded.description, version = excluded.version, \
+             branch = excluded.branch, commit_sha = excluded.commit_sha, parameters = excluded.parameters, \
+             started_by = excluded.started_by, fetched_at = excluded.fetched_at, \
+             stages = CASE WHEN jenkins_build_facts.building = 1 AND excluded.building = 0 THEN NULL \
+             ELSE jenkins_build_facts.stages END",
+        );
+        qb.build()
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("store jenkins build facts"))?;
     }
     tx.commit()
         .await
@@ -798,6 +865,9 @@ pub async fn fill_ticks(
         .filter_map(|(n, r)| async move { r.ok().map(|t| (n, t)) })
         .collect()
         .await;
+    if got.is_empty() {
+        return Ok(());
+    }
     let mut tx = pool.begin().await.map_err(dberr("begin"))?;
     for f in rows.iter_mut() {
         if let Some(t) = got.get(&f.number) {
@@ -831,19 +901,27 @@ pub async fn reread_versions(
         .fetch_all(pool)
         .await
         .map_err(dberr("read jenkins build facts"))?;
+    let updates: Vec<(String, i64, Option<String>)> = rows
+        .iter()
+        .map(from_row)
+        .filter_map(|f| {
+            let v = pattern.version_of(&f.display_name, f.description.as_deref(), &f.parameters);
+            (v != f.version).then_some((f.job, f.number as i64, v))
+        })
+        .collect();
+    if updates.is_empty() {
+        return Ok(());
+    }
     let mut tx = pool.begin().await.map_err(dberr("begin"))?;
-    for f in rows.iter().map(from_row) {
-        let v = pattern.version_of(&f.display_name, f.description.as_deref(), &f.parameters);
-        if v != f.version {
-            sqlx::query("UPDATE jenkins_build_facts SET version = ? WHERE controller_id = ? AND job = ? AND number = ?")
-                .bind(&v)
-                .bind(controller_id)
-                .bind(&f.job)
-                .bind(f.number as i64)
-                .execute(&mut *tx)
-                .await
-                .map_err(dberr("store jenkins build version"))?;
-        }
+    for (job, number, v) in updates {
+        sqlx::query("UPDATE jenkins_build_facts SET version = ? WHERE controller_id = ? AND job = ? AND number = ?")
+            .bind(&v)
+            .bind(controller_id)
+            .bind(&job)
+            .bind(number)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("store jenkins build version"))?;
     }
     tx.commit().await.map_err(dberr("commit"))?;
     Ok(())
@@ -1112,6 +1190,23 @@ mod tests {
         assert!(
             start.elapsed() < std::time::Duration::from_millis(100),
             "2,000 cached VersionPattern::new(None) calls took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn perf_guard_custom_version_pattern_cached() {
+        let pat = r"rel-(?P<version>\d+\.\d+\.\d+)";
+        let warm = VersionPattern::new(Some(pat)).unwrap();
+        assert_eq!(warm.find("build rel-3.14.159 ok"), Some("3.14.159".into()));
+        let start = std::time::Instant::now();
+        for _ in 0..2_000 {
+            let vp = VersionPattern::new(Some(pat)).unwrap();
+            assert!(!vp.default);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(150),
+            "2,000 cached custom VersionPattern::new calls took {:?}",
             start.elapsed()
         );
     }

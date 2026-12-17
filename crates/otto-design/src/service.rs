@@ -1211,13 +1211,12 @@ impl DesignService {
     /// Write `a`'s search row (title, tags, extracted text, linked story keys
     /// + titles, project name).
     async fn index_search(&self, a: &DesignArtifact, body: &str) {
-        let mut story = String::new();
-        for s in self.store.story_ids_for(&a.id).await.unwrap_or_default() {
-            if let Ok(Some(label)) = self.store.story_label(&s).await {
-                story.push_str(&label);
-                story.push(' ');
-            }
-        }
+        let story = self
+            .store
+            .story_labels_for(&a.id)
+            .await
+            .unwrap_or_default()
+            .join(" ");
         let project = match &a.project_id {
             Some(p) => self
                 .store
