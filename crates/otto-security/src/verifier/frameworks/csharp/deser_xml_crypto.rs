@@ -84,6 +84,45 @@ pub(super) fn match_cs_deser_xml(
             SinkArgScope::Unconditional,
         );
     }
+    // Untyped formatter locals (`var bf = new BinaryFormatter(); bf.Deserialize(ms)`): only fire
+    // when the input stream argument (arg 0) is tainted, and exclude safe formatters (JSON/XML/etc.).
+    let seg_l = seg.trim_start_matches('_').to_ascii_lowercase();
+    let generic_unsafe_formatter = matches!(
+        seg_l.as_str(),
+        "bf" | "formatter" | "binformatter" | "binaryfmt" | "soapfmt" | "losfmt" | "ndcs"
+    ) || (seg_l.ends_with("formatter")
+        && !lower_contains_any(
+            &seg_l,
+            &[
+                "json",
+                "xml",
+                "proto",
+                "msgpack",
+                "messagepack",
+                "yaml",
+                "toml",
+                "csv",
+                "text",
+                "date",
+                "number",
+                "string",
+                "log",
+                "output",
+                "input",
+            ],
+        ));
+    if matches!(
+        m,
+        "Deserialize" | "UnsafeDeserialize" | "UnsafeDeserializeMethodResponse"
+    ) && generic_unsafe_formatter
+    {
+        return hit(
+            "CWE-502",
+            DESER,
+            "Tainted stream reaches a .NET formatter Deserialize call (BinaryFormatter/SoapFormatter/LosFormatter).",
+            SinkArgScope::Index(0),
+        );
+    }
     if is_ctor_of(func_txt, m, &["JavaScriptSerializer"])
         && raw_any_contains(raw_args, &["SimpleTypeResolver"])
     {

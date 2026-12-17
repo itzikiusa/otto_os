@@ -1,7 +1,58 @@
 //! Web server, router, HTTP client, WebSocket, and HTML/template sinks for Zig.
 
 use super::analyzer::{is_http_client_recv, is_req_recv, is_resp_recv, Mk, Sel, ZigSink};
-use super::scanner::{field_value, CallSite};
+use super::scanner::{field_value, is_allocator_name, split_args, strip_prefixes, CallSite};
+
+/// True when a Zig URL expression starts with a compile-time-constant `http://host/` or
+/// `https://host/` prefix (including `.{ .url = ... }` and `std.fmt.allocPrint`/`bufPrint`
+/// formatting only path/query segments after `/`), so it cannot redirect the target host.
+fn is_fixed_host_zig_url(raw: Option<&str>) -> bool {
+    let Some(r) = raw else {
+        return false;
+    };
+    let mut t = strip_prefixes(r);
+    if t.starts_with(".{") {
+        if let Some(u) = field_value(t, "url") {
+            t = strip_prefixes(u);
+        }
+    }
+    let fmt_arg: Option<String> = if let Some(inner) = t
+        .strip_prefix("std.fmt.allocPrint(")
+        .or_else(|| t.strip_prefix("std.fmt.allocPrintZ("))
+        .or_else(|| t.strip_prefix("std.fmt.bufPrint("))
+        .or_else(|| t.strip_prefix("std.fmt.bufPrintZ("))
+    {
+        split_args(inner.trim_end_matches(')')).get(1).cloned()
+    } else if let Some(inner) = t.strip_prefix("std.fmt.comptimePrint(") {
+        split_args(inner.trim_end_matches(')')).first().cloned()
+    } else {
+        None
+    };
+    let expr = fmt_arg.as_deref().map(str::trim).unwrap_or(t);
+    let Some(after_quote) = expr.strip_prefix('"') else {
+        return false;
+    };
+    let rest = after_quote
+        .strip_prefix("https://")
+        .or_else(|| after_quote.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some(slash) = rest.find('/') else {
+        return false;
+    };
+    let host = &rest[..slash];
+    !host.is_empty() && !host.contains(['{', '}', '"', '+', '@', ' ', '\t'])
+}
+
+fn sql_arg_raw(site: &CallSite) -> Option<&str> {
+    let idx = usize::from(
+        site.args
+            .first()
+            .is_some_and(|a| is_allocator_name(a.trim())),
+    );
+    site.args.get(idx).map(String::as_str)
+}
 
 /// Matches std.http, Zap, http.zig, Jetzig, Zzz, Tokamak, Apple Pie, Zinc, Ox, zhttp, routerz,
 /// hzzp, zhp, zwsgi, zmpl, zine, mustache-zig, zig-curl, zfetch, zig-fetch, zig-network,
@@ -132,13 +183,16 @@ pub(super) fn match_web_sink(
         }
         "fetch" if client || recv == "zfetch" => {
             let joined = site.args.join(", ");
-            let sel = if field_value(&joined, "location").is_some() {
-                Sel::Field("location")
-            } else if field_value(&joined, "url").is_some() {
-                Sel::Field("url")
+            let (sel, raw_url) = if let Some(v) = field_value(&joined, "location") {
+                (Sel::Field("location"), Some(v))
+            } else if let Some(v) = field_value(&joined, "url") {
+                (Sel::Field("url"), Some(v))
             } else {
-                Sel::Index(0)
+                (Sel::Index(0), site.args.first().map(String::as_str))
             };
+            if is_fixed_host_zig_url(raw_url) {
+                return None;
+            }
             mk(
                 "CWE-918",
                 SSRF,
@@ -149,6 +203,9 @@ pub(super) fn match_web_sink(
         }
         "open" | "request" if client || recv == "fetch" => {
             let idx = usize::from(site.args.len() >= 2);
+            if is_fixed_host_zig_url(site.args.get(idx).map(String::as_str)) {
+                return None;
+            }
             mk(
                 "CWE-918",
                 SSRF,
@@ -157,27 +214,42 @@ pub(super) fn match_web_sink(
                 true,
             )
         }
-        "get" | "post" | "put" | "delete" if matches!(recv, "curl" | "fetch" | "zfetch") => mk(
-            "CWE-918",
-            SSRF,
-            "Tainted URL reaches curl/fetch HTTP request.",
-            Sel::SqlArg,
-            true,
-        ),
-        "init" if recv.ends_with("zfetch.Request") => mk(
-            "CWE-918",
-            SSRF,
-            "Tainted URL reaches zfetch.Request.init.",
-            Sel::SqlArg,
-            true,
-        ),
-        "setUrl" => mk(
-            "CWE-918",
-            SSRF,
-            "Tainted URL reaches curl easy.setUrl.",
-            Sel::Index(0),
-            true,
-        ),
+        "get" | "post" | "put" | "delete" if matches!(recv, "curl" | "fetch" | "zfetch") => {
+            if is_fixed_host_zig_url(sql_arg_raw(site)) {
+                return None;
+            }
+            mk(
+                "CWE-918",
+                SSRF,
+                "Tainted URL reaches curl/fetch HTTP request.",
+                Sel::SqlArg,
+                true,
+            )
+        }
+        "init" if recv.ends_with("zfetch.Request") => {
+            if is_fixed_host_zig_url(sql_arg_raw(site)) {
+                return None;
+            }
+            mk(
+                "CWE-918",
+                SSRF,
+                "Tainted URL reaches zfetch.Request.init.",
+                Sel::SqlArg,
+                true,
+            )
+        }
+        "setUrl" => {
+            if is_fixed_host_zig_url(site.args.first().map(String::as_str)) {
+                return None;
+            }
+            mk(
+                "CWE-918",
+                SSRF,
+                "Tainted URL reaches curl easy.setUrl.",
+                Sel::Index(0),
+                true,
+            )
+        }
         "tcpConnectToHost" | "getAddressList" if recv.ends_with("net") => mk(
             "CWE-918",
             SSRF,

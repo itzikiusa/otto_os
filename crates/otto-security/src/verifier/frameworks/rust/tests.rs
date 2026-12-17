@@ -1109,3 +1109,113 @@ fn fixed_host_ssrf_exemption_vs_host_injection() {
         Some(("CWE-918", SinkArgScope::Index(0)))
     );
 }
+
+#[test]
+fn round4_tokio_fs_ureq_wrong_cwe_sanitizers_and_collisions() {
+    use crate::verifier::eval::{AbstractValue, CWE_MASK_REDIRECT};
+
+    // Round 4 tokio::fs & ureq hardening (TP + fixed-host FP refutation).
+    for f in [
+        "tokio::fs::read_to_string",
+        "tokio::fs::try_exists",
+        "tokio::fs::symlink_metadata",
+        "tokio::fs::File::open",
+    ] {
+        assert_eq!(
+            sink(f, &["path"]),
+            Some(("CWE-22", SinkArgScope::Index(0))),
+            "{f}"
+        );
+    }
+    assert_eq!(
+        sink("tokio::fs::symlink", &["src", "dst"]),
+        Some(("CWE-22", SinkArgScope::All))
+    );
+    for f in [
+        "ureq::get",
+        "ureq::post",
+        "ureq::Agent::new().get",
+        "ureq::Agent::new_with_defaults().post",
+    ] {
+        let h = match_rust_sink(f, "", &["url"], false).unwrap();
+        assert_eq!(
+            (h.cwe, h.mask, h.scope),
+            ("CWE-918", 0, SinkArgScope::Index(0)),
+            "{f}"
+        );
+    }
+    assert_eq!(
+        sink("ureq::Agent::new().request", &["\"GET\"", "url"]),
+        Some(("CWE-918", SinkArgScope::Index(1)))
+    );
+    assert!(sink(
+        "ureq::Agent::new().get",
+        &["&format!(\"https://api.example.com/v1/{id}\")"]
+    )
+    .is_none());
+    assert_eq!(
+        sink(
+            "ureq::Agent::new().get",
+            &["&format!(\"https://{host}/v1\")"]
+        ),
+        Some(("CWE-918", SinkArgScope::Index(0)))
+    );
+    // Wrong-CWE sanitizer cross-matrix.
+    let xss_m = rust_sanitizer_mask("ammonia::clean", "clean").unwrap();
+    let cmdi_m = rust_sanitizer_mask("shlex::try_quote", "try_quote").unwrap();
+    let ldapi_m = rust_sanitizer_mask("ldap3::ldap_escape", "ldap_escape").unwrap();
+    let crlf_m = rust_sanitizer_mask("urlencoding::encode", "encode").unwrap();
+    for other in [
+        CWE_MASK_SQLI,
+        CWE_MASK_CMDI,
+        CWE_MASK_PATH,
+        CWE_MASK_LDAPI,
+        CWE_MASK_REDIRECT,
+    ] {
+        assert!(AbstractValue::Sanitized(xss_m).is_tainted_for(other));
+    }
+    for other in [CWE_MASK_XSS, CWE_MASK_SQLI, CWE_MASK_PATH, CWE_MASK_LDAPI] {
+        assert!(AbstractValue::Sanitized(cmdi_m).is_tainted_for(other));
+    }
+    for other in [CWE_MASK_XSS, CWE_MASK_SQLI, CWE_MASK_CMDI, CWE_MASK_PATH] {
+        assert!(AbstractValue::Sanitized(ldapi_m).is_tainted_for(other));
+    }
+    for other in [
+        CWE_MASK_XSS,
+        CWE_MASK_SQLI,
+        CWE_MASK_REDIRECT,
+        CWE_MASK_PATH,
+    ] {
+        assert!(AbstractValue::Sanitized(crlf_m).is_tainted_for(other));
+    }
+    // Mask-0 sinks remain tainted even under CWE_MASK_ALL_INJECTION.
+    for (f, args) in [
+        ("ureq::get", &["url"][..]),
+        ("coll.find", &["doc! { \"$where\": js }"][..]),
+        ("Md5::new", &[][..]),
+    ] {
+        let h = match_rust_sink(f, "", args, false).unwrap();
+        assert_eq!(h.mask, 0, "{f}");
+        assert!(AbstractValue::Sanitized(CWE_MASK_ALL_INJECTION).is_tainted_for(h.mask));
+    }
+    // Cross-framework receiver collisions must NEVER fire SSRF or SQLi.
+    for benign in [
+        "kv_client.get",
+        "blob_client.delete",
+        "vault_client.get",
+        "nats_client.get",
+        "kafka_client.get",
+        "ldap_client.get",
+        "dynamo_client.get",
+        "stmt.query",
+        "stmt.execute",
+        "client.execute",
+    ] {
+        assert!(
+            sink(benign, &["arg"]).is_none(),
+            "false positive on {benign}"
+        );
+    }
+    assert!(might_contain_rust_sink("tokio::fs::symlink(a, b)"));
+    assert!(might_contain_rust_sink("ureq::Agent::new().get(u)"));
+}

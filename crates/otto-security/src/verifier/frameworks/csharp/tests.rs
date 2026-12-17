@@ -1723,3 +1723,103 @@ fn prefilter_parity_for_expanded_sinks() {
         "CWE-918"
     );
 }
+
+#[test]
+fn round4_binaryformatter_locals_wrong_cwe_sanitizers_and_collisions() {
+    // Untyped formatter locals (`var bf = new BinaryFormatter(); bf.Deserialize(ms)`) inspect arg 0.
+    for call in [
+        "bf.Deserialize",
+        "formatter.Deserialize",
+        "_formatter.Deserialize",
+        "binFormatter.Deserialize",
+        "bf.UnsafeDeserialize",
+    ] {
+        let m = call.rsplit('.').next().unwrap();
+        let h = sink_raw(call, m, &["ms"]).unwrap();
+        assert_eq!(
+            (h.cwe, h.mask, h.scope),
+            ("CWE-502", CWE_MASK_DESER, SinkArgScope::Index(0)),
+            "{call}"
+        );
+    }
+    assert_eq!(
+        sink_raw("soapFormatter.Deserialize", "Deserialize", &["ms"])
+            .unwrap()
+            .scope,
+        SinkArgScope::Unconditional
+    );
+    // Safe formatters / typed serializers must NOT match generic `*formatter` rule.
+    for safe_call in [
+        "jsonFormatter.Deserialize",
+        "xmlFormatter.Deserialize",
+        "protoFormatter.Deserialize",
+        "yamlFormatter.Deserialize",
+        "JsonSerializer.Deserialize",
+    ] {
+        let m = safe_call.rsplit('.').next().unwrap();
+        assert!(
+            sink_raw(safe_call, m, &["ms"]).is_none(),
+            "false positive on {safe_call}"
+        );
+    }
+    // Fixed-host `new Uri("https://api.example.com/v1/" + id)` exemption vs host injection.
+    assert!(sink_raw(
+        "httpClient.GetAsync",
+        "GetAsync",
+        &["new Uri(\"https://api.example.com/v1/\" + id)"]
+    )
+    .is_none());
+    assert_eq!(
+        cwe(sink_raw(
+            "httpClient.GetAsync",
+            "GetAsync",
+            &["new Uri(\"https://\" + host + \"/v1\")"]
+        )),
+        "CWE-918"
+    );
+    // Neo4j `tx` receiver fix: `ctx`/`context`/`text` MUST NOT collide with Neo4j `RunAsync`!
+    for benign in ["ctx.RunAsync", "context.Run", "text.Run", "syntax.RunAsync"] {
+        let m = benign.rsplit('.').next().unwrap();
+        assert!(
+            sink_raw(benign, m, &["arg"]).is_none(),
+            "false positive on {benign}"
+        );
+    }
+    assert_eq!(
+        cwe(sink_raw("tx.RunAsync", "RunAsync", &["cypher"])),
+        "CWE-943"
+    );
+    assert_eq!(cwe(sink_raw("db_tx.Run", "Run", &["cypher"])), "CWE-943");
+    // Wrong-CWE sanitizer cross-matrix + non-sanitizers.
+    let xss_m = cs_sanitizer_mask("HtmlEncoder.Default.Encode", "Encode").unwrap();
+    let ldapi_m = cs_sanitizer_mask("Encoder.LdapFilterEncode", "LdapFilterEncode").unwrap();
+    let crlf_m = cs_sanitizer_mask("HttpUtility.UrlPathEncode", "UrlPathEncode").unwrap();
+    for other in [CWE_MASK_SQLI, CWE_MASK_CMDI, CWE_MASK_PATH, CWE_MASK_DESER] {
+        assert!(AbstractValue::Sanitized(xss_m).is_tainted_for(other));
+    }
+    for other in [CWE_MASK_XSS, CWE_MASK_SQLI, CWE_MASK_PATH, CWE_MASK_CMDI] {
+        assert!(AbstractValue::Sanitized(ldapi_m).is_tainted_for(other));
+    }
+    for other in [
+        CWE_MASK_XSS,
+        CWE_MASK_SQLI,
+        CWE_MASK_REDIRECT,
+        CWE_MASK_PATH,
+    ] {
+        assert!(AbstractValue::Sanitized(crlf_m).is_tainted_for(other));
+    }
+    // Mask-0 sinks remain tainted even under CWE_MASK_ALL_INJECTION.
+    for (call, m, raw) in [
+        ("httpClient.GetAsync", "GetAsync", &["url"][..]),
+        (
+            "new BsonDocument",
+            "BsonDocument",
+            &["\"$where\"", "js"][..],
+        ),
+        ("MD5.Create", "Create", &[][..]),
+    ] {
+        let h = sink_raw(call, m, raw).unwrap();
+        assert_eq!(h.mask, 0, "{call}");
+        assert!(AbstractValue::Sanitized(CWE_MASK_ALL_INJECTION).is_tainted_for(h.mask));
+    }
+}

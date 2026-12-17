@@ -723,7 +723,7 @@
           {acting} active={!!active} {passive} bind:passiveConfig bind:passiveScheduled
           {passiveError} {passiveLoading} {passiveCandidate} {confirmedHere}
           {scheduledActiveOn} {scheduledActiveLine} {editingUrl} {auditTarget}
-          runConfigs={ide.runConfigs} bind:auditUrl {auditError} zapVersion={overview?.zap ?? null} {when}
+          runConfigs={ide.runConfigs} bind:auditUrl {auditError} zapVersion={overview?.zap ?? null} verifierCatalog={overview?.verifier_catalog ?? null} {when}
           onChangeCheck={changeCheck} onPreviewSchedule={preview} onSaveSettings={saveSettings}
           onRefreshPassive={() => void refreshPassive()} onEditAuditUrl={editAuditUrl}
           onCancelEditAuditUrl={() => { editingUrl = false; auditError = ''; }}

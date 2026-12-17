@@ -2593,3 +2593,81 @@ fn prefilter_matches_extended_sinks_and_unconditionals() {
     assert_eq!(where_ctor.cwe, "CWE-943");
     assert_eq!(where_ctor.mask, 0);
 }
+
+#[test]
+fn round4_adversarial_wrong_cwe_sanitizers_snakeyaml_and_collisions() {
+    // SnakeYAML: default `new Yaml().load(t)` is CWE-502; `SafeConstructor` is exempted; Gson/Moshi safe.
+    let yaml_hit = match_framework_sink("new Yaml()", Some("Yaml"), "load", &[Tainted]).unwrap();
+    assert_eq!(yaml_hit.cwe, "CWE-502");
+    assert!(match_framework_sink(
+        "new Yaml(new SafeConstructor(new LoaderOptions()))",
+        Some("Yaml"),
+        "load",
+        &[Tainted]
+    )
+    .is_none());
+    assert!(match_framework_sink("gson", Some("Gson"), "fromJson", &[Tainted]).is_none());
+    assert!(match_framework_sink("adapter", Some("JsonAdapter"), "fromJson", &[Tainted]).is_none());
+
+    // Adversarial wrong-CWE sanitizer isolation:
+    let xss_san = Sanitized(framework_sanitizer_mask("Encode", "forHtml").unwrap());
+    let ldap_san = Sanitized(framework_sanitizer_mask("LdapEncoder", "filterEncode").unwrap());
+    let antisamy_san = Sanitized(framework_sanitizer_mask("AntiSamy", "scan").unwrap());
+
+    assert!(xss_san.is_provably_safe_for(CWE_MASK_XSS));
+    assert!(xss_san.is_tainted_for(CWE_MASK_SQLI));
+    assert!(xss_san.is_tainted_for(CWE_MASK_CMDI));
+    assert!(xss_san.is_tainted_for(CWE_MASK_PATH));
+    assert!(xss_san.is_tainted_for(CWE_MASK_LDAPI));
+    assert!(xss_san.is_tainted_for(0)); // SSRF / NoSQL
+
+    assert!(ldap_san.is_provably_safe_for(CWE_MASK_LDAPI));
+    assert!(ldap_san.is_tainted_for(CWE_MASK_XSS));
+    assert!(ldap_san.is_tainted_for(CWE_MASK_SQLI));
+    assert!(ldap_san.is_tainted_for(CWE_MASK_PATH));
+
+    assert!(antisamy_san.is_provably_safe_for(CWE_MASK_XSS));
+    assert!(antisamy_san.is_tainted_for(CWE_MASK_SQLI));
+    assert!(antisamy_san.is_tainted_for(CWE_MASK_CMDI));
+
+    // Unknown/arbitrary receivers, DN escapers, non-quoting SQL escapers, & ESAPI non-zero input index
+    assert_eq!(framework_sanitizer_mask("myHelper", "htmlEscape"), None);
+    assert_eq!(framework_sanitizer_mask("custom", "forHtml"), None);
+    assert_eq!(framework_sanitizer_mask("LdapEncoder", "nameEncode"), None);
+    assert_eq!(
+        framework_sanitizer_mask("ESAPI.encoder()", "encodeForSQL"),
+        None
+    );
+    assert_eq!(framework_sanitizer_input_index("encodeForOS"), 1);
+
+    // Non-SQL collision & parameterized query exemptions:
+    assert!(match_framework_sink(
+        "httpClient",
+        Some("CloseableHttpClient"),
+        "execute",
+        &[Tainted]
+    )
+    .is_none());
+    assert!(
+        match_framework_sink("executor", Some("ExecutorService"), "execute", &[Tainted]).is_none()
+    );
+    assert!(match_framework_sink(
+        "sqlSession",
+        Some("SqlSession"),
+        "selectList",
+        &[ConstStr("users.find".into()), Tainted]
+    )
+    .is_none());
+    let jdbc_hit = match_framework_sink(
+        "jdbcTemplate",
+        Some("JdbcTemplate"),
+        "query",
+        &[
+            ConstStr("SELECT id FROM users WHERE name = ?".into()),
+            Tainted,
+        ],
+    )
+    .unwrap();
+    assert_eq!(jdbc_hit.cwe, "CWE-89");
+    assert_eq!(jdbc_hit.scope, SinkArgScope::Index(0));
+}

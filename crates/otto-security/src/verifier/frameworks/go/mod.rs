@@ -216,6 +216,9 @@ const GO_SINK_TOKENS: &[&str] = &[
     "sh.Command",
     "shell.Expand",
     "shell.Fields",
+    ".Start(",
+    ".Output(",
+    ".CombinedOutput(",
     // SQL & ORMs
     "Query",
     "Exec",

@@ -156,13 +156,17 @@ fn match_rust_process_fs_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> 
             "fs" | "fs_err",
             "read" | "read_to_string" | "write" | "remove_file" | "remove_dir" | "remove_dir_all"
             | "create_dir" | "create_dir_all" | "read_dir" | "set_permissions" | "metadata"
-            | "read_link",
+            | "symlink_metadata" | "try_exists" | "read_link",
         )
         | ("File", "open" | "create" | "create_new")
         | ("NamedFile", "open" | "open_async")
         | ("ServeFile" | "ServeDir", "new")
         | ("NamedTempFile" | "TempDir", "new_in") => path(Index(0), fs_msg),
-        ("fs" | "fs_err", "copy" | "rename" | "hard_link") => path(All, fs_msg),
+        (
+            "fs" | "fs_err",
+            "copy" | "rename" | "hard_link" | "symlink" | "symlink_file" | "symlink_dir"
+            | "soft_link",
+        ) => path(All, fs_msg),
         (_, "open") if f.contains("OpenOptions") => path(Index(0), fs_msg),
         (_, "tempfile_in") if f.contains("tempfile") => path(Index(0), fs_msg),
         _ => return None,

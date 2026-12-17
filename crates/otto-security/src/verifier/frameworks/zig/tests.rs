@@ -897,3 +897,71 @@ fn mongo_where(req: *httpz.Request) void {
 "#;
     assert_eq!(detected(bcon), vec![(4, "CWE-943")]);
 }
+
+#[test]
+fn round4_fixed_host_ssrf_wrong_cwe_sanitizers_and_collisions() {
+    // Fixed-host Zig URL exemptions vs host-injectable SSRF.
+    let ssrf_src = r#"
+fn fetch_handler(req: *httpz.Request, alloc: std.mem.Allocator) !void {
+    const id = req.param("id") orelse "";
+    const host = req.param("host") orelse "";
+    _ = try http_client.fetch(.{ .location = .{ .url = try std.fmt.allocPrint(alloc, "https://api.example.com/v1/{s}", .{id}) } });
+    _ = try curl.get(alloc, try std.fmt.allocPrint(alloc, "https://api.example.com/items/{s}", .{id}));
+    _ = try http_client.fetch(.{ .location = .{ .url = try std.fmt.allocPrint(alloc, "https://{s}/v1", .{host}) } });
+    _ = try curl.get(alloc, try std.fmt.allocPrint(alloc, "https://api.example.com{s}", .{host}));
+    _ = try curl.put(alloc, host);
+}
+"#;
+    assert_eq!(
+        detected(ssrf_src),
+        vec![(7, "CWE-918"), (8, "CWE-918"), (9, "CWE-918")]
+    );
+    assert!(might_contain_zig_sink("curl.put(alloc, u);"));
+    assert!(might_contain_zig_sink("fetch.delete(alloc, u);"));
+
+    // Wrong-CWE sanitizer cross-matrix: HTML escape never neutralizes SQLi/CMDi/Path/SSRF;
+    // PQescapeLiteral never neutralizes XSS/CMDi/Path; shlex.quote never neutralizes SQLi/XSS;
+    // std.fs.path.basename never neutralizes Path Traversal; numeric parseInt never neutralizes SSRF/NoSQLi.
+    let wrong_cwe = r#"
+fn wrong_cwe_sanitizers(req: *httpz.Request, alloc: std.mem.Allocator) !void {
+    const raw = req.param("x") orelse "";
+    const html_safe = try html.escapeHtml(alloc, raw);
+    const sql_safe = c.PQescapeLiteral(pg, raw, raw.len);
+    const cmd_safe = try shlex.quote(alloc, raw);
+    const base_only = std.fs.path.basename(raw);
+    const num_id = try std.fmt.parseInt(u64, raw, 10);
+    _ = try db.query(html_safe, .{});
+    _ = try std.fs.cwd().openFile(html_safe, .{});
+    _ = c.system(sql_safe);
+    _ = try db.query(cmd_safe, .{});
+    _ = try std.fs.cwd().openFile(base_only, .{});
+    _ = try http_client.fetch(.{ .location = .{ .url = num_id } });
+    _ = c.BCON_NEW("$where", num_id);
+}
+"#;
+    assert_eq!(
+        detected(wrong_cwe),
+        vec![
+            (9, "CWE-89"),
+            (10, "CWE-22"),
+            (11, "CWE-78"),
+            (12, "CWE-89"),
+            (13, "CWE-22"),
+            (14, "CWE-918"),
+            (15, "CWE-943"),
+        ]
+    );
+
+    // Cross-framework receiver collisions must NEVER false-positive.
+    let benign = r#"
+fn benign_collisions(req: *httpz.Request, alloc: std.mem.Allocator) !void {
+    const k = req.param("k") orelse "";
+    _ = redis_client.fetch(k);
+    _ = http_client.send(void, .{ .extra_headers = k });
+    _ = cache.get(k);
+    _ = map.open(k);
+    _ = try db.query("SELECT * FROM users WHERE id = $1", .{k});
+}
+"#;
+    assert_eq!(detected(benign), vec![]);
+}

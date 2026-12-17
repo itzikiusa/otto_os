@@ -184,12 +184,26 @@ fn match_cpp_sql_methods(
             SinkArgScope::Index(0),
         ),
         // SOCI / Poco::Data `sql << query` (binary `<<` passed as `operator<<`, RHS as arg 0).
-        "operator<<" if lower_has(recv, &["sql", "session", "once", "prepare"]) => hit(
-            "CWE-89",
-            SQL,
-            "Tainted SQL streamed into a SOCI/Poco::Data session.",
-            SinkArgScope::Index(0),
-        ),
+        // Bound parameter helpers (`soci::use(x)`, `soci::into(x)`, `keywords::use(x)`) are safe.
+        "operator<<"
+            if lower_has(recv, &["sql", "session", "once", "prepare"])
+                && !raw_args.first().is_some_and(|a| {
+                    let t = a.trim();
+                    t.starts_with("soci::use(")
+                        || t.starts_with("soci::into(")
+                        || t.starts_with("Poco::Data::Keywords::use(")
+                        || t.starts_with("Poco::Data::Keywords::into(")
+                        || t.starts_with("keywords::use(")
+                        || t.starts_with("keywords::into(")
+                }) =>
+        {
+            hit(
+                "CWE-89",
+                SQL,
+                "Tainted SQL streamed into a SOCI/Poco::Data session.",
+                SinkArgScope::Index(0),
+            )
+        }
         // ODB `db->query<T>(text)` / `db->execute(sql)`
         "query" | "query_one" | "query_value" | "execute" if sql_db_recv => hit(
             "CWE-89",
@@ -314,19 +328,31 @@ fn match_cpp_nosql_cloud(
                 SinkArgScope::Index(0),
             )
         }
-        // Elasticsearch-cpp
-        "search" if n >= 2 && lower_has(seg, &["elastic", "es_client", "es"]) => hit(
-            "CWE-943",
-            NOSQL,
-            "Tainted DSL query reaches Elasticsearch-cpp search.",
-            SinkArgScope::Index(1),
-        ),
-        "perform_request" if n >= 3 && lower_has(seg, &["elastic", "es_client", "es"]) => hit(
-            "CWE-943",
-            NOSQL,
-            "Tainted body reaches Elasticsearch-cpp perform_request.",
-            SinkArgScope::Index(2),
-        ),
+        // Elasticsearch-cpp (avoid substring `"es"` colliding with `messages`/`files`/`res`).
+        "search"
+            if n >= 2
+                && (lower_has(seg, &["elastic", "es_client"])
+                    || seg.eq_ignore_ascii_case("es")) =>
+        {
+            hit(
+                "CWE-943",
+                NOSQL,
+                "Tainted DSL query reaches Elasticsearch-cpp search.",
+                SinkArgScope::Index(1),
+            )
+        }
+        "perform_request"
+            if n >= 3
+                && (lower_has(seg, &["elastic", "es_client"])
+                    || seg.eq_ignore_ascii_case("es")) =>
+        {
+            hit(
+                "CWE-943",
+                NOSQL,
+                "Tainted body reaches Elasticsearch-cpp perform_request.",
+                SinkArgScope::Index(2),
+            )
+        }
         // aws-sdk-cpp
         "CreateHttpRequest" if recv.contains("Aws::Http") => hit(
             "CWE-918",

@@ -1,6 +1,6 @@
 //! C# / .NET framework knowledge catalog (pure, deterministic, zero AI, zero I/O).
 //!
-//! Covers 137 real-world .NET frameworks, ORMs, database drivers, NoSQL/search clients,
+//! Covers 135 real-world .NET frameworks, ORMs, database drivers, NoSQL/search clients,
 //! HTTP/RPC/browser clients, template/script engines, process/shell/archive libraries,
 //! serializers, XML/LDAP/crypto libraries, and CWE-typed sanitizers.
 //!

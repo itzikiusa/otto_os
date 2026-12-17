@@ -2288,3 +2288,90 @@ fn flask_and_sqlalchemy_session_get_do_not_false_positive_as_ssrf() {
         Some("CWE-918")
     );
 }
+
+#[test]
+fn round4_adversarial_wrong_cwe_sanitizers_and_collisions() {
+    let imps: HashSet<String> = [
+        "import bleach",
+        "import nh3",
+        "import shlex",
+        "from psycopg import sql",
+        "import ldap.filter",
+        "import html",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    let xss_m = py_framework_sanitizer_mask("bleach.clean", "clean", &imps).unwrap();
+    assert_eq!(xss_m, CWE_MASK_XSS);
+    assert_eq!(xss_m & CWE_MASK_SQLI, 0);
+    assert_eq!(xss_m & CWE_MASK_CMDI, 0);
+    assert_eq!(xss_m & CWE_MASK_PATH, 0);
+    assert_eq!(
+        py_framework_sanitizer_mask("nh3.clean", "clean", &imps),
+        Some(CWE_MASK_XSS)
+    );
+
+    let cmd_m = py_framework_sanitizer_mask("shlex.quote", "quote", &imps).unwrap();
+    assert_eq!(cmd_m, CWE_MASK_CMDI);
+    assert_eq!(cmd_m & CWE_MASK_XSS, 0);
+    assert_eq!(cmd_m & CWE_MASK_SQLI, 0);
+    assert_eq!(cmd_m & CWE_MASK_PATH, 0);
+
+    let sql_m = py_framework_sanitizer_mask("sql.Identifier", "Identifier", &imps).unwrap();
+    assert_eq!(sql_m, CWE_MASK_SQLI);
+    assert_eq!(sql_m & CWE_MASK_XSS, 0);
+    assert_eq!(sql_m & CWE_MASK_CMDI, 0);
+
+    let ldap_m = py_framework_sanitizer_mask(
+        "ldap.filter.escape_filter_chars",
+        "escape_filter_chars",
+        &imps,
+    )
+    .unwrap();
+    assert_eq!(ldap_m, CWE_MASK_LDAPI);
+    assert_eq!(ldap_m & CWE_MASK_XSS, 0);
+    assert_eq!(ldap_m & CWE_MASK_SQLI, 0);
+
+    // DN escapers, path normalizers, unimported bare names, and arbitrary receivers MUST return None.
+    assert!(
+        py_framework_sanitizer_mask("ldap.dn.escape_dn_chars", "escape_dn_chars", &imps).is_none()
+    );
+    assert!(py_framework_sanitizer_mask("os.path.basename", "basename", &imps).is_none());
+    assert!(py_framework_sanitizer_mask("os.path.realpath", "realpath", &imps).is_none());
+    assert!(py_framework_sanitizer_mask("clean", "clean", &HashSet::new()).is_none());
+    assert!(py_framework_sanitizer_mask("quote", "quote", &HashSet::new()).is_none());
+    assert!(py_framework_sanitizer_mask("my_obj.escape", "escape", &imps).is_none());
+
+    // Safe exemptions & non-HTTP client collision guards:
+    assert!(sink_full("yaml.safe_load", vec![t()], &[], &["import yaml"]).is_none());
+    assert!(sink_full(
+        "defusedxml.ElementTree.fromstring",
+        vec![t()],
+        &[],
+        &["import defusedxml.ElementTree"]
+    )
+    .is_none());
+    assert!(sink_full(
+        "xml.etree.ElementTree.fromstring",
+        vec![t()],
+        &[],
+        &["import xml.etree.ElementTree"]
+    )
+    .is_none());
+    assert!(sink_full(
+        "client.get",
+        vec![t()],
+        &[],
+        &["import boto3", "import requests"]
+    )
+    .is_none());
+    assert!(sink_full(
+        "client.get",
+        vec![t()],
+        &[],
+        &["from google.cloud import bigquery", "import requests"]
+    )
+    .is_none());
+}

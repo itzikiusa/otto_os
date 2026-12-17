@@ -116,6 +116,15 @@ fn match_go_process_fs_sink(f: &str, mname: &str, _args_txt: &[&str]) -> Option<
                     "Tainted command reaches codeskyblue/go-sh session Command.",
                 ));
             }
+            // golang.org/x/crypto/ssh `*ssh.Session` remote command execution.
+            if lower_recv.contains("ssh")
+                && matches!(mname, "Run" | "Start" | "Output" | "CombinedOutput")
+            {
+                return Some(cmdi(
+                    Index(0),
+                    "Tainted command reaches golang.org/x/crypto/ssh Session execution.",
+                ));
+            }
             // pkg/sftp remote filesystem operations (`sftpClient.Open`, `sftp.Create`, ...).
             if lower_recv.contains("sftp") {
                 return match mname {

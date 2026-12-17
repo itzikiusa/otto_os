@@ -108,7 +108,8 @@ pub(super) fn command_sink(c: &Callee, m: &str) -> Option<FrameworkSinkHit> {
     let cp_receiver = c.root_in(CHILD_PROCESS_ROOTS)
         || c.lower.starts_with("require('child_process')")
         || c.lower.starts_with("require(\"child_process\")")
-        || c.lower.starts_with("require('node:child_process')");
+        || c.lower.starts_with("require('node:child_process')")
+        || c.lower.starts_with("require(\"node:child_process\")");
     let recv_l = c.recv().to_ascii_lowercase();
     let ssh_receiver =
         !c.bare() && (recv_l.contains("ssh") || matches!(recv_l.as_str(), "conn" | "connection"));
@@ -204,6 +205,11 @@ pub(super) fn code_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
     const RULE: &str = "otto.verifier.js.code-injection";
     let global = c.bare() || (c.n() == 2 && c.root_in(&["window", "globalThis", "global", "self"]));
     let recv_l = c.recv().to_ascii_lowercase();
+    let vm_receiver = c.root_in(&["vm", "vm2"])
+        || c.lower.starts_with("require('vm')")
+        || c.lower.starts_with("require(\"vm\")")
+        || c.lower.starts_with("require('node:vm')")
+        || c.lower.starts_with("require(\"node:vm\")");
     let code = |msg: &'static str, scope| hit("CWE-94", CWE_MASK_CODE, RULE, msg, scope);
     match m {
         "eval" if global => code("Tainted input reaches dynamic eval().", SinkArgScope::All),
@@ -228,20 +234,16 @@ pub(super) fn code_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
             "Tainted module specifier reaches dynamic require/import.",
             SinkArgScope::Index(0),
         ),
-        "runInContext" | "runInNewContext" | "runInThisContext"
-            if c.bare() || c.root_in(&["vm", "vm2"]) =>
-        {
-            code(
-                "Tainted code reaches Node.js vm execution.",
-                SinkArgScope::Index(0),
-            )
-        }
-        "compileFunction" if c.bare() || c.root_in(&["vm", "vm2"]) => code(
+        "runInContext" | "runInNewContext" | "runInThisContext" if c.bare() || vm_receiver => code(
+            "Tainted code reaches Node.js vm execution.",
+            SinkArgScope::Index(0),
+        ),
+        "compileFunction" if c.bare() || vm_receiver => code(
             "Tainted code or parameter names reach vm.compileFunction.",
             SinkArgScope::All,
         ),
         "Script" | "SourceTextModule" | "run"
-            if c.root_in(&["vm", "vm2", "VM", "NodeVM"]) && c.n() == 2 =>
+            if (vm_receiver || c.root_in(&["VM", "NodeVM"])) && c.n() == 2 =>
         {
             code(
                 "Tainted code reaches Node.js vm/vm2 execution.",

@@ -256,16 +256,35 @@ pub(super) fn is_pqxx_tx_receiver(recv_seg: &str) -> bool {
 }
 
 /// True when a C/C++ URL expression starts with a compile-time-constant `http://host/` or
-/// `https://host/` prefix (including `cpr::Url{"https://host/..."}` and `QUrl("https://host/...")`)
-/// so dynamic path/query segments appended after `/` cannot redirect the target host (not SSRF).
+/// `https://host/` prefix (including `cpr::Url{"https://host/..."}`, `cpr::Url{std::string("...")}`,
+/// and `QUrl("https://host/...")`) so dynamic path/query segments appended after `/` cannot
+/// redirect the target host (not SSRF).
 pub(super) fn is_fixed_host_c_url(raw: Option<&&str>) -> bool {
     let Some(r) = raw else {
         return false;
     };
     let mut t = r.trim();
-    for wrapper in ["cpr::Url{", "cpr::Url(", "QUrl(", "std::string("] {
-        if let Some(inner) = t.strip_prefix(wrapper) {
-            t = inner.trim_start();
+    const WRAPPERS: &[&str] = &[
+        "cpr::Url{",
+        "cpr::Url(",
+        "QUrl(",
+        "std::string(",
+        "std::string{",
+        "QString(",
+        "QStringLiteral(",
+        "QLatin1String(",
+    ];
+    loop {
+        let mut stripped = false;
+        for wrapper in WRAPPERS {
+            if let Some(inner) = t.strip_prefix(wrapper) {
+                t = inner.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
         }
     }
     let Some(after_quote) = t.strip_prefix('"') else {
@@ -282,6 +301,28 @@ pub(super) fn is_fixed_host_c_url(raw: Option<&&str>) -> bool {
     };
     let host = &rest[..slash];
     !host.is_empty() && !host.contains(['%', '"', '+', '@', ' ', '\t', '{', '}'])
+}
+
+/// True when a `cpr::Get`/`Post`/etc. call targets only fixed-host URLs (at any argument position)
+/// and does not pass an attacker-controlled `cpr::Proxies` option.
+pub(super) fn is_cpr_fixed_host_call(raw_args: &[&str]) -> bool {
+    if raw_args.is_empty() || raw_args.iter().any(|a| a.contains("cpr::Proxies")) {
+        return false;
+    }
+    let mut saw_url_wrapper = false;
+    for a in raw_args {
+        let t = a.trim();
+        if t.starts_with("cpr::Url{") || t.starts_with("cpr::Url(") {
+            saw_url_wrapper = true;
+            if !is_fixed_host_c_url(Some(a)) {
+                return false;
+            }
+        }
+    }
+    if saw_url_wrapper {
+        return true;
+    }
+    is_fixed_host_c_url(raw_args.first())
 }
 
 pub(super) fn hit(

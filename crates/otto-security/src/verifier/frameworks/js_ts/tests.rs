@@ -1759,3 +1759,163 @@ fn callee_parsing_is_top_level() {
     assert!(is_tagged_template("Prisma.sql`select ${x}`"));
     assert!(!is_tagged_template("`select ${x}`"));
 }
+
+#[test]
+fn round4_adversarial_wrong_cwe_sanitizers_and_framework_collisions() {
+    // Fastify: HTML-typed reply fires XSS; plain/JSON reply is safe; both redirect arg orders work.
+    assert_eq!(
+        fires("reply.type('text/html').send", &[t()], "(body)"),
+        Some("CWE-79")
+    );
+    assert_eq!(fires("reply.send", &[t()], "({ id: req.params.id })"), None);
+    assert_eq!(fires("reply.send", &[t()], "(plain)"), None);
+    assert_eq!(
+        fires("reply.redirect", &[n(302), t()], "(302, next)"),
+        Some("CWE-601")
+    );
+    assert_eq!(
+        fires("reply.redirect", &[t(), n(302)], "(next, 302)"),
+        Some("CWE-601")
+    );
+
+    // Prisma: Unsafe variants fire SQLi even on transaction `tx`; tagged `$queryRaw` is safe.
+    assert_eq!(
+        fires("prisma.$queryRawUnsafe", &[t()], "(q)"),
+        Some("CWE-89")
+    );
+    assert_eq!(fires("tx.$queryRawUnsafe", &[t()], "(q)"), Some("CWE-89"));
+    assert_eq!(fires("prisma.$queryRaw", &[t()], "(`SELECT ${id}`)"), None);
+    assert_eq!(
+        fires("prisma.$executeRaw", &[t()], "(`DELETE ${id}`)"),
+        None
+    );
+
+    // Got / require("node:child_process") / require("node:vm")
+    let got_hit = match_jsts_sink("got.get", "get", &[t()], "got.get(url)").unwrap();
+    assert_eq!(got_hit.cwe, "CWE-918");
+    assert_eq!(got_hit.mask, 0);
+    assert_eq!(
+        fires("got.get", &[t()], "('https://api.example.com/u/' + id)"),
+        None
+    );
+    assert_eq!(fires("got", &[t()], "('/api/items/' + id)"), None);
+    assert_eq!(
+        fires("require(\"node:child_process\").exec", &[t()], "(cmd)"),
+        Some("CWE-78")
+    );
+    assert_eq!(
+        fires("require(\"node:vm\").runInNewContext", &[t()], "(code)"),
+        Some("CWE-94")
+    );
+
+    // Adversarial wrong-CWE sanitizer isolation:
+    let xss_san = AbstractValue::Sanitized(san_with("DOMPurify.sanitize", &["dompurify"]).unwrap());
+    let cmd_san = AbstractValue::Sanitized(san_with("shellQuote.quote", &["shell-quote"]).unwrap());
+    let sql_san = AbstractValue::Sanitized(san_with("pgFormat.ident", &["pg-format"]).unwrap());
+    let crlf_san = AbstractValue::Sanitized(san("encodeURIComponent").unwrap());
+    let path_san =
+        AbstractValue::Sanitized(san_with("sanitizeFilename", &["sanitize-filename"]).unwrap());
+
+    // HTML sanitizer refutes XSS ONLY — never SQLi, CMDi, Path, Redirect, SSRF, or NoSQL.
+    assert_eq!(
+        fires("res.send", std::slice::from_ref(&xss_san), "(x)"),
+        None
+    );
+    assert_eq!(
+        fires("pool.query", std::slice::from_ref(&xss_san), "(q)"),
+        Some("CWE-89")
+    );
+    assert_eq!(
+        fires("child_process.exec", std::slice::from_ref(&xss_san), "(c)"),
+        Some("CWE-78")
+    );
+    assert_eq!(
+        fires("fs.readFileSync", std::slice::from_ref(&xss_san), "(p)"),
+        Some("CWE-22")
+    );
+    assert_eq!(
+        fires("res.redirect", std::slice::from_ref(&xss_san), "(u)"),
+        Some("CWE-601")
+    );
+    assert_eq!(
+        fires("got.get", std::slice::from_ref(&xss_san), "(u)"),
+        Some("CWE-918")
+    );
+    assert_eq!(
+        fires(
+            "User.find",
+            std::slice::from_ref(&xss_san),
+            "({ $where: x })"
+        ),
+        Some("CWE-943")
+    );
+
+    // Shell quoter refutes CMDi ONLY — never XSS, SQLi, or Path.
+    assert_eq!(
+        fires("child_process.exec", std::slice::from_ref(&cmd_san), "(c)"),
+        None
+    );
+    assert_eq!(
+        fires("res.send", std::slice::from_ref(&cmd_san), "(x)"),
+        Some("CWE-79")
+    );
+    assert_eq!(
+        fires("pool.query", std::slice::from_ref(&cmd_san), "(q)"),
+        Some("CWE-89")
+    );
+    assert_eq!(
+        fires("fs.readFileSync", std::slice::from_ref(&cmd_san), "(p)"),
+        Some("CWE-22")
+    );
+
+    // SQL identifier escaper refutes SQLi ONLY — never XSS, CMDi, or Path.
+    assert_eq!(
+        fires("pool.query", std::slice::from_ref(&sql_san), "(q)"),
+        None
+    );
+    assert_eq!(
+        fires("res.send", std::slice::from_ref(&sql_san), "(x)"),
+        Some("CWE-79")
+    );
+    assert_eq!(
+        fires("child_process.exec", std::slice::from_ref(&sql_san), "(c)"),
+        Some("CWE-78")
+    );
+
+    // Path filename sanitizer refutes Path ONLY — never XSS, SQLi, or CMDi.
+    assert_eq!(
+        fires("fs.readFileSync", std::slice::from_ref(&path_san), "(p)"),
+        None
+    );
+    assert_eq!(
+        fires("res.send", std::slice::from_ref(&path_san), "(x)"),
+        Some("CWE-79")
+    );
+    assert_eq!(
+        fires("pool.query", std::slice::from_ref(&path_san), "(q)"),
+        Some("CWE-89")
+    );
+
+    // `encodeURIComponent` does NOT refute XSS, Redirect, or SSRF.
+    assert_eq!(
+        fires("res.send", std::slice::from_ref(&crlf_san), "(x)"),
+        Some("CWE-79")
+    );
+    assert_eq!(
+        fires("res.redirect", std::slice::from_ref(&crlf_san), "(u)"),
+        Some("CWE-601")
+    );
+    assert_eq!(
+        fires("fetch", std::slice::from_ref(&crlf_san), "(u)"),
+        Some("CWE-918")
+    );
+
+    // Non-sanitizers & unimported bare names MUST return None.
+    assert_eq!(san("path.basename"), None);
+    assert_eq!(san("path.resolve"), None);
+    assert_eq!(san("mysql.escape"), None);
+    assert_eq!(san("ldapEscape.dn"), None);
+    assert_eq!(san("escapeHtml"), None);
+    assert_eq!(san("sanitizeHtml"), None);
+    assert_eq!(san("myObj.escapeHtml"), None);
+}

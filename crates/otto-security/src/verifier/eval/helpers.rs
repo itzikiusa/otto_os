@@ -25,6 +25,7 @@ pub(super) struct JavaXxeFactoryState {
     safe_factories: HashSet<String>,
     no_ext_general: HashSet<String>,
     no_ext_param: HashSet<String>,
+    safe_yaml_instances: HashSet<String>,
 }
 
 impl JavaXxeFactoryState {
@@ -36,10 +37,19 @@ impl JavaXxeFactoryState {
         self.safe_factories.insert(var);
     }
 
+    pub(super) fn is_safe_yaml(&self, var: &str) -> bool {
+        self.safe_yaml_instances.contains(var)
+    }
+
+    pub(super) fn mark_safe_yaml(&mut self, var: String) {
+        self.safe_yaml_instances.insert(var);
+    }
+
     pub(super) fn clear_var(&mut self, var: &str) {
         self.safe_factories.remove(var);
         self.no_ext_general.remove(var);
         self.no_ext_param.remove(var);
+        self.safe_yaml_instances.remove(var);
     }
 
     pub(super) fn apply_config(
@@ -130,6 +140,34 @@ impl JavaXxeFactoryState {
             }
         }
     }
+}
+
+/// Returns true when a Java `object_creation_expression` constructs a SnakeYAML `Yaml`
+/// instance with a `SafeConstructor` (e.g. `new Yaml(new SafeConstructor(new LoaderOptions()))`).
+pub(super) fn is_safe_snakeyaml_ctor(val_node: Node<'_>, source: &str) -> bool {
+    if val_node.kind() != "object_creation_expression" {
+        return false;
+    }
+    let ty = val_node
+        .child_by_field_name("type")
+        .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+        .map(simple_type_name)
+        .unwrap_or_default();
+    if ty != "Yaml" {
+        return false;
+    }
+    let Some(first_arg) = val_node
+        .child_by_field_name("arguments")
+        .and_then(|al| al.named_child(0))
+    else {
+        return false;
+    };
+    first_arg.kind() == "object_creation_expression"
+        && first_arg
+            .child_by_field_name("type")
+            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+            .map(simple_type_name)
+            .is_some_and(|t| t == "SafeConstructor")
 }
 
 /// Validates that a `startsWith`/`HasPrefix`/`startswith` base prefix cannot be trivially bypassed:

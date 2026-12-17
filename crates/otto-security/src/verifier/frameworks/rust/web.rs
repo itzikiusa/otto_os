@@ -257,15 +257,21 @@ fn match_rust_client_sink_raw(f: &str, mname: &str) -> Option<FrameworkSinkHit> 
         return Some(ssrf(Index(1)));
     }
     // Fluent client constructors (`awc::Client::default().get`, `cyper::Client::new().get`,
-    // `reqwest::Client::new().get`, `hyper_util::client::legacy::Client::builder()...`).
-    if (recv.ends_with("Client::new()")
+    // `reqwest::Client::new().get`, `ureq::Agent::new().get`, `hyper_util::client::legacy::Client::builder()...`).
+    let fluent_http = recv.ends_with("Client::new()")
         || recv.ends_with("Client::default()")
+        || recv.ends_with("Agent::new()")
+        || recv.ends_with("Agent::new_with_defaults()")
+        || recv.ends_with("Agent::config_builder().build()")
+        || f.starts_with("ureq::")
         || f.starts_with("awc::")
         || f.starts_with("cyper::")
-        || f.starts_with("hyper_util::"))
-        && VERBS.contains(&mname)
-    {
+        || f.starts_with("hyper_util::");
+    if fluent_http && VERBS.contains(&mname) {
         return Some(ssrf(Index(0)));
+    }
+    if fluent_http && mname == "request" {
+        return Some(ssrf(Index(1)));
     }
     let client_recv = !recv.contains('(');
     // Field paths decide by their last segment (`self.client.get`, `state.http.post`).
@@ -275,12 +281,13 @@ fn match_rust_client_sink_raw(f: &str, mname: &str) -> Option<FrameworkSinkHit> 
         root_ident(f)
     };
     let lower = recv_name.to_ascii_lowercase();
-    // Key-value / database clients share `get`/`delete` verbs but are never SSRF.
+    // Key-value / database / messaging clients share `get`/`delete` verbs but are never SSRF.
     let non_http = contains_any(
         &lower,
         &[
             "redis", "cache", "memcache", "etcd", "mongo", "db", "pg", "sql", "s3", "fred",
-            "scylla", "neo4j", "surreal", "tiberius", "oracle", "odbc",
+            "scylla", "neo4j", "surreal", "tiberius", "oracle", "odbc", "kv", "store", "blob",
+            "gcs", "dynamo", "cosmos", "vault", "secret", "consul", "nats", "kafka", "ldap",
         ],
     );
     let client_like = client_recv

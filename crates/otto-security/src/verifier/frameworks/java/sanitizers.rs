@@ -90,6 +90,10 @@ fn spring_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
     if is_exact_class_receiver(obj, "StringUtils") && mname == "trimAllWhitespace" {
         return Some(CWE_MASK_CRLF);
     }
+    // Spring LDAP RFC 4515 filter escaper ONLY (never `nameEncode`, which escapes DNs, not filters).
+    if is_exact_class_receiver(obj, "LdapEncoder") && mname == "filterEncode" {
+        return Some(CWE_MASK_LDAPI);
+    }
     None
 }
 

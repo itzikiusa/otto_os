@@ -37,7 +37,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-7";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-8";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -3336,6 +3336,208 @@ fn raw_mut_borrow(conn: &Connection) {
                 "Rust borrow havoc line {kept_rs_line} must NEVER be refuted"
             );
         }
+    }
+
+    #[test]
+    fn round4_generic_ast_dataflow_and_soundness_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. TS type assertions (`as`, `satisfies`, `!`) + `String(x)` + `.replace(...)` URL host-mutation bypass
+        std::fs::write(
+            dir.path().join("ts_casts.ts"),
+            r#"import Fastify from "fastify";
+import got from "got";
+import vm from "vm";
+const fastify = Fastify();
+fastify.get("/a", async (req, reply) => {
+  const url = String((req.query as Record<string, string>).url ?? "");
+  const body = await got.get(url).text(); // line 7: CWE-918
+  const code = String((req.query!).code ?? "");
+  vm.runInNewContext(code); // line 9: CWE-94
+  const host = String((req.query as Record<string, string>).host ?? "");
+  const replaced = "https://api.example.com/v1/".replace("api.example.com", host);
+  await got.get(replaced).text(); // line 12: CWE-918 (must NOT be exempted as fixed-host!)
+  return reply.send(body);
+});
+"#,
+        )
+        .unwrap();
+
+        // 2. Java SnakeYAML SafeConstructor vs unsafe, reassignment, and comment-spoofed constructor
+        std::fs::write(
+            dir.path().join("YamlR4.java"),
+            r#"import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.springframework.web.bind.annotation.*;
+public class YamlR4 {
+    public Object safe(@RequestParam("b") String b) {
+        Yaml y = new Yaml(new SafeConstructor());
+        return y.load(b); // line 7: SAFE (refutable)
+    }
+    public Object unsafeReassigned(@RequestParam("b") String b) {
+        Yaml y = new Yaml(new SafeConstructor());
+        y = new Yaml();
+        return y.load(b); // line 12: UNSAFE (reassigned -> MUST fire & NEVER refute)
+    }
+    public Object unsafeCommentSpoof(@RequestParam("b") String b) {
+        Yaml y = new Yaml(new CustomConstructor(/* not SafeConstructor */));
+        return y.load(b); // line 16: UNSAFE (non-SafeConstructor -> MUST fire & NEVER refute)
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 3. Rust `.canonicalize().unwrap()` + non-root `PathBuf::from` vs root `"/"` & mutated `base.push`
+        std::fs::write(
+            dir.path().join("paths.rs"),
+            r#"use actix_web::web;
+use std::path::PathBuf;
+pub async fn safe_read(q: web::Query<String>) {
+    let base = PathBuf::from("/var/data").canonicalize().unwrap();
+    let cand = base.join(&q.file).canonicalize().unwrap();
+    if !cand.starts_with(&base) { return; }
+    let _ = tokio::fs::read_to_string(&cand).await; // line 7: SAFE
+}
+pub async fn root_base_unsafe(q: web::Query<String>) {
+    let base = PathBuf::from("/").canonicalize().unwrap();
+    let cand = base.join(&q.file).canonicalize().unwrap();
+    if !cand.starts_with(&base) { return; }
+    let _ = tokio::fs::read_to_string(&cand).await; // line 13: UNSAFE (root "/" rejected)
+}
+pub async fn mutated_base_unsafe(q: web::Query<String>) {
+    let mut base = PathBuf::from("/var/data");
+    base.push(&q.file);
+    let cand = base.join(&q.file).canonicalize().unwrap();
+    if !cand.starts_with(&base) { return; }
+    let _ = tokio::fs::read_to_string(&cand).await; // line 20: UNSAFE (`base.push` invalidated base)
+}
+"#,
+        )
+        .unwrap();
+
+        // 4. C# typed local `BinaryFormatter` + `using var ms = new MemoryStream(payload)`
+        std::fs::write(
+            dir.path().join("DeserCtrl.cs"),
+            r#"using System.IO;
+using System.Runtime.Serialization.Formatters.Binary;
+using Microsoft.AspNetCore.Mvc;
+public class DeserCtrl {
+    public object Run([FromBody] byte[] payload) {
+        var formatter = new BinaryFormatter();
+        using var ms = new MemoryStream(payload);
+        return formatter.Deserialize(ms); // line 8: CWE-502
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 5. C++ `cpr::Url{target}` TP vs fixed-host var TN (never refutes Stage-1) + SOCI `<<`
+        std::fs::write(
+            dir.path().join("net_db.cpp"),
+            r#"#include <cstdlib>
+#include <string>
+#include <cpr/cpr.h>
+#include <soci/soci.h>
+void cpr_cases() {
+    std::string target(std::getenv("QUERY_STRING"));
+    auto r1 = cpr::Get(cpr::Url{target}); // line 7: CWE-918 TP
+    std::string fixed = "https://api.example.com/v1/items/" + target;
+    auto r2 = cpr::Get(cpr::Url{fixed}); // line 9: fixed-host TN (no augment, NEVER refutes Stage-1)
+}
+void soci_cases(soci::session &sql) {
+    std::string user(std::getenv("QUERY_STRING"));
+    std::string q = "SELECT id FROM t WHERE u = '" + user + "'";
+    std::string out;
+    sql.once << q, soci::into(out); // line 15: CWE-89 TP
+    sql.prepare << "SELECT id FROM t WHERE u = :u", soci::use(user), soci::into(out); // line 16: SAFE
+}
+"#,
+        )
+        .unwrap();
+
+        // Augmentation pass
+        let mut aug = Vec::new();
+        let _ = verify_sast_findings(dir.path(), &mut aug, true);
+        assert!(aug.iter().any(|f| f.path == "ts_casts.ts"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-918".into())));
+        assert!(aug.iter().any(|f| f.path == "ts_casts.ts"
+            && f.line == Some(9)
+            && f.cwe_ids.contains(&"CWE-94".into())));
+        assert!(aug.iter().any(|f| f.path == "ts_casts.ts"
+            && f.line == Some(12)
+            && f.cwe_ids.contains(&"CWE-918".into())));
+        assert!(!aug
+            .iter()
+            .any(|f| f.path == "YamlR4.java" && f.line == Some(7)));
+        assert!(aug.iter().any(|f| f.path == "YamlR4.java"
+            && f.line == Some(12)
+            && f.cwe_ids.contains(&"CWE-502".into())));
+        assert!(aug.iter().any(|f| f.path == "YamlR4.java"
+            && f.line == Some(16)
+            && f.cwe_ids.contains(&"CWE-502".into())));
+        assert!(!aug
+            .iter()
+            .any(|f| f.path == "paths.rs" && f.line == Some(7)));
+        assert!(aug.iter().any(|f| f.path == "paths.rs"
+            && f.line == Some(13)
+            && f.cwe_ids.contains(&"CWE-22".into())));
+        assert!(aug.iter().any(|f| f.path == "paths.rs"
+            && f.line == Some(20)
+            && f.cwe_ids.contains(&"CWE-22".into())));
+        assert!(aug.iter().any(|f| f.path == "DeserCtrl.cs"
+            && f.line == Some(8)
+            && f.cwe_ids.contains(&"CWE-502".into())));
+        assert!(aug.iter().any(|f| f.path == "net_db.cpp"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-918".into())));
+        assert!(!aug
+            .iter()
+            .any(|f| f.path == "net_db.cpp" && f.line == Some(9)));
+        assert!(aug.iter().any(|f| f.path == "net_db.cpp"
+            && f.line == Some(15)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(!aug
+            .iter()
+            .any(|f| f.path == "net_db.cpp" && f.line == Some(16)));
+
+        // Refutation pass: SafeConstructor & non-root Rust guard refute; reassigned Yaml,
+        // root "/" Rust base, and Stage-1 CWE-918 SSRF MUST NEVER refute!
+        let mut refs = vec![
+            dummy_finding(dir.path(), "YamlR4.java", 7, "CWE-502"),
+            dummy_finding(dir.path(), "YamlR4.java", 12, "CWE-502"),
+            dummy_finding(dir.path(), "YamlR4.java", 16, "CWE-502"),
+            dummy_finding(dir.path(), "paths.rs", 7, "CWE-22"),
+            dummy_finding(dir.path(), "paths.rs", 13, "CWE-22"),
+            dummy_finding(dir.path(), "paths.rs", 20, "CWE-22"),
+            dummy_finding(dir.path(), "net_db.cpp", 9, "CWE-918"),
+        ];
+        let _ = verify_sast_findings(dir.path(), &mut refs, false);
+        assert!(!refs
+            .iter()
+            .any(|f| f.path == "YamlR4.java" && f.line == Some(7)));
+        assert!(refs
+            .iter()
+            .any(|f| f.path == "YamlR4.java" && f.line == Some(12)));
+        assert!(refs
+            .iter()
+            .any(|f| f.path == "YamlR4.java" && f.line == Some(16)));
+        assert!(!refs
+            .iter()
+            .any(|f| f.path == "paths.rs" && f.line == Some(7)));
+        assert!(refs
+            .iter()
+            .any(|f| f.path == "paths.rs" && f.line == Some(13)));
+        assert!(refs
+            .iter()
+            .any(|f| f.path == "paths.rs" && f.line == Some(20)));
+        assert!(
+            refs.iter()
+                .any(|f| f.path == "net_db.cpp" && f.line == Some(9)),
+            "CWE-918 SSRF must keep mask == 0 and NEVER refute Stage-1 findings"
+        );
     }
 
     /// Reproducible benchmark runner invoked by the scratch benchmark harness

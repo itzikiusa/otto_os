@@ -1012,3 +1012,88 @@ fn round2_svelte_adapters_auth_rich_content_realtime_and_sanitizers_tp_and_fp() 
         );
     }
 }
+
+#[test]
+fn round4_adversarial_wrong_cwe_sanitizers_and_collision_guards() {
+    let imps = imports(&[
+        "dompurify",
+        "sanitize-html",
+        "xss",
+        "xss-filters",
+        "rehype-sanitize",
+        "svelte/escape",
+        "escape-html",
+        "he",
+        "shiki",
+        "highlight.js",
+        "sanitize-filename",
+    ]);
+
+    // Wrong-CWE isolation across all sanitizer families
+    let xss_san = AbstractValue::Sanitized(
+        svelte_sanitizer_mask("DOMPurify.sanitize", "sanitize", &imps).unwrap(),
+    );
+    assert!(xss_san.is_provably_safe_for(CWE_MASK_XSS));
+    assert!(xss_san.is_tainted_for(CWE_MASK_SQLI));
+    assert!(xss_san.is_tainted_for(CWE_MASK_CMDI));
+    assert!(xss_san.is_tainted_for(CWE_MASK_PATH));
+    assert!(xss_san.is_tainted_for(0)); // SSRF / NoSQL
+
+    let sql_san = AbstractValue::Sanitized(
+        svelte_sanitizer_mask("sql.identifier", "identifier", &imps).unwrap(),
+    );
+    assert!(sql_san.is_provably_safe_for(CWE_MASK_SQLI));
+    assert!(sql_san.is_tainted_for(CWE_MASK_XSS));
+    assert!(sql_san.is_tainted_for(CWE_MASK_CMDI));
+    assert!(sql_san.is_tainted_for(CWE_MASK_PATH));
+
+    let path_san = AbstractValue::Sanitized(
+        svelte_sanitizer_mask("sanitizeFilename", "sanitizeFilename", &imps).unwrap(),
+    );
+    assert!(path_san.is_provably_safe_for(CWE_MASK_PATH));
+    assert!(path_san.is_tainted_for(CWE_MASK_XSS));
+    assert!(path_san.is_tainted_for(CWE_MASK_SQLI));
+    assert!(path_san.is_tainted_for(CWE_MASK_CMDI));
+
+    let crlf_san = AbstractValue::Sanitized(
+        svelte_sanitizer_mask("encodeURIComponent", "encodeURIComponent", &imps).unwrap(),
+    );
+    assert!(crlf_san.is_provably_safe_for(CWE_MASK_CRLF));
+    assert!(crlf_san.is_tainted_for(CWE_MASK_XSS));
+    assert!(crlf_san.is_tainted_for(CWE_MASK_SQLI));
+    assert!(crlf_san.is_tainted_for(0));
+
+    // Arbitrary receivers & unimported bare names MUST return None
+    assert!(svelte_sanitizer_mask("helper.highlight", "highlight", &imps).is_none());
+    assert!(svelte_sanitizer_mask("custom.inHTMLData", "inHTMLData", &imps).is_none());
+    assert!(svelte_sanitizer_mask("obj.sanitizeFilename", "sanitizeFilename", &imps).is_none());
+    assert!(svelte_sanitizer_mask("highlight", "highlight", &HashSet::new()).is_none());
+    assert!(svelte_sanitizer_mask("inHTMLData", "inHTMLData", &HashSet::new()).is_none());
+
+    // Collision / non-taint / safe-API guards
+    assert!(!is_svelte_source_param("event: KeyboardEvent"));
+    assert!(!is_svelte_source_call("socket.on", "on"));
+    assert!(!is_svelte_source_call("$props", "$props"));
+    assert!(match_svelte_sink(
+        "compile",
+        "compile",
+        &[AbstractValue::Tainted],
+        "compile(x)"
+    )
+    .is_none());
+    assert!(match_svelte_sink("read", "read", &[AbstractValue::Tainted], "read(x)").is_none());
+    assert!(match_svelte_sink(
+        "katex.renderToString",
+        "renderToString",
+        &[AbstractValue::Tainted],
+        "katex.renderToString(expr)"
+    )
+    .is_none());
+    assert!(match_svelte_sink(
+        "resend.emails.send",
+        "send",
+        &[AbstractValue::Tainted],
+        "resend.emails.send({ to: 'x@y.z', text: msg })"
+    )
+    .is_none());
+}

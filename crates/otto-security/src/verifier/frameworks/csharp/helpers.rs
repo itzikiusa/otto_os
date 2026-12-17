@@ -216,8 +216,10 @@ pub(super) fn is_fixed_host_url(raw: Option<&&str>) -> bool {
         return false;
     };
     let mut t = r.trim();
-    if let Some(inner) = t
-        .strip_prefix("string.Format(")
+    while let Some(inner) = t
+        .strip_prefix("new Uri(")
+        .or_else(|| t.strip_prefix("new System.Uri("))
+        .or_else(|| t.strip_prefix("string.Format("))
         .or_else(|| t.strip_prefix("String.Format("))
     {
         t = inner.trim_start();

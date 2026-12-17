@@ -1,7 +1,7 @@
 //! Zig framework & stdlib static verifier (pure, deterministic, zero AI, zero I/O, zero regex).
 //!
 //! `tree-sitter-zig` is not a dependency, so this module ships a brace/paren-aware statement
-//! scanner plus a sound abstract interpreter over Zig statements covering 82 distinct Zig stdlib
+//! scanner plus a sound abstract interpreter over Zig statements covering 116 distinct Zig stdlib
 //! modules and ecosystem packages/wrappers.
 
 mod analyzer;
@@ -257,8 +257,12 @@ const SINK_TOKENS: &[&str] = &[
     "setUrl(",
     "curl.get",
     "curl.post",
+    "curl.put",
+    "curl.delete",
     "fetch.get",
     "fetch.post",
+    "fetch.put",
+    "fetch.delete",
     "zfetch.",
     "tcpConnectToHost",
     "getAddressList",

@@ -1040,6 +1040,7 @@ impl<'a> MethodEvaluator<'a> {
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
                             env.obj_concrete.remove(name);
+                            self.xxe_factories.clear_var(name);
                             if env.lists.contains_key(name) {
                                 env.lists.insert(
                                     name.to_owned(),
@@ -1076,6 +1077,7 @@ impl<'a> MethodEvaluator<'a> {
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
                             env.obj_concrete.remove(name);
+                            self.xxe_factories.clear_var(name);
                         }
                     }
                 }
@@ -1086,6 +1088,7 @@ impl<'a> MethodEvaluator<'a> {
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
                             env.obj_concrete.remove(name);
+                            self.xxe_factories.clear_var(name);
                         }
                     }
                 }
@@ -1437,6 +1440,13 @@ impl<'a> MethodEvaluator<'a> {
                 AbstractValue::Unknown
             };
             env.vars.insert(name.to_owned(), v);
+            self.xxe_factories.clear_var(name);
+            if self.branch_depth == 0
+                && self.in_loop_depth == 0
+                && is_safe_snakeyaml_ctor(val_node, self.source)
+            {
+                self.xxe_factories.mark_safe_yaml(name.to_owned());
+            }
             return;
         }
 
@@ -1539,10 +1549,10 @@ impl<'a> MethodEvaluator<'a> {
                 .and_then(|o| self.root_identifier(o))
                 .is_some_and(|id| self.xxe_factories.is_safe(id));
         let val = self.eval_expr(val_node, env);
-        if inherits_safe_xml && self.branch_depth == 0 && self.in_loop_depth == 0 {
+        let unconditional = self.branch_depth == 0 && self.in_loop_depth == 0;
+        self.xxe_factories.clear_var(name);
+        if unconditional && inherits_safe_xml {
             self.xxe_factories.mark_derived_safe(name.to_owned());
-        } else {
-            self.xxe_factories.clear_var(name);
         }
         if is_array {
             env.lists.insert(name.to_owned(), ListState::Opaque(val));
@@ -3279,6 +3289,22 @@ impl<'a> MethodEvaluator<'a> {
                 }
             }
             return;
+        }
+
+        // 11c. SnakeYAML safe-constructor tracking: `new Yaml(new SafeConstructor(...))`
+        //      is provably safe for `load`/`loadAll`/`loadAs` (never CWE-502).
+        if matches!(mname, "load" | "loadAll" | "loadAs")
+            && (recv_class == Some("Yaml") || obj_txt.to_ascii_lowercase().ends_with("yaml"))
+        {
+            let root = obj_txt.split(['.', '(']).next().unwrap_or(obj_txt).trim();
+            if !root.is_empty() && self.xxe_factories.is_safe_yaml(root) {
+                self.record_sink_args(
+                    line,
+                    CWE_MASK_DESER,
+                    &[AbstractValue::Sanitized(CWE_MASK_DESER)],
+                );
+                return;
+            }
         }
 
         // 12. Declarative Java framework catalog (21+ web/ORM/DB/NoSQL/template/HTTP frameworks).

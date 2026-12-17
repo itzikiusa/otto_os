@@ -1289,3 +1289,78 @@ fn fixed_host_ssrf_exemption_vs_host_injection() {
         Some(("CWE-918", SinkArgScope::Index(0)))
     );
 }
+
+#[test]
+fn round4_adversarial_wrong_cwe_sanitizers_and_collisions() {
+    use crate::verifier::eval::{AbstractValue, CWE_MASK_ALL_INJECTION, CWE_MASK_REDIRECT};
+
+    // Wrong-CWE sanitizer cross-matrix: every narrow sanitizer MUST remain tainted for every other CWE.
+    let xss_m = go_sanitizer_mask("html.EscapeString", "EscapeString").unwrap();
+    let sqli_m = go_sanitizer_mask("pq.QuoteLiteral", "QuoteLiteral").unwrap();
+    let cmdi_m = go_sanitizer_mask("shellescape.Quote", "Quote").unwrap();
+    let ldapi_m = go_sanitizer_mask("ldap.EscapeFilter", "EscapeFilter").unwrap();
+    let crlf_m = go_sanitizer_mask("url.PathEscape", "PathEscape").unwrap();
+    for other in [
+        CWE_MASK_SQLI,
+        CWE_MASK_CMDI,
+        CWE_MASK_PATH,
+        CWE_MASK_LDAPI,
+        CWE_MASK_REDIRECT,
+    ] {
+        assert!(AbstractValue::Sanitized(xss_m).is_tainted_for(other));
+    }
+    for other in [CWE_MASK_XSS, CWE_MASK_CMDI, CWE_MASK_PATH, CWE_MASK_LDAPI] {
+        assert!(AbstractValue::Sanitized(sqli_m).is_tainted_for(other));
+    }
+    for other in [CWE_MASK_XSS, CWE_MASK_SQLI, CWE_MASK_PATH, CWE_MASK_LDAPI] {
+        assert!(AbstractValue::Sanitized(cmdi_m).is_tainted_for(other));
+    }
+    for other in [CWE_MASK_XSS, CWE_MASK_SQLI, CWE_MASK_CMDI, CWE_MASK_PATH] {
+        assert!(AbstractValue::Sanitized(ldapi_m).is_tainted_for(other));
+    }
+    for other in [
+        CWE_MASK_XSS,
+        CWE_MASK_SQLI,
+        CWE_MASK_REDIRECT,
+        CWE_MASK_PATH,
+    ] {
+        assert!(AbstractValue::Sanitized(crlf_m).is_tainted_for(other));
+    }
+    // Non-sanitizers (filepath.Base, filepath.Clean, ldap.EscapeDN, url.Parse) must return None.
+    for non_san in [
+        "filepath.Base",
+        "filepath.Clean",
+        "path.Base",
+        "ldap.EscapeDN",
+        "url.Parse",
+        "template.JSEscapeString",
+    ] {
+        assert_eq!(go_sanitizer_mask(non_san, ""), None, "{non_san}");
+    }
+    // Mask-0 sinks (SSRF, NoSQLi, weak crypto/TLS) stay tainted even under CWE_MASK_ALL_INJECTION.
+    for (call, args) in [
+        ("http.Get", &["u"][..]),
+        ("coll.Find", &["ctx", "bson.M{\"$where\": js}"][..]),
+        ("neo4jSession.Run", &["ctx", "cypher", "params"][..]),
+        ("md5.New", &[][..]),
+    ] {
+        let h = match_go_sink(call, "", args).unwrap();
+        assert_eq!(h.mask, 0, "{call}");
+        assert!(AbstractValue::Sanitized(CWE_MASK_ALL_INJECTION).is_tainted_for(h.mask));
+    }
+    // Cross-framework collision: ssh.Session.Run/Output is CWE-78 (NOT Neo4j CWE-943)!
+    for m in ["Run", "Start", "Output", "CombinedOutput"] {
+        let h = match_go_sink(&format!("sshSession.{m}"), m, &["cmd"]).unwrap();
+        assert_eq!((h.cwe, h.scope), ("CWE-78", SinkArgScope::Index(0)), "{m}");
+    }
+    assert!(might_contain_go_sink(
+        "out, _ := sshSession.CombinedOutput(cmd)"
+    ));
+    assert!(might_contain_go_sink("out, _ := sshSession.Output(cmd)"));
+    // Benign collisions must NEVER fire.
+    assert!(match_go_sink("cache.Get", "Get", &["key"]).is_none());
+    assert!(match_go_sink("map.Get", "Get", &["key"]).is_none());
+    assert!(match_go_sink("worker.Run", "Run", &["job"]).is_none());
+    assert!(match_go_sink("stmt.Exec", "Exec", &["userId"]).is_none());
+    assert!(match_go_sink("buf.WriteString", "WriteString", &["s"]).is_none());
+}

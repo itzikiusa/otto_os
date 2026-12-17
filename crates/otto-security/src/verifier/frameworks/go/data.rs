@@ -213,10 +213,11 @@ fn match_go_nosql_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framew
         ));
     }
     // neo4j-go-driver `session.Run(ctx, cypher, params)` / `neo4jTx.Run(...)`.
+    // Exclude SSH/shell sessions (`sshSession.Run(cmd)` is CWE-78 in `system.rs`, never Cypher).
     if mname == "Run"
         && !args_txt.is_empty()
         && contains_any(&lower_recv, &["neo4j", "cypher", "session"])
-        && !contains_any(&lower_recv, &["otto", "vm"])
+        && !contains_any(&lower_recv, &["otto", "vm", "ssh", "sh."])
     {
         let idx = usize::from(args_txt.first().is_some_and(|a| looks_like_context(a)));
         return Some(nosqli(

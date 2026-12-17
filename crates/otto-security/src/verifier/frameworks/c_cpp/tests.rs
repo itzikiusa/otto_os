@@ -1449,3 +1449,114 @@ fn cpp_sys_net_xml_crypto_scripting_and_utils() {
     assert!(might_contain_c_sink("fmt::runtime(user_fmt)"));
     assert!(might_contain_c_sink("Botan::HashFunction::create(\"MD5\")"));
 }
+
+#[test]
+fn round4_cpr_soci_wrong_cwe_sanitizers_and_collisions() {
+    use crate::verifier::eval::{CWE_MASK_CMDI, CWE_MASK_REDIRECT};
+
+    // cpr::Get with nested wrappers / reordered args / cpr::Proxies check.
+    assert!(sink(
+        "cpr::Get",
+        &["cpr::Url{std::string(\"https://api.example.com/v1/\") + id}"]
+    )
+    .is_none());
+    assert!(sink(
+        "cpr::Get",
+        &[
+            "cpr::Header{{\"Accept\", \"application/json\"}}",
+            "cpr::Url{\"https://api.example.com/v1/\" + id}"
+        ]
+    )
+    .is_none());
+    assert_eq!(cwe(sink("cpr::Get", &["cpr::Url{target}"])), "CWE-918");
+    assert_eq!(
+        cwe(sink(
+            "cpr::Get",
+            &[
+                "cpr::Url{\"https://api.example.com/v1/items\"}",
+                "cpr::Proxies{{\"http\", proxy}}"
+            ]
+        )),
+        "CWE-918"
+    );
+    assert!(sink(
+        "QNetworkRequest",
+        &["QUrl(QStringLiteral(\"https://api.example.com/v1/\") + id)"]
+    )
+    .is_none());
+    // SOCI operator<< TP vs bound soci::use(...) exemption.
+    assert_eq!(cwe(sink("sql.once.operator<<", &["query"])), "CWE-89");
+    assert_eq!(cwe(sink("sql.prepare.operator<<", &["query"])), "CWE-89");
+    assert!(sink("sql.once.operator<<", &["soci::use(id)"]).is_none());
+    assert!(sink("sql.once.operator<<", &["soci::into(row)"]).is_none());
+    assert!(sink("session.operator<<", &["Poco::Data::Keywords::use(id)"]).is_none());
+    // Elasticsearch-cpp `"es"` substring collision fix: messages/files/res must NOT fire!
+    for benign in [
+        "messages.search",
+        "files.search",
+        "users.search",
+        "res.search",
+    ] {
+        assert!(
+            sink(benign, &["\"idx\"", "q"]).is_none(),
+            "false positive on {benign}"
+        );
+    }
+    assert!(sink("res.perform_request", &["\"GET\"", "\"/\"", "body"]).is_none());
+    assert_eq!(cwe(sink("es.search", &["\"idx\"", "dsl"])), "CWE-943");
+    assert_eq!(
+        cwe(sink(
+            "elastic.perform_request",
+            &["\"POST\"", "\"/_search\"", "dsl"]
+        )),
+        "CWE-943"
+    );
+    // Wrong-CWE sanitizer cross-matrix + non-sanitizers.
+    let xss_m = c_sanitizer_mask("g_markup_escape_text", "g_markup_escape_text").unwrap();
+    let sqli_m = c_sanitizer_mask("PQescapeLiteral", "PQescapeLiteral").unwrap();
+    let crlf_xss_m = c_sanitizer_mask("curl_easy_escape", "curl_easy_escape").unwrap();
+    for other in [
+        CWE_MASK_SQLI,
+        CWE_MASK_CMDI,
+        CWE_MASK_PATH,
+        CWE_MASK_REDIRECT,
+    ] {
+        assert!(AbstractValue::Sanitized(xss_m).is_tainted_for(other));
+    }
+    for other in [
+        CWE_MASK_XSS,
+        CWE_MASK_CMDI,
+        CWE_MASK_PATH,
+        CWE_MASK_REDIRECT,
+    ] {
+        assert!(AbstractValue::Sanitized(sqli_m).is_tainted_for(other));
+    }
+    for other in [
+        CWE_MASK_SQLI,
+        CWE_MASK_CMDI,
+        CWE_MASK_PATH,
+        CWE_MASK_REDIRECT,
+    ] {
+        assert!(AbstractValue::Sanitized(crlf_xss_m).is_tainted_for(other));
+    }
+    for non_san in [
+        "basename",
+        "realpath",
+        "std::filesystem::canonical",
+        "boost::lexical_cast<std::string>",
+        "htmlEscape",
+    ] {
+        assert_eq!(c_sanitizer_mask(non_san, ""), None, "{non_san}");
+    }
+    // Mask-0 sinks remain tainted even under CWE_MASK_ALL_INJECTION.
+    for (call, args) in [
+        ("cpr::Get", &["cpr::Url{target}"][..]),
+        ("BCON_NEW", &["\"$where\"", "js"][..]),
+        ("bsoncxx::builder::basic::kvp", &["\"$where\"", "js"][..]),
+        ("MD5", &["buf", "len", "out"][..]),
+    ] {
+        let h = sink(call, args).unwrap();
+        assert_eq!(h.mask, 0, "{call}");
+        assert!(AbstractValue::Sanitized(CWE_MASK_ALL_INJECTION).is_tainted_for(h.mask));
+    }
+}

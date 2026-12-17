@@ -423,7 +423,13 @@ fn match_cs_nosql(
                     recv_type,
                     recv,
                     &["IAsyncSession", "IAsyncTransaction", "IQueryRunner"],
-                ) || lower_contains_any(seg, &["neo4j", "cypher", "tx"])) =>
+                ) || lower_contains_any(seg, &["neo4j", "cypher"])
+                    || {
+                        let l = seg.trim_start_matches('_').to_ascii_lowercase();
+                        matches!(l.as_str(), "tx" | "txn")
+                            || l.ends_with("_tx")
+                            || l.starts_with("tx_")
+                    }) =>
         {
             return hit(
                 "CWE-943",
