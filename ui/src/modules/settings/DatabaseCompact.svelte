@@ -11,7 +11,7 @@
   // Also hosts the opt-in "Run history" window (`data_retention.
   // run_history_days`, default 0 = keep forever): turning it on deletes old
   // finished runs, so it asks first and says exactly what goes.
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { api } from '../../lib/api/client';
   import type { DbStatsResp, DbCompactReport, DbCompactScheduled } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -40,30 +40,44 @@
     RUN_HISTORY_CHOICES.includes(historyDays) ? RUN_HISTORY_CHOICES : [...RUN_HISTORY_CHOICES, historyDays].sort((a, b) => a - b),
   );
 
+  let loadSeq = 0;
+  let settingsSeq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++loadSeq; ++settingsSeq; });
+
   async function loadSettings() {
+    const seq = ++settingsSeq;
     historyError = '';
     try {
-      settings = await api.get<Record<string, unknown>>('/settings');
+      const next = await api.get<Record<string, unknown>>('/settings');
+      if (destroyed || seq !== settingsSeq) return;
+      settings = next;
     } catch (e) {
+      if (destroyed || seq !== settingsSeq) return;
       historyError = loadErrorText(e);
     }
   }
 
   async function load() {
+    const seq = ++loadSeq;
     loading = true;
     loadError = '';
     void loadSettings();
     try {
-      stats = await api.get<DbStatsResp>('/admin/db/stats');
+      const next = await api.get<DbStatsResp>('/admin/db/stats');
+      if (destroyed || seq !== loadSeq) return;
+      stats = next;
     } catch (e) {
+      if (destroyed || seq !== loadSeq) return;
       loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
   onMount(load);
 
   async function setHistory(ev: Event) {
+    if (savingHistory) return;
     const select = ev.currentTarget as HTMLSelectElement;
     const days = Number(select.value);
     if (days === historyDays) return;
@@ -74,25 +88,30 @@
           'Deleted history can’t be recovered.',
         { title: 'Prune old run history', confirmLabel: `Keep ${days} days`, danger: true },
       );
-      if (!ok) {
-        select.value = String(historyDays);
+      if (!ok || destroyed || savingHistory) {
+        if (!destroyed) select.value = String(historyDays);
         return;
       }
     }
     savingHistory = true;
     try {
-      settings = await api.put<Record<string, unknown>>('/settings', {
+      const next = await api.put<Record<string, unknown>>('/settings', {
         data_retention: withRunHistoryDays(settings, days),
       });
+      if (destroyed) return;
+      ++settingsSeq;
+      settings = next;
       toasts.success(
         days > 0 ? 'Run history window set' : 'Run history kept forever',
         days > 0 ? `Finished runs older than ${days} days are pruned hourly.` : 'Nothing is pruned from run history.',
       );
     } catch (e) {
-      select.value = String(historyDays);
-      toasts.error('Couldn’t change run history retention', msg(e));
+      if (!destroyed) {
+        select.value = String(historyDays);
+        toasts.error('Couldn’t change run history retention', msg(e));
+      }
     } finally {
-      savingHistory = false;
+      if (!destroyed) savingHistory = false;
     }
   }
 
@@ -101,7 +120,7 @@
   const secs = (ms: number): string => (ms < 10_000 ? (ms / 1000).toFixed(1) : Math.round(ms / 1000).toString());
 
   async function schedule(at: 'next_restart' | 'cancel') {
-    if (!stats) return;
+    if (!stats || scheduling || compacting) return;
     if (at === 'next_restart') {
       const ok = await confirmer.ask(
         `Compact otto.db (${formatBytes(stats.size_bytes)}) the next time Otto’s daemon starts? ` +
@@ -110,11 +129,12 @@
           'Nothing is deleted.',
         { title: 'Compact at next restart', confirmLabel: 'Schedule' },
       );
-      if (!ok) return;
+      if (!ok || destroyed || scheduling || compacting) return;
     }
     scheduling = true;
     try {
       const r = await api.post<DbCompactScheduled>('/admin/db/compact', { confirm: true, at });
+      if (destroyed) return;
       if (at === 'next_restart') {
         toasts.success('Compaction scheduled', `Runs at the next daemon start (≈${secs(r.estimated_offline_ms)} s).`);
       } else {
@@ -122,30 +142,32 @@
       }
       await load();
     } catch (e) {
-      toasts.error('Couldn’t schedule the compaction', msg(e));
+      if (!destroyed) toasts.error('Couldn’t schedule the compaction', msg(e));
     } finally {
-      scheduling = false;
+      if (!destroyed) scheduling = false;
     }
   }
 
   async function compact() {
-    if (!stats) return;
+    if (!stats || compacting || scheduling) return;
     const ok = await confirmer.ask(
       `Rewrite otto.db (${formatBytes(stats.size_bytes)}) to give back about ${formatBytes(stats.free_bytes)} of free space? ` +
         'While it runs — usually under a minute, longer for a large database — every database write waits, so sessions, ' +
         'workflows and the UI may stall or show errors. Nothing is deleted. Run it when no agents are busy.',
       { title: 'Compact database', confirmLabel: 'Compact now', danger: true },
     );
-    if (!ok) return;
+    if (!ok || destroyed || compacting || scheduling) return;
     compacting = true;
     try {
-      last = await api.post<DbCompactReport>('/admin/db/compact', { confirm: true });
-      toasts.success('Database compacted', `Freed ${formatBytes(last.freed_bytes)} in ${(last.duration_ms / 1000).toFixed(1)} s.`);
+      const res = await api.post<DbCompactReport>('/admin/db/compact', { confirm: true });
+      if (destroyed) return;
+      last = res;
+      toasts.success('Database compacted', `Freed ${formatBytes(res.freed_bytes)} in ${(res.duration_ms / 1000).toFixed(1)} s.`);
       await load();
     } catch (e) {
-      toasts.error('Couldn’t compact the database', msg(e));
+      if (!destroyed) toasts.error('Couldn’t compact the database', msg(e));
     } finally {
-      compacting = false;
+      if (!destroyed) compacting = false;
     }
   }
 

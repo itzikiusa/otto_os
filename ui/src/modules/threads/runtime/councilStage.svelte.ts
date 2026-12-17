@@ -97,7 +97,7 @@ class CouncilStore {
       })),
       ...(req.images?.length ? { images: req.images } : {}),
     };
-    const resp = await api.post<CouncilResp>(`/workspaces/${workspaceId}/runtime-sessions/council`, body);
+    const resp = await api.post<CouncilResp>(`/workspaces/${encodeURIComponent(workspaceId)}/runtime-sessions/council`, body);
     for (const s of resp.seats) runtimeThreads.put(s);
     if (this.seats === submittedSeats) {
       this.on = false;

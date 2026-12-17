@@ -290,12 +290,14 @@
     page = 1;
   });
 
+  const TOPIC_INT_FMT = new Intl.NumberFormat();
+
   function countText(name: string): string {
     const s = stats[name];
     if (s === undefined) return '';
     if (s === null) return '…';
     if (s === 'err') return '—';
-    return s.message_count.toLocaleString();
+    return TOPIC_INT_FMT.format(s.message_count);
   }
 
   // Per-topic production rate (msg/s), derived server-side from the high-watermark
@@ -307,7 +309,7 @@
     const r = s.msg_per_sec;
     if (r < 0.05) return '0';
     if (r < 10) return `${r.toFixed(1)}/s`;
-    return `${Math.round(r).toLocaleString()}/s`;
+    return `${TOPIC_INT_FMT.format(Math.round(r))}/s`;
   }
 
   // Periodically re-fetch the visible topics' stats so the msg/s rate refreshes

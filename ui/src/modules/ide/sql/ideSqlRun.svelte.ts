@@ -108,7 +108,7 @@ class IdeSqlRun {
         confirm_write: confirmWrite,
         query_id: queryId,
       };
-      return api.post<QueryResult>(`/connections/${conn.id}/db/query`, body, controller.signal);
+      return api.post<QueryResult>(`/connections/${encodeURIComponent(conn.id)}/db/query`, body, controller.signal);
     };
     try {
       let result: QueryResult | null;
@@ -144,7 +144,7 @@ class IdeSqlRun {
     this.inflight = null;
     this.seq += 1;
     this.running = false;
-    void api.post(`/connections/${run.connId}/db/cancel`, { query_id: run.queryId }).catch(() => {});
+    void api.post(`/connections/${encodeURIComponent(run.connId)}/db/cancel`, { query_id: run.queryId }).catch(() => {});
     run.controller.abort();
   }
 }

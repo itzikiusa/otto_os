@@ -149,7 +149,7 @@
   let historyOpen = $state(false);
   let historyLoading = $state(false);
   let historyError = $state('');
-  let historyVersions = $state<CanvasSceneVersion[]>([]);
+  let historyVersions = $state.raw<CanvasSceneVersion[]>([]);
   let restoringId = $state<string | null>(null);
 
   async function loadHistory(): Promise<void> {

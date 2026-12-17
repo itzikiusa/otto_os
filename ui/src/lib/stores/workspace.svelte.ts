@@ -263,7 +263,7 @@ class WorkspaceStore {
    *  Editor+ in `s`'s own workspace (falling back to `myRole`), always true for scratch. */
   canEditSession(s: Session): boolean {
     if (s.workspace_id === SCRATCH_WORKSPACE_ID) return true;
-    const w = this.workspaceById.get(s.workspace_id);
+    const w = this.workspaceById.size === this.workspaces.length ? this.workspaceById.get(s.workspace_id) : this.workspaces.find((x) => x.id === s.workspace_id);
     return (w ? w.my_role : this.myRole) !== 'viewer';
   }
 

@@ -30,13 +30,13 @@
   let { onpick }: Props = $props();
 
   // --- state ---
-  let accounts: IssueAccount[] = $state([]);
+  let accounts: IssueAccount[] = $state.raw([]);
   let accountsLoading = $state(true);
   /** A failed account load shows inline with Retry — not as “no accounts”. */
   let accountsError = $state<string | null>(null);
   let selectedAccountId = $state('');
 
-  let projects: IssueProject[] = $state([]);
+  let projects: IssueProject[] = $state.raw([]);
   let projectsLoading = $state(false);
   /** The project list stopped at its page cap (S5-22). */
   let projectsTruncated = $state(false);

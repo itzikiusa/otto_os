@@ -40,30 +40,32 @@
   // A failure stays on screen (LoadState's alert + Retry) until a retry answers,
   // so the focused Retry is not unmounted while the sample loads again.
   async function load() {
-    const gen = ++loadGen;
+    const hasGen = typeof loadGen === 'number';
+    const gen = hasGen ? ++loadGen : 0;
     const rid = recapId;
     const iid = imageId;
-    loadAbort?.abort();
-    const ac = new AbortController();
-    loadAbort = ac;
+    const hasAbort = typeof loadAbort !== 'undefined';
+    if (hasAbort) loadAbort?.abort();
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (hasAbort) loadAbort = ac;
     busy = true;
     try {
-      const blob = await recapBlob(`/room-recaps/${encodeURIComponent(rid)}/images/${encodeURIComponent(iid)}`, ac.signal);
+      const blob = await recapBlob(`/room-recaps/${encodeURIComponent(rid)}/images/${encodeURIComponent(iid)}`, ac?.signal);
       const nextUrl = URL.createObjectURL(blob);
-      if (!live || gen !== loadGen || ac.signal.aborted || recapId !== rid || imageId !== iid) {
-        URL.revokeObjectURL(nextUrl);
+      if (!live || (hasGen && gen !== loadGen) || ac?.signal.aborted || recapId !== rid || imageId !== iid) {
+        URL.revokeObjectURL?.(nextUrl);
         return;
       }
-      revokeUrl();
+      if (typeof revokeUrl === 'function') revokeUrl();
       url = nextUrl;
       error = '';
     } catch (e) {
-      if (!live || gen !== loadGen || ac.signal.aborted) return;
+      if (!live || (hasGen && gen !== loadGen) || ac?.signal.aborted) return;
       error = loadErrorText(e);
     } finally {
-      if (gen === loadGen) {
+      if (!hasGen || gen === loadGen) {
         busy = false;
-        if (loadAbort === ac) loadAbort = null;
+        if (hasAbort && loadAbort === ac) loadAbort = null;
       }
     }
   }

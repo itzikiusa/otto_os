@@ -84,14 +84,14 @@
   const visible = $derived.by(() => {
     const list = filterVolumes(volumes, query, onlyUnused);
     const dir = sortDir === 'asc' ? 1 : -1;
+    if (sortKey === 'created') {
+      const dec = list.map((v) => ({ v, ts: v.created_at ? Date.parse(v.created_at) || 0 : 0 }));
+      dec.sort((a, b) => (a.ts - b.ts) * dir);
+      return dec.map((d) => d.v);
+    }
     return [...list].sort((a, b) => {
       if (sortKey === 'driver') return a.driver.localeCompare(b.driver) * dir;
       if (sortKey === 'status') return (usageRank(a) - usageRank(b)) * dir;
-      if (sortKey === 'created') {
-        const ta = a.created_at ? Date.parse(a.created_at) || 0 : 0;
-        const tb = b.created_at ? Date.parse(b.created_at) || 0 : 0;
-        return (ta - tb) * dir;
-      }
       if (sortKey === 'size') {
         const sa = a.size_bytes != null && a.size_bytes >= 0 ? a.size_bytes : -1;
         const sb = b.size_bytes != null && b.size_bytes >= 0 ? b.size_bytes : -1;

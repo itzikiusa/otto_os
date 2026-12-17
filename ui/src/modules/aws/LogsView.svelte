@@ -375,7 +375,7 @@
     writeSavedQueries(SAVED_KEY, list);
   }
   let query = $state(DEFAULT_QUERY);
-  let insightGroups = $state<string[]>([]);
+  let insightGroups = $state.raw<string[]>([]);
   $effect(() => {
     const g = selected;
     if (g && !untrack(() => insightGroups).includes(g)) insightGroups = [...untrack(() => insightGroups), g];

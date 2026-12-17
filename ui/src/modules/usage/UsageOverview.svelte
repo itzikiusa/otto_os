@@ -110,7 +110,7 @@
         <div class="headline">
           <div class="spend-head">
             {@render scopeLine(summary.days)}
-            {#if usage.summaryAt}
+            {#if usage.summaryAt && Number.isFinite(usage.summaryAt) && Math.abs(usage.summaryAt) <= 8.64e15}
               <span class="updated" data-testid="usage-refreshed" title={usage.autoRefresh ? 'Refreshes every minute while visible' : 'Automatic refresh is paused'}>
                 {usage.summaryError ? 'Last updated' : 'Updated'} {outageTime(new Date(usage.summaryAt).toISOString())}{usage.autoRefresh ? '' : ' · Paused'}
               </span>

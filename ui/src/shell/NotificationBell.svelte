@@ -32,6 +32,19 @@
   import type { Notice } from '../lib/api/types';
   import { rel } from '../lib/stores/now.svelte';
 
+  const NB_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  function fmtNoticeTime(iso: string): string {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : NB_TIME_FMT.format(d);
+  }
+
   let { placement = 'side' }: { placement?: 'side' | 'below' } = $props();
 
   let open = $state(false);
@@ -574,7 +587,7 @@
                             <span class="nb-count">×{row.notices.length}</span>
                             <span class="sr-only">notifications</span>
                           {/if}
-                          <time class="nb-time" datetime={n.created_at} title={new Date(n.created_at).toLocaleString()}>{rel(n.created_at, { compact: true })}</time>
+                          <time class="nb-time" datetime={n.created_at} title={fmtNoticeTime(n.created_at)}>{rel(n.created_at, { compact: true })}</time>
                         </span>
                         {#if row.text}
                           <span class="nb-text" class:one={row.sessionId !== null} title={row.sessionId ? row.text : undefined} use:detectClamp={n.id}>
@@ -613,7 +626,7 @@
                               <div class="nb-sub-main">
                                 <div class="nb-sub-head">
                                   <span class="nb-sub-title">{item.title}</span>
-                                  <time class="nb-time" datetime={item.created_at} title={new Date(item.created_at).toLocaleString()}>{rel(item.created_at, { compact: true })}</time>
+                                  <time class="nb-time" datetime={item.created_at} title={fmtNoticeTime(item.created_at)}>{rel(item.created_at, { compact: true })}</time>
                                 </div>
                                 {#if item.body && item.body !== item.title}
                                   <div class="nb-sub-body">{item.body}</div>

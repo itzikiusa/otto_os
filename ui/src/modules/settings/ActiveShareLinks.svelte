@@ -4,7 +4,7 @@
   // a caller-wide Revoke all (`POST /auth/shares/revoke-all`). The per-session
   // ShareModal only shows one session's links — without this page a forgotten
   // link on another session could only be found by opening each session.
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { api } from '../../lib/api/client';
   import type { MyShare } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -33,15 +33,23 @@
     (btns?.[i] ?? btns?.[i - 1] ?? headingEl)?.focus();
   }
 
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++loadSeq; });
+
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
     loading = true;
     error = '';
     try {
-      shares = await api.get<MyShare[]>('/auth/shares');
+      const next = await api.get<MyShare[]>('/auth/shares');
+      if (destroyed || seq !== loadSeq) return;
+      shares = next;
     } catch (e) {
+      if (destroyed || seq !== loadSeq) return;
       error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
   $effect(() => { void load(); });
@@ -51,24 +59,30 @@
   }
 
   async function revoke(s: MyShare): Promise<void> {
+    if (revokingAll || revoking.has(s.id)) return;
     const ok = await confirmer.ask(
       `Revoke the ${s.role} link to “${name(s)}”? Guests attached through it are disconnected and it can’t be used again.`,
       { title: 'Revoke share link', danger: true, confirmLabel: 'Revoke link' },
     );
-    if (!ok) return;
+    if (!ok || destroyed || revokingAll || revoking.has(s.id)) return;
     revoking = new Set([...revoking, s.id]);
     try {
       await api.del(`/auth/shares/${encodeURIComponent(s.id)}`);
+      if (destroyed) return;
+      ++loadSeq;
+      loading = false;
       const at = shares.findIndex((x) => x.id === s.id);
       shares = shares.filter((x) => x.id !== s.id);
       toasts.success('Share link revoked');
       void settleFocus(at);
     } catch (e) {
-      toastError('Couldn’t revoke the link', e);
+      if (!destroyed) toastError('Couldn’t revoke the link', e);
     } finally {
-      const next = new Set(revoking);
-      next.delete(s.id);
-      revoking = next;
+      if (!destroyed) {
+        const next = new Set(revoking);
+        next.delete(s.id);
+        revoking = next;
+      }
     }
   }
 
@@ -79,18 +93,23 @@
       `Revoke all ${n} of your share links, on every session? Every guest is disconnected and none of the links can be used again.`,
       { title: 'Revoke all share links', danger: true, confirmLabel: `Revoke ${n} ${n === 1 ? 'link' : 'links'}` },
     );
-    if (!ok) return;
+    if (!ok || destroyed || revokingAll) return;
     revokingAll = true;
     try {
       await api.post('/auth/shares/revoke-all', {});
+      if (destroyed) return;
+      ++loadSeq;
+      loading = false;
       shares = [];
       toasts.success('All share links revoked');
       void settleFocus(0);
     } catch (e) {
-      toastError('Couldn’t revoke the links', e);
-      void load();
+      if (!destroyed) {
+        toastError('Couldn’t revoke the links', e);
+        void load();
+      }
     } finally {
-      revokingAll = false;
+      if (!destroyed) revokingAll = false;
     }
   }
 </script>

@@ -42,11 +42,11 @@ export const mcpCpExtraApi = {
     }
     return res;
   },
-  rotateToken: (id: Id) => api.post<RotateMcpTokenResp>(`/mcp/tokens/${id}/rotate`),
+  rotateToken: (id: Id) => api.post<RotateMcpTokenResp>(`/mcp/tokens/${encodeURIComponent(id)}/rotate`),
   sessionAttach: (wsId: Id) =>
-    api.get<McpSessionAttach>(`/workspaces/${wsId}/mcp/session-attach`),
+    api.get<McpSessionAttach>(`/workspaces/${encodeURIComponent(wsId)}/mcp/session-attach`),
   setSessionAttach: (wsId: Id, body: UpdateMcpSessionAttachReq) =>
-    api.patch<McpSessionAttach>(`/workspaces/${wsId}/mcp/session-attach`, body),
+    api.patch<McpSessionAttach>(`/workspaces/${encodeURIComponent(wsId)}/mcp/session-attach`, body),
   gatewayTools: (wsId: Id) =>
     api.get<{ tools: McpGatewayToolRow[] }>(
       `/mcp/gateway/tools?workspace_id=${encodeURIComponent(wsId)}`,

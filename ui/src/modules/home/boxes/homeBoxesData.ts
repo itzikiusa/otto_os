@@ -209,15 +209,16 @@ export function summarizePrQueue(input: {
     });
   }
 
-  rows.sort((a, b) =>
-    a.priority - b.priority ||
-    parseTime(b.updatedAt) - parseTime(a.updatedAt) ||
-    a.repoName.localeCompare(b.repoName) ||
-    (a.prNumber ?? 0) - (b.prNumber ?? 0) ||
-    a.id.localeCompare(b.id),
+  const dec = rows.map((r) => ({ r, ts: parseTime(r.updatedAt) }));
+  dec.sort((a, b) =>
+    a.r.priority - b.r.priority ||
+    b.ts - a.ts ||
+    a.r.repoName.localeCompare(b.r.repoName) ||
+    (a.r.prNumber ?? 0) - (b.r.prNumber ?? 0) ||
+    a.r.id.localeCompare(b.r.id),
   );
-
-  const bounded = limit >= 0 ? rows.slice(0, limit) : rows;
+  const sorted = dec.map((d) => d.r);
+  const bounded = limit >= 0 ? sorted.slice(0, limit) : sorted;
   return {
     stats: {
       openPrs: input.prs.length,
@@ -336,14 +337,15 @@ export function summarizeAutomations(input: {
     });
   }
 
-  rows.sort((a, b) =>
-    a.priority - b.priority ||
-    parseTime(b.at) - parseTime(a.at) ||
-    a.title.localeCompare(b.title) ||
-    a.id.localeCompare(b.id),
+  const dec = rows.map((r) => ({ r, ts: parseTime(r.at) }));
+  dec.sort((a, b) =>
+    a.r.priority - b.r.priority ||
+    b.ts - a.ts ||
+    a.r.title.localeCompare(b.r.title) ||
+    a.r.id.localeCompare(b.r.id),
   );
-
-  const bounded = limit >= 0 ? rows.slice(0, limit) : rows;
+  const sorted = dec.map((d) => d.r);
+  const bounded = limit >= 0 ? sorted.slice(0, limit) : sorted;
   return {
     stats: {
       running,

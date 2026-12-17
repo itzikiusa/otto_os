@@ -288,12 +288,12 @@
         k8s.clusterId !== targetClusterId ||
         k8s.accessRevision !== accessRev
       ) {
-        void api.del(`/sessions/${s.id}`).catch(() => {});
+        void api.del(`/sessions/${encodeURIComponent(s.id)}`).catch(() => {});
         return;
       }
       k8s.k9sSession = { id: s.id, clusterId: targetClusterId, namespace: targetNamespace };
     } catch (e) {
-      if (cluster.id === targetClusterId && k8s.clusterId === targetClusterId) {
+      if (launchSeq === k9sLaunchSeq && cluster.id === targetClusterId && k8s.clusterId === targetClusterId) {
         toastError('Couldn’t start k9s', e);
       }
     } finally {
@@ -307,7 +307,7 @@
     // The auto-refresh skipped its ticks while k9s covered the table.
     void k8s.loadResources(true);
     try {
-      await api.del(`/sessions/${id}`);
+      await api.del(`/sessions/${encodeURIComponent(id)}`);
     } catch {
       /* best-effort */
     }

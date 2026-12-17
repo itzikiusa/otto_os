@@ -317,7 +317,7 @@
     evolving = true;
     evolveResult = null;
     try {
-      const { run_id } = await api.post<{ run_id: string }>(`/sessions/${activeSession.id}/evolve`);
+      const { run_id } = await api.post<{ run_id: string }>(`/sessions/${encodeURIComponent(activeSession.id)}/evolve`);
       // Poll until the run settles.
       let ticks = 0;
       let settled = false;

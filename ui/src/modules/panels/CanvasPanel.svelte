@@ -250,7 +250,7 @@
         title: 'Untitled canvas',
         doc,
       });
-      await api.post(`/sessions/${sid}/canvas-refs`, { scene_id: created.id });
+      await api.post(`/sessions/${encodeURIComponent(sid)}/canvas-refs`, { scene_id: created.id });
       if (sessionId !== sid) return;
       await openInCanvas(created.id);
       await load();

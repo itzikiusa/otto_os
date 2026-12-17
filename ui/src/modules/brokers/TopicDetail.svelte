@@ -415,7 +415,7 @@
     headers: MessageHeader[];
   }
   const tplStorageKey = $derived(`otto.kafka.produceTemplates.${cluster.id}.${topic}`);
-  let templates = $state<ProduceTemplate[]>([]);
+  let templates = $state.raw<ProduceTemplate[]>([]);
   $effect(() => {
     const key = tplStorageKey;
     try {

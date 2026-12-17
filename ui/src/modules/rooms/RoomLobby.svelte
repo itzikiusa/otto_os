@@ -1,7 +1,7 @@
 <script lang="ts">
   import RoomSettingsModal from './RoomSettingsModal.svelte';
   import { announceShown } from '../../lib/announce.svelte';
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -24,13 +24,18 @@
   let rooms = $state<RoomSnapshot[]>([]);
   let loading = $state(true), error = $state(''), joinOpen = $state(false), link = $state(''), joinError = $state('');
   let opening = $state(''), joining = $state(false);
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++loadSeq; });
   /** Opening the room's window is an action: its failure is a toast whose
    *  action tries again (the room list itself stays as loaded). */
   async function openRoom(id: string) {
+    if (opening) return;
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
     opening = id;
     try { await openHostedRoom(id); }
-    catch (e) { toasts.push('error', 'Couldn’t open the room', loadErrorText(e), 12000, {action: {label: 'Open again', run: () => openRoom(id)}}); }
-    finally { opening = ''; }
+    catch (e) { if (!isDestroyed()) toasts.push('error', 'Couldn’t open the room', loadErrorText(e), 12000, {action: {label: 'Open again', run: () => openRoom(id)}}); }
+    finally { if (!isDestroyed()) opening = ''; }
   }
   onMount(() => { void load(); });
   /** Start a room on a running session: pick one (up to 8, newest first). */
@@ -40,7 +45,7 @@
     if (!live.length) { toasts.info('No running session', 'Start a session in Agents, then start a room on it.'); router.go('agents'); return; }
     if (live.length === 1) { startFor = live[0].id; return; }
     const { value } = await confirmer.choose('Which session do you want to share?', { title: 'Start a room', options: live.map((s) => ({ label: s.title, value: s.id })) });
-    if (value) startFor = value;
+    if (value && !destroyed) startFor = value;
   }
   // ⌘K verbs while the lobby is open.
   $effect(() =>
@@ -54,10 +59,15 @@
     ]),
   );
   async function load() {
+    const seq = ++loadSeq;
     loading = true; error = '';
-    try { rooms = await api.get<RoomSnapshot[]>('/rooms'); }
-    catch (e) { error = loadErrorText(e); }
-    finally { loading = false; }
+    try {
+      const next = await api.get<RoomSnapshot[]>('/rooms');
+      if (destroyed || seq !== loadSeq) return;
+      rooms = next;
+    }
+    catch (e) { if (!destroyed && seq === loadSeq) error = loadErrorText(e); }
+    finally { if (!destroyed && seq === loadSeq) loading = false; }
   }
   let review = $state<ReturnType<typeof parseRoomInvite> | null>(null);
   let invitationInput = $state<HTMLInputElement>();

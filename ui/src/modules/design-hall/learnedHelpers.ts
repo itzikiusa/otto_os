@@ -64,10 +64,30 @@ export function resolveLearnedSelection(
   return null;
 }
 
+const memoryHayCache = new WeakMap<Memory, string>();
+const SIGNAL_TODAY_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const SIGNAL_OTHER_DATE_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const LEARNED_FULL_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
 export function filterMemories(memories: Memory[] | null, query: string): Memory[] {
   const q = query.trim().toLowerCase();
   const list = memories ?? [];
-  return q ? list.filter((m) => `${m.title} ${m.body} ${m.kind} ${m.tags.join(' ')}`.toLowerCase().includes(q)) : list;
+  if (!q) return list;
+  return list.filter((m) => {
+    let hay = memoryHayCache.get(m);
+    if (hay === undefined) {
+      hay = `${m.title} ${m.body} ${m.kind} ${m.tags.join(' ')}`.toLowerCase();
+      memoryHayCache.set(m, hay);
+    }
+    return hay.includes(q);
+  });
 }
 
 export function signalActorLabel(s: DesignSignal, meId: string | undefined): string {
@@ -78,8 +98,14 @@ export function signalActorLabel(s: DesignSignal, meId: string | undefined): str
 
 export function signalWhenLabel(iso: string): string {
   const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
   if (d.toDateString() === new Date().toDateString()) {
-    return `Today ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
+    return `Today ${SIGNAL_TODAY_TIME_FMT.format(d)}`;
   }
-  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return SIGNAL_OTHER_DATE_FMT.format(d);
+}
+
+export function learnedFullTime(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : LEARNED_FULL_TIME_FMT.format(d);
 }

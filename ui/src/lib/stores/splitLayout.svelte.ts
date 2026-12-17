@@ -53,7 +53,7 @@ class SplitLayoutStore {
   focusedKey: string | null = $state(null);
   /** C3a: a pane drag is in progress (drop veils become hit-testable). */
   dragKey: string | null = $state(null);
-  tileOrder: Id[] = $state([]);
+  tileOrder: Id[] = $state.raw([]);
   private wsKey = 'scratch';
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   /** False between `bindKey()` and the `restore()` that follows it. In that

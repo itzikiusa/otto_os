@@ -65,5 +65,5 @@ export function proposalSummary(actionsJson: string | null): string {
 
 /** Apply one card from Chat conversation `tid` (`POST …/apply`). */
 export function applyChatAction(tid: string, action: DiscoveryAction): Promise<ApplyResult> {
-  return api.post<ApplyResult>(`/product/refinement-threads/${tid}/apply`, { action });
+  return api.post<ApplyResult>(`/product/refinement-threads/${encodeURIComponent(tid)}/apply`, { action });
 }

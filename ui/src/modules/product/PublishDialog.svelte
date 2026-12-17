@@ -118,8 +118,8 @@
     if (!sid) { previewError = 'Select a story before publishing.'; return; }
     const current = () => seq === previewSequence && product.selectedId === sid;
     try {
-      const { story } = await api.get<ProductStoryDetail>(`/product/stories/${sid}`);
-      const vs = await api.get<ProductStoryVersion[]>(`/product/stories/${sid}/versions`);
+      const { story } = await api.get<ProductStoryDetail>(`/product/stories/${encodeURIComponent(sid)}`);
+      const vs = await api.get<ProductStoryVersion[]>(`/product/stories/${encodeURIComponent(sid)}/versions`);
       const pick = vs.find((v) => v.kind === 'suggested') ?? vs.find((v) => v.kind === 'draft') ?? vs.find((v) => v.kind === 'source');
       const body = pick ? (pick.body_md || (await product.getVersion(pick.id)).body_md) : '';
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));

@@ -198,7 +198,7 @@ class RuntimeThreads {
   async load(workspaceId: string): Promise<void> {
     const identity = this.identity, before = this.byId;
     try {
-      const rows = await api.get<RuntimeSession[]>(`/workspaces/${workspaceId}/runtime-sessions`);
+      const rows = await api.get<RuntimeSession[]>(`/workspaces/${encodeURIComponent(workspaceId)}/runtime-sessions`);
       if (identity !== this.identity) return;
       const prev = this.byId;
       const next = { ...prev };
@@ -640,7 +640,7 @@ class RuntimeThreads {
   ): Promise<RuntimeSession | null> {
     const identity = this.identity;
     const q = `source=${encodeURIComponent(source)}&origin_id=${encodeURIComponent(originId)}`;
-    const rows = await api.get<RuntimeSession[]>(`/workspaces/${workspaceId}/runtime-sessions?${q}`);
+    const rows = await api.get<RuntimeSession[]>(`/workspaces/${encodeURIComponent(workspaceId)}/runtime-sessions?${q}`);
     this.checkIdentity(identity);
     const originOf = (r: RuntimeSession): string | null => {
       const o = r.meta?.origin as { id?: unknown } | undefined;
@@ -660,7 +660,7 @@ class RuntimeThreads {
    *  each sent `req.prompt`; all or none. Their rows land before this resolves. */
   async askChildren(parentId: string, req: AskChildReq): Promise<RuntimeSession[]> {
     const identity = this.identity;
-    const { children } = await api.post<AskChildResp>(`/runtime-sessions/${parentId}/children`, req);
+    const { children } = await api.post<AskChildResp>(`/runtime-sessions/${encodeURIComponent(parentId)}/children`, req);
     this.checkIdentity(identity);
     for (const c of children) {
       // A fast subagent's turn can end before this answer lands: keep the
@@ -675,7 +675,7 @@ class RuntimeThreads {
   async prompt(id: string, req: RuntimePromptReq, localAttachments?: readonly ComposerFile[]): Promise<RuntimePromptResp> {
     if (this.planIds[id] && req.plan === undefined) req = { ...req, plan: true };
     const epoch = runtimeDrafts.epoch;
-    const resp = await api.post<RuntimePromptResp>(`/runtime-sessions/${id}/prompt`, req).catch((e) => {
+    const resp = await api.post<RuntimePromptResp>(`/runtime-sessions/${encodeURIComponent(id)}/prompt`, req).catch((e) => {
       // A failed handoff restores the previous login and reasoning level.
       // Both belong to the HTTP row, outside provider_session events.
       if (req.provider && epoch === runtimeDrafts.epoch) void this.loadOne(id).catch(() => {});
@@ -711,10 +711,10 @@ class RuntimeThreads {
   }
 
   /** Stop the running turn. `interrupted: false` = no turn ran (background work keeps running). */
-  async interrupt(id: string): Promise<RuntimeInterruptResp | undefined> { return api.post<RuntimeInterruptResp | undefined>(`/runtime-sessions/${id}/interrupt`); }
-  async respond(id: string, requestId: string, decision: ApprovalDecision): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${encodeURIComponent(requestId)}`, { decision }); }
-  async respondQuestion(id: string, requestId: string, answers: QuestionAnswer[]): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${encodeURIComponent(requestId)}`, { answers }); }
-  async dismissQuestion(id: string, requestId: string, action: 'decline' | 'cancel'): Promise<void> { await api.post(`/runtime-sessions/${id}/requests/${encodeURIComponent(requestId)}`, { question_action: action }); }
+  async interrupt(id: string): Promise<RuntimeInterruptResp | undefined> { return api.post<RuntimeInterruptResp | undefined>(`/runtime-sessions/${encodeURIComponent(id)}/interrupt`); }
+  async respond(id: string, requestId: string, decision: ApprovalDecision): Promise<void> { await api.post(`/runtime-sessions/${encodeURIComponent(id)}/requests/${encodeURIComponent(requestId)}`, { decision }); }
+  async respondQuestion(id: string, requestId: string, answers: QuestionAnswer[]): Promise<void> { await api.post(`/runtime-sessions/${encodeURIComponent(id)}/requests/${encodeURIComponent(requestId)}`, { answers }); }
+  async dismissQuestion(id: string, requestId: string, action: 'decline' | 'cancel'): Promise<void> { await api.post(`/runtime-sessions/${encodeURIComponent(id)}/requests/${encodeURIComponent(requestId)}`, { question_action: action }); }
   private async updateRow(request: Promise<RuntimeSession>): Promise<RuntimeSession> {
     const identity = this.identity;
     const row = await request;
@@ -722,10 +722,10 @@ class RuntimeThreads {
     this.put(row);
     return this.rawGet(row.id) ?? row;
   }
-  async rename(id: string, title: string): Promise<void> { await this.updateRow(api.patch<RuntimeSession>(`/runtime-sessions/${id}`, { title })); }
-  async close(id: string): Promise<void> { await this.updateRow(api.post<RuntimeSession>(`/runtime-sessions/${id}/close`)); }
+  async rename(id: string, title: string): Promise<void> { await this.updateRow(api.patch<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(id)}`, { title })); }
+  async close(id: string): Promise<void> { await this.updateRow(api.post<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(id)}/close`)); }
   /** Revive a closed or dormant thread; a live agent is preserved. */
-  async reopen(id: string): Promise<RuntimeSession> { const r = await this.updateRow(api.post<RuntimeSession>(`/runtime-sessions/${id}/reopen`)); this.emitSequence(id, r.last_sequence); return r; }
+  async reopen(id: string): Promise<RuntimeSession> { const r = await this.updateRow(api.post<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(id)}/reopen`)); this.emitSequence(id, r.last_sequence); return r; }
 
   /** Stop the agent and remove the thread with its history. */
   async remove(id: string): Promise<void> {
@@ -734,7 +734,7 @@ class RuntimeThreads {
     const settle = runtimeDrafts.forget(id);
     this.gone.add(id);
     try {
-      await api.del(`/runtime-sessions/${id}`);
+      await api.del(`/runtime-sessions/${encodeURIComponent(id)}`);
     } catch (e) {
       this.gone.delete(id);
       settle(false);
@@ -750,7 +750,7 @@ class RuntimeThreads {
   async unqueue(id: string, queuedId: string) {
     const epoch = runtimeDrafts.epoch;
     const cached = this.queuedDrafts.get(queuedId);
-    const resp = await api.del<UnqueuePromptResp | void>(`/runtime-sessions/${id}/queue/${queuedId}`);
+    const resp = await api.del<UnqueuePromptResp | void>(`/runtime-sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(queuedId)}`);
     if (epoch !== runtimeDrafts.epoch) throw new Error('The active account changed during the edit.');
     this.queuedDrafts.delete(queuedId);
     return restoreQueuedDraft(id, resp, cached);
@@ -761,7 +761,7 @@ class RuntimeThreads {
     // A retry (`queue`) keeps the message queued: its attachments stay cached
     // for Edit until the daemon delivers it (`queue.updated` releases them).
     const epoch = runtimeDrafts.epoch;
-    const resp = await api.post<RuntimePromptResp>(`/runtime-sessions/${id}/queue/${queuedId}`, { delivery });
+    const resp = await api.post<RuntimePromptResp>(`/runtime-sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(queuedId)}`, { delivery });
     if (epoch === runtimeDrafts.epoch && delivery !== 'queue' && !resp.queued_id) this.queuedDrafts.delete(queuedId);
     return resp;
   }

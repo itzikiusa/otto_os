@@ -37,9 +37,9 @@
   }
   let { cluster, onjumptopic }: Props = $props();
 
+  const INT_FMT = new Intl.NumberFormat();
   const guarded = $derived(cluster.read_only || cluster.environment === 'prod');
-  const lagClass = (lag: number): 'lag-high' | 'lag-warn' | '' =>
-    lag >= 1000 ? 'lag-high' : lag > 0 ? 'lag-warn' : '';
+  const lagClass = (lag: number): 'lag-high' | 'lag-warn' | '' => lag >= 1000 ? 'lag-high' : lag > 0 ? 'lag-warn' : '';
 
   // Raw: thousands of groups; the list is replaced wholesale per load, never mutated in place.
   let groups = $state.raw<GroupSummary[]>([]);
@@ -577,13 +577,13 @@
                     class="jump-link muted"
                     onclick={() => onjumptopic({ topic: o.topic, partition: o.partition, offset: Math.max(0, o.current_offset) })}
                     title="Peek {o.topic} P{o.partition} at offset {o.current_offset}"
-                  >{o.current_offset.toLocaleString()}</button>
+                  >{INT_FMT.format(o.current_offset)}</button>
                 {:else}
-                  {o.current_offset.toLocaleString()}
+                  {INT_FMT.format(o.current_offset)}
                 {/if}
               </td>
-              <td class="muted">{o.high_watermark.toLocaleString()}</td>
-              <td class={tier}>{o.lag.toLocaleString()}</td>
+              <td class="muted">{INT_FMT.format(o.high_watermark)}</td>
+              <td class={tier}>{INT_FMT.format(o.lag)}</td>
               <td class="bar-col">
                 {#if o.lag > 0}
                   <div class="lag-bar {tier}">
@@ -605,7 +605,7 @@
             {#each sortedTopicSubtotals as [t, lag] (t)}
               <tr>
                 <td class="mono">{t}</td>
-                <td class={lagClass(lag)}>{lag.toLocaleString()}</td>
+                <td class={lagClass(lag)}>{INT_FMT.format(lag)}</td>
               </tr>
             {/each}
           </tbody>

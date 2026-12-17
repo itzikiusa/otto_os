@@ -379,14 +379,17 @@ export function agentTasks(
       const rawDueMs = Date.parse(b.due_at);
       if (Number.isFinite(rawDueMs) && latestActivityMs > rawDueMs + 5_000) {
         status = 'done';
-        endedAt = new Date(rawDueMs).toISOString();
+        const dt = new Date(rawDueMs);
+        endedAt = Number.isNaN(dt.getTime()) ? null : dt.toISOString();
       }
     } else if (timerMatch && b.started_at) {
       const durSec = Number(timerMatch[1]);
-      const dueMs = Date.parse(b.started_at) + (durSec + 5) * 1000;
+      const startMs = Date.parse(b.started_at);
+      const dueMs = startMs + (durSec + 5) * 1000;
       if (Number.isFinite(dueMs) && latestActivityMs > dueMs) {
         status = 'done';
-        endedAt = new Date(Date.parse(b.started_at) + durSec * 1000).toISOString();
+        const dt = new Date(startMs + durSec * 1000);
+        endedAt = Number.isNaN(dt.getTime()) ? null : dt.toISOString();
       }
     }
 

@@ -117,7 +117,7 @@
     const days = daysFor(view, c.id);
     busy = true;
     try {
-      const next = await api.post<StorageCleanReport>(`/admin/storage/${c.id}/clean`, {
+      const next = await api.post<StorageCleanReport>(`/admin/storage/${encodeURIComponent(c.id)}/clean`, {
         older_than_days: days,
         dry_run: true,
       });
@@ -147,7 +147,7 @@
     if (typeof previewFor !== 'undefined' && previewFor && previewFor.id !== c.id) return;
     busy = true;
     try {
-      const r = await api.post<StorageCleanReport>(`/admin/storage/${c.id}/clean`, { older_than_days: days, confirm: true });
+      const r = await api.post<StorageCleanReport>(`/admin/storage/${encodeURIComponent(c.id)}/clean`, { older_than_days: days, confirm: true });
       preview = null;
       if (typeof previewFor !== 'undefined') previewFor = null;
       const after =
@@ -185,7 +185,7 @@
     }
     busy = true;
     try {
-      await api.put(`/admin/storage/${c.id}/retention`, { days });
+      await api.put(`/admin/storage/${encodeURIComponent(c.id)}/retention`, { days });
       c.retention_days = days;
       toasts.success(days > 0 ? `${c.label}: kept for ${days} days` : `${c.label}: automatic clean-up off`);
     } catch (e) {

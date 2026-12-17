@@ -53,7 +53,7 @@
     slackDirError = '';
     try {
       const d = await api.get<SlackDirectory>(
-        `/workspaces/${id}/integrations/slack/directory${refresh ? '?refresh=1' : ''}`,
+        `/workspaces/${encodeURIComponent(id)}/integrations/slack/directory${refresh ? '?refresh=1' : ''}`,
       );
       if (ticket.current && wsId === id) slackDir = d;
     } catch (e) {
@@ -176,7 +176,7 @@
     if (!id) return;
     const p = pollWhileVisible(async (signal) => {
       try {
-        const list = await api.get<ListenerStatus[]>(`/workspaces/${id}/integrations/status`, signal);
+        const list = await api.get<ListenerStatus[]>(`/workspaces/${encodeURIComponent(id)}/integrations/status`, signal);
         if (wg !== workspaceGen || wsId !== id) return true;
         statuses = list;
         statusError = '';
@@ -222,7 +222,7 @@
     loading = true;
     loadError = '';
     try {
-      const rows = await api.get<Integration[]>(`/workspaces/${id}/integrations`);
+      const rows = await api.get<Integration[]>(`/workspaces/${encodeURIComponent(id)}/integrations`);
       if (!t.current || wsId !== id) return;
       integrations = rows;
       slackDir = null;
@@ -396,7 +396,7 @@
         bot_token: null, // keep existing
         ...(intg.channel === 'slack' ? { app_token: null } : {}),
       };
-      const updated = await api.put<Integration>(`/workspaces/${ownerWs}/integrations/${intg.channel}`, body);
+      const updated = await api.put<Integration>(`/workspaces/${encodeURIComponent(ownerWs)}/integrations/${encodeURIComponent(intg.channel)}`, body);
       if (wg !== workspaceGen || wsId !== ownerWs) return;
       integrations = integrations.map((i) => (i.channel === updated.channel ? updated : i));
       refreshStatusSoon();
@@ -427,7 +427,7 @@
     if (wg !== workspaceGen || wsId !== ownerWs) return;
     removing = { ...removing, [channel]: true };
     try {
-      await api.del(`/workspaces/${ownerWs}/integrations/${channel}`);
+      await api.del(`/workspaces/${encodeURIComponent(ownerWs)}/integrations/${encodeURIComponent(channel)}`);
       if (wg !== workspaceGen || wsId !== ownerWs) return;
       integrations = integrations.filter((i) => i.channel !== channel);
       toasts.success(`${label} integration removed`);

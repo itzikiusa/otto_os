@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { api, baseUrl } from '../../lib/api/client';
@@ -11,23 +12,31 @@
   let busy = $state(false);
   let error = $state('');
   let created: RoomCredential | null = $state(null);
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; });
   async function start() {
+    if (busy) return;
+    const targetSession = sessionId;
     busy = true; error = '';
     try {
       // Retain a successful creation when native window opening fails. Retry
       // opens that same room, rather than creating an inaccessible duplicate.
       if (!created) {
-        created = await api.post<RoomCredential>(`/sessions/${encodeURIComponent(sessionId)}/room`, {name: name.trim()});
-        rememberRoom(baseUrl(), created);
+        const res = await api.post<RoomCredential>(`/sessions/${encodeURIComponent(targetSession)}/room`, {name: name.trim()});
+        if ((typeof destroyed === 'boolean' && destroyed) || sessionId !== targetSession) return;
+        created = res;
+        rememberRoom(baseUrl(), res);
       }
       await openHostedRoom(created.room_id);
+      if ((typeof destroyed === 'boolean' && destroyed) || sessionId !== targetSession) return;
       onclose();
     } catch (e) {
+      if ((typeof destroyed === 'boolean' && destroyed) || sessionId !== targetSession) return;
       // Lead with what failed (content.md §4): the room may exist already and
       // only its native window failed, which Retry reopens.
       error = `${created ? 'Couldn’t open the room window.' : 'Couldn’t start this room.'} ${loadErrorText(e)}`;
     }
-    finally { busy = false; }
+    finally { if (!(typeof destroyed === 'boolean' && destroyed)) busy = false; }
   }
 </script>
 <Modal title="Start a session room" {onclose}>

@@ -80,7 +80,7 @@ class ContextMenuStore {
   /** Set for an anchored menu (showAt / button click); null → open at x/y. */
   anchor: AnchorRect | null = $state(null);
   align: 'start' | 'end' = $state('start');
-  items: MenuItem[] = $state([]);
+  items: MenuItem[] = $state.raw([]);
   filter = $state(false);
   filterPlaceholder = $state('Filter…');
   maxVisible = $state(0);

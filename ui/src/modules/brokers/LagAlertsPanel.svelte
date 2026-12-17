@@ -20,7 +20,7 @@
   }
   let { cluster }: Props = $props();
 
-  let alerts = $state<LagAlert[]>([]);
+  let alerts = $state.raw<LagAlert[]>([]);
   let loading = $state(true);
   /** Failed load — inline with Retry, never "No alerts configured.". */
   let loadError = $state<string | null>(null);

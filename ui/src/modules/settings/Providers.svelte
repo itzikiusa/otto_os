@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { serialLatest } from '../../lib/latest'; import { announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -105,18 +106,22 @@
   // Inline validation for the auto-update time field.
   let timeError = $state('');
 
+  let settingsLoadSeq = 0, destroyed = false;
+  onDestroy(() => { destroyed = true; ++settingsLoadSeq; });
   async function updateAllCLIs(): Promise<void> {
     const wsId = ws.currentId;
     if (!wsId) { toasts.error(NO_WORKSPACE); return; }
+    if (updating) return;
     updating = true;
     try {
-      const session = await api.post<Session>(`/workspaces/${wsId}/providers/update`, {});
+      const session = await api.post<Session>(`/workspaces/${encodeURIComponent(wsId)}/providers/update`, {});
+      if (destroyed) return;
       ws.addSession(session); // navigates to the update session
       toasts.info('Updating CLIs…', 'Watch the Update CLIs session for progress');
     } catch (e) {
-      toasts.error('Couldn’t update the provider', settingsSaveErrorText(e, loadErrorText));
+      if (!destroyed) toasts.error('Couldn’t update the provider', settingsSaveErrorText(e, loadErrorText));
     } finally {
-      updating = false;
+      if (!destroyed) updating = false;
     }
   }
 
@@ -126,24 +131,23 @@
   });
 
   async function loadSettings(): Promise<void> {
-    loading = true;
-    loadError = '';
+    const seq = ++settingsLoadSeq;
+    loading = true; loadError = '';
     try {
-      allSettings = await api.get<Record<string, unknown>>('/settings');
+      const next = await api.get<Record<string, unknown>>('/settings');
+      if (destroyed || seq !== settingsLoadSeq) return;
+      allSettings = next;
       custom = (allSettings['providers'] as Record<string, ProviderDef> | undefined) ?? {};
       defaultProvider = (allSettings['default_provider'] as string | undefined) ?? '';
       disabled = new Set((allSettings['disabled_providers'] as string[] | undefined) ?? []);
-      autoUpdate = {
-        ...AUTO_UPDATE_DEFAULTS,
-        ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}),
-      };
+      autoUpdate = { ...AUTO_UPDATE_DEFAULTS, ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}) };
       lastRun = (allSettings['cli_auto_update_last_run'] as string | undefined) ?? null;
       skipPermissions = (allSettings['agent_skip_permissions'] as boolean | undefined) ?? true;
       draftModel = (allSettings['pr_draft_model'] as string | undefined) ?? '';
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (!destroyed && seq === settingsLoadSeq) loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === settingsLoadSeq) loading = false;
     }
   }
 

@@ -181,11 +181,17 @@
       replace({ ...t, profiles: t.profiles.map((p) => (p.id === id ? { ...p, last_login: { at: new Date().toISOString(), ok: r.ok, status: r.status, detail: r.detail } } : p)) });
     });
 
-  const testLine = (r: LoginTestResult): string =>
-    r.ok
-      ? [`Logged in (${r.status ?? '—'})`, r.token_found_in && `token in ${r.token_found_in}`, r.token_kind, r.length && `${r.length} chars`, r.jwt && `alg ${r.jwt.alg}`, r.jwt?.exp && `expires ${new Date(r.jwt.exp * 1000).toISOString()}`]
+  function expIso(exp: number | null | undefined): string | false {
+    if (typeof exp !== 'number' || !Number.isFinite(exp)) return false;
+    const dt = new Date(exp * 1000);
+    return Number.isNaN(dt.getTime()) ? false : `expires ${dt.toISOString()}`;
+  }
+  function testLine(r: LoginTestResult): string {
+    return r.ok
+      ? [`Logged in (${r.status ?? '—'})`, r.token_found_in && `token in ${r.token_found_in}`, r.token_kind, r.length && `${r.length} chars`, r.jwt && `alg ${r.jwt.alg}`, expIso(r.jwt?.exp)]
           .filter(Boolean).join(' · ')
       : `Login failed${r.status ? ` (${r.status})` : ''}${r.detail ? `: ${r.detail}` : ''}`;
+  }
 
   function start(): void {
     if (block) return;

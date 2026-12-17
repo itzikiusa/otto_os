@@ -33,13 +33,7 @@
   import { api, ApiError } from '../../lib/api/client';
   import { downloadText } from '../../lib/components/exporters';
   import { qs } from '../../lib/api/design';
-  import type {
-    DesignLearnedEdit,
-    DesignLearnedResp,
-    DesignLearnedRule,
-    DesignSignal,
-    Memory,
-  } from '../../lib/api/types';
+  import type { DesignLearnedEdit, DesignLearnedResp, DesignLearnedRule, DesignSignal, Memory } from '../../lib/api/types';
   import { signalSummary, signalTone, type LearnedTab } from './model';
   import { library } from './library.svelte';
   import { extractRules, getLearned, listDesignMemories, setLearningMode } from './assist/api';
@@ -54,15 +48,10 @@
   } from './assist/model';
   import { approveRule, rejectRule, rollbackRule } from './assist/ruleActions';
   import {
-    LEARNED_PAGES as PAGES,
-    LEARNED_TABS as TABS,
-    SIGNAL_KINDS as KINDS,
-    filterMemories,
-    resolveLearnedSelection,
-    signalActorLabel,
-    signalWhenLabel,
-    type SignalKindFilter,
+    LEARNED_PAGES as PAGES, LEARNED_TABS as TABS, SIGNAL_KINDS as KINDS,
+    filterMemories, learnedFullTime, resolveLearnedSelection, signalActorLabel, signalWhenLabel, type SignalKindFilter,
   } from './learnedHelpers';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import EvidencePane from './assist/EvidencePane.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
 
@@ -77,7 +66,7 @@
   const canEdit = $derived(auth.can('design', 'edit'));
 
   // ── Learned rules (sequence-guarded) ──────────────────────────────────────
-  let learned = $state<DesignLearnedResp | null>(null);
+  let learned = $state.raw<DesignLearnedResp | null>(null);
   let phase = $state<'loading' | 'ready' | 'error'>('loading');
   let error = $state<string | null>(null);
   let seq = 0;
@@ -102,8 +91,8 @@
   // ── Signals (server-filtered log + ID-targeted evidence lookup) ─────────
   const SIGNAL_PAGE = 100;
   let kind = $state<SignalKindFilter>('');
-  let signals = $state<DesignSignal[]>([]);
-  let evidenceSignals = $state<Record<string, DesignSignal>>({});
+  let signals = $state.raw<DesignSignal[]>([]);
+  let evidenceSignals = $state.raw<Record<string, DesignSignal>>({});
   let hasMoreSignals = $state(false);
   let signalsLoaded = $state(false);
   let sigLoading = $state(false);
@@ -117,7 +106,10 @@
     try {
       const s = await api.get<DesignSignal[]>(`/design/signals${qs({ workspace_id: w, kind: kind || undefined, limit: SIGNAL_PAGE, offset: append ? signals.length : 0 })}`);
       if (my !== sigSeq || wsId !== w) return;
-      signals = append ? [...signals, ...s.filter((x) => !signals.some((p) => p.id === x.id))] : s;
+      if (append) {
+        const seenIds = new Set(signals.map((p) => p.id));
+        signals = [...signals, ...s.filter((x) => !seenIds.has(x.id))];
+      } else signals = s;
       hasMoreSignals = s.length >= SIGNAL_PAGE;
       signalsLoaded = true;
       sigError = null;
@@ -135,7 +127,7 @@
   const shownSignals = $derived(signals);
 
   // ── Memory ────────────────────────────────────────────────────────────────
-  let memories = $state<Memory[] | null>(null);
+  let memories = $state.raw<Memory[] | null>(null);
   let memError = $state<string | null>(null);
   let memQ = $state('');
   let memSeq = 0;
@@ -160,6 +152,10 @@
     }
   }
   const shownMemories = $derived(filterMemories(memories, memQ));
+  const sigLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 50, overscan: 12, rowH: 36 });
+  const memLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 50, overscan: 12, rowH: 48 });
+  const sigWin = $derived(sigLw.range(shownSignals.length));
+  const memWin = $derived(memLw.range(shownMemories.length));
 
   $effect(() => {
     void wsId;
@@ -356,21 +352,23 @@
       <EmptyState variant="page" icon="bulb" title={kind ? `No “${signalKindLabel(kind)}” signals yet` : 'No signals yet'}
         body="Applying or rejecting variants, fixes you accept, edits after an agent draft, approvals and shipping are captured here as signals." />
     {:else}
-      <div class="table-wrap">
+      <div class="table-wrap" {@attach sigLw.attach}>
         <table data-testid="design-signals">
           <thead>
             <tr><th>When</th><th>Kind</th><th>Signal</th><th>Design</th><th>By</th></tr>
           </thead>
           <tbody>
-            {#each shownSignals as s (s.id)}
+            {#if sigWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="5" style:height="{sigWin.top}px"></td></tr>{/if}
+            {#each shownSignals.slice(sigWin.start, sigWin.end) as s (s.id)}
               <tr>
-                <td class="when" title={new Date(s.created_at).toLocaleString()}>{whenLabel(s.created_at)} <span class="dim">· {rel(s.created_at)}</span></td>
+                <td class="when" title={learnedFullTime(s.created_at)}>{whenLabel(s.created_at)} <span class="dim">· {rel(s.created_at)}</span></td>
                 <td><span class="kind tone-{signalTone(s.kind)}">{signalKindLabel(s.kind)}</span></td>
                 <td class="sum">{sumOf(s)}</td>
                 <td class="art"><a href={`#/design/a/${encodeURIComponent(s.artifact_id)}`}>{titleOf(s.artifact_id)}</a></td>
                 <td class="by">{byLabel(s)}</td>
               </tr>
             {/each}
+            {#if sigWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="5" style:height="{sigWin.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
       </div>
@@ -391,18 +389,20 @@
     {:else}
       <label class="search"><Icon name="search" size={13} />
         <input dir="auto" class="input" type="search" placeholder="Filter memories…" aria-label="Filter design memories" bind:value={memQ} /></label>
-      <div class="table-wrap">
+      <div class="table-wrap" {@attach memLw.attach}>
         <table>
           <thead><tr><th>Kind</th><th>Memory</th><th>Source</th><th>Created</th></tr></thead>
           <tbody>
-            {#each shownMemories as m (m.id)}
+            {#if memWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style:height="{memWin.top}px"></td></tr>{/if}
+            {#each shownMemories.slice(memWin.start, memWin.end) as m (m.id)}
               <tr>
                 <td><span class="kind">{m.kind}</span></td>
                 <td class="sum"><strong>{m.title}</strong>{#if m.body && m.body !== m.title}<div class="dim">{m.body}</div>{/if}</td>
                 <td class="dim">{m.source_kind}</td>
-                <td class="dim" title={new Date(m.created_at).toLocaleString()}>{rel(m.created_at)}</td>
+                <td class="dim" title={learnedFullTime(m.created_at)}>{rel(m.created_at)}</td>
               </tr>
             {/each}
+            {#if memWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style:height="{memWin.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
       </div>
@@ -766,11 +766,8 @@
     background: var(--surface);
     border-block-end: 1px solid var(--border);
   }
-  td {
-    padding: 6px 12px;
-    border-block-end: 1px solid var(--border);
-    white-space: nowrap;
-  }
+  td { padding: 6px 12px; border-block-end: 1px solid var(--border); white-space: nowrap; }
+  .tw-spacer td { padding: 0; border: 0; }
   tbody tr:last-child td {
     border-block-end: 0;
   }

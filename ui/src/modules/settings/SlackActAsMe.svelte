@@ -4,6 +4,7 @@
   // Agents use them through the `otto_slack_*` tools with as=user — posts stay
   // approval-gated every time; a personal agent only acts in the workspaces
   // its owner ticks on the agent (Autonomy → Can act as me in Slack).
+  import { onDestroy } from 'svelte';
   import { api } from '../../lib/api/client';
   import { announceShown } from '../../lib/announce.svelte';
   import type { SlackMeTeam, SlackMeTestResp } from '../../lib/api/types';
@@ -34,15 +35,23 @@
   let fToken = $state('');
   let sheetError = $state('');
 
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++loadSeq; });
+
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
     loading = true;
     loadError = '';
     try {
-      teams = await api.get<SlackMeTeam[]>('/integrations/slack/me');
+      const next = await api.get<SlackMeTeam[]>('/integrations/slack/me');
+      if (destroyed || seq !== loadSeq) return;
+      teams = next;
     } catch (e) {
+      if (destroyed || seq !== loadSeq) return;
       loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
   void load();
@@ -54,54 +63,60 @@
   }
 
   async function saveToken(): Promise<void> {
-    if (sheet === null) return;
+    if (sheet === null || busy !== null) return;
+    const targetSheet = sheet;
     const token = fToken.trim();
     busy = 'sheet';
     sheetError = '';
     try {
-      const t = sheet === ''
+      const t = targetSheet === ''
         ? await api.post<SlackMeTeam>('/integrations/slack/me', { token })
-        : await api.put<SlackMeTeam>(`/integrations/slack/me/${encodeURIComponent(sheet)}`, { token });
+        : await api.put<SlackMeTeam>(`/integrations/slack/me/${encodeURIComponent(targetSheet)}`, { token });
+      if (destroyed) return;
       toasts.success(`Connected ${t.team} as ${t.user}`);
       sheet = null;
       fToken = '';
       await load();
     } catch (e) {
-      sheetError = loadErrorText(e);
+      if (!destroyed) sheetError = loadErrorText(e);
     } finally {
-      busy = null;
+      if (!destroyed) busy = null;
     }
   }
 
   async function test(t: SlackMeTeam): Promise<void> {
+    if (busy !== null) return;
     busy = t.team_id;
     try {
       const r = await api.post<SlackMeTestResp>(`/integrations/slack/me/${encodeURIComponent(t.team_id)}/test`);
+      if (destroyed) return;
       if (r.ok && r.team) toasts.success(`Slack says: ${r.team.user} in ${r.team.team}`);
       else toasts.error(`Slack rejected the ${t.team} token`, r.error ?? '');
       await load();
     } catch (e) {
-      toasts.error(`Couldn’t test the ${t.team} token`, loadErrorText(e));
+      if (!destroyed) toasts.error(`Couldn’t test the ${t.team} token`, loadErrorText(e));
     } finally {
-      busy = null;
+      if (!destroyed) busy = null;
     }
   }
 
   async function remove(t: SlackMeTeam): Promise<void> {
+    if (busy !== null) return;
     const ok = await confirmer.ask(
       `Agents will no longer be able to read or post as you in ${t.team}. The token is deleted from the Keychain (revoke it in Slack too if you no longer need it).`,
       { title: `Disconnect ${t.team}?`, confirmLabel: 'Disconnect', danger: true },
     );
-    if (!ok) return;
+    if (!ok || destroyed || busy !== null) return;
     busy = t.team_id;
     try {
       await api.del(`/integrations/slack/me/${encodeURIComponent(t.team_id)}`);
+      if (destroyed) return;
       toasts.success(`Disconnected ${t.team}`);
       await load();
     } catch (e) {
-      toasts.error(`Couldn’t disconnect ${t.team}`, loadErrorText(e));
+      if (!destroyed) toasts.error(`Couldn’t disconnect ${t.team}`, loadErrorText(e));
     } finally {
-      busy = null;
+      if (!destroyed) busy = null;
     }
   }
 </script>

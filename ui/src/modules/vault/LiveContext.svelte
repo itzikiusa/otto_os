@@ -145,7 +145,7 @@
       matched.map(async (repo) => {
         const status = await cached(
           `git:status:${repo.id}`,
-          () => api.bg.get<RepoStatusResp>(`/repos/${repo.id}/status`),
+          () => api.bg.get<RepoStatusResp>(`/repos/${encodeURIComponent(repo.id)}/status`),
           STATUS_TTL_MS,
           signal,
         ).catch(() => null);
@@ -164,6 +164,7 @@
   let prLoading = $state<string | null>(null);
   async function loadPrs(h: RepoHit): Promise<void> {
     if (!h.repo.provider || prLoading) return;
+    const targetKey = key;
     prLoading = h.repo.id;
     try {
       const accs = await cached(
@@ -174,14 +175,14 @@
       if (accs && !accs.some((a) => a.provider === h.repo.provider)) return;
       const n = await cached(
         `git:prs:${h.repo.id}`,
-        () => api.bg.get<{ items: unknown[] }>(`/repos/${h.repo.id}/prs?state=open`).then((r) => r.items.length),
+        () => api.bg.get<{ items: unknown[] }>(`/repos/${encodeURIComponent(h.repo.id)}/prs?state=open`).then((r) => r.items.length),
         PRS_TTL_MS,
       );
       prCounts.set(h.repo.id, { at: Date.now(), n });
-      if (ctx) {
+      if (ctx && key === targetKey) {
         ctx = { ...ctx, repos: ctx.repos.map((r) => (r.repo.id === h.repo.id ? { ...r, prs: n } : r)) };
-        const prior = results.get(key);
-        if (prior) results.set(key, { at: prior.at, ctx });
+        const prior = results.get(targetKey);
+        if (prior) results.set(targetKey, { at: prior.at, ctx });
       }
     } catch {
       /* the chip stays clickable; the Pull requests button still works */
@@ -214,17 +215,17 @@
       source('Git', failed, () => repoHits(signal)),
       source('Connections', failed, async () =>
         hints.databases.length || hints.services.length
-          ? matchByName(nameHints, await cached(`conn:${wsId}`, () => api.bg.get<Connection[]>(`/workspaces/${wsId}/connections`), TTL_MS, signal), (c) => c.name)
+          ? matchByName(nameHints, await cached(`conn:${wsId}`, () => api.bg.get<Connection[]>(`/workspaces/${encodeURIComponent(wsId)}/connections`), TTL_MS, signal), (c) => c.name)
           : [],
       ),
       source('API collections', failed, async () =>
         hints.collections.length
-          ? matchByName(hints.collections, await cached(`coll:${wsId}`, () => api.bg.get<ApiCollection[]>(`/workspaces/${wsId}/api-client/collections`), TTL_MS, signal), (c) => c.name)
+          ? matchByName(hints.collections, await cached(`coll:${wsId}`, () => api.bg.get<ApiCollection[]>(`/workspaces/${encodeURIComponent(wsId)}/api-client/collections`), TTL_MS, signal), (c) => c.name)
           : [],
       ),
       source('Dashboards', failed, async () =>
         hints.dashboards.length || hints.services.length
-          ? matchByName([...hints.dashboards, ...hints.services], await cached(`dash:${wsId}`, () => api.bg.get<DbDashboard[]>(`/workspaces/${wsId}/db/dashboards`), TTL_MS, signal), (d) => d.name)
+          ? matchByName([...hints.dashboards, ...hints.services], await cached(`dash:${wsId}`, () => api.bg.get<DbDashboard[]>(`/workspaces/${encodeURIComponent(wsId)}/db/dashboards`), TTL_MS, signal), (d) => d.name)
           : [],
       ),
     ]);

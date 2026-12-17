@@ -3,7 +3,7 @@
   // connected Slack workspaces (Settings → Channels → Act as me in Slack) the
   // agent may act in as them — read DMs, search, post (always approval-gated),
   // mark unread. Default none. Only the owner can change it.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { api } from '../../lib/api/client';
   import type { PersonalAgentSlackGrant } from '../../lib/api/types';
   import { confirmOutward } from '../../lib/confirmOutward';
@@ -24,6 +24,9 @@
   let loadError = $state('');
   let saving = $state(false);
   let loadSeq = 0;
+  let saveSeq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++loadSeq; ++saveSeq; });
   const dirty = $derived(!!grant && [...picked].sort().join(',') !== [...grant.teams].sort().join(','));
   $effect(() => guardUnsaved(() => dirty, { what: 'this agent’s Slack permission' }));
 
@@ -36,19 +39,23 @@
     picked = [];
     try {
       const g = await api.get<Partial<PersonalAgentSlackGrant>>(`/personal-agents/${encodeURIComponent(id)}/slack-as-me`);
-      if (seq !== loadSeq || id !== agentId) return;
+      if (destroyed || seq !== loadSeq || id !== agentId) return;
       // An older daemon (or a partial reply) may omit the lists — never crash the panel.
       grant = { ...g, teams: g.teams ?? [], available: g.available ?? [], is_owner: g.is_owner ?? false } as PersonalAgentSlackGrant;
       picked = [...grant.teams];
     } catch (e) {
-      if (seq === loadSeq && id === agentId) loadError = loadErrorText(e);
+      if (!destroyed && seq === loadSeq && id === agentId) loadError = loadErrorText(e);
     } finally {
-      if (seq === loadSeq && id === agentId) loading = false;
+      if (!destroyed && seq === loadSeq && id === agentId) loading = false;
     }
   }
   $effect(() => {
     void agentId;
-    untrack(() => void load());
+    untrack(() => {
+      ++saveSeq;
+      saving = false;
+      void load();
+    });
   });
 
   function toggle(id: string, on: boolean): void {
@@ -58,6 +65,7 @@
   async function save(): Promise<void> {
     if (saving || !grant) return;
     const id = agentId;
+    const mySave = ++saveSeq;
     const nextTeams = [...picked];
     const added = nextTeams.filter((t) => !grant!.teams.includes(t));
     if (added.length > 0) {
@@ -73,19 +81,21 @@
         what: 'Read your Slack channels and DMs, search messages, mark messages unread, and post as you. Personal channel rules in MCP can allow posts without asking.',
         who: 'Actions appear under your own Slack identity in the workspace(s) above.',
       });
-      if (!ok || id !== agentId) return;
+      if (!ok || destroyed || mySave !== saveSeq || id !== agentId || saving) return;
     }
     saving = true;
     try {
       const updated = await api.put<PersonalAgentSlackGrant>(`/personal-agents/${encodeURIComponent(id)}/slack-as-me`, { teams: nextTeams });
-      if (id !== agentId) return;
+      if (destroyed || mySave !== saveSeq || id !== agentId) return;
+      ++loadSeq;
+      loading = false;
       grant = updated;
       picked = [...updated.teams];
       toasts.success(picked.length ? 'This agent can now act as you in Slack' : 'This agent can no longer act as you in Slack');
     } catch (e) {
-      if (id === agentId) toasts.error('Couldn’t save the Slack permission', loadErrorText(e));
+      if (!destroyed && mySave === saveSeq && id === agentId) toasts.error('Couldn’t save the Slack permission', loadErrorText(e));
     } finally {
-      if (id === agentId) saving = false;
+      if (!destroyed && mySave === saveSeq && id === agentId) saving = false;
     }
   }
 </script>

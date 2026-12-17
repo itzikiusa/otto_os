@@ -216,7 +216,8 @@ function isImportUnusedInDoc(lang: string, lines: readonly string[], line1: numb
   const names = importedNames(lang, lines[line1 - 1] ?? '');
   if (!names?.length || names.includes('*')) return false;
   const body = lines.filter((_l, i) => i !== line1 - 1 && !/^\s*(?:import|from\s+\S+\s+import|(?:pub\s+)?use)\s/.test(_l)).join('\n');
-  return !names.some((n) => new RegExp(`(?<![\\w$])${n.replace(/\$/g, '\\$')}(?![\\w$])`).test(body));
+  const bodyWords = new Set(body.match(/[\w$]+/g) ?? []);
+  return !names.some((n) => bodyWords.has(n));
 }
 
 /** The server or checker flags something unused on this line (gates the "Prefix with _" fixes). */
@@ -279,10 +280,11 @@ export function computeDeterministicQuickFixes(
       });
     }
     // Missing Java import for identifier on current line
+    const importedJavaPaths = new Set(impLines.map((im) => im.path));
     const words = curLine.match(/\b[A-Z][A-Za-z0-9_]*\b/g) ?? [];
     for (const w of new Set(symbol && /^[A-Z]/.test(symbol) ? [symbol, ...words] : words)) {
       const fqn = JAVA_STD_IMPORTS[w];
-      if (fqn && !new RegExp(`^\\s*import\\s+${fqn.replace(/\./g, '\\.')}\\s*;`, 'm').test(docText)) {
+      if (fqn && !importedJavaPaths.has(fqn)) {
         let insertLine = 1;
         for (let i = 0; i < Math.min(lines.length, 60); i++) {
           if (/^\s*package\s+/.test(lines[i])) insertLine = i + 2;
@@ -342,7 +344,7 @@ export function computeDeterministicQuickFixes(
     const pkgRefs = [...curLine.matchAll(/\b([a-z][a-z0-9_]*)\.[A-Z]\w*/g)].map((m) => m[1]);
     for (const pkg of new Set(pkgRefs)) {
       const imp = GO_STD_IMPORTS[pkg];
-      if (imp && !new RegExp(`"${imp.replace(/\//g, '\\/')}"`).test(docText)) {
+      if (imp && !docText.includes(`"${imp}"`)) {
         const impBlockIdx = lines.findIndex((l) => /^\s*import\s*\(\s*$/.test(l));
         if (impBlockIdx >= 0) {
           const insLn = impBlockIdx + 2;

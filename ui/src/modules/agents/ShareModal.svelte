@@ -52,7 +52,7 @@
   let qrCanvas: HTMLCanvasElement | null = $state(null);
 
   // ── existing-shares state ────────────────────────────────────────────────────
-  let shares = $state<ShareInfo[]>([]);
+  let shares = $state.raw<ShareInfo[]>([]);
   let sharesLoading = $state(false);
   const revokedIds = new Set<string>();
   /** Cause of the last failed list load; null = ok. A failed load must never read as "no shares". */

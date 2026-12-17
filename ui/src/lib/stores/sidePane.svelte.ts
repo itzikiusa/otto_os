@@ -79,7 +79,7 @@ class SidePaneStore {
   /** Bumped to rebuild the iframe (Retry). */
   generation = $state(0);
   /** The pane's own ⌘K commands, mirrored into the host palette. */
-  commands: RemoteCommand[] = $state([]);
+  commands: RemoteCommand[] = $state.raw([]);
 
   nativeState: PaneState | null = $state(null);
   nativeBusy = $state(false);

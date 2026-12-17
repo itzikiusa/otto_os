@@ -233,6 +233,7 @@ export function unifyModelCatalog(
       efforts: EffortLevel[];
     };
     const out: Array<{ kind: 'plain'; opt: ProviderModelOption } | Group> = [];
+    const familyByBase = new Map<string, Group>();
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
       const split = stripEmbeddedEffortTier(fam, item.id, item.label);
@@ -240,13 +241,11 @@ export function unifyModelCatalog(
         out.push({ kind: 'plain', opt: item });
         continue;
       }
-      const existing = out.find(
-        (g): g is Group => g.kind === 'family' && g.baseId === split.baseId,
-      );
+      const existing = familyByBase.get(split.baseId);
       if (existing) {
         if (!existing.efforts.includes(split.effort)) existing.efforts.push(split.effort);
       } else {
-        out.push({
+        const group: Group = {
           kind: 'family',
           baseId: split.baseId,
           firstFullId: item.id,
@@ -254,13 +253,16 @@ export function unifyModelCatalog(
           description: item.description,
           firstEffort: split.effort,
           efforts: [split.effort],
-        });
+        };
+        familyByBase.set(split.baseId, group);
+        out.push(group);
       }
     }
+    const effortRank = new Map<EffortLevel, number>(EFFORT_ORDER.map((e, i) => [e, i]));
     result = out.map((entry) => {
       if (entry.kind === 'plain') return entry.opt;
       const sorted = [...entry.efforts].sort(
-        (a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b),
+        (a, b) => (effortRank.get(a) ?? 99) - (effortRank.get(b) ?? 99),
       );
       const defaultEffort =
         entry.firstEffort !== 'low'

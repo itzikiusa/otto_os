@@ -86,7 +86,8 @@ export function buildFieldValue(ef: EditableField, draft: unknown): unknown {
       // fields require a full ISO-8601 string with offset — emit UTC.
       const raw = String(draft ?? '').trim();
       if (!raw) return null;
-      return new Date(raw).toISOString(); // e.g. "2024-01-15T10:00:00.000Z"
+      const dt = new Date(raw);
+      return Number.isNaN(dt.getTime()) ? null : dt.toISOString(); // e.g. "2024-01-15T10:00:00.000Z"
     }
     default:
       // unknown → raw string
@@ -203,16 +204,18 @@ export class JiraIssueEditor {
     this.transitionWorking = true;
     try {
       await issues.applyTransition(s.account_id, s.source_key, t.id);
+      if (!this.host.isCurrent(s)) return;
       // Available transitions depend on the status — refetch on next open, or
       // the menu (and its confirm's "from → to") offers the old status's moves.
       this.transitionsLoaded = false;
       toasts.info('Status updated');
       await this.host.reload();
+      if (!this.host.isCurrent(s)) return;
       await this.host.afterTransition?.();
     } catch (e) {
-      toastError('Couldn’t move the issue', e);
+      if (this.host.isCurrent(s)) toastError('Couldn’t move the issue', e);
     } finally {
-      this.transitionWorking = false;
+      if (this.host.isCurrent(s)) this.transitionWorking = false;
     }
   }
 
@@ -264,12 +267,13 @@ export class JiraIssueEditor {
     this.assigneeWorking = true;
     try {
       await issues.setAssignee(s.account_id, s.source_key, u ? u.account_id : '');
+      if (!this.host.isCurrent(s)) return;
       toasts.info('Assignee updated');
       await this.host.reload();
     } catch (e) {
-      toastError('Couldn’t assign', e);
+      if (this.host.isCurrent(s)) toastError('Couldn’t assign', e);
     } finally {
-      this.assigneeWorking = false;
+      if (this.host.isCurrent(s)) this.assigneeWorking = false;
     }
   }
 
@@ -314,8 +318,10 @@ export class JiraIssueEditor {
 
   /** Enter edit mode for a field, seeding the draft from its current value. */
   async beginEdit(ef: EditableField, currentRaw: string): Promise<void> {
+    const s = this.host.issue();
+    if (!s) return;
     await this.ensureEditmeta();
-    if (!this.editableFor(ef.key)) return; // not actually editable — stay read-only
+    if (!this.host.isCurrent(s) || !this.editableFor(ef.key)) return; // not actually editable — stay read-only
     if (ef.schema_type === 'array') {
       if (ef.items === 'string') {
         // labels / free-text array: comma text
@@ -330,6 +336,7 @@ export class JiraIssueEditor {
       this.fieldDraft = ef.allowed_values.find((o) => o.label === currentRaw)?.id ?? '';
     } else if (ef.schema_type === 'user') {
       await this.loadAssignables();
+      if (!this.host.isCurrent(s)) return;
       this.fieldDraft = '';
     } else if (ef.schema_type === 'datetime') {
       // Seed the datetime-local input ("YYYY-MM-DDTHH:mm", local time) from an
@@ -339,7 +346,7 @@ export class JiraIssueEditor {
         const d = new Date(currentRaw);
         if (!Number.isNaN(d.getTime())) {
           const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
-          this.fieldDraft = local.toISOString().slice(0, 16);
+          this.fieldDraft = Number.isNaN(local.getTime()) ? '' : local.toISOString().slice(0, 16);
         }
       }
     } else {

@@ -269,6 +269,13 @@
   let sendDelay = $state(0);
   let sendGroup = $state('');
   let sendDedup = $state('');
+  const SQS_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const SQS_INT_FMT = new Intl.NumberFormat();
+  function fmtSqsTs(raw: string | undefined): string {
+    if (!raw) return '';
+    const d = new Date(Number(raw));
+    return Number.isNaN(d.getTime()) ? '' : SQS_TIME_FMT.format(d);
+  }
   let sendAttrs = $state<{ k: string; v: string }[]>([]);
   let sending = $state(false);
   const SQS_MAX_BYTES = 262_144; // 256 KiB SQS message payload limit
@@ -500,7 +507,6 @@
             {:else}
               <ul class="msgs">
                 {#each messages as m (m.message_id)}
-                  {@const parsed = parsedBody(m)}
                   {@const open = openMsg === m.message_id}
                   <li class="msg">
                     <div class="msg-head">
@@ -508,7 +514,7 @@
                         <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
                         <span class="mono mid">{m.message_id}</span>
                       </button>
-                      <span class="dim mono">{m.attributes.SentTimestamp ? new Date(Number(m.attributes.SentTimestamp)).toLocaleString() : ''}</span>
+                      <span class="dim mono">{fmtSqsTs(m.attributes.SentTimestamp)}</span>
                       {#if m.attributes.ApproximateReceiveCount}<Badge title="Approximate receive count" label={`Received ${m.attributes.ApproximateReceiveCount}×`} />{/if}
                       {#if ws.current}
                         <button class="icon-btn" onclick={() => selected && (agentPacket = buildSqsMessagePacket({ account: account.name, environment: account.environment, region: rq || account.region, queueName: selected.name, queueUrl: selected.url, message: m }))} title="Send message to a running agent (scrubbed preview)" aria-label="Send message to agent"><Icon name="send" size={12} /></button>
@@ -521,6 +527,7 @@
                     {#if !open}
                       <pre dir="ltr" class="msg-preview">{m.body.slice(0, 200)}{m.body.length > 200 ? '…' : ''}</pre>
                     {:else}
+                      {@const parsed = parsedBody(m)}
                       {#if parsed !== undefined}
                         <div dir="ltr" class="msg-body mono"><JsonTree value={parsed} /></div>
                       {:else}
@@ -539,7 +546,7 @@
               <label class="field">
                 <span class="field-head">
                   <span>Body</span>
-                  <span class="mono bytes" class:over={bodyTooBig}>{sendBytes.toLocaleString()} / 262,144 B</span>
+                  <span class="mono bytes" class:over={bodyTooBig}>{SQS_INT_FMT.format(sendBytes)} / 262,144 B</span>
                 </span>
                 <textarea dir="ltr" bind:value={sendBody} rows={8} placeholder={'{"event": "…"}'} spellcheck="false" aria-invalid={bodyTooBig}></textarea>
                 {#if bodyTooBig}<span class="err">SQS messages cannot exceed 256 KiB (262,144 UTF-8 bytes).</span>{/if}

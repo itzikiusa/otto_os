@@ -51,7 +51,7 @@ export function judgeChoices(id: string): string[] {
  *  seats, beside the three most recent — sideBySideIds). */
 export async function synthesizeWith(id: string, provider: RuntimeProviderOrSlug): Promise<void> {
   try {
-    const judge = await api.post<RuntimeSession>(`/runtime-sessions/${id}/council/synthesize`, { provider });
+    const judge = await api.post<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(id)}/council/synthesize`, { provider });
     runtimeThreads.put(judge);
     const c = membersOf(id);
     threads.openGroup(sideBySideIds(c?.seats ?? [], judge));

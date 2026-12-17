@@ -1,6 +1,19 @@
 <script lang="ts" module>
   // Scope unsent WebSocket message drafts per workspace+tab so switching
   // streaming tabs never leaks a message onto a different server (UX #67).
+  const STREAM_FULL_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  function formatFullTime(t: number): string {
+    if (!Number.isFinite(t)) return '';
+    const d = new Date(t);
+    return Number.isNaN(d.getTime()) ? '' : STREAM_FULL_FMT.format(d);
+  }
   const MAX_WS_DRAFTS = 64;
   const wsDraftByTab = new Map<string, string>();
   function setWsDraft(key: string, value: string): void {
@@ -225,7 +238,7 @@
       >
         {#snippet row(it)}
           <div class="stream-item {it.kind} {it.dir ?? ''}">
-            <span class="si-time" title={new Date(it.t).toLocaleString()}>{formatTime(it.t)}</span>
+            <span class="si-time" title={formatFullTime(it.t)}>{formatTime(it.t)}</span>
             <span class="si-tag">
               {#if it.kind === 'event'}{it.event || 'event'}
               {:else if it.kind === 'message'}{it.dir === 'out' ? 'Sent' : 'Received'}

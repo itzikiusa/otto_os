@@ -47,7 +47,12 @@
   const touch = (inv: Investigation, patch: Partial<Investigation>) => commit({ ...inv, ...patch, updatedAt: Date.now() });
 
   // --- new investigation ----------------------------------------------------
-  const localInput = (t: number) => { const d = new Date(t - new Date(t).getTimezoneOffset() * 60_000); return d.toISOString().slice(0, 16); };
+  function localInput(t: number): string {
+    const base = new Date(t);
+    if (Number.isNaN(base.getTime())) return '';
+    const d = new Date(t - base.getTimezoneOffset() * 60_000);
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 16);
+  }
   let nq = $state('');
   let nenv = $state<Env>('staging');
   let nfrom = $state(localInput(Date.now() - 24 * 3600_000));

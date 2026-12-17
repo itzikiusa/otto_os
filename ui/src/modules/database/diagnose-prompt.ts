@@ -217,15 +217,24 @@ export interface DiagnoseThreadRow {
  *  daemon that ignores the list filter returns every thread, so the match is
  *  checked here too. */
 export function pickDiagnoseThread(rows: readonly DiagnoseThreadRow[], connId: string): DiagnoseThreadRow | null {
-  const mine = rows.filter((r) => {
+  let best: DiagnoseThreadRow | null = null;
+  let bestClosed = 2;
+  let bestTs = -Infinity;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
     const m = rec(r.meta);
     const source = str(m.source) || str(r.source);
     const origin = rec(m.origin ?? r.origin);
-    return source === DIAGNOSE_SOURCE && str(origin.id) === connId;
-  });
-  const closed = (r: DiagnoseThreadRow) => (r.status === 'closed' ? 1 : 0);
-  mine.sort((a, b) => closed(a) - closed(b) || Date.parse(b.last_active_at) - Date.parse(a.last_active_at));
-  return mine[0] ?? null;
+    if (source !== DIAGNOSE_SOURCE || str(origin.id) !== connId) continue;
+    const closed = r.status === 'closed' ? 1 : 0;
+    const ts = Date.parse(r.last_active_at);
+    if (!best || closed < bestClosed || (closed === bestClosed && ts > bestTs)) {
+      best = r;
+      bestClosed = closed;
+      bestTs = ts;
+    }
+  }
+  return best;
 }
 
 /** A Test response (or a DB connect error) → the probe the prompt carries. */

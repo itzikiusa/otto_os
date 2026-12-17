@@ -504,7 +504,7 @@
       return;
     }
     try {
-      await api.get(`/sessions/${sessionId}`);
+      await api.get(`/sessions/${encodeURIComponent(sessionId)}`);
     } catch {
       toasts.error('Couldn’t open the agent session', 'This agent session no longer exists (cleaned up by retention).');
       return;
