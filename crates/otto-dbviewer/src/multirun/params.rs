@@ -491,9 +491,32 @@ pub(crate) fn quote_escaped_single_pass(
 }
 
 /// First `max` chars of `s` (for error messages), with an ellipsis when cut.
+/// Streams whitespace-collapsed tokens and stops after `max` chars (`O(max)`
+/// instead of collapsing an entire multi-MB script).
 pub(crate) fn clip(s: &str, max: usize) -> String {
-    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    otto_core::text::clip_chars(&flat, max)
+    let mut out = String::with_capacity(max.min(256) + 4);
+    let mut chars = 0usize;
+    let mut first_word = true;
+    for word in s.split_whitespace() {
+        if !first_word {
+            if chars == max {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        first_word = false;
+        for ch in word.chars() {
+            if chars == max {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+    }
+    out
 }
 
 /// A valid placeholder name (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -692,5 +715,13 @@ mod tests {
             render_value("p", sample, VarType::String, true, Engine::Redis).unwrap(),
             format!("\"{}\"", sample.replace('\\', "\\\\").replace('"', "\\\""))
         );
+    }
+
+    #[test]
+    fn perf_guard_multirun_clip_exact_clip_chars_parity() {
+        assert_eq!(clip("  ab  cd  ef  ", 4), "ab c…");
+        assert_eq!(clip("abcd", 4), "abcd");
+        assert_eq!(clip("abc", 0), "…");
+        assert_eq!(clip("   \t\n ", 0), "");
     }
 }

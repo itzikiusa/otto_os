@@ -107,13 +107,32 @@ impl Drop for Busy<'_> {
 
 /// The wake log's name for a request: its statement on one line, cut to 100
 /// characters (enough to tell the usage summary from a budget gate or the
-/// flusher's insert, never a whole query).
+/// flusher's insert, never a whole query). Streams up to 100 chars (`O(100)`).
 fn wake_cause(what: &str) -> String {
-    let line = what.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(100) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line,
+    const MAX: usize = 100;
+    let mut out = String::with_capacity(MAX + 4);
+    let mut chars = 0usize;
+    let mut first_word = true;
+    for word in what.split_whitespace() {
+        if !first_word {
+            if chars == MAX {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        first_word = false;
+        for ch in word.chars() {
+            if chars == MAX {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
     }
+    out
 }
 
 /// An explicit lifetime lease for a sibling service using the HTTP endpoint.

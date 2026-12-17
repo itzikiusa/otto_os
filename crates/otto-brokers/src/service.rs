@@ -1238,10 +1238,11 @@ impl BrokersService {
             .offsets
             .iter()
             .filter(|o| topic_filter.as_deref().is_none_or(|f| o.topic == f))
-            .map(|o| o.lag)
-            .sum();
-        let total_lag_after: i64 =
-            (total_lag_before - partitions.iter().map(|p| p.lag_delta).sum::<i64>()).max(0);
+            .fold(0i64, |acc, o| acc.saturating_add(o.lag));
+        let total_lag_delta: i64 = partitions
+            .iter()
+            .fold(0i64, |acc, p| acc.saturating_add(p.lag_delta));
+        let total_lag_after: i64 = total_lag_before.saturating_sub(total_lag_delta).max(0);
 
         Ok(DryRunResp {
             warning: reset_blocked_reason(group, &detail.state),

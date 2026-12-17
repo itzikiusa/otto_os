@@ -760,7 +760,11 @@ pub async fn run_cycle(
 /// phase, limits — `pod_age_seconds` is derivable and never written)?
 fn status_changed(p: &PodSnap, old: Option<&PodSnap>) -> bool {
     let Some(o) = old else { return true };
-    let restarts = |x: &PodSnap| x.containers.values().map(|c| c.restarts).sum::<i64>();
+    let restarts = |x: &PodSnap| {
+        x.containers
+            .values()
+            .fold(0i64, |acc, c| acc.saturating_add(c.restarts))
+    };
     p.uid != o.uid
         || restarts(p) != restarts(o)
         || p.ready != o.ready

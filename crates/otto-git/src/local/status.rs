@@ -136,7 +136,7 @@ impl LocalGit {
         let cfg = tokio::fs::read_to_string(gd.join("config"))
             .await
             .unwrap_or_default();
-        if cfg.to_ascii_lowercase().contains("fsmonitor") {
+        if crate::http::collaborators_routes::contains_ascii_ci_lower(&cfg, b"fsmonitor") {
             return (untracked_cache, false);
         }
         static BUILTIN: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();

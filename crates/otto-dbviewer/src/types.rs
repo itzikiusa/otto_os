@@ -1044,13 +1044,31 @@ pub fn label_batch_entry(result: &mut QueryResult, statement: &str) {
 /// single spaces and appends `…` (keeping the whole string ≤80 chars) when clipped.
 pub fn statement_preview(statement: &str) -> String {
     const MAX: usize = 80;
-    let collapsed = statement.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() > MAX {
-        let kept: String = collapsed.chars().take(MAX - 1).collect();
-        format!("{kept}…")
-    } else {
-        collapsed
+    let mut out = String::with_capacity(MAX + 4);
+    let mut chars = 0usize;
+    let mut first_word = true;
+    for word in statement.split_whitespace() {
+        if !first_word {
+            if chars == MAX {
+                out.pop();
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        first_word = false;
+        for ch in word.chars() {
+            if chars == MAX {
+                out.pop();
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
     }
+    out
 }
 
 // --- Autocomplete -----------------------------------------------------------
@@ -3253,5 +3271,33 @@ mod tests {
             baseline,
             "transient ClickHouse session params must not invalidate cache_key"
         );
+    }
+
+    #[test]
+    fn perf_guard_statement_preview_bounded_streaming_parity() {
+        assert_eq!(
+            statement_preview("  SELECT\n\t1  FROM   t  "),
+            "SELECT 1 FROM t"
+        );
+        // Exact 80-char boundary (no ellipsis)
+        let exact_80 = format!("{} a", "x".repeat(78));
+        assert_eq!(statement_preview(&exact_80), exact_80);
+        // 81 chars across space boundary -> 79 chars + ellipsis
+        let over_80_space = format!("{} a", "x".repeat(79));
+        assert_eq!(
+            statement_preview(&over_80_space),
+            format!("{}…", "x".repeat(79))
+        );
+        // 82 chars where first word is 80 chars -> 79 chars + ellipsis
+        let over_80_word = format!("{} a", "x".repeat(80));
+        assert_eq!(
+            statement_preview(&over_80_word),
+            format!("{}…", "x".repeat(79))
+        );
+        // 1 MiB bulk statement stops in O(80)
+        let huge = format!("INSERT INTO t VALUES {}", "(1,2,3),".repeat(130_000));
+        let preview = statement_preview(&huge);
+        assert_eq!(preview.chars().count(), 80);
+        assert!(preview.ends_with('…'));
     }
 }

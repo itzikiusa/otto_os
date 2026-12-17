@@ -178,6 +178,7 @@ fn read_table_macos() -> Vec<Row> {
 async fn read_table_ps() -> Vec<Row> {
     let mut ps = tokio::process::Command::new("ps");
     ps.args(["-A", "-o", "pid=,ppid=,pgid=,lstart="])
+        .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     match tokio::time::timeout(Duration::from_secs(5), ps.output()).await {
         Ok(Ok(o)) if o.status.success() => parse(&String::from_utf8_lossy(&o.stdout)),

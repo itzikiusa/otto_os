@@ -1560,13 +1560,14 @@ pub fn parse_pod_metrics(list: &Value) -> Vec<PodMetrics> {
         .iter()
         .map(|m| {
             // Preserve sub-millicore sidecars until the pod total is rounded.
-            let mut cpu_total = 0.0;
+            let mut cpu_total = 0.0_f64;
             let containers: Vec<ContainerMetrics> = arr(m, "/containers")
                 .iter()
                 .map(|c| {
                     let cpu = s(c, "/usage/cpu")
                         .and_then(cpu_millicores)
-                        .unwrap_or_default();
+                        .filter(|v| v.is_finite() && *v >= 0.0 && *v < i64::MAX as f64)
+                        .unwrap_or(0.0);
                     cpu_total += cpu;
                     ContainerMetrics {
                         name: s(c, "/name").unwrap_or("").to_string(),
@@ -1575,11 +1576,19 @@ pub fn parse_pod_metrics(list: &Value) -> Vec<PodMetrics> {
                     }
                 })
                 .collect();
+            let pod_cpu =
+                if cpu_total.is_finite() && cpu_total >= 0.0 && cpu_total < i64::MAX as f64 {
+                    cpu_total.round() as i64
+                } else {
+                    i64::MAX
+                };
             PodMetrics {
                 name: s(m, "/metadata/name").unwrap_or("").to_string(),
                 namespace: s(m, "/metadata/namespace").unwrap_or("").to_string(),
-                cpu_millicores: cpu_total.round() as i64,
-                mem_bytes: containers.iter().map(|c| c.mem_bytes).sum(),
+                cpu_millicores: pod_cpu,
+                mem_bytes: containers
+                    .iter()
+                    .fold(0i64, |acc, c| acc.saturating_add(c.mem_bytes)),
                 containers,
             }
         })
@@ -3757,5 +3766,23 @@ mod tests {
         assert_eq!(parse_mem_bytes("-1Gi"), None);
         assert_eq!(parse_mem_bytes("NaN"), None);
         assert_eq!(parse_mem_bytes("100Ei"), None);
+    }
+
+    #[test]
+    fn parse_pod_metrics_guards_bad_cpu_and_saturates_mem_sum() {
+        let list = json!({
+            "items": [{
+                "metadata": {"name": "p1", "namespace": "default"},
+                "containers": [
+                    {"name": "c1", "usage": {"cpu": "-500m", "memory": "7Ei"}},
+                    {"name": "c2", "usage": {"cpu": "NaN", "memory": "7Ei"}},
+                    {"name": "c3", "usage": {"cpu": "250m", "memory": "1Mi"}}
+                ]
+            }]
+        });
+        let pods = parse_pod_metrics(&list);
+        assert_eq!(pods.len(), 1);
+        assert_eq!(pods[0].cpu_millicores, 250);
+        assert_eq!(pods[0].mem_bytes, i64::MAX);
     }
 }

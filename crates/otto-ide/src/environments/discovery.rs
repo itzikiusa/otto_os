@@ -946,7 +946,7 @@ fn discover_dotnet(
                 cwd.clone(),
                 Some(rel.clone()),
             ));
-            if xml.to_ascii_lowercase().contains("microsoft.net.sdk.web") {
+            if crate::scratches::contains_ascii_ci_lower(&xml, b"microsoft.net.sdk.web") {
                 out.push(make_auto_config(
                     root_badge,
                     IdeRunnerKind::DotnetRun,

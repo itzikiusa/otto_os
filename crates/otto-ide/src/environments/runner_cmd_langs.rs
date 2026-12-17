@@ -372,7 +372,7 @@ pub(super) fn build_maven_cmd(
     if cfg.coverage
         && pom
             .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("jacoco"))
+            .is_some_and(|s| crate::scratches::contains_ascii_ci_lower(s, b"jacoco"))
     {
         if !args.iter().any(|a| a.starts_with("-Djacoco.skip=")) {
             args.push("-Djacoco.skip=false".into());
@@ -436,9 +436,9 @@ pub(super) fn build_gradle_cmd(
     args.extend(build_flags);
     if cfg.coverage {
         let has_jacoco = read_local_manifest_head(target_kind, cwd, "build.gradle")
-            .is_some_and(|s| s.to_ascii_lowercase().contains("jacoco"))
+            .is_some_and(|s| crate::scratches::contains_ascii_ci_lower(&s, b"jacoco"))
             || read_local_manifest_head(target_kind, cwd, "build.gradle.kts")
-                .is_some_and(|s| s.to_ascii_lowercase().contains("jacoco"));
+                .is_some_and(|s| crate::scratches::contains_ascii_ci_lower(&s, b"jacoco"));
         if has_jacoco && !args.iter().any(|a| a == "jacocoTestReport") {
             args.push("jacocoTestReport".into());
         }

@@ -1043,7 +1043,7 @@ async fn execute_agent(
     // Pre-trust so the session doesn't stall on the "trust this folder?" prompt.
     otto_sessions::trust::ensure_trusted(&task.provider, &cwd);
 
-    let max_attempts = (1 + task.max_retries).clamp(1, 6) as u32;
+    let max_attempts = max_attempts_for_retries(task.max_retries);
     let captured_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let attempts = Arc::new(std::sync::atomic::AtomicI64::new(0));
 
@@ -1923,6 +1923,10 @@ async fn gc_old_worktrees(
     }
 }
 
+fn max_attempts_for_retries(max_retries: i64) -> u32 {
+    max_retries.saturating_add(1).clamp(1, 6) as u32
+}
+
 fn short(id: &str) -> &str {
     let mut end = id.len().min(8);
     while end > 0 && !id.is_char_boundary(end) {
@@ -2556,6 +2560,9 @@ mod tests {
         assert_eq!(short("abc"), "abc");
         assert_eq!(short("1234567😀rest"), "1234567");
         assert_eq!(short("ééééé"), "éééé");
+        assert_eq!(max_attempts_for_retries(i64::MAX), 6);
+        assert_eq!(max_attempts_for_retries(i64::MIN), 1);
+        assert_eq!(max_attempts_for_retries(2), 3);
     }
 
     #[test]

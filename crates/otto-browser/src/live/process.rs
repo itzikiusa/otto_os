@@ -647,7 +647,7 @@ impl ChromeProcess {
     fn on_download_progress(&self, p: &Value) {
         let guid = p["guid"].as_str().unwrap_or("").to_string();
         let state = p["state"].as_str().unwrap_or("");
-        let received = p["receivedBytes"].as_f64().unwrap_or(0.0).max(0.0) as u64;
+        let received = parse_received_bytes(&p["receivedBytes"]);
         match state {
             "inProgress" if received > MAX_DOWNLOAD_BYTES => {
                 let info = self.downloads.lock().ok().and_then(|mut d| d.remove(&guid));
@@ -897,6 +897,20 @@ impl ChromeProcess {
     }
 }
 
+fn parse_received_bytes(v: &Value) -> u64 {
+    v.as_u64()
+        .or_else(|| {
+            v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| {
+                if f >= u64::MAX as f64 {
+                    u64::MAX
+                } else {
+                    f as u64
+                }
+            })
+        })
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,7 +1012,17 @@ mod tests {
         assert_eq!(reply["method"], "Fetch.failRequest");
         assert_eq!(reply["params"]["requestId"], "overflow");
     }
+
+    #[test]
+    fn parse_received_bytes_handles_negative_and_overflow_floats() {
+        assert_eq!(parse_received_bytes(&json!(1024)), 1024);
+        assert_eq!(parse_received_bytes(&json!(2048.0)), 2048);
+        assert_eq!(parse_received_bytes(&json!(-50.0)), 0);
+        assert_eq!(parse_received_bytes(&json!(1e30)), u64::MAX);
+        assert_eq!(parse_received_bytes(&Value::Null), 0);
+    }
 }
+
 #[cfg(test)]
 #[path = "process_burst_tests.rs"]
 pub(crate) mod burst_tests;

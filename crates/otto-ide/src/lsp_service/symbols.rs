@@ -175,8 +175,13 @@ fn match_rust_symbol(trimmed: &str) -> Option<(String, String, Option<String>, b
         .get_or_init(|| Regex::new(r"^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+([^{]+?)\s*\{").unwrap())
         .captures(trimmed)
     {
-        let target = cap[1].split_whitespace().collect::<Vec<_>>().join(" ");
-        return Some((format!("impl {target}"), "impl".into(), None, true));
+        let mut target = String::with_capacity(cap[1].len() + 5);
+        target.push_str("impl");
+        for w in cap[1].split_whitespace() {
+            target.push(' ');
+            target.push_str(w);
+        }
+        return Some((target, "impl".into(), None, true));
     }
     if let Some(cap) = RE_FN
         .get_or_init(|| {
