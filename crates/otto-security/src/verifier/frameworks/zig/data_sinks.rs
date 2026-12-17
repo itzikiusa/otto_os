@@ -30,6 +30,17 @@ pub(super) fn match_data_sink(
             Sel::Index(2),
             true,
         ),
+        "searchRaw" | "rawQuery"
+            if lower == "es" || lower.ends_with(".es") || lower.contains("elastic") =>
+        {
+            mk(
+                "CWE-943",
+                NOSQL,
+                "Tainted query text reaches zig-elasticsearch raw search.",
+                Sel::SqlArg,
+                true,
+            )
+        }
         "executeSql" | "execRaw" | "rawSql" | "rawQuery" => mk(
             "CWE-89",
             SQL,
@@ -44,13 +55,21 @@ pub(super) fn match_data_sink(
             Sel::SqlArg,
             true,
         ),
-        // C database driver bindings wrapped in Zig: zig-libpq, zig-mysql, zig-odbc, zduckdb.
-        "PQexec" | "PQexecParams" | "mysql_query" | "mysql_real_query" | "SQLExecDirect"
-        | "SQLPrepare" | "duckdb_query" => mk(
+        // C database driver bindings wrapped in Zig: zig-sqlite3, zig-libpq, zig-mysql, zig-odbc, zduckdb.
+        "sqlite3_exec" | "sqlite3_prepare_v2" | "sqlite3_prepare_v3" | "PQexec"
+        | "PQexecParams" | "mysql_query" | "mysql_real_query" | "SQLExecDirect" | "SQLPrepare"
+        | "duckdb_query" => mk(
             "CWE-89",
             SQL,
             "Tainted SQL reaches C database driver binding (bound parameters are safe).",
             Sel::Index(1),
+            true,
+        ),
+        "cass_statement_new" => mk(
+            "CWE-89",
+            SQL,
+            "Tainted CQL query reaches zig-cassandra cass_statement_new.",
+            Sel::Index(0),
             true,
         ),
         "PQprepare" => mk(
@@ -80,11 +99,18 @@ pub(super) fn match_data_sink(
                 true,
             )
         }
-        // GraphQL execution (`graphql.execute` / `schema.execute`).
+        // GraphQL / Neo4j NoSQL & query execution.
         "execute" if lower.contains("graphql") || lower.contains("schema") => mk(
             "CWE-943",
             NOSQL,
             "Tainted query text reaches zig-graphql execute.",
+            Sel::SqlArg,
+            true,
+        ),
+        "runCypher" | "executeQuery" if lower.contains("neo4j") => mk(
+            "CWE-943",
+            NOSQL,
+            "Tainted Cypher query reaches zig-neo4j.",
             Sel::SqlArg,
             true,
         ),
@@ -145,7 +171,14 @@ pub(super) fn match_data_sink(
             Sel::Range(1, 4),
             true,
         ),
-        // zig-xml & zig-libxml2 (XXE + XPath injection).
+        // zig-xml, zig-libxml2 & zig-libexpat (XXE + XPath injection).
+        "XML_SetExternalEntityRefHandler" => mk(
+            "CWE-611",
+            "otto.verifier.zig.xxe",
+            "zig-libexpat enables external entity reference handler.",
+            Sel::Unconditional,
+            true,
+        ),
         "xmlReadMemory" | "xmlReadFile"
             if site
                 .args

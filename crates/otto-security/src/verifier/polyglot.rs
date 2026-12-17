@@ -70,9 +70,12 @@ impl PolyLang {
             Self::Go => frameworks::go::might_contain_go_sink(src),
             Self::JavaScript | Self::TypeScript | Self::Tsx => {
                 frameworks::js_ts::might_contain_jsts_sink(src)
+                    || (src_hints_svelte(src) && frameworks::svelte::might_contain_svelte_sink(src))
             }
             Self::Svelte => {
-                src.contains("{@html") || frameworks::js_ts::might_contain_jsts_sink(src)
+                src.contains("{@html")
+                    || frameworks::svelte::might_contain_svelte_sink(src)
+                    || frameworks::js_ts::might_contain_jsts_sink(src)
             }
             Self::Rust => frameworks::rust::might_contain_rust_sink(src),
             Self::CSharp => frameworks::csharp::might_contain_cs_sink(src),
@@ -213,6 +216,7 @@ fn analyze_svelte_source(
     let mut script_clean_vars: HashSet<String> = HashSet::new();
     let mut script_imported_vars: HashSet<String> = HashSet::new();
     let mut script_file_ctx = FileContext::default();
+    let mut script_line_ranges: Vec<(u64, u64)> = Vec::new();
 
     // Extract `<script ...>...</script>` sections and evaluate them with the TS verifier.
     let mut search_from = 0usize;
@@ -271,55 +275,96 @@ fn analyze_svelte_source(
                     }
                 }
             }
-            let block_ctx =
-                collect_file_context(PolyLang::TypeScript, script_src, tree.root_node());
+            let block_ctx = collect_file_context(PolyLang::Svelte, script_src, tree.root_node());
             script_file_ctx
                 .defined_fns
                 .extend(block_ctx.defined_fns.iter().cloned());
             script_file_ctx
                 .imports
                 .extend(block_ctx.imports.iter().cloned());
-            let mut ev =
-                PolyEvaluator::new(PolyLang::TypeScript, script_src, line_offset, &block_ctx);
+            script_file_ctx.has_svelte_imports = true;
+
+            let mut ev = PolyEvaluator::new(PolyLang::Svelte, script_src, line_offset, &block_ctx);
             let mut env = Env::default();
             let _ = ev.exec_stmt(tree.root_node(), &mut env);
-            if !ev.analysis.incomplete {
-                for (k, v) in &env.vars {
-                    if const_names.contains(k) && v.is_provably_safe_for(CWE_MASK_XSS) {
-                        if matches!(v, AbstractValue::Sanitized(_) | AbstractValue::SafeFor(_)) {
-                            script_sanitized_vars.insert(k.clone());
-                        } else {
-                            script_clean_vars.insert(k.clone());
-                        }
-                    } else if v.is_tainted_for(CWE_MASK_XSS) {
-                        script_tainted_vars.insert(k.clone());
+
+            // Seed `<script>` functions with immutable top-level `const` bindings (never mutable
+            // `let`/`var`, except propagating `Tainted` for recall) so handlers inside `<script>`
+            // see top-level sources/sanitized constants.
+            let mut fn_seed_env = Env::default();
+            for (k, v) in &env.vars {
+                if const_names.contains(k) && v.is_provably_safe_for(CWE_MASK_XSS) {
+                    if matches!(v, AbstractValue::Sanitized(_) | AbstractValue::SafeFor(_)) {
+                        script_sanitized_vars.insert(k.clone());
+                    } else {
+                        script_clean_vars.insert(k.clone());
                     }
+                    fn_seed_env.vars.insert(k.clone(), v.clone());
+                } else if v.is_tainted_for(CWE_MASK_XSS) {
+                    script_tainted_vars.insert(k.clone());
+                    fn_seed_env.vars.insert(k.clone(), v.clone());
+                }
+            }
+
+            // Walk functions declared inside `<script>` (event handlers, actions, helpers) so
+            // sinks and refutations inside `<script>` functions are analyzed just like JS/TS.
+            let mut fn_stack = vec![tree.root_node()];
+            while let Some(node) = fn_stack.pop() {
+                if is_function_node(node.kind()) {
+                    let fn_start = node.start_position().row as u64 + 1 + line_offset;
+                    let fn_end = node.end_position().row as u64 + 1 + line_offset;
+                    let should_analyze = match only_lines {
+                        Some(lines) => lines.iter().any(|&l| l >= fn_start && l <= fn_end),
+                        None => true,
+                    };
+                    if should_analyze {
+                        let fn_ev = PolyEvaluator::new(
+                            PolyLang::Svelte,
+                            script_src,
+                            line_offset,
+                            &block_ctx,
+                        );
+                        let fn_analysis = fn_ev.analyze_fn_with_env(node, fn_seed_env.clone());
+                        results.push(((fn_start, fn_end), fn_analysis));
+                    }
+                }
+                let mut fc = node.walk();
+                for ch in node.named_children(&mut fc) {
+                    fn_stack.push(ch);
                 }
             }
             let start = line_offset + 1;
             let end = source[..body_end].bytes().filter(|&b| b == b'\n').count() as u64 + 1;
+            script_line_ranges.push((start, end));
             results.push(((start, end), ev.analysis));
         }
         search_from = body_end + "</script>".len();
     }
 
-    // Template scan for EVERY `{@html <expr>}` XSS sink on each line using a balanced-brace scan
-    // (respecting nested `{...}` object literals and quoted/template strings).
+    // Template scan for EVERY `{@html <expr>}` XSS sink and dangerous template attributes
+    // (`srcdoc={...}`, `href={...}`, `formaction={...}`, `<svelte:element this={...}>`).
     let mut tmpl_analysis = MethodAnalysis::default();
     let total_lines = source.lines().count().max(1) as u64;
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = idx as u64 + 1;
+        if script_line_ranges
+            .iter()
+            .any(|&(s, e)| line_no >= s && line_no <= e)
+        {
+            continue;
+        }
         tmpl_analysis.reachable_lines.insert(line_no);
         let has_other_dynamic = svelte_line_has_other_dynamic_expr(raw_line);
         let mut cursor = 0usize;
-        while let Some(rel) = raw_line[cursor..].find("{@html ") {
-            let pos = cursor + rel;
-            let rest = &raw_line[pos + "{@html ".len()..];
+        while let Some((pos, expr_start)) = find_svelte_html_directive(&raw_line[cursor..]) {
+            let abs_expr_start = cursor + expr_start;
+            let rest = &raw_line[abs_expr_start..];
             let Some(close_idx) = find_matching_svelte_brace(rest) else {
                 break;
             };
             let expr = rest[..close_idx].trim();
-            cursor = pos + "{@html ".len() + close_idx + 1;
+            cursor = abs_expr_start + close_idx + 1;
+            let _ = pos;
 
             let is_safe = svelte_html_expr_is_safe(
                 expr,
@@ -360,6 +405,16 @@ fn analyze_svelte_source(
                 });
             }
         }
+        scan_svelte_template_attr_sinks(
+            raw_line,
+            line_no,
+            &script_tainted_vars,
+            &script_sanitized_vars,
+            &script_clean_vars,
+            &script_file_ctx,
+            only_lines.is_none(),
+            &mut tmpl_analysis,
+        );
     }
     results.push(((1, total_lines), tmpl_analysis));
     results
@@ -496,11 +551,143 @@ fn svelte_html_expr_is_safe(
             if is_bare && script_file_ctx.defined_fns.contains(mname) {
                 return false;
             }
-            super::frameworks::js_ts::jsts_sanitizer_mask(fn_txt, mname, &script_file_ctx.imports)
-                .is_some_and(|mask| (mask & CWE_MASK_XSS) == CWE_MASK_XSS)
+            super::frameworks::svelte::svelte_sanitizer_mask(
+                fn_txt,
+                mname,
+                &script_file_ctx.imports,
+            )
+            .or_else(|| {
+                super::frameworks::js_ts::jsts_sanitizer_mask(
+                    fn_txt,
+                    mname,
+                    &script_file_ctx.imports,
+                )
+            })
+            .is_some_and(|mask| (mask & CWE_MASK_XSS) == CWE_MASK_XSS)
         }
         _ => false,
     }
+}
+
+/// Finds `{@html` followed by ASCII whitespace (space/tab) and returns `(start, expr_start)`.
+fn find_svelte_html_directive(slice: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    while let Some(rel) = slice[offset..].find("{@html") {
+        let start = offset + rel;
+        let after = start + "{@html".len();
+        if let Some(next_b) = slice.as_bytes().get(after) {
+            if next_b.is_ascii_whitespace() {
+                return Some((start, after + 1));
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
+/// Scans Svelte template attribute bindings (`attr={expr}`) via `match_svelte_template_attr_sink`.
+/// Emits augmented CWE-79 findings ONLY when `expr` is provably tainted in `<script>` (never on
+/// unknown props/identifiers), while recording safe values for refutation.
+#[allow(clippy::too_many_arguments)]
+fn scan_svelte_template_attr_sinks(
+    raw_line: &str,
+    line_no: u64,
+    script_tainted_vars: &HashSet<String>,
+    script_sanitized_vars: &HashSet<String>,
+    script_clean_vars: &HashSet<String>,
+    script_file_ctx: &FileContext,
+    allow_augment: bool,
+    tmpl_analysis: &mut MethodAnalysis,
+) {
+    let bytes = raw_line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_eq) = raw_line[i..].find("={") else {
+            break;
+        };
+        let eq_pos = i + rel_eq;
+        let mut attr_start = eq_pos;
+        while attr_start > 0 {
+            let b = bytes[attr_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':') {
+                attr_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let attr_name = &raw_line[attr_start..eq_pos];
+        let expr_start = eq_pos + 2;
+        let Some(close_idx) = find_matching_svelte_brace(&raw_line[expr_start..]) else {
+            break;
+        };
+        let expr = raw_line[expr_start..expr_start + close_idx].trim();
+        i = expr_start + close_idx + 1;
+
+        if attr_name.is_empty() || expr.is_empty() {
+            continue;
+        }
+        if let Some(hit) = super::frameworks::svelte::match_svelte_template_attr_sink(attr_name) {
+            // Only treat `this={...}` as a dynamic element sink on `<svelte:element`.
+            if attr_name.eq_ignore_ascii_case("this") && !raw_line.contains("<svelte:element") {
+                continue;
+            }
+            let is_safe = svelte_html_expr_is_safe(
+                expr,
+                script_sanitized_vars,
+                script_clean_vars,
+                script_file_ctx,
+            );
+            let is_tainted = !is_safe && is_plain_ident(expr) && script_tainted_vars.contains(expr);
+            let val = if is_safe {
+                AbstractValue::Sanitized(hit.mask)
+            } else if is_tainted {
+                AbstractValue::Tainted
+            } else {
+                AbstractValue::Unknown
+            };
+            tmpl_analysis
+                .line_sink_args
+                .entry((line_no, hit.mask))
+                .or_default()
+                .push(val);
+            if allow_augment && is_tainted {
+                tmpl_analysis.detected_sinks.push(SinkObservation {
+                    line: line_no,
+                    cwe: hit.cwe,
+                    rule_id: hit.rule_id,
+                    message: hit.message,
+                });
+            }
+        }
+    }
+}
+
+fn src_hints_svelte(src: &str) -> bool {
+    src.contains("@sveltejs/")
+        || src.contains("$app/")
+        || src.contains("$env/")
+        || src.contains("from 'svelte")
+        || src.contains("from \"svelte")
+        || src.contains("sveltekit-")
+}
+
+fn has_svelte_imports(imports: &HashSet<String>) -> bool {
+    imports.iter().any(|spec| {
+        spec == "svelte"
+            || spec.starts_with("svelte/")
+            || spec.starts_with("@sveltejs/")
+            || spec.starts_with("$app/")
+            || spec.starts_with("$env/")
+            || spec.starts_with("sveltekit-")
+            || spec.starts_with("svelte-")
+            || spec.ends_with("-sveltekit")
+            || spec.ends_with("/sveltekit")
+            || spec.ends_with("/svelte")
+            || matches!(
+                spec.as_str(),
+                "@roxi/routify" | "tinro" | "formsnap" | "felte"
+            )
+    })
 }
 
 /// Per-file metadata collected in a single linear AST pass before analyzing any function.
@@ -510,6 +697,8 @@ struct FileContext {
     defined_fns: HashSet<String>,
     /// Imported / required JS/TS module specifiers (lowercased).
     imports: HashSet<String>,
+    /// Cached once per file: true iff JS/TS imports reference Svelte / SvelteKit packages.
+    has_svelte_imports: bool,
     /// Cached once per Go file: true iff the file imports `"text/template"`.
     go_imports_text_template: bool,
 }
@@ -608,6 +797,7 @@ fn collect_file_context(lang: PolyLang, source: &str, root: Node<'_>) -> FileCon
             stack.push(ch);
         }
     }
+    ctx.has_svelte_imports = lang == PolyLang::Svelte || has_svelte_imports(&ctx.imports);
     ctx
 }
 
@@ -694,8 +884,11 @@ impl<'a> PolyEvaluator<'a> {
         }
     }
 
-    fn analyze_fn(mut self, fn_node: Node<'a>) -> MethodAnalysis {
-        let mut env = Env::default();
+    fn analyze_fn(self, fn_node: Node<'a>) -> MethodAnalysis {
+        self.analyze_fn_with_env(fn_node, Env::default())
+    }
+
+    fn analyze_fn_with_env(mut self, fn_node: Node<'a>, mut env: Env) -> MethodAnalysis {
         self.seed_params(fn_node, &mut env);
         if let Some(body) = fn_node.child_by_field_name("body") {
             let _ = self.exec_stmt(body, &mut env);
@@ -707,6 +900,14 @@ impl<'a> PolyEvaluator<'a> {
         let mut env = Env::default();
         let _ = self.exec_stmt(node, &mut env);
         self.analysis
+    }
+
+    fn uses_svelte_catalog(&self) -> bool {
+        self.lang == PolyLang::Svelte
+            || (matches!(
+                self.lang,
+                PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx
+            ) && self.file_ctx.has_svelte_imports)
     }
 
     fn seed_params(&self, fn_node: Node<'a>, env: &mut Env) {
@@ -737,6 +938,13 @@ impl<'a> PolyEvaluator<'a> {
                         {
                             env.vars.insert(binding, AbstractValue::Tainted);
                         }
+                        if self.uses_svelte_catalog() {
+                            for binding in
+                                super::frameworks::svelte::svelte_source_destructured_bindings(txt)
+                            {
+                                env.vars.insert(binding, AbstractValue::Tainted);
+                            }
+                        }
                     }
                     let name = cur
                         .child_by_field_name("name")
@@ -760,7 +968,9 @@ impl<'a> PolyEvaluator<'a> {
                             | PolyLang::TypeScript
                             | PolyLang::Tsx
                             | PolyLang::Svelte => {
-                                super::frameworks::js_ts::is_jsts_source_param(txt)
+                                (self.uses_svelte_catalog()
+                                    && super::frameworks::svelte::is_svelte_source_param(txt))
+                                    || super::frameworks::js_ts::is_jsts_source_param(txt)
                             }
                             _ => false,
                         };
@@ -1971,9 +2181,14 @@ impl<'a> PolyEvaluator<'a> {
             self.lang,
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte
         ) {
-            if let Some(hit) =
+            let hit = if self.uses_svelte_catalog() {
+                super::frameworks::svelte::match_svelte_assignment_sink(ltxt, self.text(r)).or_else(
+                    || super::frameworks::js_ts::match_jsts_assignment_sink(ltxt, self.text(r)),
+                )
+            } else {
                 super::frameworks::js_ts::match_jsts_assignment_sink(ltxt, self.text(r))
-            {
+            };
+            if let Some(hit) = hit {
                 self.record_poly_framework_hit(line, hit, None, std::slice::from_ref(&rhs), true);
             }
         }
@@ -2111,7 +2326,9 @@ impl<'a> PolyEvaluator<'a> {
     fn is_member_source(&self, txt: &str) -> bool {
         match self.lang {
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
-                super::frameworks::js_ts::is_jsts_source_member(txt)
+                (self.uses_svelte_catalog()
+                    && super::frameworks::svelte::is_svelte_source_member(txt))
+                    || super::frameworks::js_ts::is_jsts_source_member(txt)
             }
             PolyLang::Go => super::frameworks::go::is_go_source_member(txt),
             PolyLang::CSharp => super::frameworks::csharp::is_cs_source_member(txt),
@@ -2509,7 +2726,22 @@ impl<'a> PolyEvaluator<'a> {
         match self.lang {
             PolyLang::Go => frameworks::go::go_sanitizer_mask(func_txt, mname),
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
-                frameworks::js_ts::jsts_sanitizer_mask(func_txt, mname, &self.file_ctx.imports)
+                if self.uses_svelte_catalog() {
+                    frameworks::svelte::svelte_sanitizer_mask(
+                        func_txt,
+                        mname,
+                        &self.file_ctx.imports,
+                    )
+                    .or_else(|| {
+                        frameworks::js_ts::jsts_sanitizer_mask(
+                            func_txt,
+                            mname,
+                            &self.file_ctx.imports,
+                        )
+                    })
+                } else {
+                    frameworks::js_ts::jsts_sanitizer_mask(func_txt, mname, &self.file_ctx.imports)
+                }
             }
             PolyLang::CSharp => frameworks::csharp::cs_sanitizer_mask(func_txt, mname),
             PolyLang::Rust => frameworks::rust::rust_sanitizer_mask(func_txt, mname),
@@ -2523,7 +2755,9 @@ impl<'a> PolyEvaluator<'a> {
         match self.lang {
             PolyLang::Go => frameworks::go::is_go_source_call(func_txt, mname),
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
-                frameworks::js_ts::is_jsts_source_call(func_txt, mname)
+                (self.uses_svelte_catalog()
+                    && frameworks::svelte::is_svelte_source_call(func_txt, mname))
+                    || frameworks::js_ts::is_jsts_source_call(func_txt, mname)
             }
             PolyLang::Rust => frameworks::rust::is_rust_source_call(func_txt, mname),
             PolyLang::CSharp => frameworks::csharp::is_cs_source_call(func_txt, mname),
@@ -2602,7 +2836,17 @@ impl<'a> PolyEvaluator<'a> {
                 })
             }
             PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx | PolyLang::Svelte => {
-                frameworks::js_ts::match_jsts_sink(func_txt, mname, args, raw_call_txt)
+                if self.uses_svelte_catalog() {
+                    if frameworks::svelte::is_svelte_safe_call(func_txt, mname) {
+                        return false;
+                    }
+                    frameworks::svelte::match_svelte_sink(func_txt, mname, args, raw_call_txt)
+                        .or_else(|| {
+                            frameworks::js_ts::match_jsts_sink(func_txt, mname, args, raw_call_txt)
+                        })
+                } else {
+                    frameworks::js_ts::match_jsts_sink(func_txt, mname, args, raw_call_txt)
+                }
             }
             PolyLang::Rust => {
                 frameworks::rust::match_rust_sink(func_txt, mname, raw_args, is_macro)

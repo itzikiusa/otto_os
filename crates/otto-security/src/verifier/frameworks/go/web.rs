@@ -132,9 +132,48 @@ fn match_go_template_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Fra
     Some(h)
 }
 
+/// True when the raw Go URL expression starts with a fixed `http://host/` or `https://host/`
+/// prefix (or `fmt.Sprintf("https://host/...", ...)`), so dynamic path/query segments on a
+/// compile-time-constant host cannot redirect the target host (not SSRF).
+fn is_fixed_host_go_url(raw: Option<&&str>) -> bool {
+    let Some(r) = raw else {
+        return false;
+    };
+    let mut t = r.trim();
+    if let Some(inner) = t.strip_prefix("fmt.Sprintf(") {
+        t = inner.trim_start();
+    }
+    let Some(after_quote) = t.strip_prefix('"').or_else(|| t.strip_prefix('`')) else {
+        return false;
+    };
+    let rest = after_quote
+        .strip_prefix("https://")
+        .or_else(|| after_quote.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some(slash) = rest.find('/') else {
+        return false;
+    };
+    let host = &rest[..slash];
+    !host.is_empty() && !host.contains(['%', '"', '`', '+', '@', ' ', '\t', '{', '}'])
+}
+
 /// Outbound HTTP clients, crawlers, WebSockets & RPC dials (CWE-918), plus `http.Redirect` /
 /// `http.ServeFile` / `fasthttp.ServeFile`.
 fn match_go_client_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
+    let hit = match_go_client_sink_raw(f, mname, args_txt)?;
+    if hit.cwe == "CWE-918" {
+        if let SinkArgScope::Index(i) = hit.scope {
+            if is_fixed_host_go_url(args_txt.get(i)) {
+                return None;
+            }
+        }
+    }
+    Some(hit)
+}
+
+fn match_go_client_sink_raw(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
     use SinkArgScope::Index;
     match f {
         "http.Get" | "http.Head" | "http.Post" | "http.PostForm" => return Some(ssrf(Index(0))),

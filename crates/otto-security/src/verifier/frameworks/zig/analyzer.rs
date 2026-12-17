@@ -779,7 +779,7 @@ impl Analyzer {
             );
             matched = true;
         }
-        let fixed: [(&str, &str, &str, &str); 3] = [
+        let fixed: [(&str, &str, &str, &str); 7] = [
             (
                 "hash.Md5",
                 "CWE-328",
@@ -791,6 +791,30 @@ impl Analyzer {
                 "CWE-328",
                 "otto.verifier.zig.weak-hash",
                 "Weak cryptographic hash (SHA-1) used in Zig.",
+            ),
+            (
+                "hash.Md4",
+                "CWE-328",
+                "otto.verifier.zig.weak-hash",
+                "Weak cryptographic hash (MD4) used in Zig.",
+            ),
+            (
+                "hash.Ripemd160",
+                "CWE-328",
+                "otto.verifier.zig.weak-hash",
+                "Weak cryptographic hash (RIPEMD-160) used in Zig.",
+            ),
+            (
+                "HmacMd5",
+                "CWE-328",
+                "otto.verifier.zig.weak-hash",
+                "Weak cryptographic HMAC (HMAC-MD5) used in Zig.",
+            ),
+            (
+                "HmacSha1",
+                "CWE-328",
+                "otto.verifier.zig.weak-hash",
+                "Weak cryptographic HMAC (HMAC-SHA1) used in Zig.",
             ),
             (
                 "@setRuntimeSafety(false)",

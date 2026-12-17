@@ -667,7 +667,7 @@ impl<'a> MethodEvaluator<'a> {
 
     fn exec_stmt_inner(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
         match node.kind() {
-            "block" => {
+            "block" | "constructor_body" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     let act = self.exec_stmt(child, env);

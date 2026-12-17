@@ -1699,4 +1699,19 @@ fn prefilter_parity_for_expanded_sinks() {
             "SINK_TOKENS prefilter missed: {sample}"
         );
     }
+    // Round 2 audit: string.Format fixed-host URL exemption vs host-injectable SSRF.
+    assert!(sink_raw(
+        "httpClient.GetStringAsync",
+        "GetStringAsync",
+        &["string.Format(\"https://api.example.com/v1/{0}\", id)"]
+    )
+    .is_none());
+    assert_eq!(
+        cwe(sink_raw(
+            "httpClient.GetStringAsync",
+            "GetStringAsync",
+            &["string.Format(\"https://{0}/v1\", host)"]
+        )),
+        "CWE-918"
+    );
 }

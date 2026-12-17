@@ -35,18 +35,18 @@ fn scope(h: Option<FrameworkSinkHit>) -> SinkArgScope {
 #[test]
 fn catalog_counts_and_uniqueness() {
     assert!(
-        CATALOG_C_LIBS.len() >= 72,
-        "expected >= 72 C libs, got {}",
+        CATALOG_C_LIBS.len() >= 106,
+        "expected >= 106 C libs, got {}",
         CATALOG_C_LIBS.len()
     );
     assert!(
-        CATALOG_CPP_LIBS.len() >= 73,
-        "expected >= 73 C++ libs, got {}",
+        CATALOG_CPP_LIBS.len() >= 106,
+        "expected >= 106 C++ libs, got {}",
         CATALOG_CPP_LIBS.len()
     );
     assert!(
-        CATALOG_FRAMEWORKS.len() >= 145,
-        "expected >= 145 combined libs, got {}",
+        CATALOG_FRAMEWORKS.len() >= 212,
+        "expected >= 212 combined libs, got {}",
         CATALOG_FRAMEWORKS.len()
     );
     assert_eq!(CATALOG_C_FRAMEWORKS, CATALOG_C_LIBS);
@@ -119,9 +119,13 @@ fn posix_libc() {
         "width-bounded scanf"
     );
     assert_eq!(cwe(sink("sscanf", &["in", "\"%[^,]\"", "buf"])), "CWE-120");
-    for f in ["fopen", "open", "unlink"] {
+    for f in ["fopen", "open", "unlink", "dlopen"] {
         assert_eq!(cwe(sink(f, &["path", "mode"])), "CWE-22", "{f}");
     }
+    assert_eq!(
+        scope(sink("dlmopen", &["LM_ID_BASE", "path", "RTLD_NOW"])),
+        SinkArgScope::Index(1)
+    );
     assert_eq!(cwe(sink("remove", &["path"])), "CWE-22");
     assert!(
         sink("std::remove", &["b", "e", "v"]).is_none(),

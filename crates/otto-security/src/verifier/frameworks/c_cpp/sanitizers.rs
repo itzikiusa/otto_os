@@ -48,6 +48,7 @@ pub(crate) fn c_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
         }
         "html_escape" if recv.contains("mustache") => Some(CWE_MASK_XSS),
         "escape" if recv == "Qt" || recv == "cppcms::util" => Some(CWE_MASK_XSS),
+        "escape_text" if recv == "Glib::Markup" || recv.ends_with("::Markup") => Some(CWE_MASK_XSS),
         "g_markup_escape_text" if free_name(f).is_some() => Some(CWE_MASK_XSS),
         "xmlEncodeEntitiesReentrant" | "xmlEncodeSpecialChars" if free_name(f).is_some() => {
             Some(CWE_MASK_XSS)

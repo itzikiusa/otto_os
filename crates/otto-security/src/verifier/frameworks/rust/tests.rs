@@ -1058,6 +1058,11 @@ fn prefilter_parity() {
         "div().inner_html(s)",
         "ramhorns::Template::new(tpl)",
         "minreq::get(u)",
+        "conn.query_row_and_then(q, [], f)",
+        "conn.prepare_cached(q)",
+        "conn.exec_iter(q, ())",
+        "conn.query_map(q, f)",
+        "ldap.streaming_search(base, Scope::Subtree, filter, attrs)",
     ] {
         assert!(
             might_contain_rust_sink(snippet),
@@ -1067,4 +1072,29 @@ fn prefilter_parity() {
     assert!(!might_contain_rust_sink(
         "fn add(a: i32, b: i32) -> i32 { a + b }"
     ));
+}
+
+#[test]
+fn fixed_host_ssrf_exemption_vs_host_injection() {
+    assert!(sink(
+        "reqwest::get",
+        &["format!(\"https://api.example.com/v1/{}\", id)"]
+    )
+    .is_none());
+    assert!(sink(
+        "client.get",
+        &["&format!(\"https://api.example.com/users/{id}\")"]
+    )
+    .is_none());
+    assert_eq!(
+        sink("reqwest::get", &["format!(\"https://{}/v1\", host)"]),
+        Some(("CWE-918", SinkArgScope::Index(0)))
+    );
+    assert_eq!(
+        sink(
+            "reqwest::get",
+            &["format!(\"https://api.example.com{}\", suffix)"]
+        ),
+        Some(("CWE-918", SinkArgScope::Index(0)))
+    );
 }

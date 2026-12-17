@@ -16,9 +16,9 @@ const CGI_REQUEST_VARS: &[&str] = &[
 
 /// Request accessor methods (Crow, cpp-httplib, Drogon, Oat++, Pistache, Beast, QtHttpServer,
 /// uWebSockets, Poco, Seastar, CppCMS, Cutelyst, RESTinio, Userver, cinatra, wfrest, served,
-/// restbed, cpprestsdk, ngrest).
+/// restbed, cpprestsdk, ngrest, libhttpserver, TreeFrog, bRPC, tRPC-C++, Simple-Web-Server).
 const REQUEST_SOURCE_METHODS: &[&str] = &[
-    // cpp-httplib / cinatra / served / restbed / Seastar
+    // cpp-httplib / cinatra / served / restbed / Seastar / libhttpserver / Simple-Web-Server
     "get_param_value",
     "get_param_values",
     "get_header_value",
@@ -30,7 +30,13 @@ const REQUEST_SOURCE_METHODS: &[&str] = &[
     "get_path_parameter",
     "get_header",
     "get_multipart_field_name",
-    // Drogon / Oat++ / uWebSockets / Poco / Cutelyst / ngrest
+    "get_arg",
+    "get_arg_flat",
+    "get_path",
+    "get_content",
+    "get_cookie",
+    "parse_query_string",
+    // Drogon / Oat++ / uWebSockets / Poco / Cutelyst / ngrest / TreeFrog
     "getParameter",
     "getParameters",
     "getOptionalParameter",
@@ -52,13 +58,17 @@ const REQUEST_SOURCE_METHODS: &[&str] = &[
     "getUri",
     "queryParam",
     "bodyParam",
-    // Userver
+    "formItemValue",
+    // Userver / Apache bRPC / tRPC-C++
     "GetArg",
     "GetHeader",
     "GetCookie",
     "GetPathArg",
     "RequestBody",
-    // Boost.Beast / Pistache / QtHttpServer / wfrest / RESTinio / CppCMS / cpprestsdk
+    "GetQuery",
+    "GetQueryParameter",
+    "GetContent",
+    // Boost.Beast / Pistache / QtHttpServer / wfrest / RESTinio / CppCMS / cpprestsdk / bRPC
     "target",
     "body",
     "param",
@@ -70,6 +80,7 @@ const REQUEST_SOURCE_METHODS: &[&str] = &[
     "cookie",
     "cookies",
     "url",
+    "uri",
     "value",
     "queryItemValue",
     "at",
@@ -179,6 +190,13 @@ fn is_c_free_source(name: &str, raw_args: &[&str]) -> bool {
         | "onion_request_get_cookie" => true,
         // libwebsockets
         "lws_hdr_copy" | "lws_hdr_copy_fragment" | "lws_get_urlarg_by_name" => true,
+        // Lwan
+        "lwan_request_get_query_param"
+        | "lwan_request_get_post_param"
+        | "lwan_request_get_cookie"
+        | "lwan_request_get_header" => true,
+        // picohttpparser & llhttp
+        "phr_parse_request" | "phr_parse_headers" | "llhttp_execute" => true,
         _ => false,
     }
 }

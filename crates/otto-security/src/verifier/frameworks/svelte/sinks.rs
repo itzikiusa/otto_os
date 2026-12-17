@@ -42,6 +42,7 @@ pub(crate) fn match_svelte_sink(
         .or_else(|| path_and_storage_sink(&c, m, raw_call))
         .or_else(|| ssrf_and_rpc_sink(&c, m, raw_call))
         .or_else(|| header_cookie_crypto_sink(&c, m, args, raw_call))
+        .or_else(|| super::sinks_extra::match_extra_svelte_sink(&c, m, raw_call))
 }
 
 fn redirect_sink(
@@ -397,7 +398,7 @@ fn path_and_storage_sink(c: &SvelteCallee, m: &str, _raw: &str) -> Option<Framew
 /// Returns true when the URL argument starts with a fixed-origin literal (`https://host.tld/...`)
 /// or a same-origin relative path literal (`"/api/..."`, `` `/api/${id}` ``, `"./..."`, `"../..."`),
 /// so attacker input cannot hijack the destination host (eliminating SSRF false positives).
-fn is_fixed_host_or_relative_url_expr(arg: &str) -> bool {
+pub(super) fn is_fixed_host_or_relative_url_expr(arg: &str) -> bool {
     let t = arg.trim();
     let Some(quote) = t.chars().next().filter(|c| matches!(c, '\'' | '"' | '`')) else {
         return false;
@@ -603,6 +604,15 @@ pub(crate) fn match_svelte_template_sink(line: &str) -> Option<FrameworkSinkHit>
             CWE_MASK_XSS,
             "otto.verifier.svelte.svelte-markdown-xss",
             "Untrusted markdown source passed to <SvelteMarkdown>.",
+            SinkArgScope::All,
+        ));
+    }
+    if trimmed.contains("<enhanced:img") && trimmed.contains("src={") {
+        return Some(hit(
+            "CWE-79",
+            CWE_MASK_XSS,
+            "otto.verifier.svelte.enhanced-img-dynamic-src",
+            "Dynamic tainted src bound to @sveltejs/enhanced-img <enhanced:img src={...}>.",
             SinkArgScope::All,
         ));
     }

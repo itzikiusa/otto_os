@@ -185,6 +185,13 @@ pub(super) fn match_web_sink(
             Sel::SqlArg,
             true,
         ),
+        "resolveIp" | "parseIpAndPort" if recv.ends_with("Address") => mk(
+            "CWE-918",
+            SSRF,
+            "Tainted host reaches std.net.Address resolution.",
+            Sel::Index(0),
+            true,
+        ),
         "connectToHost" if lower.contains("network") => mk(
             "CWE-918",
             SSRF,
@@ -192,13 +199,50 @@ pub(super) fn match_web_sink(
             Sel::SqlArg,
             true,
         ),
-        "connect" if lower.contains("ws") || lower.contains("websocket") => mk(
+        "connect"
+            if lower.contains("ws")
+                || lower.contains("websocket")
+                || lower.contains("mqtt")
+                || lower.contains("amqp")
+                || lower.contains("nats")
+                || lower.contains("zmq") =>
+        {
+            mk(
+                "CWE-918",
+                SSRF,
+                "Tainted URL/host reaches outbound broker/WebSocket connect.",
+                Sel::SqlArg,
+                true,
+            )
+        }
+        "mosquitto_connect"
+        | "amqp_tcp_socket_open"
+        | "zmq_connect"
+        | "rd_kafka_brokers_add"
+        | "memcached_connect" => mk(
             "CWE-918",
             SSRF,
-            "Tainted URL/host reaches websocket.zig connect.",
-            Sel::SqlArg,
+            "Tainted host/broker address reaches C broker/cache client connect.",
+            Sel::Index(1),
             true,
         ),
+        "rd_kafka_conf_set"
+            if site.args.get(1).is_some_and(|a| {
+                a.contains("ssl.endpoint.identification.algorithm")
+                    || a.contains("enable.ssl.certificate.verification")
+            }) && site
+                .args
+                .get(2)
+                .is_some_and(|a| a.contains("none") || a.contains("false")) =>
+        {
+            mk(
+                "CWE-295",
+                "otto.verifier.zig.tls-skip-verify",
+                "zig-kafka disables TLS certificate/hostname verification.",
+                Sel::Unconditional,
+                true,
+            )
+        }
         _ => None,
     }
 }

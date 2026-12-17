@@ -344,6 +344,7 @@ pub(crate) fn might_contain_jsts_sink(src: &str) -> bool {
             "setContent",
             "innerHTML",
             "outerHTML",
+            "set:html",
             "srcdoc",
             "ctx.body",
             "context.body",

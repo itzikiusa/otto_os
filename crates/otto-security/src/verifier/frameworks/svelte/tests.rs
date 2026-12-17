@@ -19,8 +19,8 @@ fn imports(list: &[&str]) -> HashSet<String> {
 #[test]
 fn catalog_frameworks_count_and_uniqueness() {
     assert!(
-        CATALOG_FRAMEWORKS.len() >= 70,
-        "Expected >= 70 Svelte frameworks in Round 1, got {}",
+        CATALOG_FRAMEWORKS.len() >= 105,
+        "Expected >= 105 Svelte frameworks in Round 2, got {}",
         CATALOG_FRAMEWORKS.len()
     );
     let unique: HashSet<&str> = CATALOG_FRAMEWORKS.iter().copied().collect();
@@ -625,4 +625,377 @@ fn svelte_sanitizer_cwe_isolation_and_assignments() {
         .cwe,
         "CWE-89"
     );
+}
+
+#[test]
+fn round2_svelte_adapters_auth_rich_content_realtime_and_sanitizers_tp_and_fp() {
+    // 1. Bun / Deno / AWS adapters + enhanced-img + sveltekit-og
+    assert_eq!(
+        match_svelte_sink(
+            "Bun.spawn",
+            "spawn",
+            &[AbstractValue::Tainted],
+            "Bun.spawn(cmd)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-78"
+    );
+    assert_eq!(
+        match_svelte_sink("Bun.file", "file", &[AbstractValue::Tainted], "Bun.file(p)")
+            .unwrap()
+            .cwe,
+        "CWE-22"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "Deno.Command",
+            "Command",
+            &[AbstractValue::Tainted],
+            "Deno.Command(cmd)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-78"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "Deno.readTextFile",
+            "readTextFile",
+            &[AbstractValue::Tainted],
+            "Deno.readTextFile(p)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-22"
+    );
+    assert!(is_svelte_source_param("event: APIGatewayProxyEventV2"));
+    assert!(is_svelte_source_member(
+        "platform.lambdaEvent.queryStringParameters"
+    ));
+    assert_eq!(
+        match_svelte_template_sink("<enhanced:img src={userImg} alt=\"x\" />")
+            .unwrap()
+            .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "ImageResponse",
+            "ImageResponse",
+            &[AbstractValue::Tainted],
+            "ImageResponse(html)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-79"
+    );
+
+    // 2. Auth0 / Firebase / Appwrite / iron-session / Turnstile / UploadThing
+    assert_eq!(
+        match_svelte_sink(
+            "auth0.loginWithRedirect",
+            "loginWithRedirect",
+            &[AbstractValue::Tainted],
+            "auth0.loginWithRedirect({ appState: { targetUrl: next } })"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-601"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "account.createOAuth2Session",
+            "createOAuth2Session",
+            &[AbstractValue::Tainted],
+            "account.createOAuth2Session('github', successUrl, failUrl)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-601"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "signInWithRedirect",
+            "signInWithRedirect",
+            &[AbstractValue::Tainted],
+            "signInWithRedirect(auth, provider)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-601"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "getIronSession",
+            "getIronSession",
+            &[AbstractValue::Tainted],
+            "getIronSession(cookies, { cookieOptions: { httpOnly: false } })"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-614"
+    );
+    // FP refutation: secure iron-session config is NOT flagged as CWE-614
+    assert!(match_svelte_sink(
+        "getIronSession",
+        "getIronSession",
+        &[AbstractValue::Tainted],
+        "getIronSession(cookies, { cookieOptions: { httpOnly: true, secure: true } })"
+    )
+    .is_none());
+    assert!(is_svelte_source_call("getIronSession", "getIronSession"));
+    assert!(is_svelte_safe_call("turnstile.verify", "verify"));
+    assert_eq!(
+        match_svelte_sink(
+            "storage.getFileDownload",
+            "getFileDownload",
+            &[AbstractValue::Tainted],
+            "storage.getFileDownload('b', fileId)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-22"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "utapi.deleteFiles",
+            "deleteFiles",
+            &[AbstractValue::Tainted],
+            "utapi.deleteFiles(key)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-22"
+    );
+
+    // 3. KaTeX / Mermaid / Lexical / Milkdown / remark-html / rehype-raw / Email / Resend
+    assert_eq!(
+        match_svelte_sink(
+            "katex.renderToString",
+            "renderToString",
+            &[AbstractValue::Tainted],
+            "katex.renderToString(tex, { trust: true })"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-79"
+    );
+    // FP refutation: default KaTeX (`trust` omitted / false) is SAFE
+    assert!(match_svelte_sink(
+        "katex.renderToString",
+        "renderToString",
+        &[AbstractValue::Tainted],
+        "katex.renderToString(tex)"
+    )
+    .is_none());
+    assert_eq!(
+        match_svelte_sink(
+            "mermaid.initialize",
+            "initialize",
+            &[],
+            "mermaid.initialize({ securityLevel: 'loose' })"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "mermaid.render",
+            "render",
+            &[AbstractValue::ConstStr("g".into()), AbstractValue::Tainted],
+            "mermaid.render('g', userDef)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "$generateNodesFromDOM",
+            "$generateNodesFromDOM",
+            &[AbstractValue::Tainted],
+            "$generateNodesFromDOM(editor, dom)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "milkdown.replaceAll",
+            "replaceAll",
+            &[AbstractValue::Tainted],
+            "milkdown.replaceAll(md)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-79"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "remarkHtml",
+            "remarkHtml",
+            &[],
+            "remarkHtml({ sanitize: false })"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-79"
+    );
+    // FP refutation: default remarkHtml() is SAFE
+    assert!(match_svelte_sink("remarkHtml", "remarkHtml", &[], "remarkHtml()").is_none());
+    assert_eq!(
+        match_svelte_sink("processor.use", "use", &[], "processor.use(rehypeRaw)")
+            .unwrap()
+            .cwe,
+        "CWE-79"
+    );
+    // FP refutation: rehypeRaw paired with rehypeSanitize is exempted
+    assert!(match_svelte_sink(
+        "processor.use",
+        "use",
+        &[],
+        "processor.use(rehypeRaw).use(rehypeSanitize)"
+    )
+    .is_none());
+    assert_eq!(
+        match_svelte_sink(
+            "resend.emails.send",
+            "send",
+            &[AbstractValue::Tainted],
+            "resend.emails.send({ to: 'a@b.c', html: body })"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-79"
+    );
+    // FP refutation: plain-text Resend email without `html` is SAFE
+    assert!(match_svelte_sink(
+        "resend.emails.send",
+        "send",
+        &[AbstractValue::Tainted],
+        "resend.emails.send({ to: 'a@b.c', text: body })"
+    )
+    .is_none());
+    assert_eq!(
+        match_svelte_sink(
+            "svelteEmail.render",
+            "render",
+            &[AbstractValue::Tainted],
+            "svelteEmail.render({ template: Welcome, props })"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-79"
+    );
+
+    // 4. Realtime / RPC clients (TP vs fixed-host FP) + server SQL/Redis + i18n
+    assert_eq!(
+        match_svelte_sink(
+            "ApolloClient",
+            "ApolloClient",
+            &[AbstractValue::Tainted],
+            "ApolloClient(userUri)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-918"
+    );
+    assert_eq!(
+        match_svelte_sink("io", "io", &[AbstractValue::Tainted], "io(userWsUrl)")
+            .unwrap()
+            .cwe,
+        "CWE-918"
+    );
+    // FP refutation: fixed-host Socket.IO / PartySocket URL is NOT SSRF
+    assert!(match_svelte_sink(
+        "io",
+        "io",
+        &[AbstractValue::Tainted],
+        "io(`https://ws.example.com/room/${room}`)"
+    )
+    .is_none());
+    assert!(is_svelte_safe_call("useQuery", "useQuery"));
+    assert!(is_svelte_safe_call("t.get", "get"));
+    assert!(is_svelte_safe_call("LL.greeting", "greeting"));
+    assert_eq!(
+        match_svelte_sink(
+            "sqlite.prepare",
+            "prepare",
+            &[AbstractValue::Tainted],
+            "sqlite.prepare(q)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-89"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "pgPool.query",
+            "query",
+            &[AbstractValue::Tainted],
+            "pgPool.query(q)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-89"
+    );
+    assert_eq!(
+        match_svelte_sink(
+            "redis.eval",
+            "eval",
+            &[AbstractValue::Tainted],
+            "redis.eval(lua, 0)"
+        )
+        .unwrap()
+        .cwe,
+        "CWE-943"
+    );
+
+    // 5. Round 2 CWE-typed sanitizers & strict isolation
+    let r2_imps = imports(&["highlight.js", "xss-filters", "sanitize-filename"]);
+    assert_eq!(
+        svelte_sanitizer_mask("hljs.highlight", "highlight", &r2_imps),
+        Some(CWE_MASK_XSS)
+    );
+    assert_eq!(
+        svelte_sanitizer_mask("xssFilters.inHTMLData", "inHTMLData", &r2_imps),
+        Some(CWE_MASK_XSS)
+    );
+    let path_mask =
+        svelte_sanitizer_mask("sanitizeFilename", "sanitizeFilename", &r2_imps).unwrap();
+    assert_eq!(path_mask, CWE_MASK_PATH);
+    assert_eq!(path_mask & CWE_MASK_XSS, 0);
+    assert_eq!(path_mask & CWE_MASK_SQLI, 0);
+    // Unimported bare sanitizeFilename MUST NOT be trusted
+    assert!(
+        svelte_sanitizer_mask("sanitizeFilename", "sanitizeFilename", &HashSet::new()).is_none()
+    );
+
+    // 6. Round 2 prefilter parity
+    for snippet in [
+        "Bun.spawn(cmd)",
+        "Deno.Command(cmd)",
+        "Deno.readTextFile(p)",
+        "auth0.loginWithRedirect({ targetUrl: u })",
+        "account.createOAuth2Session('g', u)",
+        "ImageResponse(html)",
+        "katex.renderToString(tex, { trust: true })",
+        "mermaid.render('g', def)",
+        "remarkHtml({ sanitize: false })",
+        "processor.use(rehypeRaw)",
+        "resend.emails.send({ html })",
+        "utapi.deleteFiles(k)",
+        "sqlite.prepare(q)",
+        "pgPool.query(q)",
+        "redis.eval(lua, 0)",
+        "<enhanced:img src={u} />",
+    ] {
+        assert!(
+            might_contain_svelte_sink(snippet),
+            "prefilter missed Round 2 Svelte sink: {snippet}"
+        );
+    }
 }

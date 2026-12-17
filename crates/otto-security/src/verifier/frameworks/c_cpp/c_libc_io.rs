@@ -161,7 +161,8 @@ fn match_c_fs_archives(
         | "zipOpen"
         | "zipOpen64"
         | "zip_open"
-        | "json_load_file" => hit(
+        | "json_load_file"
+        | "dlopen" => hit(
             "CWE-22",
             PATH,
             "Tainted path reaches a C filesystem or archive API.",
@@ -190,7 +191,8 @@ fn match_c_fs_archives(
         | "tar_extract_all"
         | "tar_extract_regfile"
         | "tar_extract_file"
-        | "json_dump_file" => hit(
+        | "json_dump_file"
+        | "dlmopen" => hit(
             "CWE-22",
             PATH,
             "Tainted path reaches a C filesystem or archive API.",

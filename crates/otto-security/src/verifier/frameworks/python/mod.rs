@@ -662,6 +662,9 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
         "mechanize",
         "playwright",
         "selenium",
+        ".goto(",
+        "set_content(",
+        "execute_script(",
         // Command execution & SSH
         "exec_command",
         "create_subprocess",
@@ -671,6 +674,7 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
         "invoke",
         "asyncssh",
         "sarge",
+        "capture_stdout(",
         "plumbum",
         "sh.Command",
         "sh.bash",
@@ -679,6 +683,8 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
         "getoutput",
         // Deserialization, XML, LDAP & weak crypto
         "pickle",
+        "cloudpickle",
+        "dill.",
         "marshal",
         "shelve",
         "jsonpickle",

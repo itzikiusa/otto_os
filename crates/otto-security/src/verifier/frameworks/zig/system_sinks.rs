@@ -3,9 +3,16 @@
 use super::analyzer::{is_c_recv, Mk, Sel, ZigSink};
 use super::scanner::CallSite;
 
-/// Matches std.process.Child, std.posix/os/linux/windows, std.c, std.fs, std.tar/zip, std.DynLib,
-/// xev.File, zig-libarchive, zig-zlib, zig-libssh2, ziglua, zig-quickjs, zig-duktape,
-/// zig-wasmtime, zig-yaml, zig-toml, zig-openssl, and zig-mbedtls sinks.
+const CMD: &str = "otto.verifier.zig.command-injection";
+const BOF: &str = "otto.verifier.zig.buffer-overflow";
+const PATH: &str = "otto.verifier.zig.path-traversal";
+const CODE: &str = "otto.verifier.zig.code-injection";
+const HASH: &str = "otto.verifier.zig.weak-hash";
+const CIPHER: &str = "otto.verifier.zig.weak-cipher";
+const TLS: &str = "otto.verifier.zig.tls-skip-verify";
+
+/// Matches std.process.Child, std.Build, std.posix/os/linux/windows/wasi, std.c, std.fs,
+/// std.tar/zip, std.DynLib, xev.File, archives/media/FFI/SSH, scripting engines, and C crypto.
 pub(super) fn match_system_sink(
     site: &CallSite,
     callee: &str,
@@ -13,12 +20,6 @@ pub(super) fn match_system_sink(
     method: &str,
     mk: &Mk<'_>,
 ) -> Option<ZigSink> {
-    const CMD: &str = "otto.verifier.zig.command-injection";
-    const BOF: &str = "otto.verifier.zig.buffer-overflow";
-    const PATH: &str = "otto.verifier.zig.path-traversal";
-    const CODE: &str = "otto.verifier.zig.code-injection";
-    const HASH: &str = "otto.verifier.zig.weak-hash";
-    const CIPHER: &str = "otto.verifier.zig.weak-cipher";
     let child = recv.ends_with("Child") || recv.ends_with("ChildProcess");
     let lower = recv.to_ascii_lowercase();
     match method {
@@ -36,6 +37,17 @@ pub(super) fn match_system_sink(
             Sel::Field("argv"),
             true,
         ),
+        "addSystemCommand" | "runAllowFail" | "run"
+            if matches!(lower.as_str(), "b" | "builder") =>
+        {
+            mk(
+                "CWE-78",
+                CMD,
+                "Tainted argv reaches std.Build command execution.",
+                Sel::Index(0),
+                true,
+            )
+        }
         "system" | "popen" if is_c_recv(recv) => mk(
             "CWE-78",
             CMD,
@@ -64,10 +76,10 @@ pub(super) fn match_system_sink(
             Sel::All,
             true,
         ),
-        "libssh2_channel_exec" => mk(
+        "libssh2_channel_exec" | "ssh_channel_request_exec" => mk(
             "CWE-78",
             CMD,
-            "Tainted command reaches zig-libssh2 libssh2_channel_exec.",
+            "Tainted command reaches zig-libssh/zig-libssh2 channel exec.",
             Sel::Index(1),
             true,
         ),
@@ -92,7 +104,22 @@ pub(super) fn match_system_sink(
             Sel::All,
             true,
         ),
-        // Embedded scripting engines (ziglua, zig-quickjs, zig-duktape).
+        _ => match_system_script_crypto(site, &lower, recv, method, mk)
+            .or_else(|| match_system_fs_archive(site, callee, &lower, recv, method, mk)),
+    }
+}
+
+/// Embedded scripting engines (ziglua, zig-quickjs, zig-duktape, zig-tcl, zig-python, zig-mruby)
+/// and C crypto/TLS/JWT bindings (zig-openssl, zig-mbedtls, zig-wolfssl, zig-gnutls, zig-libgcrypt, zig-jwt).
+fn match_system_script_crypto(
+    site: &CallSite,
+    lower: &str,
+    recv: &str,
+    method: &str,
+    mk: &Mk<'_>,
+) -> Option<ZigSink> {
+    let args_lower = site.args.join(",").to_ascii_lowercase();
+    match method {
         "doString" | "loadString" if lower.contains("lua") => mk(
             "CWE-94",
             CODE,
@@ -124,22 +151,92 @@ pub(super) fn match_system_sink(
                 true,
             )
         }
-        // Weak crypto via C bindings (zig-openssl, zig-mbedtls). libsodium is safe (never matched).
-        "EVP_md5" | "EVP_sha1" | "MD5" | "SHA1" | "mbedtls_md5" | "mbedtls_sha1" => mk(
+        "Tcl_Eval" | "Tcl_EvalEx" => mk(
+            "CWE-94",
+            CODE,
+            "Tainted script reaches zig-tcl Tcl_Eval.",
+            Sel::Index(1),
+            true,
+        ),
+        "PyRun_SimpleString" | "PyRun_String" => mk(
+            "CWE-94",
+            CODE,
+            "Tainted Python code reaches zig-python PyRun_SimpleString/PyRun_String.",
+            Sel::Index(0),
+            true,
+        ),
+        "mrb_load_string" => mk(
+            "CWE-94",
+            CODE,
+            "Tainted Ruby code reaches zig-mruby mrb_load_string.",
+            Sel::Index(1),
+            true,
+        ),
+        "EVP_md5" | "EVP_sha1" | "MD5" | "SHA1" | "mbedtls_md5" | "mbedtls_sha1" | "wc_InitMd5"
+        | "wc_InitSha" => mk(
             "CWE-328",
             HASH,
             "Weak cryptographic hash (MD5/SHA-1) via C crypto binding.",
             Sel::Unconditional,
             true,
         ),
-        "DES_ecb_encrypt" | "RC4" | "mbedtls_des_setkey_enc" | "mbedtls_arc4_setup" => mk(
+        "gnutls_hash_fast" | "gcry_md_open"
+            if args_lower.contains("md5") || args_lower.contains("sha1") =>
+        {
+            mk(
+                "CWE-328",
+                HASH,
+                "Weak cryptographic hash (MD5/SHA-1) via zig-gnutls/zig-libgcrypt.",
+                Sel::Unconditional,
+                true,
+            )
+        }
+        "DES_ecb_encrypt"
+        | "RC4"
+        | "mbedtls_des_setkey_enc"
+        | "mbedtls_arc4_setup"
+        | "wc_Des_SetKey" => mk(
             "CWE-327",
             CIPHER,
             "Weak cipher (DES/RC4) via C crypto binding.",
             Sel::Unconditional,
             true,
         ),
-        // Filesystem, archives, dynamic libraries, and file-loading parsers.
+        "wolfSSL_CTX_set_verify"
+            if site
+                .args
+                .get(1)
+                .is_some_and(|a| a.contains("SSL_VERIFY_NONE")) =>
+        {
+            mk(
+                "CWE-295",
+                TLS,
+                "zig-wolfssl SSL_VERIFY_NONE disables TLS certificate verification.",
+                Sel::Unconditional,
+                true,
+            )
+        }
+        "jwt_set_alg" if site.args.get(1).is_some_and(|a| a.contains("JWT_ALG_NONE")) => mk(
+            "CWE-327",
+            CIPHER,
+            "zig-jwt JWT_ALG_NONE disables JWT signature verification.",
+            Sel::Unconditional,
+            true,
+        ),
+        _ => None,
+    }
+}
+
+/// Filesystem, WASI, archive, media, dynamic library, and file-loading parsers.
+fn match_system_fs_archive(
+    site: &CallSite,
+    callee: &str,
+    lower: &str,
+    recv: &str,
+    method: &str,
+    mk: &Mk<'_>,
+) -> Option<ZigSink> {
+    match method {
         "readFileAlloc" | "readFileAllocOptions" => mk(
             "CWE-22",
             PATH,
@@ -180,6 +277,21 @@ pub(super) fn match_system_sink(
                 true,
             )
         }
+        "path_open"
+        | "path_unlink_file"
+        | "path_create_directory"
+        | "path_rename"
+        | "path_symlink"
+            if recv.ends_with("wasi") =>
+        {
+            mk(
+                "CWE-22",
+                PATH,
+                "Tainted path reaches std.os.wasi path syscall.",
+                Sel::All,
+                true,
+            )
+        }
         "openFile"
         | "readFile"
         | "createFile"
@@ -204,12 +316,33 @@ pub(super) fn match_system_sink(
         | "mkdirZ"
         | "DeleteFileW"
         | "CreateFileW"
-        | "archive_read_open_filename"
-        | "gzopen" => mk(
+        | "dlopen"
+        | "gzopen"
+        | "zip_open"
+        | "BZ2_bzopen"
+        | "xsltParseStylesheetFile" => mk(
             "CWE-22",
             PATH,
-            "Tainted path reaches a Zig filesystem/archive API.",
-            Sel::Index(usize::from(method == "archive_read_open_filename")),
+            "Tainted path reaches a Zig filesystem/archive/library API.",
+            Sel::Index(0),
+            true,
+        ),
+        "archive_read_open_filename"
+        | "avformat_open_input"
+        | "magic_file"
+        | "rocksdb_open"
+        | "leveldb_open" => mk(
+            "CWE-22",
+            PATH,
+            "Tainted path reaches C archive/media/storage open.",
+            Sel::Index(1),
+            true,
+        ),
+        "downloadFile" | "getObjectToFile" if lower.contains("s3") || lower.contains("aws") => mk(
+            "CWE-22",
+            PATH,
+            "Tainted destination path reaches zig-aws S3 file download.",
+            Sel::All,
             true,
         ),
         "loadFile" | "parseFromFile" | "parseFile" | "loadModuleFromFile" => mk(
@@ -220,12 +353,16 @@ pub(super) fn match_system_sink(
             true,
         ),
         "open"
-            if recv.ends_with("DynLib") || recv.ends_with("xev.File") || lower.contains("lmdb") =>
+            if recv.ends_with("DynLib")
+                || recv.ends_with("xev.File")
+                || lower.contains("lmdb")
+                || lower.contains("rocksdb")
+                || lower.contains("leveldb") =>
         {
             mk(
                 "CWE-22",
                 PATH,
-                "Tainted path reaches DynLib/xev/lmdb open.",
+                "Tainted path reaches DynLib/xev/KV-store open.",
                 Sel::Index(0),
                 true,
             )

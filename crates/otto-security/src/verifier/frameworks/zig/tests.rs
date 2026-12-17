@@ -39,8 +39,8 @@ fn catalog_frameworks_unique_and_non_empty() {
         "duplicate entry in Zig CATALOG_FRAMEWORKS"
     );
     assert!(
-        CATALOG_FRAMEWORKS.len() >= 80,
-        "expected >= 80 Zig frameworks, got {}",
+        CATALOG_FRAMEWORKS.len() >= 105,
+        "expected >= 105 Zig frameworks, got {}",
         CATALOG_FRAMEWORKS.len()
     );
 }
@@ -759,4 +759,132 @@ fn data_safe(req: *httpz.Request, alloc: std.mem.Allocator) !void {
     assert!(line_args(fp, 9, CWE_MASK_LDAPI)
         .iter()
         .all(|v| v.is_provably_safe_for(CWE_MASK_LDAPI)));
+}
+
+// ---- Round 2 Expansion Tests: Stdlib Crypto/WASI/Build/Net + Brokers/DBs/Bindings ----
+
+#[test]
+fn round2_zig_stdlib_brokers_and_bindings_tp_and_fp() {
+    let tp = r#"
+fn r2_wave(req: *httpz.Request, b: *std.Build, alloc: std.mem.Allocator) !void {
+    const u = req.param("u") orelse "";
+    _ = std.crypto.hash.Md4.init(.{});
+    _ = std.crypto.hash.Ripemd160.init(.{});
+    _ = std.crypto.auth.hmac.HmacSha1.init("k");
+    _ = std.os.wasi.path_open(3, 0, u, 0, 0, 0, 0);
+    _ = b.addSystemCommand(&.{ "sh", "-c", u });
+    _ = try std.net.Address.resolveIp(u, 80);
+    _ = try mqtt.connect(alloc, u);
+    _ = try amqp.connect(alloc, u);
+    _ = try nats.connect(alloc, u);
+    _ = try zmq.connect(alloc, u);
+    _ = c.rd_kafka_brokers_add(rk, u);
+    _ = c.rd_kafka_conf_set(conf, "ssl.endpoint.identification.algorithm", "none", err, 64);
+    _ = c.memcached_connect(mc, u, 11211);
+    _ = try s3.downloadFile(alloc, "bucket", "key", u);
+    _ = c.sqlite3_exec(sdb, u, null, null, null);
+    _ = c.cass_statement_new(u, 0);
+    _ = try elastic.rawQuery(alloc, u);
+    _ = try neo4j.runCypher(alloc, u);
+    _ = c.rocksdb_open(opts, u, null);
+    _ = c.leveldb_open(opts, u, null);
+}
+"#;
+    assert_eq!(
+        detected(tp),
+        vec![
+            (4, "CWE-328"),
+            (5, "CWE-328"),
+            (6, "CWE-328"),
+            (7, "CWE-22"),
+            (8, "CWE-78"),
+            (9, "CWE-918"),
+            (10, "CWE-918"),
+            (11, "CWE-918"),
+            (12, "CWE-918"),
+            (13, "CWE-918"),
+            (14, "CWE-918"),
+            (15, "CWE-295"),
+            (16, "CWE-918"),
+            (17, "CWE-22"),
+            (18, "CWE-89"),
+            (19, "CWE-89"),
+            (20, "CWE-943"),
+            (21, "CWE-943"),
+            (22, "CWE-22"),
+            (23, "CWE-22"),
+        ]
+    );
+
+    let tp2 = r#"
+fn r2_c_bindings(req: *httpz.Request) !void {
+    const u = req.param("u") orelse "";
+    _ = c.wc_InitMd5(&md5);
+    _ = c.wolfSSL_CTX_set_verify(wctx, SSL_VERIFY_NONE, null);
+    _ = c.gnutls_hash_fast(GNUTLS_DIG_SHA1, u, 4, &out);
+    _ = c.gcry_md_open(&hd, GCRY_MD_MD5, 0);
+    _ = c.jwt_set_alg(jwt, JWT_ALG_NONE, null, 0);
+    _ = c.xsltParseStylesheetFile(u);
+    _ = c.XML_SetExternalEntityRefHandler(parser, cb);
+    _ = c.Tcl_Eval(interp, u);
+    _ = c.PyRun_SimpleString(u);
+    _ = c.mrb_load_string(mrb, u);
+    _ = c.zip_open(u, 0, null);
+    _ = c.BZ2_bzopen(u, "rb");
+    _ = c.avformat_open_input(&fmt, u, null, null);
+    _ = c.magic_file(cookie, u);
+    _ = c.ssh_channel_request_exec(chan, u);
+    _ = c.dlopen(u, 1);
+}
+"#;
+    assert_eq!(
+        detected(tp2),
+        vec![
+            (4, "CWE-328"),
+            (5, "CWE-295"),
+            (6, "CWE-328"),
+            (7, "CWE-328"),
+            (8, "CWE-327"),
+            (9, "CWE-22"),
+            (10, "CWE-611"),
+            (11, "CWE-94"),
+            (12, "CWE-94"),
+            (13, "CWE-94"),
+            (14, "CWE-22"),
+            (15, "CWE-22"),
+            (16, "CWE-22"),
+            (17, "CWE-22"),
+            (18, "CWE-78"),
+            (19, "CWE-22"),
+        ]
+    );
+
+    // FP refutations: safe SHA-256 / SSL_VERIFY_PEER / JWT_ALG_HS256 / constant SQL / percent.encode CRLF-only.
+    let fp = r#"
+fn r2_safe(req: *httpz.Request, b: *std.Build, alloc: std.mem.Allocator) !void {
+    const raw = req.param("x") orelse "";
+    const enc = try percent.encode(alloc, raw);
+    _ = c.sqlite3_prepare_v2(sdb, "SELECT * FROM t WHERE id = ?", -1, &stmt, null);
+    _ = c.gnutls_hash_fast(GNUTLS_DIG_SHA256, raw, 4, &out);
+    _ = c.wolfSSL_CTX_set_verify(wctx, SSL_VERIFY_PEER, null);
+    _ = c.jwt_set_alg(jwt, JWT_ALG_HS256, key, 32);
+    _ = b.addSystemCommand(&.{ "zig", "version" });
+    _ = c.rd_kafka_conf_set(conf, "ssl.endpoint.identification.algorithm", "https", err, 64);
+    _ = c.sqlite3_exec(sdb, enc, null, null, null);
+}
+"#;
+    // Line 11: percent.encode sets CRLF only, NOT SQLI -> MUST still fire CWE-89!
+    assert_eq!(detected(fp), vec![(11, "CWE-89")]);
+    assert_eq!(line_args(fp, 5, CWE_MASK_SQLI), vec![AbstractValue::Clean]);
+    assert_eq!(line_args(fp, 9, CWE_MASK_CMDI), vec![AbstractValue::Clean]);
+    assert!(might_contain_zig_sink(
+        "c.sqlite3_prepare_v2(db, s, -1, &st, null);"
+    ));
+    assert!(might_contain_zig_sink(
+        "c.wolfSSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, null);"
+    ));
+    assert!(might_contain_zig_sink(
+        "c.XML_SetExternalEntityRefHandler(p, cb);"
+    ));
+    assert!(might_contain_zig_sink("b.addSystemCommand(&.{\"sh\"});"));
 }

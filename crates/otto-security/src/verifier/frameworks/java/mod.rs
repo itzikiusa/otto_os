@@ -460,8 +460,13 @@ const SINK_TOKENS: &[&str] = &[
     "nu.xom",
     "XPathCompiler",
     "xpathCompiler",
+    "xpath",
+    "XPath",
+    ".evaluate(",
     "XsltCompiler",
     "xsltCompiler",
+    "session.run(",
+    "tx.run(",
     // SSRF / HTTP / RPC
     "RestTemplate",
     "restTemplate",

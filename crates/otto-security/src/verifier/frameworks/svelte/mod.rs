@@ -19,6 +19,7 @@
 
 pub(crate) mod sanitizers;
 pub(crate) mod sinks;
+pub(crate) mod sinks_extra;
 pub(crate) mod sources;
 
 #[cfg(test)]
@@ -27,9 +28,10 @@ mod tests;
 use std::collections::HashSet;
 
 use super::super::eval::AbstractValue;
-use super::{contains_any, FrameworkSinkHit};
+use super::contains_any;
 
 pub(crate) use sanitizers::{is_svelte_safe_call, svelte_sanitizer_mask};
+#[allow(unused_imports)]
 pub(crate) use sinks::{
     match_svelte_assignment_sink, match_svelte_sink, match_svelte_template_attr_sink,
     match_svelte_template_sink,
@@ -42,13 +44,18 @@ pub(crate) use sources::{
 /// Every Svelte / SvelteKit ecosystem framework or library genuinely modeled in this module.
 /// Every entry backs active source, sink, safe-exemption, or CWE-typed sanitizer logic.
 pub(crate) const CATALOG_FRAMEWORKS: &[&str] = &[
-    // Core & runtime SvelteKit adapters (6)
+    // Core & runtime SvelteKit adapters (9)
     "svelte",
     "@sveltejs/kit",
     "@sveltejs/adapter-node",
     "@sveltejs/adapter-cloudflare",
     "@sveltejs/adapter-vercel",
     "@sveltejs/adapter-netlify",
+    "svelte-adapter-bun",
+    "svelte-adapter-deno",
+    "sveltekit-adapter-aws",
+    "@sveltejs/enhanced-img",
+    "sveltekit-og",
     // Routers & URL/navigation utilities (8)
     "svelte-routing",
     "svelte-spa-router",
@@ -69,7 +76,7 @@ pub(crate) const CATALOG_FRAMEWORKS: &[&str] = &[
     "valibot",
     "yup",
     "arktype",
-    // Authentication, sessions & crypto (9)
+    // Authentication, sessions & crypto (14)
     "@auth/sveltekit",
     "lucia",
     "better-auth",
@@ -79,7 +86,12 @@ pub(crate) const CATALOG_FRAMEWORKS: &[&str] = &[
     "@kinde-oss/kinde-auth-sveltekit",
     "oslo",
     "arctic",
-    // Markdown, rich-text & HTML sanitizers (14)
+    "@auth0/auth0-spa-js",
+    "sveltefire",
+    "appwrite",
+    "svelte-turnstile",
+    "iron-session",
+    // Markdown, rich-text, math, diagrams & HTML sanitizers (23)
     "mdsvex",
     "svelte-markdown",
     "svelte-exmarkdown",
@@ -87,14 +99,23 @@ pub(crate) const CATALOG_FRAMEWORKS: &[&str] = &[
     "marked",
     "markdown-it",
     "showdown",
+    "katex",
+    "mermaid",
+    "svelte-lexical",
+    "milkdown",
+    "remark-html",
+    "rehype-raw",
     "dompurify",
     "isomorphic-dompurify",
     "sanitize-html",
     "xss",
+    "xss-filters",
     "rehype-sanitize",
     "escape-html",
     "he",
     "shiki",
+    "highlight.js",
+    "sanitize-filename",
     // UI component libraries & rich editors (9)
     "bits-ui",
     "shadcn-svelte",
@@ -105,26 +126,39 @@ pub(crate) const CATALOG_FRAMEWORKS: &[&str] = &[
     "svelte-tiptap",
     "svelte-quill",
     "svelte-sonner",
-    // Data fetching, GraphQL, RPC, streaming & serialization (10)
+    // Data fetching, GraphQL, RPC, realtime, email & streaming (17)
     "@tanstack/svelte-query",
     "trpc-sveltekit",
     "houdini",
     "@urql/svelte",
     "svelte-apollo",
+    "@apollo/client",
+    "socket.io-client",
+    "partysocket",
+    "convex-svelte",
+    "electric-sql",
     "telefunc",
     "devalue",
     "sveltekit-rate-limiter",
     "sveltekit-flash-message",
     "sveltekit-sse",
-    // SvelteKit server database / ORM / i18n / storage integrations (12)
+    "svelte-email",
+    "resend",
+    // SvelteKit server database, ORM, storage & i18n integrations (18)
     "drizzle-orm",
     "@prisma/client",
     "@libsql/client",
     "@neondatabase/serverless",
     "@vercel/postgres",
     "kysely",
+    "better-sqlite3",
+    "pg",
+    "ioredis",
     "pocketbase",
+    "@uploadthing/svelte",
     "svelte-i18n",
+    "sveltekit-i18n",
+    "typesafe-i18n",
     "@portabletext/svelte",
     "remult",
     "@inlang/paraglide-js",
@@ -211,6 +245,46 @@ pub(crate) fn might_contain_svelte_sink(src: &str) -> bool {
         "sha1(",
         "md5(",
         "SvelteMarkdown",
+        "<enhanced:img",
+        "Bun.spawn",
+        "Bun.file(",
+        "Bun.write(",
+        "Deno.Command",
+        "Deno.read",
+        "Deno.write",
+        "Deno.open(",
+        "Deno.remove(",
+        "Deno.stat(",
+        "loginWithRedirect(",
+        "createOAuth2Session(",
+        "signInWithRedirect(",
+        "getIronSession(",
+        "getFileDownload(",
+        "getFileView(",
+        "deleteFile(",
+        "deleteFiles(",
+        "getFileUrls(",
+        "renameFiles(",
+        "ImageResponse(",
+        "htmlToSatori(",
+        "katex.render",
+        "mermaid.render(",
+        "mermaid.initialize(",
+        "$generateNodesFromDOM(",
+        "$generateHtmlFromNodes(",
+        "replaceAll(",
+        ".insert(",
+        "remarkHtml(",
+        "rehypeRaw",
+        "emails.send(",
+        "ApolloClient(",
+        "PartySocket(",
+        "ConvexHttpClient(",
+        "ShapeStream(",
+        "io(",
+        ".eval(",
+        "sendCommand(",
+        ".call(",
     ];
     contains_any(src, TOKENS)
 }
@@ -375,7 +449,7 @@ pub(crate) fn call_args_inner(raw: &str) -> Option<&str> {
                     bs += 1;
                     k -= 1;
                 }
-                if bs % 2 == 0 {
+                if bs.is_multiple_of(2) {
                     q = None;
                 }
             }

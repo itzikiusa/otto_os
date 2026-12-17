@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 
 use super::super::super::eval::{
-    CWE_MASK_ALL_INJECTION, CWE_MASK_CRLF, CWE_MASK_SQLI, CWE_MASK_XSS,
+    CWE_MASK_ALL_INJECTION, CWE_MASK_CRLF, CWE_MASK_PATH, CWE_MASK_SQLI, CWE_MASK_XSS,
 };
 use super::{has_import, SvelteCallee};
 
@@ -90,12 +90,35 @@ pub(crate) fn svelte_sanitizer_mask(
         return Some(CWE_MASK_XSS);
     }
 
-    // shiki syntax highlighter (`shiki.codeToHtml` / `highlighter.codeToHtml`)
+    // shiki & highlight.js syntax highlighters (escape HTML entities in rendered code blocks)
     if m == "codeToHtml"
         && (matches!(recv_lower.as_str(), "shiki" | "highlighter")
             || (c.bare() && has_import(imports, &["shiki"])))
     {
         return Some(CWE_MASK_XSS);
+    }
+    if matches!(m, "highlight" | "highlightAuto")
+        && (matches!(recv_lower.as_str(), "hljs" | "highlightjs")
+            || (c.bare() && has_import(imports, &["highlight.js"])))
+    {
+        return Some(CWE_MASK_XSS);
+    }
+
+    // xss-filters (`xssFilters.inHTMLData` / `inDoubleQuotedAttr` / `inSingleQuotedAttr`)
+    if matches!(
+        m,
+        "inHTMLData" | "inDoubleQuotedAttr" | "inSingleQuotedAttr" | "inUnQuotedAttr"
+    ) && (recv_lower == "xssfilters" || (c.bare() && has_import(imports, &["xss-filters"])))
+    {
+        return Some(CWE_MASK_XSS);
+    }
+
+    // sanitize-filename (`sanitizeFilename` strips `..`, `/`, `\`, NUL — unlike `path.basename`)
+    if matches!(m, "sanitizeFilename" | "sanitizeFileName")
+        && (recv_lower == "sanitizefilename"
+            || (c.bare() && has_import(imports, &["sanitize-filename"])))
+    {
+        return Some(CWE_MASK_PATH);
     }
 
     // --- Strict scalar coercion via Zod / Valibot / Yup / ArkType / JS primitives ---
@@ -169,8 +192,18 @@ pub(crate) fn is_svelte_safe_call(func_txt: &str, mname: &str) -> bool {
         return true;
     }
 
-    // svelte-i18n / @inlang/paraglide-js safe message lookups (`$_`, `format`, `m.*`)
-    if (c.bare() && matches!(m, "$_" | "format")) || recv == "m" {
+    // svelte-i18n / sveltekit-i18n / typesafe-i18n / @inlang/paraglide-js safe message lookups
+    if (c.bare() && matches!(m, "$_" | "format"))
+        || matches!(recv, "m" | "LL" | "$LL")
+        || (recv == "t" && m == "get")
+    {
+        return true;
+    }
+
+    // svelte-turnstile CAPTCHA verification & convex-svelte typed RPC hooks
+    if (recv == "turnstile" && m == "verify")
+        || (c.bare() && matches!(m, "useQuery" | "useMutation" | "setupConvex"))
+    {
         return true;
     }
 

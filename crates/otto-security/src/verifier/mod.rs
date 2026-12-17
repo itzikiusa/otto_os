@@ -16,6 +16,8 @@ pub(crate) mod frameworks;
 pub(crate) mod polyglot;
 pub(crate) mod python;
 
+pub use frameworks::{framework_catalog_summary, FrameworkCatalogSummary, LanguageCatalogSummary};
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -35,7 +37,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-5";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-6";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -262,12 +264,21 @@ pub fn verify_sast_findings_with_options(
             };
             for ((m_start, m_end), analysis) in methods {
                 for sink in &analysis.detected_sinks {
-                    // Deduplicate against existing findings in the same enclosing method + CWE.
+                    // Deduplicate against existing Stage-1 findings in the same enclosing method
+                    // + CWE, and against existing `otto-verifier` findings on the exact same line
+                    // + CWE so two distinct sinks on different lines (e.g. Svelte `{@html}` and
+                    // `<iframe srcdoc={...}>`) never swallow each other.
                     let already_present = findings.iter().any(|existing| {
                         existing.path == rel_path
                             && existing.relevance != Some(FindingRelevance::LowConfidence)
                             && existing.cwe_ids.iter().any(|c| c == sink.cwe)
-                            && existing.line.is_some_and(|l| l >= *m_start && l <= *m_end)
+                            && existing.line.is_some_and(|l| {
+                                if existing.engine == "otto-verifier" {
+                                    l == sink.line
+                                } else {
+                                    l >= *m_start && l <= *m_end
+                                }
+                            })
                     });
                     if already_present {
                         continue;
@@ -536,7 +547,10 @@ fn analyze_java_source(
     let mut results = Vec::new();
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        if node.kind() == "method_declaration" {
+        if matches!(
+            node.kind(),
+            "method_declaration" | "constructor_declaration"
+        ) {
             let start = node.start_position().row as u64 + 1;
             let end = node.end_position().row as u64 + 1;
             let should_analyze = match only_lines {
@@ -2802,15 +2816,160 @@ function SafeCard(req: any) {
             .any(|f| f.path == "Card.tsx" && f.line == Some(6)));
     }
 
+    #[test]
+    fn framework_catalog_summary_is_programmatic_and_covers_all_ide_languages() {
+        let summary = framework_catalog_summary();
+        assert_eq!(summary.verifier_version, VERIFIER_VERSION);
+        assert_eq!(summary.languages.len(), 10); // 9 IDE languages with C & C++ split
+        let summed: usize = summary.languages.iter().map(|l| l.count).sum();
+        assert_eq!(summary.total_frameworks, summed);
+        assert!(summary.total_frameworks >= 1_000);
+        for lang in &summary.languages {
+            assert_eq!(lang.count, lang.frameworks.len());
+            assert!(lang.count >= 65, "language {} too small", lang.language);
+            let uniq: HashSet<&str> = lang.frameworks.iter().copied().collect();
+            assert_eq!(
+                uniq.len(),
+                lang.frameworks.len(),
+                "duplicate framework entry in {}",
+                lang.language
+            );
+        }
+        assert_eq!(
+            summary.c_frameworks,
+            frameworks::c_cpp::CATALOG_C_FRAMEWORKS.len()
+        );
+        assert_eq!(
+            summary.cpp_frameworks,
+            frameworks::c_cpp::CATALOG_CPP_FRAMEWORKS.len()
+        );
+    }
+
+    #[test]
+    fn svelte_script_functions_template_attrs_and_sveltekit_server_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Widget.svelte"),
+            r#"<script lang="ts">
+  import DOMPurify from "dompurify";
+  const params = new URLSearchParams(window.location.search);
+  const rawHtml = params.get("bio") ?? "";
+  const safeHtml = DOMPurify.sanitize(rawHtml);
+  function applyUnsafe(el: HTMLElement) {
+    el.innerHTML = rawHtml;
+  }
+  function applySafe(el: HTMLElement) {
+    el.innerHTML = DOMPurify.sanitize(rawHtml);
+  }
+</script>
+<div>{@html rawHtml}</div>
+<div>{@html safeHtml}</div>
+<iframe srcdoc={rawHtml}></iframe>
+<iframe srcdoc={safeHtml}></iframe>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("+server.ts"),
+            r#"import { json, redirect } from "@sveltejs/kit";
+import type { RequestHandler } from "@sveltejs/kit";
+import { Pool } from "pg";
+const pool = new Pool();
+export const GET: RequestHandler = async ({ url }) => {
+  const next = url.searchParams.get("next") ?? "/";
+  throw redirect(302, next);
+};
+export const POST: RequestHandler = async ({ url }) => {
+  const q = url.searchParams.get("q") ?? "";
+  const rows = await pool.query("SELECT * FROM items WHERE name = $1", [q]);
+  return json(rows.rows);
+};
+export const PUT: RequestHandler = async () => {
+  throw redirect(302, "/dashboard");
+};
+"#,
+        )
+        .unwrap();
+
+        let mut findings = vec![
+            dummy_finding(dir.path(), "Widget.svelte", 10, "CWE-79"),
+            dummy_finding(dir.path(), "Widget.svelte", 14, "CWE-79"),
+            dummy_finding(dir.path(), "Widget.svelte", 16, "CWE-79"),
+            dummy_finding(dir.path(), "+server.ts", 11, "CWE-89"),
+            dummy_finding(dir.path(), "+server.ts", 15, "CWE-601"),
+        ];
+        let stats = verify_sast_findings(dir.path(), &mut findings, true);
+        assert!(
+            stats.refuted_safe_args >= 4,
+            "stats={stats:?} findings={findings:?}"
+        );
+        // Function inside `<script>` detects tainted innerHTML on line 7
+        assert!(findings.iter().any(|f| f.path == "Widget.svelte"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-79".into())));
+        // Safe innerHTML inside `<script>` function on line 10 is refuted
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "Widget.svelte" && f.line == Some(10)));
+        // Unsanitized `{@html}` (line 13) and tainted `srcdoc={rawHtml}` (line 15) fire
+        assert!(findings
+            .iter()
+            .any(|f| f.path == "Widget.svelte" && f.line == Some(13)));
+        assert!(findings
+            .iter()
+            .any(|f| f.path == "Widget.svelte" && f.line == Some(15)));
+        // Safe `{@html safeHtml}` (line 14) and `srcdoc={safeHtml}` (line 16) refuted
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "Widget.svelte" && matches!(f.line, Some(14) | Some(16))));
+        // SvelteKit `+server.ts`: tainted redirect on line 7 fires; parameterized SQL (11) & constant redirect (15) refuted
+        assert!(findings.iter().any(|f| f.path == "+server.ts"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-601".into())));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "+server.ts" && matches!(f.line, Some(11) | Some(15))));
+    }
+
+    #[test]
+    fn java_constructor_detects_tainted_sink_and_refutes_safe_args() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("CtorSvc.java"),
+            r#"import javax.servlet.http.*;
+import java.sql.*;
+public class CtorSvc {
+    public CtorSvc(HttpServletRequest req, Statement st) throws Exception {
+        String id = req.getParameter("id");
+        st.executeQuery("SELECT * FROM t WHERE id = '" + id + "'");
+        st.executeQuery("SELECT * FROM t WHERE id = 1");
+    }
+}
+"#,
+        )
+        .unwrap();
+        let mut findings = vec![
+            dummy_finding(dir.path(), "CtorSvc.java", 6, "CWE-89"),
+            dummy_finding(dir.path(), "CtorSvc.java", 7, "CWE-89"),
+        ];
+        let stats = verify_sast_findings(dir.path(), &mut findings, true);
+        assert_eq!(stats.refuted_safe_args, 1);
+        assert!(findings
+            .iter()
+            .any(|f| f.path == "CtorSvc.java" && f.line == Some(6)));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "CtorSvc.java" && f.line == Some(7)));
+    }
+
     /// Reproducible benchmark runner invoked by the scratch benchmark harness
     /// (`OTTO_SEC_BENCH_MANIFEST` -> `OTTO_SEC_BENCH_OUT`). Ignored in normal CI runs.
     #[test]
     #[ignore = "invoked explicitly by the security benchmark harness"]
     fn bench_runner() {
-        let manifest_path = std::env::var("OTTO_SEC_BENCH_MANIFEST")
-            .expect("OTTO_SEC_BENCH_MANIFEST must be set");
-        let out_path =
-            std::env::var("OTTO_SEC_BENCH_OUT").expect("OTTO_SEC_BENCH_OUT must be set");
+        let manifest_path =
+            std::env::var("OTTO_SEC_BENCH_MANIFEST").expect("OTTO_SEC_BENCH_MANIFEST must be set");
+        let out_path = std::env::var("OTTO_SEC_BENCH_OUT").expect("OTTO_SEC_BENCH_OUT must be set");
         let manifest_str = std::fs::read_to_string(&manifest_path).expect("read manifest");
         let manifest: serde_json::Value =
             serde_json::from_str(&manifest_str).expect("parse manifest");
@@ -2854,6 +3013,7 @@ function SafeCard(req: any) {
 
         let output = serde_json::json!({
             "verifier_version": VERIFIER_VERSION,
+            "framework_catalog_summary": framework_catalog_summary(),
             "augment_wall_ms": aug_stats.wall_ms,
             "augment_stats": {
                 "files_verified": aug_stats.files_verified,

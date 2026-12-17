@@ -2243,6 +2243,10 @@ fn prefilter() {
     assert!(might_contain_py_framework_sink(
         "session.run(cypher) # neo4j"
     ));
+    assert!(might_contain_py_framework_sink("page.goto(url)"));
+    assert!(might_contain_py_framework_sink("page.set_content(html)"));
+    assert!(might_contain_py_framework_sink("driver.execute_script(js)"));
+    assert!(might_contain_py_framework_sink("dill.loads(blob)"));
     assert!(!might_contain_py_framework_sink(
         "def add(a, b):\n    return a + b\n"
     ));

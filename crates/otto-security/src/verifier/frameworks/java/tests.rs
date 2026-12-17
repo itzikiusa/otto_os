@@ -2581,6 +2581,8 @@ fn prefilter_matches_extended_sinks_and_unconditionals() {
         "void f(@RequestParam String x) { saxReader.read(x); }",
         "void f(@RequestParam String q) { cluster.query(q); }",
         "void f(@InputArgument String q) { graphQL.execute(q); }",
+        "void f(@RequestParam String x) { xpath.evaluate(x, doc); }",
+        "void f(@RequestParam String c) { session.run(c); }",
     ] {
         assert!(might_contain_framework_sink(snippet), "{snippet}");
     }

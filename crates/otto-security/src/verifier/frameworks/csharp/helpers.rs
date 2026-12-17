@@ -209,12 +209,20 @@ pub(super) fn is_interpolated_literal(raw: Option<&&str>) -> bool {
 }
 
 /// True when the raw URL expression starts with a fixed `http://host/` or `https://host/`
-/// prefix (dynamic path/query segments on a compile-time-constant host are not SSRF).
+/// prefix (or `string.Format("https://host/...", ...)`) — dynamic path/query segments on a
+/// compile-time-constant host are not SSRF.
 pub(super) fn is_fixed_host_url(raw: Option<&&str>) -> bool {
     let Some(r) = raw else {
         return false;
     };
-    let t = r.trim().trim_start_matches(['$', '@']);
+    let mut t = r.trim();
+    if let Some(inner) = t
+        .strip_prefix("string.Format(")
+        .or_else(|| t.strip_prefix("String.Format("))
+    {
+        t = inner.trim_start();
+    }
+    let t = t.trim_start_matches(['$', '@']);
     let Some(after_quote) = t.strip_prefix('"') else {
         return false;
     };

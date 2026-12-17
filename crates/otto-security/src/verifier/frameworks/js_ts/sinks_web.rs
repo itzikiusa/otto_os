@@ -343,6 +343,14 @@ fn is_fixed_host_url_expr(arg: &str) -> bool {
         rest.find(q).unwrap_or(rest.len())
     };
     let lower = rest[..end].to_ascii_lowercase();
+    // Same-origin relative paths (`/api/...`, `./...`, `../...`, NEVER protocol-relative `//host`)
+    // cannot hijack the destination host.
+    if (lower.starts_with('/') && !lower.starts_with("//"))
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+    {
+        return true;
+    }
     let after_scheme = ["https://", "http://", "wss://", "ws://"]
         .iter()
         .find_map(|prefix| lower.strip_prefix(prefix));

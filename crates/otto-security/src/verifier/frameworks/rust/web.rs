@@ -18,7 +18,7 @@ pub(super) fn match_rust_web_layer_sink(
 ) -> Option<FrameworkSinkHit> {
     match_rust_web_sink(f, mname, args_txt)
         .or_else(|| match_rust_template_sink(f, mname, args_txt))
-        .or_else(|| match_rust_client_sink(f, mname))
+        .or_else(|| match_rust_client_sink(f, mname, args_txt))
 }
 
 /// Axum, Actix-web / Ntex, Rocket, Warp, Poem, Salvo, Tide, Rouille, Gotham, Viz, Pavex,
@@ -172,9 +172,46 @@ fn match_rust_template_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<F
     Some(h)
 }
 
+/// True when the raw Rust URL expression starts with a fixed `http://host/` or `https://host/`
+/// prefix (or `format!("https://host/...", ...)`), so dynamic path/query segments on a
+/// compile-time-constant host cannot redirect the target host (not SSRF).
+fn is_fixed_host_rust_url(raw: Option<&&str>) -> bool {
+    let Some(r) = raw else {
+        return false;
+    };
+    let mut t = r.trim().trim_start_matches('&').trim_start();
+    if let Some(inner) = t.strip_prefix("format!(") {
+        t = inner.trim_start();
+    }
+    let Some(after_quote) = t.strip_prefix('"') else {
+        return false;
+    };
+    let rest = after_quote
+        .strip_prefix("https://")
+        .or_else(|| after_quote.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some(slash) = rest.find('/') else {
+        return false;
+    };
+    let host = &rest[..slash];
+    !host.is_empty() && !host.contains(['{', '}', '"', '+', '@', ' ', '\t'])
+}
+
 /// Outbound HTTP & RPC clients (CWE-918): Reqwest, Ureq, Surf, isahc, attohttpc, Hyper /
 /// hyper-util, awc, cyper, nyquest, curl, hreq, minreq, volo_http, tonic Channel/Endpoint.
-fn match_rust_client_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> {
+fn match_rust_client_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
+    let hit = match_rust_client_sink_raw(f, mname)?;
+    if let SinkArgScope::Index(i) = hit.scope {
+        if is_fixed_host_rust_url(args_txt.get(i)) {
+            return None;
+        }
+    }
+    Some(hit)
+}
+
+fn match_rust_client_sink_raw(f: &str, mname: &str) -> Option<FrameworkSinkHit> {
     use SinkArgScope::Index;
     const VERBS: &[&str] = &[
         "get",

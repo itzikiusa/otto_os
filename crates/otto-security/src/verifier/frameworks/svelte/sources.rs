@@ -35,6 +35,8 @@ const SVELTE_EVENT_TYPES: &[&str] = &[
     "NetlifyContext",
     "CloudflarePlatform",
     "VercelRequest",
+    "APIGatewayProxyEventV2",
+    "APIGatewayProxyEvent",
     // tRPC / Auth contexts
     "TRPCContext",
     "AuthRequest",
@@ -100,8 +102,9 @@ pub(crate) fn svelte_source_destructured_bindings(param_txt: &str) -> Vec<String
         return Vec::new();
     }
     let inner = &trimmed[start + 1..end];
+    let parts = split_top_level(inner, ',');
     let mut pairs: Vec<(&str, &str)> = Vec::new();
-    for part in split_top_level(inner, ',') {
+    for part in &parts {
         let p = part.trim();
         if p.is_empty() || p.starts_with("...") {
             continue;
@@ -167,13 +170,15 @@ pub(crate) fn is_svelte_source_member(txt: &str) -> bool {
             || path.contains(".url.hash");
     }
 
-    // Adapter-specific inbound request inputs (Node, Cloudflare, Vercel, Netlify)
+    // Adapter-specific inbound request inputs (Node, Cloudflare, Vercel, Netlify, AWS Lambda)
     if path.starts_with("platform.req")
         || path.starts_with("platform.request")
         || path.starts_with("event.platform.req")
         || path.starts_with("event.platform.request")
         || path.starts_with("platform.context.params")
         || path.starts_with("platform.cf")
+        || path.starts_with("platform.lambdaEvent")
+        || path.starts_with("event.platform.lambdaEvent")
     {
         return true;
     }
@@ -267,14 +272,21 @@ pub(crate) fn is_svelte_source_call(func_txt: &str, mname: &str) -> bool {
         return true;
     }
 
-    // Cookie/flash/auth-cookie extractors (never `lucia.validateSession`, which is server DB state)
+    // Cookie/flash/session extractors (never `lucia.validateSession`, which is server DB state)
     if (m == "auth" || m == "getSession") && matches!(root, "locals" | "kindeAuth") {
         return true;
     }
-    if c.bare() && matches!(m, "loadFlash" | "getFlash") {
+    if c.bare() && matches!(m, "loadFlash" | "getFlash" | "getIronSession") {
         return true;
     }
     if m == "loadFromCookie" && path.contains("authStore") {
+        return true;
+    }
+    // Realtime message/upload sources (`socket.io-client`, `partysocket`, `@uploadthing/svelte`)
+    if (recv == "socket" && m == "on")
+        || (matches!(recv, "party" | "partySocket") && m == "onMessage")
+        || (c.bare() && m == "createUploadThing")
+    {
         return true;
     }
 

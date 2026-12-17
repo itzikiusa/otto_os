@@ -303,6 +303,16 @@ fn angular_ecosystem_ssr_http_ngrx_analog() {
         ),
         None
     );
+    // Same-origin relative paths are NOT SSRF, while protocol-relative `//${host}` IS SSRF.
+    assert_eq!(
+        fires("httpClient.get", &[t()], "('/api/users/' + id)"),
+        None
+    );
+    assert_eq!(fires("fetch", &[t()], "(`/api/items/${id}`)"), None);
+    assert_eq!(
+        fires("fetch", &[t()], "(`//${host}/evil`)"),
+        Some("CWE-918")
+    );
     // `@angular/ssr` `CommonEngine.render`: tainted `document` (XSS) / `documentFilePath` (Path).
     assert_eq!(
         fires(

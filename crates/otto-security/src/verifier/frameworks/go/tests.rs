@@ -1222,6 +1222,10 @@ fn prefilter_parity() {
         "ssh.InsecureIgnoreHostKey()",
         "tls.Dial(\"tcp\", a, &tls.Config{InsecureSkipVerify: true})",
         "script.Exec(cmd)",
+        "c.Ctx.Output.Body(html)",
+        "ctx.Writef(html)",
+        "db.Table(tbl).Group(g).Joins(j).Pluck(col)",
+        "db.NewSelect().TableExpr(t).GroupExpr(g).WhereOr(w)",
     ] {
         assert!(
             might_contain_go_sink(snippet),
@@ -1231,4 +1235,47 @@ fn prefilter_parity() {
     assert!(!might_contain_go_sink(
         "func add(a, b int) int { return a + b }"
     ));
+}
+
+#[test]
+fn fixed_host_ssrf_exemption_vs_host_injection() {
+    // Fixed host + slash prefix is NOT SSRF.
+    assert!(match_go_sink("http.Get", "Get", &["\"https://api.example.com/v1/\" + id"]).is_none());
+    assert!(match_go_sink(
+        "http.Get",
+        "Get",
+        &["fmt.Sprintf(\"https://api.example.com/v1/%s\", id)"]
+    )
+    .is_none());
+    assert!(match_go_sink(
+        "http.NewRequest",
+        "NewRequest",
+        &["\"GET\"", "\"https://api.example.com/items/\" + id", "nil"]
+    )
+    .is_none());
+    // Host-injectable forms MUST still fire CWE-918!
+    assert_eq!(
+        idx(match_go_sink(
+            "http.Get",
+            "Get",
+            &["\"https://\" + host + \"/v1\""]
+        )),
+        Some(("CWE-918", SinkArgScope::Index(0)))
+    );
+    assert_eq!(
+        idx(match_go_sink(
+            "http.Get",
+            "Get",
+            &["\"https://api.example.com\" + suffix"]
+        )),
+        Some(("CWE-918", SinkArgScope::Index(0)))
+    );
+    assert_eq!(
+        idx(match_go_sink(
+            "http.Get",
+            "Get",
+            &["fmt.Sprintf(\"https://%s/v1\", host)"]
+        )),
+        Some(("CWE-918", SinkArgScope::Index(0)))
+    );
 }

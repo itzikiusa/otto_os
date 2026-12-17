@@ -181,7 +181,9 @@ pub(super) fn zig_sanitizer_mask(callee: &str) -> Option<u16> {
         "std.Uri.escapeString"
         | "std.Uri.escapeQuery"
         | "std.Uri.escapePath"
-        | "std.Uri.Component.percentEncode" => Some(CWE_MASK_CRLF),
+        | "std.Uri.Component.percentEncode"
+        | "percent.encode"
+        | "percent.encodeAlloc" => Some(CWE_MASK_CRLF),
         "shlex.quote" | "shlex.quoteAlloc" | "shellescape.quote" => Some(CWE_MASK_CMDI),
         "c.PQescapeLiteral"
         | "c.PQescapeIdentifier"
