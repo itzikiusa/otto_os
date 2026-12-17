@@ -296,10 +296,15 @@ async fn deliver_email(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            format!(
-                "{} report",
-                name.split_whitespace().collect::<Vec<_>>().join(" ")
-            )
+            let mut out = String::with_capacity(name.len() + 7);
+            for (i, w) in name.split_whitespace().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(w);
+            }
+            out.push_str(" report");
+            out
         });
     let mailer = GmailSender::new(sender.gmail_address, pw);
     match mailer

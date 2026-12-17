@@ -2110,8 +2110,28 @@ fn kick_queue(inner: &Inner, id: &Id) {
 /// The agent's own name for the conversation replaces the placeholder title
 /// (one line, at most 120 characters); a person's rename is never replaced.
 fn adopt_title(inner: &Inner, live: &Live, st: &mut State, title: &str) {
-    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let title: String = title.chars().take(120).collect();
+    let mut normalized = String::with_capacity(title.len().min(120));
+    let mut chars = 0usize;
+    for word in title.split_whitespace() {
+        if chars > 0 {
+            if chars == 120 {
+                break;
+            }
+            normalized.push(' ');
+            chars += 1;
+        }
+        for c in word.chars() {
+            if chars == 120 {
+                break;
+            }
+            normalized.push(c);
+            chars += 1;
+        }
+        if chars == 120 {
+            break;
+        }
+    }
+    let title = normalized;
     // A CLI that names the conversation after its first prompt (Codex does,
     // verbatim) would name it after Otto's preamble: the placeholder stays.
     if delegation::is_preamble(&title) {

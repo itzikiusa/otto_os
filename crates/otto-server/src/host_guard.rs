@@ -34,6 +34,7 @@ fn own_mdns_names() -> &'static [String] {
         #[cfg(target_os = "macos")]
         if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
             .args(["--get", "LocalHostName"])
+            .stdin(std::process::Stdio::null())
             .output()
         {
             let name = String::from_utf8_lossy(&out.stdout)

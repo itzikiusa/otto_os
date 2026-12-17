@@ -503,11 +503,12 @@ async fn repo_blame(
     let (_, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
     let rev = q.rev.as_deref().map(str::trim).filter(|r| !r.is_empty());
     let resp = git.blame(&q.path, rev.unwrap_or("HEAD")).await?;
-    let est: usize = resp
-        .lines
-        .iter()
-        .map(|l| 160 + l.text.iter().map(|t| t.len() + 4).sum::<usize>())
-        .sum();
+    let est = resp.lines.iter().fold(0usize, |acc, l| {
+        let line_bytes = l.text.iter().fold(160usize, |l_acc, t| {
+            l_acc.saturating_add(t.len().saturating_add(4))
+        });
+        acc.saturating_add(line_bytes)
+    });
     Ok(crate::http::json_off_runtime(resp, est).await?)
 }
 

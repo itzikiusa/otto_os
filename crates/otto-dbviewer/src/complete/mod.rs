@@ -342,26 +342,38 @@ impl<T> Cached<T> {
 }
 
 pub(crate) fn fields_bytes(fields: &[FieldSnap]) -> usize {
-    std::mem::size_of_val(fields)
-        + fields
-            .iter()
-            .map(|f| f.name.len() + f.ty.as_ref().map_or(0, String::len))
-            .sum::<usize>()
+    fields.iter().fold(std::mem::size_of_val(fields), |acc, f| {
+        acc.saturating_add(
+            f.name
+                .len()
+                .saturating_add(f.ty.as_ref().map_or(0, String::len)),
+        )
+    })
 }
 
 pub(crate) fn snapshot_bytes(snap: &SchemaSnapshot) -> usize {
-    let dbs: usize = snap.databases.iter().map(|d| d.len() + 24).sum();
-    let objs: usize = snap
-        .objects
-        .iter()
-        .map(|o| o.name.len() + std::mem::size_of::<ObjectSnap>() + fields_bytes(&o.fields))
-        .sum();
-    let routines: usize = snap
-        .routines
-        .iter()
-        .map(|r| r.name.len() + std::mem::size_of::<RoutineSnap>())
-        .sum();
-    64 + dbs + objs + routines
+    let dbs = snap.databases.iter().fold(0usize, |acc, d| {
+        acc.saturating_add(d.len().saturating_add(24))
+    });
+    let objs = snap.objects.iter().fold(0usize, |acc, o| {
+        acc.saturating_add(
+            o.name
+                .len()
+                .saturating_add(std::mem::size_of::<ObjectSnap>())
+                .saturating_add(fields_bytes(&o.fields)),
+        )
+    });
+    let routines = snap.routines.iter().fold(0usize, |acc, r| {
+        acc.saturating_add(
+            r.name
+                .len()
+                .saturating_add(std::mem::size_of::<RoutineSnap>()),
+        )
+    });
+    64usize
+        .saturating_add(dbs)
+        .saturating_add(objs)
+        .saturating_add(routines)
 }
 
 const DEFAULT_COMPLETION_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -1279,5 +1291,21 @@ mod tests {
         assert_eq!(cache.sweep(), 0);
         cache.invalidate("k");
         assert_eq!(cache.snapshot_count(), 0);
+    }
+
+    #[test]
+    fn snapshot_bytes_accounts_for_databases_objects_and_fields() {
+        let mut snap = SchemaSnapshot::default();
+        snap.databases.push("main".into());
+        snap.objects.push(ObjectSnap {
+            name: "users".into(),
+            kind: ObjKind::Table,
+            fields: vec![FieldSnap {
+                name: "id".into(),
+                ty: Some("int".into()),
+                rank: Rank::Pk,
+            }],
+        });
+        assert!(snapshot_bytes(&snap) > 64 + 28);
     }
 }

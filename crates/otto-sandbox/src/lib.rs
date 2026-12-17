@@ -1405,7 +1405,21 @@ fn scan_base_rules(extra: &[&Path]) -> Vec<String> {
 }
 
 fn escape_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    if !s.bytes().any(|b| b == b'\\' || b == b'"') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut start = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b == b'\\' || b == b'"' {
+            out.push_str(&s[start..i]);
+            out.push('\\');
+            out.push(b as char);
+            start = i + 1;
+        }
+    }
+    out.push_str(&s[start..]);
+    out
 }
 
 /// Regex filters matching `<data_dir>/design/<one segment>/work` and
@@ -2597,5 +2611,19 @@ mod tests {
             "expected deduplicated ancestor probes <= 8, got {}",
             cache.probes
         );
+    }
+
+    #[test]
+    fn perf_guard_escape_str_single_pass_parity() {
+        for sample in [
+            "/Users/me/work/repo",
+            r#"/Users/me/a"b\c\"d"#,
+            r#"\\\"café\""#,
+        ] {
+            assert_eq!(
+                escape_str(sample),
+                sample.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+        }
     }
 }

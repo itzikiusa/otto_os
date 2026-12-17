@@ -136,10 +136,12 @@ fn one_line(s: &str, max: usize) -> String {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
-    if line.chars().count() <= max {
-        line.to_string()
-    } else {
-        format!("{}…", line.chars().take(max).collect::<String>())
+    if line.len() <= max {
+        return line.to_string();
+    }
+    match line.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_string(),
     }
 }
 
@@ -247,11 +249,14 @@ fn wake_text_how(child: &RuntimeSession, how: &str, answer: &str) -> String {
     let answer = answer.trim();
     let body = if answer.is_empty() {
         "(no answer text)".to_string()
-    } else if answer.chars().count() > WAKE_MAX_CHARS {
-        format!(
-            "{}…\n(cut here — read all of it with otto_thread_read)",
-            answer.chars().take(WAKE_MAX_CHARS).collect::<String>()
-        )
+    } else if answer.len() > WAKE_MAX_CHARS {
+        match answer.char_indices().nth(WAKE_MAX_CHARS) {
+            Some((at, _)) => format!(
+                "{}…\n(cut here — read all of it with otto_thread_read)",
+                &answer[..at]
+            ),
+            None => answer.to_string(),
+        }
     } else {
         answer.to_string()
     };
@@ -984,5 +989,13 @@ mod tests {
             access_rank(RuntimeAccessMode::AutoAcceptEdits)
                 > access_rank(RuntimeAccessMode::ApprovalRequired)
         );
+    }
+
+    #[test]
+    fn perf_guard_one_line_utf8_parity() {
+        let exact = "é".repeat(12);
+        assert_eq!(one_line(&format!("\n  {exact}  \nnext"), 12), exact);
+        let over = format!("{}xyz", "é".repeat(12));
+        assert_eq!(one_line(&over, 12), format!("{exact}…"));
     }
 }

@@ -383,6 +383,7 @@ async fn copy_png_to_clipboard(ctx: &ServerCtx, png: &Path) -> bool {
         .arg("-e")
         .arg(script)
         .arg(png)
+        .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(Duration::from_secs(10), run).await {
@@ -434,12 +435,18 @@ async fn run_capture(out: &Path) -> Result<CaptureOutcome, Error> {
                 .arg(script)
                 .arg("sh")
                 .arg(out)
+                .stdin(std::process::Stdio::null())
                 .kill_on_drop(true);
             c
         }
         Err(_) => {
             let mut c = tokio::process::Command::new("/usr/sbin/screencapture");
-            c.arg("-i").arg("-t").arg("png").arg(out).kill_on_drop(true);
+            c.arg("-i")
+                .arg("-t")
+                .arg("png")
+                .arg(out)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
             c
         }
     };

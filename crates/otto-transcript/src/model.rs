@@ -207,16 +207,14 @@ fn estimate_artifact_bytes(a: &Artifact) -> usize {
 }
 
 fn estimate_tool_result_bytes(r: &ToolResult) -> usize {
+    let image_bytes = r.image_ids.iter().fold(0usize, |acc, id| {
+        acc.saturating_add(id.len().saturating_add(3))
+    });
     96usize
         .saturating_add(r.text.as_deref().map_or(0, str::len))
         .saturating_add(r.patch.as_deref().map_or(0, str::len))
         .saturating_add(r.file_path.as_deref().map_or(0, str::len))
-        .saturating_add(
-            r.image_ids
-                .iter()
-                .map(|id| id.len().saturating_add(3))
-                .sum::<usize>(),
-        )
+        .saturating_add(image_bytes)
 }
 
 fn estimate_value_bytes(v: &serde_json::Value) -> usize {
@@ -701,5 +699,20 @@ mod tests {
             tool_kind_for_codex_function("exec_command"),
             ToolKind::Shell
         );
+    }
+
+    #[test]
+    fn estimate_tool_result_bytes_counts_image_ids_saturating() {
+        let r = ToolResult {
+            text: Some("ok".into()),
+            patch: None,
+            file_path: None,
+            image_ids: vec!["img1".into(), "img2".into()],
+            ok: true,
+            truncated: false,
+            bytes: 2,
+            elided: false,
+        };
+        assert_eq!(estimate_tool_result_bytes(&r), 96 + 2 + (4 + 3) * 2);
     }
 }
