@@ -132,8 +132,10 @@ pub fn of_catalog(cat: &Catalog) -> Vec<Step> {
             }
         })
         .collect();
+    let mut seen: std::collections::HashSet<&str> =
+        cat.steps.iter().map(|s| s.name.as_str()).collect();
     for g in cat.globals.iter().filter(|g| g.name != "pipeline") {
-        if !out.iter().any(|s| s.name == g.name) {
+        if seen.insert(g.name.as_str()) {
             out.push(Step {
                 name: g.name.clone(),
                 kind: "variable",

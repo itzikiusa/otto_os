@@ -439,40 +439,49 @@ pub fn results_to_query_result(
             type_hint: s(c, "Type"),
         })
         .collect();
-    let mut rows: Vec<Vec<Value>> = rs
+    let raw_rows = rs
         .and_then(|r| r.get("Rows"))
         .and_then(|r| r.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|r| {
-                    r.get("Data")
-                        .and_then(|d| d.as_array())
-                        .map(|cells| {
-                            cells
-                                .iter()
-                                .map(|c| c.get("VarCharValue").cloned().unwrap_or(Value::Null))
-                                .collect()
-                        })
-                        .unwrap_or_default()
+        .map_or(&[][..], Vec::as_slice);
+    // Detect Athena's repeated header row BEFORE materializing `rows`, skipping
+    // index 0 directly during iteration instead of shifting thousands of rows
+    // with `rows.remove(0)`.
+    let skip_header = first_page
+        && raw_rows.first().is_some_and(|first| {
+            first
+                .get("Data")
+                .and_then(Value::as_array)
+                .is_some_and(|cells| {
+                    cells.len() == columns.len()
+                        && cells
+                            .iter()
+                            .zip(columns.iter().zip(info))
+                            .all(|(cell, (col, meta))| {
+                                cell.get("VarCharValue")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|text| {
+                                        text == col.name
+                                            || meta.get("Name").and_then(Value::as_str)
+                                                == Some(text)
+                                    })
+                            })
                 })
-                .collect()
+        });
+    let rows: Vec<Vec<Value>> = raw_rows
+        .iter()
+        .skip(usize::from(skip_header))
+        .map(|r| {
+            r.get("Data")
+                .and_then(|d| d.as_array())
+                .map(|cells| {
+                    cells
+                        .iter()
+                        .map(|c| c.get("VarCharValue").cloned().unwrap_or(Value::Null))
+                        .collect()
+                })
+                .unwrap_or_default()
         })
-        .unwrap_or_default();
-    if first_page && !rows.is_empty() {
-        // Accept a header using either the display label or the underlying name.
-        let is_header = rows[0].len() == columns.len()
-            && rows[0]
-                .iter()
-                .zip(columns.iter().zip(info))
-                .all(|(cell, (col, meta))| {
-                    cell.as_str().is_some_and(|text| {
-                        text == col.name || meta.get("Name").and_then(Value::as_str) == Some(text)
-                    })
-                });
-        if is_header {
-            rows.remove(0);
-        }
-    }
+        .collect();
     let next_token = s(v, "NextToken").filter(|t| !t.is_empty());
     let row_count = rows.len();
     (

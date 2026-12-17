@@ -255,11 +255,13 @@ pub fn resolve_auth_markers(
         return Ok(());
     }
     // All markers in one auth object share one ref; load each blob once.
+    let allowed: std::collections::HashSet<&str> =
+        allowed_request_ids.iter().map(String::as_str).collect();
     let mut blobs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (field, r) in &marked {
         let rid = parse_request_ref(r)
             .ok_or_else(|| format!("auth member '{field}' has an unsupported secret ref"))?;
-        if !allowed_request_ids.iter().any(|a| a == rid) {
+        if !allowed.contains(rid) {
             return Err(format!(
                 "auth member '{field}' references a secret outside this workspace"
             ));
@@ -712,12 +714,15 @@ pub async fn resolve_auth_markers_async(
                 .collect()
         })
         .unwrap_or_default();
+    let allowed: std::collections::HashSet<&str> =
+        allowed_request_ids.iter().map(String::as_str).collect();
     let mut snap = Prefetched::default();
     // Only prefetch refs the resolver will accept — a foreign ref is rejected
     // below without its value ever being read.
-    for r in refs.into_iter().filter(|r| {
-        parse_request_ref(r).is_some_and(|rid| allowed_request_ids.iter().any(|a| a == rid))
-    }) {
+    for r in refs
+        .into_iter()
+        .filter(|r| parse_request_ref(r).is_some_and(|rid| allowed.contains(rid)))
+    {
         if let std::collections::btree_map::Entry::Vacant(slot) = snap.0.entry(r) {
             let v = otto_core::secrets::get_async(secrets, slot.key()).await;
             slot.insert(v);

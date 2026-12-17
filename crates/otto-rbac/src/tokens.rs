@@ -932,10 +932,16 @@ impl AuthRepo {
             .begin()
             .await
             .map_err(|e| Error::Internal(format!("expire legacy session tokens: {e}")))?;
-        for (id, _) in &stale {
-            sqlx::query("UPDATE auth_sessions SET revoked = 1, expires_at = ? WHERE id = ?")
-                .bind(&now)
-                .bind(id)
+        for chunk in stale.chunks(500) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("UPDATE auth_sessions SET revoked = 1, expires_at = ");
+            qb.push_bind(&now).push(" WHERE id IN (");
+            let mut sep = qb.separated(", ");
+            for (id, _) in chunk {
+                sep.push_bind(id);
+            }
+            qb.push(")")
+                .build()
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| Error::Internal(format!("expire legacy session token: {e}")))?;

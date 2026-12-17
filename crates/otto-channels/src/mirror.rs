@@ -448,7 +448,7 @@ impl Mirror {
         // so the user sees liveness even during a long think with no tool calls
         // (Slack has no typing indicator). On Final, freeze the header to
         // "done — N steps", post the reply, and run self-improvement if wired.
-        let mut activity_lines: Vec<String> = Vec::new();
+        let mut activity_lines: VecDeque<String> = VecDeque::with_capacity(MAX_ACTIVITY_LINES + 1);
         let mut rolling_msg_id: Option<String> = None;
         // Allow the first edit immediately.
         let mut last_edit = Instant::now() - EDIT_THROTTLE * 2;
@@ -559,13 +559,16 @@ impl Mirror {
                                 activity = display_line.as_str(),
                                 "mirror: transcript tool event"
                             );
-                            activity_lines.push(line);
+                            activity_lines.push_back(line);
                             if activity_lines.len() > MAX_ACTIVITY_LINES {
-                                activity_lines.remove(0);
+                                activity_lines.pop_front();
                             }
                             if feed.can_send() && last_edit.elapsed() >= EDIT_THROTTLE {
                                 last_edit = Instant::now();
-                                let body = render_feed(&status_header(status_idx), &activity_lines);
+                                let body = render_feed_lines(
+                                    &status_header(status_idx),
+                                    activity_lines.iter().map(String::as_str),
+                                );
                                 feed.apply(post_or_edit_feed(&adapter, &chat, thread.as_deref(), &mut rolling_msg_id, &body).await);
                             }
                         }
@@ -584,7 +587,10 @@ impl Mirror {
                             // Freeze the rolling feed to a final "done — N steps".
                             let n = activity_lines.len();
                             let header = format!("🧠 done — {n} step{}", if n == 1 { "" } else { "s" });
-                            let done_body = render_feed(&header, &activity_lines);
+                            let done_body = render_feed_lines(
+                                &header,
+                                activity_lines.iter().map(String::as_str),
+                            );
                             last_edit = Instant::now();
                             if feed.can_send() {
                                 feed.apply(post_or_edit_feed(&adapter, &chat, thread.as_deref(), &mut rolling_msg_id, &done_body).await);
@@ -718,7 +724,10 @@ impl Mirror {
                     if !idle {
                         if feed.can_send() && last_edit.elapsed() >= EDIT_THROTTLE {
                             last_edit = Instant::now();
-                            let body = render_feed(&status_header(status_idx), &activity_lines);
+                            let body = render_feed_lines(
+                                &status_header(status_idx),
+                                activity_lines.iter().map(String::as_str),
+                            );
                             feed.apply(post_or_edit_feed(&adapter, &chat, thread.as_deref(), &mut rolling_msg_id, &body).await);
                         }
                         status_idx = status_idx.wrapping_add(1);
@@ -954,24 +963,50 @@ async fn post_or_edit_feed(
 /// the oldest end so the whole body stays under [`FEED_CHAR_BUDGET`] (channels
 /// reject over-long messages). Whole lines are dropped and a note records how
 /// many earlier steps were elided.
+#[cfg(test)]
 fn render_feed(header: &str, lines: &[String]) -> String {
-    let full = format!("{header}\n{}", lines.join("\n"));
-    if full.chars().count() <= FEED_CHAR_BUDGET {
-        return full;
+    render_feed_lines(header, lines.iter().map(String::as_str))
+}
+
+fn render_feed_lines<'a, I>(header: &str, lines: I) -> String
+where
+    I: ExactSizeIterator<Item = &'a str> + DoubleEndedIterator + Clone,
+{
+    let n = lines.len();
+    let full_chars = header.chars().count()
+        + 1
+        + if n == 0 {
+            0
+        } else {
+            lines.clone().map(|l| l.chars().count()).sum::<usize>() + (n - 1)
+        };
+    if full_chars <= FEED_CHAR_BUDGET {
+        let cap =
+            header.len() + 1 + lines.clone().map(str::len).sum::<usize>() + n.saturating_sub(1);
+        let mut out = String::with_capacity(cap);
+        out.push_str(header);
+        out.push('\n');
+        for (i, line) in lines.enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        return out;
     }
     // Keep the most recent lines that fit, counting from the end.
     let mut kept: Vec<&str> = Vec::new();
     let mut used = header.chars().count() + 1; // header + newline
-    for line in lines.iter().rev() {
+    for line in lines.rev() {
         let cost = line.chars().count() + 1;
         if used + cost > FEED_CHAR_BUDGET {
             break;
         }
         used += cost;
-        kept.push(line.as_str());
+        kept.push(line);
     }
     kept.reverse();
-    let hidden = lines.len() - kept.len();
+    let hidden = n - kept.len();
     format!(
         "{header}\n…({hidden} earlier step{} hidden)\n{}",
         if hidden == 1 { "" } else { "s" },

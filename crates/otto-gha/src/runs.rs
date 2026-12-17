@@ -385,36 +385,58 @@ fn fold(jobs: &[&Job], run_done: bool) -> (String, Option<String>) {
             ("queued".into(), None)
         };
     }
-    for st in ["in_progress", "waiting", "pending", "requested", "queued"] {
-        if jobs.iter().any(|j| j.status == st) {
-            return (st.into(), None);
-        }
-    }
-    let has = |c: &str| jobs.iter().any(|j| j.conclusion.as_deref() == Some(c));
-    let conclusion = [
+    const ACTIVE: [&str; 5] = ["in_progress", "waiting", "pending", "requested", "queued"];
+    const FAIL_ORDER: [&str; 6] = [
         "failure",
         "timed_out",
         "startup_failure",
         "cancelled",
         "action_required",
         "stale",
-    ]
-    .into_iter()
-    .find(|c| has(c))
-    .map(str::to_owned)
-    .or_else(|| {
-        Some(
-            if jobs
-                .iter()
-                .all(|j| j.conclusion.as_deref() == Some("skipped"))
-            {
-                "skipped".into()
-            } else if has("neutral") && !has("success") {
-                "neutral".into()
-            } else {
-                "success".into()
-            },
-        )
+    ];
+    let mut best_active: Option<usize> = None;
+    let mut best_fail: Option<usize> = None;
+    let mut all_skipped = true;
+    let mut has_neutral = false;
+    let mut has_success = false;
+    for j in jobs {
+        if let Some(rank) = ACTIVE.iter().position(|&st| j.status == st) {
+            best_active = Some(best_active.map_or(rank, |cur| cur.min(rank)));
+            if best_active == Some(0) {
+                return (ACTIVE[0].into(), None);
+            }
+        }
+        match j.conclusion.as_deref() {
+            Some("skipped") => {}
+            Some("neutral") => {
+                all_skipped = false;
+                has_neutral = true;
+            }
+            Some("success") => {
+                all_skipped = false;
+                has_success = true;
+            }
+            other => {
+                all_skipped = false;
+                if let Some(c) = other {
+                    if let Some(rank) = FAIL_ORDER.iter().position(|&f| f == c) {
+                        best_fail = Some(best_fail.map_or(rank, |cur| cur.min(rank)));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rank) = best_active {
+        return (ACTIVE[rank].into(), None);
+    }
+    let conclusion = best_fail.map(|r| FAIL_ORDER[r].to_owned()).or_else(|| {
+        Some(if all_skipped {
+            "skipped".into()
+        } else if has_neutral && !has_success {
+            "neutral".into()
+        } else {
+            "success".into()
+        })
     });
     ("completed".into(), conclusion)
 }
@@ -479,10 +501,9 @@ pub fn graph(file: std::result::Result<&str, String>, jobs: &mut [Job], run_done
     let mut strays = Vec::new();
     for (ji, j) in jobs.iter().enumerate() {
         let fits = |d: &str, expr: bool| {
-            j.name == d
-                || j.name.starts_with(&format!("{d} ("))
-                || j.name.starts_with(&format!("{d} / "))
-                || (expr && j.name.starts_with(d))
+            j.name.strip_prefix(d).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with(" (") || rest.starts_with(" / ") || expr
+            })
         };
         let best = keys
             .iter()

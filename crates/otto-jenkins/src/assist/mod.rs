@@ -464,8 +464,10 @@ impl Assist {
                 ..item(&s.name, FUNCTION, step_detail(s, src))
             })
             .collect();
+        let mut seen: std::collections::HashSet<String> =
+            out.iter().map(|i| i.label.clone()).collect();
         for (name, file) in library::var_files(&self.libraries()) {
-            if !out.iter().any(|i| i.label == name) {
+            if seen.insert(name.clone()) {
                 let sig = library::call_signature(&file).unwrap_or_default();
                 out.push(item(
                     &name,
@@ -475,7 +477,7 @@ impl Assist {
             }
         }
         for g in &self.catalog.globals {
-            if !out.iter().any(|i| i.label == g.name) && g.name != "pipeline" {
+            if g.name != "pipeline" && seen.insert(g.name.clone()) {
                 out.push(item(&g.name, VARIABLE, format!("global variable · {src}")));
             }
         }
@@ -858,14 +860,15 @@ fn file_env(p: &Parsed) -> Vec<(String, u32, bool)> {
 
 fn env_names(p: &Parsed, cat: &Catalog, src: &str) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (name, line, creds) in file_env(p) {
-        if !out.iter().any(|i| i.label == name) {
+        if seen.insert(name.clone()) {
             let what = if creds { "credentials" } else { "environment" };
             out.push(item(&name, VARIABLE, format!("{what} · line {line}")));
         }
     }
     for e in &cat.env_vars {
-        if !out.iter().any(|i| i.label == e.name) {
+        if seen.insert(e.name.clone()) {
             out.push(item(&e.name, VARIABLE, format!("Jenkins · {src}")));
         }
     }

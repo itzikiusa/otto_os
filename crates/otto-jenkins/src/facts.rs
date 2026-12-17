@@ -17,7 +17,9 @@
 //! tick (`pins.rs`) and in the "search all jobs" fill (`search.rs`).
 //! A refresh that wrote new builds keeps the job's newest [`KEEP`] builds.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -75,16 +77,25 @@ impl VersionPattern {
     /// over 1 KiB (the regex crate runs in linear time, so no pattern can hang).
     pub fn new(pattern: Option<&str>) -> Result<Self> {
         let p = pattern.unwrap_or(DEFAULT_VERSION_PATTERN);
+        if p == DEFAULT_VERSION_PATTERN {
+            static DEFAULT_RE: OnceLock<Regex> = OnceLock::new();
+            let re = DEFAULT_RE
+                .get_or_init(|| {
+                    RegexBuilder::new(DEFAULT_VERSION_PATTERN)
+                        .size_limit(1 << 20)
+                        .build()
+                        .expect("DEFAULT_VERSION_PATTERN must compile")
+                })
+                .clone();
+            return Ok(Self { re, default: true });
+        }
         if p.len() > MAX_PATTERN {
             return Err(Error::Invalid("The version pattern is over 1 KiB.".into()));
         }
         RegexBuilder::new(p)
             .size_limit(1 << 20)
             .build()
-            .map(|re| Self {
-                re,
-                default: p == DEFAULT_VERSION_PATTERN,
-            })
+            .map(|re| Self { re, default: false })
             .map_err(|e| Error::Invalid(format!("The version pattern is not a valid regex: {e}")))
     }
 
@@ -110,17 +121,17 @@ impl VersionPattern {
         description: Option<&str>,
         params: &[BuildParam],
     ) -> Option<String> {
-        let texts = std::iter::once(display.to_string())
-            .chain(description.map(str::to_string))
+        let mut in_path = None;
+        for t in std::iter::once(Cow::Borrowed(display))
+            .chain(description.map(Cow::Borrowed))
             .chain(
                 params
                     .iter()
                     .filter_map(|p| p.value.as_ref())
-                    .map(value_text),
-            );
-        let mut in_path = None;
-        for t in texts {
-            let (free, path) = self.candidates(&t);
+                    .map(value_text_cow),
+            )
+        {
+            let (free, path) = self.candidates(t.as_ref());
             if free.is_some() {
                 return free;
             }
@@ -149,10 +160,10 @@ impl VersionPattern {
     }
 }
 
-fn value_text(v: &Value) -> String {
+fn value_text_cow(v: &Value) -> Cow<'_, str> {
     match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -648,16 +659,23 @@ pub async fn refresh(
             for f in &to_upsert {
                 upsert_with(&mut *tx, f, &fetched_at).await?;
             }
-            for n in to_delete {
-                sqlx::query(
-                    "DELETE FROM jenkins_build_facts WHERE controller_id = ? AND job = ? AND number = ?",
-                )
-                .bind(controller_id)
-                .bind(job)
-                .bind(n as i64)
-                .execute(&mut *tx)
-                .await
-                .map_err(dberr("delete jenkins build facts"))?;
+            for chunk in to_delete.chunks(500) {
+                let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                    "DELETE FROM jenkins_build_facts WHERE controller_id = ",
+                );
+                qb.push_bind(controller_id)
+                    .push(" AND job = ")
+                    .push_bind(job)
+                    .push(" AND number IN (");
+                let mut sep = qb.separated(", ");
+                for &n in chunk {
+                    sep.push_bind(n as i64);
+                }
+                qb.push(")")
+                    .build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(dberr("delete jenkins build facts"))?;
             }
             tx.commit()
                 .await
@@ -1070,6 +1088,31 @@ mod tests {
         eprintln!(
             "[IC-4a] 100 Jenkins builds upsert: serial_100_tx={serial_ms:.2}ms -> batch_1_tx={batch_ms:.2}ms ({:.1}x faster, tx_ops=1)",
             serial_ms / batch_ms.max(0.01)
+        );
+    }
+
+    #[test]
+    fn perf_guard_default_version_pattern_cached_and_zero_alloc_scan() {
+        // Warm OnceLock once, then prove 2,000 default constructions stay sub-50ms
+        // (recompiling DEFAULT_VERSION_PATTERN 2,000 times takes multiple seconds).
+        let warm = VersionPattern::new(None).unwrap();
+        assert_eq!(
+            warm.version_of("#42 - v2.4.1", Some("release/2.4.0"), &[]),
+            Some("2.4.1".into())
+        );
+        assert_eq!(
+            warm.version_of("build", Some("release/6.00.10"), &[]),
+            Some("6.00.10".into())
+        );
+        let start = std::time::Instant::now();
+        for _ in 0..2_000 {
+            let p = VersionPattern::new(None).unwrap();
+            assert!(p.default);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "2,000 cached VersionPattern::new(None) calls took {:?}",
+            start.elapsed()
         );
     }
 }

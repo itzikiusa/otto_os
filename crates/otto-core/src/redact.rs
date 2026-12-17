@@ -36,6 +36,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// One class of redaction and how many were applied.
@@ -78,8 +79,18 @@ impl Tally {
 
 /// The 0.5.3 key rule of [`redact_json`] (lower-cased `contains`), kept
 /// exactly for its existing callers (MCP results, audit, settings).
-fn sensitive_key_kind(key_lower: &str) -> Option<&'static str> {
-    let k = key_lower;
+fn sensitive_key_kind(key: &str) -> Option<&'static str> {
+    let mut stack = [0u8; 128];
+    let heap: String;
+    let k: &str = if key.is_ascii() && key.len() <= stack.len() {
+        for (dst, &src) in stack.iter_mut().zip(key.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack[..key.len()]).unwrap_or("")
+    } else {
+        heap = key.to_lowercase();
+        &heap
+    };
     if k.contains("password") || k.contains("passwd") {
         Some("password")
     } else if k.contains("api_key")
@@ -128,11 +139,25 @@ pub fn is_sensitive_name(name: &str) -> bool {
 /// [`sensitive_name_kind`] plus whether only a short segment matched
 /// (`pwd`, `pass`, `dsn`, `salt`: such a name masks strings only).
 fn name_kind(name: &str) -> Option<(&'static str, bool)> {
-    let k: String = name
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let mut stack = [0u8; 128];
+    let heap: Vec<u8>;
+    let k: &str = if name.len() <= stack.len() {
+        let mut len = 0usize;
+        for &b in name.as_bytes() {
+            if b.is_ascii_alphanumeric() {
+                stack[len] = b.to_ascii_lowercase();
+                len += 1;
+            }
+        }
+        std::str::from_utf8(&stack[..len]).unwrap_or("")
+    } else {
+        heap = name
+            .bytes()
+            .filter(u8::is_ascii_alphanumeric)
+            .map(|b| b.to_ascii_lowercase())
+            .collect();
+        std::str::from_utf8(&heap).unwrap_or("")
+    };
     let has = |p: &str| k.contains(p);
     let kind = if has("password") || has("passwd") || has("passphrase") {
         "password"
@@ -166,9 +191,11 @@ fn name_kind(name: &str) -> Option<(&'static str, bool)> {
 /// The kind a DATA value under `name` is masked as: never a null or a bool
 /// (no secret there), never a number under a short-segment name (a count).
 fn data_name_kind(name: &str, value: &Value) -> Option<&'static str> {
+    if matches!(value, Value::Null | Value::Bool(_)) {
+        return None;
+    }
     let (kind, short) = name_kind(name)?;
     match value {
-        Value::Null | Value::Bool(_) => None,
         Value::Number(_) if short => None,
         _ => Some(kind),
     }
@@ -289,59 +316,72 @@ fn looks_like_pem_header(tail: &str) -> bool {
 /// Classify a single (already punctuation-trimmed) word. `auth_scheme` is set
 /// when the previous word was a literal `Bearer`/`Basic` auth scheme keyword.
 fn classify_word(w: &str, auth_scheme: Option<&'static str>) -> Option<&'static str> {
-    if w.starts_with("eyJ") && w.len() > 20 && is_b64url_dotted(w) {
-        return Some("jwt");
-    }
-    if w.len() == 20
-        && (w.starts_with("AKIA") || w.starts_with("ASIA"))
-        && w[4..]
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-    {
-        return Some("aws_key");
-    }
-    if (w.starts_with("ghp_")
-        || w.starts_with("gho_")
-        || w.starts_with("ghu_")
-        || w.starts_with("ghs_")
-        || w.starts_with("ghr_"))
-        && w.len() >= 20
-        && is_token_body(&w[4..])
-    {
-        return Some("github_token");
-    }
-    if let Some(rest) = w.strip_prefix("github_pat_") {
-        if rest.len() >= 20 && is_token_body(rest) {
-            return Some("github_token");
+    let first = *w.as_bytes().first()?;
+    match first {
+        b'e' if w.len() > 20 && w.starts_with("eyJ") && is_b64url_dotted(w) => {
+            return Some("jwt");
         }
-    }
-    if let Some(rest) = w
-        .strip_prefix("sk-ant-")
-        .or_else(|| w.strip_prefix("sk-proj-"))
-    {
-        if rest.len() >= 16 && is_token_body(rest) {
-            return Some("api_key");
+        b'A' => {
+            if w.len() == 20
+                && (w.starts_with("AKIA") || w.starts_with("ASIA"))
+                && w.as_bytes()[4..]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Some("aws_key");
+            }
+            if w.len() == 39 && w.starts_with("AIza") && is_token_body(&w[4..]) {
+                return Some("api_key");
+            }
         }
-    }
-    if let Some(rest) = w.strip_prefix("sk-") {
-        if rest.len() >= 24 && is_token_body(rest) && rest.bytes().any(|b| b.is_ascii_digit()) {
-            return Some("api_key");
+        b'g' => {
+            if w.len() >= 20
+                && (w.starts_with("ghp_")
+                    || w.starts_with("gho_")
+                    || w.starts_with("ghu_")
+                    || w.starts_with("ghs_")
+                    || w.starts_with("ghr_"))
+                && is_token_body(&w[4..])
+            {
+                return Some("github_token");
+            }
+            if let Some(rest) = w.strip_prefix("github_pat_") {
+                if rest.len() >= 20 && is_token_body(rest) {
+                    return Some("github_token");
+                }
+            }
         }
+        b's' => {
+            if let Some(rest) = w
+                .strip_prefix("sk-ant-")
+                .or_else(|| w.strip_prefix("sk-proj-"))
+            {
+                if rest.len() >= 16 && is_token_body(rest) {
+                    return Some("api_key");
+                }
+            }
+            if let Some(rest) = w.strip_prefix("sk-") {
+                if rest.len() >= 24
+                    && is_token_body(rest)
+                    && rest.bytes().any(|b| b.is_ascii_digit())
+                {
+                    return Some("api_key");
+                }
+            }
+        }
+        b'x' if w.len() >= 20
+            && (w.starts_with("xoxb-")
+                || w.starts_with("xoxp-")
+                || w.starts_with("xoxo-")
+                || w.starts_with("xoxa-")
+                || w.starts_with("xoxr-"))
+            && is_token_body(&w[5..]) =>
+        {
+            return Some("slack_token");
+        }
+        _ => {}
     }
-    if (w.starts_with("xoxb-")
-        || w.starts_with("xoxp-")
-        || w.starts_with("xoxo-")
-        || w.starts_with("xoxa-")
-        || w.starts_with("xoxr-"))
-        && w.len() >= 20
-        && is_token_body(&w[5..])
-    {
-        return Some("slack_token");
-    }
-    if w.len() == 39 && w.starts_with("AIza") && is_token_body(&w[4..]) {
-        return Some("api_key");
-    }
-    if looks_like_email(w) {
+    if w.as_bytes().contains(&b'@') && looks_like_email(w) {
         return Some("email");
     }
     match auth_scheme {
@@ -364,100 +404,108 @@ pub fn redact_text(input: &str) -> Redacted<String> {
 }
 
 fn redact_text_into(input: &str, tally: &mut Tally) -> String {
-    // 1. Collapse PEM blocks first (they span multiple whitespace-delimited words).
-    let mut s = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("-----BEGIN") {
-        s.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        if let Some(end_rel) = tail.find("-----END") {
-            // Include the closing "-----END ...-----" line up to the next newline.
-            let after_end = &tail[end_rel..];
-            let close = after_end
-                .find('\n')
-                .map(|n| end_rel + n)
-                .unwrap_or(tail.len());
-            s.push_str(PLACEHOLDER);
-            tally.bump("private_key");
-            rest = &tail[close..];
-        } else if looks_like_pem_header(tail) {
-            // Truncated PEM block (e.g. clipped at a read/log cap before
-            // `-----END`): fail closed and redact the remainder of the block.
-            s.push_str(PLACEHOLDER);
-            tally.bump("private_key");
-            rest = "";
-            break;
-        } else {
-            s.push_str("-----BEGIN");
-            rest = &tail["-----BEGIN".len()..];
-        }
-    }
-    s.push_str(rest);
+    redact_text_cow(input, tally).into_owned()
+}
 
-    // 2. Word scan for the remaining single-token shapes.
-    let mut out = String::with_capacity(s.len());
-    let mut word = String::new();
+fn redact_text_cow<'a>(input: &'a str, tally: &mut Tally) -> Cow<'a, str> {
+    // 1. Collapse PEM blocks first (they span multiple whitespace-delimited words),
+    // skipping allocation entirely when no `-----BEGIN` marker is present.
+    let src: Cow<'a, str> = if input.contains("-----BEGIN") {
+        let mut s = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(start) = rest.find("-----BEGIN") {
+            s.push_str(&rest[..start]);
+            let tail = &rest[start..];
+            if let Some(end_rel) = tail.find("-----END") {
+                // Include the closing "-----END ...-----" line up to the next newline.
+                let after_end = &tail[end_rel..];
+                let close = after_end
+                    .find('\n')
+                    .map(|n| end_rel + n)
+                    .unwrap_or(tail.len());
+                s.push_str(PLACEHOLDER);
+                tally.bump("private_key");
+                rest = &tail[close..];
+            } else if looks_like_pem_header(tail) {
+                // Truncated PEM block (e.g. clipped at a read/log cap before
+                // `-----END`): fail closed and redact the remainder of the block.
+                s.push_str(PLACEHOLDER);
+                tally.bump("private_key");
+                rest = "";
+                break;
+            } else {
+                s.push_str("-----BEGIN");
+                rest = &tail["-----BEGIN".len()..];
+            }
+        }
+        s.push_str(rest);
+        Cow::Owned(s)
+    } else {
+        Cow::Borrowed(input)
+    };
+
+    // 2. Zero-copy word scan for single-token shapes; allocate `out` lazily only
+    // when a token actually needs replacement.
+    let s = src.as_ref();
+    let s_base = s.as_ptr() as usize;
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
     let mut auth_scheme: Option<&'static str> = None;
-    let flush = |word: &mut String,
-                 out: &mut String,
-                 auth_scheme: &mut Option<&'static str>,
-                 tally: &mut Tally| {
-        if word.is_empty() {
+    let mut inspect_word = |ws: usize, we: usize| {
+        if ws == we {
             return;
         }
+        let word = &s[ws..we];
         let trimmed = trim_punct(word);
         let next_scheme = match trimmed {
             "Bearer" | "bearer" => Some("bearer"),
             "Basic" | "basic" => Some("basic"),
             _ => None,
         };
-        match classify_word(trimmed, *auth_scheme) {
-            Some(kind) => {
-                // Preserve any leading/trailing punctuation we trimmed.
-                let lead = &word[..word.find(trimmed).unwrap_or(0)];
-                let tail_start = word
-                    .find(trimmed)
-                    .map(|i| i + trimmed.len())
-                    .unwrap_or(word.len());
-                out.push_str(lead);
-                out.push_str(PLACEHOLDER);
-                out.push_str(&word[tail_start..]);
+        if let Some(kind) = classify_word(trimmed, auth_scheme) {
+            let trimmed_abs = trimmed.as_ptr() as usize - s_base;
+            let o = out.get_or_insert_with(|| String::with_capacity(s.len()));
+            o.push_str(&s[copied..trimmed_abs]);
+            o.push_str(PLACEHOLDER);
+            copied = trimmed_abs + trimmed.len();
+            tally.bump(kind);
+        } else if let Some((_, rhs)) = trimmed.split_once('=') {
+            // Also inspect the value half of `KEY=VALUE` pairs (`.env`,
+            // query strings, CLI flags like `--token=ghp_...`).
+            let val = trim_punct(rhs);
+            if let Some(kind) = classify_word(val, None) {
+                let val_abs = val.as_ptr() as usize - s_base;
+                let o = out.get_or_insert_with(|| String::with_capacity(s.len()));
+                o.push_str(&s[copied..val_abs]);
+                o.push_str(PLACEHOLDER);
+                copied = val_abs + val.len();
                 tally.bump(kind);
             }
-            None => {
-                // Also inspect the value half of `KEY=VALUE` pairs (`.env`,
-                // query strings, CLI flags like `--token=ghp_...`).
-                if let Some((lhs, rhs)) = trimmed.split_once('=') {
-                    let val = trim_punct(rhs);
-                    if let Some(kind) = classify_word(val, None) {
-                        let trimmed_start = word.find(trimmed).unwrap_or(0);
-                        let rhs_offset = trimmed_start + lhs.len() + 1;
-                        let val_offset = rhs_offset + rhs.find(val).unwrap_or(0);
-                        out.push_str(&word[..val_offset]);
-                        out.push_str(PLACEHOLDER);
-                        out.push_str(&word[val_offset + val.len()..]);
-                        tally.bump(kind);
-                    } else {
-                        out.push_str(word);
-                    }
-                } else {
-                    out.push_str(word);
-                }
-            }
         }
-        *auth_scheme = next_scheme;
-        word.clear();
+        auth_scheme = next_scheme;
     };
-    for ch in s.chars() {
+
+    let mut word_start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
         if ch.is_whitespace() {
-            flush(&mut word, &mut out, &mut auth_scheme, tally);
-            out.push(ch);
-        } else {
-            word.push(ch);
+            if let Some(ws) = word_start.take() {
+                inspect_word(ws, idx);
+            }
+        } else if word_start.is_none() {
+            word_start = Some(idx);
         }
     }
-    flush(&mut word, &mut out, &mut auth_scheme, tally);
-    out
+    if let Some(ws) = word_start {
+        inspect_word(ws, s.len());
+    }
+
+    match out {
+        Some(mut o) => {
+            o.push_str(&s[copied..]);
+            Cow::Owned(o)
+        }
+        None => src,
+    }
 }
 
 /// Redact a JSON value: values under sensitive keys are replaced wholesale;
@@ -519,29 +567,76 @@ pub fn redact_named(name: &str, value: &Value) -> Redacted<Value> {
 /// is treated as unnamed. For Redis `key, type, value, ttl` rows pass the
 /// key itself as the value's name.
 pub fn redact_row<S: AsRef<str>>(columns: &[S], row: &mut [Value]) -> Vec<bool> {
-    row.iter_mut()
-        .enumerate()
-        .map(|(i, cell)| {
-            let r = redact_named(columns.get(i).map_or("", AsRef::as_ref), cell);
-            *cell = r.value;
-            !r.hits.is_empty()
-        })
-        .collect()
+    let mut tally = Tally::default();
+    let mut masked = Vec::with_capacity(row.len());
+    for (i, cell) in row.iter_mut().enumerate() {
+        let before = tally.total();
+        let name = columns.get(i).map_or("", AsRef::as_ref);
+        redact_named_in_place(name, cell, &mut tally);
+        masked.push(tally.total() > before);
+    }
+    masked
 }
 
 /// Debugger locals / struct fields as `name → rendered value` (a string, or
 /// an object of children), masked in place by [`redact_named`]; returns the
 /// names whose value was masked.
 pub fn redact_vars(vars: &mut serde_json::Map<String, Value>) -> Vec<String> {
+    let mut tally = Tally::default();
     let mut masked = Vec::new();
     for (name, value) in vars.iter_mut() {
-        let r = redact_named(name, value);
-        if !r.hits.is_empty() {
+        let before = tally.total();
+        redact_named_in_place(name, value, &mut tally);
+        if tally.total() > before {
             masked.push(name.clone());
         }
-        *value = r.value;
     }
     masked
+}
+
+fn redact_named_in_place(name: &str, value: &mut Value, tally: &mut Tally) {
+    if let Some(kind) = data_name_kind(name, value) {
+        tally.bump(kind);
+        *value = Value::String(PLACEHOLDER.to_string());
+    } else {
+        redact_value_in_place(value, tally, true);
+    }
+}
+
+fn redact_value_in_place(v: &mut Value, tally: &mut Tally, data: bool) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                let kind = if data {
+                    data_name_kind(k, val)
+                } else {
+                    sensitive_key_kind(k)
+                };
+                if let Some(kind) = kind {
+                    *val = Value::String(PLACEHOLDER.to_string());
+                    tally.bump(kind);
+                } else {
+                    redact_value_in_place(val, tally, data);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_value_in_place(item, tally, data);
+            }
+        }
+        Value::String(s) => {
+            let cleaned = if data {
+                redact_data_text_cow(s, tally)
+            } else {
+                redact_text_cow(s, tally)
+            };
+            if let Cow::Owned(new_s) = cleaned {
+                *s = new_s;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 fn redact_value(v: &Value, tally: &mut Tally, data: bool) -> Value {
@@ -552,7 +647,7 @@ fn redact_value(v: &Value, tally: &mut Tally, data: bool) -> Value {
                 let kind = if data {
                     data_name_kind(k, val)
                 } else {
-                    sensitive_key_kind(&k.to_lowercase())
+                    sensitive_key_kind(k)
                 };
                 if let Some(kind) = kind {
                     out.insert(k.clone(), Value::String(PLACEHOLDER.to_string()));
@@ -572,13 +667,33 @@ fn redact_value(v: &Value, tally: &mut Tally, data: bool) -> Value {
     }
 }
 
-fn redact_data_text_into(input: &str, tally: &mut Tally) -> String {
+fn redact_data_text_cow<'a>(input: &'a str, tally: &mut Tally) -> Cow<'a, str> {
     if let Some(json) = redact_embedded_json(input, tally) {
-        return json;
+        return Cow::Owned(json);
     }
     let decoded = redact_quoted_literals(input, tally);
-    let shaped = redact_text_into(decoded.as_deref().unwrap_or(input), tally);
-    mask_assignments(&shaped, tally).unwrap_or(shaped)
+    let owned_after_shape: Option<String> = {
+        let base = decoded.as_deref().unwrap_or(input);
+        let shaped = redact_text_cow(base, tally);
+        if let Some(masked) = mask_assignments(shaped.as_ref(), tally) {
+            return Cow::Owned(masked);
+        }
+        match shaped {
+            Cow::Owned(s) => Some(s),
+            Cow::Borrowed(_) => None,
+        }
+    };
+    if let Some(s) = owned_after_shape {
+        Cow::Owned(s)
+    } else if let Some(d) = decoded {
+        Cow::Owned(d)
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+fn redact_data_text_into(input: &str, tally: &mut Tally) -> String {
+    redact_data_text_cow(input, tally).into_owned()
 }
 
 /// A double-quoted literal that holds escaped quotes (a Go / JSON string
@@ -1552,5 +1667,34 @@ mod tests {
             elapsed < std::time::Duration::from_millis(250),
             "redacting one stop took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn perf_guard_redact_clean_zero_copy_cow_and_in_place_row() {
+        let mut tally = Tally::default();
+        let clean = "normal log line with 42 items and status=ok path=/api/v1/health";
+        assert!(matches!(
+            redact_text_cow(clean, &mut tally),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            redact_data_text_cow(clean, &mut tally),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(tally.total(), 0);
+
+        let cols = ["id", "name", "email", "notes", "active", "password"];
+        let mut row = vec![
+            json!(42),
+            json!("alice"),
+            json!("alice@example.com"),
+            json!("nothing sensitive here"),
+            json!(true),
+            json!(null),
+        ];
+        let masked = redact_row(&cols, &mut row);
+        assert_eq!(masked, vec![false, false, true, false, false, false]);
+        assert_eq!(row[2], json!(PLACEHOLDER));
+        assert_eq!(row[5], json!(null));
     }
 }

@@ -195,43 +195,64 @@ pub fn extract_json_where(
 /// characters — including `\n`, `\r`, `\t` and other C0 controls — pass
 /// through untouched.
 pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('[') => {
-                for f in chars.by_ref() {
-                    if ('\x40'..='\x7e').contains(&f) {
+    let bytes = s.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
+        let esc = i + rel;
+        out.push_str(&s[copy_from..esc]);
+        i = esc + 1;
+        match bytes.get(i) {
+            Some(b'[') => {
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    // CSI final bytes are ASCII 0x40..=0x7E, which never collide
+                    // with UTF-8 multi-byte sequences (>= 0x80).
+                    if (0x40..=0x7e).contains(&b) {
                         break;
                     }
                 }
             }
-            Some(']') => {
-                while let Some(f) = chars.next() {
-                    if f == '\x07' {
+            Some(b']') => {
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == 0x07 {
                         break;
                     }
-                    if f == '\x1b' {
-                        if chars.peek() == Some(&'\\') {
-                            chars.next();
+                    if b == 0x1b {
+                        if bytes.get(i) == Some(&b'\\') {
+                            i += 1;
                         }
                         break;
                     }
                 }
             }
-            // Lone/other escape: the ESC and its one follower are dropped.
-            _ => {}
+            // Lone/other escape: drop the ESC and its one UTF-8 follower char.
+            Some(_) => {
+                let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            None => {}
         }
+        copy_from = i;
     }
+    out.push_str(&s[copy_from..]);
     out
 }
 
 /// [`strip_ansi`] over raw PTY bytes (invalid UTF-8 → U+FFFD).
 pub fn strip_ansi_bytes(raw: &[u8]) -> String {
+    if !raw.contains(&0x1b) {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
     strip_ansi(&String::from_utf8_lossy(raw))
 }
 
@@ -447,5 +468,17 @@ mod tests {
         assert_eq!(strip_ansi("l1\r\nl2\tx"), "l1\r\nl2\tx");
         assert_eq!(strip_ansi("trailing\x1b"), "trailing");
         assert_eq!(strip_ansi_bytes(b"ok\xff\x1b[1m!"), "ok\u{fffd}!");
+        assert_eq!(strip_ansi("a\x1béb"), "ab");
+    }
+
+    #[test]
+    fn perf_guard_strip_ansi_fast_path_and_slice_copy() {
+        let plain = "INFO 2026-12-17 request completed in 12ms status=200\n".repeat(200);
+        assert_eq!(strip_ansi(&plain), plain);
+        assert_eq!(strip_ansi_bytes(plain.as_bytes()), plain);
+
+        let colored = "\x1b[32mPASS\x1b[0m \x1b]0;build\x07unit::test_case 14ms\n".repeat(500);
+        let stripped = strip_ansi(&colored);
+        assert_eq!(stripped, "PASS unit::test_case 14ms\n".repeat(500));
     }
 }

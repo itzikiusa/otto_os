@@ -187,7 +187,7 @@ fn code_actions_from_findings(
     uri: &str,
     params: &Value,
 ) -> Vec<Value> {
-    let asked: Vec<&str> = params
+    let asked: std::collections::HashSet<&str> = params
         .pointer("/context/diagnostics")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice)
@@ -209,9 +209,10 @@ fn code_actions_from_findings(
         json!({ "changes": { uri: edits } })
     };
     let mut out: Vec<Value> = Vec::new();
+    let mut seen_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
     for f in findings {
         let (start, end) = (p.lsp_position(f.span.start).0, p.lsp_position(f.span.end).0);
-        if end < first || start > last || !(asked.is_empty() || asked.contains(&f.rule)) {
+        if end < first || start > last || !(asked.is_empty() || asked.contains(f.rule)) {
             continue;
         }
         let diags = json!([finding_diagnostic(p, f)]);
@@ -235,7 +236,8 @@ fn code_actions_from_findings(
             "kind": "quickfix", "diagnostics": diags, "edit": edit(&[rules::suppress_edit(p, f)]),
         });
         for a in action.into_iter().chain([suppress]) {
-            if !out.iter().any(|o| o["title"] == a["title"]) {
+            let title = a["title"].as_str().unwrap_or_default().to_string();
+            if seen_titles.insert(title) {
                 out.push(a);
             }
         }
