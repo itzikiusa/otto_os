@@ -38,6 +38,7 @@
   let sessionId = $state<string | null>(null);
   let status = $state<SessionStatus | null>(null);
   let opening = $state(false);
+  let openSeq = 0;
   /** False once the view unmounted: an exec POST that resolves after that
    *  must delete its session — nothing is left to show (or close) it, and a
    *  leaked `kubectl exec -it` PTY would run on the daemon until it exits. */
@@ -55,38 +56,47 @@
       error = `${NO_WORKSPACE} — the exec session is attached to it.`;
       return;
     }
+    const seq = typeof openSeq === 'number' ? ++openSeq : 0;
+    const sameOpen = () => typeof openSeq !== 'number' || seq === openSeq;
+    const targetCluster = clusterId;
+    const targetNs = ns;
+    const targetPod = pod;
+    const targetContainer = container;
+    const targetProd = isProd;
+    const sameTarget = () =>
+      alive && sameOpen() && clusterId === targetCluster && ns === targetNs && pod === targetPod;
     // A shell in a production pod can change anything in it — ask first.
-    if (isProd) {
+    if (targetProd) {
       const ok = await confirmProd({
         env: cluster?.environment,
-        where: `pod “${pod}” · namespace ${ns} · ${cluster ? clusterLabel(cluster) : 'this cluster'}`,
+        where: `pod “${targetPod}” · namespace ${targetNs} · ${cluster ? clusterLabel(cluster) : 'this cluster'}`,
         verb: 'Open shell',
         what: 'An interactive shell. Anything you type runs inside the live container.',
         title: 'Open a production shell?',
         danger: true,
       });
-      if (!ok || !alive) return;
+      if (!ok || !sameTarget() || opening) return;
     }
     opening = true;
     error = '';
     try {
-      const s = await k8sApi.exec(clusterId, {
+      const s = await k8sApi.exec(targetCluster, {
         workspace_id: wsId,
-        ns,
-        pod,
-        container: container || null,
+        ns: targetNs,
+        pod: targetPod,
+        container: targetContainer || null,
         // The daemon requires the pod name on prod (confirmed above).
-        confirm_name: isProd ? pod : null,
+        confirm_name: targetProd ? targetPod : null,
       });
-      if (!alive) {
-        void api.del(`/sessions/${s.id}`).catch(() => {});
+      if (!sameTarget()) {
+        void api.del(`/sessions/${encodeURIComponent(s.id)}`).catch(() => {});
         return;
       }
       sessionId = s.id;
     } catch (e) {
-      if (alive) error = loadErrorText(e);
+      if (sameTarget()) error = loadErrorText(e);
     } finally {
-      opening = false;
+      if (sameOpen()) opening = false;
     }
   }
 
@@ -96,15 +106,18 @@
     status = null;
     if (!id) return;
     try {
-      await api.del(`/sessions/${id}`);
+      await api.del(`/sessions/${encodeURIComponent(id)}`);
     } catch {
       /* best-effort — the terminal session is torn down when the daemon notices anyway */
     }
   }
 
   // Auto-open once when asked (read untracked: a later `autoOpen` flip must
-  // not re-run this and close a live shell); kill the session on unmount.
+  // not re-run this and close a live shell); kill the session on pod change or unmount.
   $effect(() => {
+    void clusterId;
+    void ns;
+    void pod;
     alive = true;
     if (untrack(() => autoOpen)) {
       untrack(() => {
@@ -114,6 +127,9 @@
     }
     return () => {
       alive = false;
+      openSeq++;
+      opening = false;
+      error = '';
       untrack(() => void close());
     };
   });

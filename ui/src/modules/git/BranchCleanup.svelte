@@ -18,6 +18,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import {
     describeRemoteTargets,
     isStale,
@@ -51,7 +52,7 @@
   let tab = $state<Tab>(untrack(() => initialTab));
   let filter = $state('');
   let alsoRemote = $state(false);
-  let picked = $state(
+  let picked = $state.raw(
     untrack(
       () =>
         new Set<string>(
@@ -60,7 +61,7 @@
     ),
   );
   let busy = $state(false);
-  let results = $state<BranchDeleteResult[] | null>(null);
+  let results = $state.raw<BranchDeleteResult[] | null>(null);
   /** What each row of `results` sent (the daemon answers in item order) — a
    *  "force" follow-up re-sends those rows; a name alone can be local AND remote. */
   let sent = $state.raw<BranchDeleteItem[]>([]);
@@ -69,9 +70,23 @@
   const remoteNames = $derived(new Set(refs.remote.map((b) => b.name)));
   const isGone = (b: RefBranch): boolean => !b.remote && !!b.upstream_gone;
   const rows = $derived(tab === 'local' ? refs.local : refs.remote);
-  const visible = $derived(
-    rows.filter((b) => !filter.trim() || b.name.toLowerCase().includes(filter.trim().toLowerCase())),
-  );
+  const branchLowerCache = new WeakMap<RefBranch, string>();
+  const branchLower = (b: RefBranch): string => {
+    let low = branchLowerCache.get(b);
+    if (low === undefined) { low = b.name.toLowerCase(); branchLowerCache.set(b, low); }
+    return low;
+  };
+  const visible = $derived.by(() => {
+    const q = filter.trim().toLowerCase();
+    return q ? rows.filter((b) => branchLower(b).includes(q)) : rows;
+  });
+  let listEl = $state<HTMLDivElement | null>(null);
+  const bcLw = new ListWindow('.bc-row', { min: 80, overscan: 15, rowH: 28, selfScroll: true });
+  const bcWin = $derived(bcLw.range(visible.length));
+  $effect(() => {
+    void bcWin;
+    bcLw.measure(listEl);
+  });
   const selectable = $derived(visible.filter((b) => protectionReason(b, ctx) === null));
   const mergedSelectable = $derived(
     selectable.filter((b) => b.merged_into_base || (b.merged_into?.length ?? 0) > 0),
@@ -279,8 +294,9 @@
           {/if}
         </div>
       </div>
-      <div class="list" role="list">
-        {#each visible as b (branchKey(b))}
+      <div class="list" role="list" bind:this={listEl} bind:clientHeight={bcLw.viewH} onscroll={bcLw.onscroll}>
+        {#if bcWin.top}<div style:height="{bcWin.top}px" aria-hidden="true"></div>{/if}
+        {#each visible.slice(bcWin.start, bcWin.end) as b (branchKey(b))}
           {@const key = branchKey(b)}
           {@const why = protectionReason(b, ctx)}
           {@const mark = badge(b)}
@@ -310,6 +326,7 @@
         {:else}
           <EmptyState icon="branch" title={filter ? 'No branches match' : tab === 'local' ? 'No local branches' : 'No remote branches'} variant="panel" headingLevel={4} />
         {/each}
+        {#if bcWin.bottom}<div style:height="{bcWin.bottom}px" aria-hidden="true"></div>{/if}
       </div>
       {#if selLocal.length > 0}
         <label class="chk opt">

@@ -11,6 +11,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { announceShown } from '../../lib/announce.svelte';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import JsonTree from '../../lib/components/JsonTree.svelte';
@@ -71,17 +72,17 @@
     return map;
   });
   const pkSet = $derived(new Set(detail?.primary_key ?? []));
+  const colHayCache = new WeakMap<object, string>();
+  const colHay = (c: { name: string; data_type: string; comment?: string | null }): string => {
+    let h = colHayCache.get(c); if (h === undefined) { h = `${c.name}\0${c.data_type}\0${c.comment ?? ''}`.toLowerCase(); colHayCache.set(c, h); } return h;
+  };
+  const colLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 100, overscan: 20, rowH: 28 }), fldLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 100, overscan: 20, rowH: 28 });
   const shownColumns = $derived.by(() => {
-    const cols = detail?.columns ?? [];
-    const qy = colQuery.trim().toLowerCase();
-    if (!qy) return cols;
-    return cols.filter(
-      (c) =>
-        c.name.toLowerCase().includes(qy) ||
-        c.data_type.toLowerCase().includes(qy) ||
-        (c.comment ?? '').toLowerCase().includes(qy),
-    );
+    const cols = detail?.columns ?? [], qy = colQuery.trim().toLowerCase();
+    return qy ? cols.filter((c) => colHay(c).includes(qy)) : cols;
   });
+  const hasColComments = $derived((detail?.columns ?? []).some((c) => !!c.comment));
+  const colWin = $derived(hasColComments ? { start: 0, end: shownColumns.length, top: 0, bottom: 0 } : colLw.range(shownColumns.length));
 
   // Auto-expand the DDL for objects whose DDL is the primary content — stored
   // procedures/functions (and any object that has a DDL but no columns) — so the
@@ -347,16 +348,17 @@
           path: p,
           type: fieldTypes[p] ?? '',
           indexed: indexedPaths.has(p),
-          /** Depth 0 = top-level; deeper paths are embedded. */
           nested: p.includes('.'),
+          pathLower: p.toLowerCase(),
         }))
       : [],
   );
   let fieldQuery = $state('');
   const shownMongoFields = $derived.by(() => {
     const qy = fieldQuery.trim().toLowerCase();
-    return qy === '' ? mongoFields : mongoFields.filter((f) => f.path.toLowerCase().includes(qy));
+    return qy === '' ? mongoFields : mongoFields.filter((f) => f.pathLower.includes(qy));
   });
+  const fldWin = $derived(fldLw.range(shownMongoFields.length));
   /** Open the index builder pre-seeded with one field (from the Fields table). */
   function indexField(path: string): void {
     resetIdxBuilder();
@@ -731,13 +733,14 @@
             />
           {/if}
         </div>
-        <div class="tbl-wrap">
+        <div class="tbl-wrap" {@attach colLw.attach}>
           <table class="tbl mono">
             <thead>
               <tr><th>Name</th><th>Type</th><th>Null</th><th>Key</th><th>Default</th><th>Extra</th></tr>
             </thead>
             <tbody>
-              {#each shownColumns as c (c.name)}
+              {#if colWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="6" style:height="{colWin.top}px"></td></tr>{/if}
+              {#each shownColumns.slice(colWin.start, colWin.end) as c (c.name)}
                 {@const fk = fkByCol.get(c.name)}
                 <tr>
                   <td class="cn">
@@ -762,6 +765,7 @@
                   <tr class="comment-row"><td></td><td colspan="5" class="comment">{c.comment}</td></tr>
                 {/if}
               {/each}
+              {#if colWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="6" style:height="{colWin.bottom}px"></td></tr>{/if}
               {#if shownColumns.length === 0}
                 <tr><td colspan="6" class="dim">No column matches “{colQuery.trim()}”.</td></tr>
               {/if}
@@ -788,13 +792,14 @@
             spellcheck="false"
           />
         </div>
-        <div class="tbl-wrap">
+        <div class="tbl-wrap" {@attach fldLw.attach}>
           <table class="tbl mono">
             <thead>
               <tr><th>Path</th><th>Type</th><th>Indexed</th><th></th></tr>
             </thead>
             <tbody>
-              {#each shownMongoFields as f (f.path)}
+              {#if fldWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style:height="{fldWin.top}px"></td></tr>{/if}
+              {#each shownMongoFields.slice(fldWin.start, fldWin.end) as f (f.path)}
                 <tr>
                   <td class="cn">
                     {f.path}
@@ -805,14 +810,11 @@
                     {#if f.indexed}<span class="pk" title="Named by an existing index">yes</span>{/if}
                   </td>
                   <td class="fld-act">
-                    {#if canIndex}
-                      <button class="mini-btn" disabled={!canSchema} onclick={() => indexField(f.path)}>
-                        <Icon name="plus" size={12} />Index
-                      </button>
-                    {/if}
+                    {#if canIndex}<button class="mini-btn" disabled={!canSchema} onclick={() => indexField(f.path)}><Icon name="plus" size={12} />Index</button>{/if}
                   </td>
                 </tr>
               {/each}
+              {#if fldWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style:height="{fldWin.bottom}px"></td></tr>{/if}
               {#if shownMongoFields.length === 0}
                 <tr><td colspan="4" class="dim">No field matches “{fieldQuery}”.</td></tr>
               {/if}
@@ -1585,11 +1587,8 @@
     color: var(--text-dim);
     font-weight: 500;
   }
-  .tbl-wrap {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: auto;
-  }
+  .tbl-wrap { border: 1px solid var(--border); border-radius: var(--radius-s); overflow: auto; }
+  .tw-spacer td { padding: 0; border: 0; }
   .tbl {
     width: 100%;
     border-collapse: collapse;

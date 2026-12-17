@@ -397,7 +397,7 @@
     const submittedInstructions = instructionsDirty ? instructions : undefined;
     const seq = ++validateSeq;
     try {
-      const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph: submitted });
+      const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${encodeURIComponent(id)}/validate`, { graph: submitted });
       if (workflowId !== id) return false;
       const found = check.issues ?? [];
       if (seq === validateSeq) issues = found; // else a newer check's marks stay
@@ -575,7 +575,7 @@
     }
     blockers = localBlockers(targetGraph);
     try {
-      const found = (await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph: targetGraph })).issues ?? [];
+      const found = (await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${encodeURIComponent(id)}/validate`, { graph: targetGraph })).issues ?? [];
       if (seq !== validateSeq || id !== workflowId) return; // a newer check or save answers instead
       issues = found;
       if (!problems.length) toasts.success('No problems found');

@@ -116,11 +116,13 @@
 
   function startOfDayIso(d: string): string | undefined {
     if (!d) return undefined;
-    return new Date(`${d}T00:00:00`).toISOString();
+    const dt = new Date(`${d}T00:00:00`);
+    return Number.isNaN(dt.getTime()) ? undefined : dt.toISOString();
   }
   function endOfDayIso(d: string): string | undefined {
     if (!d) return undefined;
-    return new Date(`${d}T23:59:59.999`).toISOString();
+    const dt = new Date(`${d}T23:59:59.999`);
+    return Number.isNaN(dt.getTime()) ? undefined : dt.toISOString();
   }
 
   // Filters change faster than the log answers: only the latest filter's

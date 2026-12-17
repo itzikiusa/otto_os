@@ -221,29 +221,49 @@
 
   async function saveAction(): Promise<void> {
     if (!workload) return;
+    const targetCluster = clusterId;
+    const targetNs = ns;
+    const targetWorkload = { kind: workload.kind, name: workload.name };
+    const reqSnapshot = {
+      method,
+      port: Number(port),
+      path,
+      headers: { ...parsedHeaders.headers },
+      body_template: mutating && body.trim() ? body : null,
+    };
     const existing = saved.find((s) => s.id === loadedFrom);
-    const name = await confirmer.promptText(`Save this request for ${workload.kind} ${workload.name}. {{variables}} stay as placeholders.`, {
+    const name = await confirmer.promptText(`Save this request for ${targetWorkload.kind} ${targetWorkload.name}. {{variables}} stay as placeholders.`, {
       title: existing ? 'Update saved action' : 'Save action',
       confirmLabel: 'Save',
       initial: existing?.name ?? ACTUATOR_PRESETS.find((p) => p.id === loadedFrom)?.name ?? '',
       placeholder: 'e.g. Billing logger → DEBUG',
     });
     if (!name) return;
+    if (
+      clusterId !== targetCluster ||
+      ns !== targetNs ||
+      !workload ||
+      workload.kind !== targetWorkload.kind ||
+      workload.name !== targetWorkload.name
+    ) return;
     try {
-      const a = await k8sApi.savePodAction(clusterId, {
+      const a = await k8sApi.savePodAction(targetCluster, {
         id: existing?.id,
-        namespace: ns,
-        workload_kind: workload.kind,
-        workload: workload.name,
+        namespace: targetNs,
+        workload_kind: targetWorkload.kind,
+        workload: targetWorkload.name,
         name,
-        method,
-        port: Number(port),
-        path,
-        headers: parsedHeaders.headers,
-        body_template: mutating && body.trim() ? body : null,
+        ...reqSnapshot,
       });
-      saved = [...saved.filter((s) => s.id !== a.id), a].sort((x, y) => x.name.localeCompare(y.name));
-      loadedFrom = a.id;
+      if (
+        clusterId === targetCluster &&
+        ns === targetNs &&
+        workload?.kind === targetWorkload.kind &&
+        workload?.name === targetWorkload.name
+      ) {
+        saved = [...saved.filter((s) => s.id !== a.id), a].sort((x, y) => x.name.localeCompare(y.name));
+        loadedFrom = a.id;
+      }
       toasts.success('Action saved', a.name);
     } catch (e) {
       toastError("Couldn’t save the action", e);
@@ -251,12 +271,16 @@
   }
 
   async function deleteAction(a: K8sPodAction): Promise<void> {
+    const targetCluster = clusterId;
+    const targetNs = ns;
     const ok = await confirmer.ask(`Delete the saved action “${a.name}” for ${a.workload}?`, { title: 'Delete action', confirmLabel: 'Delete', danger: true });
-    if (!ok) return;
+    if (!ok || clusterId !== targetCluster || ns !== targetNs) return;
     try {
-      await k8sApi.deletePodAction(clusterId, a.id);
-      saved = saved.filter((s) => s.id !== a.id);
-      if (loadedFrom === a.id) loadedFrom = null;
+      await k8sApi.deletePodAction(targetCluster, a.id);
+      if (clusterId === targetCluster && ns === targetNs) {
+        saved = saved.filter((s) => s.id !== a.id);
+        if (loadedFrom === a.id) loadedFrom = null;
+      }
     } catch (e) {
       toastError("Couldn’t delete the action", e);
     }

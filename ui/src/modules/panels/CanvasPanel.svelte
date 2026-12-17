@@ -47,7 +47,7 @@
     loading = true;
     loadError = null;
     try {
-      const rows = await api.get<CanvasSceneSummary[]>(`/sessions/${sid}/canvas-refs`);
+      const rows = await api.get<CanvasSceneSummary[]>(`/sessions/${encodeURIComponent(sid)}/canvas-refs`);
       if (seq === loadSeq) refs = rows;
     } catch (e) {
       if (seq === loadSeq) loadError = loadErrorText(e);
@@ -129,7 +129,7 @@
     previews = { ...previews, [ref.id]: { key, loading: true } };
     const isStale = (): boolean => sessionId !== ownerSid || previews[ref.id]?.key !== key;
     try {
-      const scene = await api.get<CanvasScene>(`/canvas/scenes/${ref.id}`);
+      const scene = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(ref.id)}`);
       if (isStale()) return;
       let doc: CanvasDoc | null = null;
       try {
@@ -178,7 +178,7 @@
     const sid = sessionId;
     if (!sid) return;
     try {
-      await api.del(`/sessions/${sid}/canvas-refs/${sceneId}`);
+      await api.del(`/sessions/${encodeURIComponent(sid)}/canvas-refs/${encodeURIComponent(sceneId)}`);
       if (sessionId !== sid) return;
       refs = refs.filter((r) => r.id !== sceneId);
     } catch (e) {
@@ -229,7 +229,7 @@
     const sid = sessionId;
     if (!sid) return;
     try {
-      await api.post(`/sessions/${sid}/canvas-refs`, { scene_id: sceneId });
+      await api.post(`/sessions/${encodeURIComponent(sid)}/canvas-refs`, { scene_id: sceneId });
       if (sessionId !== sid) return;
       attachOpen = false;
       attachQuery = '';
@@ -246,7 +246,7 @@
     creating = true;
     try {
       const doc: CanvasDoc = { type: 'otto-canvas', version: 1, format: 'mermaid', source: '' };
-      const created = await api.post<CanvasScene>(`/workspaces/${wsId}/canvas/scenes`, {
+      const created = await api.post<CanvasScene>(`/workspaces/${encodeURIComponent(wsId)}/canvas/scenes`, {
         title: 'Untitled canvas',
         doc,
       });

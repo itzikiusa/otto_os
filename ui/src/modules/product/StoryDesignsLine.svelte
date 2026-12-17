@@ -4,7 +4,7 @@
   // only counts them (an epic: its children's too) and takes you there. It
   // replaced the "Linked canvases" panel: Canvas boards linked to a story are
   // mirrored into the Hall and counted here like any other design.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -25,25 +25,41 @@
   let error = $state<string | null>(null);
   let seq = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let loadedFor = '';
+
+  onDestroy(() => {
+    seq++;
+    clearTimeout(timer);
+    timer = undefined;
+  });
 
   async function load(): Promise<void> {
     const my = ++seq;
+    const targetStory = storyId;
+    const targetEpic = isEpic;
     try {
-      const rows = await listArtifacts({ story_id: storyId, include_children: isEpic, limit: DESIGN_COUNT_CAP + 1 });
-      if (my !== seq) return;
+      const rows = await listArtifacts({ story_id: targetStory, include_children: targetEpic, limit: DESIGN_COUNT_CAP + 1 });
+      if (my !== seq || storyId !== targetStory || isEpic !== targetEpic) return;
       n = rows.length;
       error = null;
     } catch (e) {
-      if (my === seq) error = loadErrorText(e);
+      if (my === seq && storyId === targetStory && isEpic === targetEpic) error = loadErrorText(e);
     }
   }
 
   $effect(() => {
-    void storyId;
-    void isEpic;
+    const key = `${storyId}\0${isEpic}`;
     void designBus.resyncTick;
     untrack(() => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (loadedFor !== key) {
+        loadedFor = key;
+        n = null;
+        error = null;
+      }
       if (canView) void load();
+      else seq++;
     });
   });
   // A design event can add or archive one of this story's designs: recount,

@@ -472,24 +472,37 @@ export function filterTimeline(events: readonly TimelineEvent[], filter: Timelin
     if (filter.person && (ev.actorKind !== 'person' || ev.actor !== filter.person)) return false;
     if (filter.agent && ev.agent !== filter.agent && !(ev.actorKind === 'agent' && ev.actor === filter.agent)) return false;
     if (terms.length > 0) {
-      const hay = [ev.title, ev.detail, ev.sourceLabel, ev.action, ev.actor, ev.repo, ...ev.tasks].join(' ').toLowerCase();
+      let hay = TIMELINE_HAY_CACHE.get(ev);
+      if (hay === undefined) {
+        hay = [ev.title, ev.detail, ev.sourceLabel, ev.action, ev.actor, ev.repo, ...ev.tasks].join(' ').toLowerCase();
+        TIMELINE_HAY_CACHE.set(ev, hay);
+      }
       if (!terms.every((t) => hay.includes(t))) return false;
     }
     return true;
   });
 }
 
+const TIMELINE_HAY_CACHE = new WeakMap<TimelineEvent, string>();
+const TIMELINE_FMT_CACHE = new Map<string, Intl.DateTimeFormat>();
+
 export function formatTimelineTime(ms: number, timezone = defaultTimezone()): string {
   if (!Number.isFinite(ms) || ms <= 0) return '';
   const tz = isValidTimezone(timezone) ? timezone : 'UTC';
   try {
-    return new Intl.DateTimeFormat(undefined, {
-      timeZone: tz,
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(ms));
+    let fmt = TIMELINE_FMT_CACHE.get(tz);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat(undefined, {
+        timeZone: tz,
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      if (TIMELINE_FMT_CACHE.size >= 64) TIMELINE_FMT_CACHE.clear();
+      TIMELINE_FMT_CACHE.set(tz, fmt);
+    }
+    return fmt.format(new Date(ms));
   } catch {
     return new Date(ms).toLocaleString();
   }

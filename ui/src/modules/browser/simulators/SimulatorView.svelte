@@ -84,6 +84,7 @@
   let streamHandle: SimFrameStreamHandle | null = null;
   let logSock: WebSocket | null = null;
   let pendingLogs: SimLogEntry[] = [];
+  let pendingLogHead = 0;
   let logFlushRaf: number | null = null;
   let bitmap: ImageBitmap | null = null;
   let pendingFrame: { blob: Blob; seq: number; gen: number } | null = null;
@@ -256,9 +257,10 @@
 
   function flushPendingLogs(): void {
     logFlushRaf = null;
-    if (pendingLogs.length === 0) return;
-    const batch = pendingLogs;
+    if (pendingLogHead >= pendingLogs.length) return;
+    const batch = pendingLogHead > 0 ? pendingLogs.slice(pendingLogHead) : pendingLogs;
     pendingLogs = [];
+    pendingLogHead = 0;
     const total = logs.length + batch.length;
     logs =
       total > MAX_LOG_ENTRIES
@@ -272,6 +274,7 @@
       logFlushRaf = null;
     }
     pendingLogs = [];
+    pendingLogHead = 0;
   }
 
   function clearLogs(): void {
@@ -311,8 +314,14 @@
         const msg = JSON.parse(ev.data) as SimLogServerMsg;
         if (msg.type === 'log') {
           pendingLogs.push({ ...msg, id: ++logSeq });
-          // rAF doesn't run while hidden: cap the queue at the drawer's own limit.
-          if (pendingLogs.length > MAX_LOG_ENTRIES) pendingLogs.shift();
+          // rAF doesn't run while hidden: O(1) amortized ring trim at the drawer's limit.
+          if (pendingLogs.length - pendingLogHead > MAX_LOG_ENTRIES) {
+            pendingLogHead++;
+            if (pendingLogHead >= MAX_LOG_ENTRIES) {
+              pendingLogs = pendingLogs.slice(pendingLogHead);
+              pendingLogHead = 0;
+            }
+          }
           if (logFlushRaf === null) {
             logFlushRaf = requestAnimationFrame(flushPendingLogs);
           }

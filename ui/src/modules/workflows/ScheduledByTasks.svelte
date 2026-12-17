@@ -4,6 +4,7 @@
   // own triggers so "why did it run at 9?" has an answer here. A secondary
   // hint: nothing while loading or when there are none, and a failed load is
   // LoadState's one compact line with Retry, never a toast.
+  import { onDestroy } from 'svelte';
   import { scheduledTasksApi } from '../../lib/api/scheduledTasks';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -19,6 +20,7 @@
   let tasks = $state<ScheduledTask[]>([]);
   let failed = $state<string | null>(null);
   let seq = 0;
+  onDestroy(() => { seq++; });
 
   async function load(wsId: string): Promise<void> {
     const mine = ++seq;
@@ -34,7 +36,7 @@
   $effect(() => {
     const wsId = ws.currentId;
     void workflowId; // refetch when the inspector switches workflow
-    if (!allowed || !wsId) { tasks = []; failed = null; return; }
+    if (!allowed || !wsId) { seq++; tasks = []; failed = null; return; }
     void load(wsId);
   });
 

@@ -10,7 +10,7 @@
   // The app password is write-only (never echoed back from the server); the form
   // always shows an empty password field so the user can update it without seeing the
   // old value.
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { api } from '../../lib/api/client';
   import type { SetEmailSenderReq, EmailSenderResp } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
@@ -51,6 +51,22 @@
   let gmailError = $state('');
   let pwError = $state('');
 
+  let senderSeq = 0;
+  let baseUrlSeq = 0;
+  let senderAbort: AbortController | null = null;
+  let baseUrlAbort: AbortController | null = null;
+  let destroyed = false;
+
+  onDestroy(() => {
+    destroyed = true;
+    senderSeq++;
+    baseUrlSeq++;
+    senderAbort?.abort();
+    senderAbort = null;
+    baseUrlAbort?.abort();
+    baseUrlAbort = null;
+  });
+
   // ── load current sender on mount ──────────────────────────────────────────────
   onMount(() => {
     void load();
@@ -60,30 +76,43 @@
   });
 
   async function load(): Promise<void> {
+    const seq = ++senderSeq;
+    senderAbort?.abort();
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    senderAbort = ctl;
     loading = true;
     loadError = '';
     try {
-      status = await api.get<EmailSenderResp>('/email-sender');
+      const next = await api.get<EmailSenderResp>('/email-sender', ctl?.signal);
+      if (destroyed || seq !== senderSeq || ctl?.signal.aborted) return;
+      status = next;
       // Pre-fill the address so the user can update the password without re-typing it.
-      if (status.gmail_address) fGmail = status.gmail_address;
+      if (next.gmail_address) fGmail = next.gmail_address;
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (!destroyed && seq === senderSeq && !ctl?.signal.aborted) loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === senderSeq) loading = false;
+      if (senderAbort === ctl) senderAbort = null;
     }
   }
 
   async function loadBaseUrl(): Promise<void> {
+    const seq = ++baseUrlSeq;
+    baseUrlAbort?.abort();
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    baseUrlAbort = ctl;
     domainLoading = true;
     baseUrlError = '';
     try {
-      const settings = await api.get<Record<string, unknown>>('/settings');
+      const settings = await api.get<Record<string, unknown>>('/settings', ctl?.signal);
+      if (destroyed || seq !== baseUrlSeq || ctl?.signal.aborted) return;
       const v = settings.share_base_url;
       fBaseUrl = savedBaseUrl = typeof v === 'string' ? v : '';
     } catch (e) {
-      baseUrlError = loadErrorText(e);
+      if (!destroyed && seq === baseUrlSeq && !ctl?.signal.aborted) baseUrlError = loadErrorText(e);
     } finally {
-      domainLoading = false;
+      if (!destroyed && seq === baseUrlSeq) domainLoading = false;
+      if (baseUrlAbort === ctl) baseUrlAbort = null;
     }
   }
 
@@ -113,66 +142,85 @@
   });
 
   async function saveBaseUrl(): Promise<void> {
-    if (baseUrlInvalid) return;
+    if (baseUrlInvalid || savingBaseUrl) return;
+    baseUrlSeq++;
+    baseUrlAbort?.abort();
+    baseUrlAbort = null;
+    domainLoading = false;
     savingBaseUrl = true;
     try {
       const v = fBaseUrl.trim();
       await api.put('/settings', { share_base_url: v });
+      if (destroyed) return;
       fBaseUrl = savedBaseUrl = v;
       toasts.success('Public link domain saved', v ? 'New share links use this domain.' : 'Share links use the request host again.');
     } catch (e) {
-      toasts.error("Couldn’t save the public link domain", loadErrorText(e));
+      if (!destroyed) toasts.error("Couldn’t save the public link domain", loadErrorText(e));
     } finally {
-      savingBaseUrl = false;
+      if (!destroyed) savingBaseUrl = false;
     }
   }
 
   // ── save ──────────────────────────────────────────────────────────────────────
   async function save(): Promise<void> {
+    if (saving) return;
     const gmail = fGmail.trim();
     const pw = fPassword.trim();
     gmailError = gmail ? '' : 'Enter the Gmail address Otto sends from.';
     pwError = pw.replace(/\s/g, '').length === 16 ? '' : 'Enter the 16-character App Password (spaces are fine).';
     if (gmailError || pwError) return;
+    senderSeq++;
+    senderAbort?.abort();
+    senderAbort = null;
+    loading = false;
     saving = true;
     smtpError = null;
     try {
       const body: SetEmailSenderReq = { gmail_address: gmail, app_password: pw };
-      status = await api.put<EmailSenderResp>('/email-sender', body);
+      const next = await api.put<EmailSenderResp>('/email-sender', body);
+      if (destroyed) return;
+      status = next;
       // Clear the password field and exit edit mode — write-only; never echoed back.
       fPassword = '';
       editingPassword = false;
-      if (status.verified) {
+      if (next.verified) {
         toasts.success('Email sender saved', 'Gmail SMTP verified — you can now create OTP-gated share links.');
       } else {
         smtpError = 'SMTP verification failed. Check that (1) the password is exactly 16 characters with no spaces, (2) it was generated for "Mail" not another app, and (3) 2-Step Verification is still enabled on your Google account.';
         toasts.warn('Saved — SMTP unverified', 'The error is shown under the sender address.');
       }
     } catch (e) {
-      toasts.error("Couldn’t save the email sender", loadErrorText(e));
+      if (!destroyed) toasts.error("Couldn’t save the email sender", loadErrorText(e));
     } finally {
-      saving = false;
+      if (!destroyed) saving = false;
     }
   }
 
   /** Re-verify SMTP without changing the stored password. */
   async function reverify(): Promise<void> {
+    if (verifying) return;
+    senderSeq++;
+    senderAbort?.abort();
+    senderAbort = null;
+    loading = false;
     verifying = true;
     smtpError = null;
     try {
       // A dedicated verify route re-checks with the Keychain-stored password
       // (a PUT without `app_password` is rejected — the password is required).
-      status = await api.post<EmailSenderResp>('/email-sender/verify', {});
-      if (status.verified) {
+      const next = await api.post<EmailSenderResp>('/email-sender/verify', {});
+      if (destroyed) return;
+      status = next;
+      if (next.verified) {
         toasts.success('SMTP verified', 'Gmail connection is working.');
       } else {
         smtpError = 'Re-verification failed. Your App Password may have been revoked. Generate a new one in Google Account → Security → App passwords, then re-enter it below.';
         toasts.warn('SMTP still unverified', 'The error is shown under the sender address.');
       }
     } catch (e) {
-      toasts.error("Couldn’t verify the email sender", loadErrorText(e));
+      if (!destroyed) toasts.error("Couldn’t verify the email sender", loadErrorText(e));
     } finally {
-      verifying = false;
+      if (!destroyed) verifying = false;
     }
   }
 

@@ -13,6 +13,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { gitBridge, type RecoveryMode } from '../../lib/diff/gitBridge.svelte';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import { rebasePublishedNote } from './operationState';
   import { planRowKey } from './gitopsPlan';
 
@@ -52,15 +53,23 @@
   let bad = $state(gitBridge.bisectTargets[id]?.bad ?? 'HEAD');
   const op = $derived(git.statusById[id]?.op_in_progress);
 
+  const entryHayCache = new WeakMap<GitRecoveryEntry, string>();
+  function entryHay(e: GitRecoveryEntry): string {
+    let h = entryHayCache.get(e);
+    if (h === undefined) { h = `${e.selector}\0${e.sha}\0${e.subject}`.toLowerCase(); entryHayCache.set(e, h); }
+    return h;
+  }
   const filteredEntries = $derived.by(() => {
     const q = reflogFilter.trim().toLowerCase();
     if (!q) return entries;
-    return entries.filter(
-      (e) =>
-        e.selector.toLowerCase().includes(q) ||
-        e.sha.toLowerCase().includes(q) ||
-        e.subject.toLowerCase().includes(q),
-    );
+    return entries.filter((e) => entryHay(e).includes(q));
+  });
+  let scrollEl = $state<HTMLDivElement | null>(null);
+  const histLw = new ListWindow('.entry', { min: 60, overscan: 15, rowH: 52, selfScroll: true });
+  const histWin = $derived(histLw.range(filteredEntries.length));
+  $effect(() => {
+    void histWin;
+    histLw.measure(scrollEl);
   });
 
   /** Branch + recent reflog SHA suggestions for rebase/bisect revision inputs. */
@@ -226,8 +235,9 @@
           bind:value={reflogFilter}
         />
       {/if}
-      <div class="scroll">
-        {#each filteredEntries as entry (entry.selector)}
+      <div class="scroll" bind:this={scrollEl} bind:clientHeight={histLw.viewH} onscroll={histLw.onscroll}>
+        {#if histWin.top}<div style:height="{histWin.top}px" aria-hidden="true"></div>{/if}
+        {#each filteredEntries.slice(histWin.start, histWin.end) as entry (entry.selector)}
           <div class="entry">
             <div><code>{entry.selector} · {entry.sha.slice(0, 10)}</code><p>{entry.subject}</p></div>
             <button
@@ -241,6 +251,7 @@
             <button type="button" class="btn small" disabled={busy} onclick={() => recover(entry)}>Recover…</button>
           </div>
         {/each}
+        {#if histWin.bottom}<div style:height="{histWin.bottom}px" aria-hidden="true"></div>{/if}
         {#if entries.length === 0 && !busy}<p>No recovery history is available.</p>{/if}
         {#if entries.length > 0 && filteredEntries.length === 0}<p>No reflog entries match “{reflogFilter}”.</p>{/if}
       </div>

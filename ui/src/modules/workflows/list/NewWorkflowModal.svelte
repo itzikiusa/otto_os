@@ -118,7 +118,7 @@
   function fromTemplate(t: WorkflowTemplate): void {
     if (busy) return;
     failure = null;
-    void done(api.post<Workflow>(`/workspaces/${workspaceId}/workflows/from-template`, { template_id: t.id }).then(
+    void done(api.post<Workflow>(`/workspaces/${encodeURIComponent(workspaceId)}/workflows/from-template`, { template_id: t.id }).then(
       (wf) => {
         if (!closed && alive) toasts.success(`Created “${wf.name}”`, 'Review the steps before running.');
         return wf;

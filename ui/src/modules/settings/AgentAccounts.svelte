@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import AccountPicker from '../../lib/components/AccountPicker.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
@@ -26,12 +27,30 @@
   let signedIn = $state<boolean | null>(null);
   let fetched = $state.raw<Record<string, { fetched_at?: string; stale?: boolean }> | null>(null);
   let failed = $state(false);
+  let datesSeq = 0;
+  let datesAbort: AbortController | null = null;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    datesSeq++;
+    datesAbort?.abort();
+    datesAbort = null;
+  });
   async function loadDates(): Promise<void> {
+    const seq = ++datesSeq;
+    datesAbort?.abort();
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    datesAbort = ctl;
     failed = false;
     try {
-      const dates = await api.get<{ providers: NonNullable<typeof fetched> }>('/providers/models');
+      const dates = await api.get<{ providers: NonNullable<typeof fetched> }>('/providers/models', ctl?.signal);
+      if (destroyed || seq !== datesSeq || ctl?.signal.aborted) return;
       fetched = dates.providers;
-    } catch { failed = true; }
+    } catch {
+      if (!destroyed && seq === datesSeq && !ctl?.signal.aborted) failed = true;
+    } finally {
+      if (datesAbort === ctl) datesAbort = null;
+    }
   }
   $effect(() => { void loadDates(); });
   const models = $derived(catalog.meta?.provider_models?.[provider] ?? []);

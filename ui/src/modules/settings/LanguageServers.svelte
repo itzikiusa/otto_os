@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -29,19 +30,27 @@
   let installing: Set<string> = $state(new Set());
   let checking = $state('');
   let checkingError = $state('');
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    loadSeq++;
+  });
   async function recheck(lang: string): Promise<void> {
     if (checking || loading) return;
+    const seq = ++loadSeq;
     checking = lang;
     checkingError = '';
     try {
       const inventory = await api.get<LspCapabilities>('/lsp/capabilities');
+      if (destroyed || seq !== loadSeq) return;
       const row = inventory.servers.find(server => server.lang === lang);
       if (caps && row) caps.servers = caps.servers.map(server => server.lang === lang ? row : server);
       else checkingError = 'Language no longer listed. Refresh the inventory.';
     } catch (e) {
-      checkingError = `Couldn’t check ${langLabel(lang)}. ${loadErrorText(e)}`;
+      if (!destroyed && seq === loadSeq) checkingError = `Couldn’t check ${langLabel(lang)}. ${loadErrorText(e)}`;
     } finally {
-      checking = '';
+      if (!destroyed && seq === loadSeq) checking = '';
     }
   }
 
@@ -54,15 +63,19 @@
   });
 
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
     loading = true;
+    checking = '';
     checkingError = '';
     error = '';
     try {
-      caps = await api.get<LspCapabilities>('/lsp/capabilities');
+      const next = await api.get<LspCapabilities>('/lsp/capabilities');
+      if (destroyed || seq !== loadSeq) return;
+      caps = next;
     } catch (e) {
-      error = loadErrorText(e);
+      if (!destroyed && seq === loadSeq) error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
 
@@ -71,42 +84,48 @@
   const wsId = $derived(ws.currentId);
 
   async function installLang(lang: string, command: string): Promise<void> {
-    if (!wsId) { toasts.error("Couldn’t start the install", `${NO_WORKSPACE}.`); return; }
+    const targetWs = wsId;
+    if (!targetWs) { toasts.error("Couldn’t start the install", `${NO_WORKSPACE}.`); return; }
+    if (installing.has(lang) || installingAll) return;
     // It installs software on this Mac: say exactly what runs first.
     const ok = await confirmer.ask(
       `Run “${command}” in a new terminal session? It installs the ${langLabel(lang)} language server on this Mac.`,
       { title: `Install ${langLabel(lang)} server`, confirmLabel: 'Install', danger: false },
     );
-    if (!ok) return;
+    if (!ok || destroyed || wsId !== targetWs || installing.has(lang) || installingAll) return;
     installing = new Set([...installing, lang]);
     try {
-      const session = await api.post<Session>(`/workspaces/${wsId}/lsp/install`, { langs: [lang] });
+      const session = await api.post<Session>(`/workspaces/${encodeURIComponent(targetWs)}/lsp/install`, { langs: [lang] });
+      if (destroyed || wsId !== targetWs) return;
       ws.addSession(session); // navigates to the install session
       toasts.info(`Installing the ${langLabel(lang)} server`, 'Follow it in the terminal session, then Refresh here.');
     } catch (e) {
-      toasts.error("Couldn’t start the install", loadErrorText(e));
+      if (!destroyed) toasts.error("Couldn’t start the install", loadErrorText(e));
     } finally {
-      installing = new Set([...installing].filter((l) => l !== lang));
+      if (!destroyed) installing = new Set([...installing].filter((l) => l !== lang));
     }
   }
 
   async function installAll(): Promise<void> {
-    if (!wsId) { toasts.error("Couldn’t start the install", `${NO_WORKSPACE}.`); return; }
+    const targetWs = wsId;
+    if (!targetWs) { toasts.error("Couldn’t start the install", `${NO_WORKSPACE}.`); return; }
+    if (installingAll) return;
     const cmds = missingWithInstall.map((s) => s.install_command).join('\n');
     const ok = await confirmer.ask(
       `Run these in a new terminal session to install ${plural(missingWithInstall.length, 'missing language server')} on this Mac?\n\n${cmds}`,
       { title: 'Install missing servers', confirmLabel: 'Install', danger: false },
     );
-    if (!ok) return;
+    if (!ok || destroyed || wsId !== targetWs || installingAll) return;
     installingAll = true;
     try {
-      const session = await api.post<Session>(`/workspaces/${wsId}/lsp/install`, {});
+      const session = await api.post<Session>(`/workspaces/${encodeURIComponent(targetWs)}/lsp/install`, {});
+      if (destroyed || wsId !== targetWs) return;
       ws.addSession(session); // navigates to the install session
       toasts.info('Installing the missing servers', 'Follow it in the terminal session, then Refresh here.');
     } catch (e) {
-      toasts.error("Couldn’t start the install", loadErrorText(e));
+      if (!destroyed) toasts.error("Couldn’t start the install", loadErrorText(e));
     } finally {
-      installingAll = false;
+      if (!destroyed) installingAll = false;
     }
   }
 

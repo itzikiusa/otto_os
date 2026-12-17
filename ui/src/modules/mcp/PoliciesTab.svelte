@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { latestOnly } from '../../lib/latest';
   import { toastError } from '../../lib/toastError';
   // Policy-as-code rules (global + this workspace). List / create / edit /
@@ -71,14 +72,17 @@
   }
 
   async function remove(p: McpPolicy): Promise<void> {
+    const targetWs = wsId;
     if (!(await confirmer.ask(`Delete policy "${p.name}"?`, { title: 'Delete policy', danger: true, confirmLabel: 'Delete' })))
       return;
+    if (destroyed || wsId !== targetWs) return;
     try {
       await mcpCpApi.cpDeletePolicy(p.id);
+      if (destroyed) return;
       toasts.success('Policy deleted', p.name);
-      await load();
+      if (wsId === targetWs) await load();
     } catch (e) {
-      toastError('Couldn’t delete', e);
+      if (!destroyed) toastError('Couldn’t delete', e);
     }
   }
 
@@ -152,9 +156,19 @@
   let evalTool = $state('');
   let evalResult = $state<McpEvaluateWithTrace | null>(null);
   let evaluating = $state(false);
+  let evalSeq = 0;
+  let destroyed = false;
   const evalTrace = $derived(evalResult ? normalizePolicyTrace(evalResult) : []);
 
+  onDestroy(() => {
+    destroyed = true;
+    evalSeq++;
+  });
+
   $effect(() => {
+    void wsId;
+    evalSeq++;
+    evaluating = false;
     if (!servers.some((s) => s.id === evalServerId)) {
       evalServerId = servers[0]?.id ?? '';
       evalResult = null;
@@ -164,19 +178,25 @@
   async function evaluate(): Promise<void> {
     // The button is disabled until both are set (components.md: a field
     // error is inline, never a toast) — this is only a guard.
-    if (!evalServerId || !evalTool.trim()) return;
+    const targetWs = wsId;
+    const targetServer = evalServerId;
+    const tool = evalTool.trim();
+    if (!targetServer || !tool) return;
+    const seq = ++evalSeq;
     evaluating = true;
     evalResult = null;
     try {
-      evalResult = await mcpCpApi.cpEvaluate({
-        server_id: evalServerId,
-        tool: evalTool.trim(),
-        workspace_id: wsId,
+      const res = await mcpCpApi.cpEvaluate({
+        server_id: targetServer,
+        tool,
+        workspace_id: targetWs,
       });
+      if (destroyed || seq !== evalSeq || wsId !== targetWs || evalServerId !== targetServer) return;
+      evalResult = res;
     } catch (e) {
-      toastError('Couldn’t evaluate', e);
+      if (!destroyed && seq === evalSeq && wsId === targetWs) toastError('Couldn’t evaluate', e);
     } finally {
-      evaluating = false;
+      if (!destroyed && seq === evalSeq) evaluating = false;
     }
   }
 

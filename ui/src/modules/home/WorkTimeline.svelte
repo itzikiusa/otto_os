@@ -13,6 +13,7 @@
   import { readHistory } from '../../lib/recentHistory';
   import { taskPicker } from '../../lib/taskTargets.svelte';
   import { announceShown } from '../../lib/announce.svelte';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import { isValidTimezone } from './briefing/prefs';
   import { threadSessions } from './homeThreads';
   import Icon from '../../lib/components/Icon.svelte';
@@ -44,6 +45,7 @@
   ];
 
   let listEl = $state<HTMLElement>();
+  const tlLw = new ListWindow('.tl-row', { min: 80, overscan: 15, rowH: 92 });
   let searchEl = $state<HTMLInputElement>();
   let loading = $state(true);
   let refreshing = $state(false);
@@ -122,6 +124,16 @@
     }
     await tick();
     if (signal.aborted || router.module !== 'home') return;
+    if (index >= 0 && listEl) {
+      listEl.scrollTop = timelineState.scrollTop;
+      tlLw.rel = timelineState.scrollTop;
+      const curWin = tlLw.range(shown.length);
+      if (index < curWin.start || index >= curWin.end) {
+        tlLw.rel = Math.max(0, index * tlLw.rowH - Math.floor(tlLw.viewH / 2));
+      }
+      await tick();
+      if (signal.aborted || router.module !== 'home') return;
+    }
     timelineState.returning = false;
     const target = listEl?.querySelector<HTMLButtonElement>(`[data-timeline-resume="${CSS.escape(id)}"]`);
     const missing = !target || target.disabled;
@@ -191,6 +203,7 @@
 
   const filtered = $derived(filterTimeline(built.events, timelineState.filter, Math.max(nowMinute(), Date.now())));
   const shown = $derived(filtered.slice(0, timelineState.visibleCount));
+  const tlWin = $derived(tlLw.range(shown.length));
   const remaining = $derived(Math.max(0, filtered.length - shown.length));
   const hasFilters = $derived(
     Boolean(
@@ -339,8 +352,9 @@
     </p>
   {:else}
     <div bind:this={listEl} class="tl-list-wrap" onscroll={onListScroll}>
-      <ol class="tl-list">
-        {#each shown as ev (ev.id)}
+      <ol class="tl-list" {@attach tlLw.attach}>
+        {#if tlWin.top}<li class="tl-spacer" style:height="{tlWin.top}px" aria-hidden="true"></li>{/if}
+        {#each shown.slice(tlWin.start, tlWin.end) as ev (ev.id)}
           <li class="tl-row" class:focused={timelineState.focusedEventId === ev.id} data-timeline-event={ev.id}>
             <div class="tl-row-main">
               <div class="tl-row-top">
@@ -375,6 +389,7 @@
             </div>
           </li>
         {/each}
+        {#if tlWin.bottom}<li class="tl-spacer" style:height="{tlWin.bottom}px" aria-hidden="true"></li>{/if}
       </ol>
     </div>
     {#if remaining > 0}
@@ -408,6 +423,7 @@
   .tl-sub { margin: 0; font-size: var(--fs-xs); color: var(--text-dim); }
   .tl-head-actions { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
   .tl-error { margin: 0; font-size: var(--fs-s); color: var(--danger); overflow-wrap: anywhere; }
+  .tl-spacer { list-style: none; padding: 0; margin: 0; border: 0; }
   .tl-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
   .tl-windows { display: flex; align-items: center; gap: var(--sp-1); flex-wrap: wrap; }
   .tl-search { flex: 1 1 180px; min-inline-size: 0; }

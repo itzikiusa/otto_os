@@ -120,7 +120,11 @@
       await personalAgentsApi.run(agent.id);
       if (version !== loadVersion) return;
       toasts.success('Watchdog started', 'The report appears here when the run finishes.');
-      refreshTimer = setTimeout(() => void load(), 4000);
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void load();
+      }, 4000);
     } catch (e) {
       if (version === loadVersion) toastError('Couldn’t run the insights', e);
     } finally {

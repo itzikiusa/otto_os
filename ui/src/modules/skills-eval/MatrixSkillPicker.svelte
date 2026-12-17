@@ -50,6 +50,7 @@
   $effect(() => {
     const id = wsId;
     if (!id) {
+      seq++;
       sources = [];
       error = null;
       loading = false;

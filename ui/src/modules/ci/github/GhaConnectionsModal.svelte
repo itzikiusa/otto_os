@@ -40,7 +40,7 @@
   let busy = $state(false);
   let error = $state('');
 
-  let accounts = $state<GitAccount[] | null>(null);
+  let accounts = $state.raw<GitAccount[] | null>(null);
   let accountsError = $state('');
   let accountRev = 0;
   async function loadAccounts(): Promise<void> {
@@ -60,7 +60,9 @@
 
   // The account's repositories, searched as the person types (debounced).
   let query = $state('');
-  let found = $state<RemoteRepoSummary[]>([]);
+  let found = $state.raw<RemoteRepoSummary[]>([]);
+  const repoSet = $derived(new Set(repos));
+  const unpickedFound = $derived(found.filter((f) => !repoSet.has(f.full_name)));
   let finding = $state(false);
   let findError = $state('');
   let findTimer: ReturnType<typeof setTimeout> | undefined;
@@ -205,8 +207,8 @@
           <LoadState variant="compact" what="the repositories" error={findError} onretry={find} empty />
         {:else}
           <ul class="found" aria-label="Repositories of the account" aria-busy={finding}>
-            {#each found.filter((f) => !repos.includes(f.full_name)) as r (r.full_name)}
-              <li><label class="check"><input type="checkbox" checked={repos.includes(r.full_name)} onchange={() => toggleRepo(r.full_name)} /><span class="mono" dir="ltr">{r.full_name}</span>{#if r.private}<span class="hint">private</span>{/if}</label></li>
+            {#each unpickedFound as r (r.full_name)}
+              <li><label class="check"><input type="checkbox" checked={false} onchange={() => toggleRepo(r.full_name)} /><span class="mono" dir="ltr">{r.full_name}</span>{#if r.private}<span class="hint">private</span>{/if}</label></li>
             {:else}
               <li class="hint">{finding ? 'Searching…' : 'No repository matches.'}</li>
             {/each}

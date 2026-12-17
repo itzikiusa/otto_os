@@ -138,9 +138,39 @@ export function defaultTimezone(): string {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
 }
 
+const VALID_TZ_CACHE = new Map<string, boolean>();
+const QUIET_FMT_CACHE = new Map<string, Intl.DateTimeFormat>();
+const BRIEFING_TIME_FMT_CACHE = new Map<string, Intl.DateTimeFormat>();
+const MAX_TZ_CACHE = 64;
+
+function cachedFmt(
+  cache: Map<string, Intl.DateTimeFormat>,
+  tz: string,
+  build: () => Intl.DateTimeFormat,
+): Intl.DateTimeFormat {
+  let fmt = cache.get(tz);
+  if (!fmt) {
+    fmt = build();
+    if (cache.size >= MAX_TZ_CACHE) cache.clear();
+    cache.set(tz, fmt);
+  }
+  return fmt;
+}
+
 export function isValidTimezone(tz: string): boolean {
   if (!tz || typeof tz !== 'string' || tz.length > 80) return false;
-  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch { return false; }
+  const cached = VALID_TZ_CACHE.get(tz);
+  if (cached !== undefined) return cached;
+  let ok = false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    ok = true;
+  } catch {
+    ok = false;
+  }
+  if (VALID_TZ_CACHE.size >= MAX_TZ_CACHE) VALID_TZ_CACHE.clear();
+  VALID_TZ_CACHE.set(tz, ok);
+  return ok;
 }
 
 export function isValidClock(value: string): boolean { return CLOCK_RE.test(value); }
@@ -158,9 +188,10 @@ export function defaultBriefingPrefs(fallbackTz = defaultTimezone()): BriefingPr
 function sanitizeDismissed(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: Record<string, string> = {};
+  let count = 0;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (Object.keys(out).length >= MAX_STORED_IDS) break;
-    if (SAFE_ID_RE.test(k) && typeof v === 'string' && SAFE_ID_RE.test(v)) out[k] = v;
+    if (count >= MAX_STORED_IDS) break;
+    if (SAFE_ID_RE.test(k) && typeof v === 'string' && SAFE_ID_RE.test(v)) { out[k] = v; count++; }
   }
   return out;
 }
@@ -168,12 +199,14 @@ function sanitizeDismissed(raw: unknown): Record<string, string> {
 function sanitizeSnoozed(raw: unknown, nowMs: number): Record<string, { revision: string; until: number }> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: Record<string, { revision: string; until: number }> = {};
+  let count = 0;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (Object.keys(out).length >= MAX_STORED_IDS) break;
+    if (count >= MAX_STORED_IDS) break;
     if (!SAFE_ID_RE.test(k) || !v || typeof v !== 'object') continue;
     const rec = v as Record<string, unknown>;
     if (typeof rec.revision === 'string' && SAFE_ID_RE.test(rec.revision) && typeof rec.until === 'number' && Number.isFinite(rec.until) && rec.until > nowMs) {
       out[k] = { revision: rec.revision, until: rec.until };
+      count++;
     }
   }
   return out;
@@ -231,9 +264,12 @@ export function isInQuietHours(nowMs: number, prefs: BriefingPrefs): boolean {
   const tz = isValidTimezone(prefs.timezone) ? prefs.timezone : 'UTC';
   let hour = 0, minute = 0;
   try {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(nowMs));
-    hour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0') % 24;
-    minute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+    const fmt = cachedFmt(QUIET_FMT_CACHE, tz, () => new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
+    const parts = fmt.formatToParts(new Date(nowMs));
+    for (const p of parts) {
+      if (p.type === 'hour') hour = Number(p.value) % 24;
+      else if (p.type === 'minute') minute = Number(p.value);
+    }
   } catch {
     const d = new Date(nowMs);
     hour = d.getUTCHours();
@@ -252,6 +288,7 @@ export function formatBriefingTime(isoOrMs: string | number | null | undefined, 
   if (!Number.isFinite(ms)) return '';
   const tz = isValidTimezone(timezone) ? timezone : 'UTC';
   try {
-    return new Intl.DateTimeFormat(undefined, { timeZone: tz, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(ms));
+    const fmt = cachedFmt(BRIEFING_TIME_FMT_CACHE, tz, () => new Intl.DateTimeFormat(undefined, { timeZone: tz, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
+    return fmt.format(new Date(ms));
   } catch { return new Date(ms).toLocaleString(); }
 }

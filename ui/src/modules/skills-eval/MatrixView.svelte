@@ -58,6 +58,8 @@
   function switchWorkspace(wsId: string | null): void {
     ++workspaceGen;
     ++listGeneration;
+    ++detailGeneration;
+    detailLoading = false;
     // A workspace switch drops the previous workspace's open matrix & rail immediately.
     matrices = [];
     loadError = null;

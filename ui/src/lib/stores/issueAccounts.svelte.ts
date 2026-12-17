@@ -15,7 +15,7 @@ import { loadErrorText } from '../loadError';
 import { auth } from './auth.svelte';
 
 class IssueAccountsStore {
-  list = $state<IssueAccount[]>([]);
+  list = $state.raw<IssueAccount[]>([]);
   loading = $state(false);
   /** Last load failure (human text) — render inline with Retry, never as "no accounts". */
   error = $state<string | null>(null);

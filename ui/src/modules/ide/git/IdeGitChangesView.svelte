@@ -227,14 +227,18 @@
   async function submitCommit(e?: Event): Promise<void> {
     e?.preventDefault();
     const msg = commitMessage.trim();
-    if (!msg || committing || (stagedList.length === 0 && !amend)) return;
+    const targetRepoId = repo.id;
+    const targetAmend = amend;
+    if (!msg || committing || (stagedList.length === 0 && !targetAmend)) return;
     committing = true;
     try {
-      const res = await git.commit(repo.id, { message: msg, amend });
-      commitMessage = '';
-      amend = false;
+      const res = await git.commit(targetRepoId, { message: msg, amend: targetAmend });
+      if (repo.id === targetRepoId) {
+        commitMessage = '';
+        amend = false;
+        oncommitted?.();
+      }
       toasts.success('Committed', `${res.sha.slice(0, 7)} on ${res.status.branch}`);
-      oncommitted?.();
     } catch (err) {
       if (!(err instanceof CommitCanceled)) toastError('Couldn’t create commit', err);
     } finally {

@@ -365,11 +365,23 @@ export function extractCleanSymbolHoverFromSource(
       };
   const lines = docText.split(/\r?\n/);
   const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  let pkgName: string | null = null;
-  let inGoGroup: 'var' | 'const' | null = null;
-  let declIdx = -1;
-  let sig = '';
-  let kind = 'symbol';
+  // Hoist per-hover RegExps once outside the line scan (avoids compiling 3-4 RegExps per line).
+  const goGroupRe = lang === 'go' && !access.isSelector ? new RegExp(`^${esc}\\b`) : null;
+  const goMethRe = lang === 'go' ? new RegExp(`^func\\s*\\(\\s*(?:[A-Za-z_]\\w*\\s+)?\\*?([A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?\\s*\\)\\s*${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`) : null;
+  const goFnRe = lang === 'go' && !access.isSelector ? new RegExp(`^func\\s+${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`) : null;
+  const goTopRe = lang === 'go' && !access.isSelector ? new RegExp(`^(var|const|type)\\s+${esc}\\b`) : null;
+  const javaTypeRe = lang === 'java' && !access.isSelector ? new RegExp(`\\b(?:class|interface|enum|record)\\s+${esc}\\b`) : null;
+  const javaMethRe = lang === 'java' ? new RegExp(`^(?:public|protected|private|static|final|synchronized|default|abstract|\\s)+(?:<[^>{};]+>\\s+)?(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*\\(`) : null;
+  const javaFieldRe = lang === 'java' ? new RegExp(`^(?:private|protected|public)\\s+(?:static\\s+|final\\s+)*(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*[;=]`) : null;
+  const genDeclRe = lang !== 'go' && lang !== 'java' && !access.isSelector
+    ? new RegExp(`^(?:export\\s+)?(?:pub\\s+)?(?:async\\s+)?(?:function|fn|def|class|interface|type|struct|enum|trait|const|let)\\s+${esc}\\b`)
+    : null;
+  const memberRe = lang !== 'go' && lang !== 'java' && access.isSelector
+    ? (lang === 'python' ? new RegExp(`^(?:async\\s+)?def\\s+${esc}\\s*\\(`)
+      : lang === 'rust' ? new RegExp(`^(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+${esc}\\b`)
+        : lang === 'ts' ? new RegExp(`^(?:public|private|protected|readonly|static|async|\\s)*${esc}\\s*(?:<[^>]*>)?\\s*\\(`) : null)
+    : null;
+  let pkgName: string | null = null, inGoGroup: 'var' | 'const' | null = null, declIdx = -1, sig = '', kind = 'symbol';
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
@@ -384,72 +396,42 @@ export function extractCleanSymbolHoverFromSource(
       const mGrp = /^(var|const)\s*\(\s*$/.exec(trimmed);
       if (mGrp) { inGoGroup = mGrp[1] as 'var' | 'const'; continue; }
       if (inGoGroup && trimmed.startsWith(')')) { inGoGroup = null; continue; }
+      if (!raw.includes(symbol)) continue;
       if (inGoGroup) {
-        if (!access.isSelector && new RegExp(`^${esc}\\b`).test(trimmed)) {
-          declIdx = i;
-          sig = `${inGoGroup} ${trimmed.replace(/\s*\/\/.*$/, '')}`;
-          kind = inGoGroup === 'const' ? 'constant' : 'variable';
-          break;
+        if (goGroupRe?.test(trimmed)) {
+          declIdx = i; sig = `${inGoGroup} ${trimmed.replace(/\s*\/\/.*$/, '')}`; kind = inGoGroup === 'const' ? 'constant' : 'variable'; break;
         }
         continue;
       }
-      const mMeth = new RegExp(`^func\\s*\\(\\s*(?:[A-Za-z_]\\w*\\s+)?\\*?([A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?\\s*\\)\\s*${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`).exec(trimmed);
+      const mMeth = goMethRe!.exec(trimmed);
       if (mMeth) {
         if (canSelectorMatchSameFileDecl(access, lang, 'method', mMeth[1], i + 1)) {
-          declIdx = i;
-          sig = trimmed.replace(/\s*\{\s*$/, '');
-          kind = 'method';
-          break;
-        }
-        continue;
-      }
-      const mFn = new RegExp(`^func\\s+${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`).exec(trimmed);
-      if (mFn && !access.isSelector) { declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'function'; break; }
-      const mTop = new RegExp(`^(var|const|type)\\s+${esc}\\b`).exec(trimmed);
-      if (mTop && !access.isSelector) {
-        declIdx = i;
-        sig = trimmed.replace(/\s*\{\s*$/, '').replace(/\s*\/\/.*$/, '');
-        kind = mTop[1] === 'type' ? 'type' : mTop[1] === 'const' ? 'constant' : 'variable';
-        break;
-      }
-    } else if (lang === 'java') {
-      if (!access.isSelector && new RegExp(`\\b(?:class|interface|enum|record)\\s+${esc}\\b`).test(trimmed)) {
-        declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'type'; break;
-      }
-      if (new RegExp(`^(?:public|protected|private|static|final|synchronized|default|abstract|\\s)+(?:<[^>{};]+>\\s+)?(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*\\(`).test(trimmed)) {
-        if (canSelectorMatchSameFileDecl(access, lang, 'method', null, i + 1)) {
           declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'method'; break;
         }
         continue;
       }
-      if (new RegExp(`^(?:private|protected|public)\\s+(?:static\\s+|final\\s+)*(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*[;=]`).test(trimmed)) {
-        if (canSelectorMatchSameFileDecl(access, lang, 'field', null, i + 1)) {
-          declIdx = i; sig = trimmed.replace(/;\s*$/, ''); kind = 'field'; break;
-        }
+      if (goFnRe?.test(trimmed)) { declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'function'; break; }
+      const mTop = goTopRe?.exec(trimmed);
+      if (mTop) {
+        declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, '').replace(/\s*\/\/.*$/, '');
+        kind = mTop[1] === 'type' ? 'type' : mTop[1] === 'const' ? 'constant' : 'variable'; break;
+      }
+    } else if (!raw.includes(symbol)) {
+      continue;
+    } else if (lang === 'java') {
+      if (javaTypeRe?.test(trimmed)) { declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'type'; break; }
+      if (javaMethRe!.test(trimmed)) {
+        if (canSelectorMatchSameFileDecl(access, lang, 'method', null, i + 1)) { declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'method'; break; }
         continue;
       }
-    } else if (!access.isSelector) {
-      const mGen = new RegExp(
-        `^(?:export\\s+)?(?:pub\\s+)?(?:async\\s+)?(?:function|fn|def|class|interface|type|struct|enum|trait|const|let)\\s+${esc}\\b`,
-      ).exec(trimmed);
-      if (mGen) { declIdx = i; sig = trimmed.replace(/\s*[:{]\s*$/, ''); kind = inferKindFromSignature(sig); break; }
-    } else {
-      const mMember =
-        lang === 'python'
-          ? new RegExp(`^(?:async\\s+)?def\\s+${esc}\\s*\\(`).exec(trimmed)
-          : lang === 'rust'
-            ? new RegExp(`^(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+${esc}\\b`).exec(trimmed)
-            : lang === 'ts'
-              ? new RegExp(`^(?:public|private|protected|readonly|static|async|\\s)*${esc}\\s*(?:<[^>]*>)?\\s*\\(`).exec(trimmed)
-              : null;
-      if (mMember && !/^(?:if|for|while|switch|catch|return)\b/.test(trimmed)) {
-        if (canSelectorMatchSameFileDecl(access, lang, 'method', null, i + 1)) {
-          declIdx = i;
-          sig = trimmed.replace(/\s*[:{]\s*$/, '');
-          kind = 'method';
-          break;
-        }
+      if (javaFieldRe!.test(trimmed)) {
+        if (canSelectorMatchSameFileDecl(access, lang, 'field', null, i + 1)) { declIdx = i; sig = trimmed.replace(/;\s*$/, ''); kind = 'field'; break; }
+        continue;
       }
+    } else if (genDeclRe) {
+      if (genDeclRe.test(trimmed)) { declIdx = i; sig = trimmed.replace(/\s*[:{]\s*$/, ''); kind = inferKindFromSignature(sig); break; }
+    } else if (memberRe && memberRe.test(trimmed) && !/^(?:if|for|while|switch|catch|return)\b/.test(trimmed)) {
+      if (canSelectorMatchSameFileDecl(access, lang, 'method', null, i + 1)) { declIdx = i; sig = trimmed.replace(/\s*[:{]\s*$/, ''); kind = 'method'; break; }
     }
   }
 

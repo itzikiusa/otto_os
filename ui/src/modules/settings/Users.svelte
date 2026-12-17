@@ -93,7 +93,7 @@
   // view must never replace a list accepted by the active editor.
   let membershipRead = 0;
   // Reopening A after B must not join A’s superseded request.
-  const readMembers = (id: string) => api.get<MemberEntry[]>(`/workspaces/${id}/members`, undefined, { noDedupe: true });
+  const readMembers = (id: string) => api.get<MemberEntry[]>(`/workspaces/${encodeURIComponent(id)}/members`, undefined, { noDedupe: true });
 
   /** Load every workspace's member list (by-user view needs them all). */
   async function loadAllMembers(): Promise<void> {
@@ -133,7 +133,7 @@
     if (role !== 'none') next.push({ user_id: userId, username: '', display_name: '', role });
     savingWs = [...savingWs, wsId];
     try {
-      const saved = await api.put<MemberEntry[]>(`/workspaces/${wsId}/members`, {
+      const saved = await api.put<MemberEntry[]>(`/workspaces/${encodeURIComponent(wsId)}/members`, {
         members: next.map((m) => ({ user_id: m.user_id, role: m.role })),
       });
       allMembers = { ...allMembers, [wsId]: saved };
@@ -274,7 +274,7 @@
     grantError = '';
     grantMap = {};
     try {
-      const resp = await api.get<UserGrantsResp>(`/users/${id}/grants`, undefined, { noDedupe: true });
+      const resp = await api.get<UserGrantsResp>(`/users/${encodeURIComponent(id)}/grants`, undefined, { noDedupe: true });
       if (!active()) return;
       const m: Record<string, Capability> = {};
       for (const g of resp.grants) m[g.feature] = g.capability as Capability;
@@ -328,7 +328,7 @@
 
   async function toggleDisabled(u: User): Promise<void> {
     try {
-      const updated = await api.patch<User>(`/users/${u.id}`, { disabled: !u.disabled });
+      const updated = await api.patch<User>(`/users/${encodeURIComponent(u.id)}`, { disabled: !u.disabled });
       users = users.map((x) => (x.id === u.id ? updated : x));
       toasts.success(updated.disabled ? `Disabled @${u.username}` : `Enabled @${u.username}`, updated.disabled ? 'They can no longer sign in.' : 'They can sign in again.');
     } catch (e) {
@@ -379,7 +379,7 @@
     }
     roleSaving = true;
     try {
-      const saved = await api.put<MemberEntry[]>(`/workspaces/${wsId}/members`, {
+      const saved = await api.put<MemberEntry[]>(`/workspaces/${encodeURIComponent(wsId)}/members`, {
         members: next.map((m) => ({ user_id: m.user_id, role: m.role })),
       });
       if (matrixWs === wsId) members = saved;
@@ -409,7 +409,7 @@
       const grants: GrantEntry[] = ALL_FEATURES
         .filter((f) => next[f] && next[f] !== 'none')
         .map((f) => ({ feature: f, capability: next[f] }));
-      await api.put(`/users/${userId}/grants`, { grants });
+      await api.put(`/users/${encodeURIComponent(userId)}/grants`, { grants });
       if (grantUserId === userId) flashSaved('grants');
     } catch (e) {
       if (grantUserId === userId) grantMap = before;

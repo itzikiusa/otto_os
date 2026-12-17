@@ -8,6 +8,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { openExternal } from '../../lib/external';
   import { rel } from '../../lib/stores/now.svelte';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import type { ContainerDetail, ContainerSummary } from '../../lib/api/types/containers';
   import {
     containerStateInfo,
@@ -45,6 +46,13 @@
 
   let showLabels = $state(false);
   let envQuery = $state('');
+  const envLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 80, overscan: 15, rowH: 30 });
+  const envKeyLowerCache = new WeakMap<object, string>();
+  function envKeyLower(entry: { key: string }): string {
+    let low = envKeyLowerCache.get(entry);
+    if (low === undefined) { low = entry.key.toLowerCase(); envKeyLowerCache.set(entry, low); }
+    return low;
+  }
 
   $effect(() => {
     void container.id;
@@ -63,11 +71,12 @@
     const q = envQuery.trim().toLowerCase();
     if (!q) return entries;
     return entries.filter((entry) => {
-      if (entry.key.toLowerCase().includes(q)) return true;
+      if (envKeyLower(entry).includes(q)) return true;
       const view = displayEnvEntry(entry, revealedKeys, revealedValues);
       return !view.isMasked && view.text.toLowerCase().includes(q);
     });
   });
+  const envWin = $derived(envLw.range(filteredEnv.length));
 </script>
 
 <div class="ct-overview-scroll">
@@ -213,7 +222,7 @@
             <button type="button" class="btn small ghost" onclick={() => (envQuery = '')}>Clear filter</button>
           </p>
         {:else}
-          <div class="ct-table-wrap">
+          <div class="ct-table-wrap" {@attach envLw.attach}>
             <table class="ct-table">
               <thead>
                 <tr>
@@ -223,7 +232,8 @@
                 </tr>
               </thead>
               <tbody>
-                {#each filteredEnv as entry (entry.key)}
+                {#if envWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style:height="{envWin.top}px"></td></tr>{/if}
+                {#each filteredEnv.slice(envWin.start, envWin.end) as entry (entry.key)}
                   {@const view = displayEnvEntry(entry, revealedKeys, revealedValues)}
                   <tr>
                     <td class="ct-mono ct-env-key" dir="ltr" title={entry.key}>
@@ -268,6 +278,7 @@
                     </td>
                   </tr>
                 {/each}
+                {#if envWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style:height="{envWin.bottom}px"></td></tr>{/if}
               </tbody>
             </table>
           </div>
@@ -584,6 +595,7 @@
   .ct-table tbody tr:hover {
     background: var(--hover);
   }
+  .tw-spacer td { padding: 0; border: 0; }
   .ct-col-act {
     inline-size: 64px;
     text-align: end;

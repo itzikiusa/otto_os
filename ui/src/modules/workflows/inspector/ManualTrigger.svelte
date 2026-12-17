@@ -1,6 +1,7 @@
 <script lang="ts">
   // manual_trigger: the run input the workflow starts with, plus the Slack
   // message that triggers THIS workflow by name.
+  import { onDestroy } from 'svelte';
   import type { WorkflowNode } from '../../../lib/api/types';
   import PathField from '../../../lib/components/PathField.svelte';
   import { copyTextOrThrow } from '../../../lib/clipboard';
@@ -16,6 +17,13 @@
 
   // Copy-paste Slack message that triggers THIS workflow by name.
   let mtCopied = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => {
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  });
   const mtSlackSnippet = $derived(
     `@otto\n` +
       `Action: Workflow\n` +
@@ -30,7 +38,11 @@
     try {
       await copyTextOrThrow(mtSlackSnippet);
       mtCopied = true;
-      setTimeout(() => (mtCopied = false), 1500);
+      if (copyTimer !== null) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copyTimer = null;
+        mtCopied = false;
+      }, 1500);
     } catch {
       toasts.error('Couldn’t copy to the clipboard', 'Select the text and copy it manually.');
     }

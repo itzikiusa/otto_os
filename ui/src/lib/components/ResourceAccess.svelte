@@ -24,7 +24,10 @@
   let policy = $state<AccessPolicy | null>(null);
   let original = $state('');
   let subjects = $state<AccessSubjects>({ users: [], groups: [], roles: [] });
-  let credentials = $state<Connection[]>([]);
+  let credentials = $state.raw<Connection[]>([]);
+  const rolesForKind = $derived(subjects.roles.filter((r) => r.kind === kind));
+  const otherCredentials = $derived(credentials.filter((c) => c.id !== resourceId));
+  const credentialIdSet = $derived(new Set(credentials.map((c) => c.id)));
   let preview = $state<AccessPreview | null>(null);
   let previewSnapshot = $state('');
   let error = $state('');
@@ -317,7 +320,7 @@
                   e.currentTarget.value = '';
                 }}
                 ><option value="">Choose preset…</option
-                >{#each subjects.roles.filter((r) => r.kind === kind) as role}<option
+                >{#each rolesForKind as role}<option
                     value={role.id}>{role.name}</option
                   >{/each}</select
               ></label
@@ -359,9 +362,9 @@
                     bind:value={rule.credential_connection_id}
                     disabled={!auth.isRoot}
                     ><option value={null}>Connection’s saved credentials</option
-                    >{#each credentials.filter((c) => c.id !== resourceId) as c}<option value={c.id}
+                    >{#each otherCredentials as c}<option value={c.id}
                         >{c.name}</option
-                      >{/each}{#if rule.credential_connection_id && !credentials.some((c) => c.id === rule.credential_connection_id)}<option
+                      >{/each}{#if rule.credential_connection_id && !credentialIdSet.has(rule.credential_connection_id)}<option
                         value={rule.credential_connection_id}>Assigned profile</option
                       >{/if}</select
                   ></label

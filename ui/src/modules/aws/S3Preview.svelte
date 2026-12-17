@@ -16,6 +16,7 @@
   import JsonTree from '../../lib/components/JsonTree.svelte';
   import { fmtBytes } from './util';
   import { awsLoadText } from './loadText';
+  import { TableWindow } from '../../lib/tableWindow.svelte';
   import type { S3Object, S3PreviewResp } from '../../lib/api/types';
 
   interface Props {
@@ -73,9 +74,17 @@
     }
   });
   let csvRaw = $state(false);
+  let csvWrapEl = $state<HTMLDivElement | null>(null);
   const csv = $derived(kind === 'csv' && data?.text
     ? s3CsvPreview(data.text, obj.key.toLowerCase().endsWith('.tsv') ? '\t' : ',', !!data.truncated)
     : null);
+  const csvBodyRows = $derived(csv && csv.rows.length > 1 ? csv.rows.slice(1) : []);
+  const csvTw = new TableWindow(80, 15);
+  const csvWin = $derived(csvTw.range(csvBodyRows.length));
+  $effect(() => {
+    void csvWin;
+    csvTw.measure(csvWrapEl);
+  });
 
   // ── binary media (image / PDF) ──
   let mediaUrl = $state<string | null>(null);
@@ -171,13 +180,15 @@
   {#if csvRaw}
     <pre class="pv-body pv-text">{data?.text ?? ''}</pre>
   {:else}
-    <div class="pv-body">
+    <div class="pv-body" bind:this={csvWrapEl} bind:clientHeight={csvTw.viewH} onscroll={csvTw.onscroll}>
       <table class="pv-csv">
         <thead><tr>{#each csv.rows[0] as h, i (i)}<th>{h}</th>{/each}</tr></thead>
         <tbody>
-          {#each csv.rows.slice(1) as row, ri (ri)}
+          {#if csvWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan={Math.max(1, csv.rows[0].length)} style:height="{csvWin.top}px"></td></tr>{/if}
+          {#each csvBodyRows.slice(csvWin.start, csvWin.end) as row, ri (csvWin.start + ri)}
             <tr>{#each row as c, ci (ci)}<td>{c}</td>{/each}</tr>
           {/each}
+          {#if csvWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan={Math.max(1, csv.rows[0].length)} style:height="{csvWin.bottom}px"></td></tr>{/if}
         </tbody>
       </table>
     </div>
@@ -204,6 +215,7 @@
     font-size: var(--fs-s);
     margin: 0;
   }
+  .tw-spacer td { padding: 0; border: 0; }
   .pv-note {
     display: flex;
     flex-direction: column;

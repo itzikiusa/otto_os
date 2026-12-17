@@ -164,18 +164,31 @@ export function groupVoicesByLocale<V extends VoiceLike>(voices: readonly V[]): 
   const groups = new Map<string, V[]>();
   for (const v of voices) {
     const key = v.locale ?? '';
-    groups.set(key, [...(groups.get(key) ?? []), v]);
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(v); else groups.set(key, [v]);
   }
   return [...groups.entries()]
     .sort(([a], [b]) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b)))
     .map(([locale, list]) => ({ locale, voices: list.sort((x, y) => x.name.localeCompare(y.name)) }));
 }
 
+let cachedLocaleDisplay: Intl.DisplayNames | null | undefined;
+function localeDisplayNames(): Intl.DisplayNames | null {
+  if (cachedLocaleDisplay === undefined) {
+    try {
+      cachedLocaleDisplay = new Intl.DisplayNames(['en'], { type: 'language', languageDisplay: 'standard' });
+    } catch {
+      cachedLocaleDisplay = null;
+    }
+  }
+  return cachedLocaleDisplay;
+}
+
 /** A voice group's readable name: "en_ZA" → "English (South Africa)"; the raw code if the
  *  browser can't name it. */
 export function localeLabel(locale: string): string {
   try {
-    return new Intl.DisplayNames(['en'], { type: 'language', languageDisplay: 'standard' }).of(locale.replace('_', '-')) ?? locale;
+    return localeDisplayNames()?.of(locale.replace('_', '-')) ?? locale;
   } catch {
     return locale;
   }

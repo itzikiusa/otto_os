@@ -35,6 +35,7 @@
   let creating = $state(false);
   let deleting = $state<string | null>(null);
   let pendingDraft: { label: string; names: string } | null = null;
+  let loadSeq = 0;
 
   // Selecting, creating and deleting all replace the entire theme list.
   function busy(): boolean {
@@ -52,20 +53,25 @@
   });
 
   async function load(): Promise<void> {
+    const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
+    const current = () => typeof loadSeq !== 'number' || seq === loadSeq;
     loading = true;
     loadError = '';
     try {
-      resp = await api.get<NameThemesResp>('/name-themes');
+      const next = await api.get<NameThemesResp>('/name-themes');
+      if (!current()) return;
+      resp = next;
       loadedAt = new Date().toLocaleString();
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (current()) loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (current()) loading = false;
     }
   }
 
   async function setActive(id: string): Promise<void> {
     if (busy() || loadError || resp?.active === id) return;
+    if (typeof loadSeq === 'number') loadSeq++;
     saving = true;
     const prev = resp?.active;
     if (resp) resp.active = id; // optimistic
@@ -119,7 +125,7 @@
     if (busy() || loadError || !resp?.themes.some(theme => theme.id === t.id)) return;
     deleting = t.id;
     try {
-      await api.del(`/name-themes/${t.id}`);
+      await api.del(`/name-themes/${encodeURIComponent(t.id)}`);
       await load();
       toasts.success('Theme deleted', t.label);
     } catch (e) {

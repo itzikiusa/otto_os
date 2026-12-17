@@ -95,9 +95,11 @@ export async function apiContext(workspaceId: string): Promise<OrchestrateCtx> {
 /** On-screen session order in the main window (how the user counts
  *  positions): the tiled grid when tiled, else the side-by-side panes. */
 export function paneOrder(): string[] {
-  return ws.viewMode === 'tiled' && !ws.maximizedId
-    ? applyTileOrder(ws.mainSessions, layout.tileOrder).map((s) => s.id)
-    : ws.panes.filter((id) => ws.sessions.some((s) => s.id === id));
+  if (ws.viewMode === 'tiled' && !ws.maximizedId) {
+    return applyTileOrder(ws.mainSessions, layout.tileOrder).map((s) => s.id);
+  }
+  const sessionIds = new Set(ws.sessions.map((s) => s.id));
+  return ws.panes.filter((id) => sessionIds.has(id));
 }
 
 /** A context from the main window's workspace store (current workspace). */
@@ -128,7 +130,9 @@ export const appHost: AskHost = {
     if (wsId !== ws.currentId || created.length === 0) return;
     await ws.refreshSessions();
     if (wsId !== ws.currentId) return;
-    const live = created.filter((id) => ws.sessions.some((s) => s.id === id && !s.archived));
+    const liveIds = new Set<string>();
+    for (const s of ws.sessions) if (!s.archived) liveIds.add(s.id);
+    const live = created.filter((id) => liveIds.has(id));
     if (live.length > 1) ws.setViewMode('tiled');
     for (const id of live.slice(0, -1)) ws.openSession(id);
     if (live.length > 0) ws.navigateToSession(live[live.length - 1]);

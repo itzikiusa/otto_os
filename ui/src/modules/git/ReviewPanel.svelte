@@ -623,12 +623,11 @@
     postingAll = true;
     let posted = 0;
     try {
-      // Re-read each comment's CURRENT state: one declined mid-run is skipped.
+      let indexedList = review?.comments, byId = new Map((indexedList ?? []).map((x) => [x.id, x]));
       for (const d of drafts) {
         if (typeof disposed !== 'undefined' && disposed) break;
-        const c = review?.comments.find((x) => x.id === d.id);
-        if (!c || !isPostable(c)) continue;
-        if (await postComment(c, true, true)) posted++;
+        if (review?.comments !== indexedList) { indexedList = review?.comments; byId = new Map((indexedList ?? []).map((x) => [x.id, x])); }
+        const c = byId.get(d.id); if (c && isPostable(c) && await postComment(c, true, true)) posted++;
       }
     } finally {
       postingAll = false;
