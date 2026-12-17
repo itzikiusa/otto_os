@@ -2,10 +2,21 @@ use crate::{OperationSummary, Suggestion, TelemetryConfig};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 pub(crate) fn id(kind: &str, component: &str, name: &str) -> String {
-    hex::encode(Sha256::digest(
-        format!("{kind}\0{component}\0{name}").as_bytes(),
-    ))[..24]
-        .to_string()
+    let mut h = Sha256::new();
+    h.update(kind.as_bytes());
+    h.update(b"\0");
+    h.update(component.as_bytes());
+    h.update(b"\0");
+    h.update(name.as_bytes());
+    let digest = h.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 24];
+    for (i, &b) in digest[..12].iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    // SAFETY: `buf` contains only ASCII hex digits from `HEX`.
+    String::from_utf8(buf.to_vec()).expect("ascii hex")
 }
 /// Rank slow operations by EXCLUSIVE (self) time so one root cause is not
 /// suggested once per ancestor: an HTTP handler that only waits on a git
@@ -19,9 +30,13 @@ pub(crate) fn rank(
     c: &TelemetryConfig,
     now: i64,
 ) -> Vec<Suggestion> {
+    let self_ref: HashMap<(&str, &str), f64> = self_ms
+        .iter()
+        .map(|((comp, name), &v)| ((comp.as_str(), name.as_str()), v))
+        .collect();
     let own = |op: &OperationSummary| {
-        self_ms
-            .get(&(op.component.clone(), op.name.clone()))
+        self_ref
+            .get(&(op.component.as_str(), op.name.as_str()))
             .copied()
     };
     let mut candidates: Vec<_> = operations
@@ -36,10 +51,10 @@ pub(crate) fn rank(
             .then_with(|| b.p95_ms.total_cmp(&a.p95_ms))
             .then_with(|| a.name.cmp(&b.name))
     });
-    let mut claimed = HashSet::new();
+    let mut claimed: HashSet<&str> = HashSet::new();
     candidates
         .into_iter()
-        .filter(|(op, _)| op.trace_id.is_empty() || claimed.insert(op.trace_id.clone()))
+        .filter(|(op, _)| op.trace_id.is_empty() || claimed.insert(op.trace_id.as_str()))
         .take(c.suggestion_limit as usize)
         .map(|(op, self_ms)| Suggestion {
         id:id("latency",&op.component,&op.name),kind:"latency".into(),component:op.component.clone(),name:op.name.clone(),

@@ -392,14 +392,22 @@ pub struct PodRef<'a> {
 }
 
 pub fn is_excluded(ex: &[Exclusion], p: &PodRef<'_>) -> bool {
+    let mut workload_key: Option<String> = None;
     ex.iter().any(|e| match e {
         Exclusion::Namespace { pattern } => glob_match(pattern, p.namespace),
         Exclusion::Pod { pattern } => glob_match(pattern, p.name),
         Exclusion::Label { selector } => label_selector_matches(selector, p.labels),
-        Exclusion::Workload { pattern } => glob_match(
-            pattern,
-            &format!("{}:{}", p.workload_kind.to_ascii_lowercase(), p.workload),
-        ),
+        Exclusion::Workload { pattern } => {
+            let key = workload_key.get_or_insert_with(|| {
+                let mut s = String::with_capacity(p.workload_kind.len() + 1 + p.workload.len());
+                s.push_str(p.workload_kind);
+                s.make_ascii_lowercase();
+                s.push(':');
+                s.push_str(p.workload);
+                s
+            });
+            glob_match(pattern, key)
+        }
     })
 }
 
@@ -740,5 +748,26 @@ mod tests {
                 pattern: "*-x".into()
             }
         );
+    }
+
+    #[test]
+    fn perf_guard_is_excluded_lazy_workload_key() {
+        let labels = BTreeMap::new();
+        let p = PodRef {
+            namespace: "prod",
+            name: "web-0",
+            workload_kind: "Deployment",
+            workload: "checkout-api",
+            labels: &labels,
+        };
+        let ex = vec![
+            Exclusion::Namespace {
+                pattern: "kube-*".into(),
+            },
+            Exclusion::Workload {
+                pattern: "deployment:checkout-*".into(),
+            },
+        ];
+        assert!(is_excluded(&ex, &p));
     }
 }

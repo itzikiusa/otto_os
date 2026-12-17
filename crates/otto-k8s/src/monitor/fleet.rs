@@ -1316,13 +1316,24 @@ async fn build_table_snapshot(
             .and_then(Value::as_str)
             .unwrap_or(&r.cluster_id)
             .to_lowercase();
-        let search_haystack = format!(
-            "{} {} {} {}",
-            cluster_name_lower,
-            r.namespace.to_lowercase(),
-            r.workload.to_lowercase(),
-            r.pod.to_lowercase()
+        let mut search_haystack = String::with_capacity(
+            cluster_name_lower.len() + r.namespace.len() + r.workload.len() + r.pod.len() + 3,
         );
+        search_haystack.push_str(&cluster_name_lower);
+        for part in [r.namespace.as_str(), r.workload.as_str(), r.pod.as_str()] {
+            search_haystack.push(' ');
+            if part.is_ascii() {
+                let start = search_haystack.len();
+                search_haystack.push_str(part);
+                search_haystack[start..].make_ascii_lowercase();
+            } else {
+                for ch in part.chars() {
+                    for lc in ch.to_lowercase() {
+                        search_haystack.push(lc);
+                    }
+                }
+            }
+        }
         snap_rows.push(SnapshotRow {
             cluster,
             cluster_name_lower,

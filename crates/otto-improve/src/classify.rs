@@ -69,10 +69,20 @@ pub fn memory_content_gate(edit: &ProposedEdit) -> std::result::Result<(), &'sta
     if after.len() > MEMORY_AUTO_APPLY_MAX_BYTES {
         return Err("memory content exceeds auto-apply size cap");
     }
-    let lower = after.to_ascii_lowercase();
+    let hb = after.as_bytes();
     for marker in MEMORY_INJECTION_MARKERS {
-        if lower.contains(marker) {
+        let nb = marker.as_bytes();
+        if nb.is_empty() {
             return Err("memory content contains an injection/role marker");
+        }
+        if hb.len() >= nb.len() {
+            let first = nb[0];
+            let limit = hb.len() - nb.len();
+            if (0..=limit).any(|i| {
+                hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+            }) {
+                return Err("memory content contains an injection/role marker");
+            }
         }
     }
     Ok(())

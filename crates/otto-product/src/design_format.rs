@@ -191,9 +191,30 @@ pub fn parse_or_default(raw: Option<&str>, default: DesignFormat) -> Result<Desi
 }
 
 pub fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| matches!(b, b'&' | b'<' | b'>')) else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut last = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(rep);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 #[cfg(test)]
@@ -314,5 +335,11 @@ mod tests {
         assert_eq!(DesignFormat::Mermaid.attachment_kind(), "mockup");
         assert_eq!(DesignFormat::Excalidraw.attachment_kind(), "design");
         assert_eq!(DesignFormat::Scene3d.attachment_kind(), "design");
+    }
+
+    #[test]
+    fn perf_guard_single_pass_html_escape() {
+        assert_eq!(html_escape("plain text 123"), "plain text 123");
+        assert_eq!(html_escape("a & b < c > d"), "a &amp; b &lt; c &gt; d");
     }
 }

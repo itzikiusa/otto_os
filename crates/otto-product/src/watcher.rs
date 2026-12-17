@@ -351,10 +351,12 @@ async fn poll_story(
         }
     };
     let reconciled = parse_reconcile(&output)?;
+    let open_ids: std::collections::HashSet<&str> =
+        open_questions.iter().map(|q| q.id.as_str()).collect();
     let answers: Vec<_> = reconciled
         .answered
         .into_iter()
-        .filter(|a| open_questions.iter().any(|q| q.id == a.question_id))
+        .filter(|a| open_ids.contains(a.question_id.as_str()))
         .map(|a| (a.question_id, a.answer))
         .collect();
     let questions: Vec<_> = reconciled
@@ -453,8 +455,10 @@ fn newly_answered_questions(
     all: Vec<otto_state::ProductQuestion>,
     answers: &[(Id, String)],
 ) -> Vec<otto_state::ProductQuestion> {
+    let answered_ids: std::collections::HashSet<&str> =
+        answers.iter().map(|(id, _)| id.as_str()).collect();
     all.into_iter()
-        .filter(|q| q.status == "answered" && answers.iter().any(|(id, _)| *id == q.id))
+        .filter(|q| q.status == "answered" && answered_ids.contains(q.id.as_str()))
         .collect()
 }
 

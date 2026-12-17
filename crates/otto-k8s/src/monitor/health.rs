@@ -253,13 +253,29 @@ pub async fn workload_stats(
         .iter()
         .map(|(k, t)| (wkey(k), t.mem_avg_per_pod()))
         .collect();
+    // Pre-index pod positions per workload so memory sample attachment is O(1)
+    // instead of O(P^2) linear scans across `pods_detail`.
+    let pod_idx_by_wl: std::collections::HashMap<String, std::collections::HashMap<String, usize>> =
+        stats
+            .iter()
+            .map(|(k, s)| {
+                let idx = s
+                    .pods_detail
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.pod.clone(), i))
+                    .collect();
+                (k.clone(), idx)
+            })
+            .collect();
     for r in mem_now {
         let k = key(st(&r, "namespace"), st(&r, "workload"));
         if let Some(s) = stats.get_mut(&k) {
             let mem = f(&r, "mem");
             s.mem_bytes += mem;
             let pod = st(&r, "pod");
-            if let Some(p) = s.pods_detail.iter_mut().find(|p| p.pod == pod) {
+            if let Some(&idx) = pod_idx_by_wl.get(&k).and_then(|m| m.get(pod)) {
+                let p = &mut s.pods_detail[idx];
                 p.mem_bytes = mem;
                 if p.mem_limit > 0.0 {
                     p.mem_pct = 100.0 * mem / p.mem_limit;
@@ -271,19 +287,33 @@ pub async fn workload_stats(
         // Per-pod view: average + hungriest pod; the workload's % is the WORST
         // pod's share of its own limit (a sum over replicas tells nobody
         // anything about which replica is about to OOM).
-        let sampled: Vec<&PodStat> = s.pods_detail.iter().filter(|p| p.mem_bytes > 0.0).collect();
-        s.mem_sampled = sampled.len() as u32;
-        if !sampled.is_empty() {
-            s.mem_avg = sampled.iter().map(|p| p.mem_bytes).sum::<f64>() / sampled.len() as f64;
-            if let Some(top) = sampled.iter().max_by(|a, b| {
-                a.mem_bytes
-                    .partial_cmp(&b.mem_bytes)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }) {
-                s.mem_max = top.mem_bytes;
-                s.mem_max_pod = top.pod.clone();
+        let mut sampled_count = 0u32;
+        let mut mem_sum = 0.0f64;
+        let mut top_mem = 0.0f64;
+        let mut top_idx: Option<usize> = None;
+        let mut worst_pct = 0.0f64;
+        for (i, p) in s.pods_detail.iter().enumerate() {
+            if p.mem_bytes <= 0.0 {
+                continue;
             }
-            s.mem_pct = sampled.iter().map(|p| p.mem_pct).fold(0.0, f64::max);
+            sampled_count += 1;
+            mem_sum += p.mem_bytes;
+            if top_idx.is_none() || p.mem_bytes >= top_mem {
+                top_mem = p.mem_bytes;
+                top_idx = Some(i);
+            }
+            if p.mem_pct > worst_pct {
+                worst_pct = p.mem_pct;
+            }
+        }
+        s.mem_sampled = sampled_count;
+        if sampled_count > 0 {
+            s.mem_avg = mem_sum / f64::from(sampled_count);
+            if let Some(i) = top_idx {
+                s.mem_max = s.pods_detail[i].mem_bytes;
+                s.mem_max_pod = s.pods_detail[i].pod.clone();
+            }
+            s.mem_pct = worst_pct;
             if s.mem_pct == 0.0 && s.mem_limit > 0.0 {
                 s.mem_pct = 100.0 * s.mem_bytes / s.mem_limit;
             }

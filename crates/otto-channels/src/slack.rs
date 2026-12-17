@@ -376,9 +376,30 @@ pub(crate) fn decode_slack_text(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    if !out.contains('&') {
+        return out;
+    }
+    let mut decoded = String::with_capacity(out.len());
+    let mut cursor = out.as_str();
+    while let Some(pos) = cursor.find('&') {
+        decoded.push_str(&cursor[..pos]);
+        let tail = &cursor[pos..];
+        if let Some(after) = tail.strip_prefix("&lt;") {
+            decoded.push('<');
+            cursor = after;
+        } else if let Some(after) = tail.strip_prefix("&gt;") {
+            decoded.push('>');
+            cursor = after;
+        } else if let Some(after) = tail.strip_prefix("&amp;") {
+            decoded.push('&');
+            cursor = after;
+        } else {
+            decoded.push('&');
+            cursor = &tail[1..];
+        }
+    }
+    decoded.push_str(cursor);
+    decoded
 }
 
 /// Message subtypes that announce channel membership changes rather than carry

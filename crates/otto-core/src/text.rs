@@ -266,9 +266,37 @@ pub fn content_sha256(content: &str) -> String {
 /// trimmed (the Skills Lab drift check's `normalizeBody`). Two copies that
 /// differ only in those read as the same skill.
 pub fn skill_body_hash(body: &str) -> String {
-    let unix = body.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = unix.split('\n').map(str::trim_end).collect();
-    content_sha256(lines.join("\n").trim())
+    use sha2::{Digest, Sha256};
+    let trimmed = body.trim();
+    let mut h = Sha256::new();
+    let bytes = trimmed.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut first_line = true;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            if !first_line {
+                h.update(b"\n");
+            }
+            first_line = false;
+            h.update(trimmed[start..i].trim_end().as_bytes());
+            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if !trimmed.is_empty() {
+        if !first_line {
+            h.update(b"\n");
+        }
+        h.update(trimmed[start..].trim_end().as_bytes());
+    }
+    hex::encode(h.finalize())
 }
 
 /// SHA-256 (lowercase hex) of raw bytes.
@@ -284,48 +312,40 @@ pub fn bytes_sha256(bytes: &[u8]) -> String {
 /// `[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}` token in `text` with a non-alphanumeric
 /// character (or a string edge) on both sides.
 pub fn issue_key(text: &str) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let is_alnum = |c: char| c.is_ascii_alphanumeric();
+    let bytes = text.as_bytes();
+    let n = bytes.len();
     for i in 0..n {
-        if !chars[i].is_ascii_uppercase() {
+        if !bytes[i].is_ascii_uppercase() {
             continue;
         }
-        let boundary_before = i == 0 || !is_alnum(chars[i - 1]);
-        if !boundary_before {
+        // UTF-8 continuation/leading bytes have high bit set, so `is_ascii_alphanumeric()`
+        // is false for any non-ASCII char — exact parity with `char::is_ascii_alphanumeric`.
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
             continue;
         }
-        // Consume [A-Z0-9]{1,9} after the leading letter — bounded, and the
-        // char class itself stops the run at the first char that doesn't fit
-        // (e.g. the '-', a lowercase letter, or punctuation), so no
-        // backtracking is needed: whatever `j` lands on after this loop is
-        // where a dash would have to be for this candidate to match.
         let mut j = i + 1;
         let max_j = (i + 1 + 9).min(n);
-        while j < max_j && (chars[j].is_ascii_uppercase() || chars[j].is_ascii_digit()) {
+        while j < max_j && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit()) {
             j += 1;
         }
         if j <= i + 1 {
-            // Needs at least 1 char after the leading letter (min total 2).
             continue;
         }
-        if j >= n || chars[j] != '-' {
+        if j >= n || bytes[j] != b'-' {
             continue;
         }
         let mut d = j + 1;
         let max_d = (j + 1 + 7).min(n);
-        while d < max_d && chars[d].is_ascii_digit() {
+        while d < max_d && bytes[d].is_ascii_digit() {
             d += 1;
         }
-        let digit_len = d - (j + 1);
-        if digit_len == 0 {
+        if d == j + 1 {
             continue;
         }
-        let boundary_after = d == n || !is_alnum(chars[d]);
-        if !boundary_after {
+        if d < n && bytes[d].is_ascii_alphanumeric() {
             continue;
         }
-        return Some(chars[i..d].iter().collect());
+        return Some(text[i..d].to_string());
     }
     None
 }
@@ -480,5 +500,17 @@ mod tests {
         let colored = "\x1b[32mPASS\x1b[0m \x1b]0;build\x07unit::test_case 14ms\n".repeat(500);
         let stripped = strip_ansi(&colored);
         assert_eq!(stripped, "PASS unit::test_case 14ms\n".repeat(500));
+    }
+
+    #[test]
+    fn perf_guard_streaming_skill_body_hash_and_byte_issue_key() {
+        let crlf = "  \r\n  # Skill  \r\nbody line 1  \rbody line 2\t\r\n  \r\n";
+        let lf = "# Skill\nbody line 1\nbody line 2";
+        assert_eq!(skill_body_hash(crlf), skill_body_hash(lf));
+        assert_eq!(skill_body_hash("   \r\n\t "), skill_body_hash(""));
+        assert_eq!(issue_key("café PROJ-1234 fix"), Some("PROJ-1234".into()));
+        assert_eq!(issue_key("fooPROJ-1234 bar"), None);
+        assert_eq!(issue_key("PROJ-1234x"), None);
+        assert_eq!(issue_key("🎉AB-99!"), Some("AB-99".into()));
     }
 }

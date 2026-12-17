@@ -42,30 +42,64 @@ pub(crate) struct Item {
 }
 
 /// CRLF → LF, leading tabs → 4 spaces, control characters dropped.
+/// Single-pass line splitter avoiding two full-document `.replace()` allocations.
 pub(crate) fn normalize(md: &str) -> Vec<String> {
-    md.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .split('\n')
-        .map(|l| {
-            let bytes = l.as_bytes();
-            let lead = bytes
-                .iter()
-                .position(|&b| b != b' ' && b != b'\t')
-                .unwrap_or(bytes.len());
-            let (head, rest) = l.split_at(lead);
-            let mut s = if head.contains('\t') {
-                head.replace('\t', "    ")
-            } else {
-                head.to_string()
-            };
-            if rest.chars().any(|c| c.is_control() && c != '\t') {
-                s.extend(rest.chars().filter(|c| !c.is_control() || *c == '\t'));
-            } else {
-                s.push_str(rest);
+    let bytes = md.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let push_line = |out: &mut Vec<String>, l: &str| {
+        let lb = l.as_bytes();
+        let lead = lb
+            .iter()
+            .position(|&b| b != b' ' && b != b'\t')
+            .unwrap_or(lb.len());
+        let (head, rest) = l.split_at(lead);
+        let head_has_tab = head.as_bytes().contains(&b'\t');
+        let rest_has_ctrl = rest.chars().any(|c| c.is_control() && c != '\t');
+        if !head_has_tab && !rest_has_ctrl {
+            out.push(l.to_string());
+            return;
+        }
+        let extra = if head_has_tab {
+            head.as_bytes().iter().filter(|&&b| b == b'\t').count() * 3
+        } else {
+            0
+        };
+        let mut s = String::with_capacity(l.len() + extra);
+        if head_has_tab {
+            for b in head.as_bytes() {
+                if *b == b'\t' {
+                    s.push_str("    ");
+                } else {
+                    s.push(' ');
+                }
             }
-            s
-        })
-        .collect()
+        } else {
+            s.push_str(head);
+        }
+        if rest_has_ctrl {
+            s.extend(rest.chars().filter(|c| !c.is_control() || *c == '\t'));
+        } else {
+            s.push_str(rest);
+        }
+        out.push(s);
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            push_line(&mut out, &md[start..i]);
+            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    push_line(&mut out, &md[start..]);
+    out
 }
 
 fn indent(line: &str) -> usize {
@@ -979,5 +1013,23 @@ mod link_scheme_tests {
         assert_eq!(split_cells(r"| a | b\\| c |"), vec!["a", r"b\\", "c"]);
         assert_eq!(split_cells(r"| a | b\|c |"), vec!["a", "b|c"]);
         assert_eq!(split_cells(r"| a | b\\\|c |"), vec!["a", r"b\\|c"]);
+    }
+
+    #[test]
+    fn perf_guard_single_pass_normalize_parity() {
+        let src = "line1\r\n\tindented\rline3\x07clean\n\t\ttab2\tok";
+        assert_eq!(
+            normalize(src),
+            vec!["line1", "    indented", "line3clean", "        tab2\tok"]
+        );
+        let big = "Plain markdown paragraph line with no CR or tabs.\n".repeat(4_000);
+        let start = std::time::Instant::now();
+        let lines = normalize(&big);
+        assert_eq!(lines.len(), 4_001);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(150),
+            "single-pass normalize took {:?}",
+            start.elapsed()
+        );
     }
 }

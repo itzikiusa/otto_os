@@ -347,7 +347,7 @@ async fn workflows(
     let (_, gh, repo) = open(ctx.as_ref(), &user, &id, &q).await?;
     let v = collection(&gh, &format!("repos/{repo}/actions/workflows"), "workflows").await?;
     let mut rows: Vec<runs::Workflow> = v.iter().map(runs::workflow).collect();
-    rows.sort_by_key(|w| w.name.to_lowercase());
+    rows.sort_by_cached_key(|w| w.name.to_lowercase());
     Ok(Json(rows))
 }
 
