@@ -17,7 +17,7 @@ use otto_mcp::outward::{jsonrpc, OutwardTools};
 use serde_json::Value;
 
 use crate::auth::CurrentAuthContext;
-use crate::mcp_outward::{governed_invoke, mcp_tools_list};
+use crate::mcp_outward::{governed_invoke, rest::REST, settings::mcp_tools_list};
 use crate::state::ServerCtx;
 
 /// [`OutwardTools`] over the server context.
@@ -26,11 +26,11 @@ struct ServerTools<'a>(&'a ServerCtx);
 #[async_trait]
 impl OutwardTools for ServerTools<'_> {
     async fn list(&self, auth: &AuthContext) -> Vec<Value> {
-        mcp_tools_list(self.0, auth.mcp_scope.as_ref()).await
+        mcp_tools_list(&self.0.pool, auth.mcp_scope.as_ref()).await
     }
 
     async fn call(&self, auth: &AuthContext, tool: &str, args: &Value) -> Result<Value, Error> {
-        governed_invoke(self.0, auth, tool, args, false, None)
+        governed_invoke(self.0, auth, tool, args, false, None, false)
             .await
             .map_err(|e| e.0)
     }
@@ -64,6 +64,24 @@ pub async fn mcp_http_post(
             mark.mark();
         }
     }
+    if q.get("mode").is_some_and(|m| m == "code") {
+        if body.as_array().is_some_and(|batch| batch.len() > 16) {
+            return axum::response::IntoResponse::into_response(axum::Json(serde_json::json!({
+                "jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Maximum 16 Code Mode messages per batch"}
+            })));
+        }
+        let profile = q.get("profile").map(String::as_str);
+        if let Err(e) = otto_mcp::profiles::resolve_param_strict(&ctx.pool, profile).await {
+            return axum::response::IntoResponse::into_response(crate::error::ApiError(e));
+        }
+        return jsonrpc::post_response(
+            &CodeTools { ctx: &ctx, profile },
+            &auth,
+            &body,
+            &ctx.version,
+        )
+        .await;
+    }
     // `?profile=<id>[,<id>]`: this connection's MCP profile narrows tools/list
     // and refuses calls outside it; absent ⇒ every enabled tool, as before.
     let filter =
@@ -80,4 +98,62 @@ pub async fn mcp_http_post(
         filter,
     };
     jsonrpc::post_response(&tools, &auth, &body, &ctx.version).await
+}
+
+struct CodeTools<'a> {
+    ctx: &'a ServerCtx,
+    profile: Option<&'a str>,
+}
+
+struct Caller<'a> {
+    tools: &'a CodeTools<'a>,
+    auth: &'a AuthContext,
+}
+
+#[async_trait]
+impl OutwardTools for CodeTools<'_> {
+    async fn list(&self, _: &AuthContext) -> Vec<Value> {
+        otto_mcp::code_mode::specs()
+    }
+    async fn call(&self, auth: &AuthContext, name: &str, args: &Value) -> Result<Value, Error> {
+        Ok(otto_mcp::code_mode::run(&Caller { tools: self, auth }, name, args).await)
+    }
+}
+
+impl otto_mcp::code_mode::Host for Caller<'_> {
+    async fn catalog(&self) -> Result<Vec<Value>, String> {
+        let ctx = self.tools.ctx;
+        let mut specs = mcp_tools_list(&ctx.pool, self.auth.mcp_scope.as_ref()).await;
+        specs.extend(
+            REST.visible(&ctx.pool, self.auth)
+                .await
+                .into_iter()
+                .filter_map(|bare| REST.spec(&bare)),
+        );
+        if let Some(filter) =
+            otto_mcp::profiles::resolve_param_strict(&ctx.pool, self.tools.profile)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            filter.retain_listed(&mut specs);
+        }
+        Ok(specs)
+    }
+    async fn invoke(&self, name: &str, args: Value) -> Result<Value, Value> {
+        use serde_json::json;
+        let ctx = self.tools.ctx;
+        if let Some(filter) =
+            otto_mcp::profiles::resolve_param_strict(&ctx.pool, self.tools.profile)
+                .await
+                .map_err(|e| json!({"error":e.to_string()}))?
+        {
+            if !filter.allows(name) {
+                return Err(json!({"decision":"denied","reason":filter.denial(name)}));
+            }
+        }
+        let env = governed_invoke(ctx, self.auth, name, &args, false, None, true)
+            .await
+            .map_err(|e| json!({"error":e.0.to_string()}))?;
+        otto_mcp::code_mode::unpack(env)
+    }
 }

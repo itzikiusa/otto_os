@@ -82,8 +82,21 @@ where
     // WITHHELD, so each `require_root` / `require_setup_authority` /
     // `root_authority` write gate refuses it — a new root-gated route is
     // closed to agents without anyone remembering to tag it.
-    let cred = request_credential_for(&req);
-    otto_core::auth::with_request_credential(cred, guard_inner(state, req, next)).await
+    // The server sets this restriction on Code Mode REST self-calls. An
+    // incoming client setting it can only give up person authority. Absence
+    // never clears an agent or MCP restriction on the authenticated token.
+    let delegated = req
+        .headers()
+        .contains_key(otto_mcp::code_mode::rest::AGENT_ORIGIN_HEADER);
+    let check = async {
+        let cred = request_credential_for(&req);
+        otto_core::auth::with_request_credential(cred, guard_inner(state, req, next)).await
+    };
+    if delegated {
+        otto_core::auth::with_agent_origin(check).await
+    } else {
+        check.await
+    }
 }
 
 /// The [`otto_core::auth::RequestCredential`] for `req` (its `AuthContext`,

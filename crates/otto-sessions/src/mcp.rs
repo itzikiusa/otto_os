@@ -54,13 +54,14 @@ pub(crate) const OTTO_TOOLS_KEY: &str = "otto";
 /// references from their own process env, so the shared file still holds no
 /// credential, and `:-` keeps an unset name (a plain `claude` run outside
 /// Otto) from failing Claude's config parse.
-pub(crate) const OTTO_TOOLS_ENV_NAMES: [&str; 6] = [
+pub(crate) const OTTO_TOOLS_ENV_NAMES: [&str; 7] = [
     "OTTO_MCP_TOKEN",
     "OTTO_MCP_BASE",
     "OTTO_SESSION_ID",
     "OTTO_WORKSPACE_ID",
     "OTTO_SESSION_SOURCE",
     "OTTO_MCP_PROFILES",
+    "OTTO_MCP_CODE_MODE",
 ];
 
 /// Top-level `.mcp.json` marker listing the `mcpServers` names Otto manages.

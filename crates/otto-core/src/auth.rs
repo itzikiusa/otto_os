@@ -202,6 +202,7 @@ impl AuthContext {
             && self.mcp_session_id.is_none()
             && !self.mcp_only
             && !self.is_scoped()
+            && AGENT_ORIGIN.try_with(|_| ()).is_err()
     }
 
     /// [`Self::is_human`] at the Mac itself: a paired phone's device token is
@@ -347,7 +348,15 @@ pub struct RequestCredential {
 
 tokio::task_local! {
     static REQUEST_CREDENTIAL: RequestCredential;
+    static AGENT_ORIGIN: ();
     static REQUEST_PEER: crate::peer::RequestPeer;
+}
+
+/// Constrain a delegated HTTP call to agent authority even if its temporary
+/// API token has no session binding. Only subtracts authority. Scope before
+/// classifying the request so the feature guard and handlers see the same actor.
+pub async fn with_agent_origin<F: Future>(fut: F) -> F::Output {
+    AGENT_ORIGIN.scope((), fut).await
 }
 
 /// Run `fut` (the rest of the request) with `peer` as the network peer the
@@ -495,6 +504,18 @@ mod owner_tests {
         fn owner_id(&self) -> &Id {
             &self.0
         }
+    }
+
+    #[tokio::test]
+    async fn forwarded_agent_scope_cannot_turn_an_approval_into_person_credentials() {
+        let ctx = AuthContext::automation(&user("owner", true), "self-call");
+        assert!(ctx.is_human());
+        with_agent_origin(async {
+            assert!(!ctx.is_human());
+            assert!(!ctx.is_person());
+        })
+        .await;
+        assert!(ctx.is_human());
     }
 
     fn user(id: &str, is_root: bool) -> User {

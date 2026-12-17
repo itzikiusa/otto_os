@@ -19,6 +19,7 @@
 pub mod approval_wait;
 pub mod auto_approve;
 pub mod client;
+pub mod code_mode;
 pub mod governance;
 pub mod http;
 pub mod oauth;

@@ -1826,6 +1826,7 @@ impl SessionManager {
                     .get("source")
                     .and_then(serde_json::Value::as_str),
                 &session_mcp_profiles(&session.meta),
+                env.get("OTTO_MCP_CODE_MODE").is_some_and(|s| s == "1"),
             ) {
                 Ok(path) => {
                     return OttoToolsInjection {
@@ -1900,10 +1901,25 @@ impl SessionManager {
         };
         self.mcp_tokens.insert(session.id.clone(), token_id);
 
+        let mut env = otto_tools_env(session, &token, &self.ingest_base);
+        // Captured once at spawn. A workspace change never switches an active client.
+        let code_mode = match &self.settings {
+            Some(settings) => settings
+                .get(&format!("mcp_code_mode.{}", session.workspace_id))
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|v| v == true),
+            None => false,
+        };
+        env.insert(
+            "OTTO_MCP_CODE_MODE".into(),
+            if code_mode { "1" } else { "0" }.into(),
+        );
         let server = crate::mcp::OttoToolsServer {
             command: self.mcp_tools_bin.clone(),
             args: vec!["mcp-tools".to_string()],
-            env: otto_tools_env(session, &token, &self.ingest_base),
+            env,
         };
         Some((token, server))
     }

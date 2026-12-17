@@ -226,6 +226,9 @@ impl Ctx {
 /// tools off while the daemon ran on — the agent saw a failure, retried, and
 /// the tool ran twice.
 fn invoke_timeout(name: &str, args: &Value) -> Duration {
+    if name == otto_mcp::code_mode::EXECUTE {
+        return otto_mcp::code_mode::TIMEOUT + Duration::from_secs(15);
+    }
     let short = name.strip_prefix("otto.").unwrap_or(name);
     otto_server::mcp_outward::call_timeout(short, args) + Duration::from_secs(15)
 }
@@ -317,7 +320,16 @@ pub async fn run() -> Result<(), String> {
             .or_else(|| std::env::var("OTTO_MCP_PROFILE").ok()),
     )?;
     let bridge = match options.remote {
-        Some(target) => Bridge::Remote(target.connect(profiles.as_deref())?),
+        Some(target) => {
+            let mut client = target.connect(profiles.as_deref())?;
+            if options.code_mode {
+                client.use_code_mode();
+            }
+            Bridge::Remote(client)
+        }
+        None if options.code_mode => {
+            Bridge::Remote(remote::Client::local_code(local_client(profiles)?)?)
+        }
         None => Bridge::Local(local_client(profiles)?),
     };
 
@@ -412,6 +424,7 @@ fn connection_profiles(raw: Option<String>) -> Result<Option<String>, String> {
 }
 
 struct Options {
+    code_mode: bool,
     profile: Option<String>,
     remote: Option<remote::Target>,
 }
@@ -420,6 +433,7 @@ impl Options {
     // A typo, partial pairing or ambiguous duplicate must never silently connect
     // to the local daemon with the local token.
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut code_mode = false;
         let mut profile = None;
         let mut origin = None;
         let mut fingerprint = None;
@@ -427,11 +441,17 @@ impl Options {
             let (name, inline) = arg
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(k, v)| (k, Some(v.to_owned())));
+            if name == "--code-mode" && inline.is_none() && !code_mode {
+                code_mode = true;
+                continue;
+            }
             let slot = match name {
                 "--profile" => &mut profile,
                 "--remote" => &mut origin,
                 "--fingerprint" => &mut fingerprint,
-                _ => return Err("expected --profile, --remote or --fingerprint".into()),
+                _ => {
+                    return Err("expected --code-mode, --profile, --remote or --fingerprint".into())
+                }
             };
             if slot.is_some() {
                 return Err(format!("duplicate {name}"));
@@ -448,7 +468,11 @@ impl Options {
             (None, None) => None,
             _ => return Err("remote MCP requires both --remote and --fingerprint".into()),
         };
-        Ok(Self { profile, remote })
+        Ok(Self {
+            profile,
+            remote,
+            code_mode,
+        })
     }
 }
 

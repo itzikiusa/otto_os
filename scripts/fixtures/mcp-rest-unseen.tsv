@@ -1,0 +1,915 @@
+otto.rest_delete_aws_accounts_by_id_s3_buckets_by_bucket_object	Delete last week's backup.zip from an S3 bucket
+otto.rest_delete_brokers_clusters_by_id	Remove the old staging message broker
+otto.rest_delete_brokers_clusters_by_id_lag_alerts_by_alert_id	Get rid of this consumer lag alarm
+otto.rest_delete_brokers_clusters_by_id_topics_by_topic	Drop the obsolete Kafka topic
+otto.rest_delete_browser_annotations_by_id	Take my annotation off this web element
+otto.rest_delete_browser_tabs_by_id	Close a browser tab for me
+otto.rest_delete_browser_tabs_by_id_live	Shut down the live browsing session for this tab
+otto.rest_delete_canvas_scenes_by_id	Delete this diagram from the canvas
+otto.rest_delete_connection_sections_by_id	Remove the dev group from saved connections
+otto.rest_delete_connections_by_id_db_assist_by_aid	Close this chat with the SQL helper
+otto.rest_delete_containers_by_id	Remove the abandoned test container
+otto.rest_delete_containers_images_by_id	Delete our old Docker image
+otto.rest_delete_containers_networks_by_id	Drop that container network
+otto.rest_delete_containers_volumes_by_name	Get rid of the named Docker volume
+otto.rest_delete_db_dashboards_by_id	Discard the DB reporting dashboard
+otto.rest_delete_db_saved_queries_by_qid	Erase one of my saved SQL statements
+otto.rest_delete_db_widgets_by_id	Remove the chart from my database dashboard
+otto.rest_delete_design_artifacts_by_id	Archive that old artwork
+otto.rest_delete_design_artifacts_by_id_comments_by_comment_id	Take down my comment on the design
+otto.rest_delete_design_artifacts_by_id_links_by_link_id	Remove the reference from this artwork
+otto.rest_delete_design_projects_by_id	Archive our prototype design project
+otto.rest_delete_git_accounts_by_id	Disconnect a Git hosting account from Otto
+otto.rest_delete_golden_tasks_by_id	Drop this example from the golden task list
+otto.rest_delete_issue_accounts_by_id	I want to unlink my Jira account
+otto.rest_delete_jenkins_controllers_by_id_env_link	Clear the environment mapping on the Jenkins server
+otto.rest_delete_jenkins_controllers_by_id_env_presets	Remove our Jenkins environment presets
+otto.rest_delete_jenkins_controllers_by_id_facts_fill	Cancel the Jenkins facts backfill
+otto.rest_delete_jenkins_pins	Take this build off my Jenkins favorites
+otto.rest_delete_k8s_clusters_by_id_pod_actions_by_action_id	Forget the configured action for this pod
+otto.rest_delete_product_annotations_by_id	Erase a product screenshot annotation
+otto.rest_delete_product_attachments_by_aid	Remove an attachment from a story
+otto.rest_delete_product_learnings_by_lid	Discard the old product lesson
+otto.rest_delete_product_notes_by_nid	Get rid of the note on my user story
+otto.rest_delete_product_questions_by_qid	Delete a question from the product discovery
+otto.rest_delete_product_stories_by_sid	Remove a product story from the library
+otto.rest_delete_product_transcripts_by_trid	Discard this product interview transcript
+otto.rest_delete_product_tts_clips_by_id	Delete the recording made with text to speech
+otto.rest_delete_repo_rules_by_id	Delete that rule from our code repository
+otto.rest_delete_repos_by_id	Unregister the local checkout
+otto.rest_delete_repos_by_id_prs_by_number_comments_by_cid	Delete a review comment from a pull request
+otto.rest_delete_repos_by_id_prs_by_number_comments_by_cid_reactions_by_key	Undo my reaction to this PR comment
+otto.rest_delete_repos_by_id_prs_by_number_request_changes	Take back the changes I requested on the PR
+otto.rest_delete_repos_by_id_review_config	Reset this repo's code review configuration
+otto.rest_delete_sessions_by_sid_canvas_refs_by_scene_id	Drop the linked canvas from this session
+otto.rest_delete_simulators_devices_by_id_ports_by_remote_port	Stop forwarding that port to the emulator
+otto.rest_delete_skill_evaluations_by_id	Remove the obsolete skill evaluation
+otto.rest_delete_skill_reviews_by_id	Get rid of this skill review
+otto.rest_delete_vault_docs_agents_runs_by_run_id	Delete the docs agent run from the vault
+otto.rest_delete_workflow_triggers_by_id	Switch off this workflow trigger permanently
+otto.rest_delete_workflows_by_id	Delete my unused automation workflow
+otto.rest_delete_workspaces_by_wid_api_client_automations_by_id	Remove that automated sequence in the HTTP client
+otto.rest_delete_workspaces_by_wid_api_client_collections_by_id	Discard an entire API collection for the project
+otto.rest_delete_workspaces_by_wid_api_client_history	Clear out the API client's request log
+otto.rest_delete_workspaces_by_wid_api_client_requests_by_id	Delete the saved API request called old-login
+otto.rest_delete_workspaces_by_ws_memories_by_id	Forget what we saved about this workspace
+otto.rest_delete_workspaces_by_ws_vault_vaults_by_id	Unlink this document vault
+otto.rest_delete_workspaces_by_ws_vault_vaults_by_id_docs_agents_refine_session	End our vault agent refinement conversation
+otto.rest_delete_workspaces_by_ws_vault_vaults_by_id_note	Delete the note from my Obsidian vault
+otto.rest_get_argocd_connections	Which Argo endpoints do we know about?
+otto.rest_get_argocd_connections_by_id	Show the details of the development Argo CD connection
+otto.rest_get_argocd_connections_by_id_apps	What applications is the Argo controller watching?
+otto.rest_get_argocd_connections_by_id_apps_by_app	Tell me about a specific Argo CD app
+otto.rest_get_argocd_connections_by_id_apps_by_app_diff	How does the Argo app differ from Git?
+otto.rest_get_argocd_connections_by_id_apps_by_app_logs	Fetch the logs from my Argo CD application
+otto.rest_get_argocd_connections_by_id_apps_by_app_manifests	Which manifests is Argo deploying?
+otto.rest_get_argocd_connections_by_id_apps_by_app_rollouts	What rollout resources does Argo have for this application?
+otto.rest_get_argocd_connections_by_id_apps_by_app_tree	Show me the hierarchy of resources under the Argo app
+otto.rest_get_aws_accounts	Which Amazon accounts can I use with Otto?
+otto.rest_get_aws_accounts_by_id	Read one AWS account profile
+otto.rest_get_aws_accounts_by_id_athena_databases	Which databases are visible in Athena?
+otto.rest_get_aws_accounts_by_id_athena_history	What SQL did we run on Athena yesterday?
+otto.rest_get_aws_accounts_by_id_athena_query_by_qid	Is the Athena query done and what did it return?
+otto.rest_get_aws_accounts_by_id_athena_tables	Which tables does that Athena database contain?
+otto.rest_get_aws_accounts_by_id_athena_workgroups	What are the available Athena workgroups?
+otto.rest_get_aws_accounts_by_id_athena_workgroups_by_name	Get the configuration of an Athena workgroup
+otto.rest_get_aws_accounts_by_id_ec2_instances	Which machines do we have running on EC2?
+otto.rest_get_aws_accounts_by_id_ec2_instances_by_instance_id	What IP belongs to this AWS EC2 instance?
+otto.rest_get_aws_accounts_by_id_eks_clusters	How many EKS clusters are there?
+otto.rest_get_aws_accounts_by_id_eks_clusters_by_name	Show details for the EKS staging cluster
+otto.rest_get_aws_accounts_by_id_logs_groups	Find the CloudWatch group that has our app logs
+otto.rest_get_aws_accounts_by_id_logs_insights_by_qid	Get results for an AWS log insights job
+otto.rest_get_aws_accounts_by_id_logs_streams	Show the streams inside the CloudWatch group
+otto.rest_get_aws_accounts_by_id_metrics	Graph some metrics from the AWS account
+otto.rest_get_aws_accounts_by_id_permissions	What actions can we perform in this Amazon account?
+otto.rest_get_aws_accounts_by_id_rds_instances	Which managed databases are on RDS?
+otto.rest_get_aws_accounts_by_id_rds_instances_by_identifier	How is this RDS instance set up?
+otto.rest_get_aws_accounts_by_id_s3_buckets	Which buckets are available on S3?
+otto.rest_get_aws_accounts_by_id_s3_buckets_by_bucket_object	Describe an individual key in S3
+otto.rest_get_aws_accounts_by_id_s3_buckets_by_bucket_objects	What is stored under this bucket prefix?
+otto.rest_get_aws_accounts_by_id_s3_buckets_by_bucket_preview	Show the first lines from the S3 file in place
+otto.rest_get_aws_accounts_by_id_s3_download_jobs_by_job	Did the S3 download finish?
+otto.rest_get_aws_accounts_by_id_sqs_queues	Show the queues under this AWS profile
+otto.rest_get_aws_accounts_by_id_sqs_queues_attributes	Read the visibility timeout of my SQS queue
+otto.rest_get_aws_regions	Where in the world can I deploy on AWS?
+otto.rest_get_aws_status	Has Otto found the AWS command line tool?
+otto.rest_get_brokers_clusters_by_id	How is this broker cluster configured?
+otto.rest_get_brokers_clusters_by_id_groups	Find the active Kafka consumers by group
+otto.rest_get_brokers_clusters_by_id_groups_by_group	Tell me the lag for our specific Kafka consumer group
+otto.rest_get_brokers_clusters_by_id_lag_alerts	What alerts exist for slow Kafka consumers?
+otto.rest_get_brokers_clusters_by_id_metrics	Show performance graphs for Kafka
+otto.rest_get_brokers_clusters_by_id_overview	Give me a quick overview of our Kafka installation
+otto.rest_get_brokers_clusters_by_id_schema_registry_subjects	Browse subject names in the schema registry
+otto.rest_get_brokers_clusters_by_id_schema_registry_subjects_by_subject_versions	Which versions are registered for this subject?
+otto.rest_get_brokers_clusters_by_id_schema_registry_subjects_by_subject_versions_by_version	Get v2 of the broker schema for this event
+otto.rest_get_brokers_clusters_by_id_topics	What are the topics in the selected Kafka environment?
+otto.rest_get_brokers_clusters_by_id_topics_by_topic	Describe the orders topic for me
+otto.rest_get_brokers_clusters_by_id_topics_by_topic_configs	Show the retention settings of a Kafka topic
+otto.rest_get_brokers_clusters_by_id_topics_by_topic_stats	Get message statistics on one Kafka stream
+otto.rest_get_browser_live_status	Is live browser mode supported right now?
+otto.rest_get_browser_tabs_by_id_live	Check the live session on this in-app browser tab
+otto.rest_get_canvas_scenes	Which drawings have we saved in this workspace?
+otto.rest_get_canvas_scenes_by_id	Get the canvas scene for onboarding
+otto.rest_get_canvas_scenes_by_id_versions	Has this drawing got any old versions?
+otto.rest_get_connections_by_id_db_capabilities	Which features does this database driver support?
+otto.rest_get_connections_by_id_db_history	What SQL did I execute on the dev connection?
+otto.rest_get_connections_by_id_db_history_by_entry	Open a specific historical DB query
+otto.rest_get_connections_by_id_db_schema	Which schemas can this DB connection see?
+otto.rest_get_connections_by_id_db_schema_context	Give me the schema context for the database assistant
+otto.rest_get_connections_by_id_sftp_list	Show directory contents over SFTP
+otto.rest_get_connections_by_id_sftp_read	Read a text file on the SFTP host
+otto.rest_get_connections_by_id_sftp_transfers	Are any SFTP transfers running?
+otto.rest_get_containers	Which local containers exist?
+otto.rest_get_containers_by_id	Inspect the redis Docker container
+otto.rest_get_containers_by_id_logs	What did this container print on startup?
+otto.rest_get_containers_by_id_stats	How much CPU and memory is Docker using for this container?
+otto.rest_get_containers_contexts	What Docker contexts are registered here?
+otto.rest_get_containers_images	Show locally cached Docker images
+otto.rest_get_containers_images_by_id	Inspect a particular container image
+otto.rest_get_containers_networks	What networks has Docker created?
+otto.rest_get_containers_runtime	Which container runtime is selected?
+otto.rest_get_containers_status	Is Docker reachable from Otto?
+otto.rest_get_containers_volumes	What local container volumes are there?
+otto.rest_get_database_changes	Are any requests to change the database outstanding?
+otto.rest_get_database_changes_by_id	Let me inspect the proposed database modification
+otto.rest_get_database_changes_by_id_executors	Which users can carry out this SQL update?
+otto.rest_get_db_dashboards_by_id	Open the saved database metrics dashboard
+otto.rest_get_db_history	Look up SQL history from all databases
+otto.rest_get_db_mongosh	Can I use Mongo shell from here?
+otto.rest_get_db_multi_runs	Show recent database jobs against multiple servers
+otto.rest_get_db_multi_runs_by_rid	How far has that multi database operation got?
+otto.rest_get_db_multi_runs_by_rid_items_by_index	Read one item from this batch DB run
+otto.rest_get_design_3d_jobs	Have there been any 3D jobs recently?
+otto.rest_get_design_3d_jobs_by_id	How much of the 3D asset is ready?
+otto.rest_get_design_3d_presets	What presets can I use for 3D generation?
+otto.rest_get_design_3d_providers	Who's configured to create 3D assets?
+otto.rest_get_design_artifacts	Browse what's in the design library
+otto.rest_get_design_artifacts_by_id	Tell me about the selected design artifact
+otto.rest_get_design_artifacts_by_id_assist	Is the design help job finished yet?
+otto.rest_get_design_artifacts_by_id_comments	Can I read feedback on the artwork?
+otto.rest_get_design_artifacts_by_id_content	Get the actual contents of this design
+otto.rest_get_design_artifacts_by_id_links	Which other items reference this design?
+otto.rest_get_design_artifacts_by_id_preview	Show me a preview of the artwork
+otto.rest_get_design_artifacts_by_id_preview_by_page	Load a named preview file for the design
+otto.rest_get_design_artifacts_by_id_publishes	When has this design been published before?
+otto.rest_get_design_artifacts_by_id_variants	Show alternatives to this particular design
+otto.rest_get_design_artifacts_by_id_versions	Can I browse past revisions of the artwork?
+otto.rest_get_design_artifacts_by_id_versions_by_v_content	Read the text of an older design revision
+otto.rest_get_design_creations	Show recent items in my Design Hall creations
+otto.rest_get_design_learned	What has the team taught the design assistant?
+otto.rest_get_design_links	Browse connections between designs
+otto.rest_get_design_productions	What media productions are in the library?
+otto.rest_get_design_productions_by_id	Check the state of production number 37
+otto.rest_get_design_productions_by_id_items_by_item_id_preview	Show the rendered preview of a production item
+otto.rest_get_design_projects	Which Design Hall projects can I access?
+otto.rest_get_design_projects_by_id	Look up the website design project by ID
+otto.rest_get_design_search	Look for mockups with the name onboarding
+otto.rest_get_design_signals	What design feedback signals have been recorded?
+otto.rest_get_eval_matrices_by_id	Show results for this evaluation matrix
+otto.rest_get_findings_by_id	Read this individual review finding
+otto.rest_get_gha_connections	Which GitHub Actions servers are linked?
+otto.rest_get_gha_connections_by_id	Describe our connection to GitHub Actions
+otto.rest_get_gha_connections_by_id_dispatch_form	What fields can I fill in to manually run the GitHub workflow?
+otto.rest_get_gha_connections_by_id_history	Find previous runs on our GitHub Actions account
+otto.rest_get_gha_connections_by_id_log_agent_outline	Give the agent a compact outline of the Actions log
+otto.rest_get_gha_connections_by_id_log_block	Open one section from the GitHub Actions log
+otto.rest_get_gha_connections_by_id_log_blocks	How is the GitHub Actions console broken into sections?
+otto.rest_get_gha_connections_by_id_log_filter	Filter the Actions log down to warnings
+otto.rest_get_gha_connections_by_id_log_lines	Read lines 15 to 65 of the GitHub runner log
+otto.rest_get_gha_connections_by_id_log_outline	Give me the outline of our GitHub CI log
+otto.rest_get_gha_connections_by_id_log_search	Where did npm fail in the Actions console?
+otto.rest_get_gha_connections_by_id_pins	Which GitHub runs did I bookmark?
+otto.rest_get_gha_connections_by_id_run	How far along is the GitHub CI job?
+otto.rest_get_gha_connections_by_id_run_annotations	List annotations on this GitHub workflow execution
+otto.rest_get_gha_connections_by_id_run_artifacts	What artifacts came out of GitHub Actions?
+otto.rest_get_gha_connections_by_id_run_changes	Which commits are included in this GitHub build?
+otto.rest_get_gha_connections_by_id_runs	Show the last few runs for this GitHub repo
+otto.rest_get_gha_connections_by_id_status	Can Otto reach the Actions API?
+otto.rest_get_gha_connections_by_id_workflows	What workflows can we trigger on GitHub?
+otto.rest_get_gha_log_cache	How much GitHub Actions output is cached?
+otto.rest_get_git_accounts	Which Git providers am I signed into?
+otto.rest_get_git_accounts_by_id_remote_repos	Which hosted repositories are on this Git account?
+otto.rest_get_git_focus_prs	Which pull requests need my attention?
+otto.rest_get_git_repos	Show me all Git repositories on this machine
+otto.rest_get_git_repos_directory	List the repository directory configured in Git
+otto.rest_get_git_repos_resolve	Which Git repository matches this remote?
+otto.rest_get_golden_tasks_by_id	Show details for one golden task
+otto.rest_get_insights_config	How are Insights scheduled?
+otto.rest_get_insights_report	Open the latest catch-up report from Insights
+otto.rest_get_insights_report_status	Is my Insights report ready?
+otto.rest_get_insights_reports	What historical Insights reports can I read?
+otto.rest_get_insights_runs_active	Is an Insights run already in progress?
+otto.rest_get_integrations_slack_as_me_default	Which Slack identity is used by default to speak as me?
+otto.rest_get_integrations_slack_me	What Slack accounts can I post from?
+otto.rest_get_issue_accounts	Which issue tracker connections are configured?
+otto.rest_get_issue_by_account_id_by_key	Show Jira card APP-250
+otto.rest_get_issue_by_account_id_by_key_assignable	Who could own the Jira ticket?
+otto.rest_get_issue_by_account_id_by_key_devstatus	Check the linked development activity on this ticket
+otto.rest_get_issue_by_account_id_by_key_editmeta	Which fields can I modify on my Jira issue?
+otto.rest_get_issue_by_account_id_by_key_full	Show me the complete issue with all its details
+otto.rest_get_issue_by_account_id_by_key_transitions	What happens when I transition this Jira issue?
+otto.rest_get_issue_by_account_id_by_project_key_issue_types	Which types of Jira item can I file under that project?
+otto.rest_get_issue_by_account_id_issues	Show tickets for this issue tracker account
+otto.rest_get_issue_confluence_pages_by_page_id	Get the content of this Confluence page
+otto.rest_get_issue_confluence_pages_by_page_id_comments	Can we see the replies on this Confluence article?
+otto.rest_get_issue_confluence_search	Find a wiki page in Confluence by title
+otto.rest_get_issue_confluence_spaces	Which Confluence spaces do I have access to?
+otto.rest_get_issue_my_work	Which tickets are on my plate?
+otto.rest_get_issue_projects	Find the Jira projects for our team
+otto.rest_get_issue_search	Look up bugs marked critical in Jira
+otto.rest_get_jenkins_controllers	How many Jenkins controllers are configured?
+otto.rest_get_jenkins_controllers_by_id	Get the setup for one of the Jenkins servers
+otto.rest_get_jenkins_controllers_by_id_agent_job	What does a build agent need to know about this Jenkins job?
+otto.rest_get_jenkins_controllers_by_id_agent_wait	Have the agent wait for completion of this Jenkins build
+otto.rest_get_jenkins_controllers_by_id_build	Show the details of Jenkins build 19
+otto.rest_get_jenkins_controllers_by_id_catalog	List the available Jenkins pipeline step catalog
+otto.rest_get_jenkins_controllers_by_id_diagnose	Can Otto explain why this Jenkins build failed?
+otto.rest_get_jenkins_controllers_by_id_env_config	How are our environments set up in Jenkins?
+otto.rest_get_jenkins_controllers_by_id_environments	Which deployment environments does this Jenkins server know?
+otto.rest_get_jenkins_controllers_by_id_environments_compare	Compare staging and test in Jenkins
+otto.rest_get_jenkins_controllers_by_id_environments_sources	Where is Jenkins getting the environment data?
+otto.rest_get_jenkins_controllers_by_id_facts_fill	Is my Jenkins facts backfill done?
+otto.rest_get_jenkins_controllers_by_id_history	Show me the recent Jenkins build history
+otto.rest_get_jenkins_controllers_by_id_input	Does Jenkins need me to answer anything?
+otto.rest_get_jenkins_controllers_by_id_input_answered	Which Jenkins input steps have been answered?
+otto.rest_get_jenkins_controllers_by_id_job	Read the Jenkins job configuration for release
+otto.rest_get_jenkins_controllers_by_id_job_list	Give me a flat list of Jenkins jobs
+otto.rest_get_jenkins_controllers_by_id_jobs	Browse the available pipelines by Jenkins folder
+otto.rest_get_jenkins_controllers_by_id_log	Show the Jenkins console for the run
+otto.rest_get_jenkins_controllers_by_id_log_agent_outline	Make a compact Jenkins log summary for the agent
+otto.rest_get_jenkins_controllers_by_id_log_block	Read one console block from the Jenkins run
+otto.rest_get_jenkins_controllers_by_id_log_blocks	Show each block in Jenkins console output
+otto.rest_get_jenkins_controllers_by_id_log_filter	Keep only errors when displaying the Jenkins log
+otto.rest_get_jenkins_controllers_by_id_log_lines	Give me the first ten log lines from Jenkins
+otto.rest_get_jenkins_controllers_by_id_log_outline	Show me the structure of the full Jenkins build log
+otto.rest_get_jenkins_controllers_by_id_log_search	Search this Jenkins log for exceptions
+otto.rest_get_jenkins_controllers_by_id_log_slice	Read the next chunk of Jenkins output
+otto.rest_get_jenkins_controllers_by_id_queue_by_item	Has the build left the Jenkins queue?
+otto.rest_get_jenkins_controllers_by_id_replay_follow	Follow the replayed Jenkins build to its result
+otto.rest_get_jenkins_controllers_by_id_replay_targets	Which Jenkins steps are available for replay?
+otto.rest_get_jenkins_controllers_by_id_stage_log	Get the log for the Jenkins test stage
+otto.rest_get_jenkins_controllers_by_id_status	Is this Jenkins controller online?
+otto.rest_get_jenkins_controllers_by_id_steps	What pipeline functions are installed in Jenkins?
+otto.rest_get_jenkins_image_digest	What is the digest of this Docker image in Jenkins?
+otto.rest_get_jenkins_log_cache	Check how much Jenkins log data is stored
+otto.rest_get_jenkins_pins	Which Jenkins jobs are pinned for quick access?
+otto.rest_get_jenkins_search	Search across Jenkins builds for the release branch
+otto.rest_get_k8s_clusters	List available Kubernetes contexts
+otto.rest_get_k8s_clusters_by_id	Tell me about one registered Kubernetes cluster
+otto.rest_get_k8s_clusters_by_id_capabilities	Which commands are supported by our cluster?
+otto.rest_get_k8s_clusters_by_id_logs	Get logs for this selection of k8s resources
+otto.rest_get_k8s_clusters_by_id_metrics	What CPU usage does Kubernetes report?
+otto.rest_get_k8s_clusters_by_id_monitor	Show a monitoring snapshot of our k8s cluster
+otto.rest_get_k8s_clusters_by_id_monitor_health	Is the Kubernetes monitor in good health?
+otto.rest_get_k8s_clusters_by_id_monitor_series	Get the time series for one cluster monitor
+otto.rest_get_k8s_clusters_by_id_monitor_workloads	Show me the workload list from Kubernetes monitoring
+otto.rest_get_k8s_clusters_by_id_namespaces	What namespaces are in the dev cluster?
+otto.rest_get_k8s_clusters_by_id_nodes	How many Kubernetes nodes are ready?
+otto.rest_get_k8s_clusters_by_id_pod_actions	Read the list of actions configured for pods
+otto.rest_get_k8s_clusters_by_id_pods_by_ns_by_name_containers	Which containers are in this individual pod?
+otto.rest_get_k8s_clusters_by_id_pods_by_ns_by_name_logs	Read the latest log from the api pod
+otto.rest_get_k8s_clusters_by_id_resource	Describe this one Kubernetes resource
+otto.rest_get_k8s_clusters_by_id_resources	List every service in this namespace
+otto.rest_get_k8s_monitor_fleet_filters	What can we filter the Kubernetes fleet by?
+otto.rest_get_k8s_monitor_fleet_requests	Show requests across the monitored Kubernetes fleet
+otto.rest_get_k8s_monitor_fleet_series	Plot the fleet time series for CPU
+otto.rest_get_k8s_monitor_fleet_series_batch	Retrieve multiple fleet charts in one batch
+otto.rest_get_k8s_monitor_fleet_table	Show the monitoring table for all clusters
+otto.rest_get_k8s_monitor_overview	How is the entire Kubernetes fleet doing?
+otto.rest_get_k8s_status	Does Otto see a usable kubectl?
+otto.rest_get_library_bundled	What is included in the bundled skills library?
+otto.rest_get_library_bundled_by_name	Show the contents of a particular built in library item
+otto.rest_get_library_context	Which context files can I add from the library?
+otto.rest_get_library_context_by_name	Read the shared context named styleguide
+otto.rest_get_library_default_soul	Which soul does the agent get by default?
+otto.rest_get_library_provider_skills	Which provider skills does the library know about?
+otto.rest_get_library_provider_skills_by_provider_by_name	Show one installed provider's skill
+otto.rest_get_library_provider_skills_by_provider_by_name_file	Read a helper file in this provider's skill
+otto.rest_get_library_skills	Which skills are stored in the shared library?
+otto.rest_get_library_skills_by_name	Open the troubleshooting skill by name
+otto.rest_get_library_skills_by_name_file	Show the test script belonging to the library skill
+otto.rest_get_library_souls	What agent souls can I choose from?
+otto.rest_get_library_souls_by_name	What instructions are in this particular soul?
+otto.rest_get_network_profiles_by_id	Read my current network profile details
+otto.rest_get_product_analyses_by_aid	Open a story analysis we already ran
+otto.rest_get_product_attachments_by_aid	Get this product document attachment
+otto.rest_get_product_attachments_by_aid_annotations	Which areas on the attached screenshot have been marked?
+otto.rest_get_product_audio_engine	Is audio generation available for the product team?
+otto.rest_get_product_audio_jobs	Which audio requests have we made for this story?
+otto.rest_get_product_audio_jobs_by_id	Did our product sound job finish?
+otto.rest_get_product_design_blender	Does Design Hall have access to Blender?
+otto.rest_get_product_design_jobs_by_id	What happened to the design generation task?
+otto.rest_get_product_discovery_chats_by_cid	Read that product discovery conversation
+otto.rest_get_product_refinement_threads_by_tid	Open the requirements refinement thread
+otto.rest_get_product_stories_by_sid	What are the details for this product story?
+otto.rest_get_product_stories_by_sid_analyses	What analyses did we do for this story?
+otto.rest_get_product_stories_by_sid_attachments	What files are attached to the user story?
+otto.rest_get_product_stories_by_sid_design_by_aid_blender_script	Read the Blender script from our story design
+otto.rest_get_product_stories_by_sid_discovery_chats	Show previous discovery conversations for this requirement
+otto.rest_get_product_stories_by_sid_inject	Get the story text for injecting into an agent
+otto.rest_get_product_stories_by_sid_linked_canvases	Was a canvas linked to this product story?
+otto.rest_get_product_stories_by_sid_notes	Tell me the notes recorded on this requirement
+otto.rest_get_product_stories_by_sid_questions	Which questions are open on the product story?
+otto.rest_get_product_stories_by_sid_refinement_threads	Has anyone started a refinement thread for this story?
+otto.rest_get_product_stories_by_sid_testcases	What QA cases are on the story?
+otto.rest_get_product_stories_by_sid_transcripts	Are there any interview transcripts on this requirement?
+otto.rest_get_product_stories_by_sid_transcripts_search	Find a phrase inside the story transcripts
+otto.rest_get_product_stories_by_sid_versions	Show the version history of this product requirement
+otto.rest_get_product_transcripts_by_trid	Read an individual product meeting transcript
+otto.rest_get_product_tts_clips	What TTS clips are in the product library?
+otto.rest_get_product_tts_clips_by_id	Tell me the voice and duration for this saved TTS clip
+otto.rest_get_product_tts_clips_by_id_audio	Get the audio from this voice clip
+otto.rest_get_product_tts_providers	Which text to speech providers are set up?
+otto.rest_get_product_tts_providers_by_id_voices	List voices from that particular speech engine
+otto.rest_get_product_versions_by_vid	What did the story look like at this revision?
+otto.rest_get_repos_by_id_bisect	Is Git bisect active in my checkout?
+otto.rest_get_repos_by_id_blame	Who authored this part of the source file?
+otto.rest_get_repos_by_id_branches	List branches in the Git repository
+otto.rest_get_repos_by_id_cleanup_base	Which branch is used as the base for git cleanup?
+otto.rest_get_repos_by_id_collaborators	Who is a collaborator on the repository?
+otto.rest_get_repos_by_id_commit_config	How are commit messages configured on this repo?
+otto.rest_get_repos_by_id_commits_by_sha	Show details of the commit with this hash
+otto.rest_get_repos_by_id_conflict	Where does my git conflict stand?
+otto.rest_get_repos_by_id_diff	Show what changed in this checkout
+otto.rest_get_repos_by_id_file	Read the copy of this file from Git
+otto.rest_get_repos_by_id_head_remotes	Which remotes track the current HEAD?
+otto.rest_get_repos_by_id_local_review	Get the result of the local code review
+otto.rest_get_repos_by_id_local_reviews	List past reviews of my working copy
+otto.rest_get_repos_by_id_log	List the latest commits on my branch
+otto.rest_get_repos_by_id_merge_status	How far has that merge got?
+otto.rest_get_repos_by_id_overview	Summarize this Git checkout
+otto.rest_get_repos_by_id_prs	Which PRs are open on this repository?
+otto.rest_get_repos_by_id_prs_by_number	Show the full pull request from its number
+otto.rest_get_repos_by_id_prs_by_number_checks	Did any tests fail on the PR?
+otto.rest_get_repos_by_id_prs_by_number_commits	Which changesets are part of pull request 20?
+otto.rest_get_repos_by_id_prs_by_number_diff	What code was changed by that pull request?
+otto.rest_get_repos_by_id_prs_by_number_readiness	Could we merge this PR today?
+otto.rest_get_repos_by_id_prs_by_number_review	Fetch the review for this exact pull request
+otto.rest_get_repos_by_id_prs_by_number_reviews	Show the past reviews on this PR
+otto.rest_get_repos_by_id_pull_mode	Will a Git pull use merge or rebase?
+otto.rest_get_repos_by_id_push_outlook	What would we push from this Git repo?
+otto.rest_get_repos_by_id_push_target	Where does this branch push by default?
+otto.rest_get_repos_by_id_rebase_plan	List the proposed rebase steps
+otto.rest_get_repos_by_id_rebase_preview	Show what a Git rebase would do before I run it
+otto.rest_get_repos_by_id_reflog	Where has HEAD been recently in the Git reflog?
+otto.rest_get_repos_by_id_refs	Show every git reference in this repo
+otto.rest_get_repos_by_id_remotes	Where does this repository point on the network?
+otto.rest_get_repos_by_id_review_config	What are our review settings for this repo?
+otto.rest_get_repos_by_id_stashes	Which changes are stashed locally?
+otto.rest_get_repos_by_id_stashes_by_sha	Inspect the second stash on this branch
+otto.rest_get_repos_by_id_status	Are there any untracked files in this Git checkout?
+otto.rest_get_repos_by_id_submodules	What git submodules exist here?
+otto.rest_get_repos_by_id_worktrees	What other checkouts are attached to this repository?
+otto.rest_get_repos_by_id_worktrees_status	Are changes pending in any of my worktrees?
+otto.rest_get_reviews_by_review_id	Where are we with the code review?
+otto.rest_get_reviews_by_review_id_findings	Get the issues raised during the review
+otto.rest_get_reviews_by_review_id_merge_readiness	Did the code reviewers clear this for merge?
+otto.rest_get_reviews_by_review_id_proof_pack	Show evidence in the review proof pack
+otto.rest_get_reviews_by_review_id_triage	Which review items got accepted or dismissed?
+otto.rest_get_sessions_by_id_network	Which network is the agent session using?
+otto.rest_get_sessions_by_id_usage	How many tokens has this agent session spent?
+otto.rest_get_sessions_by_sid_canvas_refs	Which drawing is attached to the agent session?
+otto.rest_get_simulators_catalog	What simulator models could I install?
+otto.rest_get_simulators_devices	Which emulator devices are already available locally?
+otto.rest_get_simulators_devices_by_id	Tell me about this virtual iPhone
+otto.rest_get_simulators_devices_by_id_clipboard	What's on the emulator's clipboard?
+otto.rest_get_simulators_devices_by_id_logs	Read the iPhone simulator logs
+otto.rest_get_simulators_devices_by_id_ports	What local ports are mapped into the simulator?
+otto.rest_get_simulators_install_status	Is our emulator install still running?
+otto.rest_get_simulators_status	Is the machine set up for mobile simulators?
+otto.rest_get_skill_evaluations_by_id	Show my skill evaluation run
+otto.rest_get_skill_evaluations_by_id_iterations_by_iter_id_diff	How did the evaluated skill change between iterations?
+otto.rest_get_skill_evaluations_by_id_iterations_by_iter_id_score	How well did this iteration of the skill perform?
+otto.rest_get_skill_evaluations_by_id_promote_gate	Did the skill meet the promotion criteria?
+otto.rest_get_skill_reviews_by_id	Open the review for my skill
+otto.rest_get_usage_attribution	Where is all my AI spend going?
+otto.rest_get_usage_budgets	Which quotas for token usage are currently set?
+otto.rest_get_usage_budgets_unattended	What budget applies to agents that run without me?
+otto.rest_get_usage_by_kind	Group usage by what the agent was doing
+otto.rest_get_usage_limits	How close are we to account usage limits?
+otto.rest_get_usage_metrics	Show me the usage telemetry for the last hour
+otto.rest_get_usage_report	Get the detailed usage report for December
+otto.rest_get_usage_status	Is Otto collecting token usage yet?
+otto.rest_get_usage_summary	Give me the big picture on our token usage
+otto.rest_get_vault_docs_agents_runs_by_run_id	How did that vault documentation agent run go?
+otto.rest_get_workflow_runs_by_id	What happened in this workflow execution?
+otto.rest_get_workflow_runs_by_id_checkpoints	Which recovery points did this workflow leave behind?
+otto.rest_get_workflow_runs_by_id_checkpoints_by_node_id	Open a particular checkpoint of the workflow
+otto.rest_get_workflow_runs_by_id_context_browse	Show me the workflow's context directory
+otto.rest_get_workflow_runs_by_id_context_read	Read a file from the current workflow run context
+otto.rest_get_workflow_runs_by_id_nodes_by_node_id	Inspect what happened at the failing workflow step
+otto.rest_get_workflow_runs_by_id_progress	How many workflow steps have finished?
+otto.rest_get_workflows_by_id	What does the nightly workflow look like?
+otto.rest_get_workflows_by_id_runs	When was the last execution of this workflow?
+otto.rest_get_workflows_by_id_triggers	What triggers the nightly automation?
+otto.rest_get_workflows_by_id_versions	List earlier edits to the workflow
+otto.rest_get_workflows_by_id_versions_by_v	Retrieve version four of this workflow
+otto.rest_get_workflows_templates	Which ready made workflows can I start from?
+otto.rest_get_workspaces_by_id_connection_sections	How are our workspace connections grouped?
+otto.rest_get_workspaces_by_id_connections	What servers and databases can this workspace connect to?
+otto.rest_get_workspaces_by_id_context	Read the workspace's agent context
+otto.rest_get_workspaces_by_id_eval_matrices	Which evaluation matrices are on this project?
+otto.rest_get_workspaces_by_id_golden_tasks	Do we have any golden tasks for this project?
+otto.rest_get_workspaces_by_id_integrations	Which integrations are connected to our workspace?
+otto.rest_get_workspaces_by_id_integrations_slack_activity	Have I missed any activity in Slack here?
+otto.rest_get_workspaces_by_id_integrations_slack_as_me_default	What Slack user does this workspace send as by default?
+otto.rest_get_workspaces_by_id_integrations_slack_conversations	List the Slack chats I can read
+otto.rest_get_workspaces_by_id_integrations_slack_directory	Find someone in our workspace's Slack directory
+otto.rest_get_workspaces_by_id_integrations_slack_messages	Read recent posts in a Slack channel
+otto.rest_get_workspaces_by_id_integrations_slack_search	Check Slack for messages about the deployment
+otto.rest_get_workspaces_by_id_integrations_slack_teams	Which Slack teams go with this project?
+otto.rest_get_workspaces_by_id_integrations_slack_users	Show me members of our Slack team
+otto.rest_get_workspaces_by_id_integrations_status	Are the workspace integrations healthy?
+otto.rest_get_workspaces_by_id_network_profiles	Which network profiles are configured for my project?
+otto.rest_get_workspaces_by_id_product_lenses	Which lenses can analyze the product story?
+otto.rest_get_workspaces_by_id_repos	List the repos within this workspace
+otto.rest_get_workspaces_by_id_skill_evaluations	Check our history of evaluating skills
+otto.rest_get_workspaces_by_id_skill_reviews	What skill reviews are saved here?
+otto.rest_get_workspaces_by_id_skill_sources	Where did we get the skills for this workspace?
+otto.rest_get_workspaces_by_wid_api_client_automation_runs	Have any API test automations run lately?
+otto.rest_get_workspaces_by_wid_api_client_automation_runs_by_id	Open one execution of an API automation
+otto.rest_get_workspaces_by_wid_api_client_automations	Which API automations do we have saved?
+otto.rest_get_workspaces_by_wid_api_client_collections	Browse the collections in the REST client
+otto.rest_get_workspaces_by_wid_api_client_collections_by_id_openapi	Get the OpenAPI spec for this API collection
+otto.rest_get_workspaces_by_wid_api_client_environments	What variable environments can the API client use?
+otto.rest_get_workspaces_by_wid_api_client_history	Show the previous HTTP calls from this project
+otto.rest_get_workspaces_by_wid_api_client_history_by_id	Look up the saved result of request 74 from API history
+otto.rest_get_workspaces_by_wid_api_client_history_summaries	Summarize the recent API request history
+otto.rest_get_workspaces_by_wid_api_client_overview	Give me an overview of the API client for this project
+otto.rest_get_workspaces_by_wid_api_client_requests	What saved HTTP requests are in the workspace?
+otto.rest_get_workspaces_by_wid_api_client_requests_by_id	Inspect one of our saved API calls
+otto.rest_get_workspaces_by_wid_api_client_requests_summaries	Get the short list of API calls without the request bodies
+otto.rest_get_workspaces_by_wid_api_client_storage	How much storage is the API client using?
+otto.rest_get_workspaces_by_wid_brokers_clusters	Which message broker connections are in this project?
+otto.rest_get_workspaces_by_wid_browser_annotations	Find notes I attached to web pages
+otto.rest_get_workspaces_by_wid_browser_live	Which live web sessions are running for the workspace?
+otto.rest_get_workspaces_by_wid_browser_tabs	Show the browser tabs in this project
+otto.rest_get_workspaces_by_wid_db_dashboards	Which database dashboards have I saved?
+otto.rest_get_workspaces_by_wid_db_saved_queries	Find my saved DB queries for the project
+otto.rest_get_workspaces_by_wid_db_widgets	Which DB chart widgets can I use here?
+otto.rest_get_workspaces_by_wid_goals	What goals have been recorded for the workspace?
+otto.rest_get_workspaces_by_wid_sessions_usage	How much usage came from sessions in this workspace?
+otto.rest_get_workspaces_by_wid_workflow_runs	Show me all workflow executions on this project
+otto.rest_get_workspaces_by_wid_workflow_runs_active	Which automations are running in this workspace?
+otto.rest_get_workspaces_by_wid_workflow_runs_queue	Are my workflow runs queued up?
+otto.rest_get_workspaces_by_wid_workflows	Which workflows are defined under this workspace?
+otto.rest_get_workspaces_by_ws_canvas_scenes	What diagrams are saved on this project's canvas?
+otto.rest_get_workspaces_by_ws_memories	List everything this workspace remembers
+otto.rest_get_workspaces_by_ws_memories_by_id	Tell me the contents of a specific workspace memory
+otto.rest_get_workspaces_by_ws_memories_by_id_links	What else is linked to this memory?
+otto.rest_get_workspaces_by_ws_memory_entities_by_id_graph	Draw the memory graph around a single entity
+otto.rest_get_workspaces_by_ws_memory_graph	Map how the facts in project memory relate
+otto.rest_get_workspaces_by_ws_product_learnings	What lessons has the product team picked up?
+otto.rest_get_workspaces_by_ws_product_stories	Which stories are being tracked in the product workspace?
+otto.rest_get_workspaces_by_ws_repo_rules	Are any repository rules active here?
+otto.rest_get_workspaces_by_ws_vault_vaults	Which documentation vaults belong to this workspace?
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_asset	Fetch a photo from a note in the vault
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_backlinks	Who links back to the release note?
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_dir	Show me a vault folder's contents
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_docs_agents_refine_session	Is there an existing docs refinement conversation?
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_docs_agents_runs	When did the vault docs agent run before?
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_graph	Get a diagram of the links between vault pages
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_history	Show the revision log for this vault
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_history_by_entry	Recover the text of an old vault revision for inspection
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_note	Get this markdown file from the documentation vault
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_status	Does the vault need indexing again?
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_switcher	Find a note with the quick switcher
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_tags	List all tags on our vault documents
+otto.rest_get_workspaces_by_ws_vault_vaults_by_id_trash	Which notes are in the recycle bin?
+otto.rest_patch_brokers_clusters_by_id	Edit our Kafka cluster configuration
+otto.rest_patch_browser_annotations_by_id	Fix the note I attached to the web element
+otto.rest_patch_browser_tabs_by_id	Rename an open web tab
+otto.rest_patch_connection_sections_by_id	Change the name of a connection section
+otto.rest_patch_connections_by_id_pin	Pin that SSH connection for quick access
+otto.rest_patch_db_dashboards_by_id	Rearrange the charts on the DB dashboard
+otto.rest_patch_db_saved_queries_by_qid	Change what the saved query does
+otto.rest_patch_db_widgets_by_id	Edit the title of my database widget
+otto.rest_patch_design_artifacts_by_id	Rename the mockup
+otto.rest_patch_design_artifacts_by_id_comments_by_comment_id	Correct a typo in my design feedback
+otto.rest_patch_design_productions_by_id	Change the name of the media production
+otto.rest_patch_design_projects_by_id	Update the Design Hall project title
+otto.rest_patch_git_accounts_by_id	Edit my git provider account
+otto.rest_patch_issue_accounts_by_id	Rename the configured issue tracker account
+otto.rest_patch_issue_by_account_id_issues_by_key	Update Jira issue OPS-32
+otto.rest_patch_pr_review_comments_by_cid	Edit the local reviewer comment about the PR
+otto.rest_patch_product_annotations_by_id	Correct the location of the annotation on the product image
+otto.rest_patch_product_attachments_by_aid	Rename a file attached to the story
+otto.rest_patch_product_learnings_by_lid	Revise an existing product learning
+otto.rest_patch_product_notes_by_nid	Change the note on that product story
+otto.rest_patch_product_questions_by_qid	Update the answer to a product question
+otto.rest_patch_product_stories_by_sid	Rename this story in the product library
+otto.rest_patch_product_stories_by_sid_draft	Save the current product story as a draft
+otto.rest_patch_product_testcases_by_tid	Correct the expected result in our test case
+otto.rest_patch_repos_by_id	Change the repo's display name
+otto.rest_patch_repos_by_id_prs_by_number	Change the title and description of the PR
+otto.rest_patch_repos_by_id_prs_by_number_comments_by_cid	Edit the comment I left on the hosted PR
+otto.rest_patch_workflow_triggers_by_id	Adjust the automatic workflow trigger
+otto.rest_patch_workflows_by_id	Rename the integration workflow
+otto.rest_patch_workspaces_by_wid_api_client_automations_by_id	Change the API automation test steps
+otto.rest_patch_workspaces_by_wid_api_client_collections_by_id	Rename our HTTP client collection
+otto.rest_patch_workspaces_by_wid_api_client_requests_by_id	Update the body in the saved HTTP request
+otto.rest_patch_workspaces_by_ws_memories_by_id	Edit one of the workspace's memories
+otto.rest_patch_workspaces_by_ws_vault_vaults_by_id	Rename the vault in this workspace
+otto.rest_post_api_client_import_curl	Convert my curl command into a REST request
+otto.rest_post_argocd_connections_by_id_apps_by_app_refresh	Refresh the state of the Argo application
+otto.rest_post_argocd_connections_by_id_apps_by_app_resource_action	Apply an action to a resource managed by Argo
+otto.rest_post_argocd_connections_by_id_apps_by_app_stop	Interrupt the deployment on Argo CD
+otto.rest_post_argocd_connections_by_id_apps_by_app_sync	Deploy the Git version of the Argo CD application
+otto.rest_post_argocd_connections_by_id_test	Try connecting to the Argo CD server
+otto.rest_post_aws_accounts_by_id_athena_query	Send a SQL statement to Athena
+otto.rest_post_aws_accounts_by_id_athena_query_by_qid_cancel	Cancel an Athena query that is stuck
+otto.rest_post_aws_accounts_by_id_ec2_instances_by_instance_id_reboot	Reboot this AWS virtual machine
+otto.rest_post_aws_accounts_by_id_ec2_instances_by_instance_id_start	Power on a stopped EC2 server
+otto.rest_post_aws_accounts_by_id_ec2_instances_by_instance_id_stop	Power down a machine running in EC2
+otto.rest_post_aws_accounts_by_id_logs_insights	Analyze these CloudWatch logs with a new Insights query
+otto.rest_post_aws_accounts_by_id_logs_insights_by_qid_stop	Cancel the Insights search over AWS logs
+otto.rest_post_aws_accounts_by_id_s3_buckets_by_bucket_download_to	Save files from an S3 bucket to this directory
+otto.rest_post_aws_accounts_by_id_s3_download_jobs_by_job_cancel	Stop my download from AWS S3
+otto.rest_post_aws_accounts_by_id_sqs_queues_delete_message	Acknowledge and delete one SQS message
+otto.rest_post_aws_accounts_by_id_sqs_queues_peek	Look inside the Amazon queue without deleting anything
+otto.rest_post_aws_accounts_by_id_sqs_queues_purge	Empty every message out of SQS
+otto.rest_post_aws_accounts_by_id_sqs_queues_redrive	Send failed messages back from our dead letter queue
+otto.rest_post_aws_accounts_by_id_sqs_queues_send	Put a message on the AWS queue
+otto.rest_post_aws_accounts_by_id_test	Verify access to the cloud account
+otto.rest_post_brokers_clusters_by_id_groups_by_group_reset	Rewind the Kafka offsets for the selected consumer group
+otto.rest_post_brokers_clusters_by_id_lag_alerts	Alert us if a Kafka consumer falls behind
+otto.rest_post_brokers_clusters_by_id_replay	Play these Kafka events back again
+otto.rest_post_brokers_clusters_by_id_schema_registry_subjects_by_subject_compatibility	Would the schema registry accept a compatible update?
+otto.rest_post_brokers_clusters_by_id_test	Check the saved broker connection
+otto.rest_post_brokers_clusters_by_id_topics	Set up a new Kafka topic
+otto.rest_post_brokers_clusters_by_id_topics_by_topic_consume	Consume a few records from the topic using this offset
+otto.rest_post_brokers_clusters_by_id_topics_by_topic_produce	Publish an event on the selected Kafka topic
+otto.rest_post_brokers_clusters_by_id_topics_stats	Collect metrics across all the broker's topics
+otto.rest_post_browser_tabs_by_id_live	Start live mode for this browser tab
+otto.rest_post_browser_tabs_by_id_live_control	Perform a click in the live web session
+otto.rest_post_browser_tabs_by_id_live_emulate	Emulate a phone on the open browser tab
+otto.rest_post_browser_tabs_by_id_live_nav	Go back in the live browser
+otto.rest_post_canvas_assist_preview	Can I preview the canvas assistant request?
+otto.rest_post_canvas_scenes_by_id_assist	Ask an agent to work on this canvas scene
+otto.rest_post_canvas_scenes_by_id_assist_stop	Cancel the agent working on my drawing
+otto.rest_post_canvas_scenes_by_id_versions_by_vid_restore	Go back to the older canvas scene
+otto.rest_post_connection_sections_by_id_move	Move the group in the list of connections
+otto.rest_post_connections_by_id_db_assist	Have a conversation with the database assistant
+otto.rest_post_connections_by_id_db_assist_by_aid_summary	Summarize my chat with the SQL assistant
+otto.rest_post_connections_by_id_db_cancel	Halt the running database query
+otto.rest_post_connections_by_id_db_close	Disconnect the current DB session
+otto.rest_post_connections_by_id_db_completion	Suggest what I can type next in the SQL editor
+otto.rest_post_connections_by_id_db_completion_refresh	Rebuild autocomplete data for my database
+otto.rest_post_connections_by_id_db_explain_with_agent	Ask an agent to explain this SQL
+otto.rest_post_connections_by_id_db_import_preview	Show what importing this CSV to the database would look like
+otto.rest_post_connections_by_id_db_import_upload	Upload a source file for the database import
+otto.rest_post_connections_by_id_db_mcp_query	Run a DB read through the MCP interface
+otto.rest_post_connections_by_id_db_nl_to_sql	Help me express my question as a SQL query
+otto.rest_post_connections_by_id_db_object	Look at the definition of this DB object
+otto.rest_post_connections_by_id_db_query	Run a database statement on my saved connection
+otto.rest_post_connections_by_id_db_query_plan	Show me the query execution plan
+otto.rest_post_connections_by_id_db_query_status	Is that statement still in progress?
+otto.rest_post_connections_by_id_db_schema_children	Load the next level of my schema explorer
+otto.rest_post_connections_by_id_db_schema_counts	Count objects in this database schema
+otto.rest_post_connections_by_id_db_schema_graph	How do tables in the schema relate?
+otto.rest_post_connections_by_id_db_search_objects	Find a stored procedure by name
+otto.rest_post_connections_by_id_db_test	Check whether I can reach my saved database
+otto.rest_post_connections_by_id_open	Start a connection to the remote terminal
+otto.rest_post_connections_by_id_sftp_mkdir	Create an SFTP directory
+otto.rest_post_connections_by_id_sftp_remove	Delete the obsolete file from the SFTP server
+otto.rest_post_connections_by_id_sftp_rename	Move this file via SFTP
+otto.rest_post_connections_by_id_sftp_transfers	Start copying a file over SFTP
+otto.rest_post_connections_by_id_sftp_transfers_by_transfer_id_cancel	Stop an active SFTP transfer
+otto.rest_post_connections_by_id_test	Test that the SSH connection works
+otto.rest_post_connections_unsaved_db_test	Verify the new database details without saving
+otto.rest_post_connections_unsaved_test	Try this SSH login before creating a connection
+otto.rest_post_containers_by_id_exec	Start an interactive shell on that running container
+otto.rest_post_containers_by_id_kill	Force a Docker process to exit
+otto.rest_post_containers_by_id_pause	Freeze the running container
+otto.rest_post_containers_by_id_restart	Cycle the Docker container for the frontend
+otto.rest_post_containers_by_id_start	Bring up the stopped container
+otto.rest_post_containers_by_id_stop	Stop this one container gracefully
+otto.rest_post_containers_by_id_unpause	Continue a suspended Docker container
+otto.rest_post_containers_images_prune	Clean up unused container images
+otto.rest_post_containers_images_pull	Fetch a newer version of the Docker image
+otto.rest_post_containers_networks_prune	Clear the Docker networks nobody uses
+otto.rest_post_containers_stacks_by_project_restart	Restart all services in the Compose stack
+otto.rest_post_containers_stacks_by_project_start	Start my local Docker stack
+otto.rest_post_containers_stacks_by_project_stop	Bring down the whole container stack
+otto.rest_post_containers_system_prune	Clean up unused data on the local Docker engine
+otto.rest_post_containers_volumes_prune	Prune leftover Docker volumes
+otto.rest_post_database_changes	Draft a request to modify the DB
+otto.rest_post_database_changes_by_id_cancel	Cancel the database change proposal
+otto.rest_post_database_changes_by_id_execute	Carry out the approved DB change
+otto.rest_post_database_changes_by_id_reconcile	Reconcile that interrupted database change
+otto.rest_post_database_changes_by_id_submit	Send the database modification for review
+otto.rest_post_database_changes_by_id_validate	Check the proposed DB change for errors
+otto.rest_post_db_multi_run_plan	Plan this DB query across all test connections
+otto.rest_post_db_multi_runs	Execute SQL on several databases at once
+otto.rest_post_db_multi_runs_by_rid_cancel	Cancel a multi connection DB run
+otto.rest_post_db_widgets_by_id_run	Refresh the chart on the database dashboard
+otto.rest_post_design_3d_jobs	Start a 3D asset generation job in Design Hall
+otto.rest_post_design_3d_jobs_by_id_cancel	Cancel the 3D render job in Design Hall
+otto.rest_post_design_artifacts	Create a new design artifact for the team
+otto.rest_post_design_artifacts_by_id_adopt	Adopt this existing design into the library
+otto.rest_post_design_artifacts_by_id_assist	Ask for help with the mockup
+otto.rest_post_design_artifacts_by_id_brand_impact	See how a brand change affects this design
+otto.rest_post_design_artifacts_by_id_comments	Add a remark to the selected artwork
+otto.rest_post_design_artifacts_by_id_links	Link the mockup to the original requirement
+otto.rest_post_design_artifacts_by_id_variants	Make three alternate takes on our design
+otto.rest_post_design_artifacts_by_id_variants_by_version_accept	Accept my preferred design variant
+otto.rest_post_design_artifacts_by_id_versions	Save this revision of the design
+otto.rest_post_design_artifacts_by_id_versions_by_v_restore	Use a previous version of the artwork again
+otto.rest_post_design_learned_extract	Extract the design lessons from this work
+otto.rest_post_design_productions	Set up a new production in Design Hall
+otto.rest_post_design_productions_by_id_cancel	Cancel production of this clip
+otto.rest_post_design_productions_by_id_items_by_item_id_redraw	Regenerate just one item in the production
+otto.rest_post_design_productions_by_id_revert	Roll back the latest production edit
+otto.rest_post_design_productions_by_id_scene	Rebuild only that one scene in production
+otto.rest_post_design_productions_by_id_start	Go ahead and run this production
+otto.rest_post_design_productions_by_id_steer	Adjust the creative direction of our production
+otto.rest_post_design_projects	Start a design project called Catalog
+otto.rest_post_design_signals	Capture a team design signal
+otto.rest_post_eval_matrices_by_id_cancel	Stop the evaluation matrix that's in progress
+otto.rest_post_findings_by_id_accept	Accept this issue from code review
+otto.rest_post_findings_by_id_false_positive	Mark the review warning as a false alarm
+otto.rest_post_findings_by_id_fix	Have the agent fix this code review finding
+otto.rest_post_findings_by_id_jira	Track the review finding as a Jira bug
+otto.rest_post_findings_by_id_regression_test	Create a regression test from the finding
+otto.rest_post_findings_by_id_repo_rule	Turn the review finding into a rule for our repo
+otto.rest_post_findings_by_id_verify	Run verification again on the review concern
+otto.rest_post_findings_by_id_waive	Waive this particular finding
+otto.rest_post_gha_connections_by_id_action	Cancel the running workflow on GitHub Actions
+otto.rest_post_git_accounts	Connect another GitHub account for Git
+otto.rest_post_git_accounts_by_id_test	Check a saved git account still works
+otto.rest_post_git_accounts_test	Verify candidate Git credentials before I save
+otto.rest_post_goal_loops_by_id_continue	Resume the goal loop from the last iteration
+otto.rest_post_golden_tasks_by_id_run	Try the saved golden task
+otto.rest_post_insights_run	Start my project Insights catch up now
+otto.rest_post_insights_runs_by_id_cancel	Stop generating this Insights report
+otto.rest_post_issue_accounts	Set up a new Jira connection
+otto.rest_post_issue_by_account_id_by_key_comment	Respond on ticket DEV-310
+otto.rest_post_issue_by_account_id_by_key_transitions	Make our Jira issue done
+otto.rest_post_issue_by_account_id_issues	File a new task on the issue tracker
+otto.rest_post_issue_confluence_pages	Write a new wiki page in Confluence
+otto.rest_post_issue_confluence_pages_by_page_id_comments	Reply to the Confluence article in a comment
+otto.rest_post_jenkins_controllers_by_id_abort	Stop the Jenkins build immediately
+otto.rest_post_jenkins_controllers_by_id_agent_build	Have the agent launch a Jenkins build
+otto.rest_post_jenkins_controllers_by_id_agent_build_plan	Preview the Jenkins build plan for the agent
+otto.rest_post_jenkins_controllers_by_id_build	Queue a Jenkins pipeline run
+otto.rest_post_jenkins_controllers_by_id_facts_fill	Start filling the old Jenkins build facts
+otto.rest_post_jenkins_controllers_by_id_input_abort	Reject the input prompt on a Jenkins stage
+otto.rest_post_jenkins_controllers_by_id_input_proceed	Let the paused Jenkins pipeline proceed with my answer
+otto.rest_post_jenkins_controllers_by_id_lint	Lint the Jenkins pipeline definition
+otto.rest_post_jenkins_controllers_by_id_rebuild	Build the same Jenkins parameters one more time
+otto.rest_post_jenkins_controllers_by_id_replay	Replay a previous pipeline in Jenkins
+otto.rest_post_jenkins_controllers_by_id_replay_preview	Check what a Jenkins replay would do
+otto.rest_post_jenkins_controllers_by_id_test	Try reaching the Jenkins controller
+otto.rest_post_jenkins_pins	Bookmark the Jenkins job for later
+otto.rest_post_k8s_clusters_by_id_actions	Run a restart action on a Kubernetes deployment
+otto.rest_post_k8s_clusters_by_id_exec	Open a shell inside the Kubernetes pod
+otto.rest_post_k8s_clusters_by_id_k9s	Launch the K9s dashboard for this cluster
+otto.rest_post_k8s_clusters_by_id_monitor_run	Run a sample on the Kubernetes monitor
+otto.rest_post_k8s_clusters_by_id_monitor_test	Verify the monitoring setup for our cluster
+otto.rest_post_k8s_clusters_by_id_pod_http	Call an HTTP path directly on the pod
+otto.rest_post_k8s_clusters_by_id_test	Test whether the Kubernetes cluster responds
+otto.rest_post_library_bundled_by_name_install	Install this skill shipped with the app
+otto.rest_post_library_bundled_install_all	Install every bundled skill
+otto.rest_post_pr_review_comments_by_cid_decline	Reject that proposed pull request review comment
+otto.rest_post_product_analyses_by_aid_agents_by_agent_id_retry	Rerun one agent on the story analysis
+otto.rest_post_product_analyses_by_aid_agents_by_agent_id_stop	Stop a single agent analyzing our story
+otto.rest_post_product_attachments_by_aid_annotations	Mark the login button on the product screenshot
+otto.rest_post_product_audio_jobs	Start a product audio generation task
+otto.rest_post_product_audio_jobs_by_id_cancel	Interrupt the sound job for my product
+otto.rest_post_product_discovery_chats_by_cid_apply	Apply the result of that discovery chat
+otto.rest_post_product_discovery_chats_by_cid_archive	Put the product discovery conversation in the archive
+otto.rest_post_product_discovery_chats_by_cid_messages	Ask a follow up in the discovery chat
+otto.rest_post_product_discovery_chats_by_cid_stop	Stop the discovery chat assistant
+otto.rest_post_product_learnings_by_lid_accept	Approve a proposed product learning
+otto.rest_post_product_refinement_threads_by_tid_apply	Apply the changes proposed by the refinement discussion
+otto.rest_post_product_refinement_threads_by_tid_archive	Archive that refinement conversation
+otto.rest_post_product_refinement_threads_by_tid_messages	Reply in the story refinement thread
+otto.rest_post_product_refinement_threads_by_tid_stop	Cancel the refinement agent's response
+otto.rest_post_product_stories_by_sid_attachments	Attach a reference file to the product story
+otto.rest_post_product_stories_by_sid_children	Create child stories from this requirement
+otto.rest_post_product_stories_by_sid_design_by_aid_blender_render	Render our story design with Blender
+otto.rest_post_product_stories_by_sid_discovery_chats	Begin a discovery chat about the story
+otto.rest_post_product_stories_by_sid_mockups_assist	Ask the design agent for a mockup on my story
+otto.rest_post_product_stories_by_sid_notes	Add a note to the selected requirement
+otto.rest_post_product_stories_by_sid_publish_as_rfc	Publish an RFC from the draft product story
+otto.rest_post_product_stories_by_sid_publish_as_story	Turn this product requirement into a published story
+otto.rest_post_product_stories_by_sid_questions	Add a clarification question to the story
+otto.rest_post_product_stories_by_sid_questions_post	Post my selected story questions to the tracker
+otto.rest_post_product_stories_by_sid_refinement_threads	Start refining this user story in a new discussion
+otto.rest_post_product_stories_by_sid_refresh	Refresh the story details from its source
+otto.rest_post_product_stories_by_sid_transcripts	Attach an interview transcript to the requirement
+otto.rest_post_product_testcase_runs_by_rid_publish	Publish the generated QA test cases
+otto.rest_post_product_testcase_runs_by_rid_testcases_reorder	Put the generated test cases in a different order
+otto.rest_post_product_tts_preview	Try the selected TTS voice before saving
+otto.rest_post_product_tts_synthesize	Record the script using speech synthesis
+otto.rest_post_product_versions_by_vid_publish	Publish this exact product story revision
+otto.rest_post_repo_rules_by_id_toggle	Turn off the active repository rule
+otto.rest_post_repos_by_id_api_collections_pull	Pull the API collections from Git
+otto.rest_post_repos_by_id_api_collections_push	Send the current API collections to the repository
+otto.rest_post_repos_by_id_bisect	Start a Git bisect to find the regression
+otto.rest_post_repos_by_id_branch	Cut a new feature branch
+otto.rest_post_repos_by_id_branch_delete	Delete a single local Git branch
+otto.rest_post_repos_by_id_branch_fast_forward	Move this branch forward without creating a merge
+otto.rest_post_repos_by_id_branch_rename	Change the current Git branch name
+otto.rest_post_repos_by_id_branch_update_to_upstream	Bring my branch in line with upstream
+otto.rest_post_repos_by_id_branches_delete	Delete all three of the merged branches
+otto.rest_post_repos_by_id_cancel	Cancel the running git operation
+otto.rest_post_repos_by_id_checkout	Switch to the existing Git branch for checkout
+otto.rest_post_repos_by_id_cherry_pick	Bring that one commit across by cherry picking
+otto.rest_post_repos_by_id_commit	Record the staged files in a Git commit
+otto.rest_post_repos_by_id_conflict_resolve	Apply my resolution to the git conflict
+otto.rest_post_repos_by_id_conflict_restore	Get the original conflict back
+otto.rest_post_repos_by_id_discard	Throw away local modifications to tracked files
+otto.rest_post_repos_by_id_draft_commit_message	Write a commit summary based on the diff
+otto.rest_post_repos_by_id_fetch	Fetch updated Git refs
+otto.rest_post_repos_by_id_local_review	Review the local repository's pending changes
+otto.rest_post_repos_by_id_merge	Merge another branch into the current branch
+otto.rest_post_repos_by_id_merge_abort	Back out of the in progress git merge
+otto.rest_post_repos_by_id_merge_commit	Finish the merge with a commit
+otto.rest_post_repos_by_id_merge_preview	Would I hit any conflicts if I merged?
+otto.rest_post_repos_by_id_pr_draft	Generate the title and text of the PR
+otto.rest_post_repos_by_id_prs	Open a new pull request for this repository
+otto.rest_post_repos_by_id_prs_by_number_comments	Post a general comment on the pull request
+otto.rest_post_repos_by_id_prs_by_number_comments_by_cid_resolve	Mark this PR review thread resolved
+otto.rest_post_repos_by_id_prs_by_number_decline	Decline a PR without merging it
+otto.rest_post_repos_by_id_prs_by_number_merge	Merge pull request 43 into main
+otto.rest_post_repos_by_id_prs_by_number_request_changes	Ask for changes to the pull request
+otto.rest_post_repos_by_id_prs_by_number_review	Start reviewing PR 55
+otto.rest_post_repos_by_id_pull	Bring remote changes down with Git
+otto.rest_post_repos_by_id_push	Push local commits up to origin
+otto.rest_post_repos_by_id_push_preflight	Run Git push preflight checks
+otto.rest_post_repos_by_id_rebase	Rebase the local branch on main
+otto.rest_post_repos_by_id_rebase_plan	Apply my interactive git rebase plan
+otto.rest_post_repos_by_id_rebase_skip	Skip this commit during rebase
+otto.rest_post_repos_by_id_remote_check	Check whether the Git remote is reachable
+otto.rest_post_repos_by_id_remotes	Add an upstream Git remote
+otto.rest_post_repos_by_id_reset	Reset the branch to that Git commit
+otto.rest_post_repos_by_id_restore_file	Recover this file from a previous commit
+otto.rest_post_repos_by_id_revert	Create a commit undoing the Git change
+otto.rest_post_repos_by_id_stage	Stage the two modified source files
+otto.rest_post_repos_by_id_stage_hunk	Stage just this one diff hunk
+otto.rest_post_repos_by_id_stash	Stash my working changes for a while
+otto.rest_post_repos_by_id_submodules_update	Refresh all Git submodules
+otto.rest_post_repos_by_id_tag	Tag the release in our Git repo
+otto.rest_post_repos_by_id_tag_delete	Get rid of an old git tag
+otto.rest_post_repos_by_id_tag_push	Send the latest git tag up to origin
+otto.rest_post_repos_by_id_unstage	Remove this path from the Git index
+otto.rest_post_repos_by_id_worktrees	Spin up a second worktree for this branch
+otto.rest_post_repos_by_id_worktrees_prune	Prune missing worktrees from the repo
+otto.rest_post_repos_by_id_worktrees_remove	Remove the finished Git worktree
+otto.rest_post_repos_by_id_worktrees_setup	Run the setup steps for my new worktree
+otto.rest_post_reviews_by_review_id_agents_by_index_retry	Rerun the code review agent that failed
+otto.rest_post_reviews_by_review_id_agents_by_index_stop	Stop one of the agents working on this review
+otto.rest_post_reviews_by_review_id_cancel	Abort the whole review run
+otto.rest_post_reviews_by_review_id_findings_by_fingerprint_state	Change the status of one finding in the code review
+otto.rest_post_reviews_by_review_id_fix_goal	Set a repair goal from the review
+otto.rest_post_reviews_by_review_id_handoff	Hand the code review over to another session
+otto.rest_post_reviews_by_review_id_summarizer_retry	Try generating the review summary again
+otto.rest_post_sessions_by_sid_canvas_refs	Attach a canvas drawing to the active session
+otto.rest_post_simulators_devices_by_id_appearance	Use dark mode on the iOS simulator
+otto.rest_post_simulators_devices_by_id_apps_launch	Launch our app on the simulator
+otto.rest_post_simulators_devices_by_id_apps_terminate	Stop the running Android application on the emulator
+otto.rest_post_simulators_devices_by_id_boot	Turn on the virtual phone
+otto.rest_post_simulators_devices_by_id_clipboard	Copy this text to the emulator clipboard
+otto.rest_post_simulators_devices_by_id_input	Tap this spot in the simulator
+otto.rest_post_simulators_devices_by_id_open_url	Open this deep link on the simulator
+otto.rest_post_simulators_devices_by_id_orientation	Rotate the virtual phone to landscape
+otto.rest_post_simulators_devices_by_id_ports	Set up a port tunnel to the Android emulator
+otto.rest_post_simulators_devices_by_id_restart	Reboot the selected simulator
+otto.rest_post_simulators_devices_by_id_shutdown	Power down the virtual device
+otto.rest_post_simulators_devices_by_id_status_bar	Override the clock in the simulator status bar
+otto.rest_post_skill_evaluations_by_id_cancel	Halt the skill evaluation
+otto.rest_post_skill_evaluations_by_id_iterations_by_iter_id_agents_by_index_retry	Retry the judge that failed in the latest skill iteration
+otto.rest_post_skill_evaluations_by_id_iterations_by_iter_id_rate	Rate the output of this skill iteration
+otto.rest_post_skill_evaluations_by_id_iterations_by_iter_id_regression	Check if this skill evaluation introduced a regression
+otto.rest_post_skill_reviews_by_id_agents_by_index_retry	Give the failed skill reviewer another try
+otto.rest_post_skill_reviews_by_id_cancel	Stop the skill review early
+otto.rest_post_usage_ccusage_check	Compare our token totals against ccusage
+otto.rest_post_usage_forecast	Predict what our AI usage will cost next month
+otto.rest_post_usage_limits_claude_check_run	Check my current Claude limits now
+otto.rest_post_vault_docs_agents_runs_by_run_id_agents_by_index_retry	Retry the agent writing a vault article
+otto.rest_post_vault_docs_agents_runs_by_run_id_cancel	Abort the vault documentation run
+otto.rest_post_vault_docs_agents_runs_by_run_id_resolve	Resolve the vault documentation agent's pending decision
+otto.rest_post_vault_docs_agents_runs_by_run_id_review_rounds_by_iteration_reviewers_by_index_retry	Retry one reviewer in the docs review round
+otto.rest_post_vault_docs_agents_runs_by_run_id_review_rounds_by_iteration_revision_retry	Have the docs agent redo the revision step
+otto.rest_post_vault_docs_agents_runs_by_run_id_summarizer_retry	Retry the summary of the vault agent's run
+otto.rest_post_workflow_runs_by_id_cancel	Stop this automation while it's running
+otto.rest_post_workflow_runs_by_id_nodes_by_node_id_criteria_by_criterion_id_verify	Check the success criterion for this workflow node
+otto.rest_post_workflow_runs_by_id_nodes_by_node_id_skip	Skip a broken step in my workflow
+otto.rest_post_workflow_runs_by_id_pause	Hold the workflow until I'm ready
+otto.rest_post_workflow_runs_by_id_re_review	Request another review of this workflow run
+otto.rest_post_workflow_runs_by_id_resume	Continue my paused workflow execution
+otto.rest_post_workflow_runs_by_id_retry_node	Rerun the failing step of the workflow
+otto.rest_post_workflow_runs_by_id_steer	Give the automation new directions while it's running
+otto.rest_post_workflows_by_id_optimize	Suggest optimizations for this workflow
+otto.rest_post_workflows_by_id_optimize_apply	Apply the proposed workflow optimizations
+otto.rest_post_workflows_by_id_run	Execute the selected workflow now
+otto.rest_post_workflows_by_id_triggers	Set a new trigger on this automation
+otto.rest_post_workflows_by_id_triggers_preview	Show what would fire this workflow before I save
+otto.rest_post_workflows_by_id_validate	Validate the workflow definition
+otto.rest_post_workflows_by_id_versions_by_v_restore	Make the previous workflow revision current again
+otto.rest_post_workspaces_by_id_connection_sections	Create a folder for saved connections
+otto.rest_post_workspaces_by_id_connection_sections_reorder	Put our connection groups in a different order
+otto.rest_post_workspaces_by_id_connections	Register a new database connection
+otto.rest_post_workspaces_by_id_context_materialize	Materialize the workspace context on disk
+otto.rest_post_workspaces_by_id_context_preview	Show me the generated context before writing it
+otto.rest_post_workspaces_by_id_eval_matrices	Set up a matrix for evaluating skills
+otto.rest_post_workspaces_by_id_golden_tasks	Add an example to the project's golden task suite
+otto.rest_post_workspaces_by_id_integrations_by_channel_test	Send a test through the saved integration
+otto.rest_post_workspaces_by_id_integrations_slack_mark	Mark the channel read in Slack
+otto.rest_post_workspaces_by_id_integrations_slack_messages	Post an update in our Slack channel
+otto.rest_post_workspaces_by_id_integrations_slack_reactions	React to that Slack message with an emoji
+otto.rest_post_workspaces_by_id_network_profiles	Add a network profile to the workspace
+otto.rest_post_workspaces_by_id_product_stories_by_sid_analyze	Analyze the requirements on this product story
+otto.rest_post_workspaces_by_id_product_stories_by_sid_inject_session	Send story context to my coding session
+otto.rest_post_workspaces_by_id_product_stories_by_sid_plan	Save the implementation plan for this story
+otto.rest_post_workspaces_by_id_product_stories_by_sid_plan_generate	Have an agent generate an implementation plan from the requirement
+otto.rest_post_workspaces_by_id_product_stories_by_sid_rewrite	Rewrite the story so the acceptance criteria are clearer
+otto.rest_post_workspaces_by_id_product_stories_by_sid_testcases_generate	Generate QA cases for this story
+otto.rest_post_workspaces_by_id_repos	Register my local repository in the workspace
+otto.rest_post_workspaces_by_id_repos_detect	Discover any Git repos under the project directory
+otto.rest_post_workspaces_by_id_skill_evaluations	Start a new evaluation of the skill
+otto.rest_post_workspaces_by_id_skill_reviews	Get reviewers to check a skill
+otto.rest_post_workspaces_by_wid_api_client_automation_runs_by_id_cancel	Cancel the API test automation in progress
+otto.rest_post_workspaces_by_wid_api_client_automations	Save an automation for the API client
+otto.rest_post_workspaces_by_wid_api_client_automations_by_id_run	Execute my saved API automation
+otto.rest_post_workspaces_by_wid_api_client_automations_by_id_runs	Start a tracked run of the REST automation
+otto.rest_post_workspaces_by_wid_api_client_collections	Make a collection for our HTTP requests
+otto.rest_post_workspaces_by_wid_api_client_environments_by_id_activate	Switch our API environment to dev
+otto.rest_post_workspaces_by_wid_api_client_execute	Call this HTTP endpoint without saving it
+otto.rest_post_workspaces_by_wid_api_client_grpc_describe	Show me the gRPC service definition
+otto.rest_post_workspaces_by_wid_api_client_grpc_invoke	Invoke this gRPC method
+otto.rest_post_workspaces_by_wid_api_client_grpc_reflect	Use reflection to discover the gRPC services
+otto.rest_post_workspaces_by_wid_api_client_postman_sync	Sync the collections with Postman
+otto.rest_post_workspaces_by_wid_api_client_requests	Create a saved request in the API client
+otto.rest_post_workspaces_by_wid_api_client_requests_by_id_execute	Send a previously saved HTTP request
+otto.rest_post_workspaces_by_wid_api_client_secure_all	Secure every secret in the API client's saved data
+otto.rest_post_workspaces_by_wid_api_client_storage_prune	Free storage used by the web request history
+otto.rest_post_workspaces_by_wid_brokers_clusters	Register a new Kafka cluster for this project
+otto.rest_post_workspaces_by_wid_browser_annotations	Annotate a section of the webpage
+otto.rest_post_workspaces_by_wid_browser_annotations_by_id_send	Send the browser annotation to the agent
+otto.rest_post_workspaces_by_wid_browser_ask	Ask a question about the open web page
+otto.rest_post_workspaces_by_wid_browser_summarize	Summarize this website for me
+otto.rest_post_workspaces_by_wid_browser_tabs	Start another tab in Otto's browser
+otto.rest_post_workspaces_by_wid_browser_vault_save	Save the page in my markdown vault
+otto.rest_post_workspaces_by_wid_db_dashboards	Make a database dashboard
+otto.rest_post_workspaces_by_wid_db_saved_queries	Save my SQL statement for next time
+otto.rest_post_workspaces_by_wid_db_widgets	Add a database chart to the workspace
+otto.rest_post_workspaces_by_wid_goals	Record a new workspace goal
+otto.rest_post_workspaces_by_wid_goals_from_loop	Create a new workspace goal based on an existing loop
+otto.rest_post_workspaces_by_wid_workflows	Create an empty automation workflow
+otto.rest_post_workspaces_by_wid_workflows_from_template	Start a workflow from the release template
+otto.rest_post_workspaces_by_wid_workflows_generate	Generate a workflow based on my instructions
+otto.rest_post_workspaces_by_ws_canvas_scenes	Make a canvas scene for the checkout process
+otto.rest_post_workspaces_by_ws_memories	Write this fact to the workspace's memory
+otto.rest_post_workspaces_by_ws_memory_by_mid_forget	Ask Otto to forget one of the stored facts
+otto.rest_post_workspaces_by_ws_memory_by_mid_forget_undo	Bring back the memory I forgot by mistake
+otto.rest_post_workspaces_by_ws_memory_by_mid_split	Split that long project memory into two
+otto.rest_post_workspaces_by_ws_memory_by_mid_state	Set the state of the stored memory
+otto.rest_post_workspaces_by_ws_memory_import_graph	Import a graph into project memory
+otto.rest_post_workspaces_by_ws_memory_ingest_text	Learn the facts in this text for the workspace
+otto.rest_post_workspaces_by_ws_memory_merge	Join two related memories
+otto.rest_post_workspaces_by_ws_memory_recall	Recall facts related to my question
+otto.rest_post_workspaces_by_ws_memory_search	Search for a string in project memory
+otto.rest_post_workspaces_by_ws_product_drafts	Start a draft in the product library
+otto.rest_post_workspaces_by_ws_product_learnings	Save this lesson for future product work
+otto.rest_post_workspaces_by_ws_product_stories	Add the new story to the product workspace
+otto.rest_post_workspaces_by_ws_product_stories_by_sid_memory_ingest	Learn from the current user story
+otto.rest_post_workspaces_by_ws_vault_vaults	Register a second markdown vault
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_docs_agents_refine	Get help refining documentation in this vault
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_docs_agents_run	Launch the agent to write our vault docs
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_folder	Add a subfolder for notes in the vault
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_history_by_entry_restore	Roll the vault note back to the last revision
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_okf_indexes	Build OKF indexes for the vault
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_okf_validate	Run OKF validation on the notes
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_rename	Rename a document in the vault
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_rescan	Reindex the vault from disk
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_search	Search the documentation vault for this keyword
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_search_index	Refresh the full text search index for notes
+otto.rest_post_workspaces_by_ws_vault_vaults_by_id_trash_by_entry_restore	Recover the deleted note from the trash
+otto.rest_put_aws_accounts_by_id_s3_buckets_by_bucket_object	Write an object to S3
+otto.rest_put_brokers_clusters_by_id_topics_by_topic_configs	Set the Kafka topic retention period
+otto.rest_put_canvas_scenes_by_id	Replace the contents of our canvas scene
+otto.rest_put_database_changes_by_id	Edit the SQL for that proposed database change
+otto.rest_put_design_artifacts_by_id_content	Save new contents for this design artifact
+otto.rest_put_gha_connections_by_id_pins	Set my pinned builds in GitHub Actions
+otto.rest_put_golden_tasks_by_id	Update our existing golden task
+otto.rest_put_issue_by_account_id_by_key_assignee	Assign the Jira item to another developer
+otto.rest_put_issue_by_account_id_by_key_description	Replace the description on Jira ticket APP-120
+otto.rest_put_issue_by_account_id_by_key_fields	Set custom fields on the Jira ticket
+otto.rest_put_issue_by_account_id_issues	Link an existing Jira ticket to the interrupted creation attempt
+otto.rest_put_issue_confluence_pages_by_page_id	Save this edit to a Confluence page
+otto.rest_put_jenkins_controllers_by_id_env_link	Associate this Jenkins controller with an environment
+otto.rest_put_jenkins_controllers_by_id_env_presets	Set the available environment presets in Jenkins
+otto.rest_put_k8s_clusters_by_id_monitor	Update our Kubernetes monitoring configuration
+otto.rest_put_k8s_clusters_by_id_pod_actions	Save the actions available on Kubernetes pods
+otto.rest_put_network_profiles_by_id	Replace the current network profile configuration
+otto.rest_put_product_attachments_by_aid_content	Save a new version of the file attached to my story
+otto.rest_put_repos_by_id_cleanup_base	Choose develop as the base for cleaning up branches
+otto.rest_put_repos_by_id_commit_config	Set the commit defaults in my repository
+otto.rest_put_repos_by_id_prs_by_number_comments_by_cid_reactions_by_key	Add a heart reaction to a pull request comment
+otto.rest_put_repos_by_id_prs_by_number_reviewers	Set the list of reviewers for my PR
+otto.rest_put_repos_by_id_review_config	Configure the code review rules for this repository
+otto.rest_put_usage_limits_claude_check	Set up automatic checks of my Claude usage limits
+otto.rest_put_workspaces_by_ws_vault_vaults_by_id_file	Store this additional file in my vault
+otto.rest_put_workspaces_by_ws_vault_vaults_by_id_note	Save this markdown as a vault page

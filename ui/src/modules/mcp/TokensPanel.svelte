@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { announceShown } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   import Icon from '../../lib/components/Icon.svelte';
   import { toastError } from '../../lib/toastError';
@@ -17,10 +18,11 @@
   import type { McpOttoToolInfo, McpScope, McpTokenInfo, User } from '../../lib/api/types';
 
   interface Props {
+    codeMode?: boolean;
     groups: { cat: string; tools: McpOttoToolInfo[] }[];
   }
 
-  let { groups }: Props = $props();
+  let { groups, codeMode = false }: Props = $props();
 
   let tokens = $state.raw<McpTokenInfo[]>([]);
   let users = $state.raw<User[]>([]);
@@ -99,7 +101,15 @@
     return name.replace(/^otto\./, '');
   }
 
-  const tokenTools = $derived(groups.flatMap(group => group.tools.map(t => bare(t.name))));
+  // Keep REST out of classic “All” grants, including when switching snippets
+  // with the form open or disabling an operation after selecting it.
+  const tokenGroups = $derived(codeMode ? groups : groups.map(group => ({
+    ...group, tools: group.tools.filter(t => !bare(t.name).startsWith('rest_')),
+  })).filter(group => group.tools.length));
+  const tokenTools = $derived(tokenGroups.flatMap(group => group.tools.map(t => bare(t.name))));
+  const selected = $derived(tokenTools.filter(name => fTools.has(name)));
+  const incompatiblePin = $derived(fRestrictTools && !!fWorkspace && selected.some(name => name.startsWith('rest_')));
+  const emptySelection = $derived(fRestrictTools && !selected.length);
   function selectTokenTools(names: string[], all: boolean) {
     const next = new Set(fTools);
     for (const name of names) {
@@ -118,11 +128,11 @@
   }
 
   async function createToken(): Promise<void> {
-    if (fRestrictTools && fTools.size === 0) return;
+    if (emptySelection || incompatiblePin) return;
     creating = true;
     try {
       const scope: McpScope = {
-        tools: fRestrictTools ? [...fTools] : null,
+        tools: fRestrictTools ? selected : null,
         allow_writes: fAllowWrites,
         workspace_id: fWorkspace || null,
       };
@@ -202,7 +212,7 @@
   function scopeSummary(scope: McpScope): string {
     const toolPart =
       scope.tools == null
-        ? 'all tools'
+        ? 'all classic tools'
         : `${plural(scope.tools.length, 'tool')}`;
     const writePart = scope.allow_writes ? 'read + write' : 'read-only';
     const wsPart = scope.workspace_id ? ' • 1 workspace' : '';
@@ -210,7 +220,8 @@
   }
 
   function clientCommand(token: string): string {
-    return `claude mcp add --transport http otto ${baseUrl()}/api/v1/mcp/http --header "Authorization: Bearer ${token}"`;
+    const url = `${baseUrl()}/api/v1/mcp/http`;
+    return `claude mcp add --transport http otto ${codeMode ? `"${url}?mode=code"` : url} --header "Authorization: Bearer ${token}"`;
   }
 
   async function copy(text: string, what: string): Promise<void> {
@@ -298,13 +309,16 @@
       </label>
       <label class="chk">
         <input type="checkbox" bind:checked={fRestrictTools} />
-        Restrict to specific tools — otherwise every enabled tool
+        Restrict to specific tools — otherwise every enabled classic tool
       </label>
+      {#if codeMode}
+        <p class="muted small">REST operations require explicit selection and Any workspace. Each call needs approval.</p>
+      {/if}
       {#if fRestrictTools}
-        <ToolSelection scope="Token tools" count={fTools.size} total={tokenTools.length} disabled={creating}
+        <ToolSelection scope="Token tools" count={selected.length} total={tokenTools.length} disabled={creating}
           change={all => fTools = new Set(all ? tokenTools : [])} />
         <div class="tool-pick">
-          {#each groups as group (group.cat)}
+          {#each tokenGroups as group (group.cat)}
             {@const names = group.tools.map(tool => bare(tool.name))}
             <div class="pick-grp">
               <div class="pick-head">
@@ -326,12 +340,16 @@
           {/each}
         </div>
       {/if}
+      {#if incompatiblePin}
+        {@const msg = 'Choose Any workspace or deselect REST operations to create this token.'}
+        <p use:announceShown={msg}>{msg}</p>
+      {/if}
       <div class="cactions">
         <button
           class="btn primary"
           data-testid="mcp-create-token"
-          disabled={creating || (fRestrictTools && fTools.size === 0)}
-          title={fRestrictTools && fTools.size === 0 ? 'Pick at least one tool — a token restricted to none can call nothing' : undefined}
+          disabled={creating || emptySelection || incompatiblePin}
+          title={emptySelection ? 'Pick at least one tool — a token restricted to none can call nothing' : undefined}
           onclick={() => void createToken()}
         >
           {creating ? 'Creating…' : 'Create token'}

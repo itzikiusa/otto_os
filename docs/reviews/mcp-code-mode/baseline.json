@@ -1,0 +1,44 @@
+{
+  "default_http": {
+    "tools": 236,
+    "bytes": 121595,
+    "sha256": "38a16ea3470afc0cc76295e1c86104a9d4e2c06c1e1913bd910cc45234015b63",
+    "o200k_base": 28415,
+    "cl100k_base": 28063
+  },
+  "default_session": {
+    "tools": 172,
+    "bytes": 73631,
+    "sha256": "390de1dcf88eb2f5f5c6d687d8d1c075f5736980803f077eff656f0a8376ff4c",
+    "o200k_base": 17477,
+    "cl100k_base": 17059
+  },
+  "default_external": {
+    "tools": 236,
+    "bytes": 121595,
+    "sha256": "38a16ea3470afc0cc76295e1c86104a9d4e2c06c1e1913bd910cc45234015b63",
+    "o200k_base": 28415,
+    "cl100k_base": 28063
+  },
+  "all_http": {
+    "tools": 342,
+    "bytes": 184833,
+    "sha256": "4014f780b7244c9d73d489dfbbf3c73290d133bd9df2cb802cf90732fcc5b4f0",
+    "o200k_base": 43545,
+    "cl100k_base": 42614
+  },
+  "all_session": {
+    "tools": 260,
+    "bytes": 125371,
+    "sha256": "f45d00eb281854bc77e659d85b3ee3950541b9a27112e4786b293d0ee88d782e",
+    "o200k_base": 29873,
+    "cl100k_base": 28969
+  },
+  "all_external": {
+    "tools": 342,
+    "bytes": 184833,
+    "sha256": "4014f780b7244c9d73d489dfbbf3c73290d133bd9df2cb802cf90732fcc5b4f0",
+    "o200k_base": 43545,
+    "cl100k_base": 42614
+  }
+}

@@ -266,6 +266,12 @@ test('Two simultaneous thread tabs on unrelated projects isolate unavailable/dis
     await expect(staleA).toBeVisible();
     await expect(staleA).toContainText('Couldn’t refresh MCP tool counts — showing the last good load.');
     await expect(staleA).toContainText('Harbor tool list unavailable.');
+    // During the six-second startup window daemonReads can retry a 503 up
+    // to four times. Count those attempts before opening the other tab so
+    // every subsequent request still has to match a specific user action.
+    const initialHarborReads = wsCalls.filter(c => c.tab === 'A' && c.workspaceId === wsA && c.endpoint === 'gateway-tools').length;
+    expect(initialHarborReads).toBeGreaterThanOrEqual(1);
+    expect(initialHarborReads).toBeLessThanOrEqual(5);
     await expect(ottoA).toContainText('Failed');
     await expect(ottoA).toContainText('Harbor MCP helper unavailable');
     await expect(governedA).toContainText('Not available');
@@ -322,6 +328,7 @@ test('Two simultaneous thread tabs on unrelated projects isolate unavailable/dis
     const wsBToolCallsBeforeRetry = wsCalls.filter(c => c.workspaceId === wsB && c.endpoint === 'gateway-tools').length;
     const wsAServerCallsBeforeRetry = wsCalls.filter(c => c.workspaceId === wsA && c.endpoint === 'servers').length;
     const wsAToolCallsBeforeRetry = wsCalls.filter(c => c.workspaceId === wsA && c.endpoint === 'gateway-tools').length;
+    expect(wsAToolCallsBeforeRetry).toBe(initialHarborReads);
 
     harborToolsMode = 'empty';
     await staleA.getByRole('button', { name: 'Retry', exact: true }).click();
@@ -436,7 +443,8 @@ test('Two simultaneous thread tabs on unrelated projects isolate unavailable/dis
     expect(wsCalls.filter(c => c.tab === 'A' && c.workspaceId !== wsA)).toEqual([]);
     expect(wsCalls.filter(c => c.tab === 'B' && c.workspaceId !== wsB)).toEqual([]);
     expect(wsCalls.filter(c => c.tab === 'A' && c.workspaceId === wsA && c.endpoint === 'servers').length).toBe(3);
-    expect(wsCalls.filter(c => c.tab === 'A' && c.workspaceId === wsA && c.endpoint === 'gateway-tools').length).toBe(3);
+    // One successful Retry and one read when the sheet reopens.
+    expect(wsCalls.filter(c => c.tab === 'A' && c.workspaceId === wsA && c.endpoint === 'gateway-tools').length).toBe(initialHarborReads + 2);
     expect(wsCalls.filter(c => c.tab === 'B' && c.workspaceId === wsB && c.endpoint === 'servers').length).toBe(1);
     expect(wsCalls.filter(c => c.tab === 'B' && c.workspaceId === wsB && c.endpoint === 'gateway-tools').length).toBe(1);
 

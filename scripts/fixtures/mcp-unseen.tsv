@@ -1,0 +1,360 @@
+otto.search_codebase	Where are we using the string session_expired in this checkout?
+otto.get_context_packet	Give me enough code context to work on the retry problem
+otto.db_schema_summary	What tables are available in the payments DB?
+otto.query_db_readonly	Run a SELECT on the staging SQL connection
+otto.query_db	Can you apply a SQL update to the test database?
+otto.open_pr_draft	Write up what changed on my branch for a pull request
+otto.list_workspaces	Which project workspaces do I have?
+otto.list_goal_loops	Are any goal loops still active here?
+otto.ask_human_approval	Get a person to sign off on this step
+otto.request_secret	Prompt me privately for the missing credential
+otto.list_workflows	What automation workflows have we set up?
+otto.get_workflow	Walk me through the nightly workflow definition
+otto.list_workflow_runs	How often has our nightly workflow run?
+otto.get_workflow_run	Tell me about workflow execution 45
+otto.update_workflow	Fix the workflow so the next step depends on lint
+otto.run_workflow	Kick off our overnight workflow
+otto.cancel_workflow_run	Cut short that workflow run
+otto.list_broker_clusters	Which Kafka environments can I reach?
+otto.list_broker_topics	Where is the billing topic on Kafka?
+otto.get_broker_topic	How many partitions does this Kafka topic have?
+otto.list_consumer_groups	What consumer groups are on staging?
+otto.consume_broker_messages	Read the last few events off the orders topic
+otto.produce_broker_message	Put a message on the Kafka queue
+otto.list_connections	Which saved DB connections do I have?
+otto.api_list	What's in our saved API collection?
+otto.api_get_request	What's the payload of that saved API request?
+otto.api_history	When did I last hit this REST endpoint?
+otto.api_execute	Try our saved inventory API call
+otto.api_upsert_request	Persist this edited API call in the collection
+otto.api_run_automation	Run the API test automation for signup
+otto.list_repos	What git repositories has Otto picked up?
+otto.git_status	What's dirty in my checkout?
+otto.list_prs	What pull requests are waiting on our repo?
+otto.get_pr	Show me the details of PR 64
+otto.create_pr	Can you put up a PR against develop for these changes?
+otto.update_pr	Tweak the title of my open PR
+otto.comment_pr	Leave feedback on pull request 322
+otto.start_pr_review	Get another pair of eyes on that PR
+otto.list_pr_reviews	Has this pull request been reviewed before?
+otto.get_pr_checks	Did CI pass on the pull request?
+otto.get_pr_diff	Which lines of code changed on this PR?
+otto.merge_pr	Land this PR on main
+otto.thread_open	Spawn another agent to look into the timeout
+otto.thread_capabilities	Can I use another model for a child thread?
+otto.thread_answer	Reply to my subagent's question
+otto.thread_list	Show all the side threads
+otto.thread_message	Send another instruction to my child thread
+otto.thread_read	What did the other thread say?
+otto.thread_close	Wrap up this side thread
+otto.personal_agent_list	Show my team of agent helpers
+otto.personal_agent_create	Set up a helper under my lead agent
+otto.personal_agent_delegate	Hand off that investigation to one of my personal agents
+otto.routine_list	What repeating routines have I got?
+otto.routine_create	Start a recurring routine for weekly triage
+otto.routine_update	Move the morning routine to 10
+otto.routine_delete	Delete the auto triage routine
+otto.personality_set	Change how my assistant speaks
+otto.instructions_propose	Suggest an addition to workspace instructions
+otto.design_comments	Have people said anything on this design?
+otto.design_comment	Post a thought on the mockup
+otto.design_resolve_comment	Mark this design discussion dealt with
+otto.list_3d_providers	Which backends can make 3D assets?
+otto.start_3d_job	Make a 3D model of a kettle
+otto.get_3d_job	Is the 3D job for asset 404 still building?
+otto.list_3d_jobs	Any recent 3D model jobs?
+otto.cancel_3d_job	Stop generating that 3D asset
+otto.export_3d_artifact	Save the generated 3D file to the repo
+otto.list_tts_providers	What speech services are available?
+otto.list_tts_voices	What voices can I use for narration?
+otto.synthesize_voice	Read this script aloud and save it
+otto.list_voice_clips	Show me audio clips I've narrated
+otto.delete_voice_clip	Throw away this saved voice recording
+otto.create_production	Plan a production with three scenes
+otto.get_production	Check on my current production
+otto.list_productions	Show me my past media productions
+otto.start_production	Begin building the production we just planned
+otto.cancel_production	Stop work on production 19
+otto.steer_production	Change direction halfway through the production
+otto.redraw_production_item	Draw that item again for this production
+otto.revert_production	Go back to the previous cut of the production
+otto.rebuild_production_scene	Recreate scene two of my production
+otto.start_sound	Make a sound effect for the transition
+otto.start_music	Compose an instrumental music track
+otto.get_audio_job	Is the audio job ready yet?
+otto.list_audio_jobs	Show my recent sound jobs
+otto.cancel_audio_job	Halt generation of that audio
+otto.slack_my_workspaces	Which Slack teams have I signed into?
+otto.slack_list_conversations	Which channels are available to me on Slack?
+otto.slack_find_user	Look up a teammate on Slack by email
+otto.slack_read_messages	Catch me up on the last ten Slack messages in the team channel
+otto.slack_search	Did anybody mention the outage in Slack?
+otto.slack_my_activity	What have I been tagged in on Slack?
+otto.slack_post_message	Tell the engineering Slack channel we're done
+otto.slack_upload_file	Attach this screenshot to a Slack thread
+otto.slack_react	Add a thumbs up to the Slack post
+otto.slack_mark_unread	Flag the Slack chat as unread
+otto.search_issues	Find my unresolved Jira tickets
+otto.get_issue	Can you pull up the body of OPS-18?
+otto.search_confluence	Where's the onboarding guide in Confluence?
+otto.get_confluence_page	Read the Confluence article for me
+otto.list_confluence_page_comments	What feedback is below this Confluence page?
+otto.create_confluence_page	Publish a new Confluence article
+otto.update_confluence_page	Correct the text on the Confluence page
+otto.comment_confluence_page	Leave a note on the Confluence article
+otto.create_issue	Log a story in Jira for the Platform board
+otto.update_issue	Change the priority of our Jira bug
+otto.comment_issue	Reply on this Jira issue
+otto.transition_issue	Move my ticket over to QA
+otto.list_issue_accounts	Which Jira accounts can Otto use?
+otto.list_issue_transitions	What states can the ticket go to next?
+otto.list_issue_projects	Which Jira project should I file this under?
+otto.list_issue_types	What kinds of issues are allowed for my project?
+otto.vault_list	What note vaults are linked here?
+otto.vault_dir	Show me the folders inside this docs vault
+otto.vault_read	Read the markdown note in the vault
+otto.vault_search	Find the release checklist in our vault
+otto.vault_backlinks	Which notes mention this vault document?
+otto.vault_tags	Which tags do we use on our notes?
+otto.vault_graph	How do our vault notes link together?
+otto.vault_okf_validate	Does the vault pass the OKF checks?
+otto.vault_write	Save this text as a vault note
+otto.vault_write_file	Put a file into the vault
+otto.vault_rename	Move this vault page to another directory
+otto.vault_delete	Get rid of the obsolete note
+otto.design_list	Show all the artwork in Design Hall
+otto.list_design_projects	What design projects have I made?
+otto.design_get	Pull up the saved design for me
+otto.design_links	Which stories reference the mockup?
+otto.design_search	Find the payment redesign in Design Hall
+otto.design_assist	Ask the design assistant to rework this layout
+otto.design_link	Associate this design with a story
+otto.list_sessions	Which agent sessions are open right now?
+otto.get_session	What state is the coding session in?
+otto.broadcast_message	Send this instruction to every running agent
+otto.open_session	Start a fresh coding session
+otto.close_session	End the idle agent session
+otto.send_message	Follow up with the agent in session 12
+otto.wait_session	Let me know once that session is done
+otto.list_findings	What came out of our code review?
+otto.get_finding	Show the full text of that review finding
+otto.list_product_stories	What user stories are in the product library?
+otto.get_product_story	Get the acceptance criteria from our product story
+otto.list_integrations	Where can Otto deliver notifications?
+otto.test_integration	Send a trial notification through the integration
+otto.get_usage_summary	How much have our agents spent in tokens lately?
+otto.list_bundled_skills	Which skills come with Otto out of the box?
+otto.get_self_improvement_config	How is automated self improvement configured?
+otto.list_improvement_runs	When did self improvement last run?
+otto.get_improvement_run	What did that self improvement pass do?
+otto.list_improvement_edits	List the changes proposed by self improvement
+otto.run_self_improvement	Have Otto do another self improvement cycle
+otto.approve_improvement_edit	Apply the proposed improvement to our guidance
+otto.reject_improvement_edit	Decline that improvement suggestion
+otto.rollback_improvement_edit	Undo the change from self improvement
+otto.room_post	Tell everyone in the agent room about this
+otto.room_read	Read what happened in the agent room
+otto.list_agent_rooms	What rooms are available to the assistants?
+otto.list_scheduled_tasks	What have I set to run on a schedule?
+otto.get_scheduled_task	Check the configuration of the scheduled digest
+otto.list_scheduled_task_runs	Did the scheduled task run yesterday?
+otto.create_scheduled_task	Schedule a task to check CI every morning
+otto.update_scheduled_task	Edit the prompt for the daily scheduled task
+otto.set_scheduled_task_enabled	Pause the scheduled health check
+otto.run_scheduled_task	Run that scheduled task immediately
+otto.delete_scheduled_task	Remove the old scheduled task
+otto.aws_list_accounts	Which AWS profiles are set up?
+otto.aws_s3_list_buckets	Show me our S3 storage buckets
+otto.aws_s3_list_objects	What files are in that Amazon bucket?
+otto.aws_s3_preview	Show a few lines from this S3 key
+otto.aws_sqs_list_queues	Which Amazon SQS queues do we have?
+otto.aws_sqs_peek	Check what's waiting on this SQS queue
+otto.aws_sqs_send	Enqueue a JSON payload in Amazon SQS
+otto.aws_ec2_list_instances	What EC2 hosts are up in eu-west-1?
+otto.aws_athena_list_tables	Which relations can we query through Athena?
+otto.aws_athena_query	Run this SELECT on Amazon Athena
+otto.aws_athena_get_query	Has my Athena query completed?
+otto.aws_eks_list_clusters	What EKS clusters are in our account?
+otto.aws_logs_list_groups	Which CloudWatch groups store the logs?
+otto.aws_logs_filter	Show matching lines for timeout in CloudWatch
+otto.aws_logs_insights	Start a Logs Insights search on AWS
+otto.aws_logs_get_insights	Get the output of my CloudWatch Insights query
+otto.k8s_list_clusters	Which kubectl clusters are configured?
+otto.k8s_get_resources	What's deployed in the sandbox namespace?
+otto.k8s_describe	Show the details and events for a Kubernetes service
+otto.k8s_logs	Give me recent logs from the auth pod
+otto.k8s_top	How much RAM is my pod using?
+otto.k8s_health	Check whether our k8s cluster is healthy
+otto.k8s_action	Scale a Kubernetes deployment up to four
+otto.k8s_pod_actions_list	What operations are set up for this pod?
+otto.k8s_pod_http	Make a GET request to the running pod
+otto.list_personal_agent_templates	Can I see the starter templates for personal agents?
+otto.list_personal_agents	Who are my configured personal agents?
+otto.get_personal_agent	What instructions did we give the release assistant?
+otto.list_personal_agent_runs	When did my personal agent last run?
+otto.get_personal_agent_report	Read the latest report from my personal agent
+otto.get_scheduled_task_report	Read the outcome of last week's scheduled task
+otto.create_personal_agent	Create a personal agent for on-call triage
+otto.update_personal_agent	Change the model on my personal agent
+otto.delete_personal_agent	Remove the personal assistant called Scout
+otto.add_personal_agent_schedule	Schedule a recurring check for my helper agent
+otto.update_personal_agent_schedule	Change when my personal agent wakes up
+otto.remove_personal_agent_schedule	Stop one recurring schedule on the personal agent
+otto.set_personal_agent_autonomy	Limit how much my personal agent can do on its own
+otto.set_personal_agent_slack_as_me	Let this personal agent speak as me in Slack
+otto.run_personal_agent	Ask the personal agent to run now
+otto.security_review_status	How far did the security review get?
+otto.list_thread_flow_presets	Which thread flow recipes are available?
+otto.list_thread_flows	Find the open thread flows
+otto.get_thread_flow	What's happening in the flow for our agent threads?
+otto.start_thread_flow	Set up a thread flow from the chosen preset
+otto.control_thread_flow	Resume the paused thread flow
+otto.answer_flow_question	Reply to the question blocking our flow
+otto.update_flow_task	Mark this particular flow task complete
+otto.update_flow_check	Change the outcome recorded for the flow check
+otto.report_flow_finding	Record a concern in this flow
+otto.run_flow_api_check	Run the HTTP check for this flow
+otto.security_run_cases	Execute the approved security cases
+otto.run_goal_loop	Kick off a goal loop for this workspace
+otto.control_workflow_run	Pause the workflow that's currently running
+otto.sim_list	Which iOS simulators are installed?
+otto.sim_logs	Tail the Android emulator log
+otto.sim_action	Boot my local simulator
+otto.sim_input	Swipe up on the emulator
+otto.jenkins_list_controllers	Which Jenkins servers are connected?
+otto.jenkins_list_jobs	Find the release pipeline jobs in Jenkins
+otto.jenkins_get_build	What happened to Jenkins build number 50?
+otto.jenkins_build_log	Get the last hundred lines of the Jenkins console
+otto.jenkins_lint	Can you check this Jenkinsfile for mistakes?
+otto.jenkins_steps	What Jenkins pipeline steps can I use?
+otto.ci_environments	Which CI environments do we deploy to?
+otto.jenkins_get_job	How is the Jenkins deploy job set up?
+otto.jenkins_build_outline	Break down this Jenkins run by stage
+otto.jenkins_wait_build	Wait for the Jenkins job to finish
+otto.jenkins_build	Trigger Jenkins for the feature branch
+otto.jenkins_build_action	Abort the Jenkins job that's stuck
+otto.argocd_list_apps	What is managed by Argo CD?
+otto.argocd_get_app	Is the Argo app synced?
+otto.argocd_action	Roll back this Argo CD deployment
+otto.gha_list_runs	Find the recent GitHub workflow runs
+otto.gha_get_run	Which jobs are part of this GitHub Actions run?
+otto.gha_run_outline	Give me a high level view of the failing GitHub Actions steps
+otto.gha_action	Rerun the failed jobs in GitHub Actions
+otto.ui_state	Tell me what's on my Otto screen
+otto.ui_open	Bring up the settings page in Otto
+otto.ui_focus	Move focus to the open editor
+otto.ui_db_list_connections	Show the list of connections in Database Explorer
+otto.ui_db_open_connection	Connect the database pane to the staging server
+otto.ui_db_new_tab	Start a blank SQL tab
+otto.ui_db_set_statement	Paste this SELECT into the active query editor
+otto.ui_db_run_query	Execute the statement I see on screen
+otto.ui_db_get_result	Read back the visible database grid
+otto.ui_db_page	Go to the next page of rows in the database tab
+otto.ui_db_set_view	Display my DB query as a chart
+otto.ui_db_open_object	Select a table in the database tree
+otto.ui_db_explain	Explain the query in my SQL window
+otto.ui_db_stop	Interrupt the long query in Database Explorer
+otto.ui_db_export	Save the displayed database rows as CSV
+otto.ui_api_state	Which API tab am I looking at?
+otto.ui_api_open_request	Bring up my saved API call in the request editor
+otto.ui_api_set_draft	Fill out the HTTP form without sending yet
+otto.ui_api_import_curl	Put this curl command in a new API tab
+otto.ui_api_select_env	Switch the API client to the developer environment
+otto.ui_api_send	Hit Send on this request in the API panel
+otto.ui_api_get_response	Read out the response on my API screen
+otto.ui_api_save_request	Save what I have in the HTTP tab
+otto.ui_git_list_repos	Which repos can I pick in the Git pane?
+otto.ui_git_open_repo	Bring the frontend repo up in the Git page
+otto.ui_git_tab	Switch the Git screen to the PRs tab
+otto.ui_git_status	Show me the changes listed in the Git pane
+otto.ui_git_diff	Open a diff of the selected file in the Git UI
+otto.ui_git_stage	Add these paths to the staging area from the Git screen
+otto.ui_git_commit	Commit the selection in my Git window
+otto.ui_git_fetch	Fetch origin in the open repo tab
+otto.ui_git_pull	Pull remote changes through the Git view
+otto.ui_git_push	Push the current branch from the Git page
+otto.ui_browser_state	What's the active tab in the embedded browser?
+otto.ui_browser_open	Create a new browser tab in the app
+otto.ui_browser_navigate	Open this URL in the browser I'm looking at
+otto.ui_browser_select_tab	Switch the browser to the other tab
+otto.ui_browser_set_mode	Turn the internal browser's reader mode on
+otto.ui_browser_get_page	Read the page in my visible browser tab
+otto.ui_browser_annotate	Stick a comment on this element in the browser UI
+otto.ui_browser_summarize	Give me the gist of the page open in Otto's browser
+otto.ui_k8s_list_clusters	What clusters are in the Kubernetes panel?
+otto.ui_k8s_open	Open our dev cluster in the Kubernetes screen
+otto.ui_k8s_list_resources	Fill the Kubernetes panel with the list of pods
+otto.ui_k8s_select	Select that service in the k8s table
+otto.ui_k8s_describe	Open the Describe panel for the current pod
+otto.ui_k8s_logs	Bring up this container's logs in the Kubernetes drawer
+otto.ui_k8s_action	Restart the deployment from the cluster console
+otto.ui_aws_list_accounts	Show the account chooser in AWS console
+otto.ui_aws_open	Bring up EC2 for this profile in the AWS UI
+otto.ui_aws_s3_browse	Navigate inside that bucket in the S3 browser
+otto.ui_aws_s3_preview	Open a preview of this S3 object on screen
+otto.ui_aws_sqs_list_queues	Which queues are displayed in our AWS pane?
+otto.ui_aws_ec2_list	Populate the EC2 instances list in the console
+otto.ui_aws_sqs_send	Send this SQS message from the window
+otto.ui_brokers_list_clusters	Which Kafka clusters can the broker panel show?
+otto.ui_brokers_open	Open my staging broker in the Kafka screen
+otto.ui_brokers_list_topics	Show Kafka topics in the current pane
+otto.ui_brokers_list_groups	Bring up the consumer groups in the Kafka view
+otto.ui_brokers_open_topic	Select this stream in the broker UI
+otto.ui_brokers_peek	Read some messages in the Kafka viewer
+otto.ui_brokers_produce	Post this record from the Kafka console
+otto.ui_vault_list	Show all vaults on the docs screen
+otto.ui_vault_open_note	Bring up the architecture note in the vault editor
+otto.ui_vault_search	Find notes in the vault search pane
+otto.ui_vault_write_note	Update the markdown in my open vault note
+otto.ui_wf_list	Show available workflows in the UI
+otto.ui_wf_open	Load the deploy workflow onto the editor canvas
+otto.ui_wf_list_runs	Bring up run history in the workflow view
+otto.ui_wf_open_run	Inspect yesterday's workflow run on screen
+otto.ui_wf_run	Start this workflow from the visible editor
+otto.ui_wf_cancel_run	Stop the active run in the Workflows panel
+otto.ui_sched_list	What's in the scheduled tasks screen?
+otto.ui_sched_show_runs	Expand the past runs for this scheduled task on screen
+otto.ui_sched_run_now	Launch the selected scheduled task from the UI
+otto.ui_sched_set_enabled	Disable this scheduled task in the app
+otto.ui_pa_list	Show the agents on the personal agents page
+otto.ui_pa_open	Switch to my assistant's personal agent tab
+otto.ui_pa_create	Fill in the new personal agent form
+otto.ui_pa_edit	Edit the avatar in the personal agent screen
+otto.ui_pa_set_autonomy	Set the autonomy level in the current agent editor
+otto.ui_pa_set_slack_as_me	Toggle Slack as me for this assistant in the UI
+otto.ui_pa_add_schedule	Add a new schedule in the personal agent tab
+otto.ui_pa_edit_schedule	Fix the existing schedule in the agent's form
+otto.ui_pa_run_now	Trigger the selected agent in the personal agents window
+otto.ui_pa_open_report	Display the latest report in my agent's tab
+otto.ui_home_state	What is visible on Otto's home dashboard?
+otto.ui_home_go_to_view	Go to the second Home view
+otto.ui_home_zoom_box	Expand this box on the home screen
+otto.ui_home_add_box	Put a new widget on my home page
+otto.ui_home_remove_box	Take that box off my Home view
+otto.ui_loops_list	Which goal loops can I open in the current page?
+otto.ui_loops_open	Open the selected goal loop in the UI
+otto.ui_ide_debug_start	Launch the debugger in the IDE for this program
+otto.ui_ide_debug_control	Step into the function with the IDE debugger
+otto.ui_ide_debug_breakpoints	Set a breakpoint in the IDE on line 45
+otto.ui_ide_debug_inspect	What's in the paused frame's local variables?
+otto.ui_ide_debug_evaluate	Evaluate user.name in the paused debugger
+otto.ui_ide_debug_request	Fire an HTTP request at the app in my debugger
+otto.ui_ide_debug_db	Show what changed in database watch while debugging
+otto_db_schema	List the databases in my connection
+otto_db_children	Expand this schema in the connection tree
+otto_db_object	What columns are in that DB table?
+canvas_list_scenes	Which scenes are on my canvas?
+canvas_get_scene	Open the data for the architecture sketch
+canvas_create_scene	Create a new drawing on the canvas
+canvas_update_scene	Move things around in our canvas scene
+workbench_list	What scratch documents are stored here?
+workbench_get	Read my scratch file called draft
+workbench_write	Save this as a new workbench scratch
+otto_search_memory	What does the workspace remember about deploys?
+browser_navigate	Go to this URL with the browser
+browser_page	Read the contents of that web page
+browser_query	Find elements on this page matching my selector
+browser_summarize	Sum up what this article says in the browser
+browser_marks	Show the annotations from that webpage
+browser_login	Sign me in to this website with a saved login
+otto_ui_request_control	Ask me for permission to drive my screen

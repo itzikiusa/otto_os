@@ -356,6 +356,13 @@ pub const GROUPS: &[ToolGroup] = &[
         exact: &[],
     },
     ToolGroup {
+        id: "rest",
+        label: "Otto REST API",
+        description: "Individually enabled REST operations in Code Mode. Each requires a person’s approval.",
+        prefixes: &["rest_"],
+        exact: &[],
+    },
+    ToolGroup {
         id: "external",
         label: "External MCP servers",
         description: "Tools of the governed external MCP servers (mcp__server__tool).",

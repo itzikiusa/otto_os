@@ -1,10 +1,11 @@
-import { test, expect, type APIRequestContext, type FrameLocator, type Page, type Route } from '@playwright/test';
+import { test, expect, type APIRequestContext, type FrameLocator, type Locator, type Page, type Route } from '@playwright/test';
 import { execFileSync, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as readline from 'node:readline';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { apiCtx } from './seed';
+import { apiCtx, seedGitRepo } from './seed';
+import { taskTheme } from './task-evidence';
 import { MOCK_TABLES, mockDbRoutes, seedMockDbConnection } from './db-mock';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -164,14 +165,14 @@ function bridgeEnv(routing: Record<string, string>): NodeJS.ProcessEnv {
   return { ...env, OTTO_SECRETS: process.env.OTTO_SECRETS ?? 'file', OTTO_SECRETS_ALLOW_PLAINTEXT: '1', ...routing };
 }
 
-async function startMcp(sid = sessionId, token = sessionToken): Promise<McpStdio> {
+async function startMcp(sid = sessionId, token = sessionToken, codeMode = false): Promise<McpStdio> {
   const { base } = await apiCtx();
   const { dataDir } = daemonMeta();
   const bin = process.env.OTTO_E2E_BIN;
   if (!bin) throw new Error('OTTO_E2E_BIN must point at the ottod under test');
   const mcp = new McpStdio(
     bin,
-    ['mcp-tools'],
+    codeMode ? ['mcp-tools', '--code-mode'] : ['mcp-tools'],
     bridgeEnv({
       OTTO_MCP_BASE: base,
       OTTO_MCP_TOKEN: token,
@@ -304,7 +305,7 @@ test.beforeAll(async () => {
 });
 
 test.beforeEach(async ({ page }, info) => {
-  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser only');
+  test.skip(info.project.name !== 'desktop-browser' && !(info.project.name === 'desktop-webkit' && info.title.startsWith('Code Mode')), 'desktop only');
   await page.addInitScript(
     ([w, cid]) => {
       // Once per test (the flag is shared with the side pane's iframe): a
@@ -497,8 +498,21 @@ test('an agent drives the Database Explorer visibly in the side pane', async ({ 
         expect.objectContaining({ connection_id: secondConnId, tabs: expect.arrayContaining([expect.objectContaining({ tab_id: secondTabId })]) }),
       ]));
       expect(groups.flatMap((group) => group.tabs).every((tab) => !('rows' in tab))).toBe(true);
-      await expect(frame(page).getByRole('tablist', { name: 'Open connections' })).toContainText(CONN_NAME);
-      await expect(frame(page).getByRole('tablist', { name: 'Open connections' })).toContainText(SECOND_CONN_NAME);
+      const tabs = frame(page).getByRole('tablist', { name: 'Open connections' });
+      const active = tabs.getByRole('tab', { selected: true });
+      await expect(active).toContainText(SECOND_CONN_NAME);
+      // On a narrow side pane the selected tab opens the connection list.
+      if (await active.getAttribute('aria-haspopup') === 'dialog') {
+        await active.click();
+        const choices = frame(page).getByRole('dialog', { name: 'Open connections' });
+        await expect(choices).toContainText(CONN_NAME);
+        await expect(choices).toContainText(SECOND_CONN_NAME);
+        await choices.getByRole('button').filter({ hasText: SECOND_CONN_NAME }).click();
+        await expect(choices).toHaveCount(0);
+      } else {
+        await expect(tabs).toContainText(CONN_NAME);
+        await expect(tabs).toContainText(SECOND_CONN_NAME);
+      }
 
       const before = seen.length + secondQueries.length;
       const mismatch = await mcp.call('otto_ui_db_run_query', {
@@ -507,7 +521,7 @@ test('an agent drives the Database Explorer visibly in the side pane', async ({ 
       expect(mismatch.isError, mismatch.text).toBe(true);
       expect(mismatch.text).toContain('invalid_args');
       expect(seen.length + secondQueries.length).toBe(before);
-      await expect(frame(page).locator('.conn-tab.active .conn-tab-name')).toHaveText(SECOND_CONN_NAME);
+      await expect(active).toContainText(SECOND_CONN_NAME);
       await expect(frame(page).locator('.qe-edit .cm-content')).toContainText('SELECT * FROM customers');
 
       const original = await mcp.call('otto_ui_db_get_result', { tab_id: tabId });
@@ -545,7 +559,11 @@ test('an agent drives the Database Explorer visibly in the side pane', async ({ 
     await test.step('Stop on the driving bar revokes the grant → pending_grant', async () => {
       const bar = frame(page).getByTestId('agent-driving-bar');
       await expect(bar).toBeVisible();
+      // A request sent during Stop is cancelled_by_user. This test is for a
+      // new request *after* revocation, so wait for the server's decision.
+      const stopped = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(`/sessions/${sessionId}/ui-control`));
       await bar.getByTestId('agent-driving-stop').click();
+      expect((await stopped).ok()).toBe(true);
       const out = await mcp.call('otto_ui_db_list_connections', {}, 60_000);
       expect(out.isError).toBe(true);
       expect(out.text).toContain('pending_grant');
@@ -575,14 +593,17 @@ test('Deny keeps the agent out: pending_grant, no grant stored, the prompt goes 
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
   const mcp = await startMcp(other.id, token);
   try {
-    const first = await firstUngranted(mcp, 'otto_ui_db_list_connections', {});
-    expect(first.isError).toBe(true);
-    expect(first.text).toContain('pending_grant');
+    await expect(page.getByRole('button', { name: 'uictl-denied', exact: true })).toBeVisible();
+    // Answer the live prompt while the first request is waiting.
+    const pending = firstUngranted(mcp, 'otto_ui_db_list_connections', {});
     const prompt = page.getByTestId('ui-control-request');
     await expect(prompt).toBeVisible({ timeout: 20_000 });
     await expect(prompt).toContainText('wants to drive Otto');
     await prompt.getByRole('button', { name: 'Deny', exact: true }).click();
     await expect(prompt).toHaveCount(0);
+    const first = await pending;
+    expect(first.isError).toBe(true);
+    expect(first.text).toContain('pending_grant');
     // Nothing was granted, the agent is still out, and nothing opened.
     const got = await ctx.get(`${base}/api/v1/sessions/${other.id}`);
     const meta = ((await got.json()) as { meta?: Record<string, any> }).meta ?? {};
@@ -598,6 +619,124 @@ test('Deny keeps the agent out: pending_grant, no grant stored, the prompt goes 
     mcp.kill();
     await ctx.dispose().catch(() => {});
   }
+});
+
+test('Code Mode drives the visible database pane only between Allow and Stop', async ({ page }) => {
+  test.setTimeout(150_000);
+  const { ctx, base } = await apiCtx();
+  const seen: SeenQuery[] = [];
+  await mockDbRoutes(page, connId);
+  await engineOverride(page, seen);
+  await taskTheme(page);
+  // Capture the control itself, leaving the test shell and its setup out.
+  const capture = async (control: Locator, name: string) => {
+    if (process.env.OTTO_TASK_SCREENSHOTS) {
+      await control.screenshot({ path: test.info().outputPath(name + '.png'), animations: 'disabled' });
+    }
+  };
+  const ask = 'otto_ui_request_control';
+  const { repoId } = await seedGitRepo(ctx, base, ws);
+  for (const allow of [false, true]) {
+    const user = await postJson<{ id: string }>(ctx, `${base}/api/v1/workspaces/${ws}/sessions`, {
+      kind: 'agent', provider: 'shell', cwd: root, title: allow ? 'Code Mode helper' : 'Declined helper',
+      meta: { client_id: CLIENT_ID },
+    });
+    const token = await readSessionToken(ctx, base, user.id);
+    const mcp = await startMcp(user.id, token, true);
+    const uiList = async () => {
+      const found = await mcp.call('otto_search', { groups: ['ui'], limit: 50 });
+      expect(found.isError, found.text).toBe(false);
+      return dig(found.json, 'tools')!;
+    };
+    const search = async (query: string) => {
+      const result = await mcp.call('otto_search', { query, schemas: true });
+      expect(result.isError, result.text).toBe(false);
+      return dig(result.json, 'tools')!.tools.map((t: { name: string }) => t.name);
+    };
+    const run = (code: string) => mcp.call('otto_execute', { code });
+    const open = 'return call("otto_ui_open",{module:"connections",route:"database",placement:"side"});';
+    try {
+      await page.goto(`/#/agents/${user.id}`);
+      await expect(page.locator('.shell')).toBeVisible({ timeout: 30_000 });
+      const listed = await mcp.request('tools/list');
+      expect((listed.result as { tools: {name: string}[] }).tools.map(t => t.name)).toEqual(['otto_search', 'otto_execute']);
+      const before = await uiList();
+      expect(before.total).toBe(1);
+      expect(before.tools[0].name).toBe(ask);
+      expect((await search('open the pull request screen'))[0]).toBe(ask);
+      expect((await search('open the database explorer'))[0]).toBe(ask);
+      expect((await run(open)).isError).toBe(true);
+      await expect(pane(page)).toHaveCount(0);
+      const attempted = await ctx.post(`${base}/api/v1/sessions/${user.id}/ui-control`, {
+        data: { enabled: true }, headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(attempted.status()).toBe(403);
+      const first = firstUngranted(mcp, 'otto_execute', { code: `return call("${ask}",{});` });
+      const prompt = page.getByTestId('ui-control-request');
+      await expect(prompt).toBeVisible({ timeout: 20_000 });
+      if (allow) await capture(prompt, 'ui-grant');
+      await prompt.getByRole('button', { name: allow ? 'Allow for this session' : 'Deny', exact: true }).click();
+      await expect(prompt).toHaveCount(0);
+      const reply = await first;
+      if (!allow) {
+        expect(reply.isError, reply.text).toBe(true);
+        expect((await uiList()).total).toBe(1);
+        expect((await run(open)).isError).toBe(true);
+        await expect(pane(page)).toHaveCount(0);
+        continue;
+      }
+      await expect.poll(async () => (await uiList()).total).toBeGreaterThan(1);
+      expect((await search('open the pull request screen'))[0]).toBe('otto_ui_git_tab');
+      expect((await search('add a query tab in Database Explorer'))[0]).toBe('otto_ui_db_new_tab');
+      const pr = await run(`return call("otto_ui_git_tab",{repo_id:"${repoId}",tab:"prs"});`);
+      expect(pr.isError, pr.text).toBe(false);
+      expect(dig(pr.json, 'tab')?.tab).toBe('prs');
+      await expect(pane(page)).toHaveAttribute('data-module', 'git');
+      await expect(frame(page).getByRole('tab', { name: 'Pull requests', exact: true })).toHaveAttribute('aria-selected', 'true');
+      await capture(pane(page), 'ui-pr');
+      const launched = await run(open);
+      expect(launched.isError, launched.text).toBe(false);
+      expect(dig(launched.json, 'ui_visible')?.ui_visible).toBe(true);
+      await expect(pane(page)).toHaveAttribute('data-module', 'connections');
+      await expect(frame(page).getByTestId('page-header')).toContainText('Connections', { timeout: 20_000 });
+      const grid = await run(`let t = call("otto_ui_db_new_tab",{connection_id:"${CONN_NAME}",statement:"SELECT * FROM orders"});
+        return call("otto_ui_db_run_query",{tab_id:t.tab_id,row_limit:100});`);
+      expect(grid.isError, grid.text).toBe(false);
+      expect(dig(grid.json, 'completed')?.completed).toEqual(['otto_ui_db_new_tab', 'otto_ui_db_run_query']);
+      expect(dig(grid.json, 'rows')?.rows).toHaveLength(100);
+      await expect(frame(page).locator('.grid')).toContainText('eu-west');
+      expect(seen.some(q => q.read_only && q.statement.includes('orders'))).toBe(true);
+      expect(seen.every(q => q.read_only && !q.confirm_write)).toBe(true);
+      const bar = frame(page).getByTestId('agent-driving-bar');
+      await expect(bar).toContainText('Code Mode helper');
+      await capture(pane(page), 'ui-driving');
+      // Permission to drive the UI never doubles as a database write grant.
+      const write = run(`return call("otto_ui_db_run_query",{connection_id:"${CONN_NAME}",statement:"UPDATE orders SET status = 'refunded' WHERE id = 1"});`);
+      const dialog = frame(page).getByRole('dialog');
+      await expect(dialog).toContainText('Code Mode helper');
+      await expect(dialog).toContainText(CONN_NAME);
+      await capture(pane(page), 'ui-confirm');
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      const cancelled = await write;
+      expect(cancelled.isError, cancelled.text).toBe(true);
+      expect(cancelled.text).toContain('cancelled_by_user');
+      const attemptedWrites = seen.filter(q => /^update/i.test(q.statement));
+      expect(attemptedWrites).toHaveLength(1);
+      expect(attemptedWrites[0]!.read_only).toBe(true);
+      await bar.getByTestId('agent-driving-stop').click();
+      await expect.poll(async () => (await uiList()).total).toBe(1);
+      expect((await uiList()).tools[0].name).toBe(ask);
+      const revoked = await run(open);
+      expect(revoked.isError).toBe(true);
+      expect(dig(revoked.json, 'completed')?.completed).toEqual([]);
+      await expect(bar).toHaveCount(0);
+      await expect(prompt).toHaveCount(0);
+    } finally {
+      mcp.kill();
+      await ctx.post(`${base}/api/v1/sessions/${user.id}/kill`);
+    }
+  }
+  await ctx.dispose();
 });
 
 test('with no Otto window open, reads fall back headless and UI-only commands refuse', async () => {
@@ -655,6 +794,23 @@ test('with no Otto window open, reads fall back headless and UI-only commands re
         expect(got.isError, `headless redis: ${got.text}`).toBeFalsy();
         expect(dig(got.json, 'ui_visible')?.ui_visible).toBe(false);
         expect(got.text).toContain('hello from redis');
+        // Repeat against Code Mode using the same session and actual Redis.
+        const code = await startMcp(sessionId, sessionToken, true);
+        try {
+          const redisCall = (statement: string) => code.call('otto_execute', {
+            code: `return call("otto_ui_db_run_query",{connection_id:"${REDIS_NAME}",statement:"${statement}"});`,
+          });
+          const read = await redisCall('GET agent:greeting');
+          expect(read.isError, read.text).toBe(false);
+          expect(read.text).toContain('hello from redis');
+          expect(dig(read.json, 'ui_visible')?.ui_visible).toBe(false);
+          expect((await redisCall('SET agent:greeting modified')).isError).toBe(true);
+          expect(execFileSync(REDIS_CLI, ['-p', String(redis.port), 'GET', 'agent:greeting']).toString().trim()).toBe('hello from redis');
+          test.info().annotations.push({ type: 'v2-redis', description: 'Read verified and write refused' });
+          if (process.env.OTTO_TASK_SCREENSHOTS) console.log('Code Mode · throwaway Redis read verified and write refused');
+        } finally {
+          code.kill();
+        }
         // Headless is read-only: a write is refused outright (no human there).
         const set = await mcp.call('otto_ui_db_run_query', { connection_id: REDIS_NAME, statement: 'SET agent:greeting x' });
         expect(set.isError).toBe(true);

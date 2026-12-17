@@ -1,0 +1,4793 @@
+{
+  "default_http": {
+    "tools": 236,
+    "bytes": 121595,
+    "sha256": "38a16ea3470afc0cc76295e1c86104a9d4e2c06c1e1913bd910cc45234015b63",
+    "o200k_base": 28415,
+    "cl100k_base": 28063
+  },
+  "default_session": {
+    "tools": 172,
+    "bytes": 73631,
+    "sha256": "390de1dcf88eb2f5f5c6d687d8d1c075f5736980803f077eff656f0a8376ff4c",
+    "o200k_base": 17477,
+    "cl100k_base": 17059
+  },
+  "default_external": {
+    "tools": 236,
+    "bytes": 121595,
+    "sha256": "38a16ea3470afc0cc76295e1c86104a9d4e2c06c1e1913bd910cc45234015b63",
+    "o200k_base": 28415,
+    "cl100k_base": 28063
+  },
+  "default_v2": {
+    "tools": 2,
+    "bytes": 1350,
+    "sha256": "cfe0dd66a510485f188e54888b06bd7cb41bd8eaf94d5246429dd481f37f0b0f",
+    "o200k_base": 328,
+    "cl100k_base": 319
+  },
+  "default_session_search": {
+    "verified": 154,
+    "hidden": [
+      "aws_athena_query",
+      "aws_logs_insights",
+      "aws_sqs_peek",
+      "aws_sqs_send",
+      "k8s_action",
+      "k8s_pod_http",
+      "otto_api_execute",
+      "otto_api_run_automation",
+      "otto_api_upsert_request",
+      "otto_close_session",
+      "otto_comment_pr",
+      "otto_db_query",
+      "otto_open_session",
+      "otto_send_message",
+      "otto_vault_delete",
+      "otto_vault_rename",
+      "otto_vault_write",
+      "otto_vault_write_file"
+    ]
+  },
+  "default_session_examples": {
+    "requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database"
+    ],
+    "top_three": [
+      [
+        "otto_get_pr",
+        "otto_routine_create",
+        "canvas_create_scene"
+      ],
+      [
+        "otto_list_issue_projects",
+        "otto_list_issue_types",
+        "otto_product_story"
+      ],
+      [
+        "otto_list_connections",
+        "aws_athena_get_query",
+        "aws_logs_get_insights"
+      ]
+    ],
+    "together": [
+      "otto_get_pr",
+      "otto_list_issue_projects",
+      "otto_list_connections"
+    ]
+  },
+  "default_external_examples": {
+    "requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database"
+    ],
+    "top_three": [
+      [
+        "otto.get_pr",
+        "otto.routine_create",
+        "otto.get_pr_checks"
+      ],
+      [
+        "otto.list_issue_projects",
+        "otto.list_issue_types",
+        "otto.get_product_story"
+      ],
+      [
+        "otto.list_connections",
+        "otto.aws_athena_get_query",
+        "otto.aws_logs_get_insights"
+      ]
+    ],
+    "together": [
+      "otto.get_pr",
+      "otto.list_issue_projects",
+      "otto.list_connections"
+    ]
+  },
+  "all_http": {
+    "tools": 342,
+    "bytes": 184833,
+    "sha256": "4014f780b7244c9d73d489dfbbf3c73290d133bd9df2cb802cf90732fcc5b4f0",
+    "o200k_base": 43545,
+    "cl100k_base": 42614
+  },
+  "all_session": {
+    "tools": 260,
+    "bytes": 125371,
+    "sha256": "f45d00eb281854bc77e659d85b3ee3950541b9a27112e4786b293d0ee88d782e",
+    "o200k_base": 29873,
+    "cl100k_base": 28969
+  },
+  "all_external": {
+    "tools": 342,
+    "bytes": 184833,
+    "sha256": "4014f780b7244c9d73d489dfbbf3c73290d133bd9df2cb802cf90732fcc5b4f0",
+    "o200k_base": 43545,
+    "cl100k_base": 42614
+  },
+  "all_v2": {
+    "tools": 2,
+    "bytes": 1350,
+    "sha256": "cfe0dd66a510485f188e54888b06bd7cb41bd8eaf94d5246429dd481f37f0b0f",
+    "o200k_base": 328,
+    "cl100k_base": 319
+  },
+  "client_declarations": {
+    "tools": 258,
+    "bytes": 132290,
+    "sha256": "4cadb84d8e038c03fc8515e605435a2ac24c3c38fe1b6b9a132f4cc109a0fd7d",
+    "o200k_base": 36137,
+    "cl100k_base": 35878
+  },
+  "matched_session_schemas": {
+    "tools": 258,
+    "bytes": 124344,
+    "sha256": "6a817ceaa3e6d1c344be633b9704e2f81a76d75b0595bf1787225e2732cc3572",
+    "o200k_base": 29644,
+    "cl100k_base": 28749
+  },
+  "absent_from_client": [
+    "otto_security_review_status",
+    "otto_update_workflow"
+  ],
+  "all_session_search": {
+    "verified": 260,
+    "hidden": []
+  },
+  "all_session_examples": {
+    "requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database"
+    ],
+    "top_three": [
+      [
+        "otto_create_pr",
+        "otto_comment_pr",
+        "otto_create_issue"
+      ],
+      [
+        "otto_create_issue",
+        "otto_list_issue_projects",
+        "otto_list_issue_types"
+      ],
+      [
+        "otto_db_query",
+        "otto_list_connections",
+        "otto_query_db"
+      ]
+    ],
+    "together": [
+      "otto_create_pr",
+      "otto_create_issue",
+      "otto_db_query"
+    ]
+  },
+  "all_external_examples": {
+    "requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database"
+    ],
+    "top_three": [
+      [
+        "otto.create_pr",
+        "otto.comment_pr",
+        "otto.create_issue"
+      ],
+      [
+        "otto.create_issue",
+        "otto.list_issue_projects",
+        "otto.list_issue_types"
+      ],
+      [
+        "otto.query_db_readonly",
+        "otto.list_connections",
+        "otto.query_db"
+      ]
+    ],
+    "together": [
+      "otto.create_pr",
+      "otto.create_issue",
+      "otto.query_db_readonly"
+    ]
+  },
+  "schemas_verified": 342,
+  "outward_sweep": {
+    "exact_verified": 342,
+    "tested": 342,
+    "top_1": 339,
+    "top_10": 342,
+    "top_50": 342,
+    "misses": [],
+    "rank_counts": {
+      "1": 339,
+      "2": 2,
+      "3": 1
+    }
+  },
+  "search": {
+    "gti stats": {
+      "expected": "otto.git_status",
+      "rank": 1,
+      "total": 30
+    },
+    "jira ticket": {
+      "expected": "otto.search_issues",
+      "rank": 8,
+      "total": 14
+    },
+    "kubernets logs": {
+      "expected": "otto.k8s_logs",
+      "rank": 1,
+      "total": 14
+    },
+    "list wrkspaces": {
+      "expected": "otto.list_workspaces",
+      "rank": 1,
+      "total": 80
+    },
+    "pr diff": {
+      "expected": "otto.get_pr_diff",
+      "rank": 1,
+      "total": 15
+    },
+    "lstwrksps": {
+      "expected": "otto.list_workspaces",
+      "rank": 1,
+      "total": 1
+    },
+    "create isuse": {
+      "expected": "otto.create_issue",
+      "rank": 1,
+      "total": 33
+    },
+    "confluenc page": {
+      "expected": "otto.get_confluence_page",
+      "rank": 10,
+      "total": 15
+    },
+    "kafka topics": {
+      "expected": "otto.list_broker_topics",
+      "rank": 1,
+      "total": 13
+    },
+    "repo_id": {
+      "expected": "otto.git_status",
+      "rank": 2,
+      "total": 30
+    }
+  },
+  "http_chain": {
+    "decision": "allowed",
+    "executed": true,
+    "completed": [
+      "otto.list_workspaces",
+      "otto.list_repos"
+    ],
+    "content": {
+      "name": "Proof",
+      "repos": 0
+    }
+  },
+  "external_chain": {
+    "decision": "allowed",
+    "executed": true,
+    "completed": [
+      "otto.list_workspaces",
+      "otto.list_repos"
+    ],
+    "content": {
+      "name": "Proof",
+      "repos": 0
+    }
+  },
+  "extra_exchange_tokens": {
+    "v1": {
+      "o200k_base": 341,
+      "cl100k_base": 336
+    },
+    "v2": {
+      "o200k_base": 543,
+      "cl100k_base": 535
+    },
+    "v2_known_names": {
+      "o200k_base": 168,
+      "cl100k_base": 164
+    }
+  },
+  "http_timing_ms": {
+    "list_v1": [
+      8.973,
+      9.418,
+      8.94,
+      8.96,
+      8.984,
+      8.826,
+      9.033,
+      9.106,
+      8.895,
+      8.989,
+      9.021,
+      9.085,
+      9.01,
+      11.77,
+      9.055,
+      9.065,
+      9.513,
+      9.424,
+      8.93,
+      9.203,
+      9.128,
+      8.848,
+      9.023,
+      8.622,
+      9.016
+    ],
+    "list_v2": [
+      0.846,
+      0.576,
+      0.772,
+      0.781,
+      0.662,
+      0.862,
+      0.553,
+      0.953,
+      0.749,
+      0.723,
+      0.618,
+      0.568,
+      0.674,
+      0.936,
+      0.675,
+      0.805,
+      0.569,
+      0.695,
+      0.715,
+      0.82,
+      0.779,
+      0.564,
+      0.722,
+      0.78,
+      0.786
+    ],
+    "v1": [
+      2.931,
+      2.438,
+      3.33,
+      2.842,
+      2.634,
+      2.937,
+      2.969,
+      2.884,
+      3.001,
+      2.767,
+      3.137,
+      2.654,
+      3.365,
+      3.632,
+      2.676,
+      2.55,
+      2.546,
+      3.264,
+      2.846,
+      3.075,
+      2.986,
+      3.031,
+      3.068,
+      2.848,
+      2.581
+    ],
+    "discovery": [
+      6.308,
+      6.274,
+      6.35,
+      6.357,
+      6.997,
+      6.526,
+      6.025,
+      6.235,
+      6.568,
+      6.318,
+      6.837,
+      6.221,
+      6.516,
+      6.444,
+      6.918,
+      6.221,
+      6.362,
+      6.43,
+      7.655,
+      6.302,
+      5.926,
+      6.429,
+      7.084,
+      6.467,
+      6.278
+    ],
+    "known": [
+      3.804,
+      4.012,
+      4.122,
+      4.783,
+      3.946,
+      3.829,
+      3.971,
+      3.745,
+      3.997,
+      4.99,
+      3.975,
+      3.871,
+      3.675,
+      4.162,
+      4.131,
+      4.391,
+      4.477,
+      4.267,
+      4.129,
+      4.073,
+      3.761,
+      3.763,
+      4.095,
+      3.891,
+      4.188
+    ]
+  },
+  "session_read": [
+    "otto_list_workspaces"
+  ],
+  "managed_spawn": {
+    "examples": {
+      "pull_request": {
+        "name": "otto_create_pr",
+        "approval": "otto.create_pr",
+        "same_session": true,
+        "decision": "denied",
+        "completed": []
+      },
+      "jira_without_account_refused": true,
+      "jira": {
+        "name": "otto_create_issue",
+        "approval": "otto.create_issue",
+        "same_session": true,
+        "decision": "denied",
+        "completed": []
+      },
+      "jira_loopback": {
+        "after_deny_posts": 0,
+        "after_approval_posts": 1,
+        "project": "BLUE42",
+        "issue_type": "Story",
+        "read_back": [
+          "BLUE42-7"
+        ],
+        "verified": true
+      },
+      "database": {
+        "name": "otto_db_query",
+        "connection_label": "AWS STG",
+        "engine": "Redis on loopback",
+        "read": "read verified",
+        "write_refused": true,
+        "unchanged": true
+      }
+    },
+    "ui_schemas": 100,
+    "managed_expanded": 1216,
+    "combined_requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database",
+      "open the pull request screen"
+    ],
+    "combined_matches": [
+      "otto_create_pr",
+      "otto_create_issue",
+      "otto_db_query",
+      "otto_ui_git_tab"
+    ],
+    "managed_rest_read": "otto.rest_get_design_projects",
+    "rest_disabled_refused": true,
+    "ui_request_before_and_after": "otto_ui_request_control",
+    "ui_revoked_call_blocked": true,
+    "classic_granted": {
+      "tools": 359,
+      "bytes": 192423,
+      "sha256": "c78d0d814d7d66ab11ce9c503f689aae607d589f7400fcfa6cde1fa7e44f14c5",
+      "o200k_base": 45441,
+      "cl100k_base": 44525
+    },
+    "code_granted": {
+      "tools": 2,
+      "bytes": 1350,
+      "sha256": "cfe0dd66a510485f188e54888b06bd7cb41bd8eaf94d5246429dd481f37f0b0f",
+      "o200k_base": 328,
+      "cl100k_base": 319
+    },
+    "switches": 17,
+    "disabled_refused": true,
+    "requires_approval": "canvas_create_scene",
+    "scenes_before": 0,
+    "scenes_after": 1,
+    "code_tools": 2,
+    "classic_tools": 260,
+    "existing_code_session_unchanged": true,
+    "native_read": true
+  },
+  "granted_session": {
+    "tools": 359,
+    "bytes": 192423,
+    "sha256": "c78d0d814d7d66ab11ce9c503f689aae607d589f7400fcfa6cde1fa7e44f14c5",
+    "o200k_base": 45441,
+    "cl100k_base": 44525
+  },
+  "unbound_ui_refused": true,
+  "forwarding": {
+    "operation": "otto.rest_patch_workflows_by_id",
+    "approved_rename": true,
+    "approved_graph_edit": "403",
+    "unchanged_after_refusal": true,
+    "human_control": "accepted"
+  },
+  "excluded_probes": {
+    "credentials": 8,
+    "person": 28,
+    "non-json": 15,
+    "root-write": 7
+  },
+  "rest_sweep": {
+    "exact_verified": 857,
+    "tested": 857,
+    "top_1": 845,
+    "top_10": 857,
+    "top_50": 857,
+    "misses": [],
+    "rank_counts": {
+      "1": 845,
+      "2": 12
+    }
+  },
+  "search_pools": {
+    "session_plus": 1117,
+    "external": 342,
+    "expanded": 1199,
+    "session": 260,
+    "ui_granted_session": 359
+  },
+  "rest_inventory": {
+    "verified": 857,
+    "contract_hints": 815,
+    "methods": {
+      "DELETE": 54,
+      "GET": 409,
+      "PATCH": 32,
+      "POST": 340,
+      "PUT": 22
+    }
+  },
+  "ui_false_positives": {
+    "session_validation": {
+      "tested": 259,
+      "control_first": 10
+    },
+    "session_plus_validation": {
+      "tested": 259,
+      "control_first": 10
+    }
+  },
+  "requests": {
+    "external_task": {
+      "tested": 342,
+      "top_1": 303,
+      "top_3": 339,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_task": {
+      "tested": 260,
+      "top_1": 182,
+      "top_3": 249,
+      "top_10": 259,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_task": {
+      "tested": 342,
+      "top_1": 252,
+      "top_3": 326,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_paraphrase": {
+      "tested": 342,
+      "top_1": 253,
+      "top_3": 322,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_paraphrase": {
+      "tested": 260,
+      "top_1": 143,
+      "top_3": 214,
+      "top_10": 256,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_paraphrase": {
+      "tested": 342,
+      "top_1": 204,
+      "top_3": 291,
+      "top_10": 340,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_unseen": {
+      "tested": 342,
+      "top_1": 250,
+      "top_3": 323,
+      "top_10": 341,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_unseen": {
+      "tested": 260,
+      "top_1": 136,
+      "top_3": 212,
+      "top_10": 257,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_unseen": {
+      "tested": 342,
+      "top_1": 208,
+      "top_3": 295,
+      "top_10": 340,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_holdout": {
+      "tested": 342,
+      "top_1": 245,
+      "top_3": 311,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_holdout": {
+      "tested": 260,
+      "top_1": 144,
+      "top_3": 209,
+      "top_10": 259,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_holdout": {
+      "tested": 342,
+      "top_1": 203,
+      "top_3": 280,
+      "top_10": 341,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_validation": {
+      "tested": 342,
+      "top_1": 216,
+      "top_3": 287,
+      "top_10": 328,
+      "top_50": 335,
+      "empty": 0
+    },
+    "session_plus_validation": {
+      "tested": 260,
+      "top_1": 120,
+      "top_3": 192,
+      "top_10": 241,
+      "top_50": 254,
+      "empty": 0
+    },
+    "expanded_validation": {
+      "tested": 342,
+      "top_1": 174,
+      "top_3": 259,
+      "top_10": 312,
+      "top_50": 333,
+      "empty": 0
+    },
+    "external_typo": {
+      "tested": 342,
+      "top_1": 302,
+      "top_3": 339,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_typo": {
+      "tested": 260,
+      "top_1": 180,
+      "top_3": 250,
+      "top_10": 259,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_typo": {
+      "tested": 342,
+      "top_1": 248,
+      "top_3": 327,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_context": {
+      "tested": 342,
+      "top_1": 289,
+      "top_3": 333,
+      "top_10": 340,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_context": {
+      "tested": 260,
+      "top_1": 168,
+      "top_3": 235,
+      "top_10": 257,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_context": {
+      "tested": 342,
+      "top_1": 241,
+      "top_3": 311,
+      "top_10": 339,
+      "top_50": 341,
+      "empty": 0
+    },
+    "routes_unseen": {
+      "tested": 857,
+      "top_1": 492,
+      "top_3": 705,
+      "top_10": 820,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_unseen_filtered": {
+      "tested": 857,
+      "top_1": 588,
+      "top_3": 749,
+      "top_10": 842,
+      "top_50": 857,
+      "empty": 0
+    },
+    "session_routes_unseen": {
+      "tested": 857,
+      "top_1": 475,
+      "top_3": 706,
+      "top_10": 821,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_holdout": {
+      "tested": 857,
+      "top_1": 500,
+      "top_3": 689,
+      "top_10": 828,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_holdout_filtered": {
+      "tested": 857,
+      "top_1": 576,
+      "top_3": 744,
+      "top_10": 846,
+      "top_50": 857,
+      "empty": 0
+    },
+    "session_routes_holdout": {
+      "tested": 857,
+      "top_1": 486,
+      "top_3": 691,
+      "top_10": 830,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_validation": {
+      "tested": 857,
+      "top_1": 453,
+      "top_3": 638,
+      "top_10": 759,
+      "top_50": 833,
+      "empty": 0
+    },
+    "routes_validation_filtered": {
+      "tested": 857,
+      "top_1": 529,
+      "top_3": 687,
+      "top_10": 788,
+      "top_50": 849,
+      "empty": 0
+    },
+    "session_routes_validation": {
+      "tested": 857,
+      "top_1": 439,
+      "top_3": 639,
+      "top_10": 761,
+      "top_50": 836,
+      "empty": 0
+    },
+    "routes_task": {
+      "tested": 857,
+      "top_1": 843,
+      "top_3": 852,
+      "top_10": 856,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_paraphrase": {
+      "tested": 857,
+      "top_1": 547,
+      "top_3": 748,
+      "top_10": 837,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_filtered": {
+      "tested": 857,
+      "top_1": 651,
+      "top_3": 795,
+      "top_10": 852,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_natural_typo": {
+      "tested": 857,
+      "top_1": 516,
+      "top_3": 714,
+      "top_10": 814,
+      "top_50": 851,
+      "empty": 0
+    },
+    "routes_natural_context": {
+      "tested": 857,
+      "top_1": 500,
+      "top_3": 709,
+      "top_10": 825,
+      "top_50": 855,
+      "empty": 0
+    },
+    "session_routes": {
+      "tested": 857,
+      "top_1": 535,
+      "top_3": 748,
+      "top_10": 837,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_typo": {
+      "tested": 857,
+      "top_1": 838,
+      "top_3": 852,
+      "top_10": 856,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_context": {
+      "tested": 857,
+      "top_1": 770,
+      "top_3": 847,
+      "top_10": 855,
+      "top_50": 857,
+      "empty": 0
+    },
+    "session_task": {
+      "tested": 260,
+      "top_1": 233,
+      "top_3": 257,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_paraphrase": {
+      "tested": 260,
+      "top_1": 194,
+      "top_3": 242,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_unseen": {
+      "tested": 260,
+      "top_1": 184,
+      "top_3": 241,
+      "top_10": 259,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_holdout": {
+      "tested": 260,
+      "top_1": 186,
+      "top_3": 235,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_validation": {
+      "tested": 260,
+      "top_1": 161,
+      "top_3": 221,
+      "top_10": 251,
+      "top_50": 256,
+      "empty": 0
+    },
+    "session_typo": {
+      "tested": 260,
+      "top_1": 233,
+      "top_3": 257,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_context": {
+      "tested": 260,
+      "top_1": 217,
+      "top_3": 252,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "ui_consent": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_implicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_explicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout_implicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout_explicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_validation_implicit": {
+      "tested": 100,
+      "top_1": 92,
+      "top_3": 92,
+      "top_10": 92,
+      "top_50": 92,
+      "empty": 0
+    },
+    "ui_validation_explicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_task": {
+      "tested": 100,
+      "top_1": 84,
+      "top_3": 97,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_typo": {
+      "tested": 100,
+      "top_1": 83,
+      "top_3": 97,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_paraphrase": {
+      "tested": 100,
+      "top_1": 70,
+      "top_3": 95,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_unseen": {
+      "tested": 100,
+      "top_1": 81,
+      "top_3": 98,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout": {
+      "tested": 100,
+      "top_1": 73,
+      "top_3": 90,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_validation": {
+      "tested": 100,
+      "top_1": 68,
+      "top_3": 86,
+      "top_10": 99,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_plus": {
+      "tested": 100,
+      "top_1": 69,
+      "top_3": 88,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_filtered": {
+      "tested": 100,
+      "top_1": 73,
+      "top_3": 95,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_unseen_plus": {
+      "tested": 100,
+      "top_1": 81,
+      "top_3": 98,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_unseen_filtered": {
+      "tested": 100,
+      "top_1": 81,
+      "top_3": 98,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout_plus": {
+      "tested": 100,
+      "top_1": 72,
+      "top_3": 87,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout_filtered": {
+      "tested": 100,
+      "top_1": 73,
+      "top_3": 90,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_validation_plus": {
+      "tested": 100,
+      "top_1": 64,
+      "top_3": 84,
+      "top_10": 93,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_validation_filtered": {
+      "tested": 100,
+      "top_1": 74,
+      "top_3": 92,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "switch_all": {
+      "tested": 1216,
+      "top_1": 632,
+      "top_3": 907,
+      "top_10": 1085,
+      "top_50": 1182,
+      "empty": 0
+    },
+    "switch_builtins": {
+      "tested": 342,
+      "top_1": 216,
+      "top_3": 287,
+      "top_10": 328,
+      "top_50": 335,
+      "empty": 0
+    },
+    "switch_rest": {
+      "tested": 857,
+      "top_1": 529,
+      "top_3": 687,
+      "top_10": 788,
+      "top_50": 849,
+      "empty": 0
+    },
+    "switch_native": {
+      "tested": 17,
+      "top_1": 9,
+      "top_3": 17,
+      "top_10": 17,
+      "top_50": 17,
+      "empty": 0
+    },
+    "switch_ui": {
+      "tested": 100,
+      "top_1": 74,
+      "top_3": 92,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "example_before_pr": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 14,
+      "top_10": 14,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_before_pr_multi": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_before_jira": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_before_jira_multi": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_before_db": {
+      "tested": 15,
+      "top_1": 10,
+      "top_3": 11,
+      "top_10": 14,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_before_db_multi": {
+      "tested": 15,
+      "top_1": 10,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_before_screen": {
+      "tested": 15,
+      "top_1": 13,
+      "top_3": 13,
+      "top_10": 13,
+      "top_50": 13,
+      "empty": 0
+    },
+    "example_before_screen_multi": {
+      "tested": 15,
+      "top_1": 13,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_pr": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 13,
+      "top_10": 14,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_after_pr_multi": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_jira": {
+      "tested": 15,
+      "top_1": 9,
+      "top_3": 14,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_jira_multi": {
+      "tested": 15,
+      "top_1": 9,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_db": {
+      "tested": 15,
+      "top_1": 7,
+      "top_3": 10,
+      "top_10": 12,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_after_db_multi": {
+      "tested": 15,
+      "top_1": 7,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_screen": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 13,
+      "top_10": 13,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_after_screen_multi": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    }
+  },
+  "rest_checks": [
+    "off by default",
+    "wildcard excluded",
+    "pinned excluded",
+    "read only",
+    "profile",
+    "v1 refusal",
+    "read requires approval",
+    "revocation",
+    "fixed v2 size",
+    "approved calls keep agent identity"
+  ],
+  "off_state": {
+    "catalog": [
+      "otto.list_workspaces"
+    ],
+    "execution": "denied"
+  },
+  "denials": [
+    "token",
+    "profile",
+    "direct call",
+    "host access",
+    "recursive execution",
+    "disabled tool",
+    "master off"
+  ],
+  "audit": [
+    [
+      "otto.list_workspaces",
+      "denied"
+    ],
+    [
+      "otto.rest_get_design_projects",
+      "pending_approval"
+    ],
+    [
+      "otto.rest_patch_workflows_by_id",
+      "approved"
+    ],
+    [
+      "otto.rest_patch_workflows_by_id",
+      "pending_approval"
+    ],
+    [
+      "otto.rest_patch_workflows_by_id",
+      "approved"
+    ],
+    [
+      "otto.rest_patch_workflows_by_id",
+      "pending_approval"
+    ],
+    [
+      "otto.rest_get_design_projects",
+      "denied"
+    ],
+    [
+      "otto.ui_state",
+      "allowed"
+    ],
+    [
+      "otto.create_issue",
+      "approved"
+    ],
+    [
+      "otto.create_issue",
+      "denied"
+    ],
+    [
+      "otto.create_issue",
+      "error"
+    ],
+    [
+      "otto.create_pr",
+      "denied"
+    ],
+    [
+      "otto.rest_get_design_projects",
+      "approved"
+    ],
+    [
+      "canvas_create_scene",
+      "approved"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ]
+  ],
+  "eligible_rest": 857,
+  "baseline_matches": 6,
+  "tiktoken": "0.14.0",
+  "standalone_schema_and_declaration": {
+    "aws_athena_get_query": {
+      "o200k_base": [
+        172,
+        185
+      ],
+      "cl100k_base": [
+        165,
+        182
+      ]
+    },
+    "aws_athena_list_tables": {
+      "o200k_base": [
+        106,
+        123
+      ],
+      "cl100k_base": [
+        104,
+        124
+      ]
+    },
+    "aws_athena_query": {
+      "o200k_base": [
+        198,
+        224
+      ],
+      "cl100k_base": [
+        195,
+        224
+      ]
+    },
+    "aws_ec2_list_instances": {
+      "o200k_base": [
+        152,
+        171
+      ],
+      "cl100k_base": [
+        148,
+        170
+      ]
+    },
+    "aws_eks_list_clusters": {
+      "o200k_base": [
+        109,
+        134
+      ],
+      "cl100k_base": [
+        110,
+        136
+      ]
+    },
+    "aws_list_accounts": {
+      "o200k_base": [
+        87,
+        126
+      ],
+      "cl100k_base": [
+        86,
+        126
+      ]
+    },
+    "aws_logs_filter": {
+      "o200k_base": [
+        222,
+        222
+      ],
+      "cl100k_base": [
+        214,
+        222
+      ]
+    },
+    "aws_logs_get_insights": {
+      "o200k_base": [
+        138,
+        157
+      ],
+      "cl100k_base": [
+        135,
+        156
+      ]
+    },
+    "aws_logs_insights": {
+      "o200k_base": [
+        189,
+        185
+      ],
+      "cl100k_base": [
+        184,
+        185
+      ]
+    },
+    "aws_logs_list_groups": {
+      "o200k_base": [
+        161,
+        175
+      ],
+      "cl100k_base": [
+        157,
+        175
+      ]
+    },
+    "aws_s3_list_buckets": {
+      "o200k_base": [
+        104,
+        136
+      ],
+      "cl100k_base": [
+        102,
+        133
+      ]
+    },
+    "aws_s3_list_objects": {
+      "o200k_base": [
+        161,
+        171
+      ],
+      "cl100k_base": [
+        156,
+        171
+      ]
+    },
+    "aws_s3_preview": {
+      "o200k_base": [
+        141,
+        152
+      ],
+      "cl100k_base": [
+        137,
+        152
+      ]
+    },
+    "aws_sqs_list_queues": {
+      "o200k_base": [
+        93,
+        116
+      ],
+      "cl100k_base": [
+        90,
+        114
+      ]
+    },
+    "aws_sqs_peek": {
+      "o200k_base": [
+        113,
+        141
+      ],
+      "cl100k_base": [
+        110,
+        139
+      ]
+    },
+    "aws_sqs_send": {
+      "o200k_base": [
+        169,
+        178
+      ],
+      "cl100k_base": [
+        162,
+        178
+      ]
+    },
+    "browser_login": {
+      "o200k_base": [
+        101,
+        127
+      ],
+      "cl100k_base": [
+        101,
+        127
+      ]
+    },
+    "browser_marks": {
+      "o200k_base": [
+        88,
+        119
+      ],
+      "cl100k_base": [
+        89,
+        120
+      ]
+    },
+    "browser_navigate": {
+      "o200k_base": [
+        75,
+        102
+      ],
+      "cl100k_base": [
+        74,
+        101
+      ]
+    },
+    "browser_page": {
+      "o200k_base": [
+        72,
+        97
+      ],
+      "cl100k_base": [
+        71,
+        96
+      ]
+    },
+    "browser_query": {
+      "o200k_base": [
+        74,
+        95
+      ],
+      "cl100k_base": [
+        72,
+        94
+      ]
+    },
+    "browser_summarize": {
+      "o200k_base": [
+        65,
+        93
+      ],
+      "cl100k_base": [
+        64,
+        92
+      ]
+    },
+    "canvas_create_scene": {
+      "o200k_base": [
+        174,
+        203
+      ],
+      "cl100k_base": [
+        177,
+        206
+      ]
+    },
+    "canvas_get_scene": {
+      "o200k_base": [
+        99,
+        128
+      ],
+      "cl100k_base": [
+        100,
+        128
+      ]
+    },
+    "canvas_list_scenes": {
+      "o200k_base": [
+        80,
+        117
+      ],
+      "cl100k_base": [
+        80,
+        116
+      ]
+    },
+    "canvas_update_scene": {
+      "o200k_base": [
+        95,
+        122
+      ],
+      "cl100k_base": [
+        95,
+        121
+      ]
+    },
+    "design_get": {
+      "o200k_base": [
+        151,
+        179
+      ],
+      "cl100k_base": [
+        151,
+        179
+      ]
+    },
+    "design_links": {
+      "o200k_base": [
+        105,
+        134
+      ],
+      "cl100k_base": [
+        105,
+        133
+      ]
+    },
+    "design_list": {
+      "o200k_base": [
+        319,
+        351
+      ],
+      "cl100k_base": [
+        315,
+        350
+      ]
+    },
+    "design_search": {
+      "o200k_base": [
+        152,
+        177
+      ],
+      "cl100k_base": [
+        147,
+        176
+      ]
+    },
+    "k8s_action": {
+      "o200k_base": [
+        291,
+        302
+      ],
+      "cl100k_base": [
+        281,
+        297
+      ]
+    },
+    "k8s_describe": {
+      "o200k_base": [
+        149,
+        163
+      ],
+      "cl100k_base": [
+        145,
+        162
+      ]
+    },
+    "k8s_get_resources": {
+      "o200k_base": [
+        241,
+        255
+      ],
+      "cl100k_base": [
+        238,
+        256
+      ]
+    },
+    "k8s_health": {
+      "o200k_base": [
+        151,
+        175
+      ],
+      "cl100k_base": [
+        149,
+        174
+      ]
+    },
+    "k8s_list_clusters": {
+      "o200k_base": [
+        91,
+        132
+      ],
+      "cl100k_base": [
+        88,
+        130
+      ]
+    },
+    "k8s_logs": {
+      "o200k_base": [
+        201,
+        203
+      ],
+      "cl100k_base": [
+        193,
+        202
+      ]
+    },
+    "k8s_pod_actions_list": {
+      "o200k_base": [
+        148,
+        167
+      ],
+      "cl100k_base": [
+        143,
+        164
+      ]
+    },
+    "k8s_pod_http": {
+      "o200k_base": [
+        387,
+        374
+      ],
+      "cl100k_base": [
+        376,
+        373
+      ]
+    },
+    "k8s_top": {
+      "o200k_base": [
+        91,
+        115
+      ],
+      "cl100k_base": [
+        90,
+        115
+      ]
+    },
+    "otto_add_personal_agent_schedule": {
+      "o200k_base": [
+        163,
+        197
+      ],
+      "cl100k_base": [
+        156,
+        193
+      ]
+    },
+    "otto_answer_flow_question": {
+      "o200k_base": [
+        106,
+        132
+      ],
+      "cl100k_base": [
+        103,
+        131
+      ]
+    },
+    "otto_api_execute": {
+      "o200k_base": [
+        207,
+        234
+      ],
+      "cl100k_base": [
+        202,
+        232
+      ]
+    },
+    "otto_api_get_request": {
+      "o200k_base": [
+        101,
+        132
+      ],
+      "cl100k_base": [
+        100,
+        131
+      ]
+    },
+    "otto_api_history": {
+      "o200k_base": [
+        98,
+        115
+      ],
+      "cl100k_base": [
+        94,
+        115
+      ]
+    },
+    "otto_api_list": {
+      "o200k_base": [
+        92,
+        130
+      ],
+      "cl100k_base": [
+        90,
+        128
+      ]
+    },
+    "otto_api_run_automation": {
+      "o200k_base": [
+        77,
+        109
+      ],
+      "cl100k_base": [
+        76,
+        108
+      ]
+    },
+    "otto_api_upsert_request": {
+      "o200k_base": [
+        224,
+        264
+      ],
+      "cl100k_base": [
+        215,
+        263
+      ]
+    },
+    "otto_approve_improvement_edit": {
+      "o200k_base": [
+        60,
+        89
+      ],
+      "cl100k_base": [
+        62,
+        93
+      ]
+    },
+    "otto_argocd_action": {
+      "o200k_base": [
+        196,
+        211
+      ],
+      "cl100k_base": [
+        183,
+        210
+      ]
+    },
+    "otto_argocd_get_app": {
+      "o200k_base": [
+        95,
+        123
+      ],
+      "cl100k_base": [
+        91,
+        122
+      ]
+    },
+    "otto_argocd_list_apps": {
+      "o200k_base": [
+        70,
+        99
+      ],
+      "cl100k_base": [
+        68,
+        99
+      ]
+    },
+    "otto_ask_human_approval": {
+      "o200k_base": [
+        70,
+        92
+      ],
+      "cl100k_base": [
+        63,
+        86
+      ]
+    },
+    "otto_broadcast_message": {
+      "o200k_base": [
+        68,
+        90
+      ],
+      "cl100k_base": [
+        66,
+        89
+      ]
+    },
+    "otto_cancel_3d_job": {
+      "o200k_base": [
+        75,
+        109
+      ],
+      "cl100k_base": [
+        74,
+        108
+      ]
+    },
+    "otto_cancel_audio_job": {
+      "o200k_base": [
+        69,
+        100
+      ],
+      "cl100k_base": [
+        68,
+        99
+      ]
+    },
+    "otto_cancel_production": {
+      "o200k_base": [
+        68,
+        99
+      ],
+      "cl100k_base": [
+        66,
+        96
+      ]
+    },
+    "otto_cancel_workflow_run": {
+      "o200k_base": [
+        47,
+        75
+      ],
+      "cl100k_base": [
+        45,
+        73
+      ]
+    },
+    "otto_ci_environments": {
+      "o200k_base": [
+        89,
+        117
+      ],
+      "cl100k_base": [
+        87,
+        116
+      ]
+    },
+    "otto_close_session": {
+      "o200k_base": [
+        63,
+        81
+      ],
+      "cl100k_base": [
+        60,
+        81
+      ]
+    },
+    "otto_comment_confluence_page": {
+      "o200k_base": [
+        142,
+        172
+      ],
+      "cl100k_base": [
+        139,
+        171
+      ]
+    },
+    "otto_comment_issue": {
+      "o200k_base": [
+        110,
+        137
+      ],
+      "cl100k_base": [
+        108,
+        137
+      ]
+    },
+    "otto_comment_pr": {
+      "o200k_base": [
+        243,
+        270
+      ],
+      "cl100k_base": [
+        238,
+        269
+      ]
+    },
+    "otto_consume_broker_messages": {
+      "o200k_base": [
+        124,
+        151
+      ],
+      "cl100k_base": [
+        118,
+        149
+      ]
+    },
+    "otto_control_thread_flow": {
+      "o200k_base": [
+        137,
+        165
+      ],
+      "cl100k_base": [
+        132,
+        164
+      ]
+    },
+    "otto_control_workflow_run": {
+      "o200k_base": [
+        89,
+        116
+      ],
+      "cl100k_base": [
+        86,
+        114
+      ]
+    },
+    "otto_create_confluence_page": {
+      "o200k_base": [
+        222,
+        247
+      ],
+      "cl100k_base": [
+        215,
+        245
+      ]
+    },
+    "otto_create_issue": {
+      "o200k_base": [
+        302,
+        321
+      ],
+      "cl100k_base": [
+        298,
+        325
+      ]
+    },
+    "otto_create_personal_agent": {
+      "o200k_base": [
+        314,
+        337
+      ],
+      "cl100k_base": [
+        294,
+        333
+      ]
+    },
+    "otto_create_pr": {
+      "o200k_base": [
+        176,
+        188
+      ],
+      "cl100k_base": [
+        169,
+        187
+      ]
+    },
+    "otto_create_production": {
+      "o200k_base": [
+        177,
+        203
+      ],
+      "cl100k_base": [
+        169,
+        197
+      ]
+    },
+    "otto_create_scheduled_task": {
+      "o200k_base": [
+        307,
+        338
+      ],
+      "cl100k_base": [
+        290,
+        336
+      ]
+    },
+    "otto_db_children": {
+      "o200k_base": [
+        150,
+        178
+      ],
+      "cl100k_base": [
+        150,
+        177
+      ]
+    },
+    "otto_db_object": {
+      "o200k_base": [
+        103,
+        131
+      ],
+      "cl100k_base": [
+        103,
+        130
+      ]
+    },
+    "otto_db_query": {
+      "o200k_base": [
+        240,
+        268
+      ],
+      "cl100k_base": [
+        240,
+        267
+      ]
+    },
+    "otto_db_schema": {
+      "o200k_base": [
+        104,
+        133
+      ],
+      "cl100k_base": [
+        104,
+        132
+      ]
+    },
+    "otto_db_schema_summary": {
+      "o200k_base": [
+        75,
+        105
+      ],
+      "cl100k_base": [
+        73,
+        104
+      ]
+    },
+    "otto_delete_personal_agent": {
+      "o200k_base": [
+        67,
+        99
+      ],
+      "cl100k_base": [
+        64,
+        95
+      ]
+    },
+    "otto_delete_scheduled_task": {
+      "o200k_base": [
+        67,
+        99
+      ],
+      "cl100k_base": [
+        66,
+        98
+      ]
+    },
+    "otto_delete_voice_clip": {
+      "o200k_base": [
+        53,
+        80
+      ],
+      "cl100k_base": [
+        52,
+        80
+      ]
+    },
+    "otto_design_assist": {
+      "o200k_base": [
+        257,
+        288
+      ],
+      "cl100k_base": [
+        253,
+        287
+      ]
+    },
+    "otto_design_comment": {
+      "o200k_base": [
+        157,
+        190
+      ],
+      "cl100k_base": [
+        153,
+        189
+      ]
+    },
+    "otto_design_comments": {
+      "o200k_base": [
+        106,
+        135
+      ],
+      "cl100k_base": [
+        104,
+        134
+      ]
+    },
+    "otto_design_link": {
+      "o200k_base": [
+        229,
+        244
+      ],
+      "cl100k_base": [
+        222,
+        243
+      ]
+    },
+    "otto_design_resolve_comment": {
+      "o200k_base": [
+        82,
+        110
+      ],
+      "cl100k_base": [
+        79,
+        107
+      ]
+    },
+    "otto_export_3d_artifact": {
+      "o200k_base": [
+        113,
+        142
+      ],
+      "cl100k_base": [
+        111,
+        142
+      ]
+    },
+    "otto_get_3d_job": {
+      "o200k_base": [
+        93,
+        127
+      ],
+      "cl100k_base": [
+        91,
+        125
+      ]
+    },
+    "otto_get_audio_job": {
+      "o200k_base": [
+        92,
+        123
+      ],
+      "cl100k_base": [
+        89,
+        120
+      ]
+    },
+    "otto_get_broker_topic": {
+      "o200k_base": [
+        78,
+        107
+      ],
+      "cl100k_base": [
+        76,
+        106
+      ]
+    },
+    "otto_get_confluence_page": {
+      "o200k_base": [
+        109,
+        140
+      ],
+      "cl100k_base": [
+        108,
+        140
+      ]
+    },
+    "otto_get_context_packet": {
+      "o200k_base": [
+        71,
+        92
+      ],
+      "cl100k_base": [
+        68,
+        92
+      ]
+    },
+    "otto_get_finding": {
+      "o200k_base": [
+        48,
+        75
+      ],
+      "cl100k_base": [
+        47,
+        75
+      ]
+    },
+    "otto_get_improvement_run": {
+      "o200k_base": [
+        48,
+        76
+      ],
+      "cl100k_base": [
+        49,
+        79
+      ]
+    },
+    "otto_get_issue": {
+      "o200k_base": [
+        94,
+        124
+      ],
+      "cl100k_base": [
+        93,
+        124
+      ]
+    },
+    "otto_get_personal_agent": {
+      "o200k_base": [
+        80,
+        112
+      ],
+      "cl100k_base": [
+        76,
+        107
+      ]
+    },
+    "otto_get_personal_agent_report": {
+      "o200k_base": [
+        43,
+        72
+      ],
+      "cl100k_base": [
+        41,
+        70
+      ]
+    },
+    "otto_get_pr": {
+      "o200k_base": [
+        130,
+        165
+      ],
+      "cl100k_base": [
+        129,
+        164
+      ]
+    },
+    "otto_get_pr_checks": {
+      "o200k_base": [
+        105,
+        141
+      ],
+      "cl100k_base": [
+        104,
+        140
+      ]
+    },
+    "otto_get_pr_diff": {
+      "o200k_base": [
+        321,
+        355
+      ],
+      "cl100k_base": [
+        317,
+        353
+      ]
+    },
+    "otto_get_production": {
+      "o200k_base": [
+        112,
+        143
+      ],
+      "cl100k_base": [
+        109,
+        139
+      ]
+    },
+    "otto_get_scheduled_task": {
+      "o200k_base": [
+        69,
+        101
+      ],
+      "cl100k_base": [
+        68,
+        100
+      ]
+    },
+    "otto_get_scheduled_task_report": {
+      "o200k_base": [
+        55,
+        83
+      ],
+      "cl100k_base": [
+        54,
+        83
+      ]
+    },
+    "otto_get_self_improvement_config": {
+      "o200k_base": [
+        52,
+        81
+      ],
+      "cl100k_base": [
+        53,
+        84
+      ]
+    },
+    "otto_get_session": {
+      "o200k_base": [
+        37,
+        69
+      ],
+      "cl100k_base": [
+        37,
+        69
+      ]
+    },
+    "otto_get_thread_flow": {
+      "o200k_base": [
+        72,
+        102
+      ],
+      "cl100k_base": [
+        70,
+        101
+      ]
+    },
+    "otto_get_workflow": {
+      "o200k_base": [
+        54,
+        85
+      ],
+      "cl100k_base": [
+        52,
+        82
+      ]
+    },
+    "otto_get_workflow_run": {
+      "o200k_base": [
+        50,
+        82
+      ],
+      "cl100k_base": [
+        48,
+        79
+      ]
+    },
+    "otto_gha_action": {
+      "o200k_base": [
+        193,
+        214
+      ],
+      "cl100k_base": [
+        180,
+        214
+      ]
+    },
+    "otto_gha_get_run": {
+      "o200k_base": [
+        84,
+        108
+      ],
+      "cl100k_base": [
+        81,
+        109
+      ]
+    },
+    "otto_gha_list_runs": {
+      "o200k_base": [
+        83,
+        105
+      ],
+      "cl100k_base": [
+        79,
+        106
+      ]
+    },
+    "otto_gha_run_outline": {
+      "o200k_base": [
+        88,
+        112
+      ],
+      "cl100k_base": [
+        85,
+        113
+      ]
+    },
+    "otto_git_pr_review": {
+      "o200k_base": [
+        126,
+        156
+      ],
+      "cl100k_base": [
+        126,
+        155
+      ]
+    },
+    "otto_git_status": {
+      "o200k_base": [
+        71,
+        107
+      ],
+      "cl100k_base": [
+        71,
+        106
+      ]
+    },
+    "otto_instructions_propose": {
+      "o200k_base": [
+        73,
+        97
+      ],
+      "cl100k_base": [
+        70,
+        95
+      ]
+    },
+    "otto_jenkins_build": {
+      "o200k_base": [
+        90,
+        124
+      ],
+      "cl100k_base": [
+        84,
+        121
+      ]
+    },
+    "otto_jenkins_build_action": {
+      "o200k_base": [
+        112,
+        149
+      ],
+      "cl100k_base": [
+        106,
+        146
+      ]
+    },
+    "otto_jenkins_build_log": {
+      "o200k_base": [
+        133,
+        156
+      ],
+      "cl100k_base": [
+        125,
+        153
+      ]
+    },
+    "otto_jenkins_build_outline": {
+      "o200k_base": [
+        90,
+        116
+      ],
+      "cl100k_base": [
+        85,
+        113
+      ]
+    },
+    "otto_jenkins_get_build": {
+      "o200k_base": [
+        89,
+        116
+      ],
+      "cl100k_base": [
+        85,
+        113
+      ]
+    },
+    "otto_jenkins_get_job": {
+      "o200k_base": [
+        71,
+        101
+      ],
+      "cl100k_base": [
+        68,
+        98
+      ]
+    },
+    "otto_jenkins_lint": {
+      "o200k_base": [
+        81,
+        101
+      ],
+      "cl100k_base": [
+        77,
+        100
+      ]
+    },
+    "otto_jenkins_list_controllers": {
+      "o200k_base": [
+        39,
+        82
+      ],
+      "cl100k_base": [
+        37,
+        80
+      ]
+    },
+    "otto_jenkins_list_jobs": {
+      "o200k_base": [
+        107,
+        121
+      ],
+      "cl100k_base": [
+        100,
+        119
+      ]
+    },
+    "otto_jenkins_steps": {
+      "o200k_base": [
+        64,
+        86
+      ],
+      "cl100k_base": [
+        60,
+        84
+      ]
+    },
+    "otto_jenkins_wait_build": {
+      "o200k_base": [
+        91,
+        117
+      ],
+      "cl100k_base": [
+        86,
+        114
+      ]
+    },
+    "otto_list_3d_jobs": {
+      "o200k_base": [
+        74,
+        97
+      ],
+      "cl100k_base": [
+        71,
+        97
+      ]
+    },
+    "otto_list_3d_providers": {
+      "o200k_base": [
+        50,
+        93
+      ],
+      "cl100k_base": [
+        49,
+        93
+      ]
+    },
+    "otto_list_agent_rooms": {
+      "o200k_base": [
+        95,
+        132
+      ],
+      "cl100k_base": [
+        95,
+        131
+      ]
+    },
+    "otto_list_audio_jobs": {
+      "o200k_base": [
+        68,
+        89
+      ],
+      "cl100k_base": [
+        65,
+        89
+      ]
+    },
+    "otto_list_broker_clusters": {
+      "o200k_base": [
+        105,
+        143
+      ],
+      "cl100k_base": [
+        106,
+        143
+      ]
+    },
+    "otto_list_broker_topics": {
+      "o200k_base": [
+        68,
+        100
+      ],
+      "cl100k_base": [
+        67,
+        99
+      ]
+    },
+    "otto_list_bundled_skills": {
+      "o200k_base": [
+        42,
+        85
+      ],
+      "cl100k_base": [
+        40,
+        83
+      ]
+    },
+    "otto_list_confluence_page_comments": {
+      "o200k_base": [
+        107,
+        139
+      ],
+      "cl100k_base": [
+        106,
+        139
+      ]
+    },
+    "otto_list_connections": {
+      "o200k_base": [
+        131,
+        166
+      ],
+      "cl100k_base": [
+        131,
+        165
+      ]
+    },
+    "otto_list_consumer_groups": {
+      "o200k_base": [
+        81,
+        113
+      ],
+      "cl100k_base": [
+        80,
+        111
+      ]
+    },
+    "otto_list_design_projects": {
+      "o200k_base": [
+        82,
+        119
+      ],
+      "cl100k_base": [
+        82,
+        118
+      ]
+    },
+    "otto_list_findings": {
+      "o200k_base": [
+        51,
+        78
+      ],
+      "cl100k_base": [
+        50,
+        78
+      ]
+    },
+    "otto_list_goal_loops": {
+      "o200k_base": [
+        63,
+        101
+      ],
+      "cl100k_base": [
+        63,
+        100
+      ]
+    },
+    "otto_list_improvement_edits": {
+      "o200k_base": [
+        102,
+        141
+      ],
+      "cl100k_base": [
+        105,
+        144
+      ]
+    },
+    "otto_list_improvement_runs": {
+      "o200k_base": [
+        53,
+        91
+      ],
+      "cl100k_base": [
+        55,
+        93
+      ]
+    },
+    "otto_list_integrations": {
+      "o200k_base": [
+        49,
+        76
+      ],
+      "cl100k_base": [
+        51,
+        80
+      ]
+    },
+    "otto_list_issue_accounts": {
+      "o200k_base": [
+        83,
+        123
+      ],
+      "cl100k_base": [
+        83,
+        124
+      ]
+    },
+    "otto_list_issue_projects": {
+      "o200k_base": [
+        93,
+        129
+      ],
+      "cl100k_base": [
+        93,
+        129
+      ]
+    },
+    "otto_list_issue_transitions": {
+      "o200k_base": [
+        95,
+        127
+      ],
+      "cl100k_base": [
+        94,
+        127
+      ]
+    },
+    "otto_list_issue_types": {
+      "o200k_base": [
+        100,
+        130
+      ],
+      "cl100k_base": [
+        101,
+        132
+      ]
+    },
+    "otto_list_personal_agent_runs": {
+      "o200k_base": [
+        72,
+        104
+      ],
+      "cl100k_base": [
+        69,
+        100
+      ]
+    },
+    "otto_list_personal_agent_templates": {
+      "o200k_base": [
+        53,
+        95
+      ],
+      "cl100k_base": [
+        50,
+        92
+      ]
+    },
+    "otto_list_personal_agents": {
+      "o200k_base": [
+        64,
+        101
+      ],
+      "cl100k_base": [
+        63,
+        98
+      ]
+    },
+    "otto_list_product_stories": {
+      "o200k_base": [
+        82,
+        123
+      ],
+      "cl100k_base": [
+        83,
+        125
+      ]
+    },
+    "otto_list_productions": {
+      "o200k_base": [
+        57,
+        85
+      ],
+      "cl100k_base": [
+        56,
+        85
+      ]
+    },
+    "otto_list_prs": {
+      "o200k_base": [
+        135,
+        170
+      ],
+      "cl100k_base": [
+        133,
+        169
+      ]
+    },
+    "otto_list_repos": {
+      "o200k_base": [
+        115,
+        152
+      ],
+      "cl100k_base": [
+        115,
+        151
+      ]
+    },
+    "otto_list_scheduled_task_runs": {
+      "o200k_base": [
+        68,
+        101
+      ],
+      "cl100k_base": [
+        67,
+        100
+      ]
+    },
+    "otto_list_scheduled_tasks": {
+      "o200k_base": [
+        75,
+        113
+      ],
+      "cl100k_base": [
+        75,
+        112
+      ]
+    },
+    "otto_list_sessions": {
+      "o200k_base": [
+        61,
+        97
+      ],
+      "cl100k_base": [
+        61,
+        96
+      ]
+    },
+    "otto_list_thread_flow_presets": {
+      "o200k_base": [
+        44,
+        79
+      ],
+      "cl100k_base": [
+        44,
+        79
+      ]
+    },
+    "otto_list_thread_flows": {
+      "o200k_base": [
+        98,
+        119
+      ],
+      "cl100k_base": [
+        94,
+        118
+      ]
+    },
+    "otto_list_tts_providers": {
+      "o200k_base": [
+        41,
+        83
+      ],
+      "cl100k_base": [
+        40,
+        83
+      ]
+    },
+    "otto_list_tts_voices": {
+      "o200k_base": [
+        52,
+        81
+      ],
+      "cl100k_base": [
+        52,
+        83
+      ]
+    },
+    "otto_list_voice_clips": {
+      "o200k_base": [
+        86,
+        105
+      ],
+      "cl100k_base": [
+        82,
+        105
+      ]
+    },
+    "otto_list_workflow_runs": {
+      "o200k_base": [
+        89,
+        120
+      ],
+      "cl100k_base": [
+        85,
+        116
+      ]
+    },
+    "otto_list_workflows": {
+      "o200k_base": [
+        79,
+        116
+      ],
+      "cl100k_base": [
+        78,
+        114
+      ]
+    },
+    "otto_list_workspaces": {
+      "o200k_base": [
+        43,
+        83
+      ],
+      "cl100k_base": [
+        42,
+        83
+      ]
+    },
+    "otto_merge_pr": {
+      "o200k_base": [
+        184,
+        218
+      ],
+      "cl100k_base": [
+        180,
+        216
+      ]
+    },
+    "otto_open_pr_draft": {
+      "o200k_base": [
+        92,
+        125
+      ],
+      "cl100k_base": [
+        90,
+        122
+      ]
+    },
+    "otto_open_session": {
+      "o200k_base": [
+        100,
+        127
+      ],
+      "cl100k_base": [
+        95,
+        126
+      ]
+    },
+    "otto_personal_agent_create": {
+      "o200k_base": [
+        107,
+        135
+      ],
+      "cl100k_base": [
+        102,
+        132
+      ]
+    },
+    "otto_personal_agent_delegate": {
+      "o200k_base": [
+        89,
+        113
+      ],
+      "cl100k_base": [
+        86,
+        111
+      ]
+    },
+    "otto_personal_agent_list": {
+      "o200k_base": [
+        59,
+        100
+      ],
+      "cl100k_base": [
+        58,
+        99
+      ]
+    },
+    "otto_personality_set": {
+      "o200k_base": [
+        99,
+        129
+      ],
+      "cl100k_base": [
+        99,
+        130
+      ]
+    },
+    "otto_produce_broker_message": {
+      "o200k_base": [
+        131,
+        155
+      ],
+      "cl100k_base": [
+        126,
+        155
+      ]
+    },
+    "otto_product_story": {
+      "o200k_base": [
+        81,
+        110
+      ],
+      "cl100k_base": [
+        82,
+        110
+      ]
+    },
+    "otto_query_db": {
+      "o200k_base": [
+        139,
+        164
+      ],
+      "cl100k_base": [
+        135,
+        163
+      ]
+    },
+    "otto_rebuild_production_scene": {
+      "o200k_base": [
+        82,
+        115
+      ],
+      "cl100k_base": [
+        80,
+        112
+      ]
+    },
+    "otto_redraw_production_item": {
+      "o200k_base": [
+        98,
+        127
+      ],
+      "cl100k_base": [
+        95,
+        124
+      ]
+    },
+    "otto_reject_improvement_edit": {
+      "o200k_base": [
+        56,
+        85
+      ],
+      "cl100k_base": [
+        57,
+        88
+      ]
+    },
+    "otto_remove_personal_agent_schedule": {
+      "o200k_base": [
+        45,
+        74
+      ],
+      "cl100k_base": [
+        43,
+        72
+      ]
+    },
+    "otto_report_flow_finding": {
+      "o200k_base": [
+        316,
+        94
+      ],
+      "cl100k_base": [
+        303,
+        94
+      ]
+    },
+    "otto_request_secret": {
+      "o200k_base": [
+        96,
+        127
+      ],
+      "cl100k_base": [
+        96,
+        127
+      ]
+    },
+    "otto_revert_production": {
+      "o200k_base": [
+        94,
+        122
+      ],
+      "cl100k_base": [
+        90,
+        118
+      ]
+    },
+    "otto_rollback_improvement_edit": {
+      "o200k_base": [
+        58,
+        87
+      ],
+      "cl100k_base": [
+        59,
+        90
+      ]
+    },
+    "otto_room_post": {
+      "o200k_base": [
+        106,
+        133
+      ],
+      "cl100k_base": [
+        104,
+        132
+      ]
+    },
+    "otto_room_read": {
+      "o200k_base": [
+        134,
+        161
+      ],
+      "cl100k_base": [
+        130,
+        160
+      ]
+    },
+    "otto_routine_create": {
+      "o200k_base": [
+        300,
+        340
+      ],
+      "cl100k_base": [
+        295,
+        341
+      ]
+    },
+    "otto_routine_delete": {
+      "o200k_base": [
+        64,
+        94
+      ],
+      "cl100k_base": [
+        62,
+        93
+      ]
+    },
+    "otto_routine_list": {
+      "o200k_base": [
+        66,
+        103
+      ],
+      "cl100k_base": [
+        67,
+        103
+      ]
+    },
+    "otto_routine_update": {
+      "o200k_base": [
+        242,
+        282
+      ],
+      "cl100k_base": [
+        234,
+        280
+      ]
+    },
+    "otto_run_flow_api_check": {
+      "o200k_base": [
+        66,
+        87
+      ],
+      "cl100k_base": [
+        64,
+        87
+      ]
+    },
+    "otto_run_goal_loop": {
+      "o200k_base": [
+        190,
+        212
+      ],
+      "cl100k_base": [
+        182,
+        210
+      ]
+    },
+    "otto_run_personal_agent": {
+      "o200k_base": [
+        83,
+        114
+      ],
+      "cl100k_base": [
+        79,
+        110
+      ]
+    },
+    "otto_run_scheduled_task": {
+      "o200k_base": [
+        99,
+        131
+      ],
+      "cl100k_base": [
+        98,
+        130
+      ]
+    },
+    "otto_run_self_improvement": {
+      "o200k_base": [
+        60,
+        88
+      ],
+      "cl100k_base": [
+        60,
+        90
+      ]
+    },
+    "otto_run_workflow": {
+      "o200k_base": [
+        117,
+        152
+      ],
+      "cl100k_base": [
+        110,
+        147
+      ]
+    },
+    "otto_search_codebase": {
+      "o200k_base": [
+        91,
+        117
+      ],
+      "cl100k_base": [
+        87,
+        116
+      ]
+    },
+    "otto_search_confluence": {
+      "o200k_base": [
+        152,
+        183
+      ],
+      "cl100k_base": [
+        147,
+        183
+      ]
+    },
+    "otto_search_issues": {
+      "o200k_base": [
+        167,
+        206
+      ],
+      "cl100k_base": [
+        161,
+        204
+      ]
+    },
+    "otto_search_memory": {
+      "o200k_base": [
+        63,
+        87
+      ],
+      "cl100k_base": [
+        62,
+        87
+      ]
+    },
+    "otto_security_run_cases": {
+      "o200k_base": [
+        77,
+        96
+      ],
+      "cl100k_base": [
+        74,
+        96
+      ]
+    },
+    "otto_send_message": {
+      "o200k_base": [
+        52,
+        76
+      ],
+      "cl100k_base": [
+        50,
+        76
+      ]
+    },
+    "otto_set_personal_agent_autonomy": {
+      "o200k_base": [
+        145,
+        186
+      ],
+      "cl100k_base": [
+        136,
+        181
+      ]
+    },
+    "otto_set_personal_agent_slack_as_me": {
+      "o200k_base": [
+        107,
+        135
+      ],
+      "cl100k_base": [
+        102,
+        131
+      ]
+    },
+    "otto_set_scheduled_task_enabled": {
+      "o200k_base": [
+        75,
+        105
+      ],
+      "cl100k_base": [
+        73,
+        104
+      ]
+    },
+    "otto_sim_action": {
+      "o200k_base": [
+        172,
+        178
+      ],
+      "cl100k_base": [
+        164,
+        176
+      ]
+    },
+    "otto_sim_input": {
+      "o200k_base": [
+        166,
+        161
+      ],
+      "cl100k_base": [
+        155,
+        161
+      ]
+    },
+    "otto_sim_list": {
+      "o200k_base": [
+        79,
+        109
+      ],
+      "cl100k_base": [
+        78,
+        108
+      ]
+    },
+    "otto_sim_logs": {
+      "o200k_base": [
+        88,
+        113
+      ],
+      "cl100k_base": [
+        84,
+        112
+      ]
+    },
+    "otto_slack_find_user": {
+      "o200k_base": [
+        89,
+        115
+      ],
+      "cl100k_base": [
+        85,
+        114
+      ]
+    },
+    "otto_slack_list_conversations": {
+      "o200k_base": [
+        120,
+        147
+      ],
+      "cl100k_base": [
+        114,
+        146
+      ]
+    },
+    "otto_slack_mark_unread": {
+      "o200k_base": [
+        103,
+        127
+      ],
+      "cl100k_base": [
+        97,
+        125
+      ]
+    },
+    "otto_slack_my_activity": {
+      "o200k_base": [
+        82,
+        111
+      ],
+      "cl100k_base": [
+        79,
+        110
+      ]
+    },
+    "otto_slack_my_workspaces": {
+      "o200k_base": [
+        50,
+        79
+      ],
+      "cl100k_base": [
+        49,
+        79
+      ]
+    },
+    "otto_slack_post_message": {
+      "o200k_base": [
+        124,
+        146
+      ],
+      "cl100k_base": [
+        118,
+        145
+      ]
+    },
+    "otto_slack_react": {
+      "o200k_base": [
+        118,
+        138
+      ],
+      "cl100k_base": [
+        112,
+        137
+      ]
+    },
+    "otto_slack_read_messages": {
+      "o200k_base": [
+        159,
+        179
+      ],
+      "cl100k_base": [
+        150,
+        178
+      ]
+    },
+    "otto_slack_search": {
+      "o200k_base": [
+        102,
+        124
+      ],
+      "cl100k_base": [
+        97,
+        123
+      ]
+    },
+    "otto_slack_upload_file": {
+      "o200k_base": [
+        125,
+        148
+      ],
+      "cl100k_base": [
+        121,
+        148
+      ]
+    },
+    "otto_start_3d_job": {
+      "o200k_base": [
+        209,
+        211
+      ],
+      "cl100k_base": [
+        199,
+        211
+      ]
+    },
+    "otto_start_music": {
+      "o200k_base": [
+        152,
+        149
+      ],
+      "cl100k_base": [
+        143,
+        149
+      ]
+    },
+    "otto_start_pr_review": {
+      "o200k_base": [
+        176,
+        210
+      ],
+      "cl100k_base": [
+        173,
+        209
+      ]
+    },
+    "otto_start_production": {
+      "o200k_base": [
+        92,
+        123
+      ],
+      "cl100k_base": [
+        89,
+        119
+      ]
+    },
+    "otto_start_sound": {
+      "o200k_base": [
+        156,
+        157
+      ],
+      "cl100k_base": [
+        148,
+        157
+      ]
+    },
+    "otto_start_thread_flow": {
+      "o200k_base": [
+        154,
+        144
+      ],
+      "cl100k_base": [
+        148,
+        144
+      ]
+    },
+    "otto_steer_production": {
+      "o200k_base": [
+        209,
+        209
+      ],
+      "cl100k_base": [
+        199,
+        203
+      ]
+    },
+    "otto_synthesize_voice": {
+      "o200k_base": [
+        167,
+        162
+      ],
+      "cl100k_base": [
+        156,
+        161
+      ]
+    },
+    "otto_test_integration": {
+      "o200k_base": [
+        75,
+        97
+      ],
+      "cl100k_base": [
+        72,
+        95
+      ]
+    },
+    "otto_thread_answer": {
+      "o200k_base": [
+        89,
+        105
+      ],
+      "cl100k_base": [
+        85,
+        105
+      ]
+    },
+    "otto_thread_capabilities": {
+      "o200k_base": [
+        33,
+        73
+      ],
+      "cl100k_base": [
+        31,
+        71
+      ]
+    },
+    "otto_thread_close": {
+      "o200k_base": [
+        67,
+        89
+      ],
+      "cl100k_base": [
+        64,
+        88
+      ]
+    },
+    "otto_thread_list": {
+      "o200k_base": [
+        38,
+        77
+      ],
+      "cl100k_base": [
+        37,
+        77
+      ]
+    },
+    "otto_thread_message": {
+      "o200k_base": [
+        68,
+        88
+      ],
+      "cl100k_base": [
+        66,
+        88
+      ]
+    },
+    "otto_thread_open": {
+      "o200k_base": [
+        126,
+        152
+      ],
+      "cl100k_base": [
+        120,
+        150
+      ]
+    },
+    "otto_thread_read": {
+      "o200k_base": [
+        79,
+        101
+      ],
+      "cl100k_base": [
+        79,
+        103
+      ]
+    },
+    "otto_transition_issue": {
+      "o200k_base": [
+        141,
+        167
+      ],
+      "cl100k_base": [
+        139,
+        167
+      ]
+    },
+    "otto_ui_request_control": {
+      "o200k_base": [
+        96,
+        136
+      ],
+      "cl100k_base": [
+        95,
+        136
+      ]
+    },
+    "otto_update_confluence_page": {
+      "o200k_base": [
+        229,
+        257
+      ],
+      "cl100k_base": [
+        224,
+        256
+      ]
+    },
+    "otto_update_flow_check": {
+      "o200k_base": [
+        242,
+        280
+      ],
+      "cl100k_base": [
+        233,
+        279
+      ]
+    },
+    "otto_update_flow_task": {
+      "o200k_base": [
+        175,
+        174
+      ],
+      "cl100k_base": [
+        169,
+        173
+      ]
+    },
+    "otto_update_issue": {
+      "o200k_base": [
+        241,
+        249
+      ],
+      "cl100k_base": [
+        234,
+        249
+      ]
+    },
+    "otto_update_personal_agent": {
+      "o200k_base": [
+        142,
+        172
+      ],
+      "cl100k_base": [
+        130,
+        168
+      ]
+    },
+    "otto_update_personal_agent_schedule": {
+      "o200k_base": [
+        147,
+        183
+      ],
+      "cl100k_base": [
+        140,
+        179
+      ]
+    },
+    "otto_update_pr": {
+      "o200k_base": [
+        169,
+        202
+      ],
+      "cl100k_base": [
+        165,
+        200
+      ]
+    },
+    "otto_update_scheduled_task": {
+      "o200k_base": [
+        227,
+        261
+      ],
+      "cl100k_base": [
+        213,
+        260
+      ]
+    },
+    "otto_usage_summary": {
+      "o200k_base": [
+        85,
+        115
+      ],
+      "cl100k_base": [
+        84,
+        115
+      ]
+    },
+    "otto_vault_backlinks": {
+      "o200k_base": [
+        77,
+        105
+      ],
+      "cl100k_base": [
+        74,
+        104
+      ]
+    },
+    "otto_vault_delete": {
+      "o200k_base": [
+        87,
+        114
+      ],
+      "cl100k_base": [
+        84,
+        113
+      ]
+    },
+    "otto_vault_dir": {
+      "o200k_base": [
+        89,
+        119
+      ],
+      "cl100k_base": [
+        87,
+        118
+      ]
+    },
+    "otto_vault_graph": {
+      "o200k_base": [
+        105,
+        132
+      ],
+      "cl100k_base": [
+        100,
+        131
+      ]
+    },
+    "otto_vault_list": {
+      "o200k_base": [
+        58,
+        98
+      ],
+      "cl100k_base": [
+        56,
+        97
+      ]
+    },
+    "otto_vault_okf_validate": {
+      "o200k_base": [
+        83,
+        115
+      ],
+      "cl100k_base": [
+        80,
+        113
+      ]
+    },
+    "otto_vault_read": {
+      "o200k_base": [
+        87,
+        114
+      ],
+      "cl100k_base": [
+        84,
+        113
+      ]
+    },
+    "otto_vault_rename": {
+      "o200k_base": [
+        98,
+        123
+      ],
+      "cl100k_base": [
+        93,
+        120
+      ]
+    },
+    "otto_vault_search": {
+      "o200k_base": [
+        96,
+        122
+      ],
+      "cl100k_base": [
+        92,
+        121
+      ]
+    },
+    "otto_vault_tags": {
+      "o200k_base": [
+        65,
+        95
+      ],
+      "cl100k_base": [
+        63,
+        94
+      ]
+    },
+    "otto_vault_write": {
+      "o200k_base": [
+        116,
+        139
+      ],
+      "cl100k_base": [
+        111,
+        138
+      ]
+    },
+    "otto_vault_write_file": {
+      "o200k_base": [
+        183,
+        207
+      ],
+      "cl100k_base": [
+        179,
+        207
+      ]
+    },
+    "otto_wait_session": {
+      "o200k_base": [
+        135,
+        169
+      ],
+      "cl100k_base": [
+        133,
+        168
+      ]
+    },
+    "workbench_get": {
+      "o200k_base": [
+        90,
+        121
+      ],
+      "cl100k_base": [
+        90,
+        120
+      ]
+    },
+    "workbench_list": {
+      "o200k_base": [
+        95,
+        131
+      ],
+      "cl100k_base": [
+        96,
+        131
+      ]
+    },
+    "workbench_write": {
+      "o200k_base": [
+        154,
+        182
+      ],
+      "cl100k_base": [
+        154,
+        182
+      ]
+    }
+  },
+  "settings": {
+    "enumerated": {
+      "all": 1216,
+      "builtins": 342,
+      "rest": 857,
+      "native": 17,
+      "ui": 100
+    },
+    "unchanged": true,
+    "disabled": 963
+  },
+  "fuzzy_search": {
+    "342": {
+      "summaries": {
+        "arguments": {
+          "query": "ussing otto create pr"
+        },
+        "matches": 34,
+        "returned": [
+          "otto.create_pr",
+          "otto.comment_pr",
+          "otto.create_issue",
+          "otto.create_production",
+          "otto.get_pr",
+          "otto.merge_pr",
+          "otto.routine_create",
+          "otto.update_pr",
+          "otto.create_confluence_page",
+          "otto.create_personal_agent"
+        ],
+        "tokens": {
+          "o200k_base": [
+            36,
+            840
+          ],
+          "cl100k_base": [
+            37,
+            838
+          ]
+        },
+        "ms": [
+          17.489,
+          17.285,
+          17.597,
+          17.172,
+          17.854,
+          17.276,
+          17.451,
+          17.518,
+          17.313,
+          17.66,
+          17.389,
+          17.418,
+          17.727,
+          17.236,
+          17.514,
+          17.321,
+          17.185,
+          17.959,
+          17.285,
+          17.189,
+          17.795,
+          17.517,
+          17.404,
+          17.505,
+          17.512
+        ]
+      },
+      "schemas": {
+        "arguments": {
+          "query": "ussing otto create pr",
+          "schemas": true
+        },
+        "matches": 34,
+        "returned": [
+          "otto.create_pr",
+          "otto.comment_pr",
+          "otto.create_issue"
+        ],
+        "tokens": {
+          "o200k_base": [
+            40,
+            1342
+          ],
+          "cl100k_base": [
+            40,
+            1340
+          ]
+        },
+        "ms": [
+          17.443,
+          17.385,
+          17.416,
+          17.364,
+          17.51,
+          17.542,
+          17.141,
+          17.733,
+          17.581,
+          18.04,
+          17.29,
+          17.554,
+          16.932,
+          17.334,
+          17.437,
+          17.394,
+          17.324,
+          17.328,
+          17.316,
+          17.347,
+          17.28,
+          17.591,
+          17.421,
+          17.581,
+          17.575
+        ]
+      },
+      "first": {
+        "arguments": {
+          "query": "ussing otto create pr",
+          "schemas": true,
+          "limit": 1
+        },
+        "matches": 34,
+        "returned": [
+          "otto.create_pr"
+        ],
+        "tokens": {
+          "o200k_base": [
+            44,
+            409
+          ],
+          "cl100k_base": [
+            44,
+            406
+          ]
+        },
+        "ms": [
+          16.981,
+          17.284,
+          16.708,
+          16.94,
+          17.145,
+          17.076,
+          16.973,
+          17.0,
+          16.824,
+          17.074,
+          17.035,
+          17.111,
+          17.183,
+          16.897,
+          17.092,
+          17.417,
+          17.14,
+          17.247,
+          17.368,
+          17.804,
+          17.205,
+          17.208,
+          17.062,
+          17.068,
+          17.21
+        ]
+      },
+      "three_tasks": {
+        "arguments": {
+          "queries": [
+            "ussing otto create pr",
+            "create Jira story, under BLUE42 board",
+            "query AWS STG database"
+          ],
+          "schemas": true
+        },
+        "matches": 92,
+        "returned": [
+          "otto.create_pr",
+          "otto.create_issue",
+          "otto.query_db_readonly"
+        ],
+        "tokens": {
+          "o200k_base": [
+            56,
+            1147
+          ],
+          "cl100k_base": [
+            56,
+            1146
+          ]
+        },
+        "ms": [
+          48.753,
+          48.7,
+          48.941,
+          49.121,
+          48.503,
+          48.676,
+          48.872,
+          48.637,
+          48.83,
+          48.634,
+          48.769,
+          48.776,
+          48.909,
+          49.043,
+          47.889,
+          48.637,
+          48.341,
+          47.813,
+          48.527,
+          48.342,
+          48.831,
+          48.239,
+          49.019,
+          48.63,
+          48.737
+        ]
+      }
+    },
+    "1199": {
+      "summaries": {
+        "arguments": {
+          "query": "ussing otto create pr"
+        },
+        "matches": 70,
+        "returned": [
+          "otto.create_pr",
+          "otto.rest_post_repos_by_id_prs",
+          "otto.comment_pr",
+          "otto.rest_post_workspaces_by_id_product_stories_by_sid_plan_generate",
+          "otto.create_issue",
+          "otto.create_production",
+          "otto.rest_post_connections_by_id_sftp_mkdir",
+          "otto.get_pr",
+          "otto.rest_post_workspaces_by_wid_workflows_generate",
+          "otto.merge_pr"
+        ],
+        "tokens": {
+          "o200k_base": [
+            36,
+            841
+          ],
+          "cl100k_base": [
+            37,
+            837
+          ]
+        },
+        "ms": [
+          69.489,
+          69.665,
+          69.709,
+          69.772,
+          69.744,
+          70.04,
+          69.762,
+          69.652,
+          69.364,
+          69.273,
+          70.226,
+          70.386,
+          69.292,
+          69.836,
+          69.37,
+          69.498,
+          69.666,
+          69.094,
+          69.677,
+          69.421,
+          69.024,
+          69.836,
+          69.374,
+          69.112,
+          69.602
+        ]
+      },
+      "schemas": {
+        "arguments": {
+          "query": "ussing otto create pr",
+          "schemas": true
+        },
+        "matches": 70,
+        "returned": [
+          "otto.create_pr",
+          "otto.rest_post_repos_by_id_prs",
+          "otto.comment_pr"
+        ],
+        "tokens": {
+          "o200k_base": [
+            40,
+            1147
+          ],
+          "cl100k_base": [
+            40,
+            1139
+          ]
+        },
+        "ms": [
+          69.629,
+          69.243,
+          91.295,
+          69.201,
+          69.263,
+          68.733,
+          69.735,
+          69.771,
+          69.609,
+          69.534,
+          70.155,
+          68.823,
+          69.578,
+          69.578,
+          70.325,
+          69.545,
+          69.562,
+          69.442,
+          69.8,
+          68.987,
+          69.764,
+          69.682,
+          70.198,
+          69.386,
+          69.619
+        ]
+      },
+      "first": {
+        "arguments": {
+          "query": "ussing otto create pr",
+          "schemas": true,
+          "limit": 1
+        },
+        "matches": 70,
+        "returned": [
+          "otto.create_pr"
+        ],
+        "tokens": {
+          "o200k_base": [
+            44,
+            409
+          ],
+          "cl100k_base": [
+            44,
+            406
+          ]
+        },
+        "ms": [
+          70.041,
+          69.527,
+          69.573,
+          69.431,
+          69.628,
+          69.493,
+          69.691,
+          69.406,
+          69.568,
+          69.315,
+          69.712,
+          69.123,
+          69.763,
+          69.417,
+          69.847,
+          69.187,
+          69.593,
+          68.916,
+          69.293,
+          69.829,
+          69.092,
+          69.678,
+          68.704,
+          69.966,
+          69.254
+        ]
+      },
+      "three_tasks": {
+        "arguments": {
+          "queries": [
+            "ussing otto create pr",
+            "create Jira story, under BLUE42 board",
+            "query AWS STG database"
+          ],
+          "schemas": true
+        },
+        "matches": 485,
+        "returned": [
+          "otto.create_pr",
+          "otto.create_issue",
+          "otto.query_db_readonly"
+        ],
+        "tokens": {
+          "o200k_base": [
+            56,
+            1147
+          ],
+          "cl100k_base": [
+            56,
+            1146
+          ]
+        },
+        "ms": [
+          204.355,
+          203.628,
+          204.166,
+          203.212,
+          203.258,
+          203.174,
+          203.193,
+          204.017,
+          203.294,
+          203.974,
+          203.326,
+          203.661,
+          204.242,
+          203.202,
+          202.968,
+          204.114,
+          202.464,
+          202.475,
+          203.615,
+          203.231,
+          202.332,
+          203.141,
+          203.103,
+          203.718,
+          203.282
+        ]
+      }
+    }
+  },
+  "rollback": {
+    "same_database": true,
+    "original_credential": true,
+    "same_workspace": true,
+    "hashes_verified": 12,
+    "boots": [
+      {
+        "build": "original",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": null,
+        "classic_read": true
+      },
+      {
+        "build": "new",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": true,
+        "classic_read": true,
+        "enabled_rest": 1,
+        "disabled_native": 1
+      },
+      {
+        "build": "original",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": null,
+        "classic_read": true
+      },
+      {
+        "build": "new",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": true,
+        "classic_read": true,
+        "enabled_rest": 1,
+        "disabled_native": 1
+      }
+    ]
+  }
+}

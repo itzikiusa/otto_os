@@ -18,10 +18,10 @@ test('All and None change only matching tools in one confirmed request', async (
   await page.route('**/api/v1/mcp/otto-server', async route => {
     if (route.request().method() !== 'PATCH') return route.continue();
     const data = route.request().postDataJSON();
-    edits.push(data);
     const current = await (await route.fetch({ method: 'GET', postData: undefined })).json();
     for (const tool of current.tools) tool.enabled = data.tools.includes(tool.name);
     await route.fulfill({ json: current });
+    edits.push(data);
   });
   await page.route(/\/mcp\/approvals(?:\/count)?\?.*status=pending/, r =>
     r.fulfill({ json: r.request().url().includes('/count?') ? { count: 0 } : [] }));
@@ -59,10 +59,12 @@ test('All and None change only matching tools in one confirmed request', async (
   await bar.getByRole('button', { name: 'None' }).click();
   await dialog.getByRole('button', { name: 'Disable', exact: true }).click();
   await expect(bar.getByRole('button', { name: 'None' })).toBeDisabled();
+  await expect.poll(() => edits.length).toBe(3);
   expect(edits[2]).toEqual({ tools: [] });
   await bar.getByRole('button', { name: 'All' }).click();
   await dialog.getByRole('button', { name: 'Enable', exact: true }).click();
   await expect(bar.getByRole('button', { name: 'All' })).toBeDisabled();
+  await expect.poll(() => edits.length).toBe(4);
   expect(edits[3].tools.length).toBeGreaterThan(100);
 });
 

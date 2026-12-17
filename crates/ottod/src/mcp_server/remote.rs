@@ -170,6 +170,30 @@ pub(super) struct Client {
 }
 
 impl Client {
+    pub(super) fn use_code_mode(&mut self) {
+        self.endpoint.query_pairs_mut().append_pair("mode", "code");
+    }
+
+    // Reuse the authenticated HTTP transport so discovery respects the
+    // caller's token scope, including with local external stdio clients.
+    pub(super) fn local_code(ctx: super::Ctx) -> Result<Self, String> {
+        let mut endpoint = Url::parse(&format!(
+            "{}/api/v1/mcp/http",
+            ctx.base.trim_end_matches('/')
+        ))
+        .map_err(|_| "Invalid Otto base URL")?;
+        if let Some(p) = ctx.profiles {
+            endpoint.query_pairs_mut().append_pair("profile", &p);
+        }
+        let mut client = Self {
+            http: ctx.http,
+            token: ctx.token,
+            endpoint,
+        };
+        client.use_code_mode();
+        Ok(client)
+    }
+
     pub(super) async fn handle(&self, msg: Value) -> Option<Value> {
         // The outward endpoint is stateless. Like local stdio, never execute
         // an id-less request (including a tools/call disguised as a notification).
@@ -330,6 +354,7 @@ mod tests {
                 assert_eq!(query["profile"], "git");
                 let result = match msg["method"].as_str().unwrap() {
                     "initialize" => json!({"serverInfo":{"name":"paired"}}),
+                    "tools/list" if query.get("mode").is_some_and(|m|m=="code") => json!({"tools":otto_mcp::code_mode::specs()}),
                     "tools/list" => json!({"tools":[{"name":"otto.git"}]}),
                     "tools/call" => json!({"content":[{"type":"text","text":msg["params"]["arguments"]["example"]}]}),
                     "redirect" => return Redirect::temporary(&redirect).into_response(),
@@ -359,6 +384,19 @@ mod tests {
                 .client(Some("git"), TOKEN.into())
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn paired_code_mode_preserves_the_profile_and_transport() {
+        let fixture = Fixture::serve("127.0.0.1").await;
+        let mut client = fixture.client(&fixture.pin);
+        client.use_code_mode();
+        let list = client
+            .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .await
+            .unwrap();
+        assert_eq!(list["result"]["tools"], json!(otto_mcp::code_mode::specs()));
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

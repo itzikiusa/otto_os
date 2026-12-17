@@ -676,3 +676,57 @@ fn documented_paths_are_well_formed() {
         assert_eq!(opens, closes, "unbalanced path params in route: {p}");
     }
 }
+
+/// Code Mode only resolves literal method/template pairs from this inventory.
+/// Keep *all* paths for collision checks even when policy excludes a route.
+#[test]
+fn code_mode_inventory_matches_router() {
+    let root = repo_root();
+    // Carry the short contract text along for discovery. Restrict this to
+    // single-route table cells with an exact match. Never infer a body schema
+    // or a permission from documentation.
+    let mut hints = BTreeMap::new();
+    let mut docs = std::fs::read_dir(root.join("docs/contracts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
+        .collect::<Vec<_>>();
+    docs.sort();
+    for file in docs {
+        let md = std::fs::read_to_string(file).unwrap();
+        for row in md.lines().filter(|r| r.starts_with('|')) {
+            let columns = cells(row);
+            for (i, cell) in columns.iter().take(2).enumerate() {
+                let Some((verb, rest)) = cell.trim_matches('`').split_once(' ') else {
+                    continue;
+                };
+                let rest = rest.trim_matches('`');
+                let rest = rest.strip_prefix("/api/v1").unwrap_or(rest);
+                let path = rest.split('?').next().unwrap();
+                let hint = columns[i + 1..].join(" · ").replace(['`', '\t'], "");
+                let mut short = hint.chars().take(350).collect::<String>();
+                if short.len() < hint.len() {
+                    short.push('…');
+                }
+                hints.entry(format!("{verb} {path}")).or_insert(short);
+            }
+        }
+    }
+    let mut lines = BTreeSet::new();
+    for ((method, _), path) in registered_routes(&root) {
+        let key = format!("{method} {path}");
+        let hint = hints
+            .get(&key)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\t{s}"))
+            .unwrap_or_default();
+        lines.insert(format!("{key}{hint}\n"));
+    }
+    let current = lines.into_iter().collect::<String>();
+    let path = root.join("crates/otto-mcp/src/code_mode/routes.txt");
+    if std::env::var("OTTO_UPDATE_CODE_ROUTES").as_deref() == Ok("1") {
+        std::fs::write(&path, &current).unwrap();
+    }
+    assert!(std::fs::read_to_string(path).unwrap_or_default()==current,
+        "Regenerate with OTTO_UPDATE_CODE_ROUTES=1 cargo test -p otto-server --test it code_mode_inventory_matches_router");
+}

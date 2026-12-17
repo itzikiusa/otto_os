@@ -1,0 +1,86 @@
+{
+  "pr": {
+    "target": "otto_create_pr",
+    "alternative": "open a pull request",
+    "phrases": [
+      "pr",
+      "create pr",
+      "create a PR",
+      "using Otto, please create PR",
+      "raise an MR",
+      "put a pull request up",
+      "turn this branch into a PR",
+      "please send these changes for review",
+      "make a github pr",
+      "can u open a pr from my branch",
+      "open merge request in GitLab",
+      "create a Bitbucket pull request from these commits",
+      "make this a draft PR",
+      "open a pull-request against main",
+      "create pr for staging fixes in repo ABC-121"
+    ]
+  },
+  "jira": {
+    "target": "otto_create_issue",
+    "alternative": "file an issue in Jira",
+    "phrases": [
+      "create jira story",
+      "create Jira story under the BLUE42 board",
+      "make a new Jira ticket",
+      "log a bug for QA",
+      "file a story in OPS",
+      "put this in the dev backlog",
+      "turn my summary into an Atlassian issue",
+      "log a task in jira for the checkout project",
+      "file a defect",
+      "add a ticket to the current sprint",
+      "make a subtask in Jira",
+      "raise an issue in the web team's project",
+      "new story under CX-19",
+      "create a bug under the active board in Jira",
+      "put this on the Jira board as a user story"
+    ]
+  },
+  "db": {
+    "target": "otto_db_query",
+    "alternative": "run a read-only database query",
+    "phrases": [
+      "query AWS STG database",
+      "query aws stg db",
+      "look up data on the staging DB",
+      "run sql against staging",
+      "check the test database",
+      "what are yesterday's sales on STG?",
+      "run this SELECT on AWS staging",
+      "how many active users are on our QA database?",
+      "read the redis key on stage",
+      "query our staging RDS instance",
+      "get me today's order count on the staging environment",
+      "look up the orders table on our test DB",
+      "run this read-only mysql query",
+      "get the last ten rows from the staging DB",
+      "please run a sql query on aws stg"
+    ]
+  },
+  "screen": {
+    "target": "otto_ui_git_tab",
+    "alternative": "open the pull request screen in the Otto window",
+    "phrases": [
+      "open the pull request screen",
+      "take me to the PRs tab",
+      "show me the pull requests tab in Otto",
+      "open the git view on pull requests",
+      "show the repo's pull requests page",
+      "navigate to Git and choose PRs",
+      "where is the merge requests panel",
+      "switch to PRs",
+      "open git PR list in the UI",
+      "show PRs on screen",
+      "go to the pull requests view for this repo",
+      "take me to the branch panel in Git",
+      "in the Otto window, bring up the PR area",
+      "bring me to the Git history tab",
+      "go to Git's commit history panel"
+    ]
+  }
+}

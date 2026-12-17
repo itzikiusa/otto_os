@@ -1,0 +1,328 @@
+{
+  "base": "e7d4505bbfa8518674aee0b0bd90ba22d1f28648",
+  "branch": "feat/mcp-code-mode-v2",
+  "date": "2026-12-17",
+  "environment": {
+    "platform": "macOS arm64",
+    "rustc": "1.99.1",
+    "node": "26.10.0",
+    "go": "1.27.3",
+    "temporary_delve": "1.27.2"
+  },
+  "rust": {
+    "command": "RUST_TEST_THREADS=2 cargo test --locked -j5 --workspace --no-fail-fast",
+    "passed": 11397,
+    "failed": 0,
+    "ignored": 222,
+    "result_lines": 154,
+    "selected_tests": [
+      "test auth::owner_tests::forwarded_agent_scope_cannot_turn_an_approval_into_person_credentials ... ok",
+      "test code_mode::rest::tests::additional_exclusions_track_real_operations_and_do_not_remove_json_siblings ... ok",
+      "test code_mode::rest::tests::api_path_is_fixed_and_cannot_select_more_specific_routes ... ok",
+      "test code_mode::rest::tests::sensitive_routes_never_enter_the_expanded_catalog ... ok",
+      "test code_mode::search::keywords::every_builtin_has_task_vocabulary ... ok",
+      "test code_mode::tests::abbreviations_and_screen_actions_survive_competing_rest_routes ... ok",
+      "test code_mode::tests::alternatives_surface_different_goals_before_filling_remaining_slots ... ok",
+      "test code_mode::tests::distinguish_viewing_data_from_operating_the_window ... ok",
+      "test code_mode::tests::everyday_actions_can_find_tools_without_naming_the_service ... ok",
+      "test code_mode::tests::interpreter_budgets_are_enforced ... ok",
+      "test code_mode::tests::natural_search_respects_narrowing_and_explicit_matching ... ok",
+      "test code_mode::tests::nested_control_flow_uses_json_data_and_returns_only_projection ... ok",
+      "test code_mode::tests::rejects_invalid_syntax_and_unknown_tools_before_writes ... ok",
+      "test code_mode::tests::mixed_catalog_is_stable_across_input_order_and_page_boundaries ... ok",
+      "test code_mode::tests::search_handles_alternatives_aliases_typos_schema_and_pagination ... ok",
+      "test code_mode::tests::search_handles_new_operations_and_external_tools_without_a_synonym_list ... ok",
+      "test code_mode::tests::settings_preview_has_scopes_and_no_execution_path ... ok",
+      "test code_mode::tests::short_product_requests_match_the_service_and_action ... ok",
+      "test code_mode::tests::stops_at_each_unsuccessful_decision ... ok",
+      "test code_mode::tests::requests_keep_the_action_and_object_despite_unknown_values ... ok",
+      "test code_mode::tests::ui_intent_respects_the_callers_grant_and_background_reads ... ok",
+      "test mcp_outward::rest::rest_catalog_excludes_management_and_authentication ... ok",
+      "test route_inventory::code_mode_inventory_matches_router ... ok",
+      "test mcp_server::remote::tests::paired_code_mode_preserves_the_profile_and_transport ... ok",
+      "test mcp_server::remote::tests::pinned_remote_stdio_preserves_governed_http_scope_and_never_redirects ... ok",
+      "test mcp_tools::code::code_mode_accounts_for_every_native_tool ... ok"
+    ],
+    "build": true,
+    "format": true,
+    "workspace_clippy": true,
+    "changed_crates_clippy": true
+  },
+  "ui": {
+    "check": true,
+    "build": true,
+    "unit_passed": 7679,
+    "unit_failed": 0,
+    "mcp_chromium_passed": 47,
+    "approval_light_chromium": true,
+    "approval_dark_webkit": true,
+    "specs": [
+      "e2e/desktop-agent-ui-control.spec.ts:343:1 › an agent drives the Database Explorer visibly in the side pane (6.2s)",
+      "e2e/desktop-agent-ui-control.spec.ts:581:1 › Deny keeps the agent out: pending_grant, no grant stored, the prompt goes away (3.0s)",
+      "e2e/desktop-agent-ui-control.spec.ts:624:1 › Code Mode drives the visible database pane only between Allow and Stop (5.5s)",
+      "e2e/desktop-agent-ui-control.spec.ts:742:1 › with no Otto window open, reads fall back headless and UI-only commands refuse (10.6s)",
+      "e2e/desktop-mcp-api-tools.spec.ts:175:1 › saved-request execute records an agent-sourced history row (103ms)",
+      "e2e/desktop-mcp-api-tools.spec.ts:211:1 › inward mcp-tools advertises the API tools and lists the seeded request (1.2s)",
+      "e2e/desktop-mcp-api-tools.spec.ts:336:1 › outward catalog lists the API tools (125ms)",
+      "e2e/desktop-mcp-api-tools.spec.ts:366:1 › history shows the agent chip and the agent filter (1.5s)",
+      "e2e/desktop-mcp-auto-approve.spec.ts:51:1 › catalog switch auto-approves create_pr and the panel lists + deletes it (1.7s)",
+      "e2e/desktop-mcp-auto-approve.spec.ts:79:1 › an irreversible tool needs the second toggle in the New-rule form (999ms)",
+      "e2e/desktop-mcp-auto-approve.spec.ts:100:1 › a Slack rule cannot silently widen its arguments or cover a personal send (784ms)",
+      "e2e/desktop-mcp-auto-approve.spec.ts:126:1 › \"Approve & always allow…\" on a pending card creates the rule and approves it (1.1s)",
+      "e2e/desktop-mcp-auto-approve.spec.ts:161:1 › the workflow approval shows the stored prompt and proposed replacement (557ms)",
+      "e2e/desktop-mcp-auto-approve.spec.ts:202:1 › enabled workflow editing offers an explicit Auto-approve rule (1.3s)",
+      "e2e/desktop-mcp-code-mode.spec.ts:6:1 › task search finds disabled switches without enabling them or widening token access (3.9s)",
+      "e2e/desktop-mcp-code-mode.spec.ts:71:1 › v2 persists separately, shows the operation and waits for one real approval (3.4s)",
+      "e2e/desktop-mcp-connection-help.spec.ts:6:1 › Help finds manual local bridge recovery without opening an MCP connection (815ms)",
+      "e2e/desktop-mcp-connection-help.spec.ts:129:1 › setup explains which Mac to check without probing the client or changing settings (7.1s)",
+      "e2e/desktop-mcp-connection-help.spec.ts:178:1 › connection help keeps client symptoms separate from local catalog status through outage and retry (9.0s)",
+      "e2e/desktop-mcp-connection-help.spec.ts:275:1 › initial catalog retry keeps the open client report without expanding setup (4.9s)",
+      "e2e/desktop-mcp-connection-help.spec.ts:340:1 › two diagnostic views keep interruption reports separate through reload and recovery (6.3s)",
+      "e2e/desktop-mcp-cp-default-view.spec.ts:43:1 › landing says what waits on you; Tools holds Otto’s server and catalog (687ms)",
+      "e2e/desktop-mcp-cp-default-view.spec.ts:70:1 › sub-routes expose external servers and activity (660ms)",
+      "e2e/desktop-mcp-cp-default-view.spec.ts:81:1 › session attach writes the per-workspace map (661ms)",
+      "e2e/desktop-mcp-cp-default-view.spec.ts:120:1 › pending badge reads the pending count and the audit log pages (1.0s)",
+      "e2e/desktop-mcp-cp-tokens.spec.ts:57:1 › rotating one token leaves every other scoped token working (968ms)",
+      "e2e/desktop-mcp-home.spec.ts:52:1 › opening MCP asks for what waits and four sentences, nothing catalog-wide (549ms)",
+      "e2e/desktop-mcp-home.spec.ts:76:1 › a new request appears without a reload, in words, and Approve clears it (890ms)",
+      "e2e/desktop-mcp-home.spec.ts:96:1 › Tools: the catalog opens collapsed, a search opens its matches, rows are windowed (1.1s)",
+      "e2e/desktop-mcp-home.spec.ts:118:1 › an outage is one notice line with one Retry (550ms)",
+      "e2e/desktop-mcp-oauth-sign-in.spec.ts:111:1 › a server that needs sign-in signs in through the browser and then lists its tools (3.0s)",
+      "e2e/desktop-mcp-one-home.spec.ts:43:1 › Settings ▸ MCP servers lands on the Control Plane’s Servers page (530ms)",
+      "e2e/desktop-mcp-one-home.spec.ts:54:1 › a direct server shows its mode and the No policy or audit badge (863ms)",
+      "e2e/desktop-mcp-one-home.spec.ts:71:1 › switching to governed confirms the tool-name change, and switching back reverses it (1.2s)",
+      "e2e/desktop-mcp-one-home.spec.ts:102:1 › the merged list fits a phone in light and dark (429ms)",
+      "e2e/desktop-mcp-profiles.spec.ts:49:1 › built-ins list with Full as the locked default and a profile config (575ms)",
+      "e2e/desktop-mcp-profiles.spec.ts:65:1 › create a profile from groups, make it the default, then delete it (1.3s)",
+      "e2e/desktop-mcp-selection.spec.ts:14:1 › All and None change only matching tools in one confirmed request (2.5s)",
+      "e2e/desktop-mcp-selection.spec.ts:71:1 › profile and restricted token selection keep wildcards and writes explicit (1.2s)",
+      "e2e/desktop-mcp-server-scope.spec.ts:65:1 › an all-workspaces server reaches a workspace added later until it is narrowed (3.3s)",
+      "e2e/desktop-mcp-server-scope.spec.ts:120:1 › a direct server stays in its home: the control says why, the API refuses (984ms)",
+      "e2e/desktop-mcp-slack.spec.ts:135:3 › Home opens the exact Slack request for review at 1360px (750ms)",
+      "e2e/desktop-mcp-slack.spec.ts:135:3 › Home opens the exact Slack request for review at 320px (705ms)",
+      "e2e/desktop-mcp-slack.spec.ts:162:1 › Home never substitutes a new request for one that is no longer pending (709ms)",
+      "e2e/desktop-mcp-slack.spec.ts:175:1 › Overview withdraws stale empty and actionable states and shows a personal Slack post before approval (1.1s)",
+      "e2e/desktop-mcp-slack.spec.ts:218:3 › Small touch screen › Phone Overview opens a scrollable Slack review with the decision in the sheet (761ms)",
+      "e2e/desktop-mcp-slack.spec.ts:236:1 › Phone search stays above twenty rules, scoped details lead to exact audit and back (1.0s)",
+      "e2e/desktop-mcp-slack.spec.ts:277:1 › Slack preview creates nothing before explicit confirmation and never approves a call (1.9s)",
+      "e2e/desktop-mcp-slack.spec.ts:328:1 › Approval review shows full personal thread reply and keeps technical data available (859ms)",
+      "e2e/desktop-mcp-two-tabs.spec.ts:66:1 › Two simultaneous thread tabs on unrelated projects isolate unavailable/disabled MCP tools and manual reloads (4.0s)",
+      "e2e/desktop-mcp-two-tabs.spec.ts:451:1 › Two simultaneous MCP Control Plane tabs (?win=) keep workspace tool lists and manual retries isolated across reload (1.2s)",
+      "e2e/desktop-agent-ui-control.spec.ts:624:1 › Code Mode drives the visible database pane only between Allow and Stop (6.9s)",
+      "e2e/desktop-mcp-code-mode.spec.ts:6:1 › task search finds disabled switches without enabling them or widening token access (4.8s)",
+      "e2e/desktop-mcp-code-mode.spec.ts:71:1 › v2 persists separately, shows the operation and waits for one real approval (4.3s)"
+    ],
+    "control_chromium_passed": 4,
+    "webkit_passed": 3,
+    "webkit_skipped": 3,
+    "chrome_report": {
+      "version": "159.0.8154.107",
+      "viewport_widths": [
+        390,
+        820,
+        1360
+      ],
+      "run_options": 111
+    }
+  },
+  "evidence_sha256": {
+    "baseline.json": "1b7e3cce9043f75f2e0d9947cf85ef4e90be619ef2400ebd65fc7b970ad762ea",
+    "catalog.js": "bcad000da028fe71a0402fdd4d70ca8c88309aa7f4acf6ba683fee9503ca8234",
+    "dark-approval.png": "d59578bda22a6f3ef27fe7be9dc67277b7b033733e9880fdd4f308c26e768400",
+    "dark-code-mode-phone.png": "ef73c37bf673d590fb973dae0803b98993255310982da46379017439552a7be9",
+    "dark-code-mode.png": "ddd5e31828554a40979e56e43b6f1bb1a96f19d46a0f382a9d6f78b1113dacf6",
+    "dark-find-phone.png": "b105e04c4b26eb28440e2e4a6f1b2645fb8363c1590ba3459a10f66b69e6bf7e",
+    "dark-find.png": "6dd38dc1f78c38f512de8c9747bc10eb1a08d593eb4dc3e6f6f04f901587392a",
+    "dark-ui-confirm.png": "d83a974faeaba260f7a4dddb51a886a64db4191a8de780350f9c01c4a938f009",
+    "dark-ui-driving.png": "a672ad2a19c8bea53bc5d59a4fe8bdbd781dbbe03236a07903b1658694e13873",
+    "dark-ui-grant.png": "b6f0fa8b2ff09a3692b9ee7aa5e13aa8957d424dca54922c7859cd455d2ac221",
+    "dark-ui-pr.png": "e2b7128698d9d0d154608caea2ed7cd76570b00f1e7d1ad75b29109a3e9c80af",
+    "index.html": "bb93522fb0eed70d5b76998972103b99b03ca02d94ce5fb3e58353498213f70e",
+    "light-approval.png": "9e21a56d8b611775db1247b26be0d66dda0d3f9fc9e68669594cb376d4563178",
+    "light-code-mode-phone.png": "e9b952bddfd752b09b3d67e11d058b780e92e92d2d8a0ea2fa7c9bd04ac887d3",
+    "light-code-mode.png": "51a2ffb3ff8999f607d4dd565513509b089ce026df860c4cdfe02cd9f155cc51",
+    "light-find-phone.png": "ba1dd13983c2b51875cc474b9dc60dc255bbce26be3b7cf7e9418fe7b63476fa",
+    "light-find.png": "beee36b179ff382f76584ef972fc11dac9fbc69b3c79ef30d979d72b9407f642",
+    "light-ui-confirm.png": "6b07a519420dc4608deb4dde76be9d0973cd3b5547a9c38932a4fc4c4b886302",
+    "light-ui-driving.png": "9b1ab2e5ba46223d881dd717b46c4256d0acab910b0b3929217f822d3ef4edc9",
+    "light-ui-grant.png": "5f31d0c856a910554061c57a968b2aa34ddb7575077e970619a2add99523595f",
+    "light-ui-pr.png": "48f2593cd8e5ac8339b252951b4a0d5cd23afa1e2996aac6e7494a42de9cb6d8",
+    "measurements.json": "7746ad63b533b94314e35a675d538057fe0006db1f5ffdd8a698799a9eaea53b",
+    "requests.js": "3cacf40aae85fbd6ec77c41ba14240a834348fdf81ecdd303c39fddd846315cc"
+  },
+  "search": {
+    "pairs": 5402,
+    "unique_phrasings": 5401,
+    "fresh_eligible": 1217,
+    "excluded": 58,
+    "searches": 27869,
+    "runs": 87,
+    "historical_runs": 24,
+    "fixtures": {
+      "scripts/fixtures/mcp-holdout.tsv": "8a4e4cf7ab8c8d2c2c9bd2fd4da7cbf55dee99f61d42037457798055087801a6",
+      "scripts/fixtures/mcp-paraphrases.tsv": "4ad949e5e3bb21dd58fbd262b97f68b19eaec8461b395fd45ddd6af7f6fd5835",
+      "scripts/fixtures/mcp-requests.tsv": "ea4714596f68427ec80a35eccd611c4127a1ca5914a66e85399fca4dfb1d2432",
+      "scripts/fixtures/mcp-rest-holdout.tsv": "2c78ddca4e95ccd6713d7d892b6546190da6ef3212cda5c4da6c8305d57a0999",
+      "scripts/fixtures/mcp-rest-requests.tsv": "542b568ac2dbaadebd89d1c96561027b7629b8fd16d2c3c4e64f1fa33b8bc6db",
+      "scripts/fixtures/mcp-rest-unseen.tsv": "c0298080fc0482466555c4721bf80df5ec9472f8c9198ba892e94187c28aeb41",
+      "scripts/fixtures/mcp-rest-validation.tsv": "38c27f16543ece1a8cc2cfd2b68472a01c3cb68d21b0ae2fb385eec759f0220b",
+      "scripts/fixtures/mcp-unseen.tsv": "0d44b3a90ae71eb2ae9d48c5a591e5c34d375774d67c744426654395d56340f1",
+      "scripts/fixtures/mcp-validation.tsv": "577ca00118adb54366e8c1c507ea710820379964c5135bddaf05735ac207170e"
+    },
+    "round3_sha256": {
+      "crates/otto-mcp/src/code_mode/search.rs": "af8e5a456b51a3213d8df11238f04d3ce2416c21109a2fc949a080299e8fbbd3",
+      "crates/otto-mcp/src/code_mode/search/language.rs": "f7c1717e290eccd08e4a43fdc5cefc1acf8759af96deb4b80ade3be3b7bc62cd",
+      "crates/otto-mcp/src/code_mode/search/route.rs": "7d82a014f03adfa6e4403bef110b172cc3abd2329f7f89d83b9269e9e610860d"
+    },
+    "round4_sha256": {
+      "crates/otto-mcp/src/code_mode/search.rs": "62faf77b2cbc6063d1d9a287951fdc377c5ea065a508406efaa9850167927fcf",
+      "crates/otto-mcp/src/code_mode/search/keywords.rs": "ff3a2f9183f7c512c84781d213662f182e7b4c9158d240c4a99cbc031651c614",
+      "crates/otto-mcp/src/code_mode/search/language.rs": "33f5ce842292365cdef4648965c94c713049c53c31305b1dbb61a43adef8eabf",
+      "crates/otto-mcp/src/code_mode/search/route.rs": "7195ef315d49c6003f752df614ee4b085534c04188e17bfef7c27a6648fcaa4e"
+    },
+    "final_ranker_sha256": {
+      "crates/otto-mcp/src/code_mode/search.rs": "62faf77b2cbc6063d1d9a287951fdc377c5ea065a508406efaa9850167927fcf",
+      "crates/otto-mcp/src/code_mode/search/keywords.rs": "a37e427a80f8e88817a39352c1e2293c370df8252da918191120ba6729c6d819",
+      "crates/otto-mcp/src/code_mode/search/language.rs": "27cbf0a5f60d9f5c7e57c61b0adb897821c6395f4932728a85c7eb8bbcdbdf73",
+      "crates/otto-mcp/src/code_mode/search/route.rs": "1bb007d81d321b5149759f3c953856637e465758804967b974ab43eab6aa7e17"
+    },
+    "examples": {
+      "cases": 60,
+      "scopes": [
+        260,
+        1216
+      ],
+      "variants": 2,
+      "fixture_sha256": "2809cc03e8e3a12059ae7d4a87da964aa3bc2d118a533fa5c07d01034c732154",
+      "distinct_from_main_evaluation": true
+    },
+    "counts": {
+      "agent": 25097,
+      "settings": 2532,
+      "supplemental": 240
+    },
+    "phrasing_coverage": {
+      "Managed session": {
+        "rounds": 5,
+        "n": 260,
+        "top10_any": 260,
+        "top10_all": 250,
+        "top50_any": 260,
+        "missed_every_top10": []
+      },
+      "Outward": {
+        "rounds": 5,
+        "n": 342,
+        "top10_any": 342,
+        "top10_all": 327,
+        "top50_any": 342,
+        "missed_every_top10": []
+      },
+      "UI after Allow": {
+        "rounds": 5,
+        "n": 100,
+        "top10_any": 100,
+        "top10_all": 99,
+        "top50_any": 100,
+        "missed_every_top10": []
+      },
+      "REST in outward": {
+        "rounds": 4,
+        "n": 857,
+        "top10_any": 857,
+        "top10_all": 696,
+        "top50_any": 857,
+        "missed_every_top10": []
+      }
+    },
+    "settings_runs_sha256": [
+      "9bb8230a3032689ed700a31b9aafa48735094cd1e228c99a6e1e764df87bce0e",
+      "9bb8230a3032689ed700a31b9aafa48735094cd1e228c99a6e1e764df87bce0e",
+      "9bb8230a3032689ed700a31b9aafa48735094cd1e228c99a6e1e764df87bce0e",
+      "9bb8230a3032689ed700a31b9aafa48735094cd1e228c99a6e1e764df87bce0e"
+    ],
+    "repeated": {
+      "first_sha256": "93d6431736846a683aa2ef813cc5c3e5ebc8255e566319ad49bfa476fe57f233",
+      "second_sha256": "93d6431736846a683aa2ef813cc5c3e5ebc8255e566319ad49bfa476fe57f233",
+      "third_sha256": "93d6431736846a683aa2ef813cc5c3e5ebc8255e566319ad49bfa476fe57f233",
+      "different_runs": [],
+      "inventory_identical": true
+    },
+    "proof_scripts": {
+      "scripts/mcp-code-mode-proof.py": "66010382b32b6dada3c84faae1515f63f4a2a7f2f290e8dff26618a026a9094d",
+      "scripts/mcp-code-mode-rollback.py": "aa9cf4fc06070591c2c0dfb2f45db7e1fa93000b1ecfb1b72026d00fd977f41b",
+      "scripts/mcp_code_mode_examples.py": "601e23f585aae28cb5d1ab3a894d200ebad85e2af0d3d8e9c17ffb844fdf63f4",
+      "scripts/mcp_code_mode_search.py": "1322fd5ef553c05dd0899f3ee6e0ddd4439726ad03c456c8783b3f03b9af4739"
+    },
+    "queries_with_alternatives": {
+      "fuzzy_search_cases": 8,
+      "timed_repetitions": 25,
+      "alt_probe_checks": 240
+    }
+  },
+  "earlier_runs": [
+    "Earlier Go debugger failures under Delve 1.25.2 with Go 1.27.3 were resolved with a temporary Delve 1.27.2.",
+    "One prior parallel workspace run failed an offline Maven dependency plugin test in otto-ide.",
+    "One browser run timed out during a settings reload and both isolated browser reruns passed.",
+    "Updated the policy snapshot for the new settings endpoint and corrected stale browser expectations.",
+    "An auxiliary probe launched from a temporary folder initially lacked the Python module path. Its rerun and the repository example checks produced identical results. The report browser checks also caught a prefix collision and reused filter state, both corrected."
+  ],
+  "rollback": {
+    "same_database": true,
+    "original_credential": true,
+    "same_workspace": true,
+    "hashes_verified": 12,
+    "boots": [
+      {
+        "build": "original",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": null,
+        "classic_read": true
+      },
+      {
+        "build": "new",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": true,
+        "classic_read": true,
+        "enabled_rest": 1,
+        "disabled_native": 1
+      },
+      {
+        "build": "original",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": null,
+        "classic_read": true
+      },
+      {
+        "build": "new",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": true,
+        "classic_read": true,
+        "enabled_rest": 1,
+        "disabled_native": 1
+      }
+    ]
+  },
+  "fuzzy_token_counts_reproduced": 8,
+  "build_fingerprints": {
+    "original": "913fbe0fbd2afddc4e4dc90acb5fff07a83ae7d3e16c4de8081eb93c2cfdc5f1",
+    "v2": "b78dcc8e7f7c3e6f51aa92433c241041357897123a80d8a6656cb30555505b90"
+  },
+  "evidence_schema": "The counts in search are once per logical case. The reported UI and agent sweeps were repeated on isolated daemons. The published result combines the main rankings, settings, supplementary examples, token measurements and rollback records."
+}

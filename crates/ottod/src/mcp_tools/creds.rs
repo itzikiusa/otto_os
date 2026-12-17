@@ -8,6 +8,7 @@ use serde_json::Value;
 /// per-session creds file (the Codex path).
 pub(super) struct Creds {
     pub(super) token: String,
+    pub(super) code_mode: bool,
     pub(super) base: Option<String>,
     pub(super) session_id: Option<String>,
     pub(super) workspace_id: Option<String>,
@@ -59,6 +60,7 @@ pub(super) fn parse_creds(body: &str) -> Result<Creds, String> {
         workspace_id: s("workspace_id"),
         source: s("source"),
         profiles: s("profiles"),
+        code_mode: v["code_mode"] == true,
     })
 }
 
@@ -75,6 +77,7 @@ pub(super) fn load_creds(args: &[String]) -> Result<Creds, String> {
                 workspace_id: s("OTTO_WORKSPACE_ID"),
                 source: s("OTTO_SESSION_SOURCE"),
                 profiles: s("OTTO_MCP_PROFILES"),
+                code_mode: s("OTTO_MCP_CODE_MODE").as_deref() == Some("1"),
             });
         }
     }
