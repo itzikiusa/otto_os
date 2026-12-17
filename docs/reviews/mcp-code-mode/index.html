@@ -1,0 +1,5647 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Otto MCP · Code Mode v2 — verification report</title>
+<style>
+:root{--paper:#faf9f5;--ink:#172433;--minor:#536273;--line:#ced3d4;--track:#e6e8e8;--accent:#194ed7;--old:#536b80;--panel:#fff;--mint:#107158;--soft:#eaf0ff;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--paper:#121920;--ink:#ebf1f7;--minor:#adbbc8;--line:#374353;--track:#273442;--accent:#86b1ff;--old:#92a9bf;--panel:#18232f;--mint:#72ddbc;--soft:#203354}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+main,header,footer{max-width:1140px;margin:auto;padding-inline:clamp(19px,5vw,64px)}
+header,footer,nav,.controls,.head,.mast,.line{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+header{padding-block:24px}nav{gap:22px}nav a{font-size:14px;color:var(--minor);text-decoration:none}a{color:var(--accent);text-decoration-thickness:1px;text-underline-offset:3px}
+a:hover{text-decoration:underline}a:focus-visible,button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:4px}
+.brand{letter-spacing:-1px;font-size:22px;font-weight:730;display:flex;align-items:center;gap:11px}
+.brand i{display:inline-block;background:var(--accent);width:27px;height:27px;border-radius:50%;position:relative}
+.brand i:after{content:'';position:absolute;inset:7px;border-radius:50%;background:var(--paper)}
+.brand small{border-left:1px solid var(--line);padding-left:12px;font-size:14px;letter-spacing:.01em;font-weight:500}
+section{padding-block:52px;border-top:1px solid var(--line);scroll-margin:15px}
+#cost{padding-top:32px}.tag,.no,th,dt,footer,.micro{font:600 12px/1.45 var(--mono);letter-spacing:.055em;text-transform:uppercase;color:var(--minor)}.no{color:var(--accent)}
+h1,h2,.big{font-family:Georgia,'Times New Roman',serif;font-weight:400;line-height:1.04;letter-spacing:-.045em;margin:0}
+h1{font-size:clamp(44px,6.3vw,82px);margin-block:28px 12px}h2{font-size:clamp(34px,4vw,50px);margin:12px 0 22px}
+h3{font-size:20px;line-height:1.3;margin:28px 0 8px;letter-spacing:-.025em}
+p{max-width:75ch;margin:10px 0 17px}strong{font-weight:640}.lede{font-size:clamp(18px,1.7vw,21px);line-height:1.48;color:var(--minor);max-width:72ch}.lede strong{color:var(--ink)}
+figure{margin:24px 0 12px}.compare{margin-top:36px;display:grid;grid-template-columns:minmax(0,1fr) minmax(212px,29%);gap:5%;align-items:center}
+.big{font-variant-numeric:lining-nums tabular-nums;font-size:clamp(55px,7vw,84px);color:var(--accent);white-space:nowrap;letter-spacing:-.06em}
+.bar{height:24px;background:var(--track);margin:6px 0 16px}.bar div{height:100%;background:var(--old)}.bar #v2bar{background:var(--accent)}
+.fig{border-inline-start:1px solid var(--line);padding:10px 0 10px 13%}
+.fig p{margin:6px 0;font-size:15px}.line{font-size:15px;gap:4px}.line b{font-size:20px;font-variant-numeric:tabular-nums}.blue{color:var(--accent)}
+.controls{gap:8px;justify-content:flex-start}.controls label{display:flex;flex:1 1 190px;flex-direction:column;min-width:0;gap:6px}.controls label:first-child{flex:1.6 1 230px}
+input,button,select{border:1px solid var(--line);background:var(--panel);font:inherit;font-weight:500;font-size:15px;color:var(--ink);padding:9px 12px;border-radius:7px;min-width:0;max-width:100%;height:42px}
+button,select,summary{cursor:pointer}button:disabled{opacity:.48;cursor:default}
+button[aria-pressed=true],button:enabled:hover{color:var(--accent);border-color:var(--accent);background:var(--soft)}
+.caption,figcaption,small{color:var(--minor);font-size:14px}.caption{margin:9px 0 16px}.tabwrap{max-width:100%;overflow:auto;margin-top:18px}
+table{width:100%;border-collapse:collapse;line-height:1.42;font-size:15px}th{text-align:left}td,th{padding:13px 9px;border-bottom:1px solid var(--line);vertical-align:top}td:first-child,th:first-child{padding-left:0}td:last-child,th:last-child{padding-right:0}
+.num td:not(:first-child),.num th:not(:first-child){text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.selected td{background:var(--soft);color:var(--accent);font-weight:600}tr.selected td:first-child{padding-left:9px}
+code,pre{font-family:var(--mono);font-size:.9em;overflow-wrap:anywhere}pre{margin:14px 0;background:var(--panel);padding:18px;border-left:3px solid var(--accent);line-height:1.68;white-space:pre-wrap}
+.duo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:40px}.duo p,.duo li{color:var(--minor)}.duo strong,.duo code{color:var(--ink)}li{margin-block:9px}ol,ul{padding-left:21px}
+details{padding-block:15px;border-bottom:1px solid var(--line)}summary{font-size:16px;font-weight:600}details p{font-size:15px}
+.notice{border-inline-start:3px solid var(--accent);padding:5px 0 5px 16px;margin:22px 0;font-size:15px}
+#catalog td:nth-child(1){width:42%}#catalog td:nth-child(2){width:40%;overflow-wrap:anywhere}#catalog td small{display:block;font-size:12px}#catalog td:last-child{font-size:14px}
+#catalog td{max-width:0}#catalog td:nth-child(2) div{max-height:6em;overflow:auto}#catalog td:nth-child(3){width:18%}
+#pages{margin-top:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#pages span{margin-right:auto;color:var(--minor);font-size:14px}
+#evidence img{display:block;width:100%;border:1px solid var(--line);border-radius:10px;margin:12px auto}
+#evidence img.phone{max-width:390px}#evidence .line{gap:10px}
+#tests li{list-style:none;border-bottom:1px solid var(--line);padding:10px 0;margin:0}#tests{padding-left:0}#tests b{color:var(--mint);font-variant-numeric:tabular-nums}
+footer{padding-block:24px 54px}footer span{overflow-wrap:anywhere}
+@media(max-width:720px){section{padding-block:35px}.duo,.compare{grid-template-columns:1fr;gap:10px}.fig{border:0;padding:0;display:flex;align-items:center;gap:20px}.big{font-size:48px}.fig p{font-size:14px}nav{gap:13px}.tag{font-size:11px}header{padding-block:15px}.line b{font-size:16px}.compare{margin-top:25px}.bar{height:17px}td,th{font-size:13px;padding:10px 5px}th{font-size:11px}#catalog td{font-size:14px}#catalog tr{display:block;padding-block:10px;border-bottom:1px solid var(--line)}#catalog td:nth-child(n){display:block;width:100%;max-width:none;padding:4px 0;border:0}#catalog thead{display:none}.controls label:first-child{flex-basis:100%}.controls label{flex-basis:120px}.controls button{font-size:14px;padding:6px 9px}.duo h3{margin-top:14px}.brand{font-size:20px}}
+@media(max-width:560px){
+ nav{display:grid;grid-template-columns:repeat(3,1fr);width:100%;gap:5px 16px}
+ nav a{font-size:14px}.mast .tag{font-size:11px}.mast{gap:5px}
+ #cost{padding-top:18px}h1{font-size:clamp(30px,9.6vw,46px);margin-top:18px}
+ .lede{font-size:17px}.fig .big{font-size:45px}.controls label:first-child{flex-basis:160px}
+ .controls label{flex-basis:105px}.controls select{font-size:14px;padding:7px}
+ #inventory .controls label:first-child{flex-basis:100%}.fig{gap:12px}
+ .num{min-width:455px}.tabwrap{padding-bottom:4px}
+ .num th{white-space:normal!important}.tabwrap::-webkit-scrollbar{height:5px}
+ .tabwrap::-webkit-scrollbar-thumb{background:var(--line)}
+}
+@media(max-width:370px){.controls label:first-child{flex-basis:100%}}
+@media print{nav,button,select,input,#inventory{display:none}.duo{display:block}figure,pre,tr{break-inside:avoid}body{background:white;color:black}section{padding:20px 0}}
+#examples{min-width:745px}#examples td{width:23%}#examples td:last-child{width:31%}#examples code{overflow-wrap:normal}
+#recall{min-width:700px}#recall td{vertical-align:middle;padding-block:8px}#recall button{font-variant-numeric:tabular-nums;min-width:68px;height:34px;padding-block:4px;font-size:14px}
+#inspect{scroll-margin-top:1.1em}
+#auditStats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px;margin:24px 0}
+#auditStats>div{background:var(--track);display:flex;flex-direction:column}
+#auditStats small,#auditStats b{background:var(--paper)}
+#auditStats b{font:500 21px/1.45 var(--mono);letter-spacing:-.03em;padding:4px 0 10px}
+#auditStats>div>div{height:5px;background:var(--accent)}
+.audit-pages{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.audit-pages span{font-size:14px;color:var(--minor);margin-inline-end:auto}
+#auditTable{table-layout:fixed}#auditTable th:first-child{width:45%}#auditTable th:nth-child(2){width:9%}
+#auditTable td{overflow-wrap:anywhere}#auditTable td code{display:block;font-size:13px;line-height:1.55}
+#auditTable td:first-child code{color:var(--minor);margin-top:5px}
+.hit{color:var(--mint);font-weight:600}.outside{font-weight:600;color:var(--minor)}
+#control img,#findImage{display:block;width:100%;border:1px solid var(--line);border-radius:8px;margin:12px auto}
+#findImage.phone{max-width:390px}.control-photo{max-width:530px;margin-inline:auto}
+.control-photo .controls{gap:6px;margin-bottom:8px}.control-photo button{font-size:14px;padding:7px 10px;height:38px}
+#control .notice{margin-bottom:5px}#control button[data-inspect]{margin-bottom:8px}
+#control .prompt{max-width:937px}
+#control pre,#search pre{overflow-wrap:anywhere}#control img{background:var(--panel)}
+#control .duo{align-items:start}
+#search .audit-controls label:first-child{flex-basis:300px}
+#control .controls button{line-height:1.2}
+@media(max-width:860px){#auditTable th:nth-child(2){width:11%}.control-photo .controls{flex-wrap:wrap}.control-photo button{padding-inline:7px}}
+@media(max-width:665px){
+ #auditStats{grid-template-columns:1fr 1fr;gap:13px}#auditStats b{font-size:18px}.audit-pages span{width:100%}
+ #auditTable thead{display:none}#auditTable tr{display:grid;grid-template-columns:1fr 42px;border-bottom:1px solid var(--line);padding:10px 0}
+ #auditTable td{border:0;padding:4px 0;min-width:0}#auditTable td:first-child{font-size:15px}
+ #auditTable td:nth-child(2){text-align:right}#auditTable td:nth-child(2)::before{content:"Rank ";display:block;font-size:12px;font-weight:400;color:var(--minor)}
+ #auditTable td:last-child{grid-column:span 2;margin-top:4px}
+ #search .audit-controls label:nth-child(n){flex-basis:100%}
+ #control button[data-inspect]{white-space:normal;height:auto;min-height:42px}
+ #recall{min-width:620px}#examples{min-width:630px}
+}
+
+@media screen and (max-width:780px){
+  #examples,#recall,#finderCoverage,table.num{min-width:0;width:100%;display:block}
+  .num tbody,#examples tbody{display:block}
+  .num thead,#examples thead{position:absolute;overflow:hidden;clip-path:inset(100%);width:1px;height:1px}
+  #examples tr,.num tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:10px;row-gap:10px;border-block-start:1px solid var(--line);padding-block:15px}
+  #examples td,#examples td:last-child,#recall td,.num tr td,.num tr.selected td:first-child{min-width:0;width:auto;overflow-wrap:anywhere;text-align:left!important;white-space:normal!important;padding:0;border:0}
+  #examples td:first-child,.num td:first-child{grid-column:1/-1;font-size:16px;font-weight:600}
+  .num td:not(:first-child)::before,#examples td:nth-child(2)::before{content:attr(data-label);font:500 12px/1.4 var(--mono);color:var(--minor);display:block;margin-bottom:3px}
+  .num td:not(:first-child){font-size:15px}
+  .num tr.selected{background:var(--soft);padding-inline:8px}
+  #examples tr{grid-template-columns:minmax(0,1fr)}
+  #examples td{font-size:15px}#examples code{overflow-wrap:anywhere}
+  #examples td:nth-child(2){order:4;font-size:13px;color:var(--minor)}
+  #examples td:nth-child(2)::before{content:"First build · ";display:inline;font:inherit}
+  #examples td:nth-child(3){color:var(--mint)}
+  #examples td:nth-child(3) code{font-size:14px}
+  #examples td:nth-child(4){line-height:1.55}
+  #recall button,#finderCoverage button{min-height:40px}
+}
+@media screen and (min-width:620px) and (max-width:780px){
+  #recall tr,#finderCoverage tr{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><i></i>Otto <small>MCP engineering report</small></div>
+  <nav aria-label="Report sections"><a href="#cost">Tokens</a><a href="#execution">Execution</a><a href="#search">Search</a><a href="#control">UI control</a><a href="#inventory">Catalog</a><a href="#evidence">Approvals</a><a href="#proof">Tests</a></nav>
+</header>
+<main>
+<section id="cost">
+ <div class="mast"><span class="no">01 &nbsp; / &nbsp; Code Mode v2</span><span class="tag">Local verification &nbsp; · &nbsp; 17 Dec 2026</span></div>
+ <h1>Otto MCP, in two tools</h1>
+ <p class="lede">The 258 tools visible in this session match a reconstructed MCP catalog of <strong id="headline">29,644 tokens</strong>. Code Mode advertises <strong id="headline2">328 tokens</strong> up front. Agents search for individual schemas and run bounded programs against the tools they can access.</p>
+ <figure aria-label="Catalog size comparison">
+  <div class="controls">
+   <label><span class="micro">Catalog</span><select id="scenario" aria-label="Catalog"></select></label>
+   <label><span class="micro">Tokenizer</span><select id="encoder" aria-label="Tokenizer"><option>o200k_base</option><option>cl100k_base</option></select></label>
+  </div>
+  <div class="compare" aria-live="polite">
+   <div>
+    <div class="line"><span id="v1label">Classic · v1</span><b id="v1count"></b></div>
+    <div class="bar"><div></div></div>
+    <div class="line blue"><strong>Code Mode · 2 tools</strong><b id="v2count"></b></div>
+    <div class="bar"><div id="v2bar"></div></div>
+   </div>
+   <div class="fig"><div class="big" id="reduction"></div><p id="saved"></p></div>
+  </div>
+  <figcaption>Linear scale. Both bars measure compact MCP tool arrays. Search results, program text, tool output and client formatting cost extra. <a href="#start">Try v2 in a new session</a>.</figcaption>
+ </figure>
+ <div class="tabwrap">
+  <table class="num"><thead><tr><th scope="col">Configuration</th><th>v1 tools</th><th>v1 bytes</th><th>v1 tokens</th><th>v2 tokens</th><th>Saved</th></tr></thead><tbody id="metrics"></tbody></table>
+ </div>
+ <p class="caption">External HTTP and external stdio returned identical catalogs. “All” means every built-in outward switch on, no separate UI control grant and no connected gateway servers. V2 returned exactly 1,350 bytes at every tested scope.</p>
+ <details open><summary>What the current client actually exposed</summary>
+ <p id="actual"></p>
+ <p>The current client exposed names and declaration text. I matched each name and description to the baseline session bridge and rebuilt the corresponding MCP array in server order. The two tools absent from this client were <code>otto_update_workflow</code> and <code>otto_security_review_status</code>. The rebuilt array is a comparison fixture. The client may defer tools or transform schemas, so these numbers cannot establish billed input or context occupancy per turn.</p>
+ </details>
+ <details id="perTool"><summary>Token counts for each of the 258 matched tools</summary>
+ <p>Search by tool name or sort by size. Each cell counts a single compact JSON object. The MCP column uses the corresponding v1 schema. The client column includes the generated declaration. The totals above come from encoding whole arrays, so delimiters and token boundaries may affect the sum.</p>
+ <div class="controls">
+  <label><span class="micro">Tool name</span><input type="search" id="tokenName" placeholder="e.g. create_pr"></label>
+  <label><span class="micro">Order</span><select id="tokenOrder"><option value="0">Largest MCP schemas</option><option value="1">Largest client declarations</option><option value="name">Tool name</option></select></label>
+ </div>
+ <div class="audit-pages"><span id="tokenHits" role="status"></span><button type="button" id="tokenPrev">Previous</button><button type="button" id="tokenNext">Next</button></div>
+ <div class="tabwrap"><table class="num"><thead><tr><th>Tool in this session</th><th>v1 MCP tokens</th><th>Client tokens</th></tr></thead><tbody id="tokenTable"></tbody></table></div>
+</details>
+<details><summary>Measurement method and v1 compatibility</summary><p>The pre-change daemon was built at <code>e7d4505bb</code>. Both binaries ran with fresh data, isolated home directories and temporary credentials. The probe extracted <code>result.tools</code> from real JSON-RPC calls, serialized the array with Python <code>json.dumps(ensure_ascii=False, separators=(',', ':'))</code> in received key order and used <code>tiktoken 0.14.0</code> with <code>encode_ordinary</code>. Bytes are UTF-8. All six baseline v1 SHA-256 hashes matched after the change. This verifies the measured catalog responses. Other v1 behavior is covered by regression tests.</p>
+ <p><a href="baseline.json">Baseline measurements</a> · <a href="measurements.json">V2 run and v1 hash checks</a></p></details>
+</section>
+<section id="execution">
+ <span class="no">02 &nbsp; / &nbsp; Execution</span>
+ <h2>Two reads, one program</h2>
+ <p class="lede">A live workspace ID went straight from the first call into the second. Only the selected workspace name and repository count came back as data.</p>
+ <pre>let w = call("otto.list_workspaces", {});
+let r = call("otto.list_repos", {workspace_id: w.items[0].id});
+return {name: w.items[0].name, repos: len(r.repos)};</pre>
+ <div class="line"><code>→ {"name":"Proof","repos":0}</code><span class="caption">Reproduced over HTTP and external stdio</span></div>
+ <h3>How much does the work itself cost?</h3>
+ <div class="tabwrap"><table class="num"><thead><tr><th>External HTTP · all built-ins</th><th>Catalog</th><th>Exchange</th><th>Sum</th></tr></thead><tbody id="exchanges"></tbody></table></div>
+ <p class="caption">The exchange sums compact JSON requests and JSON-RPC result objects separately. V1 reads the workspace list and repositories. V2 fetches two exact schemas then runs the program, or skips discovery if names are known. IDs and temporary paths vary by run. The cold sum assumes the entire catalog is included once. Actual costs depend on client caching, tool deferral and model behavior.</p>
+ <p class="notice"><strong>Discovery has a cost.</strong> In this example, asking for the two schemas added <span id="delta"></span> tokens over the two direct calls. With the names already known, one program saved <span id="knownSaving"></span> tokens. The local median for the two reads was 2.93 ms with v1, 6.36 ms with discovery and 4.01 ms with names known. A client that already defers schemas may see a much smaller benefit than the catalog comparison suggests.</p>
+ <details><summary>Local latency measurements</summary>
+ <div class="tabwrap"><table class="num"><thead><tr><th>HTTP scenario</th><th>Median</th><th>95th percentile</th></tr></thead><tbody id="latencies"></tbody></table></div>
+ <p class="caption">Milliseconds on this Mac with a debug build. Each scenario ran once to warm up and then 25 times in rotating order. Timing includes local HTTP, parsing and the actual reads. The ordinal 24th observation gives the nearest-rank 95th percentile. Other tests were running on this host. No model calls or WAN latency are included. The timings describe this local setup only.</p>
+ </details>
+  <h3>What a fuzzy search adds</h3>
+ <p>The two-tool catalog is the starting cost. On the 342-tool external connection, looking up <code>ussing otto create pr</code> and requesting just the first schema used <strong id="oneCost"></strong>. One search for all three example tasks used <strong id="threeCost"></strong>, including the request and three schemas. It returned PR creation, Jira issue creation and the read-only database query, in that order, with both catalog sizes.</p>
+ <div class="tabwrap"><table class="num" id="fuzzy"><thead><tr><th>Search</th><th>Tools available</th><th>Request</th><th>Result</th><th>Total tokens</th><th>Median</th><th>95th percentile</th></tr></thead><tbody id="fuzzyData"></tbody></table></div>
+ <p class="caption">External HTTP on the same Mac, in a debug build. Timings include the search, serialization, loopback transport and response parsing. Each scenario used a warmup and 25 timed calls in rotating order. The tokenizer ran separately. Counts cover the compact JSON-RPC request and result object, excluding the initial catalog, execution and chat formatting. The ten summaries and three-schema searches use their respective default limits.</p>
+ <details><summary>How to ask for fewer tokens</summary>
+  <p>When one result looks unambiguous, ask for its schema directly. Check the name before using it, especially for writes. If it is wrong, try different wording, narrow the group or fetch more results.</p>
+  <pre>{"query":"ussing otto create pr","schemas":true,"limit":1}</pre>
+  <p>To get one leading candidate for each of three tasks, send them together.</p>
+  <pre>{"queries":["ussing otto create pr",
+ "create Jira story, under BLUE42 board",
+ "query AWS STG database"],"schemas":true}</pre>
+ </details>
+<div class="duo"><div><h3>What the model can do</h3><p>A Rust parser compiles a small language to instructions over JSON. It supports <code>let</code>, conditionals, loops over arrays, equality, indexing, <code>len</code>, <code>push</code>, literal <code>call</code> targets and a final <code>return</code>. The model can select and combine results without sending intermediate payloads back through the chat.</p></div>
+  <div><h3>Where execution stops</h3><p>No Rust compiler, shell, filesystem, network or environment primitives are exposed by the interpreter. A permitted tool may itself perform external actions. Each program has a 16 KiB source limit, 50,000 instructions, 16 calls, 16 MiB of cumulative value charges, 64 KiB per argument object or return value and 540 seconds. Transport and tool timeouts can be shorter.</p></div>
+ </div>
+ <div class="notice"><strong>Partial success matters.</strong> Syntax and literal tool names are checked before dispatch. A denial, error or pending approval stops the program. Existing side effects persist. Check <code>completed</code> and the audit log before resuming. A timeout or an unreadable response can follow a successful write.</div>
+ <div class="tabwrap"><table><thead><tr><th>Design</th><th>Discovery and composition</th><th>Execution boundary</th></tr></thead><tbody>
+ <tr><td>Otto v1</td><td>Individual tools with their schemas. Clients typically coordinate data between calls.</td><td>Original handlers, roles, approvals and audit.</td></tr>
+ <tr><td>Otto v2</td><td>Two fixed tools. Ranked discovery and JSON programs.</td><td>Rust interpreter with explicit limits. Each dispatched operation keeps its own permission checks.</td></tr>
+ <tr><td><a href="https://blog.cloudflare.com/code-mode/">Cloudflare</a></td><td>Typed interfaces for model-written code. The <a href="https://blog.cloudflare.com/code-mode-mcp/">API server</a> exposes search and execute.</td><td>JavaScript in isolated Workers with controlled API access.</td></tr>
+ <tr><td><a href="https://docs.docker.com/ai/mcp-catalog-and-toolkit/dynamic-mcp/">Docker Dynamic MCP</a></td><td>Discover and add tools as needed. Code Mode composes calls into a generated tool.</td><td>JavaScript executed through the Docker MCP Gateway.</td></tr>
+ </tbody></table></div>
+ <p class="caption">The external systems are design references. All token measurements on this page come from Otto.</p>
+</section>
+<section id="search">
+ <span class="no">03 &nbsp; / &nbsp; Discovery</span>
+ <h2>Can I ask in my own words?</h2>
+ <p class="lede">The three example requests each returned the intended operation first when enabled. A fourth request opened the Pull requests tab after consent. The session also returned all four in order in one search across <strong id="fullPool"></strong> visible operations.</p>
+ <div class="tabwrap">
+  <table id="examples"><thead><tr><th>Request</th><th>First Code Mode build</th><th>Current session match</th><th>What the test did</th></tr></thead><tbody>
+   <tr><td>ussing otto create pr</td><td>Thread flow only</td><td><code>otto_create_pr</code></td><td>Requested approval for a local repo. Denied in the correct session, zero completed calls.</td></tr>
+   <tr><td>create Jira story, under BLUE42 board</td><td>No results</td><td><code>otto_create_issue</code></td><td>Refused without an account. Deny sent zero writes. Allow sent one Story to a Jira simulator. Otto read it back and verified the stored fields.</td></tr>
+   <tr><td>query AWS STG database</td><td>Connection list only</td><td><code>otto_db_query</code></td><td>Read the expected value from local Redis named AWS STG. A write was refused and the key stayed unchanged.</td></tr>
+   <tr><td>open the pull request screen</td><td>—</td><td><code>otto_ui_request_control</code> before Allow, <code>otto_ui_git_tab</code> afterward</td><td>After Allow, the browser visibly selected Pull requests for a local test repo. <a href="#control">See the UI checks</a>.</td></tr>
+  </tbody></table>
+ </div>
+ <p class="caption">The isolated daemon used a throwaway repository, a local Jira simulator and a loopback database. No PR or ticket was published and no cloud database was queried. The original board wording also matched in a separate probe. The shared fixture uses BLUE42. The Jira test supplied a known project key. It did not infer a project from a board name. Neither key is in the ranking rules. The caller still needs to resolve the project, repository or connection and supply valid inputs.</p>
+ <p class="notice"><strong>Fresh defaults hide all three direct operations.</strong> Search cannot turn them on. The measured client exposed all three. A new install needs the relevant tool switches and permissions. A write-capable tool is never a substitute for a missing read permission.</p>
+
+<details id="alternatives"><summary>What if I just say “pr”? See 60 variations of the four examples</summary>
+ <p>In the 260-tool session, <code>pr</code> ranked commenting first, creation second and retrieving a pull request third. <code>create pr</code> ranked creation first. The generic phrase “please send these changes for review” missed creation in the first 50. This makes intent especially important for writes.</p>
+ <p>I tried 15 phrasings per task. The second test kept each phrase and supplied a relevant alternative in the same <code>queries</code> array. The alternatives were chosen with the goal known. This measures a practical retry strategy. It does not measure automatic intent detection. These extra cases are separate from the five main rounds.</p>
+ <div class="tabwrap"><table class="num" id="wordingTable"><thead><tr><th>Expected action</th><th>Catalog</th><th>One phrase · top 3</th><th>One phrase · top 10</th><th>Two phrases · top 3</th><th>Inspect</th></tr></thead><tbody><tr><td>Create a PR</td><td>260</td><td>14 / 15</td><td>14 / 15</td><td>15 / 15</td><td><button type="button" data-inspect="example_before_pr">One</button> <button type="button" data-inspect="example_before_pr_multi">Two</button></td></tr><tr><td>Create a PR</td><td>1,216</td><td>13 / 15</td><td>14 / 15</td><td>15 / 15</td><td><button type="button" data-inspect="example_after_pr">One</button> <button type="button" data-inspect="example_after_pr_multi">Two</button></td></tr><tr><td>Create a Jira issue</td><td>260</td><td>15 / 15</td><td>15 / 15</td><td>15 / 15</td><td><button type="button" data-inspect="example_before_jira">One</button> <button type="button" data-inspect="example_before_jira_multi">Two</button></td></tr><tr><td>Create a Jira issue</td><td>1,216</td><td>14 / 15</td><td>15 / 15</td><td>15 / 15</td><td><button type="button" data-inspect="example_after_jira">One</button> <button type="button" data-inspect="example_after_jira_multi">Two</button></td></tr><tr><td>Query a database</td><td>260</td><td>11 / 15</td><td>14 / 15</td><td>15 / 15</td><td><button type="button" data-inspect="example_before_db">One</button> <button type="button" data-inspect="example_before_db_multi">Two</button></td></tr><tr><td>Query a database</td><td>1,216</td><td>10 / 15</td><td>12 / 15</td><td>15 / 15</td><td><button type="button" data-inspect="example_after_db">One</button> <button type="button" data-inspect="example_after_db_multi">Two</button></td></tr><tr><td>Ask the owner</td><td>260</td><td>13 / 15</td><td>13 / 15</td><td>15 / 15</td><td><button type="button" data-inspect="example_before_screen">One</button> <button type="button" data-inspect="example_before_screen_multi">Two</button></td></tr><tr><td>Navigate in Git</td><td>1,216</td><td>13 / 15</td><td>13 / 15</td><td>15 / 15</td><td><button type="button" data-inspect="example_after_screen">One</button> <button type="button" data-inspect="example_after_screen_multi">Two</button></td></tr></tbody></table></div><p class="caption">The smaller catalog is a managed session before consent. The larger one includes UI control and all eligible REST operations. “One” and “Two” open the recorded results. In the second case a vertical bar separates the two input strings. The <a href="../../../scripts/fixtures/otto-example-queries.json">60 examples and alternatives</a> are checked by the <a href="../../../scripts/mcp_code_mode_search.py">search probe</a>. See the separate <a href="../../../scripts/mcp_code_mode_examples.py">action checks</a> for the local provider fixtures.</p></details><h3>How often did search find the intended operation?</h3>
+ <p><strong>360 covers the built-in names once.</strong> It cannot measure how people vary a request. I wrote five requests per built-in, four per eligible REST operation and three per excluded candidate. That makes 5,402 request and target pairs with 5,401 distinct phrasings. The first four rounds informed the search rules.</p>
+ <p>I froze the ranking code before writing the final 1,217 requests. This table uses that last round. It covers 342 outward names, 17 session-only names, the UI permission request and 857 eligible REST operations. Another 58 names were checked separately for exclusion. These examples come from the catalog. Real user traffic may differ.</p>
+ <div class="tabwrap">
+  <table class="num" id="recall"><thead><tr><th>Fresh requests by catalog</th><th>Targets</th><th>First</th><th>Top 3</th><th>Top 10</th><th>Top 50</th><th>Outside 10</th></tr></thead><tbody id="recallRows"></tbody></table>
+ </div>
+ <p class="caption">Each row counts one exact intended operation per request, including cases with another plausible answer. Counts overlap. For example, 100 of the 342 outward operations are UI commands. An unbound client cannot drive a window. The session rows use the session names. A session with UI control replaces the request for permission with 100 window commands.</p>
+ <p class="notice" id="searchFinding"></p>
+ <details><summary>How much does wording matter?</summary><p>Each target was tried several ways, in separate searches. “Every phrasing” means the correct tool made the top ten on every attempt. “At least once” gives credit if any phrasing found it. These totals include the examples used for tuning and show how sensitive a match is to wording. The fresh round above is the better measure of generalization.</p><div class="tabwrap"><table class="num"><thead><tr><th>Scope</th><th>Targets</th><th>Phrasings each</th><th>Top 10 every phrasing</th><th>Top 10 at least once</th><th>Top 50 at least once</th></tr></thead><tbody><tr><td>Managed session</td><td>260</td><td>5</td><td>250</td><td>260</td><td>260</td></tr><tr><td>Outward</td><td>342</td><td>5</td><td>327</td><td>342</td><td>342</td></tr><tr><td>UI after Allow</td><td>100</td><td>5</td><td>99</td><td>100</td><td>100</td></tr><tr><td>REST in outward</td><td>857</td><td>4</td><td>696</td><td>857</td><td>857</td></tr></tbody></table></div></details><h3 id="inspect">Inspect a run</h3>
+ <p>Explore <strong id="runCount"></strong> recorded searches in this build. Switch to an earlier run for comparison. Choose “Outside first 10” to inspect every missed first page.</p>
+ <div class="controls audit-controls">
+  <label><span class="micro">Run and scope</span><select id="auditRun"></select></label>
+  <label><span class="micro">Target rank</span><select id="auditRank"><option value="any">All results</option><option value="first">First result</option><option value="three">First 3</option><option value="ten">First 10</option><option value="miss">Outside first 10</option><option value="far">Outside first 50</option><option value="none">No results at all</option></select></label>
+  <label><span class="micro">Find a question or target</span><input id="auditText" type="search" placeholder="e.g. PR, Jira, AWS, tab"></label>
+ </div>
+ <div id="auditStats" aria-live="polite"></div>
+ <div class="audit-pages"><span id="auditCount" role="status"></span><button type="button" id="auditPrev">Previous</button><button type="button" id="auditNext">Next</button></div>
+ <div class="tabwrap"><table id="auditTable"><thead><tr><th>Request &amp; expected operation</th><th>Rank</th><th>First three results</th></tr></thead><tbody id="auditRows"></tbody></table></div>
+ <p class="caption">These filters search saved observations locally. Nothing runs against Otto. A dash means the target was absent from the first 50 results, even if other tools matched. The results include tools visible to the test identity only.</p>
+ <details><summary>What changed and how to interpret these numbers</summary>
+  <p>The original v2 search required every word to match. It found 24 of 342 intended tools in the first ten on the development requests, with 300 empty responses. The new default accounts for the action, resource, common names, spelling and UI intent. It found 342 of 342 on that set. This comparison is between versions of v2. Classic v1 advertises individual tools without this search step.</p>
+  <p>The third round tested newly written questions before another round of changes. The following comparison replays those same questions after tuning. The REST comparison uses the same 857 eligible targets on both sides. The earlier catalog had 915 route candidates, so the choice of competing tools also changed.</p>
+ <div class="tabwrap"><table class="num"><thead><tr><th>Round three • replay</th><th>Targets</th><th>Previously in top 10</th><th>Now in top 10</th></tr></thead><tbody><tr><td>Managed session</td><td>260</td><td>245</td><td>259</td></tr><tr><td>Outward</td><td>342</td><td>325</td><td>341</td></tr><tr><td>After UI permission</td><td>100</td><td>97</td><td>100</td></tr><tr><td>REST targets, all groups</td><td>857</td><td>700</td><td>820</td></tr><tr><td>REST targets, REST group</td><td>857</td><td>760</td><td>842</td></tr></tbody></table></div>
+ <p>One earlier phrasing appears with two different targets. The final round has no question in common with the earlier rounds. Synthetic checks also insert project context or transpose two letters. Route templates are an easier benchmark derived from method and resource names. Use the final round for a more realistic comparison.</p>
+ <p>Round four exposed missed synonyms for actions and product names. I adjusted the vocabulary and how Otto distinguishes screen navigation from a background request, then reran the same prompts with identical catalog sizes. These are regression checks. The table above uses a separate fifth round.</p><div class="tabwrap"><table class="num"><thead><tr><th>Round four • replay</th><th>Targets</th><th>Measure</th><th>Before</th><th>After</th></tr></thead><tbody><tr><td>Managed session</td><td>260</td><td>Top 10</td><td>242</td><td>260</td></tr><tr><td>Outward</td><td>342</td><td>Top 10</td><td>309</td><td>342</td></tr><tr><td>Permission step • plain wording</td><td>100</td><td>First</td><td>76</td><td>100</td></tr><tr><td>After UI permission</td><td>100</td><td>Top 10</td><td>82</td><td>100</td></tr><tr><td>REST targets, all groups</td><td>857</td><td>Top 10</td><td>713</td><td>828</td></tr><tr><td>REST targets, REST group</td><td>857</td><td>Top 10</td><td>756</td><td>846</td></tr></tbody></table></div><p>Ranks use a maximum of 50 summaries. Discovery with schemas defaults to three items, while summary discovery defaults to ten. A high score is a suggestion. Permission checks still run when a call executes. These are direct calls to the real search tool. The measurements do not predict whether a model will pick the right result or supply the right inputs.</p>
+  <p><a href="../../../scripts/fixtures/mcp-requests.tsv">Development requests</a> · <a href="../../../scripts/fixtures/mcp-paraphrases.tsv">Alternate phrases</a> · <a href="../../../scripts/fixtures/mcp-rest-requests.tsv">REST questions</a> · <a href="../../../scripts/fixtures/mcp-unseen.tsv">Third round</a> · <a href="../../../scripts/fixtures/mcp-rest-unseen.tsv">Round three REST</a> · <a href="../../../scripts/fixtures/mcp-holdout.tsv">Round four built-ins</a> · <a href="../../../scripts/fixtures/mcp-rest-holdout.tsv">Round four REST</a> · <a href="../../../scripts/fixtures/mcp-validation.tsv">Final built-ins</a> · <a href="../../../scripts/fixtures/mcp-rest-validation.tsv">Final REST set</a> · <a href="requests.js">Recorded rankings</a> · <a href="../../../scripts/mcp_code_mode_search.py">Scoring harness</a></p>
+ </details>
+ <details><summary>Exact lookups, spelling checks and short queries</summary>
+  <div class="tabwrap"><table class="num"><thead><tr><th>Separate catalogs</th><th>Exact</th><th>Typo first</th><th>Top 10</th><th>Top 50</th></tr></thead><tbody id="sweeps"></tbody></table></div>
+  <p class="caption">The name test swapped two distinct adjacent letters in the longest eligible word of each operation, preferring a path segment for REST. All outward inputs matched v1 when fetched by pagination. The ten short queries below ran separately on the 342-tool catalog.</p>
+  <div class="tabwrap"><table><thead><tr><th>Query</th><th>Intended tool</th><th>Rank</th></tr></thead><tbody id="ranks"></tbody></table></div>
+ </details>
+ <h3>If the first page misses</h3>
+ <div class="duo">
+  <div><p>Offer alternatives in one request. The best distinct result for each comes first. Use everyday wording with the default <code>auto</code>. Choose <code>all</code> to require every term, <code>any</code> for a wider search or <code>exact</code> for a known name.</p>
+  <pre>{"queries":["create a PR","file a Jira story",
+ "query the staging database"],"schemas":true}</pre></div>
+  <div><p>Scope an ambiguous request to <code>ui</code> or <code>rest</code>. With no query, follow <code>next_offset</code> to null to enumerate every visible tool. Request schemas only when useful.</p>
+  <pre>{"groups":["ui"],"query":"pull request screen"}
+{"groups":["rest"],"limit":50,"offset":0}</pre></div>
+ </div>
+ <p class="caption">Search accepts up to 16 alternative phrases, 32 words and 512 query bytes. It ranks the permitted catalog before paging. A permission or profile change can change the results between pages.</p>
+</section>
+<section id="control">
+ <span class="no">03B &nbsp; / &nbsp; Managed sessions</span>
+ <h2>Who controls the window?</h2>
+ <p class="lede">The session owner decides. Before consent, the only UI step available to this test session was <code>otto_ui_request_control</code>. After <strong>Allow for this session</strong>, the same session could find all 100 enabled UI commands. <strong>Stop</strong> removed them again.</p>
+ <figure class="prompt">
+  <a id="grantLink" href="light-ui-grant.png" target="_blank" rel="noopener"><img id="grantImg" src="light-ui-grant.png" alt="Otto asks the session owner to deny or allow control"></a>
+  <figcaption>The agent’s own attempt to grant control returned HTTP 403. Deny kept the window closed. The test used a separate session to check Allow.</figcaption>
+ </figure>
+ <div class="duo">
+  <div>
+   <h3>What happened after Allow</h3>
+   <ol>
+    <li>The agent opened <strong>Git → Pull requests</strong> on a temporary local repository. The test checked that the tab was selected. This repo had no remote.</li>
+    <li>It opened a query tab in Database Explorer, then used the tab ID to run a read. The grid showed 100 fixture rows. The panel named the session driving it.</li>
+    <li>The attempted update required another decision showing who requested it and where it would run. The test chose <strong>Cancel</strong>. The simulated engine received only a read-only validation attempt.</li>
+    <li>The owner chose <strong>Stop</strong>. The next call was refused. No window reopened.</li>
+   </ol>
+   <p class="notice">UI access requires a session, an allowed tool and profile, and owner consent. The external test credential could see enabled UI schemas but could not control a window. The two v2 schemas stayed fixed across grants.</p>
+  </div>
+  <figure class="control-photo">
+   <div class="controls" aria-label="UI evidence">
+    <button type="button" data-stage="pr">Pull requests</button>
+    <button type="button" data-stage="driving">Read</button>
+    <button type="button" data-stage="confirm">Write prompt</button>
+   </div>
+   <div class="controls" aria-label="Capture appearance">
+    <button type="button" data-appearance="light">Chromium · light</button>
+    <button type="button" data-appearance="dark">WebKit · dark</button>
+   </div>
+   <a id="controlLink" href="light-ui-pr.png" target="_blank" rel="noopener"><img id="controlImage" src="light-ui-pr.png" alt="Pull requests tab in a local repository"></a>
+   <figcaption id="controlCaption"></figcaption>
+  </figure>
+ </div>
+ <h3>How to find a visible action</h3><p>If you mean the user interface, include “in the Otto window.” After you grant permission, use the UI group to keep backend operations out of the results.</p>
+ <p id="consentResults"></p><p>How often did it suggest asking for control when the target was a background operation? The permission request came first for 10 of 259 fresh requests targeting other tools, or 10 of 259 with REST enabled. A search result never opens a permission dialog on its own. For example, “Make background music for our welcome screen” also suggested control because the wording referred to a screen.</p>
+ <button type="button" data-inspect="ui_validation_implicit">Inspect requests before Allow</button>
+ <button type="button" data-inspect="ui_validation">Inspect requests after Allow</button>
+ <div class="duo">
+  <div><h3>1. Ask the owner</h3>
+   <p>Before permission, ask in a separate program. After Allow, repeat the search. Never keep asking after Deny or Stop.</p>
+   <pre>return call("otto_ui_request_control", {});</pre>
+  </div>
+  <div><h3>2. Navigate within the grant</h3>
+   <p>This example selects the active repository’s Pull requests tab. The browser test specified its local repo ID too.</p>
+   <pre>return call("otto_ui_git_tab", {tab:"prs"});</pre>
+  </div>
+ </div>
+ <p><strong>Separate check with no window open.</strong> A real, disposable Redis server returned <code>hello from redis</code> through the UI bridge’s headless path. A write attempt was refused. A direct Redis read confirmed that the key was unchanged. Commands that need a window failed when none was available.</p>
+ <p class="caption"><a href="../../../ui/e2e/desktop-agent-ui-control.spec.ts">UI control tests</a> · <a href="../../features/agent-ui-control.md">How to grant and revoke control</a></p>
+</section>
+<section id="inventory">
+ <span class="no">04 &nbsp; / &nbsp; Permission inventory</span>
+ <h2>What can be switched on</h2>
+ <p class="lede">342 outward tools, 17 session-only controls and 857 additional REST operations. Some cover the same capability. The list below is a snapshot of default settings on the isolated daemon.</p>
+  <h3>Locate a switch by describing the task</h3>
+ <p>In <strong>MCP → Tools → Find a tool by task</strong>, type one request or separate alternatives with <code>|</code>. A result takes you to its existing switch. The human settings view also includes disabled entries. A session only searches what it can discover.</p>
+ <figure>
+  <div class="controls" aria-label="Settings screenshots">
+   <button data-find="light-find">Desktop · light</button><button data-find="dark-find">Desktop · dark</button>
+   <button data-find="light-find-phone">Phone · light</button><button data-find="dark-find-phone">Phone · dark</button>
+  </div>
+  <a id="findLink" href="light-find.png" target="_blank" rel="noopener"><img id="findImage" src="light-find.png" alt="Switch search showing create PR, create issue, query DB read-only and Git tab"></a>
+  <figcaption>The first three switches were off on the fresh daemon. The UI command was enabled, subject to per-session consent. The browser followed results to each kind of switch and checked the entire selection before and after. No switch changed. A restricted MCP token received 403 on the settings search.</figcaption>
+ </figure>
+ <h3>Browse the configuration snapshot</h3>
+<div class="tabwrap"><table class="num" id="finderCoverage"><thead><tr><th>Settings scope</th><th>Enumerated</th><th>First</th><th>Top 3</th><th>Top 10</th><th>Top 50</th><th>Outside 10</th></tr></thead><tbody><tr><td>All switches</td><td>1,216</td><td>632</td><td>907</td><td>1,085</td><td>1,182</td><td><button type="button" data-inspect="switch_all" data-rank="miss" aria-label="Inspect settings misses for All switches">131 ↗</button></td></tr><tr><td>Built-in tools</td><td>342</td><td>216</td><td>287</td><td>328</td><td>335</td><td><button type="button" data-inspect="switch_builtins" data-rank="miss" aria-label="Inspect settings misses for Built-in tools">14 ↗</button></td></tr><tr><td>UI controls</td><td>100</td><td>74</td><td>92</td><td>100</td><td>100</td><td>0</td></tr><tr><td>Session tools</td><td>17</td><td>9</td><td>17</td><td>17</td><td>17</td><td>0</td></tr><tr><td>REST operations</td><td>857</td><td>529</td><td>687</td><td>788</td><td>849</td><td><button type="button" data-inspect="switch_rest" data-rank="miss" aria-label="Inspect settings misses for REST operations">69 ↗</button></td></tr></tbody></table></div><p class="caption">I paged through the live settings endpoint and checked every name against the switches, including all 963 disabled by default. I used the same fresh prompts as above. No switch changed. The UI controls are a subset of the built-ins. The temporary request for UI control has no separate switch. The browser tests checked representative jumps in light and dark themes.</p><div class="controls"><label><span class="micro">Filter names and descriptions</span><input type="search" id="filter" placeholder="Try design projects | workbench"></label>
+  <label><span class="micro">Surface</span><select id="surface"><option value="">All surfaces</option><option>Outward</option><option>Session only</option><option value="ui">UI control</option><option>REST</option></select></label>
+  <label><span class="micro">Default setting</span><select id="setting"><option value="">All settings</option><option value="on">Enabled</option><option value="off">Disabled</option><option value="person">Person required</option></select></label>
+ </div>
+ <div id="pages"><span id="found" role="status"></span><button id="prev" type="button">Previous</button><button id="next" type="button">Next</button></div>
+ <table id="catalog"><thead><tr><th>Tool</th><th>Description or route</th><th>Default</th></tr></thead><tbody id="results"></tbody></table>
+ <p class="caption">This local filter matches text fragments separated by spaces and alternatives separated by |. It does not call Otto. The live fuzzy search results are above. “Policy” means caller scope, role, tool-specific approval rules and grants still apply.</p>
+ <details><summary>Why the default session finds 154 of 172 v1 names</summary>
+ <p>Classic sessions can expose native handlers even when the corresponding outward tool is disabled. Code Mode enforces both switches. These 18 names were unavailable on fresh defaults. With all built-in switches on, the probe recovered all 260 names and matching input schemas.</p><pre id="hidden"></pre></details>
+ <details><summary>Which REST routes are eligible?</summary>
+ <p>The router check enumerated 1,713 method and template pairs. The catalog retained 409 GET, 340 POST, 54 DELETE, 32 PATCH and 22 PUT operations. It filtered out 856 pairs, including exempt routes, Admin and Secret classifications, credentials, authentication flows, MCP administration, selected management paths, streams and wildcards. The inventory test checks router drift.</p>
+ <p>All 857 operations were discovered by an explicitly scoped test token. Short contract hints matched 815 entries. The remaining 42 provide a route and generic input schema. Target endpoints retain responsibility for body validation. The adapter accepts fixed path parameters, scalar query parameters and JSON bodies for non-GET requests. It accepts empty or JSON responses up to 1 MiB and redacts JSON results. It cannot forward arbitrary credentials, headers, URLs or HTTP verbs. Some routes need content types, identifiers or interactions outside this subset.</p>
+ <p><a href="../../../crates/otto-mcp/src/code_mode/routes.txt">Method and template inventory</a> · <a href="catalog.js">Permission snapshot</a></p>
+ <p>The probe also checked 58 <a href="../../../crates/otto-mcp/src/code_mode/excluded.tsv">explicitly excluded operations</a> by name. All stayed hidden. These include 28 person-only actions, 15 incompatible transports, 8 credential operations and 7 root writes.</p></details>
+</section>
+<section id="evidence">
+ <span class="no">05 &nbsp; / &nbsp; Human approval</span>
+ <h2>One approval, one project</h2>
+ <p class="lede">The browser test enabled <code>POST /design/projects</code> and sent an authenticated v2 request. Otto showed the actual operation, workspace ID and proposed name in Activity.</p>
+ <figure>
+  <div class="line">
+   <div class="controls" aria-label="Evidence view">
+    <button data-shot="approval" aria-pressed="true">Approval</button>
+    <button data-shot="code-mode" aria-pressed="false">Tool switches</button>
+    <button data-shot="code-mode-phone" aria-pressed="false">Phone</button>
+   </div>
+   <div class="controls" aria-label="Evidence browser">
+    <button data-theme="light" aria-pressed="true">Chromium · light</button>
+    <button data-theme="dark" aria-pressed="false">WebKit · dark</button>
+   </div>
+  </div>
+  <a id="full" href="light-approval.png" target="_blank" rel="noopener"><img id="capture" src="light-approval.png" alt="Pending approval for the design project write"></a>
+  <figcaption>Captured using a temporary daemon and a test workspace. Open the image for full size. The phone view is a resized browser viewport.</figcaption>
+ </figure>
+ <div class="duo">
+  <div><h3>Observed sequence</h3>
+   <ol>
+    <li>The operation was absent from search until explicitly enabled.</li>
+    <li>First call returned <code>pending_approval</code>. The workspace still held <strong>zero projects</strong>.</li>
+    <li>The tester approved the displayed operation. Retrying those arguments created <strong>one project</strong> named Proof. Its audit entry showed success.</li>
+    <li>The next identical request needed another approval. The tester denied it. The project count remained <strong>one</strong>.</li>
+   </ol>
+  </div>
+  <div><h3>Additional controls tested</h3>
+   <p>Built-in tools keep their own approval policies, including any permitted write grants. Every additional REST operation requires a one-time decision. A GET needed approval too. Legacy all-tools credentials, a workspace-pinned token and an unrelated profile could not discover the REST group. A read-only token could not write.</p>
+   <p>On <code>PATCH /workflows/{id}</code>, an approved rename worked. A separately approved change to the workflow graph returned HTTP 403 and left its version unchanged. The same change succeeded with the test owner’s own credential. The approved agent kept its role.</p>
+   <p>The native session bridge refused a disabled Canvas operation. After re-enabling it, the probe observed zero scenes before approval and exactly one afterward. The bridge records authorization separately from native execution.</p>
+   <p><a href="../../../ui/e2e/desktop-mcp-code-mode.spec.ts">Browser test</a> · <a href="../../../scripts/mcp-code-mode-proof.py">Daemon and stdio probe</a></p>
+  </div>
+ </div>
+</section>
+<section id="proof">
+ <span class="no">06 &nbsp; / &nbsp; Verification</span>
+ <h2>Checks and limits</h2>
+ <ul id="tests">
+  <li><b>Evidence</b> This report combines runs on the same debug build with fresh isolated data. The search inspector counts each test once and lists the historical runs separately. Timings come from individual runs. Token lengths can vary with generated IDs and paths.</li>
+  <li><b>Repeatability</b> Three independent runs on fresh daemons returned identical rankings, result counts and first three names across all 25,097 main agent searches. The permission inventories also matched. Four settings runs returned the same rankings across 2,532 searches. All eight fuzzy search token counts were also reproduced. A further 240 checks covered the four example tasks, with and without an alternative phrase, in both managed catalog sizes.</li><li><b>6 / 6</b> v1 tool arrays retained their pre-change hashes across two configurations and three transports.</li>
+  <li><b>2 / 2</b> fixed v2 schemas were identical on all three transports. Enabling the full eligible REST list did not change their size.</li>
+  <li><b>342 / 342</b> external schemas and <b>260 / 260</b> fully enabled session schemas matched v1. <b>857 / 857</b> eligible REST operations were enumerable.</li>
+  <li><b>Rollback on one database</b> I started the original build, then v2, then the original and v2 again. The same credential read the same workspace on all four boots. All 12 classic tool arrays matched the baseline. The original build continued serving the classic catalog. The v2 workspace switch, one enabled REST operation and one disabled native tool survived rollback.</li>
+  <li><b>Live session switch</b> The first managed shell session received two tools. Turning off v2 and spawning another session restored 260 classic tools. The first session still listed two, read workspaces and created a Canvas scene after approval. The pending approval carried its actual session ID.</li>
+  <li><b>Paused external access</b> The only enabled test tool was still discoverable, as in v1. Trying to run it returned a denial. Disabled operations stayed hidden.</li><li><b>Denied</b> unauthorized token and profile calls, disabled tools, external master switch off, v1 direct calls inside v2, recursion and host-language access.</li>
+  <li><b>UI</b> Svelte and TypeScript checks, 7,679 unit tests, production build and the approval flow in both Chromium and WebKit passed.</li>
+  <li><b>51 / 51</b> Chromium tests passed across MCP and UI control. WebKit passed all three v2 tests and skipped three classic tests marked for Chromium. The v2 test also verified that the classic token picker omits REST grants, and that selecting a workspace pin blocks an incompatible REST grant.</li>
+  <li><b>11,397 Rust tests passed</b> across 154 suite summaries including doc tests. Zero failures, 222 ignored. Workspace build, formatting, Clippy with warnings denied, the server line budget and Python lint passed.</li>
+  <li><b>Environment</b> The first full run failed five Go debugger integration tests with Delve 1.25.2 and Go 1.27.3. Using a temporary Delve 1.27.2 fixed those five tests and the full rerun passed. A subsequent parallel run hit an offline Maven fixture failure. The final full run used two test threads. Earlier checks caught a policy snapshot change for settings search, stale UI expectations and a stale intermediate build. These were addressed before the final run. A separate screenshot run timed out during one settings reload. The same four browser checks passed on a clean rerun and again on the final build. The debug linker warned about a large unwind table. The web build emitted bundle warnings and completed.</li>
+  <li><a href="verification.json">Test counts, selected test names and evidence hashes</a></li>
+ </ul>
+ <p class="notice">The probes used local throwaway accounts, workspaces and credentials. The catalog probe used a fixture owner credential. A separate startup check used two daemon-managed shell sessions and the session credentials supplied by Otto. Pairing was tested against a pinned TLS fixture. Production accounts, live third-party services, all potential writes and packaged desktop upgrades were outside the test run. No installed settings were changed.</p>
+ <h3>Reproduce from the worktree</h3>
+ <pre>cargo build --locked -p ottod -p otto-agent-protocol --bins
+python3 -m venv /tmp/otto-proof-env
+/tmp/otto-proof-env/bin/pip install tiktoken==0.14.0
+/tmp/otto-proof-env/bin/python scripts/mcp-code-mode-proof.py --sweep --timing --examples --requests /tmp/otto-mcp-requests.json --settings /tmp/otto-mcp-settings.json \
+  --compare docs/reviews/mcp-code-mode/baseline.json
+
+export OTTO_E2E_BIN="$PWD/target/debug/ottod"
+cd ui
+OTTO_E2E_SLOT=846 OTTO_E2E_SWEEP_ORPHANS=0 OTTO_E2E_REQUIRE_FAKES=1 \
+  npx playwright test --workers=1 --project=desktop-browser \
+  e2e/desktop-mcp-*.spec.ts e2e/desktop-agent-ui-control.spec.ts</pre>
+ <p class="caption">Use a checkout with Git, redis-server and redis-cli installed for the action fixtures. Install UI dependencies with <code>npm ci</code> in <code>ui</code> and Playwright browsers with <code>npx playwright install chromium webkit</code>. Use <code>--project=desktop-webkit</code> with the Code Mode and UI control specs for the WebKit checks. For a fresh baseline, pass <code>--baseline --binary</code> with the path to a separately built pre-change daemon. Optional <code>--declarations</code> accepts a local array of client name and description pairs. That snapshot is session-specific. Optional <code>--inventory</code> writes the public permission rows. No credentials are needed from an installed instance.</p>
+ <details><summary>Repeat the rollback test</summary>
+ <p>The <a href="../../../scripts/mcp-code-mode-rollback.py">rollback script</a> needs two binaries and uses temporary storage. Supply the path to a separately built original daemon from commit <code>e7d4505bb</code> as the first argument. The script checks the baseline, enables a single API, turns off one session tool and starts each build again. The <a href="measurements.json">measurements</a> contain the four boot records under <code>rollback</code>.</p>
+ <pre>python3 scripts/mcp-code-mode-rollback.py /path/to/original/ottod --binary target/debug/ottod</pre></details>
+ <h3 id="start">Which mode should I use?</h3>
+ <div class="tabwrap"><table><thead><tr><th>Situation</th><th>Recommendation</th><th>Reason</th></tr></thead><tbody>
+ <tr><td>Existing clients, direct calls or small profiles</td><td>Keep v1</td><td>No new language or discovery step. All six tested catalog hashes were stable.</td></tr>
+ <tr><td>Long catalogs or repeated reads with large replies</td><td>Try v2 in one workspace</td><td>Two advertised schemas. Programs can filter and pass intermediate data locally.</td></tr>
+ <tr><td>An API outside the classic catalog</td><td>Check the inventory before enabling</td><td>Enable only the necessary method and path. The switch is global. A person approves each request.</td></tr>
+ <tr><td>Several writes in one workflow</td><td>Separate steps that can need approval</td><td>Programs stop at the first pending decision. An earlier write may already have succeeded.</td></tr>
+ </tbody></table></div>
+ <h3>Use it or roll back</h3>
+ <p>These measurements were taken on <code>feat/mcp-code-mode-v2</code> against the original 0.8.2 build. In a build with Code Mode, open <strong>MCP → Tools → Tool access</strong> and enable Code Mode for new sessions in the chosen workspace. For external clients use <code>ottod mcp-server --code-mode</code> or <code>/api/v1/mcp/http?mode=code</code>. A profile can be added as <code>&amp;profile=git</code>. Additional REST operations need separate global enablement. When creating an external MCP token, select Code Mode in the connection snippets, choose Any workspace and explicitly select each operation. Also enable writes for non-GET requests. Managed sessions use their own Otto credentials.</p>
+ <p>For v1, turn off the session checkbox or remove the client flag or URL parameter and reconnect. Existing sessions keep their startup mode. To withdraw REST access across workspaces, turn off those operation switches too. V1 remains the default.</p>
+ <p><a href="../../features/mcp-control-plane.md">Feature guide</a> · <a href="../../contracts/api.md">API contract</a> · <a href="measurements.json">Measured results</a></p>
+</section>
+</main>
+<footer><span>Otto OS · feat/mcp-code-mode-v2</span><a href="#cost">Back to comparison ↑</a></footer>
+<script src="catalog.js"></script>
+<script src="requests.js"></script>
+<script>
+const evidence = {
+  "default_http": {
+    "tools": 236,
+    "bytes": 121595,
+    "sha256": "38a16ea3470afc0cc76295e1c86104a9d4e2c06c1e1913bd910cc45234015b63",
+    "o200k_base": 28415,
+    "cl100k_base": 28063
+  },
+  "default_session": {
+    "tools": 172,
+    "bytes": 73631,
+    "sha256": "390de1dcf88eb2f5f5c6d687d8d1c075f5736980803f077eff656f0a8376ff4c",
+    "o200k_base": 17477,
+    "cl100k_base": 17059
+  },
+  "default_external": {
+    "tools": 236,
+    "bytes": 121595,
+    "sha256": "38a16ea3470afc0cc76295e1c86104a9d4e2c06c1e1913bd910cc45234015b63",
+    "o200k_base": 28415,
+    "cl100k_base": 28063
+  },
+  "default_v2": {
+    "tools": 2,
+    "bytes": 1350,
+    "sha256": "cfe0dd66a510485f188e54888b06bd7cb41bd8eaf94d5246429dd481f37f0b0f",
+    "o200k_base": 328,
+    "cl100k_base": 319
+  },
+  "default_session_search": {
+    "verified": 154,
+    "hidden": [
+      "aws_athena_query",
+      "aws_logs_insights",
+      "aws_sqs_peek",
+      "aws_sqs_send",
+      "k8s_action",
+      "k8s_pod_http",
+      "otto_api_execute",
+      "otto_api_run_automation",
+      "otto_api_upsert_request",
+      "otto_close_session",
+      "otto_comment_pr",
+      "otto_db_query",
+      "otto_open_session",
+      "otto_send_message",
+      "otto_vault_delete",
+      "otto_vault_rename",
+      "otto_vault_write",
+      "otto_vault_write_file"
+    ]
+  },
+  "default_session_examples": {
+    "requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database"
+    ],
+    "top_three": [
+      [
+        "otto_get_pr",
+        "otto_routine_create",
+        "canvas_create_scene"
+      ],
+      [
+        "otto_list_issue_projects",
+        "otto_list_issue_types",
+        "otto_product_story"
+      ],
+      [
+        "otto_list_connections",
+        "aws_athena_get_query",
+        "aws_logs_get_insights"
+      ]
+    ],
+    "together": [
+      "otto_get_pr",
+      "otto_list_issue_projects",
+      "otto_list_connections"
+    ]
+  },
+  "default_external_examples": {
+    "requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database"
+    ],
+    "top_three": [
+      [
+        "otto.get_pr",
+        "otto.routine_create",
+        "otto.get_pr_checks"
+      ],
+      [
+        "otto.list_issue_projects",
+        "otto.list_issue_types",
+        "otto.get_product_story"
+      ],
+      [
+        "otto.list_connections",
+        "otto.aws_athena_get_query",
+        "otto.aws_logs_get_insights"
+      ]
+    ],
+    "together": [
+      "otto.get_pr",
+      "otto.list_issue_projects",
+      "otto.list_connections"
+    ]
+  },
+  "all_http": {
+    "tools": 342,
+    "bytes": 184833,
+    "sha256": "4014f780b7244c9d73d489dfbbf3c73290d133bd9df2cb802cf90732fcc5b4f0",
+    "o200k_base": 43545,
+    "cl100k_base": 42614
+  },
+  "all_session": {
+    "tools": 260,
+    "bytes": 125371,
+    "sha256": "f45d00eb281854bc77e659d85b3ee3950541b9a27112e4786b293d0ee88d782e",
+    "o200k_base": 29873,
+    "cl100k_base": 28969
+  },
+  "all_external": {
+    "tools": 342,
+    "bytes": 184833,
+    "sha256": "4014f780b7244c9d73d489dfbbf3c73290d133bd9df2cb802cf90732fcc5b4f0",
+    "o200k_base": 43545,
+    "cl100k_base": 42614
+  },
+  "all_v2": {
+    "tools": 2,
+    "bytes": 1350,
+    "sha256": "cfe0dd66a510485f188e54888b06bd7cb41bd8eaf94d5246429dd481f37f0b0f",
+    "o200k_base": 328,
+    "cl100k_base": 319
+  },
+  "client_declarations": {
+    "tools": 258,
+    "bytes": 132290,
+    "sha256": "4cadb84d8e038c03fc8515e605435a2ac24c3c38fe1b6b9a132f4cc109a0fd7d",
+    "o200k_base": 36137,
+    "cl100k_base": 35878
+  },
+  "matched_session_schemas": {
+    "tools": 258,
+    "bytes": 124344,
+    "sha256": "6a817ceaa3e6d1c344be633b9704e2f81a76d75b0595bf1787225e2732cc3572",
+    "o200k_base": 29644,
+    "cl100k_base": 28749
+  },
+  "absent_from_client": [
+    "otto_security_review_status",
+    "otto_update_workflow"
+  ],
+  "all_session_search": {
+    "verified": 260,
+    "hidden": []
+  },
+  "all_session_examples": {
+    "requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database"
+    ],
+    "top_three": [
+      [
+        "otto_create_pr",
+        "otto_comment_pr",
+        "otto_create_issue"
+      ],
+      [
+        "otto_create_issue",
+        "otto_list_issue_projects",
+        "otto_list_issue_types"
+      ],
+      [
+        "otto_db_query",
+        "otto_list_connections",
+        "otto_query_db"
+      ]
+    ],
+    "together": [
+      "otto_create_pr",
+      "otto_create_issue",
+      "otto_db_query"
+    ]
+  },
+  "all_external_examples": {
+    "requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database"
+    ],
+    "top_three": [
+      [
+        "otto.create_pr",
+        "otto.comment_pr",
+        "otto.create_issue"
+      ],
+      [
+        "otto.create_issue",
+        "otto.list_issue_projects",
+        "otto.list_issue_types"
+      ],
+      [
+        "otto.query_db_readonly",
+        "otto.list_connections",
+        "otto.query_db"
+      ]
+    ],
+    "together": [
+      "otto.create_pr",
+      "otto.create_issue",
+      "otto.query_db_readonly"
+    ]
+  },
+  "schemas_verified": 342,
+  "outward_sweep": {
+    "exact_verified": 342,
+    "tested": 342,
+    "top_1": 339,
+    "top_10": 342,
+    "top_50": 342,
+    "misses": [],
+    "rank_counts": {
+      "1": 339,
+      "2": 2,
+      "3": 1
+    }
+  },
+  "search": {
+    "gti stats": {
+      "expected": "otto.git_status",
+      "rank": 1,
+      "total": 30
+    },
+    "jira ticket": {
+      "expected": "otto.search_issues",
+      "rank": 8,
+      "total": 14
+    },
+    "kubernets logs": {
+      "expected": "otto.k8s_logs",
+      "rank": 1,
+      "total": 14
+    },
+    "list wrkspaces": {
+      "expected": "otto.list_workspaces",
+      "rank": 1,
+      "total": 80
+    },
+    "pr diff": {
+      "expected": "otto.get_pr_diff",
+      "rank": 1,
+      "total": 15
+    },
+    "lstwrksps": {
+      "expected": "otto.list_workspaces",
+      "rank": 1,
+      "total": 1
+    },
+    "create isuse": {
+      "expected": "otto.create_issue",
+      "rank": 1,
+      "total": 33
+    },
+    "confluenc page": {
+      "expected": "otto.get_confluence_page",
+      "rank": 10,
+      "total": 15
+    },
+    "kafka topics": {
+      "expected": "otto.list_broker_topics",
+      "rank": 1,
+      "total": 13
+    },
+    "repo_id": {
+      "expected": "otto.git_status",
+      "rank": 2,
+      "total": 30
+    }
+  },
+  "http_chain": {
+    "decision": "allowed",
+    "executed": true,
+    "completed": [
+      "otto.list_workspaces",
+      "otto.list_repos"
+    ],
+    "content": {
+      "name": "Proof",
+      "repos": 0
+    }
+  },
+  "external_chain": {
+    "decision": "allowed",
+    "executed": true,
+    "completed": [
+      "otto.list_workspaces",
+      "otto.list_repos"
+    ],
+    "content": {
+      "name": "Proof",
+      "repos": 0
+    }
+  },
+  "extra_exchange_tokens": {
+    "v1": {
+      "o200k_base": 341,
+      "cl100k_base": 336
+    },
+    "v2": {
+      "o200k_base": 543,
+      "cl100k_base": 535
+    },
+    "v2_known_names": {
+      "o200k_base": 168,
+      "cl100k_base": 164
+    }
+  },
+  "http_timing_ms": {
+    "list_v1": [
+      8.973,
+      9.418,
+      8.94,
+      8.96,
+      8.984,
+      8.826,
+      9.033,
+      9.106,
+      8.895,
+      8.989,
+      9.021,
+      9.085,
+      9.01,
+      11.77,
+      9.055,
+      9.065,
+      9.513,
+      9.424,
+      8.93,
+      9.203,
+      9.128,
+      8.848,
+      9.023,
+      8.622,
+      9.016
+    ],
+    "list_v2": [
+      0.846,
+      0.576,
+      0.772,
+      0.781,
+      0.662,
+      0.862,
+      0.553,
+      0.953,
+      0.749,
+      0.723,
+      0.618,
+      0.568,
+      0.674,
+      0.936,
+      0.675,
+      0.805,
+      0.569,
+      0.695,
+      0.715,
+      0.82,
+      0.779,
+      0.564,
+      0.722,
+      0.78,
+      0.786
+    ],
+    "v1": [
+      2.931,
+      2.438,
+      3.33,
+      2.842,
+      2.634,
+      2.937,
+      2.969,
+      2.884,
+      3.001,
+      2.767,
+      3.137,
+      2.654,
+      3.365,
+      3.632,
+      2.676,
+      2.55,
+      2.546,
+      3.264,
+      2.846,
+      3.075,
+      2.986,
+      3.031,
+      3.068,
+      2.848,
+      2.581
+    ],
+    "discovery": [
+      6.308,
+      6.274,
+      6.35,
+      6.357,
+      6.997,
+      6.526,
+      6.025,
+      6.235,
+      6.568,
+      6.318,
+      6.837,
+      6.221,
+      6.516,
+      6.444,
+      6.918,
+      6.221,
+      6.362,
+      6.43,
+      7.655,
+      6.302,
+      5.926,
+      6.429,
+      7.084,
+      6.467,
+      6.278
+    ],
+    "known": [
+      3.804,
+      4.012,
+      4.122,
+      4.783,
+      3.946,
+      3.829,
+      3.971,
+      3.745,
+      3.997,
+      4.99,
+      3.975,
+      3.871,
+      3.675,
+      4.162,
+      4.131,
+      4.391,
+      4.477,
+      4.267,
+      4.129,
+      4.073,
+      3.761,
+      3.763,
+      4.095,
+      3.891,
+      4.188
+    ]
+  },
+  "session_read": [
+    "otto_list_workspaces"
+  ],
+  "managed_spawn": {
+    "examples": {
+      "pull_request": {
+        "name": "otto_create_pr",
+        "approval": "otto.create_pr",
+        "same_session": true,
+        "decision": "denied",
+        "completed": []
+      },
+      "jira_without_account_refused": true,
+      "jira": {
+        "name": "otto_create_issue",
+        "approval": "otto.create_issue",
+        "same_session": true,
+        "decision": "denied",
+        "completed": []
+      },
+      "jira_loopback": {
+        "after_deny_posts": 0,
+        "after_approval_posts": 1,
+        "project": "BLUE42",
+        "issue_type": "Story",
+        "read_back": [
+          "BLUE42-7"
+        ],
+        "verified": true
+      },
+      "database": {
+        "name": "otto_db_query",
+        "connection_label": "AWS STG",
+        "engine": "Redis on loopback",
+        "read": "read verified",
+        "write_refused": true,
+        "unchanged": true
+      }
+    },
+    "ui_schemas": 100,
+    "managed_expanded": 1216,
+    "combined_requests": [
+      "ussing otto create pr",
+      "create Jira story, under BLUE42 board",
+      "query AWS STG database",
+      "open the pull request screen"
+    ],
+    "combined_matches": [
+      "otto_create_pr",
+      "otto_create_issue",
+      "otto_db_query",
+      "otto_ui_git_tab"
+    ],
+    "managed_rest_read": "otto.rest_get_design_projects",
+    "rest_disabled_refused": true,
+    "ui_request_before_and_after": "otto_ui_request_control",
+    "ui_revoked_call_blocked": true,
+    "classic_granted": {
+      "tools": 359,
+      "bytes": 192423,
+      "sha256": "c78d0d814d7d66ab11ce9c503f689aae607d589f7400fcfa6cde1fa7e44f14c5",
+      "o200k_base": 45441,
+      "cl100k_base": 44525
+    },
+    "code_granted": {
+      "tools": 2,
+      "bytes": 1350,
+      "sha256": "cfe0dd66a510485f188e54888b06bd7cb41bd8eaf94d5246429dd481f37f0b0f",
+      "o200k_base": 328,
+      "cl100k_base": 319
+    },
+    "switches": 17,
+    "disabled_refused": true,
+    "requires_approval": "canvas_create_scene",
+    "scenes_before": 0,
+    "scenes_after": 1,
+    "code_tools": 2,
+    "classic_tools": 260,
+    "existing_code_session_unchanged": true,
+    "native_read": true
+  },
+  "granted_session": {
+    "tools": 359,
+    "bytes": 192423,
+    "sha256": "c78d0d814d7d66ab11ce9c503f689aae607d589f7400fcfa6cde1fa7e44f14c5",
+    "o200k_base": 45441,
+    "cl100k_base": 44525
+  },
+  "unbound_ui_refused": true,
+  "forwarding": {
+    "operation": "otto.rest_patch_workflows_by_id",
+    "approved_rename": true,
+    "approved_graph_edit": "403",
+    "unchanged_after_refusal": true,
+    "human_control": "accepted"
+  },
+  "excluded_probes": {
+    "credentials": 8,
+    "person": 28,
+    "non-json": 15,
+    "root-write": 7
+  },
+  "rest_sweep": {
+    "exact_verified": 857,
+    "tested": 857,
+    "top_1": 845,
+    "top_10": 857,
+    "top_50": 857,
+    "misses": [],
+    "rank_counts": {
+      "1": 845,
+      "2": 12
+    }
+  },
+  "search_pools": {
+    "session_plus": 1117,
+    "external": 342,
+    "expanded": 1199,
+    "session": 260,
+    "ui_granted_session": 359
+  },
+  "rest_inventory": {
+    "verified": 857,
+    "contract_hints": 815,
+    "methods": {
+      "DELETE": 54,
+      "GET": 409,
+      "PATCH": 32,
+      "POST": 340,
+      "PUT": 22
+    }
+  },
+  "ui_false_positives": {
+    "session_validation": {
+      "tested": 259,
+      "control_first": 10
+    },
+    "session_plus_validation": {
+      "tested": 259,
+      "control_first": 10
+    }
+  },
+  "requests": {
+    "external_task": {
+      "tested": 342,
+      "top_1": 303,
+      "top_3": 339,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_task": {
+      "tested": 260,
+      "top_1": 182,
+      "top_3": 249,
+      "top_10": 259,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_task": {
+      "tested": 342,
+      "top_1": 252,
+      "top_3": 326,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_paraphrase": {
+      "tested": 342,
+      "top_1": 253,
+      "top_3": 322,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_paraphrase": {
+      "tested": 260,
+      "top_1": 143,
+      "top_3": 214,
+      "top_10": 256,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_paraphrase": {
+      "tested": 342,
+      "top_1": 204,
+      "top_3": 291,
+      "top_10": 340,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_unseen": {
+      "tested": 342,
+      "top_1": 250,
+      "top_3": 323,
+      "top_10": 341,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_unseen": {
+      "tested": 260,
+      "top_1": 136,
+      "top_3": 212,
+      "top_10": 257,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_unseen": {
+      "tested": 342,
+      "top_1": 208,
+      "top_3": 295,
+      "top_10": 340,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_holdout": {
+      "tested": 342,
+      "top_1": 245,
+      "top_3": 311,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_holdout": {
+      "tested": 260,
+      "top_1": 144,
+      "top_3": 209,
+      "top_10": 259,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_holdout": {
+      "tested": 342,
+      "top_1": 203,
+      "top_3": 280,
+      "top_10": 341,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_validation": {
+      "tested": 342,
+      "top_1": 216,
+      "top_3": 287,
+      "top_10": 328,
+      "top_50": 335,
+      "empty": 0
+    },
+    "session_plus_validation": {
+      "tested": 260,
+      "top_1": 120,
+      "top_3": 192,
+      "top_10": 241,
+      "top_50": 254,
+      "empty": 0
+    },
+    "expanded_validation": {
+      "tested": 342,
+      "top_1": 174,
+      "top_3": 259,
+      "top_10": 312,
+      "top_50": 333,
+      "empty": 0
+    },
+    "external_typo": {
+      "tested": 342,
+      "top_1": 302,
+      "top_3": 339,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_typo": {
+      "tested": 260,
+      "top_1": 180,
+      "top_3": 250,
+      "top_10": 259,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_typo": {
+      "tested": 342,
+      "top_1": 248,
+      "top_3": 327,
+      "top_10": 342,
+      "top_50": 342,
+      "empty": 0
+    },
+    "external_context": {
+      "tested": 342,
+      "top_1": 289,
+      "top_3": 333,
+      "top_10": 340,
+      "top_50": 342,
+      "empty": 0
+    },
+    "session_plus_context": {
+      "tested": 260,
+      "top_1": 168,
+      "top_3": 235,
+      "top_10": 257,
+      "top_50": 260,
+      "empty": 0
+    },
+    "expanded_context": {
+      "tested": 342,
+      "top_1": 241,
+      "top_3": 311,
+      "top_10": 339,
+      "top_50": 341,
+      "empty": 0
+    },
+    "routes_unseen": {
+      "tested": 857,
+      "top_1": 492,
+      "top_3": 705,
+      "top_10": 820,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_unseen_filtered": {
+      "tested": 857,
+      "top_1": 588,
+      "top_3": 749,
+      "top_10": 842,
+      "top_50": 857,
+      "empty": 0
+    },
+    "session_routes_unseen": {
+      "tested": 857,
+      "top_1": 475,
+      "top_3": 706,
+      "top_10": 821,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_holdout": {
+      "tested": 857,
+      "top_1": 500,
+      "top_3": 689,
+      "top_10": 828,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_holdout_filtered": {
+      "tested": 857,
+      "top_1": 576,
+      "top_3": 744,
+      "top_10": 846,
+      "top_50": 857,
+      "empty": 0
+    },
+    "session_routes_holdout": {
+      "tested": 857,
+      "top_1": 486,
+      "top_3": 691,
+      "top_10": 830,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_validation": {
+      "tested": 857,
+      "top_1": 453,
+      "top_3": 638,
+      "top_10": 759,
+      "top_50": 833,
+      "empty": 0
+    },
+    "routes_validation_filtered": {
+      "tested": 857,
+      "top_1": 529,
+      "top_3": 687,
+      "top_10": 788,
+      "top_50": 849,
+      "empty": 0
+    },
+    "session_routes_validation": {
+      "tested": 857,
+      "top_1": 439,
+      "top_3": 639,
+      "top_10": 761,
+      "top_50": 836,
+      "empty": 0
+    },
+    "routes_task": {
+      "tested": 857,
+      "top_1": 843,
+      "top_3": 852,
+      "top_10": 856,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_paraphrase": {
+      "tested": 857,
+      "top_1": 547,
+      "top_3": 748,
+      "top_10": 837,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_filtered": {
+      "tested": 857,
+      "top_1": 651,
+      "top_3": 795,
+      "top_10": 852,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_natural_typo": {
+      "tested": 857,
+      "top_1": 516,
+      "top_3": 714,
+      "top_10": 814,
+      "top_50": 851,
+      "empty": 0
+    },
+    "routes_natural_context": {
+      "tested": 857,
+      "top_1": 500,
+      "top_3": 709,
+      "top_10": 825,
+      "top_50": 855,
+      "empty": 0
+    },
+    "session_routes": {
+      "tested": 857,
+      "top_1": 535,
+      "top_3": 748,
+      "top_10": 837,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_typo": {
+      "tested": 857,
+      "top_1": 838,
+      "top_3": 852,
+      "top_10": 856,
+      "top_50": 857,
+      "empty": 0
+    },
+    "routes_context": {
+      "tested": 857,
+      "top_1": 770,
+      "top_3": 847,
+      "top_10": 855,
+      "top_50": 857,
+      "empty": 0
+    },
+    "session_task": {
+      "tested": 260,
+      "top_1": 233,
+      "top_3": 257,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_paraphrase": {
+      "tested": 260,
+      "top_1": 194,
+      "top_3": 242,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_unseen": {
+      "tested": 260,
+      "top_1": 184,
+      "top_3": 241,
+      "top_10": 259,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_holdout": {
+      "tested": 260,
+      "top_1": 186,
+      "top_3": 235,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_validation": {
+      "tested": 260,
+      "top_1": 161,
+      "top_3": 221,
+      "top_10": 251,
+      "top_50": 256,
+      "empty": 0
+    },
+    "session_typo": {
+      "tested": 260,
+      "top_1": 233,
+      "top_3": 257,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "session_context": {
+      "tested": 260,
+      "top_1": 217,
+      "top_3": 252,
+      "top_10": 260,
+      "top_50": 260,
+      "empty": 0
+    },
+    "ui_consent": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_implicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_explicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout_implicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout_explicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_validation_implicit": {
+      "tested": 100,
+      "top_1": 92,
+      "top_3": 92,
+      "top_10": 92,
+      "top_50": 92,
+      "empty": 0
+    },
+    "ui_validation_explicit": {
+      "tested": 100,
+      "top_1": 100,
+      "top_3": 100,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_task": {
+      "tested": 100,
+      "top_1": 84,
+      "top_3": 97,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_typo": {
+      "tested": 100,
+      "top_1": 83,
+      "top_3": 97,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_paraphrase": {
+      "tested": 100,
+      "top_1": 70,
+      "top_3": 95,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_unseen": {
+      "tested": 100,
+      "top_1": 81,
+      "top_3": 98,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout": {
+      "tested": 100,
+      "top_1": 73,
+      "top_3": 90,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_validation": {
+      "tested": 100,
+      "top_1": 68,
+      "top_3": 86,
+      "top_10": 99,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_plus": {
+      "tested": 100,
+      "top_1": 69,
+      "top_3": 88,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_filtered": {
+      "tested": 100,
+      "top_1": 73,
+      "top_3": 95,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_unseen_plus": {
+      "tested": 100,
+      "top_1": 81,
+      "top_3": 98,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_unseen_filtered": {
+      "tested": 100,
+      "top_1": 81,
+      "top_3": 98,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout_plus": {
+      "tested": 100,
+      "top_1": 72,
+      "top_3": 87,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_holdout_filtered": {
+      "tested": 100,
+      "top_1": 73,
+      "top_3": 90,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_validation_plus": {
+      "tested": 100,
+      "top_1": 64,
+      "top_3": 84,
+      "top_10": 93,
+      "top_50": 100,
+      "empty": 0
+    },
+    "ui_validation_filtered": {
+      "tested": 100,
+      "top_1": 74,
+      "top_3": 92,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "switch_all": {
+      "tested": 1216,
+      "top_1": 632,
+      "top_3": 907,
+      "top_10": 1085,
+      "top_50": 1182,
+      "empty": 0
+    },
+    "switch_builtins": {
+      "tested": 342,
+      "top_1": 216,
+      "top_3": 287,
+      "top_10": 328,
+      "top_50": 335,
+      "empty": 0
+    },
+    "switch_rest": {
+      "tested": 857,
+      "top_1": 529,
+      "top_3": 687,
+      "top_10": 788,
+      "top_50": 849,
+      "empty": 0
+    },
+    "switch_native": {
+      "tested": 17,
+      "top_1": 9,
+      "top_3": 17,
+      "top_10": 17,
+      "top_50": 17,
+      "empty": 0
+    },
+    "switch_ui": {
+      "tested": 100,
+      "top_1": 74,
+      "top_3": 92,
+      "top_10": 100,
+      "top_50": 100,
+      "empty": 0
+    },
+    "example_before_pr": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 14,
+      "top_10": 14,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_before_pr_multi": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_before_jira": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_before_jira_multi": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_before_db": {
+      "tested": 15,
+      "top_1": 10,
+      "top_3": 11,
+      "top_10": 14,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_before_db_multi": {
+      "tested": 15,
+      "top_1": 10,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_before_screen": {
+      "tested": 15,
+      "top_1": 13,
+      "top_3": 13,
+      "top_10": 13,
+      "top_50": 13,
+      "empty": 0
+    },
+    "example_before_screen_multi": {
+      "tested": 15,
+      "top_1": 13,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_pr": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 13,
+      "top_10": 14,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_after_pr_multi": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_jira": {
+      "tested": 15,
+      "top_1": 9,
+      "top_3": 14,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_jira_multi": {
+      "tested": 15,
+      "top_1": 9,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_db": {
+      "tested": 15,
+      "top_1": 7,
+      "top_3": 10,
+      "top_10": 12,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_after_db_multi": {
+      "tested": 15,
+      "top_1": 7,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    },
+    "example_after_screen": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 13,
+      "top_10": 13,
+      "top_50": 14,
+      "empty": 0
+    },
+    "example_after_screen_multi": {
+      "tested": 15,
+      "top_1": 11,
+      "top_3": 15,
+      "top_10": 15,
+      "top_50": 15,
+      "empty": 0
+    }
+  },
+  "rest_checks": [
+    "off by default",
+    "wildcard excluded",
+    "pinned excluded",
+    "read only",
+    "profile",
+    "v1 refusal",
+    "read requires approval",
+    "revocation",
+    "fixed v2 size",
+    "approved calls keep agent identity"
+  ],
+  "off_state": {
+    "catalog": [
+      "otto.list_workspaces"
+    ],
+    "execution": "denied"
+  },
+  "denials": [
+    "token",
+    "profile",
+    "direct call",
+    "host access",
+    "recursive execution",
+    "disabled tool",
+    "master off"
+  ],
+  "audit": [
+    [
+      "otto.list_workspaces",
+      "denied"
+    ],
+    [
+      "otto.rest_get_design_projects",
+      "pending_approval"
+    ],
+    [
+      "otto.rest_patch_workflows_by_id",
+      "approved"
+    ],
+    [
+      "otto.rest_patch_workflows_by_id",
+      "pending_approval"
+    ],
+    [
+      "otto.rest_patch_workflows_by_id",
+      "approved"
+    ],
+    [
+      "otto.rest_patch_workflows_by_id",
+      "pending_approval"
+    ],
+    [
+      "otto.rest_get_design_projects",
+      "denied"
+    ],
+    [
+      "otto.ui_state",
+      "allowed"
+    ],
+    [
+      "otto.create_issue",
+      "approved"
+    ],
+    [
+      "otto.create_issue",
+      "denied"
+    ],
+    [
+      "otto.create_issue",
+      "error"
+    ],
+    [
+      "otto.create_pr",
+      "denied"
+    ],
+    [
+      "otto.rest_get_design_projects",
+      "approved"
+    ],
+    [
+      "canvas_create_scene",
+      "approved"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ],
+    [
+      "otto.list_repos",
+      "allowed"
+    ],
+    [
+      "otto.list_workspaces",
+      "allowed"
+    ]
+  ],
+  "eligible_rest": 857,
+  "baseline_matches": 6,
+  "tiktoken": "0.14.0",
+  "standalone_schema_and_declaration": {
+    "aws_athena_get_query": {
+      "o200k_base": [
+        172,
+        185
+      ],
+      "cl100k_base": [
+        165,
+        182
+      ]
+    },
+    "aws_athena_list_tables": {
+      "o200k_base": [
+        106,
+        123
+      ],
+      "cl100k_base": [
+        104,
+        124
+      ]
+    },
+    "aws_athena_query": {
+      "o200k_base": [
+        198,
+        224
+      ],
+      "cl100k_base": [
+        195,
+        224
+      ]
+    },
+    "aws_ec2_list_instances": {
+      "o200k_base": [
+        152,
+        171
+      ],
+      "cl100k_base": [
+        148,
+        170
+      ]
+    },
+    "aws_eks_list_clusters": {
+      "o200k_base": [
+        109,
+        134
+      ],
+      "cl100k_base": [
+        110,
+        136
+      ]
+    },
+    "aws_list_accounts": {
+      "o200k_base": [
+        87,
+        126
+      ],
+      "cl100k_base": [
+        86,
+        126
+      ]
+    },
+    "aws_logs_filter": {
+      "o200k_base": [
+        222,
+        222
+      ],
+      "cl100k_base": [
+        214,
+        222
+      ]
+    },
+    "aws_logs_get_insights": {
+      "o200k_base": [
+        138,
+        157
+      ],
+      "cl100k_base": [
+        135,
+        156
+      ]
+    },
+    "aws_logs_insights": {
+      "o200k_base": [
+        189,
+        185
+      ],
+      "cl100k_base": [
+        184,
+        185
+      ]
+    },
+    "aws_logs_list_groups": {
+      "o200k_base": [
+        161,
+        175
+      ],
+      "cl100k_base": [
+        157,
+        175
+      ]
+    },
+    "aws_s3_list_buckets": {
+      "o200k_base": [
+        104,
+        136
+      ],
+      "cl100k_base": [
+        102,
+        133
+      ]
+    },
+    "aws_s3_list_objects": {
+      "o200k_base": [
+        161,
+        171
+      ],
+      "cl100k_base": [
+        156,
+        171
+      ]
+    },
+    "aws_s3_preview": {
+      "o200k_base": [
+        141,
+        152
+      ],
+      "cl100k_base": [
+        137,
+        152
+      ]
+    },
+    "aws_sqs_list_queues": {
+      "o200k_base": [
+        93,
+        116
+      ],
+      "cl100k_base": [
+        90,
+        114
+      ]
+    },
+    "aws_sqs_peek": {
+      "o200k_base": [
+        113,
+        141
+      ],
+      "cl100k_base": [
+        110,
+        139
+      ]
+    },
+    "aws_sqs_send": {
+      "o200k_base": [
+        169,
+        178
+      ],
+      "cl100k_base": [
+        162,
+        178
+      ]
+    },
+    "browser_login": {
+      "o200k_base": [
+        101,
+        127
+      ],
+      "cl100k_base": [
+        101,
+        127
+      ]
+    },
+    "browser_marks": {
+      "o200k_base": [
+        88,
+        119
+      ],
+      "cl100k_base": [
+        89,
+        120
+      ]
+    },
+    "browser_navigate": {
+      "o200k_base": [
+        75,
+        102
+      ],
+      "cl100k_base": [
+        74,
+        101
+      ]
+    },
+    "browser_page": {
+      "o200k_base": [
+        72,
+        97
+      ],
+      "cl100k_base": [
+        71,
+        96
+      ]
+    },
+    "browser_query": {
+      "o200k_base": [
+        74,
+        95
+      ],
+      "cl100k_base": [
+        72,
+        94
+      ]
+    },
+    "browser_summarize": {
+      "o200k_base": [
+        65,
+        93
+      ],
+      "cl100k_base": [
+        64,
+        92
+      ]
+    },
+    "canvas_create_scene": {
+      "o200k_base": [
+        174,
+        203
+      ],
+      "cl100k_base": [
+        177,
+        206
+      ]
+    },
+    "canvas_get_scene": {
+      "o200k_base": [
+        99,
+        128
+      ],
+      "cl100k_base": [
+        100,
+        128
+      ]
+    },
+    "canvas_list_scenes": {
+      "o200k_base": [
+        80,
+        117
+      ],
+      "cl100k_base": [
+        80,
+        116
+      ]
+    },
+    "canvas_update_scene": {
+      "o200k_base": [
+        95,
+        122
+      ],
+      "cl100k_base": [
+        95,
+        121
+      ]
+    },
+    "design_get": {
+      "o200k_base": [
+        151,
+        179
+      ],
+      "cl100k_base": [
+        151,
+        179
+      ]
+    },
+    "design_links": {
+      "o200k_base": [
+        105,
+        134
+      ],
+      "cl100k_base": [
+        105,
+        133
+      ]
+    },
+    "design_list": {
+      "o200k_base": [
+        319,
+        351
+      ],
+      "cl100k_base": [
+        315,
+        350
+      ]
+    },
+    "design_search": {
+      "o200k_base": [
+        152,
+        177
+      ],
+      "cl100k_base": [
+        147,
+        176
+      ]
+    },
+    "k8s_action": {
+      "o200k_base": [
+        291,
+        302
+      ],
+      "cl100k_base": [
+        281,
+        297
+      ]
+    },
+    "k8s_describe": {
+      "o200k_base": [
+        149,
+        163
+      ],
+      "cl100k_base": [
+        145,
+        162
+      ]
+    },
+    "k8s_get_resources": {
+      "o200k_base": [
+        241,
+        255
+      ],
+      "cl100k_base": [
+        238,
+        256
+      ]
+    },
+    "k8s_health": {
+      "o200k_base": [
+        151,
+        175
+      ],
+      "cl100k_base": [
+        149,
+        174
+      ]
+    },
+    "k8s_list_clusters": {
+      "o200k_base": [
+        91,
+        132
+      ],
+      "cl100k_base": [
+        88,
+        130
+      ]
+    },
+    "k8s_logs": {
+      "o200k_base": [
+        201,
+        203
+      ],
+      "cl100k_base": [
+        193,
+        202
+      ]
+    },
+    "k8s_pod_actions_list": {
+      "o200k_base": [
+        148,
+        167
+      ],
+      "cl100k_base": [
+        143,
+        164
+      ]
+    },
+    "k8s_pod_http": {
+      "o200k_base": [
+        387,
+        374
+      ],
+      "cl100k_base": [
+        376,
+        373
+      ]
+    },
+    "k8s_top": {
+      "o200k_base": [
+        91,
+        115
+      ],
+      "cl100k_base": [
+        90,
+        115
+      ]
+    },
+    "otto_add_personal_agent_schedule": {
+      "o200k_base": [
+        163,
+        197
+      ],
+      "cl100k_base": [
+        156,
+        193
+      ]
+    },
+    "otto_answer_flow_question": {
+      "o200k_base": [
+        106,
+        132
+      ],
+      "cl100k_base": [
+        103,
+        131
+      ]
+    },
+    "otto_api_execute": {
+      "o200k_base": [
+        207,
+        234
+      ],
+      "cl100k_base": [
+        202,
+        232
+      ]
+    },
+    "otto_api_get_request": {
+      "o200k_base": [
+        101,
+        132
+      ],
+      "cl100k_base": [
+        100,
+        131
+      ]
+    },
+    "otto_api_history": {
+      "o200k_base": [
+        98,
+        115
+      ],
+      "cl100k_base": [
+        94,
+        115
+      ]
+    },
+    "otto_api_list": {
+      "o200k_base": [
+        92,
+        130
+      ],
+      "cl100k_base": [
+        90,
+        128
+      ]
+    },
+    "otto_api_run_automation": {
+      "o200k_base": [
+        77,
+        109
+      ],
+      "cl100k_base": [
+        76,
+        108
+      ]
+    },
+    "otto_api_upsert_request": {
+      "o200k_base": [
+        224,
+        264
+      ],
+      "cl100k_base": [
+        215,
+        263
+      ]
+    },
+    "otto_approve_improvement_edit": {
+      "o200k_base": [
+        60,
+        89
+      ],
+      "cl100k_base": [
+        62,
+        93
+      ]
+    },
+    "otto_argocd_action": {
+      "o200k_base": [
+        196,
+        211
+      ],
+      "cl100k_base": [
+        183,
+        210
+      ]
+    },
+    "otto_argocd_get_app": {
+      "o200k_base": [
+        95,
+        123
+      ],
+      "cl100k_base": [
+        91,
+        122
+      ]
+    },
+    "otto_argocd_list_apps": {
+      "o200k_base": [
+        70,
+        99
+      ],
+      "cl100k_base": [
+        68,
+        99
+      ]
+    },
+    "otto_ask_human_approval": {
+      "o200k_base": [
+        70,
+        92
+      ],
+      "cl100k_base": [
+        63,
+        86
+      ]
+    },
+    "otto_broadcast_message": {
+      "o200k_base": [
+        68,
+        90
+      ],
+      "cl100k_base": [
+        66,
+        89
+      ]
+    },
+    "otto_cancel_3d_job": {
+      "o200k_base": [
+        75,
+        109
+      ],
+      "cl100k_base": [
+        74,
+        108
+      ]
+    },
+    "otto_cancel_audio_job": {
+      "o200k_base": [
+        69,
+        100
+      ],
+      "cl100k_base": [
+        68,
+        99
+      ]
+    },
+    "otto_cancel_production": {
+      "o200k_base": [
+        68,
+        99
+      ],
+      "cl100k_base": [
+        66,
+        96
+      ]
+    },
+    "otto_cancel_workflow_run": {
+      "o200k_base": [
+        47,
+        75
+      ],
+      "cl100k_base": [
+        45,
+        73
+      ]
+    },
+    "otto_ci_environments": {
+      "o200k_base": [
+        89,
+        117
+      ],
+      "cl100k_base": [
+        87,
+        116
+      ]
+    },
+    "otto_close_session": {
+      "o200k_base": [
+        63,
+        81
+      ],
+      "cl100k_base": [
+        60,
+        81
+      ]
+    },
+    "otto_comment_confluence_page": {
+      "o200k_base": [
+        142,
+        172
+      ],
+      "cl100k_base": [
+        139,
+        171
+      ]
+    },
+    "otto_comment_issue": {
+      "o200k_base": [
+        110,
+        137
+      ],
+      "cl100k_base": [
+        108,
+        137
+      ]
+    },
+    "otto_comment_pr": {
+      "o200k_base": [
+        243,
+        270
+      ],
+      "cl100k_base": [
+        238,
+        269
+      ]
+    },
+    "otto_consume_broker_messages": {
+      "o200k_base": [
+        124,
+        151
+      ],
+      "cl100k_base": [
+        118,
+        149
+      ]
+    },
+    "otto_control_thread_flow": {
+      "o200k_base": [
+        137,
+        165
+      ],
+      "cl100k_base": [
+        132,
+        164
+      ]
+    },
+    "otto_control_workflow_run": {
+      "o200k_base": [
+        89,
+        116
+      ],
+      "cl100k_base": [
+        86,
+        114
+      ]
+    },
+    "otto_create_confluence_page": {
+      "o200k_base": [
+        222,
+        247
+      ],
+      "cl100k_base": [
+        215,
+        245
+      ]
+    },
+    "otto_create_issue": {
+      "o200k_base": [
+        302,
+        321
+      ],
+      "cl100k_base": [
+        298,
+        325
+      ]
+    },
+    "otto_create_personal_agent": {
+      "o200k_base": [
+        314,
+        337
+      ],
+      "cl100k_base": [
+        294,
+        333
+      ]
+    },
+    "otto_create_pr": {
+      "o200k_base": [
+        176,
+        188
+      ],
+      "cl100k_base": [
+        169,
+        187
+      ]
+    },
+    "otto_create_production": {
+      "o200k_base": [
+        177,
+        203
+      ],
+      "cl100k_base": [
+        169,
+        197
+      ]
+    },
+    "otto_create_scheduled_task": {
+      "o200k_base": [
+        307,
+        338
+      ],
+      "cl100k_base": [
+        290,
+        336
+      ]
+    },
+    "otto_db_children": {
+      "o200k_base": [
+        150,
+        178
+      ],
+      "cl100k_base": [
+        150,
+        177
+      ]
+    },
+    "otto_db_object": {
+      "o200k_base": [
+        103,
+        131
+      ],
+      "cl100k_base": [
+        103,
+        130
+      ]
+    },
+    "otto_db_query": {
+      "o200k_base": [
+        240,
+        268
+      ],
+      "cl100k_base": [
+        240,
+        267
+      ]
+    },
+    "otto_db_schema": {
+      "o200k_base": [
+        104,
+        133
+      ],
+      "cl100k_base": [
+        104,
+        132
+      ]
+    },
+    "otto_db_schema_summary": {
+      "o200k_base": [
+        75,
+        105
+      ],
+      "cl100k_base": [
+        73,
+        104
+      ]
+    },
+    "otto_delete_personal_agent": {
+      "o200k_base": [
+        67,
+        99
+      ],
+      "cl100k_base": [
+        64,
+        95
+      ]
+    },
+    "otto_delete_scheduled_task": {
+      "o200k_base": [
+        67,
+        99
+      ],
+      "cl100k_base": [
+        66,
+        98
+      ]
+    },
+    "otto_delete_voice_clip": {
+      "o200k_base": [
+        53,
+        80
+      ],
+      "cl100k_base": [
+        52,
+        80
+      ]
+    },
+    "otto_design_assist": {
+      "o200k_base": [
+        257,
+        288
+      ],
+      "cl100k_base": [
+        253,
+        287
+      ]
+    },
+    "otto_design_comment": {
+      "o200k_base": [
+        157,
+        190
+      ],
+      "cl100k_base": [
+        153,
+        189
+      ]
+    },
+    "otto_design_comments": {
+      "o200k_base": [
+        106,
+        135
+      ],
+      "cl100k_base": [
+        104,
+        134
+      ]
+    },
+    "otto_design_link": {
+      "o200k_base": [
+        229,
+        244
+      ],
+      "cl100k_base": [
+        222,
+        243
+      ]
+    },
+    "otto_design_resolve_comment": {
+      "o200k_base": [
+        82,
+        110
+      ],
+      "cl100k_base": [
+        79,
+        107
+      ]
+    },
+    "otto_export_3d_artifact": {
+      "o200k_base": [
+        113,
+        142
+      ],
+      "cl100k_base": [
+        111,
+        142
+      ]
+    },
+    "otto_get_3d_job": {
+      "o200k_base": [
+        93,
+        127
+      ],
+      "cl100k_base": [
+        91,
+        125
+      ]
+    },
+    "otto_get_audio_job": {
+      "o200k_base": [
+        92,
+        123
+      ],
+      "cl100k_base": [
+        89,
+        120
+      ]
+    },
+    "otto_get_broker_topic": {
+      "o200k_base": [
+        78,
+        107
+      ],
+      "cl100k_base": [
+        76,
+        106
+      ]
+    },
+    "otto_get_confluence_page": {
+      "o200k_base": [
+        109,
+        140
+      ],
+      "cl100k_base": [
+        108,
+        140
+      ]
+    },
+    "otto_get_context_packet": {
+      "o200k_base": [
+        71,
+        92
+      ],
+      "cl100k_base": [
+        68,
+        92
+      ]
+    },
+    "otto_get_finding": {
+      "o200k_base": [
+        48,
+        75
+      ],
+      "cl100k_base": [
+        47,
+        75
+      ]
+    },
+    "otto_get_improvement_run": {
+      "o200k_base": [
+        48,
+        76
+      ],
+      "cl100k_base": [
+        49,
+        79
+      ]
+    },
+    "otto_get_issue": {
+      "o200k_base": [
+        94,
+        124
+      ],
+      "cl100k_base": [
+        93,
+        124
+      ]
+    },
+    "otto_get_personal_agent": {
+      "o200k_base": [
+        80,
+        112
+      ],
+      "cl100k_base": [
+        76,
+        107
+      ]
+    },
+    "otto_get_personal_agent_report": {
+      "o200k_base": [
+        43,
+        72
+      ],
+      "cl100k_base": [
+        41,
+        70
+      ]
+    },
+    "otto_get_pr": {
+      "o200k_base": [
+        130,
+        165
+      ],
+      "cl100k_base": [
+        129,
+        164
+      ]
+    },
+    "otto_get_pr_checks": {
+      "o200k_base": [
+        105,
+        141
+      ],
+      "cl100k_base": [
+        104,
+        140
+      ]
+    },
+    "otto_get_pr_diff": {
+      "o200k_base": [
+        321,
+        355
+      ],
+      "cl100k_base": [
+        317,
+        353
+      ]
+    },
+    "otto_get_production": {
+      "o200k_base": [
+        112,
+        143
+      ],
+      "cl100k_base": [
+        109,
+        139
+      ]
+    },
+    "otto_get_scheduled_task": {
+      "o200k_base": [
+        69,
+        101
+      ],
+      "cl100k_base": [
+        68,
+        100
+      ]
+    },
+    "otto_get_scheduled_task_report": {
+      "o200k_base": [
+        55,
+        83
+      ],
+      "cl100k_base": [
+        54,
+        83
+      ]
+    },
+    "otto_get_self_improvement_config": {
+      "o200k_base": [
+        52,
+        81
+      ],
+      "cl100k_base": [
+        53,
+        84
+      ]
+    },
+    "otto_get_session": {
+      "o200k_base": [
+        37,
+        69
+      ],
+      "cl100k_base": [
+        37,
+        69
+      ]
+    },
+    "otto_get_thread_flow": {
+      "o200k_base": [
+        72,
+        102
+      ],
+      "cl100k_base": [
+        70,
+        101
+      ]
+    },
+    "otto_get_workflow": {
+      "o200k_base": [
+        54,
+        85
+      ],
+      "cl100k_base": [
+        52,
+        82
+      ]
+    },
+    "otto_get_workflow_run": {
+      "o200k_base": [
+        50,
+        82
+      ],
+      "cl100k_base": [
+        48,
+        79
+      ]
+    },
+    "otto_gha_action": {
+      "o200k_base": [
+        193,
+        214
+      ],
+      "cl100k_base": [
+        180,
+        214
+      ]
+    },
+    "otto_gha_get_run": {
+      "o200k_base": [
+        84,
+        108
+      ],
+      "cl100k_base": [
+        81,
+        109
+      ]
+    },
+    "otto_gha_list_runs": {
+      "o200k_base": [
+        83,
+        105
+      ],
+      "cl100k_base": [
+        79,
+        106
+      ]
+    },
+    "otto_gha_run_outline": {
+      "o200k_base": [
+        88,
+        112
+      ],
+      "cl100k_base": [
+        85,
+        113
+      ]
+    },
+    "otto_git_pr_review": {
+      "o200k_base": [
+        126,
+        156
+      ],
+      "cl100k_base": [
+        126,
+        155
+      ]
+    },
+    "otto_git_status": {
+      "o200k_base": [
+        71,
+        107
+      ],
+      "cl100k_base": [
+        71,
+        106
+      ]
+    },
+    "otto_instructions_propose": {
+      "o200k_base": [
+        73,
+        97
+      ],
+      "cl100k_base": [
+        70,
+        95
+      ]
+    },
+    "otto_jenkins_build": {
+      "o200k_base": [
+        90,
+        124
+      ],
+      "cl100k_base": [
+        84,
+        121
+      ]
+    },
+    "otto_jenkins_build_action": {
+      "o200k_base": [
+        112,
+        149
+      ],
+      "cl100k_base": [
+        106,
+        146
+      ]
+    },
+    "otto_jenkins_build_log": {
+      "o200k_base": [
+        133,
+        156
+      ],
+      "cl100k_base": [
+        125,
+        153
+      ]
+    },
+    "otto_jenkins_build_outline": {
+      "o200k_base": [
+        90,
+        116
+      ],
+      "cl100k_base": [
+        85,
+        113
+      ]
+    },
+    "otto_jenkins_get_build": {
+      "o200k_base": [
+        89,
+        116
+      ],
+      "cl100k_base": [
+        85,
+        113
+      ]
+    },
+    "otto_jenkins_get_job": {
+      "o200k_base": [
+        71,
+        101
+      ],
+      "cl100k_base": [
+        68,
+        98
+      ]
+    },
+    "otto_jenkins_lint": {
+      "o200k_base": [
+        81,
+        101
+      ],
+      "cl100k_base": [
+        77,
+        100
+      ]
+    },
+    "otto_jenkins_list_controllers": {
+      "o200k_base": [
+        39,
+        82
+      ],
+      "cl100k_base": [
+        37,
+        80
+      ]
+    },
+    "otto_jenkins_list_jobs": {
+      "o200k_base": [
+        107,
+        121
+      ],
+      "cl100k_base": [
+        100,
+        119
+      ]
+    },
+    "otto_jenkins_steps": {
+      "o200k_base": [
+        64,
+        86
+      ],
+      "cl100k_base": [
+        60,
+        84
+      ]
+    },
+    "otto_jenkins_wait_build": {
+      "o200k_base": [
+        91,
+        117
+      ],
+      "cl100k_base": [
+        86,
+        114
+      ]
+    },
+    "otto_list_3d_jobs": {
+      "o200k_base": [
+        74,
+        97
+      ],
+      "cl100k_base": [
+        71,
+        97
+      ]
+    },
+    "otto_list_3d_providers": {
+      "o200k_base": [
+        50,
+        93
+      ],
+      "cl100k_base": [
+        49,
+        93
+      ]
+    },
+    "otto_list_agent_rooms": {
+      "o200k_base": [
+        95,
+        132
+      ],
+      "cl100k_base": [
+        95,
+        131
+      ]
+    },
+    "otto_list_audio_jobs": {
+      "o200k_base": [
+        68,
+        89
+      ],
+      "cl100k_base": [
+        65,
+        89
+      ]
+    },
+    "otto_list_broker_clusters": {
+      "o200k_base": [
+        105,
+        143
+      ],
+      "cl100k_base": [
+        106,
+        143
+      ]
+    },
+    "otto_list_broker_topics": {
+      "o200k_base": [
+        68,
+        100
+      ],
+      "cl100k_base": [
+        67,
+        99
+      ]
+    },
+    "otto_list_bundled_skills": {
+      "o200k_base": [
+        42,
+        85
+      ],
+      "cl100k_base": [
+        40,
+        83
+      ]
+    },
+    "otto_list_confluence_page_comments": {
+      "o200k_base": [
+        107,
+        139
+      ],
+      "cl100k_base": [
+        106,
+        139
+      ]
+    },
+    "otto_list_connections": {
+      "o200k_base": [
+        131,
+        166
+      ],
+      "cl100k_base": [
+        131,
+        165
+      ]
+    },
+    "otto_list_consumer_groups": {
+      "o200k_base": [
+        81,
+        113
+      ],
+      "cl100k_base": [
+        80,
+        111
+      ]
+    },
+    "otto_list_design_projects": {
+      "o200k_base": [
+        82,
+        119
+      ],
+      "cl100k_base": [
+        82,
+        118
+      ]
+    },
+    "otto_list_findings": {
+      "o200k_base": [
+        51,
+        78
+      ],
+      "cl100k_base": [
+        50,
+        78
+      ]
+    },
+    "otto_list_goal_loops": {
+      "o200k_base": [
+        63,
+        101
+      ],
+      "cl100k_base": [
+        63,
+        100
+      ]
+    },
+    "otto_list_improvement_edits": {
+      "o200k_base": [
+        102,
+        141
+      ],
+      "cl100k_base": [
+        105,
+        144
+      ]
+    },
+    "otto_list_improvement_runs": {
+      "o200k_base": [
+        53,
+        91
+      ],
+      "cl100k_base": [
+        55,
+        93
+      ]
+    },
+    "otto_list_integrations": {
+      "o200k_base": [
+        49,
+        76
+      ],
+      "cl100k_base": [
+        51,
+        80
+      ]
+    },
+    "otto_list_issue_accounts": {
+      "o200k_base": [
+        83,
+        123
+      ],
+      "cl100k_base": [
+        83,
+        124
+      ]
+    },
+    "otto_list_issue_projects": {
+      "o200k_base": [
+        93,
+        129
+      ],
+      "cl100k_base": [
+        93,
+        129
+      ]
+    },
+    "otto_list_issue_transitions": {
+      "o200k_base": [
+        95,
+        127
+      ],
+      "cl100k_base": [
+        94,
+        127
+      ]
+    },
+    "otto_list_issue_types": {
+      "o200k_base": [
+        100,
+        130
+      ],
+      "cl100k_base": [
+        101,
+        132
+      ]
+    },
+    "otto_list_personal_agent_runs": {
+      "o200k_base": [
+        72,
+        104
+      ],
+      "cl100k_base": [
+        69,
+        100
+      ]
+    },
+    "otto_list_personal_agent_templates": {
+      "o200k_base": [
+        53,
+        95
+      ],
+      "cl100k_base": [
+        50,
+        92
+      ]
+    },
+    "otto_list_personal_agents": {
+      "o200k_base": [
+        64,
+        101
+      ],
+      "cl100k_base": [
+        63,
+        98
+      ]
+    },
+    "otto_list_product_stories": {
+      "o200k_base": [
+        82,
+        123
+      ],
+      "cl100k_base": [
+        83,
+        125
+      ]
+    },
+    "otto_list_productions": {
+      "o200k_base": [
+        57,
+        85
+      ],
+      "cl100k_base": [
+        56,
+        85
+      ]
+    },
+    "otto_list_prs": {
+      "o200k_base": [
+        135,
+        170
+      ],
+      "cl100k_base": [
+        133,
+        169
+      ]
+    },
+    "otto_list_repos": {
+      "o200k_base": [
+        115,
+        152
+      ],
+      "cl100k_base": [
+        115,
+        151
+      ]
+    },
+    "otto_list_scheduled_task_runs": {
+      "o200k_base": [
+        68,
+        101
+      ],
+      "cl100k_base": [
+        67,
+        100
+      ]
+    },
+    "otto_list_scheduled_tasks": {
+      "o200k_base": [
+        75,
+        113
+      ],
+      "cl100k_base": [
+        75,
+        112
+      ]
+    },
+    "otto_list_sessions": {
+      "o200k_base": [
+        61,
+        97
+      ],
+      "cl100k_base": [
+        61,
+        96
+      ]
+    },
+    "otto_list_thread_flow_presets": {
+      "o200k_base": [
+        44,
+        79
+      ],
+      "cl100k_base": [
+        44,
+        79
+      ]
+    },
+    "otto_list_thread_flows": {
+      "o200k_base": [
+        98,
+        119
+      ],
+      "cl100k_base": [
+        94,
+        118
+      ]
+    },
+    "otto_list_tts_providers": {
+      "o200k_base": [
+        41,
+        83
+      ],
+      "cl100k_base": [
+        40,
+        83
+      ]
+    },
+    "otto_list_tts_voices": {
+      "o200k_base": [
+        52,
+        81
+      ],
+      "cl100k_base": [
+        52,
+        83
+      ]
+    },
+    "otto_list_voice_clips": {
+      "o200k_base": [
+        86,
+        105
+      ],
+      "cl100k_base": [
+        82,
+        105
+      ]
+    },
+    "otto_list_workflow_runs": {
+      "o200k_base": [
+        89,
+        120
+      ],
+      "cl100k_base": [
+        85,
+        116
+      ]
+    },
+    "otto_list_workflows": {
+      "o200k_base": [
+        79,
+        116
+      ],
+      "cl100k_base": [
+        78,
+        114
+      ]
+    },
+    "otto_list_workspaces": {
+      "o200k_base": [
+        43,
+        83
+      ],
+      "cl100k_base": [
+        42,
+        83
+      ]
+    },
+    "otto_merge_pr": {
+      "o200k_base": [
+        184,
+        218
+      ],
+      "cl100k_base": [
+        180,
+        216
+      ]
+    },
+    "otto_open_pr_draft": {
+      "o200k_base": [
+        92,
+        125
+      ],
+      "cl100k_base": [
+        90,
+        122
+      ]
+    },
+    "otto_open_session": {
+      "o200k_base": [
+        100,
+        127
+      ],
+      "cl100k_base": [
+        95,
+        126
+      ]
+    },
+    "otto_personal_agent_create": {
+      "o200k_base": [
+        107,
+        135
+      ],
+      "cl100k_base": [
+        102,
+        132
+      ]
+    },
+    "otto_personal_agent_delegate": {
+      "o200k_base": [
+        89,
+        113
+      ],
+      "cl100k_base": [
+        86,
+        111
+      ]
+    },
+    "otto_personal_agent_list": {
+      "o200k_base": [
+        59,
+        100
+      ],
+      "cl100k_base": [
+        58,
+        99
+      ]
+    },
+    "otto_personality_set": {
+      "o200k_base": [
+        99,
+        129
+      ],
+      "cl100k_base": [
+        99,
+        130
+      ]
+    },
+    "otto_produce_broker_message": {
+      "o200k_base": [
+        131,
+        155
+      ],
+      "cl100k_base": [
+        126,
+        155
+      ]
+    },
+    "otto_product_story": {
+      "o200k_base": [
+        81,
+        110
+      ],
+      "cl100k_base": [
+        82,
+        110
+      ]
+    },
+    "otto_query_db": {
+      "o200k_base": [
+        139,
+        164
+      ],
+      "cl100k_base": [
+        135,
+        163
+      ]
+    },
+    "otto_rebuild_production_scene": {
+      "o200k_base": [
+        82,
+        115
+      ],
+      "cl100k_base": [
+        80,
+        112
+      ]
+    },
+    "otto_redraw_production_item": {
+      "o200k_base": [
+        98,
+        127
+      ],
+      "cl100k_base": [
+        95,
+        124
+      ]
+    },
+    "otto_reject_improvement_edit": {
+      "o200k_base": [
+        56,
+        85
+      ],
+      "cl100k_base": [
+        57,
+        88
+      ]
+    },
+    "otto_remove_personal_agent_schedule": {
+      "o200k_base": [
+        45,
+        74
+      ],
+      "cl100k_base": [
+        43,
+        72
+      ]
+    },
+    "otto_report_flow_finding": {
+      "o200k_base": [
+        316,
+        94
+      ],
+      "cl100k_base": [
+        303,
+        94
+      ]
+    },
+    "otto_request_secret": {
+      "o200k_base": [
+        96,
+        127
+      ],
+      "cl100k_base": [
+        96,
+        127
+      ]
+    },
+    "otto_revert_production": {
+      "o200k_base": [
+        94,
+        122
+      ],
+      "cl100k_base": [
+        90,
+        118
+      ]
+    },
+    "otto_rollback_improvement_edit": {
+      "o200k_base": [
+        58,
+        87
+      ],
+      "cl100k_base": [
+        59,
+        90
+      ]
+    },
+    "otto_room_post": {
+      "o200k_base": [
+        106,
+        133
+      ],
+      "cl100k_base": [
+        104,
+        132
+      ]
+    },
+    "otto_room_read": {
+      "o200k_base": [
+        134,
+        161
+      ],
+      "cl100k_base": [
+        130,
+        160
+      ]
+    },
+    "otto_routine_create": {
+      "o200k_base": [
+        300,
+        340
+      ],
+      "cl100k_base": [
+        295,
+        341
+      ]
+    },
+    "otto_routine_delete": {
+      "o200k_base": [
+        64,
+        94
+      ],
+      "cl100k_base": [
+        62,
+        93
+      ]
+    },
+    "otto_routine_list": {
+      "o200k_base": [
+        66,
+        103
+      ],
+      "cl100k_base": [
+        67,
+        103
+      ]
+    },
+    "otto_routine_update": {
+      "o200k_base": [
+        242,
+        282
+      ],
+      "cl100k_base": [
+        234,
+        280
+      ]
+    },
+    "otto_run_flow_api_check": {
+      "o200k_base": [
+        66,
+        87
+      ],
+      "cl100k_base": [
+        64,
+        87
+      ]
+    },
+    "otto_run_goal_loop": {
+      "o200k_base": [
+        190,
+        212
+      ],
+      "cl100k_base": [
+        182,
+        210
+      ]
+    },
+    "otto_run_personal_agent": {
+      "o200k_base": [
+        83,
+        114
+      ],
+      "cl100k_base": [
+        79,
+        110
+      ]
+    },
+    "otto_run_scheduled_task": {
+      "o200k_base": [
+        99,
+        131
+      ],
+      "cl100k_base": [
+        98,
+        130
+      ]
+    },
+    "otto_run_self_improvement": {
+      "o200k_base": [
+        60,
+        88
+      ],
+      "cl100k_base": [
+        60,
+        90
+      ]
+    },
+    "otto_run_workflow": {
+      "o200k_base": [
+        117,
+        152
+      ],
+      "cl100k_base": [
+        110,
+        147
+      ]
+    },
+    "otto_search_codebase": {
+      "o200k_base": [
+        91,
+        117
+      ],
+      "cl100k_base": [
+        87,
+        116
+      ]
+    },
+    "otto_search_confluence": {
+      "o200k_base": [
+        152,
+        183
+      ],
+      "cl100k_base": [
+        147,
+        183
+      ]
+    },
+    "otto_search_issues": {
+      "o200k_base": [
+        167,
+        206
+      ],
+      "cl100k_base": [
+        161,
+        204
+      ]
+    },
+    "otto_search_memory": {
+      "o200k_base": [
+        63,
+        87
+      ],
+      "cl100k_base": [
+        62,
+        87
+      ]
+    },
+    "otto_security_run_cases": {
+      "o200k_base": [
+        77,
+        96
+      ],
+      "cl100k_base": [
+        74,
+        96
+      ]
+    },
+    "otto_send_message": {
+      "o200k_base": [
+        52,
+        76
+      ],
+      "cl100k_base": [
+        50,
+        76
+      ]
+    },
+    "otto_set_personal_agent_autonomy": {
+      "o200k_base": [
+        145,
+        186
+      ],
+      "cl100k_base": [
+        136,
+        181
+      ]
+    },
+    "otto_set_personal_agent_slack_as_me": {
+      "o200k_base": [
+        107,
+        135
+      ],
+      "cl100k_base": [
+        102,
+        131
+      ]
+    },
+    "otto_set_scheduled_task_enabled": {
+      "o200k_base": [
+        75,
+        105
+      ],
+      "cl100k_base": [
+        73,
+        104
+      ]
+    },
+    "otto_sim_action": {
+      "o200k_base": [
+        172,
+        178
+      ],
+      "cl100k_base": [
+        164,
+        176
+      ]
+    },
+    "otto_sim_input": {
+      "o200k_base": [
+        166,
+        161
+      ],
+      "cl100k_base": [
+        155,
+        161
+      ]
+    },
+    "otto_sim_list": {
+      "o200k_base": [
+        79,
+        109
+      ],
+      "cl100k_base": [
+        78,
+        108
+      ]
+    },
+    "otto_sim_logs": {
+      "o200k_base": [
+        88,
+        113
+      ],
+      "cl100k_base": [
+        84,
+        112
+      ]
+    },
+    "otto_slack_find_user": {
+      "o200k_base": [
+        89,
+        115
+      ],
+      "cl100k_base": [
+        85,
+        114
+      ]
+    },
+    "otto_slack_list_conversations": {
+      "o200k_base": [
+        120,
+        147
+      ],
+      "cl100k_base": [
+        114,
+        146
+      ]
+    },
+    "otto_slack_mark_unread": {
+      "o200k_base": [
+        103,
+        127
+      ],
+      "cl100k_base": [
+        97,
+        125
+      ]
+    },
+    "otto_slack_my_activity": {
+      "o200k_base": [
+        82,
+        111
+      ],
+      "cl100k_base": [
+        79,
+        110
+      ]
+    },
+    "otto_slack_my_workspaces": {
+      "o200k_base": [
+        50,
+        79
+      ],
+      "cl100k_base": [
+        49,
+        79
+      ]
+    },
+    "otto_slack_post_message": {
+      "o200k_base": [
+        124,
+        146
+      ],
+      "cl100k_base": [
+        118,
+        145
+      ]
+    },
+    "otto_slack_react": {
+      "o200k_base": [
+        118,
+        138
+      ],
+      "cl100k_base": [
+        112,
+        137
+      ]
+    },
+    "otto_slack_read_messages": {
+      "o200k_base": [
+        159,
+        179
+      ],
+      "cl100k_base": [
+        150,
+        178
+      ]
+    },
+    "otto_slack_search": {
+      "o200k_base": [
+        102,
+        124
+      ],
+      "cl100k_base": [
+        97,
+        123
+      ]
+    },
+    "otto_slack_upload_file": {
+      "o200k_base": [
+        125,
+        148
+      ],
+      "cl100k_base": [
+        121,
+        148
+      ]
+    },
+    "otto_start_3d_job": {
+      "o200k_base": [
+        209,
+        211
+      ],
+      "cl100k_base": [
+        199,
+        211
+      ]
+    },
+    "otto_start_music": {
+      "o200k_base": [
+        152,
+        149
+      ],
+      "cl100k_base": [
+        143,
+        149
+      ]
+    },
+    "otto_start_pr_review": {
+      "o200k_base": [
+        176,
+        210
+      ],
+      "cl100k_base": [
+        173,
+        209
+      ]
+    },
+    "otto_start_production": {
+      "o200k_base": [
+        92,
+        123
+      ],
+      "cl100k_base": [
+        89,
+        119
+      ]
+    },
+    "otto_start_sound": {
+      "o200k_base": [
+        156,
+        157
+      ],
+      "cl100k_base": [
+        148,
+        157
+      ]
+    },
+    "otto_start_thread_flow": {
+      "o200k_base": [
+        154,
+        144
+      ],
+      "cl100k_base": [
+        148,
+        144
+      ]
+    },
+    "otto_steer_production": {
+      "o200k_base": [
+        209,
+        209
+      ],
+      "cl100k_base": [
+        199,
+        203
+      ]
+    },
+    "otto_synthesize_voice": {
+      "o200k_base": [
+        167,
+        162
+      ],
+      "cl100k_base": [
+        156,
+        161
+      ]
+    },
+    "otto_test_integration": {
+      "o200k_base": [
+        75,
+        97
+      ],
+      "cl100k_base": [
+        72,
+        95
+      ]
+    },
+    "otto_thread_answer": {
+      "o200k_base": [
+        89,
+        105
+      ],
+      "cl100k_base": [
+        85,
+        105
+      ]
+    },
+    "otto_thread_capabilities": {
+      "o200k_base": [
+        33,
+        73
+      ],
+      "cl100k_base": [
+        31,
+        71
+      ]
+    },
+    "otto_thread_close": {
+      "o200k_base": [
+        67,
+        89
+      ],
+      "cl100k_base": [
+        64,
+        88
+      ]
+    },
+    "otto_thread_list": {
+      "o200k_base": [
+        38,
+        77
+      ],
+      "cl100k_base": [
+        37,
+        77
+      ]
+    },
+    "otto_thread_message": {
+      "o200k_base": [
+        68,
+        88
+      ],
+      "cl100k_base": [
+        66,
+        88
+      ]
+    },
+    "otto_thread_open": {
+      "o200k_base": [
+        126,
+        152
+      ],
+      "cl100k_base": [
+        120,
+        150
+      ]
+    },
+    "otto_thread_read": {
+      "o200k_base": [
+        79,
+        101
+      ],
+      "cl100k_base": [
+        79,
+        103
+      ]
+    },
+    "otto_transition_issue": {
+      "o200k_base": [
+        141,
+        167
+      ],
+      "cl100k_base": [
+        139,
+        167
+      ]
+    },
+    "otto_ui_request_control": {
+      "o200k_base": [
+        96,
+        136
+      ],
+      "cl100k_base": [
+        95,
+        136
+      ]
+    },
+    "otto_update_confluence_page": {
+      "o200k_base": [
+        229,
+        257
+      ],
+      "cl100k_base": [
+        224,
+        256
+      ]
+    },
+    "otto_update_flow_check": {
+      "o200k_base": [
+        242,
+        280
+      ],
+      "cl100k_base": [
+        233,
+        279
+      ]
+    },
+    "otto_update_flow_task": {
+      "o200k_base": [
+        175,
+        174
+      ],
+      "cl100k_base": [
+        169,
+        173
+      ]
+    },
+    "otto_update_issue": {
+      "o200k_base": [
+        241,
+        249
+      ],
+      "cl100k_base": [
+        234,
+        249
+      ]
+    },
+    "otto_update_personal_agent": {
+      "o200k_base": [
+        142,
+        172
+      ],
+      "cl100k_base": [
+        130,
+        168
+      ]
+    },
+    "otto_update_personal_agent_schedule": {
+      "o200k_base": [
+        147,
+        183
+      ],
+      "cl100k_base": [
+        140,
+        179
+      ]
+    },
+    "otto_update_pr": {
+      "o200k_base": [
+        169,
+        202
+      ],
+      "cl100k_base": [
+        165,
+        200
+      ]
+    },
+    "otto_update_scheduled_task": {
+      "o200k_base": [
+        227,
+        261
+      ],
+      "cl100k_base": [
+        213,
+        260
+      ]
+    },
+    "otto_usage_summary": {
+      "o200k_base": [
+        85,
+        115
+      ],
+      "cl100k_base": [
+        84,
+        115
+      ]
+    },
+    "otto_vault_backlinks": {
+      "o200k_base": [
+        77,
+        105
+      ],
+      "cl100k_base": [
+        74,
+        104
+      ]
+    },
+    "otto_vault_delete": {
+      "o200k_base": [
+        87,
+        114
+      ],
+      "cl100k_base": [
+        84,
+        113
+      ]
+    },
+    "otto_vault_dir": {
+      "o200k_base": [
+        89,
+        119
+      ],
+      "cl100k_base": [
+        87,
+        118
+      ]
+    },
+    "otto_vault_graph": {
+      "o200k_base": [
+        105,
+        132
+      ],
+      "cl100k_base": [
+        100,
+        131
+      ]
+    },
+    "otto_vault_list": {
+      "o200k_base": [
+        58,
+        98
+      ],
+      "cl100k_base": [
+        56,
+        97
+      ]
+    },
+    "otto_vault_okf_validate": {
+      "o200k_base": [
+        83,
+        115
+      ],
+      "cl100k_base": [
+        80,
+        113
+      ]
+    },
+    "otto_vault_read": {
+      "o200k_base": [
+        87,
+        114
+      ],
+      "cl100k_base": [
+        84,
+        113
+      ]
+    },
+    "otto_vault_rename": {
+      "o200k_base": [
+        98,
+        123
+      ],
+      "cl100k_base": [
+        93,
+        120
+      ]
+    },
+    "otto_vault_search": {
+      "o200k_base": [
+        96,
+        122
+      ],
+      "cl100k_base": [
+        92,
+        121
+      ]
+    },
+    "otto_vault_tags": {
+      "o200k_base": [
+        65,
+        95
+      ],
+      "cl100k_base": [
+        63,
+        94
+      ]
+    },
+    "otto_vault_write": {
+      "o200k_base": [
+        116,
+        139
+      ],
+      "cl100k_base": [
+        111,
+        138
+      ]
+    },
+    "otto_vault_write_file": {
+      "o200k_base": [
+        183,
+        207
+      ],
+      "cl100k_base": [
+        179,
+        207
+      ]
+    },
+    "otto_wait_session": {
+      "o200k_base": [
+        135,
+        169
+      ],
+      "cl100k_base": [
+        133,
+        168
+      ]
+    },
+    "workbench_get": {
+      "o200k_base": [
+        90,
+        121
+      ],
+      "cl100k_base": [
+        90,
+        120
+      ]
+    },
+    "workbench_list": {
+      "o200k_base": [
+        95,
+        131
+      ],
+      "cl100k_base": [
+        96,
+        131
+      ]
+    },
+    "workbench_write": {
+      "o200k_base": [
+        154,
+        182
+      ],
+      "cl100k_base": [
+        154,
+        182
+      ]
+    }
+  },
+  "settings": {
+    "enumerated": {
+      "all": 1216,
+      "builtins": 342,
+      "rest": 857,
+      "native": 17,
+      "ui": 100
+    },
+    "unchanged": true,
+    "disabled": 963
+  },
+  "fuzzy_search": {
+    "342": {
+      "summaries": {
+        "arguments": {
+          "query": "ussing otto create pr"
+        },
+        "matches": 34,
+        "returned": [
+          "otto.create_pr",
+          "otto.comment_pr",
+          "otto.create_issue",
+          "otto.create_production",
+          "otto.get_pr",
+          "otto.merge_pr",
+          "otto.routine_create",
+          "otto.update_pr",
+          "otto.create_confluence_page",
+          "otto.create_personal_agent"
+        ],
+        "tokens": {
+          "o200k_base": [
+            36,
+            840
+          ],
+          "cl100k_base": [
+            37,
+            838
+          ]
+        },
+        "ms": [
+          17.489,
+          17.285,
+          17.597,
+          17.172,
+          17.854,
+          17.276,
+          17.451,
+          17.518,
+          17.313,
+          17.66,
+          17.389,
+          17.418,
+          17.727,
+          17.236,
+          17.514,
+          17.321,
+          17.185,
+          17.959,
+          17.285,
+          17.189,
+          17.795,
+          17.517,
+          17.404,
+          17.505,
+          17.512
+        ]
+      },
+      "schemas": {
+        "arguments": {
+          "query": "ussing otto create pr",
+          "schemas": true
+        },
+        "matches": 34,
+        "returned": [
+          "otto.create_pr",
+          "otto.comment_pr",
+          "otto.create_issue"
+        ],
+        "tokens": {
+          "o200k_base": [
+            40,
+            1342
+          ],
+          "cl100k_base": [
+            40,
+            1340
+          ]
+        },
+        "ms": [
+          17.443,
+          17.385,
+          17.416,
+          17.364,
+          17.51,
+          17.542,
+          17.141,
+          17.733,
+          17.581,
+          18.04,
+          17.29,
+          17.554,
+          16.932,
+          17.334,
+          17.437,
+          17.394,
+          17.324,
+          17.328,
+          17.316,
+          17.347,
+          17.28,
+          17.591,
+          17.421,
+          17.581,
+          17.575
+        ]
+      },
+      "first": {
+        "arguments": {
+          "query": "ussing otto create pr",
+          "schemas": true,
+          "limit": 1
+        },
+        "matches": 34,
+        "returned": [
+          "otto.create_pr"
+        ],
+        "tokens": {
+          "o200k_base": [
+            44,
+            409
+          ],
+          "cl100k_base": [
+            44,
+            406
+          ]
+        },
+        "ms": [
+          16.981,
+          17.284,
+          16.708,
+          16.94,
+          17.145,
+          17.076,
+          16.973,
+          17.0,
+          16.824,
+          17.074,
+          17.035,
+          17.111,
+          17.183,
+          16.897,
+          17.092,
+          17.417,
+          17.14,
+          17.247,
+          17.368,
+          17.804,
+          17.205,
+          17.208,
+          17.062,
+          17.068,
+          17.21
+        ]
+      },
+      "three_tasks": {
+        "arguments": {
+          "queries": [
+            "ussing otto create pr",
+            "create Jira story, under BLUE42 board",
+            "query AWS STG database"
+          ],
+          "schemas": true
+        },
+        "matches": 92,
+        "returned": [
+          "otto.create_pr",
+          "otto.create_issue",
+          "otto.query_db_readonly"
+        ],
+        "tokens": {
+          "o200k_base": [
+            56,
+            1147
+          ],
+          "cl100k_base": [
+            56,
+            1146
+          ]
+        },
+        "ms": [
+          48.753,
+          48.7,
+          48.941,
+          49.121,
+          48.503,
+          48.676,
+          48.872,
+          48.637,
+          48.83,
+          48.634,
+          48.769,
+          48.776,
+          48.909,
+          49.043,
+          47.889,
+          48.637,
+          48.341,
+          47.813,
+          48.527,
+          48.342,
+          48.831,
+          48.239,
+          49.019,
+          48.63,
+          48.737
+        ]
+      }
+    },
+    "1199": {
+      "summaries": {
+        "arguments": {
+          "query": "ussing otto create pr"
+        },
+        "matches": 70,
+        "returned": [
+          "otto.create_pr",
+          "otto.rest_post_repos_by_id_prs",
+          "otto.comment_pr",
+          "otto.rest_post_workspaces_by_id_product_stories_by_sid_plan_generate",
+          "otto.create_issue",
+          "otto.create_production",
+          "otto.rest_post_connections_by_id_sftp_mkdir",
+          "otto.get_pr",
+          "otto.rest_post_workspaces_by_wid_workflows_generate",
+          "otto.merge_pr"
+        ],
+        "tokens": {
+          "o200k_base": [
+            36,
+            841
+          ],
+          "cl100k_base": [
+            37,
+            837
+          ]
+        },
+        "ms": [
+          69.489,
+          69.665,
+          69.709,
+          69.772,
+          69.744,
+          70.04,
+          69.762,
+          69.652,
+          69.364,
+          69.273,
+          70.226,
+          70.386,
+          69.292,
+          69.836,
+          69.37,
+          69.498,
+          69.666,
+          69.094,
+          69.677,
+          69.421,
+          69.024,
+          69.836,
+          69.374,
+          69.112,
+          69.602
+        ]
+      },
+      "schemas": {
+        "arguments": {
+          "query": "ussing otto create pr",
+          "schemas": true
+        },
+        "matches": 70,
+        "returned": [
+          "otto.create_pr",
+          "otto.rest_post_repos_by_id_prs",
+          "otto.comment_pr"
+        ],
+        "tokens": {
+          "o200k_base": [
+            40,
+            1147
+          ],
+          "cl100k_base": [
+            40,
+            1139
+          ]
+        },
+        "ms": [
+          69.629,
+          69.243,
+          91.295,
+          69.201,
+          69.263,
+          68.733,
+          69.735,
+          69.771,
+          69.609,
+          69.534,
+          70.155,
+          68.823,
+          69.578,
+          69.578,
+          70.325,
+          69.545,
+          69.562,
+          69.442,
+          69.8,
+          68.987,
+          69.764,
+          69.682,
+          70.198,
+          69.386,
+          69.619
+        ]
+      },
+      "first": {
+        "arguments": {
+          "query": "ussing otto create pr",
+          "schemas": true,
+          "limit": 1
+        },
+        "matches": 70,
+        "returned": [
+          "otto.create_pr"
+        ],
+        "tokens": {
+          "o200k_base": [
+            44,
+            409
+          ],
+          "cl100k_base": [
+            44,
+            406
+          ]
+        },
+        "ms": [
+          70.041,
+          69.527,
+          69.573,
+          69.431,
+          69.628,
+          69.493,
+          69.691,
+          69.406,
+          69.568,
+          69.315,
+          69.712,
+          69.123,
+          69.763,
+          69.417,
+          69.847,
+          69.187,
+          69.593,
+          68.916,
+          69.293,
+          69.829,
+          69.092,
+          69.678,
+          68.704,
+          69.966,
+          69.254
+        ]
+      },
+      "three_tasks": {
+        "arguments": {
+          "queries": [
+            "ussing otto create pr",
+            "create Jira story, under BLUE42 board",
+            "query AWS STG database"
+          ],
+          "schemas": true
+        },
+        "matches": 485,
+        "returned": [
+          "otto.create_pr",
+          "otto.create_issue",
+          "otto.query_db_readonly"
+        ],
+        "tokens": {
+          "o200k_base": [
+            56,
+            1147
+          ],
+          "cl100k_base": [
+            56,
+            1146
+          ]
+        },
+        "ms": [
+          204.355,
+          203.628,
+          204.166,
+          203.212,
+          203.258,
+          203.174,
+          203.193,
+          204.017,
+          203.294,
+          203.974,
+          203.326,
+          203.661,
+          204.242,
+          203.202,
+          202.968,
+          204.114,
+          202.464,
+          202.475,
+          203.615,
+          203.231,
+          202.332,
+          203.141,
+          203.103,
+          203.718,
+          203.282
+        ]
+      }
+    }
+  },
+  "rollback": {
+    "same_database": true,
+    "original_credential": true,
+    "same_workspace": true,
+    "hashes_verified": 12,
+    "boots": [
+      {
+        "build": "original",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": null,
+        "classic_read": true
+      },
+      {
+        "build": "new",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": true,
+        "classic_read": true,
+        "enabled_rest": 1,
+        "disabled_native": 1
+      },
+      {
+        "build": "original",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": null,
+        "classic_read": true
+      },
+      {
+        "build": "new",
+        "classic": {
+          "http": 236,
+          "external": 236,
+          "session": 172
+        },
+        "code_mode": true,
+        "classic_read": true,
+        "enabled_rest": 1,
+        "disabled_native": 1
+      }
+    ]
+  }
+};
+const $ = id => document.getElementById(id);
+const fmt = n => n.toLocaleString('en-US');
+const percent = (a,b) => ((1-b/a)*100).toFixed(2)+'%';
+const cases = [
+  ['matched_session_schemas','Session · 258 matched'],
+  ['default_session','Session · default'],
+  ['all_session','Session · before UI control'],
+  ['granted_session','Session · UI allowed'],
+  ['default_http','External · default'],
+  ['all_http','External · all built-ins']
+];
+for (const [key,label] of cases) $('scenario').add(new Option(label,key));
+function row(table,values) {
+  const tr=$(table).insertRow();
+  for (const value of values) {
+    const td=tr.insertCell();
+    const header=tr.closest('table').tHead?.rows[0]?.cells[td.cellIndex];
+    if(header)td.dataset.label=header.textContent;
+    if (value instanceof Node) td.append(value);
+    else td.textContent=value;
+  }
+  return tr;
+}
+function element(tag,text) {
+  const el=document.createElement(tag);
+  el.textContent=text;
+  return el;
+}
+function update(){
+  const key=$('scenario').value, encoder=$('encoder').value;
+  const first=evidence[key], v1=first[encoder], v2=evidence.all_v2[encoder];
+  $('headline').textContent=fmt(evidence.matched_session_schemas[encoder])+' tokens';
+  $('headline2').textContent=fmt(v2)+' tokens';
+  $('actual').textContent='The 258 name and description pairs available to this client include generated TypeScript declarations. Serialized as a compact JSON array in client order they occupy '+fmt(evidence.client_declarations.bytes)+' bytes or '+fmt(evidence.client_declarations[encoder])+' tokens with '+encoder+'. The comparison above uses MCP arrays for both versions.';
+  $('v1label').textContent='Classic · '+first.tools+' tools';
+  $('v1count').textContent=fmt(v1)+' tokens';
+  $('v2count').textContent=fmt(v2)+' tokens';
+  $('v2bar').style.width=(v2/v1*100)+'%';
+  $('reduction').textContent=percent(v1,v2);
+  $('saved').textContent='smaller catalog · '+fmt(v1-v2)+' fewer tokens';
+  $('metrics').replaceChildren();
+  for(const [id,title] of cases){
+    const d=evidence[id];
+    const tr=row('metrics',[title,fmt(d.tools),fmt(d.bytes),fmt(d[encoder]),fmt(v2),percent(d[encoder],v2)]);
+    tr.classList.toggle('selected',key===id);
+  }
+  const searches=evidence.fuzzy_search;
+  const searchSum=value=>value.tokens[encoder][0]+value.tokens[encoder][1];
+  $('oneCost').textContent=fmt(searchSum(searches[342].first))+' tokens';
+  $('threeCost').textContent=fmt(searchSum(searches[342].three_tasks))+' tokens';
+  $('fuzzyData').replaceChildren();
+  for(const [id,title] of [['first','PR · first schema'],['summaries','PR · 10 summaries'],['schemas','PR · 3 schemas'],['three_tasks','3 tasks · 3 schemas']]){
+    for(const count of [342,1199]){
+      const v=searches[count][id];
+      const sorted=[...v.ms].sort((a,b)=>a-b);
+      const [q,r]=v.tokens[encoder];
+      row('fuzzyData',[title,fmt(count),fmt(q),fmt(r),fmt(q+r),sorted[12].toFixed(2)+' ms',sorted[23].toFixed(2)+' ms']);
+    }
+  }
+  const extra=evidence.extra_exchange_tokens;
+  $('delta').textContent=fmt(extra.v2[encoder]-extra.v1[encoder]);
+  $('knownSaving').textContent=fmt(extra.v1[encoder]-extra.v2_known_names[encoder]);
+  $('exchanges').replaceChildren();
+  for(const [id,title,base] of [
+      ['v1','v1 · two direct calls',evidence.all_http[encoder]],
+      ['v2','v2 · discovery + execution',v2],
+      ['v2_known_names','v2 · execution only',v2]
+    ]){
+    const x=evidence.extra_exchange_tokens[id][encoder];
+    row('exchanges',[title,fmt(base),fmt(x),fmt(x+base)]);
+  }
+}
+$('encoder').onchange=$('scenario').onchange=update;
+update();
+for(const [label,t] of [['Outward',evidence.outward_sweep],['REST',evidence.rest_sweep]]){
+  row('sweeps',[label,t.exact_verified+' / '+t.tested,t.top_1,t.top_10,t.top_50]);
+}
+for(const [key,label] of [['list_v1','v1 · list'],['list_v2','v2 · list'],['v1','v1 · two reads'],['discovery','v2 · discovery + execution'],['known','v2 · execution only']]){
+  const series=[...evidence.http_timing_ms[key]].sort((a,b)=>a-b);
+  row('latencies',[label,series[12].toFixed(2)+' ms',series[23].toFixed(2)+' ms']);
+}
+for(const [q,v] of Object.entries(evidence.search)){
+  row('ranks',[q,element('code',v.expected.slice(5)),v.rank]);
+}
+$('hidden').textContent=evidence.default_session_search.hidden.join('  ·  ');
+let start=0;
+function filter(reset=true) {
+  if(reset) start=0;
+  const groups=$('filter').value.toLowerCase().split('|').map(x=>x.trim()).filter(Boolean).map(x=>x.split(/\s+/));
+  const surface=$('surface').value, setting=$('setting').value;
+  const matches=catalog.filter(([section,name,desc,on,,human])=>{
+    if(surface==='ui' ? !name.startsWith('otto.ui_') : surface && surface!==section) return false;
+    if(setting==='person' && !human || setting==='on' && !on || setting==='off' && on) return false;
+    const text=(name+' '+desc).toLowerCase();
+    return !groups.length || groups.some(g=>g.every(word=>text.includes(word)));
+  });
+  $('results').replaceChildren();
+  const page=matches.slice(start,start+8);
+  for(const [section,name,desc,on,writes,human] of page){
+    const identity=element('div','');
+    identity.append(element('code',name),element('small',section+' · '+(writes?'Mutating':'Read')));
+    const state=element('div',on?'Enabled':'Disabled');
+    state.append(element('small',human?'Person required':'Policy'));
+    row('results',[identity,element('div',desc),state]);
+  }
+  $('found').textContent=page.length?(start+1)+'–'+(start+page.length)+' of '+fmt(matches.length):'No matches. Try a shorter term or another surface.';
+  $('prev').disabled=start===0;
+  $('next').disabled=start+8>=matches.length;
+}
+$('filter').oninput=$('surface').onchange=$('setting').onchange=()=>filter();
+$('prev').onclick=()=>{ start-=8; filter(false); };
+$('next').onclick=()=>{ start+=8; filter(false); };
+filter();
+let shot='approval',theme='light';
+function photo(){
+  const file=theme+'-'+shot+'.png';
+  $('capture').src=$('full').href=file;
+  $('capture').classList.toggle('phone',shot.endsWith('phone'));
+  $('capture').alt=(shot==='approval'?'Pending approval for the design project write':'Session and REST operation controls')+' · '+theme;
+  for(const button of document.querySelectorAll('[data-shot],[data-theme]')){
+    button.setAttribute('aria-pressed',String(button.dataset.shot===shot || button.dataset.theme===theme));
+  }
+}
+for(const b of document.querySelectorAll('[data-shot],[data-theme]')){
+  b.onclick=()=>{shot=b.dataset.shot||shot;theme=b.dataset.theme||theme;photo();};
+}
+const { names:toolNames, questions, runs:recorded }=requestEvidence;
+const number = (value,count) => fmt(value)+' / '+fmt(count)+' ('+(100*value/count).toFixed(1)+'%)';
+const runLabels={
+  "ui_consent": "Before Allow · screen specified · development",
+  "ui_implicit": "Before Allow · plain wording · round 3",
+  "ui_explicit": "Before Allow · screen specified · round 3",
+  "ui_plus": "UI + REST · 1,216 · round 2",
+  "ui_filtered": "UI group · 100 · round 2",
+  "session_routes": "REST targets in a session · 1,117 · round 2",
+  "routes_filtered": "REST group · 857 · round 2",
+  "routes_task": "REST · route templates",
+  "routes_typo": "REST · route templates with typos",
+  "routes_context": "REST · route templates with project context",
+  "routes_natural_typo": "REST · round 2 with typos",
+  "routes_natural_context": "REST · round 2 with project context",
+  "prior_external": "Original search · outward development requests",
+  "prior_expanded": "Original search · development + REST catalog",
+  "prior_session": "Original search · session + REST catalog",
+  "prior_routes": "Original search · REST route templates",
+  "pilot_external_unseen": "Prior · outward · round 3",
+  "pilot_session_unseen": "Prior · session · round 3",
+  "pilot_routes_unseen": "Prior · REST in 1,257 · round 3",
+  "pilot_routes_unseen_filtered": "Prior · REST only · 915 · round 3",
+  "pilot_ui_unseen_plus": "Prior · UI + REST · 1,274 · round 3",
+  "pilot_ui_unseen": "Prior · UI after Allow · round 3",
+  "pilot_ui_implicit": "Prior · UI before Allow · plain · round 3",
+  "pilot_ui_explicit": "Prior · UI before Allow · explicit · round 3",
+  "ui_holdout_implicit": "Before Allow · plain wording · round 4",
+  "ui_validation_implicit": "Before Allow · plain wording · fresh",
+  "ui_holdout_explicit": "Before Allow · screen specified · round 4",
+  "ui_validation_explicit": "Before Allow · screen specified · fresh",
+  "session_routes_unseen": "REST targets in a session · 1,117 · round 3",
+  "routes_unseen_filtered": "REST group · 857 · round 3",
+  "ui_unseen_plus": "UI + REST · 1,216 · round 3",
+  "ui_unseen_filtered": "UI group · 100 · round 3",
+  "session_routes_holdout": "REST targets in a session · 1,117 · round 4",
+  "routes_holdout_filtered": "REST group · 857 · round 4",
+  "ui_holdout_plus": "UI + REST · 1,216 · round 4",
+  "ui_holdout_filtered": "UI group · 100 · round 4",
+  "session_routes_validation": "REST targets in a session · 1,117 · fresh",
+  "routes_validation_filtered": "REST group · 857 · fresh",
+  "ui_validation_plus": "UI + REST · 1,216 · fresh",
+  "ui_validation_filtered": "UI group · 100 · fresh",
+  "session_task": "Session · 260 · development",
+  "session_paraphrase": "Session · 260 · round 2",
+  "session_unseen": "Session · 260 · round 3",
+  "session_holdout": "Session · 260 · round 4",
+  "session_validation": "Session · 260 · fresh",
+  "session_typo": "Session · 260 · letter swaps",
+  "session_context": "Session · 260 · project context",
+  "session_plus_task": "Session + REST · 1,117 · development",
+  "session_plus_paraphrase": "Session + REST · 1,117 · round 2",
+  "session_plus_unseen": "Session + REST · 1,117 · round 3",
+  "session_plus_holdout": "Session + REST · 1,117 · round 4",
+  "session_plus_validation": "Session + REST · 1,117 · fresh",
+  "session_plus_typo": "Session + REST · 1,117 · letter swaps",
+  "session_plus_context": "Session + REST · 1,117 · project context",
+  "external_task": "Outward · 342 · development",
+  "external_paraphrase": "Outward · 342 · round 2",
+  "external_unseen": "Outward · 342 · round 3",
+  "external_holdout": "Outward · 342 · round 4",
+  "external_validation": "Outward · 342 · fresh",
+  "external_typo": "Outward · 342 · letter swaps",
+  "external_context": "Outward · 342 · project context",
+  "expanded_task": "Outward + REST · 1,199 · development",
+  "expanded_paraphrase": "Outward + REST · 1,199 · round 2",
+  "expanded_unseen": "Outward + REST · 1,199 · round 3",
+  "expanded_holdout": "Outward + REST · 1,199 · round 4",
+  "expanded_validation": "Outward + REST · 1,199 · fresh",
+  "expanded_typo": "Outward + REST · 1,199 · letter swaps",
+  "expanded_context": "Outward + REST · 1,199 · project context",
+  "ui_task": "UI allowed · 359 · development",
+  "ui_paraphrase": "UI allowed · 359 · round 2",
+  "ui_unseen": "UI allowed · 359 · round 3",
+  "ui_holdout": "UI allowed · 359 · round 4",
+  "ui_validation": "UI allowed · 359 · fresh",
+  "ui_typo": "UI allowed · 359 · letter swaps",
+  "ui_context": "UI allowed · 359 · project context",
+  "routes_paraphrase": "REST targets · 1,199 · round 2",
+  "routes_unseen": "REST targets · 1,199 · round 3",
+  "routes_holdout": "REST targets · 1,199 · round 4",
+  "routes_validation": "REST targets · 1,199 · fresh",
+  "example_before_pr": "Examples · Create a PR · 260 · one phrase",
+  "example_before_pr_multi": "Examples · Create a PR · 260 · two phrases",
+  "example_before_jira": "Examples · Create a Jira issue · 260 · one phrase",
+  "example_before_jira_multi": "Examples · Create a Jira issue · 260 · two phrases",
+  "example_before_db": "Examples · Query a database · 260 · one phrase",
+  "example_before_db_multi": "Examples · Query a database · 260 · two phrases",
+  "example_before_screen": "Examples · Navigate in Git · 260 · one phrase",
+  "example_before_screen_multi": "Examples · Navigate in Git · 260 · two phrases",
+  "example_after_pr": "Examples · Create a PR · 1,216 · one phrase",
+  "example_after_pr_multi": "Examples · Create a PR · 1,216 · two phrases",
+  "example_after_jira": "Examples · Create a Jira issue · 1,216 · one phrase",
+  "example_after_jira_multi": "Examples · Create a Jira issue · 1,216 · two phrases",
+  "example_after_db": "Examples · Query a database · 1,216 · one phrase",
+  "example_after_db_multi": "Examples · Query a database · 1,216 · two phrases",
+  "example_after_screen": "Examples · Navigate in Git · 1,216 · one phrase",
+  "example_after_screen_multi": "Examples · Navigate in Git · 1,216 · two phrases",
+  "switch_all": "Settings · All switches · fresh",
+  "switch_builtins": "Settings · Built-in tools · fresh",
+  "switch_ui": "Settings · UI controls · fresh",
+  "switch_native": "Settings · Session tools · fresh",
+  "switch_rest": "Settings · REST operations · fresh",
+  "four_external_holdout": "Prior · Outward · 342 · round 4",
+  "four_session_plus_holdout": "Prior · Session + REST · 1,117 · round 4",
+  "four_expanded_holdout": "Prior · Outward + REST · 1,199 · round 4",
+  "four_routes_holdout": "Prior · REST targets · 1,199 · round 4",
+  "four_routes_holdout_filtered": "Prior · REST group · 857 · round 4",
+  "four_session_routes_holdout": "Prior · REST targets in a session · 1,117 · round 4",
+  "four_session_holdout": "Prior · Session · 260 · round 4",
+  "four_ui_holdout_implicit": "Prior · Before Allow · plain wording · round 4",
+  "four_ui_holdout_explicit": "Prior · Before Allow · screen specified · round 4",
+  "four_ui_holdout": "Prior · UI allowed · 359 · round 4",
+  "four_ui_holdout_plus": "Prior · UI + REST · 1,216 · round 4",
+  "four_ui_holdout_filtered": "Prior · UI group · 100 · round 4"
+};
+const study=[
+  [
+    "session_validation",
+    "Managed session · 260"
+  ],
+  [
+    "session_plus_validation",
+    "Session + REST · 1,117"
+  ],
+  [
+    "external_validation",
+    "Outward · 342"
+  ],
+  [
+    "expanded_validation",
+    "Outward + REST · 1,199"
+  ],
+  [
+    "routes_validation",
+    "REST in outward · 1,199"
+  ],
+  [
+    "session_routes_validation",
+    "REST in session · 1,117"
+  ],
+  [
+    "routes_validation_filtered",
+    "REST group · 857"
+  ],
+  [
+    "ui_validation",
+    "UI after Allow · 359"
+  ],
+  [
+    "ui_validation_plus",
+    "UI + REST · 1,216"
+  ],
+  [
+    "ui_validation_filtered",
+    "UI group · 100"
+  ]
+];
+function pickRun(key,rank='any') {
+  $('auditRun').value=key;
+  $('auditRank').value=rank;
+  $('auditText').value='';
+  audit();
+  $('inspect').scrollIntoView({block:'start'});
+  $('auditRun').focus({preventScroll:true});
+}
+for(const [key,title] of study){
+  const m=evidence.requests[key];
+  const miss=element('button',fmt(m.tested-m.top_10)+' ↗');
+  miss.setAttribute('aria-label','Inspect misses for '+title);
+  miss.onclick=()=>pickRun(key,'miss');
+  const tr=row('recallRows',[title,fmt(m.tested),fmt(m.top_1),fmt(m.top_3),number(m.top_10,m.tested),fmt(m.top_50),miss]);
+  tr.dataset.run=key;
+}
+const latest=evidence.requests;
+$('fullPool').textContent=fmt(evidence.managed_spawn.managed_expanded);
+$('runCount').textContent=fmt(Object.values(latest).reduce((n,m)=>n+m.tested,0));
+$('searchFinding').textContent='The same REST targets appeared in the first ten for '+number(latest.routes_validation.top_10,857)+' of the fresh requests across all groups and '+number(latest.routes_validation_filtered.top_10,857)+' with the REST filter. Even when a dedicated tool might serve the same purpose, it counts as a missed route here.';
+const order=study.map(s=>s[0]);
+for(const key of new Set([...order,...Object.keys(recorded)])){
+  const title=runLabels[key];
+  if(!title)throw Error('Missing run title '+key);
+  $('auditRun').add(new Option(title,key));
+}
+let cursor=0;
+function audit(reset=true) {
+  if(reset)cursor=0;
+  const key=$('auditRun').value;
+  const words=$('auditText').value.toLowerCase().trim().split(/\s+/);
+  const filter=$('auditRank').value;
+  const rows=recorded[key];
+  const count=rows.length;
+  const matchRank=(rank,total)=>({any:true,first:rank===1,three:rank>0&&rank<=3,ten:rank>0&&rank<=10,miss:!(rank>0&&rank<=10),far:!rank,none:!total})[filter];
+  const matches=rows.filter(([name,question,rank,total])=>matchRank(rank,total)&&words.every(w=>(toolNames[name]+' '+questions[question]).toLowerCase().includes(w)));
+  for(const tr of $('recallRows').rows)tr.classList.toggle('selected',tr.dataset.run===key);
+  $('auditStats').replaceChildren();
+  for(const [k,title] of [[1,'Ranked first'],[3,'Top 3'],[10,'Top 10'],[50,'Top 50']]){
+    const hits=rows.filter(r=>r[2]>0&&r[2]<=k).length;
+    const item=element('div','');
+    item.append(element('small',title),element('b',fmt(hits)+' / '+fmt(count)));
+    const bar=element('div','');
+    bar.style.width=(100*hits/count)+'%';
+    item.append(bar);
+    $('auditStats').append(item);
+  }
+  $('auditRows').replaceChildren();
+  const page=matches.slice(cursor,cursor+6);
+  for(const [name,question,rank,total,...first] of page){
+    const goal=element('div',questions[question]);
+    goal.append(element('code',toolNames[name]));
+    const suggestions=element('div',first.length?'':'No results');
+    for(const [i,t] of first.entries()){
+      const choice=element('code',(i+1)+'. '+toolNames[t]);
+      if(t===name)choice.className='hit';
+      suggestions.append(choice);
+    }
+    const tr=row('auditRows',[goal,rank||'—',suggestions]);
+    tr.cells[1].className=rank&&rank<=10?'hit':'outside';
+  }
+  $('auditCount').textContent=page.length?fmt(cursor+1)+'–'+fmt(cursor+page.length)+' of '+fmt(matches.length)+' matching requests':'No requests match these filters.';
+  $('auditPrev').disabled=cursor===0;
+  $('auditNext').disabled=cursor+6>=matches.length;
+}
+$('auditRun').onchange=$('auditRank').onchange=$('auditText').oninput=()=>audit();
+$('auditPrev').onclick=()=>{cursor-=6;audit(false);};
+$('auditNext').onclick=()=>{cursor+=6;audit(false);};
+audit();
+for(const button of document.querySelectorAll('[data-inspect]')){
+  button.onclick=()=>pickRun(button.dataset.inspect);
+}
+let step='pr',appearance='light';
+function showControl(){
+  const url=appearance+'-ui-'+step+'.png';
+  $('controlImage').src=$('controlLink').href=url;
+  const text={pr:'Pull requests is selected in the Git pane of a local repository with no remote.',driving:'The test account opened a tab in Database Explorer. The fixture supplied 100 rows.',confirm:'The agent still had to ask before running a write. The test chose Cancel.'}[step];
+  $('controlCaption').textContent=$('controlImage').alt=text;
+  $('grantImg').src=$('grantLink').href=appearance+'-ui-grant.png';
+  for(const b of document.querySelectorAll('[data-stage],[data-appearance]')){
+    b.setAttribute('aria-pressed',String(b.dataset.stage===step||b.dataset.appearance===appearance));
+  }
+}
+for(const b of document.querySelectorAll('[data-stage],[data-appearance]')){
+  b.onclick=()=>{step=b.dataset.stage||step;appearance=b.dataset.appearance||appearance;showControl();};
+}
+showControl();
+
+for(const b of document.querySelectorAll('#finderCoverage [data-inspect]')) b.onclick=()=>pickRun(b.dataset.inspect,'miss');
+let tokenOffset=0;
+function showTokenRows(reset=true){
+  if(reset)tokenOffset=0;
+  const encoder=$('encoder').value;
+  const order=$('tokenOrder').value;
+  const needle=$('tokenName').value.trim().toLowerCase().replace(/^mcp__otto__/,'').replace(/[. ]/g,'_');
+  const exact=Object.hasOwn(evidence.standalone_schema_and_declaration,needle);
+  const names=Object.entries(evidence.standalone_schema_and_declaration)
+    .filter(([name])=>exact?name===needle:name.toLowerCase().includes(needle))
+    .map(([name,m])=>[name,m[encoder]]);
+  names.sort(([a,x],[b,y])=>(order==='name'?0:y[order]-x[order]) || a.localeCompare(b));
+  $('tokenTable').replaceChildren();
+  const page=names.slice(tokenOffset,tokenOffset+10);
+  for(const [name,[schema,declaration]] of page) row('tokenTable',[element('code',name),fmt(schema),fmt(declaration)]);
+  $('tokenHits').textContent=page.length?(tokenOffset+1)+'–'+(tokenOffset+page.length)+' of '+names.length+' tools · '+encoder:'No matching tools';
+  $('tokenPrev').disabled=tokenOffset===0;
+  $('tokenNext').disabled=tokenOffset+page.length>=names.length;
+}
+$('tokenPrev').onclick=()=>{tokenOffset=Math.max(0,tokenOffset-10);showTokenRows(false)};
+$('tokenNext').onclick=()=>{tokenOffset+=10;showTokenRows(false)};
+$('tokenName').oninput=()=>showTokenRows();
+$('tokenOrder').onchange=()=>showTokenRows();
+$('encoder').addEventListener('change',()=>showTokenRows());
+showTokenRows();
+
+$('consentResults').textContent='Before consent, the permission request ranked first for '+number(latest.ui_validation_implicit.top_1,100)+' of the fresh UI requests. Prefixing each one with “In the Otto window” gave '+number(latest.ui_validation_explicit.top_1,100)+'. After Allow, the intended UI command ranked in the first ten for '+number(latest.ui_validation.top_10,100)+' without a group filter and '+number(latest.ui_validation_filtered.top_10,100)+' with the UI filter.';
+function displayFind(key) {
+  $('findImage').src=$('findLink').href=key+'.png';
+  $('findImage').classList.toggle('phone',key.endsWith('phone'));
+  for(const b of document.querySelectorAll('[data-find]'))b.setAttribute('aria-pressed',String(b.dataset.find===key));
+}
+for(const b of document.querySelectorAll('[data-find]'))b.onclick=()=>displayFind(b.dataset.find);
+displayFind('light-find');
+
+for (const t of document.querySelectorAll('table.num')){
+ const cells=t.tHead?.rows[0]?.cells;
+ if(!cells)continue;
+ for(const tbody of t.tBodies)for(const tr of tbody.rows)for(const cell of tr.cells)
+   cell.dataset.label=cells[cell.cellIndex]?.textContent||'';
+}
+</script>
+</body>
+</html>
