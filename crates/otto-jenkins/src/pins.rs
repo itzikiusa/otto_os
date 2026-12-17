@@ -125,25 +125,36 @@ async fn pins_of(pool: &DbPool, user: &Id, controller: Option<&Id>) -> Result<Ve
 /// not be refreshed, by `(controller, job)`.
 async fn refresh_all(ctx: &dyn JenkinsCtx, pins: &[Pin]) -> HashMap<(Id, String), String> {
     let pool = ctx.pool();
-    let mut open: HashMap<
-        Id,
-        std::result::Result<(JenkinsController, crate::JenkinsClient, VersionPattern), String>,
-    > = HashMap::new();
+    let mut unique_cids: Vec<Id> = Vec::new();
+    let mut seen_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for p in pins {
-        if !open.contains_key(&p.controller_id) {
-            let opened = async {
-                let ctl = controllers::get(&pool, &p.controller_id).await?;
-                let c = controllers::client_for(ctx, &ctl)
-                    .await
-                    .map_err(Error::from)?;
-                let pattern = VersionPattern::new(ctl.version_pattern.as_deref())?;
-                Ok::<_, Error>((ctl, c, pattern))
-            }
-            .await
-            .map_err(|e| e.to_string());
-            open.insert(p.controller_id.clone(), opened);
+        if seen_cids.insert(p.controller_id.as_str()) {
+            unique_cids.push(p.controller_id.clone());
         }
     }
+    let open: HashMap<
+        Id,
+        std::result::Result<(JenkinsController, crate::JenkinsClient, VersionPattern), String>,
+    > = stream::iter(unique_cids)
+        .map(|cid| {
+            let pool = pool.clone();
+            async move {
+                let opened = async {
+                    let ctl = controllers::get(&pool, &cid).await?;
+                    let c = controllers::client_for(ctx, &ctl)
+                        .await
+                        .map_err(Error::from)?;
+                    let pattern = VersionPattern::new(ctl.version_pattern.as_deref())?;
+                    Ok::<_, Error>((ctl, c, pattern))
+                }
+                .await
+                .map_err(|e| e.to_string());
+                (cid, opened)
+            }
+        })
+        .buffer_unordered(PARALLEL)
+        .collect()
+        .await;
     let (open, pool) = (&open, &pool);
     let keys: Vec<(Id, String)> = pins
         .iter()

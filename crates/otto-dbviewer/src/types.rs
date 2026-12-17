@@ -1822,14 +1822,13 @@ pub fn approx_json_len(v: &serde_json::Value) -> usize {
         Value::Null => 4,
         Value::Bool(_) => 5,
         Value::Number(_) => 12,
-        Value::String(s) => s.len() + 2,
-        Value::Array(a) => 2 + a.iter().map(|x| approx_json_len(x) + 1).sum::<usize>(),
-        Value::Object(o) => {
-            2 + o
-                .iter()
-                .map(|(k, x)| k.len() + 4 + approx_json_len(x))
-                .sum::<usize>()
-        }
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(a) => a.iter().fold(2usize, |acc, x| {
+            acc.saturating_add(approx_json_len(x).saturating_add(1))
+        }),
+        Value::Object(o) => o.iter().fold(2usize, |acc, (k, x)| {
+            acc.saturating_add(k.len().saturating_add(4).saturating_add(approx_json_len(x)))
+        }),
     }
 }
 

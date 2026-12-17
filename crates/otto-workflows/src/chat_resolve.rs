@@ -30,7 +30,7 @@ pub fn normalize_name(name: &str) -> String {
             c => c,
         })
         .collect();
-    let collapsed = mapped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = crate::step_util::collapse_ws(&mapped);
     collapsed
         .replace(" -", "-")
         .replace("- ", "-")

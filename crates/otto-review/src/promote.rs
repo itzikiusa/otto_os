@@ -43,12 +43,26 @@ pub async fn promote_finding(
     // A line identifies a place, not a defect. An explicit, verified
     // prior source id is the evidence for a reworded or moved claim.
     // Otherwise match the cause and remedy, independent of line and title.
-    let key = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let identity = format!(
-        "claim:{}\0{}",
-        key(&c.body),
-        key(c.suggested_fix.as_deref().unwrap_or(""))
-    );
+    let fix = c.suggested_fix.as_deref().unwrap_or("");
+    let mut identity = String::with_capacity(6 + c.body.len() + 1 + fix.len());
+    identity.push_str("claim:");
+    let mut first = true;
+    for w in c.body.split_whitespace() {
+        if !first {
+            identity.push(' ');
+        }
+        first = false;
+        identity.push_str(w);
+    }
+    identity.push('\0');
+    first = true;
+    for w in fix.split_whitespace() {
+        if !first {
+            identity.push(' ');
+        }
+        first = false;
+        identity.push_str(w);
+    }
     let fingerprint = |key: &str| {
         otto_state::review_findings::compute_finding_fingerprint(
             repo_id,

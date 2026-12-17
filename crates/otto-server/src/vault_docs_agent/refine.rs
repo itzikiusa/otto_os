@@ -65,7 +65,7 @@ pub(super) async fn refine(
     // "one session per note" survives restarts; an explicit reset writes a
     // tombstone entry (present, no session) that must NOT rehydrate.
     let (mut existing, bound) = {
-        let reg = ctx.vault_docs_refine.lock().unwrap();
+        let reg = super::lock_ok(&ctx.vault_docs_refine);
         match reg.get(&key) {
             Some(e) => (e.session_id.clone(), true),
             None => (None, false),
@@ -74,7 +74,7 @@ pub(super) async fn refine(
     if existing.is_none() && !bound {
         existing = rehydrate_refine_session(&ctx, vault_id, &req.path, &ws_id, &user.id).await;
         if let Some(sid) = &existing {
-            let mut reg = ctx.vault_docs_refine.lock().unwrap();
+            let mut reg = super::lock_ok(&ctx.vault_docs_refine);
             let entry = reg.entry(key.clone()).or_insert_with(|| RefineEntry {
                 session_id: Some(sid.clone()),
                 ..Default::default()
@@ -167,7 +167,7 @@ pub(super) async fn refine(
     // so `GET refine-session` can attach the live shell while the turn runs.
     let turn_id = otto_core::new_id().to_string();
     {
-        let mut reg = ctx.vault_docs_refine.lock().unwrap();
+        let mut reg = super::lock_ok(&ctx.vault_docs_refine);
         let e = reg.entry(key.clone()).or_default();
         if e.running {
             return Err(ApiError(Error::Conflict(
@@ -224,7 +224,7 @@ pub(super) async fn refine(
     // docs runs; see `spawn_persister`). Exits when the last sender drops.
     let persist_tx = {
         let snap = Arc::clone(&turn_run);
-        spawn_persister(repo.clone(), move || Some(snap.lock().unwrap().clone()))
+        spawn_persister(repo.clone(), move || Some(super::lock_ok(&snap).clone()))
     };
 
     // This turn's session id, for the finalizer: a reset / provider switch can
@@ -239,10 +239,10 @@ pub(super) async fn refine(
     let ready_sid = Arc::clone(&turn_sid);
     let ready_turn_id = turn_id.clone();
     let on_ready = move |sid: &Id| {
-        *ready_sid.lock().unwrap() = Some(sid.clone());
+        *super::lock_ok(&ready_sid) = Some(sid.clone());
         update_refine_entry(&ready_reg, &ready_key, &ready_turn_id, Some(sid), false);
         // Durable ASAP (a restart mid-turn must still know the session).
-        if let Some(a) = ready_turn.lock().unwrap().agents.get_mut(0) {
+        if let Some(a) = super::lock_ok(&ready_turn).agents.get_mut(0) {
             a.session_id = Some(sid.to_string());
         }
         let _ = ready_tx.send(None);
@@ -287,10 +287,10 @@ pub(super) async fn refine(
             // row can never be stranded `running` until the next restart).
             // Guarded: a reset / provider switch may have rebound this note to
             // a different session mid-turn — leave that newer binding alone.
-            let ours = turn_sid.lock().unwrap().clone();
+            let ours = super::lock_ok(&turn_sid).clone();
             update_refine_entry(&refine_reg, &key, &turn_id, ours.as_ref(), true);
             let final_row = {
-                let mut run = turn_run.lock().unwrap();
+                let mut run = super::lock_ok(&turn_run);
                 run.finished_at = Some(chrono::Utc::now().to_rfc3339());
                 match &turn {
                     Ok((_reply, sid)) => {
@@ -348,7 +348,7 @@ pub(super) async fn refine_session(
         .await
         .map_err(ApiError)?;
     let (mut entry, bound) = {
-        let reg = ctx.vault_docs_refine.lock().unwrap();
+        let reg = super::lock_ok(&ctx.vault_docs_refine);
         match reg.get(&(ws_id.clone(), user.id.to_string(), vault_id, q.path.clone())) {
             Some(e) => (e.clone(), true),
             None => (RefineEntry::default(), false),
@@ -360,7 +360,7 @@ pub(super) async fn refine_session(
     if !bound && entry.session_id.is_none() && !entry.running {
         if let Some(sid) = rehydrate_refine_session(&ctx, vault_id, &q.path, &ws_id, &user.id).await
         {
-            let mut reg = ctx.vault_docs_refine.lock().unwrap();
+            let mut reg = super::lock_ok(&ctx.vault_docs_refine);
             entry = reg
                 .entry((ws_id.clone(), user.id.to_string(), vault_id, q.path.clone()))
                 .or_insert_with(|| RefineEntry {
@@ -393,7 +393,7 @@ pub(super) async fn reset_refine_session(
         .get_scoped(&ws_id, vault_id)
         .await
         .map_err(ApiError)?;
-    ctx.vault_docs_refine.lock().unwrap().insert(
+    super::lock_ok(&ctx.vault_docs_refine).insert(
         (ws_id, user.id.to_string(), vault_id, q.path),
         RefineEntry::default(),
     );

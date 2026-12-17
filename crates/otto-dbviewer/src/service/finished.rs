@@ -23,12 +23,20 @@ const FINISHED_SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// Estimated resident size of a query result (JSON-size estimate of every cell,
 /// across `more_results` too).
 pub(super) fn result_bytes(r: &QueryResult) -> usize {
-    let rows: usize = r
-        .rows
+    let rows = r.rows.iter().fold(0usize, |acc, row| {
+        let row_bytes = row.iter().fold(16usize, |r_acc, cell| {
+            r_acc.saturating_add(crate::types::approx_json_len(cell))
+        });
+        acc.saturating_add(row_bytes)
+    });
+    let more = r
+        .more_results
         .iter()
-        .map(|row| 16 + row.iter().map(crate::types::approx_json_len).sum::<usize>())
-        .sum();
-    256 + r.columns.len() * 64 + rows + r.more_results.iter().map(result_bytes).sum::<usize>()
+        .fold(0usize, |acc, m| acc.saturating_add(result_bytes(m)));
+    256usize
+        .saturating_add(r.columns.len().saturating_mul(64))
+        .saturating_add(rows)
+        .saturating_add(more)
 }
 
 /// Estimated resident size of a parked outcome.
@@ -150,4 +158,22 @@ pub(super) fn ensure_finished_janitor(store: &Arc<std::sync::Mutex<FinishedStore
             s.prune(Instant::now());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Column;
+
+    #[test]
+    fn result_bytes_counts_columns_rows_and_nested_results() {
+        let mut r = QueryResult::empty();
+        r.columns.push(Column {
+            name: "a".into(),
+            type_hint: Some("text".into()),
+            binary: false,
+        });
+        r.rows.push(vec![serde_json::json!("hello")]);
+        assert_eq!(result_bytes(&r), 256 + 64 + 16 + 7);
+    }
 }

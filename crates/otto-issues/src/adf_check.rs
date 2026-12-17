@@ -308,7 +308,14 @@ pub fn adf_plain_text(doc: &Value) -> String {
     }
     let mut s = String::new();
     walk(doc, &mut s);
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 #[cfg(test)]

@@ -60,17 +60,24 @@ pub fn is_reportable(kind: &str) -> bool {
 
 /// Collapse runs of whitespace/newlines into single spaces and trim.
 pub fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// Truncate to at most `max` chars, preferring to cut at the last sentence
 /// terminator so the snippet reads as whole sentences (the user wants brief,
 /// well-formatted summaries — ≤ a short paragraph). Appends `…` if cut.
 pub fn truncate_sentences(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    let Some((cut_byte, _)) = s.char_indices().nth(max) else {
         return s.to_string();
-    }
-    let head: String = s.chars().take(max).collect();
+    };
+    let head = &s[..cut_byte];
     // Prefer the last sentence boundary in the kept window (only if it keeps a
     // reasonable amount, so we don't truncate to almost nothing).
     if let Some(cut) = head.rfind(['.', '!', '?', '\n']) {

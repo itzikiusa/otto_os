@@ -3817,18 +3817,19 @@ const OFF_RUNTIME_CELLS: usize = 16 * 1024;
 /// Cheap estimate of a document's JSON size for the response byte budget (no
 /// escaping; scalars at a typical width) — never used where exactness matters.
 fn approx_doc_len(doc: &Document) -> usize {
-    2 + doc
-        .iter()
-        .map(|(k, v)| k.len() + 4 + approx_bson_len(v))
-        .sum::<usize>()
+    doc.iter().fold(2usize, |acc, (k, v)| {
+        acc.saturating_add(k.len().saturating_add(4).saturating_add(approx_bson_len(v)))
+    })
 }
 
 fn approx_bson_len(v: &Bson) -> usize {
     match v {
-        Bson::String(s) => s.len() + 2,
+        Bson::String(s) => s.len().saturating_add(2),
         Bson::Document(d) => approx_doc_len(d),
-        Bson::Array(a) => 2 + a.iter().map(|x| approx_bson_len(x) + 1).sum::<usize>(),
-        Bson::Binary(b) => b.bytes.len() * 4 / 3 + 40,
+        Bson::Array(a) => a.iter().fold(2usize, |acc, x| {
+            acc.saturating_add(approx_bson_len(x).saturating_add(1))
+        }),
+        Bson::Binary(b) => b.bytes.len().saturating_mul(4) / 3 + 40,
         Bson::Null | Bson::Undefined => 4,
         Bson::Boolean(_) => 5,
         _ => 24,

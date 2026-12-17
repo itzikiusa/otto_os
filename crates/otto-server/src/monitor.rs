@@ -351,6 +351,7 @@ enum AgentHealth {
 fn claude_credentials_present() -> AgentHealth {
     let status = std::process::Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", "Claude Code-credentials"])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();

@@ -139,6 +139,9 @@ fn place(src: &Path, dest: &Path, copy: &[String], clone: &[String]) -> Prepared
             .args(["-c", "-R"])
             .arg(&from)
             .arg(&to)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
         if cloned {

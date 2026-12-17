@@ -24,7 +24,11 @@ const PS_ARGS: [&str; 3] = ["-ax", "-o", "pid=,ppid=,time="];
 /// (the sweep then behaves exactly as before the guard existed).
 #[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — async callers offload it
 pub(super) fn process_table() -> Vec<ProcRow> {
-    let out = match std::process::Command::new("ps").args(PS_ARGS).output() {
+    let out = match std::process::Command::new("ps")
+        .args(PS_ARGS)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
         Ok(o) if o.status.success() => o.stdout,
         _ => return Vec::new(),
     };

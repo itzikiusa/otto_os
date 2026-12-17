@@ -560,11 +560,13 @@ fn build_report(raw: Raw, root: &Path) -> IdeCoverageReport {
 }
 
 fn totals(files: Vec<IdeCoverageFile>) -> IdeCoverageReport {
-    let covered_lines: u64 = files
+    let covered_lines = files.iter().fold(0u64, |acc, f| {
+        acc.saturating_add(f.covered.len().saturating_add(f.partial.len()) as u64)
+    });
+    let missed_lines = files
         .iter()
-        .map(|f| (f.covered.len() + f.partial.len()) as u64)
-        .sum();
-    let total_lines = covered_lines + files.iter().map(|f| f.missed.len() as u64).sum::<u64>();
+        .fold(0u64, |acc, f| acc.saturating_add(f.missed.len() as u64));
+    let total_lines = covered_lines.saturating_add(missed_lines);
     let pct = if total_lines == 0 {
         0.0
     } else {
@@ -625,5 +627,22 @@ example.com/app/a.go:3.1,4.5 2 1
         assert!(!lines[&1].hit, "inf must not count as covered");
         assert!(!lines[&2].hit, "NaN must not count as covered");
         assert!(lines[&3].hit, "finite positive hits count as covered");
+    }
+
+    #[test]
+    fn totals_computes_percentage_and_handles_empty() {
+        let empty = totals(vec![]);
+        assert_eq!(empty.total_lines, 0);
+        assert_eq!(empty.pct, 0.0);
+
+        let rep = totals(vec![IdeCoverageFile {
+            path: "a.rs".into(),
+            covered: vec![1, 2],
+            partial: vec![3],
+            missed: vec![4],
+        }]);
+        assert_eq!(rep.covered_lines, 3);
+        assert_eq!(rep.total_lines, 4);
+        assert_eq!(rep.pct, 75.0);
     }
 }

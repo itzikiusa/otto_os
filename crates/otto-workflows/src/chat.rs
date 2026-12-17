@@ -341,8 +341,7 @@ pub fn parse_wf_control(text: &str) -> Option<WfControl> {
 /// The step a `skip <name>` names: what follows the longest skip synonym
 /// (`skip this step` names none). Lowercased.
 pub fn skip_target(text: &str) -> Option<String> {
-    let norm = text.to_lowercase();
-    let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = crate::step_util::collapse_ws(&text.to_lowercase());
     let op = WF_OPS.iter().find(|o| o.variant == WfControl::Skip)?;
     let syn = op
         .synonyms

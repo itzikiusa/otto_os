@@ -183,11 +183,20 @@ impl StderrTail {
             return None;
         }
         for secret in self.secrets.iter() {
-            text = text.replace(secret.as_str(), "[redacted]");
+            if text.contains(secret.as_str()) {
+                text = text.replace(secret.as_str(), "[redacted]");
+            }
         }
         let text = otto_core::redact::redact_text(&text).value;
         // Collapse to one line for health/discovery rows and logs.
-        Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+        let mut out = String::with_capacity(text.len());
+        for word in text.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+        Some(out)
     }
 }
 

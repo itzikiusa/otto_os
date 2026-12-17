@@ -33,13 +33,11 @@ pub(super) async fn run_docs(
     skills: Vec<String>,
 ) {
     let reg = ctx.vault_docs_runs.clone();
-    let (cancel, retries) = match reg.lock().unwrap().get(&run_id) {
+    let (cancel, retries) = match super::lock_ok(&reg).get(&run_id) {
         Some(e) => (Arc::clone(&e.cancel), Arc::clone(&e.retries)),
         None => return,
     };
-    let review_config = reg
-        .lock()
-        .unwrap()
+    let review_config = super::lock_ok(&reg)
         .get(&run_id)
         .map(|entry| entry.run.review.clone())
         .unwrap_or_default();
@@ -179,9 +177,7 @@ pub(super) async fn run_docs(
         let written = resolve_written(&results_path, &before, &after, &target_dir);
         with_run(&reg, &run_id, |r| r.written = written);
         if any_ok {
-            let author_sid = reg
-                .lock()
-                .unwrap()
+            let author_sid = super::lock_ok(&reg)
                 .get(&run_id)
                 .and_then(|entry| entry.run.agents.first()?.session_id.clone());
             complete_review_or_finish(
@@ -324,9 +320,7 @@ pub(super) async fn run_docs(
     with_run(&reg, &run_id, |r| r.written = written);
     match &sum_err {
         None => {
-            let author_sid = reg
-                .lock()
-                .unwrap()
+            let author_sid = super::lock_ok(&reg)
                 .get(&run_id)
                 .and_then(|entry| entry.run.summarizer.session_id.clone());
             complete_review_or_finish(

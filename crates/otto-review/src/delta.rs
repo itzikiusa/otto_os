@@ -221,8 +221,18 @@ pub fn format_delta_section(
     if !open_prior_findings.is_empty() {
         out.push_str("\n### Open prior findings to re-verify\n");
         for (id, summary) in open_prior_findings {
-            let clean: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-            out.push_str(&format!("- `{id}`: {clean}\n"));
+            out.push_str("- `");
+            out.push_str(id);
+            out.push_str("`: ");
+            let mut first = true;
+            for word in summary.split_whitespace() {
+                if !first {
+                    out.push(' ');
+                }
+                first = false;
+                out.push_str(word);
+            }
+            out.push('\n');
         }
     }
 

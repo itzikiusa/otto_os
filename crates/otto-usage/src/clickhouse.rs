@@ -217,6 +217,7 @@ impl ClickHouse {
         }
         if let Ok(out) = std::process::Command::new("which")
             .arg("clickhouse")
+            .stdin(std::process::Stdio::null())
             .output()
         {
             if out.status.success() {
@@ -549,6 +550,8 @@ impl ClickHouse {
         let out = Command::new(&self.bin)
             .arg("local")
             .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| Error::Internal(format!("clickhouse --version: {e}")))?;
@@ -1370,6 +1373,8 @@ async fn reclaim_dir(data_dir: &Path) {
         .arg(pid.to_string())
         .arg("-o")
         .arg("command=")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
     {

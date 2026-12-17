@@ -117,7 +117,7 @@ pub(super) fn review_retry_target(
             )
         }
     };
-    if entry.retries.lock().unwrap().is_closed(key) {
+    if super::lock_ok(&entry.retries).is_closed(key) {
         return Err(retry_limit_reached());
     }
     Ok((sid, key, state))
@@ -135,10 +135,7 @@ pub(super) fn activate_review_retry(
     reviewer_index: Option<usize>,
 ) -> Result<(Option<String>, usize), ApiError> {
     let (sid, key, _state) = review_retry_target(entry, iteration, reviewer_index)?;
-    entry
-        .retries
-        .lock()
-        .unwrap()
+    super::lock_ok(&entry.retries)
         .request(key)
         .map_err(|_| retry_limit_reached())?;
     if let Some(index) = reviewer_index {
@@ -157,7 +154,7 @@ pub(super) async fn retry_review_target(
     reviewer_index: Option<usize>,
 ) -> ApiResult<axum::http::StatusCode> {
     let ws_id = {
-        let reg = ctx.vault_docs_runs.lock().unwrap();
+        let reg = super::lock_ok(&ctx.vault_docs_runs);
         let entry = reg
             .get(&run_id)
             .ok_or_else(|| ApiError(Error::NotFound(format!("docs run {run_id}"))))?;
@@ -171,7 +168,7 @@ pub(super) async fn retry_review_target(
     // attempt. A failed turn is already idle, so preserve its conversation and
     // submit the corrective prompt without killing it.
     let (sid, _retry_key, state) = {
-        let reg = ctx.vault_docs_runs.lock().unwrap();
+        let reg = super::lock_ok(&ctx.vault_docs_runs);
         let entry = reg
             .get(&run_id)
             .ok_or_else(|| ApiError(Error::NotFound(format!("docs run {run_id}"))))?;
@@ -183,7 +180,7 @@ pub(super) async fn retry_review_target(
         }
     }
     let (_sid, _retry_key) = {
-        let mut reg = ctx.vault_docs_runs.lock().unwrap();
+        let mut reg = super::lock_ok(&ctx.vault_docs_runs);
         let entry = reg
             .get_mut(&run_id)
             .ok_or_else(|| ApiError(Error::NotFound(format!("docs run {run_id}"))))?;
@@ -209,7 +206,7 @@ pub(super) async fn terminate_session(manager: Arc<otto_sessions::SessionManager
 /// errored slot keeps listening for a user retry. Once every peer is terminal
 /// the writers barrier must not hang on a slot nobody can un-stick.
 pub(super) fn writers_stage_open(reg: &RunRegistry, run_id: &str, index: usize) -> bool {
-    reg.lock().unwrap().get(run_id).is_some_and(|e| {
+    super::lock_ok(reg).get(run_id).is_some_and(|e| {
         e.run
             .agents
             .iter()
@@ -221,7 +218,7 @@ pub(super) fn author_retry_target(
     entry: &RunEntry,
     index: usize,
 ) -> Result<(Option<String>, bool), ApiError> {
-    if entry.retries.lock().unwrap().is_closed(index) {
+    if super::lock_ok(&entry.retries).is_closed(index) {
         return Err(retry_limit_reached());
     }
     if is_terminal(&entry.run.state) {
@@ -267,10 +264,7 @@ pub(super) fn activate_author_retry(
     index: usize,
 ) -> Result<(Option<String>, bool), ApiError> {
     let target = author_retry_target(entry, index)?;
-    entry
-        .retries
-        .lock()
-        .unwrap()
+    super::lock_ok(&entry.retries)
         .request(index)
         .map_err(|_| retry_limit_reached())?;
     if index == otto_agent_run::fanout::SUMMARIZER_RETRY_IDX {
@@ -290,7 +284,7 @@ pub(super) async fn retry_target(
     index: usize,
 ) -> ApiResult<axum::http::StatusCode> {
     let ws_id = {
-        let reg = ctx.vault_docs_runs.lock().unwrap();
+        let reg = super::lock_ok(&ctx.vault_docs_runs);
         let e = reg
             .get(&run_id)
             .ok_or_else(|| ApiError(Error::NotFound(format!("docs run {run_id}"))))?;
@@ -298,7 +292,7 @@ pub(super) async fn retry_target(
     };
     crate::auth::require_ws_role(&ctx, &user, &Id::from(ws_id), WorkspaceRole::Editor).await?;
     let (sid, needs_kill) = {
-        let mut reg = ctx.vault_docs_runs.lock().unwrap();
+        let mut reg = super::lock_ok(&ctx.vault_docs_runs);
         let e = reg
             .get_mut(&run_id)
             .ok_or_else(|| ApiError(Error::NotFound(format!("docs run {run_id}"))))?;
