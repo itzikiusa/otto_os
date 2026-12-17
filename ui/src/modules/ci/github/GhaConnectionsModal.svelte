@@ -35,7 +35,7 @@
   let editing = $state<GhaConnection | 'new' | null>(null);
   let accountId = $state('');
   let name = $state('');
-  let repos = $state<string[]>([]);
+  let repos = $state.raw<string[]>([]);
   let prodPattern = $state('prod');
   let busy = $state(false);
   let error = $state('');

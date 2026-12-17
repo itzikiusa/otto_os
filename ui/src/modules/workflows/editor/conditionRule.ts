@@ -55,7 +55,10 @@ export function parseRule(expr: string): ConditionRule | null {
   if (!m) return null;
   const op = OP_BY_SYMBOL[m[2]];
   if (!op) return null;
-  const value = m[3].startsWith('"') ? (JSON.parse(m[3]) as string) : m[3];
+  let value = m[3];
+  if (value.startsWith('"')) {
+    try { value = JSON.parse(value) as string; } catch { return null; }
+  }
   return { field: m[1], op, value };
 }
 

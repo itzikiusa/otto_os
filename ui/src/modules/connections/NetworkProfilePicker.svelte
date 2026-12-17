@@ -8,7 +8,7 @@
   let { workspaceId, value = '', onchange, onprofilesaved, editable = false, disabled = false }: {
     workspaceId: string; value?: string; onchange: (id: string) => void; onprofilesaved?: (profile: NetworkProfile) => void; editable?: boolean; disabled?: boolean;
   } = $props();
-  let profiles = $state<NetworkProfile[]>([]);
+  let profiles = $state.raw<NetworkProfile[]>([]);
   let loading = $state(false);
   let error = $state('');
   let managing = $state(false);

@@ -26,6 +26,10 @@
     minute: '2-digit',
     second: '2-digit',
   });
+  function formatActivityTime(ts: string): string {
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? ts : ACTIVITY_TIME_FMT.format(d);
+  }
   const LS_TASKS_FOLD = 'otto_activity_tasks_folded';
   let tasksFolded = $state(lsGet(LS_TASKS_FOLD) === '1');
   function toggleTasksFold(): void {
@@ -398,7 +402,7 @@
                   <span class="row-summary">{e.summary}</span>
                   <span class="row-meta">
                     <span class="row-src">{sourceLabel(e.source)}</span>
-                    <span class="row-time mono" title={ACTIVITY_TIME_FMT.format(new Date(e.ts))}>{rel(e.ts)}</span>
+                    <span class="row-time mono" title={formatActivityTime(e.ts)}>{rel(e.ts)}</span>
                     {#if e.detail != null}
                       <Icon name={expanded[e.id] ? 'chevronDown' : 'chevronRight'} size={12} />
                     {/if}

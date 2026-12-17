@@ -41,29 +41,53 @@
   }
   let revealedTokens = $state.raw<RevealedToken[]>([]);
   let revealSeq = 0;
+  let tokenBusy = $state<Set<string>>(new Set());
+  let tokensSeq = 0;
+  let usersSeq = 0;
+  let destroyed = false;
+
+  $effect(() => () => {
+    destroyed = true;
+    tokensSeq++;
+    usersSeq++;
+  });
+
+  function setTokenBusy(id: string, on: boolean): void {
+    const next = new Set(tokenBusy);
+    if (on) next.add(id);
+    else next.delete(id);
+    tokenBusy = next;
+  }
 
   /** Failed token-list load — inline with Retry, never "No MCP tokens yet.". */
   let tokensError = $state<string | null>(null);
 
   async function loadTokens(): Promise<void> {
+    const seq = ++tokensSeq;
     try {
       const result = await mcpTokensApi.list();
+      if (destroyed || seq !== tokensSeq) return;
       tokens = result.tokens;
       tokensError = null;
     } catch (e) {
+      if (destroyed || seq !== tokensSeq) return;
       tokensError = loadErrorText(e);
     } finally {
-      tokensLoaded = true;
+      if (!destroyed && seq === tokensSeq) tokensLoaded = true;
     }
   }
 
   /** The owner list failed to load: the picker falls back to "Me" and says why. */
   let usersError = $state<string | null>(null);
   async function loadUsers(): Promise<void> {
+    const seq = ++usersSeq;
     try {
-      users = await api.get<User[]>('/users');
+      const next = await api.get<User[]>('/users');
+      if (destroyed || seq !== usersSeq) return;
+      users = next;
       usersError = null;
     } catch (e) {
+      if (destroyed || seq !== usersSeq) return;
       users = [];
       // Only the owner may list users (403 otherwise): then "Me" is the whole
       // list by design, not a failure.
@@ -128,13 +152,16 @@
   }
 
   async function rotateToken(t: McpTokenInfo): Promise<void> {
+    if ((typeof tokenBusy !== 'undefined' && tokenBusy.has(t.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Rotate MCP token ${t.label ? `“${t.label}” ` : ''}(${t.token_prefix}…) for ${t.username}? Only this token is replaced — every other token keeps working. The old secret stops working immediately.`,
       { title: 'Rotate token', confirmLabel: 'Rotate', danger: true },
     );
-    if (!ok) return;
+    if (!ok || (typeof tokenBusy !== 'undefined' && tokenBusy.has(t.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    setTokenBusy(t.id, true);
     try {
       const resp = await mcpCpExtraApi.rotateToken(t.id);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       // Replace any prior revealed secret for THIS rotated token while keeping other uncopied tokens (#112).
       revealedTokens = [
         { key: `${resp.info.id}:${++revealSeq}`, kind: 'rotated', secret: resp.token, info: resp.info },
@@ -143,23 +170,32 @@
       toasts.success('Token rotated', 'Only this token was replaced.');
       await loadTokens();
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toastError('Couldn’t rotate the token', e);
+    } finally {
+      setTokenBusy(t.id, false);
     }
   }
 
   async function revokeToken(t: McpTokenInfo): Promise<void> {
+    if ((typeof tokenBusy !== 'undefined' && tokenBusy.has(t.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Revoke MCP token ${t.label ? `“${t.label}” ` : ''}(${t.token_prefix}…) for ${t.username}? Any client using it stops working immediately.`,
       { title: 'Revoke token', confirmLabel: 'Revoke', danger: true },
     );
-    if (!ok) return;
+    if (!ok || (typeof tokenBusy !== 'undefined' && tokenBusy.has(t.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    setTokenBusy(t.id, true);
     try {
       await mcpTokensApi.revoke(t.id);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       revealedTokens = revealedTokens.filter((item) => item.info.id !== t.id);
       toasts.success('Token revoked');
       await loadTokens();
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toastError('Couldn’t revoke the token', e);
+    } finally {
+      setTokenBusy(t.id, false);
     }
   }
 

@@ -3,6 +3,8 @@
 // windowed renderer draws.
 import type { DiffLine, FileDiff, Hunk, PrComment } from '../api/types';
 
+const DIFF_MODEL_INT_FMT = new Intl.NumberFormat();
+
 export const COLLAPSE_ALL_FILES = 40;
 export const COLLAPSE_ALL_LINES = 4000;
 export const FILE_COLLAPSE_LINES = 400;
@@ -227,7 +229,7 @@ export function buildFileRows(i: FileRowsInput): Row[] {
   if (eff !== file) {
     if (eff.too_large) {
       if (i.forceFull) {
-        rows.push({ kind: 'note', key: `${k}n`, file, text: `Too large to display (${lines.toLocaleString()} changed lines).` });
+        rows.push({ kind: 'note', key: `${k}n`, file, text: `Too large to display (${DIFF_MODEL_INT_FMT.format(lines)} changed lines).` });
       } else {
         rows.push({ kind: 'large', key: `${k}L`, file, lines, canLoad: i.canLoad });
       }

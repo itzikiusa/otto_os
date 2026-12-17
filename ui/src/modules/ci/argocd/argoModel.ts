@@ -73,6 +73,8 @@ export type AppRow =
   | { kind: 'group'; project: string; count: number; open: boolean }
   | { kind: 'app'; key: string; app: ArgoCdApp };
 
+const ARGO_COLLATOR = new Intl.Collator();
+
 /** The list's rows: one group per project (sorted), its matching apps by name
  *  unless the group is folded. Projects with no match are left out. */
 export function appRows(apps: readonly ArgoCdApp[], q: string, chip: AppChip, folded: ReadonlySet<string>): AppRow[] {
@@ -85,7 +87,7 @@ export function appRows(apps: readonly ArgoCdApp[], q: string, chip: AppChip, fo
   }
   const rows: AppRow[] = [];
   for (const project of [...byProject.keys()].sort()) {
-    const list = byProject.get(project)!.sort((x, y) => x.name.localeCompare(y.name));
+    const list = byProject.get(project)!.sort((x, y) => ARGO_COLLATOR.compare(x.name, y.name));
     const open = !folded.has(project);
     rows.push({ kind: 'group', project, count: list.length, open });
     if (open) for (const app of list) rows.push({ kind: 'app', key: appKey(app), app });

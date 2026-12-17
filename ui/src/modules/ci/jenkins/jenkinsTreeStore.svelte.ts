@@ -7,7 +7,7 @@ import type { JenkinsJobPage } from '../../../lib/api/types';
 import { findJob, isContainer, keepLoaded, type PagedJenkinsJob } from './jenkinsModel';
 
 export class JenkinsTreeStore {
-  tree = $state<PagedJenkinsJob[]>([]);
+  tree = $state.raw<PagedJenkinsJob[]>([]);
   loading = $state(true);
   error = $state('');
   rootNextOffset = $state<number | null>(null);
@@ -15,7 +15,7 @@ export class JenkinsTreeStore {
   rootMoreError = $state('');
   readonly open = new SvelteSet<string>();
   readonly folderLoading = new SvelteSet<string>();
-  folderErrors = $state<Record<string, string>>({});
+  folderErrors = $state.raw<Record<string, string>>({});
   /** Reads (tree, job) answered from the daemon's saved copy whose Jenkins answer is on its way. */
   refreshing = $state(0);
   private seq = 0;

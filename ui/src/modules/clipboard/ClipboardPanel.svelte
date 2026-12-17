@@ -380,8 +380,10 @@
     filterEl?.focus();
   }
 
+  const CLIP_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
   function fullTime(ms: number): string {
-    const time = new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const d = Number.isFinite(ms) ? new Date(ms) : null;
+    const time = d && !Number.isNaN(d.getTime()) ? CLIP_TIME_FMT.format(d) : '';
     return `${dayLabel(ms, Date.now())} at ${time}`;
   }
 

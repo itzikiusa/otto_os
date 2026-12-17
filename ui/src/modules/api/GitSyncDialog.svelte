@@ -17,7 +17,7 @@
   interface Props { onclose: () => void }
   let { onclose }: Props = $props();
 
-  let repos = $state<Repo[]>([]);
+  let repos = $state.raw<Repo[]>([]);
   let loading = $state(true);
   let loadError = $state('');
   let repoId = $state('');

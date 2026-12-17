@@ -31,7 +31,7 @@
   import ViewToolbar from './ViewToolbar.svelte';
   import MetricsPanel from './MetricsPanel.svelte';
   import RegionPicker from './RegionPicker.svelte';
-  import { prettyJson, awsErrorText } from './util';
+  import { AWS_COLLATOR, prettyJson, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
   import { buildSqsMessagePacket } from './agentContext';
   import { SqsAttrManager } from './sqsAttrs';
@@ -91,10 +91,10 @@
       return [...filtered].sort((a, b) => {
         const am = aws.sqsAttrs[a.url]?.approx_messages ?? -1;
         const bm = aws.sqsAttrs[b.url]?.approx_messages ?? -1;
-        return bm !== am ? bm - am : a.name.localeCompare(b.name);
+        return bm !== am ? bm - am : AWS_COLLATOR.compare(a.name, b.name);
       });
     }
-    return [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+    return [...filtered].sort((a, b) => AWS_COLLATOR.compare(a.name, b.name));
   });
 
   // A list/detail page opens on an item, never on an empty "pick one" pane:
@@ -598,7 +598,7 @@
               {/if}
               <table class="tbl kvt">
                 <tbody>
-                  {#each Object.entries(attrs.attributes).sort(([a], [b]) => a.localeCompare(b)) as [k, v] (k)}
+                  {#each Object.entries(attrs.attributes).sort(([a], [b]) => AWS_COLLATOR.compare(a, b)) as [k, v] (k)}
                     <tr><th>{k}</th><td class="mono wrap">{k === 'Policy' || k === 'RedrivePolicy' ? prettyJson(v) : v}</td></tr>
                   {/each}
                 </tbody>

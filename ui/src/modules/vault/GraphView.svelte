@@ -891,9 +891,9 @@
     if (item.isGroup) toggleGroup(item.title);
     else if (item.isTag) vault.searchTag(item.title.replace(/^#/, ''));
     else if (item.isGhost) {
-      const p = item.path.endsWith('.md') ? item.path : `${item.path}.md`;
+      const p = item.path.endsWith('.md') ? item.path : `${item.path}.md`, targetVault = vault.current?.id, targetWs = vault.wsId;
       void confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false }).then((ok) => {
-        if (ok) void vault.createNote(p, `# ${item.title}\n\n`);
+        if (ok && vault.current?.id === targetVault && vault.wsId === targetWs) void vault.createNote(p, `# ${item.title}\n\n`);
       });
     } else void vault.open(item.path, { newTab });
   }
@@ -1200,9 +1200,9 @@
       } else if (f & F_GHOST) {
         const raw = (titles[dragI] || paths[dragI] || '').trim();
         if (raw) {
-          const p = raw.endsWith('.md') ? raw : `${raw}.md`;
+          const p = raw.endsWith('.md') ? raw : `${raw}.md`, targetVault = vault.current?.id, targetWs = vault.wsId;
           void confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false }).then((ok) => {
-            if (ok) void vault.createNote(p, `# ${raw}\n\n`);
+            if (ok && vault.current?.id === targetVault && vault.wsId === targetWs) void vault.createNote(p, `# ${raw}\n\n`);
           });
         }
       } else if (!(f & F_TAG)) {

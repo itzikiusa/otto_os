@@ -44,6 +44,13 @@
     grantable = $state<string[]>([]);
   let membershipGeneration = 0;
   const loadGeneration = {groups: 0, presets: 0};
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    loadGeneration.groups++;
+    loadGeneration.presets++;
+    membershipGeneration++;
+  });
   // Groups and role presets are two list/detail editors; showing one at a
   // time (like Context library's Skills | Souls | Context) keeps ONE primary
   // action on screen instead of two stacked forms each with its own.
@@ -120,20 +127,22 @@
     }),
   );
   async function chooseGroup(group?: AccessGroup) {
-    if (busy) return;
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     phoneOpen = true;
     if (group?.id === selected?.id && group) return;
     const dirty = selected ? groupDirty : !!(name.trim() || description.trim());
     if (dirty && !(await confirmer.ask('Switching groups discards your unsaved changes.', { title: 'Discard unsaved changes?', danger: true, confirmLabel: 'Discard', cancelLabel: 'Keep editing' }))) return;
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     if (group) await selectGroup(group);
     else newGroup();
   }
   async function chooseRole(role?: AccessRole) {
-    if (busy) return;
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     phoneOpen = true;
     if (role?.id === roleId && role) return;
     const dirty = savedRole ? roleDirty : !!(roleName.trim() || roleDescription.trim() || operations.length);
     if (dirty && !(await confirmer.ask('Switching presets discards your unsaved changes.', { title: 'Discard unsaved changes?', danger: true, confirmLabel: 'Discard', cancelLabel: 'Keep editing' }))) return;
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     editRole(role);
   }
   async function selectGroup(group: AccessGroup) {
@@ -160,47 +169,53 @@
     members = [];
   }
   async function mutate(what: string, action: () => Promise<unknown>, done?: string) {
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     busy = true;
     error = '';
     try {
       await action();
       resourceAccess.invalidate();
-      if (done) toasts.success(done);
+      if (done && !(typeof destroyed === 'boolean' && destroyed)) toasts.success(done);
     } catch (e) {
       // Inline, next to the form — the fix is usually in the fields above.
-      error = `Couldn’t ${what}. ${loadErrorText(e)}`;
+      if (!(typeof destroyed === 'boolean' && destroyed)) error = `Couldn’t ${what}. ${loadErrorText(e)}`;
     } finally {
       busy = false;
     }
   }
   async function saveGroup() {
-    const creating = !selected;
+    if (busy) return;
+    const target = selected;
+    const creating = !target;
     await mutate(creating ? 'create the group' : 'save the group', async () => {
-      const g = selected
-        ? await accessApi.updateGroup(selected.id, name.trim(), description.trim() || undefined)
+      const g = target
+        ? await accessApi.updateGroup(target.id, name.trim(), description.trim() || undefined)
         : await accessApi.createGroup(name.trim(), description.trim() || undefined);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       groups = await accessApi.groups();
+      if (typeof destroyed === 'boolean' && destroyed) return;
       await selectGroup(g);
     }, creating ? 'Group created' : 'Group saved');
   }
   async function removeGroup() {
     const g = selected;
-    if (!g) return;
+    if (!g || busy || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Delete ${g.name}? Its memberships and rules stop applying, including Deny rules.`,
       { title: 'Delete access group', confirmLabel: 'Delete group', danger: true },
     );
-    if (ok)
-      await mutate('delete the group', async () => {
-        await accessApi.deleteGroup(g.id);
-        newGroup();
-        groups = await accessApi.groups();
-        if (groups[0]) void selectGroup(groups[0]);
-      }, `Deleted ${g.name}`);
+    if (!ok || busy || (typeof destroyed === 'boolean' && destroyed)) return;
+    await mutate('delete the group', async () => {
+      await accessApi.deleteGroup(g.id);
+      if (typeof destroyed === 'boolean' && destroyed) return;
+      newGroup();
+      groups = await accessApi.groups();
+      if (!(typeof destroyed === 'boolean' && destroyed) && groups[0]) void selectGroup(groups[0]);
+    }, `Deleted ${g.name}`);
   }
   async function membership(userId: string, add: boolean) {
     const g = selected;
-    if (!g) return;
+    if (!g || busy || (typeof destroyed === 'boolean' && destroyed)) return;
     if (
       !add &&
       !(await confirmer.ask(
@@ -209,10 +224,11 @@
       ))
     )
       return;
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     await mutate(add ? 'add the member' : 'remove the member', async () => {
       if (add) await accessApi.addMember(g.id, userId);
       else await accessApi.removeMember(g.id, userId);
-      if (selected?.id === g.id) members = await accessApi.members(g.id);
+      if (!(typeof destroyed === 'boolean' && destroyed) && selected?.id === g.id) members = await accessApi.members(g.id);
       memberId = '';
     });
   }
@@ -225,7 +241,9 @@
     grantable = [...(role?.grantable_operations ?? [])];
   }
   async function saveRole() {
-    const creating = !roleId;
+    if (busy) return;
+    const targetRoleId = roleId;
+    const creating = !targetRoleId;
     await mutate(creating ? 'create the preset' : 'save the preset', async () => {
       const input = {
         name: roleName.trim(),
@@ -234,15 +252,18 @@
         operations,
         grantable_operations: grantable,
       };
-      const result = roleId ? await accessApi.updateRole(roleId, input) : await accessApi.createRole(input);
+      const result = targetRoleId ? await accessApi.updateRole(targetRoleId, input) : await accessApi.createRole(input);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       roles = await accessApi.roles();
+      if (typeof destroyed === 'boolean' && destroyed) return;
       // Stay on the preset just saved — by id (two presets may share a name).
       const saved = roles.find((r) => r.id === result.id);
       editRole(saved);
     }, creating ? 'Preset created' : 'Preset saved');
   }
   async function removeRole() {
-    if (!roleId) return;
+    const targetRoleId = roleId;
+    if (!targetRoleId || busy || (typeof destroyed === 'boolean' && destroyed)) return;
     if (
       !(await confirmer.ask(
         'Delete this preset? Rules that already copied it keep their operations.',
@@ -250,10 +271,12 @@
       ))
     )
       return;
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     await mutate('delete the preset', async () => {
-      await accessApi.deleteRole(roleId);
+      await accessApi.deleteRole(targetRoleId);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       roles = await accessApi.roles();
-      editRole(roles[0]);
+      if (!(typeof destroyed === 'boolean' && destroyed)) editRole(roles[0]);
     }, 'Preset deleted');
   }
 </script>

@@ -261,7 +261,7 @@
       () => offsetsEl,
       () => sortedOffsets,
       (o) =>
-        [o.topic, o.partition, o.current_offset.toLocaleString(), o.high_watermark.toLocaleString(), o.lag.toLocaleString()].join('\n'),
+        [o.topic, o.partition, INT_FMT.format(o.current_offset), INT_FMT.format(o.high_watermark), INT_FMT.format(o.lag)].join('\n'),
     ),
   );
   // A new group (or a re-sort) starts the tables at the top.
@@ -341,7 +341,7 @@
       what: [
         `Reset ${resetTargetText()}`,
         preview
-          ? `${plural(preview.partitions.length, 'partition')} · lag ${preview.total_lag_before.toLocaleString()} → ${preview.total_lag_after.toLocaleString()}`
+          ? `${plural(preview.partitions.length, 'partition')} · lag ${INT_FMT.format(preview.total_lag_before)} → ${INT_FMT.format(preview.total_lag_after)}`
           : 'Not previewed — use Preview to see the per-partition change first.',
       ].join(' · '),
       typed: groupId,
@@ -484,7 +484,7 @@
         </button>
         <span class="state {stateClass(detail.state)}">{detail.state}</span>
         <span class="lag-total {lagClass(detail.total_lag)}">
-          total lag {detail.total_lag.toLocaleString()}
+          total lag {INT_FMT.format(detail.total_lag)}
         </span>
         <label class="auto-poll" class:on={autoRefresh} title="Auto-refresh group lag every 5 seconds">
           <input type="checkbox" bind:checked={autoRefresh} /> 5s auto
@@ -671,10 +671,10 @@
         <ResetWarning preview={dryRunResult} group={selected} />
         <div class="dryrun-preview">
           <div class="dryrun-summary">
-            <span>Preview: lag <strong>{dryRunResult.total_lag_before.toLocaleString()}</strong>
+            <span>Preview: lag <strong>{INT_FMT.format(dryRunResult.total_lag_before)}</strong>
             → <strong class:ok={dryRunResult.total_lag_after < dryRunResult.total_lag_before}
                        class:warn={dryRunResult.total_lag_after > dryRunResult.total_lag_before}>
-              {dryRunResult.total_lag_after.toLocaleString()}</strong>
+              {INT_FMT.format(dryRunResult.total_lag_after)}</strong>
             ({plural(dryRunResult.partitions.length, 'partition')} affected)
             </span>
             <button
@@ -702,10 +702,10 @@
                 <tr>
                   <td class="mono">{p.topic}</td>
                   <td>{p.partition}</td>
-                  <td class="muted">{p.current_offset.toLocaleString()}</td>
-                  <td class="muted">{p.target_offset.toLocaleString()}</td>
+                  <td class="muted">{INT_FMT.format(p.current_offset)}</td>
+                  <td class="muted">{INT_FMT.format(p.target_offset)}</td>
                   <td class:ok={p.lag_delta > 0} class:warn={p.lag_delta < 0}>
-                    {p.lag_delta >= 0 ? '-' : '+'}{Math.abs(p.lag_delta).toLocaleString()}
+                    {p.lag_delta >= 0 ? '-' : '+'}{INT_FMT.format(Math.abs(p.lag_delta))}
                   </td>
                 </tr>
               {/each}

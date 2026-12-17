@@ -132,7 +132,9 @@ class ThreadMeta {
     // down, a viewer) must not loop through the effect that called this.
     if (this.tried.get(id) === ended) return;
     this.tried.set(id, ended);
-    const at = new Date(Math.max(Date.now(), ended ? Date.parse(ended) + 1 : 0)).toISOString();
+    const endedMs = ended ? Date.parse(ended) : Number.NaN;
+    const atMs = Number.isFinite(endedMs) && Math.abs(endedMs) <= 8.64e15 - 1 ? Math.max(Date.now(), endedMs + 1) : Date.now();
+    const at = new Date(atMs).toISOString();
     void this.write(id, { thread_seen_at: at }, false);
   }
 

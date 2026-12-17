@@ -7,7 +7,7 @@
   import { api } from '../../lib/api/client';
   import type { Connection, NetworkEndpoint, NetworkProfile, NetworkProfileInput } from '../../lib/api/types';
   let { workspaceId, profiles, onsaved }: { workspaceId: string; profiles: NetworkProfile[]; onsaved: (profile: NetworkProfile) => void } = $props();
-  let connections = $state<Connection[]>([]);
+  let connections = $state.raw<Connection[]>([]);
   let error = $state('');
   let connectionsLoading = $state(true);
   let connectionsError = $state<string | null>(null);

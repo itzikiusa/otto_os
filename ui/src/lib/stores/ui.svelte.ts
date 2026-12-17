@@ -329,20 +329,20 @@ class UiStore {
    *  these only ever rearrange or hide modules the user is already permitted to
    *  see — they can never reveal a feature RBAC blocks. */
   sidebarOrder: string[] = $state([]);
-  sidebarHidden: string[] = $state([]);
+  sidebarHidden: string[] = $state.raw([]);
   sidebarEditMode = $state(false);
   /** Favorites (per device): module ids pinned into the Navigator's first
    *  section, in the user's order. A favorite shows ONLY there (it leaves its
    *  own section). Ids the user can't currently see (RBAC, an uninstalled
    *  plugin) are kept but skipped at render — see sidebar.ts sidebarSections. */
-  sidebarFavorites: string[] = $state([]);
+  sidebarFavorites: string[] = $state.raw([]);
   /** The user's section order (SidebarGroupId list; Favorites is always
    *  first and never listed). Empty = the shipped order; unknown ids are
    *  ignored and new sections append (sidebar.ts resolveGroupOrder). */
   sidebarGroupOrder: string[] = $state(lsGetStrings(LS.sidebarGroupOrder));
   /** Navigator sections (SidebarSectionId) the user has folded shut. Per device;
    *  the section holding the current page is re-opened on navigation. */
-  sidebarCollapsedGroups: string[] = $state([]);
+  sidebarCollapsedGroups: string[] = $state.raw([]);
   /** Phone-only: the off-canvas Navigator drawer. Deliberately NOT persisted
    *  and NOT `railExpanded` (the desktop sidebar preference) — a phone always
    *  boots onto the page, never under the drawer. */

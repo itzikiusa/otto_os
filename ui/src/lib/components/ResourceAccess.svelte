@@ -456,7 +456,9 @@
         Saved permissions for this user and scope. Native credential and operation approval checks
         also run when executing.
       </p>
-      {#if effective}<div class="decisions">
+      {#if effective}
+        {@const ruleIdxById = new Map((policy?.rules ?? []).map((r, idx) => [r.id, idx]))}
+        <div class="decisions">
           {#each Object.entries(effective.operations) as [op, decision]}<div class="decision">
               <strong>{operationLabel(op)}</strong><span class:allowed={decision.allowed}
                 >{decision.allowed ? 'Allowed' : 'Denied'}</span
@@ -465,7 +467,7 @@
               {#if decision.matched_rule_ids.length}<small
                   >Matching rules: {decision.matched_rule_ids
                     .map((id) => {
-                      const index = policy?.rules.findIndex((r) => r.id === id) ?? -1;
+                      const index = ruleIdxById.get(id) ?? -1;
                       return index < 0 ? id : `Rule ${index + 1}`;
                     })
                     .join(', ')}</small

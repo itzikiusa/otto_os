@@ -51,8 +51,9 @@
     const raw = rawTarget.split('#')[0]?.trim() ?? '';
     if (!raw) return;
     const p = raw.endsWith('.md') ? raw : `${raw}.md`;
+    const targetVault = vault.current?.id, targetWs = vault.wsId;
     void confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false }).then((ok) => {
-      if (ok) void vault.createNote(p, `# ${raw}\n\n`);
+      if (ok && vault.current?.id === targetVault && vault.wsId === targetWs) void vault.createNote(p, `# ${raw}\n\n`);
     });
   }
 

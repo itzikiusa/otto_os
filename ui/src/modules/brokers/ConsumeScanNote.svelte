@@ -15,7 +15,8 @@
   }
   let { result, fromStart, continuing = false, oncontinue }: Props = $props();
 
-  const fmt = (n: number) => n.toLocaleString();
+  const SCAN_INT_FMT = new Intl.NumberFormat();
+  const fmt = (n: number) => SCAN_INT_FMT.format(n);
 </script>
 
 {#if result?.scanned !== undefined && result.scanned !== null}

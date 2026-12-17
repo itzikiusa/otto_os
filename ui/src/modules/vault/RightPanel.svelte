@@ -46,12 +46,14 @@
 
   async function openOrCreateOutgoing(dstPath: string | null, rawTarget: string, newTab = false): Promise<void> {
     linkPreview.hide();
+    const targetVault = vault.current?.id, targetWs = vault.wsId;
     let resolved = dstPath;
     const raw = rawTarget.split('#')[0]?.trim() ?? '';
     if (!resolved && raw) {
       resolved = resolverFrom(vault.note?.outgoing ?? [])(raw);
       if (!resolved && vault.current) {
         const hits = await vault.switcherQuery(raw).catch(() => []);
+        if (vault.current?.id !== targetVault || vault.wsId !== targetWs) return;
         const want = raw.replace(/\.md$/i, '').toLowerCase();
         const exact = hits.find((h) => {
           const p = h.path.replace(/\.md$/i, '').toLowerCase();
@@ -69,7 +71,7 @@
     if (!raw) return;
     const p = raw.endsWith('.md') ? raw : `${raw}.md`;
     const ok = await confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false });
-    if (ok) void vault.createNote(p, `# ${raw}\n\n`);
+    if (ok && vault.current?.id === targetVault && vault.wsId === targetWs) void vault.createNote(p, `# ${raw}\n\n`);
   }
 
   const LIST_PAGE = 100;

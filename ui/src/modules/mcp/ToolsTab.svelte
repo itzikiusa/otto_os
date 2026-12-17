@@ -78,6 +78,11 @@
   const server = $derived(servers.find((s) => s.id === selectedServerId) ?? null);
 
   let toolsGeneration = 0;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    toolsGeneration++;
+  });
   async function loadTools(): Promise<void> {
     const generation = ++toolsGeneration;
     const id = selectedServerId;
@@ -113,12 +118,15 @@
     t: McpToolView,
     patch: { enabled?: boolean; require_approval?: boolean; risk_label?: McpRiskLabel; acknowledge?: boolean },
   ): Promise<void> {
+    if (busyTool[t.id] || (typeof destroyed === 'boolean' && destroyed)) return;
+    const serverId = typeof selectedServerId === 'string' ? selectedServerId : undefined;
     busyTool = { ...busyTool, [t.id]: true };
     try {
       const updated = await mcpCpApi.cpPatchTool(t.id, patch);
+      if ((typeof destroyed === 'boolean' && destroyed) || (serverId !== undefined && selectedServerId !== serverId)) return;
       replaceTool(updated);
     } catch (e) {
-      toastError('Couldn’t update tool', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t update tool', e);
     } finally {
       const n = { ...busyTool };
       delete n[t.id];
@@ -127,12 +135,14 @@
   }
 
   async function toggleRequireApproval(t: McpToolView): Promise<void> {
+    if (busyTool[t.id] || (typeof destroyed === 'boolean' && destroyed)) return;
+    const serverId = typeof selectedServerId === 'string' ? selectedServerId : undefined;
     if (t.require_approval && t.risk_label !== 'read') {
       const ok = await confirmer.ask(
         `Stop requiring approval for “${t.name}” (${t.risk_label})? Agents will run this tool without asking a person first.`,
         { title: 'Remove approval gate?', confirmLabel: 'Allow without approval', danger: true },
       );
-      if (!ok) return;
+      if (!ok || busyTool[t.id] || (typeof destroyed === 'boolean' && destroyed) || (serverId !== undefined && selectedServerId !== serverId)) return;
     }
     await patchTool(t, { require_approval: !t.require_approval });
   }
@@ -143,12 +153,17 @@
     selectEl?: HTMLSelectElement,
   ): Promise<void> {
     if (next === t.risk_label) return;
+    if (busyTool[t.id] || (typeof destroyed === 'boolean' && destroyed)) {
+      if (selectEl) selectEl.value = t.risk_label;
+      return;
+    }
+    const serverId = typeof selectedServerId === 'string' ? selectedServerId : undefined;
     if (t.risk_label === 'dangerous' && next !== 'dangerous') {
       const ok = await confirmer.ask(
         `Downgrade “${t.name}” from dangerous to ${next}? Policy rules targeting dangerous tools will stop matching it.`,
         { title: 'Downgrade tool risk?', confirmLabel: 'Downgrade risk', danger: true },
       );
-      if (!ok) {
+      if (!ok || busyTool[t.id] || (typeof destroyed === 'boolean' && destroyed) || (serverId !== undefined && selectedServerId !== serverId)) {
         if (selectEl) selectEl.value = t.risk_label;
         return;
       }

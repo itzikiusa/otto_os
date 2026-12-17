@@ -81,7 +81,9 @@ export function buildTriggerSpec(form: TriggerForm, original: Record<string, unk
       else if (original.timezone === '') spec.timezone = '';
     }
   } else if (form.kind === 'event') {
-    const filter: unknown = JSON.parse(form.filter || '{}');
+    let filter: unknown;
+    try { filter = JSON.parse(form.filter || '{}'); }
+    catch { throw new Error('Event filter must be a valid JSON object of field/value pairs.'); }
     if (!filter || typeof filter !== 'object' || Array.isArray(filter)) throw new Error('Event filter must be a JSON object of field/value pairs.');
     Object.assign(spec, { event_kind: form.eventKind, filter_json: filter });
   } else if (form.kind === 'chat') {

@@ -30,7 +30,7 @@
   import RegionPicker from './RegionPicker.svelte';
   import RegionErrors from './RegionErrors.svelte';
   import { ALL_REGIONS } from '../../lib/api/aws';
-  import { fmtAgo, fmtDate, awsErrorText } from './util';
+  import { AWS_COLLATOR, fmtAgo, fmtDate, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
   import { awsRegional, regionalEmptyPage } from './regionalState.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
@@ -401,7 +401,7 @@
           <p class="dim">No tags.</p>
         {:else}
           <div class="tags">
-            {#each Object.entries(inst.tags).sort(([a], [b]) => a.localeCompare(b)) as [k, v] (k)}
+            {#each Object.entries(inst.tags).sort(([a], [b]) => AWS_COLLATOR.compare(a, b)) as [k, v] (k)}
               <span class="kv" title={`${k}=${v}`}><strong>{k}</strong>={v}</span>
             {/each}
           </div>

@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const BLAME_DATE_FMT = new Intl.DateTimeFormat();
+</script>
+
 <script lang="ts">
   // `git blame` for one file, shared across Git and IDE File History / Blame.
   // The daemon returns one row per RUN of consecutive lines with the run's
@@ -34,7 +38,7 @@
   let { repoId, path, rev, onclose, onfocuscommit, line }: Props = $props();
 
   /** "Blame before this change" hops, newest last; empty = the props target. */
-  let hops = $state<{ rev: string; path: string; fromLine: number }[]>([]);
+  let hops = $state.raw<{ rev: string; path: string; fromLine: number }[]>([]);
   let wrapLines = $state(false);
   /** Line number to restore after a blame hop / Back / Reset loads. */
   let pendingLine: number | null = null;
@@ -159,7 +163,7 @@
 
   function day(at: string): string {
     const d = new Date(at);
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString();
+    return Number.isNaN(d.getTime()) ? '' : BLAME_DATE_FMT.format(d);
   }
 
   function blameBefore(l: BlameLine, lineNum: number): void {

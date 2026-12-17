@@ -36,7 +36,7 @@
   const ResultsGridLazy = lazyComponent(() => import('../database/ResultsGrid.svelte'));
   import ViewToolbar from './ViewToolbar.svelte';
   import LogStreamPicker from './LogStreamPicker.svelte';
-  import { awsErrorText, fmtBytes, fmtLogTimestamp, formatLogMessage, logsRoute } from './util';
+  import { AWS_INT_FMT, awsErrorText, fmtBytes, fmtLogTimestamp, formatLogMessage, logsRoute } from './util';
   import { awsLoadText } from './loadText';
   import { buildAwsInsightsPacket, buildAwsLogEventPacket } from './agentContext';
   import { readSavedQueries, writeSavedQueries, type SavedInsightsQuery as SavedQuery } from './logsSaved';
@@ -734,7 +734,7 @@
               {:else if eventsToken && !tail}
                 <div class="more-row"><button class="btn small" onclick={() => void loadEvents(true)} disabled={eventsLoading}>Load more</button></div>
               {/if}
-              {#if events.length >= RING}<p class="note">Showing the newest {RING.toLocaleString()} events.</p>{/if}
+              {#if events.length >= RING}<p class="note">Showing the newest {AWS_INT_FMT.format(RING)} events.</p>{/if}
             {/if}
           </div>
           {#if detail}
@@ -814,7 +814,7 @@
           {:else}
             {#if iResult}
               <p class="stats dim">
-                {iResult.status}{iResult.records_matched != null ? ` · ${Math.round(iResult.records_matched).toLocaleString()} matched` : ''}{iResult.records_scanned != null ? ` · ${Math.round(iResult.records_scanned).toLocaleString()} scanned` : ''}{iResult.bytes_scanned != null ? ` · ${fmtBytes(iResult.bytes_scanned)}` : ''}{iResult.truncation_reason ? ` · ${iResult.truncation_reason}` : ''}
+                {iResult.status}{iResult.records_matched != null ? ` · ${AWS_INT_FMT.format(Math.round(iResult.records_matched))} matched` : ''}{iResult.records_scanned != null ? ` · ${AWS_INT_FMT.format(Math.round(iResult.records_scanned))} scanned` : ''}{iResult.bytes_scanned != null ? ` · ${fmtBytes(iResult.bytes_scanned)}` : ''}{iResult.truncation_reason ? ` · ${iResult.truncation_reason}` : ''}
               </p>
             {/if}
             <LazyMount lazy={ResultsGridLazy} what="results grid" props={{ result: iResult?.result ?? null, error: iError || null, statement: ranQuery, connectionId: null, running: iRunning, oncancel: () => void stopInsights() }} />

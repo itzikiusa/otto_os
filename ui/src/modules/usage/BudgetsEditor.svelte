@@ -41,6 +41,11 @@
   let budgetCfg: LocalBudgetConfig = $state(makeInitialConfig());
   let budgetsDirty = $state(false);
   let budgetValidated = $state(false);
+  let confirming = $state(false);
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
   $effect(() => guardUnsaved(() => budgetsDirty, { what: 'your budgets', allow: (to) => to === 'usage' || to.startsWith('usage/') }));
   const budgetWindowInvalid = $derived(!Number.isInteger(budgetCfg.window_days) || budgetCfg.window_days < 1 || budgetCfg.window_days > 3650);
   const duplicateProviders = $derived.by(() => {
@@ -105,13 +110,23 @@
   }
 
   async function close(): Promise<void> {
-    if (budgetsDirty && !(await confirmer.ask('Your budget changes are not saved.', { title: 'Discard changes?', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true }))) return;
+    if ((typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (budgetsDirty) {
+      if (typeof confirming === 'boolean') confirming = true;
+      let ok = false;
+      try {
+        ok = await confirmer.ask('Your budget changes are not saved.', { title: 'Discard changes?', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true });
+      } finally {
+        if (typeof confirming === 'boolean') confirming = false;
+      }
+      if (!ok || (typeof destroyed === 'boolean' && destroyed)) return;
+    }
     budgetsDirty = false;
     onclose();
   }
 
   async function saveBudgets(): Promise<void> {
-    if (usage.savingBudgets || budgetValidation) return;
+    if (usage.savingBudgets || budgetValidation || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
     const strip = (c: LocalBudgetConfig): UsageBudgetConfig => ({
       enforce: c.enforce,
       block_on_exceed: c.block_on_exceed,
@@ -153,10 +168,17 @@
         : !sameWindow && usage.budgets?.config.window_days != null
           ? 'Spend will be recalculated for the new window, and any scope over its cap will be blocked immediately.'
           : 'New work in any scope that exceeds its cap will be refused until spend drops or the cap is raised.';
-      if (!(await confirmer.ask(detail, { title: 'Enable hard budget blocking?', confirmLabel: 'Enable blocking', danger: true }))) return;
+      if (typeof confirming === 'boolean') confirming = true;
+      let ok = false;
+      try {
+        ok = await confirmer.ask(detail, { title: 'Enable hard budget blocking?', confirmLabel: 'Enable blocking', danger: true });
+      } finally {
+        if (typeof confirming === 'boolean') confirming = false;
+      }
+      if (!ok || usage.savingBudgets || (typeof destroyed === 'boolean' && destroyed)) return;
     }
     // Edits made while the save was in flight stay open and unsaved.
-    if ((await usage.saveBudgets(cfg)) && JSON.stringify(strip(budgetCfg)) === submitted) {
+    if ((await usage.saveBudgets(cfg)) && !(typeof destroyed === 'boolean' && destroyed) && JSON.stringify(strip(budgetCfg)) === submitted) {
       budgetsDirty = false;
       onclose();
     }

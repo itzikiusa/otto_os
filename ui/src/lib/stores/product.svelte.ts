@@ -134,6 +134,8 @@ export function storyWorkspaceId(
  *  `parent_id` → `folder`. Top-level rows keep list order; a child whose parent
  *  is missing from `stories` (tag-filtered out / not loaded) is shown at top
  *  level rather than vanishing. Pure, so the page can run it over a filtered list. */
+const PRODUCT_FOLDER_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
+
 export function buildTree(stories: ProductStory[]): TreeNode[] {
   const byParent = new Map<string, ProductStory[]>();
   const ids = new Set(stories.map((s) => s.id));
@@ -148,20 +150,15 @@ export function buildTree(stories: ProductStory[]): TreeNode[] {
   for (const s of stories) {
     if (s.parent_id && ids.has(s.parent_id)) continue;
     const kids = byParent.get(s.id) ?? [];
-    const folders: TreeNode['folders'] = [];
+    const folderMap = new Map<string, TreeNode['folders'][number]>();
     for (const k of kids) {
       const name = k.folder ?? '';
-      let f = folders.find((x) => x.name === name);
-      if (!f) {
-        f = { name, children: [] };
-        folders.push(f);
-      }
+      let f = folderMap.get(name);
+      if (!f) { f = { name, children: [] }; folderMap.set(name, f); }
       f.children.push(k);
     }
-    // Unfiled first, then folders alphabetically (case-insensitive).
-    folders.sort((a, b) =>
-      a.name === '' ? -1 : b.name === '' ? 1 : a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
-    );
+    const folders = [...folderMap.values()].sort((a, b) =>
+      a.name === '' ? -1 : b.name === '' ? 1 : PRODUCT_FOLDER_COLLATOR.compare(a.name, b.name));
     nodes.push({ story: s, isEpic: s.tree_kind === 'epic' || kids.length > 0, folders, childCount: kids.length });
   }
   return nodes;

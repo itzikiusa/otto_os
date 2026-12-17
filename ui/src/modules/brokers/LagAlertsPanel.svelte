@@ -1,3 +1,10 @@
+<script module lang="ts">
+  const ALERT_COLLATOR = new Intl.Collator();
+  const ALERT_INT_FMT = new Intl.NumberFormat();
+  const ALERT_TIME_FMT = new Intl.DateTimeFormat();
+  const fmtAlertTime = (d: Date): string => (Number.isNaN(d.getTime()) ? '' : ALERT_TIME_FMT.format(d));
+</script>
+
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -66,7 +73,7 @@
       .get<TopicSummary[]>(`/brokers/clusters/${encCid}/topics`)
       .then((list) => {
         if (alive && !destroyed && cluster.id === cid) {
-          topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => a.localeCompare(b));
+          topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => ALERT_COLLATOR.compare(a, b));
         }
       })
       .catch(() => {});
@@ -74,7 +81,7 @@
       .get<GroupSummary[]>(`/brokers/clusters/${encCid}/groups`)
       .then((list) => {
         if (alive && !destroyed && cluster.id === cid) {
-          groupNames = list.map((g) => g.group_id).sort((a, b) => a.localeCompare(b));
+          groupNames = list.map((g) => g.group_id).sort((a, b) => ALERT_COLLATOR.compare(a, b));
         }
       })
       .catch(() => {});
@@ -168,7 +175,7 @@
       An alert is breached when the group’s lag on the topic reaches the threshold.
       Lag is checked when this panel opens or you refresh it — nothing watches it
       in the background or notifies you yet.
-      {#if evaluatedAt && !loading}Checked {evaluatedAt.toLocaleTimeString()}.{/if}
+      {#if evaluatedAt && !loading}Checked {fmtAlertTime(evaluatedAt)}.{/if}
     </p>
     <button class="btn small" onclick={loadAlerts} disabled={loading} title="Check the current lag of every alerted group">
       {loading ? 'Checking…' : 'Refresh'}
@@ -191,14 +198,14 @@
             <tr>
               <td class="mono">{a.topic}</td>
               <td class="mono">{a.group_name}</td>
-              <td>{a.threshold.toLocaleString()}</td>
+              <td>{ALERT_INT_FMT.format(a.threshold)}</td>
               <td>
                 {#if a.breach_lag !== undefined}
-                  <Badge tone="bad" label={`Breached (${a.breach_lag.toLocaleString()})`} />
+                  <Badge tone="bad" label={`Breached (${ALERT_INT_FMT.format(a.breach_lag)})`} />
                 {:else if !a.enabled}
                   <Badge label="Disabled" />
                 {:else if a.current_lag !== undefined}
-                  <Badge tone="ok" label={`OK (lag ${a.current_lag.toLocaleString()})`} />
+                  <Badge tone="ok" label={`OK (lag ${ALERT_INT_FMT.format(a.current_lag)})`} />
                 {:else}
                   <span title="The group has no committed offsets on this topic, or it couldn’t be described in time"><Badge label="Not checked" /></span>
                 {/if}

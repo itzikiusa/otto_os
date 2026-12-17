@@ -20,12 +20,23 @@
   let loadError = $state('');
   let actionError = $state('');
   let busy = $state(false);
+  let loadSeq = 0;
+  let destroyed = false;
+
+  $effect(() => () => {
+    destroyed = true;
+    loadSeq++;
+  });
 
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
     loadError = '';
     try {
-      status = await clip.status();
+      const next = await clip.status();
+      if (destroyed || seq !== loadSeq) return;
+      status = next;
     } catch (e) {
+      if (destroyed || seq !== loadSeq) return;
       loadError = loadErrorText(e);
     }
   }
@@ -35,13 +46,16 @@
   });
 
   async function act(what: () => Promise<ClipStatus | void>): Promise<void> {
-    if (busy) return;
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     busy = true;
     actionError = '';
     try {
       const s = await what();
+      if (typeof loadSeq === 'number') loadSeq++;
+      if (typeof destroyed === 'boolean' && destroyed) return;
       if (s) status = s;
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       actionError = loadErrorText(e);
     } finally {
       busy = false;
@@ -49,21 +63,25 @@
   }
 
   async function turnOff(): Promise<void> {
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask('Capture stops and every saved entry is deleted from this Mac.', {
       title: 'Turn off clipboard history?',
       confirmLabel: 'Turn off and delete',
       danger: true,
     });
-    if (ok) await act(() => clip.set({ enabled: false }));
+    if (!ok || busy || (typeof destroyed === 'boolean' && destroyed)) return;
+    await act(() => clip.set({ enabled: false }));
   }
 
   async function clearHistory(): Promise<void> {
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask('Every entry, pinned ones too, is deleted from this Mac.', {
       title: 'Clear clipboard history?',
       confirmLabel: 'Clear history',
       danger: true,
     });
-    if (ok) await act(() => clip.clear());
+    if (!ok || busy || (typeof destroyed === 'boolean' && destroyed)) return;
+    await act(() => clip.clear());
   }
 
 </script>

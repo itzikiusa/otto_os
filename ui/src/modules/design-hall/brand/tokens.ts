@@ -675,18 +675,27 @@ export function hueName(hex: string): string | null {
   return bands.find(([edge]) => hue < edge)?.[1] ?? 'red';
 }
 
+const kitRuleRegexCache = new WeakMap<object, RegExp | null>();
+
 /**
  * The learned team rules that talk about this kit: they mention brand words
  * (colour, font, contrast, spacing …), one of the kit's token names, or the
  * hue of one of its colours ("amber is never text" for a `#FFB547` accent).
  */
 export function rulesForKit<T extends { rule: string }>(rules: readonly T[], doc: unknown): T[] {
-  const words = [
-    ...TOKEN_GROUPS.flatMap((g) => Object.keys(rec(rec(doc)?.[g]) ?? {})).flatMap((n) => [n, cssIdent(n).replace(/-/g, ' ')]),
-    ...colorTokens(doc).map((c) => hueName(c.hex)).filter((x): x is string => !!x && !['black', 'white', 'gray'].includes(x)),
-  ].filter((n) => n.length >= 3);
-  const res = [...new Set(words)].map((w) => new RegExp(`\\b${escapeRe(w)}\\b`, 'i'));
-  return rules.filter((r) => BRAND_WORDS.test(r.rule) || res.some((re) => re.test(r.rule)));
+  let tokenRe: RegExp | null;
+  if (doc && typeof doc === 'object' && kitRuleRegexCache.has(doc)) {
+    tokenRe = kitRuleRegexCache.get(doc) ?? null;
+  } else {
+    const words = [
+      ...TOKEN_GROUPS.flatMap((g) => Object.keys(rec(rec(doc)?.[g]) ?? {})).flatMap((n) => [n, cssIdent(n).replace(/-/g, ' ')]),
+      ...colorTokens(doc).map((c) => hueName(c.hex)).filter((x): x is string => !!x && !['black', 'white', 'gray'].includes(x)),
+    ].filter((n) => n.length >= 3);
+    const unique = [...new Set(words)];
+    tokenRe = unique.length > 0 ? new RegExp(`\\b(?:${unique.map(escapeRe).join('|')})\\b`, 'i') : null;
+    if (doc && typeof doc === 'object') kitRuleRegexCache.set(doc, tokenRe);
+  }
+  return rules.filter((r) => BRAND_WORDS.test(r.rule) || (tokenRe !== null && tokenRe.test(r.rule)));
 }
 
 /** A readable label for a token key: `color.surface-alt` → `Surface alt`. */

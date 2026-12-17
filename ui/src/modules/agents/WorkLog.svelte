@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const WORKLOG_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+</script>
+
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import type { RuntimeSession, Session } from '../../lib/api/types';
@@ -54,8 +58,19 @@
       next: checkpoint(state, row, thread, state === 'Scheduled' ? nowMinute() : undefined) } as const;
   }));
   type Entry = typeof entries[number];
-  const waiting = $derived(entries.filter(e => e.state === 'Waiting').length);
-  const failed = $derived(entries.filter(e => e.state === 'Failed').length);
+  const entryStats = $derived.by(() => {
+    let w = 0, f = 0;
+    const byId = new Map<string, Entry>();
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.state === 'Waiting') w++;
+      else if (e.state === 'Failed') f++;
+      if (!byId.has(e.s.id)) byId.set(e.s.id, e);
+    }
+    return { waiting: w, failed: f, byId };
+  });
+  const waiting = $derived(entryStats.waiting);
+  const failed = $derived(entryStats.failed);
   const workers = $derived(workerCounts(entries));
   function workerLine(id: string) {
     const group = workers.get(id);
@@ -66,7 +81,7 @@
       group.complete && `${group.complete} with completed turns`, group.unknown && `${group.unknown} unknown`,
     ].filter(Boolean).join(' · ');
   }
-  const picked = $derived(entries.find(e => e.s.id === selected));
+  const picked = $derived(selected ? entryStats.byId.get(selected) : undefined);
   const Checkpoints = lazyComponent(() => import('./AgentCheckpoints.svelte'));
   let target = $state.raw<EditReference>();
   let origin: HTMLButtonElement | undefined;
@@ -80,7 +95,8 @@
   $effect(() => {
     if (target && (!canReview || target.session !== selected || target.workspace !== ws.currentId)) returnToSummary();
   });
-  const marked = $derived(entries.filter(e => e.stop && checked.includes(e.key)));
+  const checkedSet = $derived(new Set(checked));
+  const marked = $derived(entries.filter(e => e.stop && checkedSet.has(e.key)));
   const evidence = $derived.by(() => {
     const s = picked?.s;
     if (!s || !picked || picked.row.stale) return null;
@@ -143,7 +159,10 @@
   }
 
   function when(at: string | null) {
-    return at && Number.isFinite(Date.parse(at)) ? new Date(at).toLocaleString() : 'Time unavailable';
+    const ms = at ? Date.parse(at) : Number.NaN;
+    if (!Number.isFinite(ms)) return 'Time unavailable';
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? 'Time unavailable' : WORKLOG_FULL_FMT.format(d);
   }
 </script>
 

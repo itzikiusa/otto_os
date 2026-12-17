@@ -28,10 +28,13 @@ export interface HexRow { address: string; hex: string[]; ascii: string }
 
 /** 16 bytes a row; bytes the debugger could not read show as `??`. */
 export function hexRows(address: string, dataB64: string, unreadable: number, width = 16): HexRow[] {
-  const bin = atob(dataB64);
+  let bin = '';
+  try { bin = atob(dataB64); } catch { return []; }
   const bytes: (number | null)[] = Array.from(bin, (c) => c.charCodeAt(0));
-  for (let i = 0; i < unreadable; i++) bytes.push(null);
-  const start = BigInt(address || '0');
+  const safeUnreadable = Number.isFinite(unreadable) && unreadable > 0 ? Math.min(Math.trunc(unreadable), 65_536) : 0;
+  for (let i = 0; i < safeUnreadable; i++) bytes.push(null);
+  let start = 0n;
+  try { start = BigInt(address || '0'); } catch { start = 0n; }
   const rows: HexRow[] = [];
   for (let i = 0; i < bytes.length; i += width) {
     const chunk = bytes.slice(i, i + width);

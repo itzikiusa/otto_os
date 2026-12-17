@@ -211,6 +211,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
     // commands come from the sidebar — a new section is ⌘K-reachable for free.
     $effect(() => {
       const sections = availableSections(auth);
+      const sectionIds = new Set(sections.map((s) => s.id));
       return registry.register(
         'settings',
         sections.map((s) => ({
@@ -221,7 +222,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
           keywords: `settings preferences ${s.id.replace(/-/g, ' ')} ${s.keywords ?? ''}`,
           run: () => router.go(`settings/${s.id}`),
         })).concat(
-          SETTING_LINKS.filter(link => sections.some(s => s.id === link.section)).map(link => ({
+          SETTING_LINKS.filter((link) => sectionIds.has(link.section)).map((link) => ({
             id: `settings.${link.section}.${link.id}`,
             title: `Go to ${link.label} settings`,
             group: 'Settings',

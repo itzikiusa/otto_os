@@ -31,42 +31,64 @@
   let devicesError = $state('');
   let devicesLoading = $state(true);
   let switching = $state(false);
+  let revokingAll = $state(false);
+  let unpairing = $state(false);
   let pairOpen = $state(false);
   let busy = $state<Set<string>>(new Set());
+  let loadSeq = 0;
+  let devicesSeq = 0;
+  let destroyed = false;
+
+  $effect(() => () => {
+    destroyed = true;
+    loadSeq++;
+    devicesSeq++;
+  });
 
   /** The note reads like an HTTPS certificate failure (the DNS clash). */
   const httpsFailed = $derived(!!status?.note && /https|certificate|cert|let.?s encrypt|dns/i.test(status.note));
 
   async function load(includeDevices = true): Promise<void> {
+    const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof loadSeq === 'number' && seq !== loadSeq);
     loading = true;
     loadError = '';
     await phoneDevice.ensure();
+    if (stale()) return;
     if (phoneDevice.isPairedPhone) {
       loading = false;
-      devicesLoading = false;
+      if (typeof devicesLoading === 'boolean') devicesLoading = false;
       return;
     }
     const statusTask = (async () => {
       try {
-        status = await phoneApi.status();
+        const next = await phoneApi.status();
+        if (stale()) return;
+        status = next;
       } catch (e) {
+        if (stale()) return;
         loadError = loadErrorText(e);
       } finally {
-        loading = false;
+        if (!stale()) loading = false;
       }
     })();
     await Promise.all([statusTask, includeDevices ? loadDevices() : undefined]);
   }
 
   async function loadDevices(): Promise<void> {
-    devicesLoading = true;
+    const seq = typeof devicesSeq === 'number' ? ++devicesSeq : 0;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof devicesSeq === 'number' && seq !== devicesSeq);
+    if (typeof devicesLoading === 'boolean') devicesLoading = true;
     devicesError = '';
     try {
-      devices = await phoneApi.devices();
+      const next = await phoneApi.devices();
+      if (stale()) return;
+      devices = next;
     } catch (e) {
+      if (stale()) return;
       devicesError = loadErrorText(e);
     } finally {
-      devicesLoading = false;
+      if (!stale() && typeof devicesLoading === 'boolean') devicesLoading = false;
     }
   }
 
@@ -75,25 +97,31 @@
   });
 
   async function setServing(enabled: boolean): Promise<void> {
-    if (switching || !status) return;
+    if (switching || !status || (typeof destroyed === 'boolean' && destroyed)) return;
+    const snap = status;
     if (enabled) {
       const ok = await confirmer.ask(
-        `Serve Otto to your tailnet at ${status.self_name ?? 'this Mac’s Tailscale name'}? Only devices signed in to your tailnet${status.tailnet ? ` (${status.tailnet})` : ''} can reach it, and each still needs a paired device or your password. Otto never uses Tailscale Funnel (public internet).`,
+        `Serve Otto to your tailnet at ${snap.self_name ?? 'this Mac’s Tailscale name'}? Only devices signed in to your tailnet${snap.tailnet ? ` (${snap.tailnet})` : ''} can reach it, and each still needs a paired device or your password. Otto never uses Tailscale Funnel (public internet).`,
         { title: 'Turn on Phone access', confirmLabel: 'Turn on' },
       );
-      if (!ok) return;
+      if (!ok || switching || (typeof destroyed === 'boolean' && destroyed)) return;
     } else {
       const ok = await confirmer.ask(
         'Stop serving Otto to your tailnet? Paired phones stay paired but can’t reach Otto until you turn it back on. Other Tailscale serve entries on this Mac are left alone.',
         { title: 'Turn off Phone access', confirmLabel: 'Turn off', danger: true },
       );
-      if (!ok) return;
+      if (!ok || switching || (typeof destroyed === 'boolean' && destroyed)) return;
     }
     switching = true;
     try {
-      status = await phoneApi.serve(enabled);
-      toasts.success(enabled ? 'Phone access on' : 'Phone access off', enabled ? status.serving?.url : undefined);
+      const next = await phoneApi.serve(enabled);
+      if (typeof loadSeq === 'number') loadSeq++;
+      if (typeof loading === 'boolean') loading = false;
+      if (typeof destroyed === 'boolean' && destroyed) return;
+      status = next;
+      toasts.success(enabled ? 'Phone access on' : 'Phone access off', enabled ? next.serving?.url : undefined);
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.error(enabled ? 'Couldn’t turn on Phone access' : 'Couldn’t turn off Phone access', loadErrorText(e));
     } finally {
       switching = false;
@@ -108,19 +136,25 @@
   }
 
   async function rename(d: PhoneDevice): Promise<void> {
+    if (busy.has(d.id) || (typeof revokingAll === 'boolean' && revokingAll) || (typeof destroyed === 'boolean' && destroyed)) return;
     const name = await confirmer.promptText('Name this phone', {
       title: 'Rename phone',
       confirmLabel: 'Rename',
       initial: d.name,
       placeholder: 'My iPhone',
     });
+    if (busy.has(d.id) || (typeof revokingAll === 'boolean' && revokingAll) || (typeof destroyed === 'boolean' && destroyed)) return;
     const trimmed = name?.trim();
     if (!trimmed || trimmed === d.name) return;
     mark(d.id, true);
     try {
       const upd = await phoneApi.rename(d.id, Array.from(trimmed).slice(0, 80).join(''));
+      if (typeof devicesSeq === 'number') devicesSeq++;
+      if (typeof devicesLoading === 'boolean') devicesLoading = false;
+      if (typeof destroyed === 'boolean' && destroyed) return;
       devices = devices.map((x) => (x.id === d.id ? upd : x));
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.error('Couldn’t rename the phone', loadErrorText(e));
     } finally {
       mark(d.id, false);
@@ -128,17 +162,22 @@
   }
 
   async function revoke(d: PhoneDevice): Promise<void> {
+    if (busy.has(d.id) || (typeof revokingAll === 'boolean' && revokingAll) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Revoke “${d.name}”? It is signed out at once — open terminals and threads on it disconnect — and it must be paired again to come back.`,
       { title: 'Revoke phone', confirmLabel: 'Revoke', danger: true },
     );
-    if (!ok) return;
+    if (!ok || busy.has(d.id) || (typeof revokingAll === 'boolean' && revokingAll) || (typeof destroyed === 'boolean' && destroyed)) return;
     mark(d.id, true);
     try {
       await phoneApi.revoke(d.id);
+      if (typeof devicesSeq === 'number') devicesSeq++;
+      if (typeof devicesLoading === 'boolean') devicesLoading = false;
+      if (typeof destroyed === 'boolean' && destroyed) return;
       devices = devices.filter((x) => x.id !== d.id);
       toasts.success('Phone revoked', d.name);
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.error('Couldn’t revoke the phone', loadErrorText(e));
     } finally {
       mark(d.id, false);
@@ -146,30 +185,42 @@
   }
 
   async function revokeAll(): Promise<void> {
+    if ((typeof revokingAll === 'boolean' && revokingAll) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Revoke all ${plural(devices.length, 'paired phone')}? Each is signed out at once and must be paired again.`,
       { title: 'Revoke all phones', confirmLabel: 'Revoke all', danger: true },
     );
-    if (!ok) return;
+    if (!ok || (typeof revokingAll === 'boolean' && revokingAll) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof revokingAll === 'boolean') revokingAll = true;
     try {
       const r = await phoneApi.revokeAll();
+      if (typeof devicesSeq === 'number') devicesSeq++;
+      if (typeof devicesLoading === 'boolean') devicesLoading = false;
+      if (typeof destroyed === 'boolean' && destroyed) return;
       devices = [];
       toasts.success('Phones revoked', plural(r.revoked, 'phone'));
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.error('Couldn’t revoke the phones', loadErrorText(e));
+    } finally {
+      if (typeof revokingAll === 'boolean') revokingAll = false;
     }
   }
 
   async function unpairSelf(): Promise<void> {
+    if ((typeof unpairing === 'boolean' && unpairing) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask('Unpair this phone? You are signed out here and must pair it again from your Mac to come back.', {
       title: 'Unpair this phone',
       confirmLabel: 'Unpair',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || (typeof unpairing === 'boolean' && unpairing) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof unpairing === 'boolean') unpairing = true;
     try {
       await phoneApi.unpairSelf();
     } catch (e) {
+      if (typeof unpairing === 'boolean') unpairing = false;
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.error('Couldn’t unpair this phone', loadErrorText(e));
       return;
     }

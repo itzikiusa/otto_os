@@ -57,12 +57,14 @@ function parseTimestamp(ts: string | null | undefined): { at: number; nanos: num
   return { at: Date.parse(ts) || 0, nanos: Number(fraction?.padEnd(6, '0') ?? 0) };
 }
 
+const INBOX_COLLATOR = new Intl.Collator();
+
 /** Compare activity timestamps once per row. Break ties by id so a refresh
  *  that brings the same rows in a different order doesn't move them. */
 export function byRecent<T extends Pick<Session, 'id' | 'last_active_at'>>(list: readonly T[]): T[] {
   return list
     .map((row) => ({ row, ...parseTimestamp(row.last_active_at) }))
-    .sort((a, b) => b.at - a.at || b.nanos - a.nanos || a.row.id.localeCompare(b.row.id))
+    .sort((a, b) => b.at - a.at || b.nanos - a.nanos || INBOX_COLLATOR.compare(a.row.id, b.row.id))
     .map(({ row }) => row);
 }
 
@@ -71,7 +73,7 @@ export function byRecent<T extends Pick<Session, 'id' | 'last_active_at'>>(list:
 export function byCreated<T extends Pick<Session, 'id'> & { created_at?: string | null }>(list: readonly T[]): T[] {
   return list
     .map((row) => ({ row, ...parseTimestamp(row.created_at) }))
-    .sort((a, b) => b.at - a.at || b.nanos - a.nanos || a.row.id.localeCompare(b.row.id))
+    .sort((a, b) => b.at - a.at || b.nanos - a.nanos || INBOX_COLLATOR.compare(a.row.id, b.row.id))
     .map(({ row }) => row);
 }
 
@@ -109,7 +111,7 @@ export function groupAgentSessions(
     }
     const labelOf = (id: string): string => workspaceLabel?.(id) ?? id;
     return [...workspaces.entries()]
-      .sort(([a], [b]) => labelOf(a).localeCompare(labelOf(b)) || a.localeCompare(b))
+      .sort(([a], [b]) => INBOX_COLLATOR.compare(labelOf(a), labelOf(b)) || INBOX_COLLATOR.compare(a, b))
       .map(([key, sessions]) => ({ kind: 'workspace' as const, key, sessions }));
   }
 

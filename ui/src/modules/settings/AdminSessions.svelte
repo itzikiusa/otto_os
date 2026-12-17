@@ -68,6 +68,12 @@
 
   let generation = 0;
   let moreSeq = 0;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    generation++;
+    moreSeq++;
+  });
   async function load(): Promise<void> {
     const request = ++generation;
     moreSeq++;
@@ -129,7 +135,7 @@
   async function act(id: string, kind: 'terminate' | 'remove'): Promise<void> {
     busy = new Set([...busy, id]);
     try {
-      await api.post(`/admin/sessions/${id}/${kind}`, {});
+      await api.post(`/admin/sessions/${encodeURIComponent(id)}/${kind}`, {});
     } finally {
       busy = new Set([...busy].filter((x) => x !== id));
     }
@@ -147,45 +153,51 @@
   }
 
   async function terminate(id: string, title: string): Promise<void> {
+    if (busy.has(id) || bulkBusy || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Terminate “${title || 'Untitled session'}”? Its process is killed and every viewer is disconnected. The session stays in the list (and its history is kept).`,
       { title: 'Terminate session', confirmLabel: 'Terminate', danger: true },
     );
-    if (!ok) return;
+    if (!ok || busy.has(id) || bulkBusy || (typeof destroyed === 'boolean' && destroyed)) return;
     try {
       await act(id, 'terminate');
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.success('Session terminated', title);
       await load();
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toastError(`Couldn’t terminate “${title}”`, e);
     }
   }
 
   async function remove(id: string, title: string): Promise<void> {
+    if (busy.has(id) || bulkBusy || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Delete “${title || 'Untitled session'}”? The session and its transcript are permanently deleted. Usage may retain the title and time.`,
       { title: 'Delete session', confirmLabel: 'Delete', danger: true },
     );
-    if (!ok) return;
+    if (!ok || busy.has(id) || bulkBusy || (typeof destroyed === 'boolean' && destroyed)) return;
     try {
       await act(id, 'remove');
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.success('Session deleted', title);
       await load();
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toastError(`Couldn’t delete “${title}”`, e);
     }
   }
 
   // Run `kind` over `ids` with bounded concurrency, after one confirm.
   async function runBulk(ids: string[], kind: 'terminate' | 'remove', label: string): Promise<void> {
-    if (ids.length === 0) return;
+    if (ids.length === 0 || bulkBusy || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `${label} ${plural(ids.length, 'session')}?${
         kind === 'remove' ? ' Their transcripts are permanently deleted. Usage may retain titles and times.' : ' Their processes are killed; the rows and history are kept.'
       }`,
       { title: `${label} sessions`, confirmLabel: label, danger: true },
     );
-    if (!ok) return;
+    if (!ok || bulkBusy || (typeof destroyed === 'boolean' && destroyed)) return;
     bulkBusy = true;
     let done = 0;
     let failed = 0;
@@ -204,6 +216,7 @@
     };
     await Promise.all(Array.from({ length: 4 }, worker));
     bulkBusy = false;
+    if (typeof destroyed === 'boolean' && destroyed) return;
     selected = new Set();
     const past = kind === 'remove' ? 'Deleted' : 'Terminated';
     if (failed === 0) toasts.success(`${past} ${plural(done, 'session')}`);

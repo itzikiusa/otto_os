@@ -210,7 +210,7 @@
       }
     })();
   }
-  let repos = $state<Repo[]>([]);
+  let repos = $state.raw<Repo[]>([]);
   $effect(() => {
     const id = workspaceId;
     void reposEpoch;

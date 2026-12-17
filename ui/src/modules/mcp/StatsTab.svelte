@@ -20,6 +20,11 @@
     minute: '2-digit',
     second: '2-digit',
   });
+  function formatStatsTime(ts: string | null | undefined): string {
+    if (!ts) return '—';
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? ts : STATS_TIME_FMT.format(d);
+  }
 
   let stats = $state.raw<McpToolStats[]>([]);
   const statsLw = new ListWindow('.srow', { min: 50, overscan: 12, rowH: 36 });
@@ -96,7 +101,7 @@
             <span class="cell num"><span class="cl">Max lat</span>{s.max_latency_ms}ms</span>
             <span class="cell num"><span class="cl">Avg bytes</span>{formatBytes(Math.round(s.avg_bytes))}</span>
             <span class="cell num"><span class="cl">Total bytes</span>{formatBytes(s.total_bytes)}</span>
-            <span class="cell when"><span class="cl">Last called</span>{s.last_called_at ? STATS_TIME_FMT.format(new Date(s.last_called_at)) : '—'}</span>
+            <span class="cell when"><span class="cl">Last called</span>{formatStatsTime(s.last_called_at)}</span>
           </div>
         {/each}
         {#if statsWin.bottom}<div style:height="{statsWin.bottom}px" aria-hidden="true"></div>{/if}

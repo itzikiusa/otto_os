@@ -18,7 +18,7 @@
   }
   let { onclose }: Props = $props();
 
-  let rows = $state<WorkspaceWithRole[]>([]);
+  let rows = $state.raw<WorkspaceWithRole[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let busy = $state<string | null>(null);

@@ -155,6 +155,8 @@ export function removeMentionFromDraft(text: string, relPath: string): string {
   return out + text.slice(cursor);
 }
 
+const MENTION_COLLATOR = new Intl.Collator();
+
 /** Search workspace files/folders under `rootPath` for `@` typeahead. */
 export async function searchWorkspaceFiles(
   rootPath: string,
@@ -186,7 +188,7 @@ export async function searchWorkspaceFiles(
     mapped.sort((a, b) => {
       if (a.starts !== b.starts) return a.starts - b.starts;
       if (a.entry.isDir !== b.entry.isDir) return a.entry.isDir ? -1 : 1;
-      return a.entry.name.localeCompare(b.entry.name);
+      return MENTION_COLLATOR.compare(a.entry.name, b.entry.name);
     });
     return mapped.slice(0, limit).map((x) => x.entry);
   }

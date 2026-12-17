@@ -244,9 +244,15 @@ async function armDbWatch(
     });
     if (!ok) throw declined('watching that database');
   } else {
-    const ports = det.ephemeral_targets.filter((x) => new RegExp(`[:=]${x.port}(?!\\d)`).test(launchText));
+    const mentionedPorts = new Set<number>();
+    for (const m of launchText.matchAll(/[:=](\d+)(?!\d)/g)) mentionedPorts.add(Number(m[1]));
+    const ports = det.ephemeral_targets.filter((x) => mentionedPorts.has(x.port));
     const pool = ports.length ? ports : det.ephemeral_targets.filter((x) => x.source !== 'container');
-    const t = det.detected_objects.map((o) => pool.find((x) => x.engine === o.engine)).find(Boolean) ?? pool[0];
+    const byEngine = new Map<string, (typeof pool)[number]>();
+    for (const x of pool) if (!byEngine.has(x.engine)) byEngine.set(x.engine, x);
+    let t: (typeof pool)[number] | undefined;
+    for (const o of det.detected_objects) { t = byEngine.get(o.engine); if (t) break; }
+    t ??= pool[0];
     if (!t) throw new UiCommandError('not_found', 'No database of this run found (its container or local process) — pass `connection_id` (a saved connection; the user confirms).');
     target = ports.includes(t) ? { kind: 'ephemeral', ephemeral_id: t.ephemeral_id } : { kind: 'auto', engine: t.engine };
     engine = t.engine;

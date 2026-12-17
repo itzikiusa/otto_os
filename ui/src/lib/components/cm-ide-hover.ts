@@ -172,8 +172,15 @@ export interface MemberAccessContext {
   inferredTargetType: string | null;
 }
 
+const HOVER_RE_CACHE = new Map<string, RegExp>();
+function cachedHoverRe(key: string, pattern: string): RegExp {
+  let re = HOVER_RE_CACHE.get(key);
+  if (!re) { if (HOVER_RE_CACHE.size >= 256) HOVER_RE_CACHE.clear(); re = new RegExp(pattern); HOVER_RE_CACHE.set(key, re); }
+  return re;
+}
+
 function inferGoQualifierTargetType(
-  docText: string,
+  lines: readonly string[],
   qualifierChain: string | null,
   enclosingReceiverIdent: string | null,
   enclosingReceiverType: string | null,
@@ -181,25 +188,17 @@ function inferGoQualifierTargetType(
   identLine: number,
 ): string | null {
   if (!qualifierChain) return null;
-  if (enclosingReceiverIdent && qualifierChain === enclosingReceiverIdent) {
-    return enclosingReceiverType;
-  }
-  const lines = docText.split(/\r?\n/);
+  if (enclosingReceiverIdent && qualifierChain === enclosingReceiverIdent) return enclosingReceiverType;
   // Field access on enclosing receiver (`g.pool` inside `func (g *GoRoutineConcurrencyHelper) ...`)
-  if (
-    enclosingReceiverIdent &&
-    enclosingReceiverType &&
-    qualifierChain.startsWith(`${enclosingReceiverIdent}.`)
-  ) {
+  if (enclosingReceiverIdent && enclosingReceiverType && qualifierChain.startsWith(`${enclosingReceiverIdent}.`)) {
     const rest = qualifierChain.slice(enclosingReceiverIdent.length + 1);
     if (/^[A-Za-z_]\w*$/.test(rest)) {
-      const structRe = new RegExp(`^\\s*type\\s+${enclosingReceiverType}\\s+struct\\s*\\{`);
+      const structRe = cachedHoverRe(`gs:${enclosingReceiverType}`, `^\\s*type\\s+${enclosingReceiverType}\\s+struct\\s*\\{`);
       const sIdx = lines.findIndex((l) => structRe.test(l));
       if (sIdx >= 0) {
-        const fieldRe = new RegExp(`^\\s*${rest}\\s+(?:\\*|\\[\\])*([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
+        const fieldRe = cachedHoverRe(`gfl:${rest}`, `^\\s*${rest}\\s+(?:\\*|\\[\\])*([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
         for (let i = sIdx + 1; i < lines.length; i++) {
-          const t = lines[i].trim();
-          if (t.startsWith('}')) break;
+          if (lines[i].trim().startsWith('}')) break;
           const mField = fieldRe.exec(lines[i]);
           if (mField) return mField[1];
         }
@@ -211,14 +210,11 @@ function inferGoQualifierTargetType(
   if (/^[A-Za-z_]\w*$/.test(qualifierChain) && enclosingFuncDeclLine != null) {
     const startIdx = Math.max(0, enclosingFuncDeclLine - 1);
     const endIdx = Math.min(lines.length - 1, Math.max(startIdx, identLine - 1));
-    const headerLine = lines[startIdx] ?? '';
-    const paramRe = new RegExp(`\\b${qualifierChain}\\s+\\*?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
-    const mParam = paramRe.exec(headerLine);
-    if (mParam && mParam[1] !== 'func' && mParam[1] !== 'interface' && mParam[1] !== 'struct') {
-      return mParam[1];
-    }
-    const varRe = new RegExp(`^\\s*var\\s+${qualifierChain}\\s+\\*?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
-    const litRe = new RegExp(`\\b${qualifierChain}\\s*:=\\s*&?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\s*\\{`);
+    const paramRe = cachedHoverRe(`gp:${qualifierChain}`, `\\b${qualifierChain}\\s+\\*?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
+    const mParam = paramRe.exec(lines[startIdx] ?? '');
+    if (mParam && mParam[1] !== 'func' && mParam[1] !== 'interface' && mParam[1] !== 'struct') return mParam[1];
+    const varRe = cachedHoverRe(`gv:${qualifierChain}`, `^\\s*var\\s+${qualifierChain}\\s+\\*?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
+    const litRe = cachedHoverRe(`gl:${qualifierChain}`, `\\b${qualifierChain}\\s*:=\\s*&?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\s*\\{`);
     for (let i = startIdx + 1; i <= endIdx; i++) {
       const mv = varRe.exec(lines[i]);
       if (mv) return mv[1];
@@ -233,6 +229,7 @@ export function inspectMemberAccessAtOffset(
   docText: string,
   identFrom: number,
   lang: SemanticLangKind,
+  preSplitLines?: readonly string[],
 ): MemberAccessContext {
   let p = identFrom - 1;
   while (p >= 0 && (docText[p] === ' ' || docText[p] === '\t')) p--;
@@ -282,14 +279,7 @@ export function inspectMemberAccessAtOffset(
   }
   const inferredTargetType =
     lang === 'go' && isDot
-      ? inferGoQualifierTargetType(
-          docText,
-          qualifierChain,
-          enclosingReceiverIdent,
-          enclosingReceiverType,
-          enclosingFuncDeclLine,
-          identLine,
-        )
+      ? inferGoQualifierTargetType(preSplitLines ?? docText.split(/\r?\n/), qualifierChain, enclosingReceiverIdent, enclosingReceiverType, enclosingFuncDeclLine, identLine)
       : null;
   return {
     isSelector: isDot,
@@ -353,33 +343,26 @@ export function extractCleanSymbolHoverFromSource(
   identFrom?: number,
 ): ParsedQuickDoc | null {
   if (!docText || !symbol) return null;
-  const access: MemberAccessContext = identFrom != null
-    ? inspectMemberAccessAtOffset(docText, identFrom, lang)
-    : {
-        isSelector: false,
-        qualifierChain: null,
-        enclosingReceiverIdent: null,
-        enclosingReceiverType: null,
-        enclosingFuncDeclLine: null,
-        inferredTargetType: null,
-      };
   const lines = docText.split(/\r?\n/);
+  const access: MemberAccessContext = identFrom != null
+    ? inspectMemberAccessAtOffset(docText, identFrom, lang, lines)
+    : { isSelector: false, qualifierChain: null, enclosingReceiverIdent: null, enclosingReceiverType: null, enclosingFuncDeclLine: null, inferredTargetType: null };
   const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // Hoist per-hover RegExps once outside the line scan (avoids compiling 3-4 RegExps per line).
-  const goGroupRe = lang === 'go' && !access.isSelector ? new RegExp(`^${esc}\\b`) : null;
-  const goMethRe = lang === 'go' ? new RegExp(`^func\\s*\\(\\s*(?:[A-Za-z_]\\w*\\s+)?\\*?([A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?\\s*\\)\\s*${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`) : null;
-  const goFnRe = lang === 'go' && !access.isSelector ? new RegExp(`^func\\s+${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`) : null;
-  const goTopRe = lang === 'go' && !access.isSelector ? new RegExp(`^(var|const|type)\\s+${esc}\\b`) : null;
-  const javaTypeRe = lang === 'java' && !access.isSelector ? new RegExp(`\\b(?:class|interface|enum|record)\\s+${esc}\\b`) : null;
-  const javaMethRe = lang === 'java' ? new RegExp(`^(?:public|protected|private|static|final|synchronized|default|abstract|\\s)+(?:<[^>{};]+>\\s+)?(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*\\(`) : null;
-  const javaFieldRe = lang === 'java' ? new RegExp(`^(?:private|protected|public)\\s+(?:static\\s+|final\\s+)*(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*[;=]`) : null;
+  // Cached per-(kind, symbol) RegExps: 0 compilations on repeated hovers and 0 inside the line scan.
+  const goGroupRe = lang === 'go' && !access.isSelector ? cachedHoverRe(`gg:${esc}`, `^${esc}\\b`) : null;
+  const goMethRe = lang === 'go' ? cachedHoverRe(`gm:${esc}`, `^func\\s*\\(\\s*(?:[A-Za-z_]\\w*\\s+)?\\*?([A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?\\s*\\)\\s*${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`) : null;
+  const goFnRe = lang === 'go' && !access.isSelector ? cachedHoverRe(`gf:${esc}`, `^func\\s+${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`) : null;
+  const goTopRe = lang === 'go' && !access.isSelector ? cachedHoverRe(`gt:${esc}`, `^(var|const|type)\\s+${esc}\\b`) : null;
+  const javaTypeRe = lang === 'java' && !access.isSelector ? cachedHoverRe(`jt:${esc}`, `\\b(?:class|interface|enum|record)\\s+${esc}\\b`) : null;
+  const javaMethRe = lang === 'java' ? cachedHoverRe(`jm:${esc}`, `^(?:public|protected|private|static|final|synchronized|default|abstract|\\s)+(?:<[^>{};]+>\\s+)?(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*\\(`) : null;
+  const javaFieldRe = lang === 'java' ? cachedHoverRe(`jf:${esc}`, `^(?:private|protected|public)\\s+(?:static\\s+|final\\s+)*(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*[;=]`) : null;
   const genDeclRe = lang !== 'go' && lang !== 'java' && !access.isSelector
-    ? new RegExp(`^(?:export\\s+)?(?:pub\\s+)?(?:async\\s+)?(?:function|fn|def|class|interface|type|struct|enum|trait|const|let)\\s+${esc}\\b`)
+    ? cachedHoverRe(`gd:${esc}`, `^(?:export\\s+)?(?:pub\\s+)?(?:async\\s+)?(?:function|fn|def|class|interface|type|struct|enum|trait|const|let)\\s+${esc}\\b`)
     : null;
   const memberRe = lang !== 'go' && lang !== 'java' && access.isSelector
-    ? (lang === 'python' ? new RegExp(`^(?:async\\s+)?def\\s+${esc}\\s*\\(`)
-      : lang === 'rust' ? new RegExp(`^(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+${esc}\\b`)
-        : lang === 'ts' ? new RegExp(`^(?:public|private|protected|readonly|static|async|\\s)*${esc}\\s*(?:<[^>]*>)?\\s*\\(`) : null)
+    ? (lang === 'python' ? cachedHoverRe(`mp:${esc}`, `^(?:async\\s+)?def\\s+${esc}\\s*\\(`)
+      : lang === 'rust' ? cachedHoverRe(`mr:${esc}`, `^(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+${esc}\\b`)
+        : lang === 'ts' ? cachedHoverRe(`mt:${esc}`, `^(?:public|private|protected|readonly|static|async|\\s)*${esc}\\s*(?:<[^>]*>)?\\s*\\(`) : null)
     : null;
   let pkgName: string | null = null, inGoGroup: 'var' | 'const' | null = null, declIdx = -1, sig = '', kind = 'symbol';
 

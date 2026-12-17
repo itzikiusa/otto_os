@@ -80,7 +80,7 @@
 
   // ── Targets ───────────────────────────────────────────────────────────────
   /** Picked connections, in pick order, and the scopes picked on each. */
-  let order = $state<string[]>([]);
+  let order = $state.raw<string[]>([]);
   let picks = $state<Record<string, string[]>>({});
   let scopes = $state<Record<string, { value: string; label: string }[] | 'loading' | { error: string }>>({});
 
@@ -358,7 +358,7 @@
   }
 
   // ── Recent runs (the job outlives the sheet) ──────────────────────────────
-  let recent = $state<DbMultiRunBrief[]>([]);
+  let recent = $state.raw<DbMultiRunBrief[]>([]);
   let recentError = $state<string | null>(null);
   let recentLoading = $state(false);
   async function loadRecent(): Promise<void> {

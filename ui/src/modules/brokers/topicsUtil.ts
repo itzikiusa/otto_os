@@ -29,6 +29,8 @@ export function collectCleanupOptions(
   ].sort();
 }
 
+const TOPIC_COLLATOR = new Intl.Collator();
+
 export function filterAndSortTopics(opts: {
   baseTopics: TopicSummary[];
   cleanupFilter: string;
@@ -52,12 +54,12 @@ export function filterAndSortTopics(opts: {
   const dir = sortDir === 'asc' ? 1 : -1;
   list.sort((a, b) => {
     let cmp = 0;
-    if (sortCol === 'name') cmp = a.name.localeCompare(b.name);
+    if (sortCol === 'name') cmp = TOPIC_COLLATOR.compare(a.name, b.name);
     else if (sortCol === 'partitions') cmp = a.partitions - b.partitions;
     else if (sortCol === 'rf') cmp = a.replication_factor - b.replication_factor;
     else if (sortCol === 'count') cmp = statCount(a.name) - statCount(b.name);
     else if (sortCol === 'rate') cmp = statRate(a.name) - statRate(b.name);
-    return cmp !== 0 ? cmp * dir : a.name.localeCompare(b.name);
+    return cmp !== 0 ? cmp * dir : TOPIC_COLLATOR.compare(a.name, b.name);
   });
   return list;
 }

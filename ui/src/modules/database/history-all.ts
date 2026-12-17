@@ -53,11 +53,22 @@ export function buildAllHistoryPath(opts: {
   return `/db/history?${params.toString()}`;
 }
 
+const HIST_COLLATOR = new Intl.Collator();
+const histHaystackCache = new WeakMap<DbHistoryEntry, string>();
+function histHaystack(h: DbHistoryEntry): string {
+  let hay = histHaystackCache.get(h);
+  if (hay === undefined) {
+    hay = `${h.statement}\0${h.error ?? ''}`.toLowerCase();
+    histHaystackCache.set(h, hay);
+  }
+  return hay;
+}
+
 /** The connections to read: most recently opened first (never-opened last,
  *  by name), capped. */
 export function historyConnections<C extends ConnLike>(conns: readonly C[], max = ALL_HISTORY_CONNECTIONS): C[] {
   return [...conns]
-    .sort((a, b) => (b.last_opened_at ?? '').localeCompare(a.last_opened_at ?? '') || a.name.localeCompare(b.name))
+    .sort((a, b) => HIST_COLLATOR.compare(b.last_opened_at ?? '', a.last_opened_at ?? '') || HIST_COLLATOR.compare(a.name, b.name))
     .slice(0, max);
 }
 
@@ -73,9 +84,9 @@ export function mergeHistory(
   for (const { conn, rows } of lists) {
     if (connId && conn.id !== connId) continue;
     for (const h of rows) {
-      if (needle && !h.statement.toLowerCase().includes(needle) && !(h.error ?? '').toLowerCase().includes(needle)) continue;
+      if (needle && !histHaystack(h).includes(needle)) continue;
       out.push({ ...h, connection_id: h.connection_id || conn.id, connName: conn.name });
     }
   }
-  return out.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  return out.sort((a, b) => HIST_COLLATOR.compare(b.created_at, a.created_at));
 }

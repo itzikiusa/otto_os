@@ -78,6 +78,10 @@
     minute: '2-digit',
     second: '2-digit',
   });
+  function formatApprTime(ts: string): string {
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? ts : APPR_TIME_FMT.format(d);
+  }
   let ownApprovals = $state.raw<McpApproval[]>([]);
   let ownLoading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
@@ -460,7 +464,7 @@
             {#if a.risk_label}<McpPill kind="risk" value={a.risk_label} small />{/if}
             <McpPill kind="status" value={a.status} small />
             <span class="grow"></span>
-            <span class="when" title={APPR_TIME_FMT.format(new Date(a.created_at))}>{rel(a.created_at)}</span>
+            <span class="when" title={formatApprTime(a.created_at)}>{rel(a.created_at)}</span>
           </div>
           <div class="meta">
             {#if a.server_name || a.tool}
@@ -483,7 +487,7 @@
                 {a.requested_by_kind ? ` (${requesterKindLabel(a.requested_by_kind)})` : ''}
               </span>
             {/if}
-            {#if a.expires_at}<span class="by" title={APPR_TIME_FMT.format(new Date(a.expires_at))}>expires {rel(a.expires_at)}</span>{/if}
+            {#if a.expires_at}<span class="by" title={formatApprTime(a.expires_at)}>expires {rel(a.expires_at)}</span>{/if}
           </div>
           {#if post}
             <SlackMessage {post} raw={prettyArgs(a.args_redacted_json)} />

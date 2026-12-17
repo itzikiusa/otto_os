@@ -196,6 +196,12 @@
   }
 
   const toggling = new Set<string>();
+  const removingIds = new Set<string>();
+  const stoppingRunIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
   async function toggle(t: ScheduledTask): Promise<void> {
     if (toggling.has(t.id) || ws.currentId !== t.workspace_id) return;
     toggling.add(t.id);
@@ -274,20 +280,33 @@
   }
 
   async function remove(t: ScheduledTask): Promise<void> {
+    if (
+      ws.currentId !== t.workspace_id ||
+      (typeof removingIds !== 'undefined' && removingIds.has(t.id)) ||
+      (typeof destroyed === 'boolean' && destroyed)
+    ) return;
     const ok = await confirmer.ask(`Delete “${t.name}”? It stops running and can’t be restored.`, {
       title: 'Delete scheduled task',
       confirmLabel: 'Delete',
       danger: true,
     });
-    if (!ok || ws.currentId !== t.workspace_id) return;
+    if (
+      !ok ||
+      ws.currentId !== t.workspace_id ||
+      (typeof removingIds !== 'undefined' && removingIds.has(t.id)) ||
+      (typeof destroyed === 'boolean' && destroyed)
+    ) return;
+    if (typeof removingIds !== 'undefined') removingIds.add(t.id);
     try {
       await scheduledTasks.remove(t.id);
-      if (ws.currentId !== t.workspace_id) return;
+      if ((typeof destroyed === 'boolean' && destroyed) || ws.currentId !== t.workspace_id) return;
       if (expandedId === t.id) expandedId = null;
       void focusAppContent(); // the row and its ⋯ trigger are gone
       toasts.success('Scheduled task deleted', t.name);
     } catch (e) {
-      toastError(`Couldn’t delete “${t.name}”`, e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError(`Couldn’t delete “${t.name}”`, e);
+    } finally {
+      if (typeof removingIds !== 'undefined') removingIds.delete(t.id);
     }
   }
 
@@ -317,18 +336,31 @@
 
   /** Stop a running run — asks first: the agent's work so far is not reported. */
   async function stopRun(r: ScheduledTaskRun, t: ScheduledTask): Promise<void> {
+    if (
+      ws.currentId !== t.workspace_id ||
+      (typeof stoppingRunIds !== 'undefined' && stoppingRunIds.has(r.id)) ||
+      (typeof destroyed === 'boolean' && destroyed)
+    ) return;
     const ok = await confirmer.ask(
       `Stop this run of “${t.name}”? Its agent session (or shell command / workflow run) is stopped and nothing is delivered. The next scheduled run is unaffected.`,
       { title: 'Stop run', confirmLabel: 'Stop run', cancelLabel: 'Keep running', danger: true },
     );
-    if (!ok || ws.currentId !== t.workspace_id) return;
+    if (
+      !ok ||
+      ws.currentId !== t.workspace_id ||
+      (typeof stoppingRunIds !== 'undefined' && stoppingRunIds.has(r.id)) ||
+      (typeof destroyed === 'boolean' && destroyed)
+    ) return;
+    if (typeof stoppingRunIds !== 'undefined') stoppingRunIds.add(r.id);
     try {
       await scheduledTasksApi.cancelRun(r.id);
-      toasts.info('Stopping the run…', t.name);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.info('Stopping the run…', t.name);
     } catch (e) {
-      toastError('Couldn’t stop the run', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t stop the run', e);
+    } finally {
+      if (typeof stoppingRunIds !== 'undefined') stoppingRunIds.delete(r.id);
     }
-    if (ws.currentId === t.workspace_id) void scheduledTasks.loadRuns(t.id);
+    if (!(typeof destroyed === 'boolean' && destroyed) && ws.currentId === t.workspace_id) void scheduledTasks.loadRuns(t.id);
   }
 
   /** "Workflow run" opens THAT run — not the task's current workflow (which

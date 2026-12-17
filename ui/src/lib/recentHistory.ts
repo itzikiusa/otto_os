@@ -77,7 +77,8 @@ export function rememberVisit(scope: TaskScope, value: Visit, at = Date.now()): 
 
 export function removeRecent(scope: TaskScope, ids: readonly string[], keys: readonly string[], at: number): boolean {
   const history = readHistory(scope);
-  history.entries = history.entries.filter(e => !ids.includes(e.id) || e.at > at);
+  const idSet = new Set(ids);
+  history.entries = history.entries.filter(e => !idSet.has(e.id) || e.at > at);
   // Task, design and finished-session rows are derived from other stores.
   // Hide just the current revision. A new visit or update makes it visible.
   for (const key of keys) if (/^(design|session|task):[a-zA-Z0-9_-]+$/.test(key)) history.hidden[key] = Math.max(at, Date.now());

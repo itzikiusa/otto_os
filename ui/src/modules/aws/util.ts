@@ -4,6 +4,10 @@ import type { AwsIdentity, S3ListObjectsResp, S3Object } from '../../lib/api/typ
 import { formatBytes } from '../../lib/metric-format';
 import { rel } from '../../lib/stores/now.svelte';
 
+/** Cached locale collator & integer formatter shared across AWS views (avoids per-render Intl allocations). */
+export const AWS_COLLATOR = new Intl.Collator();
+export const AWS_INT_FMT = new Intl.NumberFormat();
+
 /** 1234567 → "1.2 MB" — the shared formatter (lib/metric-format). */
 export const fmtBytes = (n: number | null | undefined): string => formatBytes(n);
 
