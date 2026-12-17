@@ -10,11 +10,11 @@ use regex::Regex;
 use crate::java_workspace::{global_jdk_index, JavaWorkspaceGraph};
 use crate::types::{IdeDiagnostic, IdeQuickFix, IdeTextEdit};
 
-use super::code_mask_for_line;
 use super::java_diag_index::{collect_same_package_types, load_or_build_java_project_index};
 pub(crate) use super::java_diag_index::{
     expected_package_from_path, find_import_candidates_by_simple,
 };
+use super::text_scan::fill_code_mask_for_line;
 
 pub(super) const KNOWN_LOMBOK_CLASSES: &[&str] = &[
     "lombok.AllArgsConstructor",
@@ -288,20 +288,19 @@ pub(crate) fn analyze_java_diagnostics(
 
     let mut in_block = false;
     let mut code_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut mask: Vec<bool> = Vec::new();
 
     for (idx, &raw) in lines.iter().enumerate() {
         let ln = (idx + 1) as u32;
-        let mask = code_mask_for_line("java", raw, &mut in_block);
-        let code_only: String = raw
-            .char_indices()
-            .map(|(bi, ch)| {
-                if mask.get(bi).copied().unwrap_or(false) {
-                    ch
-                } else {
-                    ' '
-                }
-            })
-            .collect();
+        fill_code_mask_for_line("java", raw, &mut in_block, &mut mask);
+        let mut code_only = String::with_capacity(raw.len());
+        for (bi, ch) in raw.char_indices() {
+            if mask.get(bi).copied().unwrap_or(false) {
+                code_only.push(ch);
+            } else {
+                code_only.push(' ');
+            }
+        }
         let trimmed = code_only.trim();
 
         if pkg_decl.is_none() {
@@ -383,6 +382,7 @@ pub(crate) fn analyze_java_diagnostics(
     // 2. Validate every `import` statement & track resolved vs unresolved simple names + wildcards.
     let mut resolved_imported_types = HashSet::new();
     let mut unresolved_imported_simples: HashMap<String, String> = HashMap::new();
+    let mut unresolved_import_lines: HashSet<u32> = HashSet::new();
     let mut wildcard_packages = Vec::new();
 
     // Under Maven/Gradle the classpath is transitive (parents, BOMs, starters),
@@ -397,6 +397,7 @@ pub(crate) fn analyze_java_diagnostics(
         let exists =
             build_managed || resolve_java_import_exists(imp, ws, jdk, ext_classes, ext_packages);
         if !exists {
+            unresolved_import_lines.insert(imp.line_num);
             if !imp.is_wildcard && !imp.is_static {
                 unresolved_imported_simples.insert(imp.simple_or_member.clone(), imp.fqn.clone());
             }
@@ -452,42 +453,35 @@ pub(crate) fn analyze_java_diagnostics(
     }
 
     // 3. Collect identifier references outside `package` and `import` lines (plus Javadoc `@link`/`@see`).
+    // Single-pass zero-alloc ASCII byte scanner into `HashSet<&str>` replaces
+    // regex `captures_iter` + per-identifier `String` allocations.
     let import_line_nums: HashSet<u32> = imports.iter().map(|i| i.line_num).collect();
     let pkg_line_num = pkg_decl.as_ref().map(|(l, _)| *l).unwrap_or(0);
-    let mut body_ident_counts: HashMap<String, usize> = HashMap::new();
-    static RE_IDENT: OnceLock<Regex> = OnceLock::new();
-    let ident_re = RE_IDENT.get_or_init(|| Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b").unwrap());
+    let mut body_idents: HashSet<&str> = HashSet::new();
 
     for (idx, code_ln) in code_lines.iter().enumerate() {
         let ln = (idx + 1) as u32;
         if ln == pkg_line_num || import_line_nums.contains(&ln) {
             continue;
         }
-        for cap in ident_re.captures_iter(code_ln) {
-            *body_ident_counts.entry(cap[1].to_string()).or_insert(0) += 1;
-        }
+        for_each_java_ident(code_ln, |tok, _, _| {
+            body_idents.insert(tok);
+        });
         // Also count Javadoc `@link Foo` / `@see Foo` references so Javadoc imports aren't marked unused!
         let raw_line = lines[idx];
         if raw_line.contains("@link") || raw_line.contains("@see") || raw_line.contains("@throws") {
-            for cap in ident_re.captures_iter(raw_line) {
-                *body_ident_counts.entry(cap[1].to_string()).or_insert(0) += 1;
-            }
+            for_each_java_ident(raw_line, |tok, _, _| {
+                body_idents.insert(tok);
+            });
         }
     }
 
     // 4. Unused import warnings (`code: "unused_import"`, `severity: "warning"`).
     for imp in &imports {
-        if imp.is_wildcard {
+        if imp.is_wildcard || unresolved_import_lines.contains(&imp.line_num) {
             continue;
         }
-        // Skip if already flagged as unresolved.
-        if diagnostics
-            .iter()
-            .any(|d| d.line == imp.line_num && d.code == "unresolved_import")
-        {
-            continue;
-        }
-        if !body_ident_counts.contains_key(&imp.simple_or_member) {
+        if !body_idents.contains(imp.simple_or_member.as_str()) {
             let del_edit = make_delete_line_edit(path, &lines, imp.line_num);
             diagnostics.push(IdeDiagnostic {
                 line: imp.line_num,
@@ -522,21 +516,19 @@ pub(crate) fn analyze_java_diagnostics(
             if ln == pkg_line_num || import_line_nums.contains(&ln) {
                 continue;
             }
-            for m in ident_re.find_iter(code_ln) {
-                let tok = m.as_str();
-                let byte_start = m.start();
+            for_each_java_ident(code_ln, |tok, byte_start, byte_end| {
                 // Skip member accesses (`foo.Bar` where `.` precedes `Bar`).
                 if byte_start > 0 && code_ln.as_bytes()[byte_start - 1] == b'.' {
-                    continue;
+                    return;
                 }
                 let is_explicitly_unresolved = unresolved_imported_simples.contains_key(tok);
                 let is_pascal_type_candidate = tok.len() >= 2
-                    && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                    && tok.chars().any(|c| c.is_ascii_lowercase())
-                    && is_type_position(code_ln, byte_start, m.end());
+                    && tok.as_bytes()[0].is_ascii_uppercase()
+                    && tok.as_bytes()[1..].iter().any(u8::is_ascii_lowercase)
+                    && is_type_position(code_ln, byte_start, byte_end);
 
                 if !is_explicitly_unresolved && !is_pascal_type_candidate {
-                    continue;
+                    return;
                 }
                 if !is_explicitly_unresolved
                     && is_type_in_scope(
@@ -551,13 +543,13 @@ pub(crate) fn analyze_java_diagnostics(
                         ext_classes,
                     )
                 {
-                    continue;
+                    return;
                 }
 
                 let start_col = code_ln[..byte_start].encode_utf16().count() as u32 + 1;
                 let end_col = start_col + tok.encode_utf16().count() as u32;
                 if !emitted_type_spans.insert((ln, start_col)) {
-                    continue;
+                    return;
                 }
                 let candidates =
                     find_import_candidates_by_simple(tok, ws_by_simple, ext_by_simple, jdk);
@@ -590,11 +582,38 @@ pub(crate) fn analyze_java_diagnostics(
                     message: format!("Cannot resolve symbol '{tok}'"),
                     quick_fixes: fixes,
                 });
-            }
+            });
         }
     }
 
     diagnostics
+}
+
+/// Zero-allocation byte scan yielding every Java identifier matching
+/// `\b([A-Za-z_$][A-Za-z0-9_$]*)\b` with its `(slice, start, end)` byte span.
+#[inline]
+fn for_each_java_ident<'a>(line: &'a str, mut visit: impl FnMut(&'a str, usize, usize)) {
+    let b = line.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    while i < len {
+        let c = b[i];
+        if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+            let start = i;
+            i += 1;
+            while i < len && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            // Only tokens beginning with [A-Za-z_$] match `\b([A-Za-z_$][A-Za-z0-9_$]*)\b`.
+            // Wait: a word starting with a digit (e.g. `123abc`) is skipped cleanly
+            // without matching `abc` inside it, preserving exact `\b` semantics.
+            if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+                visit(&line[start..i], start, i);
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Whether a `pom.xml` / `build.gradle*` sits in the file's dir or above it
@@ -819,5 +838,34 @@ mod utf16_col_tests {
         let edit = super::make_replace_line_edit("A.java", &lines, 1, "package ok;");
         // 18 BMP chars + one surrogate pair = 20 UTF-16 units (19 chars); EOL + 1.
         assert_eq!(edit.end_col, 21);
+    }
+
+    #[test]
+    fn perf_guard_java_ident_scanner_exact_and_fast() {
+        let mut seen = Vec::new();
+        super::for_each_java_ident("Foo bar_1 = $baz + 123abc + _x9;", |tok, s, e| {
+            seen.push((tok, s, e));
+        });
+        assert_eq!(
+            seen,
+            vec![
+                ("Foo", 0, 3),
+                ("bar_1", 4, 9),
+                ("$baz", 12, 16),
+                ("_x9", 28, 31),
+            ]
+        );
+        let big = "public static final String VALUE_1 = helperMethod(argA, argB);\n".repeat(2000);
+        let started = std::time::Instant::now();
+        let mut count = 0usize;
+        for line in big.lines() {
+            super::for_each_java_ident(line, |_, _, _| count += 1);
+        }
+        assert_eq!(count, 16_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "16k Java ident byte scan took {:?}",
+            started.elapsed()
+        );
     }
 }

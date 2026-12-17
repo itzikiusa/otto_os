@@ -1025,6 +1025,7 @@ pub(crate) fn parse_build_zig_module_graph(build_zig: &str, zig_cwd: &Path) -> Z
     static RE_CREATE: OnceLock<Regex> = OnceLock::new();
     static RE_ADD_MOD_VAR: OnceLock<Regex> = OnceLock::new();
     static RE_ADD_MOD: OnceLock<Regex> = OnceLock::new();
+    static RE_ROOT_SRC: OnceLock<Regex> = OnceLock::new();
     static RE_ADD_IMPORT: OnceLock<Regex> = OnceLock::new();
     static RE_INLINE_IMPORT: OnceLock<Regex> = OnceLock::new();
 
@@ -1042,7 +1043,9 @@ pub(crate) fn parse_build_zig_module_graph(build_zig: &str, zig_cwd: &Path) -> Z
         Regex::new(r#"(?s)b\.addModule\(\s*"([^"]+)"\s*,\s*\.\{[^}]*?\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#)
             .unwrap()
     });
-    let re_root_src = Regex::new(r#"\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#).unwrap();
+    let re_root_src = RE_ROOT_SRC.get_or_init(|| {
+        Regex::new(r#"\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#).unwrap()
+    });
     let re_add_import = RE_ADD_IMPORT.get_or_init(|| {
         Regex::new(r#"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.addImport\(\s*"([^"]+)"\s*,\s*([A-Za-z_]\w*)\s*\)"#)
             .unwrap()

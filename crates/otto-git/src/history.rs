@@ -137,7 +137,7 @@ fn until_cut(
     // state = (records completed, target seen, byte offset of the next record)
     let (done, seen, rec_start) = state;
     let mut i = from.max(*rec_start);
-    while let Some(off) = buf[i..].iter().position(|&b| b == 0x1e) {
+    while let Some(off) = memchr::memchr(0x1e, &buf[i..]) {
         let end = i + off;
         let rec = &buf[*rec_start..end];
         let rec = match rec.iter().position(|&b| b != b'\n' && b != b'\r') {

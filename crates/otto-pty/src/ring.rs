@@ -546,19 +546,37 @@ fn search_slices(lines: &[&[u8]], query: &str, limit: usize) -> Vec<(usize, Stri
 }
 
 /// ASCII case-insensitive substring test; `needle` is already lowercase.
-/// No allocation (the old path lowercased every line into a new String).
+/// Uses a first-byte fast filter (branchless `| 0x20` for ASCII letters so
+/// LLVM auto-vectorizes across chunks) and only checks the remaining bytes on
+/// first-byte hits.
 pub fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
+    let Some((&first_lo, rest)) = needle.split_first() else {
         return true;
-    }
+    };
     if needle.len() > hay.len() {
         return false;
     }
-    hay.windows(needle.len()).any(|w| {
-        w.iter()
-            .zip(needle)
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-    })
+    let last_start = hay.len() - needle.len();
+    let is_alpha = first_lo.is_ascii_lowercase();
+    let mut i = 0usize;
+    while i <= last_start {
+        let rel = if is_alpha {
+            hay[i..=last_start]
+                .iter()
+                .position(|&b| (b | 0x20) == first_lo)
+        } else {
+            hay[i..=last_start].iter().position(|&b| b == first_lo)
+        };
+        let Some(off) = rel else {
+            return false;
+        };
+        let pos = i + off;
+        if hay[pos + 1..pos + needle.len()].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 /// Bounds for user-supplied scrollback search regexes so adversarial patterns
@@ -835,6 +853,30 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "bounded regex search must stay linear-time, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn perf_guard_contains_ascii_ci_handles_case_and_edge_cases_fast() {
+        assert!(contains_ascii_ci(b"Hello World", b"world"));
+        assert!(contains_ascii_ci(b"Hello World", b"hello"));
+        assert!(contains_ascii_ci(b"foo-123-BAR", b"-123-bar"));
+        assert!(!contains_ascii_ci(b"foo-123-BAR", b"baz"));
+        assert!(!contains_ascii_ci(b"ab", b"abc"));
+        assert!(contains_ascii_ci(b"abc", b""));
+        // Non-alpha bytes must not match via `| 0x20` aliasing (e.g. '`' vs '@').
+        assert!(!contains_ascii_ci(b"@@@", b"`"));
+        assert!(!contains_ascii_ci(b"[abc]", b"{"));
+        // 2 MiB scrollback scan stays fast even in debug builds.
+        let mut hay = vec![b'x'; 2 * 1024 * 1024];
+        hay.extend_from_slice(b"NeedleMatch");
+        let started = std::time::Instant::now();
+        assert!(contains_ascii_ci(&hay, b"needlematch"));
+        assert!(!contains_ascii_ci(&hay, b"notpresent"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "2 MiB contains_ascii_ci took {:?}",
             started.elapsed()
         );
     }

@@ -331,16 +331,23 @@ fn validate_visibility(visibility: &str) -> Result<()> {
     Ok(())
 }
 
-async fn insert_conn(
+async fn insert_conn_with_hash(
     conn: &mut sqlx::SqliteConnection,
     id: &str,
     ws: &str,
     by: &str,
     nm: &NewMemory,
-) -> Result<()> {
+    hash: &str,
+) -> Result<Memory> {
     validate_visibility(&nm.visibility)?;
     let now = fmt(Utc::now());
-    let hash = MemoriesRepo::content_hash(&nm.body);
+    let confidence = nm.confidence.unwrap_or(0.7);
+    let salience = nm.salience.unwrap_or(0.5);
+    let visibility = if nm.visibility.is_empty() {
+        "shared"
+    } else {
+        nm.visibility.as_str()
+    };
     sqlx::query(
         "INSERT INTO memories (id,workspace_id,collection,record_type,scope,story_id,kind,title,body,\
          entities_json,tags_json,source_kind,source_ref,refs_json,confidence,salience,visibility,content_hash,\
@@ -361,17 +368,60 @@ async fn insert_conn(
     .bind(&nm.source_kind)
     .bind(&nm.source_ref)
     .bind(jstr(&nm.refs))
-    .bind(nm.confidence.unwrap_or(0.7) as f64)
-    .bind(nm.salience.unwrap_or(0.5) as f64)
-    .bind(if nm.visibility.is_empty() { "shared" } else { &nm.visibility })
-    .bind(&hash)
+    .bind(confidence as f64)
+    .bind(salience as f64)
+    .bind(visibility)
+    .bind(hash)
     .bind(by)
     .bind(&now)
     .bind(&now)
     .execute(&mut *conn)
     .await
     .map_err(dberr_unique("memory.create", DUPLICATE_MEMORY))?;
-    Ok(())
+    Ok(Memory {
+        id: id.to_string(),
+        workspace_id: ws.to_string(),
+        collection: nm.collection.clone(),
+        record_type: nm.record_type.clone(),
+        scope: nm.scope,
+        story_id: nm.story_id.clone(),
+        kind: nm.kind.clone(),
+        title: nm.title.clone(),
+        body: nm.body.clone(),
+        entities: nm.entities.clone(),
+        tags: nm.tags.clone(),
+        source_kind: nm.source_kind.clone(),
+        source_ref: nm.source_ref.clone(),
+        refs: nm.refs.clone(),
+        confidence,
+        salience,
+        content_hash: hash.to_string(),
+        active: true,
+        superseded_by: None,
+        version: 1,
+        created_by: by.to_string(),
+        created_at: now.clone(),
+        updated_at: now,
+        last_accessed_at: None,
+        access_count: 0,
+        expires_at: None,
+        visibility: visibility.to_string(),
+        state: "accepted".to_string(),
+        provenance_json: None,
+        forgotten_at: None,
+        undo_token: None,
+    })
+}
+
+async fn insert_conn(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    ws: &str,
+    by: &str,
+    nm: &NewMemory,
+) -> Result<Memory> {
+    let hash = MemoriesRepo::content_hash(&nm.body);
+    insert_conn_with_hash(conn, id, ws, by, nm, &hash).await
 }
 
 async fn get_conn(conn: &mut sqlx::SqliteConnection, ws: &str, id: &str) -> Result<Memory> {
@@ -419,9 +469,8 @@ impl MemoriesRepo {
     pub async fn create(&self, ws: &str, by: &str, nm: NewMemory) -> Result<Memory> {
         let mut tx = self.pool.begin().await.map_err(dberr("memory.create"))?;
         let id = new_id();
-        insert_conn(&mut tx, &id, ws, by, &nm).await?;
+        let m = insert_conn(&mut tx, &id, ws, by, &nm).await?;
         fts_state_mark_dirty_conn(&mut tx).await;
-        let m = get_conn(&mut tx, ws, &id).await?;
         tx.commit().await.map_err(dberr("memory.create"))?;
         Ok(m)
     }
@@ -473,7 +522,7 @@ impl MemoriesRepo {
                 return Err(Error::Conflict(DUPLICATE_MEMORY.into()));
             }
         }
-        let (id, outcome) = match found {
+        let (m, outcome) = match found {
             Some((id, active, _, _)) if active != 0 => {
                 let m = get_conn(&mut tx, ws, &id).await?;
                 tx.rollback().await.map_err(dberr("memory.save"))?;
@@ -491,15 +540,15 @@ impl MemoriesRepo {
                 .execute(&mut *tx)
                 .await
                 .map_err(dberr("memory.save.reactivate"))?;
-                (id, SaveOutcome::Reactivated)
+                let m = get_conn(&mut tx, ws, &id).await?;
+                (m, SaveOutcome::Reactivated)
             }
             None => {
                 let id = new_id();
-                insert_conn(&mut tx, &id, ws, by, &nm).await?;
-                (id, SaveOutcome::Created)
+                let m = insert_conn_with_hash(&mut tx, &id, ws, by, &nm, &hash).await?;
+                (m, SaveOutcome::Created)
             }
         };
-        let m = get_conn(&mut tx, ws, &id).await?;
         if fts && fts_put_guarded(&mut tx, &m.id, &m.workspace_id, &m.title, &m.body).await {
             fts_state_advance_if_clean_conn(&mut tx).await;
         } else {
@@ -539,22 +588,66 @@ impl MemoriesRepo {
             .begin()
             .await
             .map_err(dberr("memory.save_batch"))?;
+        // Pre-fetch all existing rows matching any content_hash in this batch
+        // in chunked IN (...) queries instead of N per-item dedup SELECTs.
+        type DedupKey = (String, String, String, String);
+        type DedupRow = (String, i64, String, String);
+        let mut existing: std::collections::HashMap<DedupKey, DedupRow> =
+            std::collections::HashMap::new();
+        let mut uniq_hashes: Vec<&str> = Vec::with_capacity(hashes.len());
+        let mut seen_hashes: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(hashes.len());
+        for h in &hashes {
+            if seen_hashes.insert(h.as_str()) {
+                uniq_hashes.push(h.as_str());
+            }
+        }
+        for chunk in uniq_hashes.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT id, active, visibility, created_by, collection, scope, IFNULL(story_id,'') AS story_k, content_hash \
+                 FROM memories WHERE workspace_id = ",
+            );
+            qb.push_bind(ws);
+            qb.push(" AND content_hash IN (");
+            let mut sep = qb.separated(", ");
+            for h in chunk {
+                sep.push_bind(*h);
+            }
+            qb.push(")");
+            let rows = qb
+                .build()
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(dberr("memory.save_batch.find"))?;
+            for r in &rows {
+                let key = (
+                    r.get::<String, _>("collection"),
+                    r.get::<String, _>("scope"),
+                    r.get::<String, _>("story_k"),
+                    r.get::<String, _>("content_hash"),
+                );
+                existing.insert(
+                    key,
+                    (
+                        r.get::<String, _>("id"),
+                        r.get::<i64, _>("active"),
+                        r.get::<String, _>("visibility"),
+                        r.get::<String, _>("created_by"),
+                    ),
+                );
+            }
+        }
         let mut out = Vec::with_capacity(items.len());
         let mut wrote = false;
         let mut fts_ok = fts;
         for (nm, hash) in items.into_iter().zip(hashes.iter()) {
-            let found: Option<(String, i64, String, String)> = sqlx::query_as(
-                "SELECT id, active, visibility, created_by FROM memories WHERE workspace_id = ? AND collection = ? AND scope = ? \
-                 AND IFNULL(story_id,'') = IFNULL(?,'') AND content_hash = ?",
-            )
-            .bind(ws)
-            .bind(&nm.collection)
-            .bind(nm.scope.as_str())
-            .bind(&nm.story_id)
-            .bind(hash)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(dberr("memory.save_batch.find"))?;
+            let dedup_key = (
+                nm.collection.clone(),
+                nm.scope.as_str().to_string(),
+                nm.story_id.clone().unwrap_or_default(),
+                hash.clone(),
+            );
+            let found = existing.get(&dedup_key).cloned();
             let requested_visibility = if nm.visibility.is_empty() {
                 "shared"
             } else {
@@ -566,13 +659,13 @@ impl MemoriesRepo {
                     return Err(Error::Conflict(DUPLICATE_MEMORY.into()));
                 }
             }
-            let (id, outcome) = match found {
+            let (m, outcome) = match found {
                 Some((id, active, _, _)) if active != 0 => {
                     let m = get_conn(&mut tx, ws, &id).await?;
                     out.push((m, SaveOutcome::Existing));
                     continue;
                 }
-                Some((id, _, _, _)) => {
+                Some((id, _, vis, creator)) => {
                     sqlx::query(
                         "UPDATE memories SET active=1, superseded_by=NULL, forgotten_at=NULL, \
                          undo_token=NULL, state='accepted', version=version+1, updated_at=? \
@@ -585,16 +678,21 @@ impl MemoriesRepo {
                     .await
                     .map_err(dberr("memory.save_batch.reactivate"))?;
                     wrote = true;
-                    (id, SaveOutcome::Reactivated)
+                    existing.insert(dedup_key, (id.clone(), 1, vis, creator));
+                    let m = get_conn(&mut tx, ws, &id).await?;
+                    (m, SaveOutcome::Reactivated)
                 }
                 None => {
                     let id = new_id();
-                    insert_conn(&mut tx, &id, ws, by, &nm).await?;
+                    let m = insert_conn_with_hash(&mut tx, &id, ws, by, &nm, hash).await?;
                     wrote = true;
-                    (id, SaveOutcome::Created)
+                    existing.insert(
+                        dedup_key,
+                        (m.id.clone(), 1, m.visibility.clone(), by.to_string()),
+                    );
+                    (m, SaveOutcome::Created)
                 }
             };
-            let m = get_conn(&mut tx, ws, &id).await?;
             if fts && !fts_put_guarded(&mut tx, &m.id, &m.workspace_id, &m.title, &m.body).await {
                 fts_ok = false;
             }
@@ -950,20 +1048,23 @@ impl MemoriesRepo {
             .begin()
             .await
             .map_err(dberr("memory.link_batch"))?;
-        for l in links {
-            sqlx::query(
-                "INSERT OR REPLACE INTO memory_links(src_id,dst_id,rel,weight,certainty,created_at) \
-                 VALUES(?,?,?,?,?,?)",
-            )
-            .bind(&l.src_id)
-            .bind(&l.dst_id)
-            .bind(&l.rel)
-            .bind(l.weight as f64)
-            .bind(&l.certainty)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("memory.link_batch"))?;
+        // 6 binds per row -> 150 rows = 900 binds (under SQLite's 999 limit).
+        for chunk in links.chunks(150) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT OR REPLACE INTO memory_links(src_id,dst_id,rel,weight,certainty,created_at) ",
+            );
+            qb.push_values(chunk, |mut b, l| {
+                b.push_bind(&l.src_id)
+                    .push_bind(&l.dst_id)
+                    .push_bind(&l.rel)
+                    .push_bind(l.weight as f64)
+                    .push_bind(&l.certainty)
+                    .push_bind(&now);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("memory.link_batch"))?;
         }
         tx.commit().await.map_err(dberr("memory.link_batch"))?;
         Ok(())
@@ -1209,18 +1310,30 @@ impl MemoriesRepo {
         .execute(&mut *tx)
         .await
         .map_err(dberr("memory.record_merge.provenance"))?;
-        for src in source_ids.iter().filter(|s| s.as_str() != merged_id) {
-            sqlx::query(
-                "UPDATE memories SET active=0, state='contradicted', superseded_by=?, \
-                 updated_at=? WHERE id=? AND workspace_id=?",
-            )
-            .bind(merged_id)
-            .bind(&now)
-            .bind(src)
-            .bind(ws)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("memory.record_merge.source"))?;
+        let to_supersede: Vec<&str> = source_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|s| *s != merged_id)
+            .collect();
+        for chunk in to_supersede.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "UPDATE memories SET active=0, state='contradicted', superseded_by=",
+            );
+            qb.push_bind(merged_id);
+            qb.push(", updated_at=");
+            qb.push_bind(&now);
+            qb.push(" WHERE workspace_id=");
+            qb.push_bind(ws);
+            qb.push(" AND id IN (");
+            let mut sep = qb.separated(", ");
+            for src in chunk {
+                sep.push_bind(*src);
+            }
+            qb.push(")");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("memory.record_merge.source"))?;
         }
         tx.commit().await.map_err(dberr("memory.record_merge"))
     }
@@ -1247,18 +1360,24 @@ impl MemoriesRepo {
             .begin()
             .await
             .map_err(dberr("memory.record_split"))?;
-        for child in child_ids {
-            sqlx::query(
-                "UPDATE memories SET provenance_json=?, updated_at=? \
-                 WHERE id=? AND workspace_id=?",
-            )
-            .bind(provenance_json)
-            .bind(&now)
-            .bind(child)
-            .bind(ws)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("memory.record_split.child"))?;
+        for chunk in child_ids.chunks(500) {
+            let mut qb =
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE memories SET provenance_json=");
+            qb.push_bind(provenance_json);
+            qb.push(", updated_at=");
+            qb.push_bind(&now);
+            qb.push(" WHERE workspace_id=");
+            qb.push_bind(ws);
+            qb.push(" AND id IN (");
+            let mut sep = qb.separated(", ");
+            for child in chunk {
+                sep.push_bind(child);
+            }
+            qb.push(")");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("memory.record_split.child"))?;
         }
         sqlx::query(
             "UPDATE memories SET active=0, state='contradicted', superseded_by=?, \
@@ -2140,5 +2259,74 @@ mod forget_undo_tests {
         let wrong = r.undo_forget_scoped("ws", Some("other"), &token).await;
         assert!(matches!(wrong, Err(Error::NotFound(_))), "{wrong:?}");
         assert_eq!(r.get("ws", "pending").await.unwrap().state, "stale");
+    }
+
+    #[tokio::test]
+    async fn perf_guard_save_and_link_batch_bounded_sql_statements() {
+        let pool = crate::db::test_pool().await;
+        sqlx::query(
+            "INSERT OR IGNORE INTO workspaces (id, name, root_path, created_at) \
+             VALUES ('ws', 'ws', '/tmp/ws', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = MemoriesRepo::new(pool.clone());
+        let items: Vec<NewMemory> = (0..100)
+            .map(|i| NewMemory {
+                collection: "product".into(),
+                record_type: "item".into(),
+                scope: Scope::Workspace,
+                story_id: None,
+                kind: "decision".into(),
+                title: format!("Title {i}"),
+                body: format!("Unique memory body number {i}"),
+                entities: vec![],
+                tags: vec![],
+                source_kind: "manual".into(),
+                source_ref: None,
+                refs: vec![],
+                confidence: Some(0.8),
+                salience: Some(0.6),
+                visibility: "shared".into(),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let saved = repo
+            .save_batch("ws", "u1", items.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 100);
+        assert!(saved.iter().all(|(_, o)| *o == SaveOutcome::Created));
+
+        // Second save_batch of identical items must deduplicate to Existing.
+        let deduped = repo.save_batch("ws", "u1", items, false).await.unwrap();
+        assert_eq!(deduped.len(), 100);
+        assert!(deduped.iter().all(|(_, o)| *o == SaveOutcome::Existing));
+
+        let links: Vec<MemoryLink> = (0..99)
+            .map(|i| MemoryLink {
+                src_id: saved[i].0.id.clone(),
+                dst_id: saved[i + 1].0.id.clone(),
+                rel: "related".into(),
+                weight: 1.0,
+                certainty: None,
+            })
+            .collect();
+        repo.link_batch(&links).await.unwrap();
+
+        let merge_sources: Vec<String> = saved[1..10].iter().map(|(m, _)| m.id.clone()).collect();
+        repo.record_merge("ws", &saved[0].0.id, &merge_sources, r#"{"op":"merge"}"#)
+            .await
+            .unwrap();
+        let child_ids: Vec<String> = saved[11..20].iter().map(|(m, _)| m.id.clone()).collect();
+        repo.record_split("ws", &saved[10].0.id, &child_ids, r#"{"op":"split"}"#)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "batched memory ops took {:?}",
+            started.elapsed()
+        );
     }
 }

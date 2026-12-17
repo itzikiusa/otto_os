@@ -661,9 +661,10 @@ pub(crate) fn gradle_wrapper_supports_no_configuration_cache(gradle_root: &Path)
     let Ok(raw) = fs::read_to_string(&props_path) else {
         return true;
     };
-    let Ok(re) = Regex::new(r"gradle-(\d+)\.(\d+)(?:\.\d+)?(?:-[A-Za-z0-9.]+)?\.zip") else {
-        return true;
-    };
+    static RE_GRADLE_WRAPPER: OnceLock<Regex> = OnceLock::new();
+    let re = RE_GRADLE_WRAPPER.get_or_init(|| {
+        Regex::new(r"gradle-(\d+)\.(\d+)(?:\.\d+)?(?:-[A-Za-z0-9.]+)?\.zip").unwrap()
+    });
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.starts_with('!') {
@@ -785,25 +786,28 @@ fn normalize_gradle_project_path(raw: &str) -> String {
 }
 
 /// Parse active (uncommented) `include(...)` / `include '...'` project paths from
-/// `settings.gradle` / `settings.gradle.kts` (BUG3-3).
-pub(super) fn parse_gradle_included_projects(raw: &str) -> Vec<String> {
-    let stripped = strip_gradle_comments(raw);
-    let q_re = Regex::new(r#"['"]([^'"]+)['"]"#).unwrap();
-    let paren_re = Regex::new(r#"(?s)\binclude\s*\(([^)]+)\)"#).unwrap();
-    let groovy_re = Regex::new(r#"(?m)\binclude\s+([^(\n]+)"#).unwrap();
+/// already comment-stripped Gradle settings text.
+fn parse_gradle_included_projects_stripped(stripped: &str) -> Vec<String> {
+    static RE_Q: OnceLock<Regex> = OnceLock::new();
+    static RE_PAREN: OnceLock<Regex> = OnceLock::new();
+    static RE_GROOVY: OnceLock<Regex> = OnceLock::new();
+    let q_re = RE_Q.get_or_init(|| Regex::new(r#"['"]([^'"]+)['"]"#).unwrap());
+    let paren_re = RE_PAREN.get_or_init(|| Regex::new(r#"(?s)\binclude\s*\(([^)]+)\)"#).unwrap());
+    let groovy_re = RE_GROOVY.get_or_init(|| Regex::new(r#"(?m)\binclude\s+([^(\n]+)"#).unwrap());
     let mut out = Vec::new();
-    for cap in paren_re.captures_iter(&stripped) {
+    let mut seen: HashSet<String> = HashSet::new();
+    for cap in paren_re.captures_iter(stripped) {
         for q in q_re.captures_iter(&cap[1]) {
             let p = normalize_gradle_project_path(&q[1]);
-            if !out.contains(&p) {
+            if seen.insert(p.clone()) {
                 out.push(p);
             }
         }
     }
-    for cap in groovy_re.captures_iter(&stripped) {
+    for cap in groovy_re.captures_iter(stripped) {
         for q in q_re.captures_iter(&cap[1]) {
             let p = normalize_gradle_project_path(&q[1]);
-            if !out.contains(&p) {
+            if seen.insert(p.clone()) {
                 out.push(p);
             }
         }
@@ -811,26 +815,44 @@ pub(super) fn parse_gradle_included_projects(raw: &str) -> Vec<String> {
     out
 }
 
-/// Parse explicit, active (uncommented) `project(":api").projectDir = file("services/backend")`
-/// remappings from `settings.gradle` / `settings.gradle.kts`, restricted strictly to projects
-/// that are actually included by an active `include(...)` statement (BUG3-3).
-pub(super) fn parse_gradle_project_dir_overrides(raw: &str) -> Vec<(String, String)> {
+/// Parse active (uncommented) `include(...)` / `include '...'` project paths from
+/// `settings.gradle` / `settings.gradle.kts` (BUG3-3).
+pub(super) fn parse_gradle_included_projects(raw: &str) -> Vec<String> {
     let stripped = strip_gradle_comments(raw);
-    let included = parse_gradle_included_projects(&stripped);
-    let Ok(re) = Regex::new(
-        r#"project\s*\(\s*['"](:[^'"]+)['"]\s*\)\s*\.projectDir\s*=\s*(?:new\s+)?(?:file|File)\s*\(\s*(?:(?:rootDir|settingsDir)\s*,\s*)?['"]([^'"]+)['"]\s*\)"#,
-    ) else {
-        return Vec::new();
-    };
-    re.captures_iter(&stripped)
+    parse_gradle_included_projects_stripped(&stripped)
+}
+
+/// Parse explicit, active (uncommented) `project(":api").projectDir = file("services/backend")`
+/// remappings AND included project list from a single comment-strip pass.
+fn parse_gradle_settings_projects(raw: &str) -> (Vec<String>, Vec<(String, String)>) {
+    static RE_PROJ_DIR: OnceLock<Regex> = OnceLock::new();
+    let re = RE_PROJ_DIR.get_or_init(|| {
+        Regex::new(
+            r#"project\s*\(\s*['"](:[^'"]+)['"]\s*\)\s*\.projectDir\s*=\s*(?:new\s+)?(?:file|File)\s*\(\s*(?:(?:rootDir|settingsDir)\s*,\s*)?['"]([^'"]+)['"]\s*\)"#,
+        )
+        .unwrap()
+    });
+    let stripped = strip_gradle_comments(raw);
+    let included = parse_gradle_included_projects_stripped(&stripped);
+    let included_set: HashSet<&str> = included.iter().map(String::as_str).collect();
+    let overrides = re
+        .captures_iter(&stripped)
         .filter_map(|cap| {
             let proj = normalize_gradle_project_path(&cap[1]);
-            if !included.is_empty() && !included.contains(&proj) {
+            if !included_set.is_empty() && !included_set.contains(proj.as_str()) {
                 return None;
             }
             Some((proj, cap[2].trim().to_string()))
         })
-        .collect()
+        .collect();
+    (included, overrides)
+}
+
+/// Parse explicit, active (uncommented) `project(":api").projectDir = file("services/backend")`
+/// remappings from `settings.gradle` / `settings.gradle.kts`, restricted strictly to projects
+/// that are actually included by an active `include(...)` statement (BUG3-3).
+pub(super) fn parse_gradle_project_dir_overrides(raw: &str) -> Vec<(String, String)> {
+    parse_gradle_settings_projects(raw).1
 }
 
 /// Find the owning Gradle build root for `module_dir` even when intermediate parent
@@ -853,7 +875,8 @@ pub(crate) fn find_owning_gradle_root(module_dir: &Path) -> Option<PathBuf> {
             let Ok(raw) = fs::read_to_string(&sp) else {
                 continue;
             };
-            let overrides = parse_gradle_project_dir_overrides(&raw);
+            let (included, overrides) = parse_gradle_settings_projects(&raw);
+            let override_set: HashSet<&str> = overrides.iter().map(|(p, _)| p.as_str()).collect();
             for (_, raw_dir) in &overrides {
                 let cand = if Path::new(raw_dir).is_absolute() {
                     PathBuf::from(raw_dir)
@@ -865,8 +888,8 @@ pub(crate) fn find_owning_gradle_root(module_dir: &Path) -> Option<PathBuf> {
                     return Some(anc.to_path_buf());
                 }
             }
-            for inc in parse_gradle_included_projects(&raw) {
-                if overrides.iter().any(|(p, _)| p == &inc) {
+            for inc in included {
+                if override_set.contains(inc.as_str()) {
                     continue;
                 }
                 let default_dir = anc.join(inc.replace(':', "/").trim_start_matches('/'));

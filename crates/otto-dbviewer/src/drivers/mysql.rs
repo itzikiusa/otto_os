@@ -194,58 +194,44 @@ impl Driver for MysqlDriver {
             .collect::<std::result::Result<_, _>>()
             .map_err(types::upstream)?;
         let mut grants = mysql_grants(&rows)?;
-        for grant in &grants {
-            if grant.operation == "db_query"
-                && !rows.iter().any(|r| {
-                    r.contains("SHOW VIEW") && r.contains(&format!(" ON `{}`.* TO ", grant.child))
-                })
-            {
-                return Err(setup_error(
-                    "query credentials need SHOW VIEW so definer-view privileges can be inspected",
-                ));
-            }
-        }
+        let data_schemas = validate_mysql_grant_privs(&rows, &grants)?;
         // A definer view can read another database using its owner's rights.
         // Routines/roles are already excluded by SHOW GRANTS above.
-        let views: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM information_schema.views WHERE security_type <> 'INVOKER'",
+        let has_definer_views: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.views WHERE security_type <> 'INVOKER' LIMIT 1)",
         )
         .fetch_one(&pool)
         .await
         .map_err(types::upstream)?;
-        if views != 0 {
+        if has_definer_views != 0 {
             return Err(setup_error(
                 "definer views require a separately verified adapter",
             ));
         }
-        // Trigger metadata is hidden without TRIGGER. Refuse write credentials
-        // without that inspection privilege rather than treating an empty list
-        // as proof. Even visible triggers are refused (definer side effects).
-        for grant in &grants {
-            if grant.operation == "db_data" {
-                let trigger_grant = rows.iter().any(|r| {
-                    r.contains("TRIGGER") && r.contains(&format!(" ON `{}`.* TO ", grant.child))
-                });
-                if !trigger_grant {
-                    return Err(setup_error(
-                        "data-write credentials need inspectable trigger privileges",
-                    ));
-                }
-                let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = ?",
-                )
-                .bind(&grant.child)
+        // Even visible triggers are refused (definer side effects). Check all
+        // permitted data schemas in one batched EXISTS query (chunked at 500)
+        // instead of K sequential COUNT(*) RTTs over remote/SSH pools.
+        for chunk in data_schemas.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.triggers WHERE trigger_schema IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for schema in chunk {
+                sep.push_bind(*schema);
+            }
+            qb.push(") LIMIT 1)");
+            let has_triggers: i64 = qb
+                .build_query_scalar()
                 .fetch_one(&pool)
                 .await
                 .map_err(types::upstream)?;
-                if count != 0 {
-                    return Err(setup_error(
-                        "native triggers may cross the permitted database scope",
-                    ));
-                }
+            if has_triggers != 0 {
+                return Err(setup_error(
+                    "native triggers may cross the permitted database scope",
+                ));
             }
         }
-        if grants.iter().any(|g| g.operation == "db_data") {
+        if !data_schemas.is_empty() {
             // MySQL hides foreign keys on inaccessible child databases, yet a
             // DELETE/UPDATE may cascade into them. Without a separate complete
             // catalog inspector, such credentials require all-database data
@@ -3281,6 +3267,55 @@ async fn governed_read(
     Ok(types::fold_batch_results(results))
 }
 
+/// Validate SHOW VIEW (for `db_query`) and TRIGGER (for `db_data`) privileges
+/// in a single O(R + G) pass over `SHOW GRANTS` rows, returning the deduplicated
+/// list of `db_data` schemas for a single batched trigger-existence check.
+fn validate_mysql_grant_privs<'a>(
+    rows: &'a [String],
+    grants: &'a [crate::native_access::NativeGrant],
+) -> Result<Vec<&'a str>> {
+    let mut show_view_schemas: std::collections::HashSet<&'a str> =
+        std::collections::HashSet::with_capacity(rows.len());
+    let mut trigger_schemas: std::collections::HashSet<&'a str> =
+        std::collections::HashSet::with_capacity(rows.len());
+    for row in rows {
+        let Some((_, after_on)) = row.split_once(" ON `") else {
+            continue;
+        };
+        let Some((schema, _)) = after_on.split_once("`.* TO ") else {
+            continue;
+        };
+        if row.contains("SHOW VIEW") {
+            show_view_schemas.insert(schema);
+        }
+        if row.contains("TRIGGER") {
+            trigger_schemas.insert(schema);
+        }
+    }
+    for grant in grants {
+        if grant.operation == "db_query" && !show_view_schemas.contains(grant.child.as_str()) {
+            return Err(crate::native_access::setup_error(
+                "query credentials need SHOW VIEW so definer-view privileges can be inspected",
+            ));
+        }
+    }
+    let mut data_schemas: Vec<&'a str> = Vec::new();
+    let mut seen_data: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for grant in grants {
+        if grant.operation == "db_data" {
+            if !trigger_schemas.contains(grant.child.as_str()) {
+                return Err(crate::native_access::setup_error(
+                    "data-write credentials need inspectable trigger privileges",
+                ));
+            }
+            if seen_data.insert(grant.child.as_str()) {
+                data_schemas.push(grant.child.as_str());
+            }
+        }
+    }
+    Ok(data_schemas)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3655,5 +3690,54 @@ mod cache_isolation_tests {
         assert_eq!(mysql_session_tz(&cfg), "America/New_York");
         cfg.params = serde_json::json!({ "timezone": "+03:00" });
         assert_eq!(mysql_session_tz(&cfg), "+03:00");
+    }
+
+    #[test]
+    fn perf_guard_validate_mysql_grant_privs_linear_and_dedups_schemas() {
+        let mut rows = Vec::with_capacity(1000);
+        let mut grants = Vec::with_capacity(2000);
+        for i in 0..1000 {
+            let db = format!("schema_{i}");
+            rows.push(format!(
+                "GRANT SELECT, INSERT, SHOW VIEW, TRIGGER ON `{db}`.* TO 'u'@'%'"
+            ));
+            grants.push(crate::native_access::NativeGrant {
+                child: db.clone(),
+                operation: "db_query",
+            });
+            grants.push(crate::native_access::NativeGrant {
+                child: db,
+                operation: "db_data",
+            });
+        }
+        let started = std::time::Instant::now();
+        let data_schemas = validate_mysql_grant_privs(&rows, &grants).unwrap();
+        assert_eq!(data_schemas.len(), 1000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "O(R+G) validation for 1000 schemas took {:?}",
+            started.elapsed()
+        );
+        // Missing SHOW VIEW or TRIGGER still fails with the exact expected message.
+        let bad_rows = vec!["GRANT SELECT ON `s1`.* TO 'u'@'%'".to_string()];
+        let err = validate_mysql_grant_privs(
+            &bad_rows,
+            &[crate::native_access::NativeGrant {
+                child: "s1".into(),
+                operation: "db_query",
+            }],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SHOW VIEW"));
+        let bad_write = vec!["GRANT SELECT, SHOW VIEW ON `s1`.* TO 'u'@'%'".to_string()];
+        let err = validate_mysql_grant_privs(
+            &bad_write,
+            &[crate::native_access::NativeGrant {
+                child: "s1".into(),
+                operation: "db_data",
+            }],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("trigger"));
     }
 }

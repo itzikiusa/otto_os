@@ -947,16 +947,24 @@ impl McpAllowlistRepo {
             .execute(&mut *tx)
             .await
             .map_err(dberr("clear allowlist"))?;
-        for e in entries {
-            sqlx::query(
-                "INSERT INTO mcp_allowlist (id, workspace_id, server_id, tool_name, mode, created_by, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(new_id()).bind(ws).bind(&e.server_id).bind(&e.tool_name)
-            .bind(&e.mode).bind(created_by).bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("insert allowlist"))?;
+        // 7 binds per row -> 120 rows = 840 binds (under SQLite's 999 limit).
+        for chunk in entries.chunks(120) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO mcp_allowlist (id, workspace_id, server_id, tool_name, mode, created_by, created_at) ",
+            );
+            qb.push_values(chunk, |mut b, e| {
+                b.push_bind(new_id())
+                    .push_bind(ws)
+                    .push_bind(&e.server_id)
+                    .push_bind(&e.tool_name)
+                    .push_bind(&e.mode)
+                    .push_bind(created_by)
+                    .push_bind(&now);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("insert allowlist"))?;
         }
         tx.commit().await.map_err(dberr("commit allowlist"))?;
         Ok(())
@@ -1138,16 +1146,29 @@ impl McpPolicyRepo {
                     .map_err(dberr("clear policies"))?;
             }
         }
-        for n in policies {
-            let m = serde_json::to_string(&n.match_json).unwrap_or_else(|_| "{}".into());
-            sqlx::query(
-                "INSERT INTO mcp_policies (id, workspace_id, name, enabled, priority, match_json, effect, reason, created_by, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(new_id()).bind(&n.workspace_id).bind(&n.name).bind(n.enabled as i64)
-            .bind(n.priority).bind(&m).bind(&n.effect).bind(&n.reason).bind(&n.created_by)
-            .bind(&now).bind(&now)
-            .execute(&mut *tx).await.map_err(dberr("import policy"))?;
+        // 11 binds per row -> 80 rows = 880 binds (under SQLite's 999 limit).
+        for chunk in policies.chunks(80) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO mcp_policies (id, workspace_id, name, enabled, priority, match_json, effect, reason, created_by, created_at, updated_at) ",
+            );
+            qb.push_values(chunk, |mut b, n| {
+                let m = serde_json::to_string(&n.match_json).unwrap_or_else(|_| "{}".into());
+                b.push_bind(new_id())
+                    .push_bind(&n.workspace_id)
+                    .push_bind(&n.name)
+                    .push_bind(n.enabled as i64)
+                    .push_bind(n.priority)
+                    .push_bind(m)
+                    .push_bind(&n.effect)
+                    .push_bind(&n.reason)
+                    .push_bind(&n.created_by)
+                    .push_bind(&now)
+                    .push_bind(&now);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("import policy"))?;
         }
         tx.commit().await.map_err(dberr("commit policy import"))?;
         Ok(policies.len())
