@@ -151,8 +151,16 @@ impl Bitbucket {
         }
     }
 
+    pub(super) fn repo_path(r: &RemoteRef) -> String {
+        format!(
+            "/repositories/{}/{}",
+            urlencoding::encode(&r.owner),
+            urlencoding::encode(&r.repo)
+        )
+    }
+
     fn pr_path(r: &RemoteRef, tail: &str) -> String {
-        format!("/repositories/{}/{}/pullrequests{tail}", r.owner, r.repo)
+        format!("{}/pullrequests{tail}", Self::repo_path(r))
     }
 
     /// Resolve a path against the API root. Bitbucket's `next` cursor is an
@@ -500,7 +508,10 @@ impl Bitbucket {
             }
         }
         // Every page (`next`): a workspace past 100 members cached a cut list.
-        let path = format!("/workspaces/{workspace}/members?pagelen=100");
+        let path = format!(
+            "/workspaces/{}/members?pagelen=100",
+            urlencoding::encode(workspace)
+        );
         let members: Vec<Member> = self
             .paginate_values(&path)
             .await?
@@ -1577,10 +1588,12 @@ impl super::GitProvider for Bitbucket {
         namespace: &str,
         query: Option<&str>,
     ) -> Result<Vec<RemoteRepoSummary>> {
-        let mut url = format!("/repositories/{namespace}?pagelen=50&sort=-updated_on");
+        let encoded_ns = urlencoding::encode(namespace);
+        let mut url = format!("/repositories/{encoded_ns}?pagelen=50&sort=-updated_on");
         if let Some(q) = query {
             if !q.is_empty() {
-                url.push_str(&format!("&q=name~%22{}%22", percent_encode_query(q)));
+                let escaped = q.replace('\\', "\\\\").replace('"', "\\\"");
+                url.push_str(&format!("&q=name~%22{}%22", percent_encode_query(&escaped)));
             }
         }
         let v = self.send_json(reqwest::Method::GET, &url, None).await?;
@@ -2010,5 +2023,30 @@ mod merge_202_tests {
         merge(&bb, 5_000).await.unwrap();
         // Only the POST reached the stub.
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_repos_encodes_namespace_and_escapes_query_quotes() {
+        use crate::providers::GitProvider as _;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"values": []})))
+            .mount(&server)
+            .await;
+        let bb = Bitbucket::with_base("user".into(), "tok".into(), server.uri());
+        bb.list_repos("team/sub?x=1", Some(r#"foo" OR is_private=true"#))
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let raw_url = reqs[0].url.as_str();
+        assert!(
+            reqs[0].url.path() == "/repositories/team%2Fsub%3Fx%3D1",
+            "namespace must stay a single percent-encoded path segment: {raw_url}"
+        );
+        assert!(
+            raw_url.contains("q=name~%22foo%5C%22%20OR%20is_private%3Dtrue%22"),
+            "double quotes in query must be escaped before encoding: {raw_url}"
+        );
     }
 }

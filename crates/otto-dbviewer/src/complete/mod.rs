@@ -432,7 +432,7 @@ impl CompletionCache {
 
     /// A fresh-enough cached snapshot, or `None` (the caller builds + `put`s).
     pub fn get_snapshot(&self, cache_key: &str, db: &str) -> Option<Arc<SchemaSnapshot>> {
-        let map = self.snapshots.lock().unwrap();
+        let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&(cache_key.to_string(), db.to_string()))
             .filter(|c| c.fresh())
             .map(|c| c.value.clone())
@@ -460,7 +460,7 @@ impl CompletionCache {
         let gate = self
             .building
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(key.clone())
             .or_default()
             .clone();
@@ -480,7 +480,10 @@ impl CompletionCache {
         };
         drop(guard);
         // Waiters hold their own clone of the gate; later callers hit the cache.
-        self.building.lock().unwrap().remove(&key);
+        self.building
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         out
     }
 
@@ -503,7 +506,7 @@ impl CompletionCache {
         let bytes = snapshot_bytes(&snap);
         let value = Arc::new(snap);
         let key = (cache_key.to_string(), db.to_string());
-        let mut snapshots = self.snapshots.lock().unwrap();
+        let mut snapshots = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         prune_for_insert(&mut snapshots, &key, self.capacity, self.max_bytes, bytes);
         snapshots.insert(key, Cached::new(value.clone(), ttl, bytes));
         value
@@ -512,7 +515,7 @@ impl CompletionCache {
     /// Mongo: the cached first-user-database pick for a connection. The outer
     /// `None` is a miss; `Some(None)` is a remembered failure.
     pub fn get_first_db(&self, cache_key: &str) -> Option<Option<String>> {
-        let map = self.first_db.lock().unwrap();
+        let map = self.first_db.lock().unwrap_or_else(|e| e.into_inner());
         map.get(cache_key)
             .filter(|c| c.fresh())
             .map(|c| (*c.value).clone())
@@ -526,7 +529,7 @@ impl CompletionCache {
         };
         let bytes = db.as_ref().map_or(0, String::len) + 32;
         let key = cache_key.to_string();
-        let mut first_db = self.first_db.lock().unwrap();
+        let mut first_db = self.first_db.lock().unwrap_or_else(|e| e.into_inner());
         prune_for_insert(&mut first_db, &key, self.capacity, None, bytes);
         first_db.insert(key, Cached::new(Arc::new(db), ttl, bytes));
     }
@@ -538,7 +541,7 @@ impl CompletionCache {
         db: &str,
         object: &str,
     ) -> Option<Arc<Vec<FieldSnap>>> {
-        let map = self.fields.lock().unwrap();
+        let map = self.fields.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&(cache_key.to_string(), db.to_string(), object.to_string()))
             .filter(|c| c.fresh())
             .map(|c| c.value.clone())
@@ -551,7 +554,7 @@ impl CompletionCache {
         db: &str,
         max_tables: usize,
     ) -> Vec<(String, Arc<Vec<FieldSnap>>)> {
-        let map = self.fields.lock().unwrap();
+        let map = self.fields.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for ((k, d, obj), entry) in map.iter() {
             if k == cache_key && d == db && entry.fresh() && !entry.value.is_empty() {
@@ -585,7 +588,7 @@ impl CompletionCache {
         let bytes = fields_bytes(&fields);
         let value = Arc::new(fields);
         let key = (cache_key.to_string(), db.to_string(), object.to_string());
-        let mut map = self.fields.lock().unwrap();
+        let mut map = self.fields.lock().unwrap_or_else(|e| e.into_inner());
         prune_for_insert(&mut map, &key, self.capacity, self.max_bytes, bytes);
         map.insert(key, Cached::new(value.clone(), ttl, bytes));
         value
@@ -614,7 +617,7 @@ impl CompletionCache {
         let gate = self
             .fields_building
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(key.clone())
             .or_default()
             .clone();
@@ -631,12 +634,15 @@ impl CompletionCache {
         let bytes = fields_bytes(&fields);
         let value = Arc::new(fields);
         {
-            let mut map = self.fields.lock().unwrap();
+            let mut map = self.fields.lock().unwrap_or_else(|e| e.into_inner());
             prune_for_insert(&mut map, &key, self.capacity, self.max_bytes, bytes);
             map.insert(key.clone(), Cached::new(value.clone(), ttl, bytes));
         }
         drop(guard);
-        self.fields_building.lock().unwrap().remove(&key);
+        self.fields_building
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         value
     }
 
@@ -645,13 +651,16 @@ impl CompletionCache {
     pub fn invalidate(&self, cache_key: &str) {
         self.snapshots
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|(k, _), _| k != cache_key);
         self.fields
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|(k, _, _), _| k != cache_key);
-        self.first_db.lock().unwrap().remove(cache_key);
+        self.first_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cache_key);
     }
 
     /// Drop every EXPIRED entry (snapshots, Mongo field lists, first-db
@@ -662,19 +671,19 @@ impl CompletionCache {
     pub fn sweep(&self) -> usize {
         let mut dropped = 0;
         {
-            let mut m = self.snapshots.lock().unwrap();
+            let mut m = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
             let before = m.len();
             m.retain(|_, c| c.fresh());
             dropped += before - m.len();
         }
         {
-            let mut m = self.fields.lock().unwrap();
+            let mut m = self.fields.lock().unwrap_or_else(|e| e.into_inner());
             let before = m.len();
             m.retain(|_, c| c.fresh());
             dropped += before - m.len();
         }
         {
-            let mut m = self.first_db.lock().unwrap();
+            let mut m = self.first_db.lock().unwrap_or_else(|e| e.into_inner());
             let before = m.len();
             m.retain(|_, c| c.fresh());
             dropped += before - m.len();
@@ -684,7 +693,10 @@ impl CompletionCache {
 
     /// Total cached snapshot entries — for the refresh endpoint's warm summary.
     pub fn snapshot_count(&self) -> usize {
-        self.snapshots.lock().unwrap().len()
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 
@@ -1244,5 +1256,28 @@ mod tests {
         sf.invalidate_where(|k| k == "x");
         assert!(sf.get(&"x".to_string()).is_none());
         assert!(sf.len() <= 1);
+    }
+
+    #[test]
+    fn completion_cache_recovers_after_poisoned_mutex() {
+        let cache = Arc::new(CompletionCache::new());
+        let poison = cache.clone();
+        let _ = std::thread::spawn(move || {
+            let _g1 = poison.snapshots.lock().unwrap();
+            let _g2 = poison.fields.lock().unwrap();
+            let _g3 = poison.first_db.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert_eq!(cache.snapshot_count(), 0);
+        cache.put_snapshot("k", "db", SchemaSnapshot::default());
+        assert_eq!(cache.snapshot_count(), 1);
+        cache.put_first_db("k", Some("db".into()));
+        assert_eq!(cache.get_first_db("k"), Some(Some("db".into())));
+        cache.put_fields("k", "db", "users", vec![]);
+        assert!(cache.get_fields("k", "db", "users").is_some());
+        assert_eq!(cache.sweep(), 0);
+        cache.invalidate("k");
+        assert_eq!(cache.snapshot_count(), 0);
     }
 }

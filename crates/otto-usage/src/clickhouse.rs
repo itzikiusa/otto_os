@@ -97,11 +97,10 @@ struct Busy<'a> {
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        if let Ok(mut p) = self.ch.proc.lock() {
-            p.inflight = p.inflight.saturating_sub(1);
-            if self.stamp {
-                p.last_use = std::time::Instant::now();
-            }
+        let mut p = self.ch.lock_proc();
+        p.inflight = p.inflight.saturating_sub(1);
+        if self.stamp {
+            p.last_use = std::time::Instant::now();
         }
     }
 }
@@ -130,22 +129,25 @@ pub struct ClickHouseLease {
 }
 impl Drop for ClickHouseLease {
     fn drop(&mut self) {
-        if let Ok(mut p) = self.ch.proc.lock() {
-            p.inflight = p.inflight.saturating_sub(1);
-            if self.stamp {
-                p.last_use = std::time::Instant::now();
-            }
+        let mut p = self.ch.lock_proc();
+        p.inflight = p.inflight.saturating_sub(1);
+        if self.stamp {
+            p.last_use = std::time::Instant::now();
         }
     }
 }
 
 impl ClickHouse {
+    fn lock_proc(&self) -> std::sync::MutexGuard<'_, Proc> {
+        self.proc.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Background WAKE: restarts a parked server for one bounded export but,
     /// unlike a foreground lease, never resets the idle clock — once the lease
     /// drops, the next idle check may park the server again right away.
     pub async fn wake_background(self: &std::sync::Arc<Self>) -> Result<ClickHouseLease> {
         let parked = {
-            let mut p = self.proc.lock().unwrap();
+            let mut p = self.lock_proc();
             if p.shut_down {
                 return Err(Error::Internal(
                     "clickhouse server has been shut down".into(),
@@ -162,7 +164,7 @@ impl ClickHouse {
         if parked {
             self.unpark("a background export lease").await?;
         }
-        lease.endpoint = self.proc.lock().unwrap().base_url.clone();
+        lease.endpoint = self.lock_proc().base_url.clone();
         Ok(lease)
     }
 
@@ -171,7 +173,7 @@ impl ClickHouse {
     /// clock. The in-flight mark is taken under the same lock `maybe_park`
     /// decides under, so the server cannot stop under a held lease.
     pub fn try_keep_awake_background(self: &std::sync::Arc<Self>) -> Option<ClickHouseLease> {
-        let mut p = self.proc.lock().unwrap();
+        let mut p = self.lock_proc();
         if p.shut_down || p.parked || p.child.is_none() {
             return None;
         }
@@ -287,7 +289,7 @@ impl ClickHouse {
     /// next request restarts it (a failed restart clears `parked`, so a server
     /// that cannot come back still trips the heal).
     pub fn server_alive(&self) -> bool {
-        let mut p = self.proc.lock().unwrap();
+        let mut p = self.lock_proc();
         if p.shut_down {
             return false;
         }
@@ -302,7 +304,7 @@ impl ClickHouse {
 
     /// Whether the server is currently idle-stopped (no process running).
     pub fn is_parked(&self) -> bool {
-        self.proc.lock().unwrap().parked
+        self.lock_proc().parked
     }
 
     /// `(idle-stops, lazy restarts)` since this handle was created.
@@ -320,12 +322,7 @@ impl ClickHouse {
 
     /// The server's OS pid, when one is running (perf probes).
     pub fn server_pid(&self) -> Option<u32> {
-        self.proc
-            .lock()
-            .unwrap()
-            .child
-            .as_ref()
-            .and_then(|c| c.id())
+        self.lock_proc().child.as_ref().and_then(|c| c.id())
     }
 
     /// Mark one request in flight and return the server URL to send it to,
@@ -337,7 +334,7 @@ impl ClickHouse {
     /// the wake log line when this request is the one that restarts it.
     async fn begin(&self, what: &str) -> Result<(Busy<'_>, String)> {
         let parked = {
-            let mut p = self.proc.lock().unwrap();
+            let mut p = self.lock_proc();
             if p.shut_down {
                 return Err(Error::Internal(
                     "clickhouse server has been shut down".into(),
@@ -353,7 +350,7 @@ impl ClickHouse {
         if parked {
             self.unpark(&wake_cause(what)).await?;
         }
-        let url = self.proc.lock().unwrap().base_url.clone();
+        let url = self.lock_proc().base_url.clone();
         Ok((busy, url))
     }
 
@@ -366,7 +363,7 @@ impl ClickHouse {
     async fn unpark(&self, cause: &str) -> Result<()> {
         let _g = self.life.lock().await;
         {
-            let p = self.proc.lock().unwrap();
+            let p = self.lock_proc();
             if p.shut_down {
                 return Err(Error::Internal(
                     "clickhouse server has been shut down".into(),
@@ -379,7 +376,7 @@ impl ClickHouse {
         let started = std::time::Instant::now();
         let res = spawn_server(&self.bin, &self.data_dir, &self.http).await;
         let stale_child = {
-            let mut p = self.proc.lock().unwrap();
+            let mut p = self.lock_proc();
             p.parked = false;
             if p.shut_down {
                 p.child = None;
@@ -430,7 +427,7 @@ impl ClickHouse {
     pub async fn maybe_park(&self, idle_after: Duration) -> bool {
         let _g = self.life.lock().await;
         let child = {
-            let mut p = self.proc.lock().unwrap();
+            let mut p = self.lock_proc();
             if p.shut_down || p.parked || p.child.is_none() || p.inflight > 0 {
                 return false;
             }
@@ -627,7 +624,7 @@ impl ClickHouse {
         wake: bool,
     ) -> Result<Option<Vec<serde_json::Value>>> {
         let (parked, base_url) = {
-            let mut p = self.proc.lock().unwrap();
+            let mut p = self.lock_proc();
             if p.shut_down {
                 return Err(Error::Internal(
                     "clickhouse server has been shut down".into(),
@@ -646,7 +643,7 @@ impl ClickHouse {
         let base_url = if parked {
             self.unpark(&format!("a background read: {}", wake_cause(sql)))
                 .await?;
-            self.proc.lock().unwrap().base_url.clone()
+            self.lock_proc().base_url.clone()
         } else {
             base_url
         };
@@ -699,7 +696,7 @@ impl ClickHouse {
             return Ok(true);
         }
         let base_url = {
-            let mut p = self.proc.lock().unwrap();
+            let mut p = self.lock_proc();
             if p.shut_down {
                 return Err(Error::Internal(
                     "clickhouse server has been shut down".into(),
@@ -789,18 +786,19 @@ impl ClickHouse {
     /// Final — sets `shut_down = true` so a shut-down handle is never restarted
     /// by later requests or racing `unpark` calls.
     pub async fn shutdown(&self) {
-        let initial_child = self.proc.lock().ok().and_then(|mut g| {
+        let initial_child = {
+            let mut g = self.lock_proc();
             g.shut_down = true;
             g.parked = false;
             g.child.take()
-        });
+        };
         if let Some(child) = initial_child {
             stop_child(child).await;
         }
         // Serialize with any in-flight `unpark` / `maybe_park` so no child can
         // remain live after `shutdown()` returns.
         let _g = self.life.lock().await;
-        let leftover = self.proc.lock().ok().and_then(|mut g| g.child.take());
+        let leftover = self.lock_proc().child.take();
         if let Some(child) = leftover {
             stop_child(child).await;
         }
@@ -975,10 +973,8 @@ impl Drop for ClickHouse {
     fn drop(&mut self) {
         // Safety net if `shutdown()` wasn't called (e.g. a panic). `kill_on_drop`
         // already arms SIGKILL; this makes it explicit while the runtime is alive.
-        if let Ok(mut g) = self.proc.lock() {
-            if let Some(mut child) = g.child.take() {
-                let _ = child.start_kill();
-            }
+        if let Some(mut child) = self.lock_proc().child.take() {
+            let _ = child.start_kill();
         }
     }
 }
@@ -1846,5 +1842,44 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn clickhouse_proc_lock_recovers_after_poison_and_decrements_inflight() {
+        let ch = std::sync::Arc::new(ClickHouse {
+            bin: PathBuf::from("/bin/false"),
+            data_dir: PathBuf::from("/tmp"),
+            http: reqwest::Client::new(),
+            proc: Mutex::new(Proc {
+                child: None,
+                base_url: "http://127.0.0.1:0".into(),
+                parked: true,
+                shut_down: false,
+                inflight: 1,
+                last_use: std::time::Instant::now(),
+            }),
+            life: tokio::sync::Mutex::new(()),
+            parks: Default::default(),
+            restarts: Default::default(),
+            queries: Default::default(),
+            rows_read: Default::default(),
+            wake_hook: std::sync::OnceLock::new(),
+        });
+        let poison = ch.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.proc.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(ch.is_parked());
+        assert!(ch.server_alive());
+        assert_eq!(ch.server_pid(), None);
+        {
+            let _busy = Busy {
+                ch: &ch,
+                stamp: false,
+            };
+        }
+        assert_eq!(ch.lock_proc().inflight, 0);
     }
 }

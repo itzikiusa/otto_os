@@ -99,8 +99,17 @@ impl VaultEngine {
             return;
         }
         {
-            let mut starting = self.watch_starting.lock().unwrap();
-            if self.watches.lock().unwrap().contains_key(&id) || !starting.insert(id) {
+            let mut starting = self
+                .watch_starting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self
+                .watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&id)
+                || !starting.insert(id)
+            {
                 return;
             }
         }
@@ -124,7 +133,10 @@ impl VaultEngine {
             if started && e.retired_while_starting(id).await {
                 e.stop_watch(id);
             }
-            e.watch_starting.lock().unwrap().remove(&id);
+            e.watch_starting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             if !started {
                 tracing::debug!(vault = id, "vault watcher unavailable; polling freshness");
             }
@@ -179,13 +191,16 @@ impl VaultEngine {
         if watcher.watch(&root, RecursiveMode::Recursive).is_err() {
             return false;
         }
-        self.watches.lock().unwrap().insert(
-            id,
-            VaultWatch {
-                _watcher: watcher,
-                healthy: healthy.clone(),
-            },
-        );
+        self.watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                VaultWatch {
+                    _watcher: watcher,
+                    healthy: healthy.clone(),
+                },
+            );
         tokio::spawn(Self::watch_loop(
             Arc::downgrade(self),
             id,
@@ -394,7 +409,7 @@ impl VaultEngine {
             if !state.disk_dirs_scanned.load(Ordering::Acquire) {
                 return TouchedAction::FullScan;
             }
-            let indexed_dirs = state.disk_dirs.lock().unwrap();
+            let indexed_dirs = state.disk_dirs.lock().unwrap_or_else(|e| e.into_inner());
             if new_parents.iter().any(|p| !indexed_dirs.contains(p))
                 || existing_dirs.iter().any(|d| !indexed_dirs.contains(d))
                 || vanished_unindexed.iter().any(|p| indexed_dirs.contains(p))
@@ -468,7 +483,7 @@ impl VaultEngine {
             return true;
         }
         let state = self.index_state(id);
-        let indexed_dirs = state.disk_dirs.lock().unwrap();
+        let indexed_dirs = state.disk_dirs.lock().unwrap_or_else(|e| e.into_inner());
         dirs.iter()
             .any(|(rel, present)| indexed_dirs.contains(rel) != *present)
     }
@@ -477,14 +492,17 @@ impl VaultEngine {
     pub(crate) fn stale_after(&self, id: i64) -> Option<i64> {
         self.watches
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .filter(|w| w.healthy.load(Ordering::Relaxed))
             .map(|_| STALE_AFTER_WATCHED_SECS)
     }
 
     pub(crate) fn stop_watch(&self, id: i64) {
-        self.watches.lock().unwrap().remove(&id);
+        self.watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
     /// Whether vault `id` is gone (only a definite NotFound counts: a
@@ -887,5 +905,18 @@ mod tests {
              AFTER atomic-save .tmp+dir:    {watch_ms:.3} ms -> Unchanged (vs FullScan)",
             full_ms / typical_ms.max(0.001)
         );
+    }
+
+    #[tokio::test]
+    async fn watcher_lifecycle_recovers_after_poisoned_mutex() {
+        let e = Arc::new(VaultEngine::new(otto_state::db::test_pool().await));
+        let poison = e.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.watches.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert_eq!(e.stale_after(99), None);
+        e.stop_watch(99);
     }
 }

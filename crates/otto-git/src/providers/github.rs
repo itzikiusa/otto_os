@@ -165,12 +165,20 @@ impl Github {
         ("Authorization", format!("Bearer {}", self.token))
     }
 
+    pub(super) fn repo_path(r: &RemoteRef) -> String {
+        format!(
+            "/repos/{}/{}",
+            urlencoding::encode(&r.owner),
+            urlencoding::encode(&r.repo)
+        )
+    }
+
     fn prs_path(r: &RemoteRef) -> String {
-        format!("/repos/{}/{}/pulls", r.owner, r.repo)
+        format!("{}/pulls", Self::repo_path(r))
     }
 
     fn issues_path(r: &RemoteRef) -> String {
-        format!("/repos/{}/{}/issues", r.owner, r.repo)
+        format!("{}/issues", Self::repo_path(r))
     }
 
     async fn pr_raw(&self, r: &RemoteRef, number: u64) -> Result<Value> {
@@ -325,7 +333,7 @@ impl Github {
         let id: u64 = id
             .parse()
             .map_err(|_| Error::Invalid(format!("bad comment id: {id}")))?;
-        let repo = format!("/repos/{}/{}", r.owner, r.repo);
+        let repo = Self::repo_path(r);
         let on_pr = |v: &Value, field: &str, tail: &str| {
             vstr(v, &[field]).ends_with(&format!("/{tail}/{number}"))
         };
@@ -1367,7 +1375,7 @@ impl super::GitProvider for Github {
         body: &str,
     ) -> Result<PrComment> {
         refuse_review_summary(comment_id, "edited")?;
-        let repo = format!("/repos/{}/{}", r.owner, r.repo);
+        let repo = Self::repo_path(r);
         let url = match self.comment_kind(r, number, comment_id).await? {
             GhComment::Review(id) => format!("{repo}/pulls/comments/{id}"),
             GhComment::Issue(id, _) => format!("{repo}/issues/comments/{id}"),
@@ -1394,7 +1402,7 @@ impl super::GitProvider for Github {
     /// `DELETE` the review or issue comment the id names.
     async fn delete_comment(&self, r: &RemoteRef, number: u64, comment_id: &str) -> Result<()> {
         refuse_review_summary(comment_id, "deleted")?;
-        let repo = format!("/repos/{}/{}", r.owner, r.repo);
+        let repo = Self::repo_path(r);
         let path = match self.comment_kind(r, number, comment_id).await? {
             GhComment::Review(id) => format!("{repo}/pulls/comments/{id}"),
             GhComment::Issue(id, _) => format!("{repo}/issues/comments/{id}"),
@@ -1575,7 +1583,7 @@ impl super::GitProvider for Github {
         // Every page (Link-following, ≤ 20 × 100): one page silently dropped
         // reviewers past the first 100 in large orgs — and that cut list is
         // what the typeahead caches.
-        let path = format!("/repos/{}/{}/collaborators", r.owner, r.repo);
+        let path = format!("{}/collaborators", Self::repo_path(r));
         let rows = self
             .http
             .paginate_json(
@@ -1648,7 +1656,8 @@ impl super::GitProvider for Github {
         }
 
         // No query: try org first, fall back to user.
-        let org_url = format!("/orgs/{namespace}/repos?per_page=50&sort=updated");
+        let encoded_ns = urlencoding::encode(namespace);
+        let org_url = format!("/orgs/{encoded_ns}/repos?per_page=50&sort=updated");
         match self
             .http
             .json(self.req(reqwest::Method::GET, &org_url))
@@ -1668,7 +1677,7 @@ impl super::GitProvider for Github {
                 let user_url = if me.eq_ignore_ascii_case(namespace) {
                     "/user/repos?affiliation=owner&per_page=50&sort=updated".to_string()
                 } else {
-                    format!("/users/{namespace}/repos?per_page=50&sort=updated")
+                    format!("/users/{encoded_ns}/repos?per_page=50&sort=updated")
                 };
                 let v = self
                     .http
@@ -2311,5 +2320,17 @@ mod tests {
         assert_eq!(encode_ref_path("feat/a?b"), "feat/a%3Fb");
         assert_eq!(encode_ref_path("feat/x"), "feat/x");
         assert_eq!(encode_ref_path("100%"), "100%25");
+    }
+
+    #[test]
+    fn repo_path_encodes_owner_and_repo_segments() {
+        let r = super::RemoteRef {
+            owner: "acme/evil?x=1".into(),
+            repo: "app#frag".into(),
+        };
+        assert_eq!(
+            super::Github::repo_path(&r),
+            "/repos/acme%2Fevil%3Fx%3D1/app%23frag"
+        );
     }
 }
